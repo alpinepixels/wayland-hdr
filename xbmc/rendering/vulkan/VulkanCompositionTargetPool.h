@@ -1,0 +1,168 @@
+#pragma once
+
+#include "VulkanCompletionAuthority.h"
+#include "VulkanGuiWorkingTargetContract.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <vector>
+
+namespace KODI::RENDERING::VULKAN
+{
+enum class VulkanCompositionWorkingMode
+{
+  SDR_LINEAR_BT709,
+  HDR_LINEAR_BT2020,
+};
+
+struct VulkanCompositionTargetIdentity
+{
+  uint64_t poolGeneration{};
+  std::size_t slot{};
+  uint64_t slotGeneration{};
+  uint64_t targetGeneration{};
+  uint64_t imageGeneration{};
+  GraphicsExecutionContextIdentity executionContext;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return poolGeneration != 0 && slotGeneration != 0 && targetGeneration != 0 &&
+           imageGeneration != 0 && executionContext.IsValid();
+  }
+  friend bool operator==(const VulkanCompositionTargetIdentity& a,
+                         const VulkanCompositionTargetIdentity& b) noexcept = default;
+};
+
+struct VulkanCompositionTargetView
+{
+  VkImage image{};
+  VkImageView imageView{};
+  VkFormat format{VK_FORMAT_UNDEFINED};
+  VkExtent2D extent{};
+  VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+  VulkanCompositionTargetIdentity identity;
+  VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return image != VK_NULL_HANDLE && imageView != VK_NULL_HANDLE &&
+           format == VulkanGuiWorkingTargetContract::FORMAT && extent.width != 0 &&
+           extent.height != 0 && layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+           identity.IsValid();
+  }
+};
+
+enum class VulkanCompositionTargetPoolStatus
+{
+  ACQUIRED,
+  NO_SLOT_AVAILABLE,
+  INVALID_POOL,
+  INVALID_LEASE,
+  PENDING,
+  COMPLETE,
+  CONTAINED,
+};
+
+enum class VulkanCompositionTargetSlotState
+{
+  FREE,
+  ACQUIRED,
+  PENDING,
+  COMPLETE,
+  CONTAINED,
+};
+
+class VulkanCompositionTargetPool;
+
+class VulkanCompositionTargetLease final
+{
+public:
+  VulkanCompositionTargetLease() = default;
+  ~VulkanCompositionTargetLease();
+  VulkanCompositionTargetLease(const VulkanCompositionTargetLease&) = delete;
+  VulkanCompositionTargetLease& operator=(const VulkanCompositionTargetLease&) = delete;
+  VulkanCompositionTargetLease(VulkanCompositionTargetLease&&) noexcept;
+  VulkanCompositionTargetLease& operator=(VulkanCompositionTargetLease&&) noexcept;
+
+  [[nodiscard]] bool IsValid() const noexcept { return m_pool != nullptr && m_active; }
+  [[nodiscard]] const VulkanCompositionTargetIdentity& Identity() const noexcept { return m_identity; }
+  [[nodiscard]] VulkanCompositionTargetView View() const noexcept { return m_view; }
+
+  [[nodiscard]] VulkanCompositionTargetPoolStatus MarkPending(
+      const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseUnconsumed() noexcept;
+  [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseCompleted() noexcept;
+
+private:
+  friend class VulkanCompositionTargetPool;
+  VulkanCompositionTargetLease(VulkanCompositionTargetPool* pool,
+                               VulkanCompositionTargetIdentity identity,
+                               VulkanCompositionTargetView view) noexcept;
+  VulkanCompositionTargetPool* m_pool{};
+  VulkanCompositionTargetIdentity m_identity;
+  VulkanCompositionTargetView m_view;
+  bool m_active{};
+};
+
+class VulkanCompositionTargetPool final
+{
+public:
+  friend class VulkanCompositionTargetLease;
+  VulkanCompositionTargetPool(std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets,
+                              VulkanCompletionAuthority& completion,
+                              GraphicsExecutionContextIdentity executionContext,
+                              VkExtent2D extent,
+                              VulkanCompositionWorkingMode mode,
+                              uint64_t poolGeneration);
+  ~VulkanCompositionTargetPool() = default;
+
+  VulkanCompositionTargetPool(const VulkanCompositionTargetPool&) = delete;
+  VulkanCompositionTargetPool& operator=(const VulkanCompositionTargetPool&) = delete;
+
+  [[nodiscard]] VulkanCompositionTargetPoolStatus Acquire(
+      VulkanCompositionTargetLease& lease) noexcept;
+  [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseUnconsumed(
+      VulkanCompositionTargetLease& lease) noexcept;
+  [[nodiscard]] VulkanCompositionTargetPoolStatus MarkPending(
+      VulkanCompositionTargetLease& lease, const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanCompositionTargetPoolStatus Poll() noexcept;
+  [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseCompleted(
+      VulkanCompositionTargetLease& lease) noexcept;
+
+  [[nodiscard]] VulkanCompositionTargetSlotState State(std::size_t slot) const noexcept;
+  [[nodiscard]] std::size_t SlotCount() const noexcept { return m_slots.size(); }
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
+  {
+    return m_executionContext;
+  }
+  [[nodiscard]] VulkanCompletionAuthority* CompletionAuthority() const noexcept
+  {
+    return m_completion;
+  }
+  [[nodiscard]] VulkanCompositionWorkingMode Mode() const noexcept { return m_mode; }
+  [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
+
+private:
+  struct Slot
+  {
+    std::unique_ptr<VulkanOffscreenTarget> target;
+    VulkanCompositionTargetSlotState state{VulkanCompositionTargetSlotState::CONTAINED};
+    VulkanCompositionTargetIdentity identity;
+    VulkanCompositionTargetView view;
+    VulkanCompletionToken token;
+  };
+
+  [[nodiscard]] Slot* Find(const VulkanCompositionTargetIdentity&) noexcept;
+  void Contain(Slot&) noexcept;
+  void AbandonLease(VulkanCompositionTargetLease&) noexcept;
+
+  VulkanCompletionAuthority* m_completion{};
+  GraphicsExecutionContextIdentity m_executionContext;
+  VkExtent2D m_extent{};
+  VulkanCompositionWorkingMode m_mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
+  uint64_t m_poolGeneration{};
+  std::vector<Slot> m_slots;
+};
+} // namespace KODI::RENDERING::VULKAN

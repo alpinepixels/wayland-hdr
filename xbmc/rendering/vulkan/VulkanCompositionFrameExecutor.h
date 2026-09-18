@@ -1,0 +1,117 @@
+#pragma once
+
+#include "VulkanCompletedVideoTargetPublication.h"
+#include "VulkanCompositionPrimitive.h"
+#include "VulkanCompositionTargetPool.h"
+#include "VulkanCommandPool.h"
+#include "VulkanGuiTargetPool.h"
+
+#include <cstdint>
+#include <optional>
+
+namespace KODI::RENDERING::VULKAN
+{
+enum class VulkanCompositionFrameStatus
+{
+  SUCCESS,
+  PENDING,
+  COMPLETE,
+  CONTAINED,
+  INVALID_STATE,
+  INVALID_INPUT,
+  VIDEO_ACQUIRE_FAILED,
+  GUI_ACQUIRE_FAILED,
+  OUTPUT_ACQUIRE_FAILED,
+  COMMAND_BEGIN_FAILED,
+  COMPOSITION_RECORD_FAILED,
+  COMMAND_END_FAILED,
+  SUBMIT_FAILED,
+  MARKER_ATTACHMENT_FAILED,
+};
+
+struct VulkanCompositionFrameInput
+{
+  VideoPictureIdentity source;
+  VulkanGuiCompletedTargetLease guiLease;
+  VulkanCompositionDescriptorBinding descriptors;
+  VulkanCompositionVideoPlacement videoPlacement;
+  VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
+  KODI::VIDEO::GuiCompositionColorDomain guiColor;
+  bool guiReferenceWhiteIsSdr{false};
+  bool guiPremultipliedAlpha{false};
+};
+
+struct VulkanCompletedCompositionTarget
+{
+  VulkanCompositionTargetLease lease;
+  VulkanCompositionTargetView view;
+  GraphicsExecutionContextIdentity executionContext;
+  VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
+  bool referenceWhiteIsSdr{false};
+  bool alphaPremultiplied{false};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return lease.IsValid() && view.IsValid() && executionContext.IsValid() &&
+           view.identity.executionContext == executionContext && view.mode == mode &&
+           referenceWhiteIsSdr && alphaPremultiplied;
+  }
+};
+
+class VulkanCompositionFrameExecutor final
+{
+public:
+  VulkanCompositionFrameExecutor(
+      VulkanCompletedVideoTargetPublication& videoPublication,
+      VulkanGuiTargetPool& guiPool,
+      VulkanCompositionTargetPool& outputPool,
+      VulkanCommandPool& commandPool,
+      VulkanCompletionAuthority& completion,
+      const VulkanGraphicsPipeline& pipeline,
+      GraphicsExecutionContextIdentity executionContext,
+      VulkanCompositionNativeApi compositionApi = {}) noexcept;
+
+  VulkanCompositionFrameExecutor(const VulkanCompositionFrameExecutor&) = delete;
+  VulkanCompositionFrameExecutor& operator=(const VulkanCompositionFrameExecutor&) = delete;
+
+  [[nodiscard]] VulkanCompositionFrameStatus Execute(VulkanCompositionFrameInput input) noexcept;
+  [[nodiscard]] VulkanCompositionFrameStatus Reconcile() noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedCompositionTarget> TakeCompleted() noexcept;
+
+  [[nodiscard]] VulkanCompositionFrameStatus State() const noexcept { return m_state; }
+  [[nodiscard]] uint32_t CompositionRecordCount() const noexcept { return m_recordCount; }
+  [[nodiscard]] uint32_t SubmissionCount() const noexcept { return m_submissionCount; }
+  [[nodiscard]] uint32_t MarkerAttachmentCount() const noexcept
+  {
+    return m_markerAttachmentCount;
+  }
+
+private:
+  void ReleasePreIssue() noexcept;
+  void ContainIssued() noexcept;
+  [[nodiscard]] bool SameAuthority() const noexcept;
+  [[nodiscard]] VulkanCompositionRequest MakeRequest() const noexcept;
+
+  VulkanCompletedVideoTargetPublication* m_videoPublication{};
+  VulkanGuiTargetPool* m_guiPool{};
+  VulkanCompositionTargetPool* m_outputPool{};
+  VulkanCommandPool* m_commandPool{};
+  VulkanCompletionAuthority* m_completion{};
+  const VulkanGraphicsPipeline* m_pipeline{};
+  GraphicsExecutionContextIdentity m_executionContext;
+  VulkanCompositionNativeApi m_compositionApi;
+  VulkanCompositionFrameStatus m_state{VulkanCompositionFrameStatus::SUCCESS};
+
+  std::optional<VulkanCompletedVideoTargetReadLease> m_videoLease;
+  std::optional<VulkanGuiCompletedTargetLease> m_guiLease;
+  std::optional<VulkanCompositionTargetLease> m_outputLease;
+  std::optional<VulkanCompletedCompositionTarget> m_completed;
+  VulkanCompositionFrameInput m_input;
+  VulkanCommandRecording m_recording;
+  VulkanCompletionToken m_token;
+  VulkanGuiTargetSlotIdentity m_guiIdentity;
+  uint32_t m_recordCount{};
+  uint32_t m_submissionCount{};
+  uint32_t m_markerAttachmentCount{};
+};
+} // namespace KODI::RENDERING::VULKAN

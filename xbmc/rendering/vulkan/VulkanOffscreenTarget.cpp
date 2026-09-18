@@ -82,6 +82,49 @@ bool VulkanOffscreenTarget::IsSupportedTransition(VkImageLayout oldLayout,
   return GetVulkanImageLayoutBarrierIntent(oldLayout, newLayout, intent);
 }
 
+bool VulkanOffscreenTarget::RecordLayoutBarrier(VkCommandBuffer commandBuffer,
+                                                VkImageLayout oldLayout,
+                                                VkImageLayout newLayout) noexcept
+{
+  if (!m_image || !m_image->IsValid() || m_state != VulkanOffscreenTargetState::READY ||
+      commandBuffer == VK_NULL_HANDLE ||
+      (m_image->Layout() != oldLayout &&
+       !(oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+         m_image->Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) ||
+      m_api.cmdPipelineBarrier == nullptr)
+    return false;
+  VulkanImageLayoutBarrierIntent intent{};
+  if (!GetVulkanImageLayoutBarrierIntent(oldLayout, newLayout, intent))
+    return false;
+  VkImageMemoryBarrier barrier{};
+  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  barrier.srcAccessMask = intent.srcAccess;
+  barrier.dstAccessMask = intent.dstAccess;
+  barrier.oldLayout = oldLayout;
+  barrier.newLayout = newLayout;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = m_image->Image();
+  barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  barrier.subresourceRange.baseMipLevel = 0;
+  barrier.subresourceRange.levelCount = 1;
+  barrier.subresourceRange.baseArrayLayer = 0;
+  barrier.subresourceRange.layerCount = 1;
+  m_api.cmdPipelineBarrier(commandBuffer, intent.srcStage, intent.dstStage, 0, 0, nullptr, 0,
+                           nullptr, 1, &barrier);
+  return true;
+}
+
+bool VulkanOffscreenTarget::CommitRecordedLayout(VkImageLayout expectedOld,
+                                                 VkImageLayout newLayout) noexcept
+{
+  if (!m_image || !m_image->IsValid() || m_state != VulkanOffscreenTargetState::READY ||
+      m_image->Layout() != expectedOld)
+    return false;
+  m_image->CommitCompletedLayout(expectedOld, newLayout);
+  return m_image->Layout() == newLayout;
+}
+
 VulkanOffscreenTransitionStatus VulkanOffscreenTarget::BeginTransition(
     VkImageLayout newLayout, VulkanOffscreenTransaction& transaction) noexcept
 {

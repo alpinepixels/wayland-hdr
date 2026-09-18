@@ -73,6 +73,7 @@ public:
   VulkanOffscreenTarget& operator=(VulkanOffscreenTarget&& other) noexcept;
 
   [[nodiscard]] VulkanOffscreenTargetState State() const noexcept { return m_state; }
+  [[nodiscard]] VulkanOwnedImage* Image() noexcept { return m_image.get(); }
   [[nodiscard]] const VulkanOwnedImage* Image() const noexcept { return m_image.get(); }
   [[nodiscard]] uint64_t ImageGeneration() const noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
@@ -90,6 +91,11 @@ private:
   friend class VulkanOffscreenDraw;
   friend class VulkanGuiOffscreenDraw;
   friend class VulkanGuiFrameExecutor;
+  [[nodiscard]] bool RecordLayoutBarrier(VkCommandBuffer commandBuffer,
+                                          VkImageLayout oldLayout,
+                                          VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool CommitRecordedLayout(VkImageLayout expectedOld,
+                                           VkImageLayout newLayout) noexcept;
   [[nodiscard]] bool IsSupportedTransition(VkImageLayout oldLayout,
                                             VkImageLayout newLayout) const noexcept;
   void Contain() noexcept;
