@@ -41,6 +41,58 @@ int Blocked(const char* stage, const char* status)
   return 1;
 }
 
+const char* ResultName(const VulkanSdrWaylandPresentationResult result)
+{
+  switch (result)
+  {
+    case VulkanSdrWaylandPresentationResult::PRESENTED:
+      return "PRESENTED";
+    case VulkanSdrWaylandPresentationResult::PENDING:
+      return "PENDING";
+    case VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE:
+      return "PENDING_NO_IMAGE";
+    case VulkanSdrWaylandPresentationResult::SUBOPTIMAL:
+      return "SUBOPTIMAL";
+    case VulkanSdrWaylandPresentationResult::OUT_OF_DATE:
+      return "OUT_OF_DATE";
+    case VulkanSdrWaylandPresentationResult::SURFACE_LOST:
+      return "SURFACE_LOST";
+    case VulkanSdrWaylandPresentationResult::DEVICE_LOST:
+      return "DEVICE_LOST";
+    case VulkanSdrWaylandPresentationResult::STALE_SOURCE:
+      return "STALE_SOURCE";
+    case VulkanSdrWaylandPresentationResult::STALE_PRESENTATION_TARGET:
+      return "STALE_PRESENTATION_TARGET";
+    case VulkanSdrWaylandPresentationResult::INVALID_REQUEST:
+      return "INVALID_REQUEST";
+    case VulkanSdrWaylandPresentationResult::SUBMISSION_FAILED:
+      return "SUBMISSION_FAILED";
+    case VulkanSdrWaylandPresentationResult::PRESENT_FAILED:
+      return "PRESENT_FAILED";
+    case VulkanSdrWaylandPresentationResult::COMPLETION_PENDING:
+      return "COMPLETION_PENDING";
+    case VulkanSdrWaylandPresentationResult::COMPLETION_FAILED:
+      return "COMPLETION_FAILED";
+  }
+  return "UNKNOWN";
+}
+
+int BlockedReceipt(const VulkanSdrWaylandPresentationReceipt& receipt)
+{
+  std::cerr << "VULKAN_WAYLAND_PRESENTATION_HOST_BLOCKED stage=present result="
+            << ResultName(receipt.result) << " result_value="
+            << static_cast<int>(receipt.result)
+            << " publication_generation=" << receipt.publicationGeneration
+            << " target_generation=" << receipt.targetGeneration.value
+            << " swapchain_generation=" << receipt.swapchainGeneration
+            << " image_index=" << receipt.imageIndex
+            << " image_generation=" << receipt.imageGeneration
+            << " completion_value=" << receipt.applicationCompletion.timelineValue
+            << " completion_valid=" << (receipt.applicationCompletion.IsValid() ? "yes" : "no")
+            << " successor_requested=" << (receipt.successorRequested ? "yes" : "no") << '\n';
+  return 1;
+}
+
 struct WaylandSession
 {
   std::unique_ptr<wayland::display_t> display;
@@ -337,10 +389,32 @@ int Run()
   bool sameImageRetired{};
   for (uint32_t frame = 0; frame != 8; ++frame)
   {
-    const auto receipt = coordinator.Present(request);
-    if (receipt.result != VulkanSdrWaylandPresentationResult::PRESENTED &&
-        receipt.result != VulkanSdrWaylandPresentationResult::SUBOPTIMAL)
-      return Blocked("present", "entry_result");
+    VulkanSdrWaylandPresentationReceipt receipt;
+    bool entryComplete{};
+    for (unsigned attempt = 0; attempt != MaxPolls; ++attempt)
+    {
+      receipt = coordinator.Present(request);
+      if (receipt.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
+          receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL)
+      {
+        entryComplete = true;
+        break;
+      }
+      if (receipt.result != VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE &&
+          receipt.result != VulkanSdrWaylandPresentationResult::PENDING)
+        return BlockedReceipt(receipt);
+      try
+      {
+        wayland.display->roundtrip();
+      }
+      catch (...)
+      {
+        return Blocked("present", "wayland_dispatch");
+      }
+      std::this_thread::yield();
+    }
+    if (!entryComplete)
+      return BlockedReceipt(receipt);
     ++presents;
     if (receipt.imageIndex == previousImage && receipt.imageGeneration == previousImageGeneration)
     {
@@ -360,7 +434,15 @@ int Run()
         break;
       }
       if (reconciled.result != VulkanSdrWaylandPresentationResult::COMPLETION_PENDING)
-        return Blocked("completion", "reconcile");
+        return BlockedReceipt(reconciled);
+      try
+      {
+        wayland.display->roundtrip();
+      }
+      catch (...)
+      {
+        return Blocked("completion", "wayland_dispatch");
+      }
       std::this_thread::yield();
     }
     if (!complete)
