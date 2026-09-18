@@ -1,0 +1,180 @@
+#include "GUIFontTTFVulkan.h"
+
+#include "GUITextureVulkan.h"
+#include "Texture.h"
+
+#include <algorithm>
+#include <cstring>
+#include <memory>
+
+#include <ft2build.h>
+#include FT_GLYPH_H
+
+namespace
+{
+class VulkanFontTexture final : public CTexture
+{
+public:
+  VulkanFontTexture(unsigned int width, unsigned int height)
+    : CTexture(width, height, XB_FMT_RGBA8)
+  {
+    SetScalingMethod(TEXTURE_SCALING::LINEAR);
+  }
+
+  void CreateTextureObject() override {}
+  void DestroyTextureObject() override {}
+  void LoadToGPU() override {}
+  void BindToUnit(unsigned int) override {}
+};
+
+unsigned int PackColor(const SVertex& vertex)
+{
+#ifdef HAS_DX
+  return 0xffffffff;
+#else
+  return (static_cast<unsigned int>(vertex.a) << 24) |
+         (static_cast<unsigned int>(vertex.r) << 16) |
+         (static_cast<unsigned int>(vertex.g) << 8) | static_cast<unsigned int>(vertex.b);
+#endif
+}
+} // namespace
+
+CGUIFontTTFVulkan::CGUIFontTTFVulkan(const std::string& fontIdent) : CGUIFontTTF(fontIdent)
+{
+}
+
+CGUIFontTTFVulkan::~CGUIFontTTFVulkan()
+{
+  m_dynamicCache.Flush();
+  DeleteHardwareTexture();
+}
+
+void CGUIFontTTFVulkan::Register()
+{
+  CGUIFontTTF::RegisterFactory(
+      [](const std::string& fontIdent) { return new CGUIFontTTFVulkan(fontIdent); });
+}
+
+bool CGUIFontTTFVulkan::FirstBegin()
+{
+  m_textureReady = m_texture != nullptr && m_texture->GetPixels() != nullptr;
+  return m_textureReady;
+}
+
+void CGUIFontTTFVulkan::LastEnd()
+{
+  if (!m_textureReady || !m_texture)
+    return;
+
+  for (const auto& translated : m_vertexTrans)
+  {
+    if (!translated.m_vertexBuffer || translated.m_vertexBuffer->bufferHandle == 0)
+      continue;
+    const auto it = m_buffers.find(translated.m_vertexBuffer->bufferHandle);
+    if (it == m_buffers.end())
+      continue;
+
+    const auto& vertices = it->second;
+    GUITextureDrawItem item;
+    item.texture = m_texture.get();
+    item.color = vertices.empty() ? 0xffffffff : PackColor(vertices.front());
+    item.depth = translated.m_translateZ + translated.m_offsetY;
+    item.clip = translated.m_clip;
+    item.hasClip = translated.m_clip.x2 > translated.m_clip.x1 &&
+                   translated.m_clip.y2 > translated.m_clip.y1;
+    item.blendPolicy = GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER;
+
+    for (size_t offset = 0; offset + 3 < vertices.size(); offset += 4)
+    {
+      GUITextureDrawQuad quad;
+      for (size_t i = 0; i != 4; ++i)
+      {
+        const auto& source = vertices[offset + i];
+        auto& destination = quad.vertices[i];
+        destination.x = source.x + translated.m_translateX + translated.m_offsetX;
+        destination.y = source.y + translated.m_translateY + translated.m_offsetY;
+        destination.z = source.z + translated.m_translateZ;
+        destination.u = source.u;
+        destination.v = source.v;
+      }
+      quad.textureRect = CRect(0.0f, 0.0f, 1.0f, 1.0f);
+      quad.diffuseRect = quad.textureRect;
+      item.quads.push_back(quad);
+    }
+    if (!item.quads.empty())
+      CGUITextureVulkan::SubmitDrawItem(item);
+  }
+}
+
+CVertexBuffer CGUIFontTTFVulkan::CreateVertexBuffer(const std::vector<SVertex>& vertices) const
+{
+  const auto handle = m_nextBuffer++;
+  m_buffers.emplace(handle, vertices);
+  return CVertexBuffer(handle, vertices.size() / 4, this);
+}
+
+void CGUIFontTTFVulkan::DestroyVertexBuffer(CVertexBuffer& bufferHandle) const
+{
+  if (bufferHandle.bufferHandle != 0)
+  {
+    m_buffers.erase(bufferHandle.bufferHandle);
+    bufferHandle.bufferHandle = 0;
+  }
+}
+
+std::unique_ptr<CTexture> CGUIFontTTFVulkan::ReallocTexture(unsigned int& newHeight)
+{
+  newHeight = CTexture::PadPow2(newHeight);
+  auto texture = std::make_unique<VulkanFontTexture>(m_textureWidth, newHeight);
+  if (!texture || !texture->GetPixels())
+    return nullptr;
+
+  std::memset(texture->GetPixels(), 0, texture->GetTextureHeight() * texture->GetPitch());
+  if (m_texture)
+  {
+    const auto rows = std::min(m_texture->GetTextureHeight(), texture->GetTextureHeight());
+    const auto bytes = std::min(m_texture->GetPitch(), texture->GetPitch());
+    for (unsigned int y = 0; y < rows; ++y)
+      std::memcpy(texture->GetPixels() + y * texture->GetPitch(),
+                  m_texture->GetPixels() + y * m_texture->GetPitch(), bytes);
+  }
+  m_textureWidth = texture->GetWidth();
+  m_textureHeight = texture->GetHeight();
+  m_textureScaleX = 1.0f / m_textureWidth;
+  m_textureScaleY = 1.0f / m_textureHeight;
+  m_staticCache.Flush();
+  m_dynamicCache.Flush();
+  return texture;
+}
+
+bool CGUIFontTTFVulkan::CopyCharToTexture(FT_BitmapGlyph bitGlyph,
+                                           unsigned int x1,
+                                           unsigned int y1,
+                                           unsigned int x2,
+                                           unsigned int y2)
+{
+  const auto bitmap = bitGlyph->bitmap;
+  auto* target = m_texture->GetPixels() + y1 * m_texture->GetPitch() + x1 * 4;
+  const auto* source = bitmap.buffer;
+  for (unsigned int y = y1; y < y2; ++y)
+  {
+    for (unsigned int x = x1; x < x2; ++x)
+    {
+      const auto alpha = source[x - x1];
+      target[(x - x1) * 4 + 0] = 0xff;
+      target[(x - x1) * 4 + 1] = 0xff;
+      target[(x - x1) * 4 + 2] = 0xff;
+      target[(x - x1) * 4 + 3] = alpha;
+    }
+    source += bitmap.pitch;
+    target += m_texture->GetPitch();
+  }
+  return true;
+}
+
+void CGUIFontTTFVulkan::DeleteHardwareTexture()
+{
+  m_texture.reset();
+  m_buffers.clear();
+  m_textureReady = false;
+}

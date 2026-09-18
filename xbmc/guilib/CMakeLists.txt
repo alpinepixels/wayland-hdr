@@ -55,6 +55,7 @@ set(SOURCES DDSImage.cpp
             GUITexture.cpp
             GUITextureCallbackManager.cpp
             GUITextureVulkan.cpp
+            GUIFontTTFVulkan.cpp
             GUIToggleButtonControl.cpp
             GUIUtils.cpp
             GUIVideoControl.cpp
@@ -139,6 +140,7 @@ set(HEADERS AspectRatio.h
             GUITextLayout.h
             GUITexture.h
             GUITextureVulkan.h
+            GUIFontTTFVulkan.h
             GUITextureCallbackManager.h
             GUIToggleButtonControl.h
             GUIUtils.h

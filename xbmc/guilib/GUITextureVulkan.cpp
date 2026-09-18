@@ -58,6 +58,12 @@ void CGUITextureVulkan::ClearDrawSink()
   m_drawSink = {};
 }
 
+void CGUITextureVulkan::SubmitDrawItem(const GUITextureDrawItem& item)
+{
+  if (m_drawSink)
+    m_drawSink(item);
+}
+
 CGUITextureVulkan::CGUITextureVulkan(float posX,
                                      float posY,
                                      float width,

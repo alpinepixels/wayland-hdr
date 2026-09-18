@@ -13,6 +13,7 @@
 #include "utils/Geometry.h"
 
 #include <memory>
+#include <functional>
 #include <stdint.h>
 #include <string>
 #include <vector>
@@ -83,9 +84,14 @@ class CGUIFontTTF
   friend class CGUIFont;
 
 public:
+  using Factory = std::function<CGUIFontTTF*(const std::string&)>;
+
   virtual ~CGUIFontTTF();
 
   static CGUIFontTTF* CreateGUIFontTTF(const std::string& fontIdent);
+  static void RegisterFactory(Factory factory);
+  static void ClearFactory();
+  static CGUIFontTTF* CreateFromRegisteredFactory(const std::string& fontIdent);
 
   void Clear();
 
@@ -278,6 +284,7 @@ protected:
   CRenderSystemBase* m_renderSystem;
 
 private:
+  static Factory m_factory;
   float GetTabSpaceLength();
 
   virtual bool FirstBegin() = 0;

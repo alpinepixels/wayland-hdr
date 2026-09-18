@@ -2,6 +2,9 @@
 
 #include "VulkanGuiFrameBridge.h"
 
+#include "guilib/GUIFontTTFVulkan.h"
+#include "guilib/GUITextureVulkan.h"
+
 #include <algorithm>
 
 namespace KODI::RENDERING::VULKAN
@@ -48,6 +51,8 @@ bool CRenderSystemVulkan::InitRenderSystem()
   m_state.scissor = m_state.viewport;
   m_state.scissorEnabled = true;
   m_state.runtimeGeneration = m_bundle->Generation();
+  CGUITextureVulkan::Register();
+  CGUIFontTTFVulkan::Register();
   return true;
 }
 

@@ -17,6 +17,7 @@ public:
                                     const CTextureInfo& texture);
   static void SetDrawSink(DrawSink sink);
   static void ClearDrawSink();
+  static void SubmitDrawItem(const GUITextureDrawItem& item);
 
   CGUITextureVulkan(float posX,
                     float posY,

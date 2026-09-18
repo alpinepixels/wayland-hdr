@@ -40,6 +40,8 @@ constexpr size_t ELEMENT_ARRAY_MAX_CHAR_INDEX = 1000;
 
 CGUIFontTTF* CGUIFontTTF::CreateGUIFontTTF(const std::string& fontIdent)
 {
+  if (auto* registered = CreateFromRegisteredFactory(fontIdent))
+    return registered;
   return new CGUIFontTTFGL(fontIdent);
 }
 

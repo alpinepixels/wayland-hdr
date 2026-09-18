@@ -35,6 +35,23 @@
 #include "system_gl.h"
 #endif
 
+CGUIFontTTF::Factory CGUIFontTTF::m_factory;
+
+void CGUIFontTTF::RegisterFactory(Factory factory)
+{
+  m_factory = std::move(factory);
+}
+
+void CGUIFontTTF::ClearFactory()
+{
+  m_factory = {};
+}
+
+CGUIFontTTF* CGUIFontTTF::CreateFromRegisteredFactory(const std::string& fontIdent)
+{
+  return m_factory ? m_factory(fontIdent) : nullptr;
+}
+
 #if defined(HAS_DX)
 #include "guilib/D3DResource.h"
 #endif
