@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,49 +43,104 @@ int Blocked(const char* stage, const char* status)
 
 struct WaylandSession
 {
-  wayland::display_t display;
+  std::unique_ptr<wayland::display_t> display;
+  wayland::registry_t registry;
   wayland::compositor_t compositor;
   wayland::xdg_wm_base_t shell;
   wayland::surface_t surface;
   wayland::xdg_surface_t xdgSurface;
   wayland::xdg_toplevel_t toplevel;
   uint32_t configureSerial{};
-  int32_t width{};
-  int32_t height{};
+  int32_t width{640};
+  int32_t height{360};
   bool configured{};
+  bool configureAcked{};
+  bool toplevelConfigured{};
+  const char* failureStage{"wayland_connect"};
 
   bool Connect()
   {
-    if (!display)
-      return false;
-    auto registry = display.get_registry();
-    registry.on_global() = [&](uint32_t name, const std::string& interface, uint32_t version)
+    try
     {
-      if (interface == wayland::compositor_t::interface_name)
-        registry.bind(name, compositor, std::min(version, 4U));
-      else if (interface == wayland::xdg_wm_base_t::interface_name)
-        registry.bind(name, shell, std::min(version, 1U));
-    };
-    display.roundtrip();
-    if (!compositor || !shell)
+      display = std::make_unique<wayland::display_t>();
+    }
+    catch (...)
+    {
       return false;
-    shell.on_ping() = [&](uint32_t serial) { shell.pong(serial); };
-    surface = compositor.create_surface();
+    }
+    failureStage = "registry";
+    try
+    {
+      registry = display->get_registry();
+      registry.on_global() = [&](uint32_t name, const std::string& interface, uint32_t version)
+      {
+        if (interface == wayland::compositor_t::interface_name)
+          registry.bind(name, compositor, std::min(version, 4U));
+        else if (interface == wayland::xdg_wm_base_t::interface_name)
+          registry.bind(name, shell, std::min(version, 1U));
+      };
+      display->roundtrip();
+    }
+    catch (...)
+    {
+      return false;
+    }
+    if (!compositor)
+    {
+      failureStage = "compositor";
+      return false;
+    }
+    if (!shell)
+    {
+      failureStage = "xdg_wm_base";
+      return false;
+    }
+    failureStage = "wl_surface";
+    try
+    {
+      shell.on_ping() = [&](uint32_t serial) { shell.pong(serial); };
+      surface = compositor.create_surface();
+    }
+    catch (...)
+    {
+      return false;
+    }
     if (!surface)
       return false;
-    xdgSurface = shell.get_xdg_surface(surface);
-    toplevel = xdgSurface.get_toplevel();
+    failureStage = "xdg_surface";
+    try
+    {
+      xdgSurface = shell.get_xdg_surface(surface);
+    }
+    catch (...)
+    {
+      return false;
+    }
+    if (!xdgSurface)
+      return false;
+    failureStage = "xdg_toplevel";
+    try
+    {
+      toplevel = xdgSurface.get_toplevel();
+    }
+    catch (...)
+    {
+      return false;
+    }
     if (!xdgSurface || !toplevel)
       return false;
+    failureStage = "configure_dispatch";
     xdgSurface.on_configure() = [&](uint32_t serial)
     {
       configureSerial = serial;
-      xdgSurface.ack_configure(serial);
       configured = true;
+      xdgSurface.ack_configure(serial);
+      configureAcked = true;
     };
     toplevel.on_configure() = [&](int32_t newWidth, int32_t newHeight,
                                   const std::vector<wayland::xdg_toplevel_state>&)
     {
+      toplevelConfigured = true;
       if (newWidth > 0 && newHeight > 0)
       {
         width = newWidth;
@@ -93,11 +149,48 @@ struct WaylandSession
     };
     toplevel.set_app_id("kodi-vulkan-presentation-qualification");
     toplevel.set_title("Kodi Vulkan presentation qualification");
-    toplevel.set_min_size(320, 200);
-    surface.commit();
-    for (unsigned i = 0; i != MaxPolls && !configured; ++i)
-      display.roundtrip();
-    return configured && width > 0 && height > 0 && configureSerial != 0;
+    toplevel.set_min_size(640, 360);
+    failureStage = "initial_commit";
+    try
+    {
+      surface.commit();
+    }
+    catch (...)
+    {
+      return false;
+    }
+    failureStage = "configure_dispatch";
+    try
+    {
+      for (unsigned i = 0; i != MaxPolls && !configured; ++i)
+        display->roundtrip();
+    }
+    catch (...)
+    {
+      return false;
+    }
+    if (!configured)
+    {
+      failureStage = "xdg_surface_configure";
+      return false;
+    }
+    if (!toplevelConfigured)
+    {
+      failureStage = "xdg_toplevel_configure";
+      return false;
+    }
+    if (configureSerial == 0)
+    {
+      failureStage = "configure_ack";
+      return false;
+    }
+    if (!configureAcked)
+    {
+      failureStage = "configure_ack";
+      return false;
+    }
+    failureStage = "configured_extent";
+    return width > 0 && height > 0;
   }
 };
 
@@ -132,7 +225,7 @@ int Run()
 {
   WaylandSession wayland;
   if (!wayland.Connect())
-    return Blocked("wayland_configure", "display_or_configure_unavailable");
+    return Blocked(wayland.failureStage, "unavailable");
   const VkExtent2D requestedExtent{static_cast<uint32_t>(wayland.width),
                                    static_cast<uint32_t>(wayland.height)};
 
@@ -147,7 +240,7 @@ int Run()
                                   vkGetPhysicalDeviceFeatures2, vkGetPhysicalDeviceProperties2,
                                   vkCreateDevice, vkDestroyDevice, vkGetDeviceQueue};
   auto deviceResult = CreateVulkanDevice(
-      deviceApi, selected, reinterpret_cast<wl_display*>(wayland.display.c_ptr()),
+      deviceApi, selected, reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
       {GraphicsBackendType::VULKAN, selected.canonicalIdentity, 0}, foundation.instance->Get());
   if (!deviceResult.device)
     return Blocked("device", "creation");
@@ -158,7 +251,7 @@ int Run()
   const auto drawable = PresentationDrawableGeneration{DrawableGeneration};
   VulkanWaylandSurfaceOwner surface;
   VulkanWaylandSurfaceRequest surfaceRequest{
-      foundation.instance->Get(), reinterpret_cast<wl_display*>(wayland.display.c_ptr()),
+      foundation.instance->Get(), reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
       reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), SurfaceGeneration, identity,
                                              surfaceIdentity, drawable, geometry};
   if (surface.Create(surfaceRequest) != VulkanWaylandSurfaceStatus::SUCCESS)
