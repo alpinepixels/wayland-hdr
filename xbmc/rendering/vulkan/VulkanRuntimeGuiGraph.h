@@ -1,0 +1,76 @@
+#pragma once
+
+#include "VulkanGuiFrameBridge.h"
+#include "VulkanGuiSamplerBank.h"
+#include "VulkanGuiDescriptorPool.h"
+#include "VulkanGuiTargetPool.h"
+#include "VulkanGuiTextureResolver.h"
+#include "VulkanRuntimeFoundation.h"
+
+#include <memory>
+#include <utility>
+
+namespace KODI::RENDERING::VULKAN
+{
+enum class VulkanRuntimeGuiGraphStatus
+{
+  SUCCESS,
+  INVALID_INPUT,
+  SAMPLER_FAILED,
+  DESCRIPTOR_FAILED,
+  PIPELINE_FAILED,
+  TARGET_FAILED,
+};
+
+struct VulkanRuntimeGuiGraphInput
+{
+  VulkanRuntimeFoundation& foundation;
+  VkExtent2D extent{};
+  uint64_t targetGeneration{};
+  uint64_t poolGeneration{};
+  std::size_t descriptorCapacity{64};
+  VulkanGuiSamplerNativeApi samplerApi{};
+  VulkanGuiDescriptorNativeApi descriptorApi{};
+  VulkanGraphicsPipelineNativeApi pipelineApi{};
+  VulkanOwnedImageNativeApi imageApi{};
+  VulkanOffscreenNativeApi offscreenApi{};
+};
+
+class VulkanRuntimeGuiGraph final
+{
+public:
+  VulkanRuntimeGuiGraph() = delete;
+  VulkanRuntimeGuiGraph(const VulkanRuntimeGuiGraph&) = delete;
+  VulkanRuntimeGuiGraph& operator=(const VulkanRuntimeGuiGraph&) = delete;
+  ~VulkanRuntimeGuiGraph() = default;
+
+  [[nodiscard]] static std::pair<VulkanRuntimeGuiGraphStatus,
+                                 std::unique_ptr<VulkanRuntimeGuiGraph>>
+  Create(const VulkanRuntimeGuiGraphInput& input);
+
+  [[nodiscard]] VulkanGuiFrameBridge& Frame() noexcept { return m_frame; }
+  [[nodiscard]] VulkanGuiTargetPool& Targets() noexcept { return *m_targets; }
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
+  {
+    return m_identity;
+  }
+
+private:
+  VulkanRuntimeGuiGraph(VulkanRuntimeFoundation& foundation,
+                       std::unique_ptr<VulkanGuiSamplerBank> samplers,
+                       std::unique_ptr<VulkanGuiDescriptorPool> descriptors,
+                       std::unique_ptr<VulkanGuiTextureResolver> resolver,
+                       std::unique_ptr<VulkanGuiConsumer> consumer,
+                       std::unique_ptr<VulkanGuiTargetPool> targets,
+                       GraphicsExecutionContextIdentity identity) noexcept;
+
+  VulkanRuntimeFoundation* m_foundation;
+  std::unique_ptr<VulkanGuiSamplerBank> m_samplers;
+  std::unique_ptr<VulkanGuiDescriptorPool> m_descriptors;
+  std::unique_ptr<VulkanGuiTextureResolver> m_resolver;
+  std::unique_ptr<VulkanGuiConsumer> m_consumer;
+  std::unique_ptr<VulkanGuiTargetPool> m_targets;
+  VulkanGuiFrameBridge m_frame;
+  GraphicsExecutionContextIdentity m_identity;
+};
+} // namespace KODI::RENDERING::VULKAN
