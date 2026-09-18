@@ -34,7 +34,9 @@ VulkanCommandPool::VulkanCommandPool(VulkanCommandPool&& other) noexcept
     m_queue(other.m_queue),
     m_api(other.m_api),
     m_pool(std::exchange(other.m_pool, VK_NULL_HANDLE)),
-    m_slots(std::move(other.m_slots))
+    m_slots(std::move(other.m_slots)),
+    m_lastSubmitAttempted(std::exchange(other.m_lastSubmitAttempted, false)),
+    m_lastSubmitResult(std::exchange(other.m_lastSubmitResult, VK_SUCCESS))
 {
   other.m_identity = {};
   other.m_queue = {};
@@ -53,6 +55,8 @@ VulkanCommandPool& VulkanCommandPool::operator=(VulkanCommandPool&& other) noexc
     m_api = other.m_api;
     m_pool = std::exchange(other.m_pool, VK_NULL_HANDLE);
     m_slots = std::move(other.m_slots);
+    m_lastSubmitAttempted = std::exchange(other.m_lastSubmitAttempted, false);
+    m_lastSubmitResult = std::exchange(other.m_lastSubmitResult, VK_SUCCESS);
     other.m_identity = {};
     other.m_queue = {};
   }
@@ -113,6 +117,8 @@ VulkanCommandBeginStatus VulkanCommandPool::Begin(
   const auto slotIndex = static_cast<std::size_t>(std::distance(m_slots.begin(), it));
   if (m_api.resetCommandBuffer(it->commandBuffer, 0) != VK_SUCCESS)
     return VulkanCommandBeginStatus::RESET_FAILED;
+  m_lastSubmitAttempted = false;
+  m_lastSubmitResult = VK_SUCCESS;
   VkCommandBufferBeginInfo beginInfo{};
   beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   if (m_api.beginCommandBuffer(it->commandBuffer, &beginInfo) != VK_SUCCESS)
@@ -185,7 +191,9 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submitInfo.commandBufferCount = 1;
   submitInfo.pCommandBuffers = &slot->commandBuffer;
+  m_lastSubmitAttempted = true;
   const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
+  m_lastSubmitResult = result;
   if (result != VK_SUCCESS)
   {
     slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
@@ -254,17 +262,23 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
     waitStages.push_back(synchronization.waits[i].stageMask);
   }
   std::vector<VkSemaphore> signalSemaphores;
+  std::vector<uint64_t> waitSemaphoreValues(synchronization.waitCount, 0);
+  std::vector<uint64_t> signalSemaphoreValues;
   signalSemaphores.reserve(synchronization.signalCount + 1);
+  signalSemaphoreValues.reserve(synchronization.signalCount + 1);
   for (uint32_t i = 0; i < synchronization.signalCount; ++i)
   {
     signalSemaphores.push_back(synchronization.signals[i].semaphore);
+    signalSemaphoreValues.push_back(0);
   }
   signalSemaphores.push_back(completion.Semaphore());
-  const uint64_t signalValue = reservedToken.timelineValue;
+  signalSemaphoreValues.push_back(reservedToken.timelineValue);
   VkTimelineSemaphoreSubmitInfo timelineInfo{};
   timelineInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-  timelineInfo.signalSemaphoreValueCount = 1;
-  timelineInfo.pSignalSemaphoreValues = &signalValue;
+  timelineInfo.waitSemaphoreValueCount = waitSemaphoreValues.size();
+  timelineInfo.pWaitSemaphoreValues = waitSemaphoreValues.data();
+  timelineInfo.signalSemaphoreValueCount = signalSemaphoreValues.size();
+  timelineInfo.pSignalSemaphoreValues = signalSemaphoreValues.data();
   VkSubmitInfo submitInfo{};
   submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submitInfo.pNext = &timelineInfo;
@@ -275,7 +289,9 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   submitInfo.pCommandBuffers = &slot->commandBuffer;
   submitInfo.signalSemaphoreCount = signalSemaphores.size();
   submitInfo.pSignalSemaphores = signalSemaphores.data();
+  m_lastSubmitAttempted = true;
   const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
+  m_lastSubmitResult = result;
   if (result != VK_SUCCESS)
   {
     slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;

@@ -86,6 +86,7 @@ public:
   {
     return m_acquired;
   }
+  [[nodiscard]] const VulkanCommandRecording& Recording() const noexcept { return m_recording; }
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
   [[nodiscard]] VulkanWaylandPresentationInvalidInput InvalidInputReason() const noexcept
   {

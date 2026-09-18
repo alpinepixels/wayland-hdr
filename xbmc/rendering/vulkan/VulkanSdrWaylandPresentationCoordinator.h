@@ -68,6 +68,11 @@ struct VulkanSdrWaylandPresentationReceipt
   VulkanWaylandPresentationInvalidInput executorInvalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   bool executorStatusValid{};
+  VulkanWaylandAcquiredImage acquiredImage;
+  VkSemaphore renderFinishedSemaphore{};
+  VkCommandBuffer commandBuffer{};
+  bool nativeSubmitAttempted{};
+  VkResult nativeSubmitResult{VK_SUCCESS};
   bool successorRequested{};
 };
 

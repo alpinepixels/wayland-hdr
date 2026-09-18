@@ -83,6 +83,12 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
   m_lastReceipt.executorStatus = status;
   m_lastReceipt.executorInvalidInput = m_executor->InvalidInputReason();
   m_lastReceipt.executorStatusValid = true;
+  m_lastReceipt.acquiredImage = m_executor->AcquiredImage();
+  m_lastReceipt.commandBuffer = m_executor->Recording().commandBuffer;
+  if (const auto* record = m_target->Lifecycle()->Record(m_lastReceipt.acquiredImage.index))
+    m_lastReceipt.renderFinishedSemaphore = record->renderFinishedSemaphore;
+  m_lastReceipt.nativeSubmitAttempted = m_commandPool->LastSubmitAttempted();
+  m_lastReceipt.nativeSubmitResult = m_commandPool->LastSubmitResult();
   switch (status)
   {
     case VulkanWaylandPresentationStatus::SUCCESS:

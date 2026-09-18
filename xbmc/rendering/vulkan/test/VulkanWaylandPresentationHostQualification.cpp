@@ -192,6 +192,17 @@ int BlockedReceipt(const VulkanSdrWaylandPresentationReceipt& receipt)
             << InvalidInputName(receipt.executorInvalidInput)
             << " executor_invalid_input_value="
             << static_cast<int>(receipt.executorInvalidInput)
+            << " acquired_index=" << receipt.acquiredImage.index
+            << " acquired_swapchain_generation=" << receipt.acquiredImage.swapchainGeneration
+            << " acquired_image_generation=" << receipt.acquiredImage.imageGeneration
+            << " acquire_semaphore_valid="
+            << (receipt.acquiredImage.acquireSemaphore != VK_NULL_HANDLE ? "yes" : "no")
+            << " render_finished_semaphore_valid="
+            << (receipt.renderFinishedSemaphore != VK_NULL_HANDLE ? "yes" : "no")
+            << " command_buffer_valid="
+            << (receipt.commandBuffer != VK_NULL_HANDLE ? "yes" : "no")
+            << " native_submit_attempted=" << (receipt.nativeSubmitAttempted ? "yes" : "no")
+            << " native_submit_result=" << static_cast<int>(receipt.nativeSubmitResult)
             << " successor_requested=" << (receipt.successorRequested ? "yes" : "no") << '\n';
   return 1;
 }

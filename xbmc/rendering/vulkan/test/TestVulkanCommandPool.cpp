@@ -32,6 +32,10 @@ struct CommandState
   VkCommandBuffer submitted{};
   uint32_t waitCount{};
   uint32_t signalCount{};
+  uint32_t waitValueCount{};
+  uint32_t signalValueCount{};
+  std::vector<uint64_t> waitValues;
+  std::vector<uint64_t> signalValues;
   std::vector<VkSemaphore> signalSemaphores;
   VkResult createResult{VK_SUCCESS};
   VkResult allocateResult{VK_SUCCESS};
@@ -97,6 +101,16 @@ VKAPI_ATTR VkResult VKAPI_CALL SubmitCommand(VkQueue, uint32_t, const VkSubmitIn
   g_command->signalCount = info->signalSemaphoreCount;
   g_command->signalSemaphores.assign(info->pSignalSemaphores,
                                      info->pSignalSemaphores + info->signalSemaphoreCount);
+  const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfo*>(info->pNext);
+  if (timeline)
+  {
+    g_command->waitValueCount = timeline->waitSemaphoreValueCount;
+    g_command->signalValueCount = timeline->signalSemaphoreValueCount;
+    g_command->waitValues.assign(timeline->pWaitSemaphoreValues,
+                                 timeline->pWaitSemaphoreValues + timeline->waitSemaphoreValueCount);
+    g_command->signalValues.assign(timeline->pSignalSemaphoreValues,
+                                   timeline->pSignalSemaphoreValues + timeline->signalSemaphoreValueCount);
+  }
   return g_command->submitResult;
 }
 VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*,
@@ -259,6 +273,13 @@ TEST_F(VulkanCommandPoolTest, OneSubmitCarriesBinaryWaitAndRenderFinishedSignal)
   ASSERT_EQ(command.signalSemaphores.size(), 2U);
   EXPECT_EQ(command.signalSemaphores[0], RenderFinishedSemaphore);
   EXPECT_EQ(command.signalSemaphores[1], Semaphore);
+  EXPECT_EQ(command.waitValueCount, 1U);
+  ASSERT_EQ(command.waitValues.size(), 1U);
+  EXPECT_EQ(command.waitValues[0], 0U);
+  EXPECT_EQ(command.signalValueCount, 2U);
+  ASSERT_EQ(command.signalValues.size(), 2U);
+  EXPECT_EQ(command.signalValues[0], 0U);
+  EXPECT_EQ(command.signalValues[1], 1U);
   EXPECT_EQ(completionState.submitCalls, 0);
 }
 

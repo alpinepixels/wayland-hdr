@@ -183,6 +183,8 @@ public:
   [[nodiscard]] std::size_t FreeSlots() const noexcept;
   [[nodiscard]] bool IsQuiescent() const noexcept;
   [[nodiscard]] bool CanDestroy() const noexcept { return IsQuiescent(); }
+  [[nodiscard]] bool LastSubmitAttempted() const noexcept { return m_lastSubmitAttempted; }
+  [[nodiscard]] VkResult LastSubmitResult() const noexcept { return m_lastSubmitResult; }
   [[nodiscard]] VulkanCommandSlotState State(std::size_t slot) const noexcept;
 
 private:
@@ -205,6 +207,8 @@ private:
   VulkanCommandNativeApi m_api;
   VkCommandPool m_pool{};
   std::vector<Slot> m_slots;
+  bool m_lastSubmitAttempted{};
+  VkResult m_lastSubmitResult{VK_SUCCESS};
 };
 
 } // namespace KODI::RENDERING::VULKAN
