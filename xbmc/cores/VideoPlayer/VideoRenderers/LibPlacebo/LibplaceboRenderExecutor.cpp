@@ -516,7 +516,9 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 
   // pl_render_image can return false after it has emitted native commands.
   // Attach exact evidence on both outcomes before changing content visibility.
-  const auto attach = completionProvider.AttachAfterIssue(completionReservation.reservation);
+  const auto attach = completionProvider.AttachAfterIssue(
+      completionReservation.reservation,
+      result.postRenderReceipt.value_or(LibplaceboPostRenderReceipt{}));
 
 
   if (attach != RendererCompletionProviderStatus::SUCCESS)
@@ -555,11 +557,22 @@ RendererCompletionReconcileResult CLibplaceboRenderExecutor::MaintainCompletions
     CLibplaceboRendererSlots& slots,
     const CLibplaceboCompletionCoordinator::TargetResolver& targetResolver)
 {
+  return MaintainCompletions(backend, completionProvider, slots, targetResolver, {});
+}
+
+RendererCompletionReconcileResult CLibplaceboRenderExecutor::MaintainCompletions(
+    ILibplaceboBackend& backend,
+    IRendererCompletionProvider& completionProvider,
+    CLibplaceboRendererSlots& slots,
+    const CLibplaceboCompletionCoordinator::TargetResolver& targetResolver,
+    const CLibplaceboCompletionCoordinator::RenderCompletionObserver& observer)
+{
   const auto snapshot = backend.Snapshot();
   if (!snapshot.IsReady())
     return {RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
   return m_completionCoordinator.PollAndReconcile(completionProvider, slots, targetResolver,
-                                                   snapshot.executionContext, snapshot.executionDomain);
+                                                   snapshot.executionContext, snapshot.executionDomain,
+                                                   observer);
 }
 
 bool CLibplaceboRenderExecutor::ReconcileSyntheticCompletion(

@@ -380,7 +380,8 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
         backend, request.work, request.presentation, nativeTarget.texture,
         static_cast<unsigned int>(drawFramebuffer));
   }
-  const auto attach = m_completionProvider.AttachAfterIssue(completionReservation.reservation);
+  const auto attach = m_completionProvider.AttachAfterIssue(
+      completionReservation.reservation, LibplaceboPostRenderReceipt{});
   if (attach != RendererCompletionProviderStatus::SUCCESS)
   {
     static_cast<void>(m_coordinator.Submit(*target, reservation.use, false));

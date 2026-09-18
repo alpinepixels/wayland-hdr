@@ -20,6 +20,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanGuiLiveTextureAssociation.cpp)
   list(APPEND SOURCES TestVulkanLibplaceboBackend.cpp)
 list(APPEND SOURCES TestVulkanLibplaceboRenderTargetProvider.cpp)
+list(APPEND SOURCES TestVulkanLibplaceboRenderExecution.cpp)
 endif()
 
 core_add_test_library(rendering_vulkan_test)

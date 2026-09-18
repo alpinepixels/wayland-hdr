@@ -6,27 +6,16 @@
 #include "LibplaceboRenderCore.h"
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
-#include "system_gl.h"
 #include "utils/log.h"
 
 #include <cstdint>
 #include <cstdlib>
-#include <string_view>
 #include <utility>
-
-#include <libplacebo/opengl.h>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
 {
-/*! \brief Explicitly opt-in diagnostic only; never a completion authority. */
-bool Stage5DiagnosticGpuFinishEnabled()
-{
-  const char* value = std::getenv("KODI_STAGE5_DIAGNOSTIC_GL_FINISH");
-  return value != nullptr && std::string_view{value} == "1";
-}
-
 bool PeakDetectionDiagnosticsEnabled()
 {
   static const bool enabled = std::getenv("KODI_STAGE5_DIAGNOSTIC_PEAK_DETECTION") != nullptr;
@@ -60,8 +49,9 @@ const char* PeakDetectionModeName(KODI::VIDEO::VideoPeakDetectionMode mode)
 
 } // namespace
 
-CLibplaceboRenderCore::CLibplaceboRenderCore(LibplaceboRendererApi rendererApi)
-  : m_rendererApi(rendererApi)
+CLibplaceboRenderCore::CLibplaceboRenderCore(LibplaceboRendererApi rendererApi,
+                                             LibplaceboRenderExecutionApi executionApi)
+  : m_rendererApi(rendererApi), m_executionApi(executionApi)
 {
 }
 
@@ -166,17 +156,17 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
     const LibplaceboRenderRequest& request) const
 {
   if (!request.IsStructurallyValid())
-    return {request.work, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+    return {request.work, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt, std::nullopt};
   if (m_renderer == nullptr)
-    return {request.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
+    return {request.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt, std::nullopt};
   if (request.target.executionContext != m_executionContext)
-    return {request.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
+    return {request.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt, std::nullopt};
   if (request.executionDomain != m_executionDomain)
-    return {request.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
+    return {request.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt, std::nullopt};
 
   // Rendering is intentionally deferred. Returning UNSUPPORTED is the
   // fail-closed S02.1A result and carries no fabricated completion evidence.
-  return {request.work, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+  return {request.work, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt, std::nullopt};
 }
 
 LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
@@ -199,15 +189,15 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
                  request.renderParams != nullptr, request.executionLease.IsAccepted(), dovi, nlq,
                  enhancement);
     }
-    return {authority.work, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+    return {authority.work, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt, std::nullopt};
   }
   if (m_renderer == nullptr || m_rendererApi.render == nullptr)
-    return {authority.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
+    return {authority.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt, std::nullopt};
   if (authority.target.executionContext != m_executionContext ||
       authority.executionDomain != m_executionDomain ||
       request.executionLease.executionContext != m_executionContext ||
       request.executionLease.executionDomain != m_executionDomain)
-    return {authority.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
+    return {authority.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt, std::nullopt};
 
   // libplacebo declares pl_renderer unsafe for concurrent use. The qualified
   // params and both descriptions are call-scoped and may disappear on return.
@@ -219,44 +209,27 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   PreparePeakDetectionStateLocked(request);
 
 
-  // libplacebo owns its internal OpenGL state while rendering, but Kodi owns the
-  // surrounding context state. Preserve the caller's VAO across this foreign
-  // renderer boundary so standalone video cannot invalidate subsequent GUI draws.
-  GLint callerVao = 0;
-  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &callerVao);
+  void* executionTransaction{};
+  LibplaceboPostRenderReceipt postRenderReceipt{};
+  bool executionPrepared{false};
+  if (m_executionApi.prepare != nullptr || m_executionApi.finalize != nullptr)
+  {
+    if (m_executionApi.prepare == nullptr || m_executionApi.finalize == nullptr ||
+        !m_executionApi.prepare(m_executionApi.context, &executionTransaction))
+      return {authority.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt, std::nullopt};
+    executionPrepared = true;
+  }
 
   const pl_render_params* renderParams = request.renderParams;
 
   const bool submitted =
       m_rendererApi.render(m_renderer, request.sourceFrame, request.targetFrame, renderParams);
 
-  // This is an intentionally disruptive runtime probe, not a replacement for
-  // the exact fence-based completion provider. It is disabled unless the
-  // diagnostic environment requests it and runs only after libplacebo has
-  // accepted the native issue. Keeping the normal completion path intact lets
-  // a playback comparison distinguish an in-flight GPU lifetime problem from
-  // incorrect source/target content submitted before GPU execution.
-  if (submitted && Stage5DiagnosticGpuFinishEnabled())
-  {
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-FEL gpu-sync work={} handle={}:{} primaryIdentity={}:{}:{} "
-               "targetGeneration={} enhancementAttached={} glFinishBegin=true",
-               authority.work.workGeneration, authority.work.slot.index, authority.work.slot.generation,
-               authority.presentationIdentity.epoch, authority.presentationIdentity.sequence,
-               authority.presentationIdentity.timelineGeneration, authority.target.targetGeneration,
-               request.sourceFrame->enhancement_layer != nullptr);
-    glFinish();
-    const GLenum error = glGetError();
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-FEL gpu-sync-complete work={} handle={}:{} glError={}",
-               authority.work.workGeneration, authority.work.slot.index, authority.work.slot.generation,
-               static_cast<unsigned int>(error));
-  }
-
-
-
-
-  glBindVertexArray(static_cast<GLuint>(callerVao));
+  auto executionRequest = request;
+  executionRequest.postRenderReceipt = &postRenderReceipt;
+  const bool executionFinalized =
+      !executionPrepared || m_executionApi.finalize(m_executionApi.context, executionTransaction,
+                                                    submitted, executionRequest);
 
 
   const RendererCompletionToken pending{m_executionContext, authority.work,
@@ -264,8 +237,10 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   // A successful return only proves submission. A false return can follow GPU
   // activity, so both paths retain exact PENDING containment ownership.
   return {authority.work,
-          submitted ? LibplaceboOperationStatus::SUCCESS : LibplaceboOperationStatus::BACKEND_ERROR,
-          pending};
+          submitted && executionFinalized ? LibplaceboOperationStatus::SUCCESS
+                                           : LibplaceboOperationStatus::BACKEND_ERROR,
+          pending,
+          postRenderReceipt.IsValid() ? std::optional{postRenderReceipt} : std::nullopt};
 }
 
 void CLibplaceboRenderCore::Shutdown()

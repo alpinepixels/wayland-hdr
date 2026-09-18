@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include <libplacebo/gpu.h>
 
@@ -39,11 +40,20 @@ public:
       const RendererCompletionReservation& reservation) override;
   [[nodiscard]] RendererCompletionProviderStatus AttachAfterIssue(
       const RendererCompletionReservation& reservation) override;
+  [[nodiscard]] RendererCompletionProviderStatus AttachAfterIssue(
+      const RendererCompletionReservation& reservation,
+      const LibplaceboPostRenderReceipt& receipt) override;
   [[nodiscard]] RendererCompletionPollBatch Poll(const GraphicsExecutionContextIdentity& context,
                                                  const LibplaceboExecutionDomain& domain) override;
   [[nodiscard]] RendererCompletionProviderStatus RemoveTerminal(
       const RendererCompletionReservation& reservation) override;
   [[nodiscard]] RendererCompletionRegistrySnapshot Snapshot() const override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanCompletionAuthority* Authority() noexcept
+  {
+    return m_authority.get();
+  }
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanCompletionToken> CompletionToken(
+      const RendererCompletionReservation& reservation) const;
 
 private:
   struct NativeRegistry;

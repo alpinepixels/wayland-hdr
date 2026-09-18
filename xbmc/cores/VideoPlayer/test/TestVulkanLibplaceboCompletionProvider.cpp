@@ -33,6 +33,16 @@ RendererWorkIdentity Work(uint64_t generation)
   return {{0, 1}, PresentationResourceLease::Primary({0, generation}), generation};
 }
 
+bool ValidReceipt(void*, const RendererCompletionReservation&) noexcept
+{
+  return true;
+}
+
+LibplaceboPostRenderReceipt Receipt()
+{
+  return {reinterpret_cast<void*>(0x55), ValidReceipt};
+}
+
 struct Observation
 {
   std::vector<int> order;
@@ -120,22 +130,22 @@ TEST_F(VulkanLibplaceboCompletionProviderTest, ReserveDoesNotTouchVulkan)
   EXPECT_TRUE(observation.order.empty());
 }
 
-TEST_F(VulkanLibplaceboCompletionProviderTest, AttachFlushesBeforeMarker)
+TEST_F(VulkanLibplaceboCompletionProviderTest, AttachIssuesMarkerAfterReceipt)
 {
   auto provider = MakeProvider();
   const auto result = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
   ASSERT_TRUE(result.IsAccepted());
-  ASSERT_EQ(provider.AttachAfterIssue(result.reservation),
+  ASSERT_EQ(provider.AttachAfterIssue(result.reservation, Receipt()),
             RendererCompletionProviderStatus::SUCCESS);
-  ASSERT_EQ(observation.order.size(), 3U);
-  EXPECT_EQ(observation.order, (std::vector<int>{1, 2, 3}));
+  ASSERT_EQ(observation.order.size(), 2U);
+  EXPECT_EQ(observation.order, (std::vector<int>{2, 3}));
 }
 
 TEST_F(VulkanLibplaceboCompletionProviderTest, AttachSuccessCreatesPendingEvidence)
 {
   auto provider = MakeProvider();
   const auto result = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
-  ASSERT_EQ(provider.AttachAfterIssue(result.reservation),
+  ASSERT_EQ(provider.AttachAfterIssue(result.reservation, Receipt()),
             RendererCompletionProviderStatus::SUCCESS);
   EXPECT_EQ(provider.Snapshot().attachedPending, 1U);
   const auto poll = provider.Poll(Context(), Domain());
@@ -144,11 +154,21 @@ TEST_F(VulkanLibplaceboCompletionProviderTest, AttachSuccessCreatesPendingEviden
   EXPECT_EQ(poll.results.front().disposition, RendererCompletionPollDisposition::PENDING);
 }
 
+TEST_F(VulkanLibplaceboCompletionProviderTest, AttachWithoutPostRenderReceiptIsRejected)
+{
+  auto provider = MakeProvider();
+  const auto result = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
+  ASSERT_TRUE(result.IsAccepted());
+  EXPECT_EQ(provider.AttachAfterIssue(result.reservation),
+            RendererCompletionProviderStatus::ATTACH_FAILED_AFTER_ISSUE);
+  EXPECT_EQ(provider.Snapshot().contained, 1U);
+}
+
 TEST_F(VulkanLibplaceboCompletionProviderTest, PollCompleteAndRemoveDropsRecordOnly)
 {
   auto provider = MakeProvider();
   const auto result = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
-  ASSERT_EQ(provider.AttachAfterIssue(result.reservation),
+  ASSERT_EQ(provider.AttachAfterIssue(result.reservation, Receipt()),
             RendererCompletionProviderStatus::SUCCESS);
   observation.counter = 1;
   ASSERT_EQ(provider.Poll(Context(), Domain()).results.front().disposition,
@@ -162,7 +182,7 @@ TEST_F(VulkanLibplaceboCompletionProviderTest, QueryFailureNeverCompletes)
 {
   auto provider = MakeProvider();
   const auto result = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
-  ASSERT_EQ(provider.AttachAfterIssue(result.reservation),
+  ASSERT_EQ(provider.AttachAfterIssue(result.reservation, Receipt()),
             RendererCompletionProviderStatus::SUCCESS);
   observation.queryResult = VK_ERROR_DEVICE_LOST;
   EXPECT_EQ(provider.Poll(Context(), Domain()).results.front().disposition,
@@ -174,7 +194,7 @@ TEST_F(VulkanLibplaceboCompletionProviderTest, MarkerFailureFailsClosedWithoutTo
   auto provider = MakeProvider();
   const auto result = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
   observation.submitResult = VK_ERROR_DEVICE_LOST;
-  EXPECT_EQ(provider.AttachAfterIssue(result.reservation),
+  EXPECT_EQ(provider.AttachAfterIssue(result.reservation, Receipt()),
             RendererCompletionProviderStatus::BACKEND_LOST);
   EXPECT_EQ(provider.Snapshot().contained, 1U);
   EXPECT_TRUE(provider.Poll(Context(), Domain()).results.front().disposition ==
@@ -185,10 +205,10 @@ TEST_F(VulkanLibplaceboCompletionProviderTest, MultipleWorkItemsUseMonotonicMark
 {
   auto provider = MakeProvider(4);
   const auto first = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
-  ASSERT_EQ(provider.AttachAfterIssue(first.reservation),
+  ASSERT_EQ(provider.AttachAfterIssue(first.reservation, Receipt()),
             RendererCompletionProviderStatus::SUCCESS);
   const auto second = provider.Reserve(RendererCompletionKey::Render(Work(2)), Context(), Domain());
-  ASSERT_EQ(provider.AttachAfterIssue(second.reservation),
+  ASSERT_EQ(provider.AttachAfterIssue(second.reservation, Receipt()),
             RendererCompletionProviderStatus::SUCCESS);
   EXPECT_EQ(observation.lastSignal, 2U);
 }
@@ -197,7 +217,7 @@ TEST_F(VulkanLibplaceboCompletionProviderTest, WrongGenerationNeverCompletes)
 {
   auto provider = MakeProvider();
   const auto result = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
-  EXPECT_EQ(provider.AttachAfterIssue(result.reservation),
+  EXPECT_EQ(provider.AttachAfterIssue(result.reservation, Receipt()),
             RendererCompletionProviderStatus::SUCCESS);
   EXPECT_EQ(provider.Poll(Context(8), Domain()).status,
             RendererCompletionProviderStatus::STALE_CONTEXT);
@@ -207,9 +227,9 @@ TEST_F(VulkanLibplaceboCompletionProviderTest, NoWaitOrIdleApi)
 {
   auto provider = MakeProvider();
   const auto result = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
-  ASSERT_EQ(provider.AttachAfterIssue(result.reservation),
+  ASSERT_EQ(provider.AttachAfterIssue(result.reservation, Receipt()),
             RendererCompletionProviderStatus::SUCCESS);
-  EXPECT_EQ(observation.order, (std::vector<int>{1, 2, 3}));
+  EXPECT_EQ(observation.order, (std::vector<int>{2, 3}));
 }
 
 } // namespace

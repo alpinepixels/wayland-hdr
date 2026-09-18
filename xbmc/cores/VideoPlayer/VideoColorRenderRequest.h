@@ -71,6 +71,7 @@ struct VideoColorRenderRequest
   VideoVisibleCrop visibleCrop;
   VideoColorImportedLayout importedLayout;
   std::optional<float> displayPeakLuminanceNits;
+  std::optional<OutputEnvironmentSnapshot> outputEnvironment;
 
   [[nodiscard]] bool IsGenerationQualified() const
   {

@@ -43,7 +43,8 @@ bool SameOutput(const VideoOutputColorState& left, const VideoOutputColorState& 
                   left.renderTarget.peakLuminanceNits, left.renderTarget.luminanceSource) ==
              std::tie(right.encoding, right.mode, right.renderTarget.minimumLuminanceNits,
                       right.renderTarget.peakLuminanceNits,
-                      right.renderTarget.luminanceSource);
+                      right.renderTarget.luminanceSource) &&
+         left.renderTarget.mode == right.renderTarget.mode;
 }
 } // namespace
 

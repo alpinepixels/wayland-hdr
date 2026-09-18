@@ -254,6 +254,13 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
   frame.repr.alpha = PL_ALPHA_INDEPENDENT;
   frame.repr.bits.sample_depth = view.texture->params.format->component_depth[0];
   frame.repr.bits.color_depth = view.texture->params.format->component_depth[0];
+  const bool linear = request.desiredOutput.renderTarget.mode ==
+                      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  if (linear && (!request.outputEnvironment ||
+                 !request.outputEnvironment->HasAuthoritativeGuiFacts() ||
+                 !request.outputEnvironment->IsCurrentFor(request.displayGeneration,
+                                                          request.settingsGeneration)))
+    return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE, std::nullopt};
   switch (request.desiredOutput.encoding)
   {
     case KODI::VIDEO::OutputEncoding::SDR_BT709:
@@ -261,7 +268,7 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
           !IsVideoColorOutputStateValid(request.desiredOutput))
         return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_709;
-      frame.color.transfer = PL_COLOR_TRC_BT_1886;
+      frame.color.transfer = linear ? PL_COLOR_TRC_LINEAR : PL_COLOR_TRC_BT_1886;
       break;
     case KODI::VIDEO::OutputEncoding::PQ_BT2020:
     {
@@ -276,7 +283,7 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
             *target.minimumLuminanceNits > *target.peakLuminanceNits)))
         return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_2020;
-      frame.color.transfer = PL_COLOR_TRC_PQ;
+      frame.color.transfer = linear ? PL_COLOR_TRC_LINEAR : PL_COLOR_TRC_PQ;
       frame.color.hdr.min_luma = target.minimumLuminanceNits.value_or(0.0F);
       frame.color.hdr.max_luma = *target.peakLuminanceNits;
       if (!IsVideoColorOutputStateValid(request.desiredOutput))

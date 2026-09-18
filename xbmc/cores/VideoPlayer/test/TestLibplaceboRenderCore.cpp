@@ -34,6 +34,11 @@ struct RendererLifetimeObservation
   bool renderSucceeds{true};
   const pl_render_params* renderParams{};
   unsigned int flushCalls{};
+  unsigned int prepareCalls{};
+  unsigned int finalizeCalls{};
+  bool prepareSucceeds{true};
+  bool finalizeSucceeds{true};
+  bool finalizeSawSubmitted{};
 };
 
 RendererLifetimeObservation g_observation;
@@ -91,6 +96,31 @@ void FlushCache(pl_renderer renderer)
 LibplaceboRendererApi RendererApi()
 {
   return {CreateRenderer, DestroyRenderer, RenderImage, FlushCache};
+}
+
+bool PrepareExecution(void*, void** transaction)
+{
+  ++g_observation.prepareCalls;
+  if (!g_observation.prepareSucceeds)
+    return false;
+  *transaction = &g_observation;
+  return true;
+}
+
+bool FinalizeExecution(void*,
+                       void* transaction,
+                       bool submitted,
+                       const LibplaceboRenderExecutionRequest&)
+{
+  EXPECT_EQ(transaction, &g_observation);
+  ++g_observation.finalizeCalls;
+  g_observation.finalizeSawSubmitted = submitted;
+  return g_observation.finalizeSucceeds;
+}
+
+LibplaceboRenderExecutionApi ExecutionApi()
+{
+  return {PrepareExecution, FinalizeExecution, nullptr};
 }
 
 struct PeakCapabilityObservation
@@ -321,6 +351,73 @@ TEST_F(LibplaceboRenderCoreTest, SuccessfulRenderIsSubmittedButRemainsPhysically
   EXPECT_EQ(g_observation.renderCalls, 1U);
   EXPECT_EQ(g_observation.renderParams, ExecutionRequest().renderParams);
   EXPECT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.completion);
+  EXPECT_EQ(result.completion->state, RendererCompletionState::PENDING);
+}
+
+TEST_F(LibplaceboRenderCoreTest, NeutralExecutionDoesNotRequireNativeApi)
+{
+  CLibplaceboRenderCore core{RendererApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  const auto result = core.ExecuteRenderRequest(ExecutionRequest());
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.renderCalls, 1U);
+  EXPECT_EQ(g_observation.prepareCalls, 0U);
+  EXPECT_EQ(g_observation.finalizeCalls, 0U);
+}
+
+TEST_F(LibplaceboRenderCoreTest, BackendExecutionSurroundsExactlyOneRender)
+{
+  CLibplaceboRenderCore core{RendererApi(), ExecutionApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  const auto result = core.ExecuteRenderRequest(ExecutionRequest());
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.prepareCalls, 1U);
+  EXPECT_EQ(g_observation.renderCalls, 1U);
+  EXPECT_EQ(g_observation.finalizeCalls, 1U);
+  EXPECT_TRUE(g_observation.finalizeSawSubmitted);
+}
+
+TEST_F(LibplaceboRenderCoreTest, BackendPreparationFailurePreventsRender)
+{
+  g_observation.prepareSucceeds = false;
+  CLibplaceboRenderCore core{RendererApi(), ExecutionApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  const auto result = core.ExecuteRenderRequest(ExecutionRequest());
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  EXPECT_EQ(g_observation.prepareCalls, 1U);
+  EXPECT_EQ(g_observation.renderCalls, 0U);
+  EXPECT_EQ(g_observation.finalizeCalls, 0U);
+}
+
+TEST_F(LibplaceboRenderCoreTest, BackendFinalizationFailureRetainsPostIssueContainment)
+{
+  g_observation.finalizeSucceeds = false;
+  CLibplaceboRenderCore core{RendererApi(), ExecutionApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  const auto result = core.ExecuteRenderRequest(ExecutionRequest());
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  EXPECT_EQ(g_observation.renderCalls, 1U);
+  EXPECT_EQ(g_observation.finalizeCalls, 1U);
+  ASSERT_TRUE(result.completion);
+  EXPECT_EQ(result.completion->state, RendererCompletionState::PENDING);
+}
+
+TEST_F(LibplaceboRenderCoreTest, RenderFailureStillFinalizesAsPostIssue)
+{
+  g_observation.renderSucceeds = false;
+  CLibplaceboRenderCore core{RendererApi(), ExecutionApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  const auto result = core.ExecuteRenderRequest(ExecutionRequest());
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  EXPECT_EQ(g_observation.renderCalls, 1U);
+  EXPECT_EQ(g_observation.finalizeCalls, 1U);
+  EXPECT_FALSE(g_observation.finalizeSawSubmitted);
   ASSERT_TRUE(result.completion);
   EXPECT_EQ(result.completion->state, RendererCompletionState::PENDING);
 }

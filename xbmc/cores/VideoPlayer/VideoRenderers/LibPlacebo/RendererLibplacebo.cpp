@@ -19,6 +19,7 @@
 #include "PresentationTransaction.h"
 #include "QualifiedLayeredPresentationResources.h"
 #include "OpenGLLibplaceboBackendFactory.h"
+#include "OpenGLLibplaceboRenderExecution.h"
 #include "SoftwareFrameImporter.h"
 #include "VaapiDmaBufExportAdapter.h"
 #include "WaylandOpenGLLibplaceboContextAdapter.h"
@@ -2352,7 +2353,8 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
     return false;
   }
 
-  graph->core = std::make_unique<CLibplaceboRenderCore>(m_rendererApi);
+  graph->core = std::make_unique<CLibplaceboRenderCore>(
+      m_rendererApi, KODI::VIDEO::LIBPLACEBO::CreateOpenGLLibplaceboRenderExecutionApi());
   if (!graph->core->Initialize(snapshot) || !graph->core->IsExactFor(snapshot))
   {
     discard();

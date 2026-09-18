@@ -98,6 +98,16 @@ struct RendererCompletionReservation
   }
 };
 
+struct LibplaceboPostRenderReceipt
+{
+  void* context{};
+  bool (*validate)(void* context,
+                   const RendererCompletionReservation& reservation) noexcept{};
+  void (*complete)(void* context) noexcept{};
+
+  [[nodiscard]] bool IsValid() const noexcept { return context != nullptr && validate != nullptr; }
+};
+
 enum class RendererCompletionProviderStatus
 {
   SUCCESS,
@@ -179,6 +189,12 @@ public:
       const RendererCompletionReservation& reservation) = 0;
   [[nodiscard]] virtual RendererCompletionProviderStatus AttachAfterIssue(
       const RendererCompletionReservation& reservation) = 0;
+  [[nodiscard]] virtual RendererCompletionProviderStatus AttachAfterIssue(
+      const RendererCompletionReservation& reservation,
+      const LibplaceboPostRenderReceipt&)
+  {
+    return AttachAfterIssue(reservation);
+  }
   [[nodiscard]] virtual RendererCompletionPollBatch Poll(
       const GraphicsExecutionContextIdentity& context, const LibplaceboExecutionDomain& domain) = 0;
   [[nodiscard]] virtual RendererCompletionProviderStatus RemoveTerminal(
@@ -251,6 +267,9 @@ class CLibplaceboCompletionCoordinator
 {
 public:
   using TargetResolver = std::function<LibplaceboRenderTargetResource*(const RendererWorkIdentity&)>;
+  using RenderCompletionObserver = std::function<void(
+      const RendererCompletionReservation&, LibplaceboRenderTargetResource&,
+      const TargetRenderUseRecord&, const RendererCompletionToken&)>;
   [[nodiscard]] RendererCompletionReconcileResult PollAndReconcile(
       IRendererCompletionProvider& provider,
       CLibplaceboRendererSlots& slots,
@@ -263,6 +282,13 @@ public:
       const TargetResolver& targetResolver,
       const GraphicsExecutionContextIdentity& context,
       const LibplaceboExecutionDomain& domain);
+  [[nodiscard]] RendererCompletionReconcileResult PollAndReconcile(
+      IRendererCompletionProvider& provider,
+      CLibplaceboRendererSlots& slots,
+      const TargetResolver& targetResolver,
+      const GraphicsExecutionContextIdentity& context,
+      const LibplaceboExecutionDomain& domain,
+      const RenderCompletionObserver& observer);
 
 private:
   /*!
@@ -283,6 +309,7 @@ private:
     std::optional<TargetRenderUseRecord> renderUse;
     bool slotApplied{};
     bool targetApplied{};
+    bool completionObserved{};
     bool completionLogged{};
   };
 

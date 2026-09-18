@@ -6,6 +6,7 @@
 #pragma once
 
 #include "LibplaceboExecutionDomain.h"
+#include "LibplaceboCompletion.h"
 #include "LibplaceboImportedResource.h"
 #include "LibplaceboOperation.h"
 #include "LibplaceboRenderTarget.h"
@@ -14,6 +15,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -66,9 +68,20 @@ struct LibplaceboRenderRequest
 /*!\brief Typed outcome for one exact render operation. */
 struct LibplaceboRenderResult
 {
+  LibplaceboRenderResult() = default;
+  LibplaceboRenderResult(RendererWorkIdentity work_,
+                         LibplaceboOperationStatus status_,
+                         std::optional<RendererCompletionToken> completion_,
+                         std::optional<LibplaceboPostRenderReceipt> receipt_ = std::nullopt)
+    : work(work_), status(status_), completion(std::move(completion_)),
+      postRenderReceipt(std::move(receipt_))
+  {
+  }
+
   RendererWorkIdentity work;
   LibplaceboOperationStatus status{LibplaceboOperationStatus::BACKEND_ERROR};
   std::optional<RendererCompletionToken> completion;
+  std::optional<LibplaceboPostRenderReceipt> postRenderReceipt;
 };
 
 /*!
@@ -83,6 +96,7 @@ struct LibplaceboRenderExecutionRequest
   const pl_frame* targetFrame{};
   const pl_render_params* renderParams{};
   LibplaceboBackendExecutionLease executionLease;
+  LibplaceboPostRenderReceipt* postRenderReceipt{};
 
   [[nodiscard]] bool IsStructurallyValid() const
   {

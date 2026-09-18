@@ -1,0 +1,86 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "LibplaceboRenderCore.h"
+#include "rendering/vulkan/VulkanCompletionAuthority.h"
+#include "rendering/vulkan/VulkanLibplaceboRenderTargetProvider.h"
+
+#include <libplacebo/vulkan.h>
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+struct VulkanLibplaceboRenderExecutionNativeApi
+{
+  void (*flush)(pl_gpu gpu){pl_gpu_flush};
+  VkSemaphore (*createSemaphore)(pl_gpu gpu, const pl_vulkan_sem_params* params){
+      pl_vulkan_sem_create};
+  void (*destroySemaphore)(pl_gpu gpu, VkSemaphore* semaphore){pl_vulkan_sem_destroy};
+};
+
+/*! \brief Owns one Vulkan release/hold transaction around the shared render core. */
+class CVulkanLibplaceboRenderExecution final
+{
+public:
+  CVulkanLibplaceboRenderExecution(
+      pl_gpu gpu,
+      KODI::RENDERING::VULKAN::CVulkanLibplaceboRenderTargetPhysicalResource& target,
+      KODI::RENDERING::VULKAN::VulkanCompletionAuthority& completion,
+      KODI::RENDERING::VULKAN::VulkanQueueAuthority& queueAuthority,
+      KODI::RENDERING::VULKAN::VulkanQueueCoordinate queue,
+      GraphicsExecutionContextIdentity identity,
+      uint64_t targetGeneration,
+      VulkanLibplaceboRenderExecutionNativeApi api = {}) noexcept;
+  ~CVulkanLibplaceboRenderExecution();
+
+  CVulkanLibplaceboRenderExecution(const CVulkanLibplaceboRenderExecution&) = delete;
+  CVulkanLibplaceboRenderExecution& operator=(const CVulkanLibplaceboRenderExecution&) = delete;
+
+  [[nodiscard]] bool Initialize() noexcept;
+  [[nodiscard]] LibplaceboRenderExecutionApi Api() noexcept
+  {
+    return {Prepare, Finalize, this};
+  }
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanLibplaceboPhysicalOwnership Ownership() const noexcept
+  {
+    return m_target.Ownership();
+  }
+  [[nodiscard]] VkImageLayout Layout() const noexcept { return m_target.Layout(); }
+  [[nodiscard]] bool PollCompletion() noexcept;
+  [[nodiscard]] bool IsInitialized() const noexcept { return m_semaphore != VK_NULL_HANDLE; }
+
+private:
+  static bool Prepare(void* context, void** transaction) noexcept;
+  static bool Finalize(void* context,
+                       void* transaction,
+                       bool submitted,
+                       const LibplaceboRenderExecutionRequest& request) noexcept;
+  static bool ValidateReceipt(void* context,
+                              const RendererCompletionReservation& reservation) noexcept;
+  static void CompleteReceipt(void* context) noexcept;
+  bool PrepareTransaction(void** transaction) noexcept;
+  bool FinalizeTransaction(void* transaction,
+                           bool submitted,
+                           const LibplaceboRenderExecutionRequest& request) noexcept;
+  bool ValidateReceiptFor(const RendererCompletionReservation& reservation) noexcept;
+  void CompleteReceiptFor() noexcept;
+  void Contain() noexcept;
+
+  pl_gpu m_gpu{};
+  KODI::RENDERING::VULKAN::CVulkanLibplaceboRenderTargetPhysicalResource& m_target;
+  KODI::RENDERING::VULKAN::VulkanCompletionAuthority& m_completion;
+  KODI::RENDERING::VULKAN::VulkanQueueAuthority& m_queueAuthority;
+  KODI::RENDERING::VULKAN::VulkanQueueCoordinate m_queue;
+  GraphicsExecutionContextIdentity m_identity;
+  uint64_t m_targetGeneration{};
+  VulkanLibplaceboRenderExecutionNativeApi m_api;
+  VkSemaphore m_semaphore{};
+  uint64_t m_semaphoreValue{};
+  bool m_releaseIssued{};
+  std::optional<RendererWorkIdentity> m_receiptWork;
+  bool m_receiptValid{};
+};
+} // namespace KODI::VIDEO::LIBPLACEBO

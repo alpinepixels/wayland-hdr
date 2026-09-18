@@ -8,6 +8,12 @@
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::AttachAfterIssue(
+    const RendererCompletionReservation& reservation)
+{
+  return AttachAfterIssue(reservation, LibplaceboPostRenderReceipt{});
+}
+
 struct VulkanLibplaceboCompletionProvider::NativeRegistry
 {
   struct Record
@@ -15,6 +21,7 @@ struct VulkanLibplaceboCompletionProvider::NativeRegistry
     RendererCompletionReservation reservation;
     RendererCompletionReservationState state{RendererCompletionReservationState::INVALID};
     KODI::RENDERING::VULKAN::VulkanCompletionToken token;
+    LibplaceboPostRenderReceipt receipt;
     RendererCompletionPollDisposition containedDisposition{
         RendererCompletionPollDisposition::CONTAINED_EVIDENCE_UNAVAILABLE};
   };
@@ -83,7 +90,7 @@ RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::CancelPreIs
 }
 
 RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::AttachAfterIssue(
-    const RendererCompletionReservation& reservation)
+    const RendererCompletionReservation& reservation, const LibplaceboPostRenderReceipt& receipt)
 {
   if (!reservation.IsValid())
     return RendererCompletionProviderStatus::INVALID_RESERVATION;
@@ -103,10 +110,15 @@ RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::AttachAfter
                : RendererCompletionProviderStatus::STALE_DOMAIN;
   }
 
-  // pl_gpu_flush is the submission seal. It is deliberately before the
-  // independent B3-authorized marker submission and supplies no completion
-  // evidence itself.
-  m_api.flush(m_gpu);
+  if (!receipt.IsValid() || !receipt.validate(receipt.context, reservation))
+  {
+    record->state = RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE;
+    return RendererCompletionProviderStatus::ATTACH_FAILED_AFTER_ISSUE;
+  }
+
+  // The Vulkan execution receipt proves that the flush and hold have already
+  // been submitted on the serialized queue. This is the sole semantic marker.
+  record->receipt = receipt;
   KODI::RENDERING::VULKAN::VulkanCompletionToken token;
   const auto issue = m_authority->IssueMarker(token);
   if (issue != KODI::RENDERING::VULKAN::VulkanCompletionIssueStatus::SUCCESS)
@@ -158,6 +170,8 @@ RendererCompletionPollBatch VulkanLibplaceboCompletionProvider::Poll(
     else if (status == PollStatus::COMPLETE)
     {
       record.state = RendererCompletionReservationState::TERMINAL;
+      if (record.receipt.complete != nullptr)
+        record.receipt.complete(record.receipt.context);
       batch.results.push_back({record.reservation, RendererCompletionPollDisposition::COMPLETE});
     }
     else
@@ -200,5 +214,20 @@ RendererCompletionRegistrySnapshot VulkanLibplaceboCompletionProvider::Snapshot(
       ++snapshot.contained;
   }
   return snapshot;
+}
+
+std::optional<KODI::RENDERING::VULKAN::VulkanCompletionToken>
+VulkanLibplaceboCompletionProvider::CompletionToken(
+    const RendererCompletionReservation& reservation) const
+{
+  if (!m_registry)
+    return std::nullopt;
+  const auto record = std::find_if(m_registry->records.cbegin(), m_registry->records.cend(),
+                                   [&reservation](const auto& item)
+                                   { return item.reservation == reservation; });
+  if (record == m_registry->records.cend() ||
+      record->state != RendererCompletionReservationState::TERMINAL)
+    return std::nullopt;
+  return record->token;
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

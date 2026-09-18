@@ -52,6 +52,10 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/SoftwareFrameImporter.cpp
                       LibPlaceboLibav.c
                       LinuxRendererGLColorTranslation.cpp)
+  if(CORE_SYSTEM_NAME STREQUAL linux)
+    list(APPEND SOURCES LibPlacebo/VulkanLibplaceboRenderExecution.cpp)
+    list(APPEND HEADERS LibPlacebo/VulkanLibplaceboRenderExecution.h)
+  endif()
   list(APPEND HEADERS LibPlacebo/ExternalImageDescriptor.h
                       LibPlacebo/ExternalImageDeviceDomain.h
                       LibPlacebo/ExternalImageRealization.h
@@ -104,6 +108,7 @@ endif()
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
   list(APPEND SOURCES LibPlacebo/OpenGLLibplaceboBackend.cpp
                       LibPlacebo/OpenGLLibplaceboBackendFactory.cpp
+                      LibPlacebo/OpenGLLibplaceboRenderExecution.cpp
                       LibPlacebo/OpenGLLibplaceboCompletionProvider.cpp
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.cpp
                       LibPlacebo/LibplaceboGpuStageFences.cpp
@@ -112,6 +117,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
                       LibPlacebo/WaylandOpenGLLibplaceboContextAdapter.cpp)
   list(APPEND HEADERS LibPlacebo/OpenGLLibplaceboBackend.h
                       LibPlacebo/OpenGLLibplaceboBackendFactory.h
+                      LibPlacebo/OpenGLLibplaceboRenderExecution.h
                       LibPlacebo/OpenGLLibplaceboCompletionProvider.h
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.h
                       LibPlacebo/LibplaceboGpuStageFences.h

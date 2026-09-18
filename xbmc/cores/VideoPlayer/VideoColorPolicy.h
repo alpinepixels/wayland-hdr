@@ -460,6 +460,13 @@ enum class ColorOutputSignalSubmissionStatus
 
 struct VideoRenderTargetColorState
 {
+  enum class TargetMode
+  {
+    LEGACY_ENCODED_OUTPUT,
+    LINEAR_COMPOSITION_OUTPUT,
+  };
+
+  TargetMode mode{TargetMode::LEGACY_ENCODED_OUTPUT};
   std::optional<float> minimumLuminanceNits;
   std::optional<float> peakLuminanceNits;
   HdrOutputLuminanceSource luminanceSource{HdrOutputLuminanceSource::NONE};

@@ -89,6 +89,19 @@ VideoColorRenderRequest Request()
   return request;
 }
 
+OutputEnvironmentSnapshot LinearEnvironment(float referenceWhite = 146.0F)
+{
+  OutputEnvironmentSnapshot environment;
+  environment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = referenceWhite;
+  environment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  environment.displayGeneration = 7;
+  environment.settingsGeneration = 8;
+  return environment;
+}
+
 VideoColorRenderRequest SourceRequest(VideoSourceClassification classification,
                                       AVColorTransferCharacteristic transfer)
 {
@@ -273,6 +286,61 @@ TEST_F(LibplaceboStaticColorExecutionTest, SdrTargetIsBt709Bt1886WithoutTargetHd
   EXPECT_EQ(frame.release, nullptr);
   EXPECT_EQ(frame.crop.x1, 32.0F);
   EXPECT_EQ(frame.crop.y1, 18.0F);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest, SdrLinearCompositionUsesBt709Linear)
+{
+  auto request = Request();
+  request.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  request.outputEnvironment = LinearEnvironment();
+  auto target = Target();
+  ASSERT_NE(target, nullptr);
+  const auto result = BuildTarget(*target, request);
+  ASSERT_TRUE(result.IsSuccess());
+  EXPECT_EQ(result.prepared->Frame().color.primaries, PL_COLOR_PRIM_BT_709);
+  EXPECT_EQ(result.prepared->Frame().color.transfer, PL_COLOR_TRC_LINEAR);
+  EXPECT_EQ(result.prepared->Frame().color.hdr.max_luma, 0.0F);
+  EXPECT_EQ(request.outputEnvironment->guiReferenceWhiteNits, 146.0F);
+  EXPECT_EQ(request.outputEnvironment->guiReferenceWhiteProvenance,
+            GuiReferenceWhiteProvenance::USER_POLICY);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest, HdrLinearCompositionUsesBt2020LinearWithHeadroom)
+{
+  auto request = Request();
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  request.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  request.outputEnvironment = LinearEnvironment(151.0F);
+  auto target = Target();
+  ASSERT_NE(target, nullptr);
+  const auto result = BuildTarget(*target, request);
+  ASSERT_TRUE(result.IsSuccess());
+  EXPECT_EQ(result.prepared->Frame().color.primaries, PL_COLOR_PRIM_BT_2020);
+  EXPECT_EQ(result.prepared->Frame().color.transfer, PL_COLOR_TRC_LINEAR);
+  EXPECT_EQ(result.prepared->Frame().color.hdr.min_luma, 0.005F);
+  EXPECT_EQ(result.prepared->Frame().color.hdr.max_luma, 1000.0F);
+  EXPECT_EQ(request.outputEnvironment->guiReferenceWhiteNits, 151.0F);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionRequiresCurrentQualifiedEnvironment)
+{
+  auto request = Request();
+  request.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  auto target = Target();
+  ASSERT_NE(target, nullptr);
+  EXPECT_EQ(BuildTarget(*target, request).status,
+            LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE);
+  request.outputEnvironment = LinearEnvironment();
+  request.outputEnvironment->settingsGeneration = 99;
+  EXPECT_EQ(BuildTarget(*target, request).status,
+            LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE);
 }
 
 TEST_F(LibplaceboStaticColorExecutionTest, Bt601SourceFamiliesMapExactlyToLibplacebo)

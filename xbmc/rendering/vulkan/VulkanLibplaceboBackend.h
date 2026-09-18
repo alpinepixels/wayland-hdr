@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanDevice.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboBackend.h"
 
 #include <array>
 #include <memory>
@@ -43,7 +44,7 @@ struct VulkanLibplaceboApi
   void (*destroyVulkan)(pl_vulkan* vulkan){pl_vulkan_destroy};
 };
 
-class VulkanLibplaceboBackend final
+class VulkanLibplaceboBackend final : public KODI::VIDEO::LIBPLACEBO::ILibplaceboBackend
 {
 public:
   VulkanLibplaceboBackend(const VulkanDevice& device, VulkanLibplaceboApi api = {});
@@ -57,6 +58,9 @@ public:
   [[nodiscard]] bool Initialize();
   void Shutdown() noexcept;
   [[nodiscard]] pl_gpu Gpu() const noexcept { return m_gpu; }
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot Snapshot() const override;
+  [[nodiscard]] bool BindExecutionDomain(
+      KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain domain) noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_identity;
@@ -73,6 +77,7 @@ private:
   pl_log m_log{};
   pl_vulkan m_vulkan{};
   pl_gpu m_gpu{};
+  KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain m_executionDomain;
   VulkanLibplaceboBackendStatus m_initializationStatus{
       VulkanLibplaceboBackendStatus::IMPORT_PARAMETER_CONTRACT_INVALID};
 };

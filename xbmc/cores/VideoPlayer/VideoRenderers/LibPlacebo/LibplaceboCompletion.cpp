@@ -102,7 +102,7 @@ RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndRecon
     const LibplaceboExecutionDomain& domain)
 {
   return PollAndReconcile(provider, slots, [&target](const RendererWorkIdentity&) { return &target; },
-                          context, domain);
+                          context, domain, {});
 }
 
 RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndReconcile(
@@ -111,6 +111,17 @@ RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndRecon
     const TargetResolver& targetResolver,
     const GraphicsExecutionContextIdentity& context,
     const LibplaceboExecutionDomain& domain)
+{
+  return PollAndReconcile(provider, slots, targetResolver, context, domain, {});
+}
+
+RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndReconcile(
+    IRendererCompletionProvider& provider,
+    CLibplaceboRendererSlots& slots,
+    const TargetResolver& targetResolver,
+    const GraphicsExecutionContextIdentity& context,
+    const LibplaceboExecutionDomain& domain,
+    const RenderCompletionObserver& observer)
 {
   const auto batch = provider.Poll(context, domain);
   if (batch.status != RendererCompletionProviderStatus::SUCCESS)
@@ -235,6 +246,14 @@ RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndRecon
       {
         LogStage5FelRenderCompletion(slots, completion, *progress->renderUse);
         progress->completionLogged = true;
+      }
+
+      if (!progress->completionObserved && observer && progress->renderUse)
+      {
+        target = resolveTarget();
+        if (target != nullptr)
+          observer(item.reservation, *target, *progress->renderUse, completion);
+        progress->completionObserved = true;
       }
     }
     else if (item.reservation.key.kind == RendererCompletionWorkKind::PRESENTATION)

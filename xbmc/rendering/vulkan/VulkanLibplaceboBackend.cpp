@@ -1,5 +1,7 @@
 #include "VulkanLibplaceboBackend.h"
 
+#include <libplacebo/gpu.h>
+
 #include <utility>
 #include <vector>
 
@@ -39,6 +41,7 @@ VulkanLibplaceboBackend::VulkanLibplaceboBackend(VulkanLibplaceboBackend&& other
     m_log(std::exchange(other.m_log, nullptr)),
     m_vulkan(std::exchange(other.m_vulkan, nullptr)),
     m_gpu(std::exchange(other.m_gpu, nullptr)),
+    m_executionDomain(other.m_executionDomain),
     m_initializationStatus(other.m_initializationStatus)
 {
   other.m_device = nullptr;
@@ -55,10 +58,39 @@ VulkanLibplaceboBackend& VulkanLibplaceboBackend::operator=(VulkanLibplaceboBack
     m_log = std::exchange(other.m_log, nullptr);
     m_vulkan = std::exchange(other.m_vulkan, nullptr);
     m_gpu = std::exchange(other.m_gpu, nullptr);
+    m_executionDomain = other.m_executionDomain;
     m_initializationStatus = other.m_initializationStatus;
     other.m_device = nullptr;
   }
   return *this;
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot VulkanLibplaceboBackend::Snapshot() const
+{
+  KODI::VIDEO::LIBPLACEBO::LibplaceboBackendCapabilities capabilities;
+  if (m_gpu != nullptr)
+  {
+    capabilities.externalImageImport = true;
+    capabilities.explicitCompletionEvidence = true;
+    capabilities.renderTargetProvider = true;
+    capabilities.maxExternalImagePlanes = PL_MAX_PLANES;
+    capabilities.dmaBufTextureImport = (m_gpu->import_caps.tex & PL_HANDLE_DMA_BUF) != 0;
+    capabilities.dmaBufModifierQuery = true;
+  }
+  return {m_log, m_gpu, m_identity, capabilities, m_gpu != nullptr && m_executionDomain.IsValid(),
+          m_executionDomain};
+}
+
+bool VulkanLibplaceboBackend::BindExecutionDomain(
+    KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain domain) noexcept
+{
+  if (!domain.IsValid() || domain.kind != KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE ||
+      domain.generation != m_identity.contextGeneration)
+    return false;
+  if (m_executionDomain.IsValid())
+    return m_executionDomain == domain;
+  m_executionDomain = domain;
+  return true;
 }
 
 bool VulkanLibplaceboBackend::Initialize()

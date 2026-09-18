@@ -14,6 +14,8 @@
 namespace KODI::VIDEO::LIBPLACEBO
 {
 
+struct LibplaceboRenderExecutionRequest;
+
 /*!\brief Narrow renderer lifetime seam for deterministic core tests. */
 struct LibplaceboRendererApi
 {
@@ -26,11 +28,27 @@ struct LibplaceboRendererApi
   void (*flushCache)(pl_renderer renderer){pl_renderer_flush_cache};
 };
 
+/*! \brief Opaque backend work surrounding one pl_render_image() call.
+ *
+ * The core only observes the transaction boundary and its success. Backend
+ * implementations own the transaction object and all native API details.
+ */
+struct LibplaceboRenderExecutionApi
+{
+  bool (*prepare)(void* context, void** transaction){};
+  bool (*finalize)(void* context,
+                   void* transaction,
+                   bool submitted,
+                   const LibplaceboRenderExecutionRequest& request){};
+  void* context{};
+};
+
 /*!\brief Owns one pl_renderer against one exact borrowed backend lifetime. */
 class CLibplaceboRenderCore
 {
 public:
-  explicit CLibplaceboRenderCore(LibplaceboRendererApi rendererApi = {});
+  explicit CLibplaceboRenderCore(LibplaceboRendererApi rendererApi = {},
+                                 LibplaceboRenderExecutionApi executionApi = {});
   ~CLibplaceboRenderCore();
 
   CLibplaceboRenderCore(const CLibplaceboRenderCore&) = delete;
@@ -65,6 +83,7 @@ public:
 
 private:
   LibplaceboRendererApi m_rendererApi;
+  LibplaceboRenderExecutionApi m_executionApi;
   pl_renderer m_renderer{};
   pl_log m_log{};
   pl_gpu m_gpu{};
