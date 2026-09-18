@@ -1,5 +1,7 @@
 #include "CRenderSystemVulkan.h"
 
+#include "VulkanGuiFrameBridge.h"
+
 #include <algorithm>
 
 namespace KODI::RENDERING::VULKAN
@@ -17,6 +19,14 @@ bool CRenderSystemVulkan::AttachRuntimeBundle(VulkanRuntimeBundle& bundle) noexc
   m_RenderVersionMajor = static_cast<int>(caps.versionMajor);
   m_RenderVersionMinor = static_cast<int>(caps.versionMinor);
   m_maxTextureSize = caps.maxTextureSize;
+  return true;
+}
+
+bool CRenderSystemVulkan::AttachGuiFrameBridge(VulkanGuiFrameBridge& bridge) noexcept
+{
+  if (m_guiBridge && m_guiBridge != &bridge)
+    return false;
+  m_guiBridge = &bridge;
   return true;
 }
 
@@ -70,6 +80,11 @@ bool CRenderSystemVulkan::BeginRender()
 {
   if (!m_bRenderCreated || !m_bundle || m_state.frameOpen || !m_bundle->BeginFrame())
     return false;
+  if (m_guiBridge && m_guiBridge->BeginFrame() != VulkanGuiFrameStatus::SUCCESS)
+  {
+    (void)m_bundle->EndFrame();
+    return false;
+  }
   ++m_state.frameGeneration;
   m_state.runtimeGeneration = m_bundle->Generation();
   m_state.clearRequested = false;
@@ -80,7 +95,11 @@ bool CRenderSystemVulkan::BeginRender()
 
 bool CRenderSystemVulkan::EndRender()
 {
-  if (!m_state.frameOpen || !m_bundle || !m_bundle->EndFrame())
+  if (!m_state.frameOpen || !m_bundle)
+    return false;
+  if (m_guiBridge && m_guiBridge->EndFrame() != VulkanGuiFrameStatus::SUCCESS)
+    return false;
+  if (!m_bundle->EndFrame())
     return false;
   m_state.frameOpen = false;
   return true;
@@ -88,6 +107,8 @@ bool CRenderSystemVulkan::EndRender()
 
 void CRenderSystemVulkan::PresentRender(bool rendered, bool videoLayer)
 {
+  if (m_guiBridge)
+    (void)m_guiBridge->Poll();
   if (m_bundle && m_bRenderCreated)
     m_bundle->Present(rendered, videoLayer);
 }

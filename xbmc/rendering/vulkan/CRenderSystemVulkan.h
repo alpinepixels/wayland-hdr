@@ -6,6 +6,8 @@
 namespace KODI::RENDERING::VULKAN
 {
 
+class VulkanGuiFrameBridge;
+
 struct VulkanGuiRenderState
 {
   CRect viewport;
@@ -58,13 +60,16 @@ public:
   std::string GetShaderPath(const std::string& filename) override;
 
   [[nodiscard]] bool AttachRuntimeBundle(VulkanRuntimeBundle& bundle) noexcept;
+  [[nodiscard]] bool AttachGuiFrameBridge(VulkanGuiFrameBridge& bridge) noexcept;
   void DetachRuntimeBundle() noexcept { m_bundle = nullptr; }
+  void DetachGuiFrameBridge() noexcept { m_guiBridge = nullptr; }
   [[nodiscard]] VulkanRuntimeBundle* RuntimeBundle() const noexcept { return m_bundle; }
   [[nodiscard]] const VulkanGuiRenderState& RenderState() const noexcept { return m_state; }
   [[nodiscard]] bool IsFrameOpen() const noexcept { return m_state.frameOpen; }
 
 private:
   VulkanRuntimeBundle* m_bundle{};
+  VulkanGuiFrameBridge* m_guiBridge{};
   VulkanGuiRenderState m_state;
   VulkanGuiRenderState m_savedState;
 };
