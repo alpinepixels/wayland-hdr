@@ -1,0 +1,78 @@
+#include "VulkanOutputNumericalPolicy.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace KODI::RENDERING::VULKAN
+{
+namespace
+{
+constexpr float ST2084_M1 = 2610.0F / 16384.0F;
+constexpr float ST2084_M2 = (2523.0F / 4096.0F) * 128.0F;
+constexpr float ST2084_C1 = 3424.0F / 4096.0F;
+constexpr float ST2084_C2 = (2413.0F / 4096.0F) * 32.0F;
+constexpr float ST2084_C3 = (2392.0F / 4096.0F) * 32.0F;
+constexpr float ST2084_MAX_NITS = 10000.0F;
+
+bool IsPqContract(const VulkanOutputTransformContract& contract) noexcept
+{
+  return contract.IsValid() &&
+         contract.inputMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
+         contract.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+         contract.primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+         contract.transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
+         contract.encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020;
+}
+} // namespace
+
+VulkanOutputTransferResult EvaluateVulkanOutputTransferReference(
+    const VulkanOutputTransformContract& contract, float component) noexcept
+{
+  if (!contract.IsValid())
+    return {VulkanOutputTransferStatus::INVALID_CONTRACT, 0.0F};
+  if (contract.inputMode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 ||
+      contract.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+      contract.primaries != KODI::VIDEO::OutputColorPrimaries::BT2020 ||
+      contract.transfer != KODI::VIDEO::OutputColorTransfer::PQ ||
+      contract.encoding != KODI::VIDEO::OutputEncoding::PQ_BT2020)
+    return {VulkanOutputTransferStatus::UNSUPPORTED_TRANSFER, 0.0F};
+  if (!std::isfinite(component))
+    return {VulkanOutputTransferStatus::NON_FINITE_INPUT, 0.0F};
+
+  const float absoluteNits = std::max(component, 0.0F) * contract.sdrReferenceWhiteNits;
+  if (!std::isfinite(absoluteNits) || absoluteNits > ST2084_MAX_NITS)
+    return {VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN, 0.0F};
+
+  const float p = std::pow(absoluteNits / ST2084_MAX_NITS, ST2084_M1);
+  const float encoded = std::pow((ST2084_C1 + ST2084_C2 * p) /
+                                     (1.0F + ST2084_C3 * p),
+                                 ST2084_M2);
+  return {VulkanOutputTransferStatus::VALID, encoded};
+}
+
+VulkanOutputRgbTransferResult EvaluateVulkanOutputRgbTransferReference(
+    const VulkanOutputTransformContract& contract, const std::array<float, 3>& rgb) noexcept
+{
+  if (!IsPqContract(contract))
+  {
+    const auto status = contract.IsValid() ? VulkanOutputTransferStatus::UNSUPPORTED_TRANSFER
+                                           : VulkanOutputTransferStatus::INVALID_CONTRACT;
+    return {status, {}, 1.0F};
+  }
+
+  VulkanOutputRgbTransferResult result;
+  for (size_t i = 0; i < rgb.size(); ++i)
+  {
+    const auto component = EvaluateVulkanOutputTransferReference(contract, rgb[i]);
+    if (!component.IsValid())
+    {
+      result.status = component.status;
+      return result;
+    }
+    result.rgb[i] = component.value;
+  }
+  result.status = VulkanOutputTransferStatus::VALID;
+  result.alpha = 1.0F;
+  return result;
+}
+} // namespace KODI::RENDERING::VULKAN
