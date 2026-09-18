@@ -29,6 +29,7 @@ VulkanWaylandSwapchain::~VulkanWaylandSwapchain()
 VulkanWaylandSwapchain::VulkanWaylandSwapchain(VulkanWaylandSwapchain&& other) noexcept
   : m_device(std::exchange(other.m_device, VK_NULL_HANDLE)),
     m_swapchain(std::exchange(other.m_swapchain, VK_NULL_HANDLE)),
+    m_lastCreateResult(std::exchange(other.m_lastCreateResult, VK_SUCCESS)),
     m_format(other.m_format),
     m_colorSpace(other.m_colorSpace),
     m_extent(other.m_extent),
@@ -48,6 +49,7 @@ VulkanWaylandSwapchain& VulkanWaylandSwapchain::operator=(
     Destroy();
     m_device = std::exchange(other.m_device, VK_NULL_HANDLE);
     m_swapchain = std::exchange(other.m_swapchain, VK_NULL_HANDLE);
+    m_lastCreateResult = std::exchange(other.m_lastCreateResult, VK_SUCCESS);
     m_format = other.m_format;
     m_colorSpace = other.m_colorSpace;
     m_extent = other.m_extent;
@@ -82,6 +84,7 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   VkSwapchainCreateInfoKHR createInfo{};
   createInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
   createInfo.surface = request.surface;
+  createInfo.oldSwapchain = request.oldSwapchain;
   createInfo.minImageCount = ChooseImageCount(request.capabilities);
   createInfo.imageFormat = request.format;
   createInfo.imageColorSpace = request.colorSpace;
@@ -120,7 +123,8 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   createInfo.clipped = VK_TRUE;
 
   VkSwapchainKHR swapchain{};
-  if (api.createSwapchain(request.device, &createInfo, nullptr, &swapchain) != VK_SUCCESS ||
+  m_lastCreateResult = api.createSwapchain(request.device, &createInfo, nullptr, &swapchain);
+  if (m_lastCreateResult != VK_SUCCESS ||
       swapchain == VK_NULL_HANDLE)
     return VulkanWaylandSwapchainStatus::CREATE_FAILED;
 
@@ -213,6 +217,7 @@ void VulkanWaylandSwapchain::Destroy() noexcept
   m_images.clear();
   m_device = VK_NULL_HANDLE;
   m_swapchain = VK_NULL_HANDLE;
+  m_lastCreateResult = VK_SUCCESS;
   m_format = VK_FORMAT_UNDEFINED;
   m_colorSpace = VK_COLOR_SPACE_MAX_ENUM_KHR;
   m_extent = {};

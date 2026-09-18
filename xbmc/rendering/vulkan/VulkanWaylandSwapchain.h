@@ -12,6 +12,7 @@ struct VulkanWaylandSwapchainRequest
 {
   VkDevice device{};
   VkSurfaceKHR surface{};
+  VkSwapchainKHR oldSwapchain{};
   GraphicsExecutionContextIdentity executionContext;
   uint64_t swapchainGeneration{};
   uint64_t surfaceGeneration{};
@@ -98,6 +99,7 @@ public:
 
   [[nodiscard]] bool IsValid() const noexcept { return m_swapchain != VK_NULL_HANDLE; }
   [[nodiscard]] VkSwapchainKHR Swapchain() const noexcept { return m_swapchain; }
+  [[nodiscard]] VkResult LastCreateResult() const noexcept { return m_lastCreateResult; }
   [[nodiscard]] VkFormat Format() const noexcept { return m_format; }
   [[nodiscard]] VkColorSpaceKHR ColorSpace() const noexcept { return m_colorSpace; }
   [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
@@ -136,6 +138,7 @@ private:
 
   VkDevice m_device{};
   VkSwapchainKHR m_swapchain{};
+  VkResult m_lastCreateResult{VK_SUCCESS};
   VkFormat m_format{VK_FORMAT_UNDEFINED};
   VkColorSpaceKHR m_colorSpace{VK_COLOR_SPACE_MAX_ENUM_KHR};
   VkExtent2D m_extent{};

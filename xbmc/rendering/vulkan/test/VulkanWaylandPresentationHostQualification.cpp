@@ -491,8 +491,8 @@ int Run()
     return Blocked("o1b2_fixture", "extent_or_format");
 
   VulkanWaylandSwapchain swapchain;
-  VulkanWaylandSwapchainRequest swapchainRequest{device->Get(), surface.Surface(), identity,
-                                                 SwapchainGeneration, SurfaceGeneration,
+  VulkanWaylandSwapchainRequest swapchainRequest{device->Get(), surface.Surface(), VK_NULL_HANDLE,
+                                                 identity, SwapchainGeneration, SurfaceGeneration,
                                                  realization.realization->format,
                                                  VK_COLOR_SPACE_PASS_THROUGH_EXT, extent,
                                                  capabilities, device->GraphicsFamily(),

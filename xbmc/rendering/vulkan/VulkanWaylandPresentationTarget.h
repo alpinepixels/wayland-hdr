@@ -66,6 +66,16 @@ public:
   {
     return std::move(m_surface);
   }
+  //! Restore a surface owner after a failed successor-generation transaction.
+  [[nodiscard]] bool RestoreSurface(VulkanWaylandSurfaceOwner surface) noexcept
+  {
+    if (!m_ready || m_surface.IsValid() || !surface.IsValid() ||
+        surface.SurfaceIdentity() != m_identity.surface ||
+        surface.ExecutionContext() != m_identity.executionContext)
+      return false;
+    m_surface = std::move(surface);
+    return true;
+  }
   [[nodiscard]] const KODI::WINDOWING::PresentationGeometry& Geometry() const noexcept
   {
     return m_geometry;

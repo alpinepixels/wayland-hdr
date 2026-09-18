@@ -37,6 +37,24 @@ int Blocked(const char* stage, const std::string& status)
   return 1;
 }
 
+const char* VkResultName(const VkResult result)
+{
+  switch (result)
+  {
+    case VK_SUCCESS: return "VK_SUCCESS";
+    case VK_NOT_READY: return "VK_NOT_READY";
+    case VK_TIMEOUT: return "VK_TIMEOUT";
+    case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+    case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
+    case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+    case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";
+    case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR";
+    case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
+    default: return "VK_RESULT_UNKNOWN";
+  }
+}
+
 struct WaylandSession
 {
   std::unique_ptr<wayland::display_t> display;
@@ -176,7 +194,8 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
                                            uint64_t generation,
                                            PresentationSurfaceIdentity surfaceIdentity,
                                            PresentationDrawableGeneration drawable,
-                                           VulkanWaylandSurfaceOwner surface,
+                                           VulkanWaylandSurfaceOwner& surface,
+                                           VkSwapchainKHR oldSwapchain,
                                            std::string& failure)
 {
   auto result = std::make_unique<Generation>();
@@ -279,13 +298,32 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
 
   VulkanWaylandSwapchain swapchain;
   VulkanWaylandSwapchainRequest swapchainRequest{
-      device.Get(), surface.Surface(), identity, generation, surface.SurfaceGeneration(),
+      device.Get(), surface.Surface(), oldSwapchain, identity, generation,
+      surface.SurfaceGeneration(),
       realization.realization->format, VK_COLOR_SPACE_PASS_THROUGH_EXT, extent, capabilities,
       device.GraphicsFamily(), device.PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
   const auto swapchainStatus = swapchain.Create(swapchainRequest);
   if (swapchainStatus != VulkanWaylandSwapchainStatus::SUCCESS)
   {
-    failure = "swapchain status=" + std::to_string(static_cast<int>(swapchainStatus));
+    failure = "swapchain status=" + std::to_string(static_cast<int>(swapchainStatus)) +
+              " vk_result=" + std::to_string(static_cast<int>(swapchain.LastCreateResult())) +
+              " vk_symbol=" + VkResultName(swapchain.LastCreateResult()) +
+              " old_swapchain=" +
+              std::to_string(reinterpret_cast<uintptr_t>(swapchainRequest.oldSwapchain)) +
+              " surface=" + std::to_string(reinterpret_cast<uintptr_t>(surface.Surface())) +
+              " extent=" + std::to_string(extent.width) + "x" +
+              std::to_string(extent.height) + " min_image_count=" +
+              std::to_string(capabilities.minImageCount) + " usage=" +
+              std::to_string(capabilities.supportedUsageFlags) + " pre_transform=" +
+              std::to_string(capabilities.currentTransform) + " composite_alpha=" +
+              std::to_string(capabilities.supportedCompositeAlpha) + " format=" +
+              std::to_string(static_cast<int>(swapchainRequest.format)) + " colorspace=" +
+              std::to_string(static_cast<int>(swapchainRequest.colorSpace)) + " image_usage=" +
+              std::to_string(VK_IMAGE_USAGE_TRANSFER_DST_BIT) + " sharing_mode=" +
+              (device.GraphicsFamily() == device.PresentFamily() ? "exclusive" : "concurrent") +
+              " graphics_family=" + std::to_string(device.GraphicsFamily()) +
+              " present_family=" + std::to_string(device.PresentFamily()) + " present_mode=" +
+              std::to_string(swapchainRequest.presentMode) + " clipped=yes";
     return {};
   }
   VulkanWaylandFrameLifecycle lifecycle(swapchain);
@@ -407,7 +445,7 @@ int main()
         reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
         reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), oldExtent, 1,
         PresentationSurfaceIdentity{1}, PresentationDrawableGeneration{1},
-        std::move(initialSurface), oldGenerationFailure);
+        initialSurface, VK_NULL_HANDLE, oldGenerationFailure);
     if (!oldGeneration)
       return Blocked("old_generation", oldGenerationFailure);
     std::cout << "VULKAN_WAYLAND_ROLLOVER_OLD old_swapchain_generation=1 old_extent="
@@ -432,9 +470,15 @@ int main()
         reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
         reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), newExtent, 2,
         PresentationSurfaceIdentity{1}, PresentationDrawableGeneration{2},
-        std::move(successorSurface), successorGenerationFailure);
+        successorSurface, oldGeneration->target.Swapchain()->Swapchain(),
+        successorGenerationFailure);
     if (!newGeneration)
+    {
+      if (!oldGeneration->target.RestoreSurface(std::move(successorSurface)))
+        return Blocked("successor_create", successorGenerationFailure +
+                                                   " surface_restore_failed");
       return Blocked("successor_create", successorGenerationFailure);
+    }
     if (newGeneration->target.Swapchain()->Swapchain() ==
         oldGeneration->target.Swapchain()->Swapchain())
       return Blocked("successor_create", "same_native_swapchain");
