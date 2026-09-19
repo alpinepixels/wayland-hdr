@@ -19,7 +19,68 @@ bool ValidAdmissionFacts(const VulkanNativeRuntimeAdmissionFacts& facts) noexcep
          facts.guiPoolGeneration != 0 && facts.compositionPoolGeneration != 0 &&
          facts.outputPoolGeneration != 0 && facts.presentQueue.family != UINT32_MAX;
 }
+
+bool ValidCoreAdmissionFacts(const VulkanNativeRuntimeAdmissionFacts& facts) noexcept
+{
+  return facts.foundation.display != nullptr && facts.surface != nullptr &&
+         facts.geometry.IsValid() && facts.surfaceIdentity.IsValid() &&
+         facts.drawableGeneration.IsValid() && facts.guiExtent.width != 0 &&
+         facts.guiExtent.height != 0 && facts.guiTargetGeneration != 0 &&
+         facts.guiPoolGeneration != 0 && facts.compositionPoolGeneration != 0;
+}
 } // namespace
+
+VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
+    const VulkanNativeRuntimeAdmissionFacts& facts)
+{
+  if (!ValidCoreAdmissionFacts(facts))
+    return Failure(VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
+
+  auto foundationResult = VulkanRuntimeFoundation::Create(facts.foundation);
+  if (foundationResult.first != VulkanRuntimeFoundationStatus::SUCCESS ||
+      !foundationResult.second)
+    return Failure(VulkanNativeRuntimeBuilderStatus::FOUNDATION_FAILED);
+  auto foundation = std::move(foundationResult.second);
+
+  VulkanRuntimeWaylandTargetInput waylandInput{
+      *foundation, facts.foundation.display, facts.surface, facts.surfaceIdentity,
+      facts.drawableGeneration, facts.geometry, facts.outputContract,
+      facts.presentationGeneration, facts.swapchainGeneration, facts.oldSwapchain};
+  auto waylandResult = VulkanRuntimeWaylandTarget::CreateCore(waylandInput);
+  if (waylandResult.first != VulkanRuntimeWaylandTargetStatus::SUCCESS ||
+      !waylandResult.second)
+    return Failure(VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED);
+  auto wayland = std::move(waylandResult.second);
+
+  VulkanRuntimeGuiGraphInput guiInput{
+      *foundation, facts.guiExtent, facts.guiTargetGeneration, facts.guiPoolGeneration,
+      facts.guiDescriptorCapacity, facts.samplerApi, facts.descriptorApi, facts.guiPipelineApi,
+      facts.guiImageApi, facts.guiOffscreenApi};
+  auto guiResult = VulkanRuntimeGuiGraph::Create(guiInput);
+  if (guiResult.first != VulkanRuntimeGuiGraphStatus::SUCCESS || !guiResult.second)
+    return Failure(VulkanNativeRuntimeBuilderStatus::GUI_GRAPH_FAILED);
+  auto gui = std::move(guiResult.second);
+
+  VulkanRuntimeCompositionGraphInput compositionInput{
+      *foundation, gui.get(), facts.guiExtent, facts.compositionPoolGeneration,
+      facts.compositionPipelineApi, facts.compositionImageApi, facts.compositionOffscreenApi,
+      facts.compositionApi};
+  auto compositionResult = VulkanRuntimeCompositionGraph::Create(compositionInput);
+  if (compositionResult.first != VulkanRuntimeCompositionGraphStatus::SUCCESS ||
+      !compositionResult.second)
+    return Failure(VulkanNativeRuntimeBuilderStatus::COMPOSITION_GRAPH_FAILED);
+
+  VulkanRuntimeBundle::NativeGraphSet graphSet;
+  graphSet.foundation = std::move(foundation);
+  graphSet.wayland = std::move(wayland);
+  graphSet.gui = std::move(gui);
+  graphSet.composition = std::move(compositionResult.second);
+  auto bundleResult = VulkanRuntimeBundle::CreateNative(std::move(graphSet));
+  if (bundleResult.first != VulkanRuntimeBundle::NativeCreateStatus::SUCCESS ||
+      !bundleResult.second)
+    return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
+  return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(bundleResult.second)};
+}
 
 VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
     const VulkanNativeRuntimeAdmissionFacts& facts)

@@ -30,19 +30,28 @@ void VulkanRuntimeBundle::PublishRendererContext(CRenderManager& renderManager) 
 std::pair<VulkanRuntimeBundle::NativeCreateStatus, std::unique_ptr<VulkanRuntimeBundle>>
 VulkanRuntimeBundle::CreateNative(NativeGraphSet graphSet)
 {
-  if (!graphSet.foundation || !graphSet.wayland || !graphSet.gui || !graphSet.video ||
-      !graphSet.composition || !graphSet.output || !graphSet.presentation)
+  if (!graphSet.foundation || !graphSet.wayland || !graphSet.gui ||
+      !graphSet.composition || ((graphSet.output == nullptr) != (graphSet.presentation == nullptr)))
     return {NativeCreateStatus::INVALID_GRAPH, nullptr};
   const auto identity = graphSet.foundation->Device().ExecutionContext();
-  if (graphSet.gui->ExecutionContext() != identity || graphSet.video->ExecutionContext() != identity ||
-      graphSet.composition->ExecutionContext() != identity || graphSet.output->ExecutionContext() != identity ||
-      graphSet.presentation->ExecutionContext() != identity)
+  if (graphSet.gui->ExecutionContext() != identity ||
+      graphSet.composition->ExecutionContext() != identity ||
+      (graphSet.video && graphSet.video->ExecutionContext() != identity) ||
+      (graphSet.output && graphSet.output->ExecutionContext() != identity) ||
+      (graphSet.presentation && graphSet.presentation->ExecutionContext() != identity))
     return {NativeCreateStatus::IDENTITY_MISMATCH, nullptr};
   auto bundle = std::unique_ptr<VulkanRuntimeBundle>(new VulkanRuntimeBundle);
   bundle->m_native = std::move(graphSet);
-  bundle->m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
-      *bundle->m_native.gui, *bundle->m_native.video, *bundle->m_native.composition,
-      *bundle->m_native.output);
+  if (bundle->m_native.output && bundle->m_native.video)
+    bundle->m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+        *bundle->m_native.gui, *bundle->m_native.video, *bundle->m_native.composition,
+        *bundle->m_native.output);
+  else if (bundle->m_native.output)
+    bundle->m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+        *bundle->m_native.gui, *bundle->m_native.composition, *bundle->m_native.output);
+  else
+    bundle->m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+        *bundle->m_native.gui, *bundle->m_native.composition);
   bundle->m_nativeReady = true;
   VulkanVideoRenderer::Register();
   bundle->m_state = VulkanRuntimeState::READY;
@@ -69,6 +78,68 @@ bool VulkanRuntimeBundle::Activate() noexcept
   if (m_state != VulkanRuntimeState::READY && m_state != VulkanRuntimeState::ACTIVE)
     return false;
   m_state = VulkanRuntimeState::ACTIVE;
+  return true;
+}
+
+bool VulkanRuntimeBundle::RealizeOutput(const OutputRealizationInput& input) noexcept
+{
+  if (!m_nativeReady || m_native.output || !m_native.foundation || !m_native.wayland ||
+      !m_native.composition || m_state != VulkanRuntimeState::READY ||
+      !input.contract.IsValid() || input.presentQueue.family == UINT32_MAX ||
+      input.outputPoolGeneration == 0)
+    return false;
+  if (m_native.wayland->RealizeOutput(input.contract, input.presentationGeneration,
+                                      input.swapchainGeneration, input.oldSwapchain) !=
+      VulkanRuntimeWaylandTargetStatus::SUCCESS)
+    return false;
+  VulkanRuntimeSdrOutputGraphInput outputInput{
+      *m_native.foundation, *m_native.composition, m_native.wayland->Realization(),
+      VkExtent2D{static_cast<uint32_t>(m_native.wayland->Geometry().drawableExtent.Width()),
+                 static_cast<uint32_t>(m_native.wayland->Geometry().drawableExtent.Height())},
+      input.outputPoolGeneration, input.outputPipelineApi, input.outputImageApi,
+      input.outputOffscreenApi};
+  auto outputResult = VulkanRuntimeSdrOutputGraph::Create(outputInput);
+  if (outputResult.first != VulkanRuntimeSdrOutputGraphStatus::SUCCESS ||
+      !outputResult.second)
+    return false;
+  auto output = std::move(outputResult.second);
+  VulkanRuntimePresentationGraphInput presentationInput{
+      *m_native.foundation, *m_native.wayland, *output, input.presentQueue};
+  auto presentationResult = VulkanRuntimePresentationGraph::Create(presentationInput);
+  if (presentationResult.first != VulkanRuntimePresentationGraphStatus::SUCCESS ||
+      !presentationResult.second)
+    return false;
+  m_native.output = std::move(output);
+  m_native.presentation = std::move(presentationResult.second);
+  if (m_native.video)
+    m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+        *m_native.gui, *m_native.video, *m_native.composition, *m_native.output);
+  else
+    m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+        *m_native.gui, *m_native.composition, *m_native.output);
+  return true;
+}
+
+bool VulkanRuntimeBundle::AttachVideoGraph(
+    const VulkanLibplaceboProducerBundleRequest& request) noexcept
+{
+  if (!m_nativeReady || m_native.video || !m_native.foundation || !m_native.gui ||
+      !m_native.composition || (m_state != VulkanRuntimeState::READY &&
+                                m_state != VulkanRuntimeState::ACTIVE))
+    return false;
+  VulkanRuntimeVideoGraphInput graphInput{*m_native.foundation, request};
+  auto result = VulkanRuntimeVideoGraph::Create(graphInput);
+  if (result.first != VulkanRuntimeVideoGraphStatus::SUCCESS || !result.second)
+    return false;
+  if (result.second->ExecutionContext() != m_native.foundation->Device().ExecutionContext())
+    return false;
+  m_native.video = std::move(result.second);
+  if (m_native.output)
+    m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+        *m_native.gui, *m_native.video, *m_native.composition, *m_native.output);
+  else
+    m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+        *m_native.gui, *m_native.video, *m_native.composition);
   return true;
 }
 

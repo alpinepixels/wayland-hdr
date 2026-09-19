@@ -33,15 +33,29 @@ bool QuerySurfaceFacts(VkPhysicalDevice physicalDevice,
 std::pair<VulkanRuntimeWaylandTargetStatus, std::unique_ptr<VulkanRuntimeWaylandTarget>>
 VulkanRuntimeWaylandTarget::Create(const VulkanRuntimeWaylandTargetInput& input)
 {
+  auto result = CreateCore(input);
+  if (result.first != VulkanRuntimeWaylandTargetStatus::SUCCESS || !result.second)
+    return result;
+  const auto status = result.second->RealizeOutput(input.outputContract,
+                                                   input.presentationGeneration,
+                                                   input.swapchainGeneration, input.oldSwapchain);
+  if (status != VulkanRuntimeWaylandTargetStatus::SUCCESS)
+    return {status, nullptr};
+  return result;
+}
+
+std::pair<VulkanRuntimeWaylandTargetStatus, std::unique_ptr<VulkanRuntimeWaylandTarget>>
+VulkanRuntimeWaylandTarget::CreateCore(const VulkanRuntimeWaylandTargetInput& input)
+{
   if (input.display == nullptr || input.surface == nullptr ||
       !input.surfaceIdentity.IsValid() || !input.drawableGeneration.IsValid() ||
       !input.geometry.IsValid() || !input.geometry.generation.has_value() ||
-      !input.geometry.drawableGeneration.has_value() || input.presentationGeneration == 0 ||
-      input.swapchainGeneration == 0 || input.foundation.Device().Get() == VK_NULL_HANDLE)
+      !input.geometry.drawableGeneration.has_value() || input.foundation.Device().Get() == VK_NULL_HANDLE)
     return {VulkanRuntimeWaylandTargetStatus::INVALID_INPUT, nullptr};
 
   auto result = std::unique_ptr<VulkanRuntimeWaylandTarget>(new VulkanRuntimeWaylandTarget);
   result->m_foundation = &input.foundation;
+  result->m_geometry = input.geometry;
   VulkanWaylandSurfaceOwner surface;
   VulkanWaylandSurfaceRequest surfaceRequest{
       input.foundation.Instance().Get(), input.display, input.surface,
@@ -52,30 +66,42 @@ VulkanRuntimeWaylandTarget::Create(const VulkanRuntimeWaylandTargetInput& input)
   if (!QuerySurfaceFacts(input.foundation.Device().PhysicalDevice(), surface.Surface(),
                          input.geometry.generation->value, result->m_surfaceFacts))
     return {VulkanRuntimeWaylandTargetStatus::SURFACE_FACTS_FAILED, nullptr};
-  const auto realization = ResolveVulkanWaylandOutputRealization(input.outputContract,
-                                                                  result->m_surfaceFacts);
+  result->m_surface = std::move(surface);
+  return {VulkanRuntimeWaylandTargetStatus::SUCCESS, std::move(result)};
+}
+
+VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::RealizeOutput(
+    const VulkanOutputTransformContract& contract,
+    uint64_t presentationGeneration,
+    uint64_t swapchainGeneration,
+    VkSwapchainKHR oldSwapchain)
+{
+  if (!m_foundation || !m_surface.IsValid() || presentationGeneration == 0 ||
+      swapchainGeneration == 0)
+    return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
+  const auto realization = ResolveVulkanWaylandOutputRealization(contract, m_surfaceFacts);
   if (!realization.IsValid())
-    return {VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED, nullptr};
-  result->m_realization = *realization.realization;
+    return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
+  m_realization = *realization.realization;
   VulkanWaylandSwapchain swapchain;
   VulkanWaylandSwapchainRequest request{
-      input.foundation.Device().Get(), surface.Surface(), input.oldSwapchain,
-      input.foundation.Device().ExecutionContext(), input.swapchainGeneration,
-      surface.SurfaceGeneration(), result->m_realization.format,
-      result->m_realization.colorSpace,
-      VkExtent2D{static_cast<uint32_t>(input.geometry.drawableExtent.Width()),
-                 static_cast<uint32_t>(input.geometry.drawableExtent.Height())},
-      result->m_surfaceFacts.capabilities, input.foundation.Device().GraphicsFamily(),
-      input.foundation.Device().PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
+      m_foundation->Device().Get(), m_surface.Surface(), oldSwapchain,
+      m_foundation->Device().ExecutionContext(), swapchainGeneration,
+      m_surface.SurfaceGeneration(), m_realization.format,
+      m_realization.colorSpace,
+      VkExtent2D{static_cast<uint32_t>(m_surface.Geometry().drawableExtent.Width()),
+                 static_cast<uint32_t>(m_surface.Geometry().drawableExtent.Height())},
+      m_surfaceFacts.capabilities, m_foundation->Device().GraphicsFamily(),
+      m_foundation->Device().PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
   if (swapchain.Create(request) != VulkanWaylandSwapchainStatus::SUCCESS)
-    return {VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED, nullptr};
+    return VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED;
   VulkanWaylandFrameLifecycle lifecycle(swapchain);
   VulkanWaylandPresentationTargetIdentity identity{
-      input.surfaceIdentity, input.drawableGeneration, input.presentationGeneration,
-      input.swapchainGeneration, input.foundation.Device().ExecutionContext()};
-  if (result->m_target.Bind(std::move(surface), std::move(swapchain), std::move(lifecycle),
-                           input.geometry, identity) != VulkanWaylandPresentationTargetStatus::READY)
-    return {VulkanRuntimeWaylandTargetStatus::TARGET_FAILED, nullptr};
-  return {VulkanRuntimeWaylandTargetStatus::SUCCESS, std::move(result)};
+      m_surface.SurfaceIdentity(), m_surface.DrawableGeneration(), presentationGeneration,
+      swapchainGeneration, m_foundation->Device().ExecutionContext()};
+  if (m_target.Bind(std::move(m_surface), std::move(swapchain), std::move(lifecycle),
+                    m_geometry, identity) != VulkanWaylandPresentationTargetStatus::READY)
+    return VulkanRuntimeWaylandTargetStatus::TARGET_FAILED;
+  return VulkanRuntimeWaylandTargetStatus::SUCCESS;
 }
 } // namespace KODI::RENDERING::VULKAN

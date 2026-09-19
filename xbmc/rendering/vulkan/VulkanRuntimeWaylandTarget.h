@@ -51,6 +51,16 @@ public:
                                  std::unique_ptr<VulkanRuntimeWaylandTarget>>
   Create(const VulkanRuntimeWaylandTargetInput& input);
 
+  [[nodiscard]] static std::pair<VulkanRuntimeWaylandTargetStatus,
+                                 std::unique_ptr<VulkanRuntimeWaylandTarget>>
+  CreateCore(const VulkanRuntimeWaylandTargetInput& input);
+
+  [[nodiscard]] VulkanRuntimeWaylandTargetStatus RealizeOutput(
+      const VulkanOutputTransformContract& contract,
+      uint64_t presentationGeneration,
+      uint64_t swapchainGeneration,
+      VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
+
   [[nodiscard]] VulkanWaylandPresentationTarget& Target() noexcept { return m_target; }
   [[nodiscard]] const VulkanWaylandPresentationTarget& Target() const noexcept
   {
@@ -64,10 +74,17 @@ public:
   {
     return m_surfaceFacts;
   }
+  [[nodiscard]] bool IsCoreReady() const noexcept { return m_surface.IsValid(); }
+  [[nodiscard]] const KODI::WINDOWING::PresentationGeometry& Geometry() const noexcept
+  {
+    return m_geometry;
+  }
 
 private:
   VulkanRuntimeFoundation* m_foundation{};
   VulkanWaylandPresentationTarget m_target;
+  VulkanWaylandSurfaceOwner m_surface;
+  KODI::WINDOWING::PresentationGeometry m_geometry;
   VulkanWaylandSurfaceSnapshot m_surfaceFacts;
   VulkanWaylandOutputRealization m_realization;
 };

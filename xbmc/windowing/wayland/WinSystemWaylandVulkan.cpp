@@ -57,4 +57,34 @@ bool CWinSystemWaylandVulkan::AdmitNativeRuntime(
   m_runtime = std::move(runtime);
   return true;
 }
+
+bool CWinSystemWaylandVulkan::AdmitNativeCore(
+    const VulkanNativeRuntimeAdmissionFacts& facts) noexcept
+{
+  if (m_runtime || !GetVulkanNativeSurfaceSnapshot())
+    return false;
+  auto result = VulkanNativeRuntimeBuilder::CreateCore(facts);
+  if (!result.Succeeded() || !result.bundle)
+    return false;
+  auto runtime = std::move(result.bundle);
+  if (!AttachRuntimeBundle(*runtime))
+    return false;
+  m_runtime = std::move(runtime);
+  return true;
+}
+
+bool CWinSystemWaylandVulkan::RealizeNativeOutput(
+    const VulkanRuntimeBundle::OutputRealizationInput& input) noexcept
+{
+  return m_runtime && m_runtime->RealizeOutput(input);
+}
+
+bool CWinSystemWaylandVulkan::AdmitNativeVideo(
+    const VulkanLibplaceboProducerBundleRequest& request, CRenderManager& renderManager) noexcept
+{
+  if (!m_runtime || !m_runtime->AttachVideoGraph(request))
+    return false;
+  m_runtime->PublishRendererContext(renderManager);
+  return true;
+}
 } // namespace KODI::WINDOWING::WAYLAND

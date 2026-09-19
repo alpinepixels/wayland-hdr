@@ -61,6 +61,19 @@ public:
   using PresentCallback = void (*)(void*, bool, bool) noexcept;
   using ResetCallback = bool (*)(void*, int, int) noexcept;
 
+  struct OutputRealizationInput
+  {
+    VulkanOutputTransformContract contract;
+    uint64_t presentationGeneration{};
+    uint64_t swapchainGeneration{};
+    VkSwapchainKHR oldSwapchain{};
+    uint64_t outputPoolGeneration{};
+    VulkanGraphicsPipelineNativeApi outputPipelineApi{};
+    VulkanOwnedImageNativeApi outputImageApi{};
+    VulkanOffscreenNativeApi outputOffscreenApi{};
+    VulkanQueueCoordinate presentQueue{};
+  };
+
   struct Callbacks
   {
     BeginCallback begin{};
@@ -94,7 +107,7 @@ public:
   [[nodiscard]] uint64_t Generation() const noexcept { return m_generation; }
   [[nodiscard]] bool HasNativeGraph() const noexcept
   {
-    return m_nativeReady && m_frameCoordinator != nullptr;
+    return m_nativeReady;
   }
   [[nodiscard]] VulkanRuntimeGuiGraph* GuiGraph() noexcept { return m_native.gui.get(); }
   [[nodiscard]] VulkanRuntimeFrameCoordinator* FrameCoordinator() noexcept
@@ -107,6 +120,9 @@ public:
   void SetCallbacks(Callbacks callbacks) noexcept { m_callbacks = callbacks; }
   [[nodiscard]] bool MarkReady(VulkanRuntimeCapabilities capabilities) noexcept;
   [[nodiscard]] bool Activate() noexcept;
+  [[nodiscard]] bool RealizeOutput(const OutputRealizationInput& input) noexcept;
+  [[nodiscard]] bool AttachVideoGraph(
+      const VulkanLibplaceboProducerBundleRequest& request) noexcept;
   [[nodiscard]] bool BeginFrame() noexcept;
   [[nodiscard]] bool EndFrame() noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;

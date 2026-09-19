@@ -81,6 +81,8 @@ struct VulkanNativeRuntimeBuilderResult
 class VulkanNativeRuntimeBuilder final
 {
 public:
+  [[nodiscard]] static VulkanNativeRuntimeBuilderResult CreateCore(
+      const VulkanNativeRuntimeAdmissionFacts& facts);
   [[nodiscard]] static VulkanNativeRuntimeBuilderResult Create(
       const VulkanNativeRuntimeAdmissionFacts& facts);
 };
