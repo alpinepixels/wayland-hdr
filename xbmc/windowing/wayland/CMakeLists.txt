@@ -14,6 +14,7 @@ set(SOURCES ColorManagementCapabilities.cpp
             ColorManager.cpp
             DisplayOutputAuthority.cpp
             DisplayOutputSnapshot.cpp
+            WaylandGraphicsDeviceFeedback.cpp
             Connection.cpp
             OptionalsReg.cpp
             Output.cpp
@@ -49,6 +50,7 @@ set(HEADERS ColorManagementCapabilities.h
             ColorManager.h
             DisplayOutputAuthority.h
             DisplayOutputSnapshot.h
+            WaylandGraphicsDeviceFeedback.h
             PresentationGeometryPublication.h
             Connection.h
             OptionalsReg.h

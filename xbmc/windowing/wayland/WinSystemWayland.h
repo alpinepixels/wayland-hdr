@@ -50,6 +50,7 @@ namespace WAYLAND
 {
 
 class CRegistry;
+class CWaylandGraphicsDeviceFeedback;
 class CWindowDecorator;
 
 enum class ShellModeIntent
@@ -318,6 +319,7 @@ private:
   // -------
   std::unique_ptr<CConnection> m_connection;
   std::unique_ptr<CRegistry> m_registry;
+  std::unique_ptr<CWaylandGraphicsDeviceFeedback> m_graphicsDeviceFeedback;
   /**
    * Registry used exclusively for wayland::seat_t
    *

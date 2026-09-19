@@ -2,6 +2,7 @@
 
 #include "windowing/PresentationGeometry.h"
 #include "windowing/PresentationSurfaceIdentity.h"
+#include "rendering/GraphicsPhysicalDeviceIdentity.h"
 
 #include <cstdint>
 #include <optional>
@@ -19,6 +20,8 @@ struct WaylandNativeSurfaceSnapshot
   wl_surface* surface{};
   PresentationSurfaceIdentity surfaceIdentity;
   PresentationGeometry geometry;
+  std::optional<KODI::RENDERING::GraphicsPhysicalDeviceIdentity> graphicsDeviceIdentity;
+  uint64_t graphicsDeviceGeneration{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {

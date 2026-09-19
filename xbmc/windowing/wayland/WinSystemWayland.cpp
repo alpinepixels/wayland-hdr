@@ -21,6 +21,7 @@
 #include "ShellSurfaceXdgShellUnstableV6.h"
 #include "Util.h"
 #include "VideoSyncWpPresentation.h"
+#include "WaylandGraphicsDeviceFeedback.h"
 #include "WinEventsWayland.h"
 #include "WindowDecorator.h"
 #include "application/Application.h"
@@ -164,12 +165,14 @@ bool CWinSystemWayland::InitWindowSystem()
   RETRO::CRPProcessInfoWayland::Register();
 
   m_registry = std::make_unique<CRegistry>(*m_connection);
+  m_graphicsDeviceFeedback = std::make_unique<CWaylandGraphicsDeviceFeedback>();
 
   m_registry->RequestSingleton(m_compositor, 1, 4);
   m_registry->RequestSingleton(m_shm, 1, 1);
   m_registry->RequestSingleton(m_viewporter, 1, 1, false);
   m_registry->RequestSingleton(m_fractionalScaleManager, 1, 1, false);
   m_registry->RequestSingleton(m_presentation, 1, 1, false);
+  m_registry->RequestSingleton(m_graphicsDeviceFeedback->Protocol(), 4, 6, false);
   // version 2 adds done() -> required
   // version 3 adds destructor -> optional
   m_registry->Request<wayland::output_t>(2, 3, std::bind(&CWinSystemWayland::OnOutputAdded, this, _1, _2), std::bind(&CWinSystemWayland::OnOutputRemoved, this, _1));
@@ -285,6 +288,13 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
   {
     CLog::LogF(LOGERROR, "Unable to create the main Wayland presentation surface");
     return false;
+  }
+  if (m_graphicsDeviceFeedback && m_graphicsDeviceFeedback->Protocol())
+  {
+    if (m_graphicsDeviceFeedback->Start(m_surface))
+      m_connection->GetDisplay().roundtrip();
+    else
+      CLog::Log(LOGWARNING, "WAYLAND graphics-device feedback unavailable for surface");
   }
   m_presentationSurfaceIdentity =
       PresentationSurfaceIdentity{++m_nextPresentationSurfaceGeneration};
@@ -911,6 +921,11 @@ CWinSystemWayland::GetVulkanNativeSurfaceSnapshot() const
   snapshot.surface = reinterpret_cast<wl_surface*>(m_surface.c_ptr());
   snapshot.surfaceIdentity = *m_presentationSurfaceIdentity;
   snapshot.geometry = m_presentationGeometry;
+  if (m_graphicsDeviceFeedback)
+  {
+    snapshot.graphicsDeviceIdentity = m_graphicsDeviceFeedback->Identity();
+    snapshot.graphicsDeviceGeneration = m_graphicsDeviceFeedback->Generation();
+  }
   return snapshot.IsValid() ? std::optional{snapshot} : std::nullopt;
 }
 

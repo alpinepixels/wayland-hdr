@@ -39,6 +39,7 @@ std::optional<VulkanNativeRuntimeAdmissionFacts> BuildNativeCoreAdmissionFacts(
   VulkanNativeRuntimeAdmissionFacts facts;
   facts.foundation.instanceApi = SystemVulkanNativeApi();
   facts.foundation.deviceApi = SystemVulkanDeviceNativeApi();
+  facts.foundation.expectedIdentity = snapshot.graphicsDeviceIdentity;
   facts.foundation.display = snapshot.display;
   facts.foundation.commandCapacity = 32;
   facts.surface = snapshot.surface;
@@ -89,6 +90,18 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
       return false;
     }
     CLog::Log(LOGINFO, "WAYLAND-VULKAN core admission begin");
+    if (snapshot->graphicsDeviceIdentity)
+    {
+      const auto encoded = snapshot->graphicsDeviceIdentity->value;
+      CLog::Log(LOGINFO, "WAYLAND-VULKAN expected physical identity: {}:{} generation={}",
+                (encoded >> 32U) - 1U, (encoded & 0xffffffffU) - 1U,
+                snapshot->graphicsDeviceGeneration);
+    }
+    else
+    {
+      CLog::Log(LOGINFO,
+                "WAYLAND graphics-device feedback unavailable; Vulkan admission has no expected physical identity");
+    }
     const auto facts = BuildNativeCoreAdmissionFacts(*snapshot, m_guiTargetGeneration,
                                                       m_guiPoolGeneration,
                                                       m_compositionPoolGeneration);
