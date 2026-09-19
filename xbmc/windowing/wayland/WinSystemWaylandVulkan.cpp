@@ -1,12 +1,59 @@
 #include "WinSystemWaylandVulkan.h"
 
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#include "utils/log.h"
 #include "windowing/WindowSystemFactory.h"
 
 using namespace KODI::RENDERING::VULKAN;
 
 namespace KODI::WINDOWING::WAYLAND
 {
+namespace
+{
+const char* ToString(VulkanNativeRuntimeBuilderStatus status) noexcept
+{
+  switch (status)
+  {
+    case VulkanNativeRuntimeBuilderStatus::SUCCESS: return "success";
+    case VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS: return "invalid_admission_facts";
+    case VulkanNativeRuntimeBuilderStatus::FOUNDATION_FAILED: return "foundation_failed";
+    case VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED: return "wayland_target_failed";
+    case VulkanNativeRuntimeBuilderStatus::GUI_GRAPH_FAILED: return "gui_graph_failed";
+    case VulkanNativeRuntimeBuilderStatus::VIDEO_GRAPH_FAILED: return "video_graph_failed";
+    case VulkanNativeRuntimeBuilderStatus::COMPOSITION_GRAPH_FAILED: return "composition_graph_failed";
+    case VulkanNativeRuntimeBuilderStatus::OUTPUT_GRAPH_FAILED: return "output_graph_failed";
+    case VulkanNativeRuntimeBuilderStatus::PRESENTATION_GRAPH_FAILED: return "presentation_graph_failed";
+    case VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED: return "bundle_failed";
+  }
+  return "unknown";
+}
+
+std::optional<VulkanNativeRuntimeAdmissionFacts> BuildNativeCoreAdmissionFacts(
+    const WaylandNativeSurfaceSnapshot& snapshot,
+    uint64_t guiTargetGeneration,
+    uint64_t guiPoolGeneration,
+    uint64_t compositionPoolGeneration)
+{
+  if (!snapshot.IsValid() || !snapshot.geometry.drawableGeneration)
+    return std::nullopt;
+  VulkanNativeRuntimeAdmissionFacts facts;
+  facts.foundation.instanceApi = SystemVulkanNativeApi();
+  facts.foundation.deviceApi = SystemVulkanDeviceNativeApi();
+  facts.foundation.display = snapshot.display;
+  facts.foundation.commandCapacity = 32;
+  facts.surface = snapshot.surface;
+  facts.surfaceIdentity = snapshot.surfaceIdentity;
+  facts.drawableGeneration = *snapshot.geometry.drawableGeneration;
+  facts.geometry = snapshot.geometry;
+  facts.guiExtent = {static_cast<uint32_t>(snapshot.geometry.drawableExtent.Width()),
+                     static_cast<uint32_t>(snapshot.geometry.drawableExtent.Height())};
+  facts.guiTargetGeneration = guiTargetGeneration;
+  facts.guiPoolGeneration = guiPoolGeneration;
+  facts.compositionPoolGeneration = compositionPoolGeneration;
+  return facts;
+}
+} // namespace
+
 void CWinSystemWaylandVulkan::Register()
 {
   CWindowSystemFactory::RegisterWindowSystem(CreateWinSystem, "wayland-vulkan");
@@ -31,6 +78,41 @@ bool CWinSystemWaylandVulkan::InitWindowSystem()
   return CWinSystemWayland::InitWindowSystem();
 }
 
+bool CWinSystemWaylandVulkan::InitRenderSystem()
+{
+  if (!m_runtime)
+  {
+    const auto snapshot = GetVulkanNativeSurfaceSnapshot();
+    if (!snapshot)
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN core admission failed: surface snapshot invalid");
+      return false;
+    }
+    CLog::Log(LOGINFO, "WAYLAND-VULKAN core admission begin");
+    const auto facts = BuildNativeCoreAdmissionFacts(*snapshot, m_guiTargetGeneration,
+                                                      m_guiPoolGeneration,
+                                                      m_compositionPoolGeneration);
+    if (!facts)
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN core admission failed: invalid core facts");
+      return false;
+    }
+    if (!AdmitNativeCore(*facts))
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN core admission failed");
+      return false;
+    }
+    CLog::Log(LOGINFO, "WAYLAND-VULKAN core admitted");
+  }
+  if (!CRenderSystemVulkan::InitRenderSystem())
+  {
+    CLog::Log(LOGERROR, "WAYLAND-VULKAN render-system activation failed");
+    return false;
+  }
+  CLog::Log(LOGINFO, "WAYLAND-VULKAN render-system active");
+  return true;
+}
+
 bool CWinSystemWaylandVulkan::DestroyWindowSystem()
 {
   if (m_runtime && !CRenderSystemVulkan::DestroyRenderSystem())
@@ -48,7 +130,10 @@ bool CWinSystemWaylandVulkan::AdmitNativeRuntime(
 
   auto result = VulkanNativeRuntimeBuilder::Create(facts);
   if (!result.Succeeded() || !result.bundle)
+  {
+    CLog::Log(LOGERROR, "WAYLAND-VULKAN full admission failed: {}", ToString(result.status));
     return false;
+  }
 
   auto runtime = std::move(result.bundle);
   if (!AttachRuntimeBundle(*runtime, renderManager))
@@ -65,7 +150,10 @@ bool CWinSystemWaylandVulkan::AdmitNativeCore(
     return false;
   auto result = VulkanNativeRuntimeBuilder::CreateCore(facts);
   if (!result.Succeeded() || !result.bundle)
+  {
+    CLog::Log(LOGERROR, "WAYLAND-VULKAN core admission failed: {}", ToString(result.status));
     return false;
+  }
   auto runtime = std::move(result.bundle);
   if (!AttachRuntimeBundle(*runtime))
     return false;

@@ -9,6 +9,9 @@
 #include <string>
 #include <vector>
 
+#ifndef VK_USE_PLATFORM_WAYLAND_KHR
+#define VK_USE_PLATFORM_WAYLAND_KHR
+#endif
 #include <vulkan/vulkan.h>
 
 struct wl_display;
@@ -156,4 +159,6 @@ private:
     wl_display* display,
     GraphicsExecutionContextIdentity identity,
     VkInstance instance);
+
+[[nodiscard]] VulkanDeviceNativeApi SystemVulkanDeviceNativeApi();
 } // namespace KODI::RENDERING::VULKAN

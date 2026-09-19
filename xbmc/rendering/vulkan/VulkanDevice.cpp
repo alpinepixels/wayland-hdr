@@ -6,6 +6,7 @@
 #include <limits>
 
 #include <wayland-client-core.h>
+#include <vulkan/vulkan_wayland.h>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -35,6 +36,19 @@ bool HasExtension(PFN_vkEnumerateDeviceExtensionProperties enumerate, VkPhysical
   });
 }
 } // namespace
+
+VulkanDeviceNativeApi SystemVulkanDeviceNativeApi()
+{
+  return {vkGetPhysicalDeviceQueueFamilyProperties,
+          vkGetPhysicalDeviceWaylandPresentationSupportKHR,
+          vkEnumerateDeviceExtensionProperties,
+          vkGetPhysicalDeviceFeatures2,
+          vkGetPhysicalDeviceProperties2,
+          vkCreateDevice,
+          vkDestroyDevice,
+          vkGetDeviceQueue,
+          vkGetDeviceProcAddr};
+}
 
 VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device,
                            PFN_vkDestroyDevice destroy, uint32_t graphicsFamily,

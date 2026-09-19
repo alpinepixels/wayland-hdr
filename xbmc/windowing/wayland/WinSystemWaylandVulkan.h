@@ -5,6 +5,7 @@
 #include "windowing/wayland/WinSystemWayland.h"
 
 #include <memory>
+#include <cstdint>
 
 class CRenderManager;
 
@@ -27,6 +28,7 @@ public:
   CRenderSystemBase* GetRenderSystem() override { return this; }
 
   bool InitWindowSystem() override;
+  bool InitRenderSystem() override;
   bool DestroyWindowSystem() override;
 
   [[nodiscard]] bool AdmitNativeRuntime(
@@ -50,5 +52,8 @@ private:
 
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeBundle> m_runtime;
   CSizeInt m_contextSize;
+  uint64_t m_guiTargetGeneration{1};
+  uint64_t m_guiPoolGeneration{1};
+  uint64_t m_compositionPoolGeneration{1};
 };
 } // namespace KODI::WINDOWING::WAYLAND

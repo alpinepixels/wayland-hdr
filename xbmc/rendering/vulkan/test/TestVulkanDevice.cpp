@@ -444,4 +444,18 @@ TEST_F(VulkanDeviceTest, ReconstructionAllocatesDistinctGenerations)
   EXPECT_NE(first.device->ExecutionContext().contextGeneration,
             second.device->ExecutionContext().contextGeneration);
 }
+
+TEST(VulkanDeviceNativeApiTest, SystemFactoryProvidesRequiredFunctions)
+{
+  const auto api = SystemVulkanDeviceNativeApi();
+  EXPECT_NE(api.getQueueFamilies, nullptr);
+  EXPECT_NE(api.getWaylandSupport, nullptr);
+  EXPECT_NE(api.enumerateExtensions, nullptr);
+  EXPECT_NE(api.getFeatures2, nullptr);
+  EXPECT_NE(api.getProperties2, nullptr);
+  EXPECT_NE(api.createDevice, nullptr);
+  EXPECT_NE(api.destroyDevice, nullptr);
+  EXPECT_NE(api.getDeviceQueue, nullptr);
+  EXPECT_NE(api.getDeviceProcAddr, nullptr);
+}
 } // namespace
