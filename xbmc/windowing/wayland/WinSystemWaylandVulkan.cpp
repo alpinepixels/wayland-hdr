@@ -33,6 +33,30 @@ const char* ToString(VulkanNativeRuntimeBuilderStatus status) noexcept
   return "unknown";
 }
 
+const char* ToString(VulkanOutputTransformResolveStatus status) noexcept
+{
+  switch (status)
+  {
+    case VulkanOutputTransformResolveStatus::VALID: return "VALID";
+    case VulkanOutputTransformResolveStatus::INVALID_COMPOSITION_TARGET:
+      return "INVALID_COMPOSITION_TARGET";
+    case VulkanOutputTransformResolveStatus::INVALID_OUTPUT_CONTRACT:
+      return "INVALID_OUTPUT_CONTRACT";
+    case VulkanOutputTransformResolveStatus::INVALID_GENERATIONS: return "INVALID_GENERATIONS";
+    case VulkanOutputTransformResolveStatus::EXECUTION_MISMATCH: return "EXECUTION_MISMATCH";
+    case VulkanOutputTransformResolveStatus::EXTENT_MISMATCH: return "EXTENT_MISMATCH";
+    case VulkanOutputTransformResolveStatus::WORKING_MODE_MISMATCH:
+      return "WORKING_MODE_MISMATCH";
+    case VulkanOutputTransformResolveStatus::REFERENCE_WHITE_UNQUALIFIED:
+      return "REFERENCE_WHITE_UNQUALIFIED";
+    case VulkanOutputTransformResolveStatus::UNSUPPORTED_OUTPUT_ENCODING:
+      return "UNSUPPORTED_OUTPUT_ENCODING";
+    case VulkanOutputTransformResolveStatus::UNSUPPORTED_TARGET_FORMAT:
+      return "UNSUPPORTED_TARGET_FORMAT";
+  }
+  return "UNKNOWN";
+}
+
 std::optional<VulkanNativeRuntimeAdmissionFacts> BuildNativeCoreAdmissionFacts(
     const WaylandNativeSurfaceSnapshot& snapshot,
     uint64_t guiTargetGeneration,
@@ -216,8 +240,8 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
     const auto transform = ResolveVulkanOutputTransformContract(transformInput, contracts);
     if (!transform.IsValid())
     {
-      CLog::Log(LOGERROR, "WAYLAND-VULKAN output transform contract failed: {}",
-                static_cast<int>(transform.status));
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN output transform contract failed: {} ({})",
+                ToString(transform.status), static_cast<int>(transform.status));
       return false;
     }
     const auto presentationGeneration = presentation.preparing

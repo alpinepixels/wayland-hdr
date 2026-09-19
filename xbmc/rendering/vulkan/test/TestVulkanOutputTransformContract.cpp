@@ -59,6 +59,40 @@ VideoOutputContractBuildResult Output(OutputSurfaceEncoding encoding)
   result.generations = {1, 2, 3, 4, 5, 6, 7, 19, 8, 9};
   return result;
 }
+
+VideoOutputContractBuildResult NativeSdrOutputFromBuilder()
+{
+  VideoOutputPolicyContract policy;
+  policy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = VideoOutputMode::SDR;
+  policy.rendererGeneration = 1;
+  policy.displayGeneration = 2;
+  policy.settingsGeneration = 3;
+
+  VideoOutputAdapterPreparation preparation;
+  preparation.surface = {4, OutputSurfaceEncoding::SDR, 8, OutputColorRange::FULL,
+                         OutputPreparationSupport::UNSUPPORTED};
+  preparation.metadata = {5,
+                          OutputSurfaceEncoding::SDR,
+                          OutputColorPrimaries::BT709,
+                          OutputColorTransfer::SDR,
+                          OutputColorRange::FULL,
+                          OutputPreparationSupport::UNSUPPORTED,
+                          OutputPreparationSupport::UNSUPPORTED,
+                          0,
+                          OutputMetadataPreparationKind::NATIVE_SDR};
+  preparation.target = {6,
+                        19,
+                        OutputEncoding::SDR_BT709,
+                        OutputColorRange::FULL,
+                        1920,
+                        1080,
+                        VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER,
+                        OutputPreparationSupport::UNSUPPORTED};
+  preparation.gui = {7, GuiCompositeEncoding::SDR_DIRECT, 203.0F, OutputColorRange::FULL,
+                     OutputPreparationSupport::UNSUPPORTED, 0};
+  return BuildVideoOutputContracts(policy, preparation);
+}
 } // namespace
 
 TEST(VulkanOutputTransformContractTest, SdrPqAndHlgMappingsAreExplicit)
@@ -149,6 +183,46 @@ TEST(VulkanOutputTransformContractTest, RejectsGenerationAndExecutionMismatch)
   EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), output)
                 .status,
             VulkanOutputTransformResolveStatus::EXECUTION_MISMATCH);
+}
+
+TEST(VulkanOutputTransformContractTest, AcceptsNativeSdrWithoutPreparedResources)
+{
+  const auto output = NativeSdrOutputFromBuilder();
+  ASSERT_TRUE(output.IsValid());
+  EXPECT_EQ(output.generations.metadataPreparedResourceGeneration, 0U);
+  EXPECT_EQ(output.generations.guiPreparedResourceGeneration, 0U);
+
+  const auto result = ResolveVulkanOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), output);
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_TRUE(result.contract->IsValid());
+  EXPECT_EQ(result.contract->generations.metadataPreparedResourceGeneration, 0U);
+  EXPECT_EQ(result.contract->generations.guiPreparedResourceGeneration, 0U);
+}
+
+TEST(VulkanOutputTransformContractTest, RejectsEachMissingMandatoryGeneration)
+{
+  using GenerationMember = uint64_t VideoOutputContractGenerations::*;
+  constexpr GenerationMember mandatory[] = {
+      &VideoOutputContractGenerations::policyRendererGeneration,
+      &VideoOutputContractGenerations::policyDisplayGeneration,
+      &VideoOutputContractGenerations::policySettingsGeneration,
+      &VideoOutputContractGenerations::surfaceAdapterGeneration,
+      &VideoOutputContractGenerations::metadataAdapterGeneration,
+      &VideoOutputContractGenerations::renderTargetAdapterGeneration,
+      &VideoOutputContractGenerations::executionContextGeneration,
+      &VideoOutputContractGenerations::guiAdapterGeneration,
+  };
+
+  for (const auto member : mandatory)
+  {
+    auto output = Output(OutputSurfaceEncoding::SDR);
+    output.generations.*member = 0;
+    EXPECT_EQ(ResolveVulkanOutputTransformContract(
+                  Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), output)
+                  .status,
+              VulkanOutputTransformResolveStatus::INVALID_GENERATIONS);
+  }
 }
 
 TEST(VulkanOutputTransformContractTest, RejectsNativeDolbyVisionAndEightBitTarget)

@@ -16,10 +16,8 @@ bool ValidGenerations(const VideoOutputContractGenerations& generations) noexcep
   return generations.policyRendererGeneration != 0 && generations.policyDisplayGeneration != 0 &&
          generations.policySettingsGeneration != 0 && generations.surfaceAdapterGeneration != 0 &&
          generations.metadataAdapterGeneration != 0 &&
-         generations.metadataPreparedResourceGeneration != 0 &&
          generations.renderTargetAdapterGeneration != 0 &&
-         generations.executionContextGeneration != 0 && generations.guiAdapterGeneration != 0 &&
-         generations.guiPreparedResourceGeneration != 0;
+         generations.executionContextGeneration != 0 && generations.guiAdapterGeneration != 0;
 }
 
 bool CoherentOutput(const VideoOutputContracts& contracts) noexcept
