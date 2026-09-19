@@ -3,6 +3,7 @@
 #include "VulkanCompositionFrameExecutor.h"
 #include "VulkanCompositionPipeline.h"
 #include "VulkanRuntimeFoundation.h"
+#include "VulkanRuntimeGuiGraph.h"
 
 #include <memory>
 #include <utility>
@@ -14,6 +15,7 @@ enum class VulkanRuntimeCompositionGraphStatus { SUCCESS, INVALID_INPUT, PIPELIN
 struct VulkanRuntimeCompositionGraphInput
 {
   VulkanRuntimeFoundation& foundation;
+  VulkanRuntimeGuiGraph* gui{};
   VkExtent2D extent{};
   uint64_t poolGeneration{};
   VulkanGraphicsPipelineNativeApi pipelineApi{};
@@ -40,13 +42,13 @@ public:
 private:
   VulkanRuntimeCompositionGraph(VulkanRuntimeFoundation& foundation,
                                 std::unique_ptr<VulkanCompositionTargetPool> targets,
-                                std::unique_ptr<VulkanGuiTargetPool> guiPool,
+                                VulkanGuiTargetPool& guiPool,
                                 std::unique_ptr<VulkanGraphicsPipeline> pipeline,
                                 VulkanCompositionNativeApi compositionApi,
                                 GraphicsExecutionContextIdentity identity) noexcept
     : m_foundation(&foundation),
       m_targets(std::move(targets)),
-      m_guiPool(std::move(guiPool)),
+      m_guiPool(&guiPool),
       m_pipeline(std::move(pipeline)),
       m_identity(identity)
   {
@@ -56,7 +58,7 @@ private:
   }
   VulkanRuntimeFoundation* m_foundation{};
   std::unique_ptr<VulkanCompositionTargetPool> m_targets;
-  std::unique_ptr<VulkanGuiTargetPool> m_guiPool;
+  VulkanGuiTargetPool* m_guiPool{};
   std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
   VulkanCompletedVideoTargetPublication m_publication;
   std::unique_ptr<VulkanCompositionFrameExecutor> m_executor;

@@ -7,7 +7,7 @@ namespace KODI::RENDERING::VULKAN
 std::pair<VulkanRuntimeCompositionGraphStatus, std::unique_ptr<VulkanRuntimeCompositionGraph>>
 VulkanRuntimeCompositionGraph::Create(const VulkanRuntimeCompositionGraphInput& input)
 {
-  if (input.extent.width == 0 || input.extent.height == 0 || input.poolGeneration == 0 ||
+  if (!input.gui || input.extent.width == 0 || input.extent.height == 0 || input.poolGeneration == 0 ||
       input.foundation.Device().Get() == VK_NULL_HANDLE)
     return {VulkanRuntimeCompositionGraphStatus::INVALID_INPUT, nullptr};
   auto pipeline = CreateVulkanCompositionPipeline(input.foundation.Device(), input.pipelineApi);
@@ -26,12 +26,9 @@ VulkanRuntimeCompositionGraph::Create(const VulkanRuntimeCompositionGraphInput& 
   auto targetPool = std::make_unique<VulkanCompositionTargetPool>(
       std::move(targets), input.foundation.Completion(), input.foundation.Device().ExecutionContext(),
       input.extent, VulkanCompositionWorkingMode::SDR_LINEAR_BT709, input.poolGeneration);
-  auto guiPool = std::make_unique<VulkanGuiTargetPool>(
-      std::vector<std::unique_ptr<VulkanOffscreenTarget>>{}, input.foundation.Completion(),
-      input.foundation.Device().ExecutionContext(), input.extent, input.poolGeneration);
   return {VulkanRuntimeCompositionGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimeCompositionGraph>(new VulkanRuntimeCompositionGraph(
-              input.foundation, std::move(targetPool), std::move(guiPool),
+              input.foundation, std::move(targetPool), input.gui->Targets(),
               std::move(pipeline.pipeline), input.compositionApi,
               input.foundation.Device().ExecutionContext()))};
 }
