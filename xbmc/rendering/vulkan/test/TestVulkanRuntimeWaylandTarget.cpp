@@ -15,3 +15,16 @@ TEST(TestVulkanRuntimeWaylandTarget, RejectsMissingWaylandHandles)
   EXPECT_EQ(status, VulkanRuntimeWaylandTargetStatus::INVALID_INPUT);
   EXPECT_EQ(target, nullptr);
 }
+
+TEST(TestVulkanRuntimeWaylandTarget, PreservesDistinctStatusNames)
+{
+  EXPECT_STREQ(VulkanRuntimeWaylandTargetStatusToString(
+                   VulkanRuntimeWaylandTargetStatus::INVALID_INPUT),
+               "invalid_input");
+  EXPECT_STREQ(VulkanRuntimeWaylandTargetStatusToString(
+                   VulkanRuntimeWaylandTargetStatus::SURFACE_FAILED),
+               "surface_failed");
+  EXPECT_STREQ(VulkanRuntimeWaylandTargetStatusToString(
+                   VulkanRuntimeWaylandTargetStatus::SURFACE_FACTS_FAILED),
+               "surface_facts_failed");
+}

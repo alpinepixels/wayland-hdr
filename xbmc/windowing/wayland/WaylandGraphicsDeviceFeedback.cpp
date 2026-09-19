@@ -43,6 +43,15 @@ dev_t DecodeDevice(const std::vector<uint8_t>& bytes)
 }
 } // namespace
 
+std::string FormatGraphicsPhysicalDeviceIdentity(
+    KODI::RENDERING::GraphicsPhysicalDeviceIdentity identity)
+{
+  if (!identity.IsValid())
+    return "unknown";
+  return std::to_string((identity.value >> 32U) - 1U) + ":" +
+         std::to_string((identity.value & 0xffffffffU) - 1U);
+}
+
 std::optional<KODI::RENDERING::GraphicsPhysicalDeviceIdentity> NormalizeDrmDeviceIdentity(
     dev_t compositorDevice, const DrmRenderNodeResolver& resolveRenderNode)
 {
@@ -82,6 +91,7 @@ bool CWaylandGraphicsDeviceFeedback::Start(wayland::surface_t& surface)
   if (!m_dmabuf || m_dmabuf.get_version() < 4)
     return false;
   m_protocolVersion = m_dmabuf.get_version();
+  Stop();
   m_feedback = m_dmabuf.get_surface_feedback(surface);
   if (!m_feedback)
     return false;
@@ -110,6 +120,14 @@ bool CWaylandGraphicsDeviceFeedback::Start(wayland::surface_t& surface)
   return true;
 }
 
+void CWaylandGraphicsDeviceFeedback::Stop() noexcept
+{
+  m_feedback = wayland::zwp_linux_dmabuf_feedback_v1_t{};
+  m_mainDevice.reset();
+  m_currentTranche.reset();
+  m_tranches.clear();
+}
+
 void CWaylandGraphicsDeviceFeedback::Complete()
 {
   const auto [candidate, source] =
@@ -118,10 +136,9 @@ void CWaylandGraphicsDeviceFeedback::Complete()
   auto identity = candidate ? NormalizeDrmDeviceIdentity(*candidate) : std::nullopt;
   Publish(identity, source);
   CLog::Log(identity ? LOGINFO : LOGWARNING,
-            "WAYLAND graphics-device feedback: protocol=v{} source={} identity={}:{} generation={}",
+            "WAYLAND graphics-device feedback: protocol=v{} source={} identity={} generation={}",
             m_protocolVersion, source,
-            identity ? std::to_string(identity->value >> 32U) : "unknown",
-            identity ? std::to_string(identity->value & 0xffffffffU) : "unknown", m_generation);
+            identity ? FormatGraphicsPhysicalDeviceIdentity(*identity) : "unknown", m_generation);
   m_mainDevice.reset();
   m_tranches.clear();
 }

@@ -6,7 +6,9 @@ namespace
 {
 VulkanNativeRuntimeBuilderResult Failure(VulkanNativeRuntimeBuilderStatus status)
 {
-  return {status, nullptr};
+  VulkanNativeRuntimeBuilderResult result;
+  result.status = status;
+  return result;
 }
 
 bool ValidAdmissionFacts(const VulkanNativeRuntimeAdmissionFacts& facts) noexcept
@@ -49,7 +51,11 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
   auto waylandResult = VulkanRuntimeWaylandTarget::CreateCore(waylandInput);
   if (waylandResult.first != VulkanRuntimeWaylandTargetStatus::SUCCESS ||
       !waylandResult.second)
-    return Failure(VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED);
+  {
+    auto result = Failure(VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED);
+    result.waylandTargetStatus = waylandResult.first;
+    return result;
+  }
   auto wayland = std::move(waylandResult.second);
 
   VulkanRuntimeGuiGraphInput guiInput{
@@ -102,7 +108,11 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
   auto waylandResult = VulkanRuntimeWaylandTarget::Create(waylandInput);
   if (waylandResult.first != VulkanRuntimeWaylandTargetStatus::SUCCESS ||
       !waylandResult.second)
-    return Failure(VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED);
+  {
+    auto result = Failure(VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED);
+    result.waylandTargetStatus = waylandResult.first;
+    return result;
+  }
   auto wayland = std::move(waylandResult.second);
 
   VulkanRuntimeGuiGraphInput guiInput{

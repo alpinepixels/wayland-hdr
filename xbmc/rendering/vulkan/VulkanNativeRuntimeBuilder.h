@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanRuntimeBundle.h"
+#include "VulkanRuntimeWaylandTarget.h"
 
 #include <cstdint>
 
@@ -70,6 +71,8 @@ struct VulkanNativeRuntimeBuilderResult
   VulkanNativeRuntimeBuilderStatus status{
       VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS};
   std::unique_ptr<VulkanRuntimeBundle> bundle;
+  VulkanRuntimeWaylandTargetStatus waylandTargetStatus{
+      VulkanRuntimeWaylandTargetStatus::INVALID_INPUT};
 
   [[nodiscard]] bool Succeeded() const noexcept
   {

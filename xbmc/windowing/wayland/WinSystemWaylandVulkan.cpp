@@ -1,6 +1,7 @@
 #include "WinSystemWaylandVulkan.h"
 
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#include "WaylandGraphicsDeviceFeedback.h"
 #include "utils/log.h"
 #include "windowing/WindowSystemFactory.h"
 
@@ -92,9 +93,8 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
     CLog::Log(LOGINFO, "WAYLAND-VULKAN core admission begin");
     if (snapshot->graphicsDeviceIdentity)
     {
-      const auto encoded = snapshot->graphicsDeviceIdentity->value;
-      CLog::Log(LOGINFO, "WAYLAND-VULKAN expected physical identity: {}:{} generation={}",
-                (encoded >> 32U) - 1U, (encoded & 0xffffffffU) - 1U,
+      CLog::Log(LOGINFO, "WAYLAND-VULKAN expected physical identity: {} generation={}",
+                FormatGraphicsPhysicalDeviceIdentity(*snapshot->graphicsDeviceIdentity),
                 snapshot->graphicsDeviceGeneration);
     }
     else
@@ -144,7 +144,11 @@ bool CWinSystemWaylandVulkan::AdmitNativeRuntime(
   auto result = VulkanNativeRuntimeBuilder::Create(facts);
   if (!result.Succeeded() || !result.bundle)
   {
-    CLog::Log(LOGERROR, "WAYLAND-VULKAN full admission failed: {}", ToString(result.status));
+    if (result.status == VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED)
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN wayland target failed: {}",
+                VulkanRuntimeWaylandTargetStatusToString(result.waylandTargetStatus));
+    else
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN full admission failed: {}", ToString(result.status));
     return false;
   }
 
@@ -164,7 +168,11 @@ bool CWinSystemWaylandVulkan::AdmitNativeCore(
   auto result = VulkanNativeRuntimeBuilder::CreateCore(facts);
   if (!result.Succeeded() || !result.bundle)
   {
-    CLog::Log(LOGERROR, "WAYLAND-VULKAN core admission failed: {}", ToString(result.status));
+    if (result.status == VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED)
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN wayland target failed: {}",
+                VulkanRuntimeWaylandTargetStatusToString(result.waylandTargetStatus));
+    else
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN core admission failed: {}", ToString(result.status));
     return false;
   }
   auto runtime = std::move(result.bundle);

@@ -23,6 +23,9 @@ enum class VulkanRuntimeWaylandTargetStatus
   TARGET_FAILED,
 };
 
+[[nodiscard]] const char* VulkanRuntimeWaylandTargetStatusToString(
+    VulkanRuntimeWaylandTargetStatus status) noexcept;
+
 struct VulkanRuntimeWaylandTargetInput
 {
   VulkanRuntimeFoundation& foundation;

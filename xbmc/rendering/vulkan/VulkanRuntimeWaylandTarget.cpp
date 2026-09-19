@@ -4,6 +4,23 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+const char* VulkanRuntimeWaylandTargetStatusToString(
+    VulkanRuntimeWaylandTargetStatus status) noexcept
+{
+  switch (status)
+  {
+    case VulkanRuntimeWaylandTargetStatus::SUCCESS: return "success";
+    case VulkanRuntimeWaylandTargetStatus::INVALID_INPUT: return "invalid_input";
+    case VulkanRuntimeWaylandTargetStatus::SURFACE_FAILED: return "surface_failed";
+    case VulkanRuntimeWaylandTargetStatus::SURFACE_FACTS_FAILED: return "surface_facts_failed";
+    case VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED:
+      return "output_realization_failed";
+    case VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED: return "swapchain_failed";
+    case VulkanRuntimeWaylandTargetStatus::TARGET_FAILED: return "target_failed";
+  }
+  return "unknown";
+}
+
 namespace
 {
 bool QuerySurfaceFacts(VkPhysicalDevice physicalDevice,

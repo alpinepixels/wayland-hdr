@@ -256,6 +256,8 @@ bool CWinSystemWayland::DestroyWindowSystem()
 
   if (m_registry)
   {
+    if (m_graphicsDeviceFeedback)
+      m_graphicsDeviceFeedback->Stop();
     m_registry->UnbindSingletons();
   }
   m_registry.reset();
@@ -538,6 +540,9 @@ void CWinSystemWayland::CompleteWaylandWindowDestruction()
   // owner-thread physical completion, including derived current-context GUI
   // retirement.
   CWinEventsWayland::SetDisplay(nullptr);
+
+  if (m_graphicsDeviceFeedback)
+    m_graphicsDeviceFeedback->Stop();
 
   m_shellSurface.reset();
   // waylandpp automatically calls wl_surface_destroy when the last reference is removed

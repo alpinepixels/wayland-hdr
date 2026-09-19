@@ -19,6 +19,9 @@ namespace KODI::WINDOWING::WAYLAND
 
 using DrmRenderNodeResolver = std::function<std::optional<dev_t>(dev_t)>;
 
+[[nodiscard]] std::string FormatGraphicsPhysicalDeviceIdentity(
+    KODI::RENDERING::GraphicsPhysicalDeviceIdentity identity);
+
 struct WaylandGraphicsDeviceTranche
 {
   std::optional<dev_t> device;
@@ -46,6 +49,7 @@ public:
   ~CWaylandGraphicsDeviceFeedback() noexcept = default;
 
   [[nodiscard]] bool Start(wayland::surface_t& surface);
+  void Stop() noexcept;
   [[nodiscard]] wayland::zwp_linux_dmabuf_v1_t& Protocol() noexcept { return m_dmabuf; }
   [[nodiscard]] std::optional<KODI::RENDERING::GraphicsPhysicalDeviceIdentity> Identity() const noexcept
   {

@@ -36,6 +36,13 @@ TEST(WaylandGraphicsDeviceFeedbackTest, NormalizesPrimaryAndRenderEvidenceToSame
   EXPECT_EQ(*primary, GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128));
 }
 
+TEST(WaylandGraphicsDeviceFeedbackTest, FormatsCanonicalIdentityAsDrmNumbers)
+{
+  EXPECT_EQ(FormatGraphicsPhysicalDeviceIdentity(
+                GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128)),
+            "226:128");
+}
+
 TEST(WaylandGraphicsDeviceFeedbackTest, RejectsUnusableEvidence)
 {
   EXPECT_FALSE(NormalizeDrmDeviceIdentity(0, Resolver()).has_value());
@@ -68,4 +75,12 @@ TEST(WaylandGraphicsDeviceFeedbackTest, V6WithoutSamplingTrancheIsUnavailable)
   const auto [device, source] = SelectPreferredDrmDevice(6, PrimaryB, tranches);
   EXPECT_FALSE(device.has_value());
   EXPECT_STREQ(source, "unavailable");
+}
+
+TEST(WaylandGraphicsDeviceFeedbackTest, RetirementIsIdempotentBeforeInitialization)
+{
+  CWaylandGraphicsDeviceFeedback feedback;
+  feedback.Stop();
+  feedback.Stop();
+  EXPECT_FALSE(feedback.Identity().has_value());
 }
