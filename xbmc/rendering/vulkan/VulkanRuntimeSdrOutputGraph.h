@@ -1,0 +1,60 @@
+#pragma once
+
+#include "VulkanRuntimeCompositionGraph.h"
+#include "VulkanSdrOutputExecutor.h"
+#include "VulkanWaylandOutputRealization.h"
+
+namespace KODI::RENDERING::VULKAN
+{
+enum class VulkanRuntimeSdrOutputGraphStatus { SUCCESS, INVALID_INPUT, PIPELINE_FAILED, TARGET_FAILED };
+struct VulkanRuntimeSdrOutputGraphInput
+{
+  VulkanRuntimeFoundation& foundation;
+  VulkanRuntimeCompositionGraph& composition;
+  VulkanWaylandOutputRealization realization;
+  VkExtent2D extent{};
+  uint64_t poolGeneration{};
+  VulkanGraphicsPipelineNativeApi pipelineApi{};
+  VulkanOwnedImageNativeApi imageApi{};
+  VulkanOffscreenNativeApi offscreenApi{};
+};
+class VulkanRuntimeSdrOutputGraph final
+{
+public:
+  VulkanRuntimeSdrOutputGraph(const VulkanRuntimeSdrOutputGraph&) = delete;
+  VulkanRuntimeSdrOutputGraph& operator=(const VulkanRuntimeSdrOutputGraph&) = delete;
+  ~VulkanRuntimeSdrOutputGraph() = default;
+  [[nodiscard]] static std::pair<VulkanRuntimeSdrOutputGraphStatus,
+                                 std::unique_ptr<VulkanRuntimeSdrOutputGraph>>
+  Create(const VulkanRuntimeSdrOutputGraphInput& input);
+  [[nodiscard]] VulkanSdrOutputExecutor& Executor() noexcept { return *m_executor; }
+  [[nodiscard]] VulkanOutputTargetPool& Targets() noexcept { return *m_targets; }
+  [[nodiscard]] VulkanCompletedSdrOutputPublication& Publication() noexcept { return m_publication; }
+  [[nodiscard]] const VulkanWaylandOutputRealization& Realization() const noexcept { return m_realization; }
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
+private:
+  VulkanRuntimeSdrOutputGraph(VulkanRuntimeFoundation& foundation,
+                              VulkanRuntimeCompositionGraph& composition,
+                              std::unique_ptr<VulkanOutputTargetPool> targets,
+                              std::unique_ptr<VulkanGraphicsPipeline> pipeline,
+                              VulkanWaylandOutputRealization realization,
+                              VulkanSdrOutputNativeApi api,
+                              GraphicsExecutionContextIdentity identity) noexcept
+    : m_foundation(&foundation), m_composition(&composition), m_targets(std::move(targets)),
+      m_pipeline(std::move(pipeline)), m_realization(std::move(realization)), m_identity(identity)
+  {
+    m_executor = std::make_unique<VulkanSdrOutputExecutor>(
+        composition.Targets(), *m_targets, foundation.Commands(), foundation.Completion(),
+        *m_pipeline, identity, api);
+  }
+  VulkanRuntimeFoundation* m_foundation{};
+  VulkanRuntimeCompositionGraph* m_composition{};
+  std::unique_ptr<VulkanOutputTargetPool> m_targets;
+  std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
+  VulkanSdrOutputNativeApi m_api;
+  VulkanWaylandOutputRealization m_realization;
+  VulkanCompletedSdrOutputPublication m_publication;
+  std::unique_ptr<VulkanSdrOutputExecutor> m_executor;
+  GraphicsExecutionContextIdentity m_identity;
+};
+} // namespace KODI::RENDERING::VULKAN
