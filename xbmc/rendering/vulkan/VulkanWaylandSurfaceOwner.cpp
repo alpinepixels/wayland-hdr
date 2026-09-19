@@ -56,7 +56,7 @@ VulkanWaylandSurfaceStatus VulkanWaylandSurfaceOwner::Create(
         request.geometry.IsValid()) &&
        (!request.surfaceIdentity.IsValid() || !request.drawableGeneration.IsValid() ||
         !request.geometry.IsValid() || !request.geometry.generation ||
-        request.geometry.generation->value != request.surfaceGeneration ||
+        request.surfaceIdentity.generation != request.surfaceGeneration ||
         request.geometry.drawableGeneration != request.drawableGeneration)) ||
       api.createSurface == nullptr ||
       api.destroySurface == nullptr)

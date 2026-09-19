@@ -73,13 +73,55 @@ TEST(TestVulkanWaylandSurfaceOwner, InvalidRequestDoesNotCallNativeApi)
   EXPECT_EQ(createCalls, 0);
 }
 
+TEST(TestVulkanWaylandSurfaceOwner, AcceptsIndependentGeometryRevision)
+{
+  createCalls = 0;
+  VulkanWaylandSurfaceOwner owner;
+  VulkanWaylandSurfaceRequest request{Instance, reinterpret_cast<wl_display*>(0x21),
+                                      reinterpret_cast<wl_surface*>(0x22), 3, Identity,
+                                      PresentationSurfaceIdentity{3},
+                                      PresentationDrawableGeneration{4}, ValidGeometry()};
+  ASSERT_EQ(owner.Create(request, {CreateSurface, DestroySurface}),
+            VulkanWaylandSurfaceStatus::SUCCESS);
+  EXPECT_EQ(createCalls, 1);
+}
+
+TEST(TestVulkanWaylandSurfaceOwner, RejectsMismatchedSurfaceIdentityGeneration)
+{
+  createCalls = 0;
+  VulkanWaylandSurfaceOwner owner;
+  auto geometry = ValidGeometry();
+  VulkanWaylandSurfaceRequest request{Instance, reinterpret_cast<wl_display*>(0x21),
+                                      reinterpret_cast<wl_surface*>(0x22), 3, Identity,
+                                      PresentationSurfaceIdentity{9},
+                                      PresentationDrawableGeneration{4}, geometry};
+  EXPECT_EQ(owner.Create(request, {CreateSurface, DestroySurface}),
+            VulkanWaylandSurfaceStatus::INVALID_REQUEST);
+  EXPECT_EQ(createCalls, 0);
+}
+
+TEST(TestVulkanWaylandSurfaceOwner, RejectsMismatchedDrawableGeneration)
+{
+  createCalls = 0;
+  VulkanWaylandSurfaceOwner owner;
+  auto geometry = ValidGeometry();
+  geometry.drawableGeneration = PresentationDrawableGeneration{8};
+  VulkanWaylandSurfaceRequest request{Instance, reinterpret_cast<wl_display*>(0x21),
+                                      reinterpret_cast<wl_surface*>(0x22), 3, Identity,
+                                      PresentationSurfaceIdentity{3},
+                                      PresentationDrawableGeneration{4}, geometry};
+  EXPECT_EQ(owner.Create(request, {CreateSurface, DestroySurface}),
+            VulkanWaylandSurfaceStatus::INVALID_REQUEST);
+  EXPECT_EQ(createCalls, 0);
+}
+
 TEST(TestVulkanWaylandSurfaceOwner, MoveTransfersSurfaceScopedLifetime)
 {
   createCalls = 0;
   destroyCalls = 0;
   VulkanWaylandSurfaceOwner owner;
   VulkanWaylandSurfaceRequest request{Instance, reinterpret_cast<wl_display*>(0x21),
-                                      reinterpret_cast<wl_surface*>(0x22), 17, Identity,
+                                      reinterpret_cast<wl_surface*>(0x22), 3, Identity,
                                       PresentationSurfaceIdentity{3},
                                       PresentationDrawableGeneration{4}, ValidGeometry()};
   ASSERT_EQ(owner.Create(request, {CreateSurface, DestroySurface}),
@@ -104,7 +146,7 @@ TEST(TestVulkanWaylandSurfaceOwner, NewOwnerAfterRetirementCreatesNewSurface)
   createCalls = 0;
   destroyCalls = 0;
   VulkanWaylandSurfaceRequest request{Instance, reinterpret_cast<wl_display*>(0x21),
-                                      reinterpret_cast<wl_surface*>(0x22), 17, Identity,
+                                      reinterpret_cast<wl_surface*>(0x22), 3, Identity,
                                       PresentationSurfaceIdentity{3},
                                       PresentationDrawableGeneration{4}, ValidGeometry()};
   {
