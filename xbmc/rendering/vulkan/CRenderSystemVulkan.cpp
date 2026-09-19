@@ -131,7 +131,11 @@ void CRenderSystemVulkan::PresentRender(bool rendered, bool videoLayer)
   if (m_guiBridge)
     (void)m_guiBridge->Poll();
   if (m_bundle && m_bRenderCreated)
+  {
     m_bundle->Present(rendered, videoLayer);
+    if (auto* coordinator = m_bundle->FrameCoordinator())
+      (void)coordinator->Reconcile();
+  }
 }
 
 void CRenderSystemVulkan::InvalidateColorBuffer()
