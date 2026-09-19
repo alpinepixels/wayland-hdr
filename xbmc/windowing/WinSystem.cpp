@@ -50,7 +50,9 @@ RESOLUTION_WHR::RESOLUTION_WHR(int newWidth,
 {
 }
 
-CWinSystemBase::CWinSystemBase() : m_gfxContext(std::make_unique<CGraphicContext>())
+CWinSystemBase::CWinSystemBase()
+  : m_gfxContext(std::make_unique<CGraphicContext>()),
+    m_presentationTargetAuthority(std::make_unique<KODI::VIDEO::PresentationTargetAuthority>())
 {
 }
 

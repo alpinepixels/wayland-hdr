@@ -843,7 +843,8 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
     m_pDemuxer(nullptr),
     m_pSubtitleDemuxer(nullptr),
     m_pCCDemuxer(nullptr),
-    m_renderManager(m_clock, this)
+    m_renderManager(m_clock, this,
+                    CServiceBroker::GetWinSystem()->GetPresentationTargetAuthority())
 {
   m_players_created = false;
 

@@ -2533,18 +2533,18 @@ public:
   PresentationTargetSnapshot(const CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
-    return manager.m_presentationTargetCoordinator.Snapshot();
+    return manager.m_presentationTargetAuthority.Snapshot();
   }
 
   static KODI::VIDEO::PresentationTargetGeneration RetireTarget(
       CRenderManager& manager, const KODI::VIDEO::PresentationTargetIdentity& identity)
   {
     std::unique_lock lock(manager.m_presentlock);
-    const auto generation = manager.m_presentationTargetCoordinator.BeginPreparing(identity);
+    const auto generation = manager.m_presentationTargetAuthority.BeginPreparing(identity);
     EXPECT_TRUE(generation);
-    EXPECT_EQ(manager.m_presentationTargetCoordinator.Activate(*generation),
+    EXPECT_EQ(manager.m_presentationTargetAuthority.Activate(*generation),
               KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED);
-    EXPECT_EQ(manager.m_presentationTargetCoordinator.BeginRetirement(*generation),
+    EXPECT_EQ(manager.m_presentationTargetAuthority.BeginRetirement(*generation),
               KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED);
     return *generation;
   }
@@ -2553,9 +2553,9 @@ public:
       CRenderManager& manager, const KODI::VIDEO::PresentationTargetIdentity& identity)
   {
     std::unique_lock lock(manager.m_presentlock);
-    const auto generation = manager.m_presentationTargetCoordinator.BeginPreparing(identity);
+    const auto generation = manager.m_presentationTargetAuthority.BeginPreparing(identity);
     EXPECT_TRUE(generation);
-    EXPECT_EQ(manager.m_presentationTargetCoordinator.Activate(*generation),
+    EXPECT_EQ(manager.m_presentationTargetAuthority.Activate(*generation),
               KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED);
     return *generation;
   }

@@ -36,6 +36,7 @@ set(SOURCES AudioSinkAE.cpp
             PresentationTargetFormatAlphaRequirements.cpp
             PresentationTargetIdentity.cpp
             PresentationTargetCoordinator.cpp
+            PresentationTargetAuthority.cpp
             PresentationTargetRealization.cpp
             VideoOutputCoordinator.cpp
             VideoOutputPreparationCollector.cpp
@@ -85,6 +86,7 @@ set(HEADERS AudioSinkAE.h
             GuiCompositionReferenceWhite.h
             VideoGuiCompositionContract.h
             VideoPresentationInfo.h
+            PresentationTargetAuthority.h
             VideoScaleRelationship.h
             VideoSourceCodedFormat.h
             VideoSettingsCapabilities.h

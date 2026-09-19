@@ -12,6 +12,7 @@
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoGuiCompositeParticipant.h"
 #include "cores/VideoPlayer/VideoRealizedOutputObservation.h"
+#include "cores/VideoPlayer/PresentationTargetAuthority.h"
 
 #include "HDRStatus.h"
 #include "OSScreenSaver.h"
@@ -110,6 +111,12 @@ public:
 
   // Access render system interface
   virtual CRenderSystemBase *GetRenderSystem() { return nullptr; }
+
+  //! Shared logical presentation-target authority for the application lifetime.
+  KODI::VIDEO::PresentationTargetAuthority& GetPresentationTargetAuthority() noexcept
+  {
+    return *m_presentationTargetAuthority;
+  }
 
   virtual const std::string GetName() { return "platform default"; }
 
@@ -559,5 +566,6 @@ protected:
 
   std::unique_ptr<IWinEvents> m_winEvents;
   std::unique_ptr<CGraphicContext> m_gfxContext;
+  std::unique_ptr<KODI::VIDEO::PresentationTargetAuthority> m_presentationTargetAuthority;
   std::shared_ptr<CDPMSSupport> m_dpms;
 };

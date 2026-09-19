@@ -19,7 +19,7 @@
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
-#include "cores/VideoPlayer/PresentationTargetCoordinator.h"
+#include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/VideoOutputImageDescriptionPreparation.h"
@@ -295,6 +295,9 @@ public:
   };
 
   CRenderManager(CDVDClock& clock, IRenderMsg* player);
+  CRenderManager(CDVDClock& clock,
+                 IRenderMsg* player,
+                 KODI::VIDEO::PresentationTargetAuthority& presentationTargetAuthority);
   virtual ~CRenderManager();
 
   // Functions called from render thread
@@ -1004,7 +1007,6 @@ protected:
       const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command);
 
   KODI::VIDEO::VideoAuthorityDeferredTargetRegistry m_authorityDeferredTargets;
-  KODI::VIDEO::PresentationTargetCoordinator m_presentationTargetCoordinator; // m_presentlock
   bool m_admissionClosurePendingRevocation{false}; // m_presentlock
   KODI::VIDEO::VideoColorPolicySnapshotOwner m_colorPolicySnapshotOwner;
   std::optional<KODI::VIDEO::VideoColorSemanticCandidate> m_lastColorSemanticCandidate;
@@ -1391,6 +1393,7 @@ protected:
   CEvent m_initEvent;
   CDVDClock& m_dvdClock;
   IRenderMsg* m_playerPort;
+  KODI::VIDEO::PresentationTargetAuthority& m_presentationTargetAuthority;
   const uint64_t m_runtimeQualificationSessionId;
 
   CClockSync m_clockSync;

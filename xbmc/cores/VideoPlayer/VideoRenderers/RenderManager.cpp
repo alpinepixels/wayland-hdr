@@ -51,6 +51,12 @@ bool UsesQualifiedPresentationDrawContract(const CBaseRenderer* renderer)
 {
   return dynamic_cast<const CRendererLibplacebo*>(renderer) != nullptr;
 }
+
+KODI::VIDEO::PresentationTargetAuthority& LegacyTestPresentationTargetAuthority()
+{
+  static thread_local KODI::VIDEO::PresentationTargetAuthority authority;
+  return authority;
+}
 } // unnamed namespace
 #include <vector>
 #include <cstdlib>
@@ -449,8 +455,17 @@ std::string CRenderManager::PresentationFrame::ToString() const
 }
 
 CRenderManager::CRenderManager(CDVDClock& clock, IRenderMsg* player)
+  : CRenderManager(clock, player, LegacyTestPresentationTargetAuthority())
+{
+}
+
+CRenderManager::CRenderManager(
+    CDVDClock& clock,
+    IRenderMsg* player,
+    KODI::VIDEO::PresentationTargetAuthority& presentationTargetAuthority)
   : m_dvdClock(clock),
     m_playerPort(player),
+    m_presentationTargetAuthority(presentationTargetAuthority),
     m_runtimeQualificationSessionId([] {
       // Diagnostic sequencing only. Never use for ownership, authorization,
       // generation qualification, retry policy or renderer policy.
@@ -940,7 +955,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
       // The coordinator snapshot is global state. Expose it as the current
       // target only when the frame already carries the exact target-use
       // correlation owned by the presentation authorization.
-      const auto targetSnapshot = m_presentationTargetCoordinator.Snapshot();
+      const auto targetSnapshot = m_presentationTargetAuthority.Snapshot();
       if (current.targetUse && targetSnapshot.active &&
           targetSnapshot.active->generation == current.targetUse->targetGeneration &&
           targetSnapshot.active->identity == current.targetUse->targetIdentity &&
@@ -2081,9 +2096,9 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
       if (m_rendererExecutionGeneration != participant.rendererExecutionGeneration)
         return;
     }
-    const auto before = m_presentationTargetCoordinator.Snapshot();
-    const auto result = m_presentationTargetCoordinator.ReconcileCandidate(candidate);
-    const auto after = m_presentationTargetCoordinator.Snapshot();
+    const auto before = m_presentationTargetAuthority.Snapshot();
+    const auto result = m_presentationTargetAuthority.ReconcileCandidate(candidate);
+    const auto after = m_presentationTargetAuthority.Snapshot();
 
     if (before.preparing && after.terminal &&
         after.terminal->generation == before.preparing->generation &&
@@ -2112,7 +2127,7 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
 
     if (!stopAfterReconcile)
     {
-      const auto snapshot = m_presentationTargetCoordinator.Snapshot();
+      const auto snapshot = m_presentationTargetAuthority.Snapshot();
       if (candidate.identity && snapshot.preparing &&
           snapshot.preparing->identity == *candidate.identity)
       {
@@ -2188,7 +2203,7 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
   std::optional<PresentationTargetInstance> retiredPredecessor;
   {
     std::unique_lock lock(m_presentlock);
-    const auto snapshot = m_presentationTargetCoordinator.Snapshot();
+    const auto snapshot = m_presentationTargetAuthority.Snapshot();
     const auto preparing = snapshot.preparing;
     if (!preparing || preparing->generation != targetToBind->generation ||
         preparing->identity != targetToBind->identity || !candidateStillCurrent ||
@@ -2199,7 +2214,7 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
           preparing->identity == targetToBind->identity)
       {
         cancelledBinding = preparing;
-        static_cast<void>(m_presentationTargetCoordinator.MarkTerminal(preparing->generation));
+        static_cast<void>(m_presentationTargetAuthority.MarkTerminal(preparing->generation));
       }
     }
     else
@@ -2212,8 +2227,8 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
           outputAfter.readiness,
           realizationReadiness};
       const auto activationResult =
-          m_presentationTargetCoordinator.ActivateSuccessor(evidence, expectedActive);
-      const auto afterActivation = m_presentationTargetCoordinator.Snapshot();
+          m_presentationTargetAuthority.ActivateSuccessor(evidence, expectedActive);
+      const auto afterActivation = m_presentationTargetAuthority.Snapshot();
 
       if (activationResult == PresentationTargetCoordinatorResult::ACCEPTED)
       {
@@ -2947,7 +2962,7 @@ bool CRenderManager::Configure()
       bool bindingCorrelated{false};
       {
         std::unique_lock presentationLock(m_presentlock);
-        const auto targetSnapshot = m_presentationTargetCoordinator.Snapshot();
+        const auto targetSnapshot = m_presentationTargetAuthority.Snapshot();
         const auto matches = [&displacedBinding](const auto& target)
         {
           return target && target->generation == displacedBinding->targetGeneration &&
@@ -4071,15 +4086,15 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   std::vector<KODI::VIDEO::PresentationTargetInstance> shutdownTargetRetirements;
   {
     std::unique_lock presentationLock(m_presentlock);
-    const auto snapshot = m_presentationTargetCoordinator.Snapshot();
+    const auto snapshot = m_presentationTargetAuthority.Snapshot();
     if (snapshot.preparing)
     {
       shutdownTargetRetirements.push_back(*snapshot.preparing);
-      static_cast<void>(m_presentationTargetCoordinator.MarkTerminal(
+      static_cast<void>(m_presentationTargetAuthority.MarkTerminal(
           snapshot.preparing->generation));
     }
     if (snapshot.active &&
-        m_presentationTargetCoordinator.BeginRetirement(snapshot.active->generation) ==
+        m_presentationTargetAuthority.BeginRetirement(snapshot.active->generation) ==
             KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED)
     {
       shutdownTargetRetirements.push_back(*snapshot.active);
@@ -7213,7 +7228,7 @@ CRenderManager::AuthorizePresentationTargetUse(const PresentationFrame& frame)
         current->handle != frame.handle)
       return PresentationTargetUseQualification::FRAME_NOT_CURRENT;
     existing = current->targetUse;
-    target = m_presentationTargetCoordinator.Snapshot();
+    target = m_presentationTargetAuthority.Snapshot();
   }
 
   const auto qualification = QualifyPresentationTargetUse(
@@ -7223,7 +7238,7 @@ CRenderManager::AuthorizePresentationTargetUse(const PresentationFrame& frame)
 
   std::unique_lock lock(m_presentlock);
   const auto current = GetSlotPresentation(frame.handle, RenderSlotState::PRESENT_CURRENT);
-  const auto currentTarget = m_presentationTargetCoordinator.Snapshot();
+  const auto currentTarget = m_presentationTargetAuthority.Snapshot();
   if (!current || current->identity.epoch != frame.identity.epoch ||
       current->identity.sequence != frame.identity.sequence ||
       current->identity.timelineGeneration != frame.identity.timelineGeneration ||
@@ -7270,7 +7285,7 @@ bool CRenderManager::ValidatePresentationTargetUse(
     std::unique_lock lock(m_presentlock);
     if (m_current != authorization.handle)
       return false;
-    target = m_presentationTargetCoordinator.Snapshot();
+    target = m_presentationTargetAuthority.Snapshot();
   }
 
   if (!participant.IsParticipating())
@@ -7287,7 +7302,7 @@ bool CRenderManager::ValidatePresentationTargetUse(
   std::unique_lock lock(m_presentlock);
   if (m_current != authorization.handle)
     return false;
-  return QualifyPresentationTargetUse(m_presentationTargetCoordinator.Snapshot(),
+  return QualifyPresentationTargetUse(m_presentationTargetAuthority.Snapshot(),
                                      authorization.targetUse, participant,
                                      authorization.rendererExecutionGeneration) ==
          PresentationTargetUseQualification::AUTHORIZED;
@@ -10468,7 +10483,7 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
   PresentationTargetRetirementEvidence evidence{targetGeneration, targetIdentity};
   {
     std::unique_lock lock(m_presentlock);
-    const auto targetSnapshot = m_presentationTargetCoordinator.Snapshot();
+    const auto targetSnapshot = m_presentationTargetAuthority.Snapshot();
     if (!targetSnapshot.retiring || targetSnapshot.retiring->generation != targetGeneration ||
         targetSnapshot.retiring->identity != targetIdentity)
       return std::nullopt;
@@ -10663,7 +10678,7 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
 
   {
     std::unique_lock lock(m_presentlock);
-    const auto targetSnapshot = m_presentationTargetCoordinator.Snapshot();
+    const auto targetSnapshot = m_presentationTargetAuthority.Snapshot();
     if (!targetSnapshot.retiring || targetSnapshot.retiring->generation != targetGeneration ||
         targetSnapshot.retiring->identity != targetIdentity)
       return std::nullopt;
@@ -10700,7 +10715,7 @@ void CRenderManager::ApplyPresentationTargetRetirementProgress()
   std::optional<PresentationTargetInstance> retiring;
   {
     std::unique_lock lock(m_presentlock);
-    const auto snapshot = m_presentationTargetCoordinator.Snapshot();
+    const auto snapshot = m_presentationTargetAuthority.Snapshot();
     if (!snapshot.retiring)
       return;
     retiring = snapshot.retiring;
@@ -10713,7 +10728,7 @@ void CRenderManager::ApplyPresentationTargetRetirementProgress()
 
   {
     std::unique_lock lock(m_presentlock);
-    const auto snapshot = m_presentationTargetCoordinator.Snapshot();
+    const auto snapshot = m_presentationTargetAuthority.Snapshot();
     if (!snapshot.retiring || snapshot.retiring->generation != retiring->generation ||
         snapshot.retiring->identity != retiring->identity)
       return;
@@ -10722,13 +10737,13 @@ void CRenderManager::ApplyPresentationTargetRetirementProgress()
         PresentationTargetCoordinatorResult::ACCEPTED)
       return;
 
-    const auto current = m_presentationTargetCoordinator.Snapshot();
+    const auto current = m_presentationTargetAuthority.Snapshot();
     if (!current.retiring || current.retiring->generation != retiring->generation ||
         current.retiring->identity != retiring->identity ||
         current.retiring->useAdmission != PresentationTargetUseAdmission::CLOSED)
       return;
 
-    if (m_presentationTargetCoordinator.MarkTerminal(retiring->generation) ==
+    if (m_presentationTargetAuthority.MarkTerminal(retiring->generation) ==
         PresentationTargetCoordinatorResult::ACCEPTED)
     {
       std::erase_if(m_displacedPresentationTargetTerminalities,
