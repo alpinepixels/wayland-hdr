@@ -32,7 +32,7 @@ struct VulkanLibplaceboCompletionProvider::NativeRegistry
 
 VulkanLibplaceboCompletionProvider::VulkanLibplaceboCompletionProvider(
     pl_gpu gpu,
-    std::unique_ptr<KODI::RENDERING::VULKAN::VulkanCompletionAuthority> authority,
+    KODI::RENDERING::VULKAN::VulkanCompletionAuthority& authority,
     GraphicsExecutionContextIdentity context,
     const LibplaceboExecutionDomain& domain,
     uint32_t capacity,

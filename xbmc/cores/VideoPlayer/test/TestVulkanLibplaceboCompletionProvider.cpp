@@ -98,6 +98,7 @@ struct VulkanLibplaceboCompletionProviderTest : testing::Test
 {
   Observation observation;
   std::unique_ptr<VulkanQueueAuthority> queueAuthority;
+  std::unique_ptr<VulkanCompletionAuthority> authority;
 
   void SetUp() override
   {
@@ -118,7 +119,8 @@ struct VulkanLibplaceboCompletionProviderTest : testing::Test
 
   VulkanLibplaceboCompletionProvider MakeProvider(uint32_t capacity = 4)
   {
-    return VulkanLibplaceboCompletionProvider{Gpu,      MakeAuthority(), Context(),
+    authority = MakeAuthority();
+    return VulkanLibplaceboCompletionProvider{Gpu,      *authority, Context(),
                                               Domain(), capacity,        {Flush}};
   }
 };
