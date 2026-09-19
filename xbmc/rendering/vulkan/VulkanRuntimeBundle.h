@@ -1,6 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <utility>
+#include "VulkanRuntimeFoundation.h"
+#include "VulkanRuntimeWaylandTarget.h"
+#include "VulkanRuntimeGuiGraph.h"
+#include "VulkanRuntimeVideoGraph.h"
+#include "VulkanRuntimeCompositionGraph.h"
+#include "VulkanRuntimeSdrOutputGraph.h"
+#include "VulkanRuntimePresentationGraph.h"
 #include <string>
 
 namespace KODI::RENDERING::VULKAN
@@ -32,6 +41,17 @@ struct VulkanRuntimeCapabilities
 class VulkanRuntimeBundle final
 {
 public:
+  enum class NativeCreateStatus { SUCCESS, INVALID_GRAPH, IDENTITY_MISMATCH };
+  struct NativeGraphSet
+  {
+    std::unique_ptr<VulkanRuntimeFoundation> foundation;
+    std::unique_ptr<VulkanRuntimeWaylandTarget> wayland;
+    std::unique_ptr<VulkanRuntimeGuiGraph> gui;
+    std::unique_ptr<VulkanRuntimeVideoGraph> video;
+    std::unique_ptr<VulkanRuntimeCompositionGraph> composition;
+    std::unique_ptr<VulkanRuntimeSdrOutputGraph> output;
+    std::unique_ptr<VulkanRuntimePresentationGraph> presentation;
+  };
   using BeginCallback = bool (*)(void*) noexcept;
   using EndCallback = bool (*)(void*) noexcept;
   using PresentCallback = void (*)(void*, bool, bool) noexcept;
@@ -54,6 +74,9 @@ public:
   VulkanRuntimeBundle& operator=(VulkanRuntimeBundle&&) noexcept = default;
   ~VulkanRuntimeBundle() = default;
 
+  [[nodiscard]] static std::pair<NativeCreateStatus, std::unique_ptr<VulkanRuntimeBundle>>
+  CreateNative(NativeGraphSet graphSet);
+
   [[nodiscard]] VulkanRuntimeState State() const noexcept { return m_state; }
   [[nodiscard]] bool IsReady() const noexcept
   {
@@ -65,6 +88,7 @@ public:
     return m_capabilities;
   }
   [[nodiscard]] uint64_t Generation() const noexcept { return m_generation; }
+  [[nodiscard]] bool HasNativeGraph() const noexcept { return m_nativeReady; }
 
   void SetCallbacks(Callbacks callbacks) noexcept { m_callbacks = callbacks; }
   [[nodiscard]] bool MarkReady(VulkanRuntimeCapabilities capabilities) noexcept;
@@ -81,6 +105,8 @@ private:
   VulkanRuntimeCapabilities m_capabilities;
   Callbacks m_callbacks;
   uint64_t m_generation{1};
+  bool m_nativeReady{};
+  NativeGraphSet m_native;
 };
 
 } // namespace KODI::RENDERING::VULKAN

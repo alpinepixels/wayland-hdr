@@ -1,9 +1,28 @@
 #include "VulkanRuntimeBundle.h"
 
 #include <utility>
+#include <memory>
 
 namespace KODI::RENDERING::VULKAN
 {
+
+std::pair<VulkanRuntimeBundle::NativeCreateStatus, std::unique_ptr<VulkanRuntimeBundle>>
+VulkanRuntimeBundle::CreateNative(NativeGraphSet graphSet)
+{
+  if (!graphSet.foundation || !graphSet.wayland || !graphSet.gui || !graphSet.video ||
+      !graphSet.composition || !graphSet.output || !graphSet.presentation)
+    return {NativeCreateStatus::INVALID_GRAPH, nullptr};
+  const auto identity = graphSet.foundation->Device().ExecutionContext();
+  if (graphSet.gui->ExecutionContext() != identity || graphSet.video->ExecutionContext() != identity ||
+      graphSet.composition->ExecutionContext() != identity || graphSet.output->ExecutionContext() != identity ||
+      graphSet.presentation->ExecutionContext() != identity)
+    return {NativeCreateStatus::IDENTITY_MISMATCH, nullptr};
+  auto bundle = std::unique_ptr<VulkanRuntimeBundle>(new VulkanRuntimeBundle);
+  bundle->m_native = std::move(graphSet);
+  bundle->m_nativeReady = true;
+  bundle->m_state = VulkanRuntimeState::READY;
+  return {NativeCreateStatus::SUCCESS, std::move(bundle)};
+}
 
 VulkanRuntimeBundle::VulkanRuntimeBundle(VulkanRuntimeCapabilities capabilities) noexcept
   : m_capabilities(std::move(capabilities))
