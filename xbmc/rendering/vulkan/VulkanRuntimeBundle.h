@@ -10,6 +10,7 @@
 #include "VulkanRuntimeCompositionGraph.h"
 #include "VulkanRuntimeSdrOutputGraph.h"
 #include "VulkanRuntimePresentationGraph.h"
+#include "VulkanRuntimeFrameCoordinator.h"
 #include <string>
 
 namespace KODI::RENDERING::VULKAN
@@ -88,8 +89,15 @@ public:
     return m_capabilities;
   }
   [[nodiscard]] uint64_t Generation() const noexcept { return m_generation; }
-  [[nodiscard]] bool HasNativeGraph() const noexcept { return m_nativeReady; }
+  [[nodiscard]] bool HasNativeGraph() const noexcept
+  {
+    return m_nativeReady && m_frameCoordinator != nullptr;
+  }
   [[nodiscard]] VulkanRuntimeGuiGraph* GuiGraph() noexcept { return m_native.gui.get(); }
+  [[nodiscard]] VulkanRuntimeFrameCoordinator* FrameCoordinator() noexcept
+  {
+    return m_frameCoordinator.get();
+  }
 
   void SetCallbacks(Callbacks callbacks) noexcept { m_callbacks = callbacks; }
   [[nodiscard]] bool MarkReady(VulkanRuntimeCapabilities capabilities) noexcept;
@@ -108,6 +116,7 @@ private:
   uint64_t m_generation{1};
   bool m_nativeReady{};
   NativeGraphSet m_native;
+  std::unique_ptr<VulkanRuntimeFrameCoordinator> m_frameCoordinator;
 };
 
 } // namespace KODI::RENDERING::VULKAN

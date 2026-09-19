@@ -19,6 +19,9 @@ VulkanRuntimeBundle::CreateNative(NativeGraphSet graphSet)
     return {NativeCreateStatus::IDENTITY_MISMATCH, nullptr};
   auto bundle = std::unique_ptr<VulkanRuntimeBundle>(new VulkanRuntimeBundle);
   bundle->m_native = std::move(graphSet);
+  bundle->m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+      *bundle->m_native.gui, *bundle->m_native.video, *bundle->m_native.composition,
+      *bundle->m_native.output);
   bundle->m_nativeReady = true;
   bundle->m_state = VulkanRuntimeState::READY;
   return {NativeCreateStatus::SUCCESS, std::move(bundle)};
