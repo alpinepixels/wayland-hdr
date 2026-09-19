@@ -1,0 +1,65 @@
+#pragma once
+
+#include "VulkanCompositionFrameExecutor.h"
+#include "VulkanCompositionPipeline.h"
+#include "VulkanRuntimeFoundation.h"
+
+#include <memory>
+#include <utility>
+
+namespace KODI::RENDERING::VULKAN
+{
+enum class VulkanRuntimeCompositionGraphStatus { SUCCESS, INVALID_INPUT, PIPELINE_FAILED, TARGET_FAILED };
+
+struct VulkanRuntimeCompositionGraphInput
+{
+  VulkanRuntimeFoundation& foundation;
+  VkExtent2D extent{};
+  uint64_t poolGeneration{};
+  VulkanGraphicsPipelineNativeApi pipelineApi{};
+  VulkanOwnedImageNativeApi imageApi{};
+  VulkanOffscreenNativeApi offscreenApi{};
+  VulkanCompositionNativeApi compositionApi{};
+};
+
+class VulkanRuntimeCompositionGraph final
+{
+public:
+  VulkanRuntimeCompositionGraph(const VulkanRuntimeCompositionGraph&) = delete;
+  VulkanRuntimeCompositionGraph& operator=(const VulkanRuntimeCompositionGraph&) = delete;
+  ~VulkanRuntimeCompositionGraph() = default;
+
+  [[nodiscard]] static std::pair<VulkanRuntimeCompositionGraphStatus,
+                                 std::unique_ptr<VulkanRuntimeCompositionGraph>>
+  Create(const VulkanRuntimeCompositionGraphInput& input);
+  [[nodiscard]] VulkanCompositionFrameExecutor& Executor() noexcept { return *m_executor; }
+  [[nodiscard]] VulkanCompositionTargetPool& Targets() noexcept { return *m_targets; }
+  [[nodiscard]] VulkanCompletedVideoTargetPublication& Publication() noexcept { return m_publication; }
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
+
+private:
+  VulkanRuntimeCompositionGraph(VulkanRuntimeFoundation& foundation,
+                                std::unique_ptr<VulkanCompositionTargetPool> targets,
+                                std::unique_ptr<VulkanGuiTargetPool> guiPool,
+                                std::unique_ptr<VulkanGraphicsPipeline> pipeline,
+                                VulkanCompositionNativeApi compositionApi,
+                                GraphicsExecutionContextIdentity identity) noexcept
+    : m_foundation(&foundation),
+      m_targets(std::move(targets)),
+      m_guiPool(std::move(guiPool)),
+      m_pipeline(std::move(pipeline)),
+      m_identity(identity)
+  {
+    m_executor = std::make_unique<VulkanCompositionFrameExecutor>(
+        m_publication, *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
+        *m_pipeline, identity, compositionApi);
+  }
+  VulkanRuntimeFoundation* m_foundation{};
+  std::unique_ptr<VulkanCompositionTargetPool> m_targets;
+  std::unique_ptr<VulkanGuiTargetPool> m_guiPool;
+  std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
+  VulkanCompletedVideoTargetPublication m_publication;
+  std::unique_ptr<VulkanCompositionFrameExecutor> m_executor;
+  GraphicsExecutionContextIdentity m_identity;
+};
+} // namespace KODI::RENDERING::VULKAN
