@@ -118,6 +118,11 @@ public:
     return *m_presentationTargetAuthority;
   }
 
+  //! Publishes the current platform-neutral GUI presentation target facts.
+  KODI::VIDEO::PresentationTargetCoordinatorResult PublishGuiPresentationTarget(
+      const std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>& surface,
+      const std::optional<KODI::WINDOWING::PresentationDrawableGeneration>& drawable);
+
   virtual const std::string GetName() { return "platform default"; }
 
   // windowing interfaces

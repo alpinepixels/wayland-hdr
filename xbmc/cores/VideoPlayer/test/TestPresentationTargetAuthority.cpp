@@ -64,3 +64,69 @@ TEST(TestPresentationTargetAuthority, DestructionOfParticipantDoesNotResetAuthor
   EXPECT_TRUE(authority.Snapshot().preparing);
   EXPECT_EQ(authority.Snapshot().preparing->generation, *generation);
 }
+
+TEST(TestPresentationTargetAuthority, PublishesInitialSemanticTarget)
+{
+  PresentationTargetAuthority authority;
+
+  ASSERT_EQ(authority.PublishSemanticTarget(Identity(1)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto snapshot = authority.Snapshot();
+  ASSERT_TRUE(snapshot.active);
+  EXPECT_EQ(snapshot.active->generation.value, 1);
+  EXPECT_EQ(snapshot.active->identity, Identity(1));
+  EXPECT_TRUE(snapshot.active->AdmitsNewUse());
+}
+
+TEST(TestPresentationTargetAuthority, ReusesGenerationForIdenticalSemanticTarget)
+{
+  PresentationTargetAuthority authority;
+
+  ASSERT_EQ(authority.PublishSemanticTarget(Identity(1)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto first = authority.Snapshot();
+  ASSERT_TRUE(first.active);
+
+  ASSERT_EQ(authority.PublishSemanticTarget(Identity(1)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto second = authority.Snapshot();
+  ASSERT_TRUE(second.active);
+  EXPECT_EQ(second.active->generation, first.active->generation);
+  EXPECT_FALSE(second.preparing);
+}
+
+TEST(TestPresentationTargetAuthority, ChangedSemanticTargetGetsSuccessorGeneration)
+{
+  PresentationTargetAuthority authority;
+
+  ASSERT_EQ(authority.PublishSemanticTarget(Identity(1)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto first = authority.Snapshot();
+  ASSERT_TRUE(first.active);
+  ASSERT_EQ(authority.BeginRetirement(first.active->generation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(authority.CompleteRetirement(
+                {first.active->generation,
+                 first.active->identity,
+                 PresentationTargetRetirementEvidenceState::COMPLETE,
+                 PresentationTargetRetirementEvidenceState::COMPLETE,
+                 PresentationTargetRetirementEvidenceState::COMPLETE,
+                 PresentationTargetRetirementEvidenceState::COMPLETE}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  ASSERT_EQ(authority.PublishSemanticTarget(Identity(2)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto second = authority.Snapshot();
+  ASSERT_TRUE(second.active);
+  EXPECT_GT(second.active->generation.value, first.active->generation.value);
+  EXPECT_EQ(second.active->identity, Identity(2));
+}
+
+TEST(TestPresentationTargetAuthority, InvalidSemanticTargetDoesNotAllocate)
+{
+  PresentationTargetAuthority authority;
+
+  EXPECT_EQ(authority.PublishSemanticTarget({}),
+            PresentationTargetCoordinatorResult::INVALID_IDENTITY);
+  EXPECT_TRUE(authority.Snapshot().IsUnavailable());
+}

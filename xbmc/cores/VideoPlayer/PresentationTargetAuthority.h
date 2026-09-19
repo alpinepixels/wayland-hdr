@@ -29,6 +29,9 @@ public:
       const PresentationTargetIdentity& identity);
   [[nodiscard]] PresentationTargetCoordinatorResult ReconcileCandidate(
       const PresentationTargetCandidateObservation& candidate);
+  //! Publishes a fully-qualified backend-neutral semantic target atomically.
+  [[nodiscard]] PresentationTargetCoordinatorResult PublishSemanticTarget(
+      const PresentationTargetIdentity& identity);
   [[nodiscard]] PresentationTargetCoordinatorResult ActivateSuccessor(
       const PresentationTargetActivationEvidence& evidence,
       std::optional<PresentationTargetGeneration> expectedActive);

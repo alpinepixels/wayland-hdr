@@ -1450,6 +1450,16 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
     CLog::LogF(LOGINFO, "Buffer scale changed: {} -> {}", oldBufferScale, m_scale);
   }
 
+  const auto publication = PublishGuiPresentationTarget(
+      m_presentationSurfaceIdentity,
+      m_presentationGeometry.IsValid() ? m_presentationGeometry.drawableGeneration : std::nullopt);
+  if (publication != KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED &&
+      publication != KODI::VIDEO::PresentationTargetCoordinatorResult::CANDIDATE_UNAVAILABLE)
+  {
+    CLog::LogF(LOGWARNING, "Unable to publish GUI presentation target: {}",
+               static_cast<int>(publication));
+  }
+
   return changes;
 }
 

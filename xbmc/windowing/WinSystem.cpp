@@ -58,6 +58,34 @@ CWinSystemBase::CWinSystemBase()
 
 CWinSystemBase::~CWinSystemBase() = default;
 
+KODI::VIDEO::PresentationTargetCoordinatorResult CWinSystemBase::PublishGuiPresentationTarget(
+    const std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>& surface,
+    const std::optional<KODI::WINDOWING::PresentationDrawableGeneration>& drawable)
+{
+  if (!surface || !drawable)
+  {
+    return m_presentationTargetAuthority->ReconcileCandidate(
+        {KODI::VIDEO::PresentationTargetCandidateAvailability::UNAVAILABLE, std::nullopt});
+  }
+
+  const KODI::VIDEO::PresentationTargetOutputProjection output{
+      KODI::VIDEO::OutputSurfaceEncoding::SDR,
+      KODI::VIDEO::OutputColorPrimaries::BT709,
+      KODI::VIDEO::OutputColorTransfer::SDR,
+      UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
+                        : KODI::VIDEO::OutputColorRange::FULL,
+      KODI::VIDEO::OutputEncoding::SDR_BT709};
+  const auto formatAlpha =
+      KODI::VIDEO::BuildPresentationTargetFormatAlphaRequirements(output);
+  const auto identity = KODI::VIDEO::BuildPresentationTargetIdentity(
+      surface, drawable, output, formatAlpha ? *formatAlpha
+                                             : KODI::VIDEO::PresentationTargetFormatAlphaRequirements{});
+  if (!identity)
+    return KODI::VIDEO::PresentationTargetCoordinatorResult::INVALID_IDENTITY;
+
+  return m_presentationTargetAuthority->PublishSemanticTarget(*identity);
+}
+
 KODI::CSignalRegistration CWinSystemBase::RegisterOnOutputAuthorityInvalidation(
     const OutputAuthorityInvalidationHandler& /*handler*/)
 {
