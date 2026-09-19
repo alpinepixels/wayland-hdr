@@ -2,6 +2,7 @@
 
 #include "VulkanRuntimeCompositionGraph.h"
 #include "VulkanSdrOutputExecutor.h"
+#include "VulkanRuntimeSdrOutputDescriptor.h"
 #include "VulkanWaylandOutputRealization.h"
 
 namespace KODI::RENDERING::VULKAN
@@ -32,16 +33,22 @@ public:
   [[nodiscard]] VulkanCompletedSdrOutputPublication& Publication() noexcept { return m_publication; }
   [[nodiscard]] const VulkanWaylandOutputRealization& Realization() const noexcept { return m_realization; }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
+  [[nodiscard]] std::unique_ptr<VulkanRuntimeSdrOutputDescriptor> CreateDescriptorSet(
+      VkImageView imageView, VkImageLayout imageLayout, uint64_t sourceGeneration) const noexcept;
 private:
   VulkanRuntimeSdrOutputGraph(VulkanRuntimeFoundation& foundation,
                               VulkanRuntimeCompositionGraph& composition,
                               std::unique_ptr<VulkanOutputTargetPool> targets,
                               std::unique_ptr<VulkanGraphicsPipeline> pipeline,
+                              VkDescriptorSetLayout descriptorLayout,
                               VulkanWaylandOutputRealization realization,
                               VulkanSdrOutputNativeApi api,
                               GraphicsExecutionContextIdentity identity) noexcept
     : m_foundation(&foundation), m_composition(&composition), m_targets(std::move(targets)),
-      m_pipeline(std::move(pipeline)), m_realization(std::move(realization)), m_identity(identity)
+      m_pipeline(std::move(pipeline)),
+      m_descriptorLayout(descriptorLayout),
+      m_realization(std::move(realization)),
+      m_identity(identity)
   {
     m_executor = std::make_unique<VulkanSdrOutputExecutor>(
         composition.Targets(), *m_targets, foundation.Commands(), foundation.Completion(),
@@ -51,6 +58,7 @@ private:
   VulkanRuntimeCompositionGraph* m_composition{};
   std::unique_ptr<VulkanOutputTargetPool> m_targets;
   std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
+  VkDescriptorSetLayout m_descriptorLayout{};
   VulkanSdrOutputNativeApi m_api;
   VulkanWaylandOutputRealization m_realization;
   VulkanCompletedSdrOutputPublication m_publication;

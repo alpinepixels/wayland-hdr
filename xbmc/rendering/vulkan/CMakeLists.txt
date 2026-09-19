@@ -36,6 +36,7 @@ list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanGuiFra
 list(APPEND SOURCES VulkanRuntimeSdrOutputGraph.cpp)
 list(APPEND SOURCES VulkanRuntimePresentationGraph.cpp)
 list(APPEND SOURCES VulkanSdrOutputPipeline.cpp)
+list(APPEND SOURCES VulkanRuntimeSdrOutputDescriptor.cpp)
 list(APPEND SOURCES VulkanCompletedSdrOutput.cpp)
 list(APPEND SOURCES VulkanSdrOutputExecutor.cpp)
 
@@ -94,6 +95,7 @@ set(HEADERS VulkanDevice.h
             VulkanSdrWaylandPresentationCoordinator.h
             VulkanGuiShaderSet.h)
 list(APPEND HEADERS VulkanSdrOutputPipeline.h)
+list(APPEND HEADERS VulkanRuntimeSdrOutputDescriptor.h)
 list(APPEND HEADERS VulkanCompletedSdrOutput.h)
 list(APPEND HEADERS VulkanSdrOutputExecutor.h)
 

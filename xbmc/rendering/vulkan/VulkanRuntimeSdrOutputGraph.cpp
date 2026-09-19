@@ -30,6 +30,18 @@ VulkanRuntimeSdrOutputGraph::Create(const VulkanRuntimeSdrOutputGraphInput& inpu
   return {VulkanRuntimeSdrOutputGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimeSdrOutputGraph>(new VulkanRuntimeSdrOutputGraph(
               input.foundation, input.composition, std::move(targetPool), std::move(pipeline.pipeline),
-              input.realization, {}, input.foundation.Device().ExecutionContext()))};
+              pipeline.descriptorLayout, input.realization, {},
+              input.foundation.Device().ExecutionContext()))};
+}
+
+std::unique_ptr<VulkanRuntimeSdrOutputDescriptor>
+VulkanRuntimeSdrOutputGraph::CreateDescriptorSet(
+    VkImageView imageView, VkImageLayout imageLayout, uint64_t sourceGeneration) const noexcept
+{
+  if (!m_foundation || !m_pipeline || m_descriptorLayout == VK_NULL_HANDLE ||
+      m_realization.executionContext != m_identity)
+    return nullptr;
+  return VulkanRuntimeSdrOutputDescriptor::Create(
+      m_foundation->Device(), m_descriptorLayout, imageView, imageLayout, sourceGeneration);
 }
 } // namespace KODI::RENDERING::VULKAN
