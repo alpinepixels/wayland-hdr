@@ -15,6 +15,11 @@ bool CRenderSystemVulkan::AttachRuntimeBundle(VulkanRuntimeBundle& bundle) noexc
   if (m_bundle && m_bundle != &bundle)
     return false;
   m_bundle = &bundle;
+  if (bundle.HasNativeGraph() && bundle.GuiGraph() && !AttachGuiFrameBridge(bundle.GuiGraph()->Frame()))
+  {
+    m_bundle = nullptr;
+    return false;
+  }
   const auto& caps = bundle.Capabilities();
   m_RenderVendor = caps.vendor;
   m_RenderRenderer = caps.renderer;

@@ -89,6 +89,7 @@ public:
   }
   [[nodiscard]] uint64_t Generation() const noexcept { return m_generation; }
   [[nodiscard]] bool HasNativeGraph() const noexcept { return m_nativeReady; }
+  [[nodiscard]] VulkanRuntimeGuiGraph* GuiGraph() noexcept { return m_native.gui.get(); }
 
   void SetCallbacks(Callbacks callbacks) noexcept { m_callbacks = callbacks; }
   [[nodiscard]] bool MarkReady(VulkanRuntimeCapabilities capabilities) noexcept;
