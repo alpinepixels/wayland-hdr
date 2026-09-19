@@ -51,6 +51,7 @@ public:
 
   [[nodiscard]] VulkanInstance& Instance() noexcept { return *m_instance; }
   [[nodiscard]] const VulkanInstance& Instance() const noexcept { return *m_instance; }
+  [[nodiscard]] bool HasDevice() const noexcept { return m_device != nullptr; }
   [[nodiscard]] VulkanDevice& Device() noexcept { return *m_device; }
   [[nodiscard]] const VulkanDevice& Device() const noexcept { return *m_device; }
   [[nodiscard]] VulkanCompletionAuthority& Completion() noexcept { return *m_completion; }

@@ -66,7 +66,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
 std::pair<VulkanRuntimeVideoGraphStatus, std::unique_ptr<VulkanRuntimeVideoGraph>>
 VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
 {
-  if (input.foundation.Device().Get() == VK_NULL_HANDLE)
+  if (!input.foundation.HasDevice() || input.foundation.Device().Get() == VK_NULL_HANDLE)
     return {VulkanRuntimeVideoGraphStatus::INVALID_INPUT, nullptr};
 
   auto request = input.request;
