@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanDevice.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/ExternalImageDeviceDomain.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboBackend.h"
 
 #include <array>
@@ -44,7 +45,9 @@ struct VulkanLibplaceboApi
   void (*destroyVulkan)(pl_vulkan* vulkan){pl_vulkan_destroy};
 };
 
-class VulkanLibplaceboBackend final : public KODI::VIDEO::LIBPLACEBO::ILibplaceboBackend
+class VulkanLibplaceboBackend final
+  : public KODI::VIDEO::LIBPLACEBO::ILibplaceboBackend,
+    public KODI::VIDEO::LIBPLACEBO::IExternalImageDeviceDomainProvider
 {
 public:
   VulkanLibplaceboBackend(const VulkanDevice& device, VulkanLibplaceboApi api = {});
@@ -64,6 +67,11 @@ public:
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_identity;
+  }
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::ExternalImageDeviceDomainIdentity DeviceDomain()
+      const override
+  {
+    return m_identity.physicalDevice;
   }
   [[nodiscard]] VulkanLibplaceboBackendStatus InitializationStatus() const noexcept
   {
