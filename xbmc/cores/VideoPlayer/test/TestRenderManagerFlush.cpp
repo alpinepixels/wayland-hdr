@@ -691,7 +691,7 @@ public:
 
   static size_t StoredOutputPreparationComponents(const CRenderManager& manager)
   {
-    return manager.m_outputPreparationCollector.StoredComponentCount();
+    return manager.m_outputPreparationAuthority.StoredComponentCount();
   }
 
   static std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
@@ -707,8 +707,8 @@ public:
                                                       uint64_t target,
                                                       uint64_t gui)
   {
-    manager.m_outputPreparationCollector.SetSemanticGenerationsForTest(surface, metadata, target,
-                                                                       gui);
+    manager.m_outputPreparationAuthority.Collector().SetSemanticGenerationsForTest(
+        surface, metadata, target, gui);
   }
 
   static std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> OutputAuthorization(
@@ -1106,14 +1106,14 @@ public:
       const CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
-    return manager.m_outputPreparationCollectorQualificationGeneration;
+    return manager.m_outputPreparationAuthority.QualificationGeneration();
   }
 
   static void SetOutputPreparationCollectorGeneration(
       CRenderManager& manager, uint64_t generation)
   {
     std::unique_lock lock(manager.m_presentlock);
-    manager.m_outputPreparationCollectorQualificationGeneration = generation;
+    manager.m_outputPreparationAuthority.SetQualificationGenerationForTest(generation);
   }
 
   static KODI::VIDEO::VideoAuthorityTargetResult
@@ -1992,44 +1992,44 @@ public:
   StoredSurfacePreparationPublication(const CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
-    if (!manager.m_outputPreparationCollector.m_surface)
+    if (!manager.m_outputPreparationAuthority.Collector().m_surface)
       return std::nullopt;
-    return manager.m_outputPreparationCollector.m_surface->publication;
+    return manager.m_outputPreparationAuthority.Collector().m_surface->publication;
   }
 
   static std::optional<KODI::VIDEO::OutputImageDescriptionPreparationPublication>
   StoredMetadataPreparationPublication(const CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
-    if (!manager.m_outputPreparationCollector.m_metadata)
+    if (!manager.m_outputPreparationAuthority.Collector().m_metadata)
       return std::nullopt;
-    return manager.m_outputPreparationCollector.m_metadata->publication;
+    return manager.m_outputPreparationAuthority.Collector().m_metadata->publication;
   }
 
   static std::optional<KODI::VIDEO::VideoRenderTargetPreparationPublication>
   StoredRenderTargetPreparationPublication(const CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
-    if (!manager.m_outputPreparationCollector.m_target)
+    if (!manager.m_outputPreparationAuthority.Collector().m_target)
       return std::nullopt;
-    return manager.m_outputPreparationCollector.m_target->publication;
+    return manager.m_outputPreparationAuthority.Collector().m_target->publication;
   }
 
   static std::optional<KODI::VIDEO::GuiCompositePreparationPublication>
   StoredGuiPreparationPublication(const CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
-    if (!manager.m_outputPreparationCollector.m_gui)
+    if (!manager.m_outputPreparationAuthority.Collector().m_gui)
       return std::nullopt;
-    return manager.m_outputPreparationCollector.m_gui->publication;
+    return manager.m_outputPreparationAuthority.Collector().m_gui->publication;
   }
 
   static uint64_t StoredRenderTargetSemanticGeneration(
       const CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
-    return manager.m_outputPreparationCollector.m_target
-               ? manager.m_outputPreparationCollector.m_target->semanticGeneration
+    return manager.m_outputPreparationAuthority.Collector().m_target
+               ? manager.m_outputPreparationAuthority.Collector().m_target->semanticGeneration
                : 0;
   }
 
@@ -2037,8 +2037,7 @@ public:
       const CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
-    return manager.m_outputPreparationCollector
-        .StoredRenderTargetExecutionContextGeneration();
+    return manager.m_outputPreparationAuthority.StoredRenderTargetExecutionContextGeneration();
   }
 
   static bool HasExactStoredRenderTargetQualification(
@@ -2054,7 +2053,7 @@ public:
         frame.colorPolicy.rendererGeneration,
         frame.colorPolicy.displayGeneration,
         frame.colorPolicy.settingsGeneration, std::nullopt};
-    return manager.m_outputPreparationCollector.HasExactRenderTargetQualification(
+    return manager.m_outputPreparationAuthority.HasExactRenderTargetQualification(
         authorization, executionContextGeneration);
   }
 

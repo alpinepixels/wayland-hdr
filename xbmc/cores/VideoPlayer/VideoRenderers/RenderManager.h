@@ -298,7 +298,8 @@ public:
   CRenderManager(CDVDClock& clock,
                  IRenderMsg* player,
                  KODI::VIDEO::PresentationTargetAuthority& presentationTargetAuthority,
-                 KODI::VIDEO::VideoColorPolicyAuthority& colorPolicyAuthority);
+                 KODI::VIDEO::VideoColorPolicyAuthority& colorPolicyAuthority,
+                 KODI::VIDEO::VideoOutputPreparationAuthority& outputPreparationAuthority);
   virtual ~CRenderManager();
 
   // Functions called from render thread
@@ -1010,13 +1011,7 @@ protected:
   KODI::VIDEO::VideoAuthorityDeferredTargetRegistry m_authorityDeferredTargets;
   bool m_admissionClosurePendingRevocation{false}; // m_presentlock
   std::optional<KODI::VIDEO::VideoColorSemanticCandidate> m_lastColorSemanticCandidate;
-  KODI::VIDEO::VideoOutputPreparationCollector m_outputPreparationCollector;
   std::optional<KODI::VIDEO::VideoOutputAdapterPreparation> m_outputAdapterPreparation;
-  // Exact logical eligibility lifetime for collector publications and the
-  // accepted aggregate. Every exact mapped revocation advances this generation,
-  // even when no records are currently retained, so work copied under the old
-  // lifetime cannot repopulate the collector after revocation.
-  uint64_t m_outputPreparationCollectorQualificationGeneration{1}; // m_presentlock
   struct OutputPreparationProducerCollectionState
   {
     uint64_t collectorQualificationGeneration{0};
@@ -1396,6 +1391,9 @@ protected:
   KODI::VIDEO::PresentationTargetAuthority& m_presentationTargetAuthority;
   std::unique_ptr<KODI::VIDEO::VideoColorPolicyAuthority> m_ownedColorPolicySnapshotOwner;
   KODI::VIDEO::VideoColorPolicyAuthority& m_colorPolicySnapshotOwner;
+  std::unique_ptr<KODI::VIDEO::VideoOutputPreparationAuthority>
+      m_ownedOutputPreparationAuthority;
+  KODI::VIDEO::VideoOutputPreparationAuthority& m_outputPreparationAuthority;
   const uint64_t m_runtimeQualificationSessionId;
 
   CClockSync m_clockSync;

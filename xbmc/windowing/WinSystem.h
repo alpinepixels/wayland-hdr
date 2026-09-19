@@ -14,6 +14,7 @@
 #include "cores/VideoPlayer/VideoRealizedOutputObservation.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
+#include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 
 #include "HDRStatus.h"
 #include "OSScreenSaver.h"
@@ -125,8 +126,18 @@ public:
     return *m_videoColorPolicyAuthority;
   }
 
+  //! Shared output-preparation history for the application lifetime.
+  KODI::VIDEO::VideoOutputPreparationAuthority& GetVideoOutputPreparationAuthority() noexcept
+  {
+    return *m_videoOutputPreparationAuthority;
+  }
+
   //! Publish the conservative GUI-only policy available before VideoPlayer exists.
   KODI::VIDEO::VideoColorPolicySnapshots PublishInitialVideoColorPolicySnapshot();
+
+  //! Publish the startup output-preparation facts that exist before a renderer is created.
+  void PublishInitialVideoOutputPreparation(
+      const KODI::VIDEO::VideoColorPolicySnapshots& colorPolicy);
 
   //! Publishes the current platform-neutral GUI presentation target facts.
   KODI::VIDEO::PresentationTargetCoordinatorResult PublishGuiPresentationTarget(
@@ -583,5 +594,7 @@ protected:
   std::unique_ptr<CGraphicContext> m_gfxContext;
   std::unique_ptr<KODI::VIDEO::PresentationTargetAuthority> m_presentationTargetAuthority;
   std::unique_ptr<KODI::VIDEO::VideoColorPolicyAuthority> m_videoColorPolicyAuthority;
+  std::unique_ptr<KODI::VIDEO::VideoOutputPreparationAuthority>
+      m_videoOutputPreparationAuthority;
   std::shared_ptr<CDPMSSupport> m_dpms;
 };

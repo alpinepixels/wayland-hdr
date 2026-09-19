@@ -9,9 +9,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 
 class CTestRenderManagerFlushAccess;
+class CRenderManager;
 
 namespace KODI::VIDEO
 {
@@ -219,6 +221,55 @@ private:
     if (m_gui)
       m_gui->semanticGeneration = gui;
   }
+};
+
+// Application-lifetime owner for output-preparation facts. RenderManager is
+// a participant in this authority, not the owner of its semantic history.
+class VideoOutputPreparationAuthority final
+{
+public:
+  [[nodiscard]] OutputPreparationPublicationResult PublishSurface(
+      const OutputSurfacePreparationPublication& publication);
+  [[nodiscard]] OutputPreparationPublicationResult PublishImageDescription(
+      const OutputImageDescriptionPreparationPublication& publication);
+  [[nodiscard]] OutputPreparationPublicationResult PublishRenderTarget(
+      const VideoRenderTargetPreparationPublication& publication);
+  [[nodiscard]] OutputPreparationPublicationResult PublishGui(
+      const GuiCompositePreparationPublication& publication);
+
+  [[nodiscard]] VideoOutputPreparationResult Prepare(
+      const OutputPresentationAuthorization& authorization,
+      const VideoOutputColorState& desiredOutput,
+      uint64_t executionContextGeneration,
+      std::optional<OutputEnvironmentSnapshot> outputEnvironment = std::nullopt) const;
+  [[nodiscard]] bool HasExactRenderTargetQualification(
+      const OutputPresentationAuthorization& authorization,
+      uint64_t executionContextGeneration) const;
+  [[nodiscard]] std::optional<OutputSurfacePreparationPublication>
+  StoredSurfacePreparation() const;
+  [[nodiscard]] std::optional<uint64_t> StoredRenderTargetExecutionContextGeneration() const;
+  [[nodiscard]] OutputPreparationComponentMask StoredComponentMask() const;
+  [[nodiscard]] size_t StoredComponentCount() const;
+  [[nodiscard]] uint64_t QualificationGeneration() const;
+
+  // Clears component state while preserving the authority's monotonic
+  // qualification lifetime. This is the existing RenderManager reset
+  // operation expressed at the shared owner boundary.
+  void ResetQualification();
+
+private:
+  friend class ::CTestRenderManagerFlushAccess;
+  friend class ::CRenderManager;
+  [[nodiscard]] VideoOutputPreparationCollector& Collector() noexcept { return m_collector; }
+
+  void SetQualificationGenerationForTest(uint64_t generation)
+  {
+    m_qualificationGeneration = generation;
+  }
+
+  mutable std::mutex m_mutex;
+  VideoOutputPreparationCollector m_collector;
+  uint64_t m_qualificationGeneration{1};
 };
 
 } // namespace KODI::VIDEO

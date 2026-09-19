@@ -462,6 +462,9 @@ CRenderManager::CRenderManager(CDVDClock& clock, IRenderMsg* player)
     m_ownedColorPolicySnapshotOwner(
         std::make_unique<KODI::VIDEO::VideoColorPolicyAuthority>()),
     m_colorPolicySnapshotOwner(*m_ownedColorPolicySnapshotOwner),
+    m_ownedOutputPreparationAuthority(
+        std::make_unique<KODI::VIDEO::VideoOutputPreparationAuthority>()),
+    m_outputPreparationAuthority(*m_ownedOutputPreparationAuthority),
     m_runtimeQualificationSessionId([] {
       static std::atomic<uint64_t> nextSession{0};
       uint64_t session = nextSession.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -476,12 +479,15 @@ CRenderManager::CRenderManager(
     CDVDClock& clock,
     IRenderMsg* player,
     KODI::VIDEO::PresentationTargetAuthority& presentationTargetAuthority,
-    KODI::VIDEO::VideoColorPolicyAuthority& colorPolicyAuthority)
+    KODI::VIDEO::VideoColorPolicyAuthority& colorPolicyAuthority,
+    KODI::VIDEO::VideoOutputPreparationAuthority& outputPreparationAuthority)
   : m_dvdClock(clock),
     m_playerPort(player),
     m_presentationTargetAuthority(presentationTargetAuthority),
     m_ownedColorPolicySnapshotOwner(nullptr),
     m_colorPolicySnapshotOwner(colorPolicyAuthority),
+    m_ownedOutputPreparationAuthority(nullptr),
+    m_outputPreparationAuthority(outputPreparationAuthority),
     m_runtimeQualificationSessionId([] {
       // Diagnostic sequencing only. Never use for ownership, authorization,
       // generation qualification, retry policy or renderer policy.
@@ -1479,7 +1485,7 @@ CRenderManager::PublishOutputSurfacePreparation(
     {
       return *rejection;
     }
-    result = m_outputPreparationCollector.PublishSurface(publication);
+    result = m_outputPreparationAuthority.PublishSurface(publication);
     if (result.status == KODI::VIDEO::OutputPreparationPublicationStatus::PUBLISHED ||
         result.status == KODI::VIDEO::OutputPreparationPublicationStatus::UNCHANGED)
     {
@@ -1510,7 +1516,7 @@ CRenderManager::PublishOutputImageDescriptionPreparation(
     {
       return *rejection;
     }
-    result = m_outputPreparationCollector.PublishImageDescription(publication);
+    result = m_outputPreparationAuthority.PublishImageDescription(publication);
     if (result.status == KODI::VIDEO::OutputPreparationPublicationStatus::PUBLISHED ||
         result.status == KODI::VIDEO::OutputPreparationPublicationStatus::UNCHANGED)
     {
@@ -1538,7 +1544,7 @@ CRenderManager::PublishVideoRenderTargetPreparation(
     {
       return *rejection;
     }
-    result = m_outputPreparationCollector.PublishRenderTarget(publication);
+    result = m_outputPreparationAuthority.PublishRenderTarget(publication);
     if (result.status == KODI::VIDEO::OutputPreparationPublicationStatus::PUBLISHED ||
         result.status == KODI::VIDEO::OutputPreparationPublicationStatus::UNCHANGED)
     {
@@ -1571,7 +1577,7 @@ KODI::VIDEO::OutputPreparationPublicationResult CRenderManager::PublishGuiCompos
     }
     const uint64_t previousGuiPreparedResourceGeneration =
         m_outputAdapterPreparation ? m_outputAdapterPreparation->gui.preparedResourceGeneration : 0;
-    result = m_outputPreparationCollector.PublishGui(publication);
+    result = m_outputPreparationAuthority.PublishGui(publication);
     if (result.status == KODI::VIDEO::OutputPreparationPublicationStatus::PUBLISHED ||
         result.status == KODI::VIDEO::OutputPreparationPublicationStatus::UNCHANGED)
     {
@@ -1667,7 +1673,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       return;
 
     const uint64_t collectorQualificationGeneration =
-        m_outputPreparationCollectorQualificationGeneration;
+        m_outputPreparationAuthority.QualificationGeneration();
     if (ValidateOutputPreparationCollectorPublicationLocked(
             collectorQualificationGeneration))
     {
@@ -1701,7 +1707,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
           facts.channelDepth,
           facts.range,
           facts.nativeHlg};
-      const auto result = m_outputPreparationCollector.PublishSurface(publication);
+      const auto result = m_outputPreparationAuthority.PublishSurface(publication);
       if (accepted(result))
       {
         m_outputPreparationSurfaceCollection = {
@@ -1728,7 +1734,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
           facts.range,
           facts.nativeHlg,
           facts.preparedResourceGeneration};
-      const auto result = m_outputPreparationCollector.PublishGui(publication);
+      const auto result = m_outputPreparationAuthority.PublishGui(publication);
       if (accepted(result))
       {
         m_outputPreparationGuiCollection = {
@@ -1743,7 +1749,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       }
     }
 
-    const auto nativeSdrSurface = m_outputPreparationCollector.StoredSurfacePreparation();
+    const auto nativeSdrSurface = m_outputPreparationAuthority.StoredSurfacePreparation();
     const bool nativeSdrOutput =
         current->policy.execution == ColorExecutionDisposition::DIRECT &&
         current->policy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
@@ -1784,7 +1790,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               OutputPreparationSupport::UNSUPPORTED,
               0,
               OutputMetadataPreparationKind::NATIVE_SDR};
-          const auto result = m_outputPreparationCollector.PublishImageDescription(publication);
+          const auto result = m_outputPreparationAuthority.PublishImageDescription(publication);
           if (accepted(result))
           {
             m_outputPreparationNativeSdrMetadataLogicalPublicationGeneration =
@@ -1855,7 +1861,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               facts.nativeHlg};
 
           const auto result =
-              m_outputPreparationCollector.PublishRenderTarget(publication);
+              m_outputPreparationAuthority.PublishRenderTarget(publication);
           if (accepted(result))
           {
             m_outputPreparationTargetLogicalPublicationGeneration =
@@ -1904,7 +1910,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
          !HasSameOutputAdapterPreparation(*previousOutputAdapterPreparation,
                                            *m_outputAdapterPreparation));
 
-    const auto storedSurface = m_outputPreparationCollector.StoredSurfacePreparation();
+    const auto storedSurface = m_outputPreparationAuthority.StoredSurfacePreparation();
     if (m_outputAdapterPreparation && storedSurface &&
         storedSurface->availability == OutputPreparationAvailability::AVAILABLE &&
         storedSurface->publicationGeneration != 0 &&
@@ -2337,7 +2343,7 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
       return commit;
 
     if (event.command.collectorQualificationGeneration !=
-        m_outputPreparationCollectorQualificationGeneration)
+        m_outputPreparationAuthority.QualificationGeneration())
     {
       commit.status = OutputImageDescriptionPreparationCommitStatus::STALE_QUALIFICATION;
       return commit;
@@ -2359,7 +2365,7 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
       if (const auto pendingCommand = m_outputAuthorizationMailbox.LatestCommand())
         exactOutputCommand = pendingCommand;
     }
-    const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
+    const auto surface = m_outputPreparationAuthority.StoredSurfacePreparation();
     if (!current || !exactOutputCommand || !exactOutputCommand->IsTransportValid() || !surface ||
         surface->availability != OutputPreparationAvailability::AVAILABLE || !surface->range ||
         !HasSameQualifiedOutputPolicyContract(exactOutputCommand->policy, current->policy))
@@ -2392,9 +2398,9 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
         OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET)
     {
       const auto executionContext =
-          m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
+          m_outputPreparationAuthority.StoredRenderTargetExecutionContextGeneration();
       if (!executionContext ||
-          !m_outputPreparationCollector.HasExactRenderTargetQualification(current->authorization,
+          !m_outputPreparationAuthority.HasExactRenderTargetQualification(current->authorization,
                                                                           *executionContext))
       {
         commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
@@ -2409,7 +2415,7 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
         *parameters,
         exactOutputCommand->mailboxGeneration,
         exactOutputCommand->qualificationGeneration,
-        m_outputPreparationCollectorQualificationGeneration,
+        m_outputPreparationAuthority.QualificationGeneration(),
         *qualification,
         executionContextGeneration,
         event.command.requestGeneration,
@@ -2433,7 +2439,7 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
 
     const auto previousOutputAdapterPreparation = m_outputAdapterPreparation;
 
-    commit.publicationResult = m_outputPreparationCollector.PublishImageDescription(publication);
+    commit.publicationResult = m_outputPreparationAuthority.PublishImageDescription(publication);
     switch (commit.publicationResult.status)
     {
       case OutputPreparationPublicationStatus::PUBLISHED:
@@ -5445,7 +5451,7 @@ void CRenderManager::RevokeOutputPreparationCollectorLocked(
   using KODI::VIDEO::VideoAuthorityTargetResult;
 
   const uint64_t observedGeneration =
-      m_outputPreparationCollectorQualificationGeneration;
+      m_outputPreparationAuthority.QualificationGeneration();
   const uint64_t requestedGeneration =
       expectedQualificationGeneration.value_or(observedGeneration);
 
@@ -5454,7 +5460,7 @@ void CRenderManager::RevokeOutputPreparationCollectorLocked(
   snapshot.observedOutputPreparationCollectorQualificationGeneration =
       observedGeneration;
   snapshot.outputPreparationCollectorComponentsBefore =
-      m_outputPreparationCollector.StoredComponentCount();
+      m_outputPreparationAuthority.StoredComponentCount();
   snapshot.outputPreparationAcceptedBefore =
       m_outputAdapterPreparation.has_value();
 
@@ -5474,9 +5480,9 @@ void CRenderManager::RevokeOutputPreparationCollectorLocked(
             std::nullopt};
 
     snapshot.resultingOutputPreparationCollectorQualificationGeneration =
-        m_outputPreparationCollectorQualificationGeneration;
+      m_outputPreparationAuthority.QualificationGeneration();
     snapshot.outputPreparationCollectorComponentsAfter =
-        m_outputPreparationCollector.StoredComponentCount();
+        m_outputPreparationAuthority.StoredComponentCount();
     snapshot.outputPreparationAcceptedAfter =
         m_outputAdapterPreparation.has_value();
   };
@@ -5529,8 +5535,7 @@ void CRenderManager::RevokeOutputPreparationCollectorLocked(
     return;
   }
 
-  ++m_outputPreparationCollectorQualificationGeneration;
-  m_outputPreparationCollector = {};
+  m_outputPreparationAuthority.ResetQualification();
   m_outputAdapterPreparation.reset();
   m_outputPreparationSurfaceCollection = {};
   m_outputPreparationMetadataCollection = {};
@@ -5702,9 +5707,9 @@ CRenderManager::BeginAuthorityRevocationLocked(
     if (preserveOutputPreparationCollector)
     {
       const uint64_t generation =
-          m_outputPreparationCollectorQualificationGeneration;
+          m_outputPreparationAuthority.QualificationGeneration();
       const size_t components =
-          m_outputPreparationCollector.StoredComponentCount();
+          m_outputPreparationAuthority.StoredComponentCount();
       const bool accepted =
           m_outputAdapterPreparation.has_value();
 
@@ -6216,7 +6221,7 @@ CRenderManager::ValidateOutputPreparationCollectorPublicationLocked(
   }
 
   if (expectedCollectorQualificationGeneration !=
-      m_outputPreparationCollectorQualificationGeneration)
+      m_outputPreparationAuthority.QualificationGeneration())
   {
     return OutputPreparationPublicationResult{
         OutputPreparationPublicationStatus::STALE, 0};
@@ -6244,7 +6249,7 @@ CRenderManager::TryPromoteOutputAdapterPreparationLocked()
     return std::nullopt;
 
   const auto executionContextGeneration =
-      m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
+      m_outputPreparationAuthority.StoredRenderTargetExecutionContextGeneration();
   if (!executionContextGeneration)
   {
     LogOutputPreparationTransitionLocked(
@@ -6252,7 +6257,7 @@ CRenderManager::TryPromoteOutputAdapterPreparationLocked()
     return std::nullopt;
   }
 
-  const auto prepared = m_outputPreparationCollector.Prepare(
+  const auto prepared = m_outputPreparationAuthority.Prepare(
       command->authorization, command->policy.desiredOutput, *executionContextGeneration,
       command->policy.outputEnvironment);
   LogOutputPreparationTransitionLocked(*command, prepared.status, false);
@@ -6295,7 +6300,7 @@ void CRenderManager::LogOutputPreparationTransitionLocked(
   }
 
   const OutputPreparationComponentMask components =
-      m_outputPreparationCollector.StoredComponentMask();
+      m_outputPreparationAuthority.StoredComponentMask();
   const OutputPreparationDiagnosticState state{stableMailboxGeneration,
                                                 stableQualificationGeneration,
                                                 components,
@@ -6379,7 +6384,7 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
     if (const auto pendingCommand = m_outputAuthorizationMailbox.LatestCommand())
       exactOutputCommand = pendingCommand;
   }
-  const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
+  const auto surface = m_outputPreparationAuthority.StoredSurfacePreparation();
   if (!current)
     return std::nullopt;
   if (!exactOutputCommand)
@@ -6403,10 +6408,10 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
       OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET)
   {
     const auto executionContext =
-        m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
+        m_outputPreparationAuthority.StoredRenderTargetExecutionContextGeneration();
     if (!executionContext)
       return std::nullopt;
-    if (!m_outputPreparationCollector.HasExactRenderTargetQualification(current->authorization,
+    if (!m_outputPreparationAuthority.HasExactRenderTargetQualification(current->authorization,
                                                                          *executionContext))
       return std::nullopt;
     executionContextGeneration = *executionContext;
@@ -6425,7 +6430,7 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
       *parameters,
       exactOutputCommand->mailboxGeneration,
       exactOutputCommand->qualificationGeneration,
-      m_outputPreparationCollectorQualificationGeneration,
+      m_outputPreparationAuthority.QualificationGeneration(),
       *qualification,
       executionContextGeneration,
       0,
@@ -7114,13 +7119,13 @@ void CRenderManager::StageQualifiedVideoDraw(const RendererFrameRealizationResul
     RetirePastAfterExactCurrentPresentationDrawLocked(frame, *result.presentationDraw);
 
     const auto stableCommand = GetStableOutputAuthorizationCommandLocked();
-    const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
+    const auto surface = m_outputPreparationAuthority.StoredSurfacePreparation();
     if (!stableCommand || !stableCommand->IsTransportValid() ||
         !surface || surface->availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE ||
         surface->publicationGeneration == 0 || !m_outputAdapterPreparation ||
         m_outputAdapterPreparation->surface.generation == 0 ||
         m_outputPreparationSurfaceCollection.collectorQualificationGeneration !=
-            m_outputPreparationCollectorQualificationGeneration ||
+            m_outputPreparationAuthority.QualificationGeneration() ||
         m_outputPreparationSurfaceCollection.producerPublicationGeneration !=
             surface->publicationGeneration ||
         m_outputAdapterPreparation->surface.channelDepth != surface->channelDepth ||
@@ -7836,7 +7841,7 @@ KODI::VIDEO::VideoAuthorityTargetResult CRenderManager::RevokeOutputShadowAuthor
 uint64_t CRenderManager::OutputPreparationCollectorQualificationGeneration() const
 {
   std::unique_lock presentLock(m_presentlock);
-  return m_outputPreparationCollectorQualificationGeneration;
+  return m_outputPreparationAuthority.QualificationGeneration();
 }
 
 KODI::VIDEO::VideoAuthorityTargetResult

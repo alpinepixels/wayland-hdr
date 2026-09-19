@@ -667,6 +667,62 @@ TEST(TestVideoOutputPreparationCollector, BuildsCoherentSdrAndPqDeterministicall
   EXPECT_TRUE(sdr.Prepare(Authorization(), SdrOutput(), 9).IsValid());
 }
 
+TEST(TestVideoOutputPreparationAuthority, SharesCollectorHistoryAcrossParticipants)
+{
+  VideoOutputPreparationAuthority authority;
+  ASSERT_EQ(authority.PublishSurface(Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(authority.PublishImageDescription(Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(authority.PublishRenderTarget(Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(authority.PublishGui(Gui()).status, OutputPreparationPublicationStatus::PUBLISHED);
+
+  EXPECT_EQ(authority.StoredComponentCount(), 4U);
+  EXPECT_TRUE(authority.Prepare(Authorization(), PqOutput(), 9).IsValid());
+}
+
+TEST(TestVideoOutputPreparationAuthority, EquivalentRepublishAndSingleComponentChangeAreScoped)
+{
+  VideoOutputPreparationAuthority authority;
+  ASSERT_EQ(authority.PublishSurface(Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(authority.PublishImageDescription(Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(authority.PublishRenderTarget(Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(authority.PublishGui(Gui()).status, OutputPreparationPublicationStatus::PUBLISHED);
+
+  const auto initial = authority.Prepare(Authorization(), PqOutput(), 9);
+  ASSERT_TRUE(initial.IsValid());
+
+  EXPECT_EQ(authority.PublishSurface(Surface()).status,
+            OutputPreparationPublicationStatus::UNCHANGED);
+  const auto equivalent = authority.Prepare(Authorization(), PqOutput(), 9);
+  ASSERT_TRUE(equivalent.IsValid());
+  EXPECT_EQ(equivalent.preparation.surface.generation,
+            initial.preparation.surface.generation);
+  EXPECT_EQ(equivalent.preparation.metadata.generation,
+            initial.preparation.metadata.generation);
+  EXPECT_EQ(equivalent.preparation.target.generation,
+            initial.preparation.target.generation);
+  EXPECT_EQ(equivalent.preparation.gui.generation, initial.preparation.gui.generation);
+
+  auto changedSurface = Surface(2);
+  changedSurface.channelDepth = 12;
+  ASSERT_EQ(authority.PublishSurface(changedSurface).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  const auto changed = authority.Prepare(Authorization(), PqOutput(), 9);
+  ASSERT_TRUE(changed.IsValid());
+  EXPECT_GT(changed.preparation.surface.generation,
+            initial.preparation.surface.generation);
+  EXPECT_EQ(changed.preparation.metadata.generation,
+            initial.preparation.metadata.generation);
+  EXPECT_EQ(changed.preparation.target.generation,
+            initial.preparation.target.generation);
+  EXPECT_EQ(changed.preparation.gui.generation, initial.preparation.gui.generation);
+}
+
 TEST(TestVideoOutputPreparationCollector, FullyProvenCoherentHlgSucceeds)
 {
   VideoOutputPreparationCollector collector;

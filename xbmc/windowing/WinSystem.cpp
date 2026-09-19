@@ -20,11 +20,13 @@
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
 #include "utils/StringUtils.h"
+#include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/GuiSdrPeakLuminance.h"
 
 #include <memory>
 #include <mutex>
+#include <limits>
 
 const char* CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY = "winsystem.ishdrdisplay";
 
@@ -54,7 +56,9 @@ RESOLUTION_WHR::RESOLUTION_WHR(int newWidth,
 CWinSystemBase::CWinSystemBase()
   : m_gfxContext(std::make_unique<CGraphicContext>()),
     m_presentationTargetAuthority(std::make_unique<KODI::VIDEO::PresentationTargetAuthority>()),
-    m_videoColorPolicyAuthority(std::make_unique<KODI::VIDEO::VideoColorPolicyAuthority>())
+    m_videoColorPolicyAuthority(std::make_unique<KODI::VIDEO::VideoColorPolicyAuthority>()),
+    m_videoOutputPreparationAuthority(
+        std::make_unique<KODI::VIDEO::VideoOutputPreparationAuthority>())
 {
 }
 
@@ -121,6 +125,64 @@ KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::PublishInitialVideoColorP
   return m_videoColorPolicyAuthority->Publish(std::move(candidate));
 }
 
+void CWinSystemBase::PublishInitialVideoOutputPreparation(
+    const KODI::VIDEO::VideoColorPolicySnapshots& colorPolicy)
+{
+  using namespace KODI::VIDEO;
+
+  constexpr uint64_t startupPublicationGeneration{1};
+  const auto& environment = colorPolicy.outputEnvironment;
+  const auto range = environment.range;
+  const int outputBitDepth = GetOutputBitDepth();
+  const bool hasSurfaceFacts = colorPolicy.hasOutputEnvironment && range.has_value() &&
+                               outputBitDepth > 0 &&
+                               outputBitDepth <= std::numeric_limits<uint8_t>::max();
+
+  const OutputSurfacePreparationPublication surface{
+      startupPublicationGeneration,
+      hasSurfaceFacts ? OutputPreparationAvailability::AVAILABLE
+                      : OutputPreparationAvailability::INCOMPLETE,
+      OutputSurfaceEncoding::SDR,
+      static_cast<uint8_t>(hasSurfaceFacts ? outputBitDepth : 0),
+      hasSurfaceFacts ? range : std::nullopt,
+      OutputPreparationSupport::UNSUPPORTED};
+  const auto surfaceResult = m_videoOutputPreparationAuthority->PublishSurface(surface);
+
+  const OutputImageDescriptionPreparationPublication metadata{
+      startupPublicationGeneration,
+      hasSurfaceFacts ? OutputPreparationAvailability::AVAILABLE
+                      : OutputPreparationAvailability::INCOMPLETE,
+      OutputSurfaceEncoding::SDR,
+      OutputColorPrimaries::BT709,
+      OutputColorTransfer::SDR,
+      hasSurfaceFacts ? range : std::nullopt,
+      OutputPreparationSupport::UNSUPPORTED,
+      OutputPreparationSupport::UNSUPPORTED,
+      0,
+      OutputMetadataPreparationKind::NATIVE_SDR};
+  const auto metadataResult = m_videoOutputPreparationAuthority->PublishImageDescription(metadata);
+
+  const bool hasGuiFacts = hasSurfaceFacts && environment.guiReferenceWhiteNits.has_value() &&
+                           *environment.guiReferenceWhiteNits > 0.0F;
+  const GuiCompositePreparationPublication gui{
+      startupPublicationGeneration,
+      hasGuiFacts ? OutputPreparationAvailability::AVAILABLE
+                  : OutputPreparationAvailability::INCOMPLETE,
+      GuiCompositeEncoding::SDR_DIRECT,
+      hasGuiFacts ? *environment.guiReferenceWhiteNits : 0.0F,
+      hasGuiFacts ? range : std::nullopt,
+      OutputPreparationSupport::UNSUPPORTED,
+      0};
+  const auto guiResult = m_videoOutputPreparationAuthority->PublishGui(gui);
+
+  if (surfaceResult.status == OutputPreparationPublicationStatus::INVALID ||
+      metadataResult.status == OutputPreparationPublicationStatus::INVALID ||
+      guiResult.status == OutputPreparationPublicationStatus::INVALID)
+  {
+    CLog::Log(LOGERROR, "Video output-preparation startup publication was rejected");
+  }
+}
+
 KODI::CSignalRegistration CWinSystemBase::RegisterOnOutputAuthorityInvalidation(
     const OutputAuthorityInvalidationHandler& /*handler*/)
 {
@@ -132,7 +194,8 @@ bool CWinSystemBase::InitWindowSystem()
   UpdateResolutions();
   CDisplaySettings::GetInstance().ApplyCalibrations();
 
-  PublishInitialVideoColorPolicySnapshot();
+  const auto colorPolicy = PublishInitialVideoColorPolicySnapshot();
+  PublishInitialVideoOutputPreparation(colorPolicy);
 
   CResolutionUtils::PrintWhitelist();
 

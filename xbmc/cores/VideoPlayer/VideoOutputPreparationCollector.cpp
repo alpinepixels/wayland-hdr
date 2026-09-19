@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <type_traits>
 
 namespace KODI::VIDEO
@@ -439,6 +440,94 @@ size_t VideoOutputPreparationCollector::StoredComponentCount() const
 {
   return static_cast<size_t>(m_surface.has_value()) + static_cast<size_t>(m_metadata.has_value()) +
          static_cast<size_t>(m_target.has_value()) + static_cast<size_t>(m_gui.has_value());
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishSurface(
+    const OutputSurfacePreparationPublication& publication)
+{
+  std::scoped_lock lock(m_mutex);
+  return m_collector.PublishSurface(publication);
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishImageDescription(
+    const OutputImageDescriptionPreparationPublication& publication)
+{
+  std::scoped_lock lock(m_mutex);
+  return m_collector.PublishImageDescription(publication);
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishRenderTarget(
+    const VideoRenderTargetPreparationPublication& publication)
+{
+  std::scoped_lock lock(m_mutex);
+  return m_collector.PublishRenderTarget(publication);
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishGui(
+    const GuiCompositePreparationPublication& publication)
+{
+  std::scoped_lock lock(m_mutex);
+  return m_collector.PublishGui(publication);
+}
+
+VideoOutputPreparationResult VideoOutputPreparationAuthority::Prepare(
+    const OutputPresentationAuthorization& authorization,
+    const VideoOutputColorState& desiredOutput,
+    uint64_t executionContextGeneration,
+    std::optional<OutputEnvironmentSnapshot> outputEnvironment) const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_collector.Prepare(authorization, desiredOutput, executionContextGeneration,
+                             std::move(outputEnvironment));
+}
+
+bool VideoOutputPreparationAuthority::HasExactRenderTargetQualification(
+    const OutputPresentationAuthorization& authorization,
+    uint64_t executionContextGeneration) const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_collector.HasExactRenderTargetQualification(authorization, executionContextGeneration);
+}
+
+std::optional<OutputSurfacePreparationPublication>
+VideoOutputPreparationAuthority::StoredSurfacePreparation() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_collector.StoredSurfacePreparation();
+}
+
+std::optional<uint64_t>
+VideoOutputPreparationAuthority::StoredRenderTargetExecutionContextGeneration() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_collector.StoredRenderTargetExecutionContextGeneration();
+}
+
+OutputPreparationComponentMask VideoOutputPreparationAuthority::StoredComponentMask() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_collector.StoredComponentMask();
+}
+
+size_t VideoOutputPreparationAuthority::StoredComponentCount() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_collector.StoredComponentCount();
+}
+
+uint64_t VideoOutputPreparationAuthority::QualificationGeneration() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_qualificationGeneration;
+}
+
+void VideoOutputPreparationAuthority::ResetQualification()
+{
+  std::scoped_lock lock(m_mutex);
+  if (m_qualificationGeneration == std::numeric_limits<uint64_t>::max())
+    throw std::overflow_error("output preparation qualification generation exhausted");
+  ++m_qualificationGeneration;
+  m_collector = {};
 }
 
 } // namespace KODI::VIDEO
