@@ -36,7 +36,8 @@ public:
       CRenderManager& renderManager) noexcept;
   [[nodiscard]] bool AdmitNativeCore(
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeAdmissionFacts& facts) noexcept;
-  [[nodiscard]] bool RealizeNativeOutput(
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeOutputRealizationResult
+  RealizeNativeOutput(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput& input) noexcept;
   [[nodiscard]] bool AdmitNativeVideo(
       const KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleRequest& request,

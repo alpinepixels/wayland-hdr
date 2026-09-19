@@ -57,6 +57,56 @@ const char* ToString(VulkanOutputTransformResolveStatus status) noexcept
   return "UNKNOWN";
 }
 
+const char* ToString(VulkanRuntimeSdrOutputGraphStatus status) noexcept
+{
+  switch (status)
+  {
+    case VulkanRuntimeSdrOutputGraphStatus::SUCCESS: return "SUCCESS";
+    case VulkanRuntimeSdrOutputGraphStatus::INVALID_INPUT: return "INVALID_INPUT";
+    case VulkanRuntimeSdrOutputGraphStatus::PIPELINE_FAILED: return "PIPELINE_FAILED";
+    case VulkanRuntimeSdrOutputGraphStatus::TARGET_FAILED: return "TARGET_FAILED";
+  }
+  return "UNKNOWN";
+}
+
+const char* ToString(VulkanRuntimePresentationGraphStatus status) noexcept
+{
+  switch (status)
+  {
+    case VulkanRuntimePresentationGraphStatus::SUCCESS: return "SUCCESS";
+    case VulkanRuntimePresentationGraphStatus::INVALID_INPUT: return "INVALID_INPUT";
+  }
+  return "UNKNOWN";
+}
+
+void LogOutputRealizationFailure(const VulkanRuntimeOutputRealizationResult& result)
+{
+  switch (result.status)
+  {
+    case VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED:
+      CLog::Log(LOGERROR,
+                "WAYLAND-VULKAN native output realization failed: stage=WAYLAND_TARGET status={}",
+                VulkanRuntimeWaylandTargetStatusToString(result.waylandTargetStatus));
+      break;
+    case VulkanRuntimeOutputRealizationStatus::OUTPUT_GRAPH_FAILED:
+      CLog::Log(LOGERROR,
+                "WAYLAND-VULKAN native output realization failed: stage=OUTPUT_GRAPH status={}",
+                ToString(result.outputGraphStatus));
+      break;
+    case VulkanRuntimeOutputRealizationStatus::PRESENTATION_GRAPH_FAILED:
+      CLog::Log(
+          LOGERROR,
+          "WAYLAND-VULKAN native output realization failed: stage=PRESENTATION_GRAPH status={}",
+          ToString(result.presentationGraphStatus));
+      break;
+    default:
+      CLog::Log(LOGERROR,
+                "WAYLAND-VULKAN native output realization failed: stage=BUNDLE status={}",
+                VulkanRuntimeOutputRealizationStatusToString(result.status));
+      break;
+  }
+}
+
 std::optional<VulkanNativeRuntimeAdmissionFacts> BuildNativeCoreAdmissionFacts(
     const WaylandNativeSurfaceSnapshot& snapshot,
     uint64_t guiTargetGeneration,
@@ -250,9 +300,10 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
     VulkanRuntimeBundle::OutputRealizationInput outputInput;
     outputInput.contract = *transform.contract;
     outputInput.presentationGeneration = presentationGeneration;
-    if (!RealizeNativeOutput(outputInput))
+    const auto realization = RealizeNativeOutput(outputInput);
+    if (!realization.Succeeded())
     {
-      CLog::Log(LOGERROR, "WAYLAND-VULKAN native output realization failed");
+      LogOutputRealizationFailure(realization);
       return false;
     }
     CLog::Log(LOGINFO, "WAYLAND-VULKAN output realized: READY");
@@ -325,10 +376,12 @@ bool CWinSystemWaylandVulkan::AdmitNativeCore(
   return true;
 }
 
-bool CWinSystemWaylandVulkan::RealizeNativeOutput(
+VulkanRuntimeOutputRealizationResult CWinSystemWaylandVulkan::RealizeNativeOutput(
     const VulkanRuntimeBundle::OutputRealizationInput& input) noexcept
 {
-  return m_runtime && m_runtime->RealizeOutput(input);
+  if (!m_runtime)
+    return {VulkanRuntimeOutputRealizationStatus::INVALID_STATE};
+  return m_runtime->RealizeOutput(input);
 }
 
 bool CWinSystemWaylandVulkan::AdmitNativeVideo(

@@ -69,6 +69,7 @@ struct VulkanNativeRuntimeBuilderResult
   std::unique_ptr<VulkanRuntimeBundle> bundle;
   VulkanRuntimeWaylandTargetStatus waylandTargetStatus{
       VulkanRuntimeWaylandTargetStatus::INVALID_INPUT};
+  VulkanRuntimeOutputRealizationResult outputRealization;
 
   [[nodiscard]] bool Succeeded() const noexcept
   {

@@ -84,7 +84,7 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
   if (bundleResult.first != VulkanRuntimeBundle::NativeCreateStatus::SUCCESS ||
       !bundleResult.second)
     return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
-  return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(bundleResult.second)};
+  return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(bundleResult.second), {}, {}};
 }
 
 VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
@@ -160,9 +160,26 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
   outputInput.outputPipelineApi = facts.outputPipelineApi;
   outputInput.outputImageApi = facts.outputImageApi;
   outputInput.outputOffscreenApi = facts.outputOffscreenApi;
-  if (!bundleResult.second->RealizeOutput(outputInput))
-    return Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_GRAPH_FAILED);
+  const auto realization = bundleResult.second->RealizeOutput(outputInput);
+  if (!realization.Succeeded())
+  {
+    auto result = Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_GRAPH_FAILED);
+    result.outputRealization = realization;
+    switch (realization.status)
+    {
+      case VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED:
+        result.status = VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED;
+        result.waylandTargetStatus = realization.waylandTargetStatus;
+        break;
+      case VulkanRuntimeOutputRealizationStatus::PRESENTATION_GRAPH_FAILED:
+        result.status = VulkanNativeRuntimeBuilderStatus::PRESENTATION_GRAPH_FAILED;
+        break;
+      default:
+        break;
+    }
+    return result;
+  }
 
-  return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(bundleResult.second)};
+  return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(bundleResult.second), {}, {}};
 }
 } // namespace KODI::RENDERING::VULKAN

@@ -29,6 +29,38 @@ enum class VulkanRuntimeState
   TERMINAL,
 };
 
+enum class VulkanRuntimeOutputRealizationStatus
+{
+  SUCCESS,
+  INVALID_STATE,
+  INVALID_CONTRACT,
+  INVALID_PRESENTATION_GENERATION,
+  TARGET_PREPARATION_UNAVAILABLE,
+  WAYLAND_TARGET_FAILED,
+  OUTPUT_GRAPH_FAILED,
+  PRESENTATION_GRAPH_FAILED,
+};
+
+struct VulkanRuntimeOutputRealizationResult
+{
+  VulkanRuntimeOutputRealizationStatus status{
+      VulkanRuntimeOutputRealizationStatus::INVALID_STATE};
+  VulkanRuntimeWaylandTargetStatus waylandTargetStatus{
+      VulkanRuntimeWaylandTargetStatus::INVALID_INPUT};
+  VulkanRuntimeSdrOutputGraphStatus outputGraphStatus{
+      VulkanRuntimeSdrOutputGraphStatus::INVALID_INPUT};
+  VulkanRuntimePresentationGraphStatus presentationGraphStatus{
+      VulkanRuntimePresentationGraphStatus::INVALID_INPUT};
+
+  [[nodiscard]] bool Succeeded() const noexcept
+  {
+    return status == VulkanRuntimeOutputRealizationStatus::SUCCESS;
+  }
+};
+
+[[nodiscard]] const char* VulkanRuntimeOutputRealizationStatusToString(
+    VulkanRuntimeOutputRealizationStatus status) noexcept;
+
 struct VulkanRuntimeCapabilities
 {
   std::string vendor;
@@ -124,7 +156,8 @@ public:
   void SetCallbacks(Callbacks callbacks) noexcept { m_callbacks = callbacks; }
   [[nodiscard]] bool MarkReady(VulkanRuntimeCapabilities capabilities) noexcept;
   [[nodiscard]] bool Activate() noexcept;
-  [[nodiscard]] bool RealizeOutput(const OutputRealizationInput& input) noexcept;
+  [[nodiscard]] VulkanRuntimeOutputRealizationResult RealizeOutput(
+      const OutputRealizationInput& input) noexcept;
   [[nodiscard]] bool AttachVideoGraph(
       const VulkanLibplaceboProducerBundleRequest& request) noexcept;
   [[nodiscard]] bool BeginFrame() noexcept;

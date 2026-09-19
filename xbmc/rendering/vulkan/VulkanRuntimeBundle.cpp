@@ -9,6 +9,28 @@
 namespace KODI::RENDERING::VULKAN
 {
 
+const char* VulkanRuntimeOutputRealizationStatusToString(
+    VulkanRuntimeOutputRealizationStatus status) noexcept
+{
+  switch (status)
+  {
+    case VulkanRuntimeOutputRealizationStatus::SUCCESS: return "SUCCESS";
+    case VulkanRuntimeOutputRealizationStatus::INVALID_STATE: return "INVALID_STATE";
+    case VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT: return "INVALID_CONTRACT";
+    case VulkanRuntimeOutputRealizationStatus::INVALID_PRESENTATION_GENERATION:
+      return "INVALID_PRESENTATION_GENERATION";
+    case VulkanRuntimeOutputRealizationStatus::TARGET_PREPARATION_UNAVAILABLE:
+      return "TARGET_PREPARATION_UNAVAILABLE";
+    case VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED:
+      return "WAYLAND_TARGET_FAILED";
+    case VulkanRuntimeOutputRealizationStatus::OUTPUT_GRAPH_FAILED:
+      return "OUTPUT_GRAPH_FAILED";
+    case VulkanRuntimeOutputRealizationStatus::PRESENTATION_GRAPH_FAILED:
+      return "PRESENTATION_GRAPH_FAILED";
+  }
+  return "UNKNOWN";
+}
+
 VulkanRuntimeBundle::~VulkanRuntimeBundle()
 {
   if (m_native.video)
@@ -83,16 +105,35 @@ bool VulkanRuntimeBundle::Activate() noexcept
   return true;
 }
 
-bool VulkanRuntimeBundle::RealizeOutput(const OutputRealizationInput& input) noexcept
+VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::RealizeOutput(
+    const OutputRealizationInput& input) noexcept
 {
+  VulkanRuntimeOutputRealizationResult result;
   if (!m_nativeReady || m_native.output || !m_native.foundation || !m_native.wayland ||
-      !m_native.composition || m_state != VulkanRuntimeState::PREPARING ||
-      !input.contract.IsValid() || input.presentationGeneration == 0 ||
-      !m_native.composition->ObserveTargetPreparation())
-    return false;
-  if (m_native.wayland->RealizeOutput(input.contract, input.presentationGeneration) !=
-      VulkanRuntimeWaylandTargetStatus::SUCCESS)
-    return false;
+      !m_native.composition || m_state != VulkanRuntimeState::PREPARING)
+    return result;
+  if (!input.contract.IsValid())
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+    return result;
+  }
+  if (input.presentationGeneration == 0)
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::INVALID_PRESENTATION_GENERATION;
+    return result;
+  }
+  if (!m_native.composition->ObserveTargetPreparation())
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::TARGET_PREPARATION_UNAVAILABLE;
+    return result;
+  }
+  result.waylandTargetStatus =
+      m_native.wayland->RealizeOutput(input.contract, input.presentationGeneration);
+  if (result.waylandTargetStatus != VulkanRuntimeWaylandTargetStatus::SUCCESS)
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED;
+    return result;
+  }
   VulkanRuntimeSdrOutputGraphInput outputInput{
       *m_native.foundation, *m_native.composition, m_native.wayland->Realization(),
       VkExtent2D{static_cast<uint32_t>(m_native.wayland->Geometry().drawableExtent.Width()),
@@ -100,16 +141,24 @@ bool VulkanRuntimeBundle::RealizeOutput(const OutputRealizationInput& input) noe
       m_nextOutputPoolGeneration++, input.outputPipelineApi, input.outputImageApi,
       input.outputOffscreenApi};
   auto outputResult = VulkanRuntimeSdrOutputGraph::Create(outputInput);
+  result.outputGraphStatus = outputResult.first;
   if (outputResult.first != VulkanRuntimeSdrOutputGraphStatus::SUCCESS ||
       !outputResult.second)
-    return false;
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::OUTPUT_GRAPH_FAILED;
+    return result;
+  }
   auto output = std::move(outputResult.second);
   VulkanRuntimePresentationGraphInput presentationInput{
       *m_native.foundation, *m_native.wayland, *output};
   auto presentationResult = VulkanRuntimePresentationGraph::Create(presentationInput);
+  result.presentationGraphStatus = presentationResult.first;
   if (presentationResult.first != VulkanRuntimePresentationGraphStatus::SUCCESS ||
       !presentationResult.second)
-    return false;
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::PRESENTATION_GRAPH_FAILED;
+    return result;
+  }
   m_native.output = std::move(output);
   m_native.presentation = std::move(presentationResult.second);
   if (m_native.video)
@@ -119,7 +168,8 @@ bool VulkanRuntimeBundle::RealizeOutput(const OutputRealizationInput& input) noe
     m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
         *m_native.gui, *m_native.composition, *m_native.output);
   m_state = VulkanRuntimeState::READY;
-  return true;
+  result.status = VulkanRuntimeOutputRealizationStatus::SUCCESS;
+  return result;
 }
 
 bool VulkanRuntimeBundle::AttachVideoGraph(
