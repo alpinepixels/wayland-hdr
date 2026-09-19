@@ -81,6 +81,19 @@ TEST(VulkanWaylandOutputRealizationTest, SdrEightBitUsesExactPreferredBgraFormat
   EXPECT_EQ(result.realization->format, VK_FORMAT_B8G8R8A8_UNORM);
 }
 
+TEST(VulkanWaylandOutputRealizationTest, NativeSurfaceAndSemanticAdapterGenerationsAreIndependent)
+{
+  auto contract = Contract();
+  contract.generations.surfaceAdapterGeneration = 7;
+  auto surface = Surface({Format(VK_FORMAT_B8G8R8A8_UNORM)});
+  surface.generation = 41;
+
+  const auto result = ResolveVulkanWaylandOutputRealization(contract, surface);
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_EQ(result.realization->format, VK_FORMAT_B8G8R8A8_UNORM);
+  EXPECT_EQ(result.realization->colorSpace, VK_COLOR_SPACE_PASS_THROUGH_EXT);
+}
+
 TEST(VulkanWaylandOutputRealizationTest, SdrTenBitSelectsPackedUnorm)
 {
   auto contract = Contract(OutputEncoding::SDR_BT709, 10);

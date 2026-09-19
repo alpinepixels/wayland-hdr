@@ -57,7 +57,6 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
     return result;
   }
   if (!surface.IsValid() ||
-      surface.generation != contract.generations.surfaceAdapterGeneration ||
       !HasVulkanSurfaceUsage(surface.capabilities, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
   {
     result.status = VulkanWaylandOutputRealizationStatus::SURFACE_FACTS_INVALID;
