@@ -10,8 +10,11 @@
 #include "VulkanRuntimeCompositionGraph.h"
 #include "VulkanRuntimeSdrOutputGraph.h"
 #include "VulkanRuntimePresentationGraph.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "VulkanRuntimeFrameCoordinator.h"
 #include <string>
+
+class CRenderManager;
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -73,7 +76,7 @@ public:
   VulkanRuntimeBundle& operator=(const VulkanRuntimeBundle&) = delete;
   VulkanRuntimeBundle(VulkanRuntimeBundle&&) noexcept = default;
   VulkanRuntimeBundle& operator=(VulkanRuntimeBundle&&) noexcept = default;
-  ~VulkanRuntimeBundle() = default;
+  ~VulkanRuntimeBundle();
 
   [[nodiscard]] static std::pair<NativeCreateStatus, std::unique_ptr<VulkanRuntimeBundle>>
   CreateNative(NativeGraphSet graphSet);
@@ -98,6 +101,8 @@ public:
   {
     return m_frameCoordinator.get();
   }
+  [[nodiscard]] VIDEOPLAYER::RendererCreationContext RendererContext() const noexcept;
+  void PublishRendererContext(CRenderManager& renderManager) const noexcept;
 
   void SetCallbacks(Callbacks callbacks) noexcept { m_callbacks = callbacks; }
   [[nodiscard]] bool MarkReady(VulkanRuntimeCapabilities capabilities) noexcept;

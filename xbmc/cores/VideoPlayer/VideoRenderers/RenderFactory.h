@@ -11,14 +11,29 @@
 #include "BaseRenderer.h"
 
 #include <map>
+#include <atomic>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
+namespace KODI::RENDERING::VULKAN
+{
+class VulkanRuntimeVideoGraph;
+}
+
 namespace VIDEOPLAYER
 {
 
+struct RendererCreationContext
+{
+  KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph* vulkanVideoGraph{};
+  std::shared_ptr<std::atomic_bool> vulkanVideoRuntimeValid;
+};
+
 typedef CBaseRenderer* (*CreateRenderer)(CVideoBuffer *buffer);
+typedef CBaseRenderer* (*CreateRendererWithContext)(CVideoBuffer* buffer,
+                                                     const RendererCreationContext& context);
 
 enum class RendererFactorySelection
 {
@@ -51,19 +66,29 @@ class CRendererFactory
 {
 public:
   static CBaseRenderer* CreateRenderer(const std::string& id, CVideoBuffer* buffer);
+  static CBaseRenderer* CreateRenderer(const std::string& id,
+                                       CVideoBuffer* buffer,
+                                       const RendererCreationContext& context);
   static CBaseRenderer* CreateRenderer(const RendererFactorySelectionRequest& selection,
                                        CVideoBuffer* buffer,
+                                       std::string* selectedRendererId = nullptr);
+  static CBaseRenderer* CreateRenderer(const RendererFactorySelectionRequest& selection,
+                                       CVideoBuffer* buffer,
+                                       const RendererCreationContext& context,
                                        std::string* selectedRendererId = nullptr);
 
   [[nodiscard]] static std::string_view RendererId(RendererFactorySelection selection);
 
   static void RegisterRenderer(const std::string& id, VIDEOPLAYER::CreateRenderer createFunc);
+  static void RegisterRendererWithContext(const std::string& id,
+                                          VIDEOPLAYER::CreateRendererWithContext createFunc);
   static std::vector<std::string> GetRenderers();
   static void ClearRenderer();
 
 protected:
 
   static std::map<std::string, VIDEOPLAYER::CreateRenderer> m_renderers;
+  static std::map<std::string, VIDEOPLAYER::CreateRendererWithContext> m_contextRenderers;
 };
 
 }

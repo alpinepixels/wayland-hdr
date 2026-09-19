@@ -34,6 +34,7 @@ list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanGuiFra
                     VulkanRuntimeFoundation.cpp VulkanRuntimeWaylandTarget.cpp
                     VulkanRuntimeGuiGraph.cpp VulkanRuntimeVideoGraph.cpp
                     VulkanRuntimeCompositionGraph.cpp)
+list(APPEND SOURCES VulkanVideoRenderer.cpp)
 list(APPEND SOURCES VulkanRuntimeSdrOutputGraph.cpp)
 list(APPEND SOURCES VulkanRuntimePresentationGraph.cpp)
 list(APPEND SOURCES VulkanSdrOutputPipeline.cpp)
@@ -78,6 +79,7 @@ set(HEADERS VulkanDevice.h
             VulkanRuntimeFrameCoordinator.h
             VulkanRuntimeWaylandTarget.h VulkanRuntimeGuiGraph.h VulkanRuntimeVideoGraph.h
             VulkanRuntimeCompositionGraph.h VulkanGuiFrameBridge.h
+            VulkanVideoRenderer.h
             VulkanRuntimeSdrOutputGraph.h
             VulkanRuntimePresentationGraph.h
             VulkanWaylandSurfaceOwner.h

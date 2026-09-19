@@ -1,10 +1,31 @@
 #include "VulkanRuntimeBundle.h"
+#include "VulkanVideoRenderer.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 
 #include <utility>
 #include <memory>
 
 namespace KODI::RENDERING::VULKAN
 {
+
+VulkanRuntimeBundle::~VulkanRuntimeBundle()
+{
+  if (m_native.video)
+    m_native.video->Invalidate();
+}
+
+VIDEOPLAYER::RendererCreationContext VulkanRuntimeBundle::RendererContext() const noexcept
+{
+  if (!m_native.video)
+    return {};
+  return {m_native.video.get(), m_native.video->RuntimeValidityToken()};
+}
+
+void VulkanRuntimeBundle::PublishRendererContext(CRenderManager& renderManager) const noexcept
+{
+  renderManager.SetRendererCreationContext(RendererContext());
+}
 
 std::pair<VulkanRuntimeBundle::NativeCreateStatus, std::unique_ptr<VulkanRuntimeBundle>>
 VulkanRuntimeBundle::CreateNative(NativeGraphSet graphSet)
@@ -23,6 +44,7 @@ VulkanRuntimeBundle::CreateNative(NativeGraphSet graphSet)
       *bundle->m_native.gui, *bundle->m_native.video, *bundle->m_native.composition,
       *bundle->m_native.output);
   bundle->m_nativeReady = true;
+  VulkanVideoRenderer::Register();
   bundle->m_state = VulkanRuntimeState::READY;
   return {NativeCreateStatus::SUCCESS, std::move(bundle)};
 }
@@ -80,6 +102,8 @@ bool VulkanRuntimeBundle::BeginRetire() noexcept
   if (m_state != VulkanRuntimeState::ACTIVE && m_state != VulkanRuntimeState::READY)
     return false;
   m_state = VulkanRuntimeState::RETIRING;
+  if (m_native.video)
+    m_native.video->Invalidate();
   return true;
 }
 

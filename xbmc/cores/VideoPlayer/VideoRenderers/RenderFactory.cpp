@@ -21,6 +21,8 @@ constexpr std::string_view STANDALONE_LIBPLACEBO_RENDERER_ID{"standalone-libplac
 
 CCriticalSection renderSection;
 std::map<std::string, VIDEOPLAYER::CreateRenderer> CRendererFactory::m_renderers;
+std::map<std::string, VIDEOPLAYER::CreateRendererWithContext>
+    CRendererFactory::m_contextRenderers;
 
 RendererFactorySelectionRequest VIDEOPLAYER::ResolveRendererFactorySelection(
     bool standaloneLibplaceboOptIn)
@@ -107,6 +109,18 @@ CBaseRenderer* CRendererFactory::CreateRenderer(const std::string& id, CVideoBuf
   return nullptr;
 }
 
+CBaseRenderer* CRendererFactory::CreateRenderer(const std::string& id,
+                                                CVideoBuffer* buffer,
+                                                const RendererCreationContext& context)
+{
+  std::unique_lock lock(renderSection);
+  if (const auto it = m_contextRenderers.find(id); it != m_contextRenderers.end())
+    return it->second(buffer, context);
+  if (const auto it = m_renderers.find(id); it != m_renderers.end())
+    return it->second(buffer);
+  return nullptr;
+}
+
 CBaseRenderer* CRendererFactory::CreateRenderer(
     const RendererFactorySelectionRequest& selection,
     CVideoBuffer* buffer,
@@ -170,6 +184,71 @@ CBaseRenderer* CRendererFactory::CreateRenderer(
   return renderer;
 }
 
+CBaseRenderer* CRendererFactory::CreateRenderer(
+    const RendererFactorySelectionRequest& selection,
+    CVideoBuffer* buffer,
+    const RendererCreationContext& context,
+    std::string* selectedRendererId)
+{
+  if (selectedRendererId)
+    selectedRendererId->clear();
+
+  if (context.vulkanVideoGraph)
+  {
+    constexpr std::string_view nativeId{"vulkan-native"};
+    if (CBaseRenderer* renderer = CreateRenderer(std::string{nativeId}, buffer, context))
+    {
+      if (selectedRendererId)
+        *selectedRendererId = nativeId;
+      return renderer;
+    }
+  }
+
+  if (selection.selection == RendererFactorySelection::STANDALONE_LIBPLACEBO)
+  {
+    const std::string rendererId{STANDALONE_LIBPLACEBO_RENDERER_ID};
+    CBaseRenderer* renderer = CreateRenderer(rendererId, buffer, context);
+    if (renderer && selectedRendererId)
+      *selectedRendererId = rendererId;
+    return renderer;
+  }
+
+  if (selection.selection == RendererFactorySelection::AUTO_PREFER_STANDALONE)
+  {
+    const std::string rendererId{STANDALONE_LIBPLACEBO_RENDERER_ID};
+    if (CBaseRenderer* renderer = CreateRenderer(rendererId, buffer, context))
+    {
+      if (selectedRendererId)
+        *selectedRendererId = rendererId;
+      return renderer;
+    }
+  }
+  else if (selection.selection != RendererFactorySelection::DEFAULT_REFERENCE)
+  {
+    return nullptr;
+  }
+
+  const auto renderers = GetRenderers();
+  for (const auto& rendererId : renderers)
+  {
+    if (rendererId == DEFAULT_RENDERER_ID ||
+        rendererId == STANDALONE_LIBPLACEBO_RENDERER_ID)
+      continue;
+    if (CBaseRenderer* renderer = CreateRenderer(rendererId, buffer, context))
+    {
+      if (selectedRendererId)
+        *selectedRendererId = rendererId;
+      return renderer;
+    }
+  }
+
+  const std::string defaultRendererId{DEFAULT_RENDERER_ID};
+  CBaseRenderer* renderer = CreateRenderer(defaultRendererId, buffer, context);
+  if (renderer && selectedRendererId)
+    *selectedRendererId = defaultRendererId;
+  return renderer;
+}
+
 std::string_view CRendererFactory::RendererId(RendererFactorySelection selection)
 {
   switch (selection)
@@ -204,9 +283,17 @@ void CRendererFactory::RegisterRenderer(const std::string& id, ::CreateRenderer 
   m_renderers[id] = createFunc;
 }
 
+void CRendererFactory::RegisterRendererWithContext(
+    const std::string& id, VIDEOPLAYER::CreateRendererWithContext createFunc)
+{
+  std::unique_lock lock(renderSection);
+  m_contextRenderers[id] = createFunc;
+}
+
 void CRendererFactory::ClearRenderer()
 {
   std::unique_lock lock(renderSection);
 
   m_renderers.clear();
+  m_contextRenderers.clear();
 }

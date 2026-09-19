@@ -7,6 +7,7 @@
 #include "rendering/GraphicsExecutionContext.h"
 
 #include <memory>
+#include <atomic>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -36,6 +37,15 @@ public:
   Create(const VulkanRuntimeVideoGraphInput& input);
 
   [[nodiscard]] VulkanLibplaceboProducerBundle& Producer() noexcept { return *m_producer; }
+  [[nodiscard]] std::shared_ptr<std::atomic_bool> RuntimeValidityToken() const noexcept
+  {
+    return m_runtimeValid;
+  }
+  void Invalidate() noexcept
+  {
+    if (m_runtimeValid)
+      m_runtimeValid->store(false, std::memory_order_release);
+  }
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* ImporterFor(
       KODI::VIDEO::VideoSourceLayoutKind layout) noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult Submit(
@@ -79,5 +89,6 @@ private:
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_vaapiImporter;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter> m_vaapiExporter;
   GraphicsExecutionContextIdentity m_identity;
+  std::shared_ptr<std::atomic_bool> m_runtimeValid{std::make_shared<std::atomic_bool>(true)};
 };
 } // namespace KODI::RENDERING::VULKAN

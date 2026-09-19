@@ -25,6 +25,7 @@
 #include "cores/VideoPlayer/VideoOutputImageDescriptionPreparation.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationScheduler.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderCapture.h"
@@ -500,6 +501,13 @@ public:
 
   void SetVideoSettings(const CVideoSettings& settings);
 
+  // Borrowed renderer-construction dependencies. The manager stores only the
+  // value context; it does not own any native runtime referenced by it.
+  void SetRendererCreationContext(VIDEOPLAYER::RendererCreationContext context) noexcept
+  {
+    m_rendererCreationContext = context;
+  }
+
 protected:
   struct PresentationFrame;
 
@@ -651,6 +659,7 @@ protected:
   [[nodiscard]] bool IsConfigurationStillCurrentLocked() const;
 
   CBaseRenderer* m_pRenderer = nullptr;
+  VIDEOPLAYER::RendererCreationContext m_rendererCreationContext{};
   // Owned only under m_rendererLifecycleMutex. Unlike the policy capability
   // generation, this identifies the active renderer instance lifetime.
   uint64_t m_rendererExecutionGeneration{0};

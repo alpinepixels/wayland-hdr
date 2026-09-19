@@ -7,6 +7,8 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
 
 #include <memory>
+#include <atomic>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -43,6 +45,7 @@ std::vector<std::string> g_attempts;
 bool g_defaultConstructs{true};
 bool g_standaloneConstructs{true};
 bool g_standaloneConfigures{true};
+const VIDEOPLAYER::RendererCreationContext* g_seenContext{};
 
 CBaseRenderer* CreateDefault(CVideoBuffer*)
 {
@@ -74,6 +77,13 @@ CBaseRenderer* CreateVaapiCompatible(CVideoBuffer* buffer)
   return dynamic_cast<CFactoryBuffer*>(buffer) ? new CFactoryRenderer(true) : nullptr;
 }
 
+CBaseRenderer* CreateContextRenderer(CVideoBuffer*,
+                                     const VIDEOPLAYER::RendererCreationContext& context)
+{
+  g_seenContext = &context;
+  return new CFactoryRenderer(true);
+}
+
 class RenderFactorySelectionTest : public testing::Test
 {
 protected:
@@ -84,6 +94,7 @@ protected:
     g_defaultConstructs = true;
     g_standaloneConstructs = true;
     g_standaloneConfigures = true;
+    g_seenContext = nullptr;
   }
 
   void TearDown() override { VIDEOPLAYER::CRendererFactory::ClearRenderer(); }
@@ -96,6 +107,25 @@ protected:
   }
 };
 } // unnamed namespace
+
+TEST(RendererFactoryContextTest, CarriesTheBorrowedDependencyWithoutChangingLegacyCallbacks)
+{
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+  VIDEOPLAYER::CRendererFactory::RegisterRendererWithContext("context", CreateContextRenderer);
+
+  auto token = std::make_shared<std::atomic_bool>(true);
+  auto* sentinel = reinterpret_cast<KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph*>(
+      static_cast<uintptr_t>(1));
+  VIDEOPLAYER::RendererCreationContext context{sentinel, token};
+  std::unique_ptr<CBaseRenderer> renderer{
+      VIDEOPLAYER::CRendererFactory::CreateRenderer("context", nullptr, context)};
+
+  ASSERT_NE(renderer, nullptr);
+  ASSERT_NE(g_seenContext, nullptr);
+  EXPECT_EQ(g_seenContext->vulkanVideoGraph, sentinel);
+  EXPECT_EQ(g_seenContext->vulkanVideoRuntimeValid, token);
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+}
 
 TEST(RendererFactorySelectionContract, OptInResolutionIsTypedAndIndependentOfRenderMethod)
 {

@@ -4875,7 +4875,9 @@ CBaseRenderer* CRenderManager::CreateRenderer(CVideoBuffer* buffer)
 
   std::string selectedRendererId;
   CBaseRenderer* renderer =
-      VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, buffer, &selectedRendererId);
+      VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, buffer,
+                                                     m_rendererCreationContext,
+                                                     &selectedRendererId);
   if (renderer)
     CLog::Log(LOGINFO, "VIDEORENDER: selected renderer '{}' mode={} origin={}", selectedRendererId,
               VIDEOPLAYER::ToString(selection.selection), VIDEOPLAYER::ToString(selection.origin));

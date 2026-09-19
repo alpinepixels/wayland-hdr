@@ -60,6 +60,8 @@ public:
   std::string GetShaderPath(const std::string& filename) override;
 
   [[nodiscard]] bool AttachRuntimeBundle(VulkanRuntimeBundle& bundle) noexcept;
+  [[nodiscard]] bool AttachRuntimeBundle(VulkanRuntimeBundle& bundle,
+                                         CRenderManager& renderManager) noexcept;
   [[nodiscard]] bool AttachGuiFrameBridge(VulkanGuiFrameBridge& bridge) noexcept;
   void DetachRuntimeBundle() noexcept { m_bundle = nullptr; }
   void DetachGuiFrameBridge() noexcept { m_guiBridge = nullptr; }

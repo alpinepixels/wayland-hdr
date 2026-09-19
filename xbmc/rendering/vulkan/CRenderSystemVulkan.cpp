@@ -2,6 +2,8 @@
 
 #include "VulkanGuiFrameBridge.h"
 
+#include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+
 #include "guilib/GUIFontTTFVulkan.h"
 #include "guilib/GUITextureVulkan.h"
 
@@ -27,6 +29,15 @@ bool CRenderSystemVulkan::AttachRuntimeBundle(VulkanRuntimeBundle& bundle) noexc
   m_RenderVersionMajor = static_cast<int>(caps.versionMajor);
   m_RenderVersionMinor = static_cast<int>(caps.versionMinor);
   m_maxTextureSize = caps.maxTextureSize;
+  return true;
+}
+
+bool CRenderSystemVulkan::AttachRuntimeBundle(VulkanRuntimeBundle& bundle,
+                                              CRenderManager& renderManager) noexcept
+{
+  if (!AttachRuntimeBundle(bundle))
+    return false;
+  bundle.PublishRendererContext(renderManager);
   return true;
 }
 
