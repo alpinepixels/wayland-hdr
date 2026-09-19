@@ -54,6 +54,28 @@ struct VulkanCompositionTargetView
   }
 };
 
+// Immutable pool-contract facts used by startup qualification. This observes
+// the already-created physical targets without acquiring or mutating a slot.
+struct VulkanCompositionTargetPreparation
+{
+  VkExtent2D extent{};
+  VkFormat format{VK_FORMAT_UNDEFINED};
+  VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
+  uint64_t poolGeneration{};
+  VulkanCompositionTargetIdentity target;
+  VulkanCompositionTargetView view;
+  GraphicsExecutionContextIdentity executionContext;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return extent.width != 0 && extent.height != 0 &&
+           format == VulkanGuiWorkingTargetContract::FORMAT && poolGeneration != 0 &&
+           executionContext.IsValid() && executionContext == target.executionContext &&
+           view.IsValid() && view.extent.width == extent.width &&
+           view.extent.height == extent.height && view.format == format;
+  }
+};
+
 enum class VulkanCompositionTargetPoolStatus
 {
   ACQUIRED,
@@ -150,6 +172,9 @@ public:
   }
   [[nodiscard]] VulkanCompositionWorkingMode Mode() const noexcept { return m_mode; }
   [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
+  //! Observe the immutable physical pool contract without acquiring a slot.
+  [[nodiscard]] std::optional<VulkanCompositionTargetPreparation>
+  ObservePreparation() const noexcept;
 
 private:
   struct Slot

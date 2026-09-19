@@ -2,8 +2,34 @@
 
 #include "VulkanGuiWorkingTargetContract.h"
 
+#include <thread>
+
 namespace KODI::RENDERING::VULKAN
 {
+namespace
+{
+constexpr unsigned int MAX_INITIAL_TARGET_POLLS{2000};
+
+bool PrepareCompositionTarget(VulkanOffscreenTarget& target) noexcept
+{
+  VulkanOffscreenTransaction transaction;
+  if (target.BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transaction) !=
+      VulkanOffscreenTransitionStatus::SUCCESS)
+    return false;
+
+  for (unsigned int poll = 0; poll != MAX_INITIAL_TARGET_POLLS; ++poll)
+  {
+    const auto status = target.Poll(transaction);
+    if (status == VulkanOffscreenPollStatus::COMPLETE)
+      return true;
+    if (status != VulkanOffscreenPollStatus::PENDING)
+      return false;
+    std::this_thread::yield();
+  }
+  return false;
+}
+} // namespace
+
 std::pair<VulkanRuntimeCompositionGraphStatus, std::unique_ptr<VulkanRuntimeCompositionGraph>>
 VulkanRuntimeCompositionGraph::Create(const VulkanRuntimeCompositionGraphInput& input)
 {
@@ -23,10 +49,13 @@ VulkanRuntimeCompositionGraph::Create(const VulkanRuntimeCompositionGraphInput& 
        input.extent, VulkanGuiWorkingTargetContract::USAGE});
   if (!image.image)
     return {VulkanRuntimeCompositionGraphStatus::TARGET_FAILED, nullptr};
-  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
-  targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+  auto target = std::make_unique<VulkanOffscreenTarget>(
       std::move(image.image), input.foundation.Commands(), input.foundation.Completion(),
-      input.foundation.Device().ExecutionContext(), input.offscreenApi));
+      input.foundation.Device().ExecutionContext(), input.offscreenApi);
+  if (!PrepareCompositionTarget(*target))
+    return {VulkanRuntimeCompositionGraphStatus::TARGET_FAILED, nullptr};
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::move(target));
   auto targetPool = std::make_unique<VulkanCompositionTargetPool>(
       std::move(targets), input.foundation.Completion(), input.foundation.Device().ExecutionContext(),
       input.extent, VulkanCompositionWorkingMode::SDR_LINEAR_BT709, input.poolGeneration);

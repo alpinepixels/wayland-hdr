@@ -6,6 +6,7 @@
 #include "VulkanRuntimeGuiGraph.h"
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -36,6 +37,12 @@ public:
   Create(const VulkanRuntimeCompositionGraphInput& input);
   [[nodiscard]] VulkanCompositionFrameExecutor& Executor() noexcept { return *m_executor; }
   [[nodiscard]] VulkanCompositionTargetPool& Targets() noexcept { return *m_targets; }
+  [[nodiscard]] const VulkanCompositionTargetPool& Targets() const noexcept { return *m_targets; }
+  [[nodiscard]] std::optional<VulkanCompositionTargetPreparation>
+  ObserveTargetPreparation() const noexcept
+  {
+    return m_targets ? m_targets->ObservePreparation() : std::nullopt;
+  }
   [[nodiscard]] VulkanCompletedVideoTargetPublication& Publication() noexcept { return m_publication; }
   [[nodiscard]] std::unique_ptr<VulkanCompositionDescriptorSet> CreateDescriptorSet(
       const VulkanCompositionDescriptorImages& images) const noexcept;

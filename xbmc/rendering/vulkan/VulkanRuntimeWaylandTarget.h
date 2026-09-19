@@ -36,8 +36,6 @@ struct VulkanRuntimeWaylandTargetInput
   KODI::WINDOWING::PresentationGeometry geometry;
   VulkanOutputTransformContract outputContract;
   uint64_t presentationGeneration{};
-  uint64_t swapchainGeneration{};
-  VkSwapchainKHR oldSwapchain{};
 };
 
 class VulkanRuntimeWaylandTarget final
@@ -63,6 +61,8 @@ public:
       uint64_t presentationGeneration,
       uint64_t swapchainGeneration,
       VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
+  [[nodiscard]] VulkanRuntimeWaylandTargetStatus RealizeOutput(
+      const VulkanOutputTransformContract& contract, uint64_t presentationGeneration);
 
   [[nodiscard]] VulkanWaylandPresentationTarget& Target() noexcept { return m_target; }
   [[nodiscard]] const VulkanWaylandPresentationTarget& Target() const noexcept
@@ -90,5 +90,6 @@ private:
   KODI::WINDOWING::PresentationGeometry m_geometry;
   VulkanWaylandSurfaceSnapshot m_surfaceFacts;
   VulkanWaylandOutputRealization m_realization;
+  uint64_t m_nextSwapchainGeneration{1};
 };
 } // namespace KODI::RENDERING::VULKAN

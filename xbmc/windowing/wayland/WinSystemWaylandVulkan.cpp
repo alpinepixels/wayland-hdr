@@ -1,6 +1,10 @@
 #include "WinSystemWaylandVulkan.h"
 
+#include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
+#include "cores/VideoPlayer/VideoOutputContractBuilder.h"
+#include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#include "rendering/vulkan/VulkanOutputTransformContract.h"
 #include "WaylandGraphicsDeviceFeedback.h"
 #include "utils/log.h"
 #include "windowing/WindowSystemFactory.h"
@@ -116,6 +120,123 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
       return false;
     }
     CLog::Log(LOGINFO, "WAYLAND-VULKAN core admitted");
+
+    const auto preparation = m_runtime->CompositionGraph()
+                                 ? m_runtime->CompositionGraph()->ObserveTargetPreparation()
+                                 : std::nullopt;
+    const auto snapshots = GetVideoColorPolicyAuthority().GetPublished();
+    const auto presentation = GetPresentationTargetAuthority().Snapshot();
+    if (!preparation || !snapshots || !snapshots->HasValidGenerations() ||
+        !snapshots->hasOutputEnvironment ||
+        !snapshots->outputEnvironment.HasAuthoritativeGuiFacts() ||
+        (!presentation.preparing && !presentation.active))
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN output preparation authority unavailable");
+      return false;
+    }
+
+    const auto& environment = snapshots->outputEnvironment;
+    if (!environment.range)
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN output preparation has no authoritative range");
+      return false;
+    }
+
+    using namespace KODI::VIDEO;
+    const auto preparationPublication =
+        VideoRenderTargetPreparationPublication{
+            1,
+            OutputPreparationAvailability::AVAILABLE,
+            {},
+            RenderFrameHandle::ReservedPresentation(),
+            snapshots->renderer.generation,
+            preparation->executionContext.contextGeneration,
+            OutputEncoding::SDR_BT709,
+            *environment.range,
+            preparation->extent.width,
+            preparation->extent.height,
+            VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER,
+            OutputPreparationSupport::UNSUPPORTED,
+            true};
+    const auto published = GetVideoOutputPreparationAuthority().PublishRenderTarget(
+        preparationPublication);
+    if (published.status != OutputPreparationPublicationStatus::PUBLISHED &&
+        published.status != OutputPreparationPublicationStatus::UNCHANGED)
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN C1 target preparation publication failed: {}",
+                static_cast<int>(published.status));
+      return false;
+    }
+
+    VideoOutputColorState desired;
+    desired.encoding = OutputEncoding::SDR_BT709;
+    desired.mode = VideoOutputMode::SDR;
+    const OutputPresentationAuthorization authorization{
+        OutputAuthorizationOwner::SYSTEM_NEUTRAL,
+        {},
+        RenderFrameHandle::ReservedPresentation(),
+        snapshots->renderer.generation,
+        snapshots->display.generation,
+        snapshots->settings.generation,
+        std::nullopt};
+    const VideoOutputPolicyContract policy{
+        desired,
+        snapshots->renderer.generation,
+        snapshots->display.generation,
+        snapshots->settings.generation,
+        snapshots->outputEnvironment,
+        ColorExecutionDisposition::REJECT,
+        SafeFallbackExecution::NONE};
+    const auto prepared = GetVideoOutputPreparationAuthority().Prepare(
+        authorization, desired, preparation->executionContext.contextGeneration,
+        snapshots->outputEnvironment);
+    if (!prepared.IsValid())
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN video output contract preparation failed: {}",
+                static_cast<int>(prepared.status));
+      return false;
+    }
+    const auto contracts = BuildVideoOutputContracts(policy, prepared.preparation);
+    if (!contracts.IsValid())
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN video output contracts failed: {}",
+                static_cast<int>(contracts.status));
+      return false;
+    }
+
+    VulkanOutputTransformInput transformInput{
+        preparation->target,
+        preparation->executionContext,
+        preparation->extent,
+        preparation->format,
+        preparation->view.layout,
+        preparation->mode,
+        true,
+        true};
+    const auto transform = ResolveVulkanOutputTransformContract(transformInput, contracts);
+    if (!transform.IsValid())
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN output transform contract failed: {}",
+                static_cast<int>(transform.status));
+      return false;
+    }
+    const auto presentationGeneration = presentation.preparing
+                                            ? presentation.preparing->generation.value
+                                            : presentation.active->generation.value;
+    VulkanRuntimeBundle::OutputRealizationInput outputInput;
+    outputInput.contract = *transform.contract;
+    outputInput.presentationGeneration = presentationGeneration;
+    if (!RealizeNativeOutput(outputInput))
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN native output realization failed");
+      return false;
+    }
+    CLog::Log(LOGINFO, "WAYLAND-VULKAN output realized: READY");
+    if (!AttachRuntimeBundle(*m_runtime))
+    {
+      CLog::Log(LOGERROR, "WAYLAND-VULKAN runtime attachment failed");
+      return false;
+    }
   }
   if (!CRenderSystemVulkan::InitRenderSystem())
   {
@@ -176,8 +297,6 @@ bool CWinSystemWaylandVulkan::AdmitNativeCore(
     return false;
   }
   auto runtime = std::move(result.bundle);
-  if (!AttachRuntimeBundle(*runtime))
-    return false;
   m_runtime = std::move(runtime);
   return true;
 }

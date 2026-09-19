@@ -166,6 +166,33 @@ TEST(TestVideoOutputPreparationCollector, NativeSdrMetadataIsValidWithoutResourc
   EXPECT_TRUE(collector.Prepare(Authorization(), SdrOutput(), 9).IsValid());
 }
 
+TEST(TestVideoOutputPreparationCollector, SystemNeutralSdrTargetCompletesStartupPreparation)
+{
+  VideoOutputPreparationCollector collector;
+  ASSERT_EQ(collector.PublishSurface(SdrSurface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(collector.PublishImageDescription(NativeSdrMetadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto target = SdrTarget();
+  target.identity = {};
+  target.handle = RenderFrameHandle::ReservedPresentation();
+  target.systemNeutral = true;
+  ASSERT_EQ(collector.PublishRenderTarget(target).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(collector.PublishGui(SdrGui()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  const OutputPresentationAuthorization authorization{
+      OutputAuthorizationOwner::SYSTEM_NEUTRAL,
+      {},
+      RenderFrameHandle::ReservedPresentation(),
+      6,
+      7,
+      8,
+      std::nullopt};
+  EXPECT_TRUE(collector.Prepare(authorization, SdrOutput(), 9).IsValid());
+}
+
 TEST(TestVideoOutputPreparationCollector, MetadataPreparationKindsValidateResourceOwnership)
 {
   VideoOutputPreparationCollector collector;

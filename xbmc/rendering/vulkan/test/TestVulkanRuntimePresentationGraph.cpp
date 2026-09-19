@@ -9,7 +9,7 @@ TEST(VulkanRuntimePresentationGraphTest, RejectsInvalidDeviceBeforeCoordinatorCr
   VulkanRuntimeFoundation foundation;
   auto* wayland = static_cast<VulkanRuntimeWaylandTarget*>(nullptr);
   auto* output = static_cast<VulkanRuntimeSdrOutputGraph*>(nullptr);
-  VulkanRuntimePresentationGraphInput input{foundation, *wayland, *output, {UINT32_MAX, 0}};
+  VulkanRuntimePresentationGraphInput input{foundation, *wayland, *output};
 
   const auto [status, graph] = VulkanRuntimePresentationGraph::Create(input);
 

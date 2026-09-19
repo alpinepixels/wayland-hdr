@@ -23,8 +23,6 @@ struct VulkanNativeRuntimeAdmissionFacts
   KODI::WINDOWING::PresentationGeometry geometry;
   VulkanOutputTransformContract outputContract;
   uint64_t presentationGeneration{};
-  uint64_t swapchainGeneration{};
-  VkSwapchainKHR oldSwapchain{};
 
   VkExtent2D guiExtent{};
   uint64_t guiTargetGeneration{};
@@ -44,12 +42,10 @@ struct VulkanNativeRuntimeAdmissionFacts
   VulkanOffscreenNativeApi compositionOffscreenApi{};
   VulkanCompositionNativeApi compositionApi{};
 
-  uint64_t outputPoolGeneration{};
   VulkanGraphicsPipelineNativeApi outputPipelineApi{};
   VulkanOwnedImageNativeApi outputImageApi{};
   VulkanOffscreenNativeApi outputOffscreenApi{};
 
-  VulkanQueueCoordinate presentQueue{};
 };
 
 enum class VulkanNativeRuntimeBuilderStatus

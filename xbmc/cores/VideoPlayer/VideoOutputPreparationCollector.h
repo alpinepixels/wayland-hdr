@@ -74,6 +74,8 @@ struct VideoRenderTargetPreparationPublication
   uint32_t allocationHeight{0};
   VideoRenderTargetFormat format{VideoRenderTargetFormat::RGBA16_FLOAT};
   OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
+  // SYSTEM_NEUTRAL startup qualification has no frame identity by design.
+  bool systemNeutral{false};
 };
 
 struct GuiCompositePreparationPublication

@@ -54,11 +54,22 @@ VulkanRuntimeWaylandTarget::Create(const VulkanRuntimeWaylandTargetInput& input)
   if (result.first != VulkanRuntimeWaylandTargetStatus::SUCCESS || !result.second)
     return result;
   const auto status = result.second->RealizeOutput(input.outputContract,
-                                                   input.presentationGeneration,
-                                                   input.swapchainGeneration, input.oldSwapchain);
+                                                   input.presentationGeneration);
   if (status != VulkanRuntimeWaylandTargetStatus::SUCCESS)
     return {status, nullptr};
   return result;
+}
+
+VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::RealizeOutput(
+    const VulkanOutputTransformContract& contract, uint64_t presentationGeneration)
+{
+  if (m_nextSwapchainGeneration == 0)
+    return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
+  const auto generation = m_nextSwapchainGeneration;
+  const auto status = RealizeOutput(contract, presentationGeneration, generation);
+  if (status == VulkanRuntimeWaylandTargetStatus::SUCCESS)
+    ++m_nextSwapchainGeneration;
+  return status;
 }
 
 std::pair<VulkanRuntimeWaylandTargetStatus, std::unique_ptr<VulkanRuntimeWaylandTarget>>

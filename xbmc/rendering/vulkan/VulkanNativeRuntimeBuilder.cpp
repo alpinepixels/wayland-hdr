@@ -16,10 +16,9 @@ bool ValidAdmissionFacts(const VulkanNativeRuntimeAdmissionFacts& facts) noexcep
   return facts.foundation.display != nullptr && facts.surface != nullptr &&
          facts.geometry.IsValid() && facts.surfaceIdentity.IsValid() &&
          facts.drawableGeneration.IsValid() && facts.presentationGeneration != 0 &&
-         facts.swapchainGeneration != 0 && facts.guiExtent.width != 0 &&
+         facts.guiExtent.width != 0 &&
          facts.guiExtent.height != 0 && facts.guiTargetGeneration != 0 &&
-         facts.guiPoolGeneration != 0 && facts.compositionPoolGeneration != 0 &&
-         facts.outputPoolGeneration != 0 && facts.presentQueue.family != UINT32_MAX;
+         facts.guiPoolGeneration != 0 && facts.compositionPoolGeneration != 0;
 }
 
 bool ValidCoreAdmissionFacts(const VulkanNativeRuntimeAdmissionFacts& facts) noexcept
@@ -47,7 +46,7 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
   VulkanRuntimeWaylandTargetInput waylandInput{
       *foundation, facts.foundation.display, facts.surface, facts.surfaceIdentity,
       facts.drawableGeneration, facts.geometry, facts.outputContract,
-      facts.presentationGeneration, facts.swapchainGeneration, facts.oldSwapchain};
+      facts.presentationGeneration};
   auto waylandResult = VulkanRuntimeWaylandTarget::CreateCore(waylandInput);
   if (waylandResult.first != VulkanRuntimeWaylandTargetStatus::SUCCESS ||
       !waylandResult.second)
@@ -104,7 +103,7 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
   VulkanRuntimeWaylandTargetInput waylandInput{
       *foundation, facts.foundation.display, facts.surface, facts.surfaceIdentity,
       facts.drawableGeneration, facts.geometry, facts.outputContract,
-      facts.presentationGeneration, facts.swapchainGeneration, facts.oldSwapchain};
+      facts.presentationGeneration};
   auto waylandResult = VulkanRuntimeWaylandTarget::Create(waylandInput);
   if (waylandResult.first != VulkanRuntimeWaylandTargetStatus::SUCCESS ||
       !waylandResult.second)
@@ -143,43 +142,26 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
   if (compositionResult.first != VulkanRuntimeCompositionGraphStatus::SUCCESS ||
       !compositionResult.second)
     return Failure(VulkanNativeRuntimeBuilderStatus::COMPOSITION_GRAPH_FAILED);
-  auto composition = std::move(compositionResult.second);
-
-  VulkanRuntimeSdrOutputGraphInput outputInput{
-      *foundation,
-      *composition,
-      wayland->Realization(),
-      facts.guiExtent,
-      facts.outputPoolGeneration,
-      facts.outputPipelineApi,
-      facts.outputImageApi,
-      facts.outputOffscreenApi};
-  auto outputResult = VulkanRuntimeSdrOutputGraph::Create(outputInput);
-  if (outputResult.first != VulkanRuntimeSdrOutputGraphStatus::SUCCESS ||
-      !outputResult.second)
-    return Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_GRAPH_FAILED);
-  auto output = std::move(outputResult.second);
-
-  VulkanRuntimePresentationGraphInput presentationInput{
-      *foundation, *wayland, *output, facts.presentQueue};
-  auto presentationResult = VulkanRuntimePresentationGraph::Create(presentationInput);
-  if (presentationResult.first != VulkanRuntimePresentationGraphStatus::SUCCESS ||
-      !presentationResult.second)
-    return Failure(VulkanNativeRuntimeBuilderStatus::PRESENTATION_GRAPH_FAILED);
-
   VulkanRuntimeBundle::NativeGraphSet graphSet;
   graphSet.foundation = std::move(foundation);
   graphSet.wayland = std::move(wayland);
   graphSet.gui = std::move(gui);
   graphSet.video = std::move(video);
-  graphSet.composition = std::move(composition);
-  graphSet.output = std::move(output);
-  graphSet.presentation = std::move(presentationResult.second);
+  graphSet.composition = std::move(compositionResult.second);
 
   auto bundleResult = VulkanRuntimeBundle::CreateNative(std::move(graphSet));
   if (bundleResult.first != VulkanRuntimeBundle::NativeCreateStatus::SUCCESS ||
       !bundleResult.second)
     return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
+
+  VulkanRuntimeBundle::OutputRealizationInput outputInput;
+  outputInput.contract = facts.outputContract;
+  outputInput.presentationGeneration = facts.presentationGeneration;
+  outputInput.outputPipelineApi = facts.outputPipelineApi;
+  outputInput.outputImageApi = facts.outputImageApi;
+  outputInput.outputOffscreenApi = facts.outputOffscreenApi;
+  if (!bundleResult.second->RealizeOutput(outputInput))
+    return Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_GRAPH_FAILED);
 
   return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(bundleResult.second)};
 }

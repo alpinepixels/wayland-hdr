@@ -12,7 +12,6 @@ struct VulkanRuntimePresentationGraphInput
   VulkanRuntimeFoundation& foundation;
   VulkanRuntimeWaylandTarget& wayland;
   VulkanRuntimeSdrOutputGraph& output;
-  VulkanQueueCoordinate presentQueue;
 };
 class VulkanRuntimePresentationGraph final
 {

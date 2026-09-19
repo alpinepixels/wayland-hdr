@@ -5,7 +5,9 @@ namespace KODI::RENDERING::VULKAN
 std::pair<VulkanRuntimePresentationGraphStatus, std::unique_ptr<VulkanRuntimePresentationGraph>>
 VulkanRuntimePresentationGraph::Create(const VulkanRuntimePresentationGraphInput& input)
 {
-  if (!input.foundation.HasDevice() || input.presentQueue.family == UINT32_MAX)
+  if (!input.foundation.HasDevice() || input.foundation.Device().PresentFamily() == UINT32_MAX ||
+      !input.foundation.Device().QueueAuthority().Contains(
+          {input.foundation.Device().PresentFamily(), 0}))
     return {VulkanRuntimePresentationGraphStatus::INVALID_INPUT, nullptr};
   const auto identity = input.foundation.Device().ExecutionContext();
   if (input.foundation.Device().Get() == VK_NULL_HANDLE ||
@@ -14,6 +16,7 @@ VulkanRuntimePresentationGraph::Create(const VulkanRuntimePresentationGraphInput
     return {VulkanRuntimePresentationGraphStatus::INVALID_INPUT, nullptr};
   return {VulkanRuntimePresentationGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimePresentationGraph>(new VulkanRuntimePresentationGraph(
-              input.foundation, input.wayland, input.output, input.presentQueue, identity))};
+              input.foundation, input.wayland, input.output,
+              VulkanQueueCoordinate{input.foundation.Device().PresentFamily(), 0}, identity))};
 }
 } // namespace KODI::RENDERING::VULKAN

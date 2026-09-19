@@ -87,18 +87,17 @@ bool VulkanRuntimeBundle::RealizeOutput(const OutputRealizationInput& input) noe
 {
   if (!m_nativeReady || m_native.output || !m_native.foundation || !m_native.wayland ||
       !m_native.composition || m_state != VulkanRuntimeState::PREPARING ||
-      !input.contract.IsValid() || input.presentQueue.family == UINT32_MAX ||
-      input.outputPoolGeneration == 0)
+      !input.contract.IsValid() || input.presentationGeneration == 0 ||
+      !m_native.composition->ObserveTargetPreparation())
     return false;
-  if (m_native.wayland->RealizeOutput(input.contract, input.presentationGeneration,
-                                      input.swapchainGeneration, input.oldSwapchain) !=
+  if (m_native.wayland->RealizeOutput(input.contract, input.presentationGeneration) !=
       VulkanRuntimeWaylandTargetStatus::SUCCESS)
     return false;
   VulkanRuntimeSdrOutputGraphInput outputInput{
       *m_native.foundation, *m_native.composition, m_native.wayland->Realization(),
       VkExtent2D{static_cast<uint32_t>(m_native.wayland->Geometry().drawableExtent.Width()),
                  static_cast<uint32_t>(m_native.wayland->Geometry().drawableExtent.Height())},
-      input.outputPoolGeneration, input.outputPipelineApi, input.outputImageApi,
+      m_nextOutputPoolGeneration++, input.outputPipelineApi, input.outputImageApi,
       input.outputOffscreenApi};
   auto outputResult = VulkanRuntimeSdrOutputGraph::Create(outputInput);
   if (outputResult.first != VulkanRuntimeSdrOutputGraphStatus::SUCCESS ||
@@ -106,7 +105,7 @@ bool VulkanRuntimeBundle::RealizeOutput(const OutputRealizationInput& input) noe
     return false;
   auto output = std::move(outputResult.second);
   VulkanRuntimePresentationGraphInput presentationInput{
-      *m_native.foundation, *m_native.wayland, *output, input.presentQueue};
+      *m_native.foundation, *m_native.wayland, *output};
   auto presentationResult = VulkanRuntimePresentationGraph::Create(presentationInput);
   if (presentationResult.first != VulkanRuntimePresentationGraphStatus::SUCCESS ||
       !presentationResult.second)

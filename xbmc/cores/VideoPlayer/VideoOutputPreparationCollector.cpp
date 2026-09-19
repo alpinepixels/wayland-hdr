@@ -102,7 +102,8 @@ bool SamePublication(const VideoRenderTargetPreparationPublication& left,
 {
   return SameTargetSemantics(left, right) && SameIdentity(left.identity, right.identity) &&
          left.handle == right.handle && left.rendererGeneration == right.rendererGeneration &&
-         left.executionContextGeneration == right.executionContextGeneration;
+         left.executionContextGeneration == right.executionContextGeneration &&
+         left.systemNeutral == right.systemNeutral;
 }
 
 bool SamePublication(const GuiCompositePreparationPublication& left,
@@ -161,10 +162,14 @@ bool IsValid(const VideoRenderTargetPreparationPublication& value)
          (!value.range || IsValidEnum(*value.range)) && IsValidEnum(value.format) &&
          IsValidEnum(value.nativeHlg) &&
          (value.availability != OutputPreparationAvailability::AVAILABLE ||
-          (value.identity.IsValid() && value.identity.timelineGeneration != 0 &&
-           value.handle.HasGeneration() && value.handle.index >= 0 &&
-           value.rendererGeneration != 0 && value.executionContextGeneration != 0 &&
-           value.allocationWidth != 0 && value.allocationHeight != 0));
+          (value.systemNeutral
+               ? (value.handle.IsReservedPresentation() && value.rendererGeneration != 0 &&
+                  value.executionContextGeneration != 0 && value.allocationWidth != 0 &&
+                  value.allocationHeight != 0)
+               : (value.identity.IsValid() && value.identity.timelineGeneration != 0 &&
+                  value.handle.HasGeneration() && value.handle.index >= 0 &&
+                  value.rendererGeneration != 0 && value.executionContextGeneration != 0 &&
+                  value.allocationWidth != 0 && value.allocationHeight != 0)));
 }
 
 bool IsValid(const GuiCompositePreparationPublication& value)
@@ -328,8 +333,11 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
     return result;
   }
   const auto& target = m_target->publication;
-  if (!SameIdentity(target.identity, authorization.identity) ||
-      target.handle != authorization.handle ||
+  const bool systemNeutralTarget = target.systemNeutral &&
+                                   authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+  if ((!systemNeutralTarget &&
+       (!SameIdentity(target.identity, authorization.identity) ||
+        target.handle != authorization.handle)) ||
       target.rendererGeneration != authorization.rendererGeneration ||
       executionContextGeneration == 0 ||
       target.executionContextGeneration != executionContextGeneration)
@@ -399,10 +407,15 @@ bool VideoOutputPreparationCollector::HasExactRenderTargetQualification(
 
   const auto& target = m_target->publication;
   return target.availability == OutputPreparationAvailability::AVAILABLE &&
-         SameIdentity(target.identity, authorization.identity) &&
-         target.handle == authorization.handle &&
+         (target.systemNeutral && authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL
+              ? true
+              : SameIdentity(target.identity, authorization.identity) &&
+                    target.handle == authorization.handle) &&
          target.rendererGeneration == authorization.rendererGeneration &&
-         target.executionContextGeneration == executionContextGeneration;
+         target.executionContextGeneration == executionContextGeneration &&
+         ((target.systemNeutral &&
+           authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL) ||
+          (!target.systemNeutral && authorization.owner != OutputAuthorizationOwner::SYSTEM_NEUTRAL));
 }
 
 std::optional<OutputSurfacePreparationPublication>

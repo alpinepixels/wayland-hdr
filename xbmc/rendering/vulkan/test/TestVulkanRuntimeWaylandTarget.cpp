@@ -7,8 +7,7 @@ using namespace KODI::RENDERING::VULKAN;
 TEST(TestVulkanRuntimeWaylandTarget, RejectsMissingWaylandHandles)
 {
   VulkanRuntimeFoundation foundation;
-  VulkanRuntimeWaylandTargetInput input{foundation, nullptr, nullptr, {}, {}, {}, {}, 0, 0,
-                                       VK_NULL_HANDLE};
+  VulkanRuntimeWaylandTargetInput input{foundation, nullptr, nullptr, {}, {}, {}, {}, 0};
 
   const auto [status, target] = VulkanRuntimeWaylandTarget::Create(input);
 

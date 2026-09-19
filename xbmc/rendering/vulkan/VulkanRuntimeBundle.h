@@ -65,13 +65,9 @@ public:
   {
     VulkanOutputTransformContract contract;
     uint64_t presentationGeneration{};
-    uint64_t swapchainGeneration{};
-    VkSwapchainKHR oldSwapchain{};
-    uint64_t outputPoolGeneration{};
     VulkanGraphicsPipelineNativeApi outputPipelineApi{};
     VulkanOwnedImageNativeApi outputImageApi{};
     VulkanOffscreenNativeApi outputOffscreenApi{};
-    VulkanQueueCoordinate presentQueue{};
   };
 
   struct Callbacks
@@ -110,6 +106,14 @@ public:
     return m_nativeReady;
   }
   [[nodiscard]] VulkanRuntimeGuiGraph* GuiGraph() noexcept { return m_native.gui.get(); }
+  [[nodiscard]] VulkanRuntimeCompositionGraph* CompositionGraph() noexcept
+  {
+    return m_native.composition.get();
+  }
+  [[nodiscard]] const VulkanRuntimeCompositionGraph* CompositionGraph() const noexcept
+  {
+    return m_native.composition.get();
+  }
   [[nodiscard]] VulkanRuntimeFrameCoordinator* FrameCoordinator() noexcept
   {
     return m_frameCoordinator.get();
@@ -138,6 +142,7 @@ private:
   bool m_nativeReady{};
   NativeGraphSet m_native;
   std::unique_ptr<VulkanRuntimeFrameCoordinator> m_frameCoordinator;
+  uint64_t m_nextOutputPoolGeneration{1};
 };
 
 } // namespace KODI::RENDERING::VULKAN

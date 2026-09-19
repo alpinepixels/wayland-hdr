@@ -6,6 +6,33 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+std::optional<VulkanCompositionTargetPreparation>
+VulkanCompositionTargetPool::ObservePreparation() const noexcept
+{
+  if (m_slots.empty() || m_poolGeneration == 0 || m_extent.width == 0 || m_extent.height == 0 ||
+      !m_executionContext.IsValid())
+    return std::nullopt;
+
+  const auto& first = m_slots.front();
+  if (!first.view.IsValid() || first.identity.poolGeneration != m_poolGeneration ||
+      first.identity.executionContext != m_executionContext || first.view.extent.width != m_extent.width ||
+      first.view.extent.height != m_extent.height || first.view.mode != m_mode)
+    return std::nullopt;
+  for (const auto& slot : m_slots)
+  {
+    if (!slot.view.IsValid() || slot.identity.poolGeneration != m_poolGeneration ||
+        slot.identity.executionContext != m_executionContext || slot.view.extent.width != m_extent.width ||
+        slot.view.extent.height != m_extent.height || slot.view.mode != m_mode)
+      return std::nullopt;
+  }
+
+  VulkanCompositionTargetPreparation preparation{
+      m_extent, first.view.format, m_mode, m_poolGeneration, first.identity, first.view,
+      m_executionContext};
+  if (!preparation.IsValid())
+    return std::nullopt;
+  return preparation;
+}
 namespace
 {
 std::atomic<uint64_t> g_nextTargetGeneration{1};
