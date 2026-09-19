@@ -48,17 +48,19 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
     current = publication.Current() ? &*publication.Current() : nullptr;
   }
   if (compositionMode == VulkanCompositionMode::VIDEO_GUI &&
-      (!current || !current->IsCurrentFor(context, input.source, current->targetGeneration,
+       (!current || !current->IsCurrentFor(context, input.source, current->targetGeneration,
                                           current->imageGeneration)))
-    return m_state = VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
+    return VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
 
   auto guiLease = m_gui->Frame().TakeCompletedLease();
-  if (!guiLease || !guiLease->IsValid())
-    return m_state = VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;
+  if (!guiLease)
+    return VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;
+  if (!guiLease->IsValid())
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
   const auto guiView = guiLease->View();
   if (!guiView.IsValid() || guiView.Layout() == VK_IMAGE_LAYOUT_UNDEFINED ||
       guiView.Identity().executionContext != context)
-    return m_state = VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
 
   m_input = input;
   m_compositionDescriptor = m_composition->CreateDescriptorSet(
