@@ -43,6 +43,6 @@ VulkanRuntimeCompositionGraph::CreateDescriptorSet(
     return nullptr;
   auto result = CreateVulkanCompositionDescriptorSet(
       m_foundation->Device(), m_descriptorLayout, images);
-  return result.descriptorSet;
+  return std::move(result.descriptorSet);
 }
 } // namespace KODI::RENDERING::VULKAN
