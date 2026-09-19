@@ -54,7 +54,9 @@ VulkanRuntimeBundle::CreateNative(NativeGraphSet graphSet)
         *bundle->m_native.gui, *bundle->m_native.composition);
   bundle->m_nativeReady = true;
   VulkanVideoRenderer::Register();
-  bundle->m_state = VulkanRuntimeState::READY;
+  bundle->m_state = bundle->m_native.output && bundle->m_native.presentation
+                        ? VulkanRuntimeState::READY
+                        : VulkanRuntimeState::PREPARING;
   return {NativeCreateStatus::SUCCESS, std::move(bundle)};
 }
 
@@ -84,7 +86,7 @@ bool VulkanRuntimeBundle::Activate() noexcept
 bool VulkanRuntimeBundle::RealizeOutput(const OutputRealizationInput& input) noexcept
 {
   if (!m_nativeReady || m_native.output || !m_native.foundation || !m_native.wayland ||
-      !m_native.composition || m_state != VulkanRuntimeState::READY ||
+      !m_native.composition || m_state != VulkanRuntimeState::PREPARING ||
       !input.contract.IsValid() || input.presentQueue.family == UINT32_MAX ||
       input.outputPoolGeneration == 0)
     return false;
@@ -117,6 +119,7 @@ bool VulkanRuntimeBundle::RealizeOutput(const OutputRealizationInput& input) noe
   else
     m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
         *m_native.gui, *m_native.composition, *m_native.output);
+  m_state = VulkanRuntimeState::READY;
   return true;
 }
 
