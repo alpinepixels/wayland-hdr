@@ -16,6 +16,7 @@ struct VulkanCompositionDescriptorImages
   VkImageView guiImageView{};
   VkImageLayout videoLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   VkImageLayout guiLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+  VulkanCompositionMode mode{VulkanCompositionMode::VIDEO_GUI};
 };
 
 struct VulkanCompositionDescriptorSetResult;
@@ -67,5 +68,13 @@ struct VulkanCompositionPipelineResult
 };
 
 [[nodiscard]] VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
-    const VulkanDevice& device, const VulkanGraphicsPipelineNativeApi& api = {});
+    const VulkanDevice& device,
+    VulkanCompositionMode mode = VulkanCompositionMode::VIDEO_GUI,
+    const VulkanGraphicsPipelineNativeApi& api = {});
+
+[[nodiscard]] inline VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
+    const VulkanDevice& device, const VulkanGraphicsPipelineNativeApi& api)
+{
+  return CreateVulkanCompositionPipeline(device, VulkanCompositionMode::VIDEO_GUI, api);
+}
 } // namespace KODI::RENDERING::VULKAN

@@ -33,8 +33,9 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
     return VulkanCompositionRecordStatus::INVALID_REQUEST;
   if (!pipeline.IsValid() || pipeline.Layout() == VK_NULL_HANDLE)
     return VulkanCompositionRecordStatus::INVALID_PIPELINE;
-  if (!request.video.IsStructurallyValid() ||
-      (request.video.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0)
+  if (request.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+      (!request.video.IsStructurallyValid() ||
+       (request.video.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0))
     return VulkanCompositionRecordStatus::INVALID_VIDEO_CONTRACT;
   if (!request.gui.IsValid() || request.gui.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
       (request.gui.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0)
@@ -42,23 +43,27 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
   if (!request.output.IsValid() || request.output.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
       request.output.format != VulkanGuiWorkingTargetContract::FORMAT)
     return VulkanCompositionRecordStatus::INVALID_OUTPUT_CONTRACT;
-  if (!request.descriptors.IsValid() ||
+  if (!request.descriptors.IsValid(request.compositionMode) ||
       request.descriptors.executionContext != request.output.identity.executionContext ||
-      request.descriptors.videoImageView != request.video.imageView ||
       request.descriptors.guiImageView != request.gui.imageView ||
-      request.descriptors.videoLayout != VK_IMAGE_LAYOUT_GENERAL ||
       request.descriptors.guiLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
     return VulkanCompositionRecordStatus::INVALID_DESCRIPTOR_BINDING;
+  if (request.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+      (request.descriptors.videoImageView != request.video.imageView ||
+       request.descriptors.videoLayout != VK_IMAGE_LAYOUT_GENERAL))
+    return VulkanCompositionRecordStatus::INVALID_DESCRIPTOR_BINDING;
   if (pipeline.ExecutionContext() != request.output.identity.executionContext ||
-      request.video.executionContext != pipeline.ExecutionContext() ||
+      (request.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+       request.video.executionContext != pipeline.ExecutionContext()) ||
       request.gui.executionContext != pipeline.ExecutionContext())
     return VulkanCompositionRecordStatus::INVALID_EXECUTION_DOMAIN;
   if (request.output.extent.width == 0 || request.output.extent.height == 0 ||
-      request.video.extent.width != request.videoPlacement.width ||
-      request.video.extent.height != request.videoPlacement.height ||
       request.gui.extent.width != request.output.extent.width ||
       request.gui.extent.height != request.output.extent.height ||
-      !InsideOutput(request.videoPlacement, request.output.extent))
+      (request.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+       (request.video.extent.width != request.videoPlacement.width ||
+        request.video.extent.height != request.videoPlacement.height ||
+        !InsideOutput(request.videoPlacement, request.output.extent))))
     return VulkanCompositionRecordStatus::INVALID_GEOMETRY;
 
   KODI::VIDEO::GuiColorPrimaries expectedVideoPrimaries;
@@ -73,8 +78,9 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
     default:
       return VulkanCompositionRecordStatus::UNSUPPORTED_WORKING_MODE;
   }
-  if (!ValidColor(request.video.color, expectedVideoPrimaries) || !request.video.referenceWhiteIsSdr ||
-      !request.video.alphaOpaque)
+  if (request.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+      (!ValidColor(request.video.color, expectedVideoPrimaries) ||
+       !request.video.referenceWhiteIsSdr || !request.video.alphaOpaque))
     return VulkanCompositionRecordStatus::INCOMPATIBLE_COLOR_DOMAIN;
 
   if (!api.bindPipeline || !api.setViewport || !api.setScissor || !api.bindDescriptorSets ||

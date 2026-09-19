@@ -259,6 +259,39 @@ TEST_F(VulkanCompositionPrimitiveTest, RejectsContractOrGeometryMismatchBeforeRe
   EXPECT_EQ(recordState.drawCount, 0U);
 }
 
+TEST_F(VulkanCompositionPrimitiveTest, GuiOnlyUsesOnlyTheRealGuiBinding)
+{
+  auto pipeline = MakePipeline();
+  ASSERT_TRUE(pipeline);
+  auto request = Request();
+  request.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  request.video = {};
+  request.descriptors.videoImageView = VK_NULL_HANDLE;
+  request.descriptors.videoLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  request.descriptors.mode = VulkanCompositionMode::GUI_ONLY;
+  request.videoPlacement = {};
+
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_EQ(recordState.drawCount, 1U);
+}
+
+TEST_F(VulkanCompositionPrimitiveTest, GuiOnlyRejectsAStaleOrMissingGuiBinding)
+{
+  auto pipeline = MakePipeline();
+  ASSERT_TRUE(pipeline);
+  auto request = Request();
+  request.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  request.video = {};
+  request.descriptors.videoImageView = VK_NULL_HANDLE;
+  request.descriptors.videoLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  request.descriptors.mode = VulkanCompositionMode::GUI_ONLY;
+  request.descriptors.guiImageView = VK_NULL_HANDLE;
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::INVALID_DESCRIPTOR_BINDING);
+  EXPECT_EQ(recordState.drawCount, 0U);
+}
+
 TEST(VulkanCompositionColorTest, ConvertsLinearBt709WithoutTransferOrClamping)
 {
   const auto converted = ConvertLinearBt709ToBt2020({1.0F, 0.0F, 0.0F});

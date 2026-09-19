@@ -46,25 +46,31 @@ private:
                                 std::unique_ptr<VulkanCompositionTargetPool> targets,
                                 VulkanGuiTargetPool& guiPool,
                                 std::unique_ptr<VulkanGraphicsPipeline> pipeline,
+                                std::unique_ptr<VulkanGraphicsPipeline> guiOnlyPipeline,
                                 VkDescriptorSetLayout descriptorLayout,
+                                VkDescriptorSetLayout guiOnlyDescriptorLayout,
                                 VulkanCompositionNativeApi compositionApi,
                                 GraphicsExecutionContextIdentity identity) noexcept
     : m_foundation(&foundation),
       m_targets(std::move(targets)),
       m_guiPool(&guiPool),
       m_pipeline(std::move(pipeline)),
+      m_guiOnlyPipeline(std::move(guiOnlyPipeline)),
       m_descriptorLayout(descriptorLayout),
+      m_guiOnlyDescriptorLayout(guiOnlyDescriptorLayout),
       m_identity(identity)
   {
     m_executor = std::make_unique<VulkanCompositionFrameExecutor>(
         m_publication, *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
-        *m_pipeline, identity, compositionApi);
+        *m_pipeline, m_guiOnlyPipeline.get(), identity, compositionApi);
   }
   VulkanRuntimeFoundation* m_foundation{};
   std::unique_ptr<VulkanCompositionTargetPool> m_targets;
   VulkanGuiTargetPool* m_guiPool{};
   std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
+  std::unique_ptr<VulkanGraphicsPipeline> m_guiOnlyPipeline;
   VkDescriptorSetLayout m_descriptorLayout{};
+  VkDescriptorSetLayout m_guiOnlyDescriptorLayout{};
   VulkanCompletedVideoTargetPublication m_publication;
   std::unique_ptr<VulkanCompositionFrameExecutor> m_executor;
   GraphicsExecutionContextIdentity m_identity;

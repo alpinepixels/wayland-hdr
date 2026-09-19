@@ -40,6 +40,7 @@ struct VulkanCompositionFrameInput
   bool guiReferenceWhiteIsSdr{false};
   bool guiPremultipliedAlpha{false};
   KODI::VIDEO::LinearSignalEnvelope guiSignalEnvelope;
+  VulkanCompositionMode compositionMode{VulkanCompositionMode::VIDEO_GUI};
 };
 
 struct VulkanCompletedCompositionTarget
@@ -64,6 +65,17 @@ struct VulkanCompletedCompositionTarget
 class VulkanCompositionFrameExecutor final
 {
 public:
+  VulkanCompositionFrameExecutor(
+      VulkanCompletedVideoTargetPublication& videoPublication,
+      VulkanGuiTargetPool& guiPool,
+      VulkanCompositionTargetPool& outputPool,
+      VulkanCommandPool& commandPool,
+      VulkanCompletionAuthority& completion,
+      const VulkanGraphicsPipeline& pipeline,
+      const VulkanGraphicsPipeline* guiOnlyPipeline,
+      GraphicsExecutionContextIdentity executionContext,
+      VulkanCompositionNativeApi compositionApi = {}) noexcept;
+
   VulkanCompositionFrameExecutor(
       VulkanCompletedVideoTargetPublication& videoPublication,
       VulkanGuiTargetPool& guiPool,
@@ -101,6 +113,7 @@ private:
   VulkanCommandPool* m_commandPool{};
   VulkanCompletionAuthority* m_completion{};
   const VulkanGraphicsPipeline* m_pipeline{};
+  const VulkanGraphicsPipeline* m_guiOnlyPipeline{};
   GraphicsExecutionContextIdentity m_executionContext;
   VulkanCompositionNativeApi m_compositionApi;
   VulkanCompositionFrameStatus m_state{VulkanCompositionFrameStatus::SUCCESS};

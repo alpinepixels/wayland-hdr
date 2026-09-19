@@ -11,6 +11,7 @@ VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
     VulkanCommandPool& commandPool,
     VulkanCompletionAuthority& completion,
     const VulkanGraphicsPipeline& pipeline,
+    const VulkanGraphicsPipeline* guiOnlyPipeline,
     GraphicsExecutionContextIdentity executionContext,
     VulkanCompositionNativeApi compositionApi) noexcept
   : m_videoPublication(&videoPublication),
@@ -19,8 +20,23 @@ VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
     m_commandPool(&commandPool),
     m_completion(&completion),
     m_pipeline(&pipeline),
+    m_guiOnlyPipeline(guiOnlyPipeline),
     m_executionContext(executionContext),
     m_compositionApi(compositionApi)
+{
+}
+
+VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
+    VulkanCompletedVideoTargetPublication& videoPublication,
+    VulkanGuiTargetPool& guiPool,
+    VulkanCompositionTargetPool& outputPool,
+    VulkanCommandPool& commandPool,
+    VulkanCompletionAuthority& completion,
+    const VulkanGraphicsPipeline& pipeline,
+    GraphicsExecutionContextIdentity executionContext,
+    VulkanCompositionNativeApi compositionApi) noexcept
+  : VulkanCompositionFrameExecutor(videoPublication, guiPool, outputPool, commandPool, completion,
+                                   pipeline, nullptr, executionContext, compositionApi)
 {
 }
 
@@ -40,7 +56,7 @@ VulkanCompositionRequest VulkanCompositionFrameExecutor::MakeRequest() const noe
 {
   const auto gui = m_guiLease->View();
   const auto output = m_outputLease->View();
-  const auto video = m_videoLease->View();
+  const auto video = m_videoLease ? m_videoLease->View() : VulkanCompletedVideoTargetView{};
   VulkanCompositionGuiInput guiInput{gui.Image(),
                                      gui.ImageView(),
                                      gui.Format(),
@@ -54,7 +70,8 @@ VulkanCompositionRequest VulkanCompositionFrameExecutor::MakeRequest() const noe
                                      m_input.guiPremultipliedAlpha,
                                      m_executionContext,
                                      m_input.guiSignalEnvelope};
-  return {video, guiInput, output, m_input.descriptors, m_input.videoPlacement, m_input.mode};
+  return {video, guiInput, output, m_input.descriptors, m_input.videoPlacement, m_input.mode,
+          m_input.compositionMode};
 }
 
 void VulkanCompositionFrameExecutor::ReleasePreIssue() noexcept
@@ -97,9 +114,12 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
 {
   if (m_state != VulkanCompositionFrameStatus::SUCCESS || m_recording.IsValid() ||
       m_completed || !m_videoPublication || !m_guiPool || !m_outputPool || !m_commandPool ||
-      !m_completion || !m_pipeline || !m_executionContext.IsValid() || !SameAuthority() ||
-      !input.source.IsPresentationAdmissible() || !input.guiLease.IsValid() ||
-      !input.descriptors.IsValid() || !m_compositionApi.beginRendering ||
+      !m_completion || !m_pipeline ||
+      (input.compositionMode == VulkanCompositionMode::GUI_ONLY && !m_guiOnlyPipeline) ||
+      !m_executionContext.IsValid() || !SameAuthority() ||
+      (input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+       !input.source.IsPresentationAdmissible()) || !input.guiLease.IsValid() ||
+      !input.descriptors.IsValid(input.compositionMode) || !m_compositionApi.beginRendering ||
       !m_compositionApi.endRendering)
     return VulkanCompositionFrameStatus::INVALID_INPUT;
 
@@ -108,14 +128,16 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   m_guiLease.emplace(std::move(m_input.guiLease));
 
   VulkanCompletedVideoTargetReadLease video;
-  if (m_videoPublication->AcquireStableRead(m_executionContext, m_input.source, *m_completion,
+  if (m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+      m_videoPublication->AcquireStableRead(m_executionContext, m_input.source, *m_completion,
                                             video) != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
   {
     ReleasePreIssue();
     m_state = VulkanCompositionFrameStatus::VIDEO_ACQUIRE_FAILED;
     return m_state;
   }
-  m_videoLease.emplace(std::move(video));
+  if (m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI)
+    m_videoLease.emplace(std::move(video));
 
   VulkanCompositionTargetLease output;
   if (m_outputPool->Acquire(output) != VulkanCompositionTargetPoolStatus::ACQUIRED)
@@ -143,8 +165,17 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
       0.0F,
       1.0F,
       outputIdentity.targetGeneration};
-  const auto envelope = KODI::VIDEO::DeriveCompositionSignalEnvelope(
-      m_videoLease->View().signalEnvelope, m_input.guiSignalEnvelope, blend);
+  const auto envelope = m_input.compositionMode == VulkanCompositionMode::GUI_ONLY
+                            ? KODI::VIDEO::LinearSignalEnvelopeDerivation{
+                                  KODI::VIDEO::LinearSignalEnvelopeStatus::VALID,
+                                  KODI::VIDEO::LinearSignalEnvelope::Proven(
+                                      blend.workingDomain, 0.0F, 1.0F,
+                                      m_input.guiSignalEnvelope.sdrReferenceWhiteNits,
+                                      KODI::VIDEO::LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION,
+                                      outputIdentity.targetGeneration)}
+                            : KODI::VIDEO::DeriveCompositionSignalEnvelope(
+                                  m_videoLease->View().signalEnvelope, m_input.guiSignalEnvelope,
+                                  blend);
   if (envelope.status == KODI::VIDEO::LinearSignalEnvelopeStatus::INVALID_CONTRACT)
   {
     ReleasePreIssue();
@@ -185,7 +216,9 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   };
 
   const auto compositionStatus = RecordVulkanComposition(
-      m_recording.commandBuffer, *m_pipeline, MakeRequest(), m_compositionApi);
+      m_recording.commandBuffer,
+      *(m_input.compositionMode == VulkanCompositionMode::GUI_ONLY ? m_guiOnlyPipeline : m_pipeline),
+      MakeRequest(), m_compositionApi);
   if (compositionStatus != VulkanCompositionRecordStatus::SUCCESS)
   {
     m_compositionApi.endRendering(m_recording.commandBuffer);
@@ -218,12 +251,14 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   }
   ++m_submissionCount;
 
-  if (m_videoLease->MarkReadPending(m_token) != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+  if (m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+      m_videoLease->MarkReadPending(m_token) != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
   {
     ContainIssued();
     return VulkanCompositionFrameStatus::MARKER_ATTACHMENT_FAILED;
   }
-  ++m_markerAttachmentCount;
+  if (m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI)
+    ++m_markerAttachmentCount;
   if (m_guiPool->MarkConsumerPending(*m_guiLease, m_token) !=
       VulkanGuiTargetPoolStatus::ACQUIRED)
   {
@@ -259,7 +294,8 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
     return m_state;
   }
 
-  if (m_videoPublication->PollReadCompletions() == VulkanCompletedVideoTargetReadStatus::CONTAINED ||
+  if ((m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+       m_videoPublication->PollReadCompletions() == VulkanCompletedVideoTargetReadStatus::CONTAINED) ||
       m_outputPool->Poll() == VulkanCompositionTargetPoolStatus::CONTAINED)
   {
     ContainIssued();

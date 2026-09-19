@@ -12,6 +12,12 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+enum class VulkanCompositionMode
+{
+  GUI_ONLY,
+  VIDEO_GUI,
+};
+
 struct VulkanCompositionDescriptorBinding
 {
   VkDescriptorSet descriptorSet{};
@@ -20,11 +26,13 @@ struct VulkanCompositionDescriptorBinding
   VkImageLayout videoLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   VkImageLayout guiLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   GraphicsExecutionContextIdentity executionContext;
+  VulkanCompositionMode mode{VulkanCompositionMode::VIDEO_GUI};
 
-  [[nodiscard]] bool IsValid() const noexcept
+  [[nodiscard]] bool IsValid(VulkanCompositionMode expected = VulkanCompositionMode::VIDEO_GUI) const noexcept
   {
-    return descriptorSet != VK_NULL_HANDLE && videoImageView != VK_NULL_HANDLE &&
-           guiImageView != VK_NULL_HANDLE && executionContext.IsValid();
+    return descriptorSet != VK_NULL_HANDLE && guiImageView != VK_NULL_HANDLE &&
+           executionContext.IsValid() && mode == expected &&
+           (expected == VulkanCompositionMode::GUI_ONLY || videoImageView != VK_NULL_HANDLE);
   }
 };
 
@@ -74,6 +82,7 @@ struct VulkanCompositionRequest
   VulkanCompositionDescriptorBinding descriptors;
   VulkanCompositionVideoPlacement videoPlacement;
   VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
+  VulkanCompositionMode compositionMode{VulkanCompositionMode::VIDEO_GUI};
 };
 
 struct VulkanCompositionPushConstants

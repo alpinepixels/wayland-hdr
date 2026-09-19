@@ -12,6 +12,7 @@ namespace KODI::RENDERING::VULKAN
 enum class VulkanRuntimeFrameCoordinatorStatus
 {
   COMPLETE,
+  COMPOSITION_COMPLETE,
   PENDING,
   INVALID_INPUT,
   GUI_UNAVAILABLE,
@@ -30,6 +31,7 @@ struct VulkanRuntimeFrameInput
   VulkanOutputTransformContract outputTransform;
   uint64_t outputTransformGeneration{};
   uint64_t realizationGeneration{};
+  VulkanCompositionMode compositionMode{VulkanCompositionMode::VIDEO_GUI};
 };
 
 //! Advances the existing graph owners without duplicating device, queue,
@@ -44,12 +46,30 @@ public:
     : m_gui(&gui), m_video(&video), m_composition(&composition), m_output(&output)
   {
   }
+  VulkanRuntimeFrameCoordinator(VulkanRuntimeGuiGraph& gui,
+                                VulkanRuntimeCompositionGraph& composition) noexcept
+    : m_gui(&gui), m_composition(&composition)
+  {
+  }
+  VulkanRuntimeFrameCoordinator(VulkanRuntimeGuiGraph& gui,
+                                VulkanRuntimeCompositionGraph& composition,
+                                VulkanRuntimeSdrOutputGraph& output) noexcept
+    : m_gui(&gui), m_composition(&composition), m_output(&output)
+  {
+  }
+  VulkanRuntimeFrameCoordinator(VulkanRuntimeGuiGraph& gui,
+                                VulkanRuntimeVideoGraph& video,
+                                VulkanRuntimeCompositionGraph& composition) noexcept
+    : m_gui(&gui), m_video(&video), m_composition(&composition)
+  {
+  }
   VulkanRuntimeFrameCoordinator(const VulkanRuntimeFrameCoordinator&) = delete;
   VulkanRuntimeFrameCoordinator& operator=(const VulkanRuntimeFrameCoordinator&) = delete;
 
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Advance(
       const VulkanRuntimeFrameInput& input) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Reconcile() noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedCompositionTarget> TakeCompletedComposition() noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus State() const noexcept { return m_state; }
 
 private:

@@ -3,6 +3,7 @@
 #include "VulkanCompositionColor.h"
 #include "VulkanGuiWorkingTargetContract.h"
 #include "VulkanCompositionShaderSet.h"
+#include "GuiOnlyCompositionShaderSet.h"
 
 #include <array>
 
@@ -46,7 +47,7 @@ VulkanCompositionDescriptorSet::~VulkanCompositionDescriptorSet()
 VulkanCompositionDescriptorBinding VulkanCompositionDescriptorSet::Binding() const noexcept
 {
   return {m_set, m_images.videoImageView, m_images.guiImageView, m_images.videoLayout,
-          m_images.guiLayout, m_identity};
+          m_images.guiLayout, m_identity, m_images.mode};
 }
 
 VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
@@ -55,12 +56,14 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
 {
   VulkanCompositionDescriptorSetResult result;
   if (device.Get() == VK_NULL_HANDLE || layout == VK_NULL_HANDLE ||
-      images.videoImageView == VK_NULL_HANDLE || images.guiImageView == VK_NULL_HANDLE ||
-      images.videoLayout != VK_IMAGE_LAYOUT_GENERAL ||
-      images.guiLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+      images.guiImageView == VK_NULL_HANDLE ||
+      images.guiLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+      (images.mode == VulkanCompositionMode::VIDEO_GUI &&
+       (images.videoImageView == VK_NULL_HANDLE || images.videoLayout != VK_IMAGE_LAYOUT_GENERAL)))
     return result;
 
-  VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+  const uint32_t bindingCount = images.mode == VulkanCompositionMode::GUI_ONLY ? 1 : 2;
+  VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, bindingCount};
   VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
                                       1, 1, &poolSize};
   VkDescriptorPool pool{};
@@ -91,16 +94,24 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
   std::array<VkDescriptorImageInfo, 2> imagesInfo{
       VkDescriptorImageInfo{sampler, images.videoImageView, images.videoLayout},
       VkDescriptorImageInfo{sampler, images.guiImageView, images.guiLayout}};
-  std::array<VkWriteDescriptorSet, 2> writes{
-      VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
-                           VULKAN_COMPOSITION_VIDEO_BINDING, 0, 1,
-                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imagesInfo[0], nullptr,
-                           nullptr},
-      VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
-                           VULKAN_COMPOSITION_GUI_BINDING, 0, 1,
-                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imagesInfo[1], nullptr,
-                           nullptr}};
-  vkUpdateDescriptorSets(device.Get(), writes.size(), writes.data(), 0, nullptr);
+  std::array<VkWriteDescriptorSet, 2> writes{};
+  if (images.mode == VulkanCompositionMode::VIDEO_GUI)
+  {
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
+                 VULKAN_COMPOSITION_VIDEO_BINDING, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imagesInfo[0], nullptr, nullptr};
+    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
+                 VULKAN_COMPOSITION_GUI_BINDING, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imagesInfo[1], nullptr, nullptr};
+    vkUpdateDescriptorSets(device.Get(), 2, writes.data(), 0, nullptr);
+  }
+  else
+  {
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
+                 VULKAN_COMPOSITION_GUI_BINDING, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imagesInfo[1], nullptr, nullptr};
+    vkUpdateDescriptorSets(device.Get(), 1, writes.data(), 0, nullptr);
+  }
   result.descriptorSet = std::unique_ptr<VulkanCompositionDescriptorSet>(
       new VulkanCompositionDescriptorSet(device.Get(), layout, pool, set, sampler,
                                          device.ExecutionContext(), images));
@@ -108,21 +119,35 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
 }
 
 VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
-    const VulkanDevice& device, const VulkanGraphicsPipelineNativeApi& api)
+    const VulkanDevice& device, VulkanCompositionMode mode,
+    const VulkanGraphicsPipelineNativeApi& api)
 {
   VulkanCompositionPipelineResult result;
+  const auto* bindings = DescriptorBindings.data();
+  uint32_t bindingCount = DescriptorBindings.size();
+  VkDescriptorSetLayoutBinding guiOnlyBinding{VULKAN_COMPOSITION_GUI_BINDING,
+                                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                              VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+  if (mode == VulkanCompositionMode::GUI_ONLY)
+  {
+    bindings = &guiOnlyBinding;
+    bindingCount = 1;
+  }
   VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                             nullptr, 0, DescriptorBindings.size(),
-                                             DescriptorBindings.data()};
+                                             nullptr, 0, bindingCount, bindings};
   if (vkCreateDescriptorSetLayout(device.Get(), &layoutInfo, nullptr, &result.descriptorLayout) !=
       VK_SUCCESS)
     return {};
   const VkDescriptorSetLayout layout = result.descriptorLayout;
   const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                  sizeof(VulkanCompositionPushConstants)};
+  const auto vertex = VulkanCompositionShaderSet::Vertex();
+  const auto fragment = mode == VulkanCompositionMode::GUI_ONLY
+                            ? GuiOnlyCompositionShaderSet::Fragment()
+                            : VulkanCompositionShaderSet::Fragment();
   const VulkanGraphicsPipelineRequest request{
       device.ExecutionContext(), VulkanGuiWorkingTargetContract::FORMAT,
-      VulkanCompositionShaderSet::Vertex(), VulkanCompositionShaderSet::Fragment(), {}, {},
+      vertex, fragment, {}, {},
       std::span(&layout, 1), std::span(&push, 1), {}, false};
   auto pipeline = CreateVulkanGraphicsPipeline(device, request, api);
   if (!pipeline.pipeline)
