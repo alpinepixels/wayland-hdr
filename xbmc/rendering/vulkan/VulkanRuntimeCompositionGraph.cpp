@@ -29,7 +29,20 @@ VulkanRuntimeCompositionGraph::Create(const VulkanRuntimeCompositionGraphInput& 
   return {VulkanRuntimeCompositionGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimeCompositionGraph>(new VulkanRuntimeCompositionGraph(
               input.foundation, std::move(targetPool), input.gui->Targets(),
-              std::move(pipeline.pipeline), input.compositionApi,
+              std::move(pipeline.pipeline), pipeline.descriptorLayout, input.compositionApi,
               input.foundation.Device().ExecutionContext()))};
+}
+
+std::unique_ptr<VulkanCompositionDescriptorSet>
+VulkanRuntimeCompositionGraph::CreateDescriptorSet(
+    const VulkanCompositionDescriptorImages& images) const noexcept
+{
+  if (!m_foundation || !m_pipeline || m_descriptorLayout == VK_NULL_HANDLE ||
+      images.videoImageView == VK_NULL_HANDLE || images.guiImageView == VK_NULL_HANDLE ||
+      images.videoLayout == VK_IMAGE_LAYOUT_UNDEFINED || images.guiLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+    return nullptr;
+  auto result = CreateVulkanCompositionDescriptorSet(
+      m_foundation->Device(), m_descriptorLayout, images);
+  return result.descriptorSet;
 }
 } // namespace KODI::RENDERING::VULKAN

@@ -37,6 +37,8 @@ public:
   [[nodiscard]] VulkanCompositionFrameExecutor& Executor() noexcept { return *m_executor; }
   [[nodiscard]] VulkanCompositionTargetPool& Targets() noexcept { return *m_targets; }
   [[nodiscard]] VulkanCompletedVideoTargetPublication& Publication() noexcept { return m_publication; }
+  [[nodiscard]] std::unique_ptr<VulkanCompositionDescriptorSet> CreateDescriptorSet(
+      const VulkanCompositionDescriptorImages& images) const noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
 
 private:
@@ -44,12 +46,14 @@ private:
                                 std::unique_ptr<VulkanCompositionTargetPool> targets,
                                 VulkanGuiTargetPool& guiPool,
                                 std::unique_ptr<VulkanGraphicsPipeline> pipeline,
+                                VkDescriptorSetLayout descriptorLayout,
                                 VulkanCompositionNativeApi compositionApi,
                                 GraphicsExecutionContextIdentity identity) noexcept
     : m_foundation(&foundation),
       m_targets(std::move(targets)),
       m_guiPool(&guiPool),
       m_pipeline(std::move(pipeline)),
+      m_descriptorLayout(descriptorLayout),
       m_identity(identity)
   {
     m_executor = std::make_unique<VulkanCompositionFrameExecutor>(
@@ -60,6 +64,7 @@ private:
   std::unique_ptr<VulkanCompositionTargetPool> m_targets;
   VulkanGuiTargetPool* m_guiPool{};
   std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
+  VkDescriptorSetLayout m_descriptorLayout{};
   VulkanCompletedVideoTargetPublication m_publication;
   std::unique_ptr<VulkanCompositionFrameExecutor> m_executor;
   GraphicsExecutionContextIdentity m_identity;
