@@ -2,6 +2,7 @@
 
 #include "VulkanGuiFrameExecutor.h"
 #include "VulkanGuiLiveTextureAssociation.h"
+#include "VulkanGuiTargetPool.h"
 
 #include <memory>
 #include <optional>
@@ -35,9 +36,13 @@ public:
   VulkanGuiConsumer& operator=(const VulkanGuiConsumer&) = delete;
 
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus BeginFrame(VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem&) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
+  [[nodiscard]] VulkanGuiConsumerStatus Poll(
+      VulkanGuiTargetPool& pool, std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept { return m_frame.State(); }
   [[nodiscard]] std::size_t AssociationCount() const noexcept { return m_association.AssociationCount(); }

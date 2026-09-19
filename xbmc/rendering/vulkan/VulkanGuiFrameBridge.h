@@ -15,6 +15,10 @@ class VulkanGuiFrameBridge final
 {
 public:
   explicit VulkanGuiFrameBridge(VulkanGuiConsumer& consumer) noexcept : m_consumer(&consumer) {}
+  VulkanGuiFrameBridge(VulkanGuiConsumer& consumer, VulkanGuiTargetPool& pool) noexcept
+    : m_consumer(&consumer), m_pool(&pool)
+  {
+  }
 
   VulkanGuiFrameBridge(const VulkanGuiFrameBridge&) = delete;
   VulkanGuiFrameBridge& operator=(const VulkanGuiFrameBridge&) = delete;
@@ -24,10 +28,13 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
+  [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> TakeCompletedLease() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept;
 
 private:
   VulkanGuiConsumer* m_consumer{};
+  VulkanGuiTargetPool* m_pool{};
+  std::optional<VulkanGuiCompletedTargetLease> m_completedLease;
 };
 
 } // namespace KODI::RENDERING::VULKAN

@@ -30,6 +30,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanQueueAuthority.cpp
             VulkanPresentationState.cpp)
 list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanGuiFrameBridge.cpp
+                    VulkanRuntimeFrameCoordinator.cpp
                     VulkanRuntimeFoundation.cpp VulkanRuntimeWaylandTarget.cpp
                     VulkanRuntimeGuiGraph.cpp VulkanRuntimeVideoGraph.cpp
                     VulkanRuntimeCompositionGraph.cpp)
@@ -74,6 +75,7 @@ set(HEADERS VulkanDevice.h
             VulkanLifetime.h
             VulkanPresentationState.h
             CRenderSystemVulkan.h VulkanRuntimeBundle.h VulkanRuntimeFoundation.h
+            VulkanRuntimeFrameCoordinator.h
             VulkanRuntimeWaylandTarget.h VulkanRuntimeGuiGraph.h VulkanRuntimeVideoGraph.h
             VulkanRuntimeCompositionGraph.h VulkanGuiFrameBridge.h
             VulkanRuntimeSdrOutputGraph.h

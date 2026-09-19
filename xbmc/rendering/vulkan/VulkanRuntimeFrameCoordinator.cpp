@@ -1,0 +1,145 @@
+#include "VulkanRuntimeFrameCoordinator.h"
+
+namespace KODI::RENDERING::VULKAN
+{
+namespace
+{
+bool SameContext(const GraphicsExecutionContextIdentity& a,
+                 const GraphicsExecutionContextIdentity& b) noexcept
+{
+  return a.IsValid() && a == b;
+}
+} // namespace
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Advance(
+    const VulkanRuntimeFrameInput& input) noexcept
+{
+  if (m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING)
+    return Reconcile();
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+    return m_state;
+  return Start(input);
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
+    const VulkanRuntimeFrameInput& input) noexcept
+{
+  if (!m_gui || !m_video || !m_composition || !m_output ||
+      !input.source.IsPresentationAdmissible() || input.videoPlacement.width == 0 ||
+      input.videoPlacement.height == 0 || !input.outputTransform.IsValid() ||
+      input.outputTransformGeneration == 0 || input.realizationGeneration == 0)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+
+  const auto context = m_video->ExecutionContext();
+  if (!SameContext(context, m_gui->ExecutionContext()) ||
+      !SameContext(context, m_composition->ExecutionContext()) ||
+      !SameContext(context, m_output->ExecutionContext()))
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+
+  const auto& publication = m_video->Producer().Publication();
+  const auto* current = publication.Current() ? &*publication.Current() : nullptr;
+  if (!current || !current->IsCurrentFor(context, input.source, current->targetGeneration,
+                                        current->imageGeneration))
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
+
+  auto guiLease = m_gui->Frame().TakeCompletedLease();
+  if (!guiLease || !guiLease->IsValid())
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;
+  const auto guiView = guiLease->View();
+  if (!guiView.IsValid() || guiView.Layout() == VK_IMAGE_LAYOUT_UNDEFINED ||
+      guiView.Identity().executionContext != context)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;
+
+  m_input = input;
+  m_compositionDescriptor = m_composition->CreateDescriptorSet(
+      {current->consumerImageView, guiView.ImageView(), current->consumerLayout, guiView.Layout()});
+  if (!m_compositionDescriptor)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+
+  VulkanCompositionFrameInput compositionInput{
+      input.source, std::move(*guiLease), m_compositionDescriptor->Binding(), input.videoPlacement,
+      VulkanCompositionWorkingMode::SDR_LINEAR_BT709, input.guiColor, input.guiReferenceWhiteIsSdr,
+      input.guiPremultipliedAlpha, guiView.SignalEnvelope()};
+  if (m_composition->Executor().Execute(std::move(compositionInput)) !=
+      VulkanCompositionFrameStatus::SUCCESS)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  m_state = VulkanRuntimeFrameCoordinatorStatus::PENDING;
+  return m_state;
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Reconcile() noexcept
+{
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING)
+    return m_state;
+  return m_compositionTarget ? ReconcileOutput() : ReconcileComposition();
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComposition() noexcept
+{
+  const auto status = m_composition->Executor().Reconcile();
+  if (status == VulkanCompositionFrameStatus::PENDING)
+    return m_state;
+  if (status != VulkanCompositionFrameStatus::COMPLETE)
+  {
+    ResetTransient();
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  }
+  m_compositionTarget = m_composition->Executor().TakeCompleted();
+  if (!m_compositionTarget || !m_compositionTarget->IsValid())
+  {
+    ResetTransient();
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  }
+  const auto view = m_compositionTarget->view;
+  m_outputDescriptor = m_output->CreateDescriptorSet(
+      view.imageView, view.layout, view.identity.targetGeneration);
+  if (!m_outputDescriptor)
+  {
+    ResetTransient();
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+  }
+  VulkanSdrOutputRequest request{std::move(m_compositionTarget->lease),
+                                 view,
+                                 m_compositionTarget->signalEnvelope,
+                                 m_input.outputTransform,
+                                 m_input.outputTransformGeneration,
+                                 m_input.realizationGeneration,
+                                 m_outputDescriptor->Set()};
+  if (m_output->Executor().Execute(std::move(request)) !=
+      VulkanSdrOutputExecutorStatus::SUCCESS)
+  {
+    ResetTransient();
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+  }
+  m_state = VulkanRuntimeFrameCoordinatorStatus::PENDING;
+  return m_state;
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutput() noexcept
+{
+  const auto status = m_output->Executor().Reconcile();
+  if (status == VulkanSdrOutputExecutorStatus::PENDING)
+    return m_state;
+  if (status != VulkanSdrOutputExecutorStatus::COMPLETE)
+  {
+    ResetTransient();
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+  }
+  auto completed = m_output->Executor().TakeCompleted();
+  if (!completed || !completed->IsValid() ||
+      !m_output->Publication().Publish(std::move(*completed)))
+  {
+    ResetTransient();
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+  }
+  ResetTransient();
+  return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+}
+
+void VulkanRuntimeFrameCoordinator::ResetTransient() noexcept
+{
+  m_compositionDescriptor.reset();
+  m_outputDescriptor.reset();
+  m_compositionTarget.reset();
+}
+} // namespace KODI::RENDERING::VULKAN

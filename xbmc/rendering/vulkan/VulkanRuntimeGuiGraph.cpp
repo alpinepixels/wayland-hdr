@@ -35,7 +35,7 @@ VulkanRuntimeGuiGraph::VulkanRuntimeGuiGraph(
     m_resolver(std::move(resolver)),
     m_consumer(std::move(consumer)),
     m_targets(std::move(targets)),
-    m_frame(*m_consumer),
+    m_frame(*m_consumer, *m_targets),
     m_identity(identity)
 {
 }

@@ -1,5 +1,7 @@
 #include "VulkanGuiConsumer.h"
 
+#include "VulkanGuiTargetPool.h"
+
 #include "guilib/Texture.h"
 
 #include <cmath>
@@ -23,6 +25,13 @@ VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame() noexcept
   m_transaction = {};
   m_frameEnded = false;
   return m_frame.BeginFrame();
+}
+
+VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame(VulkanGuiTargetPool& pool) noexcept
+{
+  if (pool.AcquireForGui(m_frame) != VulkanGuiTargetPoolStatus::ACQUIRED)
+    return VulkanGuiFrameStatus::TARGET_NOT_READY;
+  return BeginFrame();
 }
 
 VulkanGuiConsumerStatus VulkanGuiConsumer::ResolveStatus(VulkanGuiTextureResolveStatus status) const noexcept
@@ -100,6 +109,16 @@ VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame() noexcept
   return status;
 }
 
+VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame(VulkanGuiTargetPool& pool) noexcept
+{
+  const auto status = EndFrame();
+  if (status != VulkanGuiFrameStatus::SUCCESS)
+    return status;
+  if (pool.MarkGuiPending(m_transaction) != VulkanGuiTargetPoolStatus::ACQUIRED)
+    return VulkanGuiFrameStatus::INVALID_STATE;
+  return status;
+}
+
 VulkanGuiConsumerStatus VulkanGuiConsumer::Poll() noexcept
 {
   const auto resolverStatus = m_association.Poll();
@@ -120,6 +139,18 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::Poll() noexcept
   if (resolverStatus == VulkanGuiTextureResolverPollStatus::FAILED)
     return VulkanGuiConsumerStatus::FAILED;
   return VulkanGuiConsumerStatus::RECORDED;
+}
+
+VulkanGuiConsumerStatus VulkanGuiConsumer::Poll(
+    VulkanGuiTargetPool& pool, std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept
+{
+  const auto status = Poll();
+  if (status != VulkanGuiConsumerStatus::RECORDED ||
+      m_frame.State() != VulkanGuiFrameExecutorState::COMPLETED)
+    return status;
+  const auto poolStatus = pool.CompleteGuiFrame(m_frame, m_transaction, lease);
+  return poolStatus == VulkanGuiTargetPoolStatus::ACQUIRED ? VulkanGuiConsumerStatus::RECORDED
+                                                            : VulkanGuiConsumerStatus::CONTAINED;
 }
 
 std::optional<VulkanCompletedDrawTarget> VulkanGuiConsumer::TakeCompletedTarget() noexcept
