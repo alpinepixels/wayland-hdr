@@ -45,6 +45,24 @@ KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* VulkanRuntimeVideoGraph::Impo
   return nullptr;
 }
 
+KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
+    const VideoPicture& picture,
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+    const KODI::VIDEO::VideoColorRenderRequest& color,
+    uint32_t width,
+    uint32_t height) noexcept
+{
+  auto* importer = ImporterFor(picture.sourceColorState.layout.kind);
+  if (importer == nullptr)
+  {
+    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
+    result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
+    return result;
+  }
+  return m_producer->ExecuteProduction(picture, execution, field, color, *importer, width, height);
+}
+
 std::pair<VulkanRuntimeVideoGraphStatus, std::unique_ptr<VulkanRuntimeVideoGraph>>
 VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
 {

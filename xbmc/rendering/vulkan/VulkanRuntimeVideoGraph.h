@@ -38,6 +38,13 @@ public:
   [[nodiscard]] VulkanLibplaceboProducerBundle& Producer() noexcept { return *m_producer; }
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* ImporterFor(
       KODI::VIDEO::VideoSourceLayoutKind layout) noexcept;
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult Submit(
+      const VideoPicture& picture,
+      const KODI::VIDEO::QualifiedVideoExecution& execution,
+      KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+      const KODI::VIDEO::VideoColorRenderRequest& color,
+      uint32_t width,
+      uint32_t height) noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_identity;
