@@ -38,6 +38,10 @@
 #endif
 #endif
 
+#if defined(HAVE_WAYLAND)
+#include "windowing/wayland/WinSystemWaylandVulkan.h"
+#endif
+
 #if defined(HAS_GL)
 #if defined(HAVE_WAYLAND)
 #include "windowing/wayland/WinSystemWaylandEGLContextGL.h"
@@ -66,6 +70,10 @@ bool CPlatformLinux::InitStageOne()
     return false;
 
   setenv("OS", "Linux", true); // for python scripts that check the OS
+
+#if defined(HAVE_WAYLAND)
+  KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan::Register();
+#endif
 
 #if defined(HAS_GLES)
 #if defined(HAVE_WAYLAND)

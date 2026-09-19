@@ -25,7 +25,7 @@ struct VulkanGuiRenderState
   bool frameOpen{};
 };
 
-class CRenderSystemVulkan final : public CRenderSystemBase
+class CRenderSystemVulkan : public CRenderSystemBase
 {
 public:
   CRenderSystemVulkan() = default;
