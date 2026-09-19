@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include "VulkanRuntimeFoundation.h"
 #include "VulkanRuntimeWaylandTarget.h"
@@ -97,6 +98,7 @@ public:
   {
     VulkanOutputTransformContract contract;
     uint64_t presentationGeneration{};
+    KODI::VIDEO::PresentationTargetIdentity presentationTargetIdentity;
     VulkanGraphicsPipelineNativeApi outputPipelineApi{};
     VulkanOwnedImageNativeApi outputImageApi{};
     VulkanOffscreenNativeApi outputOffscreenApi{};
@@ -162,6 +164,7 @@ public:
       const VulkanLibplaceboProducerBundleRequest& request) noexcept;
   [[nodiscard]] bool BeginFrame() noexcept;
   [[nodiscard]] bool EndFrame() noexcept;
+  void ProgressNativeFrame() noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool BeginRetire() noexcept;
@@ -175,6 +178,11 @@ private:
   bool m_nativeReady{};
   NativeGraphSet m_native;
   std::unique_ptr<VulkanRuntimeFrameCoordinator> m_frameCoordinator;
+  VulkanOutputTransformContract m_outputTransform;
+  KODI::VIDEO::PresentationTargetIdentity m_presentationTargetIdentity;
+  uint64_t m_outputTransformGeneration{};
+  uint64_t m_realizationGeneration{};
+  std::optional<VulkanOutputTargetHandle> m_lastPresentedOutput;
   uint64_t m_nextOutputPoolGeneration{1};
 };
 

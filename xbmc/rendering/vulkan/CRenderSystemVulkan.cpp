@@ -99,6 +99,8 @@ bool CRenderSystemVulkan::ResetRenderSystem(int width, int height)
 
 bool CRenderSystemVulkan::BeginRender()
 {
+  if (m_bRenderCreated && m_bundle)
+    m_bundle->ProgressNativeFrame();
   if (!m_bRenderCreated || !m_bundle || m_state.frameOpen || !m_bundle->BeginFrame())
     return false;
   if (m_guiBridge && m_guiBridge->BeginFrame() != VulkanGuiFrameStatus::SUCCESS)
@@ -128,13 +130,10 @@ bool CRenderSystemVulkan::EndRender()
 
 void CRenderSystemVulkan::PresentRender(bool rendered, bool videoLayer)
 {
-  if (m_guiBridge)
-    (void)m_guiBridge->Poll();
   if (m_bundle && m_bRenderCreated)
   {
+    m_bundle->ProgressNativeFrame();
     m_bundle->Present(rendered, videoLayer);
-    if (auto* coordinator = m_bundle->FrameCoordinator())
-      (void)coordinator->Reconcile();
   }
 }
 

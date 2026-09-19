@@ -300,6 +300,9 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
     VulkanRuntimeBundle::OutputRealizationInput outputInput;
     outputInput.contract = *transform.contract;
     outputInput.presentationGeneration = presentationGeneration;
+    outputInput.presentationTargetIdentity = presentation.preparing
+                                                ? presentation.preparing->identity
+                                                : presentation.active->identity;
     const auto realization = RealizeNativeOutput(outputInput);
     if (!realization.Succeeded())
     {

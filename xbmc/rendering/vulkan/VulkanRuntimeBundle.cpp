@@ -5,6 +5,7 @@
 
 #include <utility>
 #include <memory>
+#include <optional>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -161,6 +162,11 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::RealizeOutput(
   }
   m_native.output = std::move(output);
   m_native.presentation = std::move(presentationResult.second);
+  m_outputTransform = input.contract;
+  m_outputTransformGeneration = input.contract.generations.renderTargetAdapterGeneration;
+  m_realizationGeneration = m_native.wayland->Target().Identity().swapchainGeneration;
+  m_presentationTargetIdentity = input.presentationTargetIdentity;
+  m_lastPresentedOutput.reset();
   if (m_native.video)
     m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
         *m_native.gui, *m_native.video, *m_native.composition, *m_native.output);
@@ -203,6 +209,62 @@ bool VulkanRuntimeBundle::BeginFrame() noexcept
 bool VulkanRuntimeBundle::EndFrame() noexcept
 {
   return IsActive() && (!m_callbacks.end || m_callbacks.end(m_callbacks.context));
+}
+
+void VulkanRuntimeBundle::ProgressNativeFrame() noexcept
+{
+  if (!IsActive() || !m_native.gui || !m_frameCoordinator)
+    return;
+
+  static_cast<void>(m_native.gui->Frame().Poll());
+
+  VulkanRuntimeFrameInput input;
+  input.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
+                    KODI::VIDEO::GuiColorPrimaries::BT709,
+                    KODI::VIDEO::GuiColorTransfer::LINEAR,
+                    KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  input.guiReferenceWhiteIsSdr = true;
+  input.guiPremultipliedAlpha = true;
+  input.outputTransform = m_outputTransform;
+  input.outputTransformGeneration = m_outputTransformGeneration;
+  input.realizationGeneration = m_realizationGeneration;
+  input.compositionMode = VulkanCompositionMode::GUI_ONLY;
+
+  if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::PENDING)
+    static_cast<void>(m_frameCoordinator->Reconcile());
+  else if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+    static_cast<void>(m_frameCoordinator->Advance(input));
+
+  if (!m_native.presentation || !m_native.output || !m_native.wayland ||
+      !m_native.output->Publication().Current())
+    return;
+
+  auto& presentation = m_native.presentation->Coordinator();
+  if (presentation.IsPending())
+    static_cast<void>(presentation.Reconcile());
+  if (presentation.IsPending())
+    return;
+
+  const auto& output = *m_native.output->Publication().Current();
+  if (m_lastPresentedOutput && *m_lastPresentedOutput == output.view.handle)
+    return;
+
+  const auto& targetIdentity = m_native.wayland->Target().Identity();
+  VulkanSdrWaylandPresentationRequest request;
+  request.publication = &m_native.output->Publication();
+  request.targetIdentity = m_presentationTargetIdentity;
+  request.targetGeneration = {targetIdentity.presentationGeneration};
+  request.geometry = m_native.wayland->Geometry();
+  request.surfaceIdentity = targetIdentity.surface;
+  request.drawableGeneration = targetIdentity.drawable;
+  request.realization = m_native.wayland->Realization();
+  request.executionContext = m_native.foundation->Device().ExecutionContext();
+  request.realizationGeneration = m_realizationGeneration;
+  request.semaphoreIndex = 0;
+  const auto receipt = presentation.Present(request);
+  if (receipt.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
+      receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL)
+    m_lastPresentedOutput = output.view.handle;
 }
 
 void VulkanRuntimeBundle::Present(bool rendered, bool videoLayer) noexcept

@@ -27,7 +27,15 @@ VulkanGuiConsumerStatus VulkanGuiFrameBridge::Poll() noexcept
 {
   if (!m_consumer)
     return VulkanGuiConsumerStatus::FAILED;
-  return m_pool ? m_consumer->Poll(*m_pool, m_completedLease) : m_consumer->Poll();
+  if (!m_pool)
+    return m_consumer->Poll();
+
+  const auto status = m_consumer->Poll(*m_pool, m_completedLease);
+  // A completed GUI lease can be in consumer-pending state independently of
+  // the executor's next frame. Poll the pool on every progress step so a
+  // full pool does not prevent the application from making progress.
+  static_cast<void>(m_pool->Poll());
+  return status;
 }
 
 std::optional<VulkanGuiCompletedTargetLease> VulkanGuiFrameBridge::TakeCompletedLease() noexcept

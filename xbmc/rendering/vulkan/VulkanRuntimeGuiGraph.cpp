@@ -62,15 +62,14 @@ VulkanRuntimeGuiGraph::Create(const VulkanRuntimeGuiGraphInput& input)
                                             input.pipelineApi, pipelines) !=
       VulkanGuiPipelineSetStatus::SUCCESS)
     return {VulkanRuntimeGuiGraphStatus::PIPELINE_FAILED, nullptr};
-  auto consumerTarget = MakeTarget(input, input.foundation.Commands(), input.foundation.Completion());
   auto poolTarget = MakeTarget(input, input.foundation.Commands(), input.foundation.Completion());
-  if (!consumerTarget || !poolTarget)
+  if (!poolTarget)
     return {VulkanRuntimeGuiGraphStatus::TARGET_FAILED, nullptr};
   auto resolver = std::make_unique<VulkanGuiTextureResolver>(
       identity, input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
       input.foundation.Commands(), input.foundation.Completion(), *samplers, *descriptors);
   auto consumer = std::make_unique<VulkanGuiConsumer>(
-      *resolver, std::move(consumerTarget), std::move(pipelines),
+      *resolver, nullptr, std::move(pipelines),
       input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
       input.foundation.Commands(), input.foundation.Completion(), identity);
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
