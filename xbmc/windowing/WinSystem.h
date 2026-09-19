@@ -13,6 +13,7 @@
 #include "cores/VideoPlayer/VideoGuiCompositeParticipant.h"
 #include "cores/VideoPlayer/VideoRealizedOutputObservation.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
+#include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 
 #include "HDRStatus.h"
 #include "OSScreenSaver.h"
@@ -117,6 +118,15 @@ public:
   {
     return *m_presentationTargetAuthority;
   }
+
+  //! Shared immutable video color-policy history for the application lifetime.
+  KODI::VIDEO::VideoColorPolicyAuthority& GetVideoColorPolicyAuthority() noexcept
+  {
+    return *m_videoColorPolicyAuthority;
+  }
+
+  //! Publish the conservative GUI-only policy available before VideoPlayer exists.
+  KODI::VIDEO::VideoColorPolicySnapshots PublishInitialVideoColorPolicySnapshot();
 
   //! Publishes the current platform-neutral GUI presentation target facts.
   KODI::VIDEO::PresentationTargetCoordinatorResult PublishGuiPresentationTarget(
@@ -572,5 +582,6 @@ protected:
   std::unique_ptr<IWinEvents> m_winEvents;
   std::unique_ptr<CGraphicContext> m_gfxContext;
   std::unique_ptr<KODI::VIDEO::PresentationTargetAuthority> m_presentationTargetAuthority;
+  std::unique_ptr<KODI::VIDEO::VideoColorPolicyAuthority> m_videoColorPolicyAuthority;
   std::shared_ptr<CDPMSSupport> m_dpms;
 };

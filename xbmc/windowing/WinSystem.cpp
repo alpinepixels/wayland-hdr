@@ -21,6 +21,7 @@
 #include "settings/lib/Setting.h"
 #include "utils/StringUtils.h"
 #include "windowing/GraphicContext.h"
+#include "windowing/GuiSdrPeakLuminance.h"
 
 #include <memory>
 #include <mutex>
@@ -52,7 +53,8 @@ RESOLUTION_WHR::RESOLUTION_WHR(int newWidth,
 
 CWinSystemBase::CWinSystemBase()
   : m_gfxContext(std::make_unique<CGraphicContext>()),
-    m_presentationTargetAuthority(std::make_unique<KODI::VIDEO::PresentationTargetAuthority>())
+    m_presentationTargetAuthority(std::make_unique<KODI::VIDEO::PresentationTargetAuthority>()),
+    m_videoColorPolicyAuthority(std::make_unique<KODI::VIDEO::VideoColorPolicyAuthority>())
 {
 }
 
@@ -86,6 +88,39 @@ KODI::VIDEO::PresentationTargetCoordinatorResult CWinSystemBase::PublishGuiPrese
   return m_presentationTargetAuthority->PublishSemanticTarget(*identity);
 }
 
+KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::PublishInitialVideoColorPolicySnapshot()
+{
+  using namespace KODI::VIDEO;
+
+  VideoColorPolicySnapshots candidate;
+  const auto query = QueryDisplayCapabilities();
+  const bool hdrPolicyEnabled = IsHdrPolicyOutputEnabled(
+      query.capabilities, GetOSHDRStatus() == HDR_STATUS::HDR_ON,
+      IsHDRDisplaySettingEnabled());
+  candidate.display = MakeConservativeDisplayColorCapabilities(query, hdrPolicyEnabled);
+
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  candidate.outputEnvironment.displayQuery = query;
+  candidate.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.range =
+      settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE)
+          ? OutputColorRange::LIMITED
+          : OutputColorRange::FULL;
+  const auto referenceWhite = KODI::WINDOWING::ResolveGuiSdrPeakLuminance(
+      settings->GetBool(CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE), std::nullopt,
+      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE));
+  candidate.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.guiReferenceWhiteNits = referenceWhite.nits;
+  candidate.outputEnvironment.guiReferenceWhiteProvenance =
+      referenceWhite.source == KODI::WINDOWING::GuiSdrPeakSource::SYSTEM
+          ? GuiReferenceWhiteProvenance::SYSTEM_POLICY
+          : referenceWhite.source == KODI::WINDOWING::GuiSdrPeakSource::USER_SETTING
+                ? GuiReferenceWhiteProvenance::USER_POLICY
+                : GuiReferenceWhiteProvenance::POLICY_FALLBACK;
+  candidate.hasOutputEnvironment = true;
+  return m_videoColorPolicyAuthority->Publish(std::move(candidate));
+}
+
 KODI::CSignalRegistration CWinSystemBase::RegisterOnOutputAuthorityInvalidation(
     const OutputAuthorityInvalidationHandler& /*handler*/)
 {
@@ -96,6 +131,8 @@ bool CWinSystemBase::InitWindowSystem()
 {
   UpdateResolutions();
   CDisplaySettings::GetInstance().ApplyCalibrations();
+
+  PublishInitialVideoColorPolicySnapshot();
 
   CResolutionUtils::PrintWhitelist();
 

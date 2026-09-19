@@ -844,7 +844,8 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
     m_pSubtitleDemuxer(nullptr),
     m_pCCDemuxer(nullptr),
     m_renderManager(m_clock, this,
-                    CServiceBroker::GetWinSystem()->GetPresentationTargetAuthority())
+                    CServiceBroker::GetWinSystem()->GetPresentationTargetAuthority(),
+                    CServiceBroker::GetWinSystem()->GetVideoColorPolicyAuthority())
 {
   m_players_created = false;
 

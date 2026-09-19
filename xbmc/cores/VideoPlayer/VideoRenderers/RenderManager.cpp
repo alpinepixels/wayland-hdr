@@ -57,6 +57,7 @@ KODI::VIDEO::PresentationTargetAuthority& LegacyTestPresentationTargetAuthority(
   static thread_local KODI::VIDEO::PresentationTargetAuthority authority;
   return authority;
 }
+
 } // unnamed namespace
 #include <vector>
 #include <cstdlib>
@@ -455,17 +456,32 @@ std::string CRenderManager::PresentationFrame::ToString() const
 }
 
 CRenderManager::CRenderManager(CDVDClock& clock, IRenderMsg* player)
-  : CRenderManager(clock, player, LegacyTestPresentationTargetAuthority())
+  : m_dvdClock(clock),
+    m_playerPort(player),
+    m_presentationTargetAuthority(LegacyTestPresentationTargetAuthority()),
+    m_ownedColorPolicySnapshotOwner(
+        std::make_unique<KODI::VIDEO::VideoColorPolicyAuthority>()),
+    m_colorPolicySnapshotOwner(*m_ownedColorPolicySnapshotOwner),
+    m_runtimeQualificationSessionId([] {
+      static std::atomic<uint64_t> nextSession{0};
+      uint64_t session = nextSession.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (session == 0)
+        session = nextSession.fetch_add(1, std::memory_order_relaxed) + 1;
+      return session;
+    }())
 {
 }
 
 CRenderManager::CRenderManager(
     CDVDClock& clock,
     IRenderMsg* player,
-    KODI::VIDEO::PresentationTargetAuthority& presentationTargetAuthority)
+    KODI::VIDEO::PresentationTargetAuthority& presentationTargetAuthority,
+    KODI::VIDEO::VideoColorPolicyAuthority& colorPolicyAuthority)
   : m_dvdClock(clock),
     m_playerPort(player),
     m_presentationTargetAuthority(presentationTargetAuthority),
+    m_ownedColorPolicySnapshotOwner(nullptr),
+    m_colorPolicySnapshotOwner(colorPolicyAuthority),
     m_runtimeQualificationSessionId([] {
       // Diagnostic sequencing only. Never use for ownership, authorization,
       // generation qualification, retry policy or renderer policy.

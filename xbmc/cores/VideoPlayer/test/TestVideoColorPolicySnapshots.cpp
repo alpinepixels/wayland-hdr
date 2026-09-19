@@ -235,6 +235,64 @@ TEST(TestVideoColorPolicySnapshots, InitialAndUnchangedPublicationPreserveGenera
   EXPECT_EQ(repeated.settings.generation, 1U);
 }
 
+TEST(TestVideoColorPolicyAuthority, ExistsBeforeRenderManagerAndPublishesEnvironment)
+{
+  VideoColorPolicyAuthority authority;
+  EXPECT_EQ(authority.GetAuthorityState(), VideoColorPolicySnapshotAuthorityState::NEVER_PUBLISHED);
+
+  auto candidate = Candidate();
+  candidate.hasOutputEnvironment = true;
+  candidate.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.range = OutputColorRange::FULL;
+  candidate.outputEnvironment.guiReferenceWhiteStatus =
+      OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  candidate.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::POLICY_FALLBACK;
+
+  const auto published = authority.Publish(candidate);
+  ASSERT_TRUE(published.HasValidGenerations());
+  ASSERT_TRUE(published.hasOutputEnvironment);
+  EXPECT_TRUE(published.outputEnvironment.HasAuthoritativeGuiFacts());
+  EXPECT_EQ(published.outputEnvironment.displayGeneration, published.display.generation);
+  EXPECT_EQ(published.outputEnvironment.settingsGeneration, published.settings.generation);
+}
+
+TEST(TestVideoColorPolicyAuthority, EquivalentPublicationPreservesAllGenerations)
+{
+  VideoColorPolicyAuthority authority;
+  const auto initial = authority.Publish(Candidate());
+  const auto repeated = authority.Publish(Candidate());
+  EXPECT_EQ(GetAuthorityTuple(repeated), GetAuthorityTuple(initial));
+}
+
+TEST(TestVideoColorPolicyAuthority, ComponentChangesAdvanceOnlyTheirDomain)
+{
+  VideoColorPolicyAuthority authority;
+  const auto initial = authority.Publish(Candidate());
+
+  auto renderer = Candidate();
+  renderer.renderer.pqToneMapping = true;
+  const auto rendererChanged = authority.Publish(renderer);
+  EXPECT_NE(rendererChanged.renderer.generation, initial.renderer.generation);
+  EXPECT_EQ(rendererChanged.display.generation, initial.display.generation);
+  EXPECT_EQ(rendererChanged.settings.generation, initial.settings.generation);
+
+  auto display = renderer;
+  display.display.hdrEnabled = true;
+  const auto displayChanged = authority.Publish(display);
+  EXPECT_EQ(displayChanged.renderer.generation, rendererChanged.renderer.generation);
+  EXPECT_NE(displayChanged.display.generation, rendererChanged.display.generation);
+  EXPECT_EQ(displayChanged.settings.generation, rendererChanged.settings.generation);
+
+  auto settings = display;
+  settings.settings.rendererPreference = RendererPreference::COLOR_PROCESSOR;
+  const auto settingsChanged = authority.Publish(settings);
+  EXPECT_EQ(settingsChanged.renderer.generation, displayChanged.renderer.generation);
+  EXPECT_EQ(settingsChanged.display.generation, displayChanged.display.generation);
+  EXPECT_NE(settingsChanged.settings.generation, displayChanged.settings.generation);
+}
+
 TEST(TestVideoColorPolicySnapshots, ConservativePqDisplayPublishesNamedTargetPeak)
 {
   CHDRCapabilities capabilities;

@@ -10,6 +10,7 @@
 
 #include <compare>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -119,6 +120,24 @@ private:
   std::optional<VideoColorPolicySnapshots> m_lastPublished;
   VideoColorPolicySnapshotAuthorityState m_state{
       VideoColorPolicySnapshotAuthorityState::NEVER_PUBLISHED};
+};
+
+// Application-lifetime authority for the immutable color-policy history.
+// RenderManager is a participant in this authority, not its owner.
+class VideoColorPolicyAuthority final
+{
+public:
+  [[nodiscard]] VideoColorPolicySnapshots Publish(VideoColorPolicySnapshots candidate);
+  [[nodiscard]] VideoAuthorityTargetResult Revoke(
+      const VideoAuthorityRevocationRequest& request,
+      const VideoColorPolicySnapshotAuthorityTuple& expectedCurrent);
+  [[nodiscard]] std::optional<VideoColorPolicySnapshots> GetPublished() const;
+  [[nodiscard]] std::optional<VideoColorPolicySnapshots> GetLastPublished() const;
+  [[nodiscard]] VideoColorPolicySnapshotAuthorityState GetAuthorityState() const;
+
+private:
+  mutable std::mutex m_mutex;
+  VideoColorPolicySnapshotOwner m_owner;
 };
 
 } // namespace KODI::VIDEO

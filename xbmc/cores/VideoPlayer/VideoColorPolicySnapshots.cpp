@@ -290,4 +290,37 @@ std::string ToString(const VideoColorPolicySnapshots& snapshots)
       static_cast<int>(snapshots.settings.peakDetectionPreference));
 }
 
+VideoColorPolicySnapshots VideoColorPolicyAuthority::Publish(
+    VideoColorPolicySnapshots candidate)
+{
+  std::scoped_lock lock(m_mutex);
+  return m_owner.Publish(std::move(candidate));
+}
+
+VideoAuthorityTargetResult VideoColorPolicyAuthority::Revoke(
+    const VideoAuthorityRevocationRequest& request,
+    const VideoColorPolicySnapshotAuthorityTuple& expectedCurrent)
+{
+  std::scoped_lock lock(m_mutex);
+  return m_owner.Revoke(request, expectedCurrent);
+}
+
+std::optional<VideoColorPolicySnapshots> VideoColorPolicyAuthority::GetPublished() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_owner.GetPublished();
+}
+
+std::optional<VideoColorPolicySnapshots> VideoColorPolicyAuthority::GetLastPublished() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_owner.GetLastPublished();
+}
+
+VideoColorPolicySnapshotAuthorityState VideoColorPolicyAuthority::GetAuthorityState() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_owner.GetAuthorityState();
+}
+
 } // namespace KODI::VIDEO
