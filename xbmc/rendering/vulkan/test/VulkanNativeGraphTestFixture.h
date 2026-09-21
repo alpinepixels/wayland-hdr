@@ -19,6 +19,8 @@ struct NativeGraphState
   uint64_t waitTimeout{};
   uint64_t nextHandle{0x1000};
   bool autoComplete{true};
+  VkResult acquireResult{VK_SUCCESS};
+  VkResult queuePresentResult{VK_SUCCESS};
   unsigned int waitCalls{};
   unsigned int instanceCreates{};
   unsigned int deviceCreates{};
@@ -408,12 +410,12 @@ inline VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImage(VkDevice, VkSwapchainKHR,
 {
   ++g_nativeGraphState->acquisitions;
   *index = (g_nativeGraphState->acquisitions - 1) % 2;
-  return VK_SUCCESS;
+  return g_nativeGraphState->acquireResult;
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue, const VkPresentInfoKHR*)
 {
   ++g_nativeGraphState->presents;
-  return VK_SUCCESS;
+  return g_nativeGraphState->queuePresentResult;
 }
 inline VKAPI_ATTR void VKAPI_CALL CopyImage(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout,
                                      uint32_t, const VkImageCopy*);

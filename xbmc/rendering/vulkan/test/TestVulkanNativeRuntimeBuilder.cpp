@@ -24,7 +24,8 @@ bool AdvanceToPendingPresentation(VulkanRuntimeBundle& bundle, TEST::NativeGraph
   for (unsigned int i = 0; i < 32 && state.presents == expectedPresentCount; ++i)
   {
     state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
-    bundle.ProgressNativeFrame();
+    bundle.ProgressNativeFrameWork();
+    static_cast<void>(bundle.PresentCompletedNativeFrame());
   }
   return state.presents == expectedPresentCount + 1 &&
          bundle.PresentationGraph()->Coordinator().IsPending();
@@ -836,6 +837,124 @@ TEST(VulkanNativeRuntimeBuilderTest, DrainWithoutAcceptedWorkDoesNotCreateWork)
   EXPECT_EQ(state.acquisitions, 0u);
   EXPECT_EQ(state.presents, 0u);
   EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, NormalProgressReportsOnlyFreshPresentationSubmission)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  ASSERT_TRUE(SubmitEmptyGuiFrame(*result.bundle));
+
+  VulkanRuntimeBundle::VulkanNativeFrameProgressResult submitted;
+  for (unsigned int i = 0; i < 32 && state.presents == 0; ++i)
+  {
+    result.bundle->ProgressNativeFrameWork();
+    submitted = result.bundle->PresentCompletedNativeFrame();
+  }
+  EXPECT_EQ(submitted.presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+  EXPECT_EQ(state.presents, 1u);
+
+  result.bundle->ProgressNativeFrameWork();
+  const auto pending = result.bundle->PresentCompletedNativeFrame();
+  EXPECT_EQ(pending.presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE);
+  EXPECT_EQ(state.presents, 1u);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, WorkProgressionNeverAttemptsFreshPresentation)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  ASSERT_TRUE(SubmitEmptyGuiFrame(*result.bundle));
+
+  result.bundle->ProgressNativeFrameWork();
+  EXPECT_EQ(state.presents, 0u);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, PresentationOnlyProgressionDoesNotAdvanceAcceptedWork)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  ASSERT_TRUE(SubmitEmptyGuiFrame(*result.bundle));
+
+  const auto presentation = result.bundle->PresentCompletedNativeFrame();
+  EXPECT_EQ(presentation.presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE);
+  EXPECT_EQ(state.presents, 0u);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, NormalProgressReportsNoneWhenAcquireHasNoImage)
+{
+  TEST::NativeGraphState state;
+  state.acquireResult = VK_NOT_READY;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  ASSERT_TRUE(SubmitEmptyGuiFrame(*result.bundle));
+
+  VulkanRuntimeBundle::VulkanNativeFrameProgressResult progress;
+  for (unsigned int i = 0; i < 32 && state.presents == 0; ++i)
+  {
+    result.bundle->ProgressNativeFrameWork();
+    progress = result.bundle->PresentCompletedNativeFrame();
+  }
+  EXPECT_GT(state.acquisitions, 0u);
+  EXPECT_EQ(progress.presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE);
+  EXPECT_EQ(state.presents, 0u);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, NormalProgressTreatsSuboptimalPresentationAsSubmitted)
+{
+  TEST::NativeGraphState state;
+  state.acquireResult = VK_SUBOPTIMAL_KHR;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  ASSERT_TRUE(SubmitEmptyGuiFrame(*result.bundle));
+
+  VulkanRuntimeBundle::VulkanNativeFrameProgressResult progress;
+  for (unsigned int i = 0; i < 32 && state.presents == 0; ++i)
+  {
+    result.bundle->ProgressNativeFrameWork();
+    progress = result.bundle->PresentCompletedNativeFrame();
+  }
+  EXPECT_EQ(progress.presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+  EXPECT_EQ(state.presents, 1u);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, NormalProgressReportsFailureForHardPresentationError)
+{
+  TEST::NativeGraphState state;
+  state.acquireResult = VK_ERROR_OUT_OF_DATE_KHR;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  ASSERT_TRUE(SubmitEmptyGuiFrame(*result.bundle));
+
+  VulkanRuntimeBundle::VulkanNativeFrameProgressResult progress;
+  for (unsigned int i = 0; i < 32 && state.acquisitions == 0; ++i)
+  {
+    result.bundle->ProgressNativeFrameWork();
+    progress = result.bundle->PresentCompletedNativeFrame();
+  }
+  EXPECT_EQ(progress.presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::FAILED);
+  EXPECT_EQ(state.presents, 0u);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest, PresentationInFlightRemainsOwnedUntilDrainReconcilesIt)

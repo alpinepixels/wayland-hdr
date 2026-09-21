@@ -880,7 +880,10 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
       for (unsigned int i = 0; i < 32 &&
                                !replacement->ObserveOutstandingOwnership().Empty();
            ++i)
-        replacement->ProgressNativeFrame();
+      {
+        replacement->ProgressNativeFrameWork();
+        static_cast<void>(replacement->PresentCompletedNativeFrame());
+      }
       ASSERT_TRUE(replacement->ObserveOutstandingOwnership().Empty());
       ASSERT_EQ(gui.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
       EXPECT_EQ(replacementState.draw.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_LOAD);
@@ -888,7 +891,10 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
       for (unsigned int i = 0; i < 32 &&
                                !replacement->ObserveOutstandingOwnership().Empty();
            ++i)
-        replacement->ProgressNativeFrame();
+      {
+        replacement->ProgressNativeFrameWork();
+        static_cast<void>(replacement->PresentCompletedNativeFrame());
+      }
       ASSERT_TRUE(replacement->ObserveOutstandingOwnership().Empty());
     }
   }
@@ -1086,7 +1092,8 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   for (unsigned int i = 0; i < 32 && state.presents == 0; ++i)
   {
     state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
-    oldRuntime->ProgressNativeFrame();
+    oldRuntime->ProgressNativeFrameWork();
+    static_cast<void>(oldRuntime->PresentCompletedNativeFrame());
   }
   ASSERT_EQ(state.presents, 1u);
   ASSERT_TRUE(oldRuntime->PresentationGraph()->Coordinator().IsPending());

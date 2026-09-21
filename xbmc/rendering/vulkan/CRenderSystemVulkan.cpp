@@ -232,7 +232,7 @@ bool CRenderSystemVulkan::ResetRenderSystem(int width, int height)
 bool CRenderSystemVulkan::BeginRender()
 {
   if (m_bRenderCreated && m_bundle)
-    m_bundle->ProgressNativeFrame();
+    m_bundle->ProgressNativeFrameWork();
   if (!m_bRenderCreated || !m_bundle || m_state.frameOpen || !m_bundle->BeginFrame())
     return false;
   if (m_guiBridge && m_guiBridge->BeginFrame() != VulkanGuiFrameStatus::SUCCESS)
@@ -269,10 +269,7 @@ bool CRenderSystemVulkan::EndRender()
 void CRenderSystemVulkan::PresentRender(bool rendered, bool videoLayer)
 {
   if (m_bundle && m_bRenderCreated)
-  {
-    m_bundle->ProgressNativeFrame();
     m_bundle->Present(rendered, videoLayer);
-  }
 }
 
 void CRenderSystemVulkan::InvalidateColorBuffer()

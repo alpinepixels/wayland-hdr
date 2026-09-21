@@ -3842,7 +3842,8 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
   for (unsigned int attempt = 0; attempt < 24 && firstState.presents == 0; ++attempt)
   {
     host.UseLatestNativeState();
-    firstRuntime->ProgressNativeFrame();
+    firstRuntime->ProgressNativeFrameWork();
+    static_cast<void>(firstRuntime->PresentCompletedNativeFrame());
   }
   ASSERT_EQ(firstState.presents, 1U);
   EXPECT_GT(firstState.acquisitions, 0U);

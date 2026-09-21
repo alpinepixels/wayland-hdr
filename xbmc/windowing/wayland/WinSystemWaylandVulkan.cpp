@@ -171,6 +171,33 @@ bool CWinSystemWaylandVulkan::BeginRender()
   return m_runtimeController->BeginRender();
 }
 
+void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
+{
+  if (!CheckRuntimeOwnerThread())
+    return;
+
+  PrepareFramePresentation();
+
+  VulkanRuntimeBundle::VulkanNativePresentationDisposition disposition =
+      VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE;
+  if (m_runtimeController)
+  {
+    if (auto* runtime = m_runtimeController->ActiveRuntime())
+      disposition = runtime->PresentCompletedNativeFrame().presentation;
+  }
+
+  if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE)
+  {
+    GetMainSurface().commit();
+    GetConnection()->GetDisplay().flush();
+  }
+
+  // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
+  // NORMAL native progression is owned by this Wayland pacing boundary.
+  CRenderSystemVulkan::PresentRender(rendered, videoLayer);
+  FinishFramePresentation();
+}
+
 void CWinSystemWaylandVulkan::ProgressRuntimeStateBeforeRender() noexcept
 {
   if (!m_loggedRuntimeStateProgression)

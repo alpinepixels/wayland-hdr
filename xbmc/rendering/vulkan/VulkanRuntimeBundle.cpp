@@ -388,12 +388,12 @@ bool VulkanRuntimeBundle::EndFrame() noexcept
   return IsActive() && (!m_callbacks.end || m_callbacks.end(m_callbacks.context));
 }
 
-void VulkanRuntimeBundle::ProgressNativeFrame() noexcept
+void VulkanRuntimeBundle::ProgressNativeFrameWork() noexcept
 {
-  ProgressNativeFrame(NativeFrameProgressMode::NORMAL);
+  ProgressNativeFrameWork(NativeFrameProgressMode::NORMAL);
 }
 
-void VulkanRuntimeBundle::ProgressNativeFrame(NativeFrameProgressMode mode) noexcept
+void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) noexcept
 {
   if ((mode == NativeFrameProgressMode::NORMAL && !IsActive()) ||
       (mode == NativeFrameProgressMode::DRAIN && m_state != VulkanRuntimeState::QUIESCING) ||
@@ -436,17 +436,34 @@ void VulkanRuntimeBundle::ProgressNativeFrame(NativeFrameProgressMode mode) noex
   else if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
            m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE)
     static_cast<void>(m_frameCoordinator->ProgressAccepted(input));
+}
+
+VulkanRuntimeBundle::VulkanNativeFrameProgressResult
+VulkanRuntimeBundle::PresentCompletedNativeFrame() noexcept
+{
+  return PresentCompletedNativeFrame(NativeFrameProgressMode::NORMAL);
+}
+
+VulkanRuntimeBundle::VulkanNativeFrameProgressResult
+VulkanRuntimeBundle::PresentCompletedNativeFrame(NativeFrameProgressMode mode) noexcept
+{
+  VulkanNativeFrameProgressResult result;
+  if ((mode == NativeFrameProgressMode::NORMAL && !IsActive()) ||
+      (mode == NativeFrameProgressMode::DRAIN && m_state != VulkanRuntimeState::QUIESCING))
+    return result;
+
+  auto* presentation = m_native.presentation ? &m_native.presentation->Coordinator() : nullptr;
 
   if (!m_native.presentation || !m_native.output || !m_native.wayland ||
       !m_native.output->Publication().Current())
-    return;
+    return result;
 
   if (!presentation || presentation->IsPending())
-    return;
+    return result;
 
   const auto& output = *m_native.output->Publication().Current();
   if (m_lastPresentedOutput && *m_lastPresentedOutput == output.view.handle)
-    return;
+    return result;
 
   const auto& targetIdentity = m_native.wayland->Target().Identity();
   VulkanSdrWaylandPresentationRequest request;
@@ -459,14 +476,32 @@ void VulkanRuntimeBundle::ProgressNativeFrame(NativeFrameProgressMode mode) noex
   request.realization = m_native.wayland->Realization();
   const auto* foundation = Foundation();
   if (!foundation)
-    return;
+    return result;
   request.executionContext = foundation->Device().ExecutionContext();
   request.realizationGeneration = m_realizationGeneration;
   request.semaphoreIndex = 0;
   const auto receipt = presentation->Present(request);
   if (receipt.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
       receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL)
+  {
     m_lastPresentedOutput = output.view.handle;
+    result.presentation = VulkanNativePresentationDisposition::SUBMITTED;
+  }
+  else if (receipt.result != VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE &&
+           receipt.result != VulkanSdrWaylandPresentationResult::COMPLETION_PENDING)
+  {
+    result.presentation = VulkanNativePresentationDisposition::FAILED;
+  }
+  return result;
+}
+
+VulkanRuntimeBundle::VulkanNativeFrameProgressResult VulkanRuntimeBundle::ProgressNativeFrame(
+    NativeFrameProgressMode mode) noexcept
+{
+  if (mode != NativeFrameProgressMode::DRAIN || m_state != VulkanRuntimeState::QUIESCING)
+    return {};
+  ProgressNativeFrameWork(NativeFrameProgressMode::DRAIN);
+  return PresentCompletedNativeFrame(NativeFrameProgressMode::DRAIN);
 }
 
 void VulkanRuntimeBundle::Present(bool rendered, bool videoLayer) noexcept

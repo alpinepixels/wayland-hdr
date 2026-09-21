@@ -114,6 +114,19 @@ struct VulkanRuntimeCapabilities
 class VulkanRuntimeBundle final
 {
 public:
+  enum class VulkanNativePresentationDisposition
+  {
+    NONE,
+    SUBMITTED,
+    FAILED,
+  };
+
+  struct VulkanNativeFrameProgressResult
+  {
+    VulkanNativePresentationDisposition presentation{
+        VulkanNativePresentationDisposition::NONE};
+  };
+
   enum class NativeCreateStatus
   {
     SUCCESS,
@@ -293,7 +306,8 @@ public:
       const VulkanLibplaceboProducerBundleRequest& request) noexcept;
   [[nodiscard]] bool BeginFrame() noexcept;
   [[nodiscard]] bool EndFrame() noexcept;
-  void ProgressNativeFrame() noexcept;
+  void ProgressNativeFrameWork() noexcept;
+  [[nodiscard]] VulkanNativeFrameProgressResult PresentCompletedNativeFrame() noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
@@ -307,7 +321,10 @@ private:
     NORMAL,
     DRAIN,
   };
-  void ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
+  void ProgressNativeFrameWork(NativeFrameProgressMode mode) noexcept;
+  VulkanNativeFrameProgressResult PresentCompletedNativeFrame(
+      NativeFrameProgressMode mode) noexcept;
+  VulkanNativeFrameProgressResult ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
   VulkanRuntimeCapabilities m_capabilities;
   Callbacks m_callbacks;

@@ -39,6 +39,7 @@ public:
   bool InitWindowSystem() override;
   bool InitRenderSystem() override;
   bool BeginRender() override;
+  void PresentRender(bool rendered, bool videoLayer) override;
   bool DestroyRenderSystem() override;
   bool DestroyWindowSystem() override;
 
