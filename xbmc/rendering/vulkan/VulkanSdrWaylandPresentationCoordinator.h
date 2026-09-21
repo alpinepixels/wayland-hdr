@@ -85,7 +85,8 @@ public:
                                            VulkanCompletionAuthority& completion,
                                            VulkanQueueAuthority& queueAuthority,
                                            VulkanQueueCoordinate presentQueue,
-                                           GraphicsExecutionContextIdentity identity) noexcept;
+                                           GraphicsExecutionContextIdentity identity,
+                                           VulkanWaylandPresentationNativeApi api = {}) noexcept;
 
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Present(
       const VulkanSdrWaylandPresentationRequest& request) noexcept;
@@ -102,6 +103,7 @@ private:
   VulkanQueueAuthority* m_queueAuthority{};
   VulkanQueueCoordinate m_presentQueue;
   GraphicsExecutionContextIdentity m_identity;
+  VulkanWaylandPresentationNativeApi m_api;
   std::unique_ptr<VulkanWaylandPresentationExecutor> m_executor;
   VulkanSdrWaylandPresentationReceipt m_lastReceipt;
 };

@@ -34,6 +34,7 @@ struct VulkanRuntimeGuiGraphInput
   VulkanGraphicsPipelineNativeApi pipelineApi{};
   VulkanOwnedImageNativeApi imageApi{};
   VulkanOffscreenNativeApi offscreenApi{};
+  VulkanGuiOffscreenDrawNativeApi drawApi{};
 };
 
 class VulkanRuntimeGuiGraph final
@@ -53,6 +54,10 @@ public:
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_identity;
+  }
+  [[nodiscard]] bool HasOutstandingOwnership() const noexcept
+  {
+    return m_targets->HasOutstandingOwnership();
   }
 
 private:

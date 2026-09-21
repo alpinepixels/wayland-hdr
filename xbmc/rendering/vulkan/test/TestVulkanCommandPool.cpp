@@ -55,11 +55,16 @@ struct CommandState
 struct CompletionState
 {
   uint64_t counter{};
+  VkSemaphore waitedSemaphore{};
+  uint64_t waitedValue{};
+  uint64_t waitTimeout{};
   VkResult queryResult{VK_SUCCESS};
+  VkResult waitResult{VK_SUCCESS};
   int createCalls{};
   int destroyCalls{};
   int submitCalls{};
   int queryCalls{};
+  int waitCalls{};
 };
 
 CommandState* g_command{};
@@ -130,6 +135,15 @@ VKAPI_ATTR VkResult VKAPI_CALL Counter(VkDevice, VkSemaphore, uint64_t* value)
 {
   ++g_completion->queryCalls; *value = g_completion->counter; return g_completion->queryResult;
 }
+VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info,
+                                               uint64_t timeout)
+{
+  ++g_completion->waitCalls;
+  g_completion->waitedSemaphore = info->semaphoreCount == 1 ? info->pSemaphores[0] : VK_NULL_HANDLE;
+  g_completion->waitedValue = info->semaphoreCount == 1 ? info->pValues[0] : 0;
+  g_completion->waitTimeout = timeout;
+  return g_completion->waitResult;
+}
 
 VulkanCommandNativeApi CommandApi()
 {
@@ -137,7 +151,7 @@ VulkanCommandNativeApi CommandApi()
 }
 VulkanCompletionApi CompletionApi()
 {
-  return {CreateSemaphore, DestroySemaphore, SubmitMarker, Counter};
+  return {CreateSemaphore, DestroySemaphore, SubmitMarker, Counter, WaitSemaphores};
 }
 } // namespace
 
@@ -294,6 +308,47 @@ TEST_F(VulkanCommandPoolTest, PendingDoesNotReclaimAndCompleteDoes)
   completionState.counter = 1;
   EXPECT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::COMPLETE);
   EXPECT_EQ(pool->State(0), VulkanCommandSlotState::FREE);
+}
+
+TEST_F(VulkanCommandPoolTest, WaitCompleteReclaimsOnlyTheSubmittedSlot)
+{
+  auto pool = Make(2);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  completionState.waitResult = VK_SUCCESS;
+
+  EXPECT_EQ(pool->Wait(recording, Identity(), 987), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::FREE);
+  EXPECT_EQ(pool->FreeSlots(), 2U);
+  EXPECT_EQ(completionState.waitedSemaphore, Semaphore);
+  EXPECT_EQ(completionState.waitedValue, 1U);
+  EXPECT_EQ(completionState.waitTimeout, 987U);
+}
+
+TEST_F(VulkanCommandPoolTest, WaitTimeoutRetainsPendingSlotAndExactCompletionToken)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  completionState.waitResult = VK_TIMEOUT;
+
+  EXPECT_EQ(pool->Wait(recording, Identity(), 5), VulkanCommandPollStatus::PENDING);
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::SUBMITTED_PENDING);
+  EXPECT_EQ(pool->FreeSlots(), 0U);
+  const auto semaphore = completionState.waitedSemaphore;
+  const auto value = completionState.waitedValue;
+  completionState.waitResult = VK_SUCCESS;
+  EXPECT_EQ(pool->Wait(recording, Identity(), 6), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_EQ(completionState.waitedSemaphore, semaphore);
+  EXPECT_EQ(completionState.waitedValue, value);
+  EXPECT_EQ(value, 1U);
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::FREE);
 }
 
 TEST_F(VulkanCommandPoolTest, ReclaimedSlotResetsAndReuses)

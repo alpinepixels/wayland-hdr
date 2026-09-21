@@ -23,6 +23,7 @@ struct VulkanRuntimeCompositionGraphInput
   VulkanOwnedImageNativeApi imageApi{};
   VulkanOffscreenNativeApi offscreenApi{};
   VulkanCompositionNativeApi compositionApi{};
+  VulkanDescriptorNativeApi descriptorApi{};
 };
 
 class VulkanRuntimeCompositionGraph final
@@ -30,7 +31,7 @@ class VulkanRuntimeCompositionGraph final
 public:
   VulkanRuntimeCompositionGraph(const VulkanRuntimeCompositionGraph&) = delete;
   VulkanRuntimeCompositionGraph& operator=(const VulkanRuntimeCompositionGraph&) = delete;
-  ~VulkanRuntimeCompositionGraph() = default;
+  ~VulkanRuntimeCompositionGraph();
 
   [[nodiscard]] static std::pair<VulkanRuntimeCompositionGraphStatus,
                                  std::unique_ptr<VulkanRuntimeCompositionGraph>>
@@ -47,6 +48,10 @@ public:
   [[nodiscard]] std::unique_ptr<VulkanCompositionDescriptorSet> CreateDescriptorSet(
       const VulkanCompositionDescriptorImages& images) const noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
+  [[nodiscard]] bool HasOutstandingOwnership() const noexcept
+  {
+    return m_targets->HasOutstandingOwnership() || m_publication.Current().has_value();
+  }
 
 private:
   VulkanRuntimeCompositionGraph(VulkanRuntimeFoundation& foundation,
@@ -57,6 +62,7 @@ private:
                                 VkDescriptorSetLayout descriptorLayout,
                                 VkDescriptorSetLayout guiOnlyDescriptorLayout,
                                 VulkanCompositionNativeApi compositionApi,
+                                VulkanDescriptorNativeApi descriptorApi,
                                 GraphicsExecutionContextIdentity identity) noexcept
     : m_foundation(&foundation),
       m_targets(std::move(targets)),
@@ -65,6 +71,7 @@ private:
       m_guiOnlyPipeline(std::move(guiOnlyPipeline)),
       m_descriptorLayout(descriptorLayout),
       m_guiOnlyDescriptorLayout(guiOnlyDescriptorLayout),
+      m_descriptorApi(descriptorApi),
       m_identity(identity)
   {
     m_executor = std::make_unique<VulkanCompositionFrameExecutor>(
@@ -78,6 +85,7 @@ private:
   std::unique_ptr<VulkanGraphicsPipeline> m_guiOnlyPipeline;
   VkDescriptorSetLayout m_descriptorLayout{};
   VkDescriptorSetLayout m_guiOnlyDescriptorLayout{};
+  VulkanDescriptorNativeApi m_descriptorApi;
   VulkanCompletedVideoTargetPublication m_publication;
   std::unique_ptr<VulkanCompositionFrameExecutor> m_executor;
   GraphicsExecutionContextIdentity m_identity;

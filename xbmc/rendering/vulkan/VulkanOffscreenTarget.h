@@ -37,6 +37,17 @@ enum class VulkanOffscreenPollStatus
   CONTAINED,
 };
 
+enum class VulkanOffscreenWaitStatus
+{
+  PENDING,
+  COMPLETE,
+  INVALID_TRANSACTION,
+  WRONG_EXECUTION_DOMAIN,
+  DEVICE_LOST,
+  WAIT_FAILED,
+  CONTAINED,
+};
+
 struct VulkanOffscreenNativeApi
 {
   PFN_vkCmdPipelineBarrier cmdPipelineBarrier{vkCmdPipelineBarrier};
@@ -85,6 +96,9 @@ public:
       VkImageLayout newLayout, VulkanOffscreenTransaction& transaction) noexcept;
   [[nodiscard]] VulkanOffscreenPollStatus Poll(
       const VulkanOffscreenTransaction& transaction) noexcept;
+  [[nodiscard]] VulkanOffscreenWaitStatus Wait(
+      const VulkanOffscreenTransaction& transaction,
+      uint64_t timeoutNanoseconds) noexcept;
 
 private:
   friend class VulkanCompositionTargetPool;
@@ -100,6 +114,11 @@ private:
                                            VkImageLayout newLayout) noexcept;
   [[nodiscard]] bool IsSupportedTransition(VkImageLayout oldLayout,
                                             VkImageLayout newLayout) const noexcept;
+  [[nodiscard]] bool ValidatePendingTransaction(
+      const VulkanOffscreenTransaction& transaction,
+      VulkanOffscreenPollStatus& failureStatus) const noexcept;
+  [[nodiscard]] VulkanOffscreenPollStatus ApplyCompletion(
+      VulkanCommandPollStatus status) noexcept;
   void Contain() noexcept;
 
   std::unique_ptr<VulkanOwnedImage> m_image;

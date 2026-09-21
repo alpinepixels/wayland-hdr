@@ -194,6 +194,8 @@ protected:
 
   void PrepareFramePresentation();
   void FinishFramePresentation();
+  //! Consume Wayland runtime-state messages at a native backend render boundary.
+  void ProcessRuntimeWaylandState();
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus
   SubmitGuiCompositePreparationRequest(
       const KODI::VIDEO::GuiCompositePreparationRequest& request);
@@ -211,6 +213,10 @@ protected:
       const KODI::VIDEO::PresentationTargetUseCorrelation& target);
   [[nodiscard]] std::optional<WaylandAuthoritativeActiveOutputSnapshot>
   GetActiveOutputSnapshot() const;
+  [[nodiscard]] bool IsImageDescriptionResourceTerminal(
+      uint64_t preparedResourceGeneration) const;
+  [[nodiscard]] bool IsGuiCompositeResourceTerminal(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource) const;
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus CompleteGuiCompositeRetirement(
       const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
       KODI::VIDEO::GuiCompositeRetirementCompletion completion);

@@ -36,9 +36,13 @@ struct State
   VkResult commandSubmitResult{VK_SUCCESS};
   VkResult markerSubmitResult{VK_SUCCESS};
   VkResult counterResult{VK_SUCCESS};
+  VkResult waitResult{VK_SUCCESS};
   VkResult beginResult{VK_SUCCESS};
   VkResult endResult{VK_SUCCESS};
   uint64_t counter{};
+  VkSemaphore waitedSemaphore{};
+  uint64_t waitedValue{};
+  uint64_t waitTimeout{};
   int barrierCalls{};
   int commandSubmitCalls{};
   int markerSubmitCalls{};
@@ -163,9 +167,18 @@ VKAPI_ATTR VkResult VKAPI_CALL GetCounter(VkDevice, VkSemaphore, uint64_t* value
   return g_state->counterResult;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info,
+                                               uint64_t timeout)
+{
+  g_state->waitedSemaphore = info->semaphoreCount == 1 ? info->pSemaphores[0] : VK_NULL_HANDLE;
+  g_state->waitedValue = info->semaphoreCount == 1 ? info->pValues[0] : 0;
+  g_state->waitTimeout = timeout;
+  return g_state->waitResult;
+}
+
 VulkanCompletionApi CompletionApi()
 {
-  return {CreateSemaphore, DestroySemaphore, MarkerSubmit, GetCounter};
+  return {CreateSemaphore, DestroySemaphore, MarkerSubmit, GetCounter, WaitSemaphores};
 }
 
 VKAPI_ATTR void VKAPI_CALL FakeBarrier(VkCommandBuffer, VkPipelineStageFlags src,
@@ -285,6 +298,69 @@ TEST_F(VulkanOffscreenTargetTest, PendingPollDoesNotCommit)
             VulkanOffscreenTransitionStatus::SUCCESS);
   EXPECT_EQ(target.Poll(transaction), VulkanOffscreenPollStatus::PENDING);
   EXPECT_EQ(target.Image()->Layout(), VK_IMAGE_LAYOUT_UNDEFINED);
+}
+
+TEST_F(VulkanOffscreenTargetTest, WaitCompleteCommitsTheExactTargetLayout)
+{
+  VulkanOffscreenTarget target(MakeImage(), *pool, *completion, Identity(), BarrierApi());
+  VulkanOffscreenTransaction transaction;
+  ASSERT_EQ(target.BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transaction),
+            VulkanOffscreenTransitionStatus::SUCCESS);
+  state.waitResult = VK_SUCCESS;
+
+  EXPECT_EQ(target.Wait(transaction, 123), VulkanOffscreenWaitStatus::COMPLETE);
+  EXPECT_EQ(target.State(), VulkanOffscreenTargetState::READY);
+  EXPECT_EQ(target.Image()->Layout(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  EXPECT_EQ(pool->State(transaction.recording.slot), VulkanCommandSlotState::FREE);
+  EXPECT_EQ(state.waitedSemaphore, Semaphore);
+  EXPECT_EQ(state.waitedValue, 1U);
+  EXPECT_EQ(state.waitTimeout, 123U);
+  EXPECT_EQ(target.Wait(transaction, 123), VulkanOffscreenWaitStatus::INVALID_TRANSACTION);
+}
+
+TEST_F(VulkanOffscreenTargetTest, WaitTimeoutPreservesPendingTransitionAndOldLayout)
+{
+  VulkanOffscreenTarget target(MakeImage(), *pool, *completion, Identity(), BarrierApi());
+  VulkanOffscreenTransaction transaction;
+  ASSERT_EQ(target.BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transaction),
+            VulkanOffscreenTransitionStatus::SUCCESS);
+  state.waitResult = VK_TIMEOUT;
+
+  EXPECT_EQ(target.Wait(transaction, 456), VulkanOffscreenWaitStatus::PENDING);
+  EXPECT_EQ(target.State(), VulkanOffscreenTargetState::TRANSITION_PENDING);
+  EXPECT_EQ(target.Image()->Layout(), VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(pool->State(transaction.recording.slot), VulkanCommandSlotState::SUBMITTED_PENDING);
+  EXPECT_EQ(state.waitedSemaphore, Semaphore);
+  EXPECT_EQ(state.waitedValue, 1U);
+  EXPECT_EQ(state.waitTimeout, 456U);
+}
+
+TEST_F(VulkanOffscreenTargetTest, WaitRejectsStaleTransactionWithoutWaiting)
+{
+  VulkanOffscreenTarget target(MakeImage(), *pool, *completion, Identity(), BarrierApi());
+  VulkanOffscreenTransaction transaction;
+  ASSERT_EQ(target.BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transaction),
+            VulkanOffscreenTransitionStatus::SUCCESS);
+  auto stale = transaction;
+  ++stale.sequence;
+
+  EXPECT_EQ(target.Wait(stale, 1), VulkanOffscreenWaitStatus::INVALID_TRANSACTION);
+  EXPECT_EQ(state.waitedValue, 0U);
+  EXPECT_EQ(target.State(), VulkanOffscreenTargetState::TRANSITION_PENDING);
+}
+
+TEST_F(VulkanOffscreenTargetTest, WaitDeviceLostIsDistinctAndContainsTarget)
+{
+  VulkanOffscreenTarget target(MakeImage(), *pool, *completion, Identity(), BarrierApi());
+  VulkanOffscreenTransaction transaction;
+  ASSERT_EQ(target.BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transaction),
+            VulkanOffscreenTransitionStatus::SUCCESS);
+  state.waitResult = VK_ERROR_DEVICE_LOST;
+
+  EXPECT_EQ(target.Wait(transaction, 1), VulkanOffscreenWaitStatus::DEVICE_LOST);
+  EXPECT_EQ(target.State(), VulkanOffscreenTargetState::CONTAINED);
+  EXPECT_EQ(target.Image()->Layout(), VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_FALSE(target.Image()->IsValid());
 }
 
 TEST_F(VulkanOffscreenTargetTest, CompleteCommitsAndAllowsNextSupportedTransition)

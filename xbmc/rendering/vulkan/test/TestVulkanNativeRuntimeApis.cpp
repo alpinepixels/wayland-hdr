@@ -1,0 +1,137 @@
+#include "../VulkanNativeRuntimeBuilder.h"
+#include "../VulkanCompositionPipeline.h"
+#include "../VulkanRuntimeSdrOutputDescriptor.h"
+
+#include <gtest/gtest.h>
+
+using namespace KODI::RENDERING::VULKAN;
+using namespace KODI::RENDERING;
+
+namespace
+{
+struct DescriptorState
+{
+  int poolCreates{};
+  int poolDestroys{};
+  int setAllocations{};
+  int samplerCreates{};
+  int samplerDestroys{};
+  int updateCalls{};
+  VkImageView lastView{};
+  VkImageLayout lastLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+};
+
+DescriptorState* g_descriptorState{};
+
+VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkDescriptorPoolCreateInfo*,
+                                          const VkAllocationCallbacks*, VkDescriptorPool* pool)
+{
+  ++g_descriptorState->poolCreates;
+  *pool = reinterpret_cast<VkDescriptorPool>(0x101);
+  return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL DestroyPool(VkDevice, VkDescriptorPool,
+                                       const VkAllocationCallbacks*)
+{
+  ++g_descriptorState->poolDestroys;
+}
+VKAPI_ATTR VkResult VKAPI_CALL AllocateSet(VkDevice, const VkDescriptorSetAllocateInfo*,
+                                           VkDescriptorSet* set)
+{
+  ++g_descriptorState->setAllocations;
+  *set = reinterpret_cast<VkDescriptorSet>(0x102);
+  return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL CreateSampler(VkDevice, const VkSamplerCreateInfo*,
+                                             const VkAllocationCallbacks*, VkSampler* sampler)
+{
+  ++g_descriptorState->samplerCreates;
+  *sampler = reinterpret_cast<VkSampler>(0x103);
+  return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL DestroySampler(VkDevice, VkSampler,
+                                          const VkAllocationCallbacks*)
+{
+  ++g_descriptorState->samplerDestroys;
+}
+VKAPI_ATTR void VKAPI_CALL UpdateSets(VkDevice, uint32_t count, const VkWriteDescriptorSet* writes,
+                                      uint32_t, const VkCopyDescriptorSet*)
+{
+  ++g_descriptorState->updateCalls;
+  if (count && writes[0].pImageInfo)
+  {
+    g_descriptorState->lastView = writes[0].pImageInfo->imageView;
+    g_descriptorState->lastLayout = writes[0].pImageInfo->imageLayout;
+  }
+}
+
+VulkanDescriptorNativeApi FakeDescriptorApi()
+{
+  VulkanDescriptorNativeApi api;
+  api.createDescriptorPool = CreatePool;
+  api.destroyDescriptorPool = DestroyPool;
+  api.allocateDescriptorSets = AllocateSet;
+  api.createSampler = CreateSampler;
+  api.destroySampler = DestroySampler;
+  api.updateDescriptorSets = UpdateSets;
+  return api;
+}
+
+VulkanDevice FakeDevice()
+{
+  const GraphicsExecutionContextIdentity identity{GraphicsBackendType::VULKAN,
+                                                    GraphicsPhysicalDeviceIdentity{5}, 17};
+  return VulkanDevice(reinterpret_cast<VkInstance>(0x11), reinterpret_cast<VkPhysicalDevice>(0x12),
+                      reinterpret_cast<VkDevice>(0x13), nullptr, 0, 0,
+                      reinterpret_cast<VkQueue>(0x14), reinterpret_cast<VkQueue>(0x14), identity);
+}
+} // namespace
+
+TEST(VulkanNativeRuntimeApisTest, ProductionDefaultsBindCurrentNativeOperations)
+{
+  const VulkanNativeRuntimeApis apis;
+  EXPECT_EQ(apis.surface.createSurface, vkCreateWaylandSurfaceKHR);
+  EXPECT_EQ(apis.surface.destroySurface, vkDestroySurfaceKHR);
+  EXPECT_EQ(apis.surfaceFacts.getCapabilities, vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+  EXPECT_EQ(apis.surfaceFacts.getFormats, vkGetPhysicalDeviceSurfaceFormatsKHR);
+  EXPECT_EQ(apis.swapchain.createSwapchain, vkCreateSwapchainKHR);
+  EXPECT_EQ(apis.swapchain.acquireNextImage, vkAcquireNextImageKHR);
+  EXPECT_EQ(apis.swapchain.queuePresent, vkQueuePresentKHR);
+  EXPECT_EQ(apis.descriptors.createDescriptorPool, vkCreateDescriptorPool);
+  EXPECT_EQ(apis.descriptors.updateDescriptorSets, vkUpdateDescriptorSets);
+  EXPECT_EQ(apis.presentation.cmdCopyImage, vkCmdCopyImage);
+}
+
+TEST(VulkanNativeRuntimeApisTest, CompositionAndOutputDescriptorsUseInjectedOperations)
+{
+  DescriptorState state;
+  g_descriptorState = &state;
+  auto device = FakeDevice();
+  const auto api = FakeDescriptorApi();
+  const auto layout = reinterpret_cast<VkDescriptorSetLayout>(0x201);
+  const auto view = reinterpret_cast<VkImageView>(0x202);
+  {
+    const VulkanCompositionDescriptorImages images{
+        VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VulkanCompositionMode::GUI_ONLY};
+    auto result = CreateVulkanCompositionDescriptorSet(device, layout, images, api);
+    ASSERT_NE(result.descriptorSet, nullptr);
+    EXPECT_EQ(result.descriptorSet->Set(), reinterpret_cast<VkDescriptorSet>(0x102));
+    EXPECT_EQ(state.lastView, view);
+    EXPECT_EQ(state.lastLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  }
+  {
+    auto descriptor = VulkanRuntimeSdrOutputDescriptor::Create(
+        device, layout, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 9, api);
+    ASSERT_NE(descriptor, nullptr);
+    EXPECT_EQ(descriptor->Set(), reinterpret_cast<VkDescriptorSet>(0x102));
+    EXPECT_EQ(state.lastView, view);
+  }
+  EXPECT_EQ(state.poolCreates, 2);
+  EXPECT_EQ(state.poolDestroys, 2);
+  EXPECT_EQ(state.setAllocations, 2);
+  EXPECT_EQ(state.samplerCreates, 2);
+  EXPECT_EQ(state.samplerDestroys, 2);
+  EXPECT_EQ(state.updateCalls, 2);
+  g_descriptorState = nullptr;
+}

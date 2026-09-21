@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanCompositionPrimitive.h"
+#include "VulkanDescriptorNativeApi.h"
 #include "VulkanGraphicsPipeline.h"
 
 #include <memory>
@@ -37,11 +38,13 @@ private:
   friend struct VulkanCompositionDescriptorSetResult;
   friend VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
       const VulkanDevice& device, VkDescriptorSetLayout layout,
-      const VulkanCompositionDescriptorImages& images) noexcept;
+      const VulkanCompositionDescriptorImages& images,
+      const VulkanDescriptorNativeApi& descriptorApi) noexcept;
   VulkanCompositionDescriptorSet(VkDevice device, VkDescriptorSetLayout layout, VkDescriptorPool pool,
                                  VkDescriptorSet set, VkSampler sampler,
                                  GraphicsExecutionContextIdentity identity,
-                                 VulkanCompositionDescriptorImages images) noexcept;
+                                 VulkanCompositionDescriptorImages images,
+                                 VulkanDescriptorNativeApi api) noexcept;
 
   VkDevice m_device{};
   VkDescriptorSetLayout m_layout{};
@@ -50,6 +53,7 @@ private:
   VkSampler m_sampler{};
   GraphicsExecutionContextIdentity m_identity;
   VulkanCompositionDescriptorImages m_images;
+  VulkanDescriptorNativeApi m_api;
 };
 
 struct VulkanCompositionDescriptorSetResult
@@ -59,7 +63,8 @@ struct VulkanCompositionDescriptorSetResult
 
 [[nodiscard]] VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
     const VulkanDevice& device, VkDescriptorSetLayout layout,
-    const VulkanCompositionDescriptorImages& images) noexcept;
+    const VulkanCompositionDescriptorImages& images,
+    const VulkanDescriptorNativeApi& descriptorApi = {}) noexcept;
 
 struct VulkanCompositionPipelineResult
 {
@@ -70,11 +75,14 @@ struct VulkanCompositionPipelineResult
 [[nodiscard]] VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
     const VulkanDevice& device,
     VulkanCompositionMode mode = VulkanCompositionMode::VIDEO_GUI,
-    const VulkanGraphicsPipelineNativeApi& api = {});
+    const VulkanGraphicsPipelineNativeApi& api = {},
+    const VulkanDescriptorNativeApi& descriptorApi = {});
 
 [[nodiscard]] inline VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
-    const VulkanDevice& device, const VulkanGraphicsPipelineNativeApi& api)
+    const VulkanDevice& device, const VulkanGraphicsPipelineNativeApi& api,
+    const VulkanDescriptorNativeApi& descriptorApi = {})
 {
-  return CreateVulkanCompositionPipeline(device, VulkanCompositionMode::VIDEO_GUI, api);
+  return CreateVulkanCompositionPipeline(device, VulkanCompositionMode::VIDEO_GUI, api,
+                                         descriptorApi);
 }
 } // namespace KODI::RENDERING::VULKAN

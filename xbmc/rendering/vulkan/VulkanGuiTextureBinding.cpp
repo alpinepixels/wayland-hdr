@@ -55,7 +55,9 @@ VulkanGuiTextureBindingStatus CreateVulkanGuiTextureBinding(
 
   VkDescriptorSet set{};
   const auto allocation = pool.Allocate(set);
-  if (allocation != VulkanGuiDescriptorAllocateStatus::SUCCESS)
+  if (allocation.status == VulkanGuiDescriptorAllocateStatus::EXHAUSTED)
+    return VulkanGuiTextureBindingStatus::DESCRIPTOR_POOL_EXHAUSTED;
+  if (allocation.status != VulkanGuiDescriptorAllocateStatus::SUCCESS)
     return VulkanGuiTextureBindingStatus::DESCRIPTOR_ALLOCATION_FAILED;
 
   VkDescriptorImageInfo imageInfo{};

@@ -71,7 +71,8 @@ VulkanRuntimeGuiGraph::Create(const VulkanRuntimeGuiGraphInput& input)
   auto consumer = std::make_unique<VulkanGuiConsumer>(
       *resolver, nullptr, std::move(pipelines),
       input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
-      input.foundation.Commands(), input.foundation.Completion(), identity);
+      input.foundation.Commands(), input.foundation.Completion(), identity,
+      VulkanGuiGeometryNativeApi{}, input.drawApi);
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
   targets.emplace_back(std::move(poolTarget));
   auto targetPool = std::make_unique<VulkanGuiTargetPool>(

@@ -77,7 +77,8 @@ VulkanCompletionCreateStatus VulkanCompletionAuthority::Initialize() noexcept
   if (!m_queueAuthority->Contains(m_queue))
     return VulkanCompletionCreateStatus::GRAPHICS_QUEUE_NOT_REGISTERED;
   if (m_api.createSemaphore == nullptr || m_api.destroySemaphore == nullptr ||
-      m_api.queueSubmit == nullptr || m_api.getSemaphoreCounterValue == nullptr)
+      m_api.queueSubmit == nullptr || m_api.getSemaphoreCounterValue == nullptr ||
+      m_api.waitSemaphores == nullptr)
     return VulkanCompletionCreateStatus::SEMAPHORE_CREATION_FAILED;
 
   VkSemaphoreTypeCreateInfo timelineInfo{};
@@ -155,11 +156,9 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::ReserveMarker(
 VulkanCompletionPollStatus VulkanCompletionAuthority::Poll(
     const VulkanCompletionToken& token) const noexcept
 {
-  if (!token.IsValid() || m_semaphore == VK_NULL_HANDLE || token.semaphore != m_semaphore ||
-      token.queue != m_queue)
-    return VulkanCompletionPollStatus::INVALID_TOKEN;
-  if (token.executionContext != m_identity)
-    return VulkanCompletionPollStatus::WRONG_EXECUTION_DOMAIN;
+  VulkanCompletionPollStatus failure{};
+  if (!ValidateToken(token, failure))
+    return failure;
 
   uint64_t counter{};
   const VkResult result = m_api.getSemaphoreCounterValue(m_device, m_semaphore, &counter);
@@ -168,6 +167,47 @@ VulkanCompletionPollStatus VulkanCompletionAuthority::Poll(
                                           : VulkanCompletionPollStatus::QUERY_FAILED;
   return counter >= token.timelineValue ? VulkanCompletionPollStatus::COMPLETE
                                         : VulkanCompletionPollStatus::PENDING;
+}
+
+VulkanCompletionPollStatus VulkanCompletionAuthority::Wait(
+    const VulkanCompletionToken& token, uint64_t timeoutNanoseconds) const noexcept
+{
+  VulkanCompletionPollStatus failure{};
+  if (!ValidateToken(token, failure))
+    return failure;
+  if (m_device == VK_NULL_HANDLE || m_api.waitSemaphores == nullptr)
+    return VulkanCompletionPollStatus::WAIT_FAILED;
+
+  VkSemaphoreWaitInfo waitInfo{};
+  waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+  waitInfo.semaphoreCount = 1;
+  waitInfo.pSemaphores = &m_semaphore;
+  waitInfo.pValues = &token.timelineValue;
+  const VkResult result = m_api.waitSemaphores(m_device, &waitInfo, timeoutNanoseconds);
+  if (result == VK_SUCCESS)
+    return VulkanCompletionPollStatus::COMPLETE;
+  if (result == VK_TIMEOUT)
+    return VulkanCompletionPollStatus::PENDING;
+  if (result == VK_ERROR_DEVICE_LOST)
+    return VulkanCompletionPollStatus::DEVICE_LOST;
+  return VulkanCompletionPollStatus::WAIT_FAILED;
+}
+
+bool VulkanCompletionAuthority::ValidateToken(
+    const VulkanCompletionToken& token, VulkanCompletionPollStatus& failure) const noexcept
+{
+  if (!token.IsValid() || m_semaphore == VK_NULL_HANDLE || token.semaphore != m_semaphore ||
+      token.queue != m_queue)
+  {
+    failure = VulkanCompletionPollStatus::INVALID_TOKEN;
+    return false;
+  }
+  if (token.executionContext != m_identity)
+  {
+    failure = VulkanCompletionPollStatus::WRONG_EXECUTION_DOMAIN;
+    return false;
+  }
+  return true;
 }
 
 void VulkanCompletionAuthority::Shutdown() noexcept

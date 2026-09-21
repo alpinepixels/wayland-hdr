@@ -292,6 +292,18 @@ public:
                ? m_activeOutputTransactionCoordinator->GetSnapshot()
                : std::nullopt;
   }
+  [[nodiscard]] bool IsImageDescriptionResourceTerminal(uint64_t preparedResourceGeneration) const
+  {
+    return m_activeOutputTransactionCoordinator &&
+           m_activeOutputTransactionCoordinator->IsPreparedResourceTerminal(
+               preparedResourceGeneration);
+  }
+  [[nodiscard]] bool IsGuiCompositeResourceTerminal(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource) const
+  {
+    return m_activeOutputTransactionCoordinator &&
+           m_activeOutputTransactionCoordinator->IsGuiResourceTerminal(resource);
+  }
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetPreparingResourceAuthorityTarget() const;
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>

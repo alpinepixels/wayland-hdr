@@ -1,8 +1,8 @@
 #include "VulkanGuiFrameBridge.h"
 
+
 namespace KODI::RENDERING::VULKAN
 {
-
 VulkanGuiFrameStatus VulkanGuiFrameBridge::BeginFrame() noexcept
 {
   if (!m_consumer)

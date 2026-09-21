@@ -29,7 +29,9 @@ set(SOURCES VulkanLifetime.cpp
             VulkanLibplaceboRenderTargetProvider.cpp
             VulkanQueueAuthority.cpp
             VulkanPresentationState.cpp)
-list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanGuiFrameBridge.cpp
+list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanRuntimeGenerationState.cpp
+                    VulkanRuntimeGenerationController.cpp
+                    VulkanGuiFrameBridge.cpp
                     VulkanRuntimeFrameCoordinator.cpp
                     VulkanRuntimeFoundation.cpp VulkanRuntimeWaylandTarget.cpp
                     VulkanRuntimeGuiGraph.cpp VulkanRuntimeVideoGraph.cpp
@@ -77,7 +79,9 @@ set(HEADERS VulkanDevice.h
             VulkanInstance.h
             VulkanLifetime.h
             VulkanPresentationState.h
-            CRenderSystemVulkan.h VulkanRuntimeBundle.h VulkanRuntimeFoundation.h
+            CRenderSystemVulkan.h VulkanRuntimeBundle.h VulkanRuntimeGenerationState.h
+            VulkanRuntimeGenerationController.h
+            VulkanRuntimeFoundation.h
             VulkanRuntimeFrameCoordinator.h
             VulkanRuntimeWaylandTarget.h VulkanRuntimeGuiGraph.h VulkanRuntimeVideoGraph.h
             VulkanRuntimeCompositionGraph.h VulkanGuiFrameBridge.h
@@ -90,6 +94,7 @@ set(HEADERS VulkanDevice.h
             VulkanGuiWorkingTargetContract.h
             VulkanCompositionColor.h
             VulkanCompositionPrimitive.h
+            VulkanDescriptorNativeApi.h
             VulkanCompositionPipeline.h
             VulkanCompositionFrameExecutor.h
             VulkanOutputTransformContract.h

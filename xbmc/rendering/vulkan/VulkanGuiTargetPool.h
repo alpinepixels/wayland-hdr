@@ -17,6 +17,7 @@ enum class VulkanGuiTargetPoolStatus
   NO_SLOT_AVAILABLE,
   INVALID_POOL,
   INVALID_LEASE,
+  CONTENT_INCOMPLETE,
   CONTAINED,
 };
 
@@ -133,6 +134,7 @@ public:
       const VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus CompleteGuiFrame(
       VulkanGuiFrameExecutor& executor, const VulkanGuiFrameTransaction& transaction,
+      bool materializationComplete,
       std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseUnconsumed(
       VulkanGuiCompletedTargetLease& lease) noexcept;
@@ -143,8 +145,10 @@ public:
   [[nodiscard]] VulkanGuiTargetPoolStatus MarkConsumerPending(
       VulkanGuiCompletedTargetLease& lease, const VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus Poll() noexcept;
+  [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
 
   [[nodiscard]] std::size_t SlotCount() const noexcept { return m_slots.size(); }
+  [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
   [[nodiscard]] VulkanGuiTargetSlotState State(std::size_t slot) const noexcept;
   [[nodiscard]] uint64_t PoolGeneration() const noexcept { return m_poolGeneration; }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
@@ -165,6 +169,7 @@ private:
     VulkanGuiTargetSlotIdentity identity;
     VulkanCompletionToken consumerToken;
     bool consumerUseRecorded{};
+    bool contentValid{};
   };
 
   [[nodiscard]] Slot* Find(const VulkanGuiTargetSlotIdentity&) noexcept;

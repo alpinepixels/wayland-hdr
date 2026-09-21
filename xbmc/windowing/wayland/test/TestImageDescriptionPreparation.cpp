@@ -1073,6 +1073,8 @@ TEST(TestWaylandImageDescriptionPreparation,
   EXPECT_EQ(rejectedRetirement.front(), WaylandImageDescriptionRetirementResult::ADMISSION_CLOSED);
   ASSERT_TRUE(coordinator->GetCleanupObservation(0));
   EXPECT_FALSE(coordinator->GetCleanupObservation(0)->completion->GetSnapshot().complete);
+  EXPECT_FALSE(coordinator->IsPreparedResourceTerminal(
+      hdr.preparedResourceGeneration));
   EXPECT_TRUE(coordinator->GetSnapshot());
   EXPECT_TRUE(coordinator->GetSnapshot()->identity.IsSdrUnset());
 
@@ -1081,6 +1083,8 @@ TEST(TestWaylandImageDescriptionPreparation,
   executor->Drain();
   ASSERT_TRUE(coordinator->GetCleanupObservation(0));
   EXPECT_TRUE(coordinator->GetCleanupObservation(0)->completion->GetSnapshot().complete);
+  EXPECT_TRUE(coordinator->IsPreparedResourceTerminal(
+      hdr.preparedResourceGeneration));
 
   const WaylandSdrTransitionQualification sdrDuplicate{
       qualification.command, qualification.desired,

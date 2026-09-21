@@ -136,6 +136,7 @@ private:
 struct VulkanOwnedImageResult
 {
   VulkanOwnedImageCreateStatus status{VulkanOwnedImageCreateStatus::INVALID_REQUEST};
+  VkResult nativeResult{VK_SUCCESS};
   std::unique_ptr<VulkanOwnedImage> image;
 };
 

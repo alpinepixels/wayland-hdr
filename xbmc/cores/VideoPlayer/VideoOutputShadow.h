@@ -10,7 +10,10 @@
 #include "VideoGuiCompositeParticipant.h"
 
 #include <cstdint>
+#include <cstddef>
 #include <optional>
+#include <deque>
+#include <vector>
 
 class CTestRenderManagerFlushAccess;
 
@@ -177,6 +180,9 @@ struct CurrentOutputMailboxEvent
   CurrentOutputMailboxEventType type{CurrentOutputMailboxEventType::INVALIDATION};
   uint64_t qualificationGeneration{0};
   std::optional<CurrentOutputAuthorizationCommand> command;
+  // Commands published while runtime activation is deferred have not yet crossed the platform
+  // handoff boundary. The drain must deliver them before applying their shadow event.
+  bool requiresPlatformHandoff{false};
 };
 
 enum class CurrentOutputMailboxResult
@@ -185,6 +191,8 @@ enum class CurrentOutputMailboxResult
   INVALIDATED,
   EMPTY,
   GENERATION_EXHAUSTED,
+  ALLOCATION_FAILED,
+  DEFERRED,
 };
 
 class CurrentOutputAuthorizationMailbox
@@ -200,12 +208,25 @@ public:
   [[nodiscard]] bool Matches(const CurrentOutputMailboxEvent& event) const;
   [[nodiscard]] bool Consume(const CurrentOutputMailboxEvent& event);
   [[nodiscard]] std::optional<CurrentOutputMailboxEvent> Take();
+  [[nodiscard]] bool BeginActivationDeferral(OutputTransitionCorrelation correlation);
+  [[nodiscard]] bool EndActivationDeferral(OutputTransitionCorrelation correlation) noexcept;
+  [[nodiscard]] bool ActivationDeferred() const noexcept
+  {
+    return m_activationDeferral.has_value();
+  }
+  [[nodiscard]] std::optional<OutputTransitionCorrelation> ActivationDeferral() const noexcept
+  {
+    return m_activationDeferral;
+  }
   [[nodiscard]] uint64_t QualificationGeneration() const { return m_qualificationGeneration; }
-  [[nodiscard]] bool Empty() const { return !m_pendingInvalidation && !m_latestCommand; }
+  [[nodiscard]] bool Empty() const
+  {
+    return m_activationDeferredEvents.empty() && !m_pendingInvalidation && !m_latestCommand;
+  }
   [[nodiscard]] size_t PendingCount() const
   {
-    return static_cast<size_t>(m_pendingInvalidation.has_value()) +
-           static_cast<size_t>(m_latestCommand.has_value());
+    return m_activationDeferredEvents.size() + static_cast<size_t>(m_pendingInvalidation.has_value()) +
+           (m_activationDeferredEvents.empty() ? static_cast<size_t>(m_latestCommand.has_value()) : 0U);
   }
 
 private:
@@ -216,6 +237,8 @@ private:
   uint64_t m_qualificationGeneration{1};
   std::optional<uint64_t> m_pendingInvalidation;
   std::optional<CurrentOutputAuthorizationCommand> m_latestCommand;
+  std::optional<OutputTransitionCorrelation> m_activationDeferral;
+  std::deque<CurrentOutputMailboxEvent> m_activationDeferredEvents;
 };
 
 enum class VideoOutputShadowClassification
@@ -246,8 +269,102 @@ struct VideoOutputShadowObservation
   VideoOutputContractBuildStatus buildStatus{VideoOutputContractBuildStatus::VALID};
   uint64_t observationGeneration{0};
   std::optional<uint64_t> transitionGeneration;
+  std::optional<OutputTransitionCorrelation> correlation;
   bool shouldLog{false};
 };
+
+enum class OutputOwnerBindingStatus
+{
+  BOUND,
+  DUPLICATE,
+  NOT_REQUIRED,
+  WAITING_FOR_OTHER_RESOURCE,
+  WAITING_FOR_RENDER_TARGET,
+  STALE_TRANSITION,
+  INVALID,
+  CONFLICT,
+  TOKEN_EXHAUSTED,
+};
+
+enum class OutputOwnerBindingLifecycle
+{
+  PENDING,
+  PREPARED,
+  ACTIVE,
+  RETIRING,
+  TERMINAL,
+  FAILED,
+};
+
+enum class OutputOwnerRetirementStatus
+{
+  UPDATED,
+  COMPLETE,
+  TERMINAL_AFTER_COORDINATOR_INVALIDATION,
+  FAILED,
+  STALE,
+};
+
+struct OutputOwnerRetirementResult
+{
+  OutputOwnerRetirementStatus status{OutputOwnerRetirementStatus::STALE};
+  OutputCoordinatorResult coordinator;
+};
+
+// Integration-layer correlation between one exact owner resource and the opaque identity
+// allocated by VideoOutputCoordinator. The owner generation remains provenance, never the token.
+struct OutputOwnerResourceBinding
+{
+  OutputTransitionCorrelation correlation;
+  OutputResourceKind kind{OutputResourceKind::METADATA};
+  OutputResourceRequirement requirement;
+  std::optional<uint64_t> ownerResourceGeneration;
+  std::optional<OutputOwnerInstanceIdentity> ownerInstanceIdentity;
+  OutputOwnerBindingLifecycle lifecycle{OutputOwnerBindingLifecycle::PENDING};
+};
+
+// A read-only, fully validated owner-binding promotion plan. Indices refer to the observer's
+// append-only binding registry and are guarded by bindingRevision. The plan is prepared before
+// coordinator publication and applied only after the matching coordinator activation commits.
+struct OutputOwnerBindingPromotionTicket
+{
+  OutputTransitionCorrelation correlation;
+  OutputCoordinatorActivationTicket activation;
+  uint64_t bindingRevision{};
+  std::vector<size_t> activate;
+  std::vector<size_t> retire;
+  std::vector<size_t> terminalize;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return correlation.IsValid() && activation.IsValid() && bindingRevision != 0;
+  }
+};
+
+struct OutputCoordinatorActivationReservation
+{
+  OutputTransitionCorrelation correlation;
+  OutputCoordinatorActivationTicket coordinator;
+  OutputOwnerBindingPromotionTicket ownerBindings;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return correlation.IsValid() && coordinator.IsValid() && ownerBindings.IsValid() &&
+           ownerBindings.correlation == correlation && ownerBindings.activation == coordinator;
+  }
+};
+
+enum class OutputActivationCommitGateResult
+{
+  COMMITTED,
+  BUSY,
+  STALE,
+};
+
+// The callback first revalidates host/runtime tickets while the final gate is held. Returning
+// false leaves every authority untouched; after it returns true its publication segment is
+// contractually no-fail.
+using OutputActivationCommitFunction = bool (*)(void*) noexcept;
 
 struct PreparedVideoOutputShadowEvent
 {
@@ -266,6 +383,31 @@ public:
   [[nodiscard]] VideoOutputShadowObservation CommitPrepared(
       const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration);
   [[nodiscard]] const VideoOutputCoordinator& Coordinator() const { return m_coordinator; }
+  [[nodiscard]] OutputCoordinatorResult PrepareCoordinatorActivation(
+      OutputTransitionCorrelation correlation,
+      std::optional<OutputResourceToken> surfaceToken,
+      std::optional<uint64_t> activationAttemptGeneration,
+      OutputCoordinatorActivationTicket& ticket);
+  [[nodiscard]] OutputCoordinatorResult BeginCoordinatorDestructiveActivation(
+      OutputTransitionCorrelation correlation);
+  [[nodiscard]] bool AbortCoordinatorDestructiveActivationBeforeDisposition(
+      OutputTransitionCorrelation correlation, uint64_t activationAttemptGeneration) noexcept;
+  [[nodiscard]] bool RequiresCoordinatorDestructiveSurfaceActivation(
+      OutputTransitionCorrelation correlation) const noexcept;
+  [[nodiscard]] std::optional<uint64_t> CoordinatorDestructiveActivationAttempt(
+      OutputTransitionCorrelation correlation) const noexcept;
+  [[nodiscard]] bool CoordinatorPreviousSurfaceDestroyed(
+      OutputTransitionCorrelation correlation) const noexcept;
+  [[nodiscard]] OutputCoordinatorResult RecordCoordinatorSurfaceDisposition(
+      OutputTransitionCorrelation correlation,
+      uint64_t activationAttemptGeneration,
+      PreviousSurfaceDisposition disposition);
+  [[nodiscard]] std::optional<OutputResourceToken> PreparedSurfaceOwnerToken(
+      OutputTransitionCorrelation correlation) const noexcept;
+  [[nodiscard]] bool IsCoordinatorActivationCurrent(
+      OutputCoordinatorActivationTicket ticket) const noexcept;
+  void CommitCoordinatorActivation(OutputCoordinatorActivationTicket ticket) noexcept;
+  void CancelCoordinatorActivation(OutputCoordinatorActivationTicket ticket) noexcept;
   [[nodiscard]] const std::optional<OutputPresentationAuthorization>& Authorization() const
   {
     return m_authorization;
@@ -277,16 +419,78 @@ public:
   {
     return m_currentCommand;
   }
+  [[nodiscard]] OutputOwnerBindingStatus ReportMetadataOwnerReady(
+      OutputTransitionCorrelation correlation,
+      std::optional<uint64_t> preparedResourceGeneration);
+  [[nodiscard]] OutputOwnerBindingStatus ReportGuiOwnerReady(
+      OutputTransitionCorrelation correlation,
+      std::optional<GuiCompositeResourceIdentity> resource);
+  [[nodiscard]] OutputOwnerBindingStatus RegisterRuntimeOutputOwnersCandidate(
+      OutputTransitionCorrelation correlation,
+      OutputOwnerInstanceIdentity ownerIdentity);
+  [[nodiscard]] OutputOwnerBindingStatus CancelRuntimeOutputOwnersCandidate(
+      OutputTransitionCorrelation correlation,
+      OutputOwnerInstanceIdentity ownerIdentity) noexcept;
+  [[nodiscard]] const OutputOwnerResourceBinding* MetadataOwnerBinding() const
+  {
+    return FindOwnerBinding(OutputResourceKind::METADATA);
+  }
+  [[nodiscard]] const OutputOwnerResourceBinding* GuiOwnerBinding() const
+  {
+    return FindOwnerBinding(OutputResourceKind::GUI_COMPOSITE);
+  }
+  [[nodiscard]] const std::vector<OutputOwnerResourceBinding>& OwnerBindings() const noexcept
+  {
+    return m_ownerBindings;
+  }
+  [[nodiscard]] std::vector<OutputOwnerResourceBinding> OwnerBindingsFor(
+      OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] OutputOwnerBindingStatus MarkOwnerBindingsActive(
+      OutputTransitionCorrelation correlation);
+  [[nodiscard]] OutputOwnerBindingStatus PrepareOwnerBindingPromotion(
+      OutputTransitionCorrelation correlation,
+      OutputCoordinatorActivationTicket activation,
+      OutputOwnerBindingPromotionTicket& ticket) const noexcept;
+  [[nodiscard]] bool IsOwnerBindingPromotionCurrent(
+      const OutputOwnerBindingPromotionTicket& ticket) const noexcept;
+  void CommitOwnerBindingPromotion(const OutputOwnerBindingPromotionTicket& ticket) noexcept;
+  [[nodiscard]] OutputOwnerBindingStatus MarkOwnerBindingRetiring(
+      uint64_t retirementGeneration,
+      OutputResourceKind kind,
+      OutputResourceToken token);
+  [[nodiscard]] OutputOwnerRetirementResult CompleteOwnerResourceRetirement(
+      uint64_t retirementGeneration,
+      OutputResourceKind kind,
+      OutputResourceToken token,
+      OutputResourceCompletion completion);
+  [[nodiscard]] std::optional<OutputResourceToken> PendingSurfaceOwnerToken(
+      OutputTransitionCorrelation correlation) const noexcept;
 
 private:
   friend class VideoOutputShadowTestAccess;
   friend class ::CTestRenderManagerFlushAccess;
 
   [[nodiscard]] uint64_t NextObservationGeneration();
+  [[nodiscard]] OutputOwnerBindingStatus ReportOwnerReady(
+      OutputTransitionCorrelation correlation,
+      OutputResourceKind kind,
+      std::optional<uint64_t> ownerResourceGeneration,
+      std::optional<OutputOwnerInstanceIdentity> ownerInstanceIdentity = std::nullopt);
+  [[nodiscard]] OutputOwnerBindingStatus TryMarkCoordinatorReady();
+  [[nodiscard]] const OutputOwnerResourceBinding* FindOwnerBinding(
+      OutputResourceKind kind) const noexcept;
+  [[nodiscard]] const OutputOwnerResourceBinding* FindOwnerBinding(
+      OutputTransitionCorrelation correlation,
+      OutputResourceKind kind,
+      OutputOwnerBindingLifecycle lifecycle) const noexcept;
+  void MarkCorrelationBindingsRetiring(OutputTransitionCorrelation correlation) noexcept;
+  void BumpOwnerBindingRevision() noexcept;
 
   VideoOutputCoordinator m_coordinator;
   std::optional<OutputPresentationAuthorization> m_authorization;
   std::optional<CurrentOutputAuthorizationCommand> m_currentCommand;
+  std::vector<OutputOwnerResourceBinding> m_ownerBindings;
+  uint64_t m_ownerBindingRevision{1};
   uint64_t m_qualificationGeneration{1};
   uint64_t m_observationGeneration{0};
   std::optional<VideoOutputShadowClassification> m_lastLoggedClassification;

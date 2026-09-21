@@ -51,8 +51,17 @@ CGUIFontTTFVulkan::~CGUIFontTTFVulkan()
 
 void CGUIFontTTFVulkan::Register()
 {
-  CGUIFontTTF::RegisterFactory(
-      [](const std::string& fontIdent) { return new CGUIFontTTFVulkan(fontIdent); });
+  CommitFactory(PrepareFactory());
+}
+
+CGUIFontTTF::Factory CGUIFontTTFVulkan::PrepareFactory()
+{
+  return [](const std::string& fontIdent) { return new CGUIFontTTFVulkan(fontIdent); };
+}
+
+void CGUIFontTTFVulkan::CommitFactory(CGUIFontTTF::Factory factory) noexcept
+{
+  CGUIFontTTF::RegisterFactory(std::move(factory));
 }
 
 bool CGUIFontTTFVulkan::FirstBegin()
@@ -78,8 +87,9 @@ void CGUIFontTTFVulkan::LastEnd()
     GUITextureDrawItem item;
     item.texture = m_texture.get();
     item.color = vertices.empty() ? 0xffffffff : PackColor(vertices.front());
-    item.depth = translated.m_translateZ + translated.m_offsetY;
-    item.clip = translated.m_clip;
+    item.depth = GUIFontTTFVulkanGeometry::DrawDepth(translated.m_transform);
+    item.clip = GUIFontTTFVulkanGeometry::TransformClip(translated.m_transform,
+                                                        translated.m_clip);
     item.hasClip = translated.m_clip.x2 > translated.m_clip.x1 &&
                    translated.m_clip.y2 > translated.m_clip.y1;
     item.blendPolicy = GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER;
@@ -89,11 +99,14 @@ void CGUIFontTTFVulkan::LastEnd()
       GUITextureDrawQuad quad;
       for (size_t i = 0; i != 4; ++i)
       {
-        const auto& source = vertices[offset + i];
+        const auto& source = vertices[offset + GUIFontTTFVulkanGeometry::VULKAN_QUAD_SOURCE_ORDER[i]];
         auto& destination = quad.vertices[i];
-        destination.x = source.x + translated.m_translateX + translated.m_offsetX;
-        destination.y = source.y + translated.m_translateY + translated.m_offsetY;
-        destination.z = source.z + translated.m_translateZ;
+        const auto finalVertex = GUIFontTTFVulkanGeometry::TransformVertex(
+            translated.m_transform, source.x, source.y, translated.m_translateX,
+            translated.m_translateY, translated.m_offsetX, translated.m_offsetY);
+        destination.x = finalVertex.x;
+        destination.y = finalVertex.y;
+        destination.z = finalVertex.z;
         destination.u = source.u;
         destination.v = source.v;
       }
@@ -137,6 +150,7 @@ std::unique_ptr<CTexture> CGUIFontTTFVulkan::ReallocTexture(unsigned int& newHei
     for (unsigned int y = 0; y < rows; ++y)
       std::memcpy(texture->GetPixels() + y * texture->GetPitch(),
                   m_texture->GetPixels() + y * m_texture->GetPitch(), bytes);
+    texture->MarkPixelsModified();
   }
   m_textureWidth = texture->GetWidth();
   m_textureHeight = texture->GetHeight();
@@ -153,7 +167,14 @@ bool CGUIFontTTFVulkan::CopyCharToTexture(FT_BitmapGlyph bitGlyph,
                                            unsigned int x2,
                                            unsigned int y2)
 {
+  if (!bitGlyph || !m_texture || !m_texture->GetPixels())
+    return false;
+  if (x2 <= x1 || y2 <= y1)
+    return true;
+
   const auto bitmap = bitGlyph->bitmap;
+  if (!bitmap.buffer)
+    return false;
   auto* target = m_texture->GetPixels() + y1 * m_texture->GetPitch() + x1 * 4;
   const auto* source = bitmap.buffer;
   for (unsigned int y = y1; y < y2; ++y)
@@ -169,6 +190,7 @@ bool CGUIFontTTFVulkan::CopyCharToTexture(FT_BitmapGlyph bitGlyph,
     source += bitmap.pitch;
     target += m_texture->GetPitch();
   }
+  m_texture->MarkPixelsModified();
   return true;
 }
 

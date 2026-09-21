@@ -68,8 +68,17 @@ public:
 
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Advance(
       const VulkanRuntimeFrameInput& input) noexcept;
+  //! Progresses work already accepted by the GUI/video producer owners. This
+  //! may consume a completed GUI lease and create downstream composition or
+  //! output work, but it never begins a producer frame or admits source work.
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressAccepted(
+      const VulkanRuntimeFrameInput& input) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Reconcile() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedCompositionTarget> TakeCompletedComposition() noexcept;
+  [[nodiscard]] bool HasRetainedComposition() const noexcept
+  {
+    return m_compositionTarget.has_value();
+  }
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus State() const noexcept { return m_state; }
 
 private:

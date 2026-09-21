@@ -38,6 +38,16 @@ struct GUITextureDrawVertex
   float diffuseV{0.0f};
 };
 
+class CGraphicContext;
+
+// Shared final-coordinate conversion used by ordinary GUI quads and backends
+// that submit GUI vertices directly instead of going through CGUITexture.
+[[nodiscard]] GUITextureDrawVertex TransformGUIVertexToFinal(const CGraphicContext& context,
+                                                              float x,
+                                                              float y);
+[[nodiscard]] CRect TransformGUIRectToFinalBounds(const CGraphicContext& context,
+                                                   const CRect& rect);
+
 struct GUITextureDrawQuad
 {
   std::array<GUITextureDrawVertex, 4> vertices{};
@@ -46,6 +56,9 @@ struct GUITextureDrawQuad
   int orientation{0};
 };
 
+// GUITextureDrawItem is the backend draw boundary: all submitted vertex
+// positions are final render-target pixel coordinates. Each GUI producer
+// adapts its own source geometry before constructing the item.
 struct GUITextureDrawItem
 {
   std::vector<GUITextureDrawQuad> quads;
@@ -106,8 +119,8 @@ class CGUITexture
 public:
   virtual ~CGUITexture() = default;
 
-  static void Register(const CreateGUITextureFunc& createFunction,
-                       const DrawQuadFunc& drawQuadFunction);
+  static void Register(CreateGUITextureFunc createFunction,
+                       DrawQuadFunc drawQuadFunction) noexcept;
 
   static CGUITexture* CreateTexture(
       float posX, float posY, float width, float height, const CTextureInfo& texture);

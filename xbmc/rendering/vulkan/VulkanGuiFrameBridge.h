@@ -30,6 +30,10 @@ public:
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> TakeCompletedLease() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept;
+  [[nodiscard]] bool MaterializationComplete() const noexcept
+  {
+    return m_consumer && m_consumer->MaterializationComplete();
+  }
 
 private:
   VulkanGuiConsumer* m_consumer{};

@@ -4,6 +4,10 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace
+{
+} // namespace
+
 VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
     VulkanCompletedVideoTargetPublication& videoPublication,
     VulkanGuiTargetPool& guiPool,
@@ -79,7 +83,9 @@ void VulkanCompositionFrameExecutor::ReleasePreIssue() noexcept
   if (m_outputLease && m_outputLease->IsValid())
     static_cast<void>(m_outputLease->ReleaseUnconsumed());
   if (m_guiLease && m_guiLease->IsValid())
+  {
     static_cast<void>(m_guiPool->ReleaseUnconsumed(*m_guiLease));
+  }
   if (m_videoLease && m_videoLease->IsValid())
     static_cast<void>(m_videoLease->ReleaseUnconsumed());
   m_outputLease.reset();
@@ -121,7 +127,9 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
        !input.source.IsPresentationAdmissible()) || !input.guiLease.IsValid() ||
       !input.descriptors.IsValid(input.compositionMode) || !m_compositionApi.beginRendering ||
       !m_compositionApi.endRendering)
+  {
     return VulkanCompositionFrameStatus::INVALID_INPUT;
+  }
 
   m_input = std::move(input);
   m_guiIdentity = m_input.guiLease.Identity();
@@ -191,6 +199,26 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
     return m_state;
   }
 
+  const auto abortAndRelease = [this]() noexcept {
+    const bool aborted = AbortRecording(*m_commandPool, m_recording, m_executionContext);
+    if (!aborted)
+      ContainIssued();
+    else
+      ReleasePreIssue();
+    return aborted;
+  };
+
+  const auto initialOutputLayout = m_outputLease->View().layout;
+  if (initialOutputLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+      !m_outputLease->RecordAcquiredLayoutBarrier(m_recording.commandBuffer,
+                                                  initialOutputLayout,
+                                                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
+  {
+    abortAndRelease();
+    m_state = VulkanCompositionFrameStatus::COMPOSITION_RECORD_FAILED;
+    return m_state;
+  }
+
   const auto outputView = m_outputLease->View();
   VkRenderingAttachmentInfo attachment{};
   attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -206,19 +234,11 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   rendering.pColorAttachments = &attachment;
   m_compositionApi.beginRendering(m_recording.commandBuffer, &rendering);
 
-  const auto abortAndRelease = [this]() noexcept {
-    const bool aborted = AbortRecording(*m_commandPool, m_recording, m_executionContext);
-    if (!aborted)
-      ContainIssued();
-    else
-      ReleasePreIssue();
-    return aborted;
-  };
-
+  const auto request = MakeRequest();
+  const auto* recordingPipeline =
+      m_input.compositionMode == VulkanCompositionMode::GUI_ONLY ? m_guiOnlyPipeline : m_pipeline;
   const auto compositionStatus = RecordVulkanComposition(
-      m_recording.commandBuffer,
-      *(m_input.compositionMode == VulkanCompositionMode::GUI_ONLY ? m_guiOnlyPipeline : m_pipeline),
-      MakeRequest(), m_compositionApi);
+      m_recording.commandBuffer, *recordingPipeline, request, m_compositionApi);
   if (compositionStatus != VulkanCompositionRecordStatus::SUCCESS)
   {
     m_compositionApi.endRendering(m_recording.commandBuffer);
@@ -332,5 +352,18 @@ std::optional<VulkanCompletedCompositionTarget> VulkanCompositionFrameExecutor::
   auto result = std::move(m_completed);
   m_completed.reset();
   return result;
+}
+
+bool VulkanCompositionFrameExecutor::RearmForNextFrame() noexcept
+{
+  if (m_state != VulkanCompositionFrameStatus::COMPLETE || m_completed || m_guiLease ||
+      m_outputLease || m_videoLease)
+    return false;
+  m_recording = {};
+  m_input = {};
+  m_guiIdentity = {};
+  m_compositionSignalEnvelope = {};
+  m_state = VulkanCompositionFrameStatus::SUCCESS;
+  return true;
 }
 } // namespace KODI::RENDERING::VULKAN

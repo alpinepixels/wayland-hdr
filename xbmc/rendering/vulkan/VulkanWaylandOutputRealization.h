@@ -9,6 +9,13 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+struct VulkanWaylandSurfaceFactsNativeApi
+{
+  PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR getCapabilities{
+      vkGetPhysicalDeviceSurfaceCapabilitiesKHR};
+  PFN_vkGetPhysicalDeviceSurfaceFormatsKHR getFormats{vkGetPhysicalDeviceSurfaceFormatsKHR};
+};
+
 enum class VulkanWaylandOutputRealizationStatus
 {
   VALID,

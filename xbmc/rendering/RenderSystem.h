@@ -99,6 +99,12 @@ public:
   unsigned int GetMaxTextureSize() const { return m_maxTextureSize; }
   unsigned int GetMinDXTPitch() const { return m_minDXTPitch; }
 
+  virtual bool RequiresTextureSourceRetention() const { return false; }
+
+  //! Consume a one-shot request to force authoritative GUI reconstruction.
+  //! Backends without retained GUI targets have no such request.
+  virtual bool ConsumeGuiReconstructionRequest() noexcept { return false; }
+
   virtual void ShowSplash(const std::string& message);
 
   /*!

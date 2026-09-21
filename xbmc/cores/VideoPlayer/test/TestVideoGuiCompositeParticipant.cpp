@@ -506,10 +506,13 @@ TEST(TestVideoGuiCompositeParticipant, RetirementCompletionIsGenerationQualified
 
   EXPECT_EQ(participant.CompleteRetirement({102}, GuiCompositeRetirementCompletion::COMPLETE),
             GuiCompositeParticipantStatus::STALE);
+  EXPECT_FALSE(participant.IsResourceTerminal({101}));
   EXPECT_EQ(participant.CompleteRetirement({101}, GuiCompositeRetirementCompletion::FAILED),
             GuiCompositeParticipantStatus::RETIRING);
+  EXPECT_FALSE(participant.IsResourceTerminal({101}));
   EXPECT_EQ(participant.CompleteRetirement({101}, GuiCompositeRetirementCompletion::COMPLETE),
             GuiCompositeParticipantStatus::COMPLETE);
+  EXPECT_TRUE(participant.IsResourceTerminal({101}));
   EXPECT_EQ(participant.CompleteRetirement({101}, GuiCompositeRetirementCompletion::COMPLETE),
             GuiCompositeParticipantStatus::STALE);
 }

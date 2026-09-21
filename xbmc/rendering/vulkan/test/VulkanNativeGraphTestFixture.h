@@ -1,0 +1,590 @@
+#pragma once
+
+#include "../VulkanNativeRuntimeBuilder.h"
+#include "VulkanTestFixtureHelpers.h"
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace KODI::RENDERING::VULKAN::TEST
+{
+struct NativeGraphState
+{
+  DrawFixtureState draw;
+  uint64_t completedValue{};
+  uint64_t lastTimelineSignalValue{};
+  VkSemaphore waitedSemaphore{};
+  uint64_t waitedValue{};
+  uint64_t waitTimeout{};
+  uint64_t nextHandle{0x1000};
+  bool autoComplete{true};
+  unsigned int waitCalls{};
+  unsigned int instanceCreates{};
+  unsigned int deviceCreates{};
+  unsigned int surfaceCreates{};
+  unsigned int surfaceDestroys{};
+  unsigned int swapchainCreates{};
+  unsigned int acquisitions{};
+  unsigned int presents{};
+  unsigned int descriptorWrites{};
+  unsigned int outputDrawCalls{};
+  VkExtent2D surfaceExtent{64, 36};
+  std::vector<VkSwapchainKHR> createdSwapchains;
+  std::vector<VkSwapchainKHR> oldSwapchains;
+};
+
+inline NativeGraphState* g_nativeGraphState{};
+inline uint64_t g_nextSwapchainHandle{0x5000};
+inline uint64_t g_nextSwapchainImageHandle{0x6000};
+
+template<class Handle>
+inline Handle Opaque(uint64_t value)
+{
+  return reinterpret_cast<Handle>(static_cast<uintptr_t>(value));
+}
+
+inline uint64_t NextHandle() { return ++g_nativeGraphState->nextHandle; }
+
+inline VKAPI_ATTR VkResult VKAPI_CALL InstanceVersion(uint32_t* version)
+{
+  *version = VK_API_VERSION_1_3;
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL InstanceExtensions(const char*, uint32_t* count,
+                                                  VkExtensionProperties* props)
+{
+  constexpr const char* names[]{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+  if (!props)
+  {
+    *count = 2;
+    return VK_SUCCESS;
+  }
+  for (uint32_t i = 0; i < 2; ++i)
+    std::strncpy(props[i].extensionName, names[i], VK_MAX_EXTENSION_NAME_SIZE);
+  *count = 2;
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo*,
+                                             const VkAllocationCallbacks*, VkInstance* instance)
+{
+  ++g_nativeGraphState->instanceCreates;
+  *instance = Opaque<VkInstance>(0x101);
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance, const VkAllocationCallbacks*) {}
+inline VKAPI_ATTR VkResult VKAPI_CALL EnumeratePhysicalDevices(VkInstance, uint32_t* count,
+                                                        VkPhysicalDevice* devices)
+{
+  if (!devices)
+  {
+    *count = 1;
+    return VK_SUCCESS;
+  }
+  *count = 1;
+  devices[0] = Opaque<VkPhysicalDevice>(0x102);
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensions(VkPhysicalDevice, const char*,
+                                                         uint32_t* count,
+                                                         VkExtensionProperties* props)
+{
+  constexpr const char* names[]{VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
+                                VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+  if (!props)
+  {
+    *count = 2;
+    return VK_SUCCESS;
+  }
+  for (uint32_t i = 0; i < 2; ++i)
+    std::strncpy(props[i].extensionName, names[i], VK_MAX_EXTENSION_NAME_SIZE);
+  *count = 2;
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL PhysicalProperties(VkPhysicalDevice,
+                                              VkPhysicalDeviceProperties2* properties)
+{
+  properties->properties.apiVersion = VK_API_VERSION_1_3;
+  std::strncpy(properties->properties.deviceName, "deterministic-test-device",
+               VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
+  if (!properties->pNext)
+    return;
+  auto* header = static_cast<VkBaseOutStructure*>(properties->pNext);
+  if (header->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT)
+  {
+    auto* drm = reinterpret_cast<VkPhysicalDeviceDrmPropertiesEXT*>(header);
+    drm->hasRender = VK_TRUE;
+    drm->renderMajor = 226;
+    drm->renderMinor = 128;
+  }
+  else if (header->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES)
+  {
+    reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreProperties*>(header)
+        ->maxTimelineSemaphoreValueDifference = UINT64_MAX;
+  }
+}
+inline VulkanNativeApi InstanceApi()
+{
+  return {InstanceVersion, InstanceExtensions, CreateInstance, DestroyInstance,
+          EnumeratePhysicalDevices, EnumerateDeviceExtensions, PhysicalProperties};
+}
+
+inline VKAPI_ATTR void VKAPI_CALL QueueFamilies(VkPhysicalDevice, uint32_t* count,
+                                         VkQueueFamilyProperties* props)
+{
+  if (!props)
+  {
+    *count = 1;
+    return;
+  }
+  props[0] = {};
+  props[0].queueFlags = VK_QUEUE_GRAPHICS_BIT;
+  props[0].queueCount = 1;
+  *count = 1;
+}
+inline VKAPI_ATTR VkBool32 VKAPI_CALL WaylandQueueSupport(VkPhysicalDevice, uint32_t, wl_display*)
+{
+  return VK_TRUE;
+}
+inline VKAPI_ATTR void VKAPI_CALL DeviceFeatures(VkPhysicalDevice, VkPhysicalDeviceFeatures2* features)
+{
+  auto* v12 = reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(features->pNext);
+  v12->hostQueryReset = VK_TRUE;
+  v12->timelineSemaphore = VK_TRUE;
+  auto* v13 = reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(v12->pNext);
+  v13->dynamicRendering = VK_TRUE;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo*,
+                                            const VkAllocationCallbacks*, VkDevice* device)
+{
+  ++g_nativeGraphState->deviceCreates;
+  *device = Opaque<VkDevice>(0x103);
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice, const VkAllocationCallbacks*) {}
+inline VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice, uint32_t, uint32_t, VkQueue* queue)
+{
+  *queue = Opaque<VkQueue>(0x104);
+}
+inline VKAPI_ATTR void VKAPI_CALL CmdBeginRendering(VkCommandBuffer, const VkRenderingInfo*) {}
+inline VKAPI_ATTR void VKAPI_CALL CmdEndRendering(VkCommandBuffer) {}
+inline VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceProcAddress(VkDevice, const char* name)
+{
+  if (std::strcmp(name, "vkCmdBeginRendering") == 0)
+    return reinterpret_cast<PFN_vkVoidFunction>(CmdBeginRendering);
+  if (std::strcmp(name, "vkCmdEndRendering") == 0)
+    return reinterpret_cast<PFN_vkVoidFunction>(CmdEndRendering);
+  return nullptr;
+}
+inline VulkanDeviceNativeApi DeviceApi()
+{
+  return {QueueFamilies, WaylandQueueSupport, EnumerateDeviceExtensions, DeviceFeatures,
+          PhysicalProperties, CreateDevice, DestroyDevice, GetDeviceQueue, DeviceProcAddress};
+}
+
+inline VKAPI_ATTR VkResult VKAPI_CALL CreateTestSemaphore(VkDevice, const VkSemaphoreCreateInfo*,
+                                                    const VkAllocationCallbacks*, VkSemaphore* out)
+{
+  *out = Opaque<VkSemaphore>(NextHandle());
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroyTestSemaphore(VkDevice, VkSemaphore,
+                                                 const VkAllocationCallbacks*) {}
+inline VKAPI_ATTR VkResult VKAPI_CALL NativeGraphQueueSubmit(VkQueue, uint32_t,
+                                                      const VkSubmitInfo* submits, VkFence)
+{
+  if (submits)
+  {
+    for (uint32_t s = 0; s < submits->signalSemaphoreCount; ++s)
+    {
+      auto* timeline = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(submits->pNext);
+      if (timeline && s < timeline->signalSemaphoreValueCount)
+      {
+        const auto value = timeline->pSignalSemaphoreValues[s];
+        g_nativeGraphState->lastTimelineSignalValue =
+            std::max(g_nativeGraphState->lastTimelineSignalValue, value);
+        if (g_nativeGraphState->autoComplete)
+          g_nativeGraphState->completedValue =
+              std::max(g_nativeGraphState->completedValue, value);
+      }
+    }
+  }
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL CounterValue(VkDevice, VkSemaphore, uint64_t* value)
+{
+  *value = g_nativeGraphState->completedValue;
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL WaitTimelineSemaphores(
+    VkDevice, const VkSemaphoreWaitInfo* info, uint64_t timeout)
+{
+  ++g_nativeGraphState->waitCalls;
+  g_nativeGraphState->waitedSemaphore =
+      info->semaphoreCount == 1 ? info->pSemaphores[0] : VK_NULL_HANDLE;
+  g_nativeGraphState->waitedValue = info->semaphoreCount == 1 ? info->pValues[0] : 0;
+  g_nativeGraphState->waitTimeout = timeout;
+  return info->semaphoreCount == 1 &&
+                 g_nativeGraphState->completedValue >= info->pValues[0]
+             ? VK_SUCCESS
+             : VK_TIMEOUT;
+}
+inline VulkanCompletionApi NativeGraphCompletionApi()
+{
+  return {CreateTestSemaphore, DestroyTestSemaphore, NativeGraphQueueSubmit, CounterValue,
+          WaitTimelineSemaphores};
+}
+
+inline VKAPI_ATTR VkResult VKAPI_CALL CreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*,
+                                                 const VkAllocationCallbacks*, VkCommandPool* out)
+{
+  *out = Opaque<VkCommandPool>(NextHandle());
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroyCommandPool(VkDevice, VkCommandPool,
+                                              const VkAllocationCallbacks*) {}
+inline VKAPI_ATTR VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice,
+                                                      const VkCommandBufferAllocateInfo* info,
+                                                      VkCommandBuffer* out)
+{
+  for (uint32_t i = 0; i < info->commandBufferCount; ++i)
+    out[i] = Opaque<VkCommandBuffer>(NextHandle());
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer, VkCommandBufferResetFlags)
+{
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer,
+                                                  const VkCommandBufferBeginInfo*)
+{
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL EndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
+inline VulkanCommandNativeApi NativeGraphCommandApi()
+{
+  return {CreateCommandPool, DestroyCommandPool, AllocateCommandBuffers, ResetCommandBuffer,
+          BeginCommandBuffer, EndCommandBuffer, NativeGraphQueueSubmit};
+}
+
+inline VKAPI_ATTR VkResult VKAPI_CALL CreateDescriptorLayout(VkDevice,
+                                                      const VkDescriptorSetLayoutCreateInfo*,
+                                                      const VkAllocationCallbacks*,
+                                                      VkDescriptorSetLayout* out)
+{
+  *out = Opaque<VkDescriptorSetLayout>(NextHandle());
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroyDescriptorLayout(VkDevice, VkDescriptorSetLayout,
+                                                   const VkAllocationCallbacks*) {}
+inline VKAPI_ATTR VkResult VKAPI_CALL CreateDescriptorPool(VkDevice, const VkDescriptorPoolCreateInfo*,
+                                                    const VkAllocationCallbacks*, VkDescriptorPool* out)
+{
+  *out = Opaque<VkDescriptorPool>(NextHandle());
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroyDescriptorPool(VkDevice, VkDescriptorPool,
+                                                 const VkAllocationCallbacks*) {}
+inline VKAPI_ATTR VkResult VKAPI_CALL AllocateDescriptorSets(VkDevice,
+                                                      const VkDescriptorSetAllocateInfo* info,
+                                                      VkDescriptorSet* out)
+{
+  for (uint32_t i = 0; i < info->descriptorSetCount; ++i)
+    out[i] = Opaque<VkDescriptorSet>(NextHandle());
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL FreeDescriptorSets(VkDevice, VkDescriptorPool, uint32_t,
+                                                  const VkDescriptorSet*)
+{
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL UpdateDescriptorSets(VkDevice, uint32_t count,
+                                                const VkWriteDescriptorSet*, uint32_t,
+                                                const VkCopyDescriptorSet*)
+{
+  g_nativeGraphState->descriptorWrites += count;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL CreateTestSampler(VkDevice, const VkSamplerCreateInfo*,
+                                                 const VkAllocationCallbacks*, VkSampler* out)
+{
+  *out = Opaque<VkSampler>(NextHandle());
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroyTestSampler(VkDevice, VkSampler,
+                                              const VkAllocationCallbacks*) {}
+inline VulkanGuiDescriptorNativeApi GuiDescriptorApi()
+{
+  return {CreateDescriptorLayout, DestroyDescriptorLayout, CreateDescriptorPool,
+          DestroyDescriptorPool, AllocateDescriptorSets, FreeDescriptorSets, UpdateDescriptorSets};
+}
+inline VulkanDescriptorNativeApi DescriptorApi()
+{
+  return {CreateDescriptorLayout, DestroyDescriptorLayout, CreateDescriptorPool,
+          DestroyDescriptorPool, AllocateDescriptorSets, UpdateDescriptorSets,
+          CreateTestSampler, DestroyTestSampler};
+}
+inline VulkanGuiSamplerNativeApi SamplerApi()
+{
+  return {CreateTestSampler, DestroyTestSampler};
+}
+
+inline VKAPI_ATTR VkResult VKAPI_CALL CreateWaylandSurface(VkInstance,
+                                                    const VkWaylandSurfaceCreateInfoKHR*,
+                                                    const VkAllocationCallbacks*,
+                                                    VkSurfaceKHR* out)
+{
+  ++g_nativeGraphState->surfaceCreates;
+  *out = Opaque<VkSurfaceKHR>(0x201);
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroyWaylandSurface(VkInstance, VkSurfaceKHR,
+                                                 const VkAllocationCallbacks*)
+{
+  ++g_nativeGraphState->surfaceDestroys;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL SurfaceCapabilities(VkPhysicalDevice, VkSurfaceKHR,
+                                                   VkSurfaceCapabilitiesKHR* caps)
+{
+  *caps = {};
+  caps->minImageCount = 1;
+  caps->maxImageCount = 2;
+  caps->currentExtent = g_nativeGraphState->surfaceExtent;
+  caps->minImageExtent = {1, 1};
+  caps->maxImageExtent = {4096, 4096};
+  caps->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+  caps->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+  caps->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+  caps->supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL SurfaceFormats(VkPhysicalDevice, VkSurfaceKHR,
+                                              uint32_t* count, VkSurfaceFormatKHR* formats)
+{
+  if (!formats)
+  {
+    *count = 1;
+    return VK_SUCCESS;
+  }
+  formats[0] = {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_PASS_THROUGH_EXT};
+  *count = 1;
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchain(VkDevice,
+                                               const VkSwapchainCreateInfoKHR* info,
+                                               const VkAllocationCallbacks*, VkSwapchainKHR* out)
+{
+  ++g_nativeGraphState->swapchainCreates;
+  *out = Opaque<VkSwapchainKHR>(++g_nextSwapchainHandle);
+  g_nativeGraphState->createdSwapchains.push_back(*out);
+  g_nativeGraphState->oldSwapchains.push_back(info->oldSwapchain);
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroySwapchain(VkDevice, VkSwapchainKHR,
+                                            const VkAllocationCallbacks*) {}
+inline VKAPI_ATTR VkResult VKAPI_CALL SwapchainImages(VkDevice, VkSwapchainKHR, uint32_t* count,
+                                               VkImage* images)
+{
+  if (!images)
+  {
+    *count = 2;
+    return VK_SUCCESS;
+  }
+  images[0] = Opaque<VkImage>(++g_nextSwapchainImageHandle);
+  images[1] = Opaque<VkImage>(++g_nextSwapchainImageHandle);
+  *count = 2;
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL CreateImageView(VkDevice, const VkImageViewCreateInfo*,
+                                               const VkAllocationCallbacks*, VkImageView* out)
+{
+  *out = Opaque<VkImageView>(NextHandle());
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroyImageView(VkDevice, VkImageView,
+                                            const VkAllocationCallbacks*) {}
+inline VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImage(VkDevice, VkSwapchainKHR, uint64_t,
+                                                VkSemaphore, VkFence, uint32_t* index)
+{
+  ++g_nativeGraphState->acquisitions;
+  *index = (g_nativeGraphState->acquisitions - 1) % 2;
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue, const VkPresentInfoKHR*)
+{
+  ++g_nativeGraphState->presents;
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL CopyImage(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout,
+                                     uint32_t, const VkImageCopy*);
+inline VKAPI_ATTR void VKAPI_CALL BindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
+                                              uint32_t, uint32_t, const VkDescriptorSet*, uint32_t,
+                                              const uint32_t*);
+inline VKAPI_ATTR void VKAPI_CALL PushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags,
+                                         uint32_t, uint32_t, const void*);
+inline VKAPI_ATTR void VKAPI_CALL OutputDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
+                                      uint32_t instanceCount, uint32_t firstVertex,
+                                      uint32_t firstInstance)
+{
+  ++g_nativeGraphState->outputDrawCalls;
+  Draw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
+}
+inline VulkanNativeRuntimeApis NativeApis()
+{
+  VulkanNativeRuntimeApis apis;
+  apis.surface = {CreateWaylandSurface, DestroyWaylandSurface};
+  apis.surfaceFacts = {SurfaceCapabilities, SurfaceFormats};
+  apis.swapchain = {CreateSwapchain, DestroySwapchain, SwapchainImages, CreateImageView,
+                    DestroyImageView, CreateTestSemaphore, DestroyTestSemaphore,
+                    AcquireNextImage, QueuePresent};
+  apis.descriptors = DescriptorApi();
+  apis.presentation = {PipelineBarrier, CopyImage};
+  apis.output = {BeginRendering, EndRendering, BindPipeline, SetViewport, SetScissor,
+                 BindDescriptorSets, PushConstants, OutputDraw};
+  return apis;
+}
+
+inline VKAPI_ATTR void VKAPI_CALL CopyImage(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout,
+                                     uint32_t, const VkImageCopy*) {}
+inline VKAPI_ATTR void VKAPI_CALL BindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
+                                              uint32_t, uint32_t, const VkDescriptorSet*, uint32_t,
+                                              const uint32_t*) {}
+inline VKAPI_ATTR void VKAPI_CALL PushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags,
+                                         uint32_t, uint32_t, const void*) {}
+
+inline VulkanCompositionNativeApi CompositionApi()
+{
+  return {BeginRendering, EndRendering, BindPipeline, SetViewport, SetScissor,
+          BindDescriptorSets, PushConstants, Draw};
+}
+
+inline KODI::VIDEO::VideoOutputContractGenerations OutputGenerations(uint64_t executionGeneration)
+{
+  return {1, 2, 3, 4, 5, 6, 7, executionGeneration, 8, 9};
+}
+
+inline VulkanOutputTransformContract OutputContract(
+    const GraphicsExecutionContextIdentity& identity)
+{
+  VulkanOutputTransformContract contract;
+  contract.inputTarget = {1, 1, 1, 1, 1, identity};
+  contract.inputExecutionContext = identity;
+  contract.inputExtent = {64, 36};
+  contract.inputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+  contract.inputLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  contract.inputMode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  contract.inputReferenceWhiteIsSdr = true;
+  contract.inputPremultipliedAlpha = true;
+  contract.surfaceEncoding = KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  contract.primaries = KODI::VIDEO::OutputColorPrimaries::BT709;
+  contract.transfer = KODI::VIDEO::OutputColorTransfer::SDR;
+  contract.range = KODI::VIDEO::OutputColorRange::FULL;
+  contract.channelDepth = 8;
+  contract.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  contract.outputWidth = 64;
+  contract.outputHeight = 36;
+  contract.targetFormat = KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  contract.sdrReferenceWhiteNits = 203.0F;
+  contract.generations = OutputGenerations(identity.contextGeneration);
+  return contract;
+}
+
+inline KODI::VIDEO::PresentationTargetIdentity PresentationIdentity(
+    KODI::WINDOWING::PresentationSurfaceIdentity surface,
+    KODI::WINDOWING::PresentationDrawableGeneration drawable)
+{
+  KODI::VIDEO::PresentationTargetOutputProjection projection{
+      KODI::VIDEO::OutputSurfaceEncoding::SDR, KODI::VIDEO::OutputColorPrimaries::BT709,
+      KODI::VIDEO::OutputColorTransfer::SDR, KODI::VIDEO::OutputColorRange::FULL,
+      KODI::VIDEO::OutputEncoding::SDR_BT709};
+  KODI::VIDEO::PresentationTargetFormatAlphaRequirements format{
+      KODI::VIDEO::PresentationTargetComponentModel::RGB,
+      KODI::VIDEO::PresentationTargetPrecisionRequirement::UNKNOWN,
+      KODI::VIDEO::PresentationTargetAlphaRequirement::NOT_REQUIRED};
+  return {surface, drawable, projection, format};
+}
+
+inline VulkanNativeRuntimeRecipe GuiOnlyRecipe()
+{
+  VulkanNativeRuntimeRecipe recipe;
+  recipe.foundation.instanceApi = InstanceApi();
+  recipe.foundation.deviceApi = DeviceApi();
+  recipe.foundation.display = Opaque<wl_display*>(0x401);
+  recipe.foundation.commandCapacity = 16;
+  recipe.foundation.completionApi = NativeGraphCompletionApi();
+  recipe.foundation.commandApi = NativeGraphCommandApi();
+  recipe.surface = Opaque<wl_surface*>(0x402);
+  recipe.surfaceIdentity = {1};
+  recipe.guiTargetGeneration = 1;
+  recipe.guiPoolGeneration = 1;
+  recipe.guiDescriptorCapacity = 16;
+  recipe.samplerApi = SamplerApi();
+  recipe.descriptorApi = GuiDescriptorApi();
+  recipe.guiPipelineApi = PipelineApi();
+  recipe.guiImageApi = ImageApi();
+  recipe.guiOffscreenApi = OffscreenApi();
+  recipe.guiDrawApi = {BeginRendering, EndRendering};
+  recipe.compositionPoolGeneration = 1;
+  recipe.compositionPipelineApi = PipelineApi();
+  recipe.compositionImageApi = ImageApi();
+  recipe.compositionOffscreenApi = OffscreenApi();
+  recipe.compositionApi = CompositionApi();
+  recipe.outputPipelineApi = PipelineApi();
+  recipe.outputImageApi = ImageApi();
+  recipe.outputOffscreenApi = OffscreenApi();
+  return recipe;
+}
+
+inline VulkanNativeRuntimeSnapshot GuiOnlySnapshot(const VulkanNativeRuntimeRecipe& recipe,
+                                                   uint64_t drawableGeneration)
+{
+  const KODI::WINDOWING::PresentationSurfaceIdentity surface = recipe.surfaceIdentity;
+  const KODI::WINDOWING::PresentationDrawableGeneration drawable{drawableGeneration};
+  KODI::WINDOWING::PresentationGeometry geometry{{64, 36}, {64, 36}, {64, 36}, 1.0,
+                                                  KODI::WINDOWING::PresentationGeneration{1},
+                                                  drawable};
+  return {recipe.foundation.display, recipe.surface, surface, drawable, geometry, {64, 36},
+          recipe.foundation.expectedIdentity};
+}
+
+inline VulkanNativeRuntimeBuilder::OutputResolver GuiOnlyOutputResolver()
+{
+  return [](VulkanRuntimeBundle& bundle, const VulkanNativeRuntimeSnapshot& snapshot)
+             -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
+    auto* composition = bundle.CompositionGraph();
+    if (!composition)
+      return std::nullopt;
+    VulkanRuntimeBundle::OutputRealizationInput output;
+    output.contract = OutputContract(composition->ExecutionContext());
+    output.presentationGeneration = snapshot.drawableGeneration.value;
+    output.presentationTargetIdentity =
+        PresentationIdentity(snapshot.surfaceIdentity, snapshot.drawableGeneration);
+    output.outputPipelineApi = PipelineApi();
+    output.outputImageApi = ImageApi();
+    output.outputOffscreenApi = OffscreenApi();
+    return output;
+  };
+}
+
+inline VulkanNativeRuntimeBuilderResult BuildGuiOnlyRuntime(
+    NativeGraphState& state, uint64_t drawableGeneration = 1,
+    std::optional<VulkanNativeRuntimeRecipe> suppliedRecipe = std::nullopt,
+    VkExtent2D extent = {64, 36}, VulkanRuntimeBundle* predecessor = nullptr)
+{
+  g_nativeGraphState = &state;
+  g_state = &state.draw;
+  state.surfaceExtent = extent;
+  state.draw.maxImageExtent = {extent.width, extent.height, 1};
+  auto recipe = suppliedRecipe.value_or(GuiOnlyRecipe());
+  auto snapshot = GuiOnlySnapshot(recipe, drawableGeneration);
+  snapshot.geometry = {{static_cast<int>(extent.width), static_cast<int>(extent.height)},
+                       {static_cast<int>(extent.width), static_cast<int>(extent.height)},
+                       {static_cast<int>(extent.width), static_cast<int>(extent.height)}, 1.0,
+                       KODI::WINDOWING::PresentationGeneration{drawableGeneration},
+                       snapshot.drawableGeneration};
+  snapshot.guiExtent = extent;
+  auto apis = NativeApis();
+  return VulkanNativeRuntimeBuilder::CreateFromRecipe(
+      recipe, snapshot, GuiOnlyOutputResolver(), apis, predecessor);
+}
+} // namespace KODI::RENDERING::VULKAN::TEST

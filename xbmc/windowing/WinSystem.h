@@ -77,6 +77,7 @@ class CGraphicContext;
 class CRenderSystemBase;
 class IRenderLoop;
 class CVideoReferenceClock;
+class CRenderManager;
 
 struct VideoPicture;
 
@@ -182,6 +183,15 @@ public:
   GetVideoRealizedOutputObservation() const
   {
     return std::nullopt;
+  }
+  //! Opaque provenance notification for the exact accepted video-output transition. Backends
+  //! may carry it into their candidate recipe without taking output-coordinator policy ownership.
+  virtual void OnVideoOutputTransitionRequested(
+      const KODI::VIDEO::OutputTransitionCorrelation& correlation,
+      CRenderManager& renderManager)
+  {
+    static_cast<void>(correlation);
+    static_cast<void>(renderManager);
   }
   virtual int GetBufferAge() { return 2; }
   //! \brief Bits per color channel of the presented output.

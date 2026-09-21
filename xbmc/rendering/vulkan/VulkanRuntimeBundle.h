@@ -13,7 +13,9 @@
 #include "VulkanRuntimePresentationGraph.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "VulkanRuntimeFrameCoordinator.h"
+#include "VulkanDescriptorNativeApi.h"
 #include <string>
+#include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
 
 class CRenderManager;
 
@@ -26,8 +28,41 @@ enum class VulkanRuntimeState
   PREPARING,
   READY,
   ACTIVE,
+  QUIESCING,
+  QUIESCENT,
   RETIRING,
   TERMINAL,
+};
+
+struct VulkanRuntimeRealizationKey
+{
+  KODI::WINDOWING::PresentationSurfaceIdentity surface;
+  KODI::WINDOWING::PresentationGeneration presentation;
+  KODI::WINDOWING::PresentationDrawableGeneration drawable;
+  GraphicsPhysicalDeviceIdentity physicalDevice{GraphicsPhysicalDeviceIdentity::UNKNOWN};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return surface.IsValid() && presentation.IsValid() && drawable.IsValid();
+  }
+  friend bool operator==(const VulkanRuntimeRealizationKey&,
+                         const VulkanRuntimeRealizationKey&) = default;
+};
+
+struct VulkanRuntimeOutstandingOwnership
+{
+  bool gui{};
+  bool composition{};
+  bool output{};
+  bool presentation{};
+  bool video{};
+
+  [[nodiscard]] bool Empty() const noexcept
+  {
+    return !gui && !composition && !output && !presentation && !video;
+  }
+  friend bool operator==(const VulkanRuntimeOutstandingOwnership&,
+                         const VulkanRuntimeOutstandingOwnership&) = default;
 };
 
 enum class VulkanRuntimeOutputRealizationStatus
@@ -52,6 +87,7 @@ struct VulkanRuntimeOutputRealizationResult
       VulkanRuntimeSdrOutputGraphStatus::INVALID_INPUT};
   VulkanRuntimePresentationGraphStatus presentationGraphStatus{
       VulkanRuntimePresentationGraphStatus::INVALID_INPUT};
+  bool irreversiblePresentationAttemptStarted{};
 
   [[nodiscard]] bool Succeeded() const noexcept
   {
@@ -78,10 +114,18 @@ struct VulkanRuntimeCapabilities
 class VulkanRuntimeBundle final
 {
 public:
-  enum class NativeCreateStatus { SUCCESS, INVALID_GRAPH, IDENTITY_MISMATCH };
+  enum class NativeCreateStatus
+  {
+    SUCCESS,
+    INVALID_GRAPH,
+    IDENTITY_MISMATCH,
+    OWNER_IDENTITY_EXHAUSTED,
+  };
   struct NativeGraphSet
   {
-    std::unique_ptr<VulkanRuntimeFoundation> foundation;
+    // The execution domain is stable across runtime generations. Runtime bundles
+    // share this owner; every graph below remains generation-local and unique.
+    std::shared_ptr<VulkanRuntimeFoundation> foundation;
     std::unique_ptr<VulkanRuntimeWaylandTarget> wayland;
     std::unique_ptr<VulkanRuntimeGuiGraph> gui;
     std::unique_ptr<VulkanRuntimeVideoGraph> video;
@@ -102,6 +146,11 @@ public:
     VulkanGraphicsPipelineNativeApi outputPipelineApi{};
     VulkanOwnedImageNativeApi outputImageApi{};
     VulkanOffscreenNativeApi outputOffscreenApi{};
+    VulkanSdrOutputNativeApi outputApi{};
+    VulkanDescriptorNativeApi descriptorApi{};
+    VulkanWaylandPresentationNativeApi presentationApi{};
+    VkSwapchainKHR oldSwapchain{VK_NULL_HANDLE};
+    uint64_t swapchainGeneration{};
   };
 
   struct Callbacks
@@ -124,22 +173,98 @@ public:
   [[nodiscard]] static std::pair<NativeCreateStatus, std::unique_ptr<VulkanRuntimeBundle>>
   CreateNative(NativeGraphSet graphSet);
 
+  [[nodiscard]] VulkanRuntimeFoundation* Foundation() noexcept
+  {
+    return m_native.foundation.get();
+  }
+  [[nodiscard]] const VulkanRuntimeFoundation* Foundation() const noexcept
+  {
+    return m_native.foundation.get();
+  }
+  [[nodiscard]] const std::shared_ptr<VulkanRuntimeFoundation>& FoundationDomain() const noexcept
+  {
+    return m_native.foundation;
+  }
+
   [[nodiscard]] VulkanRuntimeState State() const noexcept { return m_state; }
   [[nodiscard]] bool IsReady() const noexcept
   {
     return m_state == VulkanRuntimeState::READY || m_state == VulkanRuntimeState::ACTIVE;
   }
   [[nodiscard]] bool IsActive() const noexcept { return m_state == VulkanRuntimeState::ACTIVE; }
+  [[nodiscard]] bool IsPreparedForActivation() const noexcept
+  {
+    return IsReady() || (m_nativeReady && m_state == VulkanRuntimeState::PREPARING &&
+                         m_outputPrepared && m_native.output && m_native.wayland &&
+                         m_native.wayland->IsCoreReady());
+  }
+  [[nodiscard]] bool PrepareActivation() noexcept;
+  void CommitPreparedActivation() noexcept;
+  void CancelPreparedActivation() noexcept;
+  [[nodiscard]] bool CanAcceptNewWork() const noexcept
+  {
+    return m_state == VulkanRuntimeState::ACTIVE;
+  }
+  [[nodiscard]] bool BeginQuiesce() noexcept;
+  [[nodiscard]] bool ProgressQuiesce() noexcept;
+  [[nodiscard]] bool IsQuiescent() const noexcept
+  {
+    return m_state == VulkanRuntimeState::QUIESCENT;
+  }
+  [[nodiscard]] VulkanRuntimeOutstandingOwnership ObserveOutstandingOwnership() const noexcept;
   [[nodiscard]] const VulkanRuntimeCapabilities& Capabilities() const noexcept
   {
     return m_capabilities;
   }
   [[nodiscard]] uint64_t Generation() const noexcept { return m_generation; }
+  [[nodiscard]] const std::optional<VulkanRuntimeRealizationKey>& RealizationKey() const noexcept
+  {
+    return m_realizationKey;
+  }
+  [[nodiscard]] bool SetRealizationKey(VulkanRuntimeRealizationKey key) noexcept
+  {
+    if (!key.IsValid() || m_realizationKey ||
+        (m_state != VulkanRuntimeState::UNINITIALIZED &&
+         m_state != VulkanRuntimeState::PREPARING))
+      return false;
+    m_realizationKey = key;
+    return true;
+  }
+  // Unique to this native bundle lifetime; paired with OutputResourceKind when reporting its
+  // persistent target/surface owners. It is intentionally distinct from Runtime Generation().
+  [[nodiscard]] KODI::VIDEO::OutputOwnerInstanceIdentity OwnerInstanceIdentity() const noexcept
+  {
+    return m_ownerInstanceIdentity;
+  }
+  [[nodiscard]] const std::optional<KODI::VIDEO::OutputTransitionCorrelation>&
+  OutputTransitionProvenance() const noexcept
+  {
+    return m_outputTransitionCorrelation;
+  }
+  [[nodiscard]] bool SetOutputTransitionProvenance(
+      KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept
+  {
+    if (!correlation.IsValid() || m_outputTransitionCorrelation ||
+        (m_state != VulkanRuntimeState::PREPARING && m_state != VulkanRuntimeState::READY))
+      return false;
+    m_outputTransitionCorrelation = correlation;
+    return true;
+  }
   [[nodiscard]] bool HasNativeGraph() const noexcept
   {
     return m_nativeReady;
   }
+  [[nodiscard]] uint64_t SwapchainGeneration() const noexcept
+  {
+    return m_native.wayland ? m_native.wayland->Target().Identity().swapchainGeneration : 0;
+  }
   [[nodiscard]] VulkanRuntimeGuiGraph* GuiGraph() noexcept { return m_native.gui.get(); }
+  [[nodiscard]] VulkanRuntimeWaylandTarget* WaylandTarget() noexcept { return m_native.wayland.get(); }
+  [[nodiscard]] VulkanRuntimeSdrOutputGraph* OutputGraph() noexcept { return m_native.output.get(); }
+  [[nodiscard]] VulkanRuntimePresentationGraph* PresentationGraph() noexcept
+  {
+    return m_native.presentation.get();
+  }
   [[nodiscard]] VulkanRuntimeCompositionGraph* CompositionGraph() noexcept
   {
     return m_native.composition.get();
@@ -160,6 +285,10 @@ public:
   [[nodiscard]] bool Activate() noexcept;
   [[nodiscard]] VulkanRuntimeOutputRealizationResult RealizeOutput(
       const OutputRealizationInput& input) noexcept;
+  [[nodiscard]] VulkanRuntimeOutputRealizationResult PrepareOutput(
+      const OutputRealizationInput& input) noexcept;
+  [[nodiscard]] VulkanRuntimeOutputRealizationResult CommitPresentation(
+      VulkanRuntimeBundle* predecessor) noexcept;
   [[nodiscard]] bool AttachVideoGraph(
       const VulkanLibplaceboProducerBundleRequest& request) noexcept;
   [[nodiscard]] bool BeginFrame() noexcept;
@@ -167,15 +296,32 @@ public:
   void ProgressNativeFrame() noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
+  [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
+  [[nodiscard]] bool ReleaseRetiredWaylandTarget() noexcept;
   [[nodiscard]] bool BeginRetire() noexcept;
   [[nodiscard]] bool FinishRetire() noexcept;
 
 private:
+  enum class NativeFrameProgressMode
+  {
+    NORMAL,
+    DRAIN,
+  };
+  void ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
   VulkanRuntimeCapabilities m_capabilities;
   Callbacks m_callbacks;
   uint64_t m_generation{1};
+  KODI::VIDEO::OutputOwnerInstanceIdentity m_ownerInstanceIdentity;
+  std::optional<KODI::VIDEO::OutputTransitionCorrelation> m_outputTransitionCorrelation;
+  std::optional<VulkanRuntimeRealizationKey> m_realizationKey;
   bool m_nativeReady{};
+  bool m_activationPrepared{};
+  bool m_outputPrepared{};
+  uint64_t m_pendingPresentationGeneration{};
+  VulkanWaylandPresentationNativeApi m_pendingPresentationApi{};
+  VkSwapchainKHR m_pendingOldSwapchain{VK_NULL_HANDLE};
+  uint64_t m_pendingSwapchainGeneration{};
   NativeGraphSet m_native;
   std::unique_ptr<VulkanRuntimeFrameCoordinator> m_frameCoordinator;
   VulkanOutputTransformContract m_outputTransform;

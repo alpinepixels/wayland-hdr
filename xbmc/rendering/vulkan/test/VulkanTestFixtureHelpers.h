@@ -15,6 +15,7 @@ struct DrawFixtureState
   std::vector<std::string> events;
   VkRenderingInfo rendering{};
   VkRenderingAttachmentInfo attachment{};
+  std::vector<VkAttachmentLoadOp> attachmentLoadOps;
   VkViewport viewport{};
   VkRect2D scissor{};
   VkPipeline pipeline{};
@@ -29,10 +30,15 @@ struct DrawFixtureState
   uint64_t lastCounterValue{};
   int counterQueries{};
   int pipelineDestroy{};
+  int pipelineCreate{};
   int layoutDestroy{};
+  int imageCreate{};
   int imageDestroy{};
+  int viewCreate{};
   int viewDestroy{};
+  int memoryAllocate{};
   int memoryFree{};
+  VkExtent3D maxImageExtent{640, 360, 1};
 };
 
 inline DrawFixtureState* g_state{};
@@ -55,19 +61,19 @@ inline GraphicsExecutionContextIdentity Identity()
 }
 inline VkResult VKAPI_PTR Format(VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling,
                                  VkImageUsageFlags, VkImageCreateFlags, VkImageFormatProperties* p)
-{ *p = {{640, 360, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0}; return VK_SUCCESS; }
+{ *p = {g_state->maxImageExtent, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0}; return VK_SUCCESS; }
 inline void VKAPI_PTR MemoryProps(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* p)
 { p->memoryTypeCount = 1; p->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT; }
 inline VkResult VKAPI_PTR CreateImage(VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage* p)
-{ *p = Image; return VK_SUCCESS; }
+{ ++g_state->imageCreate; *p = Image; return VK_SUCCESS; }
 inline void VKAPI_PTR DestroyImage(VkDevice, VkImage, const VkAllocationCallbacks*) { ++g_state->imageDestroy; }
 inline void VKAPI_PTR Requirements(VkDevice, VkImage, VkMemoryRequirements* p) { *p = {4096, 256, 1}; }
 inline VkResult VKAPI_PTR AllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* p)
-{ *p = Memory; return VK_SUCCESS; }
+{ ++g_state->memoryAllocate; *p = Memory; return VK_SUCCESS; }
 inline void VKAPI_PTR FreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) { ++g_state->memoryFree; }
 inline VkResult VKAPI_PTR BindMemory(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; }
 inline VkResult VKAPI_PTR CreateView(VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView* p)
-{ *p = View; return VK_SUCCESS; }
+{ ++g_state->viewCreate; *p = View; return VK_SUCCESS; }
 inline void VKAPI_PTR DestroyView(VkDevice, VkImageView, const VkAllocationCallbacks*) { ++g_state->viewDestroy; }
 inline void VKAPI_PTR PipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags,
                                       VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
@@ -97,10 +103,10 @@ inline VkResult VKAPI_PTR LayoutCreate(VkDevice, const VkPipelineLayoutCreateInf
 { *p = Layout; return VK_SUCCESS; }
 inline void VKAPI_PTR LayoutDestroy(VkDevice, VkPipelineLayout, const VkAllocationCallbacks*) { ++g_state->layoutDestroy; }
 inline VkResult VKAPI_PTR PipelineCreate(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* p)
-{ *p = Pipeline; return VK_SUCCESS; }
+{ ++g_state->pipelineCreate; *p = Pipeline; return VK_SUCCESS; }
 inline void VKAPI_PTR PipelineDestroy(VkDevice, VkPipeline, const VkAllocationCallbacks*) { ++g_state->pipelineDestroy; }
 inline void VKAPI_PTR BeginRendering(VkCommandBuffer, const VkRenderingInfo* p)
-{ g_state->events.emplace_back("BeginRendering"); g_state->rendering = *p; g_state->attachment = *p->pColorAttachments; }
+{ g_state->events.emplace_back("BeginRendering"); g_state->rendering = *p; g_state->attachment = *p->pColorAttachments; g_state->attachmentLoadOps.emplace_back(p->pColorAttachments->loadOp); }
 inline void VKAPI_PTR EndRendering(VkCommandBuffer) { g_state->events.emplace_back("EndRendering"); }
 inline void VKAPI_PTR BindPipeline(VkCommandBuffer, VkPipelineBindPoint p, VkPipeline pipeline)
 { g_state->events.emplace_back("BindPipeline"); g_state->bindPoint = p; g_state->pipeline = pipeline; }

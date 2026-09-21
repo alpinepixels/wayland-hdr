@@ -13,9 +13,13 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
   if (!lease.IsValid() || !api.bindPipeline || !api.setViewport || !api.setScissor ||
       !api.bindVertexBuffers || !api.bindIndexBuffer || !api.bindDescriptorSets || !api.pushConstants ||
       !api.drawIndexed)
+  {
     return VulkanGuiDrawRecordStatus::INVALID_REQUEST;
+  }
   if (request.hasClip && (request.clip.x2 <= request.clip.x1 || request.clip.y2 <= request.clip.y1))
+  {
     return VulkanGuiDrawRecordStatus::EMPTY_CLIP;
+  }
 
   VulkanGuiGeometryRequest geometryRequest{pipelines.ExecutionContext()};
   for (size_t i = 0; i < request.vertices.size(); ++i)
@@ -23,7 +27,9 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
                                    request.vertices[i].u, request.vertices[i].v};
   if (CreateVulkanGuiGeometryBuffer(physicalDevice, device, geometryRequest, geometryApi, geometry) !=
       VulkanGuiGeometryStatus::SUCCESS)
+  {
     return VulkanGuiDrawRecordStatus::GEOMETRY_CREATION_FAILED;
+  }
 
   VkRect2D scissor{{0, 0}, extent};
   if (request.hasClip)
@@ -33,7 +39,9 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
     const int32_t x2 = std::min(static_cast<int32_t>(extent.width), static_cast<int32_t>(request.clip.x2 + 0.5F));
     const int32_t y2 = std::min(static_cast<int32_t>(extent.height), static_cast<int32_t>(request.clip.y2 + 0.5F));
     if (x2 <= x1 || y2 <= y1)
+    {
       return VulkanGuiDrawRecordStatus::EMPTY_CLIP;
+    }
     scissor = {{x1, y1}, {static_cast<uint32_t>(x2 - x1), static_cast<uint32_t>(y2 - y1)}};
   }
 

@@ -258,8 +258,9 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::PollTransaction() noexcept
 VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::Poll() noexcept
 {
   if (m_state != VulkanGuiTextureUploadState::UPLOAD_PENDING)
-    return m_state == VulkanGuiTextureUploadState::COMPLETE ? VulkanGuiTextureUploadStatus::COMPLETE
-                                                            : VulkanGuiTextureUploadStatus::CONTAINED;
+    return m_state == VulkanGuiTextureUploadState::COMPLETE
+               ? VulkanGuiTextureUploadStatus::COMPLETE
+               : VulkanGuiTextureUploadStatus::CONTAINED;
   const auto transitionStatus = PollTransaction();
   if (transitionStatus != VulkanGuiTextureUploadStatus::SUCCESS)
     return transitionStatus;
@@ -275,9 +276,10 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::Poll() noexcept
   {
     ResetStaging(false);
     const auto finalStatus = BeginTransition(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    return finalStatus == VulkanGuiTextureUploadStatus::SUCCESS
-               ? VulkanGuiTextureUploadStatus::PENDING
-               : finalStatus;
+    const auto status = finalStatus == VulkanGuiTextureUploadStatus::SUCCESS
+                            ? VulkanGuiTextureUploadStatus::PENDING
+                            : finalStatus;
+    return status;
   }
   if (m_image->Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
   {

@@ -6,6 +6,10 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace
+{
+} // namespace
+
 std::optional<VulkanCompositionTargetPreparation>
 VulkanCompositionTargetPool::ObservePreparation() const noexcept
 {
@@ -14,21 +18,25 @@ VulkanCompositionTargetPool::ObservePreparation() const noexcept
     return std::nullopt;
 
   const auto& first = m_slots.front();
-  if (!first.view.IsValid() || first.identity.poolGeneration != m_poolGeneration ||
+  if (!first.view.IsStructurallyValid() || first.identity.poolGeneration != m_poolGeneration ||
       first.identity.executionContext != m_executionContext || first.view.extent.width != m_extent.width ||
-      first.view.extent.height != m_extent.height || first.view.mode != m_mode)
+      first.view.extent.height != m_extent.height || first.view.mode != m_mode ||
+      (first.view.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+       first.view.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
     return std::nullopt;
   for (const auto& slot : m_slots)
   {
-    if (!slot.view.IsValid() || slot.identity.poolGeneration != m_poolGeneration ||
+    if (!slot.view.IsStructurallyValid() || slot.identity.poolGeneration != m_poolGeneration ||
         slot.identity.executionContext != m_executionContext || slot.view.extent.width != m_extent.width ||
-        slot.view.extent.height != m_extent.height || slot.view.mode != m_mode)
+        slot.view.extent.height != m_extent.height || slot.view.mode != m_mode ||
+        (slot.view.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+         slot.view.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
       return std::nullopt;
   }
 
   VulkanCompositionTargetPreparation preparation{
       m_extent, first.view.format, m_mode, m_poolGeneration, first.identity, first.view,
-      m_executionContext};
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, m_executionContext};
   if (!preparation.IsValid())
     return std::nullopt;
   return preparation;
@@ -101,6 +109,14 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetLease::ReleaseCompleted
                 : VulkanCompositionTargetPoolStatus::INVALID_LEASE;
 }
 
+bool VulkanCompositionTargetLease::RecordAcquiredLayoutBarrier(
+    VkCommandBuffer commandBuffer,
+    VkImageLayout oldLayout,
+    VkImageLayout newLayout) noexcept
+{
+  return m_pool && m_pool->RecordAcquiredLayoutBarrier(*this, commandBuffer, oldLayout, newLayout);
+}
+
 VulkanCompositionTargetPool::VulkanCompositionTargetPool(
     std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets,
     VulkanCompletionAuthority& completion,
@@ -129,7 +145,8 @@ VulkanCompositionTargetPool::VulkanCompositionTargetPool(
             VulkanGuiWorkingTargetContract::USAGE ||
         target->Image()->Extent().width != m_extent.width ||
         target->Image()->Extent().height != m_extent.height ||
-        target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        (target->Image()->Layout() != VK_IMAGE_LAYOUT_UNDEFINED &&
+         target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
     {
       m_slots.clear();
       return;
@@ -170,7 +187,13 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::MarkPending(
       !token.IsValid() || token.executionContext != m_executionContext ||
       token.executionContext != m_completion->ExecutionContext() ||
       token.queue != m_completion->QueueCoordinate() || token.semaphore != m_completion->Semaphore() ||
-      token.timelineValue == 0)
+      token.timelineValue == 0 || !slot->target || !slot->target->Image() ||
+      slot->target->Image()->Layout() != slot->view.layout ||
+      (slot->hasRecordedLayoutTransition
+           ? (slot->recordedOldLayout != slot->view.layout ||
+              slot->recordedNewLayout != lease.m_view.layout ||
+              lease.m_view.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+           : lease.m_view.layout != slot->view.layout))
     return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
   slot->token = token;
   slot->state = VulkanCompositionTargetSlotState::PENDING;
@@ -185,6 +208,9 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::ReleaseUnconsumed
     return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
   slot->state = VulkanCompositionTargetSlotState::FREE;
   slot->token = {};
+  slot->hasRecordedLayoutTransition = false;
+  slot->recordedOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  slot->recordedNewLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   lease.m_active = false;
   lease.m_pool = nullptr;
   return VulkanCompositionTargetPoolStatus::ACQUIRED;
@@ -200,6 +226,19 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::Poll() noexcept
     const auto status = m_completion->Poll(slot.token);
     if (status == VulkanCompletionPollStatus::COMPLETE)
     {
+      if (slot.hasRecordedLayoutTransition)
+      {
+        if (!slot.target ||
+            !slot.target->CommitRecordedLayout(slot.recordedOldLayout, slot.recordedNewLayout))
+        {
+          Contain(slot);
+          continue;
+        }
+        slot.view.layout = slot.recordedNewLayout;
+        slot.hasRecordedLayoutTransition = false;
+        slot.recordedOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        slot.recordedNewLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      }
       slot.token = {};
       slot.state = VulkanCompositionTargetSlotState::COMPLETE;
     }
@@ -216,6 +255,17 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::Poll() noexcept
                        : VulkanCompositionTargetPoolStatus::COMPLETE;
 }
 
+bool VulkanCompositionTargetPool::HasOutstandingOwnership() const noexcept
+{
+  for (const auto& slot : m_slots)
+  {
+    if (slot.state != VulkanCompositionTargetSlotState::FREE &&
+        slot.state != VulkanCompositionTargetSlotState::CONTAINED)
+      return true;
+  }
+  return false;
+}
+
 VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::ReleaseCompleted(
     VulkanCompositionTargetLease& lease) noexcept
 {
@@ -224,6 +274,9 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::ReleaseCompleted(
     return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
   slot->state = VulkanCompositionTargetSlotState::FREE;
   slot->token = {};
+  slot->hasRecordedLayoutTransition = false;
+  slot->recordedOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  slot->recordedNewLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   lease.m_active = false;
   lease.m_pool = nullptr;
   return VulkanCompositionTargetPoolStatus::ACQUIRED;
@@ -238,6 +291,32 @@ bool VulkanCompositionTargetPool::RecordLayoutBarrier(
   auto* slot = Find(lease.m_identity);
   return slot != nullptr && lease.m_active && slot->state == VulkanCompositionTargetSlotState::COMPLETE &&
          slot->target && slot->target->RecordLayoutBarrier(commandBuffer, oldLayout, newLayout);
+}
+
+bool VulkanCompositionTargetPool::RecordAcquiredLayoutBarrier(
+    VulkanCompositionTargetLease& lease,
+    VkCommandBuffer commandBuffer,
+    VkImageLayout oldLayout,
+    VkImageLayout newLayout) noexcept
+{
+  auto* slot = Find(lease.m_identity);
+  if (!slot || !lease.m_active || slot->state != VulkanCompositionTargetSlotState::ACQUIRED ||
+      commandBuffer == VK_NULL_HANDLE || !slot->target || !slot->target->Image() ||
+      slot->target->State() != VulkanOffscreenTargetState::READY ||
+      oldLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
+      newLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || slot->hasRecordedLayoutTransition ||
+      slot->target->Image()->Layout() != oldLayout || slot->view.layout != oldLayout ||
+      lease.m_view.layout != oldLayout || !slot->target->IsSupportedTransition(oldLayout, newLayout))
+    return false;
+
+  if (!slot->target->RecordLayoutBarrier(commandBuffer, oldLayout, newLayout))
+    return false;
+
+  slot->hasRecordedLayoutTransition = true;
+  slot->recordedOldLayout = oldLayout;
+  slot->recordedNewLayout = newLayout;
+  lease.m_view.layout = newLayout;
+  return true;
 }
 
 bool VulkanCompositionTargetPool::CommitLayout(const VulkanCompositionTargetLease& lease,
@@ -272,6 +351,9 @@ void VulkanCompositionTargetPool::Contain(Slot& slot) noexcept
     slot.target->Image()->AbandonForDeviceTeardown();
   slot.state = VulkanCompositionTargetSlotState::CONTAINED;
   slot.token = {};
+  slot.hasRecordedLayoutTransition = false;
+  slot.recordedOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  slot.recordedNewLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
 void VulkanCompositionTargetPool::AbandonLease(VulkanCompositionTargetLease& lease) noexcept

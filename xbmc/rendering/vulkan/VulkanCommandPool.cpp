@@ -322,19 +322,46 @@ VulkanCommandPollStatus VulkanCommandPool::Poll(
     return VulkanCommandPollStatus::INVALID_COMMAND;
   if (m_completionAuthority == nullptr)
     return VulkanCommandPollStatus::COMPLETION_EVIDENCE_UNAVAILABLE;
-  const auto status = m_completionAuthority->Poll(slot->completion);
+  return ApplyCompletion(*slot, m_completionAuthority->Poll(slot->completion));
+}
+
+VulkanCommandPollStatus VulkanCommandPool::Wait(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity,
+    uint64_t timeoutNanoseconds) noexcept
+{
+  if (identity != m_identity)
+    return VulkanCommandPollStatus::WRONG_EXECUTION_DOMAIN;
+  auto* slot = Find(recording);
+  if (slot == nullptr)
+    return VulkanCommandPollStatus::INVALID_COMMAND;
+  if (slot->state == VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE)
+    return VulkanCommandPollStatus::COMPLETION_EVIDENCE_UNAVAILABLE;
+  if (slot->state != VulkanCommandSlotState::SUBMITTED_PENDING)
+    return VulkanCommandPollStatus::INVALID_COMMAND;
+  if (m_completionAuthority == nullptr)
+    return VulkanCommandPollStatus::COMPLETION_EVIDENCE_UNAVAILABLE;
+  return ApplyCompletion(*slot,
+                         m_completionAuthority->Wait(slot->completion, timeoutNanoseconds));
+}
+
+VulkanCommandPollStatus VulkanCommandPool::ApplyCompletion(
+    Slot& slot, VulkanCompletionPollStatus status) noexcept
+{
   if (status == VulkanCompletionPollStatus::PENDING)
     return VulkanCommandPollStatus::PENDING;
   if (status == VulkanCompletionPollStatus::COMPLETE)
   {
-    slot->state = VulkanCommandSlotState::FREE;
-    slot->completion = {};
+    slot.state = VulkanCommandSlotState::FREE;
+    slot.completion = {};
     return VulkanCommandPollStatus::COMPLETE;
   }
   if (status == VulkanCompletionPollStatus::DEVICE_LOST)
     return VulkanCommandPollStatus::DEVICE_LOST;
   if (status == VulkanCompletionPollStatus::WRONG_EXECUTION_DOMAIN)
     return VulkanCommandPollStatus::WRONG_EXECUTION_DOMAIN;
+  if (status == VulkanCompletionPollStatus::WAIT_FAILED)
+    return VulkanCommandPollStatus::WAIT_FAILED;
   return VulkanCommandPollStatus::QUERY_FAILED;
 }
 

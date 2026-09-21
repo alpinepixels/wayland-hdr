@@ -15,6 +15,7 @@ enum class VulkanGuiTextureResolverEntryState
 {
   ABSENT,
   UPLOAD_PENDING,
+  PUBLICATION_PENDING,
   READY,
   CONTAINED,
 };
@@ -73,10 +74,23 @@ private:
   {
     std::shared_ptr<const VulkanGuiTextureSourceSnapshot> source;
     std::unique_ptr<VulkanGuiTextureUpload> upload;
+    std::unique_ptr<VulkanGuiTextureResource> completedResource;
     std::shared_ptr<const VulkanGuiTextureBinding> binding;
     VulkanGuiTextureResolverEntryState state{VulkanGuiTextureResolverEntryState::UPLOAD_PENDING};
+    uint64_t accessOrdinal{};
     bool retired{false};
   };
+
+  enum class PublicationAttempt
+  {
+    READY,
+    DEFERRED,
+    FAILED,
+  };
+
+  [[nodiscard]] PublicationAttempt TryPublishBinding(uint64_t sourceIdentity, Entry& entry) noexcept;
+  [[nodiscard]] uint64_t NextAccessOrdinal() noexcept;
+  [[nodiscard]] uint64_t SelectEvictionCandidate(uint64_t protectedSourceIdentity) const noexcept;
 
   GraphicsExecutionContextIdentity m_identity;
   VkPhysicalDevice m_physicalDevice{};
@@ -88,5 +102,6 @@ private:
   VulkanGuiTextureUploadNativeApi m_uploadApi;
   std::unordered_map<uint64_t, Entry> m_entries;
   std::unordered_map<uint64_t, bool> m_retiredSources;
+  uint64_t m_accessOrdinal{};
 };
 } // namespace KODI::RENDERING::VULKAN

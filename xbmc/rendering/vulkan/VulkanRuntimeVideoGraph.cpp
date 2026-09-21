@@ -53,6 +53,12 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
     uint32_t width,
     uint32_t height) noexcept
 {
+  if (!m_acceptingNewWork.load(std::memory_order_acquire))
+  {
+    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
+    result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
+    return result;
+  }
   auto* importer = ImporterFor(picture.sourceColorState.layout.kind);
   if (importer == nullptr)
   {

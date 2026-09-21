@@ -335,7 +335,7 @@ void CGLESTexture::LoadToGPU()
 
   VerifyGLState();
 
-  if (!m_bCacheMemory)
+  if (!m_bCacheMemory && !CServiceBroker::GetRenderSystem()->RequiresTextureSourceRetention())
   {
     KODI::MEMORY::AlignedFree(m_pixels);
     m_pixels = NULL;

@@ -253,7 +253,7 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
                                            uint64_t generation,
                                            PresentationSurfaceIdentity surfaceIdentity,
                                            PresentationDrawableGeneration drawable,
-                                           VulkanWaylandSurfaceOwner& surface,
+                                           std::shared_ptr<VulkanWaylandSurfaceOwner>& surface,
                                            VkSwapchainKHR oldSwapchain,
                                            std::string& failure)
 {
@@ -262,20 +262,20 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
   result->generation = generation;
   const auto identity = device.ExecutionContext();
   const auto geometry = Geometry(extent, generation);
-  if (!surface.IsValid())
+  if (!surface || !surface->IsValid())
   {
-    VulkanWaylandSurfaceRequest surfaceRequest{instance, display, wlSurface,
-                                               surfaceIdentity.generation, identity,
-                                               surfaceIdentity, drawable, geometry};
-    const auto status = surface.Create(surfaceRequest);
+    VulkanWaylandSurfaceRequest surfaceRequest{instance, display, wlSurface, identity,
+                                               surfaceIdentity};
+    surface = std::make_shared<VulkanWaylandSurfaceOwner>();
+    const auto status = surface->Create(surfaceRequest);
     if (status != VulkanWaylandSurfaceStatus::SUCCESS)
     {
       failure = "surface_owner status=" + std::to_string(static_cast<int>(status));
       return {};
     }
   }
-  else if (surface.WaylandSurface() != wlSurface || surface.SurfaceIdentity() != surfaceIdentity ||
-           surface.ExecutionContext() != identity)
+  else if (surface->WaylandSurface() != wlSurface || surface->SurfaceIdentity() != surfaceIdentity ||
+           surface->ExecutionContext() != identity)
   {
     failure = "surface_owner_reuse mismatch";
     return {};
@@ -283,7 +283,7 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
 
   VkSurfaceCapabilitiesKHR capabilities{};
   const auto capabilitiesResult = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-      device.PhysicalDevice(), surface.Surface(), &capabilities);
+      device.PhysicalDevice(), surface->Surface(), &capabilities);
   if (capabilitiesResult != VK_SUCCESS)
   {
     failure = "surface_facts capabilities_vk_result=" +
@@ -300,7 +300,7 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
 
   uint32_t formatCount{};
   const auto formatCountResult = vkGetPhysicalDeviceSurfaceFormatsKHR(
-      device.PhysicalDevice(), surface.Surface(), &formatCount, nullptr);
+      device.PhysicalDevice(), surface->Surface(), &formatCount, nullptr);
   if (formatCountResult != VK_SUCCESS || formatCount == 0)
   {
     failure = "surface_facts format_count_vk_result=" +
@@ -310,7 +310,7 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
   }
   std::vector<VkSurfaceFormatKHR> formats(formatCount);
   const auto formatsResult = vkGetPhysicalDeviceSurfaceFormatsKHR(
-      device.PhysicalDevice(), surface.Surface(), &formatCount, formats.data());
+      device.PhysicalDevice(), surface->Surface(), &formatCount, formats.data());
   if (formatsResult != VK_SUCCESS)
   {
     failure = "surface_facts formats_vk_result=" +
@@ -357,8 +357,8 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
 
   VulkanWaylandSwapchain swapchain;
   VulkanWaylandSwapchainRequest swapchainRequest{
-      device.Get(), surface.Surface(), oldSwapchain, identity, generation,
-      surface.SurfaceGeneration(),
+      device.Get(), surface->Surface(), oldSwapchain, identity, generation,
+      surface->SurfaceGeneration(),
       realization.realization->format, VK_COLOR_SPACE_PASS_THROUGH_EXT, extent, capabilities,
       device.GraphicsFamily(), device.PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
   VulkanWaylandSwapchainNativeApi nativeApi{};
@@ -371,7 +371,7 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
               " vk_symbol=" + VkResultName(swapchain.LastCreateResult()) +
               " old_swapchain=" +
               std::to_string(reinterpret_cast<uintptr_t>(swapchainRequest.oldSwapchain)) +
-              " surface=" + std::to_string(reinterpret_cast<uintptr_t>(surface.Surface())) +
+              " surface=" + std::to_string(reinterpret_cast<uintptr_t>(surface->Surface())) +
               " extent=" + std::to_string(extent.width) + "x" +
               std::to_string(extent.height) + " min_image_count=" +
               std::to_string(capabilities.minImageCount) + " usage=" +
@@ -389,7 +389,7 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
   }
   VulkanWaylandFrameLifecycle lifecycle(swapchain);
   result->identity = {surfaceIdentity, drawable, generation, swapchain.Generation(), identity};
-  const auto targetStatus = result->target.Bind(std::move(surface), std::move(swapchain),
+  const auto targetStatus = result->target.Bind(surface, std::move(swapchain),
                                                  std::move(lifecycle), geometry, result->identity);
   if (targetStatus != VulkanWaylandPresentationTargetStatus::READY)
   {
@@ -499,12 +499,12 @@ int main(int argc, char** argv)
     const VkExtent2D oldExtent{static_cast<uint32_t>(wayland.width),
                                 static_cast<uint32_t>(wayland.height)};
     const auto oldGeometry = Geometry(oldExtent, 1);
-    VulkanWaylandSurfaceOwner initialSurface;
+    auto initialSurface = std::make_shared<VulkanWaylandSurfaceOwner>();
     const VulkanWaylandSurfaceRequest initialSurfaceRequest{
         foundation.instance->Get(), reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
-        reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), 1, identity,
-        PresentationSurfaceIdentity{1}, PresentationDrawableGeneration{1}, oldGeometry};
-    const auto initialSurfaceStatus = initialSurface.Create(initialSurfaceRequest);
+        reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), identity,
+        PresentationSurfaceIdentity{1}};
+    const auto initialSurfaceStatus = initialSurface->Create(initialSurfaceRequest);
     if (initialSurfaceStatus != VulkanWaylandSurfaceStatus::SUCCESS)
       return Blocked("old_generation_surface_owner",
                      "status=" + std::to_string(static_cast<int>(initialSurfaceStatus)));
@@ -533,7 +533,7 @@ int main(int argc, char** argv)
       return Blocked("resize_request", "extent_unchanged");
     const VkExtent2D newExtent{static_cast<uint32_t>(wayland.width),
                                static_cast<uint32_t>(wayland.height)};
-    auto successorSurface = oldGeneration->target.ReleaseSurface();
+    auto successorSurface = oldGeneration->target.SurfaceDomain();
     std::string successorGenerationFailure;
     auto newGeneration = MakeGeneration(
         *device, commands, completion, foundation.instance->Get(),
@@ -544,9 +544,6 @@ int main(int argc, char** argv)
         successorGenerationFailure);
     if (!newGeneration)
     {
-      if (!oldGeneration->target.RestoreSurface(std::move(successorSurface)))
-        return Blocked("successor_create", successorGenerationFailure +
-                                                   " surface_restore_failed");
       return Blocked("successor_create", successorGenerationFailure);
     }
     if (newGeneration->target.Swapchain()->Swapchain() ==

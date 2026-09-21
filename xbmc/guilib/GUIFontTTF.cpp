@@ -37,7 +37,13 @@
 
 CGUIFontTTF::Factory CGUIFontTTF::m_factory;
 
-void CGUIFontTTF::RegisterFactory(Factory factory)
+GUIFontTTFTransformSnapshot CaptureGUIFontTTFTransform(CGraphicContext& context)
+{
+  return {context.GetGUIMatrix(), context.GetGUIScaleX(), context.GetGUIScaleY(),
+          context.GetTransformDepth(), context.GetScissors()};
+}
+
+void CGUIFontTTF::RegisterFactory(Factory factory) noexcept
 {
   m_factory = std::move(factory);
 }
@@ -706,7 +712,8 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
                                 hScrolling, std::chrono::steady_clock::now(), dirtyCache);
       CVertexBuffer newVertexBuffer = CreateVertexBuffer(*tempVertices);
       vertexBuffer = newVertexBuffer;
-      m_vertexTrans.emplace_back(x, y, 0.0f, &vertexBuffer, context.GetClipRegion(), dx, dy);
+      m_vertexTrans.emplace_back(x, y, 0.0f, &vertexBuffer, context.GetClipRegion(),
+                                 CaptureGUIFontTTFTransform(context), dx, dy);
     }
     else
     {
@@ -720,7 +727,8 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
   else
   {
     if (hardwareClipping)
-      m_vertexTrans.emplace_back(x, y, 0.0f, &vertexBuffer, context.GetClipRegion(), dx, dy);
+      m_vertexTrans.emplace_back(x, y, 0.0f, &vertexBuffer, context.GetClipRegion(),
+                                 CaptureGUIFontTTFTransform(context), dx, dy);
     else
       /* Append the vertices from the cache to the set collected since the first Begin() call */
       m_vertex.insert(m_vertex.end(), vertices->begin(), vertices->end());

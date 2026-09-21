@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanGraphicsPipeline.h"
+#include "VulkanDescriptorNativeApi.h"
 
 #include <cstdint>
 #include <memory>
@@ -26,5 +27,6 @@ struct VulkanSdrOutputPipelineResult
 [[nodiscard]] VulkanSdrOutputPipelineResult CreateVulkanSdrOutputPipeline(
     const VulkanDevice& device,
     VkFormat outputFormat,
-    const VulkanGraphicsPipelineNativeApi& api = {});
+    const VulkanGraphicsPipelineNativeApi& api = {},
+    const VulkanDescriptorNativeApi& descriptorApi = {});
 } // namespace KODI::RENDERING::VULKAN

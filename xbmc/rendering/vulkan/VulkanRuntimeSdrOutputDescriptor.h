@@ -29,7 +29,8 @@ public:
       VkDescriptorSetLayout layout,
       VkImageView imageView,
       VkImageLayout imageLayout,
-      uint64_t sourceGeneration) noexcept;
+      uint64_t sourceGeneration,
+      const VulkanDescriptorNativeApi& api = {}) noexcept;
 
 private:
   VulkanRuntimeSdrOutputDescriptor(VkDevice device,
@@ -40,7 +41,8 @@ private:
                                    VkImageView imageView,
                                    VkImageLayout imageLayout,
                                    uint64_t sourceGeneration,
-                                   GraphicsExecutionContextIdentity executionContext) noexcept;
+                                   GraphicsExecutionContextIdentity executionContext,
+                                   VulkanDescriptorNativeApi api) noexcept;
 
   VkDevice m_device{};
   VkDescriptorSetLayout m_layout{};
@@ -51,5 +53,6 @@ private:
   VkImageLayout m_imageLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   uint64_t m_sourceGeneration{};
   GraphicsExecutionContextIdentity m_executionContext;
+  VulkanDescriptorNativeApi m_api;
 };
 } // namespace KODI::RENDERING::VULKAN

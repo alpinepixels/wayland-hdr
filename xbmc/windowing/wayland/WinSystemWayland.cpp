@@ -22,6 +22,7 @@
 #include "Util.h"
 #include "VideoSyncWpPresentation.h"
 #include "WaylandGraphicsDeviceFeedback.h"
+#include "WaylandRuntimeStateProtocol.h"
 #include "WinEventsWayland.h"
 #include "WindowDecorator.h"
 #include "application/Application.h"
@@ -104,17 +105,8 @@ public:
  * The protocol is strictly uni-directional from event to main thread at the moment,
  * so \ref Actor::Protocol is mainly used as an event queue.
  */
-namespace WinSystemWaylandProtocol
+namespace WinSystemWaylandMessagePayload
 {
-
-enum OutMessage
-{
-  CONFIGURE,
-  OUTPUT_HOTPLUG,
-  BUFFER_SCALE,
-  OUTPUT_AUTHORITY_INVALIDATION
-};
-
 struct MsgOutputAuthorityInvalidation
 {
   CWinSystemWayland::OutputAuthorityInvalidation event;
@@ -125,11 +117,6 @@ struct MsgConfigure
   std::uint32_t serial;
   CSizeInt surfaceSize;
   IShellSurface::StateBitset state;
-};
-
-struct MsgBufferScale
-{
-  double scale;
 };
 
 };
@@ -365,8 +352,8 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
       CLog::LogF(LOGINFO, "Received new preferred scale: {}", newScale);
       if (newScale > 0.0)
       {
-        WinSystemWaylandProtocol::MsgBufferScale msg{newScale};
-        m_protocol.SendOutMessage(WinSystemWaylandProtocol::BUFFER_SCALE, &msg, sizeof(msg));
+        CLog::Log(LOGINFO, "WAYLAND_RUNTIME_STATE BUFFER_SCALE queued scale={}", newScale);
+        WinSystemWaylandProtocol::QueueBufferScale(m_protocol, newScale);
       }
     };
   }
@@ -991,6 +978,7 @@ void CWinSystemWayland::ProcessMessages()
   MessageHandle lastConfigureMessage;
   int skippedConfigures{-1};
   double newScale{m_scale};
+  bool receivedBufferScale{};
 
   while (m_protocol.ReceiveOutMessage(&message))
   {
@@ -1036,15 +1024,14 @@ void CWinSystemWayland::ProcessMessages()
         break;
       case WinSystemWaylandProtocol::BUFFER_SCALE:
         // Never update buffer scale if not possible to set it
-        if (m_surface.can_set_buffer_scale())
-        {
-          newScale = (reinterpret_cast<WinSystemWaylandProtocol::MsgBufferScale*> (message->data))->scale;
-        }
+        receivedBufferScale = WinSystemWaylandProtocol::ReadBufferScale(
+                                  *message, m_surface.can_set_buffer_scale(), newScale) ||
+                              receivedBufferScale;
         break;
       case WinSystemWaylandProtocol::OUTPUT_AUTHORITY_INVALIDATION:
       {
         const auto event =
-            reinterpret_cast<WinSystemWaylandProtocol::MsgOutputAuthorityInvalidation*>(
+            reinterpret_cast<WinSystemWaylandMessagePayload::MsgOutputAuthorityInvalidation*>(
                 message->data)
                 ->event;
         m_outputAuthorityInvalidationHandlers.Invoke(event);
@@ -1065,7 +1052,7 @@ void CWinSystemWayland::ProcessMessages()
     // output for example
     // It is very important that the EGL native module and the rendering system use the
     // Wayland-announced size for rendering or corrupted graphics output will result.
-    auto configure = reinterpret_cast<WinSystemWaylandProtocol::MsgConfigure*> (lastConfigureMessage.Get()->data);
+    auto configure = reinterpret_cast<WinSystemWaylandMessagePayload::MsgConfigure*> (lastConfigureMessage.Get()->data);
     CLog::LogF(LOGDEBUG, "Configure serial {}: size {}x{} state {}", configure->serial,
                configure->surfaceSize.Width(), configure->surfaceSize.Height(),
                IShellSurface::StateToString(configure->state));
@@ -1086,13 +1073,27 @@ void CWinSystemWayland::ProcessMessages()
         CLog::LogF(LOGDEBUG, "Adapting Kodi windowed size {}x{}", size.Width(), size.Height());
     }
 
+    if (receivedBufferScale)
+      CLog::Log(LOGINFO,
+                "WAYLAND_RUNTIME_STATE BUFFER_SCALE consumed old_scale={} new_scale={}",
+                m_scale, newScale);
     SetResolutionInternal(size, newScale, configure->state, sizeIncludesDecoration, true, configure->serial);
   }
   // If we were also configured, scale is already taken care of. But it could
   // also be a scale change without configure, so apply that.
   else if (m_scale != newScale)
   {
+    if (receivedBufferScale)
+      CLog::Log(LOGINFO,
+                "WAYLAND_RUNTIME_STATE BUFFER_SCALE consumed old_scale={} new_scale={}",
+                m_scale, newScale);
     SetResolutionInternal(m_configuredSize, newScale, m_shellSurfaceState, true, false);
+  }
+  else if (receivedBufferScale)
+  {
+    CLog::Log(LOGINFO,
+              "WAYLAND_RUNTIME_STATE BUFFER_SCALE consumed old_scale={} new_scale={} unchanged=1",
+              m_scale, newScale);
   }
 }
 
@@ -1132,7 +1133,7 @@ void CWinSystemWayland::OnConfigure(std::uint32_t serial, CSizeInt size, IShellS
   }
   else
   {
-    WinSystemWaylandProtocol::MsgConfigure msg{serial, size, state};
+    WinSystemWaylandMessagePayload::MsgConfigure msg{serial, size, state};
     m_protocol.SendOutMessage(WinSystemWaylandProtocol::CONFIGURE, &msg, sizeof(msg));
   }
 }
@@ -1344,8 +1345,7 @@ CWinSystemWayland::Sizes CWinSystemWayland::CalculateSizes(CSizeInt size,
     result.configuredSize = m_windowDecorator->CalculateFullSurfaceSize(size, state);
   }
 
-  result.bufferSize.SetWidth(std::round(static_cast<double>(result.surfaceSize.Width()) * scale));
-  result.bufferSize.SetHeight(std::round(static_cast<double>(result.surfaceSize.Height()) * scale));
+  result.bufferSize = WinSystemWaylandProtocol::ScaleExtent(result.surfaceSize, scale);
 
   return result;
 }
@@ -1456,8 +1456,17 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
   if (publication != KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED &&
       publication != KODI::VIDEO::PresentationTargetCoordinatorResult::CANDIDATE_UNAVAILABLE)
   {
-    CLog::LogF(LOGWARNING, "Unable to publish GUI presentation target: {}",
-               static_cast<int>(publication));
+    if (publication ==
+        KODI::VIDEO::PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED)
+    {
+      CLog::Log(LOGINFO,
+                "GUI presentation target successor deferred while the retiring target is in use");
+    }
+    else
+    {
+      CLog::LogF(LOGWARNING, "Unable to publish GUI presentation target: {}",
+                 static_cast<int>(publication));
+    }
   }
 
   return changes;
@@ -1749,9 +1758,8 @@ void CWinSystemWayland::UpdateBufferScale()
   auto const maxBufferScaleIt = std::max_element(m_surfaceOutputs.cbegin(), m_surfaceOutputs.cend(), OutputScaleComparer());
   if (maxBufferScaleIt != m_surfaceOutputs.cend())
   {
-    WinSystemWaylandProtocol::MsgBufferScale msg{
-        static_cast<double>((*maxBufferScaleIt)->GetScale())};
-    m_protocol.SendOutMessage(WinSystemWaylandProtocol::BUFFER_SCALE, &msg, sizeof(msg));
+    WinSystemWaylandProtocol::QueueBufferScale(
+        m_protocol, static_cast<double>((*maxBufferScaleIt)->GetScale()));
   }
 }
 
@@ -1924,6 +1932,11 @@ void CWinSystemWayland::FinishFramePresentation()
   m_frameStartTime = std::chrono::steady_clock::now();
 }
 
+void CWinSystemWayland::ProcessRuntimeWaylandState()
+{
+  ProcessMessages();
+}
+
 float CWinSystemWayland::GetFrameLatencyAdjustment()
 {
   const auto now = std::chrono::steady_clock::now();
@@ -1970,6 +1983,19 @@ std::optional<WaylandAuthoritativeActiveOutputSnapshot>
 CWinSystemWayland::GetActiveOutputSnapshot() const
 {
   return m_colorManager ? m_colorManager->GetActiveOutputSnapshot() : std::nullopt;
+}
+
+bool CWinSystemWayland::IsImageDescriptionResourceTerminal(
+    uint64_t preparedResourceGeneration) const
+{
+  return m_colorManager &&
+         m_colorManager->IsImageDescriptionResourceTerminal(preparedResourceGeneration);
+}
+
+bool CWinSystemWayland::IsGuiCompositeResourceTerminal(
+    const KODI::VIDEO::GuiCompositeResourceIdentity& resource) const
+{
+  return m_colorManager && m_colorManager->IsGuiCompositeResourceTerminal(resource);
 }
 
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
@@ -2075,7 +2101,7 @@ CWinSystemWayland::GetOutputImageDescriptionPreparationPlatform()
 
 void CWinSystemWayland::QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event)
 {
-  const WinSystemWaylandProtocol::MsgOutputAuthorityInvalidation message{event};
+  const WinSystemWaylandMessagePayload::MsgOutputAuthorityInvalidation message{event};
   m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_AUTHORITY_INVALIDATION, &message,
                             sizeof(message));
 }

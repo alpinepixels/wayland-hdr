@@ -433,7 +433,7 @@ int main()
     if (i + 1 == MaxPolls)
       return Blocked("gui_ready", "publish_pending_exhausted");
   }
-  if (guiPool.CompleteGuiFrame(guiFrame, guiTransaction, guiLease) !=
+  if (guiPool.CompleteGuiFrame(guiFrame, guiTransaction, true, guiLease) !=
       VulkanGuiTargetPoolStatus::ACQUIRED)
   {
     wl_display_disconnect(display);

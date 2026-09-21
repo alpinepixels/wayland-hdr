@@ -8,6 +8,9 @@
 #include "guilib/GUITextureVulkan.h"
 
 #include <algorithm>
+#include <cassert>
+#include <limits>
+#include <utility>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -41,12 +44,138 @@ bool CRenderSystemVulkan::AttachRuntimeBundle(VulkanRuntimeBundle& bundle,
   return true;
 }
 
+std::optional<CRenderSystemVulkan::HostActivationTicket>
+CRenderSystemVulkan::PrepareHostActivation(VulkanRuntimeBundle& bundle,
+                                           CRenderManager* renderManager) noexcept
+{
+  if (m_preparedHostActivation || m_state.frameOpen || !bundle.IsPreparedForActivation() ||
+      (m_bundle && !m_bundle->IsQuiescent()) ||
+      m_nextHostActivationTicket == std::numeric_limits<uint64_t>::max())
+    return std::nullopt;
+
+  auto& capabilities = bundle.Capabilities();
+  VulkanGuiFrameBridge* bridge{};
+  if (bundle.HasNativeGraph())
+  {
+    auto* gui = bundle.GuiGraph();
+    if (!gui)
+      return std::nullopt;
+    bridge = &gui->Frame();
+  }
+
+  if (!bundle.PrepareActivation())
+    return std::nullopt;
+
+  try
+  {
+    PreparedHostActivation prepared;
+    prepared.ticket.value = ++m_nextHostActivationTicket;
+    prepared.bundle = &bundle;
+    prepared.guiBridge = bridge;
+    prepared.renderManager = renderManager;
+    prepared.rendererContext = bundle.RendererContext();
+    prepared.vendor = capabilities.vendor;
+    prepared.renderer = capabilities.renderer;
+    prepared.version = capabilities.version;
+    prepared.versionMajor = static_cast<int>(capabilities.versionMajor);
+    prepared.versionMinor = static_cast<int>(capabilities.versionMinor);
+    prepared.maxTextureSize = capabilities.maxTextureSize;
+    prepared.textureRegistration = CGUITextureVulkan::PrepareRegistration();
+    prepared.fontFactory = CGUIFontTTFVulkan::PrepareFactory();
+    if (bridge)
+      prepared.drawSink = [bridge](const GUITextureDrawItem& item)
+      { static_cast<void>(bridge->ConsumeDrawItem(item)); };
+
+    const auto ticket = prepared.ticket;
+    m_preparedHostActivation.emplace(std::move(prepared));
+    return ticket;
+  }
+  catch (...)
+  {
+    bundle.CancelPreparedActivation();
+    return std::nullopt;
+  }
+}
+
+void CRenderSystemVulkan::CommitHostActivation(HostActivationTicket ticket) noexcept
+{
+  assert(ticket.IsValid() && m_preparedHostActivation &&
+         m_preparedHostActivation->ticket.value == ticket.value);
+  if (!ticket.IsValid() || !m_preparedHostActivation ||
+      m_preparedHostActivation->ticket.value != ticket.value)
+    return;
+
+  auto prepared = std::move(*m_preparedHostActivation);
+  m_preparedHostActivation.reset();
+
+  CGUITextureVulkan::CommitRegistration(std::move(prepared.textureRegistration));
+  CGUIFontTTFVulkan::CommitFactory(std::move(prepared.fontFactory));
+  if (prepared.bundle)
+    prepared.bundle->CommitPreparedActivation();
+  m_bundle = prepared.bundle;
+  m_guiBridge = prepared.guiBridge;
+  if (m_guiBridge)
+    m_guiReconstructionRequested.store(true, std::memory_order_release);
+  if (m_guiBridge)
+    CGUITextureVulkan::SetDrawSink(std::move(prepared.drawSink));
+  else
+    CGUITextureVulkan::ClearDrawSink();
+
+  m_RenderVendor = std::move(prepared.vendor);
+  m_RenderRenderer = std::move(prepared.renderer);
+  m_RenderVersion = std::move(prepared.version);
+  m_RenderVersionMajor = prepared.versionMajor;
+  m_RenderVersionMinor = prepared.versionMinor;
+  m_maxTextureSize = prepared.maxTextureSize;
+  m_bRenderCreated = true;
+  m_state = {};
+  m_state.viewport = CRect(0.0f, 0.0f, static_cast<float>(m_maxTextureSize),
+                           static_cast<float>(m_maxTextureSize));
+  m_state.scissor = m_state.viewport;
+  m_state.scissorEnabled = true;
+  m_state.runtimeGeneration = m_bundle->Generation();
+  if (prepared.renderManager)
+    prepared.renderManager->SetRendererCreationContext(prepared.rendererContext);
+}
+
+void CRenderSystemVulkan::CancelHostActivation(HostActivationTicket ticket) noexcept
+{
+  if (!ticket.IsValid() || !m_preparedHostActivation ||
+      m_preparedHostActivation->ticket.value != ticket.value)
+    return;
+  if (m_preparedHostActivation->bundle)
+    m_preparedHostActivation->bundle->CancelPreparedActivation();
+  m_preparedHostActivation.reset();
+}
+
 bool CRenderSystemVulkan::AttachGuiFrameBridge(VulkanGuiFrameBridge& bridge) noexcept
 {
   if (m_guiBridge && m_guiBridge != &bridge)
     return false;
+  if (m_guiBridge == &bridge)
+    return true;
+
   m_guiBridge = &bridge;
+  m_guiReconstructionRequested.store(true, std::memory_order_release);
+  CGUITextureVulkan::SetDrawSink([bridgePtr = &bridge](const GUITextureDrawItem& item) {
+    static_cast<void>(bridgePtr->ConsumeDrawItem(item));
+  });
   return true;
+}
+
+void CRenderSystemVulkan::DetachGuiFrameBridge() noexcept
+{
+  if (!m_guiBridge)
+    return;
+
+  CGUITextureVulkan::ClearDrawSink();
+  m_guiBridge = nullptr;
+}
+
+void CRenderSystemVulkan::DetachRuntimeBundle() noexcept
+{
+  DetachGuiFrameBridge();
+  m_bundle = nullptr;
 }
 
 bool CRenderSystemVulkan::InitRenderSystem()
@@ -78,10 +207,11 @@ bool CRenderSystemVulkan::DestroyRenderSystem()
     return true;
   if (m_state.frameOpen || !m_bundle)
     return false;
-  if (m_bundle->IsActive() && !m_bundle->BeginRetire())
+  if ((m_bundle->IsActive() || m_bundle->IsQuiescent()) && !m_bundle->BeginRetire())
     return false;
   if (m_bundle->State() == VulkanRuntimeState::RETIRING && !m_bundle->FinishRetire())
     return false;
+  DetachGuiFrameBridge();
   m_bRenderCreated = false;
   m_state = {};
   return true;
@@ -94,6 +224,8 @@ bool CRenderSystemVulkan::ResetRenderSystem(int width, int height)
   m_state.viewport = CRect(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
   m_state.scissor = m_state.viewport;
   m_state.runtimeGeneration = m_bundle->Generation();
+  if (m_guiBridge)
+    m_guiReconstructionRequested.store(true, std::memory_order_release);
   return true;
 }
 
@@ -120,8 +252,14 @@ bool CRenderSystemVulkan::EndRender()
 {
   if (!m_state.frameOpen || !m_bundle)
     return false;
-  if (m_guiBridge && m_guiBridge->EndFrame() != VulkanGuiFrameStatus::SUCCESS)
-    return false;
+  if (m_guiBridge)
+  {
+    const auto status = m_guiBridge->EndFrame();
+    if (!m_guiBridge->MaterializationComplete())
+      m_guiReconstructionRequested.store(true, std::memory_order_release);
+    if (status != VulkanGuiFrameStatus::SUCCESS)
+      return false;
+  }
   if (!m_bundle->EndFrame())
     return false;
   m_state.frameOpen = false;
@@ -241,8 +379,13 @@ void CRenderSystemVulkan::Project(float& x, float& y, float& z)
 {
   if (m_state.screenWidth > 0 && m_state.screenHeight > 0)
   {
-    x = (x - m_state.camera.x) / static_cast<float>(m_state.screenWidth);
-    y = (y - m_state.camera.y) / static_cast<float>(m_state.screenHeight);
+    // CRenderSystem::Project returns screen-space coordinates. GUI traversal
+    // stores GenerateAABB() results in CGUIControl::m_renderRegion and compares
+    // them with pixel-space scissors. Keep this in physical screen pixels;
+    // Vulkan GUI geometry performs its pixel-to-NDC conversion in the shader.
+    x += static_cast<float>(m_state.screenWidth) * 0.5F - m_state.camera.x +
+         m_state.stereoFactor;
+    y += static_cast<float>(m_state.screenHeight) * 0.5F - m_state.camera.y;
   }
   z = std::clamp(z, -1.0f, 1.0f);
 }

@@ -26,16 +26,22 @@ struct FakeState
   VkSemaphoreTypeCreateInfo timelineInfo{};
   VkSubmitInfo submitInfo{};
   VkTimelineSemaphoreSubmitInfo timelineSubmitInfo{};
+  VkSemaphoreWaitInfo waitInfo{};
   VkSemaphore signalSemaphore{};
+  VkSemaphore waitedSemaphore{};
   uint64_t signalValue{};
+  uint64_t waitedValue{};
+  uint64_t waitTimeout{};
   uint64_t counter{};
   VkResult createResult{VK_SUCCESS};
   VkResult submitResult{VK_SUCCESS};
   VkResult queryResult{VK_SUCCESS};
+  VkResult waitResult{VK_SUCCESS};
   int createCalls{};
   int destroyCalls{};
   int submitCalls{};
   int queryCalls{};
+  int waitCalls{};
   bool submitSawQueue{};
 };
 
@@ -85,9 +91,22 @@ VKAPI_ATTR VkResult VKAPI_CALL FakeGetCounter(VkDevice,
   return g_state->queryResult;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL FakeWaitSemaphores(VkDevice,
+                                                   const VkSemaphoreWaitInfo* info,
+                                                   uint64_t timeout)
+{
+  ++g_state->waitCalls;
+  g_state->waitInfo = *info;
+  g_state->waitedSemaphore = info->semaphoreCount == 1 ? info->pSemaphores[0] : VK_NULL_HANDLE;
+  g_state->waitedValue = info->semaphoreCount == 1 ? info->pValues[0] : 0;
+  g_state->waitTimeout = timeout;
+  return g_state->waitResult;
+}
+
 VulkanCompletionApi Api()
 {
-  return {FakeCreateSemaphore, FakeDestroySemaphore, FakeQueueSubmit, FakeGetCounter};
+  return {FakeCreateSemaphore, FakeDestroySemaphore, FakeQueueSubmit, FakeGetCounter,
+          FakeWaitSemaphores};
 }
 
 class VulkanCompletionAuthorityTest : public testing::Test
@@ -278,6 +297,82 @@ TEST_F(VulkanCompletionAuthorityTest, PollCompleteLater)
   EXPECT_EQ(completion->Poll(token), VulkanCompletionPollStatus::COMPLETE);
 }
 
+TEST_F(VulkanCompletionAuthorityTest, WaitUsesExactSemaphoreAndTimelineValue)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  state.waitResult = VK_SUCCESS;
+
+  EXPECT_EQ(completion->Wait(token, 123456789), VulkanCompletionPollStatus::COMPLETE);
+  EXPECT_EQ(state.waitCalls, 1);
+  EXPECT_EQ(state.waitInfo.sType, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
+  EXPECT_EQ(state.waitInfo.semaphoreCount, 1U);
+  EXPECT_EQ(state.waitedSemaphore, completion->Semaphore());
+  EXPECT_EQ(state.waitedValue, token.timelineValue);
+  EXPECT_EQ(state.waitTimeout, 123456789U);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, WaitTimeoutIsPendingAndDoesNotChangeToken)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  const auto originalContext = token.executionContext;
+  const auto originalQueue = token.queue;
+  const auto originalSemaphore = token.semaphore;
+  const auto originalValue = token.timelineValue;
+  state.waitResult = VK_TIMEOUT;
+
+  EXPECT_EQ(completion->Wait(token, 42), VulkanCompletionPollStatus::PENDING);
+  EXPECT_EQ(token.executionContext, originalContext);
+  EXPECT_EQ(token.queue, originalQueue);
+  EXPECT_EQ(token.semaphore, originalSemaphore);
+  EXPECT_EQ(token.timelineValue, originalValue);
+  EXPECT_EQ(completion->LastAllocatedValue(), originalValue);
+  EXPECT_EQ(completion->Poll(token), VulkanCompletionPollStatus::PENDING);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, WaitDeviceLostIsClassified)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  state.waitResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(completion->Wait(token, 1), VulkanCompletionPollStatus::DEVICE_LOST);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, WaitRejectsInvalidTokenAndWrongExecutionDomain)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  EXPECT_EQ(completion->Wait({}, 1), VulkanCompletionPollStatus::INVALID_TOKEN);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  auto wrongSemaphore = token;
+  wrongSemaphore.semaphore = reinterpret_cast<VkSemaphore>(0x52);
+  EXPECT_EQ(completion->Wait(wrongSemaphore, 1), VulkanCompletionPollStatus::INVALID_TOKEN);
+  auto wrongQueue = token;
+  wrongQueue.queue = {4, 0};
+  EXPECT_EQ(completion->Wait(wrongQueue, 1), VulkanCompletionPollStatus::INVALID_TOKEN);
+  token.executionContext = Identity(20);
+  EXPECT_EQ(completion->Wait(token, 1), VulkanCompletionPollStatus::WRONG_EXECUTION_DOMAIN);
+  EXPECT_EQ(state.waitCalls, 0);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, WaitOtherErrorIsNotReportedAsTimeout)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  state.waitResult = VK_ERROR_INITIALIZATION_FAILED;
+  EXPECT_EQ(completion->Wait(token, 1), VulkanCompletionPollStatus::WAIT_FAILED);
+}
+
 TEST_F(VulkanCompletionAuthorityTest, WrongGenerationRejected)
 {
   auto completion = Make();
@@ -374,6 +469,7 @@ TEST_F(VulkanCompletionAuthorityTest, NoWaitOrIdleApi)
   state.counter = token.timelineValue;
   EXPECT_EQ(completion->Poll(token), VulkanCompletionPollStatus::COMPLETE);
   EXPECT_EQ(state.queryCalls, 2);
+  EXPECT_EQ(state.waitCalls, 0);
 }
 
 TEST_F(VulkanCompletionAuthorityTest, NoCommandBufferCreation)

@@ -76,6 +76,7 @@ enum class VulkanCommandPollStatus
   DEVICE_LOST,
   WRONG_EXECUTION_DOMAIN,
   QUERY_FAILED,
+  WAIT_FAILED,
 };
 
 struct VulkanCommandNativeApi
@@ -175,6 +176,10 @@ public:
   [[nodiscard]] VulkanCommandPollStatus Poll(
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity) noexcept;
+  [[nodiscard]] VulkanCommandPollStatus Wait(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity,
+      uint64_t timeoutNanoseconds) noexcept;
 
   [[nodiscard]] VkCommandPool NativePool() const noexcept { return m_pool; }
   [[nodiscard]] VulkanQueueCoordinate QueueCoordinate() const noexcept { return m_queue; }
@@ -198,6 +203,8 @@ private:
   void Reset() noexcept;
   [[nodiscard]] Slot* Find(const VulkanCommandRecording& recording) noexcept;
   [[nodiscard]] const Slot* Find(const VulkanCommandRecording& recording) const noexcept;
+  [[nodiscard]] VulkanCommandPollStatus ApplyCompletion(
+      Slot& slot, VulkanCompletionPollStatus status) noexcept;
 
   VkDevice m_device{};
   VulkanQueueAuthority* m_queueAuthority{};

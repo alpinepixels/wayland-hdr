@@ -3,7 +3,6 @@
 #include "VulkanGuiTargetPool.h"
 
 #include "guilib/Texture.h"
-
 #include <cmath>
 
 namespace KODI::RENDERING::VULKAN
@@ -24,12 +23,14 @@ VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame() noexcept
 {
   m_transaction = {};
   m_frameEnded = false;
+  m_materializationComplete = true;
   return m_frame.BeginFrame();
 }
 
 VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame(VulkanGuiTargetPool& pool) noexcept
 {
-  if (pool.AcquireForGui(m_frame) != VulkanGuiTargetPoolStatus::ACQUIRED)
+  const auto acquire = pool.AcquireForGui(m_frame);
+  if (acquire != VulkanGuiTargetPoolStatus::ACQUIRED)
     return VulkanGuiFrameStatus::TARGET_NOT_READY;
   return BeginFrame();
 }
@@ -56,28 +57,43 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ResolveStatus(VulkanGuiTextureResolve
 
 VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawItem& item) noexcept
 {
+  auto finish = [this](VulkanGuiConsumerStatus status) {
+    if (status != VulkanGuiConsumerStatus::RECORDED)
+      m_materializationComplete = false;
+    return status;
+  };
   if (m_frame.State() != VulkanGuiFrameExecutorState::RECORDING)
-    return VulkanGuiConsumerStatus::FAILED;
-  if (!item.texture || item.diffuse || item.quads.empty())
-    return item.diffuse ? VulkanGuiConsumerStatus::UNSUPPORTED : VulkanGuiConsumerStatus::RECORDED;
+    return finish(VulkanGuiConsumerStatus::FAILED);
+  // An item with no geometry is explicitly a legitimate no-op. A non-empty
+  // item without a source texture is not materialized and must invalidate this
+  // frame even though no draw command can be recorded for it.
+  if (item.quads.empty())
+    return finish(VulkanGuiConsumerStatus::RECORDED);
+  if (item.diffuse)
+    return finish(VulkanGuiConsumerStatus::UNSUPPORTED);
+  if (!item.texture)
+    return finish(VulkanGuiConsumerStatus::SOURCE_UNAVAILABLE);
   if (item.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER)
-    return VulkanGuiConsumerStatus::UNSUPPORTED;
+    return finish(VulkanGuiConsumerStatus::UNSUPPORTED);
 
   for (const auto& quad : item.quads)
   {
     for (const auto& vertex : quad.vertices)
     {
       if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) || !std::isfinite(vertex.z) ||
-          !std::isfinite(vertex.u) || !std::isfinite(vertex.v))
-        return VulkanGuiConsumerStatus::FAILED;
+        !std::isfinite(vertex.u) || !std::isfinite(vertex.v))
+        return finish(VulkanGuiConsumerStatus::FAILED);
     }
   }
 
   const auto resolved = m_association.Resolve(*item.texture);
   if (resolved.status != VulkanGuiTextureResolveStatus::READY)
-    return ResolveStatus(resolved.status);
+  {
+    const auto status = ResolveStatus(resolved.status);
+    return finish(status);
+  }
   if (!resolved.lease.IsValid())
-    return VulkanGuiConsumerStatus::FAILED;
+    return finish(VulkanGuiConsumerStatus::FAILED);
 
   VulkanGuiDrawRequest request;
   request.color = item.color;
@@ -94,9 +110,9 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
     }
     auto lease = resolved.lease.Clone();
     if (m_frame.RecordDraw(request, std::move(lease)) != VulkanGuiFrameStatus::SUCCESS)
-      return VulkanGuiConsumerStatus::FAILED;
+      return finish(VulkanGuiConsumerStatus::FAILED);
   }
-  return VulkanGuiConsumerStatus::RECORDED;
+  return finish(VulkanGuiConsumerStatus::RECORDED);
 }
 
 VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame() noexcept
@@ -128,10 +144,14 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::Poll() noexcept
     if (status == VulkanGuiOffscreenPollStatus::PENDING)
       return VulkanGuiConsumerStatus::PENDING;
     if (status == VulkanGuiOffscreenPollStatus::COMPLETE)
-      return VulkanGuiConsumerStatus::RECORDED;
-    return status == VulkanGuiOffscreenPollStatus::CONTAINED ? VulkanGuiConsumerStatus::CONTAINED
-                                                              : VulkanGuiConsumerStatus::FAILED;
+      return m_materializationComplete ? VulkanGuiConsumerStatus::RECORDED
+                                       : VulkanGuiConsumerStatus::INCOMPLETE;
+    return status == VulkanGuiOffscreenPollStatus::CONTAINED
+               ? VulkanGuiConsumerStatus::CONTAINED
+               : VulkanGuiConsumerStatus::FAILED;
   }
+  if (m_frameEnded && !m_materializationComplete)
+    return VulkanGuiConsumerStatus::INCOMPLETE;
   if (resolverStatus == VulkanGuiTextureResolverPollStatus::PENDING)
     return VulkanGuiConsumerStatus::PENDING;
   if (resolverStatus == VulkanGuiTextureResolverPollStatus::CONTAINED)
@@ -145,16 +165,26 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::Poll(
     VulkanGuiTargetPool& pool, std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept
 {
   const auto status = Poll();
-  if (status != VulkanGuiConsumerStatus::RECORDED ||
-      m_frame.State() != VulkanGuiFrameExecutorState::COMPLETED)
+  if (m_frame.State() != VulkanGuiFrameExecutorState::COMPLETED)
     return status;
-  const auto poolStatus = pool.CompleteGuiFrame(m_frame, m_transaction, lease);
-  return poolStatus == VulkanGuiTargetPoolStatus::ACQUIRED ? VulkanGuiConsumerStatus::RECORDED
-                                                            : VulkanGuiConsumerStatus::CONTAINED;
+  const auto poolStatus = pool.CompleteGuiFrame(m_frame, m_transaction,
+                                                 m_materializationComplete, lease);
+  if (poolStatus == VulkanGuiTargetPoolStatus::CONTENT_INCOMPLETE)
+    return VulkanGuiConsumerStatus::INCOMPLETE;
+  if (poolStatus != VulkanGuiTargetPoolStatus::ACQUIRED)
+    return VulkanGuiConsumerStatus::CONTAINED;
+  return status;
 }
 
 std::optional<VulkanCompletedDrawTarget> VulkanGuiConsumer::TakeCompletedTarget() noexcept
 {
+  if (!m_materializationComplete)
+  {
+    // Consume and retire the completed GPU target without exposing it as
+    // authoritative GUI content.
+    static_cast<void>(m_frame.TakeCompletedTarget());
+    return std::nullopt;
+  }
   return m_frame.TakeCompletedTarget();
 }
 } // namespace KODI::RENDERING::VULKAN

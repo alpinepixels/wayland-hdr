@@ -5,7 +5,6 @@
 
 #include <array>
 #include <memory>
-
 #include <gtest/gtest.h>
 
 using namespace KODI::RENDERING::VULKAN;
@@ -91,6 +90,20 @@ TEST(VulkanGuiLiveTextureAssociationTest, ContentMutationAdvancesGeneration)
   texture.Update(2, 2, 8, XB_FMT_RGBA8, replacement.data(), false);
   EXPECT_EQ(texture.SourceIdentity().instance, first.instance);
   EXPECT_GT(texture.SourceIdentity().generation.value, first.generation.value);
+}
+
+TEST(VulkanGuiLiveTextureIdentityTest, DirectPixelMutationKeepsInstanceAndAdvancesGeneration)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  SourceTexture texture;
+  const auto initial = texture.SourceIdentity();
+
+  texture.GetPixels()[0] = 0x7f;
+  texture.MarkPixelsModified();
+
+  const auto changed = texture.SourceIdentity();
+  EXPECT_EQ(changed.instance, initial.instance);
+  EXPECT_EQ(changed.generation.value, initial.generation.value + 1);
 }
 
 TEST(VulkanGuiLiveTextureAssociationTest, DistinctSourcesRemainDistinct)

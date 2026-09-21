@@ -1,12 +1,25 @@
 #include "VulkanWaylandSwapchain.h"
 
+#include "utils/log.h"
+
 #include <algorithm>
+#include <cstdint>
+#include <type_traits>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
+template<typename Handle>
+uint64_t HandleValue(Handle handle) noexcept
+{
+  if constexpr (std::is_pointer_v<Handle>)
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+  else
+    return static_cast<uint64_t>(handle);
+}
+
 bool ValidFormat(VkFormat format) noexcept
 {
   return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM;
@@ -122,11 +135,25 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   createInfo.presentMode = request.presentMode;
   createInfo.clipped = VK_TRUE;
 
+  CLog::Log(LOGINFO,
+            "VULKAN_SWAPCHAIN state=CREATE surface_generation={} swapchain_generation={} "
+            "extent={}x{} surface=0x{:x} old_swapchain=0x{:x} execution_generation={}",
+            request.surfaceGeneration, request.swapchainGeneration, request.extent.width,
+            request.extent.height, HandleValue(request.surface), HandleValue(request.oldSwapchain),
+            request.executionContext.contextGeneration);
+
   VkSwapchainKHR swapchain{};
   m_lastCreateResult = api.createSwapchain(request.device, &createInfo, nullptr, &swapchain);
   if (m_lastCreateResult != VK_SUCCESS ||
       swapchain == VK_NULL_HANDLE)
+  {
+    CLog::Log(LOGERROR,
+              "VULKAN_SWAPCHAIN state=CREATE_FAILED surface_generation={} "
+              "swapchain_generation={} old_swapchain=0x{:x} vk_result={}",
+              request.surfaceGeneration, request.swapchainGeneration,
+              HandleValue(request.oldSwapchain), static_cast<int>(m_lastCreateResult));
     return VulkanWaylandSwapchainStatus::CREATE_FAILED;
+  }
 
   uint32_t count{};
   if (api.getSwapchainImages(request.device, swapchain, &count, nullptr) != VK_SUCCESS || count == 0)
@@ -195,6 +222,11 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   m_executionContext = request.executionContext;
   m_api = api;
   m_images = std::move(records);
+  CLog::Log(LOGINFO,
+            "VULKAN_SWAPCHAIN state=READY surface_generation={} swapchain_generation={} "
+            "swapchain=0x{:x} old_swapchain=0x{:x} image_count={}",
+            m_surfaceGeneration, m_swapchainGeneration, HandleValue(m_swapchain),
+            HandleValue(request.oldSwapchain), m_images.size());
   return VulkanWaylandSwapchainStatus::SUCCESS;
 }
 

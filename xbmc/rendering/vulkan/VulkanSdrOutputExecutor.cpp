@@ -74,7 +74,8 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
     return VulkanSdrOutputExecutorStatus::INVALID_INPUT;
 
   m_request = std::move(request);
-  if (m_outputPool->Acquire(m_outputLease) != VulkanOutputTargetPoolStatus::ACQUIRED)
+  const auto outputAcquire = m_outputPool->Acquire(m_outputLease);
+  if (outputAcquire != VulkanOutputTargetPoolStatus::ACQUIRED)
   {
     ReleasePreIssue();
     return VulkanSdrOutputExecutorStatus::OUTPUT_NOT_AVAILABLE;
@@ -129,7 +130,10 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
   m_api.draw(m_recording.commandBuffer, 3, 1, 0, 0);
   m_api.endRendering(m_recording.commandBuffer);
 
-  if (!m_outputPool->RecordLayoutBarrier(m_outputLease, m_recording.commandBuffer,
+  if (!m_sourcePool->RecordLayoutBarrier(m_request.sourceLease, m_recording.commandBuffer,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
+      !m_outputPool->RecordLayoutBarrier(m_outputLease, m_recording.commandBuffer,
                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
       m_commandPool->End(m_recording, m_executionContext) != VulkanCommandEndStatus::SUCCESS)
@@ -164,7 +168,7 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Reconcile() noexcept
       m_outputPool->Poll(m_outputLease.Handle()) != VulkanOutputTargetPoolStatus::COMPLETE ||
       !m_sourcePool->CommitLayout(m_request.sourceLease,
                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
       !m_outputPool->CommitLayout(m_outputLease, m_outputLease.View().layout,
                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
   {

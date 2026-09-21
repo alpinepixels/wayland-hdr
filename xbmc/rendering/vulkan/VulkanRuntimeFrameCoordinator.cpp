@@ -9,9 +9,16 @@ bool SameContext(const GraphicsExecutionContextIdentity& a,
 {
   return a.IsValid() && a == b;
 }
+
 } // namespace
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Advance(
+    const VulkanRuntimeFrameInput& input) noexcept
+{
+  return ProgressAccepted(input);
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressAccepted(
     const VulkanRuntimeFrameInput& input) noexcept
 {
   if (m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING)
@@ -62,25 +69,33 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
       guiView.Identity().executionContext != context)
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
 
+  // VulkanGuiCompletedTargetView is borrowed from guiLease. Snapshot every
+  // fact needed by the composition request before transferring the lease.
+  const VkImageView guiImageView = guiView.ImageView();
+  const VkImageLayout guiLayout = guiView.Layout();
+  const auto guiSignalEnvelope = guiView.SignalEnvelope();
+
   m_input = input;
   m_compositionDescriptor = m_composition->CreateDescriptorSet(
       {compositionMode == VulkanCompositionMode::VIDEO_GUI ? current->consumerImageView
                                                            : VK_NULL_HANDLE,
-       guiView.ImageView(),
+       guiImageView,
        compositionMode == VulkanCompositionMode::VIDEO_GUI ? current->consumerLayout
                                                            : VK_IMAGE_LAYOUT_UNDEFINED,
-       guiView.Layout(), compositionMode});
+       guiLayout, compositionMode});
   if (!m_compositionDescriptor)
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
 
   VulkanCompositionFrameInput compositionInput{
       input.source, std::move(*guiLease), m_compositionDescriptor->Binding(), input.videoPlacement,
       VulkanCompositionWorkingMode::SDR_LINEAR_BT709, input.guiColor, input.guiReferenceWhiteIsSdr,
-      input.guiPremultipliedAlpha, guiView.SignalEnvelope(), compositionMode};
-  if (m_composition->Executor().Execute(std::move(compositionInput)) !=
-      VulkanCompositionFrameStatus::SUCCESS)
-    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
-  m_state = VulkanRuntimeFrameCoordinatorStatus::PENDING;
+      input.guiPremultipliedAlpha, guiSignalEnvelope, compositionMode};
+  const auto compositionResult = m_composition->Executor().Execute(std::move(compositionInput));
+  m_state = compositionResult == VulkanCompositionFrameStatus::SUCCESS
+                ? VulkanRuntimeFrameCoordinatorStatus::PENDING
+                : VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  if (compositionResult != VulkanCompositionFrameStatus::SUCCESS)
+    return m_state;
   return m_state;
 }
 
@@ -88,20 +103,25 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Reconcile() n
 {
   if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING)
     return m_state;
-  return m_compositionTarget ? ReconcileOutput() : ReconcileComposition();
+  if (m_compositionTarget && m_outputDescriptor)
+    return ReconcileOutput();
+  return ReconcileComposition();
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComposition() noexcept
 {
-  const auto status = m_composition->Executor().Reconcile();
-  if (status == VulkanCompositionFrameStatus::PENDING)
-    return m_state;
-  if (status != VulkanCompositionFrameStatus::COMPLETE)
+  if (!m_compositionTarget)
   {
-    ResetTransient();
-    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+    const auto status = m_composition->Executor().Reconcile();
+    if (status == VulkanCompositionFrameStatus::PENDING)
+      return m_state;
+    if (status != VulkanCompositionFrameStatus::COMPLETE)
+    {
+      ResetTransient();
+      return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+    }
+    m_compositionTarget = m_composition->Executor().TakeCompleted();
   }
-  m_compositionTarget = m_composition->Executor().TakeCompleted();
   if (!m_compositionTarget || !m_compositionTarget->IsValid())
   {
     ResetTransient();
@@ -110,6 +130,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComp
   if (!m_output)
   {
     m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE;
+    return m_state;
+  }
+  if (!m_output->Targets().HasFreeTarget())
+  {
     return m_state;
   }
   const auto view = m_compositionTarget->view;
@@ -127,8 +151,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComp
                                  m_input.outputTransformGeneration,
                                  m_input.realizationGeneration,
                                  m_outputDescriptor->Set()};
-  if (m_output->Executor().Execute(std::move(request)) !=
-      VulkanSdrOutputExecutorStatus::SUCCESS)
+  const auto outputResult = m_output->Executor().Execute(std::move(request));
+  if (outputResult != VulkanSdrOutputExecutorStatus::SUCCESS)
   {
     ResetTransient();
     return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
@@ -154,6 +178,11 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
     ResetTransient();
     return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
   }
+  if (!m_composition->Executor().RearmForNextFrame())
+  {
+    ResetTransient();
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+  }
   ResetTransient();
   return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
 }
@@ -174,6 +203,8 @@ VulkanRuntimeFrameCoordinator::TakeCompletedComposition() noexcept
   auto result = std::move(m_compositionTarget);
   m_compositionTarget.reset();
   m_compositionDescriptor.reset();
+  if (!m_composition->Executor().RearmForNextFrame())
+    return std::nullopt;
   m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
   return result;
 }

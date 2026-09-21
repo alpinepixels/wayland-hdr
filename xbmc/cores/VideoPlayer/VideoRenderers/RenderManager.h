@@ -410,6 +410,60 @@ public:
   KODI::VIDEO::OutputPreparationPublicationResult PublishGuiCompositePreparation(
       const KODI::VIDEO::GuiCompositePreparationPublication& publication,
       uint64_t expectedCollectorQualificationGeneration);
+  [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus RegisterVulkanRuntimeOutputOwnersCandidate(
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);
+  [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus CancelVulkanRuntimeOutputOwnersCandidate(
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);
+  [[nodiscard]] std::vector<KODI::VIDEO::OutputOwnerResourceBinding>
+  GetVulkanOutputOwnerBindings(KODI::VIDEO::OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] KODI::VIDEO::OutputOwnerRetirementResult
+  CompleteVulkanOutputOwnerResourceRetirement(
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      KODI::VIDEO::OutputResourceKind kind,
+      KODI::VIDEO::OutputResourceToken token,
+      KODI::VIDEO::OutputResourceCompletion completion);
+  [[nodiscard]] bool BeginVulkanOutputActivationDeferral(
+      KODI::VIDEO::OutputTransitionCorrelation correlation);
+  [[nodiscard]] bool EndVulkanOutputActivationDeferral(
+      KODI::VIDEO::OutputTransitionCorrelation correlation);
+  [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus PrepareVulkanOutputActivation(
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      std::optional<KODI::VIDEO::OutputResourceToken> surfaceToken,
+      std::optional<uint64_t> activationAttemptGeneration,
+      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation);
+  [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult BeginVulkanDestructiveActivation(
+      KODI::VIDEO::OutputTransitionCorrelation correlation);
+  [[nodiscard]] bool AbortVulkanDestructiveActivationBeforeDisposition(
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      uint64_t activationAttemptGeneration) noexcept;
+  [[nodiscard]] bool RequiresVulkanDestructiveActivation(
+      KODI::VIDEO::OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] std::optional<uint64_t> VulkanDestructiveActivationAttempt(
+      KODI::VIDEO::OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] bool VulkanPreviousSurfaceDestroyed(
+      KODI::VIDEO::OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult RecordVulkanPreviousSurfaceDisposition(
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      uint64_t activationAttemptGeneration,
+      KODI::VIDEO::PreviousSurfaceDisposition disposition);
+  [[nodiscard]] std::optional<KODI::VIDEO::OutputResourceToken>
+  PreparedVulkanSurfaceOwnerToken(KODI::VIDEO::OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] bool IsVulkanOutputActivationCurrent(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) const;
+  [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult CommitVulkanOutputActivation(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
+      void* commitContext) noexcept;
+  void CancelVulkanOutputActivation(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
+  void CancelVulkanOutputActivation(
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
+  void CancelVulkanOutputActivationReservation(
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
   void SetOutputImageDescriptionPreparationPlatform(
       std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform> platform);
   // Read-only Phase-9 preparation health view. The platform remains owner of

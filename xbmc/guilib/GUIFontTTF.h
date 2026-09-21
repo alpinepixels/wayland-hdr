@@ -11,6 +11,7 @@
 #include "GUIFont.h"
 #include "utils/ColorUtils.h"
 #include "utils/Geometry.h"
+#include "utils/TransformMatrix.h"
 
 #include <memory>
 #include <functional>
@@ -33,6 +34,29 @@ using namespace DirectX::PackedVector;
 class CGraphicContext;
 class CTexture;
 class CRenderSystemBase;
+
+// Value snapshot of the GraphicContext state needed to realize a deferred
+// font mesh in final GUI coordinates. It must be captured when the text draw
+// is queued, not read later when a batched font End() is flushed.
+struct GUIFontTTFTransformSnapshot
+{
+  GUIFontTTFTransformSnapshot(const TransformMatrix& matrix,
+                              float scaleX,
+                              float scaleY,
+                              float drawDepth,
+                              const CRect& drawScissor)
+    : guiMatrix(matrix), guiScaleX(scaleX), guiScaleY(scaleY), depth(drawDepth), scissor(drawScissor)
+  {
+  }
+
+  const TransformMatrix guiMatrix;
+  const float guiScaleX;
+  const float guiScaleY;
+  const float depth;
+  const CRect scissor;
+};
+
+[[nodiscard]] GUIFontTTFTransformSnapshot CaptureGUIFontTTFTransform(CGraphicContext& context);
 
 struct FT_FaceRec_;
 struct FT_LibraryRec_;
@@ -89,7 +113,7 @@ public:
   virtual ~CGUIFontTTF();
 
   static CGUIFontTTF* CreateGUIFontTTF(const std::string& fontIdent);
-  static void RegisterFactory(Factory factory);
+  static void RegisterFactory(Factory factory) noexcept;
   static void ClearFactory();
   static CGUIFontTTF* CreateFromRegisteredFactory(const std::string& fontIdent);
 
@@ -251,11 +275,13 @@ protected:
     float m_offsetY;
     const CVertexBuffer* m_vertexBuffer;
     CRect m_clip;
+    GUIFontTTFTransformSnapshot m_transform;
     CTranslatedVertices(float translateX,
                         float translateY,
                         float translateZ,
                         const CVertexBuffer* vertexBuffer,
                         const CRect& clip,
+                        const GUIFontTTFTransformSnapshot& transform,
                         float offsetX = 0.0f,
                         float offsetY = 0.0f)
       : m_translateX(translateX),
@@ -264,7 +290,8 @@ protected:
         m_offsetX(offsetX),
         m_offsetY(offsetY),
         m_vertexBuffer(vertexBuffer),
-        m_clip(clip)
+        m_clip(clip),
+        m_transform(transform)
     {
     }
   };

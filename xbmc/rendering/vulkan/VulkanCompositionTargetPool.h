@@ -45,12 +45,16 @@ struct VulkanCompositionTargetView
   VulkanCompositionTargetIdentity identity;
   VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
 
-  [[nodiscard]] bool IsValid() const noexcept
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
     return image != VK_NULL_HANDLE && imageView != VK_NULL_HANDLE &&
            format == VulkanGuiWorkingTargetContract::FORMAT && extent.width != 0 &&
-           extent.height != 0 && layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
-           identity.IsValid();
+           extent.height != 0 && identity.IsValid();
+  }
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return IsStructurallyValid() && layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   }
 };
 
@@ -64,6 +68,7 @@ struct VulkanCompositionTargetPreparation
   uint64_t poolGeneration{};
   VulkanCompositionTargetIdentity target;
   VulkanCompositionTargetView view;
+  VkImageLayout producedLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   GraphicsExecutionContextIdentity executionContext;
 
   [[nodiscard]] bool IsValid() const noexcept
@@ -71,8 +76,11 @@ struct VulkanCompositionTargetPreparation
     return extent.width != 0 && extent.height != 0 &&
            format == VulkanGuiWorkingTargetContract::FORMAT && poolGeneration != 0 &&
            executionContext.IsValid() && executionContext == target.executionContext &&
-           view.IsValid() && view.extent.width == extent.width &&
-           view.extent.height == extent.height && view.format == format;
+           view.IsStructurallyValid() && view.identity == target && view.extent.width == extent.width &&
+           view.extent.height == extent.height && view.format == format && view.mode == mode &&
+           (view.layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+            view.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) &&
+           producedLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   }
 };
 
@@ -116,6 +124,9 @@ public:
       const VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseUnconsumed() noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseCompleted() noexcept;
+  [[nodiscard]] bool RecordAcquiredLayoutBarrier(VkCommandBuffer commandBuffer,
+                                                 VkImageLayout oldLayout,
+                                                 VkImageLayout newLayout) noexcept;
 
 private:
   friend class VulkanCompositionTargetPool;
@@ -150,8 +161,13 @@ public:
   [[nodiscard]] VulkanCompositionTargetPoolStatus MarkPending(
       VulkanCompositionTargetLease& lease, const VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus Poll() noexcept;
+  [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseCompleted(
       VulkanCompositionTargetLease& lease) noexcept;
+  [[nodiscard]] bool RecordAcquiredLayoutBarrier(VulkanCompositionTargetLease& lease,
+                                                 VkCommandBuffer commandBuffer,
+                                                 VkImageLayout oldLayout,
+                                                 VkImageLayout newLayout) noexcept;
   [[nodiscard]] bool RecordLayoutBarrier(const VulkanCompositionTargetLease& lease,
                                          VkCommandBuffer commandBuffer,
                                          VkImageLayout oldLayout,
@@ -184,6 +200,9 @@ private:
     VulkanCompositionTargetIdentity identity;
     VulkanCompositionTargetView view;
     VulkanCompletionToken token;
+    bool hasRecordedLayoutTransition{};
+    VkImageLayout recordedOldLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageLayout recordedNewLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   };
 
   [[nodiscard]] Slot* Find(const VulkanCompositionTargetIdentity&) noexcept;

@@ -231,6 +231,7 @@ void CGUIBaseContainer::Process(unsigned int currentTime, CDirtyRegionList &dirt
   m_lastRenderTime = currentTime;
 
   CGUIControl::Process(currentTime, dirtyregions);
+
 }
 
 void CGUIBaseContainer::ProcessItem(float posX,

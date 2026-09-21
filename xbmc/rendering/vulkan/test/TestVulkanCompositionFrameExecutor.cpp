@@ -20,6 +20,7 @@ using namespace KODI::RENDERING::VULKAN::TEST;
 namespace
 {
 const VkPhysicalDevice Physical = reinterpret_cast<VkPhysicalDevice>(0x11);
+VkImageMemoryBarrier g_outputBarrier{};
 
 void GuiBegin(VkCommandBuffer, const VkRenderingInfo*) {}
 void GuiEnd(VkCommandBuffer) {}
@@ -32,6 +33,22 @@ void GuiDescriptors(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint
                     const VkDescriptorSet*, uint32_t, const uint32_t*) {}
 void GuiPush(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*) {}
 void GuiDrawIndexed(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {}
+
+void VKAPI_CALL CompositionOutputBarrier(VkCommandBuffer,
+                                         VkPipelineStageFlags,
+                                         VkPipelineStageFlags,
+                                         VkDependencyFlags,
+                                         uint32_t,
+                                         const VkMemoryBarrier*,
+                                         uint32_t,
+                                         const VkBufferMemoryBarrier*,
+                                         uint32_t imageBarrierCount,
+                                         const VkImageMemoryBarrier* imageBarriers)
+{
+  g_state->events.emplace_back("OutputLayoutBarrier");
+  if (imageBarrierCount == 1 && imageBarriers)
+    g_outputBarrier = imageBarriers[0];
+}
 
 VulkanGuiOffscreenDrawNativeApi GuiApi()
 {
@@ -79,12 +96,16 @@ VulkanCompositionNativeApi CompositionApi()
           CompositionDescriptors, CompositionPush, CompositionDraw};
 }
 
-void ExpectCompositionScope(const DrawFixtureState& state)
+void ExpectCompositionScope(const DrawFixtureState& state, bool firstUseBarrier)
 {
-  const std::vector<std::string> expected{"CommandPool::Begin", "BeginRendering", "BindPipeline",
-                                         "SetViewport", "SetScissor", "BindDescriptorSets",
-                                         "PushConstants", "Draw", "EndRendering", "CommandPool::End",
-                                         "CommandPool::Submit"};
+  std::vector<std::string> expected{"CommandPool::Begin"};
+  if (firstUseBarrier)
+    expected.emplace_back("OutputLayoutBarrier");
+  const std::vector<std::string> tail{"BeginRendering", "BindPipeline", "SetViewport",
+                                      "SetScissor", "BindDescriptorSets", "PushConstants",
+                                      "Draw", "EndRendering", "CommandPool::End",
+                                      "CommandPool::Submit"};
+  expected.insert(expected.end(), tail.begin(), tail.end());
   ASSERT_GE(state.events.size(), expected.size());
   EXPECT_TRUE(std::equal(expected.rbegin(), expected.rend(), state.events.rbegin()));
   EXPECT_EQ(state.attachment.imageView, View);
@@ -329,13 +350,12 @@ protected:
                                          VulkanGuiWorkingTargetContract::USAGE});
     if (!image.image)
       return false;
+    auto offscreenApi = OffscreenApi();
+    offscreenApi.cmdPipelineBarrier = CompositionOutputBarrier;
     auto target = std::make_unique<VulkanOffscreenTarget>(std::move(image.image), *commands, *completion,
-                                                          Context(), OffscreenApi());
-    VulkanOffscreenTransaction transaction;
-    state.counter = completion->LastAllocatedValue();
-    if (target->BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transaction) !=
-            VulkanOffscreenTransitionStatus::SUCCESS ||
-        (state.counter = UINT64_MAX, target->Poll(transaction)) != VulkanOffscreenPollStatus::COMPLETE)
+                                                          Context(), offscreenApi);
+    if (target->State() != VulkanOffscreenTargetState::READY || !target->Image() ||
+        target->Image()->Layout() != VK_IMAGE_LAYOUT_UNDEFINED)
       return false;
     std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
     targets.emplace_back(std::move(target));
@@ -356,7 +376,8 @@ protected:
            guiFrame->EndFrame(transaction) == VulkanGuiFrameStatus::SUCCESS &&
            guiPool->MarkGuiPending(transaction) == VulkanGuiTargetPoolStatus::ACQUIRED &&
            (state.counter = UINT64_MAX, guiFrame->Poll(transaction)) == VulkanGuiOffscreenPollStatus::COMPLETE &&
-           guiPool->CompleteGuiFrame(*guiFrame, transaction, lease) == VulkanGuiTargetPoolStatus::ACQUIRED;
+           guiPool->CompleteGuiFrame(*guiFrame, transaction, true, lease) ==
+               VulkanGuiTargetPoolStatus::ACQUIRED;
   }
 };
 }
@@ -435,16 +456,26 @@ TEST_F(VulkanCompositionFrameExecutorFixture, SdrTransactionPendingThenCompletes
 
   state.counter = 0;
   ASSERT_EQ(executor.Execute(std::move(input)), VulkanCompositionFrameStatus::SUCCESS);
-  ExpectCompositionScope(state);
+  ExpectCompositionScope(state, true);
+  EXPECT_EQ(g_outputBarrier.oldLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(g_outputBarrier.newLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
   EXPECT_EQ(executor.CompositionRecordCount(), 1U);
   EXPECT_EQ(executor.SubmissionCount(), 1U);
   EXPECT_EQ(executor.MarkerAttachmentCount(), 3U);
   EXPECT_EQ(executor.Reconcile(), VulkanCompositionFrameStatus::PENDING);
   EXPECT_FALSE(executor.TakeCompleted().has_value());
   EXPECT_EQ(outputPool->State(0), VulkanCompositionTargetSlotState::PENDING);
+  auto preparation = outputPool->ObservePreparation();
+  ASSERT_TRUE(preparation);
+  EXPECT_EQ(preparation->view.layout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(preparation->producedLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  EXPECT_FALSE(preparation->view.IsValid());
 
   state.counter = completion->LastAllocatedValue();
   ASSERT_EQ(executor.Reconcile(), VulkanCompositionFrameStatus::COMPLETE);
+  preparation = outputPool->ObservePreparation();
+  ASSERT_TRUE(preparation);
+  EXPECT_EQ(preparation->view.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
   auto completed = executor.TakeCompleted();
   ASSERT_TRUE(completed);
   EXPECT_EQ(completed->view.format, VulkanGuiWorkingTargetContract::FORMAT);
@@ -492,7 +523,9 @@ TEST_F(VulkanCompositionFrameExecutorFixture, HdrTransactionUsesTheRealExecutorP
 
   state.counter = 0;
   ASSERT_EQ(executor.Execute(std::move(input)), VulkanCompositionFrameStatus::SUCCESS);
-  ExpectCompositionScope(state);
+  ExpectCompositionScope(state, true);
+  EXPECT_EQ(g_outputBarrier.oldLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(g_outputBarrier.newLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
   EXPECT_EQ(executor.CompositionRecordCount(), 1U);
   EXPECT_EQ(executor.SubmissionCount(), 1U);
   EXPECT_EQ(executor.MarkerAttachmentCount(), 3U);
@@ -509,7 +542,11 @@ TEST_F(VulkanCompositionFrameExecutorFixture, HdrTransactionUsesTheRealExecutorP
 
 TEST_F(VulkanCompositionFrameExecutorFixture, RepeatedStaticInputsUseIndependentMarkers)
 {
+  VulkanCompositionFrameExecutor executor(videoPublication, *guiPool, *outputPool, *commands,
+                                          *completion, *pipeline, Context(), CompositionApi());
   auto run = [&]() {
+    const auto submissionsBefore = executor.SubmissionCount();
+    const auto markersBefore = executor.MarkerAttachmentCount();
     std::optional<VulkanGuiCompletedTargetLease> guiLease;
     EXPECT_TRUE(ProduceGuiLease(guiLease));
     const auto video = videoPublication.Current();
@@ -519,8 +556,6 @@ TEST_F(VulkanCompositionFrameExecutorFixture, RepeatedStaticInputsUseIndependent
     const auto guiImageView = guiView.ImageView();
     const auto guiLayout = guiView.Layout();
 
-    VulkanCompositionFrameExecutor executor(videoPublication, *guiPool, *outputPool, *commands,
-                                            *completion, *pipeline, Context(), CompositionApi());
     VulkanCompositionFrameInput input;
     input.source = source;
     input.guiLease = std::move(*guiLease);
@@ -538,26 +573,118 @@ TEST_F(VulkanCompositionFrameExecutorFixture, RepeatedStaticInputsUseIndependent
     EXPECT_EQ(executor.Reconcile(), VulkanCompositionFrameStatus::PENDING);
     state.counter = completion->LastAllocatedValue();
     EXPECT_EQ(executor.Reconcile(), VulkanCompositionFrameStatus::COMPLETE);
+    EXPECT_FALSE(executor.RearmForNextFrame());
     auto completed = executor.TakeCompleted();
     EXPECT_TRUE(completed.has_value());
-    EXPECT_EQ(executor.SubmissionCount(), 1U);
-    EXPECT_EQ(executor.MarkerAttachmentCount(), 3U);
+    EXPECT_EQ(executor.SubmissionCount(), submissionsBefore + 1);
+    EXPECT_EQ(executor.MarkerAttachmentCount(), markersBefore + 3);
     return completed;
   };
 
   auto first = run();
   ASSERT_TRUE(first);
+  EXPECT_EQ(std::count(state.events.begin(), state.events.end(), "OutputLayoutBarrier"), 1);
   const auto firstImage = first->view.image;
   const auto firstGeneration = first->view.identity.targetGeneration;
   ASSERT_EQ(first->lease.ReleaseCompleted(), VulkanCompositionTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(executor.RearmForNextFrame());
 
   auto second = run();
   ASSERT_TRUE(second);
+  EXPECT_EQ(std::count(state.events.begin(), state.events.end(), "OutputLayoutBarrier"), 1);
   EXPECT_EQ(second->view.image, firstImage);
   EXPECT_EQ(second->view.identity.targetGeneration, firstGeneration);
   EXPECT_NE(second->view.identity.slotGeneration, 0U);
   EXPECT_EQ(second->view.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
   EXPECT_EQ(second->mode, VulkanCompositionWorkingMode::SDR_LINEAR_BT709);
+}
+
+TEST_F(VulkanCompositionFrameExecutorFixture,
+       FirstUseBarrierIsDiscardedOnPreSubmitAbortAndRetried)
+{
+  std::optional<VulkanGuiCompletedTargetLease> guiLease;
+  ASSERT_TRUE(ProduceGuiLease(guiLease));
+  const auto video = videoPublication.Current();
+  ASSERT_TRUE(video);
+  const auto guiView = guiLease->View();
+  ASSERT_TRUE(guiView.IsValid());
+  const auto initialFreeSlots = commands->FreeSlots();
+  const VkImageView firstGuiImageView = guiView.ImageView();
+  const VkImageLayout firstGuiLayout = guiView.Layout();
+
+  VulkanCompositionFrameInput input;
+  input.source = source;
+  input.guiLease = std::move(*guiLease);
+  input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd6), video->consumerImageView,
+                       firstGuiImageView, video->consumerLayout, firstGuiLayout, Context()};
+  input.videoPlacement = {0, 0, 4, 4};
+  input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+                    KODI::VIDEO::GuiColorTransfer::LINEAR,
+                    KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  input.guiReferenceWhiteIsSdr = true;
+  input.guiPremultipliedAlpha = true;
+
+  auto invalidApi = CompositionApi();
+  invalidApi.bindPipeline = nullptr;
+  VulkanCompositionFrameExecutor failedExecutor(videoPublication, *guiPool, *outputPool,
+                                                 *commands, *completion, *pipeline, Context(),
+                                                 invalidApi);
+  ASSERT_TRUE(input.source.IsPresentationAdmissible());
+  ASSERT_TRUE(input.guiLease.IsValid());
+  ASSERT_NE(input.descriptors.descriptorSet, VK_NULL_HANDLE);
+  ASSERT_NE(input.descriptors.videoImageView, VK_NULL_HANDLE);
+  ASSERT_NE(input.descriptors.guiImageView, VK_NULL_HANDLE);
+  ASSERT_TRUE(input.descriptors.executionContext.IsValid());
+  ASSERT_EQ(input.descriptors.mode, input.compositionMode);
+  ASSERT_TRUE(input.guiReferenceWhiteIsSdr);
+  ASSERT_TRUE(input.guiPremultipliedAlpha);
+  state.counter = 0;
+  EXPECT_EQ(failedExecutor.Execute(std::move(input)),
+            VulkanCompositionFrameStatus::COMPOSITION_RECORD_FAILED);
+  EXPECT_EQ(failedExecutor.SubmissionCount(), 0U);
+  EXPECT_EQ(commands->FreeSlots(), initialFreeSlots);
+  EXPECT_EQ(outputPool->State(0), VulkanCompositionTargetSlotState::FREE);
+  auto preparation = outputPool->ObservePreparation();
+  ASSERT_TRUE(preparation);
+  EXPECT_EQ(preparation->view.layout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(std::count(state.events.begin(), state.events.end(), "OutputLayoutBarrier"), 1);
+
+  ASSERT_TRUE(ProduceGuiLease(guiLease));
+  const auto retryVideo = videoPublication.Current();
+  ASSERT_TRUE(retryVideo);
+  const auto retryGuiView = guiLease->View();
+  const VkImageView retryGuiImageView = retryGuiView.ImageView();
+  const VkImageLayout retryGuiLayout = retryGuiView.Layout();
+  VulkanCompositionFrameInput retry;
+  retry.source = source;
+  retry.guiLease = std::move(*guiLease);
+  retry.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd7), retryVideo->consumerImageView,
+                       retryGuiImageView, retryVideo->consumerLayout, retryGuiLayout, Context()};
+  retry.videoPlacement = {0, 0, 4, 4};
+  retry.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+                    KODI::VIDEO::GuiColorTransfer::LINEAR,
+                    KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  retry.guiReferenceWhiteIsSdr = true;
+  retry.guiPremultipliedAlpha = true;
+
+  VulkanCompositionFrameExecutor retryExecutor(videoPublication, *guiPool, *outputPool,
+                                                *commands, *completion, *pipeline, Context(),
+                                                CompositionApi());
+  state.counter = 0;
+  ASSERT_EQ(retryExecutor.Execute(std::move(retry)), VulkanCompositionFrameStatus::SUCCESS);
+  EXPECT_EQ(std::count(state.events.begin(), state.events.end(), "OutputLayoutBarrier"), 2);
+  preparation = outputPool->ObservePreparation();
+  ASSERT_TRUE(preparation);
+  EXPECT_EQ(preparation->view.layout, VK_IMAGE_LAYOUT_UNDEFINED);
+  ASSERT_EQ(retryExecutor.Reconcile(), VulkanCompositionFrameStatus::PENDING);
+  state.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(retryExecutor.Reconcile(), VulkanCompositionFrameStatus::COMPLETE);
+  preparation = outputPool->ObservePreparation();
+  ASSERT_TRUE(preparation);
+  EXPECT_EQ(preparation->view.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  auto completed = retryExecutor.TakeCompleted();
+  ASSERT_TRUE(completed);
+  EXPECT_TRUE(completed->IsValid());
 }
 
 TEST_F(VulkanCompositionFrameExecutorFixture, OutputAcquisitionFailureReleasesPreIssueReads)

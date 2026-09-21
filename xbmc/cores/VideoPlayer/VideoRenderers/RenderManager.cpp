@@ -1599,6 +1599,251 @@ KODI::VIDEO::OutputPreparationPublicationResult CRenderManager::PublishGuiCompos
   return result;
 }
 
+KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::RegisterVulkanRuntimeOutputOwnersCandidate(
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity)
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  return m_outputShadowObserver.RegisterRuntimeOutputOwnersCandidate(correlation, ownerIdentity);
+}
+
+KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::CancelVulkanRuntimeOutputOwnersCandidate(
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity)
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  return m_outputShadowObserver.CancelRuntimeOutputOwnersCandidate(correlation, ownerIdentity);
+}
+
+std::vector<KODI::VIDEO::OutputOwnerResourceBinding> CRenderManager::GetVulkanOutputOwnerBindings(
+    KODI::VIDEO::OutputTransitionCorrelation correlation) const
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  return m_outputShadowObserver.OwnerBindingsFor(correlation);
+}
+
+KODI::VIDEO::OutputOwnerRetirementResult
+CRenderManager::CompleteVulkanOutputOwnerResourceRetirement(
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    KODI::VIDEO::OutputResourceKind kind,
+    KODI::VIDEO::OutputResourceToken token,
+    KODI::VIDEO::OutputResourceCompletion completion)
+{
+  using namespace KODI::VIDEO;
+  if (!correlation.IsValid() || !token.IsValid())
+    return {OutputOwnerRetirementStatus::STALE,
+            {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION}};
+  std::lock_guard lock(m_outputShadowMutex);
+  const auto bindings = m_outputShadowObserver.OwnerBindingsFor(correlation);
+  const auto exact = std::count_if(bindings.begin(), bindings.end(), [kind, token](const auto& binding)
+  {
+    return binding.kind == kind && binding.requirement.HasToken() &&
+           binding.requirement.token == token;
+  });
+  if (exact != 1)
+    return {OutputOwnerRetirementStatus::STALE,
+            {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION,
+             correlation.transitionGeneration}};
+  return m_outputShadowObserver.CompleteOwnerResourceRetirement(
+      correlation.transitionGeneration, kind, token, completion);
+}
+
+bool CRenderManager::BeginVulkanOutputActivationDeferral(
+    KODI::VIDEO::OutputTransitionCorrelation correlation)
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  const auto& pending = m_outputShadowObserver.Coordinator().GetPending();
+  if (!correlation.IsValid() || !pending ||
+      m_outputShadowObserver.Coordinator().Correlate(pending->transitionGeneration) != correlation ||
+      (pending->state != KODI::VIDEO::PendingOutputState::READY &&
+       pending->state != KODI::VIDEO::PendingOutputState::PREVIOUS_SURFACE_DESTROYED))
+    return false;
+  return m_outputAuthorizationMailbox.BeginActivationDeferral(correlation);
+}
+
+KODI::VIDEO::OutputCoordinatorResult CRenderManager::BeginVulkanDestructiveActivation(
+    KODI::VIDEO::OutputTransitionCorrelation correlation)
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  if (m_outputAuthorizationMailbox.ActivationDeferral() != correlation)
+    return {KODI::VIDEO::OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            correlation.transitionGeneration};
+  return m_outputShadowObserver.BeginCoordinatorDestructiveActivation(correlation);
+}
+
+bool CRenderManager::AbortVulkanDestructiveActivationBeforeDisposition(
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    uint64_t activationAttemptGeneration) noexcept
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  if (m_outputAuthorizationMailbox.ActivationDeferral() != correlation)
+    return false;
+  return m_outputShadowObserver.AbortCoordinatorDestructiveActivationBeforeDisposition(
+      correlation, activationAttemptGeneration);
+}
+
+bool CRenderManager::RequiresVulkanDestructiveActivation(
+    KODI::VIDEO::OutputTransitionCorrelation correlation) const
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  return m_outputAuthorizationMailbox.ActivationDeferral() == correlation &&
+         m_outputShadowObserver.RequiresCoordinatorDestructiveSurfaceActivation(correlation);
+}
+
+std::optional<uint64_t> CRenderManager::VulkanDestructiveActivationAttempt(
+    KODI::VIDEO::OutputTransitionCorrelation correlation) const
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  if (m_outputAuthorizationMailbox.ActivationDeferral() != correlation)
+    return std::nullopt;
+  return m_outputShadowObserver.CoordinatorDestructiveActivationAttempt(correlation);
+}
+
+bool CRenderManager::VulkanPreviousSurfaceDestroyed(
+    KODI::VIDEO::OutputTransitionCorrelation correlation) const
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  return m_outputAuthorizationMailbox.ActivationDeferral() == correlation &&
+         m_outputShadowObserver.CoordinatorPreviousSurfaceDestroyed(correlation);
+}
+
+KODI::VIDEO::OutputCoordinatorResult CRenderManager::RecordVulkanPreviousSurfaceDisposition(
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    uint64_t activationAttemptGeneration,
+    KODI::VIDEO::PreviousSurfaceDisposition disposition)
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  if (m_outputAuthorizationMailbox.ActivationDeferral() != correlation)
+    return {KODI::VIDEO::OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            correlation.transitionGeneration};
+  return m_outputShadowObserver.RecordCoordinatorSurfaceDisposition(
+      correlation, activationAttemptGeneration, disposition);
+}
+
+std::optional<KODI::VIDEO::OutputResourceToken> CRenderManager::PreparedVulkanSurfaceOwnerToken(
+    KODI::VIDEO::OutputTransitionCorrelation correlation) const
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  return m_outputShadowObserver.PreparedSurfaceOwnerToken(correlation);
+}
+
+bool CRenderManager::EndVulkanOutputActivationDeferral(
+    KODI::VIDEO::OutputTransitionCorrelation correlation)
+{
+  bool ended{false};
+  {
+    std::lock_guard lock(m_outputShadowMutex);
+    ended = m_outputAuthorizationMailbox.EndActivationDeferral(correlation);
+  }
+  if (ended)
+    DrainOutputShadowMailbox();
+  return ended;
+}
+
+KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::PrepareVulkanOutputActivation(
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    std::optional<KODI::VIDEO::OutputResourceToken> surfaceToken,
+    std::optional<uint64_t> activationAttemptGeneration,
+    KODI::VIDEO::OutputCoordinatorActivationReservation& reservation)
+{
+  using namespace KODI::VIDEO;
+  reservation = {};
+  std::lock_guard lock(m_outputShadowMutex);
+  if (m_outputAuthorizationMailbox.ActivationDeferral() != correlation)
+    return OutputOwnerBindingStatus::STALE_TRANSITION;
+
+  OutputCoordinatorActivationTicket coordinatorTicket;
+  const auto result = m_outputShadowObserver.PrepareCoordinatorActivation(
+      correlation, surfaceToken, activationAttemptGeneration, coordinatorTicket);
+  if (result.code != OutputCoordinatorResultCode::ACTIVATION_PREPARED)
+  {
+    if (result.code == OutputCoordinatorResultCode::INVALID_PREREQUISITES)
+      return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
+    return OutputOwnerBindingStatus::INVALID;
+  }
+
+  OutputOwnerBindingPromotionTicket ownerBindings;
+  const auto status = m_outputShadowObserver.PrepareOwnerBindingPromotion(
+      correlation, coordinatorTicket, ownerBindings);
+  if (status != OutputOwnerBindingStatus::BOUND)
+  {
+    m_outputShadowObserver.CancelCoordinatorActivation(coordinatorTicket);
+    return status;
+  }
+
+  reservation = {correlation, coordinatorTicket, std::move(ownerBindings)};
+  return OutputOwnerBindingStatus::BOUND;
+}
+
+bool CRenderManager::IsVulkanOutputActivationCurrent(
+    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) const
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  return reservation.IsValid() &&
+         m_outputAuthorizationMailbox.ActivationDeferral() == reservation.correlation &&
+         m_outputShadowObserver.IsCoordinatorActivationCurrent(reservation.coordinator) &&
+         m_outputShadowObserver.IsOwnerBindingPromotionCurrent(reservation.ownerBindings);
+}
+
+KODI::VIDEO::OutputActivationCommitGateResult CRenderManager::CommitVulkanOutputActivation(
+    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+    KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
+    void* commitContext) noexcept
+{
+  using namespace KODI::VIDEO;
+  std::unique_lock lock(m_outputShadowMutex, std::try_to_lock);
+  if (!lock.owns_lock())
+    return OutputActivationCommitGateResult::BUSY;
+  if (!reservation.IsValid() || !commitHostAndRuntime ||
+      m_outputAuthorizationMailbox.ActivationDeferral() != reservation.correlation ||
+      !m_outputShadowObserver.IsCoordinatorActivationCurrent(reservation.coordinator) ||
+      !m_outputShadowObserver.IsOwnerBindingPromotionCurrent(reservation.ownerBindings))
+    return OutputActivationCommitGateResult::STALE;
+
+  // The callback revalidates host/runtime tickets while this gate is held, before the first
+  // authoritative mutation. A false result is still a pre-publication failure. On success it is
+  // the bounded no-fail publication segment and must not call back into RenderManager.
+  if (!commitHostAndRuntime(commitContext))
+    return OutputActivationCommitGateResult::STALE;
+  m_outputShadowObserver.CommitCoordinatorActivation(reservation.coordinator);
+  m_outputShadowObserver.CommitOwnerBindingPromotion(reservation.ownerBindings);
+  return OutputActivationCommitGateResult::COMMITTED;
+}
+
+void CRenderManager::CancelVulkanOutputActivation(
+    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+{
+  CancelVulkanOutputActivation(reservation.correlation, reservation);
+}
+
+void CRenderManager::CancelVulkanOutputActivation(
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+{
+  using namespace KODI::VIDEO;
+  bool ended{false};
+  {
+    std::lock_guard lock(m_outputShadowMutex);
+    if (reservation.coordinator.IsValid())
+      m_outputShadowObserver.CancelCoordinatorActivation(reservation.coordinator);
+    ended = m_outputAuthorizationMailbox.EndActivationDeferral(correlation);
+  }
+  if (ended)
+    DrainOutputShadowMailbox();
+}
+
+void CRenderManager::CancelVulkanOutputActivationReservation(
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+{
+  using namespace KODI::VIDEO;
+  std::lock_guard lock(m_outputShadowMutex);
+  if (!correlation.IsValid() || m_outputAuthorizationMailbox.ActivationDeferral() != correlation)
+    return;
+  if (reservation.IsValid())
+    m_outputShadowObserver.CancelCoordinatorActivation(reservation.coordinator);
+}
+
 void CRenderManager::CollectOutputPreparationProducerSnapshotsAfterRender(
     const PresentationFrame& renderedFrame)
 {
@@ -5396,7 +5641,8 @@ void CRenderManager::RevokeOutputShadowAuthorizationLocked(
   }
 
   const auto invalidation = m_outputAuthorizationMailbox.Invalidate();
-  if (invalidation == CurrentOutputMailboxResult::INVALIDATED)
+  if (invalidation == CurrentOutputMailboxResult::INVALIDATED ||
+      invalidation == CurrentOutputMailboxResult::DEFERRED)
   {
     snapshot.drainOutputShadowMailbox = true;
     complete(VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED,
@@ -6464,7 +6710,8 @@ KODI::VIDEO::CurrentOutputMailboxResult CRenderManager::PublishOutputShadowComma
 {
   std::unique_lock shadowLock(m_outputShadowMutex);
   const auto result = m_outputAuthorizationMailbox.Publish(command);
-  if (result == KODI::VIDEO::CurrentOutputMailboxResult::GENERATION_EXHAUSTED)
+  if (result == KODI::VIDEO::CurrentOutputMailboxResult::GENERATION_EXHAUSTED ||
+      result == KODI::VIDEO::CurrentOutputMailboxResult::ALLOCATION_FAILED)
     m_outputShadowDeferredDiagnostics |= OUTPUT_SHADOW_MAILBOX_EXHAUSTED;
   return result;
 }
@@ -6475,7 +6722,9 @@ CRenderManager::PublishOutputShadowCommandAndCopyLocked(
 {
   std::unique_lock shadowLock(m_outputShadowMutex);
   const auto result = m_outputAuthorizationMailbox.Publish(command);
-  if (result == KODI::VIDEO::CurrentOutputMailboxResult::GENERATION_EXHAUSTED)
+  if (result == KODI::VIDEO::CurrentOutputMailboxResult::DEFERRED)
+    return std::nullopt;
+  if (result != KODI::VIDEO::CurrentOutputMailboxResult::PUBLISHED)
   {
     m_outputShadowDeferredDiagnostics |= OUTPUT_SHADOW_MAILBOX_EXHAUSTED;
     return std::nullopt;
@@ -6490,12 +6739,12 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
   while (true)
   {
     std::optional<KODI::VIDEO::CurrentOutputMailboxEvent> event;
-    uint64_t qualificationGeneration{0};
     uint8_t deferredDiagnostics{0};
     {
       std::unique_lock shadowLock(m_outputShadowMutex);
+      if (m_outputAuthorizationMailbox.ActivationDeferred())
+        return;
       event = m_outputAuthorizationMailbox.Peek();
-      qualificationGeneration = m_outputAuthorizationMailbox.QualificationGeneration();
       deferredDiagnostics = m_outputShadowDeferredDiagnostics;
       m_outputShadowDeferredDiagnostics = 0;
     }
@@ -6512,6 +6761,25 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
     if (!event)
       return;
 
+    // Activation-deferred commands are retained in FIFO order, but have not crossed the
+    // platform authorization handoff yet. Deliver only the front event and leave it queued if
+    // the platform cannot accept it; returning here avoids consuming or spinning on that event.
+    if (event->requiresPlatformHandoff)
+    {
+      if (!event->command || !event->command->IsTransportValid())
+        return;
+      auto* winSystem = CServiceBroker::GetWinSystem();
+      if (!winSystem)
+        return;
+      const auto status = winSystem->SubmitCurrentOutputAuthorizationCommandWithStatus(
+          *event->command);
+      using DeliveryStatus =
+          KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
+      if (status != DeliveryStatus::ACCEPTED && status != DeliveryStatus::DUPLICATE &&
+          status != DeliveryStatus::PENDING)
+        return;
+    }
+
     const auto prepared = KODI::VIDEO::PrepareVideoOutputShadowEvent(*event);
     if (afterPreparation)
       afterPreparation();
@@ -6520,8 +6788,9 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
     bool committed{false};
     {
       std::unique_lock shadowLock(m_outputShadowMutex);
-      if (qualificationGeneration != m_outputAuthorizationMailbox.QualificationGeneration() ||
-          !m_outputAuthorizationMailbox.Matches(*event))
+      if (m_outputAuthorizationMailbox.ActivationDeferred())
+        return;
+      if (!m_outputAuthorizationMailbox.Matches(*event))
       {
         observation.classification = KODI::VIDEO::VideoOutputShadowClassification::REJECTED;
         observation.reason = KODI::VIDEO::VideoOutputShadowReason::STALE_MAILBOX_GENERATION;
@@ -6529,9 +6798,77 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
       }
       else
       {
-        observation = m_outputShadowObserver.CommitPrepared(prepared, qualificationGeneration);
+        observation = m_outputShadowObserver.CommitPrepared(
+            prepared, event->qualificationGeneration);
         if (observation.reason != KODI::VIDEO::VideoOutputShadowReason::GENERATION_EXHAUSTED)
-          committed = m_outputAuthorizationMailbox.Consume(*event);
+        committed = m_outputAuthorizationMailbox.Consume(*event);
+      }
+    }
+
+    // Bind only exact changed metadata/GUI owner evidence to the transition produced by this
+    // committed command. The owner generations below remain provenance; the shadow/coordinator
+    // allocates their separate opaque resource tokens.
+    if (committed && observation.correlation)
+    {
+      if (auto* winSystem = CServiceBroker::GetWinSystem())
+        winSystem->OnVideoOutputTransitionRequested(*observation.correlation, *this);
+    }
+
+    if (committed && event->command && event->command->preparation && observation.correlation)
+    {
+      const auto& command = *event->command;
+      const auto& preparation = *command.preparation;
+      std::optional<uint64_t> metadataOwnerGeneration;
+      bool metadataReadyEvidence{false};
+      if (preparation.metadata.kind ==
+              KODI::VIDEO::OutputMetadataPreparationKind::NATIVE_SDR &&
+          preparation.metadata.preparedResourceGeneration == 0)
+      {
+        metadataReadyEvidence = true;
+      }
+      else if (preparation.metadata.kind ==
+                   KODI::VIDEO::OutputMetadataPreparationKind::PREPARED_RESOURCE &&
+               preparation.metadata.preparedResourceGeneration != 0)
+      {
+        // This immutable adapter preparation is only promoted by the collector after the exact
+        // image-description READY publication has passed owner/request qualification.
+        metadataOwnerGeneration = preparation.metadata.preparedResourceGeneration;
+        metadataReadyEvidence = true;
+      }
+
+      std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> guiOwnerResource;
+      bool guiReadyEvidence{false};
+      if (preparation.gui.encoding == KODI::VIDEO::GuiCompositeEncoding::SDR_DIRECT &&
+          preparation.gui.preparedResourceGeneration == 0)
+      {
+        guiReadyEvidence = true;
+      }
+      else if (preparation.gui.preparedResourceGeneration != 0 && command.guiPreparation)
+      {
+        if (const auto* winSystem = CServiceBroker::GetWinSystem())
+        {
+          const auto snapshot = winSystem->GetGuiCompositeParticipantSnapshot();
+          if (snapshot && snapshot->ready &&
+              KODI::VIDEO::SameGuiCompositePreparationRequest(
+                  snapshot->ready->request, *command.guiPreparation) &&
+              snapshot->ready->resource.generation ==
+                  preparation.gui.preparedResourceGeneration)
+          {
+            guiOwnerResource = snapshot->ready->resource;
+            guiReadyEvidence = true;
+          }
+        }
+      }
+
+      if (metadataReadyEvidence || guiReadyEvidence)
+      {
+        std::unique_lock shadowLock(m_outputShadowMutex);
+        if (metadataReadyEvidence)
+          static_cast<void>(m_outputShadowObserver.ReportMetadataOwnerReady(
+              *observation.correlation, metadataOwnerGeneration));
+        if (guiReadyEvidence)
+          static_cast<void>(m_outputShadowObserver.ReportGuiOwnerReady(
+              *observation.correlation, guiOwnerResource));
       }
     }
 

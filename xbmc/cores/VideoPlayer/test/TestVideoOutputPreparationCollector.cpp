@@ -750,6 +750,59 @@ TEST(TestVideoOutputPreparationAuthority, EquivalentRepublishAndSingleComponentC
   EXPECT_EQ(changed.preparation.gui.generation, initial.preparation.gui.generation);
 }
 
+TEST(TestVideoOutputPreparationAuthority,
+     RuntimeReplacementUsesApplicationLifetimeRenderTargetPublicationOrdering)
+{
+  VideoOutputPreparationAuthority authority;
+  auto generation2 = Target(0);
+  generation2.publicationGeneration = 0;
+  generation2.systemNeutral = true;
+  generation2.identity = {};
+  generation2.handle = RenderFrameHandle::ReservedPresentation();
+  generation2.allocationWidth = 2259;
+  generation2.allocationHeight = 1271;
+  generation2.encoding = OutputEncoding::SDR_BT709;
+  generation2.executionContextGeneration = 101;
+
+  const auto publishedGeneration2 = authority.PublishNextRenderTarget(generation2);
+  ASSERT_EQ(publishedGeneration2.status, OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(publishedGeneration2.publicationGeneration, 1U);
+
+  auto generation3 = generation2;
+  generation3.allocationWidth = 3840;
+  generation3.allocationHeight = 2161;
+  generation3.executionContextGeneration = 202;
+  // This is the former Wayland behavior: reusing generation 1 for changed facts is stale.
+  generation3.publicationGeneration = publishedGeneration2.publicationGeneration;
+  EXPECT_EQ(authority.PublishRenderTarget(generation3).status,
+            OutputPreparationPublicationStatus::STALE);
+
+  const auto publishedGeneration3 = authority.PublishNextRenderTarget(generation3);
+  EXPECT_EQ(publishedGeneration3.status, OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(publishedGeneration3.publicationGeneration, 2U);
+
+  // Drawable generations are not the publication sequence. A retry for the same drawable can
+  // legitimately carry new execution facts and receives a fresh authority-issued value.
+  auto sameDrawableRetry = generation3;
+  sameDrawableRetry.executionContextGeneration = 303;
+  const auto retry = authority.PublishNextRenderTarget(sameDrawableRetry);
+  EXPECT_EQ(retry.status, OutputPreparationPublicationStatus::UNCHANGED);
+  EXPECT_EQ(retry.publicationGeneration, 3U);
+
+  // The existing explicit API retains equal-generation idempotence and stale rejection.
+  sameDrawableRetry.publicationGeneration = retry.publicationGeneration;
+  EXPECT_EQ(authority.PublishRenderTarget(sameDrawableRetry).status,
+            OutputPreparationPublicationStatus::UNCHANGED);
+  auto changedAtSameGeneration = sameDrawableRetry;
+  changedAtSameGeneration.publicationGeneration = retry.publicationGeneration;
+  changedAtSameGeneration.allocationWidth = 2259;
+  EXPECT_EQ(authority.PublishRenderTarget(changedAtSameGeneration).status,
+            OutputPreparationPublicationStatus::STALE);
+  auto older = sameDrawableRetry;
+  older.publicationGeneration = 1;
+  EXPECT_EQ(authority.PublishRenderTarget(older).status, OutputPreparationPublicationStatus::STALE);
+}
+
 TEST(TestVideoOutputPreparationCollector, FullyProvenCoherentHlgSucceeds)
 {
   VideoOutputPreparationCollector collector;

@@ -91,6 +91,15 @@ OutputResourceTokens Prerequisites(uint64_t base = 10)
   return tokens;
 }
 
+OutputResourceTokens InitialSdrPrerequisites(uint64_t targetToken = 12)
+{
+  OutputResourceTokens prerequisites;
+  prerequisites.metadata = OutputResourceRequirement::NotRequired();
+  prerequisites.target = OutputResourceRequirement::Ready(OutputResourceToken{targetToken});
+  prerequisites.gui = OutputResourceRequirement::NotRequired();
+  return prerequisites;
+}
+
 PresentationTargetIdentity Target(uint64_t surface, uint64_t drawable)
 {
   const auto projection = PresentationTargetOutputProjection{
@@ -256,6 +265,84 @@ TEST(TestVideoOutputCoordinator, ReadyRequiresEveryNonDestructivePrerequisite)
             OutputCoordinatorResultCode::INVALID_PREREQUISITES);
 }
 
+TEST(TestVideoOutputCoordinator, NativeSdrAndSdrDirectCanDeclareNoConcreteResources)
+{
+  VideoOutputCoordinator coordinator;
+  const auto requested = coordinator.Request(Presentation(), Sdr(), 100);
+  ASSERT_EQ(requested.code, OutputCoordinatorResultCode::REQUESTED);
+
+  // NATIVE_SDR has no physical image-description object, and SDR_DIRECT does not require a
+  // separate GUI-composite resource. The render target remains a required owned resource.
+  const auto prerequisites = InitialSdrPrerequisites();
+  ASSERT_EQ(coordinator.MarkReady(requested.transitionGeneration, prerequisites).code,
+            OutputCoordinatorResultCode::READY);
+  const auto& ready = coordinator.GetPending()->preparedResources;
+  EXPECT_EQ(ready.metadata.state, OutputResourceRequirementState::NOT_REQUIRED);
+  EXPECT_FALSE(ready.metadata.token);
+  EXPECT_EQ(ready.target.state, OutputResourceRequirementState::READY);
+  EXPECT_TRUE(ready.target.token);
+  EXPECT_EQ(ready.gui.state, OutputResourceRequirementState::NOT_REQUIRED);
+  EXPECT_FALSE(ready.gui.token);
+}
+
+TEST(TestVideoOutputCoordinator, MixedRequiredAndNotRequiredResourcesCanBecomeReady)
+{
+  VideoOutputCoordinator coordinator;
+  const auto requested = coordinator.Request(Presentation(), Pq(), 100);
+  auto prerequisites = Prerequisites();
+  prerequisites.target = OutputResourceRequirement::NotRequired();
+  ASSERT_EQ(coordinator.MarkReady(requested.transitionGeneration, prerequisites).code,
+            OutputCoordinatorResultCode::READY);
+  EXPECT_EQ(coordinator.GetPending()->preparedResources.metadata.state,
+            OutputResourceRequirementState::READY);
+  EXPECT_EQ(coordinator.GetPending()->preparedResources.target.state,
+            OutputResourceRequirementState::NOT_REQUIRED);
+  EXPECT_EQ(coordinator.GetPending()->preparedResources.gui.state,
+            OutputResourceRequirementState::READY);
+}
+
+TEST(TestVideoOutputCoordinator, RequiredButNotReadyResourceBlocksReady)
+{
+  VideoOutputCoordinator coordinator;
+  const auto requested = coordinator.Request(Presentation(), Pq(), 100);
+  auto prerequisites = Prerequisites();
+  prerequisites.gui = OutputResourceRequirement::RequiredNotReady();
+  EXPECT_EQ(coordinator.MarkReady(requested.transitionGeneration, prerequisites).code,
+            OutputCoordinatorResultCode::INVALID_PREREQUISITES);
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::REQUESTED);
+}
+
+TEST(TestVideoOutputCoordinator, NotRequiredResourcesDoNotFabricateRetirementOwnership)
+{
+  VideoOutputCoordinator coordinator;
+  const auto first = coordinator.Request(Presentation(), Sdr(), 100);
+  ASSERT_EQ(coordinator.MarkReady(first.transitionGeneration, InitialSdrPrerequisites()).code,
+            OutputCoordinatorResultCode::READY);
+  const uint64_t attempt = BeginSurfaceActivation(coordinator, first.transitionGeneration);
+  ASSERT_EQ(coordinator.Activate(first.transitionGeneration, OutputResourceToken{13}, attempt).code,
+            OutputCoordinatorResultCode::ACTIVATED);
+
+  auto changedTarget = Sdr();
+  changedTarget.target.width++;
+  const auto replacement = coordinator.Request(Presentation(2, 2), changedTarget, 200);
+  OutputResourceTokens prerequisites;
+  prerequisites.target = OutputResourceRequirement::Ready(OutputResourceToken{22});
+  ASSERT_EQ(coordinator.MarkReady(replacement.transitionGeneration, prerequisites).code,
+            OutputCoordinatorResultCode::READY);
+  ASSERT_EQ(coordinator.Activate(replacement.transitionGeneration, std::nullopt).code,
+            OutputCoordinatorResultCode::ACTIVATED);
+
+  ASSERT_EQ(coordinator.GetRetiring().size(), 1U);
+  const auto& retiring = coordinator.GetRetiring().front();
+  EXPECT_EQ(retiring.metadata.state, OutputResourceRetirementState::NOT_REQUIRED);
+  EXPECT_FALSE(retiring.metadata.token);
+  EXPECT_EQ(retiring.gui.state, OutputResourceRetirementState::NOT_REQUIRED);
+  EXPECT_FALSE(retiring.gui.token);
+  ASSERT_EQ(retiring.target.state, OutputResourceRetirementState::PENDING);
+  EXPECT_EQ(retiring.target.token->generation, 12U);
+}
+
 TEST(TestVideoOutputCoordinator, ReadyRejectsSurfaceToken)
 {
   VideoOutputCoordinator coordinator;
@@ -369,6 +456,34 @@ TEST(TestVideoOutputCoordinator, RequestCannotSupersedeDestructiveActivation)
   EXPECT_EQ(coordinator.GetPending()->transitionGeneration, request.transitionGeneration);
 }
 
+TEST(TestVideoOutputCoordinator, DestructiveActivationCanAbortOnlyBeforeSurfaceDisposition)
+{
+  VideoOutputCoordinator coordinator;
+  const ActiveOutputRecord active = Activate(coordinator, Presentation(), Sdr());
+  const auto request = coordinator.Request(Presentation(2, 2), Pq(), 200);
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, Prerequisites(20)).code,
+            OutputCoordinatorResultCode::READY);
+  const auto attempt = coordinator.BeginDestructiveActivation(request.transitionGeneration);
+  ASSERT_EQ(attempt.code, OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED);
+  ASSERT_TRUE(attempt.activationAttemptGeneration);
+
+  EXPECT_FALSE(coordinator.AbortDestructiveActivationBeforeDisposition(
+      request.transitionGeneration, *attempt.activationAttemptGeneration + 1));
+  ASSERT_TRUE(coordinator.AbortDestructiveActivationBeforeDisposition(
+      request.transitionGeneration, *attempt.activationAttemptGeneration));
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::READY);
+  EXPECT_FALSE(coordinator.GetPending()->destructiveActivation);
+  EXPECT_TRUE(coordinator.GetActive()->IsDrawable());
+  EXPECT_EQ(coordinator.GetActive()->outputGeneration, active.outputGeneration);
+
+  const auto retry = coordinator.BeginDestructiveActivation(request.transitionGeneration);
+  ASSERT_EQ(retry.code, OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED);
+  EXPECT_NE(retry.activationAttemptGeneration, attempt.activationAttemptGeneration);
+  EXPECT_FALSE(coordinator.AbortDestructiveActivationBeforeDisposition(
+      request.transitionGeneration, *attempt.activationAttemptGeneration));
+}
+
 TEST(TestVideoOutputCoordinator, StaleDestructionEvidenceCannotAffectNewerAttempt)
 {
   VideoOutputCoordinator coordinator;
@@ -453,6 +568,118 @@ TEST(TestVideoOutputCoordinator, ActivationTransfersUnchangedTokensAndRetiresOnl
   EXPECT_EQ(retiring.gui.state, OutputResourceRetirementState::NOT_REQUIRED);
   EXPECT_EQ(retiring.metadata.token->generation, old.resources.metadata->generation);
   EXPECT_FALSE(coordinator.HasDuplicateResourceOwnership());
+}
+
+TEST(TestVideoOutputCoordinator, PreparedActivationIsInvisibleUntilNoFailCommit)
+{
+  VideoOutputCoordinator coordinator;
+  const auto initial = Activate(coordinator, Presentation(), Pq(), 10);
+  auto changedTarget = Pq();
+  changedTarget.target.width += 1;
+  const auto request = coordinator.Request(Presentation(2, 2), changedTarget, 200);
+  ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  OutputResourceTokens prerequisites;
+  prerequisites.target = OutputResourceRequirement::Ready(OutputResourceToken{42});
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, prerequisites).code,
+            OutputCoordinatorResultCode::READY);
+
+  OutputCoordinatorActivationTicket ticket;
+  const auto prepared = coordinator.PrepareActivation(request.transitionGeneration, std::nullopt,
+                                                       std::nullopt, ticket);
+  ASSERT_EQ(prepared.code, OutputCoordinatorResultCode::ACTIVATION_PREPARED);
+  ASSERT_TRUE(ticket.IsValid());
+  EXPECT_TRUE(coordinator.IsActivationTicketCurrent(ticket));
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->outputGeneration, initial.outputGeneration);
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::READY);
+  EXPECT_TRUE(coordinator.GetRetiring().empty());
+
+  EXPECT_TRUE(coordinator.IsActivationTicketCurrent(ticket));
+
+  coordinator.CommitActivation(ticket);
+  EXPECT_FALSE(coordinator.IsActivationTicketCurrent(ticket));
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->outputGeneration, ticket.outputGeneration);
+  ASSERT_TRUE(coordinator.GetActive()->resources.surface);
+  ASSERT_TRUE(initial.resources.surface);
+  EXPECT_EQ(coordinator.GetActive()->resources.surface->generation,
+            initial.resources.surface->generation);
+  ASSERT_TRUE(coordinator.GetActive()->resources.target.token);
+  EXPECT_EQ(coordinator.GetActive()->resources.target.token->generation, 42U);
+  ASSERT_EQ(coordinator.GetRetiring().size(), 1U);
+  ASSERT_TRUE(coordinator.GetRetiring().front().target.token);
+  ASSERT_TRUE(initial.resources.target.token);
+  EXPECT_EQ(coordinator.GetRetiring().front().target.token->generation,
+            initial.resources.target.token->generation);
+  EXPECT_EQ(coordinator.GetRetiring().front().surface.state,
+            OutputResourceRetirementState::NOT_REQUIRED);
+}
+
+TEST(TestVideoOutputCoordinator, PreparedActivationRejectsCompetingRequestUntilCancelled)
+{
+  VideoOutputCoordinator coordinator;
+  const auto initial = Activate(coordinator, Presentation(), Pq(), 10);
+  auto changedTarget = Pq();
+  changedTarget.target.width += 1;
+  const auto request = coordinator.Request(Presentation(2, 2), changedTarget, 200);
+  ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  OutputResourceTokens prerequisites;
+  prerequisites.target = OutputResourceRequirement::Ready(OutputResourceToken{42});
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, prerequisites).code,
+            OutputCoordinatorResultCode::READY);
+
+  OutputCoordinatorActivationTicket ticket;
+  ASSERT_EQ(coordinator.PrepareActivation(request.transitionGeneration, std::nullopt,
+                                          std::nullopt, ticket)
+                .code,
+            OutputCoordinatorResultCode::ACTIVATION_PREPARED);
+  EXPECT_FALSE(coordinator.DiscardPreparedRuntimeCandidate(
+      request.transitionGeneration, OutputResourceToken{42}));
+  EXPECT_TRUE(coordinator.IsActivationTicketCurrent(ticket));
+  const auto competing = coordinator.Request(Presentation(3, 3), Sdr(), 300);
+  EXPECT_EQ(competing.code, OutputCoordinatorResultCode::ACTIVATION_RESERVED);
+  EXPECT_TRUE(coordinator.IsActivationTicketCurrent(ticket));
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->outputGeneration, initial.outputGeneration);
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->transitionGeneration, request.transitionGeneration);
+
+  coordinator.CancelActivation(ticket);
+  const auto admitted = coordinator.Request(Presentation(3, 3), Sdr(), 300);
+  EXPECT_EQ(admitted.code, OutputCoordinatorResultCode::CANCELLED_OLDER_PENDING);
+  EXPECT_FALSE(coordinator.IsActivationTicketCurrent(ticket));
+  EXPECT_EQ(coordinator.GetPending()->transitionGeneration, admitted.transitionGeneration);
+}
+
+TEST(TestVideoOutputCoordinator, CancelPreparedActivationPreservesReadyTransition)
+{
+  VideoOutputCoordinator coordinator;
+  static_cast<void>(Activate(coordinator, Presentation(), Pq(), 10));
+  auto changedTarget = Pq();
+  changedTarget.target.width += 1;
+  const auto request = coordinator.Request(Presentation(), changedTarget, 100);
+  ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  OutputResourceTokens prerequisites;
+  prerequisites.metadata = OutputResourceRequirement::NotRequired();
+  prerequisites.target = OutputResourceRequirement::Ready(OutputResourceToken{62});
+  prerequisites.gui = OutputResourceRequirement::NotRequired();
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, prerequisites).code,
+            OutputCoordinatorResultCode::READY);
+
+  OutputCoordinatorActivationTicket ticket;
+  ASSERT_EQ(coordinator.PrepareActivation(request.transitionGeneration, std::nullopt,
+                                          std::nullopt, ticket)
+                .code,
+            OutputCoordinatorResultCode::ACTIVATION_PREPARED);
+  coordinator.CancelActivation(ticket);
+  EXPECT_FALSE(coordinator.IsActivationTicketCurrent(ticket));
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::READY);
+  EXPECT_TRUE(coordinator.GetRetiring().empty());
+
+  const auto replacement = coordinator.Request(Presentation(2, 2), Sdr(), 200);
+  EXPECT_EQ(replacement.code, OutputCoordinatorResultCode::CANCELLED_OLDER_PENDING);
 }
 
 TEST(TestVideoOutputCoordinator, PreparedTokenCannotAliasActiveOwnership)
@@ -635,7 +862,7 @@ TEST(TestVideoOutputCoordinator, RestorationInstallsNewSurfaceAndRestoresDrawabi
 
 TEST(TestVideoOutputCoordinator, RestorationGenerationExhaustionIsFailureAtomic)
 {
-  VideoOutputCoordinator coordinator({0, std::numeric_limits<uint64_t>::max() - 1, 0});
+  VideoOutputCoordinator coordinator({0, std::numeric_limits<uint64_t>::max() - 1, 0, 0, {}});
   const ActiveOutputRecord active = Activate(coordinator, Presentation(), Sdr());
   ASSERT_EQ(active.outputGeneration, std::numeric_limits<uint64_t>::max());
   const auto request = coordinator.Request(Presentation(2, 2), Pq(), 200);
@@ -879,7 +1106,7 @@ TEST(TestVideoOutputCoordinator, NeutralSdrIsSystemOwned)
 
 TEST(TestVideoOutputCoordinator, PendingReplacementGenerationExhaustionIsFailureAtomic)
 {
-  VideoOutputCoordinator coordinator({std::numeric_limits<uint64_t>::max() - 1, 0});
+  VideoOutputCoordinator coordinator({std::numeric_limits<uint64_t>::max() - 1, 0, 0, 0, {}});
   const auto original = coordinator.Request(Presentation(), Sdr(), 100);
   ASSERT_EQ(original.transitionGeneration, std::numeric_limits<uint64_t>::max());
   ASSERT_EQ(coordinator.MarkReady(original.transitionGeneration, Prerequisites()).code,
@@ -895,7 +1122,7 @@ TEST(TestVideoOutputCoordinator, PendingReplacementGenerationExhaustionIsFailure
 
 TEST(TestVideoOutputCoordinator, ActivationAttemptGenerationExhaustionPreservesReady)
 {
-  VideoOutputCoordinator coordinator({0, 0, std::numeric_limits<uint64_t>::max()});
+  VideoOutputCoordinator coordinator({0, 0, std::numeric_limits<uint64_t>::max(), 0, {}});
   const auto request = coordinator.Request(Presentation(), Pq(), 100);
   ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, Prerequisites()).code,
             OutputCoordinatorResultCode::READY);
@@ -912,4 +1139,65 @@ TEST(TestVideoOutputCoordinator, GenerationsNeverWrapToZero)
   EXPECT_EQ(NextOutputCoordinatorGeneration(0), 1U);
   EXPECT_EQ(NextOutputCoordinatorGeneration(41), 42U);
   EXPECT_FALSE(NextOutputCoordinatorGeneration(std::numeric_limits<uint64_t>::max()));
+}
+
+TEST(TestVideoOutputCoordinator, ResourceTokensUseIndependentMonotonicCoordinatorDomain)
+{
+  struct NativeResourceIdentity
+  {
+    uint64_t generation;
+  };
+  static_assert(!std::is_convertible_v<NativeResourceIdentity, OutputResourceToken>);
+
+  // Equal native values do not become coordinator tokens: tokens are allocated by the
+  // coordinator's own sequence, and different component owners receive distinct identities.
+  const NativeResourceIdentity metadata{17};
+  const NativeResourceIdentity gui{17};
+  VideoOutputCoordinator coordinator;
+  const auto metadataToken = coordinator.AllocateResourceToken();
+  const auto guiToken = coordinator.AllocateResourceToken();
+  ASSERT_TRUE(metadataToken);
+  ASSERT_TRUE(guiToken);
+  EXPECT_TRUE(metadataToken->IsValid());
+  EXPECT_TRUE(guiToken->IsValid());
+  EXPECT_NE(metadataToken->generation, guiToken->generation);
+  EXPECT_NE(metadataToken->generation, metadata.generation);
+  EXPECT_NE(guiToken->generation, gui.generation);
+
+  // A coordinator recreation can preserve its complete generation state so no token is
+  // recycled while retained resource owners may still report completion.
+  VideoOutputCoordinator successor{coordinator.GenerationState()};
+  const auto next = successor.AllocateResourceToken();
+  ASSERT_TRUE(next);
+  EXPECT_GT(next->generation, guiToken->generation);
+}
+
+TEST(TestVideoOutputCoordinator, RequestReturnsExactCoordinatorLifetimeCorrelation)
+{
+  VideoOutputCoordinator coordinator;
+  const auto request = coordinator.Request(Presentation(), Pq(), 0);
+  ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  ASSERT_TRUE(request.correlation);
+  EXPECT_TRUE(request.correlation->IsValid());
+  EXPECT_EQ(request.correlation->coordinatorLifetimeIdentity, coordinator.LifetimeIdentity());
+  EXPECT_EQ(request.correlation->transitionGeneration, request.transitionGeneration);
+  EXPECT_EQ(coordinator.Correlate(request.transitionGeneration), request.correlation);
+
+  VideoOutputCoordinator reconstructed{coordinator.GenerationState()};
+  EXPECT_EQ(reconstructed.LifetimeIdentity(), coordinator.LifetimeIdentity());
+  // GenerationState preserves the coordinator lifetime/token domains, not its pending record.
+  // Reconstruction therefore cannot resurrect an old transition correlation.
+  EXPECT_FALSE(reconstructed.Correlate(request.transitionGeneration));
+
+  VideoOutputCoordinator independent;
+  EXPECT_NE(independent.LifetimeIdentity(), coordinator.LifetimeIdentity());
+  EXPECT_NE(independent.Correlate(request.transitionGeneration), request.correlation);
+}
+
+TEST(TestVideoOutputCoordinator, ResourceTokenSequenceExhaustionDoesNotWrap)
+{
+  VideoOutputCoordinator coordinator({0, 0, 0, std::numeric_limits<uint64_t>::max(), {}});
+  EXPECT_FALSE(coordinator.AllocateResourceToken());
+  EXPECT_EQ(coordinator.GenerationState().resourceTokenGeneration,
+            std::numeric_limits<uint64_t>::max());
 }

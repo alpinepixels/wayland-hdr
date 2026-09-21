@@ -23,25 +23,24 @@ constexpr std::array<VkDescriptorSetLayoutBinding, 2> DescriptorBindings{
 VulkanCompositionDescriptorSet::VulkanCompositionDescriptorSet(
     VkDevice device, VkDescriptorSetLayout layout, VkDescriptorPool pool, VkDescriptorSet set,
     VkSampler sampler, GraphicsExecutionContextIdentity identity,
-    VulkanCompositionDescriptorImages images) noexcept
+    VulkanCompositionDescriptorImages images, VulkanDescriptorNativeApi api) noexcept
   : m_device(device),
     m_layout(layout),
     m_pool(pool),
     m_set(set),
     m_sampler(sampler),
     m_identity(identity),
-    m_images(images)
+    m_images(images),
+    m_api(api)
 {
 }
 
 VulkanCompositionDescriptorSet::~VulkanCompositionDescriptorSet()
 {
   if (m_sampler != VK_NULL_HANDLE)
-    vkDestroySampler(m_device, m_sampler, nullptr);
+    m_api.destroySampler(m_device, m_sampler, nullptr);
   if (m_pool != VK_NULL_HANDLE)
-    vkDestroyDescriptorPool(m_device, m_pool, nullptr);
-  if (m_layout != VK_NULL_HANDLE)
-    vkDestroyDescriptorSetLayout(m_device, m_layout, nullptr);
+    m_api.destroyDescriptorPool(m_device, m_pool, nullptr);
 }
 
 VulkanCompositionDescriptorBinding VulkanCompositionDescriptorSet::Binding() const noexcept
@@ -52,7 +51,8 @@ VulkanCompositionDescriptorBinding VulkanCompositionDescriptorSet::Binding() con
 
 VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
     const VulkanDevice& device, VkDescriptorSetLayout layout,
-    const VulkanCompositionDescriptorImages& images) noexcept
+    const VulkanCompositionDescriptorImages& images,
+    const VulkanDescriptorNativeApi& api) noexcept
 {
   VulkanCompositionDescriptorSetResult result;
   if (device.Get() == VK_NULL_HANDLE || layout == VK_NULL_HANDLE ||
@@ -67,14 +67,16 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
   VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
                                       1, 1, &poolSize};
   VkDescriptorPool pool{};
-  if (vkCreateDescriptorPool(device.Get(), &poolInfo, nullptr, &pool) != VK_SUCCESS)
+  if (!api.createDescriptorPool || !api.destroyDescriptorPool || !api.allocateDescriptorSets ||
+      !api.createSampler || !api.destroySampler || !api.updateDescriptorSets ||
+      api.createDescriptorPool(device.Get(), &poolInfo, nullptr, &pool) != VK_SUCCESS)
     return result;
   VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
                                        pool, 1, &layout};
   VkDescriptorSet set{};
-  if (vkAllocateDescriptorSets(device.Get(), &allocate, &set) != VK_SUCCESS)
+  if (api.allocateDescriptorSets(device.Get(), &allocate, &set) != VK_SUCCESS)
   {
-    vkDestroyDescriptorPool(device.Get(), pool, nullptr);
+    api.destroyDescriptorPool(device.Get(), pool, nullptr);
     return result;
   }
   VkSamplerCreateInfo samplerInfo{};
@@ -86,9 +88,9 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
   samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   VkSampler sampler{};
-  if (vkCreateSampler(device.Get(), &samplerInfo, nullptr, &sampler) != VK_SUCCESS)
+  if (api.createSampler(device.Get(), &samplerInfo, nullptr, &sampler) != VK_SUCCESS)
   {
-    vkDestroyDescriptorPool(device.Get(), pool, nullptr);
+    api.destroyDescriptorPool(device.Get(), pool, nullptr);
     return result;
   }
   std::array<VkDescriptorImageInfo, 2> imagesInfo{
@@ -103,24 +105,25 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
     writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
                  VULKAN_COMPOSITION_GUI_BINDING, 0, 1,
                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imagesInfo[1], nullptr, nullptr};
-    vkUpdateDescriptorSets(device.Get(), 2, writes.data(), 0, nullptr);
+    api.updateDescriptorSets(device.Get(), 2, writes.data(), 0, nullptr);
   }
   else
   {
     writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
                  VULKAN_COMPOSITION_GUI_BINDING, 0, 1,
                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imagesInfo[1], nullptr, nullptr};
-    vkUpdateDescriptorSets(device.Get(), 1, writes.data(), 0, nullptr);
+    api.updateDescriptorSets(device.Get(), 1, writes.data(), 0, nullptr);
   }
   result.descriptorSet = std::unique_ptr<VulkanCompositionDescriptorSet>(
       new VulkanCompositionDescriptorSet(device.Get(), layout, pool, set, sampler,
-                                         device.ExecutionContext(), images));
+                                         device.ExecutionContext(), images, api));
   return result;
 }
 
 VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
     const VulkanDevice& device, VulkanCompositionMode mode,
-    const VulkanGraphicsPipelineNativeApi& api)
+    const VulkanGraphicsPipelineNativeApi& api,
+    const VulkanDescriptorNativeApi& descriptorApi)
 {
   VulkanCompositionPipelineResult result;
   const auto* bindings = DescriptorBindings.data();
@@ -135,7 +138,8 @@ VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
   }
   VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                              nullptr, 0, bindingCount, bindings};
-  if (vkCreateDescriptorSetLayout(device.Get(), &layoutInfo, nullptr, &result.descriptorLayout) !=
+  if (!descriptorApi.createDescriptorSetLayout || !descriptorApi.destroyDescriptorSetLayout ||
+      descriptorApi.createDescriptorSetLayout(device.Get(), &layoutInfo, nullptr, &result.descriptorLayout) !=
       VK_SUCCESS)
     return {};
   const VkDescriptorSetLayout layout = result.descriptorLayout;
@@ -152,7 +156,7 @@ VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
   auto pipeline = CreateVulkanGraphicsPipeline(device, request, api);
   if (!pipeline.pipeline)
   {
-    vkDestroyDescriptorSetLayout(device.Get(), result.descriptorLayout, nullptr);
+    descriptorApi.destroyDescriptorSetLayout(device.Get(), result.descriptorLayout, nullptr);
     return {};
   }
   result.pipeline = std::move(pipeline.pipeline);

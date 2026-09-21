@@ -179,7 +179,7 @@ void CDXTexture::LoadToGPU()
       m_texture.GenerateMipmaps();
   }
 
-  if (!m_bCacheMemory)
+  if (!m_bCacheMemory && !CServiceBroker::GetRenderSystem()->RequiresTextureSourceRetention())
   {
     KODI::MEMORY::AlignedFree(m_pixels);
     m_pixels = nullptr;

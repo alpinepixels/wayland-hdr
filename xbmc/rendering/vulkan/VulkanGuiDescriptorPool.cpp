@@ -5,6 +5,10 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace
+{
+} // namespace
+
 VulkanGuiDescriptorPool::VulkanGuiDescriptorPool(VkDevice device,
                                                  GraphicsExecutionContextIdentity identity,
                                                  std::size_t capacity,
@@ -87,22 +91,23 @@ VulkanGuiDescriptorPoolStatus VulkanGuiDescriptorPool::Initialize() noexcept
   return VulkanGuiDescriptorPoolStatus::SUCCESS;
 }
 
-VulkanGuiDescriptorAllocateStatus VulkanGuiDescriptorPool::Allocate(VkDescriptorSet& set) noexcept
+VulkanGuiDescriptorAllocateResult VulkanGuiDescriptorPool::Allocate(VkDescriptorSet& set) noexcept
 {
   set = VK_NULL_HANDLE;
   if (!IsValid())
-    return VulkanGuiDescriptorAllocateStatus::INVALID_POOL;
+    return {VulkanGuiDescriptorAllocateStatus::INVALID_POOL};
   if (m_outstanding >= m_capacity)
-    return VulkanGuiDescriptorAllocateStatus::EXHAUSTED;
+    return {VulkanGuiDescriptorAllocateStatus::EXHAUSTED};
   VkDescriptorSetAllocateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
   info.descriptorPool = m_pool;
   info.descriptorSetCount = 1;
   info.pSetLayouts = &m_layout;
-  if (m_api.allocateDescriptorSets(m_device, &info, &set) != VK_SUCCESS)
-    return VulkanGuiDescriptorAllocateStatus::ALLOCATION_FAILED;
+  const VkResult nativeResult = m_api.allocateDescriptorSets(m_device, &info, &set);
+  if (nativeResult != VK_SUCCESS)
+    return {VulkanGuiDescriptorAllocateStatus::ALLOCATION_FAILED, nativeResult, true};
   ++m_outstanding;
-  return VulkanGuiDescriptorAllocateStatus::SUCCESS;
+  return {VulkanGuiDescriptorAllocateStatus::SUCCESS, nativeResult, true};
 }
 
 void VulkanGuiDescriptorPool::Update(const VkWriteDescriptorSet& write) noexcept

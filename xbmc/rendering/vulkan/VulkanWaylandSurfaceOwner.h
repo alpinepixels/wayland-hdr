@@ -20,11 +20,8 @@ struct VulkanWaylandSurfaceRequest
   VkInstance instance{};
   wl_display* display{};
   wl_surface* surface{};
-  uint64_t surfaceGeneration{};
   GraphicsExecutionContextIdentity executionContext;
   KODI::WINDOWING::PresentationSurfaceIdentity surfaceIdentity;
-  KODI::WINDOWING::PresentationDrawableGeneration drawableGeneration;
-  KODI::WINDOWING::PresentationGeometry geometry;
 };
 
 struct VulkanWaylandSurfaceNativeApi
@@ -62,33 +59,24 @@ public:
   [[nodiscard]] VkInstance Instance() const noexcept { return m_instance; }
   [[nodiscard]] wl_display* Display() const noexcept { return m_display; }
   [[nodiscard]] wl_surface* WaylandSurface() const noexcept { return m_waylandSurface; }
-  [[nodiscard]] uint64_t SurfaceGeneration() const noexcept { return m_surfaceGeneration; }
+  [[nodiscard]] uint64_t SurfaceGeneration() const noexcept
+  {
+    return m_surfaceIdentity.generation;
+  }
   [[nodiscard]] const KODI::WINDOWING::PresentationSurfaceIdentity& SurfaceIdentity() const noexcept
   {
     return m_surfaceIdentity;
-  }
-  [[nodiscard]] const KODI::WINDOWING::PresentationDrawableGeneration& DrawableGeneration() const noexcept
-  {
-    return m_drawableGeneration;
-  }
-  [[nodiscard]] const KODI::WINDOWING::PresentationGeometry& Geometry() const noexcept
-  {
-    return m_geometry;
   }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_executionContext;
   }
-
 private:
   VkInstance m_instance{};
   VkSurfaceKHR m_surface{};
   wl_display* m_display{};
   wl_surface* m_waylandSurface{};
-  uint64_t m_surfaceGeneration{};
   KODI::WINDOWING::PresentationSurfaceIdentity m_surfaceIdentity;
-  KODI::WINDOWING::PresentationDrawableGeneration m_drawableGeneration;
-  KODI::WINDOWING::PresentationGeometry m_geometry;
   GraphicsExecutionContextIdentity m_executionContext;
   VulkanWaylandSurfaceNativeApi m_api;
 };

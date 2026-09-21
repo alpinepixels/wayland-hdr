@@ -139,11 +139,15 @@ TEST_F(VulkanOutputTargetPoolTest, AcquireReturnsExactHandleAndUndefinedLayout)
 TEST_F(VulkanOutputTargetPoolTest, ExhaustionIsNonblocking)
 {
   auto pool = MakePool();
+  EXPECT_TRUE(pool->HasFreeTarget());
   VulkanOutputTargetLease first;
   ASSERT_EQ(pool->Acquire(first), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(pool->HasFreeTarget());
   VulkanOutputTargetLease second;
   EXPECT_EQ(pool->Acquire(second), VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE);
   EXPECT_FALSE(second.IsValid());
+  ASSERT_EQ(first.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+  EXPECT_TRUE(pool->HasFreeTarget());
 }
 
 TEST_F(VulkanOutputTargetPoolTest, AcquiredTargetCanBeReleasedAndGenerationAdvances)

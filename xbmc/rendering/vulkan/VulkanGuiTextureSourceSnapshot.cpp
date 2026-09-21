@@ -1,7 +1,6 @@
 #include "VulkanGuiTextureSourceSnapshot.h"
 
 #include "guilib/Texture.h"
-
 #include <atomic>
 #include <cstring>
 #include <limits>
@@ -35,7 +34,8 @@ VulkanGuiTextureSourceSnapshotResult CaptureVulkanGuiTextureSourceSnapshot(
     result.status = VulkanGuiTextureSourceSnapshotStatus::SOURCE_UNAVAILABLE;
     return result;
   }
-  if (texture.GetFormat() != XB_FMT_RGBA8)
+  const auto format = texture.GetFormat();
+  if (format != XB_FMT_RGBA8 && format != XB_FMT_A8R8G8B8)
   {
     result.status = VulkanGuiTextureSourceSnapshotStatus::UNSUPPORTED_FORMAT;
     return result;
@@ -53,6 +53,9 @@ VulkanGuiTextureSourceSnapshotResult CaptureVulkanGuiTextureSourceSnapshot(
   VulkanGuiSamplingPolicy policy;
   switch (texture.GetScalingMethod())
   {
+    case TEXTURE_SCALING::UNKNOWN:
+      policy = VulkanGuiSamplingPolicy::LINEAR_CLAMP;
+      break;
     case TEXTURE_SCALING::NEAREST:
       policy = VulkanGuiSamplingPolicy::NEAREST_CLAMP;
       break;
@@ -67,7 +70,11 @@ VulkanGuiTextureSourceSnapshotResult CaptureVulkanGuiTextureSourceSnapshot(
   const auto width = texture.GetTextureWidth();
   const auto height = texture.GetTextureHeight();
   const auto rowBytes = static_cast<size_t>(width) * 4;
-  if (height > std::numeric_limits<size_t>::max() / rowBytes)
+  const auto sourcePitch = static_cast<size_t>(texture.GetPitch());
+  if (rowBytes == 0 || sourcePitch < rowBytes ||
+      height > std::numeric_limits<size_t>::max() / rowBytes ||
+      (height > 1 && static_cast<size_t>(height - 1) >
+                       (std::numeric_limits<size_t>::max() - rowBytes) / sourcePitch))
   {
     result.status = VulkanGuiTextureSourceSnapshotStatus::INVALID_SOURCE;
     return result;
@@ -83,10 +90,25 @@ VulkanGuiTextureSourceSnapshotResult CaptureVulkanGuiTextureSourceSnapshot(
     result.snapshot.m_extent = {width, height};
     result.snapshot.m_policy = policy;
     result.snapshot.m_pixels.resize(rowBytes * height);
-    const auto sourcePitch = texture.GetPitch();
     for (uint32_t y = 0; y < height; ++y)
-      std::memcpy(result.snapshot.m_pixels.data() + y * rowBytes,
-                  texture.GetPixels() + y * sourcePitch, rowBytes);
+    {
+      const auto* source = texture.GetPixels() + y * sourcePitch;
+      auto* destination = result.snapshot.m_pixels.data() + y * rowBytes;
+      if (format == XB_FMT_RGBA8)
+      {
+        std::memcpy(destination, source, rowBytes);
+      }
+      else
+      {
+        for (uint32_t x = 0; x < width; ++x)
+        {
+          destination[x * 4 + 0] = source[x * 4 + 2];
+          destination[x * 4 + 1] = source[x * 4 + 1];
+          destination[x * 4 + 2] = source[x * 4 + 0];
+          destination[x * 4 + 3] = source[x * 4 + 3];
+        }
+      }
+    }
   }
   catch (...)
   {

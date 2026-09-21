@@ -108,6 +108,8 @@ struct OutputPreparationPublicationResult
   // Collector-owned normalized contract identity. This is the generation copied into the final
   // VideoOutputAdapterPreparation and advances only when semantic facts change.
   uint64_t semanticGeneration{0};
+  // Exact producer ordering value considered by the collector.
+  uint64_t publicationGeneration{0};
 };
 
 enum class VideoOutputPreparationStatus
@@ -236,6 +238,11 @@ public:
       const OutputImageDescriptionPreparationPublication& publication);
   [[nodiscard]] OutputPreparationPublicationResult PublishRenderTarget(
       const VideoRenderTargetPreparationPublication& publication);
+  // Assigns the next application-lifetime render-target publication generation atomically with
+  // publication. Gaps are permitted: a candidate may be published for preparation and later
+  // fail output realization without reusing its ordering value.
+  [[nodiscard]] OutputPreparationPublicationResult PublishNextRenderTarget(
+      VideoRenderTargetPreparationPublication publication);
   [[nodiscard]] OutputPreparationPublicationResult PublishGui(
       const GuiCompositePreparationPublication& publication);
 
@@ -271,6 +278,9 @@ private:
 
   mutable std::mutex m_mutex;
   VideoOutputPreparationCollector m_collector;
+  // Shared high-water mark for every render-target publisher participating in this application-
+  // lifetime authority, including RenderManager and native output realization.
+  uint64_t m_lastRenderTargetPublicationGeneration{0};
   uint64_t m_qualificationGeneration{1};
 };
 

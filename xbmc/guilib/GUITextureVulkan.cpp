@@ -10,12 +10,17 @@ CGUITextureVulkan::DrawSink CGUITextureVulkan::m_drawSink;
 
 void CGUITextureVulkan::Register()
 {
-  CGUITexture::Register(CGUITextureVulkan::CreateTexture, [](const CRect& coords,
-                                                             KODI::UTILS::COLOR::Color color,
-                                                             CTexture* texture,
-                                                             const CRect* texCoords,
-                                                             float depth,
-                                                             bool blending) {
+  CommitRegistration(PrepareRegistration());
+}
+
+CGUITextureVulkan::Registration CGUITextureVulkan::PrepareRegistration()
+{
+  return {CGUITextureVulkan::CreateTexture, [](const CRect& coords,
+                                               KODI::UTILS::COLOR::Color color,
+                                               CTexture* texture,
+                                               const CRect* texCoords,
+                                               float depth,
+                                               bool blending) {
     if (CServiceBroker::GetWinSystem()->GetGfxContext().GetRenderOrder() ==
         RENDER_ORDER_FRONT_TO_BACK)
       return;
@@ -34,9 +39,13 @@ void CGUITextureVulkan::Register()
                       {coords.x2, coords.y2, depth, quad.textureRect.x2, quad.textureRect.y2},
                       {coords.x1, coords.y2, depth, quad.textureRect.x1, quad.textureRect.y2}}};
     item.quads.push_back(quad);
-    if (m_drawSink)
-      m_drawSink(item);
-  });
+    CGUITextureVulkan::SubmitDrawItem(item);
+  }};
+}
+
+void CGUITextureVulkan::CommitRegistration(Registration registration) noexcept
+{
+  CGUITexture::Register(std::move(registration.first), std::move(registration.second));
 }
 
 CGUITexture* CGUITextureVulkan::CreateTexture(float posX,

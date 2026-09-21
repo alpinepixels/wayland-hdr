@@ -7,6 +7,7 @@
 
 #include "VideoColorRenderExecution.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -187,15 +188,17 @@ OutputPreparationPublicationResult VideoOutputPreparationCollector::PublishRecor
     const Publication& publication, std::optional<Record<Publication>>& record, Equal sameSemantics)
 {
   if (!IsValid(publication))
-    return {OutputPreparationPublicationStatus::INVALID, record ? record->semanticGeneration : 0};
+    return {OutputPreparationPublicationStatus::INVALID, record ? record->semanticGeneration : 0,
+            publication.publicationGeneration};
   if (record && publication.publicationGeneration < record->publication.publicationGeneration)
-    return {OutputPreparationPublicationStatus::STALE, record->semanticGeneration};
+    return {OutputPreparationPublicationStatus::STALE, record->semanticGeneration,
+            publication.publicationGeneration};
   if (record && publication.publicationGeneration == record->publication.publicationGeneration)
   {
     return {SamePublication(publication, record->publication)
                 ? OutputPreparationPublicationStatus::UNCHANGED
                 : OutputPreparationPublicationStatus::STALE,
-            record->semanticGeneration};
+            record->semanticGeneration, publication.publicationGeneration};
   }
 
   const bool unchanged = record && sameSemantics(publication, record->publication);
@@ -203,13 +206,14 @@ OutputPreparationPublicationResult VideoOutputPreparationCollector::PublishRecor
   if (!unchanged && record)
   {
     if (generation == std::numeric_limits<uint64_t>::max())
-      return {OutputPreparationPublicationStatus::GENERATION_EXHAUSTED, generation};
+      return {OutputPreparationPublicationStatus::GENERATION_EXHAUSTED, generation,
+              publication.publicationGeneration};
     ++generation;
   }
   record = Record<Publication>{publication, generation};
   return {unchanged ? OutputPreparationPublicationStatus::UNCHANGED
                     : OutputPreparationPublicationStatus::PUBLISHED,
-          generation};
+          generation, publication.publicationGeneration};
 }
 
 namespace
@@ -473,6 +477,28 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishRende
     const VideoRenderTargetPreparationPublication& publication)
 {
   std::scoped_lock lock(m_mutex);
+  const auto result = m_collector.PublishRenderTarget(publication);
+  if (result.status == OutputPreparationPublicationStatus::PUBLISHED ||
+      result.status == OutputPreparationPublicationStatus::UNCHANGED)
+  {
+    m_lastRenderTargetPublicationGeneration =
+        std::max(m_lastRenderTargetPublicationGeneration, publication.publicationGeneration);
+  }
+  return result;
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishNextRenderTarget(
+    VideoRenderTargetPreparationPublication publication)
+{
+  std::scoped_lock lock(m_mutex);
+  if (m_lastRenderTargetPublicationGeneration == std::numeric_limits<uint64_t>::max())
+    return {OutputPreparationPublicationStatus::GENERATION_EXHAUSTED, 0,
+            m_lastRenderTargetPublicationGeneration};
+
+  // Assign and consume the ordering value under the same lock as publication. A valid
+  // preparation can outlive a later candidate failure, so unused numbers are intentionally not
+  // reclaimed or reused.
+  publication.publicationGeneration = ++m_lastRenderTargetPublicationGeneration;
   return m_collector.PublishRenderTarget(publication);
 }
 

@@ -1887,6 +1887,40 @@ public:
              selected->completion}};
   }
 
+  [[nodiscard]] bool IsPreparedResourceTerminal(uint64_t preparedResourceGeneration) const
+  {
+    if (preparedResourceGeneration == 0)
+      return false;
+    std::scoped_lock lock(m_mutex);
+    if ((m_current && m_current->identity.IsImageDescription() &&
+         m_current->identity.GetPreparedResourceGeneration() == preparedResourceGeneration) ||
+        (m_activePhysical && m_activePhysical->GetPreparedResourceGeneration() ==
+                                 preparedResourceGeneration) ||
+        (m_provisional && m_provisional->GetPreparedResourceGeneration() ==
+                              preparedResourceGeneration) ||
+        (m_readyPhysicalPreparation &&
+         m_readyPhysicalPreparation->preparedResourceGeneration == preparedResourceGeneration) ||
+        (m_eligibleCandidate && m_eligibleCandidate->IsImageDescription() &&
+         m_eligibleCandidate->GetPreparedResourceGeneration() == preparedResourceGeneration))
+      return false;
+    for (const auto& record : m_retiring)
+    {
+      if (record.preparedResourceGeneration != preparedResourceGeneration)
+        continue;
+      return record.completion && record.completion->GetSnapshot().complete;
+    }
+    // Retiring physical handles are retained until their own completion record is terminal;
+    // once pruned, absence from every current/prepared owner above is exact terminal evidence.
+    return true;
+  }
+
+  [[nodiscard]] bool IsGuiResourceTerminal(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource) const
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_guiParticipant.IsResourceTerminal(resource);
+  }
+
 private:
   [[nodiscard]] WaylandActiveOutputEquivalentSuccessorStatus
   EvaluateEquivalentActiveSuccessorLocked(

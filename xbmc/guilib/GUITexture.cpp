@@ -18,10 +18,30 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
+#include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 CreateGUITextureFunc CGUITexture::m_createGUITextureFunc;
 DrawQuadFunc CGUITexture::m_drawQuadFunc;
+
+GUITextureDrawVertex TransformGUIVertexToFinal(const CGraphicContext& context, float x, float y)
+{
+  return {context.ScaleFinalXCoord(x, y), context.ScaleFinalYCoord(x, y),
+          context.ScaleFinalZCoord(x, y)};
+}
+
+CRect TransformGUIRectToFinalBounds(const CGraphicContext& context, const CRect& rect)
+{
+  const auto topLeft = TransformGUIVertexToFinal(context, rect.x1, rect.y1);
+  const auto topRight = TransformGUIVertexToFinal(context, rect.x2, rect.y1);
+  const auto bottomRight = TransformGUIVertexToFinal(context, rect.x2, rect.y2);
+  const auto bottomLeft = TransformGUIVertexToFinal(context, rect.x1, rect.y2);
+  return {std::min({topLeft.x, topRight.x, bottomRight.x, bottomLeft.x}),
+          std::min({topLeft.y, topRight.y, bottomRight.y, bottomLeft.y}),
+          std::max({topLeft.x, topRight.x, bottomRight.x, bottomLeft.x}),
+          std::max({topLeft.y, topRight.y, bottomRight.y, bottomLeft.y})};
+}
 
 CTextureInfo::CTextureInfo()
 {
@@ -36,11 +56,11 @@ CTextureInfo::CTextureInfo(const std::string &file):
   useLarge = false;
 }
 
-void CGUITexture::Register(const CreateGUITextureFunc& createFunction,
-                           const DrawQuadFunc& drawQuadFunction)
+void CGUITexture::Register(CreateGUITextureFunc createFunction,
+                           DrawQuadFunc drawQuadFunction) noexcept
 {
-  m_createGUITextureFunc = createFunction;
-  m_drawQuadFunc = drawQuadFunction;
+  m_createGUITextureFunc = std::move(createFunction);
+  m_drawQuadFunc = std::move(drawQuadFunction);
 }
 
 CGUITexture* CGUITexture::CreateTexture(
@@ -342,18 +362,18 @@ void CGUITexture::Render(float left,
 
 #define ROUND_TO_PIXEL(x) static_cast<float>(MathUtils::round_int(static_cast<double>(x)))
 
-  x[0] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalXCoord(vertex.x1, vertex.y1));
-  y[0] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalYCoord(vertex.x1, vertex.y1));
-  z[0] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalZCoord(vertex.x1, vertex.y1));
-  x[1] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalXCoord(vertex.x2, vertex.y1));
-  y[1] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalYCoord(vertex.x2, vertex.y1));
-  z[1] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalZCoord(vertex.x2, vertex.y1));
-  x[2] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalXCoord(vertex.x2, vertex.y2));
-  y[2] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalYCoord(vertex.x2, vertex.y2));
-  z[2] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalZCoord(vertex.x2, vertex.y2));
-  x[3] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalXCoord(vertex.x1, vertex.y2));
-  y[3] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalYCoord(vertex.x1, vertex.y2));
-  z[3] = ROUND_TO_PIXEL(CServiceBroker::GetWinSystem()->GetGfxContext().ScaleFinalZCoord(vertex.x1, vertex.y2));
+  const auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
+  const auto finalVertices = std::array{
+      TransformGUIVertexToFinal(context, vertex.x1, vertex.y1),
+      TransformGUIVertexToFinal(context, vertex.x2, vertex.y1),
+      TransformGUIVertexToFinal(context, vertex.x2, vertex.y2),
+      TransformGUIVertexToFinal(context, vertex.x1, vertex.y2)};
+  for (size_t i = 0; i < finalVertices.size(); ++i)
+  {
+    x[i] = ROUND_TO_PIXEL(finalVertices[i].x);
+    y[i] = ROUND_TO_PIXEL(finalVertices[i].y);
+    z[i] = ROUND_TO_PIXEL(finalVertices[i].z);
+  }
 
   if (y[2] == y[0]) y[2] += 1.0f;
   if (x[2] == x[0]) x[2] += 1.0f;

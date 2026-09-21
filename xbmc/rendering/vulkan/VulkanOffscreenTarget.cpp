@@ -95,7 +95,8 @@ bool VulkanOffscreenTarget::RecordLayoutBarrier(VkCommandBuffer commandBuffer,
        !(oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
          m_image->Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) &&
        !(oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-         m_image->Layout() == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) ||
+         (m_image->Layout() == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+          m_image->Layout() == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))) ||
       m_api.cmdPipelineBarrier == nullptr)
     return false;
   VulkanImageLayoutBarrierIntent intent{};
@@ -190,18 +191,62 @@ VulkanOffscreenTransitionStatus VulkanOffscreenTarget::BeginTransition(
 VulkanOffscreenPollStatus VulkanOffscreenTarget::Poll(
     const VulkanOffscreenTransaction& transaction) noexcept
 {
-  if (m_state != VulkanOffscreenTargetState::TRANSITION_PENDING)
-    return VulkanOffscreenPollStatus::INVALID_TRANSACTION;
-  if (transaction.targetGeneration != m_pending.targetGeneration ||
+  VulkanOffscreenPollStatus failureStatus{};
+  if (!ValidatePendingTransaction(transaction, failureStatus))
+    return failureStatus;
+  return ApplyCompletion(m_commandPool->Poll(m_pending.recording, m_executionContext));
+}
+
+VulkanOffscreenWaitStatus VulkanOffscreenTarget::Wait(
+    const VulkanOffscreenTransaction& transaction, uint64_t timeoutNanoseconds) noexcept
+{
+  VulkanOffscreenPollStatus failureStatus{};
+  if (!ValidatePendingTransaction(transaction, failureStatus))
+    return failureStatus == VulkanOffscreenPollStatus::WRONG_EXECUTION_DOMAIN
+               ? VulkanOffscreenWaitStatus::WRONG_EXECUTION_DOMAIN
+               : VulkanOffscreenWaitStatus::INVALID_TRANSACTION;
+
+  const auto commandStatus =
+      m_commandPool->Wait(m_pending.recording, m_executionContext, timeoutNanoseconds);
+  const auto finalizationStatus = ApplyCompletion(commandStatus);
+  if (finalizationStatus == VulkanOffscreenPollStatus::PENDING)
+    return VulkanOffscreenWaitStatus::PENDING;
+  if (finalizationStatus == VulkanOffscreenPollStatus::COMPLETE)
+    return VulkanOffscreenWaitStatus::COMPLETE;
+  if (commandStatus == VulkanCommandPollStatus::DEVICE_LOST)
+    return VulkanOffscreenWaitStatus::DEVICE_LOST;
+  if (commandStatus == VulkanCommandPollStatus::WRONG_EXECUTION_DOMAIN)
+    return VulkanOffscreenWaitStatus::WRONG_EXECUTION_DOMAIN;
+  if (commandStatus == VulkanCommandPollStatus::WAIT_FAILED)
+    return VulkanOffscreenWaitStatus::WAIT_FAILED;
+  return VulkanOffscreenWaitStatus::CONTAINED;
+}
+
+bool VulkanOffscreenTarget::ValidatePendingTransaction(
+    const VulkanOffscreenTransaction& transaction,
+    VulkanOffscreenPollStatus& failureStatus) const noexcept
+{
+  if (m_state != VulkanOffscreenTargetState::TRANSITION_PENDING ||
+      transaction.targetGeneration != m_pending.targetGeneration ||
       transaction.sequence != m_pending.sequence || transaction.oldLayout != m_pending.oldLayout ||
       transaction.newLayout != m_pending.newLayout ||
       transaction.recording.slot != m_pending.recording.slot ||
       transaction.recording.commandBuffer != m_pending.recording.commandBuffer)
-    return VulkanOffscreenPollStatus::INVALID_TRANSACTION;
+  {
+    failureStatus = VulkanOffscreenPollStatus::INVALID_TRANSACTION;
+    return false;
+  }
   if (transaction.recording.executionContext != m_executionContext)
-    return VulkanOffscreenPollStatus::WRONG_EXECUTION_DOMAIN;
+  {
+    failureStatus = VulkanOffscreenPollStatus::WRONG_EXECUTION_DOMAIN;
+    return false;
+  }
+  return true;
+}
 
-  const auto status = m_commandPool->Poll(m_pending.recording, m_executionContext);
+VulkanOffscreenPollStatus VulkanOffscreenTarget::ApplyCompletion(
+    VulkanCommandPollStatus status) noexcept
+{
   if (status == VulkanCommandPollStatus::PENDING)
     return VulkanOffscreenPollStatus::PENDING;
   if (status == VulkanCommandPollStatus::COMPLETE)

@@ -12,6 +12,7 @@ struct VulkanRuntimePresentationGraphInput
   VulkanRuntimeFoundation& foundation;
   VulkanRuntimeWaylandTarget& wayland;
   VulkanRuntimeSdrOutputGraph& output;
+  VulkanWaylandPresentationNativeApi presentationApi{};
 };
 class VulkanRuntimePresentationGraph final
 {
@@ -29,12 +30,13 @@ private:
                                  VulkanRuntimeWaylandTarget& wayland,
                                  VulkanRuntimeSdrOutputGraph& output,
                                  VulkanQueueCoordinate queue,
+                                 VulkanWaylandPresentationNativeApi api,
                                  GraphicsExecutionContextIdentity identity) noexcept
     : m_foundation(&foundation), m_wayland(&wayland), m_output(&output), m_identity(identity)
   {
     m_coordinator = std::make_unique<VulkanSdrWaylandPresentationCoordinator>(
         wayland.Target(), foundation.Commands(), foundation.Completion(),
-        foundation.Device().QueueAuthority(), queue, identity);
+        foundation.Device().QueueAuthority(), queue, identity, api);
   }
   VulkanRuntimeFoundation* m_foundation{};
   VulkanRuntimeWaylandTarget* m_wayland{};

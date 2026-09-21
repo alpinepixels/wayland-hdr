@@ -2,19 +2,28 @@
 
 #include "rendering/vulkan/CRenderSystemVulkan.h"
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
+#include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "windowing/wayland/WinSystemWayland.h"
 
 #include <memory>
 #include <cstdint>
+#include <optional>
+#include <thread>
 
 class CRenderManager;
 
 namespace KODI::WINDOWING::WAYLAND
 {
+namespace TEST
+{
+class WaylandVulkanOutputRealizationTestAccess;
+}
+
 //! Native Vulkan Wayland candidate. Runtime admission is explicit: the
 //! candidate is never active until a complete graph bundle is attached.
 class CWinSystemWaylandVulkan final : public CWinSystemWayland,
-                                      public KODI::RENDERING::VULKAN::CRenderSystemVulkan
+                                      public KODI::RENDERING::VULKAN::CRenderSystemVulkan,
+                                      public KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost
 {
 public:
   using CWinSystemWayland::Register;
@@ -29,29 +38,96 @@ public:
 
   bool InitWindowSystem() override;
   bool InitRenderSystem() override;
+  bool BeginRender() override;
+  bool DestroyRenderSystem() override;
   bool DestroyWindowSystem() override;
 
-  [[nodiscard]] bool AdmitNativeRuntime(
-      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeAdmissionFacts& facts,
-      CRenderManager& renderManager) noexcept;
-  [[nodiscard]] bool AdmitNativeCore(
-      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeAdmissionFacts& facts) noexcept;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeOutputRealizationResult
   RealizeNativeOutput(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput& input) noexcept;
   [[nodiscard]] bool AdmitNativeVideo(
       const KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleRequest& request,
       CRenderManager& renderManager) noexcept;
+  void OnVideoOutputTransitionRequested(
+      const KODI::VIDEO::OutputTransitionCorrelation& correlation,
+      CRenderManager& renderManager) override;
 
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RuntimeBundle() const noexcept
   {
-    return m_runtime.get();
+    return m_runtimeController ? m_runtimeController->ActiveRuntime() : nullptr;
   }
 
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot>
+  AcquireSnapshot() noexcept override;
+  void ProgressRuntimeStateBeforeRender() noexcept override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanNativeRuntimeBuilderResult BuildCandidate(
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor) noexcept override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::CandidatePublicationReadiness PrepareCandidatePublication(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  void CancelCandidatePublication(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] std::optional<
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket>
+  PrepareHostActivation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  void CommitHostActivation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket ticket) noexcept override;
+  void CancelHostActivation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket ticket) noexcept override;
+  [[nodiscard]] bool IsHostActivationCurrent(
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket ticket) const noexcept override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparation
+  PrepareOutputActivation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
+      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override;
+  [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult CommitOutputActivation(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
+      void* commitContext) noexcept override;
+  void CancelOutputActivationTransaction(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override;
+  void FinishOutputActivationCancellation(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation) noexcept override;
+  void OutputActivationCommitted(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override;
+  [[nodiscard]] bool RetiredRuntimeResourcesTerminal(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept override;
+  [[nodiscard]] bool ProgressRetiredRuntimeResources(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] bool Attach(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] bool Activate(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] bool Retire(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] bool RetireSupersededRuntime(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  void Detach(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] bool BeginBaseRender() noexcept override;
+
 private:
+  friend class TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
+  [[nodiscard]] std::optional<
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput>
+  BuildOutputRealizationInput(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+                              const WaylandNativeSurfaceSnapshot& snapshot) noexcept;
   void SetContextSize(CSizeInt size) override { m_contextSize = size; }
 
-  std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeBundle> m_runtime;
+  std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
+  CRenderManager* m_renderManager{};
+  KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe m_runtimeRecipe;
+  std::optional<KODI::RENDERING::VULKAN::CRenderSystemVulkan::HostActivationTicket>
+      m_stagedHostActivation;
+  KODI::RENDERING::VULKAN::VulkanRuntimeBundle* m_stagedHostBundle{};
+  uint64_t m_hostActivationTicketGeneration{};
+  std::thread::id m_runtimeOwnerThread;
+  bool m_loggedRuntimeStateProgression{};
   CSizeInt m_contextSize;
   uint64_t m_guiTargetGeneration{1};
   uint64_t m_guiPoolGeneration{1};

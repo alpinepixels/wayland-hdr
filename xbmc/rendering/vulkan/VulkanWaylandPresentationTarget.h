@@ -4,6 +4,7 @@
 #include "VulkanWaylandSurfaceOwner.h"
 #include "VulkanWaylandSwapchain.h"
 
+#include <memory>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -48,33 +49,26 @@ public:
   VulkanWaylandPresentationTarget& operator=(VulkanWaylandPresentationTarget&&) noexcept = default;
 
   [[nodiscard]] VulkanWaylandPresentationTargetStatus Bind(
-      VulkanWaylandSurfaceOwner surface,
+      std::shared_ptr<VulkanWaylandSurfaceOwner> surface,
       VulkanWaylandSwapchain swapchain,
       VulkanWaylandFrameLifecycle lifecycle,
       KODI::WINDOWING::PresentationGeometry geometry,
       VulkanWaylandPresentationTargetIdentity identity) noexcept;
   [[nodiscard]] bool IsReady() const noexcept { return m_ready; }
   [[nodiscard]] bool CanDestroy() const noexcept;
+  [[nodiscard]] bool DestroyForDestructiveActivation() noexcept;
   [[nodiscard]] const VulkanWaylandPresentationTargetIdentity& Identity() const noexcept
   {
     return m_identity;
   }
-  [[nodiscard]] VulkanWaylandSurfaceOwner* Surface() noexcept { return &m_surface; }
-  //! Transfer the surface-scoped native owner to a successor target.
-  //! Swapchain retirement must not destroy the wl_surface/VkSurface pair.
-  [[nodiscard]] VulkanWaylandSurfaceOwner ReleaseSurface() noexcept
+  [[nodiscard]] VulkanWaylandSurfaceOwner* Surface() noexcept { return m_surface.get(); }
+  [[nodiscard]] const VulkanWaylandSurfaceOwner* Surface() const noexcept
   {
-    return std::move(m_surface);
+    return m_surface.get();
   }
-  //! Restore a surface owner after a failed successor-generation transaction.
-  [[nodiscard]] bool RestoreSurface(VulkanWaylandSurfaceOwner surface) noexcept
+  [[nodiscard]] const std::shared_ptr<VulkanWaylandSurfaceOwner>& SurfaceDomain() const noexcept
   {
-    if (!m_ready || m_surface.IsValid() || !surface.IsValid() ||
-        surface.SurfaceIdentity() != m_identity.surface ||
-        surface.ExecutionContext() != m_identity.executionContext)
-      return false;
-    m_surface = std::move(surface);
-    return true;
+    return m_surface;
   }
   [[nodiscard]] const KODI::WINDOWING::PresentationGeometry& Geometry() const noexcept
   {
@@ -84,7 +78,7 @@ public:
   [[nodiscard]] VulkanWaylandFrameLifecycle* Lifecycle() noexcept { return &m_lifecycle; }
 
 private:
-  VulkanWaylandSurfaceOwner m_surface;
+  std::shared_ptr<VulkanWaylandSurfaceOwner> m_surface;
   VulkanWaylandSwapchain m_swapchain;
   VulkanWaylandFrameLifecycle m_lifecycle;
   KODI::WINDOWING::PresentationGeometry m_geometry;

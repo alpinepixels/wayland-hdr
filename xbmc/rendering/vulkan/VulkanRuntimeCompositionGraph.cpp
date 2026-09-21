@@ -2,68 +2,150 @@
 
 #include "VulkanGuiWorkingTargetContract.h"
 
-#include <thread>
+#include "utils/log.h"
 
 namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
-constexpr unsigned int MAX_INITIAL_TARGET_POLLS{2000};
-
-bool PrepareCompositionTarget(VulkanOffscreenTarget& target) noexcept
+const char* ImageStatusName(VulkanOwnedImageCreateStatus status) noexcept
 {
-  VulkanOffscreenTransaction transaction;
-  if (target.BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transaction) !=
-      VulkanOffscreenTransitionStatus::SUCCESS)
-    return false;
-
-  for (unsigned int poll = 0; poll != MAX_INITIAL_TARGET_POLLS; ++poll)
+  switch (status)
   {
-    const auto status = target.Poll(transaction);
-    if (status == VulkanOffscreenPollStatus::COMPLETE)
-      return true;
-    if (status != VulkanOffscreenPollStatus::PENDING)
-      return false;
-    std::this_thread::yield();
+    case VulkanOwnedImageCreateStatus::SUCCESS: return "SUCCESS";
+    case VulkanOwnedImageCreateStatus::INVALID_EXECUTION_DOMAIN:
+      return "INVALID_EXECUTION_DOMAIN";
+    case VulkanOwnedImageCreateStatus::INVALID_REQUEST: return "INVALID_REQUEST";
+    case VulkanOwnedImageCreateStatus::FORMAT_NOT_SUPPORTED: return "FORMAT_NOT_SUPPORTED";
+    case VulkanOwnedImageCreateStatus::EXTENT_NOT_SUPPORTED: return "EXTENT_NOT_SUPPORTED";
+    case VulkanOwnedImageCreateStatus::SAMPLE_COUNT_NOT_SUPPORTED:
+      return "SAMPLE_COUNT_NOT_SUPPORTED";
+    case VulkanOwnedImageCreateStatus::IMAGE_FORMAT_QUERY_FAILED:
+      return "IMAGE_FORMAT_QUERY_FAILED";
+    case VulkanOwnedImageCreateStatus::IMAGE_CREATION_FAILED: return "IMAGE_CREATION_FAILED";
+    case VulkanOwnedImageCreateStatus::INVALID_MEMORY_REQUIREMENTS:
+      return "INVALID_MEMORY_REQUIREMENTS";
+    case VulkanOwnedImageCreateStatus::NO_COMPATIBLE_MEMORY_TYPE:
+      return "NO_COMPATIBLE_MEMORY_TYPE";
+    case VulkanOwnedImageCreateStatus::MEMORY_ALLOCATION_FAILED:
+      return "MEMORY_ALLOCATION_FAILED";
+    case VulkanOwnedImageCreateStatus::MEMORY_BIND_FAILED: return "MEMORY_BIND_FAILED";
+    case VulkanOwnedImageCreateStatus::IMAGE_VIEW_CREATION_FAILED:
+      return "IMAGE_VIEW_CREATION_FAILED";
   }
-  return false;
+  return "UNKNOWN";
 }
 } // namespace
+
+VulkanRuntimeCompositionGraph::~VulkanRuntimeCompositionGraph()
+{
+  m_executor.reset();
+  m_pipeline.reset();
+  m_guiOnlyPipeline.reset();
+  if (m_foundation && m_foundation->Device().Get())
+  {
+    if (m_descriptorLayout != VK_NULL_HANDLE)
+      m_descriptorApi.destroyDescriptorSetLayout(m_foundation->Device().Get(), m_descriptorLayout, nullptr);
+    if (m_guiOnlyDescriptorLayout != VK_NULL_HANDLE)
+      m_descriptorApi.destroyDescriptorSetLayout(m_foundation->Device().Get(), m_guiOnlyDescriptorLayout,
+                                   nullptr);
+  }
+}
 
 std::pair<VulkanRuntimeCompositionGraphStatus, std::unique_ptr<VulkanRuntimeCompositionGraph>>
 VulkanRuntimeCompositionGraph::Create(const VulkanRuntimeCompositionGraphInput& input)
 {
+  const bool hasDevice = input.foundation.HasDevice();
+  const GraphicsExecutionContextIdentity execution =
+      hasDevice ? input.foundation.Device().ExecutionContext() : GraphicsExecutionContextIdentity{};
+  CLog::Log(LOGINFO,
+            "VULKAN_COMPOSITION_GRAPH stage=BEGIN extent={}x{} pool_generation={} "
+            "execution_generation={} device_valid={} gui_valid={}",
+            input.extent.width, input.extent.height, input.poolGeneration,
+            execution.contextGeneration,
+            hasDevice && input.foundation.Device().Get() != VK_NULL_HANDLE, input.gui != nullptr);
   if (!input.gui || input.extent.width == 0 || input.extent.height == 0 || input.poolGeneration == 0 ||
       input.foundation.Device().Get() == VK_NULL_HANDLE)
+  {
+    CLog::Log(LOGINFO, "VULKAN_COMPOSITION_GRAPH stage=INPUT status=INVALID_INPUT(1)");
     return {VulkanRuntimeCompositionGraphStatus::INVALID_INPUT, nullptr};
-  auto pipeline = CreateVulkanCompositionPipeline(input.foundation.Device(), input.pipelineApi);
+  }
+  CLog::Log(LOGINFO, "VULKAN_COMPOSITION_GRAPH stage=VIDEO_GUI_PIPELINE_BEGIN");
+  auto pipeline = CreateVulkanCompositionPipeline(input.foundation.Device(),
+      VulkanCompositionMode::VIDEO_GUI, input.pipelineApi, input.descriptorApi);
   if (!pipeline.pipeline)
+  {
+    CLog::Log(LOGINFO, "VULKAN_COMPOSITION_GRAPH stage=VIDEO_GUI_PIPELINE status=PIPELINE_FAILED(2)");
     return {VulkanRuntimeCompositionGraphStatus::PIPELINE_FAILED, nullptr};
+  }
+  CLog::Log(LOGINFO, "VULKAN_COMPOSITION_GRAPH stage=GUI_ONLY_PIPELINE_BEGIN");
   auto guiOnlyPipeline = CreateVulkanCompositionPipeline(
-      input.foundation.Device(), VulkanCompositionMode::GUI_ONLY, input.pipelineApi);
+      input.foundation.Device(), VulkanCompositionMode::GUI_ONLY, input.pipelineApi,
+      input.descriptorApi);
   if (!guiOnlyPipeline.pipeline)
+  {
+    input.descriptorApi.destroyDescriptorSetLayout(input.foundation.Device().Get(), pipeline.descriptorLayout, nullptr);
+    CLog::Log(LOGINFO, "VULKAN_COMPOSITION_GRAPH stage=GUI_ONLY_PIPELINE status=PIPELINE_FAILED(2)");
     return {VulkanRuntimeCompositionGraphStatus::PIPELINE_FAILED, nullptr};
+  }
+  CLog::Log(LOGINFO,
+            "VULKAN_COMPOSITION_GRAPH stage=TARGET_IMAGE_CREATE_BEGIN extent={}x{} format={} "
+            "usage={} device_valid={} physical_device_valid={} execution_generation={}",
+            input.extent.width, input.extent.height,
+            static_cast<int>(VulkanGuiWorkingTargetContract::FORMAT),
+            static_cast<uint32_t>(VulkanGuiWorkingTargetContract::USAGE),
+            hasDevice && input.foundation.Device().Get() != VK_NULL_HANDLE,
+            hasDevice && input.foundation.Device().PhysicalDevice() != VK_NULL_HANDLE,
+            execution.contextGeneration);
   auto image = CreateVulkanOwnedImage(
       input.imageApi, input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
       {input.foundation.Device().ExecutionContext(), VulkanGuiWorkingTargetContract::FORMAT,
        input.extent, VulkanGuiWorkingTargetContract::USAGE});
   if (!image.image)
+  {
+    input.descriptorApi.destroyDescriptorSetLayout(input.foundation.Device().Get(), pipeline.descriptorLayout, nullptr);
+    input.descriptorApi.destroyDescriptorSetLayout(input.foundation.Device().Get(), guiOnlyPipeline.descriptorLayout,
+                                 nullptr);
+    CLog::Log(LOGINFO,
+              "VULKAN_COMPOSITION_GRAPH stage=TARGET_IMAGE_CREATE status={}({}) "
+              "native_result={} extent={}x{} format={} usage={} device_valid={} "
+              "execution_generation={}",
+              ImageStatusName(image.status), static_cast<int>(image.status),
+              static_cast<int>(image.nativeResult), input.extent.width,
+              input.extent.height, static_cast<int>(VulkanGuiWorkingTargetContract::FORMAT),
+              static_cast<uint32_t>(VulkanGuiWorkingTargetContract::USAGE),
+              hasDevice && input.foundation.Device().Get() != VK_NULL_HANDLE,
+              execution.contextGeneration);
     return {VulkanRuntimeCompositionGraphStatus::TARGET_FAILED, nullptr};
+  }
+  CLog::Log(LOGINFO,
+            "VULKAN_COMPOSITION_GRAPH stage=TARGET_IMAGE_CREATE status=SUCCESS(0) "
+            "image_valid={} image_generation={} extent={}x{}",
+            image.image->IsValid(), image.image->Generation(), image.image->Extent().width,
+            image.image->Extent().height);
   auto target = std::make_unique<VulkanOffscreenTarget>(
       std::move(image.image), input.foundation.Commands(), input.foundation.Completion(),
       input.foundation.Device().ExecutionContext(), input.offscreenApi);
-  if (!PrepareCompositionTarget(*target))
-    return {VulkanRuntimeCompositionGraphStatus::TARGET_FAILED, nullptr};
+  CLog::Log(LOGINFO,
+            "VULKAN_COMPOSITION_GRAPH stage=TARGET_PREPARATION status=SUCCESS(0) "
+            "image_generation={} layout={} extent={}x{}",
+            target->ImageGeneration(), static_cast<int>(target->Image()->Layout()),
+            input.extent.width, input.extent.height);
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
   targets.emplace_back(std::move(target));
   auto targetPool = std::make_unique<VulkanCompositionTargetPool>(
       std::move(targets), input.foundation.Completion(), input.foundation.Device().ExecutionContext(),
       input.extent, VulkanCompositionWorkingMode::SDR_LINEAR_BT709, input.poolGeneration);
+  CLog::Log(LOGINFO,
+            "VULKAN_COMPOSITION_GRAPH stage=COMPLETE status=SUCCESS(0) "
+            "extent={}x{} pool_generation={} execution_generation={}",
+            input.extent.width, input.extent.height, input.poolGeneration, execution.contextGeneration);
   return {VulkanRuntimeCompositionGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimeCompositionGraph>(new VulkanRuntimeCompositionGraph(
               input.foundation, std::move(targetPool), input.gui->Targets(),
               std::move(pipeline.pipeline), std::move(guiOnlyPipeline.pipeline),
               pipeline.descriptorLayout, guiOnlyPipeline.descriptorLayout, input.compositionApi,
+              input.descriptorApi,
               input.foundation.Device().ExecutionContext()))};
 }
 
@@ -83,7 +165,7 @@ VulkanRuntimeCompositionGraph::CreateDescriptorSet(
       images.guiLayout == VK_IMAGE_LAYOUT_UNDEFINED)
     return nullptr;
   auto result = CreateVulkanCompositionDescriptorSet(
-      m_foundation->Device(), layout, images);
+      m_foundation->Device(), layout, images, m_descriptorApi);
   return std::move(result.descriptorSet);
 }
 } // namespace KODI::RENDERING::VULKAN

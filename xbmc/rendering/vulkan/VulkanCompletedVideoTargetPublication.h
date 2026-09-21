@@ -125,6 +125,10 @@ public:
   {
     return m_current;
   }
+  [[nodiscard]] bool HasOutstandingReadOwnership() const noexcept
+  {
+    return !m_pendingReads.empty();
+  }
   [[nodiscard]] bool IsCurrentFor(const GraphicsExecutionContextIdentity& context,
                                   const VideoPictureIdentity& source) const noexcept;
 

@@ -1,17 +1,21 @@
 #include "VulkanGuiLiveTextureAssociation.h"
 
 #include "guilib/Texture.h"
-
 namespace KODI::RENDERING::VULKAN
 {
 VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::Resolve(const CTexture& texture) noexcept
 {
   const auto identity = texture.SourceIdentity();
   if (!identity.IsValid() || !m_resolver)
+  {
     return {};
+  }
 
   if (const auto found = m_sources.find(identity); found != m_sources.end())
-    return m_resolver->Resolve(*found->second.snapshot);
+  {
+    auto result = m_resolver->Resolve(*found->second.snapshot);
+    return result;
+  }
 
   const auto captured = CaptureVulkanGuiTextureSourceSnapshot(texture);
   if (captured.status != VulkanGuiTextureSourceSnapshotStatus::SUCCESS)
@@ -47,7 +51,8 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::Resolve(const CTe
   }
 
   m_sources.emplace(identity, Entry{replacement});
-  return m_resolver->Resolve(*replacement);
+  auto result = m_resolver->Resolve(*replacement);
+  return result;
 }
 
 uint64_t VulkanGuiLiveTextureAssociation::SnapshotIdentity(GUITextureSourceIdentity identity) const noexcept

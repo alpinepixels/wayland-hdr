@@ -1,11 +1,13 @@
 #include "VulkanGuiTargetPool.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
-
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace
+{
+}
 VulkanGuiCompletedTargetLease::VulkanGuiCompletedTargetLease(
     VulkanGuiTargetPool* pool, VulkanGuiTargetSlotIdentity identity, VkExtent2D extent,
     VkFormat format, VkImageLayout layout) noexcept
@@ -160,7 +162,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::AcquireForGui(
     ++slot.generation;
     slot.identity.slotGeneration = slot.generation;
     std::unique_ptr<VulkanOffscreenTarget> target = std::move(slot.target);
-    if (!executor.InstallTarget(target))
+    if (!executor.InstallTarget(target, slot.contentValid, slot.generation))
     {
       slot.target = std::move(target);
       return VulkanGuiTargetPoolStatus::INVALID_POOL;
@@ -173,6 +175,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::AcquireForGui(
 
 VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
     VulkanGuiFrameExecutor& executor, const VulkanGuiFrameTransaction& transaction,
+    bool materializationComplete,
     std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept
 {
   lease.reset();
@@ -191,6 +194,15 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
       return VulkanGuiTargetPoolStatus::CONTAINED;
     }
     slot.target = std::move(completed->target);
+    if (!materializationComplete)
+    {
+      slot.contentValid = false;
+      slot.consumerToken = {};
+      slot.consumerUseRecorded = false;
+      slot.state = VulkanGuiTargetSlotState::FREE;
+      return VulkanGuiTargetPoolStatus::CONTENT_INCOMPLETE;
+    }
+    slot.contentValid = true;
     slot.state = VulkanGuiTargetSlotState::GUI_COMPLETE;
     lease = VulkanGuiCompletedTargetLease(this, slot.identity, m_extent,
                                           slot.target->Image()->Format(),
@@ -286,6 +298,17 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::Poll() noexcept
       Contain(slot);
   }
   return VulkanGuiTargetPoolStatus::ACQUIRED;
+}
+
+bool VulkanGuiTargetPool::HasOutstandingOwnership() const noexcept
+{
+  for (const auto& slot : m_slots)
+  {
+    if (slot.state != VulkanGuiTargetSlotState::FREE &&
+        slot.state != VulkanGuiTargetSlotState::CONTAINED)
+      return true;
+  }
+  return false;
 }
 
 VulkanGuiTargetPool::Slot* VulkanGuiTargetPool::Find(

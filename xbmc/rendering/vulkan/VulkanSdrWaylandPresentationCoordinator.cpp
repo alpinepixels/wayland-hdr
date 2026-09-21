@@ -8,13 +8,15 @@ VulkanSdrWaylandPresentationCoordinator::VulkanSdrWaylandPresentationCoordinator
     VulkanCompletionAuthority& completion,
     VulkanQueueAuthority& queueAuthority,
     VulkanQueueCoordinate presentQueue,
-    GraphicsExecutionContextIdentity identity) noexcept
+    GraphicsExecutionContextIdentity identity,
+    VulkanWaylandPresentationNativeApi api) noexcept
   : m_target(&target),
     m_commandPool(&commandPool),
     m_completion(&completion),
     m_queueAuthority(&queueAuthority),
     m_presentQueue(presentQueue),
-    m_identity(identity)
+    m_identity(identity),
+    m_api(api)
 {
 }
 
@@ -78,7 +80,7 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
   m_lastReceipt.swapchainGeneration = m_target->Swapchain()->Generation();
   m_executor = std::make_unique<VulkanWaylandPresentationExecutor>(
       *request.publication, *m_target->Swapchain(), *m_target->Lifecycle(), *m_commandPool,
-      *m_completion, *m_queueAuthority, m_presentQueue, m_identity);
+      *m_completion, *m_queueAuthority, m_presentQueue, m_identity, m_api);
   const auto status = m_executor->Execute(request.semaphoreIndex);
   m_lastReceipt.executorStatus = status;
   m_lastReceipt.executorInvalidInput = m_executor->InvalidInputReason();

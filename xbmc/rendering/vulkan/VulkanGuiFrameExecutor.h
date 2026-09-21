@@ -62,11 +62,15 @@ public:
 
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept { return m_state; }
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
+  [[nodiscard]] bool LoadedExistingContent() const noexcept { return m_loadExisting; }
+  [[nodiscard]] uint64_t FrameGeneration() const noexcept { return m_frameGeneration; }
   [[nodiscard]] VulkanGuiFrameStatus RecordDraw(const VulkanGuiDrawRequest&, VulkanGuiTextureBindingLease) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] VulkanGuiOffscreenPollStatus Poll(const VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
-  [[nodiscard]] bool InstallTarget(std::unique_ptr<VulkanOffscreenTarget>&) noexcept;
+  [[nodiscard]] bool InstallTarget(std::unique_ptr<VulkanOffscreenTarget>&,
+                                   bool contentValid = false,
+                                   uint64_t frameGeneration = 0) noexcept;
 
 private:
   void Contain() noexcept;
@@ -79,6 +83,9 @@ private:
   GraphicsExecutionContextIdentity m_identity;
   VulkanGuiGeometryNativeApi m_geometryApi;
   VulkanGuiOffscreenDrawNativeApi m_api;
+  bool m_contentValid{};
+  bool m_loadExisting{};
+  uint64_t m_frameGeneration{};
   VulkanGuiFrameExecutorState m_state{VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE};
   VulkanCommandRecording m_recording;
   VkImageLayout m_initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};

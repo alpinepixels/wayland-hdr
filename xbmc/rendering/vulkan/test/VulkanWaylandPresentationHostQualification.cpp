@@ -418,8 +418,7 @@ int Run()
   VulkanWaylandSurfaceOwner surface;
   VulkanWaylandSurfaceRequest surfaceRequest{
       foundation.instance->Get(), reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
-      reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), SurfaceGeneration, identity,
-                                             surfaceIdentity, drawable, geometry};
+      reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), identity, surfaceIdentity};
   if (surface.Create(surfaceRequest) != VulkanWaylandSurfaceStatus::SUCCESS)
     return Blocked("surface", "owner_create");
 
@@ -503,7 +502,8 @@ int Run()
   VulkanWaylandPresentationTarget target;
   VulkanWaylandPresentationTargetIdentity nativeIdentity{
       surfaceIdentity, drawable, TargetGeneration, swapchain.Generation(), identity};
-  if (target.Bind(std::move(surface), std::move(swapchain), std::move(lifecycle), geometry,
+  if (target.Bind(std::make_shared<VulkanWaylandSurfaceOwner>(std::move(surface)),
+                  std::move(swapchain), std::move(lifecycle), geometry,
                   nativeIdentity) !=
       VulkanWaylandPresentationTargetStatus::READY)
     return Blocked("target", "bind");

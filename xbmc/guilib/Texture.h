@@ -121,6 +121,10 @@ public:
               const unsigned char* pixels,
               bool loadToGPU);
 
+  // Call after directly modifying CPU-visible pixel contents so cached
+  // renderer snapshots keyed by SourceIdentity() observe the new contents.
+  void MarkPixelsModified() noexcept { MarkSemanticMutation(); }
+
   /*! 
    * \brief Uploads the texture to the GPU. 
    */

@@ -174,6 +174,7 @@ VulkanOwnedImageResult CreateVulkanOwnedImage(const VulkanOwnedImageNativeApi& a
   const VkResult formatResult = api.getImageFormatProperties(
       physicalDevice, request.format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, request.usage,
       0, &formatProperties);
+  result.nativeResult = formatResult;
   if (formatResult == VK_ERROR_FORMAT_NOT_SUPPORTED)
   {
     result.status = VulkanOwnedImageCreateStatus::FORMAT_NOT_SUPPORTED;
@@ -211,7 +212,9 @@ VulkanOwnedImageResult CreateVulkanOwnedImage(const VulkanOwnedImageNativeApi& a
   imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
   VkImage image{};
-  if (api.createImage(device, &imageInfo, nullptr, &image) != VK_SUCCESS)
+  const VkResult imageResult = api.createImage(device, &imageInfo, nullptr, &image);
+  result.nativeResult = imageResult;
+  if (imageResult != VK_SUCCESS)
   {
     result.status = VulkanOwnedImageCreateStatus::IMAGE_CREATION_FAILED;
     return result;
@@ -239,13 +242,17 @@ VulkanOwnedImageResult CreateVulkanOwnedImage(const VulkanOwnedImageNativeApi& a
   allocationInfo.allocationSize = requirements.size;
   allocationInfo.memoryTypeIndex = memoryType;
   VkDeviceMemory memory{};
-  if (api.allocateMemory(device, &allocationInfo, nullptr, &memory) != VK_SUCCESS)
+  const VkResult allocationResult = api.allocateMemory(device, &allocationInfo, nullptr, &memory);
+  result.nativeResult = allocationResult;
+  if (allocationResult != VK_SUCCESS)
   {
     api.destroyImage(device, image, nullptr);
     result.status = VulkanOwnedImageCreateStatus::MEMORY_ALLOCATION_FAILED;
     return result;
   }
-  if (api.bindImageMemory(device, image, memory, 0) != VK_SUCCESS)
+  const VkResult bindResult = api.bindImageMemory(device, image, memory, 0);
+  result.nativeResult = bindResult;
+  if (bindResult != VK_SUCCESS)
   {
     api.freeMemory(device, memory, nullptr);
     api.destroyImage(device, image, nullptr);
@@ -263,7 +270,9 @@ VulkanOwnedImageResult CreateVulkanOwnedImage(const VulkanOwnedImageNativeApi& a
   viewInfo.subresourceRange.baseArrayLayer = 0;
   viewInfo.subresourceRange.layerCount = 1;
   VkImageView view{};
-  if (api.createImageView(device, &viewInfo, nullptr, &view) != VK_SUCCESS)
+  const VkResult viewResult = api.createImageView(device, &viewInfo, nullptr, &view);
+  result.nativeResult = viewResult;
+  if (viewResult != VK_SUCCESS)
   {
     api.freeMemory(device, memory, nullptr);
     api.destroyImage(device, image, nullptr);

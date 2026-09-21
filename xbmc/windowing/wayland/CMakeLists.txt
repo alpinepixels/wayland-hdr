@@ -51,6 +51,7 @@ set(HEADERS ColorManagementCapabilities.h
             DisplayOutputAuthority.h
             DisplayOutputSnapshot.h
             WaylandGraphicsDeviceFeedback.h
+            WaylandRuntimeStateProtocol.h
             PresentationGeometryPublication.h
             Connection.h
             OptionalsReg.h

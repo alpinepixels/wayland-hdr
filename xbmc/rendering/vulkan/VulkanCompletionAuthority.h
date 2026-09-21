@@ -37,6 +37,7 @@ enum class VulkanCompletionPollStatus
   INVALID_TOKEN,
   WRONG_EXECUTION_DOMAIN,
   QUERY_FAILED,
+  WAIT_FAILED,
   DEVICE_LOST,
 };
 
@@ -60,6 +61,7 @@ struct VulkanCompletionApi
   PFN_vkDestroySemaphore destroySemaphore{vkDestroySemaphore};
   PFN_vkQueueSubmit queueSubmit{vkQueueSubmit};
   PFN_vkGetSemaphoreCounterValue getSemaphoreCounterValue{vkGetSemaphoreCounterValue};
+  PFN_vkWaitSemaphores waitSemaphores{vkWaitSemaphores};
 };
 
 class VulkanCompletionAuthority
@@ -85,6 +87,8 @@ public:
   // The value is consumed even when the caller's submission subsequently fails.
   [[nodiscard]] VulkanCompletionIssueStatus ReserveMarker(VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanCompletionPollStatus Poll(const VulkanCompletionToken& token) const noexcept;
+  [[nodiscard]] VulkanCompletionPollStatus Wait(const VulkanCompletionToken& token,
+                                                uint64_t timeoutNanoseconds) const noexcept;
 
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
@@ -105,6 +109,9 @@ public:
   void Shutdown() noexcept;
 
 private:
+  [[nodiscard]] bool ValidateToken(const VulkanCompletionToken& token,
+                                   VulkanCompletionPollStatus& failure) const noexcept;
+
   VkDevice m_device{};
   VulkanQueueAuthority* m_queueAuthority{};
   GraphicsExecutionContextIdentity m_identity;

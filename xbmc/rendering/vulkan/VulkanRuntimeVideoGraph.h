@@ -41,6 +41,10 @@ public:
   {
     return m_runtimeValid;
   }
+  void SetAcceptingNewWork(bool accepting) noexcept
+  {
+    m_acceptingNewWork.store(accepting, std::memory_order_release);
+  }
   void Invalidate() noexcept
   {
     if (m_runtimeValid)
@@ -58,6 +62,10 @@ public:
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_identity;
+  }
+  [[nodiscard]] bool HasOutstandingOwnership() const noexcept
+  {
+    return m_producer && m_producer->Publication().HasOutstandingReadOwnership();
   }
 
 private:
@@ -90,5 +98,6 @@ private:
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter> m_vaapiExporter;
   GraphicsExecutionContextIdentity m_identity;
   std::shared_ptr<std::atomic_bool> m_runtimeValid{std::make_shared<std::atomic_bool>(true)};
+  std::atomic_bool m_acceptingNewWork{true};
 };
 } // namespace KODI::RENDERING::VULKAN

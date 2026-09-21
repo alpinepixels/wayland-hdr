@@ -665,6 +665,21 @@ public:
     return GuiCompositeParticipantStatus::COMPLETE;
   }
 
+  [[nodiscard]] bool IsResourceTerminal(const GuiCompositeResourceIdentity& resource) const
+  {
+    if (!resource.IsValid())
+      return false;
+    const auto matches = [&resource](const auto& candidate)
+    {
+      return candidate && candidate->resource == resource;
+    };
+    return !matches(m_ready) && !matches(m_active) &&
+           std::none_of(m_retiring.begin(), m_retiring.end(), [&resource](const auto& record)
+           {
+             return record.candidate.resource == resource;
+           });
+  }
+
   [[nodiscard]] GuiCompositeParticipantStatus BeginConsumerUse(
       const GuiCompositeResourceIdentity& resource,
       const PresentationTargetUseCorrelation& target)

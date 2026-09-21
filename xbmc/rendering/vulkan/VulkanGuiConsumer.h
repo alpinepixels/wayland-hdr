@@ -12,6 +12,7 @@ namespace KODI::RENDERING::VULKAN
 enum class VulkanGuiConsumerStatus
 {
   RECORDED,
+  INCOMPLETE,
   PENDING,
   UNSUPPORTED,
   SOURCE_UNAVAILABLE,
@@ -45,6 +46,7 @@ public:
       VulkanGuiTargetPool& pool, std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept { return m_frame.State(); }
+  [[nodiscard]] bool MaterializationComplete() const noexcept { return m_materializationComplete; }
   [[nodiscard]] std::size_t AssociationCount() const noexcept { return m_association.AssociationCount(); }
 
 private:
@@ -54,5 +56,6 @@ private:
   VulkanGuiFrameExecutor m_frame;
   VulkanGuiFrameTransaction m_transaction;
   bool m_frameEnded{false};
+  bool m_materializationComplete{true};
 };
 } // namespace KODI::RENDERING::VULKAN

@@ -1,7 +1,15 @@
 #pragma once
 
 #include "VulkanRuntimeBundle.h"
+#include "guilib/GUITextureVulkan.h"
 #include "rendering/RenderSystem.h"
+
+#include <atomic>
+#include <functional>
+#include <optional>
+#include <string>
+
+class CGUIFontTTF;
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -28,6 +36,13 @@ struct VulkanGuiRenderState
 class CRenderSystemVulkan : public CRenderSystemBase
 {
 public:
+  struct HostActivationTicket
+  {
+    uint64_t value{};
+
+    [[nodiscard]] bool IsValid() const noexcept { return value != 0; }
+  };
+
   CRenderSystemVulkan() = default;
   ~CRenderSystemVulkan() override = default;
 
@@ -56,22 +71,52 @@ public:
                          float stereoFactor = 0.0f) override;
   bool SupportsNPOT(bool dxt) const override;
   bool SupportsStereo(RenderStereoMode mode) const override;
+  bool RequiresTextureSourceRetention() const override { return true; }
+  bool ConsumeGuiReconstructionRequest() noexcept override
+  {
+    return m_guiReconstructionRequested.exchange(false, std::memory_order_acq_rel);
+  }
   void Project(float& x, float& y, float& z) override;
   std::string GetShaderPath(const std::string& filename) override;
 
   [[nodiscard]] bool AttachRuntimeBundle(VulkanRuntimeBundle& bundle) noexcept;
   [[nodiscard]] bool AttachRuntimeBundle(VulkanRuntimeBundle& bundle,
                                          CRenderManager& renderManager) noexcept;
+  [[nodiscard]] std::optional<HostActivationTicket> PrepareHostActivation(
+      VulkanRuntimeBundle& bundle, CRenderManager* renderManager = nullptr) noexcept;
+  void CommitHostActivation(HostActivationTicket ticket) noexcept;
+  void CancelHostActivation(HostActivationTicket ticket) noexcept;
   [[nodiscard]] bool AttachGuiFrameBridge(VulkanGuiFrameBridge& bridge) noexcept;
-  void DetachRuntimeBundle() noexcept { m_bundle = nullptr; }
-  void DetachGuiFrameBridge() noexcept { m_guiBridge = nullptr; }
+  void DetachRuntimeBundle() noexcept;
+  void DetachGuiFrameBridge() noexcept;
   [[nodiscard]] VulkanRuntimeBundle* RuntimeBundle() const noexcept { return m_bundle; }
   [[nodiscard]] const VulkanGuiRenderState& RenderState() const noexcept { return m_state; }
   [[nodiscard]] bool IsFrameOpen() const noexcept { return m_state.frameOpen; }
 
 private:
+  struct PreparedHostActivation
+  {
+    HostActivationTicket ticket;
+    VulkanRuntimeBundle* bundle{};
+    VulkanGuiFrameBridge* guiBridge{};
+    CGUITextureVulkan::DrawSink drawSink;
+    CGUITextureVulkan::Registration textureRegistration;
+    std::function<CGUIFontTTF*(const std::string&)> fontFactory;
+    CRenderManager* renderManager{};
+    VIDEOPLAYER::RendererCreationContext rendererContext;
+    std::string vendor;
+    std::string renderer;
+    std::string version;
+    int versionMajor{};
+    int versionMinor{};
+    uint32_t maxTextureSize{};
+  };
+
   VulkanRuntimeBundle* m_bundle{};
   VulkanGuiFrameBridge* m_guiBridge{};
+  std::optional<PreparedHostActivation> m_preparedHostActivation;
+  std::atomic_bool m_guiReconstructionRequested{false};
+  uint64_t m_nextHostActivationTicket{};
   VulkanGuiRenderState m_state;
   VulkanGuiRenderState m_savedState;
 };

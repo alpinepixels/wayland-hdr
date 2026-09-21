@@ -17,6 +17,7 @@ VulkanRuntimePresentationGraph::Create(const VulkanRuntimePresentationGraphInput
   return {VulkanRuntimePresentationGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimePresentationGraph>(new VulkanRuntimePresentationGraph(
               input.foundation, input.wayland, input.output,
-              VulkanQueueCoordinate{input.foundation.Device().PresentFamily(), 0}, identity))};
+              VulkanQueueCoordinate{input.foundation.Device().PresentFamily(), 0},
+              input.presentationApi, identity))};
 }
 } // namespace KODI::RENDERING::VULKAN

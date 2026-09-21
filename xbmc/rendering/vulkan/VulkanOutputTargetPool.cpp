@@ -1,5 +1,6 @@
 #include "VulkanOutputTargetPool.h"
 
+#include <algorithm>
 #include <atomic>
 #include <utility>
 
@@ -154,6 +155,15 @@ VulkanOutputTargetPool::~VulkanOutputTargetPool()
   }
 }
 
+bool VulkanOutputTargetPool::HasFreeTarget() const noexcept
+{
+  if (!m_valid)
+    return false;
+  return std::any_of(m_targets.begin(), m_targets.end(), [](const Target& target) {
+    return target.state == VulkanOutputTargetState::FREE;
+  });
+}
+
 VulkanOutputTargetPoolStatus VulkanOutputTargetPool::Acquire(
     VulkanOutputTargetLease& lease) noexcept
 {
@@ -218,6 +228,16 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::Poll() noexcept
     return VulkanOutputTargetPoolStatus::PENDING;
   return complete ? VulkanOutputTargetPoolStatus::COMPLETE
                   : VulkanOutputTargetPoolStatus::RETIRED;
+}
+
+bool VulkanOutputTargetPool::HasOutstandingOwnership() const noexcept
+{
+  for (const auto& target : m_targets)
+  {
+    if (target.state != VulkanOutputTargetState::FREE)
+      return true;
+  }
+  return false;
 }
 
 VulkanOutputTargetPoolStatus VulkanOutputTargetPool::Poll(

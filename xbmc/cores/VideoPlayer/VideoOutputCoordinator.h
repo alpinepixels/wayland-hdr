@@ -137,14 +137,73 @@ struct OutputResourceToken
   uint64_t generation{0};
 
   [[nodiscard]] bool IsValid() const { return generation != 0; }
+  friend bool operator==(const OutputResourceToken&, const OutputResourceToken&) = default;
+};
+
+enum class OutputResourceRequirementState
+{
+  REQUIRED_NOT_READY,
+  READY,
+  NOT_REQUIRED,
+};
+
+// Describes one changed non-surface component during a transition. A missing token is not
+// itself evidence that no resource is required: that case must be stated explicitly.
+struct OutputResourceRequirement
+{
+  OutputResourceRequirementState state{OutputResourceRequirementState::REQUIRED_NOT_READY};
+  std::optional<OutputResourceToken> token;
+
+  [[nodiscard]] static OutputResourceRequirement RequiredNotReady() { return {}; }
+  [[nodiscard]] static OutputResourceRequirement Ready(OutputResourceToken token)
+  {
+    return {OutputResourceRequirementState::READY, token};
+  }
+  [[nodiscard]] static OutputResourceRequirement NotRequired()
+  {
+    return {OutputResourceRequirementState::NOT_REQUIRED, std::nullopt};
+  }
+  [[nodiscard]] bool HasToken() const
+  {
+    return state == OutputResourceRequirementState::READY && token && token->IsValid();
+  }
+  [[nodiscard]] bool IsWellFormed() const
+  {
+    switch (state)
+    {
+      case OutputResourceRequirementState::REQUIRED_NOT_READY: return !token;
+      case OutputResourceRequirementState::READY: return token && token->IsValid();
+      case OutputResourceRequirementState::NOT_REQUIRED: return !token;
+    }
+    return false;
+  }
+
+  // Assignment from a token explicitly means READY. Assignment from nullopt/reset preserves
+  // the fail-closed REQUIRED_NOT_READY default; callers must use NotRequired() deliberately.
+  OutputResourceRequirement& operator=(OutputResourceToken readyToken)
+  {
+    *this = Ready(readyToken);
+    return *this;
+  }
+  OutputResourceRequirement& operator=(std::nullopt_t)
+  {
+    *this = RequiredNotReady();
+    return *this;
+  }
+  void reset() { *this = RequiredNotReady(); }
+  [[nodiscard]] explicit operator bool() const { return HasToken(); }
+  [[nodiscard]] const OutputResourceToken* operator->() const
+  {
+    return token ? &*token : nullptr;
+  }
 };
 
 struct OutputResourceTokens
 {
   std::optional<OutputResourceToken> surface;
-  std::optional<OutputResourceToken> metadata;
-  std::optional<OutputResourceToken> target;
-  std::optional<OutputResourceToken> gui;
+  OutputResourceRequirement metadata;
+  OutputResourceRequirement target;
+  OutputResourceRequirement gui;
 };
 
 struct ActiveOutputRecord
@@ -276,6 +335,8 @@ enum class OutputCoordinatorResultCode
   RESTORED_ACTIVE,
   ACTIVATION_FAILED_INACTIVE,
   CANCELLED_OLDER_PENDING,
+  ACTIVATION_PREPARED,
+  ACTIVATION_RESERVED,
   FAILED_PRESERVED_ACTIVE,
   RESTORATION_FAILED_INACTIVE,
   RETIREMENT_UPDATED,
@@ -296,6 +357,12 @@ struct OutputCoordinatorGenerationState
   uint64_t transitionGeneration{0};
   uint64_t outputGeneration{0};
   uint64_t activationAttemptGeneration{0};
+  // Opaque coordinator-owned resource identities. This sequence is separate from every native
+  // resource and semantic-generation domain carried by output preparation.
+  uint64_t resourceTokenGeneration{0};
+  // Preserved when an observer reconstructs the logical coordinator while native owners may
+  // still be reporting terminal events. A new coordinator lifetime receives a new identity.
+  OutputCoordinatorLifetimeIdentity coordinatorLifetimeIdentity;
 };
 
 struct OutputCoordinatorResult
@@ -322,17 +389,29 @@ struct OutputCoordinatorResult
   std::optional<uint64_t> cancelledTransitionGeneration;
   OutputTransitionFailure failure{OutputTransitionFailure::NONE};
   std::optional<uint64_t> activationAttemptGeneration;
+  std::optional<OutputTransitionCorrelation> correlation;
+};
+
+struct OutputCoordinatorActivationTicket
+{
+  uint64_t value{};
+  uint64_t transitionGeneration{};
+  uint64_t outputGeneration{};
+  std::optional<uint64_t> activationAttemptGeneration;
+  std::optional<OutputResourceToken> surfaceToken;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return value != 0 && transitionGeneration != 0 && outputGeneration != 0;
+  }
+  friend bool operator==(const OutputCoordinatorActivationTicket&,
+                         const OutputCoordinatorActivationTicket&) = default;
 };
 
 class VideoOutputCoordinator
 {
 public:
-  explicit VideoOutputCoordinator(OutputCoordinatorGenerationState generations = {})
-    : m_transitionGeneration(generations.transitionGeneration),
-      m_outputGeneration(generations.outputGeneration),
-      m_activationAttemptGeneration(generations.activationAttemptGeneration)
-  {
-  }
+  explicit VideoOutputCoordinator(OutputCoordinatorGenerationState generations = {});
 
   [[nodiscard]] const std::optional<ActiveOutputRecord>& GetActive() const { return m_active; }
   // Raw coordinator inspection. Live video, GUI, and output consumers must use
@@ -346,6 +425,18 @@ public:
   }
   [[nodiscard]] const std::optional<PendingOutputRecord>& GetPending() const { return m_pending; }
   [[nodiscard]] const std::vector<RetiringOutputRecord>& GetRetiring() const { return m_retiring; }
+  [[nodiscard]] std::optional<OutputResourceToken> AllocateResourceToken();
+  [[nodiscard]] OutputCoordinatorGenerationState GenerationState() const
+  {
+    return {m_transitionGeneration, m_outputGeneration, m_activationAttemptGeneration,
+            m_resourceTokenGeneration, m_coordinatorLifetimeIdentity};
+  }
+  [[nodiscard]] OutputCoordinatorLifetimeIdentity LifetimeIdentity() const
+  {
+    return m_coordinatorLifetimeIdentity;
+  }
+  [[nodiscard]] std::optional<OutputTransitionCorrelation> Correlate(
+      uint64_t transitionGeneration) const;
   [[nodiscard]] PresentationTargetRetirementEvidenceState
   ObservePresentationTargetOutputRetirement(
       const PresentationTargetUseCorrelation& target) const;
@@ -356,7 +447,21 @@ public:
       uint64_t deadline);
   [[nodiscard]] OutputCoordinatorResult MarkReady(uint64_t transitionGeneration,
                                                   const OutputResourceTokens& prerequisites);
+  //! Rebind a cancelled candidate after this exact destructive surface attempt. The pending
+  //! transition remains non-drawable; this only replaces its unpublished resource prerequisites.
+  [[nodiscard]] OutputCoordinatorResult ReplaceCancelledRuntimeCandidate(
+      uint64_t transitionGeneration,
+      uint64_t activationAttemptGeneration,
+      const OutputResourceTokens& prerequisites);
+  //! Withdraw READY resources of an unpublished runtime candidate. Opaque token values remain
+  //! consumed; the pending transition returns to REQUESTED so a different staged owner can bind.
+  [[nodiscard]] bool DiscardPreparedRuntimeCandidate(
+      uint64_t transitionGeneration,
+      std::optional<OutputResourceToken> targetToken) noexcept;
   [[nodiscard]] OutputCoordinatorResult BeginDestructiveActivation(uint64_t transitionGeneration);
+  //! Abort only an activation attempt whose predecessor-surface disposition has not been recorded.
+  [[nodiscard]] bool AbortDestructiveActivationBeforeDisposition(
+      uint64_t transitionGeneration, uint64_t activationAttemptGeneration) noexcept;
   [[nodiscard]] OutputCoordinatorResult RecordPreviousSurfaceDisposition(
       uint64_t transitionGeneration,
       uint64_t activationAttemptGeneration,
@@ -365,6 +470,15 @@ public:
       uint64_t transitionGeneration,
       std::optional<OutputResourceToken> surfaceToken,
       std::optional<uint64_t> activationAttemptGeneration = std::nullopt);
+  [[nodiscard]] OutputCoordinatorResult PrepareActivation(
+      uint64_t transitionGeneration,
+      std::optional<OutputResourceToken> surfaceToken,
+      std::optional<uint64_t> activationAttemptGeneration,
+      OutputCoordinatorActivationTicket& ticket);
+  [[nodiscard]] bool IsActivationTicketCurrent(
+      OutputCoordinatorActivationTicket ticket) const noexcept;
+  void CommitActivation(OutputCoordinatorActivationTicket ticket) noexcept;
+  void CancelActivation(OutputCoordinatorActivationTicket ticket) noexcept;
   [[nodiscard]] OutputCoordinatorResult FailPending(uint64_t transitionGeneration,
                                                     OutputTransitionFailure failure);
   [[nodiscard]] OutputCoordinatorResult FailDestructiveActivation(
@@ -393,12 +507,23 @@ private:
                        std::optional<PresentationTargetUseCorrelation> targetUse = std::nullopt);
   void CancelPendingForReplacement();
 
+  struct PreparedActivation
+  {
+    OutputCoordinatorActivationTicket ticket;
+    ActiveOutputRecord active;
+    std::optional<RetiringOutputRecord> retiring;
+  };
+
   std::optional<ActiveOutputRecord> m_active;
   std::optional<PendingOutputRecord> m_pending;
   std::vector<RetiringOutputRecord> m_retiring;
+  std::optional<PreparedActivation> m_preparedActivation;
   uint64_t m_transitionGeneration{0};
   uint64_t m_outputGeneration{0};
   uint64_t m_activationAttemptGeneration{0};
+  uint64_t m_resourceTokenGeneration{0};
+  uint64_t m_activationTicketGeneration{0};
+  OutputCoordinatorLifetimeIdentity m_coordinatorLifetimeIdentity;
 };
 
 } // namespace KODI::VIDEO

@@ -156,6 +156,7 @@ public:
   VulkanOutputTargetPool& operator=(const VulkanOutputTargetPool&) = delete;
 
   [[nodiscard]] bool IsValid() const noexcept { return m_valid; }
+  [[nodiscard]] bool HasFreeTarget() const noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus Acquire(
       VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus MarkSubmitted(
@@ -163,6 +164,7 @@ public:
   [[nodiscard]] VulkanOutputTargetPoolStatus ReleaseAcquired(
       VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus Poll() noexcept;
+  [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus Poll(
       const VulkanOutputTargetHandle& handle) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus RetireComplete(

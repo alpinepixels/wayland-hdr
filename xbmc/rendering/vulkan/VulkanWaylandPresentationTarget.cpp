@@ -5,17 +5,19 @@
 namespace KODI::RENDERING::VULKAN
 {
 VulkanWaylandPresentationTargetStatus VulkanWaylandPresentationTarget::Bind(
-    VulkanWaylandSurfaceOwner surface,
+    std::shared_ptr<VulkanWaylandSurfaceOwner> surface,
     VulkanWaylandSwapchain swapchain,
     VulkanWaylandFrameLifecycle lifecycle,
     KODI::WINDOWING::PresentationGeometry geometry,
     VulkanWaylandPresentationTargetIdentity identity) noexcept
 {
-  if (m_ready || !identity.IsValid() || !surface.IsValid() || !swapchain.IsValid() ||
+  if (m_ready || !identity.IsValid() || !surface || !surface->IsValid() || !swapchain.IsValid() ||
       swapchain.Generation() != identity.swapchainGeneration ||
-      surface.SurfaceGeneration() != identity.surface.generation ||
+      surface->SurfaceGeneration() != identity.surface.generation ||
       swapchain.SurfaceGeneration() != identity.surface.generation ||
-      surface.ExecutionContext() != identity.executionContext || !geometry.IsValid())
+      surface->ExecutionContext() != identity.executionContext ||
+      surface->SurfaceIdentity() != identity.surface ||
+      !geometry.IsValid())
     return VulkanWaylandPresentationTargetStatus::INVALID_REQUEST;
   if (swapchain.Generation() != identity.swapchainGeneration ||
       swapchain.ImageCount() == 0)
@@ -38,6 +40,19 @@ bool VulkanWaylandPresentationTarget::CanDestroy() const noexcept
     if (m_lifecycle.State(i) != VulkanWaylandImageState::FREE)
       return false;
   }
+  return true;
+}
+
+bool VulkanWaylandPresentationTarget::DestroyForDestructiveActivation() noexcept
+{
+  if (!m_ready || !CanDestroy())
+    return false;
+  m_swapchain.Destroy();
+  m_surface.reset();
+  m_lifecycle = {};
+  m_geometry = {};
+  m_identity = {};
+  m_ready = false;
   return true;
 }
 } // namespace KODI::RENDERING::VULKAN

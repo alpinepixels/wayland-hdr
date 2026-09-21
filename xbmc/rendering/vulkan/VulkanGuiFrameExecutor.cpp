@@ -59,7 +59,8 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame() noexcept
   attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
   attachment.imageView = m_target->Image()->View();
   attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-  attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+  m_loadExisting = m_contentValid && m_initialLayout != VK_IMAGE_LAYOUT_UNDEFINED;
+  attachment.loadOp = m_loadExisting ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
   attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   attachment.clearValue.color = VulkanGuiWorkingTargetContract::CLEAR;
   VkRenderingInfo rendering{};
@@ -91,9 +92,9 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDraw(
                                           m_geometryApi, m_api, geometry);
   if (status != VulkanGuiDrawRecordStatus::SUCCESS)
     return status == VulkanGuiDrawRecordStatus::GEOMETRY_CREATION_FAILED
-               ? VulkanGuiFrameStatus::DRAW_FAILED
-               : status == VulkanGuiDrawRecordStatus::EMPTY_CLIP ? VulkanGuiFrameStatus::DRAW_FAILED
-                                                                 : VulkanGuiFrameStatus::INVALID_EXECUTOR;
+                      ? VulkanGuiFrameStatus::DRAW_FAILED
+                      : status == VulkanGuiDrawRecordStatus::EMPTY_CLIP ? VulkanGuiFrameStatus::DRAW_FAILED
+                                                                        : VulkanGuiFrameStatus::INVALID_EXECUTOR;
   m_geometry.push_back(std::move(geometry));
   m_leases.push_back(std::move(lease));
   return VulkanGuiFrameStatus::SUCCESS;
@@ -167,7 +168,8 @@ std::optional<VulkanCompletedDrawTarget> VulkanGuiFrameExecutor::TakeCompletedTa
   return result;
 }
 
-bool VulkanGuiFrameExecutor::InstallTarget(std::unique_ptr<VulkanOffscreenTarget>& target) noexcept
+bool VulkanGuiFrameExecutor::InstallTarget(std::unique_ptr<VulkanOffscreenTarget>& target,
+                                            bool contentValid, uint64_t frameGeneration) noexcept
 {
   if (m_state != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE || m_target || !target ||
       !m_pipelines || !m_pipelines->IsValid() ||
@@ -180,6 +182,8 @@ bool VulkanGuiFrameExecutor::InstallTarget(std::unique_ptr<VulkanOffscreenTarget
       target->Image()->Format() != m_pipelines->Opaque().ColorFormat())
     return false;
   m_target = std::move(target);
+  m_contentValid = contentValid;
+  m_frameGeneration = frameGeneration;
   m_state = VulkanGuiFrameExecutorState::READY;
   return true;
 }

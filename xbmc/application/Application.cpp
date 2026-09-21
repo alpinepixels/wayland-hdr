@@ -911,11 +911,21 @@ void CApplication::Render()
     appPower->ResetScreenSaver();
   }
 
-  if (!CServiceBroker::GetRenderSystem()->BeginRender())
+  auto* renderSystem = CServiceBroker::GetRenderSystem();
+  if (!renderSystem->BeginRender())
     return;
 
+  const bool guiEnabled = appPower->GetRenderGUI();
+  const bool forceGuiReconstruction =
+      guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
+  if (forceGuiReconstruction)
+  {
+    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+    m_skipGuiRender = false;
+  }
+
   // render gui layer
-  const bool guiWillRender = appPower->GetRenderGUI() && !m_skipGuiRender;
+  const bool guiWillRender = guiEnabled && (forceGuiReconstruction || !m_skipGuiRender);
   const auto guiCompositeDisposition =
       CServiceBroker::GetWinSystem()->BeginGuiComposite(guiWillRender);
   const bool compositing = guiCompositeDisposition == GuiCompositeRenderDisposition::COMPOSITED;
@@ -989,7 +999,9 @@ void CApplication::Render()
       captureService->FrameComplete();
   }
 
-  CServiceBroker::GetRenderSystem()->EndRender();
+  renderSystem->EndRender();
+  if (renderSystem->ConsumeGuiReconstructionRequest())
+    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
 
   // reset our info cache - we do this at the end of Render so that it is
   // fresh for the next process(), or after a windowclose animation (where process()

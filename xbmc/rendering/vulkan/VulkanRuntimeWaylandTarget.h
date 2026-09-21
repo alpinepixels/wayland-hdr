@@ -36,6 +36,9 @@ struct VulkanRuntimeWaylandTargetInput
   KODI::WINDOWING::PresentationGeometry geometry;
   VulkanOutputTransformContract outputContract;
   uint64_t presentationGeneration{};
+  VulkanWaylandSurfaceNativeApi surfaceApi{};
+  VulkanWaylandSurfaceFactsNativeApi surfaceFactsApi{};
+  VulkanWaylandSwapchainNativeApi swapchainApi{};
 };
 
 class VulkanRuntimeWaylandTarget final
@@ -54,7 +57,15 @@ public:
 
   [[nodiscard]] static std::pair<VulkanRuntimeWaylandTargetStatus,
                                  std::unique_ptr<VulkanRuntimeWaylandTarget>>
-  CreateCore(const VulkanRuntimeWaylandTargetInput& input);
+  CreateCore(const VulkanRuntimeWaylandTargetInput& input,
+             std::shared_ptr<VulkanWaylandSurfaceOwner> surfaceDomain = {});
+
+  [[nodiscard]] VulkanRuntimeWaylandTargetStatus PrepareOutput(
+      const VulkanOutputTransformContract& contract,
+      uint64_t presentationGeneration);
+  [[nodiscard]] VulkanRuntimeWaylandTargetStatus CommitPresentation(
+      uint64_t swapchainGeneration,
+      VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
 
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus RealizeOutput(
       const VulkanOutputTransformContract& contract,
@@ -77,7 +88,26 @@ public:
   {
     return m_surfaceFacts;
   }
-  [[nodiscard]] bool IsCoreReady() const noexcept { return m_surface.IsValid(); }
+  [[nodiscard]] VulkanWaylandSurfaceOwner* SurfaceOwner() noexcept
+  {
+    return m_target.IsReady() ? m_target.Surface() : m_surface.get();
+  }
+  [[nodiscard]] const VulkanWaylandSurfaceOwner* SurfaceOwner() const noexcept
+  {
+    return m_target.IsReady() ? m_target.Surface() : m_surface.get();
+  }
+  [[nodiscard]] std::shared_ptr<VulkanWaylandSurfaceOwner> SurfaceDomain() const noexcept
+  {
+    return m_surface;
+  }
+  [[nodiscard]] bool IsCoreReady() const noexcept { return m_surface && m_surface->IsValid(); }
+  [[nodiscard]] bool DestroyForDestructiveActivation() noexcept
+  {
+    if (!m_target.DestroyForDestructiveActivation())
+      return false;
+    m_surface.reset();
+    return true;
+  }
   [[nodiscard]] const KODI::WINDOWING::PresentationGeometry& Geometry() const noexcept
   {
     return m_geometry;
@@ -86,10 +116,14 @@ public:
 private:
   VulkanRuntimeFoundation* m_foundation{};
   VulkanWaylandPresentationTarget m_target;
-  VulkanWaylandSurfaceOwner m_surface;
+  std::shared_ptr<VulkanWaylandSurfaceOwner> m_surface;
   KODI::WINDOWING::PresentationGeometry m_geometry;
   VulkanWaylandSurfaceSnapshot m_surfaceFacts;
   VulkanWaylandOutputRealization m_realization;
   uint64_t m_nextSwapchainGeneration{1};
+  uint64_t m_presentationGeneration{};
+  VulkanWaylandSurfaceNativeApi m_surfaceApi{};
+  VulkanWaylandSurfaceFactsNativeApi m_surfaceFactsApi{};
+  VulkanWaylandSwapchainNativeApi m_swapchainApi{};
 };
 } // namespace KODI::RENDERING::VULKAN

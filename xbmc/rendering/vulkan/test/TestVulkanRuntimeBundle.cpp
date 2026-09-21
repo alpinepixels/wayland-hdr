@@ -30,3 +30,20 @@ TEST(VulkanRuntimeBundleTest, NamesRealizationStatuses)
                    VulkanRuntimeOutputRealizationStatus::PRESENTATION_GRAPH_FAILED),
                "PRESENTATION_GRAPH_FAILED");
 }
+
+TEST(VulkanRuntimeBundleTest, NewWorkGateClosesBeforeQuiescentRetirement)
+{
+  VulkanRuntimeBundle bundle;
+  EXPECT_FALSE(bundle.CanAcceptNewWork());
+  EXPECT_FALSE(bundle.BeginQuiesce());
+  EXPECT_FALSE(bundle.ProgressQuiesce());
+  EXPECT_FALSE(bundle.IsQuiescent());
+
+  ASSERT_TRUE(bundle.MarkReady({}));
+  ASSERT_TRUE(bundle.Activate());
+  EXPECT_TRUE(bundle.CanAcceptNewWork());
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_FALSE(bundle.CanAcceptNewWork());
+  EXPECT_TRUE(bundle.IsQuiescent());
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+}

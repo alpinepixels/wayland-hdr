@@ -23,6 +23,7 @@ struct State
   VkResult samplerResult{VK_SUCCESS};
   VkResult descriptorResult{VK_SUCCESS};
   int imageCreates{};
+  int imageDestroys{};
   int imageViews{};
   int bufferCreates{};
   int bufferDestroys{};
@@ -62,7 +63,7 @@ inline VkResult VKAPI_PTR CreateImage(VkDevice d, const VkImageCreateInfo* i,
   ++g_state->imageCreates; return TEST::CreateImage(d, i, a, p);
 }
 inline void VKAPI_PTR DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks* a)
-{ TEST::DestroyImage(d, i, a); }
+{ ++g_state->imageDestroys; TEST::DestroyImage(d, i, a); }
 inline void VKAPI_PTR ImageRequirements(VkDevice d, VkImage i, VkMemoryRequirements* p)
 { TEST::Requirements(d, i, p); }
 inline VkResult VKAPI_PTR AllocateImageMemory(VkDevice d, const VkMemoryAllocateInfo* i,
@@ -153,7 +154,7 @@ public:
   std::unique_ptr<VulkanGuiTextureResolver> resolver;
   bool valid{true};
 
-  Fixture()
+  explicit Fixture(std::size_t descriptorCapacity = 8)
   {
     state.command.counter = 0;
     g_state = &state; TEST::g_state = &state.command;
@@ -163,7 +164,8 @@ public:
     valid = commandPool->Initialize() == VulkanCommandPoolCreateStatus::SUCCESS;
     valid = completion->Initialize() == VulkanCompletionCreateStatus::SUCCESS && valid;
     samplers = std::make_unique<VulkanGuiSamplerBank>(Device, Identity(), SamplerApi());
-    descriptors = std::make_unique<VulkanGuiDescriptorPool>(Device, Identity(), 8, DescriptorApi());
+    descriptors = std::make_unique<VulkanGuiDescriptorPool>(Device, Identity(), descriptorCapacity,
+                                                            DescriptorApi());
     valid = samplers->Initialize() == VulkanGuiSamplerBankStatus::SUCCESS && valid;
     valid = descriptors->Initialize() == VulkanGuiDescriptorPoolStatus::SUCCESS && valid;
     resolver = std::make_unique<VulkanGuiTextureResolver>(Identity(), reinterpret_cast<VkPhysicalDevice>(0x11), Device,
@@ -185,5 +187,24 @@ public:
     return CaptureVulkanGuiTextureSourceSnapshot(texture).snapshot;
   }
   void Complete() { state.command.counter = 3; }
+
+  VulkanGuiTextureResolverPollStatus CompleteUpload(const VulkanGuiTextureSourceSnapshot& source)
+  {
+    const auto resolved = resolver->Resolve(source);
+    if (resolved.status != VulkanGuiTextureResolveStatus::PENDING)
+      return resolved.status == VulkanGuiTextureResolveStatus::READY
+                 ? VulkanGuiTextureResolverPollStatus::READY
+                 : VulkanGuiTextureResolverPollStatus::FAILED;
+    for (int poll = 0; poll < 4; ++poll)
+    {
+      state.command.counter = completion->LastAllocatedValue();
+      const auto status = resolver->Poll();
+      if (resolver->State(source.Identity()) == VulkanGuiTextureResolverEntryState::READY)
+        return VulkanGuiTextureResolverPollStatus::READY;
+      if (resolver->State(source.Identity()) != VulkanGuiTextureResolverEntryState::UPLOAD_PENDING)
+        return status;
+    }
+    return VulkanGuiTextureResolverPollStatus::PENDING;
+  }
 };
 } // namespace KODI::RENDERING::VULKAN::TEST::RESOLVER

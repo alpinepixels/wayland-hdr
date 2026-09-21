@@ -23,6 +23,13 @@ enum class VulkanGuiDescriptorAllocateStatus
   ALLOCATION_FAILED,
 };
 
+struct VulkanGuiDescriptorAllocateResult
+{
+  VulkanGuiDescriptorAllocateStatus status{VulkanGuiDescriptorAllocateStatus::INVALID_POOL};
+  VkResult nativeResult{VK_SUCCESS};
+  bool nativeCallMade{};
+};
+
 struct VulkanGuiDescriptorNativeApi
 {
   PFN_vkCreateDescriptorSetLayout createDescriptorSetLayout{vkCreateDescriptorSetLayout};
@@ -49,7 +56,7 @@ public:
   VulkanGuiDescriptorPool& operator=(VulkanGuiDescriptorPool&& other) noexcept;
 
   [[nodiscard]] VulkanGuiDescriptorPoolStatus Initialize() noexcept;
-  [[nodiscard]] VulkanGuiDescriptorAllocateStatus Allocate(VkDescriptorSet& set) noexcept;
+  [[nodiscard]] VulkanGuiDescriptorAllocateResult Allocate(VkDescriptorSet& set) noexcept;
   void Update(const VkWriteDescriptorSet& write) noexcept;
   [[nodiscard]] bool Free(VkDescriptorSet set) noexcept;
   [[nodiscard]] bool IsValid() const noexcept;

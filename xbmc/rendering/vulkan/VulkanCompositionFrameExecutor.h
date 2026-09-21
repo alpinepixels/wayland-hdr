@@ -92,8 +92,10 @@ public:
   [[nodiscard]] VulkanCompositionFrameStatus Execute(VulkanCompositionFrameInput input) noexcept;
   [[nodiscard]] VulkanCompositionFrameStatus Reconcile() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedCompositionTarget> TakeCompleted() noexcept;
+  [[nodiscard]] bool RearmForNextFrame() noexcept;
 
   [[nodiscard]] VulkanCompositionFrameStatus State() const noexcept { return m_state; }
+  [[nodiscard]] uint64_t GuiGeneration() const noexcept { return m_guiIdentity.slotGeneration; }
   [[nodiscard]] uint32_t CompositionRecordCount() const noexcept { return m_recordCount; }
   [[nodiscard]] uint32_t SubmissionCount() const noexcept { return m_submissionCount; }
   [[nodiscard]] uint32_t MarkerAttachmentCount() const noexcept

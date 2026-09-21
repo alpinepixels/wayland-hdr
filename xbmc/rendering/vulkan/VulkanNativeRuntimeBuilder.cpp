@@ -1,7 +1,24 @@
 #include "VulkanNativeRuntimeBuilder.h"
 
+#include "utils/log.h"
+
+#include <utility>
+
 namespace KODI::RENDERING::VULKAN
 {
+std::optional<VulkanRuntimeRealizationKey> MakeVulkanRuntimeRealizationKey(
+    const VulkanNativeRuntimeSnapshot& snapshot,
+    GraphicsPhysicalDeviceIdentity fallbackPhysicalDevice) noexcept
+{
+  if (!snapshot.surfaceIdentity.IsValid() || !snapshot.geometry.generation ||
+      !snapshot.drawableGeneration.IsValid() ||
+      snapshot.geometry.drawableGeneration != snapshot.drawableGeneration)
+    return std::nullopt;
+  const auto physicalDevice = snapshot.physicalDeviceIdentity.value_or(fallbackPhysicalDevice);
+  return VulkanRuntimeRealizationKey{snapshot.surfaceIdentity, *snapshot.geometry.generation,
+                                     snapshot.drawableGeneration, physicalDevice};
+}
+
 namespace
 {
 VulkanNativeRuntimeBuilderResult Failure(VulkanNativeRuntimeBuilderStatus status)
@@ -29,25 +46,46 @@ bool ValidCoreAdmissionFacts(const VulkanNativeRuntimeAdmissionFacts& facts) noe
          facts.guiExtent.height != 0 && facts.guiTargetGeneration != 0 &&
          facts.guiPoolGeneration != 0 && facts.compositionPoolGeneration != 0;
 }
+
+const char* CompositionGraphStatusName(VulkanRuntimeCompositionGraphStatus status) noexcept
+{
+  switch (status)
+  {
+    case VulkanRuntimeCompositionGraphStatus::SUCCESS: return "SUCCESS";
+    case VulkanRuntimeCompositionGraphStatus::INVALID_INPUT: return "INVALID_INPUT";
+    case VulkanRuntimeCompositionGraphStatus::PIPELINE_FAILED: return "PIPELINE_FAILED";
+    case VulkanRuntimeCompositionGraphStatus::TARGET_FAILED: return "TARGET_FAILED";
+  }
+  return "UNKNOWN";
+}
+
 } // namespace
 
 VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
-    const VulkanNativeRuntimeAdmissionFacts& facts)
+    const VulkanNativeRuntimeAdmissionFacts& facts,
+    const VulkanNativeRuntimeApis& apis,
+    std::shared_ptr<VulkanRuntimeFoundation> foundationDomain,
+    std::shared_ptr<VulkanWaylandSurfaceOwner> surfaceDomain)
 {
   if (!ValidCoreAdmissionFacts(facts))
     return Failure(VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
 
-  auto foundationResult = VulkanRuntimeFoundation::Create(facts.foundation);
-  if (foundationResult.first != VulkanRuntimeFoundationStatus::SUCCESS ||
-      !foundationResult.second)
-    return Failure(VulkanNativeRuntimeBuilderStatus::FOUNDATION_FAILED);
-  auto foundation = std::move(foundationResult.second);
+  if (!foundationDomain)
+  {
+    auto foundationResult = VulkanRuntimeFoundation::Create(facts.foundation);
+    if (foundationResult.first != VulkanRuntimeFoundationStatus::SUCCESS ||
+        !foundationResult.second)
+      return Failure(VulkanNativeRuntimeBuilderStatus::FOUNDATION_FAILED);
+    foundationDomain = std::move(foundationResult.second);
+  }
+  auto* foundation = foundationDomain.get();
 
   VulkanRuntimeWaylandTargetInput waylandInput{
       *foundation, facts.foundation.display, facts.surface, facts.surfaceIdentity,
       facts.drawableGeneration, facts.geometry, facts.outputContract,
-      facts.presentationGeneration};
-  auto waylandResult = VulkanRuntimeWaylandTarget::CreateCore(waylandInput);
+      facts.presentationGeneration, apis.surface, apis.surfaceFacts, apis.swapchain};
+  auto waylandResult = VulkanRuntimeWaylandTarget::CreateCore(waylandInput,
+                                                               std::move(surfaceDomain));
   if (waylandResult.first != VulkanRuntimeWaylandTargetStatus::SUCCESS ||
       !waylandResult.second)
   {
@@ -60,23 +98,42 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
   VulkanRuntimeGuiGraphInput guiInput{
       *foundation, facts.guiExtent, facts.guiTargetGeneration, facts.guiPoolGeneration,
       facts.guiDescriptorCapacity, facts.samplerApi, facts.descriptorApi, facts.guiPipelineApi,
-      facts.guiImageApi, facts.guiOffscreenApi};
+      facts.guiImageApi, facts.guiOffscreenApi, facts.guiDrawApi};
   auto guiResult = VulkanRuntimeGuiGraph::Create(guiInput);
   if (guiResult.first != VulkanRuntimeGuiGraphStatus::SUCCESS || !guiResult.second)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+              "stage=GUI_GRAPH status={}",
+              facts.drawableGeneration.value, facts.geometry.drawableExtent.Width(),
+              facts.geometry.drawableExtent.Height(), static_cast<int>(guiResult.first));
     return Failure(VulkanNativeRuntimeBuilderStatus::GUI_GRAPH_FAILED);
+  }
   auto gui = std::move(guiResult.second);
 
   VulkanRuntimeCompositionGraphInput compositionInput{
       *foundation, gui.get(), facts.guiExtent, facts.compositionPoolGeneration,
       facts.compositionPipelineApi, facts.compositionImageApi, facts.compositionOffscreenApi,
-      facts.compositionApi};
+      facts.compositionApi, apis.descriptors};
   auto compositionResult = VulkanRuntimeCompositionGraph::Create(compositionInput);
   if (compositionResult.first != VulkanRuntimeCompositionGraphStatus::SUCCESS ||
       !compositionResult.second)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+              "stage=COMPOSITION_GRAPH status={}({}) execution_context_generation={} "
+              "physical_device_identity={}",
+              facts.drawableGeneration.value, facts.geometry.drawableExtent.Width(),
+              facts.geometry.drawableExtent.Height(),
+              CompositionGraphStatusName(compositionResult.first),
+              static_cast<int>(compositionResult.first),
+      foundation->Device().ExecutionContext().contextGeneration,
+              foundation->Device().ExecutionContext().physicalDevice.value);
     return Failure(VulkanNativeRuntimeBuilderStatus::COMPOSITION_GRAPH_FAILED);
+  }
 
   VulkanRuntimeBundle::NativeGraphSet graphSet;
-  graphSet.foundation = std::move(foundation);
+  graphSet.foundation = std::move(foundationDomain);
   graphSet.wayland = std::move(wayland);
   graphSet.gui = std::move(gui);
   graphSet.composition = std::move(compositionResult.second);
@@ -93,93 +150,278 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
   if (!ValidAdmissionFacts(facts))
     return Failure(VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
 
-  auto foundationResult = VulkanRuntimeFoundation::Create(facts.foundation);
-  if (foundationResult.first != VulkanRuntimeFoundationStatus::SUCCESS ||
-      !foundationResult.second)
-    return Failure(VulkanNativeRuntimeBuilderStatus::FOUNDATION_FAILED);
+  VulkanNativeRuntimeRecipe recipe;
+  recipe.outputTransitionCorrelation = facts.outputTransitionCorrelation;
+  recipe.foundation = facts.foundation;
+  recipe.surface = facts.surface;
+  recipe.surfaceIdentity = facts.surfaceIdentity;
+  recipe.guiTargetGeneration = facts.guiTargetGeneration;
+  recipe.guiPoolGeneration = facts.guiPoolGeneration;
+  recipe.guiDescriptorCapacity = facts.guiDescriptorCapacity;
+  recipe.samplerApi = facts.samplerApi;
+  recipe.descriptorApi = facts.descriptorApi;
+  recipe.guiPipelineApi = facts.guiPipelineApi;
+  recipe.guiImageApi = facts.guiImageApi;
+  recipe.guiOffscreenApi = facts.guiOffscreenApi;
+  recipe.guiDrawApi = facts.guiDrawApi;
+  // Create(facts) is the explicit full-admission API and therefore retains its
+  // mandatory video-graph semantics even when the supplied request is invalid.
+  recipe.videoRequest = facts.videoRequest;
+  recipe.compositionPoolGeneration = facts.compositionPoolGeneration;
+  recipe.compositionPipelineApi = facts.compositionPipelineApi;
+  recipe.compositionImageApi = facts.compositionImageApi;
+  recipe.compositionOffscreenApi = facts.compositionOffscreenApi;
+  recipe.compositionApi = facts.compositionApi;
+  recipe.outputPipelineApi = facts.outputPipelineApi;
+  recipe.outputImageApi = facts.outputImageApi;
+  recipe.outputOffscreenApi = facts.outputOffscreenApi;
 
-  auto foundation = std::move(foundationResult.second);
+  const VulkanNativeRuntimeSnapshot snapshot{facts.foundation.display,
+                                              facts.surface,
+                                              facts.surfaceIdentity,
+                                              facts.drawableGeneration,
+                                              facts.geometry,
+                                              facts.guiExtent,
+                                              facts.foundation.expectedIdentity};
+  return CreateFromRecipe(
+      recipe, snapshot,
+      [&facts](VulkanRuntimeBundle&, const VulkanNativeRuntimeSnapshot&)
+          -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
+        VulkanRuntimeBundle::OutputRealizationInput output;
+        output.contract = facts.outputContract;
+        output.presentationGeneration = facts.presentationGeneration;
+        output.outputPipelineApi = facts.outputPipelineApi;
+        output.outputImageApi = facts.outputImageApi;
+        output.outputOffscreenApi = facts.outputOffscreenApi;
+        return output;
+      });
+}
 
-  VulkanRuntimeWaylandTargetInput waylandInput{
-      *foundation, facts.foundation.display, facts.surface, facts.surfaceIdentity,
-      facts.drawableGeneration, facts.geometry, facts.outputContract,
-      facts.presentationGeneration};
-  auto waylandResult = VulkanRuntimeWaylandTarget::Create(waylandInput);
-  if (waylandResult.first != VulkanRuntimeWaylandTargetStatus::SUCCESS ||
-      !waylandResult.second)
+VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
+    const VulkanNativeRuntimeRecipe& recipe,
+    const VulkanNativeRuntimeSnapshot& snapshot,
+    OutputResolver resolveOutput,
+    const VulkanNativeRuntimeApis& apis,
+    VulkanRuntimeBundle* predecessor)
+{
+  std::unique_ptr<VulkanRuntimeBundle> candidate;
+  std::shared_ptr<VulkanRuntimeFoundation> foundationDomain;
+  std::shared_ptr<VulkanWaylandSurfaceOwner> surfaceDomain;
+  const auto drawableGeneration = snapshot.drawableGeneration.value;
+  const auto drawableWidth = snapshot.geometry.drawableExtent.Width();
+  const auto drawableHeight = snapshot.geometry.drawableExtent.Height();
+  CLog::Log(LOGINFO,
+            "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+            "stage=RECIPE_START",
+            drawableGeneration, drawableWidth, drawableHeight);
+  VulkanNativeRuntimeAdmissionFacts facts;
+  facts.outputTransitionCorrelation = recipe.outputTransitionCorrelation;
+  facts.foundation = recipe.foundation;
+  facts.foundation.display = snapshot.display;
+  facts.surface = snapshot.surface;
+  facts.surfaceIdentity = snapshot.surfaceIdentity;
+  facts.drawableGeneration = snapshot.drawableGeneration;
+  facts.geometry = snapshot.geometry;
+  facts.guiExtent = snapshot.guiExtent;
+  facts.guiTargetGeneration = recipe.guiTargetGeneration;
+  facts.guiPoolGeneration = recipe.guiPoolGeneration;
+  facts.guiDescriptorCapacity = recipe.guiDescriptorCapacity;
+  facts.samplerApi = recipe.samplerApi;
+  facts.descriptorApi = recipe.descriptorApi;
+  facts.guiPipelineApi = recipe.guiPipelineApi;
+  facts.guiImageApi = recipe.guiImageApi;
+  facts.guiOffscreenApi = recipe.guiOffscreenApi;
+  facts.guiDrawApi = recipe.guiDrawApi;
+  facts.videoRequest = recipe.videoRequest.value_or(VulkanLibplaceboProducerBundleRequest{});
+  facts.compositionPoolGeneration = recipe.compositionPoolGeneration;
+  facts.compositionPipelineApi = recipe.compositionPipelineApi;
+  facts.compositionImageApi = recipe.compositionImageApi;
+  facts.compositionOffscreenApi = recipe.compositionOffscreenApi;
+  facts.compositionApi = recipe.compositionApi;
+  facts.outputPipelineApi = recipe.outputPipelineApi;
+  facts.outputImageApi = recipe.outputImageApi;
+  facts.outputOffscreenApi = recipe.outputOffscreenApi;
+  if (!ValidCoreAdmissionFacts(facts) || !resolveOutput)
   {
-    auto result = Failure(VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED);
-    result.waylandTargetStatus = waylandResult.first;
-    return result;
+    CLog::Log(LOGINFO,
+              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+              "stage=RECIPE_START status=INVALID_ADMISSION_FACTS",
+              drawableGeneration, drawableWidth, drawableHeight);
+    return Failure(VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
   }
-  auto wayland = std::move(waylandResult.second);
 
-  VulkanRuntimeGuiGraphInput guiInput{
-      *foundation, facts.guiExtent, facts.guiTargetGeneration, facts.guiPoolGeneration,
-      facts.guiDescriptorCapacity, facts.samplerApi, facts.descriptorApi, facts.guiPipelineApi,
-      facts.guiImageApi, facts.guiOffscreenApi};
-  auto guiResult = VulkanRuntimeGuiGraph::Create(guiInput);
-  if (guiResult.first != VulkanRuntimeGuiGraphStatus::SUCCESS || !guiResult.second)
-    return Failure(VulkanNativeRuntimeBuilderStatus::GUI_GRAPH_FAILED);
-  auto gui = std::move(guiResult.second);
+  bool sameSurfaceIdentity = false;
+  if (predecessor && predecessor->WaylandTarget() &&
+      predecessor->WaylandTarget()->Target().IsReady())
+  {
+    sameSurfaceIdentity = predecessor->WaylandTarget()->Target().Identity().surface ==
+                          snapshot.surfaceIdentity;
+    const auto* oldOwner = predecessor->WaylandTarget()->SurfaceOwner();
+    if (oldOwner && oldOwner->IsValid() && oldOwner->WaylandSurface() == snapshot.surface &&
+        !sameSurfaceIdentity)
+    {
+      CLog::Log(LOGERROR,
+                "VULKAN_WAYLAND_SURFACE_ROLLOVER mode=identity_change_same_native_surface "
+                "stage=REJECT surface_identity={} previous_identity={}",
+                snapshot.surfaceIdentity.generation,
+                predecessor->WaylandTarget()->Target().Identity().surface.generation);
+      return Failure(VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED);
+    }
+    if (sameSurfaceIdentity &&
+        (!oldOwner || !oldOwner->IsValid() || oldOwner->WaylandSurface() != snapshot.surface ||
+         oldOwner->Display() != snapshot.display || !predecessor->FoundationDomain() ||
+         (recipe.foundation.expectedIdentity &&
+          *recipe.foundation.expectedIdentity != predecessor->Foundation()->Device()
+                                                     .ExecutionContext()
+                                                     .physicalDevice)))
+    {
+      CLog::Log(LOGERROR,
+                "VULKAN_WAYLAND_SURFACE_ROLLOVER mode=same_surface stage=REJECT "
+                "drawable={} surface_identity={}",
+                drawableGeneration, snapshot.surfaceIdentity.generation);
+      return Failure(VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED);
+    }
+    if (predecessor->FoundationDomain() &&
+        (!recipe.foundation.expectedIdentity ||
+         *recipe.foundation.expectedIdentity == predecessor->Foundation()->Device()
+                                                    .ExecutionContext()
+                                                    .physicalDevice))
+      foundationDomain = predecessor->FoundationDomain();
+    if (sameSurfaceIdentity)
+      surfaceDomain = predecessor->WaylandTarget()->SurfaceDomain();
+  }
 
-  VulkanRuntimeVideoGraphInput videoInput{*foundation, facts.videoRequest};
-  auto videoResult = VulkanRuntimeVideoGraph::Create(videoInput);
-  if (videoResult.first != VulkanRuntimeVideoGraphStatus::SUCCESS || !videoResult.second)
-    return Failure(VulkanNativeRuntimeBuilderStatus::VIDEO_GRAPH_FAILED);
-  auto video = std::move(videoResult.second);
-
-  VulkanRuntimeCompositionGraphInput compositionInput{
-      *foundation,
-      gui.get(),
-      facts.guiExtent,
-      facts.compositionPoolGeneration,
-      facts.compositionPipelineApi,
-      facts.compositionImageApi,
-      facts.compositionOffscreenApi,
-      facts.compositionApi};
-  auto compositionResult = VulkanRuntimeCompositionGraph::Create(compositionInput);
-  if (compositionResult.first != VulkanRuntimeCompositionGraphStatus::SUCCESS ||
-      !compositionResult.second)
-    return Failure(VulkanNativeRuntimeBuilderStatus::COMPOSITION_GRAPH_FAILED);
-  VulkanRuntimeBundle::NativeGraphSet graphSet;
-  graphSet.foundation = std::move(foundation);
-  graphSet.wayland = std::move(wayland);
-  graphSet.gui = std::move(gui);
-  graphSet.video = std::move(video);
-  graphSet.composition = std::move(compositionResult.second);
-
-  auto bundleResult = VulkanRuntimeBundle::CreateNative(std::move(graphSet));
-  if (bundleResult.first != VulkanRuntimeBundle::NativeCreateStatus::SUCCESS ||
-      !bundleResult.second)
+  CLog::Log(LOGINFO,
+            "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+            "stage=CORE_START",
+            drawableGeneration, drawableWidth, drawableHeight);
+  auto core = CreateCore(facts, apis, std::move(foundationDomain), std::move(surfaceDomain));
+  if (!core.Succeeded() || !core.bundle)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+              "stage=CORE_START status={}",
+              drawableGeneration, drawableWidth, drawableHeight,
+              static_cast<int>(core.status));
+    return core;
+  }
+  candidate = std::move(core.bundle);
+  const auto realizationKey = MakeVulkanRuntimeRealizationKey(
+      snapshot, candidate->Foundation()->Device().ExecutionContext().physicalDevice);
+  if (!realizationKey || !candidate->SetRealizationKey(*realizationKey))
+    return Failure(VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
+  if (recipe.outputTransitionCorrelation &&
+      !candidate->SetOutputTransitionProvenance(*recipe.outputTransitionCorrelation))
     return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
+  CLog::Log(LOGINFO,
+            "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+            "candidate_generation={} stage=CORE_COMPLETE",
+            drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+  if (recipe.videoRequest)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+              "candidate_generation={} stage=VIDEO_START",
+              drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+    if (!candidate->AttachVideoGraph(*recipe.videoRequest))
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+                "candidate_generation={} stage=VIDEO_START status=VIDEO_GRAPH_FAILED",
+                drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+      return Failure(VulkanNativeRuntimeBuilderStatus::VIDEO_GRAPH_FAILED);
+    }
+    CLog::Log(LOGINFO,
+              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+              "candidate_generation={} stage=VIDEO_COMPLETE",
+              drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+  }
+  else
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+              "candidate_generation={} stage=VIDEO_SKIPPED",
+              drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+  }
 
-  VulkanRuntimeBundle::OutputRealizationInput outputInput;
-  outputInput.contract = facts.outputContract;
-  outputInput.presentationGeneration = facts.presentationGeneration;
-  outputInput.outputPipelineApi = facts.outputPipelineApi;
-  outputInput.outputImageApi = facts.outputImageApi;
-  outputInput.outputOffscreenApi = facts.outputOffscreenApi;
-  const auto realization = bundleResult.second->RealizeOutput(outputInput);
+  CLog::Log(LOGINFO,
+            "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+            "candidate_generation={} stage=OUTPUT_RESOLVE_START",
+            drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+  auto output = resolveOutput(*candidate, snapshot);
+  if (!output)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+              "candidate_generation={} stage=OUTPUT_RESOLVE_COMPLETE "
+              "status=OUTPUT_RESOLUTION_FAILED",
+              drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+    return Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_RESOLUTION_FAILED);
+  }
+  CLog::Log(LOGINFO,
+            "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+            "candidate_generation={} presentation_generation={} stage=OUTPUT_RESOLVE_COMPLETE "
+            "status=SUCCESS",
+            drawableGeneration, drawableWidth, drawableHeight, candidate->Generation(),
+            output->presentationGeneration);
+  output->outputPipelineApi = recipe.outputPipelineApi;
+  output->outputImageApi = recipe.outputImageApi;
+  output->outputOffscreenApi = recipe.outputOffscreenApi;
+  output->outputApi = apis.output;
+  output->descriptorApi = apis.descriptors;
+  output->presentationApi = apis.presentation;
+  CLog::Log(LOGINFO,
+            "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+            "candidate_generation={} presentation_generation={} stage=OUTPUT_REALIZE_START",
+            drawableGeneration, drawableWidth, drawableHeight, candidate->Generation(),
+            output->presentationGeneration);
+  const auto realization = candidate->PrepareOutput(*output);
   if (!realization.Succeeded())
   {
+    CLog::Log(LOGINFO,
+              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+              "candidate_generation={} presentation_generation={} "
+              "stage=OUTPUT_REALIZE_COMPLETE status={} wayland_status={} output_status={} "
+              "presentation_status={}",
+              drawableGeneration, drawableWidth, drawableHeight, candidate->Generation(),
+              output->presentationGeneration, static_cast<int>(realization.status),
+              static_cast<int>(realization.waylandTargetStatus),
+              static_cast<int>(realization.outputGraphStatus),
+              static_cast<int>(realization.presentationGraphStatus));
     auto result = Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_GRAPH_FAILED);
     result.outputRealization = realization;
-    switch (realization.status)
+    if (realization.status == VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED)
     {
-      case VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED:
-        result.status = VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED;
-        result.waylandTargetStatus = realization.waylandTargetStatus;
-        break;
-      case VulkanRuntimeOutputRealizationStatus::PRESENTATION_GRAPH_FAILED:
-        result.status = VulkanNativeRuntimeBuilderStatus::PRESENTATION_GRAPH_FAILED;
-        break;
-      default:
-        break;
+      result.status = VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED;
+      result.waylandTargetStatus = realization.waylandTargetStatus;
     }
+    else if (realization.status ==
+             VulkanRuntimeOutputRealizationStatus::PRESENTATION_GRAPH_FAILED)
+      result.status = VulkanNativeRuntimeBuilderStatus::PRESENTATION_GRAPH_FAILED;
     return result;
   }
-
-  return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(bundleResult.second), {}, {}};
+  CLog::Log(LOGINFO,
+            "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+            "candidate_generation={} presentation_generation={} stage=OUTPUT_REALIZE_COMPLETE "
+            "status=SUCCESS",
+            drawableGeneration, drawableWidth, drawableHeight, candidate->Generation(),
+            output->presentationGeneration);
+  CLog::Log(LOGINFO,
+            "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+            "candidate_generation={} stage=READY_VERIFY",
+            drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+  if (!candidate->IsPreparedForActivation())
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+              "candidate_generation={} stage=READY_VERIFY status=BUNDLE_FAILED",
+              drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+    return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
+  }
+  CLog::Log(LOGINFO,
+            "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
+            "candidate_generation={} stage=BUILD_COMPLETE status=SUCCESS",
+            drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+  return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(candidate), {}, {}};
 }
 } // namespace KODI::RENDERING::VULKAN

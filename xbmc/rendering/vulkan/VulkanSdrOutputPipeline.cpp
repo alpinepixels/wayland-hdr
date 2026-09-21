@@ -7,7 +7,8 @@ namespace KODI::RENDERING::VULKAN
 VulkanSdrOutputPipelineResult CreateVulkanSdrOutputPipeline(
     const VulkanDevice& device,
     VkFormat outputFormat,
-    const VulkanGraphicsPipelineNativeApi& api)
+    const VulkanGraphicsPipelineNativeApi& api,
+    const VulkanDescriptorNativeApi& descriptorApi)
 {
   VulkanSdrOutputPipelineResult result;
   if (device.Get() == VK_NULL_HANDLE ||
@@ -19,7 +20,8 @@ VulkanSdrOutputPipelineResult CreateVulkanSdrOutputPipeline(
                                             VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
   const VkDescriptorSetLayoutCreateInfo layoutInfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &binding};
-  if (vkCreateDescriptorSetLayout(device.Get(), &layoutInfo, nullptr, &result.descriptorLayout) !=
+  if (!descriptorApi.createDescriptorSetLayout || !descriptorApi.destroyDescriptorSetLayout ||
+      descriptorApi.createDescriptorSetLayout(device.Get(), &layoutInfo, nullptr, &result.descriptorLayout) !=
       VK_SUCCESS)
     return {};
 
@@ -33,7 +35,7 @@ VulkanSdrOutputPipelineResult CreateVulkanSdrOutputPipeline(
   auto pipeline = CreateVulkanGraphicsPipeline(device, request, api);
   if (!pipeline.pipeline)
   {
-    vkDestroyDescriptorSetLayout(device.Get(), result.descriptorLayout, nullptr);
+    descriptorApi.destroyDescriptorSetLayout(device.Get(), result.descriptorLayout, nullptr);
     return {};
   }
   result.pipeline = std::move(pipeline.pipeline);
