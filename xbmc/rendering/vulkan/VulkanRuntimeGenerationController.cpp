@@ -517,8 +517,9 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
 
   if (gate == KODI::VIDEO::OutputActivationCommitGateResult::BUSY)
   {
-    // Rollover has already happened. Keep the committed successor candidate and retry only the
-    // publication gate; never rebuild or resume the predecessor.
+    // Presentation rollover may already be irreversible, but the output activation gate has not
+    // invoked CommitHostAndRuntime. Keep the candidate and host/runtime publication staged, retry
+    // only the output commit gate, and never resume or rebuild the predecessor.
     return VulkanRuntimeGenerationProgress::WAITING;
   }
   if (gate != KODI::VIDEO::OutputActivationCommitGateResult::COMMITTED ||

@@ -224,6 +224,13 @@ public:
   std::optional<VulkanRuntimeGenerationController::ActivationTransactionPhase>
       phaseObservedAfterRuntimeBeforeOutputCommit;
   VulkanRuntimeBundle* staged{};
+  VulkanRuntimeBundle* preparedCandidate{};
+  bool returnBusyOnce{};
+  bool busyReturned{};
+  unsigned int outputActivationCalls{};
+  unsigned int hostActivationCommits{};
+  unsigned int runtimePublishedCalls{};
+  unsigned int outputActivationCommittedCalls{};
 
   std::optional<VulkanNativeRuntimeSnapshot> AcquireSnapshot() noexcept override
   {
@@ -250,6 +257,7 @@ public:
     if (staged || !runtime.PrepareActivation())
       return std::nullopt;
     staged = &runtime;
+    preparedCandidate = &runtime;
     return HostActivationTicket{++hostTicketGeneration, &runtime};
   }
 
@@ -258,6 +266,7 @@ public:
     if (!ticket.IsValid() || staged != ticket.candidate)
       return;
     staged->CommitPreparedActivation();
+    ++hostActivationCommits;
     attached.push_back(staged);
     staged = nullptr;
   }
@@ -267,6 +276,16 @@ public:
     if (staged && ticket.candidate == staged)
       staged->CancelPreparedActivation();
     staged = nullptr;
+  }
+
+  void RuntimePublished(VulkanRuntimeBundle&) noexcept override { ++runtimePublishedCalls; }
+
+  void OutputActivationCommitted(
+      VulkanRuntimeBundle*,
+      VulkanRuntimeBundle&,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation&) noexcept override
+  {
+    ++outputActivationCommittedCalls;
   }
 
   OutputActivationPreparation PrepareOutputActivation(
@@ -301,6 +320,12 @@ public:
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
       void* commitContext) noexcept override
   {
+    ++outputActivationCalls;
+    if (returnBusyOnce && !busyReturned)
+    {
+      busyReturned = true;
+      return KODI::VIDEO::OutputActivationCommitGateResult::BUSY;
+    }
     if (!reservation.IsValid() || !commitHostAndRuntime || !commitHostAndRuntime(commitContext))
       return KODI::VIDEO::OutputActivationCommitGateResult::STALE;
     if (controller)
@@ -835,6 +860,62 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(*controller.ActiveRuntime()->OutputTransitionProvenance(), latest);
   EXPECT_NE(*controller.ActiveRuntime()->OutputTransitionProvenance(), first);
   EXPECT_EQ(controller.RuntimeInstanceGeneration(), 2u);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       BusyOutputActivationGateRetainsCommittedPresentationTransaction)
+{
+  const auto predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_EQ(host.states.size(), 1u);
+  const auto initialSwapchainCreates = host.states.front()->swapchainCreates;
+  const auto initialHostActivationCommits = host.hostActivationCommits;
+  const auto initialRuntimePublishedCalls = host.runtimePublishedCalls;
+  const auto initialOutputActivationCommittedCalls = host.outputActivationCommittedCalls;
+
+  auto replacementRecipe = host.recipe;
+  replacementRecipe.outputTransitionCorrelation = KODI::VIDEO::OutputTransitionCorrelation{{81}, 2};
+  host.drawableGeneration = 2;
+  host.returnBusyOnce = true;
+  ASSERT_TRUE(controller.SetRecipe(replacementRecipe));
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
+
+  // The presentation rollover is committed before the output activation gate returns BUSY.
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::COMMITTING);
+  EXPECT_EQ(host.builtDrawableGenerations, (std::vector<uint64_t>{1, 2}));
+  EXPECT_EQ(host.outputActivationCalls, 1u);
+  EXPECT_TRUE(host.busyReturned);
+  EXPECT_EQ(host.hostActivationCommits, initialHostActivationCommits);
+  EXPECT_EQ(host.runtimePublishedCalls, initialRuntimePublishedCalls);
+  EXPECT_EQ(host.outputActivationCommittedCalls, initialOutputActivationCommittedCalls);
+  EXPECT_NE(host.preparedCandidate, nullptr);
+  ASSERT_EQ(host.attached.size(), 1u);
+  EXPECT_EQ(host.attached.front(), predecessor);
+  EXPECT_TRUE(host.retired.empty());
+  ASSERT_EQ(host.states.size(), 2u);
+  EXPECT_EQ(initialSwapchainCreates, 1u);
+  EXPECT_EQ(host.states.back()->swapchainCreates, 1u);
+
+  // Retrying the existing gate publishes the already prepared candidate without rebuilding or
+  // recommitting presentation.
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(controller.ActivationPhase(), std::nullopt);
+  EXPECT_EQ(host.outputActivationCalls, 2u);
+  EXPECT_EQ(host.builtDrawableGenerations, (std::vector<uint64_t>{1, 2}));
+  EXPECT_EQ(host.states.back()->swapchainCreates, 1u);
+  EXPECT_EQ(host.hostActivationCommits, initialHostActivationCommits + 1);
+  EXPECT_EQ(host.runtimePublishedCalls, initialRuntimePublishedCalls + 1);
+  EXPECT_EQ(host.outputActivationCommittedCalls, initialOutputActivationCommittedCalls + 1);
+  ASSERT_NE(controller.ActiveRuntime(), nullptr);
+  EXPECT_NE(controller.ActiveRuntime(), predecessor);
+  ASSERT_EQ(host.retired.size(), 1u);
+  EXPECT_EQ(host.retired.front(), predecessor);
+  EXPECT_EQ(controller.AdmittedGeneration(), 2u);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::ACTIVE);
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
