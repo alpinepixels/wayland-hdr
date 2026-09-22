@@ -1,4 +1,5 @@
 #include "rendering/vulkan/VulkanCompletionAuthority.h"
+#include "rendering/vulkan/VulkanDeferredRetirement.h"
 
 #include <memory>
 #include <utility>
@@ -43,6 +44,18 @@ struct FakeState
   int queryCalls{};
   int waitCalls{};
   bool submitSawQueue{};
+};
+
+struct RetirementProbe final : VulkanDeferredRetirementItem
+{
+  explicit RetirementProbe(int& destroyed, int& abandoned) noexcept
+    : destroyed(destroyed), abandoned(abandoned)
+  {
+  }
+  ~RetirementProbe() override { ++destroyed; }
+  void AbandonForDeviceTeardown() noexcept override { ++abandoned; }
+  int& destroyed;
+  int& abandoned;
 };
 
 FakeState* g_state{};
@@ -142,6 +155,45 @@ TEST_F(VulkanCompletionAuthorityTest, CreateTimelineSemaphore)
   EXPECT_EQ(state.timelineInfo.sType, VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
   EXPECT_EQ(state.timelineInfo.semaphoreType, VK_SEMAPHORE_TYPE_TIMELINE);
   EXPECT_EQ(state.timelineInfo.initialValue, 0U);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementWaitsForExactCompletion)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  VulkanDeferredRetirement retirement(*completion);
+  int destroyed{};
+  int abandoned{};
+  ASSERT_TRUE(retirement.Retire(token, std::make_unique<RetirementProbe>(destroyed, abandoned)));
+
+  retirement.Poll();
+  EXPECT_EQ(retirement.PendingCount(), 1U);
+  EXPECT_EQ(destroyed, 0);
+  EXPECT_EQ(abandoned, 0);
+
+  state.counter = token.timelineValue;
+  retirement.Poll();
+  EXPECT_EQ(retirement.PendingCount(), 0U);
+  EXPECT_EQ(destroyed, 1);
+  EXPECT_EQ(abandoned, 0);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, DeviceTeardownAbandonsRetiredResources)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  int destroyed{};
+  int abandoned{};
+  {
+    VulkanDeferredRetirement retirement(*completion);
+    ASSERT_TRUE(retirement.Retire(token, std::make_unique<RetirementProbe>(destroyed, abandoned)));
+  }
+  EXPECT_EQ(destroyed, 1);
+  EXPECT_EQ(abandoned, 1);
 }
 
 TEST_F(VulkanCompletionAuthorityTest, ExactExecutionIdentity)

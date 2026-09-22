@@ -3,6 +3,7 @@
 #include "VulkanCommandPool.h"
 #include "VulkanCompletionAuthority.h"
 #include "VulkanDevice.h"
+#include "VulkanDeferredRetirement.h"
 #include "VulkanInstance.h"
 
 #include <memory>
@@ -61,11 +62,17 @@ public:
   }
   [[nodiscard]] VulkanCommandPool& Commands() noexcept { return *m_commands; }
   [[nodiscard]] const VulkanCommandPool& Commands() const noexcept { return *m_commands; }
+  [[nodiscard]] VulkanDeferredRetirement& Retirement() noexcept { return *m_retirement; }
+  [[nodiscard]] const VulkanDeferredRetirement& Retirement() const noexcept
+  {
+    return *m_retirement;
+  }
 
 private:
   std::unique_ptr<VulkanInstance> m_instance;
   std::unique_ptr<VulkanDevice> m_device;
   std::unique_ptr<VulkanCompletionAuthority> m_completion;
   std::unique_ptr<VulkanCommandPool> m_commands;
+  std::unique_ptr<VulkanDeferredRetirement> m_retirement;
 };
 } // namespace KODI::RENDERING::VULKAN

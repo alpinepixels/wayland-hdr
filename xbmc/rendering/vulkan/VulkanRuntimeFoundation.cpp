@@ -58,6 +58,8 @@ VulkanRuntimeFoundation::Create(const VulkanRuntimeFoundationInput& input)
     return {VulkanRuntimeFoundationStatus::COMMAND_POOL_FAILED, nullptr};
   }
 
+  result->m_retirement = std::make_unique<VulkanDeferredRetirement>(*result->m_completion);
+
   return {VulkanRuntimeFoundationStatus::SUCCESS, std::move(result)};
 }
 } // namespace KODI::RENDERING::VULKAN

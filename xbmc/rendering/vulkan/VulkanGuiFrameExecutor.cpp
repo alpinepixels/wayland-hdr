@@ -1,6 +1,7 @@
 #include "VulkanGuiFrameExecutor.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
+#include "VulkanGuiResourceRetirement.h"
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -8,10 +9,11 @@ VulkanGuiFrameExecutor::VulkanGuiFrameExecutor(
     std::unique_ptr<VulkanOffscreenTarget> target, std::unique_ptr<VulkanGuiPipelineSet> pipelines,
     VkPhysicalDevice physicalDevice, VkDevice device, VulkanCommandPool& commandPool,
     VulkanCompletionAuthority& completion, GraphicsExecutionContextIdentity identity,
-    VulkanGuiGeometryNativeApi geometryApi, VulkanGuiOffscreenDrawNativeApi api)
+    VulkanGuiGeometryNativeApi geometryApi, VulkanGuiOffscreenDrawNativeApi api,
+    VulkanDeferredRetirement* retirement)
   : m_target(std::move(target)), m_pipelines(std::move(pipelines)), m_physicalDevice(physicalDevice),
     m_device(device), m_commandPool(&commandPool), m_completion(&completion), m_identity(identity),
-    m_geometryApi(geometryApi), m_api(api)
+    m_geometryApi(geometryApi), m_api(api), m_retirement(retirement)
 {
   if (m_target && m_pipelines && m_pipelines->IsValid() && m_physicalDevice && m_device &&
       m_target->State() == VulkanOffscreenTargetState::READY &&
@@ -117,12 +119,15 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
   }
   if (m_commandPool->End(m_recording, m_identity) != VulkanCommandEndStatus::SUCCESS)
     return VulkanGuiFrameStatus::COMMAND_END_FAILED;
-  if (m_commandPool->Submit(m_recording, m_identity, *m_completion) != VulkanCommandSubmitStatus::SUCCESS)
+  VulkanCompletionToken completionToken;
+  if (m_commandPool->Submit(m_recording, m_identity, *m_completion, completionToken) !=
+      VulkanCommandSubmitStatus::SUCCESS)
   {
     Contain();
     return VulkanGuiFrameStatus::SUBMISSION_FAILED;
   }
-  m_pending = {m_recording, m_identity, m_target->ImageGeneration(), m_initialLayout, ++m_sequence};
+  m_pending = {m_recording, m_identity, m_target->ImageGeneration(), m_initialLayout, ++m_sequence,
+               completionToken};
   transaction = m_pending;
   m_state = VulkanGuiFrameExecutorState::FRAME_PENDING;
   return VulkanGuiFrameStatus::SUCCESS;
@@ -190,13 +195,48 @@ bool VulkanGuiFrameExecutor::InstallTarget(std::unique_ptr<VulkanOffscreenTarget
 
 void VulkanGuiFrameExecutor::Contain() noexcept
 {
-  if (m_target && m_target->m_image)
-    m_target->m_image->AbandonForDeviceTeardown();
-  if (m_pipelines)
-    m_pipelines->AbandonForDeviceTeardown();
-  for (auto& geometry : m_geometry)
-    if (geometry)
-      geometry->AbandonForDeviceTeardown();
+  if (m_state == VulkanGuiFrameExecutorState::CONTAINED)
+    return;
+
+  if (m_state == VulkanGuiFrameExecutorState::COMPLETED)
+  {
+    m_recording = {};
+    m_target.reset();
+    m_pipelines.reset();
+    m_geometry.clear();
+    m_leases.clear();
+    m_pending = {};
+    m_state = VulkanGuiFrameExecutorState::CONTAINED;
+    return;
+  }
+
+  if (m_state == VulkanGuiFrameExecutorState::RECORDING && m_recording.IsValid() && m_commandPool)
+  {
+    if (m_commandPool->Abort(m_recording, m_identity) == VulkanCommandAbortStatus::SUCCESS)
+    {
+      m_recording = {};
+      m_target.reset();
+      m_pipelines.reset();
+      m_geometry.clear();
+      m_leases.clear();
+      m_state = VulkanGuiFrameExecutorState::CONTAINED;
+      return;
+    }
+  }
+
+  auto retirement = MakeVulkanGuiFrameRetirement(std::move(m_target), std::move(m_pipelines),
+                                                 std::move(m_geometry));
+  bool retained = false;
+  if (retirement && m_retirement)
+  {
+    if (m_pending.completionToken.IsValid())
+      retained = m_retirement->Retire(m_pending.completionToken, std::move(retirement));
+    else
+      retained = m_retirement->RetainWithoutCompletion(std::move(retirement));
+  }
+  if (!retained && retirement)
+    retirement->AbandonForDeviceTeardown();
+  m_leases.clear();
   m_state = VulkanGuiFrameExecutorState::CONTAINED;
 }
 } // namespace KODI::RENDERING::VULKAN

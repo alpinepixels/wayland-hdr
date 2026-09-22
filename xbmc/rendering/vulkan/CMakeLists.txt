@@ -1,5 +1,6 @@
 set(SOURCES VulkanLifetime.cpp
             VulkanCompletionAuthority.cpp
+            VulkanDeferredRetirement.cpp
             VulkanCommandPool.cpp
             VulkanCompositionTargetPool.cpp
             VulkanCompositionPrimitive.cpp
@@ -10,6 +11,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanOutputTargetPool.cpp
             VulkanGuiTextureResource.cpp
             VulkanGuiTextureUpload.cpp
+            VulkanGuiResourceRetirement.cpp
             VulkanGuiSamplerBank.cpp
             VulkanGuiDescriptorPool.cpp
             VulkanGuiTextureBinding.cpp
@@ -48,6 +50,8 @@ list(APPEND SOURCES VulkanSdrOutputExecutor.cpp)
 
 set(HEADERS VulkanDevice.h
             VulkanCompletionAuthority.h
+            VulkanDeferredRetirement.h
+            VulkanGuiResourceRetirement.h
             VulkanCommandPool.h
             VulkanOwnedImage.h
             VulkanImageLayout.h

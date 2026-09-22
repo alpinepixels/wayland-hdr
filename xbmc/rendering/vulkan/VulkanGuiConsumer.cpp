@@ -12,10 +12,10 @@ VulkanGuiConsumer::VulkanGuiConsumer(
     std::unique_ptr<VulkanGuiPipelineSet> pipelines, VkPhysicalDevice physicalDevice, VkDevice device,
     VulkanCommandPool& commandPool, VulkanCompletionAuthority& completion,
     GraphicsExecutionContextIdentity identity, VulkanGuiGeometryNativeApi geometryApi,
-    VulkanGuiOffscreenDrawNativeApi api)
+    VulkanGuiOffscreenDrawNativeApi api, VulkanDeferredRetirement* retirement)
   : m_association(resolver),
     m_frame(std::move(target), std::move(pipelines), physicalDevice, device, commandPool, completion,
-            identity, geometryApi, api)
+            identity, geometryApi, api, retirement)
 {
 }
 

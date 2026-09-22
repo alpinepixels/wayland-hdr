@@ -273,4 +273,9 @@ void VulkanOffscreenTarget::Contain() noexcept
   m_state = VulkanOffscreenTargetState::CONTAINED;
 }
 
+void VulkanOffscreenTarget::AbandonForDeviceTeardown() noexcept
+{
+  Contain();
+}
+
 } // namespace KODI::RENDERING::VULKAN

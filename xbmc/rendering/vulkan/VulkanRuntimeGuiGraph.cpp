@@ -72,12 +72,12 @@ VulkanRuntimeGuiGraph::Create(const VulkanRuntimeGuiGraphInput& input)
       *resolver, nullptr, std::move(pipelines),
       input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
       input.foundation.Commands(), input.foundation.Completion(), identity,
-      VulkanGuiGeometryNativeApi{}, input.drawApi);
+      VulkanGuiGeometryNativeApi{}, input.drawApi, &input.foundation.Retirement());
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
   targets.emplace_back(std::move(poolTarget));
   auto targetPool = std::make_unique<VulkanGuiTargetPool>(
       std::move(targets), input.foundation.Completion(), identity, input.extent,
-      input.poolGeneration);
+      input.poolGeneration, &input.foundation.Retirement());
   return {VulkanRuntimeGuiGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimeGuiGraph>(new VulkanRuntimeGuiGraph(
               input.foundation, std::move(samplers), std::move(descriptors), std::move(resolver),

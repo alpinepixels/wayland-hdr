@@ -395,6 +395,8 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork() noexcept
 
 void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) noexcept
 {
+  if (Foundation())
+    Foundation()->Retirement().Poll();
   if ((mode == NativeFrameProgressMode::NORMAL && !IsActive()) ||
       (mode == NativeFrameProgressMode::DRAIN && m_state != VulkanRuntimeState::QUIESCING) ||
       !m_native.gui || !m_frameCoordinator)

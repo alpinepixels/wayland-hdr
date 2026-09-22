@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanGuiFrameExecutor.h"
+#include "VulkanGuiResourceRetirement.h"
 #include "cores/VideoPlayer/VideoSignalEnvelope.h"
 
 #include <cstddef>
@@ -123,8 +124,9 @@ public:
   VulkanGuiTargetPool(std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets,
                       VulkanCompletionAuthority& completion,
                       GraphicsExecutionContextIdentity executionContext,
-                      VkExtent2D extent, uint64_t poolGeneration);
-  ~VulkanGuiTargetPool() = default;
+                      VkExtent2D extent, uint64_t poolGeneration,
+                      VulkanDeferredRetirement* retirement = nullptr);
+  ~VulkanGuiTargetPool();
 
   VulkanGuiTargetPool(const VulkanGuiTargetPool&) = delete;
   VulkanGuiTargetPool& operator=(const VulkanGuiTargetPool&) = delete;
@@ -168,6 +170,7 @@ private:
     uint64_t generation{};
     VulkanGuiTargetSlotIdentity identity;
     VulkanCompletionToken consumerToken;
+    VulkanCompletionToken guiToken;
     bool consumerUseRecorded{};
     bool contentValid{};
   };
@@ -177,6 +180,7 @@ private:
   void AbandonLease(VulkanGuiCompletedTargetLease&) noexcept;
 
   VulkanCompletionAuthority* m_completion{};
+  VulkanDeferredRetirement* m_retirement{};
   GraphicsExecutionContextIdentity m_executionContext;
   VkExtent2D m_extent{};
   uint64_t m_poolGeneration{};

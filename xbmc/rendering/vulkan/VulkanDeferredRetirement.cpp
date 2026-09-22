@@ -1,0 +1,81 @@
+#include "VulkanDeferredRetirement.h"
+
+#include <algorithm>
+
+namespace KODI::RENDERING::VULKAN
+{
+VulkanDeferredRetirement::~VulkanDeferredRetirement()
+{
+  AbandonForDeviceTeardown();
+}
+
+bool VulkanDeferredRetirement::Retire(
+    const VulkanCompletionToken& token,
+    std::unique_ptr<VulkanDeferredRetirementItem> item) noexcept
+{
+  if (!m_completion || !token.IsValid() ||
+      token.executionContext != m_completion->ExecutionContext() ||
+      token.queue != m_completion->QueueCoordinate() ||
+      token.semaphore != m_completion->Semaphore() || !item)
+    return false;
+  Entry entry{token, std::move(item)};
+  try
+  {
+    m_items.push_back(std::move(entry));
+  }
+  catch (...)
+  {
+    if (entry.item)
+      entry.item->AbandonForDeviceTeardown();
+    return false;
+  }
+  return true;
+}
+
+bool VulkanDeferredRetirement::RetainWithoutCompletion(
+    std::unique_ptr<VulkanDeferredRetirementItem> item) noexcept
+{
+  if (!item)
+    return false;
+  Entry entry{std::nullopt, std::move(item)};
+  try
+  {
+    m_items.push_back(std::move(entry));
+  }
+  catch (...)
+  {
+    if (entry.item)
+      entry.item->AbandonForDeviceTeardown();
+    return false;
+  }
+  return true;
+}
+
+void VulkanDeferredRetirement::Poll() noexcept
+{
+  if (!m_completion)
+    return;
+  for (auto it = m_items.begin(); it != m_items.end();)
+  {
+    if (!it->token)
+    {
+      ++it;
+      continue;
+    }
+    if (m_completion->Poll(*it->token) == VulkanCompletionPollStatus::COMPLETE)
+      it = m_items.erase(it);
+    else
+      ++it;
+  }
+}
+
+void VulkanDeferredRetirement::AbandonForDeviceTeardown() noexcept
+{
+  for (auto& entry : m_items)
+  {
+    if (entry.item)
+      entry.item->AbandonForDeviceTeardown();
+  }
+  m_items.clear();
+}
+} // namespace KODI::RENDERING::VULKAN

@@ -99,6 +99,7 @@ public:
   [[nodiscard]] VulkanOffscreenWaitStatus Wait(
       const VulkanOffscreenTransaction& transaction,
       uint64_t timeoutNanoseconds) noexcept;
+  void AbandonForDeviceTeardown() noexcept;
 
 private:
   friend class VulkanCompositionTargetPool;

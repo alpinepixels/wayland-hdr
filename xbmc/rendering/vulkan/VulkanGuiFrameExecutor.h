@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanGuiDrawRecorder.h"
+#include "VulkanDeferredRetirement.h"
 
 #include <memory>
 #include <vector>
@@ -39,6 +40,7 @@ struct VulkanGuiFrameTransaction
   uint64_t targetGeneration{};
   VkImageLayout initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   uint64_t sequence{};
+  VulkanCompletionToken completionToken;
   [[nodiscard]] bool IsValid() const noexcept
   {
     return recording.IsValid() && executionContext.IsValid() && targetGeneration != 0 && sequence != 0;
@@ -54,7 +56,8 @@ public:
                          VulkanCommandPool& commandPool, VulkanCompletionAuthority& completion,
                          GraphicsExecutionContextIdentity identity,
                          VulkanGuiGeometryNativeApi geometryApi = {},
-                         VulkanGuiOffscreenDrawNativeApi api = {});
+                         VulkanGuiOffscreenDrawNativeApi api = {},
+                         VulkanDeferredRetirement* retirement = nullptr);
   ~VulkanGuiFrameExecutor();
 
   VulkanGuiFrameExecutor(const VulkanGuiFrameExecutor&) = delete;
@@ -83,6 +86,7 @@ private:
   GraphicsExecutionContextIdentity m_identity;
   VulkanGuiGeometryNativeApi m_geometryApi;
   VulkanGuiOffscreenDrawNativeApi m_api;
+  VulkanDeferredRetirement* m_retirement{};
   bool m_contentValid{};
   bool m_loadExisting{};
   uint64_t m_frameGeneration{};

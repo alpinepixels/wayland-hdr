@@ -118,8 +118,9 @@ VulkanGuiCompletedTargetLease& VulkanGuiCompletedTargetLease::operator=(
 VulkanGuiTargetPool::VulkanGuiTargetPool(
     std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets,
     VulkanCompletionAuthority& completion, GraphicsExecutionContextIdentity executionContext,
-    VkExtent2D extent, uint64_t poolGeneration)
+    VkExtent2D extent, uint64_t poolGeneration, VulkanDeferredRetirement* retirement)
   : m_completion(&completion),
+    m_retirement(retirement),
     m_executionContext(executionContext),
     m_extent(extent),
     m_poolGeneration(poolGeneration)
@@ -149,6 +150,16 @@ VulkanGuiTargetPool::VulkanGuiTargetPool(
     slot.consumerToken = {};
     slot.consumerUseRecorded = false;
     m_slots.emplace_back(std::move(slot));
+  }
+}
+
+VulkanGuiTargetPool::~VulkanGuiTargetPool()
+{
+  for (auto& slot : m_slots)
+  {
+    if (slot.state != VulkanGuiTargetSlotState::FREE &&
+        slot.state != VulkanGuiTargetSlotState::CONTAINED)
+      Contain(slot);
   }
 }
 
@@ -194,6 +205,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
       return VulkanGuiTargetPoolStatus::CONTAINED;
     }
     slot.target = std::move(completed->target);
+    slot.guiToken = {};
     if (!materializationComplete)
     {
       slot.contentValid = false;
@@ -223,6 +235,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::MarkGuiPending(
         slot.identity.targetGeneration == transaction.targetGeneration)
     {
       slot.state = VulkanGuiTargetSlotState::GUI_PENDING;
+      slot.guiToken = transaction.completionToken;
       return VulkanGuiTargetPoolStatus::ACQUIRED;
     }
   }
@@ -322,10 +335,33 @@ VulkanGuiTargetPool::Slot* VulkanGuiTargetPool::Find(
 
 void VulkanGuiTargetPool::Contain(Slot& slot) noexcept
 {
-  if (slot.target && slot.target->m_image)
-    slot.target->m_image->AbandonForDeviceTeardown();
+  const bool noSubmission =
+      slot.state == VulkanGuiTargetSlotState::FREE ||
+      slot.state == VulkanGuiTargetSlotState::GUI_OWNED ||
+      (slot.state == VulkanGuiTargetSlotState::CONSUMER_OWNED && !slot.consumerUseRecorded);
+  auto target = std::move(slot.target);
+  const auto token = slot.consumerToken.IsValid() ? slot.consumerToken : slot.guiToken;
+  if (target && noSubmission)
+  {
+    target.reset();
+  }
+  else if (target)
+  {
+    auto retirement = MakeVulkanOffscreenTargetRetirement(std::move(target));
+    bool retained = false;
+    if (retirement && m_retirement)
+    {
+      if (token.IsValid())
+        retained = m_retirement->Retire(token, std::move(retirement));
+      else
+        retained = m_retirement->RetainWithoutCompletion(std::move(retirement));
+    }
+    if (!retained && retirement)
+      retirement->AbandonForDeviceTeardown();
+  }
   slot.state = VulkanGuiTargetSlotState::CONTAINED;
   slot.consumerToken = {};
+  slot.guiToken = {};
   slot.consumerUseRecorded = false;
 }
 

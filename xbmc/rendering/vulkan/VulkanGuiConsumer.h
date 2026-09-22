@@ -30,7 +30,8 @@ public:
                     VulkanCommandPool& commandPool, VulkanCompletionAuthority& completion,
                     GraphicsExecutionContextIdentity identity,
                     VulkanGuiGeometryNativeApi geometryApi = {},
-                    VulkanGuiOffscreenDrawNativeApi api = {});
+                    VulkanGuiOffscreenDrawNativeApi api = {},
+                    VulkanDeferredRetirement* retirement = nullptr);
   ~VulkanGuiConsumer() = default;
 
   VulkanGuiConsumer(const VulkanGuiConsumer&) = delete;
