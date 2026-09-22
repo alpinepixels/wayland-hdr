@@ -67,6 +67,7 @@ public:
   [[nodiscard]] bool RetireSource(uint64_t sourceIdentity) noexcept;
   [[nodiscard]] GraphicsExecutionContextIdentity ExecutionContext() const noexcept { return m_identity; }
   [[nodiscard]] std::size_t EntryCount() const noexcept { return m_entries.size(); }
+  [[nodiscard]] bool HasOutstandingWork() const noexcept;
   [[nodiscard]] VulkanGuiTextureResolverEntryState State(uint64_t sourceIdentity) const noexcept;
 
 private:

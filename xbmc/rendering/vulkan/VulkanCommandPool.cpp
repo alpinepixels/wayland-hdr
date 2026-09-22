@@ -1,5 +1,7 @@
 #include "VulkanCommandPool.h"
 
+#include "utils/log.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -46,6 +48,12 @@ VulkanCommandPool& VulkanCommandPool::operator=(VulkanCommandPool&& other) noexc
 {
   if (this != &other)
   {
+    if (m_pool != VK_NULL_HANDLE && !IsQuiescent())
+    {
+      CLog::Log(LOGERROR,
+                "VulkanCommandPool: refusing move assignment over a non-quiescent live pool");
+      return *this;
+    }
     Reset();
     m_device = std::exchange(other.m_device, VK_NULL_HANDLE);
     m_queueAuthority = std::exchange(other.m_queueAuthority, nullptr);
@@ -405,13 +413,28 @@ const VulkanCommandPool::Slot* VulkanCommandPool::Find(
 
 void VulkanCommandPool::Reset() noexcept
 {
-  if (m_pool != VK_NULL_HANDLE && m_api.destroyCommandPool != nullptr && IsQuiescent())
-    m_api.destroyCommandPool(m_device, m_pool, nullptr);
-  if (IsQuiescent())
+  if (!IsQuiescent())
   {
-    m_pool = VK_NULL_HANDLE;
-    m_completionAuthority = nullptr;
+    CLog::Log(LOGERROR,
+              "VulkanCommandPool: refusing reset of a non-quiescent live pool");
+    return;
   }
+  if (m_pool != VK_NULL_HANDLE && m_api.destroyCommandPool != nullptr)
+    m_api.destroyCommandPool(m_device, m_pool, nullptr);
+  m_pool = VK_NULL_HANDLE;
+  m_completionAuthority = nullptr;
+}
+
+void VulkanCommandPool::AbandonForDeviceTeardown() noexcept
+{
+  // This is deliberately separate from Reset(): no live-device caller may use this path.
+  m_pool = VK_NULL_HANDLE;
+  m_completionAuthority = nullptr;
+  m_device = VK_NULL_HANDLE;
+  m_queueAuthority = nullptr;
+  m_identity = {};
+  m_queue = {};
+  m_slots.clear();
 }
 
 } // namespace KODI::RENDERING::VULKAN

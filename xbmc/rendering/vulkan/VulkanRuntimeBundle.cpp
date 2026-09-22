@@ -190,6 +190,8 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
   {
     return false;
   }
+  if (Foundation() && !Foundation()->IsQuiescent())
+    return false;
   m_state = VulkanRuntimeState::QUIESCENT;
   return true;
 }

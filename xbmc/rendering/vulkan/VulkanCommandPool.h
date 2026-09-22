@@ -188,6 +188,8 @@ public:
   [[nodiscard]] std::size_t FreeSlots() const noexcept;
   [[nodiscard]] bool IsQuiescent() const noexcept;
   [[nodiscard]] bool CanDestroy() const noexcept { return IsQuiescent(); }
+  // Terminal device teardown only. The device is responsible for reclaiming the native pool.
+  void AbandonForDeviceTeardown() noexcept;
   [[nodiscard]] bool LastSubmitAttempted() const noexcept { return m_lastSubmitAttempted; }
   [[nodiscard]] VkResult LastSubmitResult() const noexcept { return m_lastSubmitResult; }
   [[nodiscard]] VulkanCommandSlotState State(std::size_t slot) const noexcept;

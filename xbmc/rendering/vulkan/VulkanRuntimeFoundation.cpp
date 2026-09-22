@@ -62,4 +62,10 @@ VulkanRuntimeFoundation::Create(const VulkanRuntimeFoundationInput& input)
 
   return {VulkanRuntimeFoundationStatus::SUCCESS, std::move(result)};
 }
+
+void VulkanRuntimeFoundation::AbandonForDeviceTeardown() noexcept
+{
+  if (m_commands)
+    m_commands->AbandonForDeviceTeardown();
+}
 } // namespace KODI::RENDERING::VULKAN

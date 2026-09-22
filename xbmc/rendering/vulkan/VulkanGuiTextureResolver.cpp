@@ -226,6 +226,17 @@ VulkanGuiTextureResolverPollStatus VulkanGuiTextureResolver::Poll() noexcept
   return result;
 }
 
+bool VulkanGuiTextureResolver::HasOutstandingWork() const noexcept
+{
+  for (const auto& [identity, entry] : m_entries)
+  {
+    if (entry.state == VulkanGuiTextureResolverEntryState::UPLOAD_PENDING ||
+        entry.state == VulkanGuiTextureResolverEntryState::PUBLICATION_PENDING)
+      return true;
+  }
+  return false;
+}
+
 bool VulkanGuiTextureResolver::RetireSource(uint64_t sourceIdentity) noexcept
 {
   if (sourceIdentity == 0)

@@ -222,7 +222,8 @@ public:
   [[nodiscard]] bool ProgressQuiesce() noexcept;
   [[nodiscard]] bool IsQuiescent() const noexcept
   {
-    return m_state == VulkanRuntimeState::QUIESCENT;
+    return m_state == VulkanRuntimeState::QUIESCENT &&
+           (!Foundation() || Foundation()->IsQuiescent());
   }
   [[nodiscard]] VulkanRuntimeOutstandingOwnership ObserveOutstandingOwnership() const noexcept;
   [[nodiscard]] const VulkanRuntimeCapabilities& Capabilities() const noexcept

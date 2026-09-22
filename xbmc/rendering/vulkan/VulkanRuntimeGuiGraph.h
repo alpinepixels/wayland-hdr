@@ -57,7 +57,7 @@ public:
   }
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept
   {
-    return m_targets->HasOutstandingOwnership();
+    return m_targets->HasOutstandingOwnership() || m_resolver->HasOutstandingWork();
   }
 
 private:

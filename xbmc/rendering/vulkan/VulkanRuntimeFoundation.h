@@ -62,6 +62,12 @@ public:
   }
   [[nodiscard]] VulkanCommandPool& Commands() noexcept { return *m_commands; }
   [[nodiscard]] const VulkanCommandPool& Commands() const noexcept { return *m_commands; }
+  [[nodiscard]] bool IsQuiescent() const noexcept
+  {
+    return m_commands != nullptr && m_commands->IsQuiescent();
+  }
+  // Terminal device teardown only. Ordinary runtime retirement must quiesce first.
+  void AbandonForDeviceTeardown() noexcept;
   [[nodiscard]] VulkanDeferredRetirement& Retirement() noexcept { return *m_retirement; }
   [[nodiscard]] const VulkanDeferredRetirement& Retirement() const noexcept
   {

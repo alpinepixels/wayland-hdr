@@ -410,6 +410,42 @@ TEST_F(VulkanCommandPoolTest, DestructionDestroysPoolOnceWhenQuiescent)
   EXPECT_EQ(command.destroyCalls, 1);
 }
 
+TEST_F(VulkanCommandPoolTest, NonQuiescentMoveAssignmentRefusesToOverwriteDestination)
+{
+  auto destination = Make(1);
+  ASSERT_EQ(destination->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(destination->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(destination->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(destination->Submit(recording, Identity(), *completion),
+            VulkanCommandSubmitStatus::SUCCESS);
+
+  auto source = Make(1);
+  ASSERT_EQ(source->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  *destination = std::move(*source);
+
+  EXPECT_EQ(destination->State(0), VulkanCommandSlotState::SUBMITTED_PENDING);
+  EXPECT_FALSE(destination->IsQuiescent());
+  EXPECT_EQ(source->NativePool(), Pool);
+}
+
+TEST_F(VulkanCommandPoolTest, DeviceTeardownAbandonsNonQuiescentPoolWithoutDestroy)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion),
+            VulkanCommandSubmitStatus::SUCCESS);
+
+  pool->AbandonForDeviceTeardown();
+
+  EXPECT_EQ(pool->NativePool(), VK_NULL_HANDLE);
+  EXPECT_TRUE(pool->IsQuiescent());
+  EXPECT_EQ(command.destroyCalls, 0);
+}
+
 TEST_F(VulkanCommandPoolTest, MovePreservesPoolAndIdentity)
 {
   auto first = Make(1); ASSERT_EQ(first->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
