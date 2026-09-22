@@ -42,6 +42,8 @@ public:
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem&) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiTargetPool& pool) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus CancelFrame() noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus CancelFrame(VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus Poll(
       VulkanGuiTargetPool& pool, std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept;
@@ -49,6 +51,7 @@ public:
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept { return m_frame.State(); }
   [[nodiscard]] bool MaterializationComplete() const noexcept { return m_materializationComplete; }
   [[nodiscard]] std::size_t AssociationCount() const noexcept { return m_association.AssociationCount(); }
+  void SetAbortEmptyFrame(bool enabled) noexcept { m_frame.SetAbortEmptyFrame(enabled); }
 
 private:
   VulkanGuiConsumerStatus ResolveStatus(VulkanGuiTextureResolveStatus) const noexcept;

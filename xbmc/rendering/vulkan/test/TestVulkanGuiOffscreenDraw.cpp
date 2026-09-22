@@ -299,6 +299,8 @@ protected:
     const auto begin = acquire == VulkanGuiTargetPoolStatus::ACQUIRED
                            ? frame->BeginFrame()
                            : VulkanGuiFrameStatus::INVALID_STATE;
+    if (begin == VulkanGuiFrameStatus::SUCCESS)
+      static_cast<void>(frame->RecordDraw({}, Lease(binding)));
     const auto end = begin == VulkanGuiFrameStatus::SUCCESS ? frame->EndFrame(transaction)
                                                              : VulkanGuiFrameStatus::INVALID_STATE;
     const auto pending = end == VulkanGuiFrameStatus::SUCCESS
@@ -332,6 +334,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolProducerConsumerProducerLifecycle)
 {
   ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   VulkanGuiFrameTransaction producerTransaction;
+  ASSERT_EQ(frame->RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(frame->EndFrame(producerTransaction), VulkanGuiFrameStatus::SUCCESS);
 
   auto completed = [&]() {
@@ -355,6 +358,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolProducerConsumerProducerLifecycle)
   ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(state->command.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
   VulkanGuiFrameTransaction pooledTransaction;
+  ASSERT_EQ(frame->RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(frame->EndFrame(pooledTransaction), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(targetPool.MarkGuiPending(pooledTransaction), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::NO_SLOT_AVAILABLE);
@@ -401,6 +405,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolProducerConsumerProducerLifecycle)
   EXPECT_EQ(state->layoutBarriers[0].oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   EXPECT_EQ(state->layoutBarriers[0].newLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
   VulkanGuiFrameTransaction recycledTransaction;
+  ASSERT_EQ(frame->RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(frame->EndFrame(recycledTransaction), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(state->layoutBarriers.size(), 2U);
   EXPECT_EQ(state->layoutBarriers[1].oldLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -411,10 +416,43 @@ TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolProducerConsumerProducerLifecycle)
   EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE);
 }
 
+TEST_F(VulkanGuiOffscreenDrawTest, EmptyFrameAbortsBeforeSubmission)
+{
+  const auto submissionsBefore =
+      std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit");
+  frame->SetAbortEmptyFrame(true);
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+
+  VulkanGuiFrameTransaction transaction;
+  EXPECT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::NO_WORK);
+  EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::READY);
+  EXPECT_FALSE(transaction.IsValid());
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit"),
+            submissionsBefore);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, EmptyPooledFrameReturnsTargetWithoutSubmission)
+{
+  auto targetPool = MakeTwoSlotPool(73);
+  ASSERT_TRUE(targetPool);
+  const auto submissionsBefore =
+      std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit");
+
+  frame->SetAbortEmptyFrame(true);
+  ASSERT_EQ(targetPool->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(targetPool->CancelGuiFrame(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit"),
+            submissionsBefore);
+}
+
 TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolExplicitUnconsumedRelease)
 {
   ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   VulkanGuiFrameTransaction transaction;
+  ASSERT_EQ(frame->RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
   state->command.counter = UINT64_MAX;
   ASSERT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
@@ -427,6 +465,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolExplicitUnconsumedRelease)
   ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
   state->command.counter = completion->LastAllocatedValue();
   ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(targetPool.MarkGuiPending(transaction), VulkanGuiTargetPoolStatus::ACQUIRED);
   state->command.counter = UINT64_MAX;
@@ -825,6 +864,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, FrameExecutorRejectsIllegalStateTransitions)
   EXPECT_EQ(frame->RecordDraw(request, Lease(binding)), VulkanGuiFrameStatus::INVALID_STATE);
   ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::INVALID_STATE);
+  ASSERT_EQ(frame->RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::INVALID_STATE);
 }
@@ -929,28 +969,27 @@ TEST_F(VulkanGuiOffscreenDrawTest, ConsumerMapsA8R8G8B8SourceThroughUpload)
 TEST_F(VulkanGuiOffscreenDrawTest, EmptyGeometryIsAnExplicitMaterializationNoOp)
 {
   ScopedVulkanGuiTextureTestServices services;
+  consumer->SetAbortEmptyFrame(true);
   ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(consumer->ConsumeDrawItem({}), VulkanGuiConsumerStatus::RECORDED);
   EXPECT_TRUE(consumer->MaterializationComplete());
-  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
-  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::NO_WORK);
   EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
-  EXPECT_TRUE(consumer->TakeCompletedTarget().has_value());
+  EXPECT_FALSE(consumer->TakeCompletedTarget().has_value());
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, MissingSourceMakesCompletedGpuFrameMaterializationIncomplete)
 {
   ScopedVulkanGuiTextureTestServices services;
+  consumer->SetAbortEmptyFrame(true);
   ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   GUITextureDrawItem item;
   item.quads.resize(1);
   EXPECT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::SOURCE_UNAVAILABLE);
   EXPECT_FALSE(consumer->MaterializationComplete());
-  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
-  EXPECT_EQ(consumer->State(), VulkanGuiFrameExecutorState::FRAME_PENDING);
-  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::NO_WORK);
+  EXPECT_EQ(consumer->State(), VulkanGuiFrameExecutorState::READY);
   EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::INCOMPLETE);
-  EXPECT_EQ(consumer->State(), VulkanGuiFrameExecutorState::COMPLETED);
   EXPECT_FALSE(consumer->TakeCompletedTarget().has_value());
 }
 
@@ -958,6 +997,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, IncompletePoolFrameInvalidatesRetainedContent
 {
   auto targetPool = MakeTwoSlotPool(61);
   ASSERT_TRUE(targetPool);
+  frame->SetAbortEmptyFrame(true);
 
   // First establish authoritative retained content so the incomplete update
   // proves that it invalidates a previously loadable slot.
@@ -966,6 +1006,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, IncompletePoolFrameInvalidatesRetainedContent
   ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(state->command.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
   VulkanGuiFrameTransaction firstTransaction;
+  ASSERT_EQ(frame->RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(frame->EndFrame(firstTransaction), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(targetPool->MarkGuiPending(firstTransaction), VulkanGuiTargetPoolStatus::ACQUIRED);
   state->command.counter = UINT64_MAX;
@@ -981,14 +1022,8 @@ TEST_F(VulkanGuiOffscreenDrawTest, IncompletePoolFrameInvalidatesRetainedContent
   ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(state->command.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_LOAD);
   VulkanGuiFrameTransaction incompleteTransaction;
-  ASSERT_EQ(frame->EndFrame(incompleteTransaction), VulkanGuiFrameStatus::SUCCESS);
-  ASSERT_EQ(targetPool->MarkGuiPending(incompleteTransaction), VulkanGuiTargetPoolStatus::ACQUIRED);
-  state->command.counter = UINT64_MAX;
-  ASSERT_EQ(frame->Poll(incompleteTransaction), VulkanGuiOffscreenPollStatus::COMPLETE);
-  std::optional<VulkanGuiCompletedTargetLease> incompleteLease;
-  EXPECT_EQ(targetPool->CompleteGuiFrame(*frame, incompleteTransaction, false, incompleteLease),
-            VulkanGuiTargetPoolStatus::CONTENT_INCOMPLETE);
-  EXPECT_FALSE(incompleteLease.has_value());
+  ASSERT_EQ(frame->EndFrame(incompleteTransaction), VulkanGuiFrameStatus::NO_WORK);
+  ASSERT_EQ(targetPool->CancelGuiFrame(*frame, true), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
 
   ASSERT_EQ(targetPool->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
@@ -996,6 +1031,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, IncompletePoolFrameInvalidatesRetainedContent
   ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(state->command.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
   VulkanGuiFrameTransaction completeTransaction;
+  ASSERT_EQ(frame->RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(frame->EndFrame(completeTransaction), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(targetPool->MarkGuiPending(completeTransaction), VulkanGuiTargetPoolStatus::ACQUIRED);
   state->command.counter = UINT64_MAX;
@@ -1027,15 +1063,18 @@ TEST_F(VulkanGuiOffscreenDrawTest, IncompleteFrameCoalescesReconstructionRequest
   EXPECT_TRUE(renderSystem.ConsumeGuiReconstructionRequest());
   EXPECT_FALSE(renderSystem.ConsumeGuiReconstructionRequest());
 
+  renderSystem.SetGuiAdmissionDeferred(true);
   ASSERT_TRUE(renderSystem.BeginRender());
+  ASSERT_EQ(renderSystem.BeginGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
   GUITextureDrawItem unavailable;
   unavailable.quads.resize(1);
   CGUITextureVulkan::SubmitDrawItem(unavailable);
   EXPECT_FALSE(consumer->MaterializationComplete());
+  ASSERT_EQ(renderSystem.EndGuiFrame(), VulkanGuiFrameStatus::NO_WORK);
   ASSERT_TRUE(renderSystem.EndRender());
   EXPECT_TRUE(renderSystem.ConsumeGuiReconstructionRequest());
   EXPECT_FALSE(renderSystem.ConsumeGuiReconstructionRequest());
-  EXPECT_EQ(consumer->State(), VulkanGuiFrameExecutorState::FRAME_PENDING);
+  EXPECT_EQ(consumer->State(), VulkanGuiFrameExecutorState::READY);
   renderSystem.DetachGuiFrameBridge();
 }
 

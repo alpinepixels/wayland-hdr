@@ -134,6 +134,8 @@ public:
   [[nodiscard]] VulkanGuiTargetPoolStatus AcquireForGui(VulkanGuiFrameExecutor& executor) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus MarkGuiPending(
       const VulkanGuiFrameTransaction&) noexcept;
+  [[nodiscard]] VulkanGuiTargetPoolStatus CancelGuiFrame(
+      VulkanGuiFrameExecutor& executor, bool invalidateContent = false) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus CompleteGuiFrame(
       VulkanGuiFrameExecutor& executor, const VulkanGuiFrameTransaction& transaction,
       bool materializationComplete,

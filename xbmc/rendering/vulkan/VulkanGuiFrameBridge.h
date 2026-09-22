@@ -26,6 +26,7 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem& item) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus CancelFrame() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> TakeCompletedLease() noexcept;
@@ -34,6 +35,7 @@ public:
   {
     return m_consumer && m_consumer->MaterializationComplete();
   }
+  void SetAbortEmptyFrame(bool enabled) noexcept;
 
 private:
   VulkanGuiConsumer* m_consumer{};

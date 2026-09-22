@@ -10,6 +10,12 @@ VulkanGuiFrameStatus VulkanGuiFrameBridge::BeginFrame() noexcept
   return m_pool ? m_consumer->BeginFrame(*m_pool) : m_consumer->BeginFrame();
 }
 
+void VulkanGuiFrameBridge::SetAbortEmptyFrame(bool enabled) noexcept
+{
+  if (m_consumer)
+    m_consumer->SetAbortEmptyFrame(enabled);
+}
+
 VulkanGuiConsumerStatus VulkanGuiFrameBridge::ConsumeDrawItem(
     const GUITextureDrawItem& item) noexcept
 {
@@ -21,6 +27,13 @@ VulkanGuiFrameStatus VulkanGuiFrameBridge::EndFrame() noexcept
   if (!m_consumer)
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   return m_pool ? m_consumer->EndFrame(*m_pool) : m_consumer->EndFrame();
+}
+
+VulkanGuiFrameStatus VulkanGuiFrameBridge::CancelFrame() noexcept
+{
+  if (!m_consumer)
+    return VulkanGuiFrameStatus::INVALID_EXECUTOR;
+  return m_pool ? m_consumer->CancelFrame(*m_pool) : m_consumer->CancelFrame();
 }
 
 VulkanGuiConsumerStatus VulkanGuiFrameBridge::Poll() noexcept

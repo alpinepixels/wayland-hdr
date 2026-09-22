@@ -120,7 +120,7 @@ VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame() noexcept
   if (m_frameEnded)
     return VulkanGuiFrameStatus::INVALID_STATE;
   const auto status = m_frame.EndFrame(m_transaction);
-  if (status == VulkanGuiFrameStatus::SUCCESS)
+  if (status == VulkanGuiFrameStatus::SUCCESS || status == VulkanGuiFrameStatus::NO_WORK)
     m_frameEnded = true;
   return status;
 }
@@ -128,11 +128,43 @@ VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame() noexcept
 VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame(VulkanGuiTargetPool& pool) noexcept
 {
   const auto status = EndFrame();
+  if (status == VulkanGuiFrameStatus::NO_WORK)
+  {
+    const auto poolStatus = pool.CancelGuiFrame(m_frame, !m_materializationComplete);
+    return poolStatus == VulkanGuiTargetPoolStatus::ACQUIRED
+               ? status
+               : VulkanGuiFrameStatus::INVALID_STATE;
+  }
   if (status != VulkanGuiFrameStatus::SUCCESS)
     return status;
   if (pool.MarkGuiPending(m_transaction) != VulkanGuiTargetPoolStatus::ACQUIRED)
     return VulkanGuiFrameStatus::INVALID_STATE;
   return status;
+}
+
+VulkanGuiFrameStatus VulkanGuiConsumer::CancelFrame() noexcept
+{
+  if (m_frameEnded)
+    return VulkanGuiFrameStatus::INVALID_STATE;
+  if (!m_frame.CancelFrame())
+    return VulkanGuiFrameStatus::INVALID_STATE;
+  m_transaction = {};
+  m_frameEnded = true;
+  return VulkanGuiFrameStatus::SUCCESS;
+}
+
+VulkanGuiFrameStatus VulkanGuiConsumer::CancelFrame(VulkanGuiTargetPool& pool) noexcept
+{
+  if (m_frameEnded)
+    return VulkanGuiFrameStatus::INVALID_STATE;
+  if (!m_frame.CancelFrame())
+    return VulkanGuiFrameStatus::INVALID_STATE;
+  const auto status = pool.CancelGuiFrame(m_frame);
+  if (status != VulkanGuiTargetPoolStatus::ACQUIRED)
+    return VulkanGuiFrameStatus::INVALID_STATE;
+  m_transaction = {};
+  m_frameEnded = true;
+  return VulkanGuiFrameStatus::SUCCESS;
 }
 
 VulkanGuiConsumerStatus VulkanGuiConsumer::Poll() noexcept

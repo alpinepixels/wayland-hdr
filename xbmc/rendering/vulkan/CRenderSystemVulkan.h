@@ -51,6 +51,10 @@ public:
   bool ResetRenderSystem(int width, int height) override;
   bool BeginRender() override;
   bool EndRender() override;
+  [[nodiscard]] VulkanGuiFrameStatus BeginGuiFrame() noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus EndGuiFrame() noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus CancelGuiFrame() noexcept;
+  void SetGuiAdmissionDeferred(bool deferred) noexcept { m_guiAdmissionDeferred = deferred; }
   void PresentRender(bool rendered, bool videoLayer) override;
   void InvalidateColorBuffer() override;
   bool ClearBuffers(KODI::UTILS::COLOR::Color color) override;
@@ -116,6 +120,7 @@ private:
   VulkanGuiFrameBridge* m_guiBridge{};
   std::optional<PreparedHostActivation> m_preparedHostActivation;
   std::atomic_bool m_guiReconstructionRequested{false};
+  bool m_guiAdmissionDeferred{};
   uint64_t m_nextHostActivationTicket{};
   VulkanGuiRenderState m_state;
   VulkanGuiRenderState m_savedState;

@@ -235,7 +235,8 @@ bool CRenderSystemVulkan::BeginRender()
     m_bundle->ProgressNativeFrameWork();
   if (!m_bRenderCreated || !m_bundle || m_state.frameOpen || !m_bundle->BeginFrame())
     return false;
-  if (m_guiBridge && m_guiBridge->BeginFrame() != VulkanGuiFrameStatus::SUCCESS)
+  if (!m_guiAdmissionDeferred && m_guiBridge &&
+      m_guiBridge->BeginFrame() != VulkanGuiFrameStatus::SUCCESS)
   {
     (void)m_bundle->EndFrame();
     return false;
@@ -248,21 +249,44 @@ bool CRenderSystemVulkan::BeginRender()
   return true;
 }
 
+VulkanGuiFrameStatus CRenderSystemVulkan::BeginGuiFrame() noexcept
+{
+  if (m_guiBridge)
+    m_guiBridge->SetAbortEmptyFrame(true);
+  return m_guiBridge ? m_guiBridge->BeginFrame() : VulkanGuiFrameStatus::INVALID_EXECUTOR;
+}
+
+VulkanGuiFrameStatus CRenderSystemVulkan::EndGuiFrame() noexcept
+{
+  if (!m_guiBridge)
+    return VulkanGuiFrameStatus::INVALID_EXECUTOR;
+  const auto status = m_guiBridge->EndFrame();
+  if (!m_guiBridge->MaterializationComplete())
+    m_guiReconstructionRequested.store(true, std::memory_order_release);
+  return status;
+}
+
+VulkanGuiFrameStatus CRenderSystemVulkan::CancelGuiFrame() noexcept
+{
+  return m_guiBridge ? m_guiBridge->CancelFrame() : VulkanGuiFrameStatus::INVALID_EXECUTOR;
+}
+
 bool CRenderSystemVulkan::EndRender()
 {
   if (!m_state.frameOpen || !m_bundle)
     return false;
-  if (m_guiBridge)
+  if (!m_guiAdmissionDeferred && m_guiBridge)
   {
     const auto status = m_guiBridge->EndFrame();
     if (!m_guiBridge->MaterializationComplete())
       m_guiReconstructionRequested.store(true, std::memory_order_release);
-    if (status != VulkanGuiFrameStatus::SUCCESS)
+    if (status != VulkanGuiFrameStatus::SUCCESS && status != VulkanGuiFrameStatus::NO_WORK)
       return false;
   }
   if (!m_bundle->EndFrame())
     return false;
   m_state.frameOpen = false;
+  m_guiAdmissionDeferred = false;
   return true;
 }
 

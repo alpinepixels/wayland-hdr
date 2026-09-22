@@ -107,6 +107,12 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
   transaction = {};
   if (m_state != VulkanGuiFrameExecutorState::RECORDING || !m_target)
     return VulkanGuiFrameStatus::INVALID_STATE;
+  if (m_abortEmptyFrame && m_geometry.empty())
+  {
+    if (!CancelFrame())
+      return VulkanGuiFrameStatus::COMMAND_END_FAILED;
+    return VulkanGuiFrameStatus::NO_WORK;
+  }
   if (!m_api.endRendering)
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   m_api.endRendering(m_recording.commandBuffer);
@@ -131,6 +137,34 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
   transaction = m_pending;
   m_state = VulkanGuiFrameExecutorState::FRAME_PENDING;
   return VulkanGuiFrameStatus::SUCCESS;
+}
+
+bool VulkanGuiFrameExecutor::CancelFrame() noexcept
+{
+  if (m_state == VulkanGuiFrameExecutorState::READY)
+    return true;
+  if (m_state != VulkanGuiFrameExecutorState::RECORDING || !m_recording.IsValid() ||
+      !m_commandPool ||
+      m_commandPool->Abort(m_recording, m_identity) != VulkanCommandAbortStatus::SUCCESS)
+    return false;
+
+  m_recording = {};
+  m_initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  m_leases.clear();
+  m_geometry.clear();
+  m_pending = {};
+  m_contentValid = false;
+  m_state = VulkanGuiFrameExecutorState::READY;
+  return true;
+}
+
+std::unique_ptr<VulkanOffscreenTarget> VulkanGuiFrameExecutor::TakeReadyTarget() noexcept
+{
+  if (m_state != VulkanGuiFrameExecutorState::READY || !m_target)
+    return nullptr;
+  auto target = std::move(m_target);
+  m_state = VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE;
+  return target;
 }
 
 VulkanGuiOffscreenPollStatus VulkanGuiFrameExecutor::Poll(

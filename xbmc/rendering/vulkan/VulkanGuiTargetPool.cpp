@@ -242,6 +242,34 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::MarkGuiPending(
   return VulkanGuiTargetPoolStatus::INVALID_LEASE;
 }
 
+VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CancelGuiFrame(
+    VulkanGuiFrameExecutor& executor, bool invalidateContent) noexcept
+{
+  for (auto& slot : m_slots)
+  {
+    if (slot.state != VulkanGuiTargetSlotState::GUI_OWNED)
+      continue;
+    if (!executor.CancelFrame())
+    {
+      Contain(slot);
+      return VulkanGuiTargetPoolStatus::CONTAINED;
+    }
+    auto target = executor.TakeReadyTarget();
+    if (!target)
+    {
+      Contain(slot);
+      return VulkanGuiTargetPoolStatus::CONTAINED;
+    }
+    slot.target = std::move(target);
+    slot.guiToken = {};
+    if (invalidateContent)
+      slot.contentValid = false;
+    slot.state = VulkanGuiTargetSlotState::FREE;
+    return VulkanGuiTargetPoolStatus::ACQUIRED;
+  }
+  return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+}
+
 VulkanGuiTargetPoolStatus VulkanGuiTargetPool::ReleaseUnconsumed(
     VulkanGuiCompletedTargetLease& lease) noexcept
 {

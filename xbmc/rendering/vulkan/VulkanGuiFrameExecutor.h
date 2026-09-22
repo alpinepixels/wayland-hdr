@@ -31,6 +31,7 @@ enum class VulkanGuiFrameStatus
   SUBMISSION_FAILED,
   DRAW_FAILED,
   LAYOUT_TRANSITION_FAILED,
+  NO_WORK,
 };
 
 struct VulkanGuiFrameTransaction
@@ -69,6 +70,10 @@ public:
   [[nodiscard]] uint64_t FrameGeneration() const noexcept { return m_frameGeneration; }
   [[nodiscard]] VulkanGuiFrameStatus RecordDraw(const VulkanGuiDrawRequest&, VulkanGuiTextureBindingLease) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiFrameTransaction&) noexcept;
+  [[nodiscard]] bool CancelFrame() noexcept;
+  [[nodiscard]] std::unique_ptr<VulkanOffscreenTarget> TakeReadyTarget() noexcept;
+  [[nodiscard]] bool HasRecordedDraws() const noexcept { return !m_geometry.empty(); }
+  void SetAbortEmptyFrame(bool enabled) noexcept { m_abortEmptyFrame = enabled; }
   [[nodiscard]] VulkanGuiOffscreenPollStatus Poll(const VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] bool InstallTarget(std::unique_ptr<VulkanOffscreenTarget>&,
@@ -91,6 +96,7 @@ private:
   bool m_loadExisting{};
   uint64_t m_frameGeneration{};
   VulkanGuiFrameExecutorState m_state{VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE};
+  bool m_abortEmptyFrame{};
   VulkanCommandRecording m_recording;
   VkImageLayout m_initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   std::vector<VulkanGuiTextureBindingLease> m_leases;

@@ -39,6 +39,9 @@ public:
   bool InitWindowSystem() override;
   bool InitRenderSystem() override;
   bool BeginRender() override;
+  GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
+  void EndGuiComposite() override;
+  void ObserveGuiRenderExecution(bool executed) override;
   void PresentRender(bool rendered, bool videoLayer) override;
   bool DestroyRenderSystem() override;
   bool DestroyWindowSystem() override;
@@ -130,6 +133,8 @@ private:
   std::thread::id m_runtimeOwnerThread;
   bool m_loggedRuntimeStateProgression{};
   CSizeInt m_contextSize;
+  bool m_guiCompositeAdmitted{};
+  bool m_guiRenderExecuted{};
   uint64_t m_guiTargetGeneration{1};
   uint64_t m_guiPoolGeneration{1};
   uint64_t m_compositionPoolGeneration{1};

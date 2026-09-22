@@ -168,7 +168,53 @@ bool CWinSystemWaylandVulkan::BeginRender()
 {
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
     return false;
-  return m_runtimeController->BeginRender();
+  CRenderSystemVulkan::SetGuiAdmissionDeferred(true);
+  if (m_runtimeController->BeginRender())
+    return true;
+  CRenderSystemVulkan::SetGuiAdmissionDeferred(false);
+  return false;
+}
+
+GuiCompositeRenderDisposition CWinSystemWaylandVulkan::BeginGuiComposite(bool guiWillRender)
+{
+  m_guiCompositeAdmitted = false;
+  m_guiRenderExecuted = false;
+  if (!guiWillRender)
+    return GuiCompositeRenderDisposition::DIRECT;
+
+  const auto status = CRenderSystemVulkan::BeginGuiFrame();
+  if (status == KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::SUCCESS)
+  {
+    m_guiCompositeAdmitted = true;
+    return GuiCompositeRenderDisposition::COMPOSITED;
+  }
+  if (status == KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::TARGET_NOT_READY)
+    return GuiCompositeRenderDisposition::BLOCKED;
+
+  CLog::Log(LOGERROR, "WAYLAND-VULKAN GUI frame admission failed: status={}",
+            static_cast<int>(status));
+  return GuiCompositeRenderDisposition::BLOCKED;
+}
+
+void CWinSystemWaylandVulkan::ObserveGuiRenderExecution(bool executed)
+{
+  m_guiRenderExecuted = executed;
+}
+
+void CWinSystemWaylandVulkan::EndGuiComposite()
+{
+  if (!m_guiCompositeAdmitted)
+    return;
+  const auto status = m_guiRenderExecuted ? CRenderSystemVulkan::EndGuiFrame()
+                                          : CRenderSystemVulkan::CancelGuiFrame();
+  if (status != KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::SUCCESS &&
+      status != KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::NO_WORK)
+  {
+    CLog::Log(LOGERROR, "WAYLAND-VULKAN GUI frame finalization failed: status={}",
+              static_cast<int>(status));
+  }
+  m_guiCompositeAdmitted = false;
+  m_guiRenderExecuted = false;
 }
 
 void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
