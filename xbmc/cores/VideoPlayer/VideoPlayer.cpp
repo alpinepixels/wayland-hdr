@@ -3904,9 +3904,9 @@ void CVideoPlayer::HandleMessages()
         SetSubtitle(GetSubtitle());
       }
 
-      // SetEnableStream only if not visible, when visible OpenStream already implied that stream is enabled
-      if (!isVisible)
-        SetEnableStream(m_CurrentSubtitle, false);
+      // Keep the selected demux subtitle stream in sync with subtitle visibility.
+      if (m_CurrentSubtitle.id >= 0)
+        SetEnableStream(m_CurrentSubtitle, isVisible);
 
       SetSubtitleVisibleInternal(isVisible);
 
