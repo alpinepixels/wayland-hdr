@@ -32,6 +32,51 @@ namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
 {
+const char* ImportAdmissionName(LibplaceboFrameImportAdmission status) noexcept
+{
+  using enum LibplaceboFrameImportAdmission;
+  switch (status)
+  {
+    case ACCEPTED: return "ACCEPTED";
+    case INVALID_REQUEST: return "INVALID_REQUEST";
+    case UNSUPPORTED_SOURCE: return "UNSUPPORTED_SOURCE";
+    case UNSUPPORTED_CONTEXT: return "UNSUPPORTED_CONTEXT";
+    case STALE_CONTEXT: return "STALE_CONTEXT";
+  }
+  return "UNKNOWN";
+}
+
+const char* OperationStatusName(LibplaceboOperationStatus status) noexcept
+{
+  using enum LibplaceboOperationStatus;
+  switch (status)
+  {
+    case SUCCESS: return "SUCCESS";
+    case RETRY_LATER: return "RETRY_LATER";
+    case UNSUPPORTED: return "UNSUPPORTED";
+    case INVALID_REQUEST: return "INVALID_REQUEST";
+    case STALE_CONTEXT: return "STALE_CONTEXT";
+    case STALE_RESOURCE: return "STALE_RESOURCE";
+    case STALE_TARGET: return "STALE_TARGET";
+    case STALE_LAYOUT: return "STALE_LAYOUT";
+    case STALE_SURFACE: return "STALE_SURFACE";
+    case PRESENTATION_REVOKED: return "PRESENTATION_REVOKED";
+    case BACKEND_OR_DEVICE_LOST: return "BACKEND_OR_DEVICE_LOST";
+    case BACKEND_ERROR: return "BACKEND_ERROR";
+    case UNSUPPORTED_SOURCE_RESOURCE: return "UNSUPPORTED_SOURCE_RESOURCE";
+    case MALFORMED_EXTERNAL_DESCRIPTOR: return "MALFORMED_EXTERNAL_DESCRIPTOR";
+    case UNSUPPORTED_EXTERNAL_FOURCC: return "UNSUPPORTED_EXTERNAL_FOURCC";
+    case UNSUPPORTED_EXTERNAL_MODIFIER: return "UNSUPPORTED_EXTERNAL_MODIFIER";
+    case UNSUPPORTED_EXTERNAL_TOPOLOGY: return "UNSUPPORTED_EXTERNAL_TOPOLOGY";
+    case INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN: return "INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN";
+    case EXTERNAL_IMPORT_UNAVAILABLE: return "EXTERNAL_IMPORT_UNAVAILABLE";
+    case EXTERNAL_EXPORT_FAILED: return "EXTERNAL_EXPORT_FAILED";
+    case EXTERNAL_SYNC_FAILED: return "EXTERNAL_SYNC_FAILED";
+    case EXTERNAL_TEXTURE_IMPORT_FAILED: return "EXTERNAL_TEXTURE_IMPORT_FAILED";
+  }
+  return "UNKNOWN";
+}
+
 class CScopedVideoBufferReference
 {
 public:
@@ -210,6 +255,13 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
     const int sourceStrides[YuvImage::MAX_PLANES],
     std::unique_ptr<IImportedSourceLifetime> sourceLifetime = {})
 {
+  const auto logImport = [](const char* stage, const char* reason,
+                            LibplaceboOperationStatus status, int plane) {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_IMPORT substage={} status={}({}) "
+               "reason={} plane={}",
+               stage, OperationStatusName(status), static_cast<int>(status), reason, plane);
+  };
   const auto logEnhancementFailure = [&](const char* predicate, int plane) {
     if (resource.role != PresentationResourceRole::ENHANCEMENT_LAYER)
       return;
@@ -232,6 +284,8 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
   if (descriptor == nullptr || planeCount <= 0 || planeCount > YuvImage::MAX_PLANES)
   {
     logEnhancementFailure("PIXEL_FORMAT_OR_PLANE_COUNT", -1);
+    logImport("PLANE_LAYOUT", "PIXEL_FORMAT_OR_PLANE_COUNT",
+              LibplaceboOperationStatus::UNSUPPORTED, -1);
     return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
   }
 
@@ -242,6 +296,8 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
        layout.pixelStructure.sampleDepth != layout.sampleDepth))
   {
     logEnhancementFailure("SOURCE_PIXEL_STRUCTURE", -1);
+    logImport("PLANE_LAYOUT", "SOURCE_PIXEL_STRUCTURE",
+              LibplaceboOperationStatus::INVALID_REQUEST, -1);
     return {LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
   }
 
@@ -255,6 +311,8 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
         bitEncoding.bit_shift != layout.packing.bitShift)))
   {
     logEnhancementFailure("LIBPLACEBO_PIXEL_FORMAT_MAPPING", -1);
+    logImport("PLANE_LAYOUT", "LIBPLACEBO_PIXEL_FORMAT_MAPPING",
+              LibplaceboOperationStatus::UNSUPPORTED, -1);
     return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
   }
 
@@ -284,6 +342,8 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
             static_cast<long long>(width) * data[index].pixel_stride)
     {
       logEnhancementFailure("PLANE_DATA_OR_STRIDE", index);
+      logImport("PLANE_LAYOUT", "PLANE_DATA_OR_STRIDE",
+                LibplaceboOperationStatus::INVALID_REQUEST, index);
       return {LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
     }
     data[index].width = width;
@@ -310,6 +370,8 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
     if (format == nullptr)
     {
       logEnhancementFailure("PLANE_FORMAT_UNAVAILABLE", index);
+      logImport("PLANE_LAYOUT", "PLANE_FORMAT_UNAVAILABLE",
+                LibplaceboOperationStatus::UNSUPPORTED, index);
       return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
     }
     if (uploadDiagnostics)
@@ -342,6 +404,8 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
     if (!planeLayout.IsStructurallyValid())
     {
       logEnhancementFailure("IMPORTED_PLANE_LAYOUT", index);
+      logImport("PLANE_LAYOUT", "IMPORTED_PLANE_LAYOUT",
+                LibplaceboOperationStatus::UNSUPPORTED, index);
       return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
     }
 
@@ -350,6 +414,8 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
             layout.pixelStructure.planes[index].componentCount)
     {
       logEnhancementFailure("SOURCE_IMPORT_COMPONENT_TOPOLOGY", index);
+      logImport("PLANE_LAYOUT", "SOURCE_IMPORT_COMPONENT_TOPOLOGY",
+                LibplaceboOperationStatus::UNSUPPORTED, index);
       return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
     }
 
@@ -373,6 +439,7 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
     {
       importer.RecordUploadOutcome(suppliedTexture, imported.texture);
       logEnhancementFailure("PLANE_UPLOAD", index);
+      logImport("PLANE_UPLOAD", "PLANE_UPLOAD", LibplaceboOperationStatus::BACKEND_ERROR, index);
       candidate.planes.push_back(std::move(imported));
       DestroyCandidate(api, backend.gpu, candidate);
       return {LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
@@ -385,6 +452,8 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
     if (imported.texture == nullptr || imported.plane.texture != imported.texture)
     {
       logEnhancementFailure("UPLOADED_TEXTURE_IDENTITY", index);
+      logImport("UPLOADED_TEXTURE_IDENTITY", "UPLOADED_TEXTURE_IDENTITY",
+                LibplaceboOperationStatus::BACKEND_ERROR, index);
       candidate.planes.push_back(std::move(imported));
       DestroyCandidate(api, backend.gpu, candidate);
       return {LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
@@ -396,6 +465,8 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
                     expected.componentMapping.begin()))
     {
       logEnhancementFailure("UPLOADED_COMPONENT_MAPPING", index);
+      logImport("UPLOADED_COMPONENT_MAPPING", "UPLOADED_COMPONENT_MAPPING",
+                LibplaceboOperationStatus::BACKEND_ERROR, index);
       candidate.planes.push_back(std::move(imported));
       DestroyCandidate(api, backend.gpu, candidate);
       return {LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
@@ -403,6 +474,7 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
     candidate.planes.push_back(std::move(imported));
   }
 
+  logImport("SUCCESS", "SUCCESS", LibplaceboOperationStatus::SUCCESS, -1);
   return {LibplaceboOperationStatus::SUCCESS, std::move(candidate)};
 }
 } // namespace
@@ -608,19 +680,53 @@ void CSoftwareFrameImporter::RetainOrDestroyTexture(
 LibplaceboFrameImportAdmission CSoftwareFrameImporter::CanImport(
     const LibplaceboFrameImportRequest& request) const
 {
+  const auto logAdmission = [&](LibplaceboFrameImportAdmission admission, const char* reason) {
+    const auto* picture = request.picture;
+    const auto* layout = picture ? &picture->sourceColorState.layout : nullptr;
+    const auto layoutKind = layout ? static_cast<int>(layout->kind) : -1;
+    const auto pixelFormat = layout ? static_cast<int>(layout->pixelFormat) : -1;
+    const auto planeCount = layout ? static_cast<int>(layout->planeCount) : 0;
+    const auto sampleDepth = layout ? static_cast<int>(layout->sampleDepth) : 0;
+    const auto storageDepth = layout ? static_cast<int>(layout->storageDepth) : 0;
+    const auto bitShift = layout ? static_cast<int>(layout->packing.bitShift) : 0;
+    const bool pixelStructureSpecified = layout && layout->pixelStructure.IsSpecified();
+    const bool pixelStructureValid = layout && layout->pixelStructure.IsStructurallyValid();
+    const bool executionContextMatch = request.expectedExecutionContext.IsValid() &&
+                                       request.backend.executionContext.IsValid() &&
+                                       request.expectedExecutionContext ==
+                                           request.backend.executionContext;
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_CAN_IMPORT admission={}({}) reason={} "
+               "layoutKind={} pixelFormat={} planeCount={} sampleDepth={} storageDepth={} "
+               "bitShift={} pixelStructureSpecified={} pixelStructureValid={} "
+               "videoBufferPresent={} readinessPresent={} readinessKind={} readinessValid={} "
+               "executionContextMatch={}",
+               ImportAdmissionName(admission), static_cast<int>(admission), reason, layoutKind,
+               pixelFormat, planeCount, sampleDepth, storageDepth, bitShift,
+               pixelStructureSpecified, pixelStructureValid, picture && picture->videoBuffer != nullptr,
+               request.readiness.has_value(),
+               request.readiness ? static_cast<int>(request.readiness->kind) : -1,
+               request.readiness && request.readiness->IsStructurallyValid(), executionContextMatch);
+    return admission;
+  };
+
   if (!request.expectedExecutionContext.IsValid() || !request.backend.IsReady())
-    return LibplaceboFrameImportAdmission::INVALID_REQUEST;
+    return logAdmission(LibplaceboFrameImportAdmission::INVALID_REQUEST,
+                        "REQUEST_OR_BACKEND_INVALID");
   if (request.expectedExecutionContext != request.backend.executionContext)
-    return LibplaceboFrameImportAdmission::STALE_CONTEXT;
+    return logAdmission(LibplaceboFrameImportAdmission::STALE_CONTEXT, "CONTEXT_MISMATCH");
   if (request.picture == nullptr || !request.resource.IsStructurallyValid())
-    return LibplaceboFrameImportAdmission::INVALID_REQUEST;
+    return logAdmission(LibplaceboFrameImportAdmission::INVALID_REQUEST,
+                        "PICTURE_OR_RESOURCE_INVALID");
   if (ValidateProducerReadiness(request.readiness ? &*request.readiness : nullptr,
                                 request.resource, request.backend.executionContext.physicalDevice,
                                 request.expectedExecutionContext) !=
       ProducerReadinessValidation::READY)
-    return LibplaceboFrameImportAdmission::STALE_CONTEXT;
+    return logAdmission(LibplaceboFrameImportAdmission::STALE_CONTEXT,
+                        "READINESS_NOT_READY");
   if (request.picture->videoBuffer == nullptr || !IsSoftwarePicture(*request.picture))
-    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+    return logAdmission(LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE,
+                        "VIDEO_BUFFER_OR_SOFTWARE_PICTURE_UNSUPPORTED");
 
   const auto& layout = request.picture->sourceColorState.layout;
   const auto capability = DescribeSoftwareFormatCapability(layout.pixelFormat);
@@ -630,22 +736,25 @@ LibplaceboFrameImportAdmission CSoftwareFrameImporter::CanImport(
       capability->storageDepth != layout.storageDepth ||
       capability->bitShift != layout.packing.bitShift)
   {
-    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+    return logAdmission(LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE,
+                        "SOFTWARE_FORMAT_CAPABILITY_MISMATCH");
   }
 
   const int planes = av_pix_fmt_count_planes(layout.pixelFormat);
   if (planes <= 0 || planes > YuvImage::MAX_PLANES || layout.planeCount != planes)
-    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+    return logAdmission(LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE,
+                        "PLANE_COUNT_UNSUPPORTED");
 
   if (layout.pixelStructure.IsSpecified() &&
       (!layout.pixelStructure.IsStructurallyValid() ||
        layout.pixelStructure.planeCount != layout.planeCount ||
        layout.pixelStructure.sampleDepth != layout.sampleDepth))
   {
-    return LibplaceboFrameImportAdmission::INVALID_REQUEST;
+    return logAdmission(LibplaceboFrameImportAdmission::INVALID_REQUEST,
+                        "PIXEL_STRUCTURE_INVALID");
   }
 
-  return LibplaceboFrameImportAdmission::ACCEPTED;
+  return logAdmission(LibplaceboFrameImportAdmission::ACCEPTED, "ACCEPTED");
 }
 
 LibplaceboFrameImportResult CSoftwareFrameImporter::Import(
@@ -653,7 +762,14 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::Import(
 {
   const auto admission = CanImport(request);
   if (admission != LibplaceboFrameImportAdmission::ACCEPTED)
+  {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_IMPORT substage=IMPORT_PRECONDITION "
+               "status={}({}) reason=CAN_IMPORT_REJECTED",
+               OperationStatusName(ToImportStatus(admission)),
+               static_cast<int>(ToImportStatus(admission)));
     return {ToImportStatus(admission), std::nullopt};
+  }
 
   CVideoBuffer& buffer = *request.picture->videoBuffer;
   CScopedVideoBufferReference bufferReference(buffer);

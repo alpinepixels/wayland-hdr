@@ -1459,6 +1459,16 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
     if (publication ==
         KODI::VIDEO::PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED)
     {
+      const auto targetSnapshot = GetPresentationTargetAuthority().Snapshot();
+      CLog::LogF(LOGDEBUG,
+                 "VULKAN-FRAME-DISPATCH GUI_SUCCESSOR_DEFERRED active={} preparing={} retiring={} "
+                 "retiringUseAdmission={}",
+                 targetSnapshot.active ? targetSnapshot.active->generation.value : 0,
+                 targetSnapshot.preparing ? targetSnapshot.preparing->generation.value : 0,
+                 targetSnapshot.retiring ? targetSnapshot.retiring->generation.value : 0,
+                 targetSnapshot.retiring
+                     ? static_cast<int>(targetSnapshot.retiring->useAdmission)
+                     : -1);
       CLog::Log(LOGINFO,
                 "GUI presentation target successor deferred while the retiring target is in use");
     }

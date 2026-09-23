@@ -912,7 +912,18 @@ void CApplication::Render()
   }
 
   auto* renderSystem = CServiceBroker::GetRenderSystem();
-  if (!renderSystem->BeginRender())
+  CLog::LogF(LOGDEBUG,
+             "VULKAN-FRAME-DISPATCH APP_RENDER_ENTER activeWindow={} renderGUI={} "
+             "playingVideo={} renderingVideo={} videoLayer={} skipGui={}",
+             CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
+             CServiceBroker::GetAppComponents()
+                 .GetComponent<CApplicationPowerHandling>()
+                 ->GetRenderGUI(),
+             appPlayer->IsPlayingVideo(), appPlayer->IsRenderingVideo(),
+             appPlayer->IsRenderingVideoLayer(), m_skipGuiRender);
+  const bool beginRender = renderSystem->BeginRender();
+  CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}", beginRender);
+  if (!beginRender)
     return;
 
   const bool guiEnabled = appPower->GetRenderGUI();
@@ -928,6 +939,11 @@ void CApplication::Render()
   const bool guiWillRender = guiEnabled && (forceGuiReconstruction || !m_skipGuiRender);
   const auto guiCompositeDisposition =
       CServiceBroker::GetWinSystem()->BeginGuiComposite(guiWillRender);
+  CLog::LogF(LOGDEBUG,
+             "VULKAN-FRAME-DISPATCH APP_RENDER_GUI_DECISION enabled={} force={} willRender={} "
+             "disposition={}",
+             guiEnabled, forceGuiReconstruction, guiWillRender,
+             static_cast<int>(guiCompositeDisposition));
   const bool compositing = guiCompositeDisposition == GuiCompositeRenderDisposition::COMPOSITED;
   // A modern output contract may be authoritative before its exact GUI
   // resource is ACTIVE. Direct default-framebuffer rendering would apply
@@ -969,6 +985,12 @@ void CApplication::Render()
     CServiceBroker::GetWinSystem()->EndGuiComposite();
 }
   // render video layer
+  CLog::LogF(LOGDEBUG,
+             "VULKAN-FRAME-DISPATCH APP_RENDER_VIDEO_DISPATCH activeWindow={} "
+             "renderingVideo={} videoLayer={} guiExecuted={}",
+             CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
+             appPlayer->IsRenderingVideo(), appPlayer->IsRenderingVideoLayer(),
+             guiRenderExecuted);
   CServiceBroker::GetGUI()->GetWindowManager().RenderEx();
 
   // RenderEx() is outside CGUIWindowManager::Render(), so its writes are not
@@ -999,7 +1021,9 @@ void CApplication::Render()
       captureService->FrameComplete();
   }
 
-  renderSystem->EndRender();
+  const bool endRender = renderSystem->EndRender();
+  CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
+             endRender, hasRendered);
   if (renderSystem->ConsumeGuiReconstructionRequest())
     CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
 

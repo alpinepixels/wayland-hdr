@@ -1404,7 +1404,10 @@ void CGUIWindowManager::RenderPassDual() const
 
 void CGUIWindowManager::RenderEx() const
 {
-  CGUIWindow* pWindow = GetWindow(GetActiveWindow());
+  const int activeWindow = GetActiveWindow();
+  CGUIWindow* pWindow = GetWindow(activeWindow);
+  CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH WINDOW_RENDEREX activeWindow={} windowPresent={}",
+             activeWindow, pWindow != nullptr);
   if (pWindow)
     pWindow->RenderEx();
 

@@ -12,6 +12,8 @@
 #include <limits>
 #include <utility>
 
+#include "utils/log.h"
+
 namespace KODI::RENDERING::VULKAN
 {
 
@@ -233,13 +235,24 @@ bool CRenderSystemVulkan::BeginRender()
 {
   if (m_bRenderCreated && m_bundle)
     m_bundle->ProgressNativeFrameWork();
-  if (!m_bRenderCreated || !m_bundle || m_state.frameOpen || !m_bundle->BeginFrame())
+  const bool baseReady = m_bRenderCreated && m_bundle && !m_state.frameOpen;
+  const bool bundleFrame = baseReady && m_bundle->BeginFrame();
+  CLog::LogF(LOGDEBUG,
+             "VULKAN-FRAME-DISPATCH VULKAN_BEGIN_RENDER created={} bundle={} frameOpen={} "
+             "bundleBegin={}",
+             m_bRenderCreated, m_bundle != nullptr, m_state.frameOpen, bundleFrame);
+  if (!bundleFrame)
     return false;
-  if (!m_guiAdmissionDeferred && m_guiBridge &&
-      m_guiBridge->BeginFrame() != VulkanGuiFrameStatus::SUCCESS)
+  if (!m_guiAdmissionDeferred && m_guiBridge)
   {
-    (void)m_bundle->EndFrame();
-    return false;
+    const auto guiStatus = m_guiBridge->BeginFrame();
+    CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH VULKAN_GUI_BEGIN status={}",
+               static_cast<int>(guiStatus));
+    if (guiStatus != VulkanGuiFrameStatus::SUCCESS)
+    {
+      (void)m_bundle->EndFrame();
+      return false;
+    }
   }
   ++m_state.frameGeneration;
   m_state.runtimeGeneration = m_bundle->Generation();

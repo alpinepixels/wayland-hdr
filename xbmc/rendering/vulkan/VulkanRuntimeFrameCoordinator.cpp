@@ -1,5 +1,7 @@
 #include "VulkanRuntimeFrameCoordinator.h"
 
+#include "utils/log.h"
+
 namespace KODI::RENDERING::VULKAN
 {
 namespace
@@ -32,6 +34,11 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
     const VulkanRuntimeFrameInput& input) noexcept
 {
   const auto compositionMode = input.compositionMode;
+  CLog::Log(LOGDEBUG,
+            "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_START mode={} videoGraph={} outputGraph={} "
+            "guiState={}",
+            static_cast<int>(compositionMode), m_video != nullptr, m_output != nullptr,
+            m_gui ? static_cast<int>(m_gui->Frame().State()) : -1);
   if (!m_gui || !m_composition ||
       (compositionMode == VulkanCompositionMode::VIDEO_GUI && !m_video) ||
       (compositionMode == VulkanCompositionMode::VIDEO_GUI &&
@@ -57,11 +64,17 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
   if (compositionMode == VulkanCompositionMode::VIDEO_GUI &&
        (!current || !current->IsCurrentFor(context, input.source, current->targetGeneration,
                                           current->imageGeneration)))
+  {
+    CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_VIDEO status=unavailable");
     return VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
+  }
 
   auto guiLease = m_gui->Frame().TakeCompletedLease();
   if (!guiLease)
+  {
+    CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_GUI status=unavailable");
     return VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;
+  }
   if (!guiLease->IsValid())
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
   const auto guiView = guiLease->View();
@@ -91,6 +104,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
       VulkanCompositionWorkingMode::SDR_LINEAR_BT709, input.guiColor, input.guiReferenceWhiteIsSdr,
       input.guiPremultipliedAlpha, guiSignalEnvelope, compositionMode};
   const auto compositionResult = m_composition->Executor().Execute(std::move(compositionInput));
+  CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH COMPOSITION_EXECUTE status={}",
+            static_cast<int>(compositionResult));
   m_state = compositionResult == VulkanCompositionFrameStatus::SUCCESS
                 ? VulkanRuntimeFrameCoordinatorStatus::PENDING
                 : VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
