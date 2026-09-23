@@ -1,6 +1,166 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "VulkanLibplaceboProducerBundle.h"
 
+#include "utils/log.h"
+
+
+namespace
+{
+using namespace KODI::VIDEO;
+using namespace KODI::VIDEO::LIBPLACEBO;
+
+const char* OperationStatusName(LibplaceboOperationStatus status) noexcept
+{
+  using enum LibplaceboOperationStatus;
+  switch (status)
+  {
+    case SUCCESS: return "SUCCESS";
+    case RETRY_LATER: return "RETRY_LATER";
+    case UNSUPPORTED: return "UNSUPPORTED";
+    case INVALID_REQUEST: return "INVALID_REQUEST";
+    case STALE_CONTEXT: return "STALE_CONTEXT";
+    case STALE_RESOURCE: return "STALE_RESOURCE";
+    case STALE_TARGET: return "STALE_TARGET";
+    case STALE_LAYOUT: return "STALE_LAYOUT";
+    case STALE_SURFACE: return "STALE_SURFACE";
+    case PRESENTATION_REVOKED: return "PRESENTATION_REVOKED";
+    case BACKEND_OR_DEVICE_LOST: return "BACKEND_OR_DEVICE_LOST";
+    case BACKEND_ERROR: return "BACKEND_ERROR";
+    case UNSUPPORTED_SOURCE_RESOURCE: return "UNSUPPORTED_SOURCE_RESOURCE";
+    case MALFORMED_EXTERNAL_DESCRIPTOR: return "MALFORMED_EXTERNAL_DESCRIPTOR";
+    case UNSUPPORTED_EXTERNAL_FOURCC: return "UNSUPPORTED_EXTERNAL_FOURCC";
+    case UNSUPPORTED_EXTERNAL_MODIFIER: return "UNSUPPORTED_EXTERNAL_MODIFIER";
+    case UNSUPPORTED_EXTERNAL_TOPOLOGY: return "UNSUPPORTED_EXTERNAL_TOPOLOGY";
+    case INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN: return "INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN";
+    case EXTERNAL_IMPORT_UNAVAILABLE: return "EXTERNAL_IMPORT_UNAVAILABLE";
+    case EXTERNAL_EXPORT_FAILED: return "EXTERNAL_EXPORT_FAILED";
+    case EXTERNAL_SYNC_FAILED: return "EXTERNAL_SYNC_FAILED";
+    case EXTERNAL_TEXTURE_IMPORT_FAILED: return "EXTERNAL_TEXTURE_IMPORT_FAILED";
+  }
+  return "UNKNOWN";
+}
+
+const char* ImportAdmissionName(LibplaceboFrameImportAdmission status) noexcept
+{
+  using enum LibplaceboFrameImportAdmission;
+  switch (status)
+  {
+    case ACCEPTED: return "ACCEPTED";
+    case INVALID_REQUEST: return "INVALID_REQUEST";
+    case UNSUPPORTED_SOURCE: return "UNSUPPORTED_SOURCE";
+    case UNSUPPORTED_CONTEXT: return "UNSUPPORTED_CONTEXT";
+    case STALE_CONTEXT: return "STALE_CONTEXT";
+  }
+  return "UNKNOWN";
+}
+
+const char* ImporterKindName(LibplaceboFrameImporterKind kind) noexcept
+{
+  using enum LibplaceboFrameImporterKind;
+  switch (kind)
+  {
+    case UNKNOWN: return "UNKNOWN";
+    case SOFTWARE: return "SOFTWARE";
+    case VAAPI: return "VAAPI";
+    case EXTERNAL_IMAGE: return "EXTERNAL_IMAGE";
+  }
+  return "UNKNOWN";
+}
+
+const char* AcquireStatusName(RendererSlotAcquireStatus status) noexcept
+{
+  using enum RendererSlotAcquireStatus;
+  switch (status)
+  {
+    case ACCEPTED: return "ACCEPTED";
+    case INVALID_PRESENTATION: return "INVALID_PRESENTATION";
+    case INVALID_RESOURCE_SET: return "INVALID_RESOURCE_SET";
+    case INVALID_CONTEXT: return "INVALID_CONTEXT";
+    case UNSUPPORTED_RESOURCE_SET: return "UNSUPPORTED_RESOURCE_SET";
+    case NO_FREE_SLOT: return "NO_FREE_SLOT";
+    case GENERATION_EXHAUSTED: return "GENERATION_EXHAUSTED";
+  }
+  return "UNKNOWN";
+}
+
+const char* StageStatusName(RendererSlotStageStatus status) noexcept
+{
+  using enum RendererSlotStageStatus;
+  switch (status)
+  {
+    case ACCEPTED: return "ACCEPTED";
+    case STALE_SLOT: return "STALE_SLOT";
+    case STALE_CONTEXT: return "STALE_CONTEXT";
+    case STALE_RESOURCE: return "STALE_RESOURCE";
+    case INVALID_STATE: return "INVALID_STATE";
+  }
+  return "UNKNOWN";
+}
+
+const char* ImportStatusName(RendererSlotImportStatus status) noexcept
+{
+  using enum RendererSlotImportStatus;
+  switch (status)
+  {
+    case ACCEPTED: return "ACCEPTED";
+    case STALE_SLOT: return "STALE_SLOT";
+    case STALE_CONTEXT: return "STALE_CONTEXT";
+    case STALE_RESOURCE: return "STALE_RESOURCE";
+    case INVALID_STATE: return "INVALID_STATE";
+    case INVALID_IMPORTED_RESOURCE: return "INVALID_IMPORTED_RESOURCE";
+    case BACKEND_ERROR: return "BACKEND_ERROR";
+  }
+  return "UNKNOWN";
+}
+
+const char* TargetReservationStatusName(IsolatedTargetReservationStatus status) noexcept
+{
+  using enum IsolatedTargetReservationStatus;
+  switch (status)
+  {
+    case ACCEPTED: return "ACCEPTED";
+    case CAPACITY_EXHAUSTED: return "CAPACITY_EXHAUSTED";
+    case ALLOCATION_FAILED: return "ALLOCATION_FAILED";
+    case INVALID_REQUEST: return "INVALID_REQUEST";
+  }
+  return "UNKNOWN";
+}
+
+const char* FieldSelectionName(RendererFieldSelection field) noexcept
+{
+  using enum RendererFieldSelection;
+  switch (field)
+  {
+    case FULL: return "FULL";
+    case TOP: return "TOP";
+    case BOTTOM: return "BOTTOM";
+  }
+  return "UNKNOWN";
+}
+
+const char* FieldPassName(RendererFieldPass pass) noexcept
+{
+  using enum RendererFieldPass;
+  switch (pass)
+  {
+    case FRAME: return "FRAME";
+    case FIELD0: return "FIELD0";
+    case FIELD1: return "FIELD1";
+  }
+  return "UNKNOWN";
+}
+
+const char* ScanModeName(SourceScanMode scan) noexcept
+{
+  using enum SourceScanMode;
+  switch (scan)
+  {
+    case PROGRESSIVE: return "PROGRESSIVE";
+    case INTERLACED: return "INTERLACED";
+  }
+  return "UNKNOWN";
+}
+} // namespace
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -115,30 +275,93 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
 {
   const auto invalid = [](LibplaceboOperationStatus status)
   { return LibplaceboRenderResult{{}, status, std::nullopt}; };
-  if (!m_backend || !m_targetRealizer || !m_targetPool || !m_completionProvider || !m_slots ||
-      !m_executor || m_core || m_execution || m_work || m_targetReservation ||
-      !picture.identity.IsPresentationAdmissible() || !execution.IsGenerationQualified() ||
-      execution.Identity() == nullptr || execution.Handle() == nullptr ||
-      picture.identity.epoch != execution.Identity()->epoch ||
-      picture.identity.sequence != execution.Identity()->sequence ||
-      picture.identity.timelineGeneration != execution.Identity()->timelineGeneration ||
-      execution.RendererExecutionGeneration() != m_backend->ExecutionContext().contextGeneration ||
-      !field.IsValid() || width == 0 || height == 0)
+  const char* guardFailure = nullptr;
+  if (!m_backend)
+    guardFailure = "BACKEND_MISSING";
+  else if (!m_targetRealizer)
+    guardFailure = "TARGET_REALIZER_MISSING";
+  else if (!m_targetPool)
+    guardFailure = "TARGET_POOL_MISSING";
+  else if (!m_completionProvider)
+    guardFailure = "COMPLETION_PROVIDER_MISSING";
+  else if (!m_slots)
+    guardFailure = "SLOTS_MISSING";
+  else if (!m_executor)
+    guardFailure = "EXECUTOR_MISSING";
+  else if (m_core)
+    guardFailure = "CORE_ALREADY_ACTIVE";
+  else if (m_execution)
+    guardFailure = "EXECUTION_ALREADY_ACTIVE";
+  else if (m_work)
+    guardFailure = "WORK_ALREADY_ACTIVE";
+  else if (m_targetReservation)
+    guardFailure = "TARGET_RESERVATION_ALREADY_ACTIVE";
+  else if (!picture.identity.IsPresentationAdmissible())
+    guardFailure = "PICTURE_IDENTITY_INVALID";
+  else if (!execution.IsGenerationQualified())
+    guardFailure = "EXECUTION_NOT_GENERATION_QUALIFIED";
+  else if (execution.Identity() == nullptr)
+    guardFailure = "EXECUTION_IDENTITY_MISSING";
+  else if (execution.Handle() == nullptr)
+    guardFailure = "EXECUTION_HANDLE_MISSING";
+  else if (picture.identity.epoch != execution.Identity()->epoch ||
+           picture.identity.sequence != execution.Identity()->sequence ||
+           picture.identity.timelineGeneration != execution.Identity()->timelineGeneration)
+    guardFailure = "IDENTITY_MISMATCH";
+  else if (!field.IsValid())
+    guardFailure = "FIELD_REALIZATION_INVALID";
+  else if (width == 0)
+    guardFailure = "WIDTH_ZERO";
+  else if (height == 0)
+    guardFailure = "HEIGHT_ZERO";
+
+  if (guardFailure != nullptr)
+  {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=INITIAL_GUARD status=INVALID_REQUEST "
+               "predicate={} executionGeneration={} backendContextGeneration={} field={} pass={} "
+               "scanMode={} width={} height={}",
+               guardFailure, execution.RendererExecutionGeneration(),
+               m_backend ? m_backend->ExecutionContext().contextGeneration : 0,
+               FieldSelectionName(field.field), FieldPassName(field.pass), ScanModeName(color.scanMode),
+               width, height);
     return invalid(LibplaceboOperationStatus::INVALID_REQUEST);
+  }
 
   const auto snapshot = m_backend->Snapshot();
   const auto resources = PresentationResourceSet::SinglePrimary(picture.identity, *execution.Handle());
-  if (!resources.IsSinglePrimary() || importer.Kind() != ResolveLibplaceboPrimaryFrameRoute(
-                                        picture.sourceColorState.layout.kind).value_or(
-                                        LibplaceboFrameImporterKind::UNKNOWN))
+  const auto expectedImporterKind = ResolveLibplaceboPrimaryFrameRoute(
+                                        picture.sourceColorState.layout.kind)
+                                      .value_or(LibplaceboFrameImporterKind::UNKNOWN);
+  if (!resources.IsSinglePrimary() || importer.Kind() != expectedImporterKind)
+  {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=ROUTE_CHECK status=UNSUPPORTED_SOURCE_RESOURCE "
+               "sourceLayout={} importerKind={} importerKindNumeric={} expectedKind={} "
+               "expectedKindNumeric={} singlePrimary={}",
+               static_cast<int>(picture.sourceColorState.layout.kind), ImporterKindName(importer.Kind()),
+               static_cast<int>(importer.Kind()), ImporterKindName(expectedImporterKind),
+               static_cast<int>(expectedImporterKind), resources.IsSinglePrimary());
     return invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+  }
 
   const auto staged = m_slots->ReserveCurrentExecution(resources, snapshot.executionContext);
   if (!staged.IsAccepted())
-    return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
-  if (m_slots->StageSubmission(staged.handle, resources.primary, snapshot.executionContext, picture,
-                               execution) != RendererSlotStageStatus::ACCEPTED)
   {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=SLOT_RESERVATION status=STALE_RESOURCE "
+               "reservationStatus={}({})",
+               AcquireStatusName(staged.status), static_cast<int>(staged.status));
+    return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
+  }
+  const auto stageStatus = m_slots->StageSubmission(
+      staged.handle, resources.primary, snapshot.executionContext, picture, execution);
+  if (stageStatus != RendererSlotStageStatus::ACCEPTED)
+  {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=STAGE_SUBMISSION status=STALE_RESOURCE "
+               "stageStatus={}({})",
+               StageStatusName(stageStatus), static_cast<int>(stageStatus));
     static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
     return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
   }
@@ -148,40 +371,66 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   if (importer.Kind() == LibplaceboFrameImporterKind::SOFTWARE)
     importRequest.readiness = ProducerReadinessEvidence::ContextOrdered(
         resources.primary, snapshot.executionContext);
-  if (importer.CanImport(importRequest) != LibplaceboFrameImportAdmission::ACCEPTED)
+  const auto admission = importer.CanImport(importRequest);
+  CLog::LogF(LOGINFO,
+             "VULKAN-VIDEO-SUBMIT stage=IMPORT_ADMISSION admission={}({}) importerKind={}({})",
+             ImportAdmissionName(admission), static_cast<int>(admission),
+             ImporterKindName(importer.Kind()), static_cast<int>(importer.Kind()));
+  if (admission != LibplaceboFrameImportAdmission::ACCEPTED)
   {
     static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
     return invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
   }
   auto imported = importer.Import(importRequest);
+  CLog::LogF(LOGINFO,
+             "VULKAN-VIDEO-SUBMIT stage=IMPORT_RESULT status={}({}) importedPresent={}",
+             OperationStatusName(imported.status), static_cast<int>(imported.status),
+             imported.imported.has_value());
   if (imported.status != LibplaceboOperationStatus::SUCCESS || !imported.imported)
   {
     static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
     return invalid(imported.status);
   }
-  if (m_slots->AttachImportedResource(staged.handle, resources.primary, snapshot.executionContext,
-                                      *imported.imported, importer, snapshot) !=
-      RendererSlotImportStatus::ACCEPTED)
+  const auto attachStatus = m_slots->AttachImportedResource(
+      staged.handle, resources.primary, snapshot.executionContext, *imported.imported, importer,
+      snapshot);
+  if (attachStatus != RendererSlotImportStatus::ACCEPTED)
   {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=ATTACH_IMPORTED_RESOURCE status={}({})",
+               ImportStatusName(attachStatus), static_cast<int>(attachStatus));
     static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
     return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
   }
 
+  // Reclaim displaced stable targets only after observing the exact
+  // publication/read authority. This is nonblocking and leaves any target
+  // with outstanding producer or presentation use owned by the pool.
+  ReclaimTargets();
   auto targetReservation = m_targetPool->Reserve(
       staged.handle, picture.identity, field,
       [&]()
       { return m_targetRealizer->Create(snapshot, {snapshot.executionContext, width, height}).target; });
   if (!targetReservation.IsAccepted())
   {
-    static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+    const bool rolledBack = RollbackImportedResource(
+        staged.handle, resources.primary, snapshot, importer);
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-TARGET TARGET_RESERVATION_ABORT_ROLLBACK status={}({}) rollback={}",
+               TargetReservationStatusName(targetReservation.status),
+               static_cast<int>(targetReservation.status), rolledBack);
     return invalid(LibplaceboOperationStatus::STALE_TARGET);
   }
   auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(*targetReservation.target);
   auto* authority = m_completionProvider->Authority();
   if (!physical || !authority)
   {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=TARGET_PHYSICAL physicalPresent={} authorityPresent={}",
+               physical != nullptr, authority != nullptr);
     m_targetPool->Cancel(targetReservation);
-    static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+    static_cast<void>(RollbackImportedResource(
+        staged.handle, resources.primary, snapshot, importer));
     return invalid(LibplaceboOperationStatus::STALE_TARGET);
   }
   m_execution = std::make_unique<CVulkanLibplaceboRenderExecution>(
@@ -190,24 +439,35 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       targetReservation.target->Descriptor().identity.targetGeneration, m_request.executionApi);
   if (!m_execution->Initialize())
   {
+    CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=EXECUTION_INITIALIZE success=false");
     m_execution.reset();
     m_targetPool->Cancel(targetReservation);
-    static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+    static_cast<void>(RollbackImportedResource(
+        staged.handle, resources.primary, snapshot, importer));
     return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
+  CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=EXECUTION_INITIALIZE success=true");
   m_core = std::make_unique<CLibplaceboRenderCore>(m_request.rendererApi, m_execution->Api());
   if (!m_core->Initialize(snapshot))
   {
+    CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=CORE_INITIALIZE success=false");
     m_core.reset();
     m_execution.reset();
     m_targetPool->Cancel(targetReservation);
-    static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+    static_cast<void>(RollbackImportedResource(
+        staged.handle, resources.primary, snapshot, importer));
     return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
+  CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=CORE_INITIALIZE success=true");
 
   const auto render = m_executor->ExecutePrimary(
       *m_backend, *m_core, *m_completionProvider, *m_slots, *targetReservation.target, staged.handle,
       picture.identity, resources.primary, execution, field);
+  CLog::LogF(LOGINFO,
+             "VULKAN-VIDEO-SUBMIT stage=EXECUTE_PRIMARY status={}({}) workValid={} "
+             "completionPresent={}",
+             OperationStatusName(render.status), static_cast<int>(render.status), render.work.IsValid(),
+             render.completion.has_value());
   m_slots->ClearStagedSubmission(staged.handle, snapshot.executionContext);
   if (!render.work.IsValid())
   {
@@ -217,7 +477,11 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     return render;
   }
   if (!m_targetPool->Commit(targetReservation, render.work))
+  {
+    CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=TARGET_COMMIT success=false");
     return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
+  }
+  CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=TARGET_COMMIT success=true");
   m_targetReservation = targetReservation;
   m_work = render.work;
   m_source = picture.identity;
@@ -235,6 +499,137 @@ LibplaceboRenderTargetResource* VulkanLibplaceboProducerBundle::Target() const n
   return m_work && m_targetPool ? m_targetPool->Find(*m_work) : nullptr;
 }
 
+void VulkanLibplaceboProducerBundle::ReclaimTargets() noexcept
+{
+  if (!m_backend || !m_targetPool)
+    return;
+  const auto backend = m_backend->Snapshot();
+  if (!backend.IsReady())
+    return;
+
+  // Read completion belongs to the immutable publication authority. Poll it
+  // before reclaim so a completed composition read can release its exact
+  // target-use record without making the producer infer completion.
+  static_cast<void>(m_publication.PollReadCompletions());
+  m_targetPool->Reclaim(backend.executionContext);
+}
+
+bool VulkanLibplaceboProducerBundle::RollbackImportedResource(
+    const RendererSlotHandle& slot,
+    const PresentationResourceLease& resource,
+    const LibplaceboBackendSnapshot& backend,
+    ILibplaceboFrameImporter& importer) noexcept
+{
+  const auto retired = m_slots->Retire(slot, backend.executionContext);
+  if (retired != RendererSlotTransitionStatus::ACCEPTED &&
+      retired != RendererSlotTransitionStatus::ALREADY_RETIRING)
+    return false;
+
+  const auto released = m_slots->RetireImportedResource(slot, resource, backend, importer);
+  return released == RendererSlotTransitionStatus::ACCEPTED ||
+         released == RendererSlotTransitionStatus::ALREADY_TERMINAL;
+}
+
+RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRendererFrame(
+    const RenderFrameHandle& handle, RendererRetirementReason reason)
+{
+  if (handle.index < 0 || !handle.HasGeneration())
+    return RendererRetirementNotificationStatus::INVALID_HANDLE;
+  if (!m_backend || !m_slots)
+    return RendererRetirementNotificationStatus::CONTEXT_UNAVAILABLE;
+
+  const auto backend = m_backend->Snapshot();
+  if (!backend.IsReady())
+    return RendererRetirementNotificationStatus::CONTEXT_UNAVAILABLE;
+
+  const auto slot = m_slots->FindSlotForPresentation(handle, backend.executionContext);
+  if (!slot)
+    return RendererRetirementNotificationStatus::STALE_HANDLE;
+
+  const auto status = m_slots->Retire(*slot, backend.executionContext);
+  if (status == RendererSlotTransitionStatus::ACCEPTED)
+    return RendererRetirementNotificationStatus::ACCEPTED;
+  if (status == RendererSlotTransitionStatus::ALREADY_RETIRING)
+    return RendererRetirementNotificationStatus::ALREADY_RETIRING;
+
+  CLog::LogF(LOGWARNING,
+             "VULKAN-VIDEO renderer retirement rejected handle={} reason={} status={}",
+             handle.ToString(), static_cast<int>(reason), static_cast<int>(status));
+  return RendererRetirementNotificationStatus::BACKEND_ERROR;
+}
+
+RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
+    const RenderFrameHandle& handle,
+    ILibplaceboFrameImporter& softwareImporter,
+    ILibplaceboFrameImporter& vaapiImporter)
+{
+  if (!m_backend || !m_slots)
+    return RendererReleaseStatus::BACKEND_ERROR;
+
+  const auto backend = m_backend->Snapshot();
+  if (!backend.IsReady())
+    return RendererReleaseStatus::SYNC_ERROR;
+  const auto slot = m_slots->FindSlotForPresentation(handle, backend.executionContext);
+  if (!slot)
+    return RendererReleaseStatus::STALE_HANDLE;
+  const auto snapshot = m_slots->Snapshot(*slot);
+  if (!snapshot || snapshot->resourceStates.empty())
+    return RendererReleaseStatus::BACKEND_ERROR;
+
+  bool pending{false};
+  for (const auto& resource : snapshot->resourceStates)
+  {
+    if (resource.state == RendererResourceLifecycleState::TERMINAL)
+      continue;
+
+    if (resource.state == RendererResourceLifecycleState::NOT_IMPORTED ||
+        !resource.importerKind)
+    {
+      const auto terminalized =
+          m_slots->TerminalizeResource(*slot, resource.lease, backend.executionContext);
+      if (terminalized == RendererSlotTransitionStatus::ACCEPTED ||
+          terminalized == RendererSlotTransitionStatus::ALREADY_TERMINAL)
+        continue;
+      if (terminalized == RendererSlotTransitionStatus::PENDING_COMPLETION ||
+          terminalized == RendererSlotTransitionStatus::PENDING_RESOURCE_BORROW)
+      {
+        pending = true;
+        continue;
+      }
+      return RendererReleaseStatus::SYNC_ERROR;
+    }
+
+    ILibplaceboFrameImporter* importer{};
+    switch (*resource.importerKind)
+    {
+      case LibplaceboFrameImporterKind::SOFTWARE:
+        importer = &softwareImporter;
+        break;
+      case LibplaceboFrameImporterKind::VAAPI:
+        importer = &vaapiImporter;
+        break;
+      case LibplaceboFrameImporterKind::UNKNOWN:
+      case LibplaceboFrameImporterKind::EXTERNAL_IMAGE:
+        return RendererReleaseStatus::SYNC_ERROR;
+    }
+
+    const auto retired =
+        m_slots->RetireImportedResource(*slot, resource.lease, backend, *importer);
+    if (retired == RendererSlotTransitionStatus::ACCEPTED ||
+        retired == RendererSlotTransitionStatus::ALREADY_TERMINAL)
+      continue;
+    if (retired == RendererSlotTransitionStatus::PENDING_COMPLETION ||
+        retired == RendererSlotTransitionStatus::PENDING_RESOURCE_BORROW)
+    {
+      pending = true;
+      continue;
+    }
+    return RendererReleaseStatus::SYNC_ERROR;
+  }
+
+  return pending ? RendererReleaseStatus::PENDING : RendererReleaseStatus::RELEASED;
+}
+
 RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
     const VideoPictureIdentity& currentSource,
     const GuiCompositionColorDomain& color,
@@ -245,7 +640,10 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
     return {RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
 
   bool published = false;
-  const auto observer = [this, &currentSource, &color, referenceWhiteIsSdr, alphaOpaque, &published](
+  VulkanCompletedVideoTargetPublicationStatus publicationStatus{
+      VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE};
+  const auto observer = [this, &currentSource, &color, referenceWhiteIsSdr, alphaOpaque, &published,
+                        &publicationStatus](
                             const RendererCompletionReservation& reservation,
                             LibplaceboRenderTargetResource& target,
                             const TargetRenderUseRecord& use,
@@ -280,8 +678,10 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
                                                              target.Descriptor().identity.targetGeneration),
                                                    m_signalEnvelopePolicy};
     static_cast<void>(completion);
-    published = m_publication.Publish(*m_targetPool, target, candidate, currentSource) ==
-                VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
+    publicationStatus = m_publication.Publish(*m_targetPool, target, candidate, currentSource);
+    published = publicationStatus == VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
+    CLog::LogF(LOGINFO, "VULKAN-VIDEO-COMPLETION PUBLICATION_RESULT status={} published={}",
+               static_cast<int>(publicationStatus), published);
   };
   const auto result = m_executor->MaintainCompletions(
       *m_backend, *m_completionProvider, *m_slots,
@@ -299,6 +699,16 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
     m_signalEnvelope = {};
     m_core.reset();
     m_execution.reset();
+    ReclaimTargets();
+  }
+  else if (result.status == RendererCompletionReconcileStatus::SUCCESS && !published)
+  {
+    // Completion was observed, but the immutable publication contract did not
+    // accept the candidate. Do not report SUCCESS: the caller must retain the
+    // accepted transaction rather than admitting a second one as if ownership
+    // had transferred.
+    return {RendererCompletionReconcileStatus::INVALID_RESULT, result.completed, result.pending,
+            result.contained};
   }
   return result;
 }

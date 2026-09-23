@@ -9,6 +9,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboCompletionProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboRenderExecution.h"
+#include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
@@ -95,6 +96,7 @@ public:
   {
     return m_publication;
   }
+  [[nodiscard]] bool HasActiveTransaction() const noexcept { return m_work.has_value(); }
   [[nodiscard]] const KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain& ExecutionDomain() const
       noexcept
   {
@@ -104,6 +106,21 @@ public:
       noexcept
   {
     return KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  }
+
+  // RenderManager reserves presentation slot zero. The remaining slots are
+  // backed by the same bounded target/renderer-slot capacity used here.
+  [[nodiscard]] uint32_t PresentationBufferCapacity() const noexcept
+  {
+    return m_request.targetPoolCapacity;
+  }
+
+  // CLibplaceboRenderExecutor validates interlaced TOP/BOTTOM FIELD0/FIELD1
+  // realizations and CLibplaceboRenderParamsBuilder supplies Bob deinterlacing
+  // parameters. This is separate from source-storage importer availability.
+  [[nodiscard]] bool SupportsFieldAwareExecution() const noexcept
+  {
+    return m_executor != nullptr;
   }
 
   [[nodiscard]] bool PrepareTarget(
@@ -125,6 +142,17 @@ public:
 
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* Target() const noexcept;
 
+  // RenderManager's logical retirement and physical release are separate
+  // from producer transaction reconciliation. These adapters keep the exact
+  // renderer-slot lifetime under the same backend/importer authorities that
+  // created it.
+  [[nodiscard]] RendererRetirementNotificationStatus RetireRendererFrame(
+      const RenderFrameHandle& handle, RendererRetirementReason reason);
+  [[nodiscard]] RendererReleaseStatus ReleaseRendererFrame(
+      const RenderFrameHandle& handle,
+      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter& softwareImporter,
+      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter& vaapiImporter);
+
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult Reconcile(
       const ::VideoPictureIdentity& currentSource,
       const KODI::VIDEO::GuiCompositionColorDomain& color,
@@ -133,6 +161,13 @@ public:
 
 private:
   VulkanLibplaceboProducerBundle() = default;
+
+  void ReclaimTargets() noexcept;
+  [[nodiscard]] bool RollbackImportedResource(
+      const KODI::VIDEO::LIBPLACEBO::RendererSlotHandle& slot,
+      const KODI::VIDEO::LIBPLACEBO::PresentationResourceLease& resource,
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot& backend,
+      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter& importer) noexcept;
 
   std::unique_ptr<VulkanLibplaceboBackend> m_backend;
   std::unique_ptr<VulkanCompletionAuthority> m_ownedCompletion;
