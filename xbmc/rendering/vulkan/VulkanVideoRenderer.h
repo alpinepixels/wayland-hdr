@@ -3,6 +3,8 @@
 #include "VulkanRuntimeVideoGraph.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 
+#include <optional>
+
 namespace KODI::RENDERING::VULKAN
 {
 class VulkanVideoRenderer final : public CBaseRenderer
@@ -20,6 +22,7 @@ public:
   ~VulkanVideoRenderer() override = default;
 
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;
+  CRenderInfo GetRenderInfo() override;
   bool IsConfigured() override { return m_configured && m_graph != nullptr; }
   void AddVideoPicture(const VideoPicture&, int) override {}
   void AddVideoPicture(const VideoPicture&, const RenderFrameHandle&) override {}
@@ -27,6 +30,9 @@ public:
       const VideoPicture& picture,
       const RenderFrameHandle& handle,
       const KODI::VIDEO::QualifiedVideoExecution& execution) override;
+  RendererRetirementNotificationStatus RetireFrame(
+      const RenderFrameHandle& handle, RendererRetirementReason reason) override;
+  RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override;
   void UnInit() override;
   bool Flush(bool saveBuffers) override;
   void Update() override {}
@@ -37,16 +43,39 @@ public:
                     unsigned int flags,
                     unsigned int alpha) override;
   bool RenderCapture(int, CRenderCapture*) override { return false; }
-  bool ConfigChanged(const VideoPicture&) override { return true; }
+  KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
+  bool ConfigChanged(const VideoPicture& picture) override;
   bool SupportsMultiPassRendering() override { return false; }
   bool Supports(ESCALINGMETHOD) const override { return false; }
 
+  [[nodiscard]] static unsigned int RenderManagerBufferCountForProducerCapacity(
+      uint32_t producerCapacity) noexcept;
+
 private:
+  struct ConfigurationKey
+  {
+    uint32_t width{};
+    uint32_t height{};
+    KODI::VIDEO::VideoSourceLayoutKind layoutKind{
+        KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN};
+    uint32_t codedWidth{};
+    uint32_t codedHeight{};
+    AVPixelFormat pixelFormat{AV_PIX_FMT_NONE};
+    uint8_t planeCount{};
+    uint8_t storageDepth{};
+    KODI::VIDEO::VideoSourceScanType executionScan{
+        KODI::VIDEO::VideoSourceScanType::UNKNOWN};
+    KODI::VIDEO::VideoSourceFactOrigin executionScanOrigin{
+        KODI::VIDEO::VideoSourceFactOrigin::UNRESOLVED};
+
+    [[nodiscard]] static ConfigurationKey FromPicture(const VideoPicture& picture) noexcept;
+    [[nodiscard]] bool IsValid() const noexcept;
+    [[nodiscard]] bool operator==(const ConfigurationKey&) const noexcept = default;
+  };
+
   VulkanRuntimeVideoGraph* m_graph{};
   std::shared_ptr<std::atomic_bool> m_runtimeValid;
   bool m_configured{};
-  bool m_submissionPending{};
-  VideoPictureIdentity m_submissionIdentity;
-  RenderFrameHandle m_submissionHandle;
+  std::optional<ConfigurationKey> m_configurationKey;
 };
 } // namespace KODI::RENDERING::VULKAN

@@ -4,9 +4,65 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboDmaBufImporter.h"
+#include "utils/log.h"
 
 namespace
 {
+const char* LayoutKindName(KODI::VIDEO::VideoSourceLayoutKind kind) noexcept
+{
+  using enum KODI::VIDEO::VideoSourceLayoutKind;
+  switch (kind)
+  {
+    case UNKNOWN: return "UNKNOWN";
+    case SOFTWARE_PLANES: return "SOFTWARE_PLANES";
+    case HARDWARE_PLANES: return "HARDWARE_PLANES";
+    case PLATFORM_OPAQUE: return "PLATFORM_OPAQUE";
+  }
+  return "UNKNOWN";
+}
+
+const char* ImporterKindName(
+    KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind kind) noexcept
+{
+  using enum KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind;
+  switch (kind)
+  {
+    case UNKNOWN: return "UNKNOWN";
+    case SOFTWARE: return "SOFTWARE";
+    case VAAPI: return "VAAPI";
+    case EXTERNAL_IMAGE: return "EXTERNAL_IMAGE";
+  }
+  return "UNKNOWN";
+}
+
+KODI::VIDEO::GuiCompositionColorDomain ResolveCompositionColor(
+    const KODI::VIDEO::VideoColorRenderRequest& request) noexcept
+{
+  using namespace KODI::VIDEO;
+  switch (request.desiredOutput.encoding)
+  {
+    case OutputEncoding::SDR_BT709:
+      if (request.desiredOutput.mode == VideoOutputMode::SDR)
+        return {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+                GuiColorDomainQualification::QUALIFIED};
+      break;
+    case OutputEncoding::PQ_BT2020:
+      if (request.desiredOutput.mode == VideoOutputMode::HDR_PQ)
+        return {GuiColorModel::RGB, GuiColorPrimaries::BT2020, GuiColorTransfer::LINEAR,
+                GuiColorDomainQualification::QUALIFIED};
+      break;
+    case OutputEncoding::HLG_BT2020:
+      if (request.desiredOutput.mode == VideoOutputMode::HDR_HLG)
+        return {GuiColorModel::RGB, GuiColorPrimaries::BT2020, GuiColorTransfer::LINEAR,
+                GuiColorDomainQualification::QUALIFIED};
+      break;
+    case OutputEncoding::NATIVE_DOLBY_VISION:
+    case OutputEncoding::INVALID:
+      break;
+  }
+  return KODI::VIDEO::GuiCompositionColorDomain::Unknown();
+}
+
 class VulkanRuntimeVideoContextObserver final
   : public KODI::RENDERING::IGraphicsExecutionContextObserver
 {
@@ -55,18 +111,99 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
 {
   if (!m_acceptingNewWork.load(std::memory_order_acquire))
   {
+    CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=false "
+                         "status=RETRY_LATER");
+    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
+    result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
+    return result;
+  }
+  if (!m_producer || m_pendingSubmission || m_producer->HasActiveTransaction())
+  {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=true status=RETRY_LATER "
+               "reason=ACTIVE_TRANSACTION");
     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
     return result;
   }
   auto* importer = ImporterFor(picture.sourceColorState.layout.kind);
+  const bool softwareImporterPresent = m_softwareImporter != nullptr;
+  const bool hardwareImporterPresent = m_vaapiImporter != nullptr;
+  CLog::LogF(LOGINFO,
+             "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=true");
+  CLog::LogF(LOGINFO,
+             "VULKAN-VIDEO-SUBMIT stage=IMPORTER_ROUTE sourceLayout={} importerPresent={} "
+             "importerKind={} importerKindNumeric={} softwareImporterPresent={} "
+             "hardwareImporterPresent={}",
+             LayoutKindName(picture.sourceColorState.layout.kind), importer != nullptr,
+             importer ? ImporterKindName(importer->Kind()) : "UNKNOWN",
+             importer ? static_cast<int>(importer->Kind()) : -1, softwareImporterPresent,
+             hardwareImporterPresent);
   if (importer == nullptr)
   {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=IMPORTER_ROUTE status=UNSUPPORTED_SOURCE_RESOURCE "
+               "reason=no_importer");
     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
     return result;
   }
-  return m_producer->ExecuteProduction(picture, execution, field, color, *importer, width, height);
+  CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=ENTER_EXECUTE_PRODUCTION");
+  auto result = m_producer->ExecuteProduction(picture, execution, field, color, *importer, width,
+                                              height);
+  if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+  {
+    m_pendingSubmission = PendingSubmission{picture.identity, *execution.Handle(),
+                                            ResolveCompositionColor(color)};
+  }
+  return result;
+}
+
+KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
+{
+  if (!m_producer || !m_pendingSubmission)
+    return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
+
+  const auto pending = *m_pendingSubmission;
+  CLog::LogF(LOGINFO,
+             "VULKAN-VIDEO-COMPLETION RECONCILE_ENTER source={}:{}:{} handle={} "
+             "owner=runtime_graph",
+             pending.identity.epoch, pending.identity.sequence,
+             pending.identity.timelineGeneration, pending.handle.ToString());
+  const auto result = m_producer->Reconcile(pending.identity, pending.color);
+  CLog::LogF(LOGINFO,
+             "VULKAN-VIDEO-COMPLETION RECONCILE_RESULT status={} pending={} completed={} "
+             "contained={} owner=runtime_graph",
+             KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatusName(result.status),
+             result.pending, result.completed, result.contained);
+  if (result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS)
+  {
+    m_pendingSubmission.reset();
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-COMPLETION TRANSACTION_RELEASED source={}:{}:{} "
+               "owner=runtime_graph",
+               pending.identity.epoch, pending.identity.sequence,
+               pending.identity.timelineGeneration);
+  }
+  return result;
+}
+
+RendererRetirementNotificationStatus VulkanRuntimeVideoGraph::RetireFrame(
+    const RenderFrameHandle& handle, RendererRetirementReason reason)
+{
+  if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
+    return RendererRetirementNotificationStatus::CONTEXT_UNAVAILABLE;
+  return m_producer->RetireRendererFrame(handle, reason);
+}
+
+RendererReleaseStatus VulkanRuntimeVideoGraph::TryReleaseBuffer(const RenderFrameHandle& handle)
+{
+  if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
+    return RendererReleaseStatus::SYNC_ERROR;
+  if (!m_softwareImporter || !m_vaapiImporter)
+    return RendererReleaseStatus::BACKEND_ERROR;
+  return m_producer->ReleaseRendererFrame(handle, *m_softwareImporter, *m_vaapiImporter);
 }
 
 std::pair<VulkanRuntimeVideoGraphStatus, std::unique_ptr<VulkanRuntimeVideoGraph>>

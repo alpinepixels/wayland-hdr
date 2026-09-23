@@ -305,6 +305,8 @@ public:
       VulkanRuntimeBundle* predecessor) noexcept;
   [[nodiscard]] bool AttachVideoGraph(
       const VulkanLibplaceboProducerBundleRequest& request) noexcept;
+  //! Roll back a newly attached, not-yet-used video graph during admission.
+  [[nodiscard]] bool DetachVideoGraph() noexcept;
   [[nodiscard]] bool BeginFrame() noexcept;
   [[nodiscard]] bool EndFrame() noexcept;
   void ProgressNativeFrameWork() noexcept;

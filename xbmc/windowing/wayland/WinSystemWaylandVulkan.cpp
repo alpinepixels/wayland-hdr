@@ -183,6 +183,8 @@ GuiCompositeRenderDisposition CWinSystemWaylandVulkan::BeginGuiComposite(bool gu
     return GuiCompositeRenderDisposition::DIRECT;
 
   const auto status = CRenderSystemVulkan::BeginGuiFrame();
+  CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH WAYLAND_GUI_ADMISSION status={} guiWillRender={}",
+            static_cast<int>(status), guiWillRender);
   if (status == KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::SUCCESS)
   {
     m_guiCompositeAdmitted = true;
@@ -222,6 +224,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   if (!CheckRuntimeOwnerThread())
     return;
 
+  CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_RENDER rendered={} videoLayer={}",
+            rendered, videoLayer);
   PrepareFramePresentation();
 
   VulkanRuntimeBundle::VulkanNativePresentationDisposition disposition =
@@ -231,6 +235,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     if (auto* runtime = m_runtimeController->ActiveRuntime())
       disposition = runtime->PresentCompletedNativeFrame().presentation;
   }
+  CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_DISPOSITION status={}",
+            static_cast<int>(disposition));
 
   if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE)
   {
@@ -857,14 +863,48 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
   if (!CheckRuntimeOwnerThread())
     return false;
   auto* runtime = m_runtimeController ? m_runtimeController->ActiveRuntime() : nullptr;
-  if (!runtime || !runtime->AttachVideoGraph(request))
+  if (!runtime)
     return false;
+
+  // Repeated preparation is an idempotent publication of the already-valid
+  // active graph. The context is published only after the recipe is known to
+  // be persisted, so callers cannot observe an unpersisted graph.
+  if (runtime->RendererContext().vulkanVideoGraph)
+  {
+    if (!m_runtimeRecipe.videoRequest || !m_runtimeController ||
+        !m_runtimeController->SetRecipe(m_runtimeRecipe))
+      return false;
+    m_renderManager = &renderManager;
+    runtime->PublishRendererContext(renderManager);
+    return true;
+  }
+
+  const auto previousRecipe = m_runtimeRecipe;
+  if (!runtime->AttachVideoGraph(request))
+    return false;
+
   m_runtimeRecipe.videoRequest = request;
+  if (!m_runtimeController || !m_runtimeController->SetRecipe(m_runtimeRecipe))
+  {
+    m_runtimeRecipe = previousRecipe;
+    if (!runtime->DetachVideoGraph())
+      return false;
+    return false;
+  }
+
   m_renderManager = &renderManager;
   runtime->PublishRendererContext(renderManager);
-  if (m_runtimeController && !m_runtimeController->SetRecipe(m_runtimeRecipe))
-    return false;
   return true;
+}
+
+bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager)
+{
+  if (!CheckRuntimeOwnerThread())
+    return false;
+  auto* runtime = m_runtimeController ? m_runtimeController->ActiveRuntime() : nullptr;
+  if (!runtime || !runtime->IsActive())
+    return false;
+  return AdmitNativeVideo(VulkanLibplaceboProducerBundleRequest{}, renderManager);
 }
 
 void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(

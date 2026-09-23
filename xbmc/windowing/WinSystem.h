@@ -193,6 +193,13 @@ public:
     static_cast<void>(correlation);
     static_cast<void>(renderManager);
   }
+  //! Prepare the platform-native video renderer contract before renderer
+  //! creation. Implementations must publish no partial context on failure.
+  virtual bool PrepareVideoRenderer(CRenderManager& renderManager)
+  {
+    static_cast<void>(renderManager);
+    return true;
+  }
   virtual int GetBufferAge() { return 2; }
   //! \brief Bits per color channel of the presented output.
   virtual int GetOutputBitDepth() const { return 8; }

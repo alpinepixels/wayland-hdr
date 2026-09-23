@@ -4238,6 +4238,20 @@ bool CRenderManager::PreInit()
 
   std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
 
+  {
+    std::unique_lock lock(m_statelock);
+    if (m_terminalShutdownPending)
+      return false;
+    if (m_renderState != STATE_UNCONFIGURED)
+      return true;
+  }
+
+  // Platform-native video admission must happen on the renderer lifecycle
+  // owner before CreateRenderer(nullptr), but never while m_statelock is held.
+  if (auto* winSystem = CServiceBroker::GetWinSystem();
+      winSystem && !winSystem->PrepareVideoRenderer(*this))
+    return false;
+
   std::unique_lock lock(m_statelock);
   if (m_terminalShutdownPending)
     return false;
@@ -7016,13 +7030,20 @@ RESOLUTION CRenderManager::GetResolution()
 
 void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 {
+  CLog::LogF(LOGDEBUG,
+             "VULKAN-FRAME-DISPATCH RM_RENDER_ENTER gui={} show={} rendererPresent={} "
+             "rendererConfigured=deferred",
+             gui, m_showVideo.load(), m_pRenderer != nullptr);
   if (!ValidateRendererLifecycleThread())
   {
+    CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=LIFECYCLE_THREAD");
     CLog::LogF(LOGERROR, "renderer use rejected from a non-owner thread");
     return;
   }
 
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
+  CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_SNAPSHOT current={}",
+             snapshot.current.handle.ToString());
 
   if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
   {
@@ -7057,7 +7078,11 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   {
     std::unique_lock lock(m_statelock);
     if (m_renderState != STATE_CONFIGURED)
+    {
+      CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=NOT_CONFIGURED");
       return;
+    }
+    CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_CONFIGURED");
   }
 
   if (!gui)
@@ -7065,6 +7090,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     const bool isGuiLayer = m_pRenderer->IsGuiLayer();
     if (isGuiLayer)
     {
+      CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=GUI_LAYER_NON_GUI_CALL");
       return;
     }
   }
@@ -7168,6 +7194,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     std::unique_lock lock(m_presentlock);
 
     ++m_renderCount;
+    CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_DISPATCH handle={}",
+               snapshot.current.handle.ToString());
 
     if (m_current == snapshot.current.handle)
     {

@@ -84,6 +84,13 @@ CBaseRenderer* CreateContextRenderer(CVideoBuffer*,
   return new CFactoryRenderer(true);
 }
 
+CBaseRenderer* CreateNativeContextRenderer(
+    CVideoBuffer*, const VIDEOPLAYER::RendererCreationContext& context)
+{
+  g_seenContext = &context;
+  return new CFactoryRenderer(true);
+}
+
 class RenderFactorySelectionTest : public testing::Test
 {
 protected:
@@ -121,6 +128,31 @@ TEST(RendererFactoryContextTest, CarriesTheBorrowedDependencyWithoutChangingLega
       VIDEOPLAYER::CRendererFactory::CreateRenderer("context", nullptr, context)};
 
   ASSERT_NE(renderer, nullptr);
+  ASSERT_NE(g_seenContext, nullptr);
+  EXPECT_EQ(g_seenContext->vulkanVideoGraph, sentinel);
+  EXPECT_EQ(g_seenContext->vulkanVideoRuntimeValid, token);
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+}
+
+TEST(RendererFactoryContextTest, NativeContextWinsExplicitStandaloneSelection)
+{
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+  VIDEOPLAYER::CRendererFactory::RegisterRendererWithContext("vulkan-native",
+                                                            CreateNativeContextRenderer);
+
+  auto token = std::make_shared<std::atomic_bool>(true);
+  auto* sentinel = reinterpret_cast<KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph*>(
+      static_cast<uintptr_t>(2));
+  VIDEOPLAYER::RendererCreationContext context{sentinel, token};
+  const auto selection = VIDEOPLAYER::ResolveRendererFactorySelection(
+      RENDER_METHOD_STANDALONE_LIBPLACEBO, false);
+
+  std::string selectedRendererId;
+  std::unique_ptr<CBaseRenderer> renderer{VIDEOPLAYER::CRendererFactory::CreateRenderer(
+      selection, nullptr, context, &selectedRendererId)};
+
+  ASSERT_NE(renderer, nullptr);
+  EXPECT_EQ(selectedRendererId, "vulkan-native");
   ASSERT_NE(g_seenContext, nullptr);
   EXPECT_EQ(g_seenContext->vulkanVideoGraph, sentinel);
   EXPECT_EQ(g_seenContext->vulkanVideoRuntimeValid, token);

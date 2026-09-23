@@ -380,6 +380,16 @@ bool VulkanRuntimeBundle::AttachVideoGraph(
   return true;
 }
 
+bool VulkanRuntimeBundle::DetachVideoGraph() noexcept
+{
+  if (!m_native.video || !ObserveOutstandingOwnership().Empty())
+    return false;
+  m_frameCoordinator.reset();
+  m_native.video->Invalidate();
+  m_native.video.reset();
+  return true;
+}
+
 bool VulkanRuntimeBundle::BeginFrame() noexcept
 {
   return IsActive() && (!m_callbacks.begin || m_callbacks.begin(m_callbacks.context));
@@ -404,7 +414,9 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
       !m_native.gui || !m_frameCoordinator)
     return;
 
-  static_cast<void>(m_native.gui->Frame().Poll());
+  const auto guiPoll = m_native.gui->Frame().Poll();
+  CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH GUI_PROGRESS status={}",
+            static_cast<int>(guiPoll));
 
   VulkanRuntimeFrameInput input;
   input.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
@@ -417,6 +429,12 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
   input.outputTransformGeneration = m_outputTransformGeneration;
   input.realizationGeneration = m_realizationGeneration;
   input.compositionMode = VulkanCompositionMode::GUI_ONLY;
+
+  // Producer completion is a runtime-graph authority, not renderer-instance
+  // bookkeeping. Drive it before composition so a completed video target can
+  // become the exact input for the next composition transaction.
+  if (m_native.video)
+    static_cast<void>(m_native.video->ReconcilePendingSubmission());
 
   auto* presentation = m_native.presentation ? &m_native.presentation->Coordinator() : nullptr;
   if (presentation && presentation->IsPending())
@@ -436,10 +454,18 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
   // producer request; those gates are held at BeginFrame()/VulkanRuntimeVideoGraph.
   // Drain mode must therefore continue this progression after admission closes.
   if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::PENDING)
-    static_cast<void>(m_frameCoordinator->Reconcile());
+  {
+    const auto status = m_frameCoordinator->Reconcile();
+    CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_RECONCILE status={}",
+              static_cast<int>(status));
+  }
   else if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
            m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE)
-    static_cast<void>(m_frameCoordinator->ProgressAccepted(input));
+  {
+    const auto status = m_frameCoordinator->ProgressAccepted(input);
+    CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_PROGRESS status={}",
+              static_cast<int>(status));
+  }
 }
 
 VulkanRuntimeBundle::VulkanNativeFrameProgressResult

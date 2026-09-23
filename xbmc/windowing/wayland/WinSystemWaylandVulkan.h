@@ -38,6 +38,7 @@ public:
 
   bool InitWindowSystem() override;
   bool InitRenderSystem() override;
+  bool PrepareVideoRenderer(CRenderManager& renderManager) override;
   bool BeginRender() override;
   GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
   void EndGuiComposite() override;
