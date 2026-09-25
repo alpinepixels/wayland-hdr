@@ -504,6 +504,21 @@ TEST(TestVideoColorPolicy, SdrIsDirectAndNeverPromotedToHdr)
   EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::LIBPLACEBO_DEFAULTS);
   EXPECT_EQ(result.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(result.desiredOutput.renderTarget.mode,
+            VideoRenderTargetColorState::TargetMode::LEGACY_ENCODED_OUTPUT);
+}
+
+TEST(TestVideoColorPolicy, RendererTargetContractFlowsIntoDesiredOutput)
+{
+  auto renderer = Renderer();
+  renderer.renderTargetMode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+
+  const auto result =
+      Resolve(Source(VideoSourceClassification::SDR), renderer, SdrDisplay());
+
+  ASSERT_EQ(result.execution, ColorExecutionDisposition::DIRECT);
+  EXPECT_EQ(result.desiredOutput.renderTarget.mode, renderer.renderTargetMode);
 }
 
 TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)

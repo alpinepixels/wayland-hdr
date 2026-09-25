@@ -103,9 +103,13 @@ public:
       KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool& pool,
       KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource& target,
       const VulkanCompletedVideoTargetCandidate& candidate,
-      const VideoPictureIdentity& currentSource);
+      const VideoSourceLifetimeIdentity& currentLifetime);
 
   void Invalidate();
+  [[nodiscard]] bool RetireSource(const VideoPictureIdentity& source);
+
+  [[nodiscard]] const VulkanCompletedVideoTarget* FindExact(
+      const VideoPictureIdentity& source) const noexcept;
 
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquireStableRead(
       const GraphicsExecutionContextIdentity& context,
@@ -141,9 +145,15 @@ private:
     VulkanCompletionToken token;
   };
 
+  struct RetainedPublication
+  {
+    VulkanCompletedVideoTarget target;
+    KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity work;
+  };
+
   void AbandonRead(VulkanCompletedVideoTargetReadLease& lease) noexcept;
   KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool* m_pool{};
-  std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_retainedWork;
+  std::vector<RetainedPublication> m_retained;
   std::optional<VulkanCompletedVideoTarget> m_current;
   uint64_t m_nextReadGeneration{};
   std::vector<PendingRead> m_pendingReads;

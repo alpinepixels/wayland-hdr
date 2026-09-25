@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -63,10 +64,20 @@ struct VulkanSdrOutputReferenceResult
   }
 };
 
+struct VulkanSdrBt1886Parameters
+{
+  float normalizedBlack{};
+  float normalizedWhite{};
+  float a{};
+  float b{};
+};
+
 [[nodiscard]] VulkanOutputTransferResult EvaluateVulkanOutputTransferReference(
     const VulkanOutputTransformContract& contract, float component) noexcept;
 [[nodiscard]] VulkanOutputTransferResult EvaluateVulkanSdrBt1886InverseReference(
     const VulkanOutputTransformContract& contract, float component) noexcept;
+[[nodiscard]] std::optional<VulkanSdrBt1886Parameters> ResolveVulkanSdrBt1886Parameters(
+    const VulkanOutputTransformContract& contract) noexcept;
 [[nodiscard]] VulkanOutputRgbTransferResult EvaluateVulkanOutputRgbTransferReference(
     const VulkanOutputTransformContract& contract, const std::array<float, 3>& rgb) noexcept;
 [[nodiscard]] VulkanRgbOutputRangeResult EvaluateVulkanRgbOutputRangeReference(

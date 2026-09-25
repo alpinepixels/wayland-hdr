@@ -44,6 +44,28 @@ struct VideoPictureIdentity
   }
 };
 
+// Identifies the lifetime in which a decoded picture may be published.
+// Sequence belongs to an exact frame and intentionally is not part of this
+// value, so producer lead over the currently presented frame remains valid.
+struct VideoSourceLifetimeIdentity
+{
+  uint32_t epoch{0};
+  uint64_t timelineGeneration{0};
+
+  [[nodiscard]] constexpr bool IsValid() const noexcept
+  {
+    return epoch != 0 && timelineGeneration != 0;
+  }
+
+  [[nodiscard]] static constexpr VideoSourceLifetimeIdentity FromPicture(
+      const VideoPictureIdentity& picture) noexcept
+  {
+    return {picture.epoch, picture.timelineGeneration};
+  }
+
+  constexpr bool operator==(const VideoSourceLifetimeIdentity&) const = default;
+};
+
 inline bool AssignDecodedPictureIdentity(VideoPictureIdentity& identity,
                                          uint32_t currentEpoch,
                                          uint64_t& nextSequence)

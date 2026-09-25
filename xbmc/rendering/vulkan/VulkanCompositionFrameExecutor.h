@@ -91,10 +91,26 @@ public:
 
   [[nodiscard]] VulkanCompositionFrameStatus Execute(VulkanCompositionFrameInput input) noexcept;
   [[nodiscard]] VulkanCompositionFrameStatus Reconcile() noexcept;
+  [[nodiscard]] bool HasPendingCompletionToken() const noexcept
+  {
+    return m_state == VulkanCompositionFrameStatus::PENDING && m_token.IsValid();
+  }
+  [[nodiscard]] uint64_t PendingCompletionValue() const noexcept
+  {
+    return HasPendingCompletionToken() ? m_token.timelineValue : 0;
+  }
+  //! Rebinds the video publication when a video graph is admitted after a
+  //! GUI-only transaction has already been accepted.
+  [[nodiscard]] bool BindVideoPublication(
+      VulkanCompletedVideoTargetPublication& videoPublication) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedCompositionTarget> TakeCompleted() noexcept;
   [[nodiscard]] bool RearmForNextFrame() noexcept;
 
   [[nodiscard]] VulkanCompositionFrameStatus State() const noexcept { return m_state; }
+  [[nodiscard]] bool HasCompletedResult() const noexcept { return m_completed.has_value(); }
+  [[nodiscard]] bool HasVideoLease() const noexcept { return m_videoLease.has_value(); }
+  [[nodiscard]] bool HasGuiLease() const noexcept { return m_guiLease.has_value(); }
+  [[nodiscard]] bool HasOutputLease() const noexcept { return m_outputLease.has_value(); }
   [[nodiscard]] uint64_t GuiGeneration() const noexcept { return m_guiIdentity.slotGeneration; }
   [[nodiscard]] uint32_t CompositionRecordCount() const noexcept { return m_recordCount; }
   [[nodiscard]] uint32_t SubmissionCount() const noexcept { return m_submissionCount; }

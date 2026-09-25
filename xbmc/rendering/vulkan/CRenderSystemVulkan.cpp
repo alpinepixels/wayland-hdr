@@ -237,7 +237,7 @@ bool CRenderSystemVulkan::BeginRender()
     m_bundle->ProgressNativeFrameWork();
   const bool baseReady = m_bRenderCreated && m_bundle && !m_state.frameOpen;
   const bool bundleFrame = baseReady && m_bundle->BeginFrame();
-  CLog::LogF(LOGDEBUG,
+  CLog::LogF(LOGINFO,
              "VULKAN-FRAME-DISPATCH VULKAN_BEGIN_RENDER created={} bundle={} frameOpen={} "
              "bundleBegin={}",
              m_bRenderCreated, m_bundle != nullptr, m_state.frameOpen, bundleFrame);
@@ -246,7 +246,9 @@ bool CRenderSystemVulkan::BeginRender()
   if (!m_guiAdmissionDeferred && m_guiBridge)
   {
     const auto guiStatus = m_guiBridge->BeginFrame();
-    CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH VULKAN_GUI_BEGIN status={}",
+    if (m_guiBridge->ConsumeFullReconstructionRequest())
+      m_guiReconstructionRequested.store(true, std::memory_order_release);
+    CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH VULKAN_GUI_BEGIN status={}",
                static_cast<int>(guiStatus));
     if (guiStatus != VulkanGuiFrameStatus::SUCCESS)
     {
@@ -266,7 +268,11 @@ VulkanGuiFrameStatus CRenderSystemVulkan::BeginGuiFrame() noexcept
 {
   if (m_guiBridge)
     m_guiBridge->SetAbortEmptyFrame(true);
-  return m_guiBridge ? m_guiBridge->BeginFrame() : VulkanGuiFrameStatus::INVALID_EXECUTOR;
+  const auto status = m_guiBridge ? m_guiBridge->BeginFrame()
+                                  : VulkanGuiFrameStatus::INVALID_EXECUTOR;
+  if (m_guiBridge && m_guiBridge->ConsumeFullReconstructionRequest())
+    m_guiReconstructionRequested.store(true, std::memory_order_release);
+  return status;
 }
 
 VulkanGuiFrameStatus CRenderSystemVulkan::EndGuiFrame() noexcept

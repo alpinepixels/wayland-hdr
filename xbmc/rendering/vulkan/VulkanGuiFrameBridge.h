@@ -30,6 +30,8 @@ public:
   [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> TakeCompletedLease() noexcept;
+  [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentLease() noexcept;
+  [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept;
   [[nodiscard]] bool MaterializationComplete() const noexcept
   {

@@ -21,8 +21,10 @@ set(SOURCES VulkanLifetime.cpp
             VulkanGuiFrameExecutor.cpp
             VulkanGuiTargetPool.cpp
             VulkanGuiConsumer.cpp
+            VulkanGuiPixelProbe.cpp
             VulkanGuiTextureResolver.cpp
-            VulkanGuiGeometryBuffer.cpp
+  VulkanGuiGeometryBuffer.cpp
+  VulkanGuiGeometryArena.cpp
             VulkanGuiPipelineSet.cpp
             VulkanGuiOffscreenDraw.cpp
             VulkanOffscreenDraw.cpp
@@ -69,8 +71,10 @@ set(HEADERS VulkanDevice.h
             VulkanGuiFrameExecutor.h
             VulkanGuiTargetPool.h
             VulkanGuiConsumer.h
+            VulkanGuiPixelProbe.h
             VulkanGuiTextureResolver.h
-            VulkanGuiGeometryBuffer.h
+  VulkanGuiGeometryBuffer.h
+  VulkanGuiGeometryArena.h
             VulkanGuiPipelineSet.h
             VulkanGuiOffscreenDraw.h
             VulkanOffscreenDraw.h

@@ -27,6 +27,36 @@ enum class GUITextureBlendPolicy
   HDR_SOURCE_OVER,
 };
 
+struct GUITextureDrawDiagnosticOrigin
+{
+  int windowId{-1};
+  int controlId{-1};
+  int parentControlId{-1};
+  int controlType{-1};
+};
+
+[[nodiscard]] GUITextureDrawDiagnosticOrigin GetGUITextureDrawDiagnosticOrigin() noexcept;
+
+class GUITextureDrawDiagnosticOriginScope
+{
+public:
+  GUITextureDrawDiagnosticOriginScope(int controlId, int parentControlId, int controlType,
+                                      int windowId = -1) noexcept;
+  ~GUITextureDrawDiagnosticOriginScope();
+  GUITextureDrawDiagnosticOriginScope(const GUITextureDrawDiagnosticOriginScope&) = delete;
+  GUITextureDrawDiagnosticOriginScope& operator=(const GUITextureDrawDiagnosticOriginScope&) = delete;
+
+private:
+  GUITextureDrawDiagnosticOrigin m_previous;
+};
+
+enum class GUITextureDrawDiagnosticPrimitive
+{
+  TEXTURED_GEOMETRY,
+  SOLID_COLOR_GEOMETRY,
+  FONT_GLYPHS,
+};
+
 struct GUITextureDrawVertex
 {
   float x{0.0f};
@@ -69,6 +99,12 @@ struct GUITextureDrawItem
   CRect clip;
   bool hasClip{false};
   GUITextureBlendPolicy blendPolicy{GUITextureBlendPolicy::OPAQUE};
+  GUITextureDrawDiagnosticPrimitive diagnosticPrimitive{
+      GUITextureDrawDiagnosticPrimitive::TEXTURED_GEOMETRY};
+  int diagnosticControlId{-1};
+  int diagnosticParentControlId{-1};
+  int diagnosticControlType{-1};
+  int diagnosticWindowId{-1};
 };
 
 class CTextureInfo

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanGuiDrawRecorder.h"
+#include "VulkanGuiGeometryArena.h"
 #include "VulkanDeferredRetirement.h"
 
 #include <memory>
@@ -30,6 +31,7 @@ enum class VulkanGuiFrameStatus
   COMMAND_END_FAILED,
   SUBMISSION_FAILED,
   DRAW_FAILED,
+  GEOMETRY_CAPACITY_EXHAUSTED,
   LAYOUT_TRANSITION_FAILED,
   NO_WORK,
 };
@@ -68,11 +70,15 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
   [[nodiscard]] bool LoadedExistingContent() const noexcept { return m_loadExisting; }
   [[nodiscard]] uint64_t FrameGeneration() const noexcept { return m_frameGeneration; }
+  [[nodiscard]] VkExtent2D TargetExtent() const noexcept
+  {
+    return m_target && m_target->Image() ? m_target->Image()->Extent() : VkExtent2D{};
+  }
   [[nodiscard]] VulkanGuiFrameStatus RecordDraw(const VulkanGuiDrawRequest&, VulkanGuiTextureBindingLease) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] bool CancelFrame() noexcept;
   [[nodiscard]] std::unique_ptr<VulkanOffscreenTarget> TakeReadyTarget() noexcept;
-  [[nodiscard]] bool HasRecordedDraws() const noexcept { return !m_geometry.empty(); }
+  [[nodiscard]] bool HasRecordedDraws() const noexcept { return m_geometryDrawCount != 0; }
   void SetAbortEmptyFrame(bool enabled) noexcept { m_abortEmptyFrame = enabled; }
   [[nodiscard]] VulkanGuiOffscreenPollStatus Poll(const VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
@@ -82,6 +88,9 @@ public:
 
 private:
   void Contain() noexcept;
+  [[nodiscard]] VulkanGuiGeometryArenaStatus ReserveGeometry(
+      const VulkanGuiGeometryRequest& request,
+      VulkanGuiGeometryAllocation& allocation) noexcept;
   std::unique_ptr<VulkanOffscreenTarget> m_target;
   std::unique_ptr<VulkanGuiPipelineSet> m_pipelines;
   VkPhysicalDevice m_physicalDevice{};
@@ -100,7 +109,9 @@ private:
   VulkanCommandRecording m_recording;
   VkImageLayout m_initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   std::vector<VulkanGuiTextureBindingLease> m_leases;
-  std::vector<std::unique_ptr<VulkanGuiGeometryBuffer>> m_geometry;
+  std::vector<std::unique_ptr<VulkanGuiGeometryArena>> m_geometryArenas;
+  std::size_t m_geometryDrawCount{};
+  uint64_t m_nextGeometryArenaGeneration{1};
   uint64_t m_sequence{};
   VulkanGuiFrameTransaction m_pending;
 };

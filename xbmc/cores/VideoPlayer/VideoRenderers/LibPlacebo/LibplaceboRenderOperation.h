@@ -12,6 +12,7 @@
 #include "LibplaceboRenderTarget.h"
 #include "RendererCompletion.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoSignalEnvelope.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include <optional>
@@ -82,6 +83,7 @@ struct LibplaceboRenderResult
   LibplaceboOperationStatus status{LibplaceboOperationStatus::BACKEND_ERROR};
   std::optional<RendererCompletionToken> completion;
   std::optional<LibplaceboPostRenderReceipt> postRenderReceipt;
+  KODI::VIDEO::VideoReconstructionGainQualification reconstructionGain;
 };
 
 /*!

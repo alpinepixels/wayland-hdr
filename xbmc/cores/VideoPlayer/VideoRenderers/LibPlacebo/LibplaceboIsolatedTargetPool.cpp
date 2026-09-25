@@ -78,6 +78,17 @@ void CLibplaceboIsolatedTargetPool::MarkPresentationUse(const RendererWorkIdenti
     entry->presentationSubmitted = true;
 }
 
+bool CLibplaceboIsolatedTargetPool::RequestRelease(const RendererWorkIdentity& work)
+{
+  const auto entry = std::find_if(
+      m_entries.begin(), m_entries.end(), [&](const Entry& value)
+      { return value.state == State::CANDIDATE && value.work && *value.work == work; });
+  if (entry == m_entries.end())
+    return false;
+  entry->state = State::RELEASE_REQUESTED;
+  return true;
+}
+
 CLibplaceboIsolatedTargetPool::Entry* CLibplaceboIsolatedTargetPool::FindReservation(
     const IsolatedTargetReservation& reservation)
 {
@@ -106,7 +117,8 @@ bool CLibplaceboIsolatedTargetPool::Commit(const IsolatedTargetReservation& rese
   return true;
 }
 
-bool CLibplaceboIsolatedTargetPool::PromoteStable(const RendererWorkIdentity& work)
+bool CLibplaceboIsolatedTargetPool::PromoteStable(const RendererWorkIdentity& work,
+                                                  StableTargetPromotionPolicy policy)
 {
   auto selected = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
                                { return entry.state == State::CANDIDATE && entry.work &&
@@ -116,11 +128,16 @@ bool CLibplaceboIsolatedTargetPool::PromoteStable(const RendererWorkIdentity& wo
   if (selected == m_entries.end())
     return false;
 
-  for (auto& entry : m_entries)
+  if (policy == StableTargetPromotionPolicy::REPLACE_PREVIOUS)
   {
-    if (&entry != &*selected && entry.state == State::STABLE)
-      entry.state = State::RELEASE_REQUESTED;
+    for (auto& entry : m_entries)
+    {
+      if (&entry != &*selected && entry.state == State::STABLE)
+        entry.state = State::RELEASE_REQUESTED;
+    }
   }
+  // RETAIN_PREVIOUS is used by Vulkan's exact-source publication authority;
+  // the owning renderer presentation lifetime performs explicit retirement.
   selected->state = State::STABLE;
   selected->releaseRequested = false;
   return true;

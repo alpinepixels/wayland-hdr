@@ -161,16 +161,19 @@ struct QualifiedVideoResourceSet
 
 /*!\brief S08-authorized execution transport for one exact presentation.
  *
- * DIRECT deliberately has its own immutable representation.  It is not a
- * VideoColorRenderRequest with invented processing fields: S08 has proved
- * that the source/output relationship needs no color-processor operation.
- * PROCESS retains the existing request unchanged.
+ * DIRECT deliberately has its own immutable representation for execution
+ * authorization.  It still carries the exact processing policy selected
+ * upstream so downstream policy observers do not have to reconstruct it.
+ * BuildDirect() intentionally ignores that policy for native execution:
+ * S08 has proved that the direct source/output relationship needs no
+ * color-processor operation. PROCESS retains the existing request unchanged.
  */
 struct DirectVideoExecutionAuthorization
 {
   VideoPictureIdentity identity;
   RenderFrameHandle handle;
   VideoSourceColorState source;
+  VideoProcessingColorState processing;
   VideoOutputColorState desiredOutput;
   PolicyDisposition disposition{PolicyDisposition::INVALID_INPUT};
   ColorExecutionDisposition execution{ColorExecutionDisposition::REJECT};
@@ -183,6 +186,30 @@ struct DirectVideoExecutionAuthorization
   SourceScanMode scanMode{SourceScanMode::PROGRESSIVE};
   VideoVisibleCrop visibleCrop;
   std::optional<float> displayPeakLuminanceNits;
+  std::optional<OutputEnvironmentSnapshot> outputEnvironment;
+
+  [[nodiscard]] VideoColorRenderRequest ToRenderRequest() const
+  {
+    VideoColorRenderRequest request;
+    request.identity = identity;
+    request.handle = handle;
+    request.source = source;
+    request.processing = processing;
+    request.desiredOutput = desiredOutput;
+    request.disposition = disposition;
+    request.execution = execution;
+    request.safeFallbackExecution = safeFallbackExecution;
+    request.reason = reason;
+    request.rendererGeneration = rendererGeneration;
+    request.rendererExecutionGeneration = rendererExecutionGeneration;
+    request.displayGeneration = displayGeneration;
+    request.settingsGeneration = settingsGeneration;
+    request.scanMode = scanMode;
+    request.visibleCrop = visibleCrop;
+    request.displayPeakLuminanceNits = displayPeakLuminanceNits;
+    request.outputEnvironment = outputEnvironment;
+    return request;
+  }
 
   [[nodiscard]] bool IsGenerationQualified() const noexcept
   {

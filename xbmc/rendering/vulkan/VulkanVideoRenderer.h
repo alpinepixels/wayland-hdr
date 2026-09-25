@@ -23,13 +23,25 @@ public:
 
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;
   CRenderInfo GetRenderInfo() override;
+  RendererSubmissionCapacity GetSubmissionCapacity() const override;
   bool IsConfigured() override { return m_configured && m_graph != nullptr; }
+  // Native Vulkan video is consumed by the non-GUI RenderManager pass and is
+  // then composed with GUI content by the Vulkan runtime. It is neither a
+  // legacy GUI-layer renderer nor an independent hardware video plane.
+  bool IsGuiLayer() override { return false; }
+  bool VideoBypassesFramebuffer() override { return false; }
   void AddVideoPicture(const VideoPicture&, int) override {}
   void AddVideoPicture(const VideoPicture&, const RenderFrameHandle&) override {}
   RendererSubmissionResult SubmitVideoPicture(
       const VideoPicture& picture,
       const RenderFrameHandle& handle,
       const KODI::VIDEO::QualifiedVideoExecution& execution) override;
+  void SetCurrentSourceLifetimeAuthority(
+      const ::VideoSourceLifetimeIdentity& lifetime) noexcept override
+  {
+    if (m_graph)
+      m_graph->SetCanonicalSourceLifetimeAuthority(lifetime);
+  }
   RendererRetirementNotificationStatus RetireFrame(
       const RenderFrameHandle& handle, RendererRetirementReason reason) override;
   RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override;

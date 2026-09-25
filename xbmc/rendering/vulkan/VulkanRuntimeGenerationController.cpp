@@ -6,6 +6,19 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
+const char* GenerationStateName(VulkanRuntimeGenerationState::State state) noexcept
+{
+  switch (state)
+  {
+    case VulkanRuntimeGenerationState::State::NO_RUNTIME: return "NO_RUNTIME";
+    case VulkanRuntimeGenerationState::State::ACTIVE: return "ACTIVE";
+    case VulkanRuntimeGenerationState::State::QUIESCING: return "QUIESCING";
+    case VulkanRuntimeGenerationState::State::REALIZING: return "REALIZING";
+    case VulkanRuntimeGenerationState::State::UNAVAILABLE: return "UNAVAILABLE";
+  }
+  return "UNKNOWN";
+}
+
 GraphicsPhysicalDeviceIdentity RuntimePhysicalDevice(
     const VulkanRuntimeBundle& runtime) noexcept
 {
@@ -27,14 +40,42 @@ bool SnapshotMatchesRuntime(const VulkanNativeRuntimeSnapshot& snapshot,
 bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe recipe) noexcept
 {
   const auto state = m_state.CurrentState();
-  if (m_state.ShutdownRequested() || m_activationTransaction)
+  if (m_state.ShutdownRequested())
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
+              "reason=SHUTDOWN_REQUESTED state={} activationTransactionPresent={}",
+              GenerationStateName(state), m_activationTransaction.has_value());
     return false;
+  }
+  if (m_activationTransaction)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
+              "reason=ACTIVATION_TRANSACTION_PRESENT state={}",
+              GenerationStateName(state));
+    return false;
+  }
   if (state == VulkanRuntimeGenerationState::State::UNAVAILABLE)
   {
     // A failed replacement leaves the old runtime quiescent and retained. An explicit new
     // recipe publication is the retry signal; never pretend that the predecessor resumed.
-    if ((m_active && !m_active->IsQuiescent()) || m_retainedPredecessor)
+    if (m_active && !m_active->IsQuiescent())
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
+                "reason=ACTIVE_RUNTIME_NOT_QUIESCENT state={} activeRuntimeGeneration={}",
+                GenerationStateName(state), m_active->Generation());
       return false;
+    }
+    if (m_retainedPredecessor)
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
+                "reason=RETAINED_PREDECESSOR_PRESENT state={}",
+                GenerationStateName(state));
+      return false;
+    }
     m_state.BeginRealization();
   }
   const bool transitionChanged =
@@ -42,10 +83,20 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   if (transitionChanged && m_active && state == VulkanRuntimeGenerationState::State::ACTIVE)
   {
     if (!m_state.RequestReplacement())
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
+                "reason=REQUEST_REPLACEMENT_REJECTED state={} transitionChanged=1",
+                GenerationStateName(state));
       return false;
+    }
     if (!m_active->BeginQuiesce())
     {
       m_state.Fail();
+      CLog::Log(LOGINFO,
+                "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
+                "reason=ACTIVE_RUNTIME_BEGIN_QUIESCE_FAILED state={}",
+                GenerationStateName(state));
       return false;
     }
   }

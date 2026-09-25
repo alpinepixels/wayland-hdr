@@ -1,6 +1,8 @@
 #include "VulkanVideoRenderer.h"
 
+#include "ServiceBroker.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "utils/log.h"
 
@@ -86,7 +88,7 @@ void VulkanVideoRenderer::Register()
       std::string{RENDERER_ID}, &VulkanVideoRenderer::Create);
 }
 
-bool VulkanVideoRenderer::Configure(const VideoPicture& picture, float, unsigned int)
+bool VulkanVideoRenderer::Configure(const VideoPicture& picture, float fps, unsigned int orientation)
 {
   m_configured = m_graph != nullptr && m_runtimeValid &&
                  m_runtimeValid->load(std::memory_order_acquire) &&
@@ -97,6 +99,25 @@ bool VulkanVideoRenderer::Configure(const VideoPicture& picture, float, unsigned
     m_configured = key.IsValid();
     if (m_configured)
       m_configurationKey = key;
+  }
+  if (m_configured)
+  {
+    // Native Vulkan uses the same RenderManager/CBaseRenderer geometry
+    // authority as the established video renderers.  Without initializing
+    // these inherited fields, GetVideoRect() remains empty and the native
+    // VIDEO_GUI bridge cannot form a destination placement.
+    m_fps = fps;
+    if (CServiceBroker::GetWinSystem())
+    {
+      m_sourceWidth = picture.iWidth;
+      m_sourceHeight = picture.iHeight;
+      m_renderOrientation = orientation;
+      m_iFlags = GetFlagsChromaPosition(picture.chroma_position) |
+                 GetFlagsStereoMode(picture.stereoMode);
+      CalculateFrameAspectRatio(picture.iDisplayWidth, picture.iDisplayHeight);
+      SetViewMode(m_videoSettings.m_ViewMode);
+      ManageRenderArea();
+    }
   }
   if (!m_configured)
     m_configurationKey.reset();
@@ -128,6 +149,15 @@ CRenderInfo VulkanVideoRenderer::GetRenderInfo()
   return info;
 }
 
+RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const
+{
+  if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+      !m_graph->IsAcceptingNewWork() ||
+      m_graph->AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
+    return RendererSubmissionCapacity::BLOCKED;
+  return RendererSubmissionCapacity::UNKNOWN;
+}
+
 KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities() const
 {
   KODI::VIDEO::RendererColorCapabilities capabilities;
@@ -137,6 +167,7 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
   capabilities.sourceImport = VulkanRuntimeVideoGraph::ResolveSourceImportCapability(
       m_graph->SupportsSoftwareImport(), m_graph->SupportsHardwareImport(),
       m_graph->SupportsFieldAwareExecution());
+  capabilities.renderTargetMode = m_graph->Producer().ColorMode();
   return capabilities;
 }
 
@@ -160,11 +191,18 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
       execution.RendererExecutionGeneration() != GetRendererExecutionGeneration())
     return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
 
+  // RenderManager supplies a generation-qualified current source here. Make
+  // that authority available before reconciling older pending work, so seek
+  // invalidation cannot be replaced by the old transaction's stored identity.
+  m_graph->SetPublicationSourceAuthority(picture.identity);
+
   if (m_graph->HasPendingSubmission() || m_graph->Producer().HasActiveTransaction())
   {
     const auto completion = m_graph->ReconcilePendingSubmission();
-    if (completion.status != KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS ||
-        m_graph->HasOutstandingOwnership())
+    const bool terminal =
+        completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS ||
+        completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED;
+    if (!terminal || m_graph->HasOutstandingOwnership())
     {
       return {completion.status ==
                       KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING
@@ -181,21 +219,7 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   }
   else if (const auto* direct = execution.DirectAuthorization())
   {
-    color.identity = direct->identity;
-    color.handle = direct->handle;
-    color.source = direct->source;
-    color.desiredOutput = direct->desiredOutput;
-    color.disposition = direct->disposition;
-    color.execution = direct->execution;
-    color.safeFallbackExecution = direct->safeFallbackExecution;
-    color.reason = direct->reason;
-    color.rendererGeneration = direct->rendererGeneration;
-    color.rendererExecutionGeneration = direct->rendererExecutionGeneration;
-    color.displayGeneration = direct->displayGeneration;
-    color.settingsGeneration = direct->settingsGeneration;
-    color.scanMode = direct->scanMode;
-    color.visibleCrop = direct->visibleCrop;
-    color.displayPeakLuminanceNits = direct->displayPeakLuminanceNits;
+    color = direct->ToRenderRequest();
   }
   else
   {
@@ -232,6 +256,10 @@ void VulkanVideoRenderer::RenderUpdate(const RenderFrameHandle& handle,
 {
   if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
     return;
+  // Refresh the shared presentation geometry authority for resize, view-mode,
+  // calibration, and fractional-scale changes before the bridge samples it.
+  if (CServiceBroker::GetWinSystem())
+    ManageRenderArea();
   static_cast<void>(m_graph->ReconcilePendingSubmission());
 }
 
@@ -262,6 +290,7 @@ bool VulkanVideoRenderer::Flush(bool)
 {
   if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
     return false;
+  m_graph->SetPublicationSourceAuthority(std::nullopt);
   static_cast<void>(m_graph->ReconcilePendingSubmission());
   return !m_graph->Producer().HasActiveTransaction();
 }

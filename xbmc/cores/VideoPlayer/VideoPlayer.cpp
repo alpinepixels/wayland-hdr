@@ -123,6 +123,7 @@ struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
 };
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <iterator>
@@ -1158,9 +1159,25 @@ CVideoPlayer::~CVideoPlayer()
 
 bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
 {
-  CLog::Log(LOGINFO, "VideoPlayer::OpenFile: {}", CURL::GetRedacted(file.GetPath()));
+  static std::atomic<uint64_t> openAttemptSequence{0};
+  const uint64_t attempt = openAttemptSequence.fetch_add(1, std::memory_order_relaxed) + 1;
+  const bool threadRunning = IsRunning();
+  CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=OPEN_ENTER attempt={} requested={}", attempt,
+            CURL::GetRedacted(file.GetPath()));
+  CLog::Log(LOGINFO,
+            "VIDEOPLAYER-BOOTSTRAP phase=OPEN_STATE_CHECK attempt={} threadRunning={} "
+            "currentItemComparable={} currentItemMatches={} abortRequest={} closeRequest={} "
+            "errorState={} inputStreamPresent={} timelineGeneration={} preInitEntered=0 prepareEntered=0 "
+            "createRendererAttempted=0",
+            attempt, threadRunning, !threadRunning,
+            !threadRunning && m_item.GetPath() == file.GetPath(),
+            threadRunning ? -1 : static_cast<int>(m_bAbortRequest),
+            threadRunning ? -1 : static_cast<int>(m_bCloseRequest),
+            threadRunning ? -1 : static_cast<int>(m_error),
+            threadRunning ? -1 : static_cast<int>(m_pInputStream != nullptr),
+            threadRunning ? -1 : m_clock.GetTimelineGeneration());
 
-  if (IsRunning())
+  if (threadRunning)
   {
     CDVDMsgOpenFile::FileParams params;
     params.m_item = file;
@@ -1168,6 +1185,10 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
     params.m_item.SetMimeTypeForInternetFile();
     m_messenger.Put(std::make_shared<CDVDMsgOpenFile>(params), 1);
 
+    CLog::Log(LOGINFO,
+              "VIDEOPLAYER-BOOTSTRAP phase=OPEN_RESULT attempt={} reason=QUEUED_TO_RUNNING_PLAYER "
+              "return=1 preInitEntered=0 prepareEntered=0 createRendererAttempted=0",
+              attempt);
     return true;
   }
 
@@ -1179,18 +1200,40 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
   m_error = false;
   m_bCloseRequest = false;
   m_outputAdmission.Open();
-  if (!m_renderManager.PreInit())
+  CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_ENTER attempt={} threadRunning=0",
+            attempt);
+  const bool preInitSucceeded = m_renderManager.PreInit();
+  CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_RESULT attempt={} result={}", attempt,
+            preInitSucceeded ? "SUCCESS" : "FAILED");
+  if (!preInitSucceeded)
   {
     m_outputAdmission.Close(
         [this]() { m_renderManager.ClosePresentationAdmission(); });
+    CLog::Log(LOGINFO,
+              "VIDEOPLAYER-BOOTSTRAP phase=OPEN_RESULT attempt={} reason=RENDER_MANAGER_PREINIT_FAILED "
+              "return=0 preInitEntered=1 prepareEntered=see_render_manager_diagnostic "
+              "createRendererAttempted=see_render_manager_diagnostic threadCreated=0",
+              attempt);
     return false;
   }
 
+  CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=THREAD_CREATE attempt={} result=BEGIN",
+            attempt);
   Create();
+  const bool threadRunningAfterCreate = IsRunning();
+  CLog::Log(LOGINFO,
+            "VIDEOPLAYER-BOOTSTRAP phase=THREAD_CREATE attempt={} result=RETURNED "
+            "threadRunningAfterCreate={}",
+            attempt, threadRunningAfterCreate);
   m_messenger.Init();
 
   m_callback.OnPlayBackStarted(m_item);
 
+  CLog::Log(LOGINFO,
+            "VIDEOPLAYER-BOOTSTRAP phase=OPEN_RESULT attempt={} reason=THREAD_CREATE_RETURNED "
+            "return=1 preInitEntered=1 prepareEntered=see_render_manager_diagnostic "
+            "createRendererAttempted=see_render_manager_diagnostic threadRunningAfterCreate={}",
+            attempt, threadRunningAfterCreate);
   return true;
 }
 
@@ -5268,6 +5311,10 @@ void CVideoPlayer::FlushBuffers(double pts,
     m_CurrentRadioRDS.inited  = false;
     // Reset timeline normalization to prevent timestamp corrections accumulating across seeks.
     // This fixes desync issues with external subtitles after multiple seeks (issue #26647).
+    const uint64_t nextTimelineGeneration = m_timeline.NextGeneration();
+    m_renderManager.UpdateSourceLifetimeTimeline(
+        nextTimelineGeneration,
+        KODI::VIDEO::VideoLifecycleTransitionReasonName(timelineReason));
     m_timeline.Reset(timelineReason);
     m_clock.SetTimelineGeneration(m_timeline.Generation());
   }

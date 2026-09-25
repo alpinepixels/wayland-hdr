@@ -273,6 +273,7 @@ public:
     return m_native.wayland ? m_native.wayland->Target().Identity().swapchainGeneration : 0;
   }
   [[nodiscard]] VulkanRuntimeGuiGraph* GuiGraph() noexcept { return m_native.gui.get(); }
+  [[nodiscard]] VulkanRuntimeVideoGraph* VideoGraph() noexcept { return m_native.video.get(); }
   [[nodiscard]] VulkanRuntimeWaylandTarget* WaylandTarget() noexcept { return m_native.wayland.get(); }
   [[nodiscard]] VulkanRuntimeSdrOutputGraph* OutputGraph() noexcept { return m_native.output.get(); }
   [[nodiscard]] VulkanRuntimePresentationGraph* PresentationGraph() noexcept
@@ -303,14 +304,18 @@ public:
       const OutputRealizationInput& input) noexcept;
   [[nodiscard]] VulkanRuntimeOutputRealizationResult CommitPresentation(
       VulkanRuntimeBundle* predecessor) noexcept;
-  [[nodiscard]] bool AttachVideoGraph(
+  [[nodiscard]] VulkanRuntimeVideoGraphAttachResult AttachVideoGraph(
       const VulkanLibplaceboProducerBundleRequest& request) noexcept;
   //! Roll back a newly attached, not-yet-used video graph during admission.
   [[nodiscard]] bool DetachVideoGraph() noexcept;
+  [[nodiscard]] bool SetPresentedVideoFrame(
+      bool videoExpected,
+      std::optional<VulkanRuntimeFrameInput::VideoFrame> videoFrame) noexcept;
   [[nodiscard]] bool BeginFrame() noexcept;
   [[nodiscard]] bool EndFrame() noexcept;
   void ProgressNativeFrameWork() noexcept;
-  [[nodiscard]] VulkanNativeFrameProgressResult PresentCompletedNativeFrame() noexcept;
+  [[nodiscard]] VulkanNativeFrameProgressResult PresentCompletedNativeFrame(
+      uint64_t presentationFeedbackId = 0) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
@@ -326,7 +331,7 @@ private:
   };
   void ProgressNativeFrameWork(NativeFrameProgressMode mode) noexcept;
   VulkanNativeFrameProgressResult PresentCompletedNativeFrame(
-      NativeFrameProgressMode mode) noexcept;
+      NativeFrameProgressMode mode, uint64_t presentationFeedbackId = 0) noexcept;
   VulkanNativeFrameProgressResult ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
   VulkanRuntimeCapabilities m_capabilities;
@@ -344,6 +349,8 @@ private:
   uint64_t m_pendingSwapchainGeneration{};
   NativeGraphSet m_native;
   std::unique_ptr<VulkanRuntimeFrameCoordinator> m_frameCoordinator;
+  bool m_videoFrameExpected{};
+  std::optional<VulkanRuntimeFrameInput::VideoFrame> m_presentedVideoFrame;
   VulkanOutputTransformContract m_outputTransform;
   KODI::VIDEO::PresentationTargetIdentity m_presentationTargetIdentity;
   uint64_t m_outputTransformGeneration{};

@@ -81,6 +81,14 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot VulkanLibplaceboBackend::Snap
           m_executionDomain};
 }
 
+bool VulkanLibplaceboBackend::UsesNativeLibplaceboVulkanApi() const noexcept
+{
+  // pl_vulkan_unwrap is only safe for a context created by libplacebo's own
+  // Vulkan importer. Injected API contexts used by tests/embedders may expose
+  // opaque stand-ins that are valid for their adapter but not for unwrap.
+  return m_gpu != nullptr && m_api.importVulkan == pl_vulkan_import;
+}
+
 bool VulkanLibplaceboBackend::BindExecutionDomain(
     KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain domain) noexcept
 {

@@ -15,6 +15,7 @@
 #include "GUIControlProfiler.h"
 #include "GUIInfoManager.h"
 #include "GUIWindowManager.h"
+#include "GUITexture.h"
 #include "ServiceBroker.h"
 #include "addons/Skin.h"
 #include "input/WindowTranslator.h"
@@ -352,6 +353,9 @@ void CGUIWindow::DoRender()
   // will try and be allocated from 2 different threads, which causes nasty things
   // to occur.
   if (!m_bAllocated) return;
+
+  GUITextureDrawDiagnosticOriginScope drawOrigin(GetID(), GetParentID(),
+                                                 static_cast<int>(GetControlType()), GetID());
 
   CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderingResolution(m_coordsRes, m_needsScaling);
 

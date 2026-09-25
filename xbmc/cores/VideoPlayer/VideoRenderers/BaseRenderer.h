@@ -646,6 +646,13 @@ public:
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
+  // RenderManager supplies the current decoded-source lifetime independently
+  // of presentation selection. Backends may use it to validate asynchronous
+  // completion after a seek while presentation still names an older frame.
+  virtual void SetCurrentSourceLifetimeAuthority(
+      const VideoSourceLifetimeIdentity& /*lifetime*/) noexcept
+  {
+  }
   virtual KODI::VIDEO::RendererQualifiedExecutionCapability
   GetQualifiedExecutionCapability() const
   {

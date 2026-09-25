@@ -3,9 +3,12 @@
 
 #include "utils/log.h"
 
+#include <atomic>
 
 namespace
 {
+std::atomic_flag g_signalEnvelopeProducerDiagnosticEmitted = ATOMIC_FLAG_INIT;
+
 using namespace KODI::VIDEO;
 using namespace KODI::VIDEO::LIBPLACEBO;
 
@@ -486,11 +489,218 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   m_work = render.work;
   m_source = picture.identity;
   const auto policy = ResolveVideoSignalEnvelopePolicy(
-      picture.sourceColorState, color, width, height,
+      picture.sourceColorState, color, render.reconstructionGain, width, height,
       field.field == RendererFieldSelection::FULL && field.pass == RendererFieldPass::FRAME,
       targetReservation.target->Descriptor().identity.targetGeneration);
   m_signalEnvelopePolicy = policy.identity;
   m_signalEnvelope = policy.envelope;
+  if (render.completion &&
+      !g_signalEnvelopeProducerDiagnosticEmitted.test_and_set(std::memory_order_relaxed))
+  {
+    const auto& diagnostic = policy.diagnostics;
+    const auto* outputEnvironment = color.outputEnvironment ? &*color.outputEnvironment : nullptr;
+    CLog::LogF(
+        LOGINFO,
+        "VKSIGNAL-ENVELOPE-DIAG POLICY source={}:{}:{} packingPolicyVersion={} "
+        "requestGenerationEvaluated={} requestGenerationQualified={} "
+        "requestSemanticValid={} sourceSemanticEvaluated={} sourceSemanticValid={} "
+        "requestIdentityEvaluated={} sourceRequestIdentityMatch={} "
+        "sourceClassification={} layoutKind={} pixelOrganization={} alphaPresence={} "
+        "sampleDepth={} storageDepth={} packingSampleDepth={} "
+        "packingStorageDepth={} packingBitShift={} packingAlignment={} range={} matrix={} "
+        "sourceComponentGateEvaluated={} organizationYuvEvaluated={} organizationYuv={} "
+        "matrixBt709Evaluated={} matrixBt709={} alphaAbsentEvaluated={} alphaAbsent={} "
+        "sampleDepthSupportedEvaluated={} sampleDepthSupported={} "
+        "storageRepresentationSupportedEvaluated={} storageRepresentationSupported={} "
+        "packingStructurallyValidEvaluated={} packingStructurallyValid={} "
+        "packingSampleDepthMatchesEvaluated={} packingSampleDepthMatches={} "
+        "sourceStorageMatchesPackingEvaluated={} sourceStorageMatchesPacking={} "
+        "bitShiftSupportedEvaluated={} bitShiftSupported={} "
+        "alignmentSupportedEvaluated={} alignmentSupported={} "
+        "rangeKnownSupportedEvaluated={} rangeKnownSupported={} "
+        "primaries={} transfer={} directRouteEligible={} "
+        "scanEligible={} fullFrameEligible={} mainExtentEligible={} "
+        "preparedParamsPresent=true preparedParamsIdentity=logged-by-LIBPLACEBO "
+        "samplerFamilyAttempted=true samplerFamilyValid={} familyGainValid={} familyGain={} "
+        "qualificationIdentity={} sourceComponentIntervalValid={} "
+        "lumaCodeMinimum={} lumaCodeMaximum={} chromaCodeMinimum={} chromaCodeMaximum={} "
+        "reconstructedLumaMinimum={} reconstructedLumaMaximum={} "
+        "reconstructedChromaDifferenceMinimum={} reconstructedChromaDifferenceMaximum={} "
+        "matrixRangeIntervalEvaluated={} matrixRangeIntervalValid={} encodedRgbMinimum={} "
+        "encodedRgbMaximum={} transferIntervalEvaluated={} transferIntervalValid={} "
+        "colorMapQualificationEvaluated={} colorMapQualified={} "
+        "targetDomainGateEvaluated={} "
+        "targetDomainQualified={} finalIntervalValid={} finalMinimum={} finalMaximum={} "
+        "policyResult={} policyFailure={}",
+        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+        VIDEO_SIGNAL_ENVELOPE_PACKING_POLICY_VERSION,
+        diagnostic.requestGenerationEvaluated, diagnostic.requestGenerationQualified,
+        diagnostic.sourceSemanticValid, diagnostic.sourceSemanticEvaluated,
+        diagnostic.sourceSemanticValid, diagnostic.requestIdentityEvaluated,
+        diagnostic.requestIdentityMatch, static_cast<int>(picture.sourceColorState.classification),
+        static_cast<int>(picture.sourceColorState.layout.kind),
+        static_cast<int>(picture.sourceColorState.layout.pixelStructure.organization),
+        static_cast<int>(picture.sourceColorState.layout.pixelStructure.alpha.presence),
+        picture.sourceColorState.layout.sampleDepth, picture.sourceColorState.layout.storageDepth,
+        picture.sourceColorState.layout.packing.sampleDepth,
+        picture.sourceColorState.layout.packing.storageDepth,
+        picture.sourceColorState.layout.packing.bitShift,
+        static_cast<int>(picture.sourceColorState.layout.packing.alignment),
+        static_cast<int>(picture.sourceColorState.encoding.range),
+        static_cast<int>(picture.sourceColorState.encoding.matrix),
+        diagnostic.sourceComponentGateEvaluated, diagnostic.sourceOrganizationYuvEvaluated,
+        diagnostic.sourceOrganizationYuv, diagnostic.sourceMatrixBt709Evaluated,
+        diagnostic.sourceMatrixBt709, diagnostic.sourceAlphaAbsentEvaluated,
+        diagnostic.sourceAlphaAbsent, diagnostic.sourceSampleDepthSupportedEvaluated,
+        diagnostic.sourceSampleDepthSupported,
+        diagnostic.sourceStorageRepresentationSupportedEvaluated,
+        diagnostic.sourceStorageRepresentationSupported,
+        diagnostic.sourcePackingStructurallyValidEvaluated,
+        diagnostic.sourcePackingStructurallyValid,
+        diagnostic.sourcePackingSampleDepthMatchesEvaluated,
+        diagnostic.sourcePackingSampleDepthMatches,
+        diagnostic.sourceStorageMatchesPackingEvaluated,
+        diagnostic.sourceStorageMatchesPacking, diagnostic.sourceBitShiftSupportedEvaluated,
+        diagnostic.sourceBitShiftSupported, diagnostic.sourceAlignmentSupportedEvaluated,
+        diagnostic.sourceAlignmentSupported, diagnostic.sourceRangeSupportedEvaluated,
+        diagnostic.sourceRangeSupported,
+        static_cast<int>(picture.sourceColorState.encoding.primaries),
+        static_cast<int>(picture.sourceColorState.encoding.transfer), diagnostic.routeEligible,
+        diagnostic.scanEligible,
+        diagnostic.fullFrameEligible, diagnostic.mainExtentEligible,
+        render.reconstructionGain.IsValid(),
+        render.reconstructionGain.IsValid(), render.reconstructionGain.maximumGain,
+        render.reconstructionGain.qualificationIdentity, diagnostic.sourceComponentIntervalValid,
+        diagnostic.lumaCodeInterval.minimum, diagnostic.lumaCodeInterval.maximum,
+        diagnostic.chromaCodeInterval.minimum, diagnostic.chromaCodeInterval.maximum,
+        diagnostic.reconstructedLuma.minimum, diagnostic.reconstructedLuma.maximum,
+        diagnostic.reconstructedChromaDifference.minimum,
+        diagnostic.reconstructedChromaDifference.maximum,
+        diagnostic.matrixRangeIntervalEvaluated, diagnostic.matrixRangeIntervalValid,
+        diagnostic.encodedRgb.minimum, diagnostic.encodedRgb.maximum,
+        diagnostic.transferIntervalEvaluated, diagnostic.transferIntervalValid,
+        diagnostic.colorMapQualificationEvaluated, diagnostic.colorMapQualified,
+        diagnostic.targetDomainGateEvaluated,
+        diagnostic.targetDomainQualified, diagnostic.finalIntervalValid,
+        diagnostic.linearTarget.minimum, diagnostic.linearTarget.maximum,
+        policy.IsQualified(),
+        KODI::VIDEO::VideoSignalEnvelopeQualificationFailureName(diagnostic.failure));
+    CLog::LogF(
+        LOGINFO,
+        "VKSIGNAL-ENVELOPE-DIAG FLOW source={}:{}:{} "
+        "requestGenerationEvaluated={} requestGenerationQualified={} "
+        "sourceSemanticEvaluated={} sourceSemanticValid={} "
+        "requestIdentityEvaluated={} requestIdentityMatch={} "
+        "routeEligibilityEvaluated={} routeEligible={} scanEligibilityEvaluated={} "
+        "scanEligible={} fullFrameEligibilityEvaluated={} fullFrameEligible={} "
+        "mainExtentEligibilityEvaluated={} mainExtentEligible={} "
+        "colorMapQualificationEvaluated={} colorMapQualified={} "
+        "targetDomainGateEvaluated={} targetDomainQualified={} "
+        "sourceTransferPrimariesEvaluated={} sourcePrimariesBt709Evaluated={} "
+        "sourcePrimariesBt709={} sourceTransferBt709Evaluated={} sourceTransferBt709={} "
+        "reconstructionGainEvaluated={} reconstructionGainValid={} "
+        "sourceComponentGateEvaluated={} matrixRangeIntervalEvaluated={} "
+        "transferIntervalEvaluated={} finalIntervalEvaluated={} policyFailure={}",
+        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+        diagnostic.requestGenerationEvaluated, diagnostic.requestGenerationQualified,
+        diagnostic.sourceSemanticEvaluated, diagnostic.sourceSemanticValid,
+        diagnostic.requestIdentityEvaluated, diagnostic.requestIdentityMatch,
+        diagnostic.routeEligibilityEvaluated, diagnostic.routeEligible,
+        diagnostic.scanEligibilityEvaluated, diagnostic.scanEligible,
+        diagnostic.fullFrameEligibilityEvaluated, diagnostic.fullFrameEligible,
+        diagnostic.mainExtentEligibilityEvaluated, diagnostic.mainExtentEligible,
+        diagnostic.colorMapQualificationEvaluated, diagnostic.colorMapQualified,
+        diagnostic.targetDomainGateEvaluated, diagnostic.targetDomainQualified,
+        diagnostic.sourceTransferPrimariesEvaluated, diagnostic.sourcePrimariesBt709Evaluated,
+        diagnostic.sourcePrimariesBt709, diagnostic.sourceTransferBt709Evaluated,
+        diagnostic.sourceTransferBt709, diagnostic.reconstructionGainEvaluated,
+        diagnostic.reconstructionGainValid,
+        diagnostic.sourceComponentGateEvaluated, diagnostic.matrixRangeIntervalEvaluated,
+        diagnostic.transferIntervalEvaluated, diagnostic.finalIntervalEvaluated,
+        KODI::VIDEO::VideoSignalEnvelopeQualificationFailureName(diagnostic.failure));
+    CLog::LogF(
+        LOGINFO,
+        "VKSIGNAL-ENVELOPE-DIAG TARGET source={}:{}:{} targetGeneration={} "
+        "outputEncoding={} outputMode={} renderTargetMode={} "
+        "outputContractEvaluated={} outputContractValid={} "
+        "outputEncodingEvaluated={} outputEncodingSdrBt709={} "
+        "outputModeEvaluated={} outputModeSdr={} "
+        "renderTargetModeEvaluated={} renderTargetLinearComposition={} "
+        "environmentPresenceEvaluated={} environmentPresent={} "
+        "environmentFactsEvaluated={} rangeStatus={} rangeStatusAvailable={} "
+        "rangePresent={} range={} referenceWhiteStatus={} referenceWhiteStatusAvailable={} "
+        "referenceWhitePresent={} referenceWhiteNits={} referenceWhitePositive={} "
+        "referenceWhiteProvenance={} environmentHasAuthoritativeFacts={} "
+        "environmentCurrentEvaluated={} environmentDisplayGeneration={} "
+        "requestDisplayGeneration={} environmentDisplayGenerationNonzero={} "
+        "environmentDisplayGenerationMatches={} environmentSettingsGeneration={} "
+        "requestSettingsGeneration={} environmentSettingsGenerationNonzero={} "
+        "environmentSettingsGenerationMatches={} environmentCurrent={} "
+        "outputSignalDecision={} outputSignalEquivalence={} "
+        "targetMinimumLuminancePresent={} targetMinimumLuminanceNits={} "
+        "targetPeakLuminancePresent={} targetPeakLuminanceNits={} "
+        "targetLuminanceSource={} targetGenerationNonzero={} "
+        "failure={} targetDomainQualified={}",
+        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+        targetReservation.target->Descriptor().identity.targetGeneration,
+        static_cast<int>(color.desiredOutput.encoding),
+        static_cast<int>(color.desiredOutput.mode),
+        static_cast<int>(color.desiredOutput.renderTarget.mode),
+        diagnostic.targetOutputContractEvaluated, diagnostic.targetOutputContractValid,
+        diagnostic.targetOutputEncodingEvaluated, diagnostic.targetOutputEncodingSdrBt709,
+        diagnostic.targetOutputModeEvaluated, diagnostic.targetOutputModeSdr,
+        diagnostic.targetRenderTargetModeEvaluated,
+        diagnostic.targetRenderTargetLinearComposition,
+        diagnostic.targetEnvironmentPresenceEvaluated, diagnostic.targetEnvironmentPresent,
+        diagnostic.targetEnvironmentFactsEvaluated,
+        outputEnvironment ? static_cast<int>(outputEnvironment->rangeStatus) : -1,
+        diagnostic.targetRangeStatusAvailable, diagnostic.targetRangeValuePresent,
+        outputEnvironment && outputEnvironment->range
+            ? static_cast<int>(*outputEnvironment->range)
+            : -1,
+        outputEnvironment ? static_cast<int>(outputEnvironment->guiReferenceWhiteStatus) : -1,
+        diagnostic.targetReferenceWhiteStatusAvailable,
+        diagnostic.targetReferenceWhiteValuePresent,
+        outputEnvironment ? outputEnvironment->guiReferenceWhiteNits.value_or(-1.0F) : -1.0F,
+        diagnostic.targetReferenceWhiteValuePositive,
+        outputEnvironment ? static_cast<int>(outputEnvironment->guiReferenceWhiteProvenance) : -1,
+        diagnostic.targetEnvironmentHasAuthoritativeFacts,
+        diagnostic.targetEnvironmentCurrentEvaluated,
+        outputEnvironment ? outputEnvironment->displayGeneration : 0,
+        color.displayGeneration, diagnostic.targetEnvironmentDisplayGenerationNonzero,
+        diagnostic.targetEnvironmentDisplayGenerationMatches,
+        outputEnvironment ? outputEnvironment->settingsGeneration : 0,
+        color.settingsGeneration, diagnostic.targetEnvironmentSettingsGenerationNonzero,
+        diagnostic.targetEnvironmentSettingsGenerationMatches,
+        diagnostic.targetEnvironmentCurrent,
+        static_cast<int>(color.desiredOutput.outputSignal.decision),
+        static_cast<int>(color.desiredOutput.outputSignal.equivalence),
+        color.desiredOutput.renderTarget.minimumLuminanceNits.has_value(),
+        color.desiredOutput.renderTarget.minimumLuminanceNits.value_or(-1.0F),
+        color.desiredOutput.renderTarget.peakLuminanceNits.has_value(),
+        color.desiredOutput.renderTarget.peakLuminanceNits.value_or(-1.0F),
+        static_cast<int>(color.desiredOutput.renderTarget.luminanceSource),
+        targetReservation.target->Descriptor().identity.targetGeneration != 0,
+        KODI::VIDEO::VideoSignalEnvelopeQualificationFailureName(diagnostic.failure),
+        diagnostic.targetDomainQualified);
+  }
+  CLog::Log(LOGINFO,
+            "VULKAN-SIGNAL-ENVELOPE PRODUCER source={}:{}:{} targetGeneration={} "
+            "policyKind={} policyGeneration={} known={} minimum={} maximum={} "
+            "unit={} provenance={} envelopeGeneration={} sourceExtent={}x{} targetExtent={}x{} "
+            "fullFrame={} sourceClassification={} sourceLayoutKind={} processingPath={} scanMode={}",
+            picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+            targetReservation.target->Descriptor().identity.targetGeneration,
+            static_cast<int>(policy.identity.kind), policy.identity.generation,
+            policy.envelope.IsKnown(), policy.envelope.minimumLinearComponent,
+            policy.envelope.maximumLinearComponent, static_cast<int>(policy.envelope.unit),
+            static_cast<int>(policy.envelope.provenance), policy.envelope.compositionGeneration,
+            picture.sourceColorState.layout.visibleWidth, picture.sourceColorState.layout.visibleHeight,
+            width, height,
+            field.field == RendererFieldSelection::FULL && field.pass == RendererFieldPass::FRAME,
+            static_cast<int>(picture.sourceColorState.classification),
+            static_cast<int>(picture.sourceColorState.layout.kind),
+            static_cast<int>(color.processing.path), static_cast<int>(color.scanMode));
   return render;
 }
 
@@ -512,6 +722,19 @@ void VulkanLibplaceboProducerBundle::ReclaimTargets() noexcept
   // target-use record without making the producer infer completion.
   static_cast<void>(m_publication.PollReadCompletions());
   m_targetPool->Reclaim(backend.executionContext);
+}
+
+void VulkanLibplaceboProducerBundle::ClearCompletedTransaction() noexcept
+{
+  m_work.reset();
+  m_source.reset();
+  m_targetReservation.reset();
+  m_revokedCompletedWork.reset();
+  m_pendingReconcileDiagnosticPolls = 0;
+  m_signalEnvelopePolicy = {};
+  m_signalEnvelope = {};
+  m_core.reset();
+  m_execution.reset();
 }
 
 bool VulkanLibplaceboProducerBundle::RollbackImportedResource(
@@ -545,10 +768,17 @@ RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRende
   const auto slot = m_slots->FindSlotForPresentation(handle, backend.executionContext);
   if (!slot)
     return RendererRetirementNotificationStatus::STALE_HANDLE;
+  const auto snapshot = m_slots->Snapshot(*slot);
+  if (!snapshot)
+    return RendererRetirementNotificationStatus::STALE_HANDLE;
 
   const auto status = m_slots->Retire(*slot, backend.executionContext);
   if (status == RendererSlotTransitionStatus::ACCEPTED)
+  {
+    static_cast<void>(m_publication.RetireSource(snapshot->presentationIdentity));
+    ReclaimTargets();
     return RendererRetirementNotificationStatus::ACCEPTED;
+  }
   if (status == RendererSlotTransitionStatus::ALREADY_RETIRING)
     return RendererRetirementNotificationStatus::ALREADY_RETIRING;
 
@@ -631,19 +861,43 @@ RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
 }
 
 RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
-    const VideoPictureIdentity& currentSource,
+    const VideoPictureIdentity& presentationSource,
+    const VideoSourceLifetimeIdentity& currentLifetime,
     const GuiCompositionColorDomain& color,
     bool referenceWhiteIsSdr,
     bool alphaOpaque)
 {
+  if (m_revokedCompletedWork)
+  {
+    ReclaimTargets();
+    if (m_targetPool && m_targetPool->Find(*m_revokedCompletedWork) != nullptr)
+      return {RendererCompletionReconcileStatus::PENDING, 0, 1, 0};
+
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-COMPLETION outcome=REVOKED_SOURCE_COMPLETED workGeneration={} "
+               "publicationSuppressed=true targetReclaimed=true",
+               m_revokedCompletedWork->workGeneration);
+    ClearCompletedTransaction();
+    return {RendererCompletionReconcileStatus::CONTAINED, 0, 0, 1};
+  }
+
   if (!m_backend || !m_completionProvider || !m_slots || !m_targetPool || !m_executor || !m_work)
     return {RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
 
+  // Presentation may lag both producer completion and seek invalidation. Its
+  // identity is diagnostic only; publication lifetime comes from the
+  // independently transported RenderManager/decoder authority.
+  const bool sourceLifetimeCurrent =
+      currentLifetime.IsValid() && m_source &&
+      currentLifetime.epoch == m_source->epoch &&
+      currentLifetime.timelineGeneration == m_source->timelineGeneration;
+  const auto renderedSource = m_source;
   bool published = false;
   VulkanCompletedVideoTargetPublicationStatus publicationStatus{
       VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE};
-  const auto observer = [this, &currentSource, &color, referenceWhiteIsSdr, alphaOpaque, &published,
-                        &publicationStatus](
+  const auto observer = [this, &presentationSource, &currentLifetime, &color,
+                        referenceWhiteIsSdr, alphaOpaque,
+                        sourceLifetimeCurrent, renderedSource, &published, &publicationStatus](
                             const RendererCompletionReservation& reservation,
                             LibplaceboRenderTargetResource& target,
                             const TargetRenderUseRecord& use,
@@ -652,8 +906,7 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
     if (reservation.key.kind != RendererCompletionWorkKind::RENDER || !m_completionProvider ||
         !m_work || !m_source || reservation.key.renderWork != *m_work)
       return;
-    if (currentSource.epoch != m_source->epoch || currentSource.sequence != m_source->sequence ||
-        currentSource.timelineGeneration != m_source->timelineGeneration)
+    if (!sourceLifetimeCurrent || !renderedSource)
       return;
     const auto token = m_completionProvider->CompletionToken(reservation);
     if (!token)
@@ -661,48 +914,112 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
     const auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(target);
     if (!physical)
       return;
-    VulkanCompletedVideoTargetCandidate candidate{currentSource,
-                                                   reservation.key.renderWork,
-                                                   use.content,
-                                                   m_backend->ExecutionContext(),
-                                                   target.Descriptor().identity.targetGeneration,
-                                                   physical->ImageGeneration(),
-                                                   *token,
-                                                   color,
-                                                   referenceWhiteIsSdr,
-                                                   alphaOpaque,
-                                                   m_signalEnvelope.IsStructurallyValid()
-                                                       ? m_signalEnvelope
-                                                       : KODI::VIDEO::LinearSignalEnvelope::Unknown(
-                                                             color,
-                                                             target.Descriptor().identity.targetGeneration),
-                                                   m_signalEnvelopePolicy};
+    VulkanCompletedVideoTargetCandidate candidate{
+        *renderedSource,
+        reservation.key.renderWork,
+        use.content,
+        m_backend->ExecutionContext(),
+        target.Descriptor().identity.targetGeneration,
+        physical->ImageGeneration(),
+        *token,
+        color,
+        referenceWhiteIsSdr,
+        alphaOpaque,
+        m_signalEnvelope.IsStructurallyValid()
+            ? m_signalEnvelope
+            : KODI::VIDEO::LinearSignalEnvelope::Unknown(
+                  color, target.Descriptor().identity.targetGeneration),
+        m_signalEnvelopePolicy};
     static_cast<void>(completion);
-    publicationStatus = m_publication.Publish(*m_targetPool, target, candidate, currentSource);
+    publicationStatus = m_publication.Publish(*m_targetPool, target, candidate, currentLifetime);
     published = publicationStatus == VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
-    CLog::LogF(LOGINFO, "VULKAN-VIDEO-COMPLETION PUBLICATION_RESULT status={} published={}",
-               static_cast<int>(publicationStatus), published);
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-COMPLETION PUBLICATION_RESULT status={} published={} "
+               "source={}:{}:{} presentationSource={}:{}:{} canonicalLifetime={}:{} "
+               "sourceLifetimeCurrent={}",
+               static_cast<int>(publicationStatus), published, renderedSource->epoch,
+               renderedSource->sequence, renderedSource->timelineGeneration,
+               presentationSource.epoch, presentationSource.sequence,
+               presentationSource.timelineGeneration, currentLifetime.epoch,
+               currentLifetime.timelineGeneration, sourceLifetimeCurrent);
   };
   const auto result = m_executor->MaintainCompletions(
       *m_backend, *m_completionProvider, *m_slots,
       [this](const RendererWorkIdentity& work) { return m_targetPool->Find(work); }, observer);
+  if (result.status == RendererCompletionReconcileStatus::PENDING && m_work && m_source)
+  {
+    ++m_pendingReconcileDiagnosticPolls;
+    if (m_pendingReconcileDiagnosticPolls == 1 || m_pendingReconcileDiagnosticPolls % 120 == 0)
+    {
+      const auto* target = m_targetPool->Find(*m_work);
+      const auto* physical = target ? GetVulkanLibplaceboRenderTargetPhysicalResource(*target)
+                                    : nullptr;
+      CLog::LogF(LOGINFO,
+                 "VULKAN-VIDEO-COMPLETION RENDER_USE_PENDING polls={} source={}:{}:{} "
+                 "rendererHandle={} renderSlot={}:{} workGeneration={} executionDomainGeneration={} "
+                 "targetGeneration={} imageGeneration={} targetFound={} physicalTargetFound={}",
+                 m_pendingReconcileDiagnosticPolls, m_source->epoch, m_source->sequence,
+                 m_source->timelineGeneration,
+                 m_work->resource.primaryHandle ? m_work->resource.primaryHandle->ToString()
+                                                : "<none>",
+                 m_work->slot.index, m_work->slot.generation, m_work->workGeneration,
+                 m_executionDomain.generation,
+                 target ? target->Descriptor().identity.targetGeneration : 0,
+                 physical ? physical->ImageGeneration() : 0, target != nullptr,
+                 physical != nullptr);
+    }
+  }
   if (result.status == RendererCompletionReconcileStatus::SUCCESS && published)
   {
     // The exact work, target and source have already been transferred to the
     // immutable publication and the pool's STABLE entry.  Release only the
     // driver call state so the next transaction can obtain fresh identities;
     // the authorities remain the owners of completion and retirement.
-    m_work.reset();
-    m_source.reset();
-    m_targetReservation.reset();
-    m_signalEnvelopePolicy = {};
-    m_signalEnvelope = {};
-    m_core.reset();
-    m_execution.reset();
+    ClearCompletedTransaction();
     ReclaimTargets();
   }
   else if (result.status == RendererCompletionReconcileStatus::SUCCESS && !published)
   {
+    if (!sourceLifetimeCurrent)
+    {
+      const auto revokedWork = *m_work;
+      if (!m_targetPool->RequestRelease(revokedWork))
+      {
+        CLog::LogF(LOGERROR,
+                   "VULKAN-VIDEO-COMPLETION outcome=REVOKED_SOURCE_RELEASE_REJECTED "
+                   "workGeneration={} publicationSuppressed=true",
+                   revokedWork.workGeneration);
+        return {RendererCompletionReconcileStatus::INVALID_RESULT, result.completed,
+                result.pending, result.contained};
+      }
+
+      m_revokedCompletedWork = revokedWork;
+      ReclaimTargets();
+      const bool targetReclaimed = m_targetPool->Find(revokedWork) == nullptr;
+      CLog::LogF(LOGINFO,
+                 "VULKAN-VIDEO-COMPLETION outcome=REVOKED_SOURCE_COMPLETED "
+                 "source={}:{}:{} presentationSource={}:{}:{} canonicalLifetime={}:{} "
+                 "physicalCompletion=COMPLETE sourceLifetimeCurrent={} "
+                 "workGeneration={} targetGeneration={} completionObserved=true "
+                 "publicationSuppressed=true targetReleaseRequested=true targetReclaimed={}",
+                 m_source ? m_source->epoch : 0, m_source ? m_source->sequence : 0,
+                 m_source ? m_source->timelineGeneration : 0, presentationSource.epoch,
+                 presentationSource.sequence, presentationSource.timelineGeneration,
+                 currentLifetime.epoch, currentLifetime.timelineGeneration,
+                 sourceLifetimeCurrent,
+                 revokedWork.workGeneration,
+                 m_targetReservation ? m_targetReservation->targetIdentity.targetGeneration : 0,
+                 targetReclaimed);
+      if (targetReclaimed)
+      {
+        ClearCompletedTransaction();
+        return {RendererCompletionReconcileStatus::CONTAINED, result.completed,
+                result.pending, result.contained + 1};
+      }
+      return {RendererCompletionReconcileStatus::PENDING, result.completed, 1,
+              result.contained};
+    }
+
     // Completion was observed, but the immutable publication contract did not
     // accept the candidate. Do not report SUCCESS: the caller must retain the
     // accepted transaction rather than admitting a second one as if ownership

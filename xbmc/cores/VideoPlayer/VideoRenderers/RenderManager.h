@@ -335,6 +335,8 @@ public:
   bool UnInit(ProducersQuiesced prerequisite);
   bool Flush(bool wait, const RenderFlushRequest& request);
   bool PrepareRendererFlushForAsyncExecution(const RenderFlushRequest& request);
+  void UpdateSourceLifetimeTimeline(uint64_t timelineGeneration, std::string_view reason);
+  void UpdateSourceLifetimeEpoch(uint32_t epoch, std::string_view reason);
   bool IsConfigured() const;
   void ToggleDebug();
   void ToggleDebugVideo();
@@ -753,6 +755,11 @@ protected:
   mutable CCriticalSection m_presentlock;
   CCriticalSection m_datalock;
   mutable std::mutex m_rendererLifecycleMutex;
+  // Canonical decoded-source lifetime; protected by m_rendererLifecycleMutex
+  // and synchronously transported to the active backend before source
+  // timeline/decoder-generation owners advance.
+  VideoSourceLifetimeIdentity m_sourceLifetimeAuthority;
+  uint64_t m_sourceLifetimeAuthorityGeneration{0};
   bool m_terminalShutdownPending{false}; // m_statelock
   bool m_bTriggerUpdateResolution = false; // m_statelock
   bool m_bRenderGUI = true; // m_presentlock
@@ -1003,6 +1010,10 @@ protected:
   // Requires all manager ownership locks to be released on entry.
   AuthorityRevocationExecutionResult ExecuteAuthorityRevocationFanoutUnlocked(
       const AuthorityRevocationSnapshot& snapshot, CBaseRenderer* renderer = nullptr);
+  void PublishSourceLifetimeAuthorityLocked(CBaseRenderer* renderer,
+                                            const VideoSourceLifetimeIdentity& lifetime,
+                                            std::string_view event,
+                                            std::string_view reason);
   void SnapshotRendererRetirementWorkLocked(AuthorityRevocationSnapshot& snapshot,
                                             RendererRetirementReason reason);
   void RevokeOutputShadowAuthorizationLocked(

@@ -60,6 +60,18 @@ std::optional<VulkanGuiCompletedTargetLease> VulkanGuiFrameBridge::TakeCompleted
   return result;
 }
 
+std::optional<VulkanGuiCompletedTargetLease> VulkanGuiFrameBridge::AcquireCurrentLease() noexcept
+{
+  if (m_completedLease)
+    return TakeCompletedLease();
+  return m_pool ? m_pool->AcquireCurrentContentLease() : std::nullopt;
+}
+
+bool VulkanGuiFrameBridge::ConsumeFullReconstructionRequest() noexcept
+{
+  return m_pool && m_pool->ConsumeFullReconstructionRequest();
+}
+
 std::optional<VulkanCompletedDrawTarget> VulkanGuiFrameBridge::TakeCompletedTarget() noexcept
 {
   return m_consumer ? m_consumer->TakeCompletedTarget() : std::nullopt;

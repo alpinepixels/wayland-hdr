@@ -2,6 +2,7 @@
 
 #include "VulkanGuiPipelineSet.h"
 #include "VulkanGuiWorkingTargetContract.h"
+#include "utils/log.h"
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -11,12 +12,23 @@ std::unique_ptr<VulkanOffscreenTarget> MakeTarget(const VulkanRuntimeGuiGraphInp
                                                   VulkanCommandPool& commands,
                                                   VulkanCompletionAuthority& completion)
 {
+  const auto usage = VulkanGuiPixelProbeEnabled()
+                         ? VulkanGuiWorkingTargetContract::PIXEL_PROBE_USAGE
+                         : VulkanGuiWorkingTargetContract::USAGE;
   auto image = CreateVulkanOwnedImage(
       input.imageApi, input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
       {input.foundation.Device().ExecutionContext(), VulkanGuiWorkingTargetContract::FORMAT,
-       input.extent, VulkanGuiWorkingTargetContract::USAGE});
+       input.extent, usage});
   if (!image.image)
+  {
+    if (VulkanGuiPixelProbeEnabled())
+      CLog::Log(LOGERROR,
+                "VULKAN-GUI-PIXEL-PROBE phase=TARGET_CREATE status={} nativeResult={} "
+                "extent={}x{} usage={}",
+                static_cast<int>(image.status), static_cast<int>(image.nativeResult),
+                input.extent.width, input.extent.height, static_cast<uint32_t>(usage));
     return nullptr;
+  }
   return std::make_unique<VulkanOffscreenTarget>(
       std::move(image.image), commands, completion, input.foundation.Device().ExecutionContext(),
       input.offscreenApi);
@@ -63,7 +75,8 @@ VulkanRuntimeGuiGraph::Create(const VulkanRuntimeGuiGraphInput& input)
       VulkanGuiPipelineSetStatus::SUCCESS)
     return {VulkanRuntimeGuiGraphStatus::PIPELINE_FAILED, nullptr};
   auto poolTarget = MakeTarget(input, input.foundation.Commands(), input.foundation.Completion());
-  if (!poolTarget)
+  auto successorTarget = MakeTarget(input, input.foundation.Commands(), input.foundation.Completion());
+  if (!poolTarget || !successorTarget)
     return {VulkanRuntimeGuiGraphStatus::TARGET_FAILED, nullptr};
   auto resolver = std::make_unique<VulkanGuiTextureResolver>(
       identity, input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
@@ -74,7 +87,9 @@ VulkanRuntimeGuiGraph::Create(const VulkanRuntimeGuiGraphInput& input)
       input.foundation.Commands(), input.foundation.Completion(), identity,
       VulkanGuiGeometryNativeApi{}, input.drawApi, &input.foundation.Retirement());
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.reserve(2);
   targets.emplace_back(std::move(poolTarget));
+  targets.emplace_back(std::move(successorTarget));
   auto targetPool = std::make_unique<VulkanGuiTargetPool>(
       std::move(targets), input.foundation.Completion(), identity, input.extent,
       input.poolGeneration, &input.foundation.Retirement());

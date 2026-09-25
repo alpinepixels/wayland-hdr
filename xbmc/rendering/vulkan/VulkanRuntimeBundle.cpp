@@ -14,6 +14,32 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
+const char* RuntimeStateName(VulkanRuntimeState state) noexcept
+{
+  switch (state)
+  {
+    case VulkanRuntimeState::UNINITIALIZED: return "UNINITIALIZED";
+    case VulkanRuntimeState::PREPARING: return "PREPARING";
+    case VulkanRuntimeState::READY: return "READY";
+    case VulkanRuntimeState::ACTIVE: return "ACTIVE";
+    case VulkanRuntimeState::QUIESCING: return "QUIESCING";
+    case VulkanRuntimeState::QUIESCENT: return "QUIESCENT";
+    case VulkanRuntimeState::RETIRING: return "RETIRING";
+    case VulkanRuntimeState::TERMINAL: return "TERMINAL";
+  }
+  return "UNKNOWN";
+}
+
+const char* RuntimeVideoGraphStatusName(VulkanRuntimeVideoGraphStatus status) noexcept
+{
+  switch (status)
+  {
+    case VulkanRuntimeVideoGraphStatus::SUCCESS: return "SUCCESS";
+    case VulkanRuntimeVideoGraphStatus::INVALID_INPUT: return "INVALID_INPUT";
+    case VulkanRuntimeVideoGraphStatus::PRODUCER_FAILED: return "PRODUCER_FAILED";
+  }
+  return "UNKNOWN";
+}
 } // namespace
 
 const char* VulkanRuntimeOutputRealizationStatusToString(
@@ -355,38 +381,204 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
   return result;
 }
 
-bool VulkanRuntimeBundle::AttachVideoGraph(
+VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
     const VulkanLibplaceboProducerBundleRequest& request) noexcept
 {
   auto* foundation = Foundation();
-  if (!m_nativeReady || m_native.video || !foundation || !m_native.gui ||
-      !m_native.composition || (m_state != VulkanRuntimeState::PREPARING &&
-                                m_state != VulkanRuntimeState::READY &&
-                                m_state != VulkanRuntimeState::ACTIVE))
-    return false;
+  const bool stateAllowsAttach = m_state == VulkanRuntimeState::PREPARING ||
+                                 m_state == VulkanRuntimeState::READY ||
+                                 m_state == VulkanRuntimeState::ACTIVE;
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_CHECK runtimeGeneration={} state={} "
+            "nativeReady={} videoAlreadyPresent={} foundationPresent={} guiPresent={} "
+            "compositionPresent={} frameCoordinatorPresent={} frameCoordinatorState={} "
+            "stateAllowsAttach={}",
+            m_generation, RuntimeStateName(m_state),
+            m_nativeReady, m_native.video != nullptr, foundation != nullptr, m_native.gui != nullptr,
+            m_native.composition != nullptr, m_frameCoordinator != nullptr,
+            m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
+            stateAllowsAttach);
+  if (!m_nativeReady || m_native.video || !foundation || !m_native.gui || !m_native.composition ||
+      !stateAllowsAttach)
+  {
+    const char* reason = !m_nativeReady ? "NATIVE_NOT_READY" :
+                         m_native.video ? "VIDEO_GRAPH_ALREADY_PRESENT" :
+                         !foundation ? "FOUNDATION_MISSING" :
+                         !m_native.gui ? "GUI_GRAPH_MISSING" :
+                         !m_native.composition ? "COMPOSITION_GRAPH_MISSING" :
+                                                 "RUNTIME_STATE_DISALLOWS_ATTACH";
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=REJECTED reason={}", reason);
+    return {VulkanRuntimeVideoGraphAttachDisposition::REJECTED, reason};
+  }
   VulkanRuntimeVideoGraphInput graphInput{*foundation, request};
   auto result = VulkanRuntimeVideoGraph::Create(graphInput);
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status={} graphPresent={}",
+            RuntimeVideoGraphStatusName(result.first), result.second != nullptr);
   if (result.first != VulkanRuntimeVideoGraphStatus::SUCCESS || !result.second)
-    return false;
-  if (result.second->ExecutionContext() != foundation->Device().ExecutionContext())
-    return false;
-  m_native.video = std::move(result.second);
-  if (m_native.output)
-    m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
-        *m_native.gui, *m_native.video, *m_native.composition, *m_native.output);
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=REJECTED "
+              "reason=VIDEO_GRAPH_CREATE_FAILED graphStatus={}",
+              RuntimeVideoGraphStatusName(result.first));
+    return {VulkanRuntimeVideoGraphAttachDisposition::REJECTED, "VIDEO_GRAPH_CREATE_FAILED"};
+  }
+  const auto graphIdentity = result.second->ExecutionContext();
+  const auto foundationIdentity = foundation->Device().ExecutionContext();
+  const bool identityMatches = graphIdentity == foundationIdentity;
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=GRAPH_IDENTITY graphGeneration={} "
+            "foundationGeneration={} matches={}",
+            graphIdentity.contextGeneration, foundationIdentity.contextGeneration, identityMatches);
+  if (!identityMatches)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=REJECTED "
+              "reason=EXECUTION_CONTEXT_MISMATCH");
+    return {VulkanRuntimeVideoGraphAttachDisposition::REJECTED,
+            "EXECUTION_CONTEXT_MISMATCH"};
+  }
+  if (m_frameCoordinator)
+  {
+    // Keep the existing coordinator: its composition executor may own a
+    // pending GUI-only transaction that must continue to reconcile after the
+    // video graph is attached. Replacing the coordinator would strand that
+    // executor in PENDING and turn the next Execute() into INVALID_INPUT.
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=COORDINATOR_ATTACH_ENTER coordinatorPresent=1");
+    const auto attachResult = m_frameCoordinator->AttachVideoGraph(*result.second, m_generation);
+    if (!attachResult.IsAccepted())
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN-VIDEO-PREPARE phase=COORDINATOR_ATTACH_RESULT status=REJECTED "
+                "reason={}", attachResult.reason);
+      return attachResult;
+    }
+    m_native.video = std::move(result.second);
+    m_native.video->SetPublicationSourceAuthority(
+        m_presentedVideoFrame
+            ? std::optional<::VideoPictureIdentity>{m_presentedVideoFrame->source}
+            : std::nullopt);
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status={} reason={}",
+              attachResult.disposition ==
+                      VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE
+                  ? "ACTIVE"
+                  : "PENDING",
+              attachResult.reason);
+    return attachResult;
+  }
   else
-    m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
-        *m_native.gui, *m_native.video, *m_native.composition);
-  return true;
+  {
+    m_native.video = std::move(result.second);
+    m_native.video->SetPublicationSourceAuthority(
+        m_presentedVideoFrame
+            ? std::optional<::VideoPictureIdentity>{m_presentedVideoFrame->source}
+            : std::nullopt);
+    if (m_native.output)
+      m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+          *m_native.gui, *m_native.composition, *m_native.output);
+    else
+      m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+          *m_native.gui, *m_native.composition);
+    const auto attachResult = m_frameCoordinator->AttachVideoGraph(*m_native.video, m_generation);
+    if (!attachResult.IsAccepted())
+    {
+      m_native.video->Invalidate();
+      m_native.video.reset();
+      m_frameCoordinator.reset();
+      return attachResult;
+    }
+    return attachResult;
+  }
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=SUCCESS "
+            "runtimeGeneration={} graphPresent=1 runtimeState={} coordinatorPresent={} "
+            "coordinatorState={}",
+            m_generation, RuntimeStateName(m_state), m_frameCoordinator != nullptr,
+            m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1);
+  return {VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE,
+          "COORDINATOR_CREATED_WITH_VIDEO_GRAPH"};
 }
 
 bool VulkanRuntimeBundle::DetachVideoGraph() noexcept
 {
-  if (!m_native.video || !ObserveOutstandingOwnership().Empty())
+  if (!m_native.video)
     return false;
-  m_frameCoordinator.reset();
+  if (m_frameCoordinator && m_frameCoordinator->HasPendingVideoGraphAttachment())
+  {
+    if (!m_frameCoordinator->CancelPendingVideoGraph(*m_native.video) ||
+        m_native.video->HasOutstandingOwnership())
+      return false;
+  }
+  else if (!ObserveOutstandingOwnership().Empty())
+    return false;
+  else
+    m_frameCoordinator.reset();
   m_native.video->Invalidate();
   m_native.video.reset();
+  return true;
+}
+
+bool VulkanRuntimeBundle::SetPresentedVideoFrame(
+    bool videoExpected,
+    std::optional<VulkanRuntimeFrameInput::VideoFrame> videoFrame) noexcept
+{
+  const bool oldExpected = m_videoFrameExpected;
+  const bool oldFramePresent = m_presentedVideoFrame.has_value();
+  if (videoExpected)
+  {
+    if (videoFrame &&
+        (!videoFrame->IsValid() || videoFrame->runtimeGeneration != m_generation))
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=0 reason=INVALID_FRAME "
+                "expected={} framePresent={} oldExpected={} oldFramePresent={}",
+                videoExpected, videoFrame.has_value(), oldExpected, oldFramePresent);
+      return false;
+    }
+  }
+  else if (videoFrame)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=0 "
+              "reason=FRAME_WITHOUT_EXPECTATION expected=0 framePresent=1 "
+              "oldExpected={} oldFramePresent={}",
+              oldExpected, oldFramePresent);
+    return false;
+  }
+
+  m_videoFrameExpected = videoExpected;
+  m_presentedVideoFrame = std::move(videoFrame);
+  if (m_native.video)
+  {
+    m_native.video->SetPublicationSourceAuthority(
+        m_presentedVideoFrame
+            ? std::optional<::VideoPictureIdentity>{m_presentedVideoFrame->source}
+            : std::nullopt);
+  }
+  const char* reason = !videoExpected
+                           ? "RENDERER_NOT_CONFIGURED"
+                       : m_presentedVideoFrame
+                           ? "CURRENT_PRESENTATION_PUBLISHED"
+                           : "CURRENT_PRESENTATION_UNAVAILABLE";
+  if (oldExpected != m_videoFrameExpected)
+  {
+    CLog::Log(LOGINFO, "VULKAN-VIDEO-FRAME-BRIDGE EXPECTATION old={} new={} reason={}",
+              oldExpected, m_videoFrameExpected, reason);
+  }
+  if (!m_presentedVideoFrame)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-FRAME-BRIDGE CLEAR reason={} previousFramePresent={} "
+              "expectedBefore={} expectedAfter={}",
+              reason, oldFramePresent, oldExpected, m_videoFrameExpected);
+  }
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=1 expected={} "
+            "framePresent={} reason={}",
+            m_videoFrameExpected, m_presentedVideoFrame.has_value(), reason);
   return true;
 }
 
@@ -407,15 +599,49 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork() noexcept
 
 void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) noexcept
 {
+  if (m_frameCoordinator && m_native.video &&
+      m_frameCoordinator->HasPendingVideoGraphAttachment() &&
+      m_frameCoordinator->PendingVideoGraphRuntimeGeneration() != m_generation)
+  {
+    const uint64_t requestedGeneration =
+        m_frameCoordinator->PendingVideoGraphRuntimeGeneration();
+    if (m_frameCoordinator->CancelPendingVideoGraph(*m_native.video))
+    {
+      m_native.video->Invalidate();
+      CLog::Log(LOGWARNING,
+                "VULKAN-VIDEO-ATTACH state=CANCELLED reason=RUNTIME_GENERATION_CHANGED "
+                "requestedGeneration={} currentGeneration={}",
+                requestedGeneration, m_generation);
+    }
+  }
+  const auto coordinatorState = m_frameCoordinator
+                                    ? static_cast<int>(m_frameCoordinator->State())
+                                    : -1;
+  CLog::Log(LOGINFO,
+            "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_BEGIN mode={} runtimeState={} active={} "
+            "gui={} coordinator={} coordinatorState={} videoPending={} videoActive={} "
+            "presentationPending={}",
+            static_cast<int>(mode), static_cast<int>(m_state), IsActive(), m_native.gui != nullptr,
+            m_frameCoordinator != nullptr, coordinatorState,
+            m_native.video && m_native.video->HasPendingSubmission(),
+            m_native.video && m_native.video->Producer().HasActiveTransaction(),
+            m_native.presentation && m_native.presentation->Coordinator().IsPending());
   if (Foundation())
     Foundation()->Retirement().Poll();
   if ((mode == NativeFrameProgressMode::NORMAL && !IsActive()) ||
       (mode == NativeFrameProgressMode::DRAIN && m_state != VulkanRuntimeState::QUIESCING) ||
       !m_native.gui || !m_frameCoordinator)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_SKIPPED mode={} runtimeState={} active={} "
+              "gui={} coordinator={}",
+              static_cast<int>(mode), static_cast<int>(m_state), IsActive(),
+              m_native.gui != nullptr, m_frameCoordinator != nullptr);
     return;
+  }
 
   const auto guiPoll = m_native.gui->Frame().Poll();
-  CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH GUI_PROGRESS status={}",
+  CLog::Log(LOGINFO, "VULKAN-FRAME-DISPATCH GUI_PROGRESS status={}",
             static_cast<int>(guiPoll));
 
   VulkanRuntimeFrameInput input;
@@ -428,18 +654,36 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
   input.outputTransform = m_outputTransform;
   input.outputTransformGeneration = m_outputTransformGeneration;
   input.realizationGeneration = m_realizationGeneration;
-  input.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  input.videoExpected = m_videoFrameExpected;
+  input.videoFrame = m_presentedVideoFrame;
+  input.compositionMode = m_videoFrameExpected ? VulkanCompositionMode::VIDEO_GUI
+                                                : VulkanCompositionMode::GUI_ONLY;
 
   // Producer completion is a runtime-graph authority, not renderer-instance
   // bookkeeping. Drive it before composition so a completed video target can
   // become the exact input for the next composition transaction.
   if (m_native.video)
-    static_cast<void>(m_native.video->ReconcilePendingSubmission());
+  {
+    const auto producerBeforePending = m_native.video->HasPendingSubmission();
+    const auto producerBeforeActive = m_native.video->Producer().HasActiveTransaction();
+    const auto producerResult = m_native.video->ReconcilePendingSubmission();
+    CLog::Log(LOGINFO,
+              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_PRODUCER beforePending={} beforeActive={} "
+              "status={} pending={} completed={} contained={} afterPending={} afterActive={}",
+              producerBeforePending, producerBeforeActive,
+              static_cast<int>(producerResult.status), producerResult.pending,
+              producerResult.completed, producerResult.contained,
+              m_native.video->HasPendingSubmission(),
+              m_native.video->Producer().HasActiveTransaction());
+  }
 
   auto* presentation = m_native.presentation ? &m_native.presentation->Coordinator() : nullptr;
   if (presentation && presentation->IsPending())
   {
-    static_cast<void>(presentation->Reconcile());
+    const auto presentationResult = presentation->Reconcile();
+    CLog::Log(LOGINFO,
+              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_PRESENTATION status={} pendingAfter={}",
+              static_cast<int>(presentationResult.result), presentation->IsPending());
     if (!presentation->IsPending() && m_native.output &&
         m_native.output->Publication().Current())
     {
@@ -455,27 +699,70 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
   // Drain mode must therefore continue this progression after admission closes.
   if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::PENDING)
   {
+    CLog::Log(LOGINFO,
+              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=RECONCILE "
+              "stateBefore={} executorState={} tokenValid={} tokenValue={}",
+              static_cast<int>(m_frameCoordinator->State()),
+              static_cast<int>(m_native.composition->Executor().State()),
+              m_native.composition->Executor().HasPendingCompletionToken(),
+              m_native.composition->Executor().PendingCompletionValue());
     const auto status = m_frameCoordinator->Reconcile();
-    CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_RECONCILE status={}",
+    CLog::Log(LOGINFO, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_RECONCILE status={}",
               static_cast<int>(status));
+    CLog::Log(LOGINFO,
+              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR result=RECONCILE "
+              "status={} stateAfter={} executorStateAfter={} tokenValidAfter={} tokenValueAfter={}",
+              static_cast<int>(status), static_cast<int>(m_frameCoordinator->State()),
+              static_cast<int>(m_native.composition->Executor().State()),
+              m_native.composition->Executor().HasPendingCompletionToken(),
+              m_native.composition->Executor().PendingCompletionValue());
   }
   else if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
            m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE)
   {
+    CLog::Log(LOGINFO,
+              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=PROGRESS_ACCEPTED "
+              "stateBefore={}",
+              static_cast<int>(m_frameCoordinator->State()));
     const auto status = m_frameCoordinator->ProgressAccepted(input);
-    CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_PROGRESS status={}",
+    CLog::Log(LOGINFO, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_PROGRESS status={}",
               static_cast<int>(status));
   }
+  else if (m_frameCoordinator->State() ==
+           VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-FRAME-DISPATCH COORDINATOR_GATE state=COMPOSITION_FAILED "
+              "startAllowed=0 reconcileAllowed=0 reason=STATUS6_STICKY_STATE "
+              "videoGraph={} outputGraph={} videoExpected={} hasVideoFrame={}",
+              m_native.video != nullptr, m_native.output != nullptr, m_videoFrameExpected,
+              m_presentedVideoFrame.has_value());
+  }
+  else
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=NONE state={}",
+              static_cast<int>(m_frameCoordinator->State()));
+  }
+
+  CLog::Log(LOGINFO,
+            "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_END runtimeState={} coordinatorState={} "
+            "videoPending={} videoActive={} presentationPending={}",
+            static_cast<int>(m_state), static_cast<int>(m_frameCoordinator->State()),
+            m_native.video && m_native.video->HasPendingSubmission(),
+            m_native.video && m_native.video->Producer().HasActiveTransaction(),
+            m_native.presentation && m_native.presentation->Coordinator().IsPending());
 }
 
 VulkanRuntimeBundle::VulkanNativeFrameProgressResult
-VulkanRuntimeBundle::PresentCompletedNativeFrame() noexcept
+VulkanRuntimeBundle::PresentCompletedNativeFrame(uint64_t presentationFeedbackId) noexcept
 {
-  return PresentCompletedNativeFrame(NativeFrameProgressMode::NORMAL);
+  return PresentCompletedNativeFrame(NativeFrameProgressMode::NORMAL, presentationFeedbackId);
 }
 
 VulkanRuntimeBundle::VulkanNativeFrameProgressResult
-VulkanRuntimeBundle::PresentCompletedNativeFrame(NativeFrameProgressMode mode) noexcept
+VulkanRuntimeBundle::PresentCompletedNativeFrame(
+    NativeFrameProgressMode mode, uint64_t presentationFeedbackId) noexcept
 {
   VulkanNativeFrameProgressResult result;
   if ((mode == NativeFrameProgressMode::NORMAL && !IsActive()) ||
@@ -514,6 +801,41 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(NativeFrameProgressMode mode) n
   if (receipt.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
       receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL)
   {
+    const char* presentResult = receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL
+                                    ? "SUBOPTIMAL"
+                                    : "PRESENTED";
+    if (m_frameCoordinator &&
+        m_frameCoordinator->LastAcceptedCompositionMode() == VulkanCompositionMode::VIDEO_GUI)
+    {
+      const auto* const swapchain = m_native.wayland->Target().Swapchain();
+      CLog::Log(LOGINFO,
+                "VULKAN-NATIVE-PRESENT phase=SUBMIT presentationFeedbackId={} "
+                "outputTargetGeneration={} "
+                "outputImageGeneration={} outputPoolGeneration={} outputSlot={} "
+                "outputSlotGeneration={} outputPublicationGeneration={} "
+                "outputRealizationGeneration={} outputExtent={}x{} outputLayout={} "
+                "executionPhysicalDevice={} executionContextGeneration={} "
+                "presentationTargetGeneration={} surfaceGeneration={} drawableGeneration={} "
+                "swapchainGeneration={} swapchainVkFormat={} acquiredImageIndex={} "
+                "acquiredImageGeneration={} "
+                "commandSubmitAttempted={} commandSubmitVkResult={} queuePresentResult={} "
+                "feedbackAvailable={} result=SUBMITTED",
+                presentationFeedbackId, output.view.handle.targetGeneration,
+                output.view.handle.imageGeneration,
+                output.view.handle.poolGeneration, output.view.handle.slot,
+                output.view.handle.slotGeneration, output.outputTransformGeneration,
+                output.realizationGeneration, output.view.extent.width,
+                output.view.extent.height, static_cast<int>(output.view.layout),
+                output.view.handle.executionContext.physicalDevice.value,
+                output.view.handle.executionContext.contextGeneration,
+                targetIdentity.presentationGeneration, targetIdentity.surface.generation,
+                targetIdentity.drawable.value, targetIdentity.swapchainGeneration,
+                swapchain ? static_cast<int>(swapchain->Format())
+                          : static_cast<int>(VK_FORMAT_UNDEFINED),
+                receipt.imageIndex, receipt.imageGeneration, receipt.nativeSubmitAttempted,
+                static_cast<int>(receipt.nativeSubmitResult), presentResult,
+                presentationFeedbackId != 0);
+    }
     m_lastPresentedOutput = output.view.handle;
     result.presentation = VulkanNativePresentationDisposition::SUBMITTED;
   }

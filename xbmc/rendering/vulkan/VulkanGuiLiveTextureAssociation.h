@@ -23,6 +23,8 @@ public:
   void SetResolver(VulkanGuiTextureResolver& resolver) noexcept { m_resolver = &resolver; }
   [[nodiscard]] std::size_t AssociationCount() const noexcept { return m_sources.size(); }
   [[nodiscard]] uint64_t SnapshotIdentity(GUITextureSourceIdentity identity) const noexcept;
+  [[nodiscard]] std::shared_ptr<const VulkanGuiTextureSourceSnapshot> Snapshot(
+      GUITextureSourceIdentity identity) const noexcept;
 
 private:
   struct Entry

@@ -329,6 +329,23 @@ TEST_F(VulkanCompletionAuthorityTest, PollPending)
   EXPECT_EQ(completion->Poll(token), VulkanCompletionPollStatus::PENDING);
 }
 
+TEST_F(VulkanCompletionAuthorityTest, PollReportsExactTimelineCounterWithoutChangingStatus)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+
+  uint64_t observedCounter = UINT64_MAX;
+  state.counter = token.timelineValue - 1;
+  EXPECT_EQ(completion->Poll(token, observedCounter), VulkanCompletionPollStatus::PENDING);
+  EXPECT_EQ(observedCounter, token.timelineValue - 1);
+
+  state.counter = token.timelineValue;
+  EXPECT_EQ(completion->Poll(token, observedCounter), VulkanCompletionPollStatus::COMPLETE);
+  EXPECT_EQ(observedCounter, token.timelineValue);
+}
+
 TEST_F(VulkanCompletionAuthorityTest, PollCompleteExact)
 {
   auto completion = Make();

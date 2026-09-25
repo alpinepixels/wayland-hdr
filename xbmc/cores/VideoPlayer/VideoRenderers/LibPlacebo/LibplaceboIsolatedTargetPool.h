@@ -20,6 +20,12 @@ enum class IsolatedTargetReservationStatus
   INVALID_REQUEST,
 };
 
+enum class StableTargetPromotionPolicy
+{
+  REPLACE_PREVIOUS,
+  RETAIN_PREVIOUS,
+};
+
 struct IsolatedTargetReservation
 {
   IsolatedTargetReservationStatus status{IsolatedTargetReservationStatus::INVALID_REQUEST};
@@ -51,9 +57,11 @@ struct IsolatedTargetRepeatView
 
 /*! \brief Bounded physical target owner for standalone candidate and stable output.
  *
- * A target allocation is exclusive to one exact work. A promoted stable target
- * is read-repeatable but cannot be reserved for a newer render until it has
- * been demoted and all exact producer/presenter completions are terminal.
+ * A target allocation is exclusive to one exact work. The default promotion
+ * policy replaces the previous stable target; Vulkan may explicitly retain
+ * multiple stable targets until their exact presentation lifetimes retire.
+ * In either case an allocation remains unavailable until all exact
+ * producer/presenter uses are terminal.
  */
 class CLibplaceboIsolatedTargetPool
 {
@@ -70,9 +78,12 @@ public:
                                                    const TargetFactory& factory);
   [[nodiscard]] bool Commit(const IsolatedTargetReservation& reservation,
                             const RendererWorkIdentity& work);
-  [[nodiscard]] bool PromoteStable(const RendererWorkIdentity& work);
+  [[nodiscard]] bool PromoteStable(
+      const RendererWorkIdentity& work,
+      StableTargetPromotionPolicy policy = StableTargetPromotionPolicy::REPLACE_PREVIOUS);
   void InvalidateStable(const RendererWorkIdentity& work);
   void MarkPresentationUse(const RendererWorkIdentity& work);
+  [[nodiscard]] bool RequestRelease(const RendererWorkIdentity& work);
   void Cancel(const IsolatedTargetReservation& reservation);
   void RequestRelease(const RendererSlotHandle& slot);
   void RequestReleaseAll();

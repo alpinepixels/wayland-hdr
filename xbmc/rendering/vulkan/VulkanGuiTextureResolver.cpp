@@ -1,5 +1,7 @@
 #include "VulkanGuiTextureResolver.h"
 
+#include "utils/log.h"
+
 #include <limits>
 #include <utility>
 
@@ -35,19 +37,27 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::Resolve(
     result.status = status;
     return std::move(result);
   };
+  const auto invalidSource = [&](const char* reason) {
+    CLog::Log(LOGINFO,
+              "VULKAN-GUI-DRAW phase=RESOLVER_REJECT sourceIdentity={} extent={}x{} "
+              "pixelBytes={} result=INVALID_SOURCE reason={}",
+              source.Identity(), source.Extent().width, source.Extent().height,
+              source.Pixels().size(), reason);
+    return finish(VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  };
   if (!source.IsValid() || source.Identity() == 0)
-    return finish(VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+    return invalidSource("snapshot_invalid_or_zero_identity");
   if (m_retiredSources.contains(source.Identity()))
-    return finish(VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+    return invalidSource("source_identity_retired");
   if (source.Extent().width == 0 || source.Extent().height == 0)
-    return finish(VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+    return invalidSource("zero_extent");
 
   auto found = m_entries.find(source.Identity());
   if (found != m_entries.end())
   {
     auto& entry = found->second;
     if (entry.retired)
-      return finish(VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+      return invalidSource("resolver_entry_retired");
     if (entry.state == VulkanGuiTextureResolverEntryState::CONTAINED)
       return finish(VulkanGuiTextureResolveStatus::CONTAINED);
     if (entry.state == VulkanGuiTextureResolverEntryState::UPLOAD_PENDING ||

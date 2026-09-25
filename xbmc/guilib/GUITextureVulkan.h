@@ -2,6 +2,7 @@
 
 #include "GUITexture.h"
 
+#include <cstddef>
 #include <functional>
 #include <utility>
 
@@ -10,6 +11,26 @@ class CGUITextureVulkan : public CGUITexture
 public:
   using DrawSink = std::function<void(const GUITextureDrawItem&)>;
   using Registration = std::pair<CreateGUITextureFunc, DrawQuadFunc>;
+
+  struct DrawDiagnostics
+  {
+    std::size_t items{};
+    std::size_t quads{};
+    std::size_t vertices{};
+    std::size_t missingTexture{};
+    std::size_t diffuse{};
+    std::size_t clipped{};
+    std::size_t accumulatorBlend{};
+    std::size_t opaqueBlend{};
+    std::size_t hdrBlend{};
+    std::size_t alphaZero{};
+    std::size_t alphaPartial{};
+    float minX{};
+    float minY{};
+    float maxX{};
+    float maxY{};
+    bool hasBounds{};
+  };
 
   static void Register();
   [[nodiscard]] static Registration PrepareRegistration();
@@ -22,6 +43,8 @@ public:
   static void SetDrawSink(DrawSink sink);
   static void ClearDrawSink();
   static void SubmitDrawItem(const GUITextureDrawItem& item);
+  static void BeginDrawDiagnosticCapture() noexcept;
+  [[nodiscard]] static DrawDiagnostics EndDrawDiagnosticCapture() noexcept;
 
   CGUITextureVulkan(float posX,
                     float posY,
@@ -46,6 +69,9 @@ protected:
   void ConsumeDrawItem(const GUITextureDrawItem& item) override;
 
 private:
+  static void AccumulateDrawDiagnostics(const GUITextureDrawItem& item) noexcept;
   CGUITextureVulkan(const CGUITextureVulkan&) = default;
   static DrawSink m_drawSink;
+  static DrawDiagnostics m_drawDiagnostics;
+  static bool m_captureDrawDiagnostics;
 };

@@ -87,6 +87,10 @@ public:
   // The value is consumed even when the caller's submission subsequently fails.
   [[nodiscard]] VulkanCompletionIssueStatus ReserveMarker(VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanCompletionPollStatus Poll(const VulkanCompletionToken& token) const noexcept;
+  // Diagnostic-capable form of Poll. observedCounter is written only after a
+  // successful query; completion semantics are identical to Poll(token).
+  [[nodiscard]] VulkanCompletionPollStatus Poll(const VulkanCompletionToken& token,
+                                                uint64_t& observedCounter) const noexcept;
   [[nodiscard]] VulkanCompletionPollStatus Wait(const VulkanCompletionToken& token,
                                                 uint64_t timeoutNanoseconds) const noexcept;
 

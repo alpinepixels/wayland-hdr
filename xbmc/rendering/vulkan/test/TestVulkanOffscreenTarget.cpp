@@ -1,3 +1,4 @@
+#include "rendering/vulkan/VulkanImageLayout.h"
 #include "rendering/vulkan/VulkanOffscreenTarget.h"
 
 #include <memory>
@@ -23,6 +24,24 @@ const VkImageView View = reinterpret_cast<VkImageView>(0x91);
 GraphicsExecutionContextIdentity Identity()
 {
   return {GraphicsBackendType::VULKAN, GraphicsPhysicalDeviceIdentity{7}, 19};
+}
+
+TEST(VulkanImageLayoutTest, SupportsShaderReadTransferReadbackRoundTrip)
+{
+  VulkanImageLayoutBarrierIntent intent{};
+  ASSERT_TRUE(GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, intent));
+  EXPECT_EQ(intent.srcStage, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+  EXPECT_EQ(intent.srcAccess, VK_ACCESS_SHADER_READ_BIT);
+  EXPECT_EQ(intent.dstStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+  EXPECT_EQ(intent.dstAccess, VK_ACCESS_TRANSFER_READ_BIT);
+
+  ASSERT_TRUE(GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, intent));
+  EXPECT_EQ(intent.srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+  EXPECT_EQ(intent.srcAccess, VK_ACCESS_TRANSFER_READ_BIT);
+  EXPECT_EQ(intent.dstStage, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+  EXPECT_EQ(intent.dstAccess, VK_ACCESS_SHADER_READ_BIT);
 }
 
 struct State
@@ -53,20 +72,26 @@ struct State
 
 State* g_state{};
 
-VKAPI_ATTR VkResult VKAPI_CALL GetFormatProperties(VkPhysicalDevice, VkFormat, VkImageType,
-                                                     VkImageTiling, VkImageUsageFlags,
-                                                     VkImageCreateFlags, VkImageFormatProperties* p)
+VKAPI_ATTR VkResult VKAPI_CALL GetFormatProperties(VkPhysicalDevice,
+                                                   VkFormat,
+                                                   VkImageType,
+                                                   VkImageTiling,
+                                                   VkImageUsageFlags,
+                                                   VkImageCreateFlags,
+                                                   VkImageFormatProperties* p)
 {
   *p = g_state->formatProperties;
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL GetMemoryProperties(VkPhysicalDevice,
-                                                VkPhysicalDeviceMemoryProperties* p)
+                                               VkPhysicalDeviceMemoryProperties* p)
 {
   *p = g_state->memoryProperties;
 }
-VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice, const VkImageCreateInfo*,
-                                            const VkAllocationCallbacks*, VkImage* image)
+VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice,
+                                           const VkImageCreateInfo*,
+                                           const VkAllocationCallbacks*,
+                                           VkImage* image)
 {
   *image = Image;
   return VK_SUCCESS;
@@ -79,8 +104,10 @@ VKAPI_ATTR void VKAPI_CALL GetRequirements(VkDevice, VkImage, VkMemoryRequiremen
 {
   *p = g_state->requirements;
 }
-VKAPI_ATTR VkResult VKAPI_CALL AllocateMemory(VkDevice, const VkMemoryAllocateInfo*,
-                                                const VkAllocationCallbacks*, VkDeviceMemory* memory)
+VKAPI_ATTR VkResult VKAPI_CALL AllocateMemory(VkDevice,
+                                              const VkMemoryAllocateInfo*,
+                                              const VkAllocationCallbacks*,
+                                              VkDeviceMemory* memory)
 {
   *memory = Memory;
   return VK_SUCCESS;
@@ -93,8 +120,10 @@ VKAPI_ATTR VkResult VKAPI_CALL BindMemory(VkDevice, VkImage, VkDeviceMemory, VkD
 {
   return VK_SUCCESS;
 }
-VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice, const VkImageViewCreateInfo*,
-                                           const VkAllocationCallbacks*, VkImageView* view)
+VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice,
+                                          const VkImageViewCreateInfo*,
+                                          const VkAllocationCallbacks*,
+                                          VkImageView* view)
 {
   *view = View;
   return VK_SUCCESS;
@@ -107,18 +136,23 @@ VKAPI_ATTR void VKAPI_CALL DestroyView(VkDevice, VkImageView, const VkAllocation
 VulkanOwnedImageNativeApi ImageApi()
 {
   return {GetFormatProperties, GetMemoryProperties, CreateImage, DestroyImage, GetRequirements,
-          AllocateMemory, FreeMemory, BindMemory, CreateView, DestroyView};
+          AllocateMemory,      FreeMemory,          BindMemory,  CreateView,   DestroyView};
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkCommandPoolCreateInfo*,
-                                           const VkAllocationCallbacks*, VkCommandPool* pool)
+VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice,
+                                          const VkCommandPoolCreateInfo*,
+                                          const VkAllocationCallbacks*,
+                                          VkCommandPool* pool)
 {
   *pool = Pool;
   return VK_SUCCESS;
 }
-VKAPI_ATTR void VKAPI_CALL DestroyPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*) {}
-VKAPI_ATTR VkResult VKAPI_CALL AllocateBuffers(VkDevice, const VkCommandBufferAllocateInfo*,
-                                                VkCommandBuffer* buffers)
+VKAPI_ATTR void VKAPI_CALL DestroyPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*)
+{
+}
+VKAPI_ATTR VkResult VKAPI_CALL AllocateBuffers(VkDevice,
+                                               const VkCommandBufferAllocateInfo*,
+                                               VkCommandBuffer* buffers)
 {
   *buffers = Buffer;
   return VK_SUCCESS;
@@ -143,19 +177,23 @@ VKAPI_ATTR VkResult VKAPI_CALL CommandSubmit(VkQueue, uint32_t, const VkSubmitIn
 
 VulkanCommandNativeApi CommandApi()
 {
-  return {CreatePool, DestroyPool, AllocateBuffers, ResetBuffer, BeginBuffer, EndBuffer,
-          CommandSubmit};
+  return {CreatePool,  DestroyPool, AllocateBuffers, ResetBuffer,
+          BeginBuffer, EndBuffer,   CommandSubmit};
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice, const VkSemaphoreCreateInfo* info,
-                                                const VkAllocationCallbacks*, VkSemaphore* semaphore)
+VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice,
+                                               const VkSemaphoreCreateInfo* info,
+                                               const VkAllocationCallbacks*,
+                                               VkSemaphore* semaphore)
 {
   auto* timeline = static_cast<const VkSemaphoreTypeCreateInfo*>(info->pNext);
   EXPECT_EQ(timeline->semaphoreType, VK_SEMAPHORE_TYPE_TIMELINE);
   *semaphore = Semaphore;
   return VK_SUCCESS;
 }
-VKAPI_ATTR void VKAPI_CALL DestroySemaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks*) {}
+VKAPI_ATTR void VKAPI_CALL DestroySemaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks*)
+{
+}
 VKAPI_ATTR VkResult VKAPI_CALL MarkerSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence)
 {
   ++g_state->markerSubmitCalls;
@@ -167,8 +205,9 @@ VKAPI_ATTR VkResult VKAPI_CALL GetCounter(VkDevice, VkSemaphore, uint64_t* value
   return g_state->counterResult;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info,
-                                               uint64_t timeout)
+VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice,
+                                              const VkSemaphoreWaitInfo* info,
+                                              uint64_t timeout)
 {
   g_state->waitedSemaphore = info->semaphoreCount == 1 ? info->pSemaphores[0] : VK_NULL_HANDLE;
   g_state->waitedValue = info->semaphoreCount == 1 ? info->pValues[0] : 0;
@@ -181,11 +220,16 @@ VulkanCompletionApi CompletionApi()
   return {CreateSemaphore, DestroySemaphore, MarkerSubmit, GetCounter, WaitSemaphores};
 }
 
-VKAPI_ATTR void VKAPI_CALL FakeBarrier(VkCommandBuffer, VkPipelineStageFlags src,
-                                        VkPipelineStageFlags dst, VkDependencyFlags, uint32_t,
-                                        const VkMemoryBarrier*, uint32_t,
-                                        const VkBufferMemoryBarrier*, uint32_t count,
-                                        const VkImageMemoryBarrier* barrier)
+VKAPI_ATTR void VKAPI_CALL FakeBarrier(VkCommandBuffer,
+                                       VkPipelineStageFlags src,
+                                       VkPipelineStageFlags dst,
+                                       VkDependencyFlags,
+                                       uint32_t,
+                                       const VkMemoryBarrier*,
+                                       uint32_t,
+                                       const VkBufferMemoryBarrier*,
+                                       uint32_t count,
+                                       const VkImageMemoryBarrier* barrier)
 {
   ++g_state->barrierCalls;
   g_state->srcStage = src;
@@ -201,8 +245,11 @@ VulkanOffscreenNativeApi BarrierApi()
 
 std::unique_ptr<VulkanOwnedImage> MakeImage()
 {
-  VulkanOwnedImageRequest request{Identity(), VK_FORMAT_R8G8B8A8_UNORM, {640, 360},
-                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+  VulkanOwnedImageRequest request{Identity(),
+                                  VK_FORMAT_R8G8B8A8_UNORM,
+                                  {640, 360},
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
   auto result = CreateVulkanOwnedImage(ImageApi(), Physical, Device, request);
   EXPECT_EQ(result.status, VulkanOwnedImageCreateStatus::SUCCESS);
   return std::move(result.image);
@@ -223,12 +270,11 @@ protected:
     state.memoryProperties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     queue = std::make_unique<VulkanQueueAuthority>(
         Identity(), std::vector<VulkanQueueAuthority::QueueBinding>{{{{3, 0}, Queue}}});
-    pool = std::make_unique<VulkanCommandPool>(Device, *queue, Identity(), VulkanQueueCoordinate{3, 0}, 1,
-                                               CommandApi());
+    pool = std::make_unique<VulkanCommandPool>(Device, *queue, Identity(),
+                                               VulkanQueueCoordinate{3, 0}, 1, CommandApi());
     ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
-    completion = std::make_unique<VulkanCompletionAuthority>(Device, *queue, Identity(),
-                                                               VulkanQueueCoordinate{3, 0},
-                                                               UINT64_MAX, CompletionApi());
+    completion = std::make_unique<VulkanCompletionAuthority>(
+        Device, *queue, Identity(), VulkanQueueCoordinate{3, 0}, UINT64_MAX, CompletionApi());
     ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
   }
   void TearDown() override { g_state = nullptr; }
@@ -251,7 +297,8 @@ TEST_F(VulkanOffscreenTargetTest, RecordsExactUndefinedToColorBarrier)
   api.cmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags src, VkPipelineStageFlags dst,
                               VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
                               const VkBufferMemoryBarrier*, uint32_t count,
-                              const VkImageMemoryBarrier* barrier) {
+                              const VkImageMemoryBarrier* barrier)
+  {
     ++g_state->barrierCalls;
     g_state->srcStage = src;
     g_state->dstStage = dst;

@@ -191,6 +191,11 @@ public:
     }
     return {m_status, m_disposition};
   }
+  void SetCurrentSourceLifetimeAuthority(
+      const VideoSourceLifetimeIdentity& lifetime) noexcept override
+  {
+    sourceLifetimeAuthorities.push_back(lifetime);
+  }
   RendererSubmissionResult SubmitVideoPicture(
       const VideoPicture& picture,
       const RenderFrameHandle& handle,
@@ -403,6 +408,7 @@ public:
   int flushCalls{0};
   int submissionCalls{0};
   int qualifiedSubmissionCalls{0};
+  std::vector<VideoSourceLifetimeIdentity> sourceLifetimeAuthorities;
   int renderUpdateCalls{0};
   int qualifiedOutputTargetPreparationCalls{0};
   mutable int outputPreparationTargetSnapshotReads{0};
@@ -13617,6 +13623,28 @@ TEST(TestRenderManagerResources, AdmissionClosureIsObservedWithoutReservation)
   EXPECT_EQ(outcome.resources.producerBlock, CRenderManager::ProducerBlockReason::ADMISSION_CLOSED);
 }
 
+TEST(TestRenderManagerResources, BackendBlockedCapacityDoesNotReserveOrDiscardPicture)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
+                                   RendererSubmissionCapacity::BLOCKED);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  volatile std::atomic_bool stop{false};
+
+  // Pending native topology is reported as backend BLOCKED. The existing
+  // player path maps this bounded wait timeout to OUTPUT_AGAIN, retaining the
+  // decoded picture instead of reserving a slot and submitting it too early.
+  const auto outcome = manager.WaitForBuffer(stop, 0ms, {}, VideoPictureIdentity{1, 2, 3},
+                                             CRenderManager::PresentationRequestType::NORMAL);
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::TIMEOUT);
+  EXPECT_FALSE(outcome.reservation.IsValid());
+  EXPECT_EQ(outcome.resources.backendCapacity, RendererSubmissionCapacity::BLOCKED);
+  EXPECT_EQ(outcome.resources.logicalFreeSlots, 2U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
 TEST(TestRenderManagerResources, StaleReservationCannotMutateNewLifetime)
 {
   CDVDClock clock;
@@ -13939,6 +13967,9 @@ TEST(TestRenderManagerBackendBoundary,
 
   EXPECT_EQ(outcome.result,
             CRenderManager::PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED);
+  ASSERT_EQ(renderer.sourceLifetimeAuthorities.size(), 2U);
+  EXPECT_EQ(renderer.sourceLifetimeAuthorities[0], (VideoSourceLifetimeIdentity{1, 1}));
+  EXPECT_EQ(renderer.sourceLifetimeAuthorities[1], (VideoSourceLifetimeIdentity{1, 2}));
   EXPECT_TRUE(
       CTestRenderManagerFlushAccess::IsRetiring(manager, reservation->handle));
   EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
@@ -13959,6 +13990,40 @@ TEST(TestRenderManagerBackendBoundary,
   EXPECT_TRUE(
       CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerBackendBoundary,
+     TimelineInvalidationPublishesLifetimeBeforeQueuedRendererFlush)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(3);
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::ConfigureFastPath(manager, &renderer, VideoPicture{}, 0, 3);
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(3, 33, 0.0);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  manager.UpdateSourceLifetimeEpoch(3, "TEST_INITIAL");
+
+  // This is the canonical clock update performed by CVideoPlayer's seek
+  // TimelineNormalizer reset. The renderer flush is deliberately only queued;
+  // completion reconciliation can run before the process thread executes it.
+  manager.UpdateSourceLifetimeTimeline(4, "SEEK");
+  clock.SetTimelineGeneration(4);
+  const bool prepared = manager.PrepareRendererFlushForAsyncExecution(
+      {RenderFlushReason::TIMELINE_INVALIDATION});
+  manager.UpdateSourceLifetimeEpoch(4, "FLUSH");
+  const auto authorities = renderer.sourceLifetimeAuthorities;
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+
+  EXPECT_TRUE(prepared);
+  ASSERT_EQ(authorities.size(), 3U);
+  EXPECT_EQ(authorities[0], (VideoSourceLifetimeIdentity{3, 3}));
+  EXPECT_EQ(authorities[1], (VideoSourceLifetimeIdentity{3, 4}));
+  EXPECT_EQ(authorities[2], (VideoSourceLifetimeIdentity{4, 4}));
 }
 
 TEST(TestRenderManagerBackendBoundary,

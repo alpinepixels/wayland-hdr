@@ -67,6 +67,20 @@ public:
   [[nodiscard]] VulkanSdrOutputExecutorStatus Reconcile() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedSdrOutput> TakeCompleted() noexcept;
   [[nodiscard]] VulkanSdrOutputExecutorStatus State() const noexcept { return m_state; }
+  [[nodiscard]] bool HasOutputLease() const noexcept { return m_outputLease.IsValid(); }
+  [[nodiscard]] bool HasCompletedResult() const noexcept { return m_completed.has_value(); }
+  [[nodiscard]] VulkanOutputTargetHandle OutputLeaseHandle() const noexcept
+  {
+    return m_outputLease.Handle();
+  }
+  //! Identifies an output target still owned by this executor for diagnostics,
+  //! whether pending under a lease or complete in the retained result.
+  [[nodiscard]] VulkanOutputTargetHandle DiagnosticTargetHandle() const noexcept
+  {
+    if (m_outputLease.IsValid())
+      return m_outputLease.Handle();
+    return m_completed ? m_completed->view.handle : VulkanOutputTargetHandle{};
+  }
 
 private:
   void ReleasePreIssue() noexcept;

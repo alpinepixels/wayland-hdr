@@ -13,7 +13,9 @@ constexpr float ST2084_C1 = 3424.0F / 4096.0F;
 constexpr float ST2084_C2 = (2413.0F / 4096.0F) * 32.0F;
 constexpr float ST2084_C3 = (2392.0F / 4096.0F) * 32.0F;
 constexpr float ST2084_MAX_NITS = 10000.0F;
-constexpr float BT1886_INVERSE_EXPONENT = 1.0F / 2.4F;
+constexpr float SDR_BT1886_GAMMA = 2.4F;
+constexpr float SDR_BT1886_NORMALIZED_BLACK = 0.001F;
+constexpr float SDR_BT1886_NORMALIZED_WHITE = 1.0F;
 
 bool IsPqContract(const VulkanOutputTransformContract& contract) noexcept
 {
@@ -64,12 +66,40 @@ VulkanOutputTransferResult EvaluateVulkanSdrBt1886InverseReference(
     return {VulkanOutputTransferStatus::UNSUPPORTED_TRANSFER, 0.0F};
   if (!std::isfinite(component))
     return {VulkanOutputTransferStatus::NON_FINITE_INPUT, 0.0F};
-  if (component > 1.0F)
-    return {VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN, 0.0F};
+
+  const auto parameters = ResolveVulkanSdrBt1886Parameters(contract);
+  if (!parameters)
+    return {VulkanOutputTransferStatus::INVALID_CONTRACT, 0.0F};
 
   const float normalizedLinear = std::max(component, 0.0F);
-  return {VulkanOutputTransferStatus::VALID,
-          std::pow(normalizedLinear, BT1886_INVERSE_EXPONENT)};
+  const float encoded =
+      std::pow(normalizedLinear / parameters->a, 1.0F / SDR_BT1886_GAMMA) - parameters->b;
+  return {VulkanOutputTransferStatus::VALID, std::clamp(encoded, 0.0F, 1.0F)};
+}
+
+std::optional<VulkanSdrBt1886Parameters> ResolveVulkanSdrBt1886Parameters(
+    const VulkanOutputTransformContract& contract) noexcept
+{
+  if (!contract.IsValid() ||
+      contract.inputMode != VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
+      contract.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      contract.primaries != KODI::VIDEO::OutputColorPrimaries::BT709 ||
+      contract.transfer != KODI::VIDEO::OutputColorTransfer::SDR ||
+      contract.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709)
+    return std::nullopt;
+
+  const float lb = std::pow(SDR_BT1886_NORMALIZED_BLACK, 1.0F / SDR_BT1886_GAMMA);
+  const float lw = std::pow(SDR_BT1886_NORMALIZED_WHITE, 1.0F / SDR_BT1886_GAMMA);
+  const float span = lw - lb;
+  if (!std::isfinite(span) || span <= 0.0F)
+    return std::nullopt;
+
+  const float a = std::pow(span, SDR_BT1886_GAMMA);
+  const float b = lb / span;
+  if (!std::isfinite(a) || a <= 0.0F || !std::isfinite(b))
+    return std::nullopt;
+  return VulkanSdrBt1886Parameters{SDR_BT1886_NORMALIZED_BLACK,
+                                   SDR_BT1886_NORMALIZED_WHITE, a, b};
 }
 
 VulkanOutputRgbTransferResult EvaluateVulkanOutputRgbTransferReference(
@@ -145,13 +175,11 @@ VulkanSdrOutputReferenceResult EvaluateVulkanSdrOutputReference(
       contract.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709 ||
       contract.channelDepth != 8)
     return {VulkanOutputTransferStatus::UNSUPPORTED_TRANSFER, 0.0};
-  if (!std::isfinite(linear) || linear < 0.0 || linear > 1.0)
-    return {std::isfinite(linear) ? VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN
-                                  : VulkanOutputTransferStatus::NON_FINITE_INPUT,
-            0.0};
+  if (!std::isfinite(linear))
+    return {VulkanOutputTransferStatus::NON_FINITE_INPUT, 0.0};
 
   const auto encoded = EvaluateVulkanSdrBt1886InverseReference(
-      contract, static_cast<float>(linear));
+      contract, static_cast<float>(std::clamp(linear, 0.0, 1.0)));
   if (!encoded.IsValid())
     return {encoded.status, 0.0};
   const auto ranged = EvaluateVulkanRgbOutputRangeReference(

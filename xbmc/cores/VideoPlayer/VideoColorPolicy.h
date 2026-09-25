@@ -338,10 +338,26 @@ enum class PolicyReason
   INTERLACED_PROCESSING_UNAVAILABLE,
 };
 
+struct VideoRenderTargetColorState
+{
+  enum class TargetMode
+  {
+    LEGACY_ENCODED_OUTPUT,
+    LINEAR_COMPOSITION_OUTPUT,
+  };
+
+  TargetMode mode{TargetMode::LEGACY_ENCODED_OUTPUT};
+  std::optional<float> minimumLuminanceNits;
+  std::optional<float> peakLuminanceNits;
+  HdrOutputLuminanceSource luminanceSource{HdrOutputLuminanceSource::NONE};
+};
+
 struct RendererColorCapabilities
 {
   uint64_t generation{0};
   SourceImportCapability sourceImport{SourceImportCapability::UNSUPPORTED};
+  VideoRenderTargetColorState::TargetMode renderTargetMode{
+      VideoRenderTargetColorState::TargetMode::LEGACY_ENCODED_OUTPUT};
   DolbyVisionProcessingCapability dolbyVision{DolbyVisionProcessingCapability::NONE};
   HlgProcessingCapability hlg{HlgProcessingCapability::NONE};
   Hdr10PlusCapability hdr10Plus{Hdr10PlusCapability::NONE};
@@ -456,20 +472,6 @@ enum class ColorOutputSignalSubmissionStatus
   ACCEPTED,
   UNSUPPORTED_COMPATIBILITY_PATH,
   REJECTED,
-};
-
-struct VideoRenderTargetColorState
-{
-  enum class TargetMode
-  {
-    LEGACY_ENCODED_OUTPUT,
-    LINEAR_COMPOSITION_OUTPUT,
-  };
-
-  TargetMode mode{TargetMode::LEGACY_ENCODED_OUTPUT};
-  std::optional<float> minimumLuminanceNits;
-  std::optional<float> peakLuminanceNits;
-  HdrOutputLuminanceSource luminanceSource{HdrOutputLuminanceSource::NONE};
 };
 
 struct VideoOutputSignalMetadata

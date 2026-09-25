@@ -7,6 +7,8 @@ layout(push_constant) uniform SdrOutputPushConstants
   vec2 outputExtent;
   uint limitedRange;
   uint padding;
+  float bt1886A;
+  float bt1886B;
 } pc;
 
 layout(location = 0) in vec2 texCoord;
@@ -16,7 +18,9 @@ void main()
 {
   const ivec2 pixel = ivec2(texCoord * pc.outputExtent);
   const vec3 linear = max(texelFetch(sourceTexture, pixel, 0).rgb, vec3(0.0));
-  const vec3 encoded = pow(linear, vec3(1.0 / 2.4));
+  const vec3 encoded = clamp(
+      pow(linear / vec3(pc.bt1886A), vec3(1.0 / 2.4)) - vec3(pc.bt1886B),
+      vec3(0.0), vec3(1.0));
   const float codeMax = 255.0;
   const float low = pc.limitedRange != 0u ? 16.0 / codeMax : 0.0;
   const float high = pc.limitedRange != 0u ? 235.0 / codeMax : 1.0;

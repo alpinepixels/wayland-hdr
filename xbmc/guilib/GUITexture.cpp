@@ -25,6 +25,31 @@
 CreateGUITextureFunc CGUITexture::m_createGUITextureFunc;
 DrawQuadFunc CGUITexture::m_drawQuadFunc;
 
+namespace
+{
+thread_local GUITextureDrawDiagnosticOrigin g_drawDiagnosticOrigin;
+}
+
+GUITextureDrawDiagnosticOrigin GetGUITextureDrawDiagnosticOrigin() noexcept
+{
+  return g_drawDiagnosticOrigin;
+}
+
+GUITextureDrawDiagnosticOriginScope::GUITextureDrawDiagnosticOriginScope(int controlId,
+                                                                         int parentControlId,
+                                                                         int controlType,
+                                                                         int windowId) noexcept
+  : m_previous(g_drawDiagnosticOrigin)
+{
+  g_drawDiagnosticOrigin = {windowId >= 0 ? windowId : m_previous.windowId, controlId,
+                            parentControlId, controlType};
+}
+
+GUITextureDrawDiagnosticOriginScope::~GUITextureDrawDiagnosticOriginScope()
+{
+  g_drawDiagnosticOrigin = m_previous;
+}
+
 GUITextureDrawVertex TransformGUIVertexToFinal(const CGraphicContext& context, float x, float y)
 {
   return {context.ScaleFinalXCoord(x, y), context.ScaleFinalYCoord(x, y),

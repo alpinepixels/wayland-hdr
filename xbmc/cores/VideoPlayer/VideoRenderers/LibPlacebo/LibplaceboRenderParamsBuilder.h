@@ -2,6 +2,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoSignalEnvelope.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 #include "RendererWork.h"
 
@@ -17,6 +18,42 @@ enum class LibplaceboRenderParamsBuildStatus
   SUCCESS,
   INVALID_QUALIFIED_REQUEST,
   UNSUPPORTED_PROCESSING,
+};
+
+enum class LibplaceboSamplerFamilyFailure
+{
+  NONE,
+  UPSCALER_CONFIGURATION,
+  DOWNSCALER_CONFIGURATION,
+  PLANE_UPSCALER_CONFIGURATION,
+  PLANE_DOWNSCALER_CONFIGURATION,
+  ANTIRINGING_CONFIGURATION,
+  DEBANDING_ENABLED,
+  SIGMOID_CONFIGURATION,
+  PEAK_DETECTION_ENABLED,
+  DEINTERLACE_ENABLED,
+  DISTORTION_ENABLED,
+  HOOKS_ENABLED,
+  LUT_ENABLED,
+  CONE_CONFIGURATION,
+  BLEND_CONFIGURATION,
+  CORNER_ROUNDING_ENABLED,
+  LINEAR_SCALING_DISABLED,
+  BUILTIN_SCALERS_DISABLED,
+  SUBPIXEL_CORRECTION_ENABLED,
+  FILTER_GENERATION_FAILED,
+  GAIN_INVALID,
+};
+
+[[nodiscard]] const char* LibplaceboSamplerFamilyFailureName(
+    LibplaceboSamplerFamilyFailure failure) noexcept;
+
+struct LibplaceboSamplerFamilyQualification
+{
+  KODI::VIDEO::VideoReconstructionGainQualification evidence;
+  LibplaceboSamplerFamilyFailure failure{LibplaceboSamplerFamilyFailure::NONE};
+
+  [[nodiscard]] bool IsValid() const noexcept { return evidence.IsValid(); }
 };
 
 /*!\brief Move-only call-scoped libplacebo render parameters.
@@ -76,5 +113,13 @@ public:
   [[nodiscard]] LibplaceboRenderParamsBuildResult BuildDirect(
       const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
       RendererFieldRealizationIdentity fieldRealization = {}) const;
+
+  // Qualify only the frozen full-frame, one-to-one route. The returned value
+  // is generic execution evidence; filter names and mathematics stay here.
+  [[nodiscard]] KODI::VIDEO::VideoReconstructionGainQualification
+  QualifyOneToOneSamplerFamily(const pl_render_params& params) const noexcept;
+
+  [[nodiscard]] LibplaceboSamplerFamilyQualification DiagnoseOneToOneSamplerFamily(
+      const pl_render_params& params) const noexcept;
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

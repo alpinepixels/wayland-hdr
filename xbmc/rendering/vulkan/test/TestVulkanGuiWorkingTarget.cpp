@@ -12,7 +12,7 @@ float SrgbToLinear(float c)
 {
   return c <= 0.04045F ? c / 12.92F : std::pow((c + 0.055F) / 1.055F, 2.4F);
 }
-}
+} // namespace
 
 TEST(VulkanGuiWorkingTargetTest, UsesModernFp16SampledColorAttachment)
 {
@@ -22,6 +22,11 @@ TEST(VulkanGuiWorkingTargetTest, UsesModernFp16SampledColorAttachment)
   EXPECT_EQ(VulkanGuiWorkingTargetContract::REQUIRED_FORMAT_FEATURES,
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+  EXPECT_EQ(VulkanGuiWorkingTargetContract::PIXEL_PROBE_USAGE,
+            VulkanGuiWorkingTargetContract::USAGE | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+  EXPECT_EQ(VulkanGuiWorkingTargetContract::PIXEL_PROBE_REQUIRED_FORMAT_FEATURES,
+            VulkanGuiWorkingTargetContract::REQUIRED_FORMAT_FEATURES |
+                VK_FORMAT_FEATURE_TRANSFER_SRC_BIT);
 }
 
 TEST(VulkanGuiWorkingTargetTest, UsesTransparentClear)

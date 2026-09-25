@@ -434,6 +434,7 @@ void CGUIWindowFullScreen::SeekChapter(int iChapter)
 void CGUIWindowFullScreen::ToggleOSD()
 {
   CGUIDialog *pOSD = GetOSD();
+  const bool visibleBefore = pOSD && pOSD->IsDialogRunning();
   if (pOSD)
   {
     if (pOSD->IsDialogRunning())
@@ -443,6 +444,10 @@ void CGUIWindowFullScreen::ToggleOSD()
   }
 
   MarkDirtyRegion();
+  CLog::Log(LOGINFO,
+            "VULKAN-GUI-OSD phase=REQUEST action=TOGGLE osdPresent={} visibleBefore={} "
+            "visibleAfter={} dirtyRegionRequested=true",
+            pOSD != nullptr, visibleBefore, pOSD && pOSD->IsDialogRunning());
 }
 void CGUIWindowFullScreen::TriggerOSD()
 

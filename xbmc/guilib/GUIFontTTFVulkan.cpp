@@ -86,6 +86,7 @@ void CGUIFontTTFVulkan::LastEnd()
     const auto& vertices = it->second;
     GUITextureDrawItem item;
     item.texture = m_texture.get();
+    item.diagnosticPrimitive = GUITextureDrawDiagnosticPrimitive::FONT_GLYPHS;
     item.color = vertices.empty() ? 0xffffffff : PackColor(vertices.front());
     item.depth = GUIFontTTFVulkanGeometry::DrawDepth(translated.m_transform);
     item.clip = GUIFontTTFVulkanGeometry::TransformClip(translated.m_transform,

@@ -4,8 +4,10 @@
 #include "VulkanGuiLiveTextureAssociation.h"
 #include "VulkanGuiTargetPool.h"
 
+#include <array>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -26,8 +28,10 @@ public:
   VulkanGuiConsumer(VulkanGuiTextureResolver& resolver,
                     std::unique_ptr<VulkanOffscreenTarget> target,
                     std::unique_ptr<VulkanGuiPipelineSet> pipelines,
-                    VkPhysicalDevice physicalDevice, VkDevice device,
-                    VulkanCommandPool& commandPool, VulkanCompletionAuthority& completion,
+                    VkPhysicalDevice physicalDevice,
+                    VkDevice device,
+                    VulkanCommandPool& commandPool,
+                    VulkanCompletionAuthority& completion,
                     GraphicsExecutionContextIdentity identity,
                     VulkanGuiGeometryNativeApi geometryApi = {},
                     VulkanGuiOffscreenDrawNativeApi api = {},
@@ -50,15 +54,50 @@ public:
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept { return m_frame.State(); }
   [[nodiscard]] bool MaterializationComplete() const noexcept { return m_materializationComplete; }
-  [[nodiscard]] std::size_t AssociationCount() const noexcept { return m_association.AssociationCount(); }
+  [[nodiscard]] std::size_t DrawItemCount() const noexcept { return m_drawItemCount; }
+  [[nodiscard]] std::size_t QuadCount() const noexcept { return m_quadCount; }
+  [[nodiscard]] std::size_t RecordedItemCount() const noexcept { return m_recordedItemCount; }
+  [[nodiscard]] std::size_t EmptyNoOpCount() const noexcept { return m_emptyNoOpCount; }
+  [[nodiscard]] const std::array<std::size_t, 7>& StatusCounts() const noexcept
+  {
+    return m_statusCounts;
+  }
+  [[nodiscard]] const VulkanGuiFrameTransaction& Transaction() const noexcept
+  {
+    return m_transaction;
+  }
+  [[nodiscard]] std::size_t AssociationCount() const noexcept
+  {
+    return m_association.AssociationCount();
+  }
   void SetAbortEmptyFrame(bool enabled) noexcept { m_frame.SetAbortEmptyFrame(enabled); }
 
 private:
+  struct RecordedItem
+  {
+    std::size_t ordinal{};
+    GUITextureDrawItem item;
+  };
+  struct PixelProbeCandidate
+  {
+    VulkanGuiPixelProbeSelection selection;
+    GUITextureDrawItem item;
+  };
+  void SelectPixelProbeCandidate() noexcept;
   VulkanGuiConsumerStatus ResolveStatus(VulkanGuiTextureResolveStatus) const noexcept;
 
   VulkanGuiLiveTextureAssociation m_association;
   VulkanGuiFrameExecutor m_frame;
   VulkanGuiFrameTransaction m_transaction;
+  std::uint64_t m_diagnosticFrameSequence{};
+  std::size_t m_drawItemCount{};
+  std::size_t m_quadCount{};
+  std::size_t m_recordedItemCount{};
+  std::size_t m_emptyNoOpCount{};
+  std::array<std::size_t, 7> m_statusCounts{};
+  std::vector<RecordedItem> m_recordedItems;
+  std::vector<PixelProbeCandidate> m_pixelProbeCandidates;
+  std::optional<VulkanGuiPixelProbeSelection> m_pixelProbeSelection;
   bool m_frameEnded{false};
   bool m_materializationComplete{true};
 };

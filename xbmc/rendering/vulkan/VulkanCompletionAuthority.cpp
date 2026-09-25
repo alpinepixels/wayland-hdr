@@ -156,6 +156,13 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::ReserveMarker(
 VulkanCompletionPollStatus VulkanCompletionAuthority::Poll(
     const VulkanCompletionToken& token) const noexcept
 {
+  uint64_t observedCounter{};
+  return Poll(token, observedCounter);
+}
+
+VulkanCompletionPollStatus VulkanCompletionAuthority::Poll(
+    const VulkanCompletionToken& token, uint64_t& observedCounter) const noexcept
+{
   VulkanCompletionPollStatus failure{};
   if (!ValidateToken(token, failure))
     return failure;
@@ -165,6 +172,7 @@ VulkanCompletionPollStatus VulkanCompletionAuthority::Poll(
   if (result != VK_SUCCESS)
     return result == VK_ERROR_DEVICE_LOST ? VulkanCompletionPollStatus::DEVICE_LOST
                                           : VulkanCompletionPollStatus::QUERY_FAILED;
+  observedCounter = counter;
   return counter >= token.timelineValue ? VulkanCompletionPollStatus::COMPLETE
                                         : VulkanCompletionPollStatus::PENDING;
 }

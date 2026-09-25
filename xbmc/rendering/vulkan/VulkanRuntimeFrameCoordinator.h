@@ -21,17 +21,52 @@ enum class VulkanRuntimeFrameCoordinatorStatus
   OUTPUT_FAILED,
 };
 
+enum class VulkanRuntimeVideoGraphAttachDisposition
+{
+  IMMEDIATE_ACTIVE,
+  DEFERRED_TRANSACTION,
+  REJECTED,
+};
+
+struct VulkanRuntimeVideoGraphAttachResult
+{
+  VulkanRuntimeVideoGraphAttachDisposition disposition{
+      VulkanRuntimeVideoGraphAttachDisposition::REJECTED};
+  const char* reason{"UNSPECIFIED"};
+
+  [[nodiscard]] bool IsAccepted() const noexcept
+  {
+    return disposition != VulkanRuntimeVideoGraphAttachDisposition::REJECTED;
+  }
+  explicit operator bool() const noexcept { return IsAccepted(); }
+};
+
 struct VulkanRuntimeFrameInput
 {
-  VideoPictureIdentity source;
-  VulkanCompositionVideoPlacement videoPlacement;
+  struct VideoFrame
+  {
+    VideoPictureIdentity source;
+    VulkanCompositionVideoPlacement placement;
+    uint64_t rendererExecutionGeneration{};
+    uint64_t runtimeGeneration{};
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+      return source.IsPresentationAdmissible() && placement.width != 0 && placement.height != 0 &&
+             placement.x >= 0 && placement.y >= 0 && rendererExecutionGeneration != 0 &&
+             runtimeGeneration != 0;
+    }
+  };
+
+  bool videoExpected{};
+  std::optional<VideoFrame> videoFrame;
   KODI::VIDEO::GuiCompositionColorDomain guiColor;
   bool guiReferenceWhiteIsSdr{true};
   bool guiPremultipliedAlpha{true};
   VulkanOutputTransformContract outputTransform;
   uint64_t outputTransformGeneration{};
   uint64_t realizationGeneration{};
-  VulkanCompositionMode compositionMode{VulkanCompositionMode::VIDEO_GUI};
+  VulkanCompositionMode compositionMode{VulkanCompositionMode::GUI_ONLY};
 };
 
 //! Advances the existing graph owners without duplicating device, queue,
@@ -74,22 +109,45 @@ public:
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressAccepted(
       const VulkanRuntimeFrameInput& input) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Reconcile() noexcept;
+  //! Binds a newly admitted video graph without replacing the coordinator.
+  //! Existing GUI-only work may already be pending in the shared composition
+  //! executor and must retain its original reconciliation owner.
+  [[nodiscard]] VulkanRuntimeVideoGraphAttachResult AttachVideoGraph(
+      VulkanRuntimeVideoGraph& video, uint64_t runtimeGeneration) noexcept;
+  [[nodiscard]] bool CancelPendingVideoGraph(VulkanRuntimeVideoGraph& video) noexcept;
+  [[nodiscard]] bool HasPendingVideoGraphAttachment() const noexcept
+  {
+    return m_pendingVideo != nullptr;
+  }
+  [[nodiscard]] uint64_t PendingVideoGraphRuntimeGeneration() const noexcept
+  {
+    return m_pendingVideoRuntimeGeneration;
+  }
   [[nodiscard]] std::optional<VulkanCompletedCompositionTarget> TakeCompletedComposition() noexcept;
   [[nodiscard]] bool HasRetainedComposition() const noexcept
   {
     return m_compositionTarget.has_value();
   }
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus State() const noexcept { return m_state; }
+  [[nodiscard]] VulkanCompositionMode LastAcceptedCompositionMode() const noexcept
+  {
+    return m_input.compositionMode;
+  }
 
 private:
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Start(
       const VulkanRuntimeFrameInput& input) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileComposition() noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileOutput() noexcept;
+  [[nodiscard]] bool ActivatePendingVideoGraph() noexcept;
+  [[nodiscard]] bool HasValidPendingTransaction() const noexcept;
   void ResetTransient() noexcept;
 
   VulkanRuntimeGuiGraph* m_gui{};
   VulkanRuntimeVideoGraph* m_video{};
+  VulkanRuntimeVideoGraph* m_pendingVideo{};
+  GraphicsExecutionContextIdentity m_pendingVideoExecutionContext{};
+  uint64_t m_pendingVideoRuntimeGeneration{};
   VulkanRuntimeCompositionGraph* m_composition{};
   VulkanRuntimeSdrOutputGraph* m_output{};
   VulkanRuntimeFrameCoordinatorStatus m_state{

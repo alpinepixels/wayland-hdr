@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <limits>
 #include <thread>
 
@@ -20,6 +21,66 @@ namespace KODI::WINDOWING::WAYLAND
 {
 namespace
 {
+const char* RuntimeStateName(VulkanRuntimeState state) noexcept
+{
+  switch (state)
+  {
+    case VulkanRuntimeState::UNINITIALIZED: return "UNINITIALIZED";
+    case VulkanRuntimeState::PREPARING: return "PREPARING";
+    case VulkanRuntimeState::READY: return "READY";
+    case VulkanRuntimeState::ACTIVE: return "ACTIVE";
+    case VulkanRuntimeState::QUIESCING: return "QUIESCING";
+    case VulkanRuntimeState::QUIESCENT: return "QUIESCENT";
+    case VulkanRuntimeState::RETIRING: return "RETIRING";
+    case VulkanRuntimeState::TERMINAL: return "TERMINAL";
+  }
+  return "UNKNOWN";
+}
+
+const char* RuntimeControllerStateName(VulkanRuntimeGenerationState::State state) noexcept
+{
+  switch (state)
+  {
+    case VulkanRuntimeGenerationState::State::NO_RUNTIME: return "NO_RUNTIME";
+    case VulkanRuntimeGenerationState::State::ACTIVE: return "ACTIVE";
+    case VulkanRuntimeGenerationState::State::QUIESCING: return "QUIESCING";
+    case VulkanRuntimeGenerationState::State::REALIZING: return "REALIZING";
+    case VulkanRuntimeGenerationState::State::UNAVAILABLE: return "UNAVAILABLE";
+  }
+  return "UNKNOWN";
+}
+
+std::optional<VulkanCompositionVideoPlacement> MakeVideoPlacement(const CRect& rect) noexcept
+{
+  const auto coordinate = [](float value) -> std::optional<int64_t> {
+    if (!std::isfinite(value))
+      return std::nullopt;
+    const auto rounded = static_cast<int64_t>(std::lround(value));
+    if (std::abs(value - static_cast<float>(rounded)) > 0.0001F)
+      return std::nullopt;
+    return rounded;
+  };
+
+  const auto x = coordinate(rect.x1);
+  const auto y = coordinate(rect.y1);
+  const auto right = coordinate(rect.x2);
+  const auto bottom = coordinate(rect.y2);
+  if (!x || !y || !right || !bottom || *x < 0 || *y < 0 || *right <= *x || *bottom <= *y ||
+      *right > std::numeric_limits<int32_t>::max() ||
+      *bottom > std::numeric_limits<int32_t>::max())
+    return std::nullopt;
+
+  const auto width = *right - *x;
+  const auto height = *bottom - *y;
+  if (width <= 0 || height <= 0 || width > std::numeric_limits<uint32_t>::max() ||
+      height > std::numeric_limits<uint32_t>::max())
+    return std::nullopt;
+
+  return VulkanCompositionVideoPlacement{static_cast<int32_t>(*x), static_cast<int32_t>(*y),
+                                         static_cast<uint32_t>(width),
+                                         static_cast<uint32_t>(height)};
+}
+
 std::optional<VulkanNativeRuntimeAdmissionFacts> BuildNativeCoreAdmissionFacts(
     const WaylandNativeSurfaceSnapshot& snapshot,
     uint64_t guiTargetGeneration,
@@ -168,6 +229,7 @@ bool CWinSystemWaylandVulkan::BeginRender()
 {
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
     return false;
+  PublishCurrentVideoFrame();
   CRenderSystemVulkan::SetGuiAdmissionDeferred(true);
   if (m_runtimeController->BeginRender())
     return true;
@@ -183,7 +245,7 @@ GuiCompositeRenderDisposition CWinSystemWaylandVulkan::BeginGuiComposite(bool gu
     return GuiCompositeRenderDisposition::DIRECT;
 
   const auto status = CRenderSystemVulkan::BeginGuiFrame();
-  CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH WAYLAND_GUI_ADMISSION status={} guiWillRender={}",
+  CLog::Log(LOGINFO, "VULKAN-FRAME-DISPATCH WAYLAND_GUI_ADMISSION status={} guiWillRender={}",
             static_cast<int>(status), guiWillRender);
   if (status == KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::SUCCESS)
   {
@@ -224,19 +286,34 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   if (!CheckRuntimeOwnerThread())
     return;
 
-  CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_RENDER rendered={} videoLayer={}",
+  CLog::Log(LOGINFO, "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_RENDER rendered={} videoLayer={}",
             rendered, videoLayer);
-  PrepareFramePresentation();
+  const uint64_t presentationFeedbackId = PrepareFramePresentation();
 
   VulkanRuntimeBundle::VulkanNativePresentationDisposition disposition =
       VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE;
   if (m_runtimeController)
   {
+    PublishCurrentVideoFrame();
     if (auto* runtime = m_runtimeController->ActiveRuntime())
-      disposition = runtime->PresentCompletedNativeFrame().presentation;
+    {
+      disposition = runtime->PresentCompletedNativeFrame(presentationFeedbackId).presentation;
+      if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+          presentationFeedbackId != 0)
+      {
+        const bool associated = AssociateNativePresentationFeedback(presentationFeedbackId);
+        CLog::Log(LOGINFO,
+                  "VULKAN-NATIVE-PRESENT phase=FEEDBACK_ASSOCIATION "
+                  "presentationFeedbackId={} result={}",
+                  presentationFeedbackId, associated ? "ASSOCIATED" : "NOT_FOUND");
+      }
+    }
   }
-  CLog::Log(LOGDEBUG, "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_DISPOSITION status={}",
-            static_cast<int>(disposition));
+  CLog::Log(LOGINFO,
+            "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_DISPOSITION status={} "
+            "presentationFeedbackId={} feedbackAvailable={}",
+            static_cast<int>(disposition), presentationFeedbackId,
+            presentationFeedbackId != 0);
 
   if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE)
   {
@@ -248,6 +325,72 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // NORMAL native progression is owned by this Wayland pacing boundary.
   CRenderSystemVulkan::PresentRender(rendered, videoLayer);
   FinishFramePresentation();
+}
+
+void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
+{
+  if (!m_runtimeController || !m_renderManager)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_ATTEMPT available=0 reason={} "
+              "presentationAvailable=0",
+              !m_runtimeController ? "RUNTIME_CONTROLLER_UNAVAILABLE"
+                                   : "RENDER_MANAGER_UNAVAILABLE");
+    return;
+  }
+
+  auto* runtime = m_runtimeController->ActiveRuntime();
+  if (!runtime || !runtime->IsActive() || !runtime->HasNativeGraph())
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_ATTEMPT available=0 reason={} "
+              "presentationAvailable=0",
+              !runtime              ? "RUNTIME_UNAVAILABLE"
+              : !runtime->IsActive() ? "RUNTIME_INACTIVE"
+                                     : "NATIVE_GRAPH_UNAVAILABLE");
+    return;
+  }
+
+  const bool videoExpected = m_renderManager->IsConfigured();
+  if (!videoExpected)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-FRAME-BRIDGE EXPECTATION old=unknown new=0 "
+              "reason=RENDERER_NOT_CONFIGURED");
+    static_cast<void>(runtime->SetPresentedVideoFrame(false, std::nullopt));
+    return;
+  }
+
+  std::optional<VulkanRuntimeFrameInput::VideoFrame> videoFrame;
+  const auto presentation = m_renderManager->GetVideoPresentationInfo();
+  std::optional<VulkanCompositionVideoPlacement> placement;
+  if (presentation.IsCurrent() && presentation.geometry)
+    placement = MakeVideoPlacement(presentation.geometry->destination);
+
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_ATTEMPT presentationAvailable={} "
+            "source={}:{}:{} handle={} placementValid={} rendererGeneration={} "
+            "runtimeGeneration={} geometry={} rendererGenerationValid={}",
+            presentation.IsCurrent(), presentation.identity.epoch,
+            presentation.identity.sequence, presentation.identity.timelineGeneration,
+            presentation.handle.ToString(), placement.has_value(),
+            presentation.rendererCapabilities.rendererExecutionGeneration, runtime->Generation(),
+            presentation.geometry.has_value(),
+            presentation.rendererCapabilities.rendererExecutionGeneration != 0);
+
+  if (presentation.IsCurrent() && presentation.geometry && placement &&
+      presentation.rendererCapabilities.rendererExecutionGeneration != 0)
+  {
+    videoFrame = VulkanRuntimeFrameInput::VideoFrame{
+        presentation.identity, *placement,
+        presentation.rendererCapabilities.rendererExecutionGeneration, runtime->Generation()};
+  }
+
+  if (!runtime->SetPresentedVideoFrame(videoExpected, std::move(videoFrame)))
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND-VULKAN current video frame rejected by runtime generation contract");
+  }
 }
 
 void CWinSystemWaylandVulkan::ProgressRuntimeStateBeforeRender() noexcept
@@ -860,51 +1003,200 @@ VulkanRuntimeOutputRealizationResult CWinSystemWaylandVulkan::RealizeNativeOutpu
 bool CWinSystemWaylandVulkan::AdmitNativeVideo(
     const VulkanLibplaceboProducerBundleRequest& request, CRenderManager& renderManager) noexcept
 {
-  if (!CheckRuntimeOwnerThread())
+  CLog::Log(LOGINFO, "VULKAN-VIDEO-PREPARE phase=ADMISSION_ENTER");
+  const bool ownerThread = CheckRuntimeOwnerThread();
+  if (!ownerThread)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=ADMISSION status=REJECTED reason=WRONG_OWNER_THREAD");
     return false;
+  }
+
   auto* runtime = m_runtimeController ? m_runtimeController->ActiveRuntime() : nullptr;
   if (!runtime)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=0 controllerPresent={} "
+              "controllerState={} controllerGeneration={} reason=NO_ACTIVE_RUNTIME",
+              m_runtimeController != nullptr,
+              m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
+                                  : "NO_CONTROLLER",
+              m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0);
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=ADMISSION status=REJECTED reason=NO_ACTIVE_RUNTIME");
     return false;
+  }
+
+  const auto* foundation = runtime->Foundation();
+  const auto execution = foundation
+                             ? foundation->Device().ExecutionContext()
+                             : KODI::RENDERING::GraphicsExecutionContextIdentity{};
+  const auto realization = runtime->RealizationKey();
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=1 state={} runtimeGeneration={} "
+            "controllerState={} controllerGeneration={} executionGeneration={} "
+            "presentationGeneration={} drawableGeneration={}",
+            RuntimeStateName(runtime->State()), runtime->Generation(),
+            m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
+                                : "NO_CONTROLLER",
+            m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0,
+            execution.contextGeneration, realization ? realization->presentation.value : 0,
+            realization ? realization->drawable.value : 0);
 
   // Repeated preparation is an idempotent publication of the already-valid
   // active graph. The context is published only after the recipe is known to
   // be persisted, so callers cannot observe an unpersisted graph.
   if (runtime->RendererContext().vulkanVideoGraph)
   {
-    if (!m_runtimeRecipe.videoRequest || !m_runtimeController ||
-        !m_runtimeController->SetRecipe(m_runtimeRecipe))
+    if (!m_runtimeRecipe.videoRequest)
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status=REJECTED "
+                "reason=ACTIVE_GRAPH_WITHOUT_VIDEO_REQUEST");
       return false;
+    }
+    if (!m_runtimeController)
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status=REJECTED "
+                "reason=NO_RUNTIME_CONTROLLER");
+      return false;
+    }
+    CLog::Log(LOGINFO, "VULKAN-VIDEO-PREPARE phase=RECIPE_ENTER mode=IDEMPOTENT");
+    if (!m_runtimeController->SetRecipe(m_runtimeRecipe))
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status=REJECTED "
+                "reason=CONTROLLER_REJECTED_IDEMPOTENT_RECIPE");
+      return false;
+    }
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status=ACCEPTED "
+              "reason=IDEMPOTENT_RECIPE_PERSISTED");
     m_renderManager = &renderManager;
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=CONTEXT_ENTER graph={} runtimeValidTokenPresent={}",
+              static_cast<void*>(runtime->RendererContext().vulkanVideoGraph),
+              runtime->RendererContext().vulkanVideoRuntimeValid != nullptr);
     runtime->PublishRendererContext(renderManager);
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=CONTEXT_RESULT status=RETURNED "
+              "reason=VOID_CONTEXT_ASSIGNMENT");
     return true;
   }
 
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=ATTACH_ENTER runtimeGeneration={} state={} "
+            "existingVideoGraph=0",
+            runtime->Generation(), RuntimeStateName(runtime->State()));
   const auto previousRecipe = m_runtimeRecipe;
-  if (!runtime->AttachVideoGraph(request))
+  auto admittedRecipe = previousRecipe;
+  admittedRecipe.videoRequest = request;
+  CLog::Log(LOGINFO, "VULKAN-VIDEO-PREPARE phase=RECIPE_ENTER mode=VIDEO_GRAPH_ADMISSION");
+  const bool recipePublished =
+      m_runtimeController && m_runtimeController->SetRecipe(admittedRecipe);
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status={} reason={}",
+            recipePublished ? "ACCEPTED" : "REJECTED",
+            recipePublished ? "VIDEO_REQUEST_PERSISTED_BEFORE_GRAPH_PUBLICATION" :
+                              (m_runtimeController ? "CONTROLLER_REJECTED_RECIPE" : "NO_RUNTIME_CONTROLLER"));
+  if (!recipePublished)
     return false;
+  m_runtimeRecipe = admittedRecipe;
 
-  m_runtimeRecipe.videoRequest = request;
-  if (!m_runtimeController || !m_runtimeController->SetRecipe(m_runtimeRecipe))
+  const auto attachResult = runtime->AttachVideoGraph(request);
+  const bool attached = attachResult.IsAccepted();
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=ATTACH_RESULT status={} disposition={} reason={} "
+            "graphPresent={} runtimeState={} controllerState={} controllerGeneration={}",
+            attached ? "SUCCESS" : "FAILED",
+            static_cast<int>(attachResult.disposition), attachResult.reason,
+            runtime->RendererContext().vulkanVideoGraph != nullptr, RuntimeStateName(runtime->State()),
+            m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
+                                : "NO_CONTROLLER",
+            m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0);
+  if (!attached)
   {
-    m_runtimeRecipe = previousRecipe;
-    if (!runtime->DetachVideoGraph())
-      return false;
+    const bool recipeRolledBack = m_runtimeController->SetRecipe(previousRecipe);
+    if (recipeRolledBack)
+      m_runtimeRecipe = previousRecipe;
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=ADMISSION status=REJECTED "
+              "reason=ATTACH_VIDEO_GRAPH_FAILED recipeRollback={}", recipeRolledBack);
     return false;
   }
 
   m_renderManager = &renderManager;
+  const auto context = runtime->RendererContext();
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=CONTEXT_ENTER graph={} runtimeValidTokenPresent={}",
+            static_cast<void*>(context.vulkanVideoGraph), context.vulkanVideoRuntimeValid != nullptr);
   runtime->PublishRendererContext(renderManager);
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=CONTEXT_RESULT status=RETURNED "
+            "reason=VOID_CONTEXT_ASSIGNMENT");
   return true;
 }
 
 bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager)
 {
-  if (!CheckRuntimeOwnerThread())
+  CLog::Log(LOGINFO, "VULKAN-VIDEO-PREPARE phase=ENTER override=CWinSystemWaylandVulkan");
+  const bool ownerThread = CheckRuntimeOwnerThread();
+  if (!ownerThread)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=RESULT success=0 reason=WRONG_OWNER_THREAD "
+              "admissionAttempted=0");
     return false;
+  }
   auto* runtime = m_runtimeController ? m_runtimeController->ActiveRuntime() : nullptr;
-  if (!runtime || !runtime->IsActive())
+  if (!runtime)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=0 controllerPresent={} "
+              "controllerState={} controllerGeneration={} reason=NO_ACTIVE_RUNTIME",
+              m_runtimeController != nullptr,
+              m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
+                                  : "NO_CONTROLLER",
+              m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0);
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=RESULT success=0 reason=NO_ACTIVE_RUNTIME "
+              "admissionAttempted=0 attachAttempted=0");
     return false;
-  return AdmitNativeVideo(VulkanLibplaceboProducerBundleRequest{}, renderManager);
+  }
+
+  const auto* foundation = runtime->Foundation();
+  const auto execution = foundation
+                             ? foundation->Device().ExecutionContext()
+                             : KODI::RENDERING::GraphicsExecutionContextIdentity{};
+  const auto realization = runtime->RealizationKey();
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=1 state={} runtimeGeneration={} "
+            "controllerState={} controllerGeneration={} executionGeneration={} "
+            "presentationGeneration={} drawableGeneration={}",
+            RuntimeStateName(runtime->State()), runtime->Generation(),
+            m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
+                                : "NO_CONTROLLER",
+            m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0,
+            execution.contextGeneration, realization ? realization->presentation.value : 0,
+            realization ? realization->drawable.value : 0);
+  if (!runtime->IsActive())
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=RESULT success=0 reason=RUNTIME_NOT_ACTIVE "
+              "runtimeState={} admissionAttempted=0 attachAttempted=0",
+              RuntimeStateName(runtime->State()));
+    return false;
+  }
+
+  const bool admitted =
+      AdmitNativeVideo(VulkanLibplaceboProducerBundleRequest{}, renderManager);
+  CLog::Log(LOGINFO,
+            "VULKAN-VIDEO-PREPARE phase=RESULT success={} reason={} admissionAttempted=1 "
+            "runtimeGeneration={} graphPresent={}",
+            admitted, admitted ? "VIDEO_GRAPH_AND_CONTEXT_PUBLISHED" : "ADMISSION_REJECTED",
+            runtime->Generation(), runtime->RendererContext().vulkanVideoGraph != nullptr);
+  return admitted;
 }
 
 void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(

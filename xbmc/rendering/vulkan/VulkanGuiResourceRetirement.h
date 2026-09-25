@@ -1,7 +1,7 @@
 #pragma once
 
 #include "VulkanDeferredRetirement.h"
-#include "VulkanGuiGeometryBuffer.h"
+#include "VulkanGuiGeometryArena.h"
 #include "VulkanGuiPipelineSet.h"
 #include "VulkanOffscreenTarget.h"
 
@@ -16,5 +16,5 @@ namespace KODI::RENDERING::VULKAN
 [[nodiscard]] std::unique_ptr<VulkanDeferredRetirementItem> MakeVulkanGuiFrameRetirement(
     std::unique_ptr<VulkanOffscreenTarget> target,
     std::unique_ptr<VulkanGuiPipelineSet> pipelines,
-    std::vector<std::unique_ptr<VulkanGuiGeometryBuffer>> geometry) noexcept;
+    std::vector<std::unique_ptr<VulkanGuiGeometryArena>> geometryArenas) noexcept;
 } // namespace KODI::RENDERING::VULKAN

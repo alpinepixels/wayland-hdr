@@ -1460,7 +1460,7 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
         KODI::VIDEO::PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED)
     {
       const auto targetSnapshot = GetPresentationTargetAuthority().Snapshot();
-      CLog::LogF(LOGDEBUG,
+      CLog::LogF(LOGINFO,
                  "VULKAN-FRAME-DISPATCH GUI_SUCCESSOR_DEFERRED active={} preparing={} retiring={} "
                  "retiringUseAdmission={}",
                  targetSnapshot.active ? targetSnapshot.active->generation.value : 0,
@@ -1808,8 +1808,11 @@ void CWinSystemWayland::UpdateTouchDpi()
   CGenericTouchInputHandler::GetInstance().SetScreenDPI(dpi);
 }
 
-CWinSystemWayland::SurfaceSubmission::SurfaceSubmission(timespec const& submissionTime, wayland::presentation_feedback_t const& feedback)
-: submissionTime{submissionTime}, feedback{feedback}
+CWinSystemWayland::SurfaceSubmission::SurfaceSubmission(
+    uint64_t feedbackId,
+    timespec const& submissionTime,
+    wayland::presentation_feedback_t const& feedback)
+: feedbackId{feedbackId}, submissionTime{submissionTime}, feedback{feedback}
 {
 }
 
@@ -1823,26 +1826,31 @@ timespec CWinSystemWayland::GetPresentationClockTime()
   return time;
 }
 
-void CWinSystemWayland::PrepareFramePresentation()
+uint64_t CWinSystemWayland::PrepareFramePresentation()
 {
+  uint64_t feedbackId{};
   // Continuously measure display latency (i.e. time between when the frame was rendered
   // and when it becomes visible to the user) to correct AV sync
   if (m_presentation)
   {
     auto tStart = GetPresentationClockTime();
-    // wp_presentation_feedback creation is coupled to the surface's commit().
-    // eglSwapBuffers() (which will be called after this) will call commit().
+    // wp_presentation_feedback creation is coupled to the surface's next commit.
+    // EGL swap or Vulkan WSI presentation follows this request and submits the
+    // corresponding surface buffer.
     // This creates a new Wayland protocol object in the main thread, but this
     // will not result in a race since the corresponding events are never sent
     // before commit() on the surface, which only occurs afterwards.
     auto feedback = m_presentation.feedback(m_surface);
+    feedbackId = m_nextPresentationFeedbackId;
+    if (feedbackId != 0)
+      ++m_nextPresentationFeedbackId;
     // Save feedback objects in list so they don't get destroyed upon exit of this function
     // Hand iterator to lambdas so they do not hold a (then circular) reference
     // to the actual object
     decltype(m_surfaceSubmissions)::iterator iter;
     {
       std::unique_lock lock(m_surfaceSubmissionsMutex);
-      iter = m_surfaceSubmissions.emplace(m_surfaceSubmissions.end(), tStart, feedback);
+      iter = m_surfaceSubmissions.emplace(m_surfaceSubmissions.end(), feedbackId, tStart, feedback);
     }
 
     feedback.on_sync_output() = [this](const wayland::output_t& wloutput) {
@@ -1866,6 +1874,24 @@ void CWinSystemWayland::PrepareFramePresentation()
       std::uint64_t msc{(static_cast<std::uint64_t>(seqHi) << 32) + seqLo};
       m_presentationFeedbackHandlers.Invoke(tv, refresh, m_syncOutputID, m_syncOutputRefreshRate, msc);
 
+      uint64_t correlatedFeedbackId{};
+      {
+        std::unique_lock lock(m_surfaceSubmissionsMutex);
+        if (iter->nativePresentationSubmitted)
+          correlatedFeedbackId = iter->feedbackId;
+      }
+      if (correlatedFeedbackId != 0)
+      {
+        const auto timestampNs = static_cast<uint64_t>(tv.tv_sec) * 1000000000ULL +
+                                 static_cast<uint64_t>(tv.tv_nsec);
+        CLog::Log(LOGINFO,
+                  "VULKAN-NATIVE-PRESENT phase=FEEDBACK presentationFeedbackId={} "
+                  "result=PRESENTED presentedTimestampNs={} refreshIntervalNs={} "
+                  "compositorSequence={} syncOutputId={} syncOutputRefreshHz={}",
+                  correlatedFeedbackId, timestampNs, refresh, msc, m_syncOutputID,
+                  m_syncOutputRefreshRate.load());
+      }
+
       iter->latency = latency / 1e9f; // nanoseconds to seconds
       float adjust{};
       {
@@ -1883,9 +1909,21 @@ void CWinSystemWayland::PrepareFramePresentation()
     };
     feedback.on_discarded() = [this,iter]()
     {
+      uint64_t correlatedFeedbackId{};
+      {
+        std::unique_lock lock(m_surfaceSubmissionsMutex);
+        if (iter->nativePresentationSubmitted)
+          correlatedFeedbackId = iter->feedbackId;
+        m_surfaceSubmissions.erase(iter);
+      }
+      if (correlatedFeedbackId != 0)
+      {
+        CLog::Log(LOGINFO,
+                  "VULKAN-NATIVE-PRESENT phase=FEEDBACK presentationFeedbackId={} "
+                  "result=DISCARDED",
+                  correlatedFeedbackId);
+      }
       CLog::Log(LOGDEBUG, "Presentation: Frame was discarded by compositor");
-      std::unique_lock lock(m_surfaceSubmissionsMutex);
-      m_surfaceSubmissions.erase(iter);
     };
   }
 
@@ -1933,6 +1971,21 @@ void CWinSystemWayland::PrepareFramePresentation()
       m_frameCallbackEvent.Set();
     };
   }
+  return feedbackId;
+}
+
+bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId)
+{
+  if (feedbackId == 0)
+    return false;
+  std::unique_lock lock(m_surfaceSubmissionsMutex);
+  const auto submission = std::find_if(
+      m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
+      [feedbackId](const SurfaceSubmission& candidate) { return candidate.feedbackId == feedbackId; });
+  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationSubmitted)
+    return false;
+  submission->nativePresentationSubmitted = true;
+  return true;
 }
 
 void CWinSystemWayland::FinishFramePresentation()

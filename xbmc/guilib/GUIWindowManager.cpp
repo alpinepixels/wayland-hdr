@@ -35,6 +35,8 @@
 #include "music/windows/GUIWindowVisualisation.h"
 #include "pictures/GUIWindowPictures.h"
 #include "pictures/GUIWindowSlideShow.h"
+#include "guilib/GUITextureVulkan.h"
+#include "rendering/RenderSystem.h"
 #include "profiles/windows/GUIWindowSettingsProfile.h"
 #include "programs/GUIWindowPrograms.h"
 #include "settings/AdvancedSettings.h"
@@ -1279,6 +1281,32 @@ bool RenderOrderSortFunction(const std::shared_ptr<CGUIWindow>& first,
   return first->GetRenderOrder() < second->GetRenderOrder();
 }
 
+void RenderDialogWithOsdDiagnostic(CGUIWindow& window, const char* pass)
+{
+  if (window.GetID() != WINDOW_DIALOG_VIDEO_OSD)
+  {
+    window.DoRender();
+    return;
+  }
+
+  const auto before = CRenderSystemBase::m_GUIElementCount;
+  CGUITextureVulkan::BeginDrawDiagnosticCapture();
+  window.DoRender();
+  const auto after = CRenderSystemBase::m_GUIElementCount;
+  const auto draw = CGUITextureVulkan::EndDrawDiagnosticCapture();
+  CLog::Log(LOGINFO,
+            "VULKAN-GUI-OSD phase=DIALOG_RENDER dialogId={} pass={} running={} "
+            "drawItemsSubmitted={} quads={} vertices={} missingTexture={} diffuse={} clipped={} "
+            "accumulatorBlend={} opaqueBlend={} hdrBlend={} alphaZero={} alphaPartial={} "
+            "boundsValid={} bounds=({},{} .. {},{}) guiElementCountBefore={} "
+            "guiElementCountAfter={}",
+            window.GetID(), pass, window.IsDialogRunning(), draw.items, draw.quads,
+            draw.vertices, draw.missingTexture, draw.diffuse, draw.clipped,
+            draw.accumulatorBlend, draw.opaqueBlend, draw.hdrBlend, draw.alphaZero,
+            draw.alphaPartial, draw.hasBounds, draw.minX, draw.minY, draw.maxX, draw.maxY,
+            before, after);
+}
+
 void CGUIWindowManager::Process(unsigned int currentTime)
 {
   assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
@@ -1364,7 +1392,7 @@ void CGUIWindowManager::RenderPassSingle() const
   for (const auto& window : renderList)
   {
     if (window->IsDialogRunning())
-      window->DoRender();
+      RenderDialogWithOsdDiagnostic(*window, "SINGLE");
   }
 }
 
@@ -1382,7 +1410,7 @@ void CGUIWindowManager::RenderPassDual() const
   for (auto it = renderList.rbegin(); it != renderList.rend(); ++it)
   {
     if ((*it)->IsDialogRunning())
-      (*it)->DoRender();
+      RenderDialogWithOsdDiagnostic(**it, "FRONT_TO_BACK");
   }
 
   if (pWindow)
@@ -1398,7 +1426,7 @@ void CGUIWindowManager::RenderPassDual() const
   for (const auto& window : renderList)
   {
     if (window->IsDialogRunning())
-      window->DoRender();
+      RenderDialogWithOsdDiagnostic(*window, "BACK_TO_FRONT");
   }
 }
 
@@ -1406,7 +1434,7 @@ void CGUIWindowManager::RenderEx() const
 {
   const int activeWindow = GetActiveWindow();
   CGUIWindow* pWindow = GetWindow(activeWindow);
-  CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH WINDOW_RENDEREX activeWindow={} windowPresent={}",
+  CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH WINDOW_RENDEREX activeWindow={} windowPresent={}",
              activeWindow, pWindow != nullptr);
   if (pWindow)
     pWindow->RenderEx();
@@ -1439,6 +1467,17 @@ bool CGUIWindowManager::Render()
     m_tracker.CleanMarkedRegions(10);
 
   CDirtyRegionList dirtyRegions = m_tracker.GetDirtyRegions();
+
+  const auto* videoOsd = GetDialog(WINDOW_DIALOG_VIDEO_OSD);
+  const bool videoOsdVisible = videoOsd && videoOsd->IsDialogRunning();
+  const auto guiElementCountBefore = CRenderSystemBase::m_GUIElementCount;
+  if (videoOsdVisible)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-GUI-OSD phase=GUI_FRAME osdVisible=true activeWindow={} bufferAge={} "
+              "dirtyRegionCount={} guiElementCountBefore={}",
+              GetActiveWindow(), bufferAge, dirtyRegions.size(), guiElementCountBefore);
+  }
 
   bool hasRendered = false;
   // If we visualize the regions we will always render the entire viewport
@@ -1483,6 +1522,16 @@ bool CGUIWindowManager::Render()
       CGUITexture::DrawQuad(i, 0x0fff0000);
     for (const auto& i : dirtyRegions)
       CGUITexture::DrawQuad(i, 0x4c00ff00);
+  }
+
+  if (videoOsdVisible)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-GUI-OSD phase=GUI_FRAME_END osdVisible=true activeWindow={} "
+              "rendered={} dirtyRegionCount={} drawItemsSubmitted={} guiElementCountAfter={}",
+              GetActiveWindow(), hasRendered, dirtyRegions.size(),
+              CRenderSystemBase::m_GUIElementCount - guiElementCountBefore,
+              CRenderSystemBase::m_GUIElementCount);
   }
 
   return hasRendered;

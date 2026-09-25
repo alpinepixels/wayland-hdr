@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanGuiOffscreenDraw.h"
+#include "VulkanGuiGeometryArena.h"
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -23,4 +24,13 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
     const VulkanGuiGeometryNativeApi& geometryApi,
     const VulkanGuiOffscreenDrawNativeApi& api,
     std::unique_ptr<VulkanGuiGeometryBuffer>& geometry) noexcept;
+
+VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
+    VkCommandBuffer commandBuffer,
+    VkExtent2D extent,
+    const VulkanGuiDrawRequest& request,
+    const VulkanGuiTextureBindingLease& lease,
+    const VulkanGuiPipelineSet& pipelines,
+    VulkanGuiGeometryAllocation& geometry,
+    const VulkanGuiOffscreenDrawNativeApi& api) noexcept;
 } // namespace KODI::RENDERING::VULKAN

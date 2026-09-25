@@ -222,6 +222,69 @@ TEST(TestRendererQualifiedExecution, DirectTransportIsExactAndDoesNotFabricatePr
   EXPECT_TRUE(KODI::VIDEO::AdmitDirectVideoExecution(execution).IsAccepted());
 }
 
+TEST(TestRendererQualifiedExecution, DirectAuthorizationProjectsExactPolicyIntoRenderRequest)
+{
+  using namespace KODI::VIDEO;
+  auto execution = DirectExecution();
+  auto* direct = std::get_if<DirectVideoExecutionAuthorization>(&execution.value);
+  ASSERT_NE(direct, nullptr);
+
+  direct->processing = {ProcessingPath::DIRECT, DolbyVisionReshapeMode::OPTIONAL_SKIP,
+                        ToneMapMode::NONE, DynamicMetadataMode::RETAIN_ONLY};
+  direct->processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  direct->processing.fallback = {VideoColorFallbackMode::COMPATIBLE_DV_BASE,
+                                 VideoColorFallbackTrigger::RENDER_FAILURE};
+
+  const auto request = direct->ToRenderRequest();
+  EXPECT_EQ(request.identity.epoch, direct->identity.epoch);
+  EXPECT_EQ(request.identity.sequence, direct->identity.sequence);
+  EXPECT_EQ(request.identity.timelineGeneration, direct->identity.timelineGeneration);
+  EXPECT_EQ(request.handle, direct->handle);
+  EXPECT_EQ(request.processing.path, ProcessingPath::DIRECT);
+  EXPECT_EQ(request.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(request.processing.toneMap, ToneMapMode::NONE);
+  EXPECT_EQ(request.processing.dynamicMetadata, DynamicMetadataMode::RETAIN_ONLY);
+  EXPECT_EQ(request.processing.fallback.mode, VideoColorFallbackMode::COMPATIBLE_DV_BASE);
+  EXPECT_EQ(request.processing.fallback.allowedTriggers,
+            VideoColorFallbackTrigger::RENDER_FAILURE);
+  EXPECT_EQ(request.desiredOutput.encoding, direct->desiredOutput.encoding);
+  EXPECT_EQ(request.rendererGeneration, direct->rendererGeneration);
+  EXPECT_EQ(request.rendererExecutionGeneration, direct->rendererExecutionGeneration);
+  EXPECT_EQ(request.displayGeneration, direct->displayGeneration);
+  EXPECT_EQ(request.settingsGeneration, direct->settingsGeneration);
+}
+
+TEST(TestRendererQualifiedExecution, ProcessTransportRetainsToneMapDolbyAndDynamicPolicy)
+{
+  using namespace KODI::VIDEO;
+  auto request = LinuxQualifiedRequest();
+  request.processing = {ProcessingPath::COLOR_PROCESSOR, DolbyVisionReshapeMode::REQUIRED,
+                        ToneMapMode::HDR_TO_SDR, DynamicMetadataMode::PROCESS};
+  request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
+  request.processing.colorMap.toneMapParameter = 2.25;
+  request.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
+  request.processing.fallback = {VideoColorFallbackMode::STATIC_HDR10,
+                                 VideoColorFallbackTrigger::METADATA_MAPPING_FAILURE};
+
+  const auto execution = QualifiedVideoExecution::Process(request);
+  ASSERT_NE(execution.ProcessRequest(), nullptr);
+  EXPECT_EQ(execution.ProcessRequest()->processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(execution.ProcessRequest()->processing.dolbyVisionReshape,
+            DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(execution.ProcessRequest()->processing.toneMap, ToneMapMode::HDR_TO_SDR);
+  EXPECT_EQ(execution.ProcessRequest()->processing.dynamicMetadata,
+            DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(execution.ProcessRequest()->processing.colorMap.toneMapMethod,
+            VideoToneMapMethod::HABLE);
+  EXPECT_DOUBLE_EQ(execution.ProcessRequest()->processing.colorMap.toneMapParameter, 2.25);
+  EXPECT_EQ(execution.ProcessRequest()->processing.colorMap.peakDetection,
+            VideoPeakDetectionMode::ENABLED);
+  EXPECT_EQ(execution.ProcessRequest()->processing.fallback.mode,
+            VideoColorFallbackMode::STATIC_HDR10);
+  EXPECT_EQ(execution.ProcessRequest()->settingsGeneration, request.settingsGeneration);
+}
+
 TEST(TestRendererQualifiedExecution, DirectTransportStaleGenerationRejectsBeforeLegacySubmission)
 {
   auto execution = DirectExecution();

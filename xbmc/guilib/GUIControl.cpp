@@ -193,6 +193,8 @@ void CGUIControl::DoRender()
 
   if (IsVisible() && !m_isCulled)
   {
+    GUITextureDrawDiagnosticOriginScope drawOrigin(GetID(), GetParentID(),
+                                                   static_cast<int>(GetControlType()));
     bool hasStereo =
         m_stereo != 0.0f &&
         CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode() != RenderStereoMode::MONO &&

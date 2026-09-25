@@ -95,6 +95,7 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
   }
   result.desiredOutput.encoding = output;
   result.desiredOutput.mode = OutputMode(output);
+  result.desiredOutput.renderTarget.mode = renderer.renderTargetMode;
   if (output == OutputEncoding::PQ_BT2020 || output == OutputEncoding::HLG_BT2020 ||
       output == OutputEncoding::NATIVE_DOLBY_VISION)
   {

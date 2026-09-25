@@ -52,6 +52,7 @@ struct VulkanGuiGeometryNativeApi
   PFN_vkMapMemory mapMemory{vkMapMemory};
   PFN_vkUnmapMemory unmapMemory{vkUnmapMemory};
   PFN_vkFlushMappedMemoryRanges flushMappedMemoryRanges{vkFlushMappedMemoryRanges};
+  PFN_vkGetPhysicalDeviceProperties getPhysicalDeviceProperties{vkGetPhysicalDeviceProperties};
 };
 
 class VulkanGuiGeometryBuffer

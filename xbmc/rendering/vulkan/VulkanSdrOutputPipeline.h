@@ -15,8 +15,10 @@ struct VulkanSdrOutputPushConstants
   float outputExtent[2]{};
   uint32_t limitedRange{};
   uint32_t padding{};
+  float bt1886A{};
+  float bt1886B{};
 };
-static_assert(sizeof(VulkanSdrOutputPushConstants) == 16);
+static_assert(sizeof(VulkanSdrOutputPushConstants) == 24);
 
 struct VulkanSdrOutputPipelineResult
 {

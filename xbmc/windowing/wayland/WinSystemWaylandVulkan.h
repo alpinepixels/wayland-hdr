@@ -118,6 +118,7 @@ private:
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
 
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
+  void PublishCurrentVideoFrame() noexcept;
   [[nodiscard]] std::optional<
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput>
   BuildOutputRealizationInput(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,

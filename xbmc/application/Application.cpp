@@ -912,7 +912,7 @@ void CApplication::Render()
   }
 
   auto* renderSystem = CServiceBroker::GetRenderSystem();
-  CLog::LogF(LOGDEBUG,
+  CLog::LogF(LOGINFO,
              "VULKAN-FRAME-DISPATCH APP_RENDER_ENTER activeWindow={} renderGUI={} "
              "playingVideo={} renderingVideo={} videoLayer={} skipGui={}",
              CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
@@ -922,7 +922,7 @@ void CApplication::Render()
              appPlayer->IsPlayingVideo(), appPlayer->IsRenderingVideo(),
              appPlayer->IsRenderingVideoLayer(), m_skipGuiRender);
   const bool beginRender = renderSystem->BeginRender();
-  CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}", beginRender);
+  CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}", beginRender);
   if (!beginRender)
     return;
 
@@ -939,7 +939,12 @@ void CApplication::Render()
   const bool guiWillRender = guiEnabled && (forceGuiReconstruction || !m_skipGuiRender);
   const auto guiCompositeDisposition =
       CServiceBroker::GetWinSystem()->BeginGuiComposite(guiWillRender);
-  CLog::LogF(LOGDEBUG,
+  // A Vulkan successor target may require a full retained-image reconstruction.
+  // BeginGuiComposite acquires that target, so consume this request here—before
+  // GUIWindowManager::Render computes/uses its dirty-region list.
+  if (guiEnabled && renderSystem->ConsumeGuiReconstructionRequest())
+    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+  CLog::LogF(LOGINFO,
              "VULKAN-FRAME-DISPATCH APP_RENDER_GUI_DECISION enabled={} force={} willRender={} "
              "disposition={}",
              guiEnabled, forceGuiReconstruction, guiWillRender,
@@ -985,7 +990,7 @@ void CApplication::Render()
     CServiceBroker::GetWinSystem()->EndGuiComposite();
 }
   // render video layer
-  CLog::LogF(LOGDEBUG,
+  CLog::LogF(LOGINFO,
              "VULKAN-FRAME-DISPATCH APP_RENDER_VIDEO_DISPATCH activeWindow={} "
              "renderingVideo={} videoLayer={} guiExecuted={}",
              CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
@@ -1022,7 +1027,7 @@ void CApplication::Render()
   }
 
   const bool endRender = renderSystem->EndRender();
-  CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
+  CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
              endRender, hasRendered);
   if (renderSystem->ConsumeGuiReconstructionRequest())
     CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();

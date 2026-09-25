@@ -8,6 +8,28 @@
 
 namespace
 {
+const char* ProducerStatusName(
+    KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleStatus status) noexcept
+{
+  switch (status)
+  {
+    case KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleStatus::SUCCESS: return "SUCCESS";
+    case KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleStatus::INVALID_DEVICE:
+      return "INVALID_DEVICE";
+    case KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleStatus::BACKEND_FAILED:
+      return "BACKEND_FAILED";
+    case KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleStatus::COMPLETION_FAILED:
+      return "COMPLETION_FAILED";
+    case KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleStatus::TARGET_FAILED:
+      return "TARGET_FAILED";
+    case KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleStatus::EXECUTION_FAILED:
+      return "EXECUTION_FAILED";
+    case KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleStatus::CORE_FAILED:
+      return "CORE_FAILED";
+  }
+  return "UNKNOWN";
+}
+
 const char* LayoutKindName(KODI::VIDEO::VideoSourceLayoutKind kind) noexcept
 {
   using enum KODI::VIDEO::VideoSourceLayoutKind;
@@ -117,6 +139,15 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
     return result;
   }
+  if (AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
+  {
+    CLog::LogF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION attachmentState={} status=RETRY_LATER",
+               static_cast<int>(AttachmentState()));
+    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
+    result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
+    return result;
+  }
   if (!m_producer || m_pendingSubmission || m_producer->HasActiveTransaction())
   {
     CLog::LogF(LOGINFO,
@@ -153,6 +184,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
                                               height);
   if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
   {
+    SetPublicationSourceAuthority(picture.identity);
     m_pendingSubmission = PendingSubmission{picture.identity, *execution.Handle(),
                                             ResolveCompositionColor(color)};
   }
@@ -166,18 +198,43 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
     return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
 
   const auto pending = *m_pendingSubmission;
+  // Keep the authority snapshot serialized with the actual completion and
+  // publication decision. A setter racing after a copied snapshot must not
+  // leave this reconciliation authorized by an obsolete lifetime.
+  std::unique_lock lifetimeLock(m_sourceLifetimeMutex);
+  std::optional<::VideoSourceLifetimeIdentity> canonicalLifetime;
+  canonicalLifetime = m_canonicalSourceLifetimeAuthority;
+  const uint64_t canonicalAuthorityGeneration = m_canonicalSourceLifetimeAuthorityGeneration;
   CLog::LogF(LOGINFO,
-             "VULKAN-VIDEO-COMPLETION RECONCILE_ENTER source={}:{}:{} handle={} "
+             "VULKAN-VIDEO-COMPLETION RECONCILE_ENTER source={}:{}:{} "
+             "presentationSource={}:{}:{} presentationSourcePresent={} "
+             "canonicalLifetime={}:{} canonicalLifetimePresent={} "
+             "canonicalAuthorityGeneration={} handle={} "
              "owner=runtime_graph",
              pending.identity.epoch, pending.identity.sequence,
-             pending.identity.timelineGeneration, pending.handle.ToString());
-  const auto result = m_producer->Reconcile(pending.identity, pending.color);
+             pending.identity.timelineGeneration,
+             m_publicationSourceAuthority ? m_publicationSourceAuthority->epoch : 0,
+             m_publicationSourceAuthority ? m_publicationSourceAuthority->sequence : 0,
+             m_publicationSourceAuthority ? m_publicationSourceAuthority->timelineGeneration : 0,
+             m_publicationSourceAuthority.has_value(),
+             canonicalLifetime ? canonicalLifetime->epoch : 0,
+             canonicalLifetime ? canonicalLifetime->timelineGeneration : 0,
+             canonicalLifetime.has_value(), canonicalAuthorityGeneration,
+             pending.handle.ToString());
+  const auto currentSource = m_publicationSourceAuthority.value_or(::VideoPictureIdentity{});
+  const auto currentLifetime = canonicalLifetime.value_or(::VideoSourceLifetimeIdentity{});
+  const auto result = m_producer->Reconcile(currentSource, currentLifetime, pending.color);
   CLog::LogF(LOGINFO,
-             "VULKAN-VIDEO-COMPLETION RECONCILE_RESULT status={} pending={} completed={} "
-             "contained={} owner=runtime_graph",
+             "VULKAN-VIDEO-COMPLETION RECONCILE_RESULT source={}:{}:{} "
+             "canonicalLifetime={}:{} canonicalAuthorityGeneration={} status={} pending={} "
+             "completed={} contained={} owner=runtime_graph",
+             pending.identity.epoch, pending.identity.sequence,
+             pending.identity.timelineGeneration, currentLifetime.epoch,
+             currentLifetime.timelineGeneration, canonicalAuthorityGeneration,
              KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatusName(result.status),
              result.pending, result.completed, result.contained);
-  if (result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS)
+  if (result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS ||
+      result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED)
   {
     m_pendingSubmission.reset();
     CLog::LogF(LOGINFO,
@@ -210,14 +267,24 @@ std::pair<VulkanRuntimeVideoGraphStatus, std::unique_ptr<VulkanRuntimeVideoGraph
 VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
 {
   if (!input.foundation.HasDevice() || input.foundation.Device().Get() == VK_NULL_HANDLE)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status=INVALID_INPUT "
+              "reason=FOUNDATION_DEVICE_UNAVAILABLE");
     return {VulkanRuntimeVideoGraphStatus::INVALID_INPUT, nullptr};
+  }
 
   auto request = input.request;
   request.device = &input.foundation.Device();
   request.completion = &input.foundation.Completion();
   auto result = VulkanLibplaceboProducerBundle::Create(request);
   if (!result.Succeeded())
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=PRODUCER_CREATE status={} diagnostic={}",
+              ProducerStatusName(result.status), result.diagnostic);
     return {VulkanRuntimeVideoGraphStatus::PRODUCER_FAILED, nullptr};
+  }
 
   const auto identity = input.foundation.Device().ExecutionContext();
   auto contextObserver = std::make_unique<VulkanRuntimeVideoContextObserver>(identity);

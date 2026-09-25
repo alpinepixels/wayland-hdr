@@ -1,5 +1,9 @@
 #include "../VulkanNativeRuntimeBuilder.h"
+#include "../VulkanVideoRenderer.h"
 #include "VulkanNativeGraphTestFixture.h"
+#include "../VulkanLibplaceboRenderTargetProvider.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererWork.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
@@ -7,10 +11,171 @@
 
 #include <gtest/gtest.h>
 
+#include <vector>
+
 using namespace KODI::RENDERING::VULKAN;
 
 namespace
 {
+struct VideoGraphAttachState
+{
+  pl_log_t log{};
+  pl_vulkan_t vulkan{};
+  pl_gpu_t gpu{};
+  pl_fmt_t targetFormats[2]{};
+  pl_tex_t targetTextures[2]{};
+  unsigned int wrappedTargets{};
+  unsigned int imports{};
+  unsigned int destroys{};
+};
+
+VideoGraphAttachState* g_videoGraphAttachState{};
+
+pl_log AttachCreateLog(int, const pl_log_params*)
+{
+  return &g_videoGraphAttachState->log;
+}
+
+void AttachDestroyLog(pl_log*) {}
+
+pl_vulkan AttachImportVulkan(pl_log, const pl_vulkan_import_params*)
+{
+  ++g_videoGraphAttachState->imports;
+  g_videoGraphAttachState->vulkan.gpu = &g_videoGraphAttachState->gpu;
+  return &g_videoGraphAttachState->vulkan;
+}
+
+void AttachDestroyVulkan(pl_vulkan*) { ++g_videoGraphAttachState->destroys; }
+
+pl_tex AttachWrapTarget(pl_gpu, const pl_vulkan_wrap_params* params)
+{
+  if (!g_videoGraphAttachState || !params || g_videoGraphAttachState->wrappedTargets >= 2)
+    return nullptr;
+  const auto index = g_videoGraphAttachState->wrappedTargets++;
+  auto& format = g_videoGraphAttachState->targetFormats[index];
+  format.num_components = 4;
+  format.component_depth[0] = 16;
+  format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+  auto& texture = g_videoGraphAttachState->targetTextures[index];
+  texture.params.w = params->width;
+  texture.params.h = params->height;
+  texture.params.format = &format;
+  texture.params.renderable = true;
+  texture.params.sampleable = true;
+  return &texture;
+}
+
+void AttachDestroyTargetTexture(pl_gpu, pl_tex* texture)
+{
+  if (texture)
+    *texture = nullptr;
+}
+
+void AttachReleaseTarget(pl_gpu, const pl_vulkan_release_params*) {}
+
+bool AttachHoldTarget(pl_gpu, const pl_vulkan_hold_params* params)
+{
+  if (!params || !params->out_layout)
+    return false;
+  *params->out_layout = VK_IMAGE_LAYOUT_GENERAL;
+  return true;
+}
+
+VulkanLibplaceboProducerBundleRequest VideoGraphAttachRequest()
+{
+  VulkanLibplaceboProducerBundleRequest request;
+  request.backendApi = {AttachCreateLog, AttachDestroyLog, AttachImportVulkan,
+                        AttachDestroyVulkan};
+  request.targetApi = {TEST::ImageApi(), AttachWrapTarget, AttachDestroyTargetTexture,
+                       AttachReleaseTarget, AttachHoldTarget};
+  return request;
+}
+
+bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
+                        VulkanRuntimeFoundation& foundation,
+                        const VideoPictureIdentity& source,
+                        uint64_t workGeneration,
+                        std::size_t slotIndex)
+{
+  auto& producer = graph.Producer();
+  const auto context = graph.ExecutionContext();
+  const KODI::VIDEO::LIBPLACEBO::RendererSlotHandle slot{slotIndex, workGeneration};
+  const KODI::VIDEO::LIBPLACEBO::PresentationResourceLease resource =
+      KODI::VIDEO::LIBPLACEBO::PresentationResourceLease::Primary(
+          RenderFrameHandle{static_cast<int>(slotIndex), workGeneration});
+  const KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity work{slot, resource, workGeneration, {}};
+  const auto backend = producer.Backend().Snapshot();
+  auto reservation = producer.TargetPool().Reserve(
+      slot, source, {}, [&]() {
+        auto target = producer.TargetRealizer().Create(backend, {context, 64, 36});
+        return target.status == KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetStatus::SUCCESS
+                   ? std::move(target.target)
+                   : nullptr;
+      });
+  if (!reservation.IsAccepted() || !producer.TargetPool().Commit(reservation, work) ||
+      !reservation.target)
+    return false;
+
+  auto& target = *reservation.target;
+  const KODI::VIDEO::LIBPLACEBO::RenderTargetContentIdentity content{
+      target.Descriptor().identity, work, workGeneration};
+  using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetStatus;
+  if (target.ReserveContent(content, source, context) != LibplaceboRenderTargetStatus::SUCCESS ||
+      target.CommitContent(content, context) != LibplaceboRenderTargetStatus::SUCCESS ||
+      target.RegisterWork(work, content, source, context) != LibplaceboRenderTargetStatus::SUCCESS ||
+      target.MarkContentSubmission(content, true, context) != LibplaceboRenderTargetStatus::SUCCESS ||
+      target.ReconcileWork({context, work,
+                            KODI::VIDEO::LIBPLACEBO::RendererCompletionState::COMPLETE}) !=
+          LibplaceboRenderTargetStatus::SUCCESS)
+    return false;
+
+  auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(target);
+  if (!physical ||
+      !physical->ReleaseToLibplacebo(context, target.Descriptor().identity.targetGeneration,
+                                     physical->ImageGeneration()))
+    return false;
+  VkImageLayout layout{};
+  if (!physical->HoldFromLibplacebo(context, target.Descriptor().identity.targetGeneration,
+                                    physical->ImageGeneration(),
+                                    reinterpret_cast<VkSemaphore>(0x777), workGeneration, layout))
+    return false;
+  physical->MarkCompletion();
+
+  VulkanCompletionToken producerCompletion;
+  if (foundation.Completion().IssueMarker(producerCompletion) !=
+      VulkanCompletionIssueStatus::SUCCESS)
+    return false;
+  auto& nativeState = *TEST::g_nativeGraphState;
+  nativeState.completedValue = std::max(nativeState.completedValue,
+                                        nativeState.lastTimelineSignalValue);
+  const KODI::VIDEO::GuiCompositionColorDomain color{
+      KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+      KODI::VIDEO::GuiColorTransfer::LINEAR,
+      KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  const auto targetGeneration = target.Descriptor().identity.targetGeneration;
+  const VulkanCompletedVideoTargetCandidate candidate{
+      source,
+      work,
+      content,
+      context,
+      targetGeneration,
+      physical->ImageGeneration(),
+      producerCompletion,
+      color,
+      true,
+      true,
+      KODI::VIDEO::LinearSignalEnvelope::Proven(
+          color, 0.0F, 1.0F, 203.0F,
+          KODI::VIDEO::LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT,
+          targetGeneration),
+      {KODI::VIDEO::LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE, workGeneration,
+       workGeneration}};
+  return producer.Publication().Publish(
+             producer.TargetPool(), target, candidate,
+             VideoSourceLifetimeIdentity::FromPicture(source)) ==
+         VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
+}
+
 bool SubmitEmptyGuiFrame(VulkanRuntimeBundle& bundle)
 {
   auto& frame = bundle.GuiGraph()->Frame();
@@ -146,6 +311,7 @@ TEST(VulkanNativeRuntimeBuilderTest, BuildCompleteGuiOnlyNativeBundle)
   EXPECT_EQ(result.bundle->State(), VulkanRuntimeState::PREPARING);
   EXPECT_TRUE(result.bundle->HasNativeGraph());
   ASSERT_NE(result.bundle->GuiGraph(), nullptr);
+  EXPECT_EQ(result.bundle->GuiGraph()->Targets().SlotCount(), 2U);
   ASSERT_NE(result.bundle->CompositionGraph(), nullptr);
   ASSERT_NE(result.bundle->OutputGraph(), nullptr);
   EXPECT_EQ(result.bundle->PresentationGraph(), nullptr);
@@ -165,6 +331,431 @@ TEST(VulkanNativeRuntimeBuilderTest, BuildCompleteGuiOnlyNativeBundle)
   EXPECT_EQ(state.swapchainCreates, 1u);
   EXPECT_EQ(state.acquisitions, 0u);
   EXPECT_EQ(state.presents, 0u);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     AttachVideoGraphPreservesPendingGuiCompositionTransaction)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+
+  auto& bundle = *result.bundle;
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+  auto* executor = &bundle.CompositionGraph()->Executor();
+  ASSERT_EQ(coordinator->Advance(GuiOnlyFrameInput(bundle)),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(executor->State(), VulkanCompositionFrameStatus::PENDING);
+  const auto submissionCount = executor->SubmissionCount();
+  const auto recordCount = executor->CompositionRecordCount();
+  const auto markerCount = executor->MarkerAttachmentCount();
+  const auto lastTimelineSignalValue = state.lastTimelineSignalValue;
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  const auto attachResult = bundle.AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attachResult.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::DEFERRED_TRANSACTION);
+  ASSERT_NE(bundle.VideoGraph(), nullptr);
+  auto* const attachedGraph = bundle.VideoGraph();
+  const auto importCount = attachState.imports;
+  const auto duplicateAttach = bundle.AttachVideoGraph(VideoGraphAttachRequest());
+  EXPECT_EQ(duplicateAttach.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::REJECTED);
+  EXPECT_EQ(bundle.VideoGraph(), attachedGraph);
+  EXPECT_EQ(attachState.imports, importCount);
+  EXPECT_EQ(bundle.VideoGraph()->AttachmentState(), VulkanVideoGraphAttachmentState::PENDING);
+  EXPECT_TRUE(coordinator->HasPendingVideoGraphAttachment());
+  VulkanVideoRenderer pendingRenderer(*bundle.VideoGraph(),
+                                     bundle.VideoGraph()->RuntimeValidityToken());
+  EXPECT_EQ(pendingRenderer.GetSubmissionCapacity(), RendererSubmissionCapacity::BLOCKED);
+
+  EXPECT_EQ(bundle.FrameCoordinator(), coordinator);
+  EXPECT_EQ(&bundle.CompositionGraph()->Executor(), executor);
+  EXPECT_EQ(executor->State(), VulkanCompositionFrameStatus::PENDING);
+  EXPECT_EQ(executor->SubmissionCount(), submissionCount);
+  EXPECT_EQ(executor->CompositionRecordCount(), recordCount);
+  EXPECT_EQ(executor->MarkerAttachmentCount(), markerCount);
+  EXPECT_EQ(state.lastTimelineSignalValue, lastTimelineSignalValue);
+
+  for (unsigned int i = 0; i < 8 && coordinator->State() !=
+                                      VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+       ++i)
+  {
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    bundle.ProgressNativeFrameWork();
+  }
+
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_FALSE(coordinator->HasPendingVideoGraphAttachment());
+  EXPECT_EQ(bundle.VideoGraph()->AttachmentState(), VulkanVideoGraphAttachmentState::ACTIVE);
+  EXPECT_EQ(pendingRenderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
+  EXPECT_EQ(executor->State(), VulkanCompositionFrameStatus::SUCCESS);
+  EXPECT_FALSE(bundle.GuiGraph()->HasOutstandingOwnership());
+  EXPECT_EQ(bundle.GuiGraph()->Targets().State(0), VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(bundle.CompositionGraph()->Targets().State(0),
+            VulkanCompositionTargetSlotState::FREE);
+
+  const auto completedState = coordinator->State();
+  EXPECT_EQ(coordinator->Reconcile(), completedState);
+  EXPECT_EQ(executor->SubmissionCount(), submissionCount);
+  EXPECT_EQ(executor->CompositionRecordCount(), recordCount);
+  EXPECT_EQ(executor->MarkerAttachmentCount(), markerCount);
+
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Retire());
+  auto videoInput = GuiOnlyFrameInput(bundle);
+  videoInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  videoInput.videoExpected = true;
+  const VideoPictureIdentity source{1, 2, 3};
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 1, 0));
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  videoInput.videoFrame = VulkanRuntimeFrameInput::VideoFrame{
+      source, {0, 0, 64, 36}, 7, bundle.Generation()};
+  EXPECT_EQ(coordinator->Advance(videoInput), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  EXPECT_EQ(coordinator->LastAcceptedCompositionMode(), VulkanCompositionMode::VIDEO_GUI);
+  EXPECT_EQ(executor->State(), VulkanCompositionFrameStatus::PENDING);
+
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     DeferredVideoAttachmentSurvivesCompositionCompleteOutputPending)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  ASSERT_EQ(coordinator->Advance(GuiOnlyFrameInput(bundle)),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  auto* compositionExecutor = &bundle.CompositionGraph()->Executor();
+  const auto compositionSubmissions = compositionExecutor->SubmissionCount();
+  const auto compositionMarkers = compositionExecutor->MarkerAttachmentCount();
+
+  // Finish composition, but leave its normal downstream output transaction pending.
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(compositionExecutor->State(), VulkanCompositionFrameStatus::COMPLETE);
+  ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
+  ASSERT_TRUE(bundle.OutputGraph()->Executor().HasOutputLease());
+  const auto outputHandle = bundle.OutputGraph()->Executor().OutputLeaseHandle();
+  const auto outputDraws = state.outputDrawCalls;
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  const auto attachResult = bundle.AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attachResult.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::DEFERRED_TRANSACTION);
+  ASSERT_NE(bundle.VideoGraph(), nullptr);
+  EXPECT_EQ(bundle.VideoGraph()->AttachmentState(), VulkanVideoGraphAttachmentState::PENDING);
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  EXPECT_EQ(compositionExecutor->State(), VulkanCompositionFrameStatus::COMPLETE);
+  EXPECT_EQ(bundle.OutputGraph()->Executor().OutputLeaseHandle(), outputHandle);
+  EXPECT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
+  EXPECT_EQ(state.outputDrawCalls, outputDraws);
+  EXPECT_EQ(compositionExecutor->SubmissionCount(), compositionSubmissions);
+  EXPECT_EQ(compositionExecutor->MarkerAttachmentCount(), compositionMarkers);
+
+  VulkanVideoRenderer pendingRenderer(*bundle.VideoGraph(),
+                                     bundle.VideoGraph()->RuntimeValidityToken());
+  EXPECT_EQ(pendingRenderer.GetSubmissionCapacity(), RendererSubmissionCapacity::BLOCKED);
+
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  bundle.ProgressNativeFrameWork();
+  ASSERT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::COMPLETE);
+  EXPECT_FALSE(bundle.OutputGraph()->Executor().HasOutputLease());
+  EXPECT_TRUE(bundle.OutputGraph()->Publication().Current().has_value());
+  EXPECT_EQ(bundle.VideoGraph()->AttachmentState(), VulkanVideoGraphAttachmentState::ACTIVE);
+  EXPECT_FALSE(coordinator->HasPendingVideoGraphAttachment());
+  EXPECT_EQ(pendingRenderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
+  EXPECT_EQ(compositionExecutor->SubmissionCount(), compositionSubmissions);
+  EXPECT_EQ(compositionExecutor->MarkerAttachmentCount(), compositionMarkers);
+  EXPECT_EQ(state.outputDrawCalls, outputDraws);
+
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Retire());
+  const VideoPictureIdentity source{9, 23, 9};
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 9, 0));
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  auto videoInput = GuiOnlyFrameInput(bundle);
+  videoInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  videoInput.videoExpected = true;
+  videoInput.videoFrame = VulkanRuntimeFrameInput::VideoFrame{
+      source, {0, 0, 64, 36}, 7, bundle.Generation()};
+  EXPECT_EQ(coordinator->Advance(videoInput), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  EXPECT_EQ(coordinator->LastAcceptedCompositionMode(), VulkanCompositionMode::VIDEO_GUI);
+  EXPECT_EQ(compositionExecutor->State(), VulkanCompositionFrameStatus::PENDING);
+  for (unsigned int i = 0; i < 8 && coordinator->State() ==
+                                      VulkanRuntimeFrameCoordinatorStatus::PENDING;
+       ++i)
+  {
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    static_cast<void>(coordinator->Reconcile());
+  }
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Retire());
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     DeferredVideoAttachmentSurvivesCompositionCompleteOutputTargetBackpressure)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+
+  std::vector<VulkanOutputTargetLease> occupiedTargets;
+  for (;;)
+  {
+    VulkanOutputTargetLease lease;
+    const auto acquired = bundle.OutputGraph()->Targets().Acquire(lease);
+    if (acquired == VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE)
+      break;
+    ASSERT_EQ(acquired, VulkanOutputTargetPoolStatus::ACQUIRED);
+    occupiedTargets.emplace_back(std::move(lease));
+  }
+  ASSERT_FALSE(occupiedTargets.empty());
+  ASSERT_FALSE(bundle.OutputGraph()->Targets().HasFreeTarget());
+
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  ASSERT_EQ(coordinator->Advance(GuiOnlyFrameInput(bundle)),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(bundle.CompositionGraph()->Executor().State(), VulkanCompositionFrameStatus::COMPLETE);
+  ASSERT_TRUE(coordinator->HasRetainedComposition());
+  ASSERT_FALSE(bundle.OutputGraph()->Targets().HasFreeTarget());
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  const auto attachResult = bundle.AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attachResult.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::DEFERRED_TRANSACTION);
+  ASSERT_EQ(bundle.VideoGraph()->AttachmentState(), VulkanVideoGraphAttachmentState::PENDING);
+
+  ASSERT_EQ(occupiedTargets.front().ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+  occupiedTargets.erase(occupiedTargets.begin());
+  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
+  ASSERT_EQ(bundle.VideoGraph()->AttachmentState(), VulkanVideoGraphAttachmentState::PENDING);
+
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(bundle.VideoGraph()->AttachmentState(), VulkanVideoGraphAttachmentState::ACTIVE);
+  EXPECT_FALSE(coordinator->HasPendingVideoGraphAttachment());
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, RuntimeQuiesceCancelsPendingVideoAttachmentExactlyOnce)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  ASSERT_EQ(coordinator->Advance(GuiOnlyFrameInput(bundle)),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  const auto attachResult = bundle.AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attachResult.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::DEFERRED_TRANSACTION);
+  auto* const video = bundle.VideoGraph();
+  ASSERT_NE(video, nullptr);
+  ASSERT_TRUE(bundle.BeginQuiesce());
+
+  for (unsigned int i = 0; i < 16 && coordinator->HasPendingVideoGraphAttachment(); ++i)
+  {
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    static_cast<void>(bundle.ProgressQuiesce());
+  }
+  EXPECT_EQ(video->AttachmentState(), VulkanVideoGraphAttachmentState::CANCELLED);
+  EXPECT_FALSE(coordinator->HasPendingVideoGraphAttachment());
+  EXPECT_FALSE(coordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED);
+  EXPECT_EQ(attachState.imports, 1U);
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     PendingVideoAttachmentIsCancelledWhenRuntimeGenerationChanges)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  ASSERT_EQ(coordinator->Advance(GuiOnlyFrameInput(bundle)),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  const auto attachResult = bundle.AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attachResult.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::DEFERRED_TRANSACTION);
+  auto* const video = bundle.VideoGraph();
+  const auto oldGeneration = bundle.Generation();
+  ASSERT_TRUE(bundle.Reset(800, 600));
+  ASSERT_NE(bundle.Generation(), oldGeneration);
+
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  bundle.ProgressNativeFrameWork();
+  EXPECT_FALSE(coordinator->HasPendingVideoGraphAttachment());
+  EXPECT_EQ(video->AttachmentState(), VulkanVideoGraphAttachmentState::CANCELLED);
+  EXPECT_FALSE(video->RuntimeValidityToken()->load(std::memory_order_acquire));
+  EXPECT_NE(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED);
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ConsecutiveVideoGuiTransactionsBothExecuteAndPublishSdrOutput)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  auto& bundle = *result.bundle;
+  auto [videoGraphStatus, videoGraph] =
+      VulkanRuntimeVideoGraph::Create({*bundle.Foundation(), VideoGraphAttachRequest()});
+  ASSERT_EQ(videoGraphStatus, VulkanRuntimeVideoGraphStatus::SUCCESS);
+  ASSERT_NE(videoGraph, nullptr);
+  ASSERT_EQ(attachState.imports, 1U);
+  VulkanRuntimeFrameCoordinator coordinator(*bundle.GuiGraph(), *bundle.CompositionGraph(),
+                                             *bundle.OutputGraph());
+  ASSERT_TRUE(coordinator.AttachVideoGraph(*videoGraph, bundle.Generation()));
+
+  const VideoPictureIdentity sourceN{1, 101, 1};
+  const VideoPictureIdentity sourceNext{1, 102, 1};
+  ASSERT_TRUE(PublishVideoTarget(*videoGraph, *bundle.Foundation(), sourceN, 1, 0));
+
+  auto runVideoGuiTransaction = [&](const VideoPictureIdentity& source,
+                                    uint64_t expectedDrawCount,
+                                    VulkanOutputTargetHandle& outputHandle,
+                                    VulkanCompositionTargetIdentity& compositionIdentity,
+                                    uint64_t& compositionCompletionValue)
+  {
+    ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+
+    auto input = GuiOnlyFrameInput(bundle);
+    input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+    input.videoExpected = true;
+    input.videoFrame = VulkanRuntimeFrameInput::VideoFrame{
+        source, {0, 0, 64, 36}, 7, bundle.Generation()};
+    ASSERT_EQ(coordinator.Advance(input),
+              VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    EXPECT_EQ(coordinator.LastAcceptedCompositionMode(),
+              VulkanCompositionMode::VIDEO_GUI);
+    EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), expectedDrawCount);
+    compositionCompletionValue =
+        bundle.CompositionGraph()->Executor().PendingCompletionValue();
+    ASSERT_NE(compositionCompletionValue, 0U);
+
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    ASSERT_EQ(coordinator.Reconcile(),
+              VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    EXPECT_EQ(state.outputDrawCalls, expectedDrawCount);
+    EXPECT_EQ(coordinator.State(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    ASSERT_TRUE(bundle.OutputGraph()->Executor().HasOutputLease());
+    const auto outputState = bundle.OutputGraph()->Executor().State();
+    EXPECT_EQ(outputState, VulkanSdrOutputExecutorStatus::PENDING);
+
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    EXPECT_EQ(coordinator.Reconcile(),
+              VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+    EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), expectedDrawCount);
+    EXPECT_EQ(bundle.CompositionGraph()->Executor().State(),
+              VulkanCompositionFrameStatus::SUCCESS);
+    EXPECT_EQ(state.outputDrawCalls, expectedDrawCount);
+    EXPECT_TRUE(bundle.OutputGraph()->Publication().Current());
+    EXPECT_EQ(bundle.OutputGraph()->Targets().State(0), VulkanOutputTargetState::COMPLETE);
+    compositionIdentity = bundle.OutputGraph()->Publication().Current()->source;
+    outputHandle = bundle.OutputGraph()->Publication().Current()->view.handle;
+    EXPECT_FALSE(bundle.OutputGraph()->Executor().HasOutputLease());
+    EXPECT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::COMPLETE);
+    EXPECT_TRUE(bundle.OutputGraph()->Publication().Retire());
+    EXPECT_EQ(bundle.OutputGraph()->Targets().State(0), VulkanOutputTargetState::FREE);
+  };
+
+  VulkanOutputTargetHandle firstOutputHandle;
+  VulkanCompositionTargetIdentity firstCompositionIdentity;
+  uint64_t firstCompositionCompletionValue{};
+  runVideoGuiTransaction(sourceN, 1, firstOutputHandle, firstCompositionIdentity,
+                         firstCompositionCompletionValue);
+  ASSERT_TRUE(firstOutputHandle.IsValid());
+
+  ASSERT_TRUE(PublishVideoTarget(*videoGraph, *bundle.Foundation(), sourceNext, 2, 1));
+  VulkanOutputTargetHandle secondOutputHandle;
+  VulkanCompositionTargetIdentity secondCompositionIdentity;
+  uint64_t secondCompositionCompletionValue{};
+  runVideoGuiTransaction(sourceNext, 2, secondOutputHandle, secondCompositionIdentity,
+                         secondCompositionCompletionValue);
+  EXPECT_TRUE(secondOutputHandle.IsValid());
+  EXPECT_NE(secondOutputHandle.targetGeneration, firstOutputHandle.targetGeneration);
+  EXPECT_NE(secondOutputHandle.slotGeneration, firstOutputHandle.slotGeneration);
+  EXPECT_TRUE(firstCompositionIdentity.IsValid());
+  EXPECT_TRUE(secondCompositionIdentity.IsValid());
+  // The one-slot composition pool reuses the same physical target identity. The exact
+  // command-completion token, rather than the backing resource generation, distinguishes
+  // these two serialized composition transactions.
+  EXPECT_EQ(secondCompositionIdentity.targetGeneration, firstCompositionIdentity.targetGeneration);
+  EXPECT_EQ(secondCompositionIdentity.slotGeneration, firstCompositionIdentity.slotGeneration);
+  EXPECT_NE(secondCompositionCompletionValue, firstCompositionCompletionValue);
+  EXPECT_EQ(state.outputDrawCalls, 2U);
+  EXPECT_EQ(coordinator.State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+
+  videoGraph.reset();
+  g_videoGraphAttachState = nullptr;
 }
 
 TEST(VulkanNativeRuntimeBuilderTest, RecipeCorrelationIsPublishedOnTheExactCandidate)
@@ -669,8 +1260,9 @@ TEST(VulkanNativeRuntimeBuilderTest,
             VulkanGuiTargetPoolStatus::ACQUIRED);
   completedLease.reset();
   ASSERT_EQ(replacementFrame.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_TRUE(replacementFrame.ConsumeFullReconstructionRequest());
   ASSERT_GE(state.draw.attachmentLoadOps.size(), 2u);
-  EXPECT_EQ(state.draw.attachmentLoadOps.back(), VK_ATTACHMENT_LOAD_OP_LOAD);
+  EXPECT_EQ(state.draw.attachmentLoadOps.back(), VK_ATTACHMENT_LOAD_OP_CLEAR);
   ASSERT_EQ(replacementFrame.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(replacementFrame.Poll(), VulkanGuiConsumerStatus::RECORDED);
   auto secondCompletedLease = replacementFrame.TakeCompletedLease();

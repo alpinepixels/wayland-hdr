@@ -1,5 +1,7 @@
 #include "../VulkanVideoRenderer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "VulkanGuiTextureTestRenderSystem.h"
+#include "windowing/GraphicContext.h"
 
 #include <atomic>
 #include <memory>
@@ -14,6 +16,8 @@ void MakeConfiguredPicture(VideoPicture& picture)
 {
   picture.iWidth = 16;
   picture.iHeight = 8;
+  picture.iDisplayWidth = 16;
+  picture.iDisplayHeight = 8;
   auto& layout = picture.sourceColorState.layout;
   layout.kind = KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES;
   layout.decodedWidth = 16;
@@ -35,6 +39,16 @@ void MakeConfiguredPicture(VideoPicture& picture)
 TEST(VulkanVideoRendererTest, RequiresAnExplicitRuntimeContext)
 {
   EXPECT_EQ(VulkanVideoRenderer::Create(nullptr, {}), nullptr);
+}
+
+TEST(VulkanVideoRendererTest, UsesTheNonGuiSinglePlaneRenderRoute)
+{
+  auto token = std::make_shared<std::atomic_bool>(true);
+  auto* graph = reinterpret_cast<VulkanRuntimeVideoGraph*>(static_cast<uintptr_t>(1));
+  VulkanVideoRenderer renderer(*graph, token);
+
+  EXPECT_FALSE(renderer.IsGuiLayer());
+  EXPECT_FALSE(renderer.VideoBypassesFramebuffer());
 }
 
 TEST(VulkanVideoRendererTest, MapsProducerCapacityToRenderManagerCapacity)
@@ -71,6 +85,31 @@ TEST(VulkanVideoRendererTest, ConfigurationKeyIgnoresFrameIdentityAndTiming)
   next.dts = 11.0;
   next.iFrameType = FRAME_TYPE_P;
   EXPECT_FALSE(renderer.ConfigChanged(next));
+}
+
+TEST(VulkanVideoRendererTest, ConfigurePopulatesSharedPresentationGeometry)
+{
+  TEST::ScopedVulkanGuiTextureTestServices services;
+  CServiceBroker::GetWinSystem()->GetGfxContext().SetViewWindow(0.0F, 0.0F, 3840.0F, 2160.0F);
+
+  auto token = std::make_shared<std::atomic_bool>(true);
+  auto* graph = reinterpret_cast<VulkanRuntimeVideoGraph*>(static_cast<uintptr_t>(1));
+  VulkanVideoRenderer renderer(*graph, token);
+  VideoPicture configured;
+  MakeConfiguredPicture(configured);
+
+  ASSERT_TRUE(renderer.Configure(configured, 24.0F, 0));
+
+  CRect source;
+  CRect destination;
+  CRect view;
+  renderer.GetVideoRect(source, destination, view);
+  EXPECT_EQ(source.Width(), static_cast<float>(configured.iWidth));
+  EXPECT_EQ(source.Height(), static_cast<float>(configured.iHeight));
+  EXPECT_GT(destination.Width(), 0.0F);
+  EXPECT_GT(destination.Height(), 0.0F);
+  EXPECT_GT(view.Width(), 0.0F);
+  EXPECT_GT(view.Height(), 0.0F);
 }
 
 TEST(VulkanVideoRendererTest, ConfigurationKeyRejectsSourceLayoutChanges)

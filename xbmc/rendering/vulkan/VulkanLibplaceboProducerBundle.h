@@ -15,6 +15,7 @@
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 #include "rendering/vulkan/VulkanCompletedVideoTargetPublication.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -154,7 +155,8 @@ public:
       KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter& vaapiImporter);
 
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult Reconcile(
-      const ::VideoPictureIdentity& currentSource,
+      const ::VideoPictureIdentity& presentationSource,
+      const ::VideoSourceLifetimeIdentity& currentLifetime,
       const KODI::VIDEO::GuiCompositionColorDomain& color,
       bool referenceWhiteIsSdr = true,
       bool alphaOpaque = true);
@@ -163,6 +165,7 @@ private:
   VulkanLibplaceboProducerBundle() = default;
 
   void ReclaimTargets() noexcept;
+  void ClearCompletedTransaction() noexcept;
   [[nodiscard]] bool RollbackImportedResource(
       const KODI::VIDEO::LIBPLACEBO::RendererSlotHandle& slot,
       const KODI::VIDEO::LIBPLACEBO::PresentationResourceLease& resource,
@@ -182,9 +185,11 @@ private:
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_work;
   std::optional<::VideoPictureIdentity> m_source;
   std::optional<KODI::VIDEO::LIBPLACEBO::IsolatedTargetReservation> m_targetReservation;
+  std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_revokedCompletedWork;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity m_signalEnvelopePolicy;
   KODI::VIDEO::LinearSignalEnvelope m_signalEnvelope;
   KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain m_executionDomain;
+  uint64_t m_pendingReconcileDiagnosticPolls{};
   VulkanCompletedVideoTargetPublication m_publication;
   VulkanLibplaceboProducerBundleRequest m_request;
 };

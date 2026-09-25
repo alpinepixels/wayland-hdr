@@ -156,14 +156,36 @@ VulkanRuntimeCompositionGraph::CreateDescriptorSet(
   const auto layout = images.mode == VulkanCompositionMode::GUI_ONLY
                           ? m_guiOnlyDescriptorLayout
                           : m_descriptorLayout;
-  if (!m_foundation || !m_pipeline || layout == VK_NULL_HANDLE ||
-      images.guiImageView == VK_NULL_HANDLE ||
-      (images.mode == VulkanCompositionMode::VIDEO_GUI &&
-       images.videoImageView == VK_NULL_HANDLE) ||
-      (images.mode == VulkanCompositionMode::VIDEO_GUI &&
-       images.videoLayout == VK_IMAGE_LAYOUT_UNDEFINED) ||
-      images.guiLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+  const char* rejectionReason = nullptr;
+  if (!m_foundation)
+    rejectionReason = "FOUNDATION_MISSING";
+  else if (!m_pipeline)
+    rejectionReason = "PIPELINE_MISSING";
+  else if (layout == VK_NULL_HANDLE)
+    rejectionReason = "DESCRIPTOR_LAYOUT_MISSING";
+  else if (images.guiImageView == VK_NULL_HANDLE)
+    rejectionReason = "GUI_IMAGE_VIEW_MISSING";
+  else if (images.mode == VulkanCompositionMode::VIDEO_GUI &&
+           images.videoImageView == VK_NULL_HANDLE)
+    rejectionReason = "VIDEO_IMAGE_VIEW_MISSING";
+  else if (images.mode == VulkanCompositionMode::VIDEO_GUI &&
+           images.videoLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+    rejectionReason = "VIDEO_LAYOUT_UNDEFINED";
+  else if (images.guiLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+    rejectionReason = "GUI_LAYOUT_UNDEFINED";
+
+  if (rejectionReason)
+  {
+    CLog::Log(LOGINFO,
+              "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_DESCRIPTOR_REJECT reason={} mode={} "
+              "foundation={} pipeline={} descriptorLayout={} guiImageView={} guiLayout={} "
+              "videoImageView={} videoLayout={}",
+              rejectionReason, static_cast<int>(images.mode), m_foundation != nullptr,
+              m_pipeline != nullptr, layout != VK_NULL_HANDLE,
+              images.guiImageView != VK_NULL_HANDLE, static_cast<int>(images.guiLayout),
+              images.videoImageView != VK_NULL_HANDLE, static_cast<int>(images.videoLayout));
     return nullptr;
+  }
   auto result = CreateVulkanCompositionDescriptorSet(
       m_foundation->Device(), layout, images, m_descriptorApi);
   return std::move(result.descriptorSet);

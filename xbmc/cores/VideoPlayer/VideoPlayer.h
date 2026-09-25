@@ -661,6 +661,11 @@ protected:
       return m_generation;
     }
 
+    uint64_t NextGeneration() const
+    {
+      return m_generation + 1;
+    }
+
   private:
     static void ApplyCorrection(DemuxPacket* packet, double correction);
 

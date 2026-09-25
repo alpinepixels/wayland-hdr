@@ -5,16 +5,86 @@
 
 #include "system_gl.h"
 #include "utils/log.h"
+#include "rendering/vulkan/VulkanLibplaceboBackend.h"
 
 #include <cstdlib>
+#include <atomic>
+#include <mutex>
 #include <sstream>
+#include <string>
 
 #include <libplacebo/opengl.h>
+#include <libplacebo/vulkan.h>
+#include <libavutil/pixdesc.h>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
 {
+std::atomic_flag g_renderedEnvelopeDiagnosticEmitted = ATOMIC_FLAG_INIT;
+std::mutex g_imageQualityDiagnosticMutex;
+std::string g_lastSourceDiagnosticKey;
+std::string g_lastParamsDiagnosticKey;
+std::string g_lastTargetDiagnosticKey;
+
+bool ShouldEmitImageQualityDiagnostic(std::string& lastKey, const std::string& key)
+{
+  std::lock_guard lock(g_imageQualityDiagnosticMutex);
+  if (key == lastKey)
+    return false;
+  lastKey = key;
+  return true;
+}
+
+const char* PlChannelName(int channel)
+{
+  switch (channel)
+  {
+    case PL_CHANNEL_NONE: return "NONE";
+    case PL_CHANNEL_R: return "R/Y";
+    case PL_CHANNEL_G: return "G/Cb";
+    case PL_CHANNEL_B: return "B/Cr";
+    case PL_CHANNEL_A: return "A";
+    default: return "UNKNOWN";
+  }
+}
+
+const char* PlLevelsName(pl_color_levels levels)
+{
+  switch (levels)
+  {
+    case PL_COLOR_LEVELS_UNKNOWN: return "UNKNOWN";
+    case PL_COLOR_LEVELS_LIMITED: return "LIMITED";
+    case PL_COLOR_LEVELS_FULL: return "FULL";
+    default: return "INVALID";
+  }
+}
+
+const char* PlAlphaName(pl_alpha_mode alpha)
+{
+  switch (alpha)
+  {
+    case PL_ALPHA_UNKNOWN: return "UNKNOWN";
+    case PL_ALPHA_INDEPENDENT: return "INDEPENDENT";
+    case PL_ALPHA_PREMULTIPLIED: return "PREMULTIPLIED";
+    case PL_ALPHA_NONE: return "NONE";
+    default: return "INVALID";
+  }
+}
+
+const char* ChromaLocationOrigin(AVChromaLocation location, bool yuv)
+{
+  if (!yuv)
+    return "NOT_APPLICABLE";
+  return location == AVCHROMA_LOC_UNSPECIFIED ? "IMPORTER_NEUTRAL_FALLBACK"
+                                               : "SOURCE_METADATA";
+}
+
+const char* FilterName(const pl_filter_config* config)
+{
+  return config && config->name ? config->name : "<null>";
+}
+
 LibplaceboOperationStatus ToStatus(RendererSlotBorrowStatus status)
 {
   switch (status)
@@ -412,6 +482,133 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   const bool sourceDovi = sourceFrame.Frame().repr.dovi != nullptr;
   const bool sourceNlq = sourceDovi && sourceFrame.Frame().repr.dovi->nlq_active;
   const bool sourceEnhancement = sourceFrame.Frame().enhancement_layer != nullptr;
+  const auto& actualSourceFrame = sourceFrame.Frame();
+  const auto& actualImported = sourceFrame.Imported();
+  const auto* sourceSemantics = color ? &color->source : direct ? &direct->source : nullptr;
+  const auto* const vulkanBackend =
+      dynamic_cast<const KODI::RENDERING::VULKAN::VulkanLibplaceboBackend*>(&backend);
+  const bool nativeVulkanTextureAccess =
+      vulkanBackend && vulkanBackend->UsesNativeLibplaceboVulkanApi();
+  const auto* pixelFormatName = sourceSemantics
+                                    ? av_get_pix_fmt_name(sourceSemantics->layout.pixelFormat)
+                                    : nullptr;
+  const bool sourceYuv = pl_color_system_is_ycbcr_like(actualSourceFrame.repr.sys);
+  if (sourceSemantics)
+  {
+    std::ostringstream key;
+    key << (color ? color->rendererGeneration : direct->rendererGeneration) << ':'
+        << (color ? color->rendererExecutionGeneration : direct->rendererExecutionGeneration) << ':'
+        << static_cast<int>(sourceSemantics->layout.pixelFormat) << ':'
+        << sourceSemantics->layout.decodedWidth << 'x' << sourceSemantics->layout.decodedHeight
+        << ':' << static_cast<int>(sourceSemantics->encoding.range) << ':'
+        << static_cast<int>(sourceSemantics->encoding.matrix) << ':'
+        << static_cast<int>(sourceSemantics->encoding.primaries) << ':'
+        << static_cast<int>(sourceSemantics->encoding.transfer) << ':'
+        << static_cast<int>(sourceSemantics->encoding.chromaLocation) << ':'
+        << static_cast<int>(actualSourceFrame.repr.sys) << ':'
+        << static_cast<int>(actualSourceFrame.repr.levels) << ':'
+        << static_cast<int>(actualSourceFrame.color.primaries) << ':'
+        << static_cast<int>(actualSourceFrame.color.transfer) << ':'
+        << actualImported.layout.sampleDepth << ':' << actualImported.layout.storageDepth << ':'
+        << static_cast<unsigned int>(actualImported.layout.bitShift);
+    for (std::size_t index = 0; index < actualImported.planes.size(); ++index)
+    {
+      const auto& plane = actualImported.planes[index];
+      const auto* const format = nativeVulkanTextureAccess && plane.plane.texture
+                                     ? plane.plane.texture->params.format
+                                     : nullptr;
+      key << ':' << plane.descriptor.width << 'x' << plane.descriptor.height << ':'
+          << (format ? format->signature : 0);
+      if (actualImported.softwareUploadDiagnostics &&
+          index < actualImported.softwareUploadDiagnostics->planes.size())
+      {
+        const auto& upload = actualImported.softwareUploadDiagnostics->planes[index];
+        key << ':' << upload.originalRowStride << ':' << upload.normalizedRowStride;
+      }
+    }
+
+    if (ShouldEmitImageQualityDiagnostic(g_lastSourceDiagnosticKey, key.str()))
+    {
+      CLog::Log(LOGINFO,
+                "LIBPLACEBO-SOURCE-DIAG config={} sourceFormat={}({}) planeCount={} "
+                "sourceExtent={}x{} actualCrop={},{},{},{} sampleDepth={} storageDepth={} "
+                "bitShift={} libplaceboSampleDepth={} libplaceboColorDepth={} "
+                "libplaceboBitShift={} sourceRange={} sourceMatrix={} sourcePrimaries={} "
+                "sourceTransfer={} levels={}({}) matrix={}({}) primaries={}({}) "
+                "transfer={}({}) chromaLocation={} chromaOrigin={} alpha={}({}) "
+                "frameField={} filmGrainType={}",
+                key.str(), pixelFormatName ? pixelFormatName : "unknown",
+                static_cast<int>(sourceSemantics->layout.pixelFormat), actualSourceFrame.num_planes,
+                sourceSemantics->layout.decodedWidth, sourceSemantics->layout.decodedHeight,
+                actualSourceFrame.crop.x0, actualSourceFrame.crop.y0, actualSourceFrame.crop.x1,
+                actualSourceFrame.crop.y1, actualImported.layout.sampleDepth,
+                actualImported.layout.storageDepth, actualImported.layout.bitShift,
+                actualSourceFrame.repr.bits.sample_depth,
+                actualSourceFrame.repr.bits.color_depth, actualSourceFrame.repr.bits.bit_shift,
+                static_cast<int>(sourceSemantics->encoding.range),
+                static_cast<int>(sourceSemantics->encoding.matrix),
+                static_cast<int>(sourceSemantics->encoding.primaries),
+                static_cast<int>(sourceSemantics->encoding.transfer),
+                PlLevelsName(actualSourceFrame.repr.levels),
+                static_cast<int>(actualSourceFrame.repr.levels),
+                pl_color_system_name(actualSourceFrame.repr.sys),
+                static_cast<int>(actualSourceFrame.repr.sys),
+                pl_color_primaries_name(actualSourceFrame.color.primaries),
+                static_cast<int>(actualSourceFrame.color.primaries),
+                pl_color_transfer_name(actualSourceFrame.color.transfer),
+                static_cast<int>(actualSourceFrame.color.transfer),
+                static_cast<int>(sourceSemantics->encoding.chromaLocation),
+                ChromaLocationOrigin(sourceSemantics->encoding.chromaLocation, sourceYuv),
+                PlAlphaName(actualSourceFrame.repr.alpha),
+                static_cast<int>(actualSourceFrame.repr.alpha),
+                static_cast<int>(actualSourceFrame.field),
+                static_cast<int>(actualSourceFrame.film_grain.type));
+
+      for (std::size_t index = 0; index < actualImported.planes.size(); ++index)
+      {
+        const auto& importedPlane = actualImported.planes[index];
+        const auto& plane = actualSourceFrame.planes[index];
+        const pl_fmt_t* format = nullptr;
+        int rowStride = -1;
+        uint64_t normalizedRowStride = 0;
+        if (actualImported.softwareUploadDiagnostics &&
+            index < actualImported.softwareUploadDiagnostics->planes.size())
+        {
+          const auto& upload = actualImported.softwareUploadDiagnostics->planes[index];
+          rowStride = upload.originalRowStride;
+          normalizedRowStride = upload.normalizedRowStride;
+        }
+        VkFormat vkFormat = VK_FORMAT_UNDEFINED;
+        VkImage image = VK_NULL_HANDLE;
+        if (nativeVulkanTextureAccess && plane.texture)
+        {
+          format = plane.texture->params.format;
+          image = pl_vulkan_unwrap(snapshot.gpu, plane.texture, &vkFormat, nullptr);
+        }
+        CLog::Log(LOGINFO,
+                  "LIBPLACEBO-SOURCE-DIAG plane={} role={} extent={}x{} rowStride={} "
+                  "normalizedRowStride={} plFormat={} plFormatSignature={} vkImage={} "
+                  "vkFormat={} components={} swizzle=[{},{},{},{}] shifts={},{} flipped={} "
+                  "componentDepth=[{},{},{},{}]",
+                  index,
+                  sourceYuv ? (index == 0 ? "Y" : index == 1 ? "U/Cb" : index == 2 ? "V/Cr" : "A/other")
+                            : "RGB/other",
+                  importedPlane.descriptor.width, importedPlane.descriptor.height, rowStride,
+                  normalizedRowStride, format && format->name ? format->name : "unknown",
+                  format ? format->signature : 0,
+                  static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image)),
+                  static_cast<int>(vkFormat), plane.components,
+                  PlChannelName(plane.component_mapping[0]),
+                  PlChannelName(plane.component_mapping[1]),
+                  PlChannelName(plane.component_mapping[2]),
+                  PlChannelName(plane.component_mapping[3]), plane.shift_x, plane.shift_y,
+                  plane.flipped, format ? format->component_depth[0] : 0,
+                  format ? format->component_depth[1] : 0,
+                  format ? format->component_depth[2] : 0,
+                  format ? format->component_depth[3] : 0);
+      }
+    }
+  }
   const auto preparedEnhancementPlanes =
       source.prepared->Frames().size() == 2 ? source.prepared->Frames().back().Frame().num_planes : 0;
   std::vector<const LibplaceboImportedResourceBundle*> importedResources{&sourceFrame.Imported()};
@@ -489,9 +686,231 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
         enhancementResource ? enhancementResource->lifetimeGeneration : 0);
   }
 
+  const auto* const renderParamsAddress = &params.prepared->Params();
+  const auto& effectiveParams = params.prepared->Params();
+  const auto& effectiveTargetFrame = targetFrame.prepared->Frame();
+  const auto* const outputEnvironment = color ? &color->outputEnvironment : &direct->outputEnvironment;
+  const auto* const paramsColorMap = effectiveParams.color_map_params;
+  const auto* const paramsDeband = effectiveParams.deband_params;
+  const auto* const paramsDither = effectiveParams.dither_params;
+  const auto* const paramsPeak = effectiveParams.peak_detect_params;
+
+  std::ostringstream paramsKey;
+  paramsKey << (color ? color->rendererGeneration : direct->rendererGeneration) << ':'
+            << (color ? color->rendererExecutionGeneration : direct->rendererExecutionGeneration)
+            << ':' << (color ? color->settingsGeneration : direct->settingsGeneration) << ':'
+            << FilterName(effectiveParams.upscaler) << ':'
+            << FilterName(effectiveParams.downscaler) << ':'
+            << FilterName(effectiveParams.plane_upscaler) << ':'
+            << FilterName(effectiveParams.plane_downscaler) << ':'
+            << effectiveParams.antiringing_strength << ':' << (paramsDeband != nullptr) << ':'
+            << (paramsDeband ? paramsDeband->iterations : 0) << ':'
+            << (paramsDeband ? paramsDeband->threshold : 0.0F) << ':'
+            << (paramsDeband ? paramsDeband->radius : 0.0F) << ':'
+            << (paramsDeband ? paramsDeband->grain : 0.0F) << ':'
+            << (paramsDither ? static_cast<int>(paramsDither->method) : -1) << ':'
+            << (paramsDither ? paramsDither->lut_size : -1) << ':'
+            << (paramsColorMap && paramsColorMap->tone_mapping_function
+                    ? paramsColorMap->tone_mapping_function->name
+                    : "none")
+            << ':' << (paramsColorMap && paramsColorMap->gamut_mapping
+                           ? paramsColorMap->gamut_mapping->name
+                           : "none")
+            << ':' << (paramsColorMap ? paramsColorMap->contrast_recovery : 0.0F) << ':'
+            << (paramsPeak != nullptr) << ':' << effectiveParams.num_hooks << ':'
+            << (effectiveParams.lut != nullptr) << ':'
+            << static_cast<int>(actualSourceFrame.film_grain.type);
+  if (ShouldEmitImageQualityDiagnostic(g_lastParamsDiagnosticKey, paramsKey.str()))
+  {
+    const auto* targetFormat =
+        nativeVulkanTextureAccess && effectiveTargetFrame.planes[0].texture
+            ? effectiveTargetFrame.planes[0].texture->params.format
+            : nullptr;
+    CLog::Log(LOGINFO,
+              "LIBPLACEBO-IMAGE-QUALITY rendererGeneration={} executionGeneration={} "
+              "settingsGeneration={} preset=pl_render_default_params upscaler={} downscaler={} "
+              "chromaUpscaler={} chromaDownscaler={} debandEnabled={} debandIterations={} "
+              "debandThreshold={} debandRadius={} debandGrain={} ditheringEnabled={} "
+              "ditherMethod={} ditherLutSize={} targetDepth={} sharpening=filter_defined "
+              "antiringing={} contrastRecovery={} peakDetection={} toneMapping={} gamutMapping={} "
+              "sigmoidization={} sigmoidCenter={} sigmoidSlope={} customHooks={} "
+              "lutPresent={} distortion={} blending={} "
+              "filmGrainType={} filmGrainPresent={}",
+              color ? color->rendererGeneration : direct->rendererGeneration,
+              color ? color->rendererExecutionGeneration : direct->rendererExecutionGeneration,
+              color ? color->settingsGeneration : direct->settingsGeneration,
+              FilterName(effectiveParams.upscaler), FilterName(effectiveParams.downscaler),
+              FilterName(effectiveParams.plane_upscaler),
+              FilterName(effectiveParams.plane_downscaler), paramsDeband != nullptr,
+              paramsDeband ? paramsDeband->iterations : 0,
+              paramsDeband ? paramsDeband->threshold : 0.0F,
+              paramsDeband ? paramsDeband->radius : 0.0F,
+              paramsDeband ? paramsDeband->grain : 0.0F, paramsDither != nullptr,
+              paramsDither ? static_cast<int>(paramsDither->method) : -1,
+              paramsDither ? paramsDither->lut_size : -1,
+              targetFormat ? targetFormat->component_depth[0] : 0,
+              effectiveParams.antiringing_strength,
+              paramsColorMap ? paramsColorMap->contrast_recovery : 0.0F,
+              paramsPeak != nullptr,
+              paramsColorMap && paramsColorMap->tone_mapping_function
+                  ? paramsColorMap->tone_mapping_function->name
+                  : "none",
+              paramsColorMap && paramsColorMap->gamut_mapping
+                  ? paramsColorMap->gamut_mapping->name
+                  : "none",
+              effectiveParams.sigmoid_params != nullptr,
+              effectiveParams.sigmoid_params ? effectiveParams.sigmoid_params->center : 0.0F,
+              effectiveParams.sigmoid_params ? effectiveParams.sigmoid_params->slope : 0.0F,
+              effectiveParams.num_hooks,
+              effectiveParams.lut != nullptr, effectiveParams.distort_params != nullptr,
+              effectiveParams.blend_params != nullptr,
+              static_cast<int>(actualSourceFrame.film_grain.type),
+              actualSourceFrame.film_grain.type != PL_FILM_GRAIN_NONE);
+  }
+
+  const auto& targetIdentity = targetFrame.prepared->Identity();
+  const auto* targetPlane = &effectiveTargetFrame.planes[0];
+  const pl_fmt_t* targetPlFormat = nullptr;
+  std::ostringstream targetKey;
+  targetKey << targetIdentity.executionContext.contextGeneration << ':'
+            << targetIdentity.targetGeneration << ':' << reservation.content.contentGeneration
+            << ':' << target.Descriptor().width << 'x' << target.Descriptor().height << ':'
+            << (targetPlFormat ? targetPlFormat->signature : 0);
+  if (ShouldEmitImageQualityDiagnostic(g_lastTargetDiagnosticKey, targetKey.str()))
+  {
+    VkFormat vkTargetFormat = VK_FORMAT_UNDEFINED;
+    VkImage vkTargetImage = VK_NULL_HANDLE;
+    if (nativeVulkanTextureAccess && targetPlane->texture)
+    {
+      targetPlFormat = targetPlane->texture->params.format;
+      vkTargetImage = pl_vulkan_unwrap(snapshot.gpu, targetPlane->texture, &vkTargetFormat, nullptr);
+    }
+    CLog::Log(LOGINFO,
+              "LIBPLACEBO-TARGET-DIAG targetGeneration={} contentGeneration={} extent={}x{} "
+              "planeCount={} plFormat={} plFormatSignature={} vkImage={} vkFormat={} "
+              "componentDepth={} primaries={}({}) transfer={}({}) levels={}({}) system={}({}) "
+              "alpha={}({}) linear={} referenceWhiteNits={} crop={},{},{},{}",
+              targetIdentity.targetGeneration, reservation.content.contentGeneration,
+              target.Descriptor().width, target.Descriptor().height,
+              effectiveTargetFrame.num_planes,
+              targetPlFormat && targetPlFormat->name ? targetPlFormat->name : "unknown",
+              targetPlFormat ? targetPlFormat->signature : 0,
+              static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vkTargetImage)),
+              static_cast<int>(vkTargetFormat),
+              targetPlFormat ? targetPlFormat->component_depth[0] : 0,
+              pl_color_primaries_name(effectiveTargetFrame.color.primaries),
+              static_cast<int>(effectiveTargetFrame.color.primaries),
+              pl_color_transfer_name(effectiveTargetFrame.color.transfer),
+              static_cast<int>(effectiveTargetFrame.color.transfer),
+              PlLevelsName(effectiveTargetFrame.repr.levels),
+              static_cast<int>(effectiveTargetFrame.repr.levels),
+              pl_color_system_name(effectiveTargetFrame.repr.sys),
+              static_cast<int>(effectiveTargetFrame.repr.sys),
+              PlAlphaName(effectiveTargetFrame.repr.alpha),
+              static_cast<int>(effectiveTargetFrame.repr.alpha),
+              effectiveTargetFrame.color.transfer == PL_COLOR_TRC_LINEAR,
+              outputEnvironment && *outputEnvironment &&
+                      (*outputEnvironment)->guiReferenceWhiteNits
+                  ? *(*outputEnvironment)->guiReferenceWhiteNits
+                  : 0.0F,
+              effectiveTargetFrame.crop.x0, effectiveTargetFrame.crop.y0,
+              effectiveTargetFrame.crop.x1, effectiveTargetFrame.crop.y1);
+  }
   auto result = core.ExecuteRenderRequest({std::move(authority), &sourceFrame.Frame(),
-                                           &targetFrame.prepared->Frame(),
-                                           &params.prepared->Params(), lease});
+                                           &targetFrame.prepared->Frame(), renderParamsAddress,
+                                           lease});
+
+  const auto* envelopeSource = color ? &color->source : direct ? &direct->source : nullptr;
+  const bool oneToOneFullFrame =
+      envelopeSource != nullptr && fieldRealization.field == RendererFieldSelection::FULL &&
+      fieldRealization.pass == RendererFieldPass::FRAME &&
+      envelopeSource->layout.cropLeft == 0 && envelopeSource->layout.cropTop == 0 &&
+      envelopeSource->layout.cropRight == 0 && envelopeSource->layout.cropBottom == 0 &&
+      envelopeSource->layout.visibleWidth == target.Descriptor().width &&
+      envelopeSource->layout.visibleHeight == target.Descriptor().height;
+  const auto* const qualificationParamsAddress = &params.prepared->Params();
+  const auto samplerQualification =
+      m_paramsBuilder.DiagnoseOneToOneSamplerFamily(*qualificationParamsAddress);
+  if (result.status == LibplaceboOperationStatus::SUCCESS && oneToOneFullFrame)
+    result.reconstructionGain = samplerQualification.evidence;
+
+  const bool renderedEnvelopeRoute =
+      color && color->source.classification == VideoSourceClassification::SDR &&
+      color->execution == ColorExecutionDisposition::DIRECT &&
+      color->processing.path == ProcessingPath::DIRECT &&
+      color->scanMode == SourceScanMode::PROGRESSIVE &&
+      fieldRealization.field == RendererFieldSelection::FULL &&
+      fieldRealization.pass == RendererFieldPass::FRAME;
+  if (result.completion && renderedEnvelopeRoute &&
+      !g_renderedEnvelopeDiagnosticEmitted.test_and_set(std::memory_order_relaxed))
+  {
+    const auto* const requestSource = &color->source;
+    const auto& effectiveParams = params.prepared->Params();
+    const auto* const preparedParamsAddress = &effectiveParams;
+    CLog::LogF(
+        LOGINFO,
+        "VKSIGNAL-ENVELOPE-DIAG LIBPLACEBO source={}:{}:{} requestGenerationValid={} "
+        "sourceSemanticValid={} executionIdentityMatch={} processingValid={} outputValid={} execution={} "
+        "processingPath={} scanMode={} scanEligible={} fullFrame={} "
+        "sourceExtent={}x{} targetExtent={}x{} mainExtentEligible={} preparedParamsPresent={} "
+        "preparedParamsIdentity={:x} preparedRendererGeneration={} "
+        "preparedExecutionGeneration={} preparedDisplayGeneration={} preparedSettingsGeneration={} "
+        "renderParamsIdentity={:x} "
+        "qualificationParamsIdentity={:x} renderQualificationParamsMatch={} rendererGeneration={} "
+        "executionGeneration={} displayGeneration={} settingsGeneration={} libplaceboApiVersion={} "
+        "samplerAttempted=true samplerValid={} samplerFailure={} upscaler={} upscalerConfig={:x} "
+        "downscaler={} downscalerConfig={:x} planeUpscaler={} planeUpscalerConfig={:x} "
+        "planeDownscaler={} planeDownscalerConfig={:x} antiringingStrength={} "
+        "sigmoidIdentity={:x} colorMapParamsPresent={} colorMapParamsIdentity={:x} "
+        "colorMapToneMapFunction={:x} colorMapMode={} toneMapMethod={} peakDetection={} "
+        "peakDetectParamsPresent={} "
+        "peakDetectParamsIdentity={:x} familyGainValid={} familyGain={} qualificationIdentity={}",
+        presentation.epoch, presentation.sequence, presentation.timelineGeneration,
+        color->IsGenerationQualified(), requestSource->IsStructurallyValid(),
+        samePresentation,
+        IsVideoColorProcessingStateValid(color->processing),
+        IsVideoColorOutputStateValid(color->desiredOutput),
+        static_cast<int>(color->execution), static_cast<int>(color->processing.path),
+        static_cast<int>(color->scanMode), color->scanMode == SourceScanMode::PROGRESSIVE,
+        oneToOneFullFrame,
+        requestSource->layout.visibleWidth, requestSource->layout.visibleHeight,
+        target.Descriptor().width,
+        target.Descriptor().height,
+        requestSource->layout.visibleWidth == target.Descriptor().width &&
+            requestSource->layout.visibleHeight == target.Descriptor().height,
+        params.prepared.has_value(),
+        reinterpret_cast<uintptr_t>(preparedParamsAddress),
+        color->rendererGeneration, color->rendererExecutionGeneration, color->displayGeneration,
+        color->settingsGeneration,
+        reinterpret_cast<uintptr_t>(renderParamsAddress),
+        reinterpret_cast<uintptr_t>(qualificationParamsAddress),
+        renderParamsAddress == qualificationParamsAddress, color->rendererGeneration,
+        color->rendererExecutionGeneration, color->displayGeneration,
+        color->settingsGeneration, PL_API_VER,
+        samplerQualification.IsValid(),
+        LibplaceboSamplerFamilyFailureName(samplerQualification.failure),
+        FilterName(effectiveParams.upscaler), reinterpret_cast<uintptr_t>(effectiveParams.upscaler),
+        FilterName(effectiveParams.downscaler),
+        reinterpret_cast<uintptr_t>(effectiveParams.downscaler),
+        FilterName(effectiveParams.plane_upscaler),
+        reinterpret_cast<uintptr_t>(effectiveParams.plane_upscaler),
+        FilterName(effectiveParams.plane_downscaler),
+        reinterpret_cast<uintptr_t>(effectiveParams.plane_downscaler),
+        effectiveParams.antiringing_strength,
+        reinterpret_cast<uintptr_t>(effectiveParams.sigmoid_params),
+        effectiveParams.color_map_params != nullptr,
+        reinterpret_cast<uintptr_t>(effectiveParams.color_map_params),
+        effectiveParams.color_map_params
+            ? reinterpret_cast<uintptr_t>(effectiveParams.color_map_params->tone_mapping_function)
+            : uintptr_t{0},
+        static_cast<int>(color->processing.colorMap.mode),
+        static_cast<int>(color->processing.colorMap.toneMapMethod),
+        static_cast<int>(color->processing.colorMap.peakDetection),
+        effectiveParams.peak_detect_params != nullptr,
+        reinterpret_cast<uintptr_t>(effectiveParams.peak_detect_params),
+        samplerQualification.evidence.IsValid(), samplerQualification.evidence.maximumGain,
+        samplerQualification.evidence.qualificationIdentity);
+  }
 
   if (gpuStageFences && result.status != LibplaceboOperationStatus::SUCCESS)
     gpuStageFences->Snapshot("RENDER_CORE_FAILURE");

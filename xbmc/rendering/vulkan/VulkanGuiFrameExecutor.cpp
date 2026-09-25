@@ -2,9 +2,19 @@
 
 #include "VulkanGuiWorkingTargetContract.h"
 #include "VulkanGuiResourceRetirement.h"
+#include "utils/log.h"
+
+#include <limits>
+#include <new>
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace
+{
+constexpr VkDeviceSize INITIAL_GEOMETRY_ARENA_CAPACITY = 1024 * 1024;
+constexpr VkDeviceSize MAX_GEOMETRY_ARENA_CAPACITY = 16 * 1024 * 1024;
+}
+
 VulkanGuiFrameExecutor::VulkanGuiFrameExecutor(
     std::unique_ptr<VulkanOffscreenTarget> target, std::unique_ptr<VulkanGuiPipelineSet> pipelines,
     VkPhysicalDevice physicalDevice, VkDevice device, VulkanCommandPool& commandPool,
@@ -73,7 +83,9 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame() noexcept
   rendering.pColorAttachments = &attachment;
   m_api.beginRendering(m_recording.commandBuffer, &rendering);
   m_leases.clear();
-  m_geometry.clear();
+  m_geometryDrawCount = 0;
+  for (auto& arena : m_geometryArenas)
+    arena->CancelUnsubmitted();
   m_state = VulkanGuiFrameExecutorState::RECORDING;
   return VulkanGuiFrameStatus::SUCCESS;
 }
@@ -88,16 +100,25 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDraw(
   if (request.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER)
     return VulkanGuiFrameStatus::UNSUPPORTED_BLEND_POLICY;
 
-  std::unique_ptr<VulkanGuiGeometryBuffer> geometry;
-  const auto status = RecordVulkanGuiDraw(m_physicalDevice, m_device, m_recording.commandBuffer,
+  VulkanGuiGeometryRequest geometryRequest{m_identity};
+  for (std::size_t i = 0; i < request.vertices.size(); ++i)
+    geometryRequest.vertices[i] = {request.vertices[i].x, request.vertices[i].y,
+                                   request.vertices[i].u, request.vertices[i].v};
+  VulkanGuiGeometryAllocation geometry;
+  const auto allocation = ReserveGeometry(geometryRequest, geometry);
+  if (allocation != VulkanGuiGeometryArenaStatus::SUCCESS)
+    return allocation == VulkanGuiGeometryArenaStatus::CAPACITY_EXHAUSTED
+               ? VulkanGuiFrameStatus::GEOMETRY_CAPACITY_EXHAUSTED
+               : VulkanGuiFrameStatus::DRAW_FAILED;
+  const auto status = RecordVulkanGuiDraw(m_recording.commandBuffer,
                                           m_target->Image()->Extent(), request, lease, *m_pipelines,
-                                          m_geometryApi, m_api, geometry);
+                                          geometry, m_api);
   if (status != VulkanGuiDrawRecordStatus::SUCCESS)
     return status == VulkanGuiDrawRecordStatus::GEOMETRY_CREATION_FAILED
                       ? VulkanGuiFrameStatus::DRAW_FAILED
                       : status == VulkanGuiDrawRecordStatus::EMPTY_CLIP ? VulkanGuiFrameStatus::DRAW_FAILED
                                                                         : VulkanGuiFrameStatus::INVALID_EXECUTOR;
-  m_geometry.push_back(std::move(geometry));
+  ++m_geometryDrawCount;
   m_leases.push_back(std::move(lease));
   return VulkanGuiFrameStatus::SUCCESS;
 }
@@ -107,7 +128,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
   transaction = {};
   if (m_state != VulkanGuiFrameExecutorState::RECORDING || !m_target)
     return VulkanGuiFrameStatus::INVALID_STATE;
-  if (m_abortEmptyFrame && m_geometry.empty())
+  if (m_abortEmptyFrame && m_geometryDrawCount == 0)
   {
     if (!CancelFrame())
       return VulkanGuiFrameStatus::COMMAND_END_FAILED;
@@ -134,6 +155,8 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
   }
   m_pending = {m_recording, m_identity, m_target->ImageGeneration(), m_initialLayout, ++m_sequence,
                completionToken};
+  for (auto& arena : m_geometryArenas)
+    arena->CommitSubmission(completionToken);
   transaction = m_pending;
   m_state = VulkanGuiFrameExecutorState::FRAME_PENDING;
   return VulkanGuiFrameStatus::SUCCESS;
@@ -151,7 +174,9 @@ bool VulkanGuiFrameExecutor::CancelFrame() noexcept
   m_recording = {};
   m_initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   m_leases.clear();
-  m_geometry.clear();
+  for (auto& arena : m_geometryArenas)
+    arena->CancelUnsubmitted();
+  m_geometryDrawCount = 0;
   m_pending = {};
   m_contentValid = false;
   m_state = VulkanGuiFrameExecutorState::READY;
@@ -187,7 +212,21 @@ VulkanGuiOffscreenPollStatus VulkanGuiFrameExecutor::Poll(
       return VulkanGuiOffscreenPollStatus::CONTAINED;
     }
     m_leases.clear();
-    m_geometry.clear();
+    for (auto& arena : m_geometryArenas)
+    {
+      if (arena->HasFrameAllocations() && !arena->Complete(m_pending.completionToken))
+      {
+        Contain();
+        return VulkanGuiOffscreenPollStatus::CONTAINED;
+      }
+    }
+    if (m_geometryArenas.size() > 1)
+    {
+      auto newest = std::move(m_geometryArenas.back());
+      m_geometryArenas.clear();
+      m_geometryArenas.emplace_back(std::move(newest));
+    }
+    m_geometryDrawCount = 0;
     m_state = VulkanGuiFrameExecutorState::COMPLETED;
     return VulkanGuiOffscreenPollStatus::COMPLETE;
   }
@@ -237,7 +276,8 @@ void VulkanGuiFrameExecutor::Contain() noexcept
     m_recording = {};
     m_target.reset();
     m_pipelines.reset();
-    m_geometry.clear();
+    m_geometryArenas.clear();
+    m_geometryDrawCount = 0;
     m_leases.clear();
     m_pending = {};
     m_state = VulkanGuiFrameExecutorState::CONTAINED;
@@ -251,7 +291,9 @@ void VulkanGuiFrameExecutor::Contain() noexcept
       m_recording = {};
       m_target.reset();
       m_pipelines.reset();
-      m_geometry.clear();
+      for (auto& arena : m_geometryArenas)
+        arena->CancelUnsubmitted();
+      m_geometryDrawCount = 0;
       m_leases.clear();
       m_state = VulkanGuiFrameExecutorState::CONTAINED;
       return;
@@ -259,7 +301,7 @@ void VulkanGuiFrameExecutor::Contain() noexcept
   }
 
   auto retirement = MakeVulkanGuiFrameRetirement(std::move(m_target), std::move(m_pipelines),
-                                                 std::move(m_geometry));
+                                                 std::move(m_geometryArenas));
   bool retained = false;
   if (retirement && m_retirement)
   {
@@ -272,5 +314,61 @@ void VulkanGuiFrameExecutor::Contain() noexcept
     retirement->AbandonForDeviceTeardown();
   m_leases.clear();
   m_state = VulkanGuiFrameExecutorState::CONTAINED;
+}
+
+VulkanGuiGeometryArenaStatus VulkanGuiFrameExecutor::ReserveGeometry(
+    const VulkanGuiGeometryRequest& request,
+    VulkanGuiGeometryAllocation& allocation) noexcept
+{
+  if (m_geometryArenas.empty())
+  {
+    std::unique_ptr<VulkanGuiGeometryArena> arena;
+    const auto status = VulkanGuiGeometryArena::Create(
+        m_physicalDevice, m_device, m_identity, m_nextGeometryArenaGeneration,
+        INITIAL_GEOMETRY_ARENA_CAPACITY, m_geometryApi, arena);
+    if (status != VulkanGuiGeometryArenaStatus::SUCCESS)
+      return status;
+    ++m_nextGeometryArenaGeneration;
+    CLog::Log(LOGINFO, "VULKAN-GUI-GEOMETRY phase=ARENA_CREATE generation={} capacity={} bytes",
+              arena->Generation(), arena->Capacity());
+    try
+    {
+      m_geometryArenas.emplace_back(std::move(arena));
+    }
+    catch (...)
+    {
+      return VulkanGuiGeometryArenaStatus::MEMORY_ALLOCATION_FAILED;
+    }
+  }
+
+  auto status = m_geometryArenas.back()->Reserve(request, allocation);
+  if (status != VulkanGuiGeometryArenaStatus::CAPACITY_EXHAUSTED)
+    return status;
+
+  const auto currentCapacity = m_geometryArenas.back()->Capacity();
+  if (currentCapacity >= MAX_GEOMETRY_ARENA_CAPACITY ||
+      m_nextGeometryArenaGeneration == std::numeric_limits<uint64_t>::max())
+    return VulkanGuiGeometryArenaStatus::CAPACITY_EXHAUSTED;
+  const VkDeviceSize nextCapacity =
+      std::min(MAX_GEOMETRY_ARENA_CAPACITY, currentCapacity * 2);
+  std::unique_ptr<VulkanGuiGeometryArena> successor;
+  status = VulkanGuiGeometryArena::Create(m_physicalDevice, m_device, m_identity,
+                                          m_nextGeometryArenaGeneration, nextCapacity,
+                                          m_geometryApi, successor);
+  if (status != VulkanGuiGeometryArenaStatus::SUCCESS)
+    return status;
+  ++m_nextGeometryArenaGeneration;
+  CLog::Log(LOGINFO,
+            "VULKAN-GUI-GEOMETRY phase=ARENA_GROW oldGeneration={} newGeneration={} capacity={} bytes",
+            m_geometryArenas.back()->Generation(), successor->Generation(), successor->Capacity());
+  try
+  {
+    m_geometryArenas.emplace_back(std::move(successor));
+  }
+  catch (...)
+  {
+    return VulkanGuiGeometryArenaStatus::MEMORY_ALLOCATION_FAILED;
+  }
+  return m_geometryArenas.back()->Reserve(request, allocation);
 }
 } // namespace KODI::RENDERING::VULKAN

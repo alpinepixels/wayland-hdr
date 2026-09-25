@@ -95,10 +95,12 @@ bool VulkanOffscreenTarget::RecordLayoutBarrier(VkCommandBuffer commandBuffer,
        !(oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
          m_image->Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) &&
        !(oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-         (m_image->Layout() == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+       (m_image->Layout() == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
           m_image->Layout() == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))) ||
       m_api.cmdPipelineBarrier == nullptr)
+  {
     return false;
+  }
   VulkanImageLayoutBarrierIntent intent{};
   if (!GetVulkanImageLayoutBarrierIntent(oldLayout, newLayout, intent))
     return false;

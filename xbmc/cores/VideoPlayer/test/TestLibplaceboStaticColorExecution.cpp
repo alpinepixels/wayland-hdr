@@ -247,6 +247,37 @@ LibplaceboTargetFrameBuildResult BuildTarget(
   return CLibplaceboTargetFrameBuilder{}.Build(std::move(*borrow), request);
 }
 
+LibplaceboTargetFrameBuildResult BuildDirectTarget(
+    LibplaceboRenderTargetResource& target,
+    const DirectVideoExecutionAuthorization& authorization)
+{
+  auto borrow = target.Borrow();
+  EXPECT_TRUE(borrow.has_value());
+  return CLibplaceboTargetFrameBuilder{}.BuildDirect(std::move(*borrow), authorization);
+}
+
+DirectVideoExecutionAuthorization DirectAuthorization(const VideoColorRenderRequest& request)
+{
+  DirectVideoExecutionAuthorization authorization;
+  authorization.identity = request.identity;
+  authorization.handle = request.handle;
+  authorization.source = request.source;
+  authorization.processing = request.processing;
+  authorization.processing.path = ProcessingPath::DIRECT;
+  authorization.desiredOutput = request.desiredOutput;
+  authorization.disposition = PolicyDisposition::SUPPORTED;
+  authorization.execution = ColorExecutionDisposition::DIRECT;
+  authorization.reason = PolicyReason::NONE;
+  authorization.rendererGeneration = request.rendererGeneration;
+  authorization.rendererExecutionGeneration = request.rendererExecutionGeneration;
+  authorization.displayGeneration = request.displayGeneration;
+  authorization.settingsGeneration = request.settingsGeneration;
+  authorization.scanMode = request.scanMode;
+  authorization.visibleCrop = request.visibleCrop;
+  authorization.outputEnvironment = request.outputEnvironment;
+  return authorization;
+}
+
 class LibplaceboStaticColorExecutionTest : public testing::Test
 {
 protected:
@@ -304,6 +335,71 @@ TEST_F(LibplaceboStaticColorExecutionTest, SdrLinearCompositionUsesBt709Linear)
   EXPECT_EQ(request.outputEnvironment->guiReferenceWhiteNits, 146.0F);
   EXPECT_EQ(request.outputEnvironment->guiReferenceWhiteProvenance,
             GuiReferenceWhiteProvenance::USER_POLICY);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest, DirectSdrLinearCompositionUsesBt709Linear)
+{
+  auto request = SourceRequest(VideoSourceClassification::SDR, AVCOL_TRC_BT709);
+  request.source.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                             VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  request.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  request.outputEnvironment = LinearEnvironment();
+  const auto authorization = DirectAuthorization(request);
+  ASSERT_TRUE(authorization.IsGenerationQualified());
+
+  auto target = Target();
+  ASSERT_NE(target, nullptr);
+  const auto result = BuildDirectTarget(*target, authorization);
+  ASSERT_TRUE(result.IsSuccess());
+  EXPECT_EQ(result.prepared->Frame().color.primaries, PL_COLOR_PRIM_BT_709);
+  EXPECT_EQ(result.prepared->Frame().color.transfer, PL_COLOR_TRC_LINEAR);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       DirectAndQualifiedBuildersAgreeOnLinearSdrTargetSemantics)
+{
+  auto request = SourceRequest(VideoSourceClassification::SDR, AVCOL_TRC_BT709);
+  request.source.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                             VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  request.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  request.outputEnvironment = LinearEnvironment();
+  const auto authorization = DirectAuthorization(request);
+
+  auto qualifiedTarget = Target();
+  auto directTarget = Target();
+  ASSERT_NE(qualifiedTarget, nullptr);
+  ASSERT_NE(directTarget, nullptr);
+  const auto qualified = BuildTarget(*qualifiedTarget, request);
+  const auto direct = BuildDirectTarget(*directTarget, authorization);
+  ASSERT_TRUE(qualified.IsSuccess());
+  ASSERT_TRUE(direct.IsSuccess());
+
+  const auto& qualifiedFrame = qualified.prepared->Frame();
+  const auto& directFrame = direct.prepared->Frame();
+  EXPECT_EQ(directFrame.repr.sys, qualifiedFrame.repr.sys);
+  EXPECT_EQ(directFrame.repr.levels, qualifiedFrame.repr.levels);
+  EXPECT_EQ(directFrame.repr.alpha, qualifiedFrame.repr.alpha);
+  EXPECT_EQ(directFrame.repr.bits.sample_depth, qualifiedFrame.repr.bits.sample_depth);
+  EXPECT_EQ(directFrame.repr.bits.color_depth, qualifiedFrame.repr.bits.color_depth);
+  EXPECT_EQ(directFrame.color.primaries, qualifiedFrame.color.primaries);
+  EXPECT_EQ(directFrame.color.transfer, qualifiedFrame.color.transfer);
+  EXPECT_EQ(directFrame.color.hdr.min_luma, qualifiedFrame.color.hdr.min_luma);
+  EXPECT_EQ(directFrame.color.hdr.max_luma, qualifiedFrame.color.hdr.max_luma);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest, DirectSdrLegacyOutputRetainsBt1886Transfer)
+{
+  auto request = SourceRequest(VideoSourceClassification::SDR, AVCOL_TRC_BT709);
+  request.source.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                             VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  const auto authorization = DirectAuthorization(request);
+  auto target = Target();
+  ASSERT_NE(target, nullptr);
+  const auto result = BuildDirectTarget(*target, authorization);
+  ASSERT_TRUE(result.IsSuccess());
+  EXPECT_EQ(result.prepared->Frame().color.transfer, PL_COLOR_TRC_BT_1886);
 }
 
 TEST_F(LibplaceboStaticColorExecutionTest, HdrLinearCompositionUsesBt2020LinearWithHeadroom)
@@ -459,6 +555,40 @@ TEST_F(LibplaceboStaticColorExecutionTest, QualifiedParamsMapOnlyFaithfulStaticP
   aces.processing.colorMap.toneMapMethod = VideoToneMapMethod::ACES;
   EXPECT_EQ(builder.Build(aces).status,
             LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest, DefaultSamplerFamilyGainComesFromGeneratedFilterWeights)
+{
+  CLibplaceboRenderParamsBuilder builder;
+  auto defaults = builder.Build(Request());
+  ASSERT_TRUE(defaults.IsSuccess());
+
+  const auto& params = defaults.prepared->Params();
+  ASSERT_NE(params.upscaler, nullptr);
+  ASSERT_NE(params.downscaler, nullptr);
+  EXPECT_STREQ(params.upscaler->name, pl_filter_lanczos.name);
+  EXPECT_STREQ(params.downscaler->name, pl_filter_hermite.name);
+  EXPECT_EQ(params.plane_upscaler, nullptr);
+  EXPECT_EQ(params.plane_downscaler, nullptr);
+  EXPECT_EQ(params.sigmoid_params, pl_render_default_params.sigmoid_params);
+  EXPECT_EQ(params.deband_params, nullptr);
+  EXPECT_EQ(params.num_hooks, 0);
+  EXPECT_EQ(params.hooks, nullptr);
+  EXPECT_EQ(params.color_adjustment, pl_render_default_params.color_adjustment);
+
+  const auto gain = builder.QualifyOneToOneSamplerFamily(params);
+  ASSERT_TRUE(gain.IsValid());
+  EXPECT_NE(gain.qualificationIdentity, 0U);
+  EXPECT_NEAR(gain.maximumGain, 2.3822980278039929, 1e-5);
+
+  auto unsupported = defaults.prepared->Params();
+  unsupported.upscaler = &pl_filter_bicubic;
+  EXPECT_FALSE(builder.QualifyOneToOneSamplerFamily(unsupported).IsValid());
+  auto customSigmoid = pl_sigmoid_default_params;
+  customSigmoid.slope = 7.0F;
+  unsupported = defaults.prepared->Params();
+  unsupported.sigmoid_params = &customSigmoid;
+  EXPECT_FALSE(builder.QualifyOneToOneSamplerFamily(unsupported).IsValid());
 }
 
 

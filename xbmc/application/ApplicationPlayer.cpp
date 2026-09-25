@@ -17,6 +17,7 @@
 #include "guilib/GUIWindowManager.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/log.h"
 #include "video/VideoFileItemClassify.h"
 
 #include <mutex>
@@ -97,6 +98,11 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
   // check if we need to close current player
   // VideoPlayer can open a new file while playing
   std::shared_ptr<IPlayer> player = GetInternal();
+  CLog::Log(LOGINFO,
+            "VIDEOPLAYER-BOOTSTRAP phase=APPPLAYER_OPEN requestedCore={} currentPlayerPresent={} "
+            "currentCore={} currentType={} currentIsPlaying={}",
+            newPlayer, player != nullptr, player ? player->m_name : "none",
+            player ? player->m_type : "none", player && player->IsPlaying());
   if (player && player->IsPlaying())
   {
     bool needToClose = false;
@@ -123,6 +129,10 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
         std::unique_lock lock(m_playerLock);
         m_pPlayer.reset();
       }
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=APPPLAYER_OPEN_RESULT "
+                "reason=DEFERRED_UNTIL_CURRENT_PLAYER_CLOSE return=1 currentCore={} requestedCore={}",
+                player->m_name, newPlayer);
       return true;
     }
   }
@@ -141,10 +151,20 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
     CreatePlayer(factory, newPlayer, callback);
     player = GetInternal();
     if (!player)
+    {
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=APPPLAYER_OPEN_RESULT "
+                "reason=PLAYER_FACTORY_RETURNED_NO_PLAYER return=0 requestedCore={}",
+                newPlayer);
       return false;
+    }
   }
 
   bool ret = player->OpenFile(item, options);
+  CLog::Log(LOGINFO,
+            "VIDEOPLAYER-BOOTSTRAP phase=APPPLAYER_OPEN_RESULT reason=PLAYER_OPEN_RETURNED "
+            "return={} currentCore={} currentType={} currentIsPlaying={}",
+            ret, player->m_name, player->m_type, player->IsPlaying());
 
   m_nextItem.pItem.reset();
 

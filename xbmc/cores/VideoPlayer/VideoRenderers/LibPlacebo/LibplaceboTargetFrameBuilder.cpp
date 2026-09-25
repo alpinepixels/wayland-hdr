@@ -57,6 +57,35 @@ bool IsSupportedSourceScanMode(KODI::VIDEO::SourceScanMode scanMode)
          scanMode == KODI::VIDEO::SourceScanMode::INTERLACED;
 }
 
+bool ResolveTargetTransfer(const KODI::VIDEO::VideoOutputColorState& output,
+                           enum pl_color_transfer& transfer)
+{
+  using namespace KODI::VIDEO;
+  enum pl_color_transfer encodedTransfer{};
+  switch (output.encoding)
+  {
+    case OutputEncoding::SDR_BT709:
+      encodedTransfer = PL_COLOR_TRC_BT_1886;
+      break;
+    case OutputEncoding::PQ_BT2020:
+      encodedTransfer = PL_COLOR_TRC_PQ;
+      break;
+    default:
+      return false;
+  }
+
+  switch (output.renderTarget.mode)
+  {
+    case VideoRenderTargetColorState::TargetMode::LEGACY_ENCODED_OUTPUT:
+      transfer = encodedTransfer;
+      return true;
+    case VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT:
+      transfer = PL_COLOR_TRC_LINEAR;
+      return true;
+  }
+  return false;
+}
+
 } // namespace
 
 bool IsS06SdrProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& request)
@@ -254,8 +283,10 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
   frame.repr.alpha = PL_ALPHA_INDEPENDENT;
   frame.repr.bits.sample_depth = view.texture->params.format->component_depth[0];
   frame.repr.bits.color_depth = view.texture->params.format->component_depth[0];
-  const bool linear = request.desiredOutput.renderTarget.mode ==
-                      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  enum pl_color_transfer targetTransfer{};
+  if (!ResolveTargetTransfer(request.desiredOutput, targetTransfer))
+    return {LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
+  const bool linear = targetTransfer == PL_COLOR_TRC_LINEAR;
   if (linear && (!request.outputEnvironment ||
                  !request.outputEnvironment->HasAuthoritativeGuiFacts() ||
                  !request.outputEnvironment->IsCurrentFor(request.displayGeneration,
@@ -268,7 +299,7 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
           !IsVideoColorOutputStateValid(request.desiredOutput))
         return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_709;
-      frame.color.transfer = linear ? PL_COLOR_TRC_LINEAR : PL_COLOR_TRC_BT_1886;
+      frame.color.transfer = targetTransfer;
       break;
     case KODI::VIDEO::OutputEncoding::PQ_BT2020:
     {
@@ -283,7 +314,7 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
             *target.minimumLuminanceNits > *target.peakLuminanceNits)))
         return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_2020;
-      frame.color.transfer = linear ? PL_COLOR_TRC_LINEAR : PL_COLOR_TRC_PQ;
+      frame.color.transfer = targetTransfer;
       frame.color.hdr.min_luma = target.minimumLuminanceNits.value_or(0.0F);
       frame.color.hdr.max_luma = *target.peakLuminanceNits;
       if (!IsVideoColorOutputStateValid(request.desiredOutput))
@@ -329,13 +360,16 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::BuildDirect(
   frame.repr.bits.sample_depth = view.texture->params.format->component_depth[0];
   frame.repr.bits.color_depth = view.texture->params.format->component_depth[0];
   const auto& output = authorization.desiredOutput;
+  enum pl_color_transfer targetTransfer{};
+  if (!ResolveTargetTransfer(output, targetTransfer))
+    return {LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
   switch (output.encoding)
   {
     case KODI::VIDEO::OutputEncoding::SDR_BT709:
       if (output.mode != KODI::VIDEO::VideoOutputMode::SDR)
         return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_709;
-      frame.color.transfer = PL_COLOR_TRC_BT_1886;
+      frame.color.transfer = targetTransfer;
       break;
     case KODI::VIDEO::OutputEncoding::PQ_BT2020:
     {
@@ -347,7 +381,7 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::BuildDirect(
         return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE, std::nullopt};
       }
       frame.color.primaries = PL_COLOR_PRIM_BT_2020;
-      frame.color.transfer = PL_COLOR_TRC_PQ;
+      frame.color.transfer = targetTransfer;
       frame.color.hdr.min_luma = output.renderTarget.minimumLuminanceNits.value_or(0.0F);
       frame.color.hdr.max_luma = *output.renderTarget.peakLuminanceNits;
       break;

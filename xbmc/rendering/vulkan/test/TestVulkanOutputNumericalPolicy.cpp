@@ -184,13 +184,35 @@ TEST(VulkanOutputNumericalPolicyTest, SdrBt1886BlackAndReferenceWhite)
 TEST(VulkanOutputNumericalPolicyTest, SdrBt1886MatchesInverseReference)
 {
   const auto contract = SdrContract();
-  constexpr float exponent = 1.0F / 2.4F;
-  for (const float value : {0.001F, 0.01F, 0.18F, 0.5F, 0.75F})
+  struct Point
   {
-    const auto result = EvaluateVulkanSdrBt1886InverseReference(contract, value);
+    float linear;
+    float encoded;
+  };
+  constexpr std::array<Point, 14> points{{
+      {0.0F, 0.0F},          {0.0001F, 0.0F},      {0.001F, 0.0F},
+      {0.002F, 0.01995138F}, {0.005F, 0.05692786F}, {0.010F, 0.09594095F},
+      {0.020F, 0.14801718F}, {0.050F, 0.24453161F}, {0.100F, 0.34636191F},
+      {0.180F, 0.45901528F}, {0.250F, 0.53508705F}, {0.500F, 0.73420689F},
+      {0.750F, 0.88030711F}, {1.000F, 1.0F},
+  }};
+  for (const auto& point : points)
+  {
+    const auto result = EvaluateVulkanSdrBt1886InverseReference(contract, point.linear);
     ASSERT_TRUE(result.IsValid());
-    EXPECT_NEAR(result.value, std::pow(value, exponent), 1.0e-7F);
+    EXPECT_NEAR(result.value, point.encoded, 2.0e-7F) << "linear=" << point.linear;
   }
+}
+
+TEST(VulkanOutputNumericalPolicyTest, DerivesBt1886ParametersFromNominalBlackAndWhite)
+{
+  const auto parameters = ResolveVulkanSdrBt1886Parameters(SdrContract());
+  ASSERT_TRUE(parameters.has_value());
+  EXPECT_NEAR(parameters->normalizedBlack, 0.001F, 1.0e-8F);
+  EXPECT_FLOAT_EQ(parameters->normalizedWhite, 1.0F);
+  EXPECT_NEAR(parameters->a, 0.870310532767F, 2.0e-7F);
+  EXPECT_NEAR(parameters->b, 0.059584833969F, 2.0e-7F);
+  EXPECT_FALSE(ResolveVulkanSdrBt1886Parameters(Contract()).has_value());
 }
 
 TEST(VulkanOutputNumericalPolicyTest, SdrBt1886NegativeFiniteSanitizesToBlack)
@@ -212,10 +234,11 @@ TEST(VulkanOutputNumericalPolicyTest, SdrBt1886RejectsNonFiniteInput)
   }
 }
 
-TEST(VulkanOutputNumericalPolicyTest, SdrBt1886RejectsAboveReferenceWhite)
+TEST(VulkanOutputNumericalPolicyTest, SdrBt1886ClampsAboveReferenceWhite)
 {
-  EXPECT_EQ(EvaluateVulkanSdrBt1886InverseReference(SdrContract(), 1.000001F).status,
-            VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN);
+  const auto result = EvaluateVulkanSdrBt1886InverseReference(SdrContract(), 1.000001F);
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_FLOAT_EQ(result.value, 1.0F);
 }
 
 TEST(VulkanOutputNumericalPolicyTest, SdrReferenceWhiteNitsDoNotAlterNormalizedEncoding)
@@ -246,8 +269,24 @@ TEST(VulkanOutputNumericalPolicyTest, SdrBt1886IsNotSrgbPiecewiseEncoding)
 {
   const auto result = EvaluateVulkanSdrBt1886InverseReference(SdrContract(), 0.01F);
   ASSERT_TRUE(result.IsValid());
-  EXPECT_NEAR(result.value, std::pow(0.01F, 1.0F / 2.4F), 1.0e-7F);
+  EXPECT_NEAR(result.value, 0.09594095F, 2.0e-7F);
   EXPECT_NE(result.value, 0.01F / 12.92F);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, SdrOutputClampsOutOfRangeLinearInputAfterEncoding)
+{
+  const auto negative = EvaluateVulkanSdrOutputReference(
+      SdrContract(OutputColorRange::FULL, 8), -0.5, 1, 0);
+  const auto aboveFull = EvaluateVulkanSdrOutputReference(
+      SdrContract(OutputColorRange::FULL, 8), 1.5, 1, 0);
+  const auto aboveLimited = EvaluateVulkanSdrOutputReference(
+      SdrContract(OutputColorRange::LIMITED, 8), 1.5, 1, 0);
+  ASSERT_TRUE(negative.IsValid());
+  ASSERT_TRUE(aboveFull.IsValid());
+  ASSERT_TRUE(aboveLimited.IsValid());
+  EXPECT_DOUBLE_EQ(negative.value, 0.0);
+  EXPECT_DOUBLE_EQ(aboveFull.value, 1.0);
+  EXPECT_DOUBLE_EQ(aboveLimited.value, 235.0 / 255.0);
 }
 
 TEST(VulkanOutputNumericalPolicyTest, ExistingPqAndHlgContractsRemainUnchanged)

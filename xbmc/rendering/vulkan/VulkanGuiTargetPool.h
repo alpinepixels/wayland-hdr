@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanGuiFrameExecutor.h"
+#include "VulkanGuiPixelProbe.h"
 #include "VulkanGuiResourceRetirement.h"
 #include "cores/VideoPlayer/VideoSignalEnvelope.h"
 
@@ -19,6 +20,7 @@ enum class VulkanGuiTargetPoolStatus
   INVALID_POOL,
   INVALID_LEASE,
   CONTENT_INCOMPLETE,
+  PIXEL_PROBE_PENDING,
   CONTAINED,
 };
 
@@ -79,8 +81,11 @@ public:
 private:
   friend class VulkanGuiCompletedTargetView;
   friend class VulkanGuiTargetPool;
-  VulkanGuiCompletedTargetLease(VulkanGuiTargetPool*, VulkanGuiTargetSlotIdentity,
-                                VkExtent2D, VkFormat, VkImageLayout) noexcept;
+  VulkanGuiCompletedTargetLease(VulkanGuiTargetPool*,
+                                VulkanGuiTargetSlotIdentity,
+                                VkExtent2D,
+                                VkFormat,
+                                VkImageLayout) noexcept;
   VulkanGuiTargetPool* m_pool{};
   VulkanGuiTargetSlotIdentity m_identity;
   VkExtent2D m_extent{};
@@ -109,7 +114,8 @@ public:
 private:
   friend class VulkanGuiCompletedTargetLease;
   explicit VulkanGuiCompletedTargetView(const VulkanGuiCompletedTargetLease* lease) noexcept
-    : m_lease(lease), m_identity(lease ? lease->m_identity : VulkanGuiTargetSlotIdentity{})
+    : m_lease(lease),
+      m_identity(lease ? lease->m_identity : VulkanGuiTargetSlotIdentity{})
   {
   }
   const VulkanGuiCompletedTargetLease* m_lease{};
@@ -124,22 +130,30 @@ public:
   VulkanGuiTargetPool(std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets,
                       VulkanCompletionAuthority& completion,
                       GraphicsExecutionContextIdentity executionContext,
-                      VkExtent2D extent, uint64_t poolGeneration,
-                      VulkanDeferredRetirement* retirement = nullptr);
+                      VkExtent2D extent,
+                      uint64_t poolGeneration,
+                      VulkanDeferredRetirement* retirement = nullptr,
+                      VulkanGuiPixelProbeNativeApi pixelProbeApi = {});
   ~VulkanGuiTargetPool();
 
   VulkanGuiTargetPool(const VulkanGuiTargetPool&) = delete;
   VulkanGuiTargetPool& operator=(const VulkanGuiTargetPool&) = delete;
 
   [[nodiscard]] VulkanGuiTargetPoolStatus AcquireForGui(VulkanGuiFrameExecutor& executor) noexcept;
-  [[nodiscard]] VulkanGuiTargetPoolStatus MarkGuiPending(
-      const VulkanGuiFrameTransaction&) noexcept;
-  [[nodiscard]] VulkanGuiTargetPoolStatus CancelGuiFrame(
-      VulkanGuiFrameExecutor& executor, bool invalidateContent = false) noexcept;
+  // Acquire a fresh read lease for the latest fully materialized GUI contents
+  // after the prior consumer use has completed. This does not expose or mutate
+  // content while its slot is owned by GUI recording or an in-flight reader.
+  [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentContentLease() noexcept;
+  [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;
+  [[nodiscard]] VulkanGuiTargetPoolStatus MarkGuiPending(const VulkanGuiFrameTransaction&) noexcept;
+  [[nodiscard]] VulkanGuiTargetPoolStatus CancelGuiFrame(VulkanGuiFrameExecutor& executor,
+                                                         bool invalidateContent = false) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus CompleteGuiFrame(
-      VulkanGuiFrameExecutor& executor, const VulkanGuiFrameTransaction& transaction,
+      VulkanGuiFrameExecutor& executor,
+      const VulkanGuiFrameTransaction& transaction,
       bool materializationComplete,
-      std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept;
+      std::optional<VulkanGuiCompletedTargetLease>& lease,
+      const VulkanGuiPixelProbeSelection* pixelProbeSelection = nullptr) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseUnconsumed(
       VulkanGuiCompletedTargetLease& lease) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus RecordConsumerUse(
@@ -175,6 +189,9 @@ private:
     VulkanCompletionToken guiToken;
     bool consumerUseRecorded{};
     bool contentValid{};
+    std::unique_ptr<VulkanGuiPixelProbe> pixelProbe;
+    std::optional<VulkanGuiPixelProbeSelection> pixelProbeSelection;
+    VulkanCompletionToken pixelProbeToken;
   };
 
   [[nodiscard]] Slot* Find(const VulkanGuiTargetSlotIdentity&) noexcept;
@@ -183,9 +200,13 @@ private:
 
   VulkanCompletionAuthority* m_completion{};
   VulkanDeferredRetirement* m_retirement{};
+  VulkanGuiPixelProbeNativeApi m_pixelProbeApi;
   GraphicsExecutionContextIdentity m_executionContext;
   VkExtent2D m_extent{};
   uint64_t m_poolGeneration{};
   std::vector<Slot> m_slots;
+  std::optional<std::size_t> m_currentContentSlot;
+  bool m_fullReconstructionRequest{};
+  bool m_pixelProbeAttempted{};
 };
 } // namespace KODI::RENDERING::VULKAN

@@ -1,8 +1,12 @@
 #include "rendering/vulkan/VulkanLibplaceboProducerBundle.h"
 
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
+#include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 
 #include <gtest/gtest.h>
+
+#include <cmath>
 
 using namespace KODI::RENDERING;
 using namespace KODI::RENDERING::VULKAN;
@@ -176,23 +180,52 @@ public:
   LibplaceboFrameImportResult Import(const LibplaceboFrameImportRequest& request) override
   {
     ++g_state->sourceImportCalls;
+    const auto decoded = DescribeDecodedImage(request.picture->sourceColorState.layout);
     LibplaceboImportedResourceLayout layout;
-    layout.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
-    layout.decodedWidth = 16;
-    layout.decodedHeight = 8;
-    layout.sampleDepth = 8;
-    layout.storageDepth = 8;
-    layout.planes = {{0, 16, 8, 1, {PL_CHANNEL_Y}}};
+    if (decoded)
+    {
+      const auto described = DescribeLibplaceboImportedResourceLayout(*decoded);
+      if (!described)
+        return {LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+      // This fake importer realizes the canonical decoded layout exactly,
+      // including logical sample depth distinct from physical storage depth.
+      layout = *described;
+    }
+    else
+    {
+      // Preserve the simple legacy fixture used by unrelated tests whose
+      // synthetic requests do not carry canonical pixel structure.
+      const bool yuv420 =
+          request.picture->sourceColorState.layout.pixelFormat == AV_PIX_FMT_YUV420P;
+      layout.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+      layout.decodedWidth = 16;
+      layout.decodedHeight = 8;
+      layout.sampleDepth = 8;
+      layout.storageDepth = 8;
+      layout.planes = {{0, 16, 8, 1, {PL_CHANNEL_Y}}};
+      if (yuv420)
+      {
+        layout.planes.push_back({1, 8, 4, 1, {PL_CHANNEL_CB}});
+        layout.planes.push_back({2, 8, 4, 1, {PL_CHANNEL_CR}});
+      }
+    }
+    std::vector<LibplaceboImportedImageDescriptor> images;
+    for (const auto& planeLayout : layout.planes)
+      images.push_back({planeLayout.planeIndex, planeLayout.width, planeLayout.height});
     LibplaceboImportedResourceBundle imported{
-        request.resource, request.expectedExecutionContext, Kind(), {{0, 16, 8}},
+        request.resource, request.expectedExecutionContext, Kind(), std::move(images),
         LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
         std::move(layout), std::nullopt, std::make_unique<SourceLifetime>(releases)};
-    auto& plane = imported.planes.emplace_back();
-    plane.descriptor = imported.images.front();
-    plane.texture = reinterpret_cast<pl_tex>(0x104);
-    plane.plane.texture = plane.texture;
-    plane.plane.components = 1;
-    plane.plane.component_mapping[0] = PL_CHANNEL_Y;
+    const std::array<int, 3> channels{PL_CHANNEL_Y, PL_CHANNEL_CB, PL_CHANNEL_CR};
+    for (std::size_t index = 0; index < imported.images.size(); ++index)
+    {
+      auto& plane = imported.planes.emplace_back();
+      plane.descriptor = imported.images[index];
+      plane.texture = reinterpret_cast<pl_tex>(0x104 + index);
+      plane.plane.texture = plane.texture;
+      plane.plane.components = 1;
+      plane.plane.component_mapping[0] = channels[index];
+    }
     return {LibplaceboOperationStatus::SUCCESS, std::move(imported)};
   }
   LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
@@ -248,6 +281,61 @@ VideoColorRenderRequest Request()
   return request;
 }
 
+VideoColorRenderRequest YuvDirectRequest()
+{
+  auto request = Request();
+  request.execution = ColorExecutionDisposition::DIRECT;
+  request.processing.path = ProcessingPath::DIRECT;
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                                          VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  request.source = BuildUnknownVideoSourceColorState(
+      16, 8, 16, 8, AV_PIX_FMT_YUV420P10LE, encoding);
+  request.source.classification = VideoSourceClassification::SDR;
+  request.source.layout.cropLeft = 0;
+  request.source.layout.cropTop = 0;
+  request.source.layout.cropRight = 0;
+  request.source.layout.cropBottom = 0;
+  request.source.layout.visibleWidth = request.source.layout.decodedWidth;
+  request.source.layout.visibleHeight = request.source.layout.decodedHeight;
+  OutputEnvironmentSnapshot environment;
+  environment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = 203.0F;
+  environment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::POLICY_FALLBACK;
+  environment.displayGeneration = request.displayGeneration;
+  environment.settingsGeneration = request.settingsGeneration;
+  request.outputEnvironment = environment;
+  request.importedLayout.importedTextureCount = 3;
+  request.importedLayout.libplaceboPlaneCount = 3;
+  request.importedLayout.planes = {{{1, 0, 0}, {1, 1, 1}, {1, 1, 1}}};
+  request.importedLayout.packing = request.source.layout.packing;
+  return request;
+}
+
+QualifiedVideoExecution DirectExecution(const VideoColorRenderRequest& request)
+{
+  DirectVideoExecutionAuthorization direct;
+  direct.identity = request.identity;
+  direct.handle = request.handle;
+  direct.source = request.source;
+  direct.processing = request.processing;
+  direct.desiredOutput = request.desiredOutput;
+  direct.disposition = request.disposition;
+  direct.execution = request.execution;
+  direct.safeFallbackExecution = request.safeFallbackExecution;
+  direct.reason = request.reason;
+  direct.rendererGeneration = request.rendererGeneration;
+  direct.rendererExecutionGeneration = request.rendererExecutionGeneration;
+  direct.displayGeneration = request.displayGeneration;
+  direct.settingsGeneration = request.settingsGeneration;
+  direct.scanMode = request.scanMode;
+  direct.visibleCrop = request.visibleCrop;
+  direct.displayPeakLuminanceNits = request.displayPeakLuminanceNits;
+  direct.outputEnvironment = request.outputEnvironment;
+  return QualifiedVideoExecution::Direct(std::move(direct));
+}
+
 VulkanDevice MakeDevice()
 {
   return VulkanDevice{Instance, Physical, Device, nullptr, 3, 4, Queue, Queue, Identity,
@@ -265,6 +353,15 @@ VulkanLibplaceboProducerBundleRequest MakeRequest(VulkanDevice& device)
   request.executionApi = {Flush, CreateSemaphore, DestroySemaphore};
   request.rendererApi = {CreateRenderer, DestroyRenderer, Render};
   return request;
+}
+
+RendererCompletionReconcileResult ReconcileAtIdentityLifetime(
+    VulkanLibplaceboProducerBundle& bundle,
+    const VideoPictureIdentity& presentationSource,
+    const GuiCompositionColorDomain& color)
+{
+  return bundle.Reconcile(presentationSource,
+                          VideoSourceLifetimeIdentity::FromPicture(presentationSource), color);
 }
 } // namespace
 
@@ -336,9 +433,10 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   EXPECT_EQ(state.renderCalls, 1);
   EXPECT_NE(state.submittedMarker, 0U);
   EXPECT_EQ(state.completionCounter, 0U);
-  const auto pending = bundle->Reconcile(
-      picture.identity, {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
-                         GuiColorDomainQualification::QUALIFIED});
+  const auto pending = ReconcileAtIdentityLifetime(
+      *bundle, picture.identity, {GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                  GuiColorTransfer::LINEAR,
+                                  GuiColorDomainQualification::QUALIFIED});
   EXPECT_EQ(pending.status, RendererCompletionReconcileStatus::PENDING);
   EXPECT_TRUE(bundle->HasActiveTransaction());
   ASSERT_FALSE(bundle->Publication().Current());
@@ -348,9 +446,10 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   EXPECT_EQ(blocked.status, LibplaceboOperationStatus::INVALID_REQUEST);
 
   state.completionCounter = 1;
-  const auto complete = bundle->Reconcile(
-      picture.identity, {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
-                         GuiColorDomainQualification::QUALIFIED});
+  const auto complete = ReconcileAtIdentityLifetime(
+      *bundle, picture.identity, {GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                  GuiColorTransfer::LINEAR,
+                                  GuiColorDomainQualification::QUALIFIED});
   EXPECT_EQ(complete.status, RendererCompletionReconcileStatus::SUCCESS);
   EXPECT_FALSE(bundle->HasActiveTransaction());
   ASSERT_TRUE(bundle->Publication().Current());
@@ -366,9 +465,10 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   EXPECT_EQ(bundle->Publication().Current()->consumerImageView, expectedView);
   EXPECT_EQ(bundle->Publication().Current()->targetGeneration, targetGeneration);
   EXPECT_EQ(bundle->Publication().Current()->imageGeneration, expectedImageGeneration);
-  const auto duplicate = bundle->Reconcile(
-      picture.identity, {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
-                         GuiColorDomainQualification::QUALIFIED});
+  const auto duplicate = ReconcileAtIdentityLifetime(
+      *bundle, picture.identity, {GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                  GuiColorTransfer::LINEAR,
+                                  GuiColorDomainQualification::QUALIFIED});
   EXPECT_EQ(duplicate.status, RendererCompletionReconcileStatus::STALE_CONTEXT);
   EXPECT_EQ(bundle->Publication().Current()->image, expectedImage);
 
@@ -386,9 +486,10 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   EXPECT_NE(targetGenerationB, targetGeneration);
   const auto markerB = state.submittedMarker;
   state.completionCounter = markerB;
-  const auto completeB = bundle->Reconcile(
-      pictureB.identity, {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
-                          GuiColorDomainQualification::QUALIFIED});
+  const auto completeB = ReconcileAtIdentityLifetime(
+      *bundle, pictureB.identity, {GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                   GuiColorTransfer::LINEAR,
+                                   GuiColorDomainQualification::QUALIFIED});
   EXPECT_EQ(completeB.status, RendererCompletionReconcileStatus::SUCCESS);
   ASSERT_TRUE(bundle->Publication().Current());
   EXPECT_EQ(bundle->Publication().Current()->source.sequence, pictureB.identity.sequence);
@@ -398,7 +499,99 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   g_state = nullptr;
 }
 
-TEST(VulkanLibplaceboProducerBundleTest, StaleSourceCompletionDoesNotPublish)
+TEST(VulkanLibplaceboProducerBundleTest,
+     DirectOneToOneYuvRoutePublishesTheGeneratedLibplaceboFamilyEnvelope)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto request = MakeRequest(device);
+
+  auto result = VulkanLibplaceboProducerBundle::Create(request);
+  ASSERT_TRUE(result.Succeeded());
+  auto bundle = std::move(result.bundle);
+  SourceImporter importer;
+  auto color = YuvDirectRequest();
+  RendererColorCapabilities rendererCapabilities;
+  rendererCapabilities.generation = color.rendererGeneration;
+  rendererCapabilities.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  rendererCapabilities.renderTargetMode = bundle->ColorMode();
+  DisplayColorCapabilities displayCapabilities;
+  displayCapabilities.generation = color.displayGeneration;
+  displayCapabilities.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  VideoColorPolicySettings policySettings;
+  policySettings.generation = color.settingsGeneration;
+  const auto policy = ResolveVideoColorPolicy(
+      {color.source, SourceScanMode::PROGRESSIVE}, rendererCapabilities, displayCapabilities,
+      policySettings);
+  ASSERT_EQ(policy.execution, ColorExecutionDisposition::DIRECT);
+  color.processing = policy.processing;
+  color.desiredOutput = policy.desiredOutput;
+  color.disposition = policy.disposition;
+  color.execution = policy.execution;
+  color.safeFallbackExecution = policy.safeFallbackExecution;
+  color.reason = policy.reason;
+  EXPECT_EQ(color.desiredOutput.renderTarget.mode, bundle->ColorMode());
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  const auto execution = DirectExecution(color);
+  ASSERT_TRUE(color.IsGenerationQualified());
+  ASSERT_TRUE(execution.IsGenerationQualified());
+  EXPECT_EQ(color.source.layout.sampleDepth, 10);
+  EXPECT_EQ(color.source.layout.storageDepth, 16);
+  EXPECT_EQ(color.source.layout.packing.sampleDepth, 10);
+  EXPECT_EQ(color.source.layout.packing.storageDepth, 16);
+  EXPECT_EQ(color.source.layout.packing.bitShift, 0);
+  EXPECT_EQ(color.source.layout.packing.alignment, VideoSamplePacking::LSB_ALIGNED);
+  EXPECT_EQ(color.source.layout.pixelStructure.organization, VideoSourcePixelOrganization::YUV);
+  EXPECT_EQ(color.source.layout.pixelStructure.alpha.presence,
+            VideoSourceAlphaPresence::ABSENT);
+  const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                      RendererFieldPass::FRAME};
+
+  const auto render = bundle->ExecuteProduction(picture, execution, field, color, importer, 16, 8);
+  ASSERT_EQ(render.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(render.work.IsValid());
+  ASSERT_TRUE(render.reconstructionGain.IsValid());
+  EXPECT_NE(render.reconstructionGain.qualificationIdentity, 0U);
+
+  ASSERT_NE(bundle->Target(), nullptr);
+  const auto targetGeneration = bundle->Target()->Descriptor().identity.targetGeneration;
+  const auto envelopeDecision = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, render.reconstructionGain, 16, 8, true,
+      targetGeneration);
+  ASSERT_TRUE(envelopeDecision.IsQualified());
+  EXPECT_TRUE(envelopeDecision.diagnostics.targetOutputContractEvaluated);
+  EXPECT_TRUE(envelopeDecision.diagnostics.targetOutputContractValid);
+  EXPECT_TRUE(envelopeDecision.diagnostics.targetRenderTargetLinearComposition);
+  EXPECT_TRUE(envelopeDecision.diagnostics.targetEnvironmentPresenceEvaluated);
+  EXPECT_TRUE(envelopeDecision.diagnostics.sourceComponentGateEvaluated);
+  EXPECT_TRUE(envelopeDecision.diagnostics.sourceComponentIntervalValid);
+  EXPECT_TRUE(envelopeDecision.diagnostics.matrixRangeIntervalValid);
+  EXPECT_TRUE(envelopeDecision.diagnostics.transferIntervalValid);
+  EXPECT_TRUE(envelopeDecision.diagnostics.finalIntervalValid);
+
+  state.completionCounter = state.submittedMarker;
+  const auto complete = ReconcileAtIdentityLifetime(
+      *bundle, picture.identity,
+      {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+       GuiColorDomainQualification::QUALIFIED});
+  ASSERT_EQ(complete.status, RendererCompletionReconcileStatus::SUCCESS);
+  const auto published = bundle->Publication().Current();
+  ASSERT_TRUE(published);
+  ASSERT_TRUE(published->signalEnvelope.IsKnown());
+  EXPECT_TRUE(published->signalEnvelope.IsAssociatedWith(published->targetGeneration));
+  EXPECT_EQ(published->signalEnvelope.provenance,
+            LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT);
+  EXPECT_FLOAT_EQ(published->signalEnvelope.minimumLinearComponent, 0.0F);
+  EXPECT_GT(published->signalEnvelope.maximumLinearComponent, 1.0F);
+  EXPECT_TRUE(std::isfinite(published->signalEnvelope.maximumLinearComponent));
+  bundle.reset();
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest, SeekTimelineRevocationContainsStaleCompletion)
 {
   State state;
   g_state = &state;
@@ -419,19 +612,306 @@ TEST(VulkanLibplaceboProducerBundleTest, StaleSourceCompletionDoesNotPublish)
 
   auto nextSource = picture.identity;
   ++nextSource.sequence;
-  const auto pending = bundle->Reconcile(
-      nextSource, {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
-                   GuiColorDomainQualification::QUALIFIED});
+  ++nextSource.timelineGeneration;
+  const auto pending = ReconcileAtIdentityLifetime(
+      *bundle, nextSource, {GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                            GuiColorTransfer::LINEAR,
+                            GuiColorDomainQualification::QUALIFIED});
   EXPECT_EQ(pending.status, RendererCompletionReconcileStatus::PENDING);
   state.completionCounter = state.submittedMarker;
-  const auto complete = bundle->Reconcile(
-      nextSource, {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
-                   GuiColorDomainQualification::QUALIFIED});
-  EXPECT_EQ(complete.status, RendererCompletionReconcileStatus::INVALID_RESULT);
+  const auto complete = ReconcileAtIdentityLifetime(
+      *bundle, nextSource, {GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                            GuiColorTransfer::LINEAR,
+                            GuiColorDomainQualification::QUALIFIED});
+  EXPECT_EQ(complete.status, RendererCompletionReconcileStatus::CONTAINED);
   EXPECT_FALSE(bundle->Publication().Current());
-  EXPECT_TRUE(bundle->TargetPool().HasUnresolved());
+  EXPECT_FALSE(bundle->HasActiveTransaction());
+  EXPECT_FALSE(bundle->TargetPool().HasUnresolved());
   bundle.reset();
   EXPECT_EQ(importer.releases, 1);
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     CompletedSuccessorPublishesWhilePresentationLagsWithinTheSameSourceLifetime)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto result = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_TRUE(result.Succeeded());
+  auto bundle = std::move(result.bundle);
+  SourceImporter importer;
+  auto color = Request();
+  color.identity = {1, 401, 23};
+  color.handle = {0, 401};
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  const auto execution = QualifiedVideoExecution::Process(color);
+  const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                      RendererFieldPass::FRAME};
+  ASSERT_EQ(bundle->ExecuteProduction(picture, execution, field, color, importer, 320, 180).status,
+            LibplaceboOperationStatus::SUCCESS);
+
+  // The presentation is still showing N while the producer finishes N+1.
+  // Both identities belong to the same decoded epoch and seek timeline.
+  auto presentedN = picture.identity;
+  --presentedN.sequence;
+  const GuiCompositionColorDomain colorDomain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+  EXPECT_EQ(ReconcileAtIdentityLifetime(*bundle, presentedN, colorDomain).status,
+            RendererCompletionReconcileStatus::PENDING);
+  EXPECT_TRUE(bundle->TargetPool().HasUnresolved());
+
+  state.completionCounter = state.submittedMarker;
+  const auto complete = ReconcileAtIdentityLifetime(*bundle, presentedN, colorDomain);
+  EXPECT_EQ(complete.status, RendererCompletionReconcileStatus::SUCCESS);
+  ASSERT_TRUE(bundle->Publication().Current());
+  // The publication names the exact rendered source N+1, not the older
+  // currently presented source N used only as lifetime evidence.
+  EXPECT_EQ(bundle->Publication().Current()->source.epoch, picture.identity.epoch);
+  EXPECT_EQ(bundle->Publication().Current()->source.sequence, picture.identity.sequence);
+  EXPECT_EQ(bundle->Publication().Current()->source.timelineGeneration,
+            picture.identity.timelineGeneration);
+  EXPECT_FALSE(bundle->HasActiveTransaction());
+
+  bundle.reset();
+  EXPECT_EQ(importer.releases, 1);
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     CompletedSuccessorPublishesWithMultipleFramePresentationLag)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto result = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_TRUE(result.Succeeded());
+  auto bundle = std::move(result.bundle);
+  SourceImporter importer;
+  auto color = Request();
+  color.identity = {1, 420, 24};
+  color.handle = {0, 420};
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  const auto execution = QualifiedVideoExecution::Process(color);
+  const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                      RendererFieldPass::FRAME};
+  ASSERT_EQ(bundle->ExecuteProduction(picture, execution, field, color, importer, 320, 180).status,
+            LibplaceboOperationStatus::SUCCESS);
+
+  auto presentedN = picture.identity;
+  presentedN.sequence -= 2;
+  const GuiCompositionColorDomain colorDomain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+  EXPECT_EQ(ReconcileAtIdentityLifetime(*bundle, presentedN, colorDomain).status,
+            RendererCompletionReconcileStatus::PENDING);
+  state.completionCounter = state.submittedMarker;
+  EXPECT_EQ(ReconcileAtIdentityLifetime(*bundle, presentedN, colorDomain).status,
+            RendererCompletionReconcileStatus::SUCCESS);
+  ASSERT_TRUE(bundle->Publication().Current());
+  EXPECT_EQ(bundle->Publication().Current()->source.sequence, picture.identity.sequence);
+  EXPECT_EQ(bundle->Publication().Current()->source.timelineGeneration,
+            picture.identity.timelineGeneration);
+  bundle.reset();
+  EXPECT_EQ(importer.releases, 1);
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     StalePresentationCannotAuthorizeCompletionAfterCanonicalSeekTimelineAdvance)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto result = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_TRUE(result.Succeeded());
+  auto bundle = std::move(result.bundle);
+  SourceImporter importer;
+  auto color = Request();
+  color.identity = {3, 33, 3};
+  color.handle = {0, 33};
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  const auto execution = QualifiedVideoExecution::Process(color);
+  const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                      RendererFieldPass::FRAME};
+  const auto render =
+      bundle->ExecuteProduction(picture, execution, field, color, importer, 320, 180);
+  ASSERT_EQ(render.status, LibplaceboOperationStatus::SUCCESS);
+  auto* const target = bundle->Target();
+  ASSERT_NE(target, nullptr);
+  const GuiCompositionColorDomain colorDomain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+
+  // Seek timeline invalidation and decoder epoch advancement are delivered
+  // before any new picture is submitted. Presentation remains absent/stale.
+  const VideoPictureIdentity stalePresentation{3, 32, 3};
+  const VideoSourceLifetimeIdentity timelineInvalidatedLifetime{3, 4};
+  const VideoSourceLifetimeIdentity decoderInvalidatedLifetime{4, 4};
+  EXPECT_EQ(bundle->Reconcile(stalePresentation, timelineInvalidatedLifetime, colorDomain).status,
+            RendererCompletionReconcileStatus::PENDING);
+  EXPECT_EQ(bundle->TargetPool().Find(render.work), target);
+  EXPECT_FALSE(bundle->Publication().Current());
+
+  EXPECT_EQ(bundle->Reconcile(stalePresentation, decoderInvalidatedLifetime, colorDomain).status,
+            RendererCompletionReconcileStatus::PENDING);
+  EXPECT_EQ(bundle->TargetPool().Find(render.work), target);
+  EXPECT_FALSE(bundle->Publication().Current());
+
+  state.completionCounter = state.submittedMarker;
+  const auto completed =
+      bundle->Reconcile(stalePresentation, decoderInvalidatedLifetime, colorDomain);
+
+  // Completion after both invalidations must be contained and reclaim exactly
+  // the old target even though presentation still names 3:32:3.
+  EXPECT_EQ(completed.status, RendererCompletionReconcileStatus::CONTAINED);
+  EXPECT_FALSE(bundle->Publication().Current());
+  EXPECT_FALSE(bundle->HasActiveTransaction());
+  EXPECT_FALSE(bundle->TargetPool().HasUnresolved());
+  EXPECT_EQ(bundle->TargetPool().Find(render.work), nullptr);
+  EXPECT_EQ(bundle->Reconcile(stalePresentation, decoderInvalidatedLifetime, colorDomain).status,
+            RendererCompletionReconcileStatus::STALE_CONTEXT);
+
+  bundle.reset();
+  EXPECT_EQ(importer.releases, 1);
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     RevokedPendingTimelineCompletionIsContainedAndReclaimsExactTargetOnce)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto request = MakeRequest(device);
+  request.targetPoolCapacity = 2;
+  auto result = VulkanLibplaceboProducerBundle::Create(request);
+  ASSERT_TRUE(result.Succeeded());
+  auto bundle = std::move(result.bundle);
+  SourceImporter importer;
+  const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                      RendererFieldPass::FRAME};
+  const GuiCompositionColorDomain colorDomain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+
+  auto colorN = Request();
+  colorN.identity = {1, 218, 7};
+  colorN.handle = {0, 218};
+  VideoPicture pictureN;
+  pictureN.identity = colorN.identity;
+  pictureN.sourceColorState = colorN.source;
+  const auto executionN = QualifiedVideoExecution::Process(colorN);
+  const auto renderN =
+      bundle->ExecuteProduction(pictureN, executionN, field, colorN, importer, 320, 180);
+  ASSERT_EQ(renderN.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(bundle->HasActiveTransaction());
+  auto* const oldTarget = bundle->Target();
+  ASSERT_NE(oldTarget, nullptr);
+  const auto oldWork = renderN.work;
+  const auto oldTargetIdentity = oldTarget->Descriptor().identity;
+
+  EXPECT_EQ(ReconcileAtIdentityLifetime(*bundle, colorN.identity, colorDomain).status,
+            RendererCompletionReconcileStatus::PENDING);
+  EXPECT_TRUE(bundle->TargetPool().HasUnresolved());
+  EXPECT_EQ(bundle->TargetPool().Find(oldWork), oldTarget);
+
+  // Two invalidations before completion must both revoke publication authority
+  // without reclaiming the still-used target early.
+  const VideoPictureIdentity timelineN1{1, 235, 8};
+  const VideoPictureIdentity timelineN2{1, 236, 9};
+  EXPECT_EQ(ReconcileAtIdentityLifetime(*bundle, timelineN1, colorDomain).status,
+            RendererCompletionReconcileStatus::PENDING);
+  EXPECT_EQ(ReconcileAtIdentityLifetime(*bundle, timelineN2, colorDomain).status,
+            RendererCompletionReconcileStatus::PENDING);
+  EXPECT_FALSE(bundle->Publication().Current());
+  EXPECT_EQ(bundle->TargetPool().Find(oldWork), oldTarget);
+
+  state.completionCounter = state.submittedMarker;
+  const auto revoked = ReconcileAtIdentityLifetime(*bundle, timelineN2, colorDomain);
+  EXPECT_EQ(revoked.status, RendererCompletionReconcileStatus::CONTAINED);
+  EXPECT_EQ(revoked.completed, 1U);
+  EXPECT_EQ(revoked.contained, 1U);
+  EXPECT_FALSE(bundle->Publication().Current());
+  EXPECT_FALSE(bundle->HasActiveTransaction());
+  EXPECT_FALSE(bundle->TargetPool().HasUnresolved());
+  EXPECT_EQ(bundle->TargetPool().Find(oldWork), nullptr);
+  EXPECT_FALSE(bundle->TargetPool().RequestRelease(oldWork));
+
+  // Reconciliation after terminalization must not re-release or republish the
+  // revoked work.
+  const auto afterTerminal = ReconcileAtIdentityLifetime(*bundle, timelineN2, colorDomain);
+  EXPECT_EQ(afterTerminal.status, RendererCompletionReconcileStatus::STALE_CONTEXT);
+  EXPECT_FALSE(bundle->Publication().Current());
+  EXPECT_FALSE(bundle->TargetPool().HasUnresolved());
+
+  // Target A is already reclaimed, but the renderer's source-frame slot has
+  // its own retirement lifetime. Release that exact old slot before testing
+  // the producer's remaining bounded capacity with post-seek frames.
+  ASSERT_TRUE(oldWork.resource.primaryHandle);
+  EXPECT_EQ(bundle->RetireRendererFrame(*oldWork.resource.primaryHandle,
+                                         RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*oldWork.resource.primaryHandle, importer, importer),
+            RendererReleaseStatus::RELEASED);
+
+  auto submitAndComplete = [&](uint64_t sequence, uint64_t timeline, uint64_t handleGeneration) {
+    auto color = Request();
+    color.identity = {1, sequence, timeline};
+    color.handle = {0, handleGeneration};
+    VideoPicture picture;
+    picture.identity = color.identity;
+    picture.sourceColorState = color.source;
+    const auto execution = QualifiedVideoExecution::Process(color);
+    const auto render =
+        bundle->ExecuteProduction(picture, execution, field, color, importer, 320, 180);
+    EXPECT_EQ(render.status, LibplaceboOperationStatus::SUCCESS);
+    if (render.status != LibplaceboOperationStatus::SUCCESS)
+      return std::pair<RendererWorkIdentity, LibplaceboRenderTargetIdentity>{};
+    auto* const target = bundle->Target();
+    EXPECT_NE(target, nullptr);
+    if (!target)
+      return std::pair<RendererWorkIdentity, LibplaceboRenderTargetIdentity>{};
+    const auto targetIdentity = target->Descriptor().identity;
+    auto presented = picture.identity;
+    --presented.sequence;
+    state.completionCounter = state.submittedMarker;
+    EXPECT_EQ(ReconcileAtIdentityLifetime(*bundle, presented, colorDomain).status,
+              RendererCompletionReconcileStatus::SUCCESS);
+    EXPECT_TRUE(bundle->Publication().Current());
+    EXPECT_EQ(bundle->Publication().Current()->source.sequence, picture.identity.sequence);
+    EXPECT_EQ(bundle->Publication().Current()->source.timelineGeneration, timeline);
+    EXPECT_EQ(bundle->TargetPool().Find(render.work), target);
+    return std::pair<RendererWorkIdentity, LibplaceboRenderTargetIdentity>{render.work,
+                                                                          targetIdentity};
+  };
+
+  const auto frameN1 = submitAndComplete(237, 9, 237);
+  ASSERT_TRUE(frameN1.first.IsValid());
+  EXPECT_EQ(frameN1.second, oldTargetIdentity);
+  const auto frameN1b = submitAndComplete(238, 9, 238);
+  ASSERT_TRUE(frameN1b.first.IsValid());
+  EXPECT_NE(frameN1b.second, frameN1.second);
+
+  for (const auto& work : {frameN1.first, frameN1b.first})
+  {
+    ASSERT_TRUE(work.resource.primaryHandle);
+    EXPECT_EQ(bundle->RetireRendererFrame(*work.resource.primaryHandle,
+                                           RendererRetirementReason::SHUTDOWN),
+              RendererRetirementNotificationStatus::ACCEPTED);
+    EXPECT_EQ(bundle->ReleaseRendererFrame(*work.resource.primaryHandle, importer, importer),
+              RendererReleaseStatus::RELEASED);
+  }
+  bundle.reset();
+  EXPECT_EQ(importer.releases, 3);
   g_state = nullptr;
 }
 
@@ -464,7 +944,7 @@ TEST(VulkanLibplaceboProducerBundleTest, RetiredRendererSlotsRecycleForThirdProd
     if (render.status != LibplaceboOperationStatus::SUCCESS)
       return RenderFrameHandle{};
     state.completionCounter = state.submittedMarker;
-    const auto complete = bundle->Reconcile(picture.identity, colorDomain);
+    const auto complete = ReconcileAtIdentityLifetime(*bundle, picture.identity, colorDomain);
     EXPECT_EQ(complete.status, RendererCompletionReconcileStatus::SUCCESS);
     EXPECT_TRUE(bundle->Publication().Current());
     return *render.work.resource.primaryHandle;
@@ -494,7 +974,7 @@ TEST(VulkanLibplaceboProducerBundleTest, RetiredRendererSlotsRecycleForThirdProd
   EXPECT_NE(*renderC.work.resource.primaryHandle, handleA);
 
   state.completionCounter = state.submittedMarker;
-  ASSERT_EQ(bundle->Reconcile(pictureC.identity, colorDomain).status,
+  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, pictureC.identity, colorDomain).status,
             RendererCompletionReconcileStatus::SUCCESS);
 
   EXPECT_EQ(bundle->RetireRendererFrame(handleB, RendererRetirementReason::SHUTDOWN),
@@ -511,7 +991,7 @@ TEST(VulkanLibplaceboProducerBundleTest, RetiredRendererSlotsRecycleForThirdProd
   g_state = nullptr;
 }
 
-TEST(VulkanLibplaceboProducerBundleTest, TargetReservationFailureRollsBackImportedResource)
+TEST(VulkanLibplaceboProducerBundleTest, RetiredPublicationTargetRecyclesAtCapacityOne)
 {
   State state;
   g_state = &state;
@@ -537,7 +1017,7 @@ TEST(VulkanLibplaceboProducerBundleTest, TargetReservationFailureRollsBackImport
       bundle->ExecuteProduction(pictureA, executionA, field, colorA, importer, 320, 180);
   ASSERT_EQ(renderA.status, LibplaceboOperationStatus::SUCCESS);
   state.completionCounter = state.submittedMarker;
-  ASSERT_EQ(bundle->Reconcile(pictureA.identity, colorDomain).status,
+  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, pictureA.identity, colorDomain).status,
             RendererCompletionReconcileStatus::SUCCESS);
   ASSERT_TRUE(bundle->Publication().Current());
 
@@ -555,16 +1035,25 @@ TEST(VulkanLibplaceboProducerBundleTest, TargetReservationFailureRollsBackImport
   pictureB.identity = colorB.identity;
   pictureB.sourceColorState = colorB.source;
   const auto executionB = QualifiedVideoExecution::Process(colorB);
-  const auto failed =
+  const auto renderB =
       bundle->ExecuteProduction(pictureB, executionB, field, colorB, importer, 320, 180);
-  EXPECT_EQ(failed.status, LibplaceboOperationStatus::STALE_TARGET);
+  ASSERT_EQ(renderB.status, LibplaceboOperationStatus::SUCCESS);
   EXPECT_EQ(state.sourceImportCalls, 2);
-  EXPECT_EQ(importer.releases, 2);
-  EXPECT_EQ(state.submittedMarker, 1U);
+  EXPECT_EQ(importer.releases, 1);
+  EXPECT_EQ(state.submittedMarker, 2U);
+  EXPECT_FALSE(bundle->Publication().Current());
+  state.completionCounter = state.submittedMarker;
+  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, pictureB.identity, colorDomain).status,
+            RendererCompletionReconcileStatus::SUCCESS);
   ASSERT_TRUE(bundle->Publication().Current());
-  EXPECT_EQ(bundle->Publication().Current()->source.sequence, pictureA.identity.sequence);
-  EXPECT_FALSE(bundle->Target());
+  EXPECT_EQ(bundle->Publication().Current()->source.sequence, pictureB.identity.sequence);
+  EXPECT_EQ(bundle->RetireRendererFrame(*renderB.work.resource.primaryHandle,
+                                         RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*renderB.work.resource.primaryHandle, importer, importer),
+            RendererReleaseStatus::RELEASED);
   bundle.reset();
+  EXPECT_EQ(importer.releases, 2);
   g_state = nullptr;
 }
 
@@ -588,12 +1077,14 @@ TEST(VulkanLibplaceboProducerBundleTest, PublicationFailureDoesNotReleaseActiveT
             LibplaceboOperationStatus::SUCCESS);
 
   state.completionCounter = state.submittedMarker;
-  const auto rejected = bundle->Reconcile(picture.identity, GuiCompositionColorDomain::Unknown());
+  const auto rejected = ReconcileAtIdentityLifetime(
+      *bundle, picture.identity, GuiCompositionColorDomain::Unknown());
   EXPECT_EQ(rejected.status, RendererCompletionReconcileStatus::INVALID_RESULT);
   EXPECT_FALSE(bundle->Publication().Current());
   EXPECT_NE(bundle->Target(), nullptr);
 
-  const auto repeat = bundle->Reconcile(picture.identity, GuiCompositionColorDomain::Unknown());
+  const auto repeat = ReconcileAtIdentityLifetime(
+      *bundle, picture.identity, GuiCompositionColorDomain::Unknown());
   EXPECT_EQ(repeat.status, RendererCompletionReconcileStatus::INVALID_RESULT);
   EXPECT_NE(bundle->Target(), nullptr);
   bundle.reset();
@@ -646,9 +1137,10 @@ TEST(VulkanLibplaceboProducerBundleTest, CompletionEvidenceFailureContainsIssued
   ASSERT_EQ(bundle->ExecuteProduction(picture, execution, field, color, importer, 320, 180).status,
             LibplaceboOperationStatus::SUCCESS);
   state.counterResult = VK_ERROR_DEVICE_LOST;
-  const auto contained = bundle->Reconcile(
-      picture.identity, {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
-                         GuiColorDomainQualification::QUALIFIED});
+  const auto contained = ReconcileAtIdentityLifetime(
+      *bundle, picture.identity, {GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                  GuiColorTransfer::LINEAR,
+                                  GuiColorDomainQualification::QUALIFIED});
   EXPECT_EQ(contained.status, RendererCompletionReconcileStatus::CONTAINED);
   EXPECT_NE(state.submittedMarker, 0U);
   EXPECT_FALSE(bundle->Publication().Current());

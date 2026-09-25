@@ -16,6 +16,25 @@
 
 namespace KODI::VIDEO
 {
+// Backend execution layers may provide a compact, opaque qualification for
+// reconstruction behavior. Semantic policy consumes only the numeric gain
+// and identity; it does not interpret backend filter configuration.
+struct VideoReconstructionGainQualification
+{
+  double maximumGain{};
+  uint64_t qualificationIdentity{};
+  bool valid{false};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return valid && qualificationIdentity != 0 && std::isfinite(maximumGain) &&
+           maximumGain >= 1.0;
+  }
+
+  friend bool operator==(const VideoReconstructionGainQualification&,
+                         const VideoReconstructionGainQualification&) = default;
+};
+
 enum class LinearSignalEnvelopeProvenance
 {
   UNKNOWN,

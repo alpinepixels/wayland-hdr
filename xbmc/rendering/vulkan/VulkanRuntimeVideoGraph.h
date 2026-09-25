@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <atomic>
+#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -19,6 +20,17 @@ enum class VulkanRuntimeVideoGraphStatus
   SUCCESS,
   INVALID_INPUT,
   PRODUCER_FAILED,
+};
+
+// Topology admission is distinct from producer lifetime and GPU execution.
+// A graph can be published to renderer creation while waiting for the existing
+// coordinator transaction to reach its normal rearm boundary.
+enum class VulkanVideoGraphAttachmentState
+{
+  ACTIVE,
+  PENDING,
+  CANCELLED,
+  RETIRED,
 };
 
 struct VulkanRuntimeVideoGraphInput
@@ -32,7 +44,11 @@ class VulkanRuntimeVideoGraph final
 public:
   VulkanRuntimeVideoGraph(const VulkanRuntimeVideoGraph&) = delete;
   VulkanRuntimeVideoGraph& operator=(const VulkanRuntimeVideoGraph&) = delete;
-  ~VulkanRuntimeVideoGraph() = default;
+  ~VulkanRuntimeVideoGraph()
+  {
+    m_attachmentState.store(VulkanVideoGraphAttachmentState::RETIRED,
+                            std::memory_order_release);
+  }
 
   [[nodiscard]] static std::pair<VulkanRuntimeVideoGraphStatus,
                                  std::unique_ptr<VulkanRuntimeVideoGraph>>
@@ -46,6 +62,59 @@ public:
   void SetAcceptingNewWork(bool accepting) noexcept
   {
     m_acceptingNewWork.store(accepting, std::memory_order_release);
+  }
+  [[nodiscard]] VulkanVideoGraphAttachmentState AttachmentState() const noexcept
+  {
+    return m_attachmentState.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool IsAcceptingNewWork() const noexcept
+  {
+    return m_acceptingNewWork.load(std::memory_order_acquire);
+  }
+  void SetPublicationSourceAuthority(
+      std::optional<::VideoPictureIdentity> source) noexcept
+  {
+    if (source && !source->IsPresentationAdmissible())
+      source.reset();
+    m_publicationSourceAuthority = std::move(source);
+  }
+  void SetCanonicalSourceLifetimeAuthority(
+      ::VideoSourceLifetimeIdentity lifetime) noexcept
+  {
+    std::lock_guard lock(m_sourceLifetimeMutex);
+    const auto previous = m_canonicalSourceLifetimeAuthority;
+    if (lifetime.IsValid())
+      m_canonicalSourceLifetimeAuthority = lifetime;
+    else
+      m_canonicalSourceLifetimeAuthority.reset();
+    if (previous != m_canonicalSourceLifetimeAuthority)
+    {
+      ++m_canonicalSourceLifetimeAuthorityGeneration;
+      if (m_canonicalSourceLifetimeAuthorityGeneration == 0)
+        ++m_canonicalSourceLifetimeAuthorityGeneration;
+    }
+  }
+  [[nodiscard]] bool SetAttachmentPending() noexcept
+  {
+    if (m_producer && !m_producer->HasActiveTransaction() && !m_pendingSubmission)
+    {
+      auto expected = VulkanVideoGraphAttachmentState::ACTIVE;
+      return m_attachmentState.compare_exchange_strong(
+          expected, VulkanVideoGraphAttachmentState::PENDING, std::memory_order_acq_rel);
+    }
+    return false;
+  }
+  [[nodiscard]] bool ActivateAttachment() noexcept
+  {
+    auto expected = VulkanVideoGraphAttachmentState::PENDING;
+    return m_attachmentState.compare_exchange_strong(
+        expected, VulkanVideoGraphAttachmentState::ACTIVE, std::memory_order_acq_rel);
+  }
+  [[nodiscard]] bool CancelPendingAttachment() noexcept
+  {
+    auto expected = VulkanVideoGraphAttachmentState::PENDING;
+    return m_attachmentState.compare_exchange_strong(
+        expected, VulkanVideoGraphAttachmentState::CANCELLED, std::memory_order_acq_rel);
   }
   void Invalidate() noexcept
   {
@@ -137,6 +206,8 @@ private:
   GraphicsExecutionContextIdentity m_identity;
   std::shared_ptr<std::atomic_bool> m_runtimeValid{std::make_shared<std::atomic_bool>(true)};
   std::atomic_bool m_acceptingNewWork{true};
+  std::atomic<VulkanVideoGraphAttachmentState> m_attachmentState{
+      VulkanVideoGraphAttachmentState::ACTIVE};
 
   struct PendingSubmission
   {
@@ -145,5 +216,9 @@ private:
     KODI::VIDEO::GuiCompositionColorDomain color;
   };
   std::optional<PendingSubmission> m_pendingSubmission;
+  std::optional<::VideoPictureIdentity> m_publicationSourceAuthority;
+  std::mutex m_sourceLifetimeMutex;
+  std::optional<::VideoSourceLifetimeIdentity> m_canonicalSourceLifetimeAuthority;
+  uint64_t m_canonicalSourceLifetimeAuthorityGeneration{0};
 };
 } // namespace KODI::RENDERING::VULKAN

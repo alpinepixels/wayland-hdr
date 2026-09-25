@@ -766,10 +766,17 @@ bool CVideoPlayerVideo::StartNewDecoderGeneration(
   }
 
   const uint32_t previousEpoch = m_pictureEpoch;
-  ++m_pictureEpoch;
+  uint32_t nextEpoch = previousEpoch + 1;
+  if (nextEpoch == 0)
+    ++nextEpoch;
 
-  if (m_pictureEpoch == 0)
-    ++m_pictureEpoch;
+  if (lastFramePolicy == LastFramePolicy::INVALIDATE)
+  {
+    m_renderManager.UpdateSourceLifetimeEpoch(
+        nextEpoch, reason == DecoderGenerationReason::FLUSH ? "FLUSH" : "DECODER_GENERATION");
+  }
+
+  m_pictureEpoch = nextEpoch;
 
   // Sequence numbers are scoped to an epoch. Resetting here makes the
   // generation boundary the sole authority for decoded picture identity.

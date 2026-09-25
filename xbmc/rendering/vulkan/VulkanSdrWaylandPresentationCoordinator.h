@@ -14,6 +14,9 @@ namespace KODI::RENDERING::VULKAN
 
 enum class VulkanSdrWaylandPresentationResult
 {
+  // The native queue-present operation returned VK_SUCCESS. This is submission
+  // acceptance only; compositor presentation is reported independently through
+  // Wayland wp_presentation_feedback when that protocol is available.
   PRESENTED,
   PENDING,
   PENDING_NO_IMAGE,

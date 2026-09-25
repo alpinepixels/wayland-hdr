@@ -192,7 +192,10 @@ protected:
   }
   IShellSurface* GetShellSurface() { return m_shellSurface.get(); }
 
-  void PrepareFramePresentation();
+  uint64_t PrepareFramePresentation();
+  //! Mark the prepared wp_presentation_feedback request as belonging to a
+  //! successful native Vulkan queue-present submission.
+  [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId);
   void FinishFramePresentation();
   //! Consume Wayland runtime-state messages at a native backend render boundary.
   void ProcessRuntimeWaylandState();
@@ -374,13 +377,18 @@ private:
   clockid_t m_presentationClock;
   struct SurfaceSubmission
   {
+    uint64_t feedbackId{};
+    bool nativePresentationSubmitted{};
     timespec submissionTime;
     float latency;
     wayland::presentation_feedback_t feedback;
-    SurfaceSubmission(timespec const& submissionTime, wayland::presentation_feedback_t const& feedback);
+    SurfaceSubmission(uint64_t feedbackId,
+                      timespec const& submissionTime,
+                      wayland::presentation_feedback_t const& feedback);
   };
   std::list<SurfaceSubmission> m_surfaceSubmissions;
   CCriticalSection m_surfaceSubmissionsMutex;
+  uint64_t m_nextPresentationFeedbackId{1};
   /// Protocol object ID of the sync output returned by wp_presentation
   std::uint32_t m_syncOutputID;
   /// Refresh rate of sync output returned by wp_presentation

@@ -32,6 +32,8 @@ public:
   [[nodiscard]] VkExtent2D Extent() const noexcept { return m_binding->Extent(); }
   [[nodiscard]] VulkanGuiSamplingPolicy SamplingPolicy() const noexcept { return m_binding->SamplingPolicy(); }
   [[nodiscard]] VkDescriptorSet DescriptorSet() const noexcept { return m_binding->DescriptorSet(); }
+  [[nodiscard]] VkImageView ImageView() const noexcept { return m_binding->ImageView(); }
+  [[nodiscard]] VkImageLayout ImageLayout() const noexcept { return m_binding->ImageLayout(); }
 
 private:
   std::shared_ptr<const VulkanGuiTextureBinding> m_binding;

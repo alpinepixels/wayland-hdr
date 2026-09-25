@@ -287,7 +287,7 @@ TEST_F(IsolatedTargetPoolTest, ReleaseRequestedTargetIsNeverRepeatable)
                           work.fieldRealization));
 }
 
-TEST_F(IsolatedTargetPoolTest, StableTargetIsNotWritableOrRecyclableUntilReplacementCompletes)
+TEST_F(IsolatedTargetPoolTest, StableTargetRequiresExactRetirementBeforeRecycling)
 {
   CLibplaceboIsolatedTargetPool pool{2};
   const RendererSlotHandle firstSlot{0, 11};
@@ -297,7 +297,7 @@ TEST_F(IsolatedTargetPoolTest, StableTargetIsNotWritableOrRecyclableUntilReplace
   Issue(*first.target, firstWork, Presentation(1), 201);
   ASSERT_TRUE(pool.Commit(first, firstWork));
   ASSERT_TRUE(pool.PromoteStable(firstWork));
-  pool.RequestRelease(firstSlot); // source slot may retire, stable output may not.
+  pool.RequestRelease(firstSlot); // source slot retirement alone is not target retirement.
 
   const RendererSlotHandle secondSlot{1, 12};
   const auto second =
@@ -320,7 +320,7 @@ TEST_F(IsolatedTargetPoolTest, StableTargetIsNotWritableOrRecyclableUntilReplace
   const auto secondWork = Work(secondSlot, 102);
   Issue(*second.target, secondWork, Presentation(2), 202);
   ASSERT_TRUE(pool.Commit(second, secondWork));
-  ASSERT_TRUE(pool.PromoteStable(secondWork));
+  ASSERT_TRUE(pool.PromoteStable(secondWork, StableTargetPromotionPolicy::RETAIN_PREVIOUS));
   pool.Reclaim(Context());
   EXPECT_EQ(pool.Find(firstWork), first.target);
 
@@ -328,6 +328,39 @@ TEST_F(IsolatedTargetPoolTest, StableTargetIsNotWritableOrRecyclableUntilReplace
                 {Context(), firstUse, RendererCompletionState::COMPLETE}),
             LibplaceboRenderTargetStatus::SUCCESS);
   pool.Reclaim(Context());
+  EXPECT_EQ(pool.Find(firstWork), first.target);
+  pool.InvalidateStable(firstWork);
+  pool.Reclaim(Context());
+  EXPECT_EQ(pool.Find(firstWork), nullptr);
+  EXPECT_EQ(pool.Find(secondWork), second.target);
+}
+
+TEST_F(IsolatedTargetPoolTest, DefaultPromotionReplacesPreviousStableTarget)
+{
+  CLibplaceboIsolatedTargetPool pool{2};
+  const RendererSlotHandle firstSlot{0, 21};
+  const RendererSlotHandle secondSlot{1, 22};
+  const auto first = pool.Reserve(firstSlot, Presentation(11), {},
+                                  [this] { return CreateTarget(); });
+  ASSERT_TRUE(first.IsAccepted());
+  const auto firstWork = Work(firstSlot, 111);
+  Issue(*first.target, firstWork, Presentation(11), 211);
+  ASSERT_TRUE(pool.Commit(first, firstWork));
+  ASSERT_EQ(first.target->ReconcileWork({Context(), firstWork, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_TRUE(pool.PromoteStable(firstWork));
+
+  const auto second = pool.Reserve(secondSlot, Presentation(12), {},
+                                   [this] { return CreateTarget(); });
+  ASSERT_TRUE(second.IsAccepted());
+  const auto secondWork = Work(secondSlot, 112);
+  Issue(*second.target, secondWork, Presentation(12), 212);
+  ASSERT_TRUE(pool.Commit(second, secondWork));
+  ASSERT_EQ(second.target->ReconcileWork({Context(), secondWork, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_TRUE(pool.PromoteStable(secondWork));
+  pool.Reclaim(Context());
+
   EXPECT_EQ(pool.Find(firstWork), nullptr);
   EXPECT_EQ(pool.Find(secondWork), second.target);
 }

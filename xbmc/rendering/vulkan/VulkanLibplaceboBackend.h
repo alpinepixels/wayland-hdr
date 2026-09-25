@@ -61,6 +61,7 @@ public:
   [[nodiscard]] bool Initialize();
   void Shutdown() noexcept;
   [[nodiscard]] pl_gpu Gpu() const noexcept { return m_gpu; }
+  [[nodiscard]] bool UsesNativeLibplaceboVulkanApi() const noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot Snapshot() const override;
   [[nodiscard]] bool BindExecutionDomain(
       KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain domain) noexcept;

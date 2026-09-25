@@ -108,6 +108,7 @@ private:
   friend class VulkanOffscreenDraw;
   friend class VulkanGuiOffscreenDraw;
   friend class VulkanGuiFrameExecutor;
+  friend class VulkanGuiPixelProbe;
   [[nodiscard]] bool RecordLayoutBarrier(VkCommandBuffer commandBuffer,
                                           VkImageLayout oldLayout,
                                           VkImageLayout newLayout) noexcept;

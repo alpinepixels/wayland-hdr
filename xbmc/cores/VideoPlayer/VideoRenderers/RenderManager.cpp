@@ -4214,25 +4214,46 @@ void CRenderManager::FrameMove()
 
 bool CRenderManager::PreInit()
 {
+  CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_ENTER processThread={}",
+            CServiceBroker::GetAppMessenger()->IsProcessThread());
   if (!IsPlaybackStartAllowed())
   {
     CLog::Log(LOGERROR, "CRenderManager::PreInit refused while terminal shutdown is incomplete");
+    CLog::Log(LOGINFO,
+              "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_RESULT result=FAILED "
+              "reason=PLAYBACK_START_NOT_ALLOWED prepareEntered=0 createRendererAttempted=0");
     return false;
   }
 
   {
     std::unique_lock lock(m_statelock);
+    CLog::Log(LOGINFO,
+              "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_STATE_CHECK point=entry "
+              "renderState={} terminalShutdownPending={} rendererPresent={}",
+              static_cast<int>(m_renderState), m_terminalShutdownPending,
+              m_pRenderer != nullptr);
     if (m_renderState != STATE_UNCONFIGURED)
+    {
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_RESULT result=SUCCESS "
+                "reason=ALREADY_INITIALIZED renderState={} rendererPresent={} "
+                "prepareEntered=0 createRendererAttempted=0",
+                static_cast<int>(m_renderState), m_pRenderer != nullptr);
       return true;
+    }
   }
 
-  if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
+  const bool isProcessThread = CServiceBroker::GetAppMessenger()->IsProcessThread();
+  if (!isProcessThread)
   {
     m_initEvent.Reset();
     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RENDERER_PREINIT);
     if (!m_initEvent.Wait(2000ms))
     {
       CLog::Log(LOGERROR, "{} - timed out waiting for renderer to preinit", __FUNCTION__);
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_OWNER_WAIT result=TIMEOUT "
+                "timeoutMs=2000");
     }
   }
 
@@ -4240,21 +4261,69 @@ bool CRenderManager::PreInit()
 
   {
     std::unique_lock lock(m_statelock);
+    CLog::Log(LOGINFO,
+              "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_STATE_CHECK point=after_owner_wait "
+              "renderState={} terminalShutdownPending={} rendererPresent={}",
+              static_cast<int>(m_renderState), m_terminalShutdownPending,
+              m_pRenderer != nullptr);
     if (m_terminalShutdownPending)
+    {
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_RESULT result=FAILED "
+                "reason=TERMINAL_SHUTDOWN_PENDING renderState={} prepareEntered=0 "
+                "createRendererAttempted=0",
+                static_cast<int>(m_renderState));
       return false;
+    }
     if (m_renderState != STATE_UNCONFIGURED)
+    {
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_RESULT result=SUCCESS "
+                "reason=ALREADY_INITIALIZED_AFTER_OWNER_WAIT renderState={} rendererPresent={} "
+                "prepareEntered=0 createRendererAttempted=0",
+                static_cast<int>(m_renderState), m_pRenderer != nullptr);
       return true;
+    }
   }
 
   // Platform-native video admission must happen on the renderer lifecycle
   // owner before CreateRenderer(nullptr), but never while m_statelock is held.
-  if (auto* winSystem = CServiceBroker::GetWinSystem();
-      winSystem && !winSystem->PrepareVideoRenderer(*this))
-    return false;
+  bool prepareVideoRendererEntered = false;
+  bool createRendererAttempted = false;
+  if (auto* winSystem = CServiceBroker::GetWinSystem(); winSystem)
+  {
+    prepareVideoRendererEntered = true;
+    CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=PREPARE_ENTER processThread={}",
+              CServiceBroker::GetAppMessenger()->IsProcessThread());
+    const bool prepared = winSystem->PrepareVideoRenderer(*this);
+    CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=PREPARE_RESULT result={}",
+              prepared ? "SUCCESS" : "FAILED");
+    if (!prepared)
+    {
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_RESULT result=FAILED "
+                "reason=PREPARE_VIDEO_RENDERER_REJECTED prepareEntered=1 "
+                "createRendererAttempted=0");
+      return false;
+    }
+  }
+  else
+  {
+    CLog::Log(LOGINFO,
+              "VIDEOPLAYER-BOOTSTRAP phase=PREPARE_RESULT result=NOT_APPLICABLE "
+              "reason=NO_WINDOW_SYSTEM");
+  }
 
   std::unique_lock lock(m_statelock);
   if (m_terminalShutdownPending)
+  {
+    CLog::Log(LOGINFO,
+              "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_RESULT result=FAILED "
+              "reason=TERMINAL_SHUTDOWN_PENDING_AFTER_PREPARE renderState={} "
+              "prepareEntered={} createRendererAttempted=0",
+              static_cast<int>(m_renderState), prepareVideoRendererEntered);
     return false;
+  }
 
   if (!m_pRenderer)
   {
@@ -4263,7 +4332,16 @@ bool CRenderManager::PreInit()
     // constructing the unpublished renderer.
     lock.unlock();
 
+    createRendererAttempted = true;
+    CLog::Log(LOGINFO,
+              "VIDEOPLAYER-BOOTSTRAP phase=BEFORE_CREATE_RENDERER buffer=null "
+              "prepareEntered={}",
+              prepareVideoRendererEntered);
     CBaseRenderer* renderer = CreateRenderer(nullptr);
+    CLog::Log(LOGINFO,
+              "VIDEOPLAYER-BOOTSTRAP phase=AFTER_CREATE_RENDERER candidatePresent={} "
+              "candidate={}",
+              renderer != nullptr, static_cast<void*>(renderer));
 
     lock.lock();
 
@@ -4272,6 +4350,11 @@ bool CRenderManager::PreInit()
     // candidate.
     if (m_terminalShutdownPending)
     {
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_RESULT result=FAILED "
+                "reason=TERMINAL_SHUTDOWN_PENDING_AFTER_RENDERER_CREATE "
+                "candidatePresent={} prepareEntered={} createRendererAttempted=1",
+                renderer != nullptr, prepareVideoRendererEntered);
       lock.unlock();
       delete renderer;
       return false;
@@ -4309,7 +4392,14 @@ bool CRenderManager::PreInit()
     }
 
     if (!m_pRenderer)
+    {
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_RESULT result=FAILED "
+                "reason=NO_PUBLISHED_RENDERER renderState={} candidateOrPublishedRenderer=0 "
+                "prepareEntered={} createRendererAttempted=1",
+                static_cast<int>(m_renderState), prepareVideoRendererEntered);
       return false;
+    }
   }
 
   // Decoder pixel-format negotiation happens before video Configure(). Publish
@@ -4334,6 +4424,12 @@ bool CRenderManager::PreInit()
   }
 
   m_initEvent.Set();
+  CLog::Log(LOGINFO,
+            "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_RESULT result=SUCCESS "
+            "reason=RENDERER_READY renderState={} rendererPresent=1 prepareEntered={} "
+            "createRendererAttempted={}",
+            static_cast<int>(m_renderState), prepareVideoRendererEntered,
+            createRendererAttempted);
   return true;
 }
 
@@ -5110,6 +5206,59 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
   }
 
   return true;
+}
+
+void CRenderManager::PublishSourceLifetimeAuthorityLocked(
+    CBaseRenderer* renderer,
+    const VideoSourceLifetimeIdentity& lifetime,
+    std::string_view event,
+    std::string_view reason)
+{
+  const auto previous = m_sourceLifetimeAuthority;
+  if (previous == lifetime)
+    return;
+
+  m_sourceLifetimeAuthority = lifetime;
+  ++m_sourceLifetimeAuthorityGeneration;
+  if (m_sourceLifetimeAuthorityGeneration == 0)
+    ++m_sourceLifetimeAuthorityGeneration;
+
+  if (renderer)
+    renderer->SetCurrentSourceLifetimeAuthority(lifetime);
+
+  CLog::Log(LOGWARNING,
+            "VIDEO-LIFETIME-AUTHORITY event={} reason={} oldEpoch={} oldTimeline={} "
+            "newEpoch={} newTimeline={} generation={} propagated={}",
+            event, reason, previous.epoch, previous.timelineGeneration, lifetime.epoch,
+            lifetime.timelineGeneration, m_sourceLifetimeAuthorityGeneration,
+            renderer != nullptr);
+}
+
+void CRenderManager::UpdateSourceLifetimeTimeline(uint64_t timelineGeneration,
+                                                  std::string_view reason)
+{
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+  CBaseRenderer* renderer{nullptr};
+  {
+    std::unique_lock stateLock(m_statelock);
+    renderer = m_pRenderer;
+  }
+
+  PublishSourceLifetimeAuthorityLocked(
+      renderer, {m_sourceLifetimeAuthority.epoch, timelineGeneration}, "INVALIDATE", reason);
+}
+
+void CRenderManager::UpdateSourceLifetimeEpoch(uint32_t epoch, std::string_view reason)
+{
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+  CBaseRenderer* renderer{nullptr};
+  {
+    std::unique_lock stateLock(m_statelock);
+    renderer = m_pRenderer;
+  }
+
+  PublishSourceLifetimeAuthorityLocked(
+      renderer, {epoch, m_dvdClock.GetTimelineGeneration()}, "REFRESH", reason);
 }
 
 bool CRenderManager::PrepareRendererFlushForAsyncExecution(const RenderFlushRequest& request)
@@ -7030,19 +7179,19 @@ RESOLUTION CRenderManager::GetResolution()
 
 void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 {
-  CLog::LogF(LOGDEBUG,
+  CLog::LogF(LOGINFO,
              "VULKAN-FRAME-DISPATCH RM_RENDER_ENTER gui={} show={} rendererPresent={} "
              "rendererConfigured=deferred",
              gui, m_showVideo.load(), m_pRenderer != nullptr);
   if (!ValidateRendererLifecycleThread())
   {
-    CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=LIFECYCLE_THREAD");
+    CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=LIFECYCLE_THREAD");
     CLog::LogF(LOGERROR, "renderer use rejected from a non-owner thread");
     return;
   }
 
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
-  CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_SNAPSHOT current={}",
+  CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_SNAPSHOT current={}",
              snapshot.current.handle.ToString());
 
   if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
@@ -7079,10 +7228,10 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     std::unique_lock lock(m_statelock);
     if (m_renderState != STATE_CONFIGURED)
     {
-      CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=NOT_CONFIGURED");
+      CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=NOT_CONFIGURED");
       return;
     }
-    CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_CONFIGURED");
+    CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_CONFIGURED");
   }
 
   if (!gui)
@@ -7090,7 +7239,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     const bool isGuiLayer = m_pRenderer->IsGuiLayer();
     if (isGuiLayer)
     {
-      CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=GUI_LAYER_NON_GUI_CALL");
+      CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=GUI_LAYER_NON_GUI_CALL");
       return;
     }
   }
@@ -7194,7 +7343,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     std::unique_lock lock(m_presentlock);
 
     ++m_renderCount;
-    CLog::LogF(LOGDEBUG, "VULKAN-FRAME-DISPATCH RM_RENDER_DISPATCH handle={}",
+    CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_DISPATCH handle={}",
                snapshot.current.handle.ToString());
 
     if (m_current == snapshot.current.handle)
@@ -8699,6 +8848,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             submittingFrame.identity,
             submittingFrame.handle,
             submittingFrame.sourceColorState,
+            submittingFrame.colorPolicy.processing,
             submittingFrame.colorPolicy.desiredOutput,
             submittingFrame.colorPolicy.disposition,
             submittingFrame.colorPolicy.execution,
@@ -8713,7 +8863,9 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
              submittingFrame.sourceColorState.layout.cropTop,
              submittingFrame.sourceColorState.layout.cropRight,
              submittingFrame.sourceColorState.layout.cropBottom},
-            publishedSnapshots->display.peakLuminanceNits}, contributors));
+            publishedSnapshots->display.peakLuminanceNits,
+            submittingFrame.colorPolicy.outputEnvironment},
+        contributors));
   }
 
   m_backendHandles[index] = handle;
@@ -8810,7 +8962,21 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         else
         {
           submitVideoPictureCalled = true;
+          PublishSourceLifetimeAuthorityLocked(
+              renderer,
+              {submittingFrame.identity.epoch, m_dvdClock.GetTimelineGeneration()},
+              "FRAME_SUBMIT",
+              "DECODED_PICTURE");
           submission = renderer->SubmitVideoPicture(picture, handle, *qualifiedExecution);
+          // Submission can overlap a seek. Refresh from the clock after the
+          // backend call as well, so a timeline invalidation that occurred
+          // while work was being accepted revokes later completion publication
+          // even before presentation selection catches up.
+          PublishSourceLifetimeAuthorityLocked(
+              renderer,
+              {submittingFrame.identity.epoch, m_dvdClock.GetTimelineGeneration()},
+              "FRAME_SUBMIT",
+              "POST_SUBMIT_REFRESH");
         }
       }
       else
@@ -9451,7 +9617,12 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
                         });
   }
 
-  while (!FindFreeSlotIndex().has_value())
+  const auto backendCapacityBlocked = [this]
+  {
+    return m_pRenderer &&
+           m_pRenderer->GetSubmissionCapacity() == RendererSubmissionCapacity::BLOCKED;
+  };
+  while (!FindFreeSlotIndex().has_value() || backendCapacityBlocked())
   {
     if (!m_acceptingPresentations)
       return {BufferWaitResult::ADMISSION_CLOSED, {}, GetResourceSnapshotLocked()};
@@ -9463,8 +9634,10 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
 
     if (endtime.IsTimePast())
     {
-      CLog::LogF(LOGWARNING, "timed out after {} ms waiting for a render buffer: {}",
-                 timeout.count(), GetRenderBufferState());
+      CLog::LogF(LOGWARNING,
+                 "timed out after {} ms waiting for a render buffer/backend capacity: {} "
+                 "backendBlocked={}",
+                 timeout.count(), GetRenderBufferState(), backendCapacityBlocked());
       // The timeout is diagnostic only: unresolved backend-retained lifetimes
       // remain RETIRING. Correlate the exact oldest records so the independent
       // Phase-9 observer and a user-visible producer stall have the same
@@ -9489,7 +9662,8 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
     m_presentevent.wait(lock, endtime.GetTimeLeft(),
                         [&]()
                         {
-                          return !m_acceptingPresentations || FindFreeSlotIndex().has_value() ||
+                          return !m_acceptingPresentations ||
+                                 (FindFreeSlotIndex().has_value() && !backendCapacityBlocked()) ||
                                  bStop || (interrupt && interrupt());
                         });
   }
