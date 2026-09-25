@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "VulkanLibplaceboCompletionProvider.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -195,7 +196,7 @@ RendererCompletionPollBatch VulkanLibplaceboCompletionProvider::Poll(
       if (record.pollCount == 1 || record.pollCount % 120 == 0)
       {
         const auto& work = record.reservation.key.renderWork;
-        CLog::LogF(LOGINFO,
+        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                    "VULKAN-VIDEO-COMPLETION TOKEN_POLL disposition=PENDING polls={} "
                    "sourceWorkSlot={}:{} sourceWorkGeneration={} resourceAuxiliaryId={} "
                    "resourceAuxiliaryGeneration={} primaryHandle={}:{} reservationGeneration={} "
@@ -219,7 +220,7 @@ RendererCompletionPollBatch VulkanLibplaceboCompletionProvider::Poll(
     else if (status == PollStatus::COMPLETE)
     {
       const auto& work = record.reservation.key.renderWork;
-      CLog::LogF(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                  "VULKAN-VIDEO-COMPLETION TOKEN_POLL disposition=COMPLETE polls={} "
                  "sourceWorkSlot={}:{} sourceWorkGeneration={} reservationGeneration={} "
                  "executionGeneration={} queue={}:{} semaphore={} tokenValue={} "
@@ -238,7 +239,7 @@ RendererCompletionPollBatch VulkanLibplaceboCompletionProvider::Poll(
     else
     {
       const auto& work = record.reservation.key.renderWork;
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "VULKAN-VIDEO-COMPLETION TOKEN_POLL disposition={} polls={} "
                  "sourceWorkSlot={}:{} sourceWorkGeneration={} reservationGeneration={} "
                  "executionGeneration={} queue={}:{} semaphore={} tokenValue={} "

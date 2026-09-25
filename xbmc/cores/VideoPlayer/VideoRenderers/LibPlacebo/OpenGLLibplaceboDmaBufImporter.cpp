@@ -4,6 +4,7 @@
  */
 
 #include "OpenGLLibplaceboDmaBufImporter.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/log.h"
 #include "system_gl.h"
@@ -43,7 +44,7 @@ LibplaceboOperationStatus ValidateTopology(
           descriptor,
           decodedImage))
   {
-    CLog::Log(
+    KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGWARNING,
         "STANDALONE-LIBPLACEBO GL DMA-BUF rejected "
         "neutral/physical topology "

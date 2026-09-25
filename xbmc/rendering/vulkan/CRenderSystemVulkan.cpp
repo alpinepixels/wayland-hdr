@@ -1,4 +1,5 @@
 #include "CRenderSystemVulkan.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "VulkanGuiFrameBridge.h"
 
@@ -237,7 +238,7 @@ bool CRenderSystemVulkan::BeginRender()
     m_bundle->ProgressNativeFrameWork();
   const bool baseReady = m_bRenderCreated && m_bundle && !m_state.frameOpen;
   const bool bundleFrame = baseReady && m_bundle->BeginFrame();
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-FRAME-DISPATCH VULKAN_BEGIN_RENDER created={} bundle={} frameOpen={} "
              "bundleBegin={}",
              m_bRenderCreated, m_bundle != nullptr, m_state.frameOpen, bundleFrame);
@@ -248,7 +249,7 @@ bool CRenderSystemVulkan::BeginRender()
     const auto guiStatus = m_guiBridge->BeginFrame();
     if (m_guiBridge->ConsumeFullReconstructionRequest())
       m_guiReconstructionRequested.store(true, std::memory_order_release);
-    CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH VULKAN_GUI_BEGIN status={}",
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH VULKAN_GUI_BEGIN status={}",
                static_cast<int>(guiStatus));
     if (guiStatus != VulkanGuiFrameStatus::SUCCESS)
     {

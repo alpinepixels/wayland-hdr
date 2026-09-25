@@ -7,6 +7,7 @@
  */
 
 #include "Application.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "Autorun.h"
 #include "CompileInfo.h"
@@ -912,7 +913,7 @@ void CApplication::Render()
   }
 
   auto* renderSystem = CServiceBroker::GetRenderSystem();
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-FRAME-DISPATCH APP_RENDER_ENTER activeWindow={} renderGUI={} "
              "playingVideo={} renderingVideo={} videoLayer={} skipGui={}",
              CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
@@ -922,7 +923,7 @@ void CApplication::Render()
              appPlayer->IsPlayingVideo(), appPlayer->IsRenderingVideo(),
              appPlayer->IsRenderingVideoLayer(), m_skipGuiRender);
   const bool beginRender = renderSystem->BeginRender();
-  CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}", beginRender);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}", beginRender);
   if (!beginRender)
     return;
 
@@ -944,7 +945,7 @@ void CApplication::Render()
   // GUIWindowManager::Render computes/uses its dirty-region list.
   if (guiEnabled && renderSystem->ConsumeGuiReconstructionRequest())
     CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-FRAME-DISPATCH APP_RENDER_GUI_DECISION enabled={} force={} willRender={} "
              "disposition={}",
              guiEnabled, forceGuiReconstruction, guiWillRender,
@@ -990,7 +991,7 @@ void CApplication::Render()
     CServiceBroker::GetWinSystem()->EndGuiComposite();
 }
   // render video layer
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-FRAME-DISPATCH APP_RENDER_VIDEO_DISPATCH activeWindow={} "
              "renderingVideo={} videoLayer={} guiExecuted={}",
              CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
@@ -1027,7 +1028,7 @@ void CApplication::Render()
   }
 
   const bool endRender = renderSystem->EndRender();
-  CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
              endRender, hasRendered);
   if (renderSystem->ConsumeGuiReconstructionRequest())
     CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
@@ -1771,7 +1772,7 @@ int CApplication::Run()
     // A window-system quiescence failure leaves it as the last owner able to
     // reconcile accepted physical work. Returning to ordinary process
     // teardown would destroy that owner despite its fail-closed result.
-    CLog::Log(LOGFATAL, "APPLICATION-QUIESCENCE refusing destructive teardown after cleanup failure");
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGFATAL, "APPLICATION-QUIESCENCE refusing destructive teardown after cleanup failure");
     std::terminate();
   }
 
@@ -1830,14 +1831,14 @@ bool CApplication::Cleanup()
       // before that execution authority disappears.
       if (!winSystem->PrepareWindowSystemDestruction())
       {
-        CLog::Log(LOGERROR,
+        KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
                   "APPLICATION-QUIESCENCE window-system preparation left unresolved physical work");
         return false;
       }
 
       if (!winSystem->DestroyWindow())
       {
-        CLog::Log(LOGERROR,
+        KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
                   "APPLICATION-QUIESCENCE window destruction left unresolved physical work");
         return false;
       }
@@ -1885,7 +1886,7 @@ bool CApplication::Cleanup()
     {
       if (!winSystem->DestroyWindowSystem())
       {
-        CLog::Log(LOGERROR,
+        KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
                   "APPLICATION-QUIESCENCE window-system destruction left unresolved physical work");
         return false;
       }

@@ -6,6 +6,7 @@
  */
 
 #include "FFmpegSecondaryContributorDecoder.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "FFmpegVideoPacketProvenance.h"
 #include "utils/log.h"
@@ -84,7 +85,7 @@ void LogSecondaryPacketNals(const AVPacket& packet,
     }
     cursor += payloadSize;
   }
-  CLog::Log(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
             "STAGE5-P7 secondary-au identity={}:{} size={} firstVclType={} firstVclLayer={}",
             identity.packetSequence, identity.timelineGeneration, packet.size, firstVclType,
             firstVclLayer);
@@ -150,7 +151,7 @@ void FFmpegSecondaryContributorDecoder::RecordLayeredRecoveryFact(
 #endif
 
   m_layeredRecoveryFacts.insert_or_assign(fact.identity, fact);
-  CLog::Log(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
             "STAGE5-FEL layered recovery identity={}:{} decoderEpoch={} elVclNalType={} "
             "qualification={}",
             fact.identity.packetSequence, fact.identity.timelineGeneration, fact.decoderEpoch,
@@ -188,7 +189,7 @@ void FFmpegSecondaryContributorDecoder::AdvanceLayeredRecoveryState(
   m_layeredRecoveryState = ::AdvanceLayeredRecoveryState(m_layeredRecoveryState, *fact);
   if (previous != m_layeredRecoveryState)
   {
-    CLog::Log(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
               "STAGE5-FEL layered recovery transition identity={}:{} decoderEpoch={} "
               "elVclNalType={} qualification={} oldState={} newState={}",
               identity.packetSequence, identity.timelineGeneration, decoderEpoch,
@@ -271,7 +272,7 @@ void FFmpegSecondaryContributorDecoder::LogDecoderCapacity(
   const int threadCount = std::max(m_decoder->thread_count, 0);
   const int derivedInputLeadBound = hasBFrames + delay;
   const int codecCapabilities = m_decoder->codec ? m_decoder->codec->capabilities : 0;
-  CLog::Log(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
             "STAGE5-FEL secondary decoder capacity reason={} codec={} refs={} hasBFrames={} "
             "delay={} threadCount={} activeThreadType={} codecCapabilities={} "
             "derivedInputLeadBound={}",

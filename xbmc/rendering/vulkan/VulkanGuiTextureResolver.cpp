@@ -1,4 +1,5 @@
 #include "VulkanGuiTextureResolver.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/log.h"
 
@@ -38,7 +39,7 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::Resolve(
     return std::move(result);
   };
   const auto invalidSource = [&](const char* reason) {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-GUI-DRAW phase=RESOLVER_REJECT sourceIdentity={} extent={}x{} "
               "pixelBytes={} result=INVALID_SOURCE reason={}",
               source.Identity(), source.Extent().width, source.Extent().height,

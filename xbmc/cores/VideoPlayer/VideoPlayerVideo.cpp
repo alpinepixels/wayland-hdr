@@ -7,26 +7,27 @@
  */
 
 #include "VideoPlayerVideo.h"
-#include "VideoOutputWaitPolicy.h"
-#include "VideoRenderers/RendererFallbackPolicy.h"
 
 #include "DVDCodecs/DVDCodecUtils.h"
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "DVDCodecs/Overlay/DVDOverlay.h"
 #include "ServiceBroker.h"
+#include "VideoOutputWaitPolicy.h"
+#include "VideoRenderers/RendererFallbackPolicy.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/MathUtils.h"
+#include "utils/VulkanDiagnosticControl.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
+#include <chrono>
 #include <iomanip>
 #include <iterator>
-#include <chrono>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -38,12 +39,15 @@ class CDVDMsgVideoCodecChange : public CDVDMsg
 {
 public:
   CDVDMsgVideoCodecChange(const CDVDStreamInfo& hints, std::unique_ptr<CDVDVideoCodec> codec)
-    : CDVDMsg(GENERAL_STREAMCHANGE), m_codec(std::move(codec)), m_hints(hints)
-  {}
+    : CDVDMsg(GENERAL_STREAMCHANGE),
+      m_codec(std::move(codec)),
+      m_hints(hints)
+  {
+  }
   ~CDVDMsgVideoCodecChange() override = default;
 
   std::unique_ptr<CDVDVideoCodec> m_codec;
-  CDVDStreamInfo  m_hints;
+  CDVDStreamInfo m_hints;
 };
 
 CVideoPlayerVideo::CVideoPlayerVideo(CDVDClock* pClock,
@@ -97,12 +101,12 @@ CVideoPlayerVideo::~CVideoPlayerVideo()
 double CVideoPlayerVideo::GetOutputDelay()
 {
   double time = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET);
-  if( m_fFrameRate )
+  if (m_fFrameRate)
     time = (time * DVD_TIME_BASE) / m_fFrameRate;
   else
     time = 0.0;
 
-  if( m_speed != 0 )
+  if (m_speed != 0)
     time = time * DVD_PLAYSPEED_NORMAL / abs(m_speed);
 
   return time;
@@ -203,7 +207,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
   m_iDroppedRequest = 0;
   m_iLateFrames = 0;
 
-  if( m_fFrameRate > 120 || m_fFrameRate < 5 )
+  if (m_fFrameRate > 120 || m_fFrameRate < 5)
   {
     CLog::Log(LOGERROR,
               "CVideoPlayerVideo::OpenStream - Invalid framerate {}, using forced 25fps and just "
@@ -245,9 +249,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
   m_hints = hint;
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
   m_rewindStalled = false;
-  CLog::Log(LOGWARNING,
-            "RECOVERYSTATE owner-event=OpenStream epoch={}",
-            m_pictureEpoch);
+  CLog::Log(LOGWARNING, "RECOVERYSTATE owner-event=OpenStream epoch={}", m_pictureEpoch);
   m_recovery.Reset();
   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
   m_renderManager.ShowVideo(false);
@@ -391,8 +393,7 @@ void CVideoPlayerVideo::Process()
     }
     else if (ret == MSGQ_TIMEOUT)
     {
-      if (m_outputSate == OUTPUT_AGAIN &&
-          m_picture.videoBuffer)
+      if (m_outputSate == OUTPUT_AGAIN && m_picture.videoBuffer)
       {
         m_outputSate = OutputPicture(&m_picture);
         if (m_outputSate == OUTPUT_AGAIN)
@@ -402,12 +403,9 @@ void CVideoPlayerVideo::Process()
         }
       }
       // don't ask for a new frame if we can't deliver it to renderer
-      else if (ShouldPollDecoderOutput(
-                   m_speed,
-                   m_paused,
-                   m_processInfo.IsFrameAdvance(),
-                   m_syncState == IDVDStreamPlayer::SYNC_INSYNC,
-                   m_forceNextPicture))
+      else if (ShouldPollDecoderOutput(m_speed, m_paused, m_processInfo.IsFrameAdvance(),
+                                       m_syncState == IDVDStreamPlayer::SYNC_INSYNC,
+                                       m_forceNextPicture))
       {
         if (ProcessDecoderOutput(frametime, pts))
         {
@@ -478,13 +476,12 @@ void CVideoPlayerVideo::Process()
     {
       if (m_pVideoCodec)
       {
-        m_pVideoCodec->SetPictureEpoch(
-            m_pictureEpoch, KODI::VIDEO::VideoLifecycleTransitionReason::DECODER_RESET);
+        m_pVideoCodec->SetPictureEpoch(m_pictureEpoch,
+                                       KODI::VIDEO::VideoLifecycleTransitionReason::DECODER_RESET);
         m_pVideoCodec->Reset();
       }
 
-      StartNewDecoderGeneration(DecoderGenerationReason::RESET,
-                                LastFramePolicy::INVALIDATE);
+      StartNewDecoderGeneration(DecoderGenerationReason::RESET, LastFramePolicy::INVALIDATE);
 
       if (m_picture.videoBuffer)
       {
@@ -492,9 +489,7 @@ void CVideoPlayerVideo::Process()
         m_picture.videoBuffer = nullptr;
       }
 
-      CLog::Log(LOGWARNING,
-                "RECOVERYSTATE owner-event=GENERAL_RESET epoch={}",
-                m_pictureEpoch);
+      CLog::Log(LOGWARNING, "RECOVERYSTATE owner-event=GENERAL_RESET epoch={}", m_pictureEpoch);
       m_recovery.Reset();
       m_droppingStats.Reset();
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
@@ -502,7 +497,8 @@ void CVideoPlayerVideo::Process()
       m_rewindStalled = false;
     }
 
-    else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH)) // private message sent by (CVideoPlayerVideo::Flush())
+    else if (pMsg->IsType(
+                 CDVDMsg::GENERAL_FLUSH)) // private message sent by (CVideoPlayerVideo::Flush())
     {
       const SVideoFlushMsg flush =
           std::static_pointer_cast<CDVDMsgType<SVideoFlushMsg>>(pMsg)->m_value;
@@ -512,7 +508,7 @@ void CVideoPlayerVideo::Process()
       if (m_pVideoCodec)
       {
         m_pVideoCodec->SetPictureEpoch(m_pictureEpoch,
-                                        KODI::VIDEO::VideoLifecycleTransitionReason::FLUSH);
+                                       KODI::VIDEO::VideoLifecycleTransitionReason::FLUSH);
         m_pVideoCodec->Reset();
       }
 
@@ -523,19 +519,17 @@ void CVideoPlayerVideo::Process()
       }
 
       m_outputSate = OUTPUT_NORMAL;
-      StartNewDecoderGeneration(
-          DecoderGenerationReason::FLUSH,
-          flush.policy == VideoFlushPolicy::PRESERVE
-              ? LastFramePolicy::PRESERVE
-              : LastFramePolicy::INVALIDATE);
+      StartNewDecoderGeneration(DecoderGenerationReason::FLUSH,
+                                flush.policy == VideoFlushPolicy::PRESERVE
+                                    ? LastFramePolicy::PRESERVE
+                                    : LastFramePolicy::INVALIDATE);
 
       CLog::Log(LOGWARNING,
                 "RECOVERYSTATE owner-event=GENERAL_FLUSH epoch={} policy={} "
                 "packets={} hasBoundary={}",
                 m_pictureEpoch,
                 flush.policy == VideoFlushPolicy::PRESERVE ? "preserve" : "invalidate",
-                m_recovery.PacketCount(),
-                m_recovery.HasRecoveryBoundary());
+                m_recovery.PacketCount(), m_recovery.HasRecoveryBoundary());
 
       if (flush.policy == VideoFlushPolicy::INVALIDATE)
       {
@@ -584,9 +578,7 @@ void CVideoPlayerVideo::Process()
           break;
       }
 
-      OpenStream(msg->m_hints,
-                 std::move(msg->m_codec),
-                 DecoderGenerationReason::STREAM_CHANGE);
+      OpenStream(msg->m_hints, std::move(msg->m_codec), DecoderGenerationReason::STREAM_CHANGE);
       msg->m_codec = NULL;
 
       if (m_picture.videoBuffer)
@@ -630,7 +622,7 @@ void CVideoPlayerVideo::Process()
                 pPacket->m_recoveryBoundary, pPacket->m_recoveryReplay, bPacketDrop);
 
       if (m_recovery.IsWaitingForBoundary())
-    {
+      {
         if (!pPacket->m_recoveryBoundary)
         {
           m_recovery.DiscardDependentPacket();
@@ -639,9 +631,7 @@ void CVideoPlayerVideo::Process()
 
         CLog::Log(LOGWARNING,
                   "VIDEORECOVERY boundary acquired epoch={} discardedPackets={} pts={:.3f}",
-                  m_pictureEpoch,
-                  m_recovery.DiscardedPacketCount(),
-                  pPacket->pts);
+                  m_pictureEpoch, m_recovery.DiscardedPacketCount(), pPacket->pts);
 
         m_recovery.BeginConvergence();
       }
@@ -668,7 +658,7 @@ void CVideoPlayerVideo::Process()
         m_iDroppedFrames++;
         m_ptsTracker.Flush();
       }
-      if (m_messageQueue.GetDataSize() == 0 ||  m_speed < 0)
+      if (m_messageQueue.GetDataSize() == 0 || m_speed < 0)
       {
         bRequestDrop = false;
         m_iDroppedRequest = 0;
@@ -689,18 +679,15 @@ void CVideoPlayerVideo::Process()
       m_pVideoCodec->SetCodecControl(codecControl);
       m_pVideoCodec->SetPictureEpoch(m_pictureEpoch, m_contributorLifecycleReason);
       m_pVideoCodec->SetSourceContributorTimeline(pPacket->m_timelineGeneration,
-                                                   m_contributorLifecycleReason);
+                                                  m_contributorLifecycleReason);
 
       if (pPacket->m_recoveryReplay)
       {
         CLog::Log(LOGWARNING,
                   "RECOVERYINPUT attempt epoch={} sequence={} pts={:.3f} boundary={} "
                   "recoveryPoint={}",
-                  m_pictureEpoch,
-                  pPacket->m_recoveryReplaySequence,
-                  pPacket->pts,
-                  pPacket->m_recoveryBoundary,
-                  pPacket->recoveryPoint);
+                  m_pictureEpoch, pPacket->m_recoveryReplaySequence, pPacket->pts,
+                  pPacket->m_recoveryBoundary, pPacket->recoveryPoint);
       }
 
       const bool packetInputAccepted = m_pVideoCodec->AddData(*pPacket);
@@ -709,16 +696,13 @@ void CVideoPlayerVideo::Process()
       {
         if (pPacket->m_recoveryReplay)
         {
-          CLog::Log(LOGWARNING,
-                    "RECOVERYINPUT accepted epoch={} sequence={} pts={:.3f}",
-                    m_pictureEpoch,
-                    pPacket->m_recoveryReplaySequence,
-                    pPacket->pts);
+          CLog::Log(LOGWARNING, "RECOVERYINPUT accepted epoch={} sequence={} pts={:.3f}",
+                    m_pictureEpoch, pPacket->m_recoveryReplaySequence, pPacket->pts);
         }
 
         // Retain decoder input from the latest known random-access boundary.
-        m_recovery.RetainPacket(
-            pMsg, pPacket->m_recoveryBoundary, m_pVideoCodec->GetConvergeCount(), frametime);
+        m_recovery.RetainPacket(pMsg, pPacket->m_recoveryBoundary,
+                                m_pVideoCodec->GetConvergeCount(), frametime);
 
         m_videoStats.AddSampleBytes(pPacket->iSize);
         UpdatePlayerInfo();
@@ -732,11 +716,8 @@ void CVideoPlayerVideo::Process()
       {
         if (pPacket->m_recoveryReplay)
         {
-          CLog::Log(LOGWARNING,
-                    "RECOVERYINPUT deferred epoch={} sequence={} pts={:.3f}",
-                    m_pictureEpoch,
-                    pPacket->m_recoveryReplaySequence,
-                    pPacket->pts);
+          CLog::Log(LOGWARNING, "RECOVERYINPUT deferred epoch={} sequence={} pts={:.3f}",
+                    m_pictureEpoch, pPacket->m_recoveryReplaySequence, pPacket->pts);
         }
 
         SendMessageBack(pMsg);
@@ -753,12 +734,10 @@ void CVideoPlayerVideo::UpdatePlayerInfo()
   m_processInfo.SetVideoQueueDataLevel(std::min(99, m_messageQueue.GetLevel(true)));
 }
 
-bool CVideoPlayerVideo::StartNewDecoderGeneration(
-    DecoderGenerationReason reason,
-    LastFramePolicy lastFramePolicy)
+bool CVideoPlayerVideo::StartNewDecoderGeneration(DecoderGenerationReason reason,
+                                                  LastFramePolicy lastFramePolicy)
 {
-  if (lastFramePolicy == LastFramePolicy::INVALIDATE &&
-      reason == DecoderGenerationReason::FLUSH &&
+  if (lastFramePolicy == LastFramePolicy::INVALIDATE && reason == DecoderGenerationReason::FLUSH &&
       !m_renderManager.PrepareRendererFlushForAsyncExecution(
           {RenderFlushReason::TIMELINE_INVALIDATION}))
   {
@@ -814,13 +793,14 @@ bool CVideoPlayerVideo::StartNewDecoderGeneration(
       break;
   }
 
-  CLog::Log(LOGWARNING,
-            "DECODERGEN transition oldTimeline={} newTimeline={} oldEpoch={} newEpoch={} reason={} "
-            "lastFramePolicy={}",
-            m_pClock ? m_pClock->GetTimelineGeneration() : 0,
-            m_pClock ? m_pClock->GetTimelineGeneration() : 0, previousEpoch, m_pictureEpoch,
-            KODI::VIDEO::VideoLifecycleTransitionReasonName(m_contributorLifecycleReason),
-            lastFramePolicy == LastFramePolicy::INVALIDATE ? "invalidate" : "preserve");
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGWARNING,
+      "DECODERGEN transition oldTimeline={} newTimeline={} oldEpoch={} newEpoch={} reason={} "
+      "lastFramePolicy={}",
+      m_pClock ? m_pClock->GetTimelineGeneration() : 0,
+      m_pClock ? m_pClock->GetTimelineGeneration() : 0, previousEpoch, m_pictureEpoch,
+      KODI::VIDEO::VideoLifecycleTransitionReasonName(m_contributorLifecycleReason),
+      lastFramePolicy == LastFramePolicy::INVALIDATE ? "invalidate" : "preserve");
   return true;
 }
 
@@ -829,19 +809,16 @@ void CVideoPlayerVideo::RequestPresentationRecovery()
   m_forceNextPicture = true;
 }
 
-CVideoPlayerVideo::RendererFallbackExecutionResult
-CVideoPlayerVideo::ConsumeRendererFallbackObservation()
+CVideoPlayerVideo::RendererFallbackExecutionResult CVideoPlayerVideo::
+    ConsumeRendererFallbackObservation()
 {
   if (!m_pClock || !m_pVideoCodec)
     return RendererFallbackExecutionResult::NONE;
 
-  const uint64_t currentTimelineGeneration =
-      m_pClock->GetTimelineGeneration();
+  const uint64_t currentTimelineGeneration = m_pClock->GetTimelineGeneration();
 
-  const auto observation =
-      m_renderManager.GetFrameRealizationFailureObservation(
-          currentTimelineGeneration,
-          m_lastRendererFallbackObservationSerial);
+  const auto observation = m_renderManager.GetFrameRealizationFailureObservation(
+      currentTimelineGeneration, m_lastRendererFallbackObservationSerial);
 
   if (!observation)
     return RendererFallbackExecutionResult::NONE;
@@ -850,32 +827,22 @@ CVideoPlayerVideo::ConsumeRendererFallbackObservation()
   // Re-entry cannot consume this same realization-failure event again.
   m_lastRendererFallbackObservationSerial = observation->serial;
 
-  const RendererFallbackPolicyInput input{
-      observation->routeFailure,
-      observation->routeKind,
-      observation->resourceRole,
-      observation->sourceLayoutKind,
-      observation->resourceRequirement};
+  const RendererFallbackPolicyInput input{observation->routeFailure, observation->routeKind,
+                                          observation->resourceRole, observation->sourceLayoutKind,
+                                          observation->resourceRequirement};
 
-  const RendererFallbackPolicyAction action =
-      ClassifyRendererFallbackPolicy(input);
+  const RendererFallbackPolicyAction action = ClassifyRendererFallbackPolicy(input);
 
-  CLog::Log(
-      LOGWARNING,
-      "RENDERER-FALLBACK observed serial={} timeline={} "
-      "identity={}:{}:{} routeFailure={} routeKind={} "
-      "resourceRole={} sourceLayout={} requirement={} action={}",
-      observation->serial,
-      currentTimelineGeneration,
-      observation->identity.epoch,
-      observation->identity.sequence,
-      observation->identity.timelineGeneration,
-      static_cast<int>(observation->routeFailure),
-      static_cast<int>(observation->routeKind),
-      static_cast<int>(observation->resourceRole),
-      static_cast<int>(observation->sourceLayoutKind),
-      static_cast<int>(observation->resourceRequirement),
-      static_cast<int>(action));
+  CLog::Log(LOGWARNING,
+            "RENDERER-FALLBACK observed serial={} timeline={} "
+            "identity={}:{}:{} routeFailure={} routeKind={} "
+            "resourceRole={} sourceLayout={} requirement={} action={}",
+            observation->serial, currentTimelineGeneration, observation->identity.epoch,
+            observation->identity.sequence, observation->identity.timelineGeneration,
+            static_cast<int>(observation->routeFailure), static_cast<int>(observation->routeKind),
+            static_cast<int>(observation->resourceRole),
+            static_cast<int>(observation->sourceLayoutKind),
+            static_cast<int>(observation->resourceRequirement), static_cast<int>(action));
 
   // B3-D wires only the first execution path proven by the audit:
   //
@@ -885,55 +852,42 @@ CVideoPlayerVideo::ConsumeRendererFallbackObservation()
   //
   // Other B3-C actions remain observable but deliberately unwired until
   // their ownership-safe execution mechanisms are separately proven.
-  if (action !=
-      RendererFallbackPolicyAction::REQUEST_LOWER_DECODE_RESOURCE)
+  if (action != RendererFallbackPolicyAction::REQUEST_LOWER_DECODE_RESOURCE)
   {
-    CLog::Log(
-        LOGDEBUG,
-        "RENDERER-FALLBACK execution deferred serial={} action={}",
-        observation->serial,
-        static_cast<int>(action));
+    CLog::Log(LOGDEBUG, "RENDERER-FALLBACK execution deferred serial={} action={}",
+              observation->serial, static_cast<int>(action));
 
     return RendererFallbackExecutionResult::NONE;
   }
 
   if (!m_pVideoCodec->RequestLowerResourceDecodeRoute())
   {
-    CLog::Log(
-        LOGERROR,
-        "RENDERER-FALLBACK lower-resource request rejected "
-        "serial={} timeline={} identity={}:{}:{}; "
-        "containing playback rather than reusing failed route",
-        observation->serial,
-        currentTimelineGeneration,
-        observation->identity.epoch,
-        observation->identity.sequence,
-        observation->identity.timelineGeneration);
+    CLog::Log(LOGERROR,
+              "RENDERER-FALLBACK lower-resource request rejected "
+              "serial={} timeline={} identity={}:{}:{}; "
+              "containing playback rather than reusing failed route",
+              observation->serial, currentTimelineGeneration, observation->identity.epoch,
+              observation->identity.sequence, observation->identity.timelineGeneration);
 
     // Existing VideoPlayer fail-closed authority. Do not keep decoding
     // through the route that the classifier already rejected.
-    m_messageParent.Put(
-        std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_ABORT));
+    m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_ABORT));
     StopThread();
 
     return RendererFallbackExecutionResult::CONTAINED;
   }
 
-  CLog::Log(
-      LOGWARNING,
-      "RENDERER-FALLBACK lower-resource request accepted "
-      "serial={} timeline={} identity={}:{}:{} "
-      "action=decoder-reopen",
-      observation->serial,
-      currentTimelineGeneration,
-      observation->identity.epoch,
-      observation->identity.sequence,
-      observation->identity.timelineGeneration);
+  CLog::Log(LOGWARNING,
+            "RENDERER-FALLBACK lower-resource request accepted "
+            "serial={} timeline={} identity={}:{}:{} "
+            "action=decoder-reopen",
+            observation->serial, currentTimelineGeneration, observation->identity.epoch,
+            observation->identity.sequence, observation->identity.timelineGeneration);
 
   return RendererFallbackExecutionResult::DECODER_REOPEN;
 }
 
-bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
 {
   // A realization failure belongs to a previously submitted presentation.
   // Consume its exact policy evidence on the VideoPlayer video thread before
@@ -941,16 +895,14 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   const RendererFallbackExecutionResult rendererFallbackResult =
       ConsumeRendererFallbackObservation();
 
-  if (rendererFallbackResult ==
-      RendererFallbackExecutionResult::CONTAINED)
+  if (rendererFallbackResult == RendererFallbackExecutionResult::CONTAINED)
   {
     m_decodePicture.Reset();
     return false;
   }
 
   const bool rendererFallbackRequestsDecoderReopen =
-      rendererFallbackResult ==
-      RendererFallbackExecutionResult::DECODER_REOPEN;
+      rendererFallbackResult == RendererFallbackExecutionResult::DECODER_REOPEN;
 
   // Decode into a fresh production object. m_picture remains the retained
   // presentation candidate while OutputPicture retries or repeats a still frame.
@@ -975,9 +927,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 
     CLog::Log(LOGWARNING,
               "VIDEORECOVERY begin VC_FLUSHED epoch={} replayPackets={} recoveryBoundary={}",
-              m_pictureEpoch,
-              m_recovery.PacketCount(),
-              hasRecoveryBoundary);
+              m_pictureEpoch, m_recovery.PacketCount(), hasRecoveryBoundary);
 
     if (hasRecoveryBoundary)
     {
@@ -994,20 +944,17 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 
         CLog::Log(LOGWARNING,
                   "RECOVERYQUEUE type=flush sequence={} pts={:.3f} boundary={} recoveryPoint={}",
-                  replayPacket->m_recoveryReplaySequence,
-                  replayPacket->pts,
-                  replayPacket->m_recoveryBoundary,
-                  replayPacket->recoveryPoint);
+                  replayPacket->m_recoveryReplaySequence, replayPacket->pts,
+                  replayPacket->m_recoveryBoundary, replayPacket->recoveryPoint);
 
         SendMessage(msg, 10);
       }
     }
 
-    m_pVideoCodec->SetPictureEpoch(
-        m_pictureEpoch, KODI::VIDEO::VideoLifecycleTransitionReason::DECODER_RESET);
+    m_pVideoCodec->SetPictureEpoch(m_pictureEpoch,
+                                   KODI::VIDEO::VideoLifecycleTransitionReason::DECODER_RESET);
     m_pVideoCodec->Reset();
-    StartNewDecoderGeneration(DecoderGenerationReason::DECODER_FLUSH,
-                              LastFramePolicy::INVALIDATE);
+    StartNewDecoderGeneration(DecoderGenerationReason::DECODER_FLUSH, LastFramePolicy::INVALIDATE);
 
     if (hasRecoveryBoundary)
       m_recovery.BeginConvergence();
@@ -1016,29 +963,21 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 
     //picture.iFlags &= ~DVP_FLAG_ALLOCATED;
 
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY VC_FLUSHED ready epoch={} waitingForBoundary={}",
-              m_pictureEpoch,
-              m_recovery.IsWaitingForBoundary());
+    CLog::Log(LOGWARNING, "VIDEORECOVERY VC_FLUSHED ready epoch={} waitingForBoundary={}",
+              m_pictureEpoch, m_recovery.IsWaitingForBoundary());
 
     return false;
   }
 
-  if (decoderState == CDVDVideoCodec::VC_REOPEN ||
-      rendererFallbackRequestsDecoderReopen)
+  if (decoderState == CDVDVideoCodec::VC_REOPEN || rendererFallbackRequestsDecoderReopen)
   {
     const bool hasRecoveryBoundary = m_recovery.HasRecoveryBoundary();
 
-    CLog::Log(
-        LOGWARNING,
-        "VIDEORECOVERY begin decoder-reopen trigger={} "
-        "epoch={} replayPackets={} recoveryBoundary={}",
-        rendererFallbackRequestsDecoderReopen
-            ? "renderer-fallback"
-            : "codec",
-        m_pictureEpoch,
-        m_recovery.PacketCount(),
-        hasRecoveryBoundary);
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY begin decoder-reopen trigger={} "
+              "epoch={} replayPackets={} recoveryBoundary={}",
+              rendererFallbackRequestsDecoderReopen ? "renderer-fallback" : "codec", m_pictureEpoch,
+              m_recovery.PacketCount(), hasRecoveryBoundary);
 
     if (hasRecoveryBoundary)
     {
@@ -1055,35 +994,27 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 
         CLog::Log(LOGWARNING,
                   "RECOVERYQUEUE type=reopen sequence={} pts={:.3f} boundary={} recoveryPoint={}",
-                  replayPacket->m_recoveryReplaySequence,
-                  replayPacket->pts,
-                  replayPacket->m_recoveryBoundary,
-                  replayPacket->recoveryPoint);
+                  replayPacket->m_recoveryReplaySequence, replayPacket->pts,
+                  replayPacket->m_recoveryBoundary, replayPacket->recoveryPoint);
 
         SendMessage(msg, 10);
       }
 
-      CLog::Log(LOGWARNING,
-                "VIDEORECOVERY packets requeued epoch={}",
-                m_pictureEpoch);
+      CLog::Log(LOGWARNING, "VIDEORECOVERY packets requeued epoch={}", m_pictureEpoch);
     }
 
-      m_recovery.BeginReopen();
-      m_pVideoCodec->SetPictureEpoch(
-          m_pictureEpoch, KODI::VIDEO::VideoLifecycleTransitionReason::STREAM_RECONFIGURE);
-      m_pVideoCodec->Reopen();
+    m_recovery.BeginReopen();
+    m_pVideoCodec->SetPictureEpoch(m_pictureEpoch,
+                                   KODI::VIDEO::VideoLifecycleTransitionReason::STREAM_RECONFIGURE);
+    m_pVideoCodec->Reopen();
 
-      StartNewDecoderGeneration(DecoderGenerationReason::DECODER_REOPEN,
-                                LastFramePolicy::INVALIDATE);
-      RequestPresentationRecovery();
+    StartNewDecoderGeneration(DecoderGenerationReason::DECODER_REOPEN, LastFramePolicy::INVALIDATE);
+    RequestPresentationRecovery();
 
-CLog::Log(LOGWARNING,
-          "VIDEORECOVERY codec reopened epoch={}",
-          m_pictureEpoch);
+    CLog::Log(LOGWARNING, "VIDEORECOVERY codec reopened epoch={}", m_pictureEpoch);
 
-    if (ShouldWaitForDecoderRecoveryBoundary(
-            hasRecoveryBoundary,
-            m_syncState == IDVDStreamPlayer::SYNC_STARTING))
+    if (ShouldWaitForDecoderRecoveryBoundary(hasRecoveryBoundary,
+                                             m_syncState == IDVDStreamPlayer::SYNC_STARTING))
     {
       // Mid-playback recovery without an owned random-access boundary must
       // wait until the demuxer supplies one.
@@ -1098,10 +1029,8 @@ CLog::Log(LOGWARNING,
       m_recovery.BeginConvergence();
     }
 
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY render buffer discarded epoch={} waitingForBoundary={}",
-              m_pictureEpoch,
-              m_recovery.IsWaitingForBoundary());
+    CLog::Log(LOGWARNING, "VIDEORECOVERY render buffer discarded epoch={} waitingForBoundary={}",
+              m_pictureEpoch, m_recovery.IsWaitingForBoundary());
 
     return false;
   }
@@ -1136,17 +1065,14 @@ CLog::Log(LOGWARNING,
     m_decodePicture.Reset();
     m_picture.sourceCodedFormat = m_hints.sourceCodedFormat;
 
-    if (!AssignDecodedPictureIdentity(
-            m_picture.identity, m_pictureEpoch, m_pClock->GetTimelineGeneration(),
-            m_pictureSequence))
+    if (!AssignDecodedPictureIdentity(m_picture.identity, m_pictureEpoch,
+                                      m_pClock->GetTimelineGeneration(), m_pictureSequence))
     {
       CLog::Log(LOGWARNING,
                 "CVideoPlayerVideo - dropping stale decoder picture epoch={} "
                 "sequence={} timeline={} currentEpoch={}",
-                m_picture.identity.epoch,
-                m_picture.identity.sequence,
-                m_picture.identity.timelineGeneration,
-                m_pictureEpoch);
+                m_picture.identity.epoch, m_picture.identity.sequence,
+                m_picture.identity.timelineGeneration, m_pictureEpoch);
 
       if (m_picture.videoBuffer)
       {
@@ -1157,14 +1083,11 @@ CLog::Log(LOGWARNING,
       return true;
     }
 
-    CLog::Log(
-        LOGDEBUG,
-        "VIDEOPACKET player-picture packetSequence={} decodedSequence={} "
-        "generation={} pictureEpoch={}",
-        m_picture.sourcePacketSequence,
-        m_picture.identity.sequence,
-        m_picture.identity.timelineGeneration,
-        m_picture.identity.epoch);
+    CLog::Log(LOGDEBUG,
+              "VIDEOPACKET player-picture packetSequence={} decodedSequence={} "
+              "generation={} pictureEpoch={}",
+              m_picture.sourcePacketSequence, m_picture.identity.sequence,
+              m_picture.identity.timelineGeneration, m_picture.identity.epoch);
 
     m_recovery.CompleteConvergence();
 
@@ -1186,11 +1109,11 @@ CLog::Log(LOGWARNING,
     // use forced aspect if any
     if (m_fForcedAspectRatio != 0.0f)
     {
-      m_picture.iDisplayWidth = (int) (m_picture.iDisplayHeight * m_fForcedAspectRatio);
+      m_picture.iDisplayWidth = (int)(m_picture.iDisplayHeight * m_fForcedAspectRatio);
       if (m_picture.iDisplayWidth > m_picture.iWidth)
       {
-        m_picture.iDisplayWidth =  m_picture.iWidth;
-        m_picture.iDisplayHeight = (int) (m_picture.iDisplayWidth / m_fForcedAspectRatio);
+        m_picture.iDisplayWidth = m_picture.iWidth;
+        m_picture.iDisplayHeight = (int)(m_picture.iDisplayWidth / m_fForcedAspectRatio);
       }
     }
 
@@ -1241,11 +1164,8 @@ CLog::Log(LOGWARNING,
       CLog::Log(LOGDEBUG,
                 "VIDEOTIMING recovered decoder frame={}:{} timeline={} pts={:.3f} "
                 "clock={:.3f} diffMs={:.3f}",
-                m_picture.identity.epoch,
-                m_picture.identity.sequence,
-                m_picture.identity.timelineGeneration,
-                m_picture.pts,
-                clock,
+                m_picture.identity.epoch, m_picture.identity.sequence,
+                m_picture.identity.timelineGeneration, m_picture.pts, clock,
                 static_cast<double>(DVD_TIME_TO_MSEC(m_picture.pts - clock)));
     }
 
@@ -1269,8 +1189,7 @@ CLog::Log(LOGWARNING,
       m_ptsTracker.Flush();
     }
 
-    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&
-        m_outputSate != OUTPUT_DROPPED &&
+    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING && m_outputSate != OUTPUT_DROPPED &&
         !(m_picture.iFlags & DVP_FLAG_DROPPED))
     {
       m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
@@ -1295,31 +1214,26 @@ void CVideoPlayerVideo::OnExit()
 
 void CVideoPlayerVideo::SetSpeed(int speed)
 {
-  if(m_messageQueue.IsInited())
+  if (m_messageQueue.IsInited())
     SendMessage(std::make_shared<CDVDMsgInt>(CDVDMsg::PLAYER_SETSPEED, speed), 1);
   else
     m_speed = speed;
 }
 
-void CVideoPlayerVideo::Flush(bool sync,
-                              VideoFlushPolicy policy,
-                              double boundaryPts)
+void CVideoPlayerVideo::Flush(bool sync, VideoFlushPolicy policy, double boundaryPts)
 {
   /* flush using message as this gets called from VideoPlayer thread */
   /* and any demux packet that has been taken out of queue need to */
   /* be disposed of before we flush */
-  SendMessage(
-      std::make_shared<CDVDMsgType<SVideoFlushMsg>>(
-          CDVDMsg::GENERAL_FLUSH,
-          SVideoFlushMsg{sync, policy, boundaryPts}),
-      1);
+  SendMessage(std::make_shared<CDVDMsgType<SVideoFlushMsg>>(
+                  CDVDMsg::GENERAL_FLUSH, SVideoFlushMsg{sync, policy, boundaryPts}),
+              1);
   AbortOutput();
 }
 
-void CVideoPlayerVideo::ProcessOverlays(
-    const VideoPicture* pSource,
-    double pts,
-    const CRenderManager::PresentationReservation& reservation)
+void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource,
+                                        double pts,
+                                        const CRenderManager::PresentationReservation& reservation)
 {
   // remove any overlays that are out of time
   if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
@@ -1338,14 +1252,15 @@ void CVideoPlayerVideo::ProcessOverlays(
     while (it != pVecOverlays->end())
     {
       std::shared_ptr<CDVDOverlay>& pOverlay = *it++;
-      if(!pOverlay->bForced && !m_bRenderSubs)
+      if (!pOverlay->bForced && !m_bRenderSubs)
         continue;
 
       double pts2 = pOverlay->bForced ? pts : pts - m_iSubtitleDelay;
 
-      if((pOverlay->iPTSStartTime <= pts2 && (pOverlay->iPTSStopTime > pts2 || pOverlay->iPTSStopTime == 0LL)))
+      if ((pOverlay->iPTSStartTime <= pts2 &&
+           (pOverlay->iPTSStopTime > pts2 || pOverlay->iPTSStopTime == 0LL)))
       {
-        if(pOverlay->IsOverlayType(DVDOVERLAY_TYPE_GROUP))
+        if (pOverlay->IsOverlayType(DVDOVERLAY_TYPE_GROUP))
           overlays.insert(overlays.end(),
                           static_cast<CDVDOverlayGroup&>(*pOverlay).m_overlays.begin(),
                           static_cast<CDVDOverlayGroup&>(*pOverlay).m_overlays.end());
@@ -1354,7 +1269,7 @@ void CVideoPlayerVideo::ProcessOverlays(
       }
     }
 
-    for(it = overlays.begin(); it != overlays.end(); ++it)
+    for (it = overlays.begin(); it != overlays.end(); ++it)
     {
       double pts2 = (*it)->bForced ? pts : pts - m_iSubtitleDelay;
       m_renderManager.AddOverlay(*it, pts2, reservation);
@@ -1367,7 +1282,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   auto outputAdmission = m_outputAdmission.TryAdmit();
   if (!outputAdmission)
   {
-    CLog::Log(
+    KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "STAGE5-CODEC-LOOP output-result=OUTPUT_DROPPED waitReason=OUTPUT_ADMISSION_CLOSED "
         "primarySequence={} timeline={} paused={} syncState={}",
@@ -1383,12 +1298,10 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
 
   if (IsStaleRecoveryPicture(forceNextPicture, m_recoveryBoundaryPts, pPicture->pts))
   {
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY reject stale frame pts={} boundary={} epoch={} sequence={}",
-              pPicture->pts,
-              m_recoveryBoundaryPts,
-              pPicture->identity.epoch,
-              pPicture->identity.sequence);
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO, "VIDEORECOVERY reject stale frame pts={} boundary={} epoch={} sequence={}",
+        pPicture->pts, m_recoveryBoundaryPts, pPicture->identity.epoch,
+        pPicture->identity.sequence);
 
     return OUTPUT_DROPPED;
   }
@@ -1410,21 +1323,17 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   }
 
   int sorient = m_processInfo.GetVideoSettings().m_Orientation;
-  int orientation = sorient != 0 ? (sorient + m_hints.orientation) % 360
-                                 : m_hints.orientation;
+  int orientation = sorient != 0 ? (sorient + m_hints.orientation) % 360 : m_hints.orientation;
 
   const int codecReferences = m_pVideoCodec->GetAllowedReferences();
   // Slot zero is reserved, so the renderer needs at least three total
   // slots to provide two usable presentation buffers.
-  const int renderReferences =
-      std::min(std::max(codecReferences + 2, 3), 8);
+  const int renderReferences = std::min(std::max(codecReferences + 2, 3), 8);
 
-  if (!m_renderManager.Configure(*pPicture,
-                                static_cast<float>(config_framerate),
-                                orientation,
-                                renderReferences))
+  if (!m_renderManager.Configure(*pPicture, static_cast<float>(config_framerate), orientation,
+                                 renderReferences))
   {
-    CLog::Log(
+    KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "STAGE5-CODEC-LOOP output-result=OUTPUT_ABORT waitReason=RENDER_MANAGER_CONFIGURE_FAILED "
         "primarySequence={} timeline={} paused={} syncState={} renderReferences={}",
@@ -1459,12 +1368,8 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
     CLog::Log(LOGDEBUG,
               "VIDEOTIMING output frame={}:{} timeline={} pts={:.3f} "
               "playingClock={:.3f} currentClock={:.3f} diffMs={:.3f}",
-              pPicture->identity.epoch,
-              pPicture->identity.sequence,
-              pPicture->identity.timelineGeneration,
-              pPicture->pts,
-              iPlayingClock,
-              iCurrentClock,
+              pPicture->identity.epoch, pPicture->identity.sequence,
+              pPicture->identity.timelineGeneration, pPicture->pts, iPlayingClock, iCurrentClock,
               static_cast<double>(DVD_TIME_TO_MSEC(pPicture->pts - iPlayingClock)));
   }
 
@@ -1506,22 +1411,17 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
     maxWaitTime = std::max(timeToDisplay, 0ms);
   const bool frameAdvance = m_processInfo.IsFrameAdvance();
   const CRenderManager::PresentationRequestType presentationRequest =
-      forceNextPicture
-          ? CRenderManager::PresentationRequestType::RECOVERY
-          : frameAdvance
-                ? CRenderManager::PresentationRequestType::FRAME_ADVANCE
-                : CRenderManager::PresentationRequestType::NORMAL;
+      forceNextPicture ? CRenderManager::PresentationRequestType::RECOVERY
+      : frameAdvance   ? CRenderManager::PresentationRequestType::FRAME_ADVANCE
+                       : CRenderManager::PresentationRequestType::NORMAL;
 
   const KODI::VIDEO::VideoColorPolicyResult colorPolicy =
       m_renderManager.ResolveColorPolicy(*pPicture);
 
   m_renderManager.HandleGUIRenderStarvation();
   const CRenderManager::BufferWaitOutcome waitOutcome = m_renderManager.WaitForBuffer(
-      m_bAbortOutput,
-      maxWaitTime,
-      [this]() { return m_messageQueue.HasPriorityMessages(); },
-      pPicture->identity,
-      presentationRequest);
+      m_bAbortOutput, maxWaitTime, [this]() { return m_messageQueue.HasPriorityMessages(); },
+      pPicture->identity, presentationRequest);
   if (!outputAdmission)
   {
     if (waitOutcome.reservation.IsValid())
@@ -1562,19 +1462,18 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
     deintMethod = m_processInfo.GetDeinterlacingMethodDefault();
 
   const CRenderManager::PictureSubmissionOutcome submission =
-      m_renderManager.AddVideoPicture(*pPicture, m_bAbortOutput, deintMethod,
-                                      presentationRequest, waitOutcome.reservation, colorPolicy);
+      m_renderManager.AddVideoPicture(*pPicture, m_bAbortOutput, deintMethod, presentationRequest,
+                                      waitOutcome.reservation, colorPolicy);
   if (!submission.Accepted())
   {
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGWARNING,
         "SUBMISSION-DIAG caller result={} resources=free:{}/reservations:{}/retiring:{} "
         "backendCapacity:{}/producerBlock:{}/admission:{}",
         static_cast<int>(submission.result), submission.resources.logicalFreeSlots,
         submission.resources.reservationSlots, submission.resources.retiringLifetimes,
         static_cast<int>(submission.resources.backendCapacity),
-        static_cast<int>(submission.resources.producerBlock),
-        submission.resources.admissionOpen);
+        static_cast<int>(submission.resources.producerBlock), submission.resources.admissionOpen);
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
   }
@@ -1588,26 +1487,18 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
 
   if (forceNextPicture)
   {
-    CLog::Log(
-        LOGWARNING,
-        "CLOCKOWNER request reason=recovery-picture pts={} timeline={} "
-        "epoch={} decodedSequence={} packetSequence={} boundary={}",
-        pPicture->pts,
-        m_pClock->GetTimelineGeneration(),
-        pPicture->identity.epoch,
-        pPicture->identity.sequence,
-        pPicture->sourcePacketSequence,
-        m_recoveryBoundaryPts);
+    CLog::Log(LOGWARNING,
+              "CLOCKOWNER request reason=recovery-picture pts={} timeline={} "
+              "epoch={} decodedSequence={} packetSequence={} boundary={}",
+              pPicture->pts, m_pClock->GetTimelineGeneration(), pPicture->identity.epoch,
+              pPicture->identity.sequence, pPicture->sourcePacketSequence, m_recoveryBoundaryPts);
 
     m_pClock->Discontinuity(pPicture->pts);
     m_renderManager.ShowVideo(true);
     m_forceNextPicture = false;
 
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY accepted and committed pts={} epoch={} sequence={}",
-              pPicture->pts,
-              pPicture->identity.epoch,
-              pPicture->identity.sequence);
+    CLog::Log(LOGWARNING, "VIDEORECOVERY accepted and committed pts={} epoch={} sequence={}",
+              pPicture->pts, pPicture->identity.epoch, pPicture->identity.sequence);
   }
 
   return OUTPUT_NORMAL;
@@ -1644,7 +1535,8 @@ void CVideoPlayerVideo::ResetFrameRateCalc()
   m_iFrameRateCount = 0;
   m_iFrameRateLength = 1;
   m_iFrameRateErr = 0;
-  m_bAllowDrop = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoFpsDetect == 0;
+  m_bAllowDrop =
+      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoFpsDetect == 0;
 }
 
 void CVideoPlayerVideo::LogPresentationState(const char* reason)
@@ -1673,12 +1565,13 @@ double CVideoPlayerVideo::GetCurrentPts()
   return renderPts;
 }
 
-#define MAXFRAMERATEDIFF   0.01
-#define MAXFRAMESERR    1000
+#define MAXFRAMERATEDIFF 0.01
+#define MAXFRAMESERR 1000
 
 void CVideoPlayerVideo::CalcFrameRate()
 {
-  if (m_iFrameRateLength >= 128 || CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoFpsDetect == 0)
+  if (m_iFrameRateLength >= 128 ||
+      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoFpsDetect == 0)
     return; //don't calculate the fps
 
   if (!m_ptsTracker.HasFullBuffer())
@@ -1690,8 +1583,9 @@ void CVideoPlayerVideo::CalcFrameRate()
   if (m_ptsTracker.VFRDetection())
     frameduration = m_ptsTracker.GetMinFrameDuration();
 
-  if ((frameduration==DVD_NOPTS_VALUE) ||
-      ((CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoFpsDetect == 1) && ((m_ptsTracker.GetPatternLength() > 1) && !m_ptsTracker.VFRDetection())))
+  if ((frameduration == DVD_NOPTS_VALUE) ||
+      ((CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoFpsDetect == 1) &&
+       ((m_ptsTracker.GetPatternLength() > 1) && !m_ptsTracker.VFRDetection())))
   {
     //reset the stored framerates if no good framerate was detected
     m_fStableFrameRate = 0.0;
@@ -1727,7 +1621,8 @@ void CVideoPlayerVideo::CalcFrameRate()
     if (m_iFrameRateCount >= MathUtils::round_int(framerate) * m_iFrameRateLength)
     {
       //store the calculated framerate if it differs too much from m_fFrameRate
-      if (fabs(m_fFrameRate - (m_fStableFrameRate / m_iFrameRateCount)) > MAXFRAMERATEDIFF || m_bFpsInvalid)
+      if (fabs(m_fFrameRate - (m_fStableFrameRate / m_iFrameRateCount)) > MAXFRAMERATEDIFF ||
+          m_bFpsInvalid)
       {
         CLog::Log(LOGDEBUG, "{} framerate was:{:f} calculated:{:f}", __FUNCTION__, m_fFrameRate,
                   m_fStableFrameRate / m_iFrameRateCount);
@@ -1814,8 +1709,7 @@ int CVideoPlayerVideo::CalcDropRequirement(double pts)
   }
 
   // subtract gains
-  while (!m_droppingStats.m_gain.empty() &&
-         iRenderPts >= m_droppingStats.m_gain.front().pts)
+  while (!m_droppingStats.m_gain.empty() && iRenderPts >= m_droppingStats.m_gain.front().pts)
   {
     m_droppingStats.m_totalGain -= m_droppingStats.m_gain.front().frames;
     m_droppingStats.m_gain.pop_front();

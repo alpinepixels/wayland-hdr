@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "LibplaceboRenderExecutor.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "LibplaceboGpuStageFences.h"
 
@@ -156,8 +157,8 @@ std::string ImportedTextureIds(pl_gpu gpu, const LibplaceboImportedResourceBundl
 
 bool FelResourceIdentityDiagnosticsEnabled()
 {
-  static const bool enabled = std::getenv("KODI_STAGE5_DIAGNOSTIC_FEL_RESOURCE_IDS") != nullptr;
-  return enabled;
+  return KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
+      KODI::UTILS::VulkanDiagnosticCategory::COLOR);
 }
 
 bool DiagnosticP7BlOnlyProbeEnabled(const KODI::VIDEO::VideoColorRenderRequest* color)
@@ -246,7 +247,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGERROR,
           "STAGE5-FEL realization rejected status=STALE_RESOURCE "
           "predicate=FEL_PRIMARY_EXECUTION_BINDING handle={} slot={}:{} "
@@ -271,7 +272,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL realization rejected status=STALE_RESOURCE "
                  "predicate=FEL_PRIMARY_IMPORTED_BORROW handle={} slot={}:{} identity={}:{}:{} "
                  "borrowStatus={}",
@@ -306,7 +307,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     if (!slotContextMatches || !slotPresentationMatches || !auxiliaryLeasePresent ||
         !exactAssociation)
     {
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGERROR,
           "STAGE5-FEL realization rejected status=STALE_RESOURCE "
           "predicate=FEL_ENHANCEMENT_RESOURCE_PRECONDITION handle={} slot={}:{} "
@@ -331,7 +332,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                                          snapshot.executionContext);
     if (!borrowed.IsAccepted())
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL realization rejected status=STALE_RESOURCE "
                  "predicate=FEL_ENHANCEMENT_IMPORTED_BORROW handle={} slot={}:{} "
                  "identity={}:{}:{} leaseResource={} leaseGeneration={} borrowStatus={}",
@@ -361,7 +362,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       felEnhancementValid ? enhancementBorrow->Bundle().planes.size() : 0;
   if (diagnosticP7BlOnly)
   {
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STAGE5-P7 bl-only-probe identity={}:{}:{} enabled=true policyResidualFel={}",
                presentation.epoch, presentation.sequence, presentation.timelineGeneration,
                policyResidualFel);
@@ -373,7 +374,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL source-frame build rejected handle={}:{} identity={}:{}:{} status={} "
                  "primaryValid={} enhancementValid={} primaryPlanes={} enhancementPlanes={}",
                  slot.index, slot.generation, presentation.epoch, presentation.sequence,
@@ -389,7 +390,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   if (diagnosticP7SoftwarePrimary)
   {
     const auto& sourceFrame = source.prepared->Frames().front().Frame();
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STAGE5-P7 software-primary-render identity={}:{}:{} dovi={} enhancement={} "
                "transfer={} primaries={}",
                presentation.epoch, presentation.sequence, presentation.timelineGeneration,
@@ -408,7 +409,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL target-frame build rejected handle={}:{} identity={}:{}:{} status={}",
                  slot.index, slot.generation, presentation.epoch, presentation.sequence,
                  presentation.timelineGeneration, static_cast<int>(targetFrame.status));
@@ -427,7 +428,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL render-params build rejected handle={}:{} identity={}:{}:{} status={}",
                  slot.index, slot.generation, presentation.epoch, presentation.sequence,
                  presentation.timelineGeneration, static_cast<int>(params.status));
@@ -529,7 +530,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 
     if (ShouldEmitImageQualityDiagnostic(g_lastSourceDiagnosticKey, key.str()))
     {
-      CLog::Log(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "LIBPLACEBO-SOURCE-DIAG config={} sourceFormat={}({}) planeCount={} "
                 "sourceExtent={}x{} actualCrop={},{},{},{} sampleDepth={} storageDepth={} "
                 "bitShift={} libplaceboSampleDepth={} libplaceboColorDepth={} "
@@ -585,7 +586,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
           format = plane.texture->params.format;
           image = pl_vulkan_unwrap(snapshot.gpu, plane.texture, &vkFormat, nullptr);
         }
-        CLog::Log(LOGINFO,
+        KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                   "LIBPLACEBO-SOURCE-DIAG plane={} role={} extent={}x{} rowStride={} "
                   "normalizedRowStride={} plFormat={} plFormatSignature={} vkImage={} "
                   "vkFormat={} components={} swizzle=[{},{},{},{}] shifts={},{} flipped={} "
@@ -618,7 +619,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     if (source.prepared->Frames().size() != 2 ||
         sourceFrame.Frame().enhancement_layer != &source.prepared->Frames().back().Frame())
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL prepared-frame linkage rejected handle={}:{} work={} frames={} "
                  "enhancementAttached={} enhancementPlanes={}",
                  slot.index, slot.generation, reservation.work.workGeneration,
@@ -654,7 +655,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 
   if (residualFel)
   {
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STAGE5-FEL render prepared handle={}:{} work={} dovi={} nlq={} enhancement={} "
                "primaryPlanes={} enhancementPlanes={} targetValid={} authorityValid={}",
                slot.index, slot.generation, reservation.work.workGeneration, sourceDovi, sourceNlq,
@@ -670,7 +671,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
         FelResourceIdentityDiagnosticsEnabled()
             ? ImportedTextureIds(snapshot.gpu, source.prepared->Frames().back().Imported())
             : "<disabled>";
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "STAGE5-FEL resource issue primaryIdentity={}:{}:{} primarySource={}:{} "
         "enhancementSource={}:{} decoderEpoch={} slot={}:{} work={} targetGeneration={} "
@@ -726,7 +727,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
         nativeVulkanTextureAccess && effectiveTargetFrame.planes[0].texture
             ? effectiveTargetFrame.planes[0].texture->params.format
             : nullptr;
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "LIBPLACEBO-IMAGE-QUALITY rendererGeneration={} executionGeneration={} "
               "settingsGeneration={} preset=pl_render_default_params upscaler={} downscaler={} "
               "chromaUpscaler={} chromaDownscaler={} debandEnabled={} debandIterations={} "
@@ -785,7 +786,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       targetPlFormat = targetPlane->texture->params.format;
       vkTargetImage = pl_vulkan_unwrap(snapshot.gpu, targetPlane->texture, &vkTargetFormat, nullptr);
     }
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "LIBPLACEBO-TARGET-DIAG targetGeneration={} contentGeneration={} extent={}x{} "
               "planeCount={} plFormat={} plFormatSignature={} vkImage={} vkFormat={} "
               "componentDepth={} primaries={}({}) transfer={}({}) levels={}({}) system={}({}) "

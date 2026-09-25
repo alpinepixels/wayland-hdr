@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "VulkanLibplaceboProducerBundle.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/log.h"
 
@@ -320,7 +321,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
 
   if (guardFailure != nullptr)
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=INITIAL_GUARD status=INVALID_REQUEST "
                "predicate={} executionGeneration={} backendContextGeneration={} field={} pass={} "
                "scanMode={} width={} height={}",
@@ -338,7 +339,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
                                       .value_or(LibplaceboFrameImporterKind::UNKNOWN);
   if (!resources.IsSinglePrimary() || importer.Kind() != expectedImporterKind)
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=ROUTE_CHECK status=UNSUPPORTED_SOURCE_RESOURCE "
                "sourceLayout={} importerKind={} importerKindNumeric={} expectedKind={} "
                "expectedKindNumeric={} singlePrimary={}",
@@ -351,7 +352,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   const auto staged = m_slots->ReserveCurrentExecution(resources, snapshot.executionContext);
   if (!staged.IsAccepted())
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=SLOT_RESERVATION status=STALE_RESOURCE "
                "reservationStatus={}({})",
                AcquireStatusName(staged.status), static_cast<int>(staged.status));
@@ -361,7 +362,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       staged.handle, resources.primary, snapshot.executionContext, picture, execution);
   if (stageStatus != RendererSlotStageStatus::ACCEPTED)
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=STAGE_SUBMISSION status=STALE_RESOURCE "
                "stageStatus={}({})",
                StageStatusName(stageStatus), static_cast<int>(stageStatus));
@@ -375,7 +376,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     importRequest.readiness = ProducerReadinessEvidence::ContextOrdered(
         resources.primary, snapshot.executionContext);
   const auto admission = importer.CanImport(importRequest);
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=IMPORT_ADMISSION admission={}({}) importerKind={}({})",
              ImportAdmissionName(admission), static_cast<int>(admission),
              ImporterKindName(importer.Kind()), static_cast<int>(importer.Kind()));
@@ -385,7 +386,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     return invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
   }
   auto imported = importer.Import(importRequest);
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=IMPORT_RESULT status={}({}) importedPresent={}",
              OperationStatusName(imported.status), static_cast<int>(imported.status),
              imported.imported.has_value());
@@ -399,7 +400,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       snapshot);
   if (attachStatus != RendererSlotImportStatus::ACCEPTED)
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=ATTACH_IMPORTED_RESOURCE status={}({})",
                ImportStatusName(attachStatus), static_cast<int>(attachStatus));
     static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
@@ -418,7 +419,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   {
     const bool rolledBack = RollbackImportedResource(
         staged.handle, resources.primary, snapshot, importer);
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-TARGET TARGET_RESERVATION_ABORT_ROLLBACK status={}({}) rollback={}",
                TargetReservationStatusName(targetReservation.status),
                static_cast<int>(targetReservation.status), rolledBack);
@@ -428,7 +429,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   auto* authority = m_completionProvider->Authority();
   if (!physical || !authority)
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=TARGET_PHYSICAL physicalPresent={} authorityPresent={}",
                physical != nullptr, authority != nullptr);
     m_targetPool->Cancel(targetReservation);
@@ -442,18 +443,18 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       targetReservation.target->Descriptor().identity.targetGeneration, m_request.executionApi);
   if (!m_execution->Initialize())
   {
-    CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=EXECUTION_INITIALIZE success=false");
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=EXECUTION_INITIALIZE success=false");
     m_execution.reset();
     m_targetPool->Cancel(targetReservation);
     static_cast<void>(RollbackImportedResource(
         staged.handle, resources.primary, snapshot, importer));
     return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
-  CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=EXECUTION_INITIALIZE success=true");
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=EXECUTION_INITIALIZE success=true");
   m_core = std::make_unique<CLibplaceboRenderCore>(m_request.rendererApi, m_execution->Api());
   if (!m_core->Initialize(snapshot))
   {
-    CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=CORE_INITIALIZE success=false");
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=CORE_INITIALIZE success=false");
     m_core.reset();
     m_execution.reset();
     m_targetPool->Cancel(targetReservation);
@@ -461,12 +462,12 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         staged.handle, resources.primary, snapshot, importer));
     return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
-  CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=CORE_INITIALIZE success=true");
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=CORE_INITIALIZE success=true");
 
   const auto render = m_executor->ExecutePrimary(
       *m_backend, *m_core, *m_completionProvider, *m_slots, *targetReservation.target, staged.handle,
       picture.identity, resources.primary, execution, field);
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=EXECUTE_PRIMARY status={}({}) workValid={} "
              "completionPresent={}",
              OperationStatusName(render.status), static_cast<int>(render.status), render.work.IsValid(),
@@ -481,10 +482,10 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   }
   if (!m_targetPool->Commit(targetReservation, render.work))
   {
-    CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=TARGET_COMMIT success=false");
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=TARGET_COMMIT success=false");
     return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
-  CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=TARGET_COMMIT success=true");
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=TARGET_COMMIT success=true");
   m_targetReservation = targetReservation;
   m_work = render.work;
   m_source = picture.identity;
@@ -684,7 +685,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         KODI::VIDEO::VideoSignalEnvelopeQualificationFailureName(diagnostic.failure),
         diagnostic.targetDomainQualified);
   }
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-SIGNAL-ENVELOPE PRODUCER source={}:{}:{} targetGeneration={} "
             "policyKind={} policyGeneration={} known={} minimum={} maximum={} "
             "unit={} provenance={} envelopeGeneration={} sourceExtent={}x{} targetExtent={}x{} "
@@ -782,7 +783,7 @@ RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRende
   if (status == RendererSlotTransitionStatus::ALREADY_RETIRING)
     return RendererRetirementNotificationStatus::ALREADY_RETIRING;
 
-  CLog::LogF(LOGWARNING,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
              "VULKAN-VIDEO renderer retirement rejected handle={} reason={} status={}",
              handle.ToString(), static_cast<int>(reason), static_cast<int>(status));
   return RendererRetirementNotificationStatus::BACKEND_ERROR;
@@ -873,7 +874,7 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
     if (m_targetPool && m_targetPool->Find(*m_revokedCompletedWork) != nullptr)
       return {RendererCompletionReconcileStatus::PENDING, 0, 1, 0};
 
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-COMPLETION outcome=REVOKED_SOURCE_COMPLETED workGeneration={} "
                "publicationSuppressed=true targetReclaimed=true",
                m_revokedCompletedWork->workGeneration);
@@ -933,7 +934,7 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
     static_cast<void>(completion);
     publicationStatus = m_publication.Publish(*m_targetPool, target, candidate, currentLifetime);
     published = publicationStatus == VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-COMPLETION PUBLICATION_RESULT status={} published={} "
                "source={}:{}:{} presentationSource={}:{}:{} canonicalLifetime={}:{} "
                "sourceLifetimeCurrent={}",
@@ -954,7 +955,7 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
       const auto* target = m_targetPool->Find(*m_work);
       const auto* physical = target ? GetVulkanLibplaceboRenderTargetPhysicalResource(*target)
                                     : nullptr;
-      CLog::LogF(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                  "VULKAN-VIDEO-COMPLETION RENDER_USE_PENDING polls={} source={}:{}:{} "
                  "rendererHandle={} renderSlot={}:{} workGeneration={} executionDomainGeneration={} "
                  "targetGeneration={} imageGeneration={} targetFound={} physicalTargetFound={}",
@@ -985,7 +986,7 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
       const auto revokedWork = *m_work;
       if (!m_targetPool->RequestRelease(revokedWork))
       {
-        CLog::LogF(LOGERROR,
+        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                    "VULKAN-VIDEO-COMPLETION outcome=REVOKED_SOURCE_RELEASE_REJECTED "
                    "workGeneration={} publicationSuppressed=true",
                    revokedWork.workGeneration);
@@ -996,7 +997,7 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
       m_revokedCompletedWork = revokedWork;
       ReclaimTargets();
       const bool targetReclaimed = m_targetPool->Find(revokedWork) == nullptr;
-      CLog::LogF(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                  "VULKAN-VIDEO-COMPLETION outcome=REVOKED_SOURCE_COMPLETED "
                  "source={}:{}:{} presentationSource={}:{}:{} canonicalLifetime={}:{} "
                  "physicalCompletion=COMPLETE sourceLifetimeCurrent={} "

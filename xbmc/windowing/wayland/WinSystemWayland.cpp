@@ -7,6 +7,7 @@
  */
 
 #include "WinSystemWayland.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "CompileInfo.h"
@@ -1460,7 +1461,7 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
         KODI::VIDEO::PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED)
     {
       const auto targetSnapshot = GetPresentationTargetAuthority().Snapshot();
-      CLog::LogF(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                  "VULKAN-FRAME-DISPATCH GUI_SUCCESSOR_DEFERRED active={} preparing={} retiring={} "
                  "retiringUseAdmission={}",
                  targetSnapshot.active ? targetSnapshot.active->generation.value : 0,
@@ -1884,7 +1885,7 @@ uint64_t CWinSystemWayland::PrepareFramePresentation()
       {
         const auto timestampNs = static_cast<uint64_t>(tv.tv_sec) * 1000000000ULL +
                                  static_cast<uint64_t>(tv.tv_nsec);
-        CLog::Log(LOGINFO,
+        KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                   "VULKAN-NATIVE-PRESENT phase=FEEDBACK presentationFeedbackId={} "
                   "result=PRESENTED presentedTimestampNs={} refreshIntervalNs={} "
                   "compositorSequence={} syncOutputId={} syncOutputRefreshHz={}",
@@ -1918,7 +1919,7 @@ uint64_t CWinSystemWayland::PrepareFramePresentation()
       }
       if (correlatedFeedbackId != 0)
       {
-        CLog::Log(LOGINFO,
+        KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                   "VULKAN-NATIVE-PRESENT phase=FEEDBACK presentationFeedbackId={} "
                   "result=DISCARDED",
                   correlatedFeedbackId);

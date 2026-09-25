@@ -7,6 +7,7 @@
  */
 
 #include "VideoPlayer.h"
+#include "utils/VulkanDiagnosticControl.h"
 #include "VideoOutputImageDescriptionPreparation.h"
 
 #include "DVDCodecs/DVDCodecUtils.h"
@@ -3026,7 +3027,7 @@ void CVideoPlayer::TimelineNormalizer::Reset(KODI::VIDEO::VideoLifecycleTransiti
   const uint64_t previousGeneration = m_generation;
   m_offset = 0.0;
   ++m_generation;
-  CLog::Log(LOGWARNING,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGWARNING,
             "VIDEOTIMELINE transition oldTimeline={} newTimeline={} reason={}",
             previousGeneration, m_generation,
             KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));

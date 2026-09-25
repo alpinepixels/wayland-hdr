@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "VulkanCompletedVideoTargetPublication.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/log.h"
 
@@ -262,7 +263,7 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Acqu
   lease = VulkanCompletedVideoTargetReadLease{this, use, MakeVulkanCompletedVideoTargetView(publication),
                                               publication.targetGeneration, publication.imageGeneration,
                                               &completion};
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-SIGNAL-ENVELOPE STABLE_READ source={}:{}:{} targetGeneration={} "
             "imageGeneration={} known={} minimum={} maximum={} unit={} provenance={} "
             "envelopeGeneration={} policyKind={} policyGeneration={}",

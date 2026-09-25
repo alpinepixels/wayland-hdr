@@ -1,4 +1,5 @@
 #include "VulkanRuntimeCompositionGraph.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
 
@@ -176,7 +177,7 @@ VulkanRuntimeCompositionGraph::CreateDescriptorSet(
 
   if (rejectionReason)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_DESCRIPTOR_REJECT reason={} mode={} "
               "foundation={} pipeline={} descriptorLayout={} guiImageView={} guiLayout={} "
               "videoImageView={} videoLayout={}",

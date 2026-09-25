@@ -1,4 +1,5 @@
 #include "VulkanGuiTargetPool.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
 #include "utils/log.h"
@@ -241,7 +242,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::AcquireForGui(
     slot.state = VulkanGuiTargetSlotState::GUI_OWNED;
     if (!loadExisting)
       m_fullReconstructionRequest = true;
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-GUI-TARGET phase=PRODUCER_ACQUIRE slot={} slotGeneration={} "
               "targetGeneration={} imageGeneration={} stateBefore={} stateAfter={} "
               "contentValidBefore={} chosenAsCurrentReadable={} fullReconstruction={} "
@@ -281,7 +282,7 @@ std::optional<VulkanGuiCompletedTargetLease> VulkanGuiTargetPool::
       slot->consumerToken = {};
       slot->consumerUseRecorded = false;
       slot->state = VulkanGuiTargetSlotState::CONSUMER_OWNED;
-      CLog::Log(
+      KODI_VULKAN_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-GUI-COMPOSITION-INPUT phase=ACQUIRE source=CURRENT_CONTENT "
           "poolGeneration={} slot={} slotGeneration={} targetGeneration={} imageGeneration={} "
@@ -295,7 +296,7 @@ std::optional<VulkanGuiCompletedTargetLease> VulkanGuiTargetPool::
     }
   }
 
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-GUI-COMPOSITION-INPUT phase=ACQUIRE source=CURRENT_CONTENT "
             "reason={} slot={} slotGeneration={} targetGeneration={} state={} contentValid={} "
             "result=UNAVAILABLE",
@@ -497,7 +498,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
         VulkanGuiCompletedTargetLease(this, slot.identity, m_extent, slot.target->Image()->Format(),
                                       slot.target->Image()->Layout());
     slot.state = VulkanGuiTargetSlotState::CONSUMER_OWNED;
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-GUI-TARGET phase=PUBLISH_COMPLETE slot={} slotGeneration={} "
               "targetGeneration={} imageGeneration={} previousReadableSlot={} newReadableSlot={} "
               "poolGeneration={} extent={}x{} contentValid=true",
@@ -600,7 +601,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::FinishConsumerUse(
       !slot->consumerUseRecorded || !slot->consumerToken.IsValid())
     return VulkanGuiTargetPoolStatus::INVALID_LEASE;
   slot->state = VulkanGuiTargetSlotState::CONSUMER_PENDING;
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-GUI-COMPOSITION-INPUT phase=RELEASE targetGeneration={} imageGeneration={} "
             "slot={} slotGeneration={} completionToken={} stateBefore={} stateAfter={} "
             "completionObserved=false",
@@ -633,7 +634,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::Poll() noexcept
       slot.consumerToken = {};
       slot.consumerUseRecorded = false;
       slot.state = VulkanGuiTargetSlotState::FREE;
-      CLog::Log(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "VULKAN-GUI-COMPOSITION-INPUT phase=RELEASE targetGeneration={} "
                 "imageGeneration={} slot={} slotGeneration={} completionToken={} "
                 "stateBefore={} stateAfter={} contentValid={} completionObserved=true",

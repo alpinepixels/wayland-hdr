@@ -1,4 +1,5 @@
 #include "VulkanGuiConsumer.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "VulkanGuiTargetPool.h"
 #include "guilib/Texture.h"
@@ -219,7 +220,7 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
         }
       }
       const auto alpha = static_cast<unsigned int>((item.color >> 24) & 0xff);
-      CLog::Log(
+      KODI_VULKAN_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-GUI-DRAW phase=ITEM_RESULT frameSequence={} targetFrameGeneration={} "
           "itemOrdinal={} "
@@ -525,7 +526,7 @@ VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame() noexcept
     m_frameEnded = true;
   if (m_drawItemCount != 0 || !m_materializationComplete)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-GUI-OSD phase=CONSUMER_FRAME status={} executorState={} targetGeneration={} "
               "sequence={} completionToken={} drawItems={} quads={} recordedItems={} "
               "emptyNoOps={} statusRecorded={} statusIncomplete={} statusPending={} "

@@ -1,4 +1,5 @@
 #include "WinSystemWaylandVulkan.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoOutputContractBuilder.h"
@@ -174,7 +175,7 @@ bool CWinSystemWaylandVulkan::CheckRuntimeOwnerThread() noexcept
   const bool ownerThread = current == m_runtimeOwnerThread;
   assert(ownerThread && "Wayland Vulkan runtime lifecycle is owner-thread serialized");
   if (!ownerThread)
-    CLog::Log(LOGERROR, "WAYLAND-VULKAN runtime lifecycle called from a non-owner thread");
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR, "WAYLAND-VULKAN runtime lifecycle called from a non-owner thread");
   return ownerThread;
 }
 
@@ -187,13 +188,13 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
     const auto snapshot = GetVulkanNativeSurfaceSnapshot();
     if (!snapshot)
     {
-      CLog::Log(LOGERROR, "WAYLAND-VULKAN core admission failed: surface snapshot invalid");
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR, "WAYLAND-VULKAN core admission failed: surface snapshot invalid");
       return false;
     }
-    CLog::Log(LOGINFO, "WAYLAND-VULKAN core admission begin");
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "WAYLAND-VULKAN core admission begin");
     if (snapshot->graphicsDeviceIdentity)
     {
-      CLog::Log(LOGINFO, "WAYLAND-VULKAN expected physical identity: {} generation={}",
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "WAYLAND-VULKAN expected physical identity: {} generation={}",
                 FormatGraphicsPhysicalDeviceIdentity(*snapshot->graphicsDeviceIdentity),
                 snapshot->graphicsDeviceGeneration);
     }
@@ -207,7 +208,7 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
                                                       m_compositionPoolGeneration);
     if (!facts)
     {
-      CLog::Log(LOGERROR, "WAYLAND-VULKAN core admission failed: invalid core facts");
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR, "WAYLAND-VULKAN core admission failed: invalid core facts");
       return false;
     }
     const auto transitionCorrelation = m_runtimeRecipe.outputTransitionCorrelation;
@@ -221,7 +222,7 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
   if (m_runtimeController->Progress() != VulkanRuntimeGenerationProgress::CURRENT ||
       !m_runtimeController->IsActive())
     return false;
-  CLog::Log(LOGINFO, "WAYLAND-VULKAN render-system active");
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "WAYLAND-VULKAN render-system active");
   return true;
 }
 
@@ -245,7 +246,7 @@ GuiCompositeRenderDisposition CWinSystemWaylandVulkan::BeginGuiComposite(bool gu
     return GuiCompositeRenderDisposition::DIRECT;
 
   const auto status = CRenderSystemVulkan::BeginGuiFrame();
-  CLog::Log(LOGINFO, "VULKAN-FRAME-DISPATCH WAYLAND_GUI_ADMISSION status={} guiWillRender={}",
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH WAYLAND_GUI_ADMISSION status={} guiWillRender={}",
             static_cast<int>(status), guiWillRender);
   if (status == KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::SUCCESS)
   {
@@ -255,7 +256,7 @@ GuiCompositeRenderDisposition CWinSystemWaylandVulkan::BeginGuiComposite(bool gu
   if (status == KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::TARGET_NOT_READY)
     return GuiCompositeRenderDisposition::BLOCKED;
 
-  CLog::Log(LOGERROR, "WAYLAND-VULKAN GUI frame admission failed: status={}",
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR, "WAYLAND-VULKAN GUI frame admission failed: status={}",
             static_cast<int>(status));
   return GuiCompositeRenderDisposition::BLOCKED;
 }
@@ -274,7 +275,7 @@ void CWinSystemWaylandVulkan::EndGuiComposite()
   if (status != KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::SUCCESS &&
       status != KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::NO_WORK)
   {
-    CLog::Log(LOGERROR, "WAYLAND-VULKAN GUI frame finalization failed: status={}",
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR, "WAYLAND-VULKAN GUI frame finalization failed: status={}",
               static_cast<int>(status));
   }
   m_guiCompositeAdmitted = false;
@@ -286,7 +287,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   if (!CheckRuntimeOwnerThread())
     return;
 
-  CLog::Log(LOGINFO, "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_RENDER rendered={} videoLayer={}",
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_RENDER rendered={} videoLayer={}",
             rendered, videoLayer);
   const uint64_t presentationFeedbackId = PrepareFramePresentation();
 
@@ -302,14 +303,14 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
           presentationFeedbackId != 0)
       {
         const bool associated = AssociateNativePresentationFeedback(presentationFeedbackId);
-        CLog::Log(LOGINFO,
+        KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                   "VULKAN-NATIVE-PRESENT phase=FEEDBACK_ASSOCIATION "
                   "presentationFeedbackId={} result={}",
                   presentationFeedbackId, associated ? "ASSOCIATED" : "NOT_FOUND");
       }
     }
   }
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_DISPOSITION status={} "
             "presentationFeedbackId={} feedbackAvailable={}",
             static_cast<int>(disposition), presentationFeedbackId,
@@ -331,7 +332,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
 {
   if (!m_runtimeController || !m_renderManager)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_ATTEMPT available=0 reason={} "
               "presentationAvailable=0",
               !m_runtimeController ? "RUNTIME_CONTROLLER_UNAVAILABLE"
@@ -342,7 +343,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
   auto* runtime = m_runtimeController->ActiveRuntime();
   if (!runtime || !runtime->IsActive() || !runtime->HasNativeGraph())
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_ATTEMPT available=0 reason={} "
               "presentationAvailable=0",
               !runtime              ? "RUNTIME_UNAVAILABLE"
@@ -354,7 +355,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
   const bool videoExpected = m_renderManager->IsConfigured();
   if (!videoExpected)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-FRAME-BRIDGE EXPECTATION old=unknown new=0 "
               "reason=RENDERER_NOT_CONFIGURED");
     static_cast<void>(runtime->SetPresentedVideoFrame(false, std::nullopt));
@@ -367,7 +368,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
   if (presentation.IsCurrent() && presentation.geometry)
     placement = MakeVideoPlacement(presentation.geometry->destination);
 
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_ATTEMPT presentationAvailable={} "
             "source={}:{}:{} handle={} placementValid={} rendererGeneration={} "
             "runtimeGeneration={} geometry={} rendererGenerationValid={}",
@@ -388,7 +389,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
 
   if (!runtime->SetPresentedVideoFrame(videoExpected, std::move(videoFrame)))
   {
-    CLog::Log(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
               "WAYLAND-VULKAN current video frame rejected by runtime generation contract");
   }
 }
@@ -634,7 +635,7 @@ CWinSystemWaylandVulkan::PrepareCandidatePublication(
       status == KODI::VIDEO::OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET)
     return CandidatePublicationReadiness::WAITING;
 
-  CLog::Log(LOGERROR,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
             "WAYLAND-VULKAN candidate output-owner registration rejected: status={} "
             "coordinator_lifetime={} transition={} owner={}",
             static_cast<int>(status), correlation->coordinatorLifetimeIdentity.value,
@@ -652,7 +653,7 @@ void CWinSystemWaylandVulkan::CancelCandidatePublication(VulkanRuntimeBundle& ru
   if (status != KODI::VIDEO::OutputOwnerBindingStatus::BOUND &&
       status != KODI::VIDEO::OutputOwnerBindingStatus::NOT_REQUIRED)
   {
-    CLog::Log(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
               "WAYLAND-VULKAN candidate output-owner cancellation rejected: status={} "
               "coordinator_lifetime={} transition={} owner={}",
               static_cast<int>(status), correlation->coordinatorLifetimeIdentity.value,
@@ -815,7 +816,7 @@ void CWinSystemWaylandVulkan::CancelOutputActivationTransaction(
       !preparation.previousSurfaceDestructionPerformed &&
       !m_renderManager->AbortVulkanDestructiveActivationBeforeDisposition(
           preparation.correlation, *preparation.activationAttemptGeneration))
-    CLog::Log(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
               "WAYLAND-VULKAN could not abort destructive activation before surface disposition");
   if (preparation.previousSurfaceDestructionPerformed &&
       !preparation.previousSurfaceDestroyed && preparation.activationAttemptGeneration)
@@ -824,7 +825,7 @@ void CWinSystemWaylandVulkan::CancelOutputActivationTransaction(
         preparation.correlation, *preparation.activationAttemptGeneration,
         KODI::VIDEO::PreviousSurfaceDisposition::DESTROYED);
     if (disposition.code != KODI::VIDEO::OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED)
-      CLog::Log(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
                 "WAYLAND-VULKAN failed to record already-destroyed predecessor surface");
   }
 }
@@ -836,7 +837,7 @@ void CWinSystemWaylandVulkan::FinishOutputActivationCancellation(
       !CheckRuntimeOwnerThread())
     return;
   if (!m_renderManager->EndVulkanOutputActivationDeferral(preparation.correlation))
-    CLog::Log(LOGERROR, "WAYLAND-VULKAN activation cancellation lost its mailbox deferral");
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR, "WAYLAND-VULKAN activation cancellation lost its mailbox deferral");
 }
 
 void CWinSystemWaylandVulkan::OutputActivationCommitted(
@@ -1003,11 +1004,11 @@ VulkanRuntimeOutputRealizationResult CWinSystemWaylandVulkan::RealizeNativeOutpu
 bool CWinSystemWaylandVulkan::AdmitNativeVideo(
     const VulkanLibplaceboProducerBundleRequest& request, CRenderManager& renderManager) noexcept
 {
-  CLog::Log(LOGINFO, "VULKAN-VIDEO-PREPARE phase=ADMISSION_ENTER");
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-VIDEO-PREPARE phase=ADMISSION_ENTER");
   const bool ownerThread = CheckRuntimeOwnerThread();
   if (!ownerThread)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=ADMISSION status=REJECTED reason=WRONG_OWNER_THREAD");
     return false;
   }
@@ -1015,14 +1016,14 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
   auto* runtime = m_runtimeController ? m_runtimeController->ActiveRuntime() : nullptr;
   if (!runtime)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=0 controllerPresent={} "
               "controllerState={} controllerGeneration={} reason=NO_ACTIVE_RUNTIME",
               m_runtimeController != nullptr,
               m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
                                   : "NO_CONTROLLER",
               m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0);
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=ADMISSION status=REJECTED reason=NO_ACTIVE_RUNTIME");
     return false;
   }
@@ -1032,7 +1033,7 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
                              ? foundation->Device().ExecutionContext()
                              : KODI::RENDERING::GraphicsExecutionContextIdentity{};
   const auto realization = runtime->RealizationKey();
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=1 state={} runtimeGeneration={} "
             "controllerState={} controllerGeneration={} executionGeneration={} "
             "presentationGeneration={} drawableGeneration={}",
@@ -1050,52 +1051,52 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
   {
     if (!m_runtimeRecipe.videoRequest)
     {
-      CLog::Log(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status=REJECTED "
                 "reason=ACTIVE_GRAPH_WITHOUT_VIDEO_REQUEST");
       return false;
     }
     if (!m_runtimeController)
     {
-      CLog::Log(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status=REJECTED "
                 "reason=NO_RUNTIME_CONTROLLER");
       return false;
     }
-    CLog::Log(LOGINFO, "VULKAN-VIDEO-PREPARE phase=RECIPE_ENTER mode=IDEMPOTENT");
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-VIDEO-PREPARE phase=RECIPE_ENTER mode=IDEMPOTENT");
     if (!m_runtimeController->SetRecipe(m_runtimeRecipe))
     {
-      CLog::Log(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status=REJECTED "
                 "reason=CONTROLLER_REJECTED_IDEMPOTENT_RECIPE");
       return false;
     }
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status=ACCEPTED "
               "reason=IDEMPOTENT_RECIPE_PERSISTED");
     m_renderManager = &renderManager;
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=CONTEXT_ENTER graph={} runtimeValidTokenPresent={}",
               static_cast<void*>(runtime->RendererContext().vulkanVideoGraph),
               runtime->RendererContext().vulkanVideoRuntimeValid != nullptr);
     runtime->PublishRendererContext(renderManager);
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=CONTEXT_RESULT status=RETURNED "
               "reason=VOID_CONTEXT_ASSIGNMENT");
     return true;
   }
 
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=ATTACH_ENTER runtimeGeneration={} state={} "
             "existingVideoGraph=0",
             runtime->Generation(), RuntimeStateName(runtime->State()));
   const auto previousRecipe = m_runtimeRecipe;
   auto admittedRecipe = previousRecipe;
   admittedRecipe.videoRequest = request;
-  CLog::Log(LOGINFO, "VULKAN-VIDEO-PREPARE phase=RECIPE_ENTER mode=VIDEO_GRAPH_ADMISSION");
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-VIDEO-PREPARE phase=RECIPE_ENTER mode=VIDEO_GRAPH_ADMISSION");
   const bool recipePublished =
       m_runtimeController && m_runtimeController->SetRecipe(admittedRecipe);
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status={} reason={}",
             recipePublished ? "ACCEPTED" : "REJECTED",
             recipePublished ? "VIDEO_REQUEST_PERSISTED_BEFORE_GRAPH_PUBLICATION" :
@@ -1106,7 +1107,7 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
 
   const auto attachResult = runtime->AttachVideoGraph(request);
   const bool attached = attachResult.IsAccepted();
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=ATTACH_RESULT status={} disposition={} reason={} "
             "graphPresent={} runtimeState={} controllerState={} controllerGeneration={}",
             attached ? "SUCCESS" : "FAILED",
@@ -1120,7 +1121,7 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
     const bool recipeRolledBack = m_runtimeController->SetRecipe(previousRecipe);
     if (recipeRolledBack)
       m_runtimeRecipe = previousRecipe;
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=ADMISSION status=REJECTED "
               "reason=ATTACH_VIDEO_GRAPH_FAILED recipeRollback={}", recipeRolledBack);
     return false;
@@ -1128,11 +1129,11 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
 
   m_renderManager = &renderManager;
   const auto context = runtime->RendererContext();
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=CONTEXT_ENTER graph={} runtimeValidTokenPresent={}",
             static_cast<void*>(context.vulkanVideoGraph), context.vulkanVideoRuntimeValid != nullptr);
   runtime->PublishRendererContext(renderManager);
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=CONTEXT_RESULT status=RETURNED "
             "reason=VOID_CONTEXT_ASSIGNMENT");
   return true;
@@ -1140,11 +1141,11 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
 
 bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager)
 {
-  CLog::Log(LOGINFO, "VULKAN-VIDEO-PREPARE phase=ENTER override=CWinSystemWaylandVulkan");
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-VIDEO-PREPARE phase=ENTER override=CWinSystemWaylandVulkan");
   const bool ownerThread = CheckRuntimeOwnerThread();
   if (!ownerThread)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=RESULT success=0 reason=WRONG_OWNER_THREAD "
               "admissionAttempted=0");
     return false;
@@ -1152,14 +1153,14 @@ bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager
   auto* runtime = m_runtimeController ? m_runtimeController->ActiveRuntime() : nullptr;
   if (!runtime)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=0 controllerPresent={} "
               "controllerState={} controllerGeneration={} reason=NO_ACTIVE_RUNTIME",
               m_runtimeController != nullptr,
               m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
                                   : "NO_CONTROLLER",
               m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0);
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=RESULT success=0 reason=NO_ACTIVE_RUNTIME "
               "admissionAttempted=0 attachAttempted=0");
     return false;
@@ -1170,7 +1171,7 @@ bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager
                              ? foundation->Device().ExecutionContext()
                              : KODI::RENDERING::GraphicsExecutionContextIdentity{};
   const auto realization = runtime->RealizationKey();
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=1 state={} runtimeGeneration={} "
             "controllerState={} controllerGeneration={} executionGeneration={} "
             "presentationGeneration={} drawableGeneration={}",
@@ -1182,7 +1183,7 @@ bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager
             realization ? realization->drawable.value : 0);
   if (!runtime->IsActive())
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=RESULT success=0 reason=RUNTIME_NOT_ACTIVE "
               "runtimeState={} admissionAttempted=0 attachAttempted=0",
               RuntimeStateName(runtime->State()));
@@ -1191,7 +1192,7 @@ bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager
 
   const bool admitted =
       AdmitNativeVideo(VulkanLibplaceboProducerBundleRequest{}, renderManager);
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=RESULT success={} reason={} admissionAttempted=1 "
             "runtimeGeneration={} graphPresent={}",
             admitted, admitted ? "VIDEO_GRAPH_AND_CONTEXT_PUBLISHED" : "ADMISSION_REJECTED",
@@ -1210,7 +1211,7 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
   recipe.outputTransitionCorrelation = correlation;
   if (m_runtimeController && !m_runtimeController->SetRecipe(recipe))
   {
-    CLog::Log(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
               "WAYLAND-VULKAN output transition recipe rejected coordinator_lifetime={} "
               "transition={}",
               correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration);

@@ -7,6 +7,7 @@
  */
 
 #include "WinSystemWaylandEGLContext.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include <algorithm>
 #include <limits>
@@ -579,7 +580,7 @@ void CWinSystemWaylandEGLContext::CompleteQualifiedVideoOutputActivation(
 
   m_outputPresentationAdmission.store(OutputPresentationAdmission::VIDEO_AND_GUI,
                                       std::memory_order_release);
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "STAGE5-RUNTIME milestone=OUTPUT_CONTRACT_ACTIVATED state=VIDEO_AND_GUI "
             "identity={}:{}:{} handle={} encoding={} mode={} mailbox={} qualification={} "
             "generations={}/{}/{}",
@@ -925,7 +926,7 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
         {
           const auto cadence = KODI::VIDEO::CPresentationCadenceTrace::Snapshot();
           const bool videoBlocked = IsVideoOutputPresentationBlocked();
-          CLog::LogF(
+          KODI_VULKAN_DIAGNOSTIC_LOGF(
               LOGDEBUG,
               "STAGE5-CADENCE pre-swap swap={} loop={} videoDraws={} lastVideoDrawSwap={} "
               "current={}:{} currentState={} past={}:{} pastState={} renderingVideo={} "
@@ -942,7 +943,7 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
           if (KODI::VIDEO::CPresentationCadenceTrace::IsZeroVideoDrawSwap(cadence,
                                                                             videoBlocked))
           {
-            CLog::LogF(
+            KODI_VULKAN_DIAGNOSTIC_LOGF(
                 LOGDEBUG,
                 "STAGE5-CADENCE ZERO-VIDEO-DRAW-SWAP swap={} loop={} current={}:{} "
                 "currentState={} past={}:{} pastState={} reason={}",

@@ -1,4 +1,5 @@
 #include "VulkanVideoRenderer.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
@@ -231,7 +232,7 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   const uint32_t width = layout.visibleWidth != 0 ? layout.visibleWidth : layout.decodedWidth;
   const uint32_t height = layout.visibleHeight != 0 ? layout.visibleHeight : layout.decodedHeight;
   const auto render = m_graph->Submit(picture, execution, {}, color, width, height);
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=GRAPH_RESULT status={}({}) sourceLayout={} "
              "pixelFormat={} width={} height={} rendererExecutionGeneration={} "
              "graphExecutionContextGeneration={}",
@@ -244,7 +245,7 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
                 : RendererSubmissionStatus::BACKEND_ERROR,
             RendererSubmissionDisposition::CALLER_RETAINED};
 
-  CLog::LogF(LOGINFO, "VULKAN-VIDEO-COMPLETION SUBMISSION_ACCEPTED source={}:{}:{} handle={} "
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-COMPLETION SUBMISSION_ACCEPTED source={}:{}:{} handle={} "
                      "owner=runtime_graph",
              picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
              handle.ToString());

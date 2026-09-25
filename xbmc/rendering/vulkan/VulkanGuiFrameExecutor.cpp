@@ -1,4 +1,5 @@
 #include "VulkanGuiFrameExecutor.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
 #include "VulkanGuiResourceRetirement.h"
@@ -329,7 +330,7 @@ VulkanGuiGeometryArenaStatus VulkanGuiFrameExecutor::ReserveGeometry(
     if (status != VulkanGuiGeometryArenaStatus::SUCCESS)
       return status;
     ++m_nextGeometryArenaGeneration;
-    CLog::Log(LOGINFO, "VULKAN-GUI-GEOMETRY phase=ARENA_CREATE generation={} capacity={} bytes",
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-GUI-GEOMETRY phase=ARENA_CREATE generation={} capacity={} bytes",
               arena->Generation(), arena->Capacity());
     try
     {
@@ -358,7 +359,7 @@ VulkanGuiGeometryArenaStatus VulkanGuiFrameExecutor::ReserveGeometry(
   if (status != VulkanGuiGeometryArenaStatus::SUCCESS)
     return status;
   ++m_nextGeometryArenaGeneration;
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-GUI-GEOMETRY phase=ARENA_GROW oldGeneration={} newGeneration={} capacity={} bytes",
             m_geometryArenas.back()->Generation(), successor->Generation(), successor->Capacity());
   try

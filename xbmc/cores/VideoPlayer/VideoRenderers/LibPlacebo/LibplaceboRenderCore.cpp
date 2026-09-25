@@ -4,6 +4,7 @@
  */
 
 #include "LibplaceboRenderCore.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "utils/log.h"
@@ -135,7 +136,7 @@ void CLibplaceboRenderCore::PreparePeakDetectionStateLocked(
 
   if (PeakDetectionDiagnosticsEnabled() && color != nullptr)
   {
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "STAGE5-COLOR-PEAK render work={} identity={}:{}:{} source={} processing={} "
         "peakMode={} peakQualified={} peakParamsPresent={} dynamicMetadata={} doviReshape={} "
@@ -180,7 +181,7 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
     const bool enhancement = request.sourceFrame && request.sourceFrame->enhancement_layer != nullptr;
     if (dovi || enhancement)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL render-core rejected predicate=EXECUTION_REQUEST_STRUCTURAL_VALIDITY "
                  "work={} authorityValid={} sourcePresent={} targetPresent={} paramsPresent={} "
                  "leaseAccepted={} dovi={} nlq={} enhancement={}",

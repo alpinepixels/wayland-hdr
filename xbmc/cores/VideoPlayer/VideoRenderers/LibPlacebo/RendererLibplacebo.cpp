@@ -4,6 +4,7 @@
  */
 
 #include "RendererLibplacebo.h"
+#include "utils/VulkanDiagnosticControl.h"
 #include "StandaloneTerminalOwnershipTransfer.h"
 #include "system_gl.h"
 
@@ -254,7 +255,7 @@ void LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason reason,
 
   KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(reason);
   const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
-  CLog::LogF(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
              "STAGE5-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
              "identity={}:{}:{} reason={}",
              serials.renderLoopSerial, serials.swapSerial, current.ToString(), past.ToString(),
@@ -625,7 +626,7 @@ struct CRendererLibplacebo::StandaloneGraph
 
     core->ResetTemporalState();
     if (PeakDetectionDiagnosticsEnabled())
-      CLog::Log(LOGDEBUG, "STAGE5-COLOR-PEAK cache-reset scope=SOURCE_LIFECYCLE");
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG, "STAGE5-COLOR-PEAK cache-reset scope=SOURCE_LIFECYCLE");
   }
 
   [[nodiscard]] OpenGLContextRetirementDisposition Retire(
@@ -654,7 +655,7 @@ struct CRendererLibplacebo::StandaloneGraph
           const auto previous = stablePresentation->Invalidate();
           if (previous)
           {
-            CLog::LogF(LOGDEBUG,
+            KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                        "STAGE5-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
                        "targetGeneration={} contextGeneration={} reason=GRAPH_RETIREMENT",
                        previous->work.workGeneration, previous->presentation.epoch,
@@ -811,7 +812,7 @@ PrepareAuthorizedPresentationTransaction(
   const auto prepared = graph.presentationTransactions.Prepare(preparation);
   if (!prepared.IsAccepted())
   {
-    CLog::LogF(LOGWARNING,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
                "STANDALONE-LIBPLACEBO transaction preparation rejected handle={} status={}",
                authorization.handle.ToString(), static_cast<int>(prepared.status));
     return std::nullopt;
@@ -825,7 +826,7 @@ PrepareAuthorizedPresentationTransaction(
         prepared.transaction,
         KODI::VIDEO::LIBPLACEBO::PresentationTransactionInvalidation::
             PRESENTATION_AUTHORIZATION_REVOKED));
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STANDALONE-LIBPLACEBO transaction authorization rejected "
                "handle={} transactionGeneration={} status={}",
                authorization.handle.ToString(), prepared.transaction.identity.transactionGeneration,
@@ -869,7 +870,7 @@ void LogStage5VisibleTarget(const CRendererLibplacebo::StandaloneGraph& graph,
 {
   const auto& content = graph.target->CurrentContent();
   const auto producer = graph.outputPreparationRenderTargetProducer.GetSnapshot();
-  CLog::LogF(
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGDEBUG,
       "STAGE5-PRESENT visible-target phase={} requestedHandle={} valid={} "
       "presentation={}:{}:{} visibleHandle={} workSlot={}:{} work={} "
@@ -1138,7 +1139,7 @@ StandaloneTargetSelection SelectStandaloneTarget(
       });
   if (!reservation.IsAccepted())
   {
-    CLog::LogF(LOGWARNING, "STAGE5-TARGET reserve rejected handle={} status={}",
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING, "STAGE5-TARGET reserve rejected handle={} status={}",
                transaction.identity.frame.ToString(), static_cast<int>(reservation.status));
     return {};
   }
@@ -1228,7 +1229,7 @@ bool PromoteStablePresentation(CRendererLibplacebo::StandaloneGraph& graph,
   }
   if (previous)
   {
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STAGE5-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
                "targetGeneration={} contextGeneration={} reason=REPLACED_BY_NEWER_STABLE",
                previous->work.workGeneration, previous->presentation.epoch,
@@ -1239,7 +1240,7 @@ bool PromoteStablePresentation(CRendererLibplacebo::StandaloneGraph& graph,
                previous->targetIdentity.targetGeneration,
                previous->targetIdentity.executionContext.contextGeneration);
   }
-  CLog::LogF(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
              "STAGE5-PRESENTATION stable-promote work={} identity={}:{}:{} handle={} "
              "targetGeneration={} contextGeneration={} replacedWork={}",
              content.identity.renderedWork.workGeneration, content.presentation.epoch,
@@ -1260,7 +1261,7 @@ void InvalidateStablePresentation(CRendererLibplacebo::StandaloneGraph& graph, c
   if (!previous)
     return;
   graph.isolatedTargets->InvalidateStable(previous->work);
-  CLog::LogF(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
              "STAGE5-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
              "targetGeneration={} contextGeneration={} reason={}",
              previous->work.workGeneration, previous->presentation.epoch,
@@ -1311,7 +1312,7 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
   {
     graph.targetExtentSyncFailed = true;
     static_cast<void>(graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
-    CLog::LogF(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                "STANDALONE-LIBPLACEBO target-extent synchronization contained "
                "reason=INVALID_SEED_TARGET");
     return StandaloneTargetExtentSyncStatus::FAILED;
@@ -1326,7 +1327,7 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
   {
     graph.targetExtentSyncFailed = true;
     static_cast<void>(graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
-    CLog::LogF(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                "STANDALONE-LIBPLACEBO target-extent synchronization contained "
                "reason=EXECUTION_CONTEXT_REPLACEMENT");
     return StandaloneTargetExtentSyncStatus::FAILED;
@@ -1354,7 +1355,7 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
           KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS ||
       completionPending || poolPending)
   {
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "STANDALONE-LIBPLACEBO target-extent successor pending "
         "old={}x{} new={}x{} surfaceGeneration={} completionStatus={} "
@@ -1372,7 +1373,7 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
 
   if (replacement.status != LibplaceboRenderTargetStatus::SUCCESS || !replacement.target)
   {
-    CLog::LogF(LOGWARNING,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
                "STANDALONE-LIBPLACEBO target-extent successor allocation deferred "
                "old={}x{} new={}x{} surfaceGeneration={} status={}",
                currentDescriptor.width, currentDescriptor.height,
@@ -1400,7 +1401,7 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
         graph.targetRealizer->Retire(*replacement.target, backend);
     graph.targetExtentSyncFailed = true;
 
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGERROR,
         "STANDALONE-LIBPLACEBO target-extent synchronization contained "
         "reason=OLD_POOL_RETIRE_FAILED old={}x{} new={}x{} "
@@ -1424,7 +1425,7 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
         graph.targetRealizer->Retire(*replacement.target, backend);
     graph.targetExtentSyncFailed = true;
 
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGERROR,
         "STANDALONE-LIBPLACEBO target-extent synchronization contained "
         "reason=SEED_TARGET_RETIRE_FAILED old={}x{} new={}x{} "
@@ -1440,7 +1441,7 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
   // physical successor; source/crop/destination semantics are unchanged.
   graph.target = std::move(replacement.target);
 
-  CLog::LogF(
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
       "STANDALONE-LIBPLACEBO target-extent successor committed "
       "old={}x{} new={}x{} surfaceGeneration={} "
@@ -1536,7 +1537,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
               producerRetirement.status ==
                   KODI::VIDEO::OutputPreparationProducerPublicationStatus::GENERATION_EXHAUSTED)
           {
-            CLog::LogF(LOGERROR,
+            KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                        "STANDALONE-LIBPLACEBO render-target producer invalidation failed "
                        "handle={} status={} publicationGeneration={}",
                        handle.ToString(), static_cast<int>(producerRetirement.status),
@@ -1546,7 +1547,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           const auto retired =
               graph.slots->Retire(slot, backend.executionContext);
 
-          CLog::LogF(
+          KODI_VULKAN_DIAGNOSTIC_LOGF(
               LOGDEBUG,
               "STANDALONE-LIBPLACEBO pre-GPU retirement handle={} retireStatus={} reason={}",
               handle.ToString(), static_cast<int>(retired), static_cast<int>(failureReason));
@@ -1559,7 +1560,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
 
     if (importer == nullptr)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STANDALONE-LIBPLACEBO unsupported source handle={} layout={} planes={} "
                  "selectedRoutePresent={} selectedImporterAdmission={}",
                  handle.ToString(), static_cast<int>(staged->picture->sourceColorState.layout.kind),
@@ -1615,7 +1616,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     if (imported.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS ||
         !imported.imported)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STANDALONE-LIBPLACEBO import failed handle={} status={}",
                  handle.ToString(), static_cast<int>(imported.status));
 
@@ -1631,7 +1632,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
 
     if (!importedLayout)
     {
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGERROR,
           "STANDALONE-LIBPLACEBO imported layout qualification failed "
           "handle={} sampleDepth={} storageDepth={} bitShift={} planes={}",
@@ -1649,7 +1650,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       if (containment !=
           KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
       {
-        CLog::LogF(
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
             LOGERROR,
             "STANDALONE-LIBPLACEBO unpublished import containment failed "
             "handle={} status={}",
@@ -1667,7 +1668,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     if (!importedRepresentation)
     {
       const auto containment = importer->Retire(*imported.imported, backend);
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STANDALONE-LIBPLACEBO imported representation qualification failed "
                  "handle={} containmentStatus={}",
                  handle.ToString(), static_cast<int>(containment));
@@ -1686,7 +1687,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
         staged->picture->sourceColorState.classification ==
             KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7)
     {
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "STAGE5-P7 software-primary-import identity={}:{}:{} status=SUCCESS textures={} "
           "planes={} sampleDepth={} storageBits={} bitShift={} importer={} vaapi=false",
@@ -1723,7 +1724,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     if (attachStatus !=
         KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus::ACCEPTED)
     {
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGERROR,
           "STANDALONE-LIBPLACEBO import publication failed "
           "handle={} status={} structural={} ownedPlanes={} "
@@ -1746,7 +1747,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
         if (containment !=
             KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
         {
-          CLog::LogF(
+          KODI_VULKAN_DIAGNOSTIC_LOGF(
               LOGERROR,
               "STANDALONE-LIBPLACEBO rejected import containment failed "
               "handle={} status={}",
@@ -1783,7 +1784,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           staged->layeredResources->Resources().auxiliaryResources.size() == 1 &&
           staged->layeredResources->Resources().auxiliaryResources.front().role ==
               KODI::VIDEO::LIBPLACEBO::PresentationResourceRole::ENHANCEMENT_LAYER;
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "STAGE5-FEL association readiness stage=realization handle={} identity={}:{}:{} "
           "primarySequence={} primaryTimeline={} expectedEnhancementSequence={} "
@@ -1919,7 +1920,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           producerRetirement.status ==
               KODI::VIDEO::OutputPreparationProducerPublicationStatus::GENERATION_EXHAUSTED)
       {
-        CLog::LogF(LOGERROR,
+        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                    "STANDALONE-LIBPLACEBO render-target producer invalidation failed "
                    "handle={} status={} publicationGeneration={}",
                    handle.ToString(), static_cast<int>(producerRetirement.status),
@@ -1930,7 +1931,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
         const auto& visibleAfterFailure = target.CurrentContent();
         const bool preservedPrevious = previousVisibleContent.IsValid() && visibleAfterFailure &&
                                        visibleAfterFailure->identity == previousVisibleContent;
-        CLog::LogF(
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
             LOGDEBUG,
             "STAGE5-PRESENT realization failure handle={} status={} work={} targetMutated={} "
             "previousVisibleHandle={} previousPublicationGeneration={} "
@@ -1945,7 +1946,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
             producerRetirement.publicationGeneration, preservedPrevious);
         LogStage5VisibleTarget(graph, "after-realization-failure", handle);
       }
-      CLog::LogF(LOGERROR, "STANDALONE-LIBPLACEBO render failed handle={} work={} status={}",
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR, "STANDALONE-LIBPLACEBO render failed handle={} work={} status={}",
                  handle.ToString(), render.work.workGeneration, static_cast<int>(render.status));
       return {};
     }
@@ -1958,7 +1959,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       // Rendering has already issued. Do not reclassify this as pre-GPU
       // failure or release a newer slot; the existing exact work/completion
       // records remain authoritative for later retirement.
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STANDALONE-LIBPLACEBO issued work missing transaction completion binding "
                  "handle={} transactionGeneration={} work={}",
                  handle.ToString(), transaction.identity.transactionGeneration,
@@ -1979,7 +1980,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     {
       const auto producerRetirement =
           graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime();
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STANDALONE-LIBPLACEBO render-target producer publication rejected "
                  "handle={} desiredOutput={} targetValid={} retirementStatus={}",
                  handle.ToString(), desiredOutput != nullptr, descriptor.IsStructurallyValid(),
@@ -2000,7 +2001,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     {
       const auto producerRetirement =
           graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime();
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STANDALONE-LIBPLACEBO render-target producer publication failed "
                  "handle={} status={} publicationGeneration={} retirementStatus={}",
                  handle.ToString(), static_cast<int>(producerPublication.status),
@@ -2115,7 +2116,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                       OutputPreparationProducerPublicationStatus::
                           GENERATION_EXHAUSTED)
           {
-            CLog::LogF(
+            KODI_VULKAN_DIAGNOSTIC_LOGF(
                 LOGERROR,
                 "STANDALONE-LIBPLACEBO retained-field producer "
                 "invalidation failed handle={} status={} "
@@ -2125,7 +2126,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                 producerRetirement.publicationGeneration);
           }
 
-          CLog::LogF(
+          KODI_VULKAN_DIAGNOSTIC_LOGF(
               LOGERROR,
               "STANDALONE-LIBPLACEBO retained-field render failed "
               "handle={} work={} field={} pass={} status={}",
@@ -2143,7 +2144,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                  transaction, render.work, *render.completion)
                  .IsAccepted())
         {
-          CLog::LogF(
+          KODI_VULKAN_DIAGNOSTIC_LOGF(
               LOGERROR,
               "STANDALONE-LIBPLACEBO issued retained-field work missing transaction "
               "completion binding handle={} transactionGeneration={} work={}",
@@ -2332,7 +2333,7 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
   if (CLibplaceboGpuStageFenceTrace::IsEnabled())
   {
     graph->gpuStageFences = std::make_unique<CLibplaceboGpuStageFenceTrace>();
-    CLog::Log(LOGINFO, "STAGE5-GPU-STAGE enabled capacity=64");
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "STAGE5-GPU-STAGE enabled capacity=64");
   }
   graph->vaapiExporter = std::make_unique<CVaapiDmaBufExportAdapter>();
 
@@ -2374,7 +2375,7 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
       STANDALONE_TARGET_POOL_CAPACITY);
   graph->stablePresentation =
       std::make_unique<KODI::VIDEO::LIBPLACEBO::CLibplaceboStablePresentationOwner>();
-  CLog::LogF(LOGDEBUG, "STAGE5-PRESENTATION target-pool capacity={}", STANDALONE_TARGET_POOL_CAPACITY);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "STAGE5-PRESENTATION target-pool capacity={}", STANDALONE_TARGET_POOL_CAPACITY);
   graph->executor = std::make_unique<CLibplaceboRenderExecutor>();
   graph->presentationLayoutOwner = std::make_unique<CLibplaceboPresentationLayoutOwner>();
 
@@ -2441,7 +2442,7 @@ bool CRendererLibplacebo::Configure(const VideoPicture& picture,
   const auto videoRenderExtent = ResolveStandaloneVideoRenderExtent(m_destRect);
   if (!videoRenderExtent)
   {
-    CLog::LogF(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                "STANDALONE-LIBPLACEBO invalid semantic video-render extent "
                "destination={:.3f},{:.3f}->{:.3f},{:.3f}",
                m_destRect.x1, m_destRect.y1, m_destRect.x2, m_destRect.y2);
@@ -2615,7 +2616,7 @@ RendererSubmissionResult CRendererLibplacebo::SubmitVideoPicture(
         resources.auxiliaryResources.cbegin(), resources.auxiliaryResources.cend(),
         [](const auto& resource)
         { return resource.role == KODI::VIDEO::LIBPLACEBO::PresentationResourceRole::ENHANCEMENT_LAYER; });
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "STAGE5-FEL resource reservation primaryIdentity={}:{}:{} primarySource={}:{} "
         "enhancementSource={}:{} decoderEpoch={} handle={} slot={}:{} enhancementLease={}:{}",
@@ -2634,7 +2635,7 @@ RendererSubmissionResult CRendererLibplacebo::SubmitVideoPicture(
   if (execution.contributors.enhancement && !m_graph->firstAssociatedSubmissionLogged)
   {
     const auto& enhancement = *execution.contributors.enhancement;
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "STAGE5-RUNTIME milestone=FIRST_ASSOCIATED_RENDERER_SUBMISSION "
                "handle={} identity={}:{}:{} primarySequence={} enhancementSequence={} "
                "contributorTimeline={} enhancementEpoch={} rendererExecutionGeneration={}",
@@ -2884,7 +2885,7 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   {
     static_cast<void>(
         m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
-    CLog::LogF(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                "STANDALONE-LIBPLACEBO qualified target preparation rejected "
                "invalid semantic video-render extent "
                "destination={:.3f},{:.3f}->{:.3f},{:.3f}",
@@ -2898,7 +2899,7 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   {
     static_cast<void>(
         m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         targetExtentSync == StandaloneTargetExtentSyncStatus::RETRY_LATER
             ? LOGDEBUG
             : LOGERROR,
@@ -2912,7 +2913,7 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   if (completions.status != KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS)
   {
     static_cast<void>(m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
-    CLog::LogF(LOGWARNING,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
                "STANDALONE-LIBPLACEBO qualified target preparation blocked "
                "handle={} completionStatus={}",
                handle.ToString(), static_cast<int>(completions.status));
@@ -2936,7 +2937,7 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
     static_cast<void>(
         m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
 
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGWARNING,
         "STANDALONE-LIBPLACEBO qualified target preparation rejected "
         "invalid field realization handle={} flags=0x{:x}",
@@ -2952,7 +2953,7 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
     static_cast<void>(
         m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
 
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGWARNING,
         "STANDALONE-LIBPLACEBO qualified target preparation rejected "
         "FIELD1 handle={} flags=0x{:x}",
@@ -2964,7 +2965,7 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   if (!expectedEncoding || !descriptor.IsStructurallyValid())
   {
     static_cast<void>(m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
-    CLog::LogF(LOGWARNING,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
                "STANDALONE-LIBPLACEBO qualified target preparation rejected "
                "handle={} output={} targetValid={}",
                handle.ToString(), expectedEncoding.has_value(), descriptor.IsStructurallyValid());
@@ -2983,7 +2984,7 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   if (!ready)
     static_cast<void>(m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
 
-  CLog::LogF(ready ? LOGDEBUG : LOGWARNING,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(ready ? LOGDEBUG : LOGWARNING,
              "STANDALONE-LIBPLACEBO qualified target preparation "
              "handle={} transactionPending=true nativeIssue=false publicationStatus={} "
              "publicationGeneration={}",
@@ -3007,7 +3008,7 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus CRendererLibplacebo::SubmitColorO
   m_graph->acknowledgedOutput = output;
   if (!m_graph->firstColorSignalAcknowledgedLogged)
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "STAGE5-RUNTIME milestone=FIRST_COLOUR_STATE_ACKNOWLEDGED "
                "encoding={} mode={} contextGeneration={} "
                "note=renderer-acknowledgement-not-platform-activation",
@@ -3134,7 +3135,7 @@ RendererFlushResult CRendererLibplacebo::FlushWithDisposition(
       !m_graph->IsExactCurrent())
   {
     result.backendError = true;
-    CLog::LogF(LOGWARNING,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
                "STANDALONE-LIBPLACEBO flush unavailable reason={} "
                "exactCurrent=false",
                static_cast<int>(request.reason));
@@ -3158,7 +3159,7 @@ RendererFlushResult CRendererLibplacebo::FlushWithDisposition(
   result.backendError =
       KODI::VIDEO::LIBPLACEBO::IsRendererCompletionBackendFailure(completion.status);
 
-  CLog::LogF(
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
       result.backendError ? LOGWARNING : LOGDEBUG,
       "STANDALONE-LIBPLACEBO flush reconciled reason={} status={} "
       "completionStatus={} backendError={} buffersPreserved=false gpuIdle=false "
@@ -3222,7 +3223,7 @@ RendererRetirementNotificationStatus CRendererLibplacebo::RetireFrame(
   // TryReleaseBuffer(), where exact GL execution authority is required.
   if (handle.index < 0 || !handle.HasGeneration())
   {
-    CLog::LogF(LOGWARNING,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
                "STANDALONE-LIBPLACEBO logical retirement invalid "
                "handle={} reason={}",
                handle.ToString(), static_cast<int>(reason));
@@ -3231,7 +3232,7 @@ RendererRetirementNotificationStatus CRendererLibplacebo::RetireFrame(
 
   if (!m_graph || !m_graph->IsLifetimeCurrent())
   {
-    CLog::LogF(LOGWARNING,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
                "STANDALONE-LIBPLACEBO logical retirement unavailable "
                "handle={} reason={} lifetimeCurrent=false",
                handle.ToString(), static_cast<int>(reason));
@@ -3244,7 +3245,7 @@ RendererRetirementNotificationStatus CRendererLibplacebo::RetireFrame(
 
   if (!slot)
   {
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STANDALONE-LIBPLACEBO logical retirement stale "
                "handle={} reason={}",
                handle.ToString(), static_cast<int>(reason));
@@ -3270,7 +3271,7 @@ RendererRetirementNotificationStatus CRendererLibplacebo::RetireFrame(
     return RendererRetirementNotificationStatus::ALREADY_RETIRING;
   }
 
-  CLog::LogF(LOGWARNING,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
              "STANDALONE-LIBPLACEBO logical retirement rejected "
              "handle={} reason={} status={}",
              handle.ToString(), static_cast<int>(reason),
@@ -3334,7 +3335,7 @@ RendererReleaseStatus CRendererLibplacebo::TryReleaseBuffer(const RenderFrameHan
     if (fel)
     {
       const auto& enhancement = *retainedExecution->contributors.enhancement;
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "STAGE5-FEL resource retirement handle={} slot={}:{} primaryIdentity={}:{}:{} "
           "primarySource={}:{} enhancementSource={}:{} decoderEpoch={} role={} "
@@ -3586,7 +3587,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   if (!m_graph || m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
       !m_graph->IsExactCurrent())
   {
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STANDALONE-LIBPLACEBO presentation rejected before draw handle={} executionGeneration={}",
                handle.ToString(), authorization.rendererExecutionGeneration);
     LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason::RENDERER_NOT_READY, handle,
@@ -3613,7 +3614,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
       backend.executionContext.contextGeneration != windowSurface.contextGeneration ||
       !m_graph->presentationLayoutOwner)
   {
-    CLog::LogF(LOGDEBUG, "STANDALONE-LIBPLACEBO stale drawable rejected before draw handle={}",
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "STANDALONE-LIBPLACEBO stale drawable rejected before draw handle={}",
                handle.ToString());
     LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason::SURFACE_UNAVAILABLE, handle,
                      handle2, authorization.identity);
@@ -3628,7 +3629,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   const auto videoRenderExtent = ResolveStandaloneVideoRenderExtent(destination);
   if (!videoRenderExtent)
   {
-    CLog::LogF(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                "STANDALONE-LIBPLACEBO presentation rejected invalid semantic "
                "video-render extent destination={:.3f},{:.3f}->{:.3f},{:.3f}",
                destination.x1, destination.y1, destination.x2, destination.y2);
@@ -3646,7 +3647,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
 
   if (!fieldRealization)
   {
-    CLog::LogF(LOGWARNING,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
                "STANDALONE-LIBPLACEBO invalid field realization "
                "handle={} flags=0x{:x}",
                handle.ToString(), flags);
@@ -3669,7 +3670,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
       SynchronizeStandaloneTargetExtent(*m_graph, *videoRenderExtent, windowSurface, backend);
   if (targetExtentSync != StandaloneTargetExtentSyncStatus::READY)
   {
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         targetExtentSync == StandaloneTargetExtentSyncStatus::RETRY_LATER
             ? LOGDEBUG
             : LOGERROR,
@@ -3766,7 +3767,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
                                                 authorization.rendererExecutionGeneration};
       return true;
     }
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STAGE5-PRESENTATION stable-redraw unavailable handle={} reason={} status={}",
                handle.ToString(), reason, static_cast<int>(result.status));
     return false;
@@ -3806,7 +3807,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   {
     if (!targetSelection.reservation)
     {
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGERROR,
           "STAGE5-TARGET new render missing exact reservation handle={}",
           handle.ToString());
@@ -3831,12 +3832,12 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
         if (!m_graph->isolatedTargets->Commit(*targetSelection.reservation,
                                               content->identity.renderedWork))
         {
-          CLog::LogF(LOGERROR, "STAGE5-TARGET reservation commit rejected handle={}", handle.ToString());
+          KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR, "STAGE5-TARGET reservation commit rejected handle={}", handle.ToString());
           if (redrawStable("TARGET_COMMIT_REJECTED"))
             return {};
           return {};
         }
-        CLog::LogF(LOGDEBUG, "STAGE5-TARGET render work={} targetGeneration={}",
+        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "STAGE5-TARGET render work={} targetGeneration={}",
                    content->identity.renderedWork.workGeneration,
                    targetSelection.reservation->targetIdentity.targetGeneration);
       }
@@ -3862,7 +3863,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
       if (const auto* request = transaction->execution.ProcessRequest();
           request && KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(*request))
       {
-        CLog::LogF(
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
             LOGDEBUG,
             "STAGE5-PRESENT realization not-presented handle={} preGpuFailure={} "
             "exactContentReady={} completionBindingReady={} producerReady={}",
@@ -3892,7 +3893,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
         !SamePresentation(retainedContent->presentation,
                           authorization.identity))
     {
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGERROR,
           "STAGE5-PRESENTATION repeat-target exact ownership rejected "
           "identity={}:{}:{} handle={} retainedWork={}",
@@ -3910,7 +3911,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
 
     const auto targetIdentity = m_graph->isolatedTargets->TargetIdentity(retainedWork);
 
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "STAGE5-PRESENTATION repeat-target-ready "
         "identity={}:{}:{} handle={} rendererSlot={}:{} "
@@ -3966,7 +3967,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   {
     m_graph->isolatedTargets->MarkPresentationUse(current->identity.renderedWork);
     const auto targetIdentity = m_graph->isolatedTargets->TargetIdentity(current->identity.renderedWork);
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STAGE5-TARGET presentation-use work={} handle={} targetGeneration={} contextGeneration={}",
                current->identity.renderedWork.workGeneration, handle.ToString(),
                targetIdentity ? targetIdentity->targetGeneration : 0,
@@ -3980,7 +3981,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     if (!PromoteStablePresentation(*m_graph, *targetSelection.target, authorization,
                                    *fieldRealization, publishedLayout->surface))
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-PRESENTATION stable promotion rejected handle={} work={}",
                  handle.ToString(), current->identity.renderedWork.workGeneration);
     }
@@ -3994,7 +3995,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
         transaction->resources.auxiliaryResources.cend(),
         [](const auto& resource)
         { return resource.role == KODI::VIDEO::LIBPLACEBO::PresentationResourceRole::ENHANCEMENT_LAYER; });
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "STAGE5-FEL presentation handle={} work={} primaryIdentity={}:{}:{} primarySource={}:{} "
         "enhancementSource={}:{} decoderEpoch={} targetGeneration={} enhancementLease={}:{} status={}",
@@ -4021,7 +4022,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
       !m_graph->firstAssociatedPresentationIssuedLogged)
   {
     const auto& enhancement = *transaction->execution.contributors.enhancement;
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "STAGE5-RUNTIME milestone=FIRST_ASSOCIATED_BASE_PRESENTATION_ISSUED "
                "handle={} identity={}:{}:{} transactionGeneration={} primarySequence={} "
                "enhancementSequence={} contributorTimeline={} enhancementEpoch={}",
@@ -4038,7 +4039,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   if (presented.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS &&
       presented.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER)
   {
-    CLog::LogF(LOGERROR, "STANDALONE-LIBPLACEBO presentation failed handle={} status={}",
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR, "STANDALONE-LIBPLACEBO presentation failed handle={} status={}",
                handle.ToString(), static_cast<int>(presented.status));
   }
   if (presented.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS &&

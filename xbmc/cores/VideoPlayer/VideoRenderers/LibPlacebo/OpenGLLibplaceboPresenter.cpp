@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "OpenGLLibplaceboPresenter.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "LibplaceboGpuStageFences.h"
 #include "StandaloneVideoRenderExtent.h"
@@ -44,7 +45,7 @@ void LogCadencePresenterNoDraw(const LibplaceboPresentationRequest& request,
 
   KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(reason);
   const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
-  CLog::LogF(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
              "STAGE5-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
              "identity={}:{}:{} reason={}",
              serials.renderLoopSerial, serials.swapSerial,
@@ -342,7 +343,7 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     if (issued)
     {
       KODI::VIDEO::CPresentationCadenceTrace::RecordVideoDraw();
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "STAGE5-CADENCE video-draw loop={} swap={} current={} past={} work={} "
           "identity={}:{}:{} texture={} authorization=true draw=true",
@@ -357,7 +358,7 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     {
       KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(
           KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_DRAW_DECLINED);
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "STAGE5-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
           "identity={}:{}:{} reason={}",
@@ -504,7 +505,7 @@ bool COpenGLLibplaceboPresenter::EnsureDrawResources()
     return false;
   }
 
-  CLog::Log(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
             "STANDALONE-LIBPLACEBO presenter resources created program={} vao={} "
             "nearestSampler={} linearSampler={}",
             m_program, m_vao, m_nearestSampler, m_linearSampler);

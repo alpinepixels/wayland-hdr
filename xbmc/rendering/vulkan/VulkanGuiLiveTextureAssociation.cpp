@@ -1,4 +1,5 @@
 #include "VulkanGuiLiveTextureAssociation.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "guilib/Texture.h"
 #include "utils/log.h"
@@ -42,7 +43,7 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::Resolve(const CTe
   const auto identity = texture.SourceIdentity();
   if (!identity.IsValid() || !m_resolver)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-GUI-DRAW phase=SOURCE_ASSOCIATION sourceInstance={} generation={} "
               "identityValid={} resolverAvailable={} result=INVALID_SOURCE reason={}",
               identity.instance.value, identity.generation.value, identity.IsValid(),
@@ -55,7 +56,7 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::Resolve(const CTe
     auto result = m_resolver->Resolve(*found->second.snapshot);
     if (result.status == VulkanGuiTextureResolveStatus::INVALID_SOURCE)
     {
-      CLog::Log(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "VULKAN-GUI-DRAW phase=SOURCE_RESOLVE sourceInstance={} generation={} "
                 "snapshotIdentity={} result={} reason=resolver_rejected_associated_snapshot",
                 identity.instance.value, identity.generation.value,
@@ -67,7 +68,7 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::Resolve(const CTe
   const auto captured = CaptureVulkanGuiTextureSourceSnapshot(texture);
   if (captured.status != VulkanGuiTextureSourceSnapshotStatus::SUCCESS)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-GUI-DRAW phase=SOURCE_SNAPSHOT sourceInstance={} generation={} "
               "snapshotStatus={} pixels={} textureExtent={}x{} imageExtent={}x{} pitch={} "
               "format={} swizzle={} scaling={} mipmapped={} reason=snapshot_capture_rejected",
@@ -111,7 +112,7 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::Resolve(const CTe
   auto result = m_resolver->Resolve(*replacement);
   if (result.status == VulkanGuiTextureResolveStatus::INVALID_SOURCE)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-GUI-DRAW phase=SOURCE_RESOLVE sourceInstance={} generation={} "
               "snapshotIdentity={} result={} reason=resolver_rejected_new_snapshot",
               identity.instance.value, identity.generation.value, replacement->Identity(),

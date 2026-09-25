@@ -1,4 +1,5 @@
 #include "VulkanRuntimeGenerationController.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/log.h"
 
@@ -42,7 +43,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   const auto state = m_state.CurrentState();
   if (m_state.ShutdownRequested())
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
               "reason=SHUTDOWN_REQUESTED state={} activationTransactionPresent={}",
               GenerationStateName(state), m_activationTransaction.has_value());
@@ -50,7 +51,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   }
   if (m_activationTransaction)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
               "reason=ACTIVATION_TRANSACTION_PRESENT state={}",
               GenerationStateName(state));
@@ -62,7 +63,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     // recipe publication is the retry signal; never pretend that the predecessor resumed.
     if (m_active && !m_active->IsQuiescent())
     {
-      CLog::Log(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
                 "reason=ACTIVE_RUNTIME_NOT_QUIESCENT state={} activeRuntimeGeneration={}",
                 GenerationStateName(state), m_active->Generation());
@@ -70,7 +71,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     }
     if (m_retainedPredecessor)
     {
-      CLog::Log(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
                 "reason=RETAINED_PREDECESSOR_PRESENT state={}",
                 GenerationStateName(state));
@@ -84,7 +85,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   {
     if (!m_state.RequestReplacement())
     {
-      CLog::Log(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
                 "reason=REQUEST_REPLACEMENT_REJECTED state={} transitionChanged=1",
                 GenerationStateName(state));
@@ -93,7 +94,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     if (!m_active->BeginQuiesce())
     {
       m_state.Fail();
-      CLog::Log(LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
                 "reason=ACTIVE_RUNTIME_BEGIN_QUIESCE_FAILED state={}",
                 GenerationStateName(state));

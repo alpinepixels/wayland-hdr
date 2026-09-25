@@ -4,6 +4,7 @@
  */
 
 #include "SoftwareFrameImporter.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
@@ -257,7 +258,7 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
 {
   const auto logImport = [](const char* stage, const char* reason,
                             LibplaceboOperationStatus status, int plane) {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_IMPORT substage={} status={}({}) "
                "reason={} plane={}",
                stage, OperationStatusName(status), static_cast<int>(status), reason, plane);
@@ -267,7 +268,7 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
       return;
 
     const auto identity = resource.auxiliaryIdentity.value_or(PresentationResourceLeaseIdentity{});
-    CLog::LogF(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                "STAGE5-FEL enhancement upload rejected predicate={} lease={}:{} format={} "
                "extent={}x{} planes={} sampleDepth={} storageDepth={} bitShift={} plane={} "
                "dataPresent={} stride={}",
@@ -695,7 +696,7 @@ LibplaceboFrameImportAdmission CSoftwareFrameImporter::CanImport(
                                        request.backend.executionContext.IsValid() &&
                                        request.expectedExecutionContext ==
                                            request.backend.executionContext;
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_CAN_IMPORT admission={}({}) reason={} "
                "layoutKind={} pixelFormat={} planeCount={} sampleDepth={} storageDepth={} "
                "bitShift={} pixelStructureSpecified={} pixelStructureValid={} "
@@ -763,7 +764,7 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::Import(
   const auto admission = CanImport(request);
   if (admission != LibplaceboFrameImportAdmission::ACCEPTED)
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_IMPORT substage=IMPORT_PRECONDITION "
                "status={}({}) reason=CAN_IMPORT_REJECTED",
                OperationStatusName(ToImportStatus(admission)),
@@ -805,7 +806,7 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::ImportSecondary(
   const AVFrame* frame = request.contributor->GetDecodedFrame();
   if (!layout || frame == nullptr)
   {
-    CLog::LogF(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                "STAGE5-FEL enhancement import rejected predicate=SECONDARY_FRAME_LAYOUT "
                "identity={}:{} epoch={} framePresent={}",
                request.contributor->GetIdentity().packetSequence,
@@ -827,7 +828,7 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::ImportSecondary(
       std::make_unique<CSecondaryContributorImportLifetime>(request.contributor));
   if (result.status != LibplaceboOperationStatus::SUCCESS || !result.imported)
   {
-    CLog::LogF(LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                "STAGE5-FEL enhancement import failed status={} identity={}:{} epoch={} format={} "
                "extent={}x{} planes={}",
                static_cast<int>(result.status), request.contributor->GetIdentity().packetSequence,
@@ -837,7 +838,7 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::ImportSecondary(
   }
   else
   {
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STAGE5-FEL enhancement import qualified format={} extent={}x{} planes={} textures={}",
                av_get_pix_fmt_name(layout->pixelFormat), layout->decodedWidth, layout->decodedHeight,
                layout->planeCount, result.imported->planes.size());
@@ -889,7 +890,7 @@ LibplaceboOperationStatus CSoftwareFrameImporter::DrainReusableTextures(
   for (auto& reusable : m_reusableTextures)
     m_api.destroyTexture(backend.gpu, &reusable.texture);
   const auto diagnostics = GetReusableTextureDiagnostics();
-  CLog::LogF(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
              "STANDALONE-LIBPLACEBO software-texture-pool hits={} misses={} fresh={} "
              "mismatches={} evictions={} free={} maxFree={} capacity={}",
              diagnostics.poolHits, diagnostics.poolMisses, diagnostics.freshUploads,

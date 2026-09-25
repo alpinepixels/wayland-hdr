@@ -4,6 +4,7 @@
  */
 
 #include "LibplaceboCompletion.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "RendererSlots.h"
 
@@ -78,7 +79,7 @@ void LogStage5FelRenderCompletion(const CLibplaceboRendererSlots& slots,
   if (enhancement == snapshot->resources.auxiliaryResources.cend())
     return;
 
-  CLog::LogF(
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGDEBUG,
       "STAGE5-FEL gpu-complete work={} handle={} primaryIdentity={}:{}:{} primarySource={}:{} "
       "enhancementSource={}:{} decoderEpoch={} targetGeneration={} enhancementLease={}:{}",

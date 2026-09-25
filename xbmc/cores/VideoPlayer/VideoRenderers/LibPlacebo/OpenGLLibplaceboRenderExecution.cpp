@@ -4,6 +4,7 @@
  */
 
 #include "OpenGLLibplaceboRenderExecution.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "system_gl.h"
 #include "utils/log.h"
@@ -49,7 +50,7 @@ bool Finalize(void*, void* transaction, bool submitted, const LibplaceboRenderEx
   if (submitted && DiagnosticGpuFinishEnabled())
   {
     const auto& authority = request.authority;
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STAGE5-FEL gpu-sync work={} handle={}:{} primaryIdentity={}:{}:{} "
                "targetGeneration={} enhancementAttached={} glFinishBegin=true",
                authority.work.workGeneration, authority.work.slot.index,
@@ -59,7 +60,7 @@ bool Finalize(void*, void* transaction, bool submitted, const LibplaceboRenderEx
                authority.target.targetGeneration, request.sourceFrame->enhancement_layer != nullptr);
     glFinish();
     const GLenum error = glGetError();
-    CLog::LogF(LOGDEBUG, "STAGE5-FEL gpu-sync-complete work={} handle={}:{} glError={}",
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "STAGE5-FEL gpu-sync-complete work={} handle={}:{} glError={}",
                authority.work.workGeneration, authority.work.slot.index,
                authority.work.slot.generation, static_cast<unsigned int>(error));
   }

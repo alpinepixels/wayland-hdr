@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "LibplaceboIsolatedTargetPool.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/log.h"
 
@@ -109,7 +110,7 @@ bool CLibplaceboIsolatedTargetPool::Commit(const IsolatedTargetReservation& rese
     return false;
   entry->work = work;
   entry->state = State::CANDIDATE;
-  CLog::LogF(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
              "STAGE5-TARGET render work={} handle={}:{} targetGeneration={} contextGeneration={}",
              work.workGeneration, entry->slot.index, entry->slot.generation,
              entry->targetIdentity.targetGeneration,
@@ -190,7 +191,7 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
         content->physicalCompletion == RendererCompletionState::COMPLETE &&
         !entry.producerCompletionLogged)
     {
-      CLog::LogF(LOGDEBUG,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                  "STAGE5-TARGET producer-complete work={} targetGeneration={} contextGeneration={}",
                  entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
                  entry.targetIdentity.executionContext.contextGeneration);
@@ -199,7 +200,7 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
     if (entry.presentationSubmitted && entry.target->PendingPresenterUseCount() == 0 &&
         !entry.presentationCompletionLogged)
     {
-      CLog::LogF(
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "STAGE5-TARGET presentation-complete work={} targetGeneration={} contextGeneration={}",
           entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
@@ -214,7 +215,7 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
         continue;
     }
     entry.state = State::FREE;
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STAGE5-TARGET free previousWork={} targetGeneration={} contextGeneration={}",
                entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
                entry.targetIdentity.executionContext.contextGeneration);

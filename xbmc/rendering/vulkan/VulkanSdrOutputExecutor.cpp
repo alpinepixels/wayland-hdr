@@ -1,4 +1,5 @@
 #include "VulkanSdrOutputExecutor.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/log.h"
 
@@ -109,7 +110,7 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
                           pipelineMatch;
   if (!validInput)
   {
-    CLog::Log(
+    KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-SDR-OUTPUT EXECUTE_ADMISSION result=INVALID_INPUT(4) state={} stateReady={} "
         "outputLeaseAvailable={} noCompletedOutput={} authoritiesPresent={} "
@@ -162,7 +163,7 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
                                                         std::memory_order_relaxed);
   if (previousRealizationGeneration != m_request.realizationGeneration)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-SDR-REALIZATION-DIAG realizationGeneration={} sourceTargetGeneration={} "
               "sourceImageGeneration={} sourceFormat={} sourceLayout={} sourceExtent={}x{} "
               "compositionTransfer=LINEAR outputPoolGeneration={} outputSlot={} "

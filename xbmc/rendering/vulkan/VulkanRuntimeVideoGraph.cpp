@@ -1,4 +1,5 @@
 #include "VulkanRuntimeVideoGraph.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/SoftwareFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
@@ -133,7 +134,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
 {
   if (!m_acceptingNewWork.load(std::memory_order_acquire))
   {
-    CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=false "
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=false "
                          "status=RETRY_LATER");
     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
@@ -141,7 +142,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
   }
   if (AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION attachmentState={} status=RETRY_LATER",
                static_cast<int>(AttachmentState()));
     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
@@ -150,7 +151,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
   }
   if (!m_producer || m_pendingSubmission || m_producer->HasActiveTransaction())
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=true status=RETRY_LATER "
                "reason=ACTIVE_TRANSACTION");
     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
@@ -160,9 +161,9 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
   auto* importer = ImporterFor(picture.sourceColorState.layout.kind);
   const bool softwareImporterPresent = m_softwareImporter != nullptr;
   const bool hardwareImporterPresent = m_vaapiImporter != nullptr;
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=true");
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=IMPORTER_ROUTE sourceLayout={} importerPresent={} "
              "importerKind={} importerKindNumeric={} softwareImporterPresent={} "
              "hardwareImporterPresent={}",
@@ -172,14 +173,14 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
              hardwareImporterPresent);
   if (importer == nullptr)
   {
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=IMPORTER_ROUTE status=UNSUPPORTED_SOURCE_RESOURCE "
                "reason=no_importer");
     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
     return result;
   }
-  CLog::LogF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=ENTER_EXECUTE_PRODUCTION");
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=ENTER_EXECUTE_PRODUCTION");
   auto result = m_producer->ExecuteProduction(picture, execution, field, color, *importer, width,
                                               height);
   if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
@@ -205,7 +206,7 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
   std::optional<::VideoSourceLifetimeIdentity> canonicalLifetime;
   canonicalLifetime = m_canonicalSourceLifetimeAuthority;
   const uint64_t canonicalAuthorityGeneration = m_canonicalSourceLifetimeAuthorityGeneration;
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-COMPLETION RECONCILE_ENTER source={}:{}:{} "
              "presentationSource={}:{}:{} presentationSourcePresent={} "
              "canonicalLifetime={}:{} canonicalLifetimePresent={} "
@@ -224,7 +225,7 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
   const auto currentSource = m_publicationSourceAuthority.value_or(::VideoPictureIdentity{});
   const auto currentLifetime = canonicalLifetime.value_or(::VideoSourceLifetimeIdentity{});
   const auto result = m_producer->Reconcile(currentSource, currentLifetime, pending.color);
-  CLog::LogF(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-COMPLETION RECONCILE_RESULT source={}:{}:{} "
              "canonicalLifetime={}:{} canonicalAuthorityGeneration={} status={} pending={} "
              "completed={} contained={} owner=runtime_graph",
@@ -237,7 +238,7 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
       result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED)
   {
     m_pendingSubmission.reset();
-    CLog::LogF(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-COMPLETION TRANSACTION_RELEASED source={}:{}:{} "
                "owner=runtime_graph",
                pending.identity.epoch, pending.identity.sequence,
@@ -268,7 +269,7 @@ VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
 {
   if (!input.foundation.HasDevice() || input.foundation.Device().Get() == VK_NULL_HANDLE)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status=INVALID_INPUT "
               "reason=FOUNDATION_DEVICE_UNAVAILABLE");
     return {VulkanRuntimeVideoGraphStatus::INVALID_INPUT, nullptr};
@@ -280,7 +281,7 @@ VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
   auto result = VulkanLibplaceboProducerBundle::Create(request);
   if (!result.Succeeded())
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=PRODUCER_CREATE status={} diagnostic={}",
               ProducerStatusName(result.status), result.diagnostic);
     return {VulkanRuntimeVideoGraphStatus::PRODUCER_FAILED, nullptr};

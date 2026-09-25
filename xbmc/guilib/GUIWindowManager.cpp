@@ -7,6 +7,7 @@
  */
 
 #include "GUIWindowManager.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "GUIAudioManager.h"
 #include "GUIDialog.h"
@@ -1294,7 +1295,7 @@ void RenderDialogWithOsdDiagnostic(CGUIWindow& window, const char* pass)
   window.DoRender();
   const auto after = CRenderSystemBase::m_GUIElementCount;
   const auto draw = CGUITextureVulkan::EndDrawDiagnosticCapture();
-  CLog::Log(LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-GUI-OSD phase=DIALOG_RENDER dialogId={} pass={} running={} "
             "drawItemsSubmitted={} quads={} vertices={} missingTexture={} diffuse={} clipped={} "
             "accumulatorBlend={} opaqueBlend={} hdrBlend={} alphaZero={} alphaPartial={} "
@@ -1434,7 +1435,7 @@ void CGUIWindowManager::RenderEx() const
 {
   const int activeWindow = GetActiveWindow();
   CGUIWindow* pWindow = GetWindow(activeWindow);
-  CLog::LogF(LOGINFO, "VULKAN-FRAME-DISPATCH WINDOW_RENDEREX activeWindow={} windowPresent={}",
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH WINDOW_RENDEREX activeWindow={} windowPresent={}",
              activeWindow, pWindow != nullptr);
   if (pWindow)
     pWindow->RenderEx();
@@ -1473,7 +1474,7 @@ bool CGUIWindowManager::Render()
   const auto guiElementCountBefore = CRenderSystemBase::m_GUIElementCount;
   if (videoOsdVisible)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-GUI-OSD phase=GUI_FRAME osdVisible=true activeWindow={} bufferAge={} "
               "dirtyRegionCount={} guiElementCountBefore={}",
               GetActiveWindow(), bufferAge, dirtyRegions.size(), guiElementCountBefore);
@@ -1526,7 +1527,7 @@ bool CGUIWindowManager::Render()
 
   if (videoOsdVisible)
   {
-    CLog::Log(LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-GUI-OSD phase=GUI_FRAME_END osdVisible=true activeWindow={} "
               "rendered={} dirtyRegionCount={} drawItemsSubmitted={} guiElementCountAfter={}",
               GetActiveWindow(), hasRendered, dirtyRegions.size(),

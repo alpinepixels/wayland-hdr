@@ -3,6 +3,7 @@
  */
 
 #include "LibplaceboGpuStageFences.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/log.h"
 
@@ -210,7 +211,7 @@ void CLibplaceboGpuStageFenceTrace::Issue(Record& record,
   {
     fence.state = GpuStageFenceState::ISSUED;
   }
-  CLog::LogF(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
              "STAGE5-GPU-STAGE {}-fence work={} handle=slot {}:{} identity={}:{}:{} "
              "fence={} state={} sourceTex={} targetTex={} targetFbo={} presenterTex={} framebuffer={}",
              stage, record.work.workGeneration, record.work.slot.index, record.work.slot.generation,
@@ -227,7 +228,7 @@ void CLibplaceboGpuStageFenceTrace::LogUploadParameters(const Record& record) co
   {
     const auto& plane = record.uploadPlanes[index];
     const unsigned int texture = index < record.uploadTextures.size() ? record.uploadTextures[index] : 0;
-    CLog::LogF(
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "STAGE5-GPU-STAGE upload-params work={} handle=slot {}:{} identity={}:{}:{} plane={} "
         "sourcePtr=0x{:x} originalStride={} normalizedPtr=0x{:x} normalizedStride={} "
@@ -327,7 +328,7 @@ void CLibplaceboGpuStageFenceTrace::PollFence(Record& record,
   if (next == fence.state)
     return;
   fence.state = next;
-  CLog::LogF(LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
              "STAGE5-GPU-STAGE fence-state work={} handle=slot {}:{} identity={}:{}:{} "
              "stage={} state={}",
              record.work.workGeneration, record.work.slot.index, record.work.slot.generation,
@@ -345,7 +346,7 @@ void CLibplaceboGpuStageFenceTrace::ObserveResetStatus() const
   if (status == m_lastResetStatus)
     return;
   m_lastResetStatus = status;
-  CLog::LogF(LOGDEBUG, "STAGE5-GPU-STAGE reset-status status={} code=0x{:x}",
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "STAGE5-GPU-STAGE reset-status status={} code=0x{:x}",
              GraphicsResetStatusName(status), static_cast<unsigned int>(status));
   if (status != GL_NO_ERROR)
     Snapshot("GRAPHICS_RESET");
@@ -370,12 +371,12 @@ void CLibplaceboGpuStageFenceTrace::Snapshot(std::string_view trigger) const
   const std::size_t first = m_records.size() > MAX_SNAPSHOT_RECORDS
                                 ? m_records.size() - MAX_SNAPSHOT_RECORDS
                                 : 0;
-  CLog::LogF(LOGWARNING, "STAGE5-GPU-STAGE snapshot trigger={} records={}", trigger,
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING, "STAGE5-GPU-STAGE snapshot trigger={} records={}", trigger,
              m_records.size() - first);
   for (std::size_t index = first; index < m_records.size(); ++index)
   {
     const auto& record = m_records[index];
-    CLog::LogF(LOGWARNING,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
                "STAGE5-GPU-STAGE snapshot work={} handle=slot {}:{} identity={}:{}:{} "
                "upload={} render={} presenter={} sourceTex={} targetTex={} targetFbo={} presenterTex={} "
                "presenterFbo={}",

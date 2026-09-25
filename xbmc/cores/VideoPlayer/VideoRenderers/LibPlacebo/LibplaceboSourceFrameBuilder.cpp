@@ -4,6 +4,7 @@
  */
 
 #include "LibplaceboSourceFrameBuilder.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include "LibplaceboTargetFrameBuilder.h"
 #include "utils/log.h"
@@ -182,7 +183,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   {
     if (residualFel || request.enhancement)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL source-frame rejected predicate=FEL_ATTACHMENT_ADMISSION "
                  "residualFel={} enhancementBorrowPresent={} executionQualified={}",
                  residualFel, request.enhancement.has_value(), execution.IsGenerationQualified());
@@ -220,7 +221,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   {
     if (residualFel)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL source-frame rejected predicate=PRIMARY_DESCRIPTION status={} "
                  "primaryValid={} primaryPlanes={} primarySystem={} primaryLevels={} "
                  "primaries={} transfer={} hdrPresent={}",
@@ -243,7 +244,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     {
       if (residualFel)
       {
-        CLog::LogF(LOGERROR,
+        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                    "STAGE5-FEL source-frame rejected predicate=DOVI_DESCRIPTION status={} "
                    "doviBefore={} doviAfter={} nlqActive={}",
                    static_cast<int>(dolbyVision), false, frame.repr.dovi != nullptr,
@@ -266,7 +267,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     const bool validPlaneTopology = enhancementValid && HasValidPlaneTopology(enhancementBorrow.Bundle());
     if (!enhancementValid || !enhancementRole || !exactPresentation || !validPlaneTopology)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL source-frame rejected predicate=ENHANCEMENT_ATTACHMENT_ELIGIBILITY "
                  "enhancementValid={} role={} exactPresentation={} validPlaneTopology={} "
                  "enhancementPlanes={} enhancementIdentity={}:{}:{} primaryIdentity={}:{}:{}",
@@ -288,7 +289,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
                                                        enhancementFrame) !=
         LibplaceboSourceFrameDescriptionStatus::SUCCESS)
     {
-      CLog::LogF(LOGERROR,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL source-frame rejected predicate=ENHANCEMENT_DESCRIPTION "
                  "enhancementPlanes={} layoutValid={}",
                  enhancementFrame.num_planes, importedEnhancement.layout.IsStructurallyValid());
@@ -312,7 +313,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     const bool enhancementAttached = presentation.Frames().size() == 2 &&
                                      primaryFrame.enhancement_layer ==
                                          &presentation.Frames().back().Frame();
-    CLog::LogF(LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                "STAGE5-FEL source-frame qualified primaryValid={} primaryPlanes={} "
                "enhancementValid={} enhancementPlanes={} dovi={} nlq={} enhancementAttached={} "
                "executionGenerationValid={} presentationAuthorityValid={}",
@@ -330,7 +331,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     const auto& primaryFrame = presentation.Frames().front().Frame();
     if (diagnosticP7BlOnly)
     {
-      CLog::LogF(LOGDEBUG,
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
                  "STAGE5-P7 bl-only-frame identity={}:{}:{} dovi=false enhancement=false "
                  "transfer={} primaries={} policyResidualFel={}",
                  presentation.Identity().epoch, presentation.Identity().sequence,
