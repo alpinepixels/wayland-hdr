@@ -31,6 +31,11 @@ public:
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> TakeCompletedLease() noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentLease() noexcept;
+  //! True only while a newly completed GUI target lease is waiting to be consumed by composition.
+  [[nodiscard]] bool HasUnconsumedCompletedLease() const noexcept
+  {
+    return m_completedLease && m_completedLease->IsValid();
+  }
   [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept;
   [[nodiscard]] bool MaterializationComplete() const noexcept
