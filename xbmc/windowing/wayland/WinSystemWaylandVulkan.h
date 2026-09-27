@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rendering/vulkan/CRenderSystemVulkan.h"
+#include "rendering/vulkan/VulkanNativeOutputPolicy.h"
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "windowing/wayland/WinSystemWayland.h"
@@ -128,6 +129,7 @@ private:
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
   CRenderManager* m_renderManager{};
   KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe m_runtimeRecipe;
+  KODI::RENDERING::VULKAN::VulkanNativeOutputPolicyAuthority m_outputPolicyAuthority;
   std::optional<KODI::RENDERING::VULKAN::CRenderSystemVulkan::HostActivationTicket>
       m_stagedHostActivation;
   KODI::RENDERING::VULKAN::VulkanRuntimeBundle* m_stagedHostBundle{};

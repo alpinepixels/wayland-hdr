@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -14,8 +15,10 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "VulkanRuntimeFrameCoordinator.h"
 #include "VulkanDescriptorNativeApi.h"
+#include "VulkanNativeOutputPolicy.h"
 #include <string>
 #include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
+#include "cores/VideoPlayer/VideoColorPolicy.h"
 
 class CRenderManager;
 
@@ -255,6 +258,40 @@ public:
   {
     return m_outputTransitionCorrelation;
   }
+  [[nodiscard]] const std::optional<VulkanNativeOutputPolicySnapshot>& OutputPolicy() const noexcept
+  {
+    return m_outputPolicy;
+  }
+  [[nodiscard]] const std::optional<KODI::VIDEO::OutputEnvironmentSnapshot>&
+  OutputEnvironment() const noexcept
+  {
+    return m_outputEnvironment;
+  }
+  [[nodiscard]] bool SetOutputEnvironment(
+      KODI::VIDEO::OutputEnvironmentSnapshot environment) noexcept
+  {
+    if (m_outputEnvironment ||
+        (m_state != VulkanRuntimeState::PREPARING && m_state != VulkanRuntimeState::READY) ||
+        !environment.Identity().IsValid() || !environment.HasAuthoritativeGuiFacts() ||
+        !std::isfinite(*environment.guiReferenceWhiteNits))
+      return false;
+    m_outputEnvironment = std::move(environment);
+    return true;
+  }
+  [[nodiscard]] bool SetOutputPolicy(VulkanNativeOutputPolicySnapshot policy) noexcept
+  {
+    if (!policy.IsValid() || m_outputPolicy ||
+        (m_state != VulkanRuntimeState::PREPARING && m_state != VulkanRuntimeState::READY))
+      return false;
+    const auto intent = policy.MakeRealizationIntent();
+    const auto domain = intent ? ResolveVulkanCompositionWorkingDomain(*intent)
+                               : VulkanCompositionWorkingDomainResult{};
+    if (!m_native.composition || !domain.IsValid() ||
+        m_native.composition->WorkingDomain() != domain.domain)
+      return false;
+    m_outputPolicy = policy;
+    return true;
+  }
   [[nodiscard]] bool SetOutputTransitionProvenance(
       KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept
   {
@@ -339,6 +376,8 @@ private:
   uint64_t m_generation{1};
   KODI::VIDEO::OutputOwnerInstanceIdentity m_ownerInstanceIdentity;
   std::optional<KODI::VIDEO::OutputTransitionCorrelation> m_outputTransitionCorrelation;
+  std::optional<VulkanNativeOutputPolicySnapshot> m_outputPolicy;
+  std::optional<KODI::VIDEO::OutputEnvironmentSnapshot> m_outputEnvironment;
   std::optional<VulkanRuntimeRealizationKey> m_realizationKey;
   bool m_nativeReady{};
   bool m_activationPrepared{};

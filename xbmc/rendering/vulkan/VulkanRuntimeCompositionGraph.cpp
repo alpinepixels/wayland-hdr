@@ -38,6 +38,28 @@ const char* ImageStatusName(VulkanOwnedImageCreateStatus status) noexcept
 }
 } // namespace
 
+VulkanCompositionWorkingDomainResult ResolveVulkanCompositionWorkingDomain(
+    const KODI::VIDEO::OutputRealizationIntent& intent) noexcept
+{
+  using KODI::VIDEO::OutputColorPrimaries;
+  using KODI::VIDEO::OutputColorTransfer;
+  if (!intent.IsValid() || !intent.outputPrimaries)
+    return {VulkanCompositionWorkingDomainStatus::INVALID_INTENT, {}};
+
+  VulkanCompositionWorkingMode mode;
+  if (intent.transfer == OutputColorTransfer::SDR &&
+      *intent.outputPrimaries == OutputColorPrimaries::BT709)
+    mode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  else if (intent.transfer == OutputColorTransfer::PQ &&
+           *intent.outputPrimaries == OutputColorPrimaries::BT2020)
+    mode = VulkanCompositionWorkingMode::HDR_LINEAR_BT2020;
+  else
+    return {VulkanCompositionWorkingDomainStatus::UNSUPPORTED_TRANSFER_PRIMARIES_PAIR, {}};
+
+  return {VulkanCompositionWorkingDomainStatus::SELECTED,
+          {mode, intent.policy}};
+}
+
 VulkanRuntimeCompositionGraph::~VulkanRuntimeCompositionGraph()
 {
   m_executor.reset();
@@ -56,6 +78,9 @@ VulkanRuntimeCompositionGraph::~VulkanRuntimeCompositionGraph()
 std::pair<VulkanRuntimeCompositionGraphStatus, std::unique_ptr<VulkanRuntimeCompositionGraph>>
 VulkanRuntimeCompositionGraph::Create(const VulkanRuntimeCompositionGraphInput& input)
 {
+  if (!input.workingDomain.IsValid())
+    return {VulkanRuntimeCompositionGraphStatus::INVALID_INPUT, nullptr};
+
   const bool hasDevice = input.foundation.HasDevice();
   const GraphicsExecutionContextIdentity execution =
       hasDevice ? input.foundation.Device().ExecutionContext() : GraphicsExecutionContextIdentity{};
@@ -136,7 +161,7 @@ VulkanRuntimeCompositionGraph::Create(const VulkanRuntimeCompositionGraphInput& 
   targets.emplace_back(std::move(target));
   auto targetPool = std::make_unique<VulkanCompositionTargetPool>(
       std::move(targets), input.foundation.Completion(), input.foundation.Device().ExecutionContext(),
-      input.extent, VulkanCompositionWorkingMode::SDR_LINEAR_BT709, input.poolGeneration);
+      input.extent, input.workingDomain.mode, input.poolGeneration);
   CLog::Log(LOGINFO,
             "VULKAN_COMPOSITION_GRAPH stage=COMPLETE status=SUCCESS(0) "
             "extent={}x{} pool_generation={} execution_generation={}",
@@ -147,7 +172,7 @@ VulkanRuntimeCompositionGraph::Create(const VulkanRuntimeCompositionGraphInput& 
               std::move(pipeline.pipeline), std::move(guiOnlyPipeline.pipeline),
               pipeline.descriptorLayout, guiOnlyPipeline.descriptorLayout, input.compositionApi,
               input.descriptorApi,
-              input.foundation.Device().ExecutionContext()))};
+              input.foundation.Device().ExecutionContext(), input.workingDomain))};
 }
 
 std::unique_ptr<VulkanCompositionDescriptorSet>

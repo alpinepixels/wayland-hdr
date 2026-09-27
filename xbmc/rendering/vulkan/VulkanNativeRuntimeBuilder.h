@@ -2,6 +2,7 @@
 
 #include "VulkanRuntimeBundle.h"
 #include "VulkanRuntimeWaylandTarget.h"
+#include "VulkanNativeOutputPolicy.h"
 
 #include <cstdint>
 #include <functional>
@@ -29,6 +30,8 @@ struct VulkanNativeRuntimeApis
 struct VulkanNativeRuntimeAdmissionFacts
 {
   std::optional<KODI::VIDEO::OutputTransitionCorrelation> outputTransitionCorrelation;
+  VulkanNativeOutputPolicySnapshot outputPolicy;
+  KODI::VIDEO::OutputEnvironmentSnapshot outputEnvironment;
   VulkanRuntimeFoundationInput foundation;
 
   wl_surface* surface{};
@@ -69,6 +72,8 @@ struct VulkanNativeRuntimeAdmissionFacts
 struct VulkanNativeRuntimeRecipe
 {
   std::optional<KODI::VIDEO::OutputTransitionCorrelation> outputTransitionCorrelation;
+  VulkanNativeOutputPolicySnapshot outputPolicy;
+  KODI::VIDEO::OutputEnvironmentSnapshot outputEnvironment;
   VulkanRuntimeFoundationInput foundation;
   wl_surface* surface{};
   KODI::WINDOWING::PresentationSurfaceIdentity surfaceIdentity;
@@ -102,6 +107,7 @@ struct VulkanNativeRuntimeSnapshot
   KODI::WINDOWING::PresentationGeometry geometry;
   VkExtent2D guiExtent{};
   std::optional<GraphicsPhysicalDeviceIdentity> physicalDeviceIdentity;
+  KODI::VIDEO::OutputEnvironmentIdentity outputEnvironmentIdentity;
 };
 
 [[nodiscard]] std::optional<VulkanRuntimeRealizationKey> MakeVulkanRuntimeRealizationKey(
@@ -118,6 +124,7 @@ enum class VulkanNativeRuntimeBuilderStatus
   GUI_GRAPH_FAILED,
   VIDEO_GRAPH_FAILED,
   COMPOSITION_GRAPH_FAILED,
+  OUTPUT_INTENT_UNSUPPORTED,
   OUTPUT_GRAPH_FAILED,
   OUTPUT_RESOLUTION_FAILED,
   PRESENTATION_GRAPH_FAILED,

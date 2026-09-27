@@ -2,6 +2,7 @@
 
 #include "utils/log.h"
 
+#include <cmath>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -30,7 +31,11 @@ VulkanNativeRuntimeBuilderResult Failure(VulkanNativeRuntimeBuilderStatus status
 
 bool ValidAdmissionFacts(const VulkanNativeRuntimeAdmissionFacts& facts) noexcept
 {
-  return facts.foundation.display != nullptr && facts.surface != nullptr &&
+  return facts.outputPolicy.IsValid() && facts.outputEnvironment.Identity().IsValid() &&
+         facts.outputEnvironment.HasAuthoritativeGuiFacts() &&
+         std::isfinite(*facts.outputEnvironment.guiReferenceWhiteNits) &&
+         facts.foundation.display != nullptr &&
+         facts.surface != nullptr &&
          facts.geometry.IsValid() && facts.surfaceIdentity.IsValid() &&
          facts.drawableGeneration.IsValid() && facts.presentationGeneration != 0 &&
          facts.guiExtent.width != 0 &&
@@ -40,7 +45,11 @@ bool ValidAdmissionFacts(const VulkanNativeRuntimeAdmissionFacts& facts) noexcep
 
 bool ValidCoreAdmissionFacts(const VulkanNativeRuntimeAdmissionFacts& facts) noexcept
 {
-  return facts.foundation.display != nullptr && facts.surface != nullptr &&
+  return facts.outputPolicy.IsValid() && facts.outputEnvironment.Identity().IsValid() &&
+         facts.outputEnvironment.HasAuthoritativeGuiFacts() &&
+         std::isfinite(*facts.outputEnvironment.guiReferenceWhiteNits) &&
+         facts.foundation.display != nullptr &&
+         facts.surface != nullptr &&
          facts.geometry.IsValid() && facts.surfaceIdentity.IsValid() &&
          facts.drawableGeneration.IsValid() && facts.guiExtent.width != 0 &&
          facts.guiExtent.height != 0 && facts.guiTargetGeneration != 0 &&
@@ -69,6 +78,13 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
 {
   if (!ValidCoreAdmissionFacts(facts))
     return Failure(VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
+
+  const auto outputIntent = facts.outputPolicy.MakeRealizationIntent();
+  if (!outputIntent)
+    return Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_INTENT_UNSUPPORTED);
+  const auto workingDomain = ResolveVulkanCompositionWorkingDomain(*outputIntent);
+  if (!workingDomain.IsValid())
+    return Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_INTENT_UNSUPPORTED);
 
   if (!foundationDomain)
   {
@@ -114,7 +130,7 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
   VulkanRuntimeCompositionGraphInput compositionInput{
       *foundation, gui.get(), facts.guiExtent, facts.compositionPoolGeneration,
       facts.compositionPipelineApi, facts.compositionImageApi, facts.compositionOffscreenApi,
-      facts.compositionApi, apis.descriptors};
+      facts.compositionApi, apis.descriptors, workingDomain.domain};
   auto compositionResult = VulkanRuntimeCompositionGraph::Create(compositionInput);
   if (compositionResult.first != VulkanRuntimeCompositionGraphStatus::SUCCESS ||
       !compositionResult.second)
@@ -141,6 +157,10 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
   if (bundleResult.first != VulkanRuntimeBundle::NativeCreateStatus::SUCCESS ||
       !bundleResult.second)
     return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
+  if (!bundleResult.second->SetOutputPolicy(facts.outputPolicy))
+    return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
+  if (!bundleResult.second->SetOutputEnvironment(facts.outputEnvironment))
+    return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
   return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(bundleResult.second), {}, {}};
 }
 
@@ -152,6 +172,8 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
 
   VulkanNativeRuntimeRecipe recipe;
   recipe.outputTransitionCorrelation = facts.outputTransitionCorrelation;
+  recipe.outputPolicy = facts.outputPolicy;
+  recipe.outputEnvironment = facts.outputEnvironment;
   recipe.foundation = facts.foundation;
   recipe.surface = facts.surface;
   recipe.surfaceIdentity = facts.surfaceIdentity;
@@ -182,7 +204,8 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
                                               facts.drawableGeneration,
                                               facts.geometry,
                                               facts.guiExtent,
-                                              facts.foundation.expectedIdentity};
+                                              facts.foundation.expectedIdentity,
+                                              facts.outputEnvironment.Identity()};
   return CreateFromRecipe(
       recipe, snapshot,
       [&facts](VulkanRuntimeBundle&, const VulkanNativeRuntimeSnapshot&)
@@ -216,12 +239,17 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
             drawableGeneration, drawableWidth, drawableHeight);
   VulkanNativeRuntimeAdmissionFacts facts;
   facts.outputTransitionCorrelation = recipe.outputTransitionCorrelation;
+  facts.outputPolicy = recipe.outputPolicy;
+  facts.outputEnvironment = recipe.outputEnvironment;
   facts.foundation = recipe.foundation;
   facts.foundation.display = snapshot.display;
   facts.surface = snapshot.surface;
   facts.surfaceIdentity = snapshot.surfaceIdentity;
   facts.drawableGeneration = snapshot.drawableGeneration;
   facts.geometry = snapshot.geometry;
+  if (!snapshot.outputEnvironmentIdentity.IsValid() ||
+      snapshot.outputEnvironmentIdentity != recipe.outputEnvironment.Identity())
+    return Failure(VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
   facts.guiExtent = snapshot.guiExtent;
   facts.guiTargetGeneration = recipe.guiTargetGeneration;
   facts.guiPoolGeneration = recipe.guiPoolGeneration;
@@ -312,6 +340,8 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
     return Failure(VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
   if (recipe.outputTransitionCorrelation &&
       !candidate->SetOutputTransitionProvenance(*recipe.outputTransitionCorrelation))
+    return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
+  if (!candidate->OutputPolicy() || *candidate->OutputPolicy() != recipe.outputPolicy)
     return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
   CLog::Log(LOGINFO,
             "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "

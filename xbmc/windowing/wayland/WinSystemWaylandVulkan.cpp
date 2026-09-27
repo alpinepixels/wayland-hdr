@@ -112,6 +112,8 @@ VulkanNativeRuntimeRecipe MakeRuntimeRecipe(const VulkanNativeRuntimeAdmissionFa
 {
   VulkanNativeRuntimeRecipe recipe;
   recipe.outputTransitionCorrelation = facts.outputTransitionCorrelation;
+  recipe.outputPolicy = facts.outputPolicy;
+  recipe.outputEnvironment = facts.outputEnvironment;
   recipe.foundation = facts.foundation;
   recipe.surface = facts.surface;
   recipe.surfaceIdentity = facts.surfaceIdentity;
@@ -203,14 +205,21 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
       CLog::Log(LOGINFO,
                 "WAYLAND graphics-device feedback unavailable; Vulkan admission has no expected physical identity");
     }
-    const auto facts = BuildNativeCoreAdmissionFacts(*snapshot, m_guiTargetGeneration,
-                                                      m_guiPoolGeneration,
-                                                      m_compositionPoolGeneration);
+    auto facts = BuildNativeCoreAdmissionFacts(*snapshot, m_guiTargetGeneration,
+                                               m_guiPoolGeneration,
+                                               m_compositionPoolGeneration);
     if (!facts)
     {
       KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR, "WAYLAND-VULKAN core admission failed: invalid core facts");
       return false;
     }
+    facts->outputPolicy = m_outputPolicyAuthority.Current();
+    if (!facts->outputPolicy.IsValid())
+      return false;
+    const auto environment = GetVideoColorPolicyAuthority().GetPublished();
+    if (!environment || !environment->hasOutputEnvironment)
+      return false;
+    facts->outputEnvironment = environment->outputEnvironment;
     const auto transitionCorrelation = m_runtimeRecipe.outputTransitionCorrelation;
     m_runtimeRecipe = MakeRuntimeRecipe(*facts);
     if (transitionCorrelation)
@@ -581,6 +590,9 @@ std::optional<VulkanNativeRuntimeSnapshot> CWinSystemWaylandVulkan::AcquireSnaps
     if (active && active->Foundation())
       physicalDevice = active->Foundation()->Device().ExecutionContext().physicalDevice;
   }
+  const auto environment = GetVideoColorPolicyAuthority().GetPublished();
+  if (!environment || !environment->hasOutputEnvironment)
+    return std::nullopt;
   return VulkanNativeRuntimeSnapshot{
       snapshot->display,
       snapshot->surface,
@@ -589,7 +601,8 @@ std::optional<VulkanNativeRuntimeSnapshot> CWinSystemWaylandVulkan::AcquireSnaps
       snapshot->geometry,
       {static_cast<uint32_t>(snapshot->geometry.drawableExtent.Width()),
        static_cast<uint32_t>(snapshot->geometry.drawableExtent.Height())},
-      physicalDevice};
+      physicalDevice,
+      environment->outputEnvironment.Identity()};
 }
 
 VulkanNativeRuntimeBuilderResult CWinSystemWaylandVulkan::BuildCandidate(
@@ -597,6 +610,21 @@ VulkanNativeRuntimeBuilderResult CWinSystemWaylandVulkan::BuildCandidate(
     const VulkanNativeRuntimeSnapshot& snapshot,
     VulkanRuntimeBundle* predecessor) noexcept
 {
+  if (!m_outputPolicyAuthority.IsCurrent(recipe.outputPolicy))
+  {
+    VulkanNativeRuntimeBuilderResult result;
+    result.status = VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS;
+    return result;
+  }
+  const auto environment = GetVideoColorPolicyAuthority().GetPublished();
+  if (!environment || !environment->hasOutputEnvironment ||
+      environment->outputEnvironment.Identity() != recipe.outputEnvironment.Identity() ||
+      snapshot.outputEnvironmentIdentity != recipe.outputEnvironment.Identity())
+  {
+    VulkanNativeRuntimeBuilderResult result;
+    result.status = VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS;
+    return result;
+  }
   auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
       recipe, snapshot,
       [this](VulkanRuntimeBundle& candidate, const VulkanNativeRuntimeSnapshot& fresh)

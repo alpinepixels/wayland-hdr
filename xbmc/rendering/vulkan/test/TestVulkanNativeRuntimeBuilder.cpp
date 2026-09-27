@@ -314,6 +314,20 @@ TEST(VulkanNativeRuntimeBuilderTest, BuildCompleteGuiOnlyNativeBundle)
   EXPECT_EQ(result.bundle->GuiGraph()->Targets().SlotCount(), 2U);
   ASSERT_NE(result.bundle->CompositionGraph(), nullptr);
   ASSERT_NE(result.bundle->OutputGraph(), nullptr);
+  ASSERT_TRUE(result.bundle->OutputEnvironment());
+  EXPECT_EQ(result.bundle->OutputEnvironment()->guiReferenceWhiteProvenance,
+            KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY);
+  EXPECT_EQ(result.bundle->OutputEnvironment()->Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{1, 1}));
+  EXPECT_FLOAT_EQ(*result.bundle->OutputEnvironment()->guiReferenceWhiteNits, 203.0F);
+  EXPECT_EQ(result.bundle->CompositionGraph()->Targets().Mode(),
+            VulkanCompositionWorkingMode::SDR_LINEAR_BT709);
+  ASSERT_TRUE(result.bundle->OutputPolicy().has_value());
+  EXPECT_EQ(result.bundle->CompositionGraph()->WorkingDomain().policy,
+            (KODI::VIDEO::OutputPolicyGenerationIdentity{
+                result.bundle->OutputPolicy()->authorityIdentity,
+                result.bundle->OutputPolicy()->generation}));
+  EXPECT_EQ(result.bundle->VideoGraph(), nullptr);
   EXPECT_EQ(result.bundle->PresentationGraph(), nullptr);
   ASSERT_NE(result.bundle->WaylandTarget(), nullptr);
   EXPECT_EQ(state.swapchainCreates, 0U);
@@ -331,6 +345,109 @@ TEST(VulkanNativeRuntimeBuilderTest, BuildCompleteGuiOnlyNativeBundle)
   EXPECT_EQ(state.swapchainCreates, 1u);
   EXPECT_EQ(state.acquisitions, 0u);
   EXPECT_EQ(state.presents, 0u);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, CandidateCapturesReferenceWhiteWithoutChangingWorkingDomain)
+{
+  for (const float referenceWhite : {100.0F, 203.0F, 250.0F, 1000.0F})
+  {
+    TEST::NativeGraphState state;
+    auto recipe = TEST::GuiOnlyRecipe();
+    recipe.outputEnvironment = TEST::OutputEnvironment(4, 10, referenceWhite);
+    auto result = TEST::BuildGuiOnlyRuntime(state, 1, recipe);
+    ASSERT_EQ(result.status, VulkanNativeRuntimeBuilderStatus::SUCCESS)
+        << "referenceWhite=" << referenceWhite;
+    ASSERT_TRUE(result.bundle->OutputEnvironment());
+    EXPECT_EQ(result.bundle->OutputEnvironment()->guiReferenceWhiteStatus,
+              KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE);
+    EXPECT_EQ(result.bundle->OutputEnvironment()->guiReferenceWhiteProvenance,
+              KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY);
+    EXPECT_EQ(result.bundle->OutputEnvironment()->Identity(),
+              (KODI::VIDEO::OutputEnvironmentIdentity{4, 10}));
+    EXPECT_FLOAT_EQ(*result.bundle->OutputEnvironment()->guiReferenceWhiteNits,
+                    referenceWhite);
+    EXPECT_EQ(KODI::VIDEO::HdrLinearWorkingScale::ToNits(1.0F), 203.0F);
+  }
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     CompositionWorkingDomainIsBoundToTheCandidatePolicyGeneration)
+{
+  using KODI::VIDEO::OutputColorPrimaries;
+  using KODI::VIDEO::OutputSurfaceEncoding;
+
+  TEST::NativeGraphState state;
+  auto recipe = TEST::GuiOnlyRecipe();
+  VulkanNativeOutputPolicyAuthority policyAuthority;
+  const auto pqPolicy = policyAuthority.RequestSystemNeutral(OutputSurfaceEncoding::PQ,
+                                                              OutputColorPrimaries::BT2020);
+  ASSERT_TRUE(pqPolicy.Succeeded());
+  recipe.outputPolicy = pqPolicy.snapshot;
+
+  VulkanNativeRuntimeAdmissionFacts facts;
+  facts.outputPolicy = recipe.outputPolicy;
+  facts.outputEnvironment = recipe.outputEnvironment;
+  facts.foundation = recipe.foundation;
+  facts.surface = recipe.surface;
+  facts.surfaceIdentity = recipe.surfaceIdentity;
+  facts.drawableGeneration = {1};
+  facts.geometry = TEST::GuiOnlySnapshot(recipe, 1).geometry;
+  facts.guiExtent = {64, 36};
+  facts.guiTargetGeneration = recipe.guiTargetGeneration;
+  facts.guiPoolGeneration = recipe.guiPoolGeneration;
+  facts.guiDescriptorCapacity = recipe.guiDescriptorCapacity;
+  facts.samplerApi = recipe.samplerApi;
+  facts.descriptorApi = recipe.descriptorApi;
+  facts.guiPipelineApi = recipe.guiPipelineApi;
+  facts.guiImageApi = recipe.guiImageApi;
+  facts.guiOffscreenApi = recipe.guiOffscreenApi;
+  facts.guiDrawApi = recipe.guiDrawApi;
+  facts.compositionPoolGeneration = recipe.compositionPoolGeneration;
+  facts.compositionPipelineApi = recipe.compositionPipelineApi;
+  facts.compositionImageApi = recipe.compositionImageApi;
+  facts.compositionOffscreenApi = recipe.compositionOffscreenApi;
+  facts.compositionApi = recipe.compositionApi;
+
+  TEST::g_nativeGraphState = &state;
+  TEST::g_state = &state.draw;
+  auto candidate = VulkanNativeRuntimeBuilder::CreateCore(facts, TEST::NativeApis());
+  ASSERT_TRUE(candidate.Succeeded());
+  ASSERT_NE(candidate.bundle->CompositionGraph(), nullptr);
+  ASSERT_TRUE(candidate.bundle->OutputPolicy().has_value());
+  EXPECT_EQ(candidate.bundle->State(), VulkanRuntimeState::PREPARING);
+  EXPECT_EQ(candidate.bundle->CompositionGraph()->Targets().Mode(),
+            VulkanCompositionWorkingMode::HDR_LINEAR_BT2020);
+  EXPECT_EQ(candidate.bundle->CompositionGraph()->WorkingDomain().policy,
+            (KODI::VIDEO::OutputPolicyGenerationIdentity{pqPolicy.snapshot.authorityIdentity,
+                                                         pqPolicy.snapshot.generation}));
+  EXPECT_EQ(*candidate.bundle->OutputPolicy(), pqPolicy.snapshot);
+  EXPECT_EQ(candidate.bundle->OutputGraph(), nullptr);
+
+  ASSERT_TRUE(policyAuthority.RequestSystemNeutral(OutputSurfaceEncoding::SDR,
+                                                   OutputColorPrimaries::BT709)
+                  .Succeeded());
+  EXPECT_EQ(candidate.bundle->CompositionGraph()->Targets().Mode(),
+            VulkanCompositionWorkingMode::HDR_LINEAR_BT2020);
+  EXPECT_EQ(candidate.bundle->OutputPolicy().value(), pqPolicy.snapshot);
+
+  VulkanNativeOutputPolicyAuthority unsupportedAuthority;
+  const auto mismatchedPolicy = unsupportedAuthority.RequestSystemNeutral(
+      OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT709);
+  ASSERT_TRUE(mismatchedPolicy.Succeeded());
+  auto mismatchedFacts = facts;
+  mismatchedFacts.outputPolicy = mismatchedPolicy.snapshot;
+  const auto instanceCreatesBeforeReject = state.instanceCreates;
+  auto rejected = VulkanNativeRuntimeBuilder::CreateCore(mismatchedFacts, TEST::NativeApis());
+  EXPECT_EQ(rejected.status, VulkanNativeRuntimeBuilderStatus::OUTPUT_INTENT_UNSUPPORTED);
+  EXPECT_FALSE(rejected.bundle);
+  EXPECT_EQ(state.instanceCreates, instanceCreatesBeforeReject);
+  EXPECT_EQ(candidate.bundle->CompositionGraph()->Targets().Mode(),
+            VulkanCompositionWorkingMode::HDR_LINEAR_BT2020);
+
+  candidate.bundle.reset();
+  EXPECT_EQ(state.draw.imageDestroy, state.draw.imageCreate);
+  EXPECT_EQ(state.draw.viewDestroy, state.draw.viewCreate);
+  EXPECT_EQ(state.draw.memoryFree, state.draw.memoryAllocate);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,

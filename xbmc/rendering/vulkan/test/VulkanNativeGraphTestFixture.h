@@ -506,9 +506,28 @@ inline KODI::VIDEO::PresentationTargetIdentity PresentationIdentity(
   return {surface, drawable, projection, format};
 }
 
+inline KODI::VIDEO::OutputEnvironmentSnapshot OutputEnvironment(
+    uint64_t displayGeneration = 1, uint64_t settingsGeneration = 1,
+    float guiReferenceWhiteNits = 203.0F)
+{
+  KODI::VIDEO::OutputEnvironmentSnapshot environment;
+  environment.rangeStatus = KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = KODI::VIDEO::OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = guiReferenceWhiteNits;
+  environment.guiReferenceWhiteProvenance =
+      KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY;
+  environment.displayGeneration = displayGeneration;
+  environment.settingsGeneration = settingsGeneration;
+  return environment;
+}
+
 inline VulkanNativeRuntimeRecipe GuiOnlyRecipe()
 {
   VulkanNativeRuntimeRecipe recipe;
+  const VulkanNativeOutputPolicyAuthority outputPolicyAuthority;
+  recipe.outputPolicy = outputPolicyAuthority.Current();
+  recipe.outputEnvironment = OutputEnvironment();
   recipe.foundation.instanceApi = InstanceApi();
   recipe.foundation.deviceApi = DeviceApi();
   recipe.foundation.display = Opaque<wl_display*>(0x401);
@@ -546,7 +565,7 @@ inline VulkanNativeRuntimeSnapshot GuiOnlySnapshot(const VulkanNativeRuntimeReci
                                                   KODI::WINDOWING::PresentationGeneration{1},
                                                   drawable};
   return {recipe.foundation.display, recipe.surface, surface, drawable, geometry, {64, 36},
-          recipe.foundation.expectedIdentity};
+          recipe.foundation.expectedIdentity, recipe.outputEnvironment.Identity()};
 }
 
 inline VulkanNativeRuntimeBuilder::OutputResolver GuiOnlyOutputResolver()

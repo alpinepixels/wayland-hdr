@@ -4,6 +4,7 @@
 #include "VulkanCompositionPipeline.h"
 #include "VulkanRuntimeFoundation.h"
 #include "VulkanRuntimeGuiGraph.h"
+#include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
 
 #include <memory>
 #include <optional>
@@ -12,6 +13,43 @@
 namespace KODI::RENDERING::VULKAN
 {
 enum class VulkanRuntimeCompositionGraphStatus { SUCCESS, INVALID_INPUT, PIPELINE_FAILED, TARGET_FAILED };
+
+struct VulkanCompositionWorkingDomain
+{
+  VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
+  KODI::VIDEO::OutputPolicyGenerationIdentity policy;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return policy.IsValid() &&
+           (mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
+            mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020);
+  }
+  friend bool operator==(const VulkanCompositionWorkingDomain&,
+                         const VulkanCompositionWorkingDomain&) = default;
+};
+
+enum class VulkanCompositionWorkingDomainStatus
+{
+  SELECTED,
+  INVALID_INTENT,
+  UNSUPPORTED_TRANSFER_PRIMARIES_PAIR,
+};
+
+struct VulkanCompositionWorkingDomainResult
+{
+  VulkanCompositionWorkingDomainStatus status{
+      VulkanCompositionWorkingDomainStatus::INVALID_INTENT};
+  VulkanCompositionWorkingDomain domain;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return status == VulkanCompositionWorkingDomainStatus::SELECTED && domain.IsValid();
+  }
+};
+
+[[nodiscard]] VulkanCompositionWorkingDomainResult ResolveVulkanCompositionWorkingDomain(
+    const KODI::VIDEO::OutputRealizationIntent& intent) noexcept;
 
 struct VulkanRuntimeCompositionGraphInput
 {
@@ -24,6 +62,7 @@ struct VulkanRuntimeCompositionGraphInput
   VulkanOffscreenNativeApi offscreenApi{};
   VulkanCompositionNativeApi compositionApi{};
   VulkanDescriptorNativeApi descriptorApi{};
+  VulkanCompositionWorkingDomain workingDomain;
 };
 
 class VulkanRuntimeCompositionGraph final
@@ -48,6 +87,10 @@ public:
   [[nodiscard]] std::unique_ptr<VulkanCompositionDescriptorSet> CreateDescriptorSet(
       const VulkanCompositionDescriptorImages& images) const noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
+  [[nodiscard]] const VulkanCompositionWorkingDomain& WorkingDomain() const noexcept
+  {
+    return m_workingDomain;
+  }
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept
   {
     return m_targets->HasOutstandingOwnership() || m_publication.Current().has_value();
@@ -63,7 +106,8 @@ private:
                                 VkDescriptorSetLayout guiOnlyDescriptorLayout,
                                 VulkanCompositionNativeApi compositionApi,
                                 VulkanDescriptorNativeApi descriptorApi,
-                                GraphicsExecutionContextIdentity identity) noexcept
+                                GraphicsExecutionContextIdentity identity,
+                                VulkanCompositionWorkingDomain workingDomain) noexcept
     : m_foundation(&foundation),
       m_targets(std::move(targets)),
       m_guiPool(&guiPool),
@@ -72,7 +116,8 @@ private:
       m_descriptorLayout(descriptorLayout),
       m_guiOnlyDescriptorLayout(guiOnlyDescriptorLayout),
       m_descriptorApi(descriptorApi),
-      m_identity(identity)
+      m_identity(identity),
+      m_workingDomain(workingDomain)
   {
     m_executor = std::make_unique<VulkanCompositionFrameExecutor>(
         m_publication, *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
@@ -89,5 +134,6 @@ private:
   VulkanCompletedVideoTargetPublication m_publication;
   std::unique_ptr<VulkanCompositionFrameExecutor> m_executor;
   GraphicsExecutionContextIdentity m_identity;
+  VulkanCompositionWorkingDomain m_workingDomain;
 };
 } // namespace KODI::RENDERING::VULKAN
