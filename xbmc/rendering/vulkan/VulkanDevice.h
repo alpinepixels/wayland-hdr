@@ -6,6 +6,7 @@
 #include "rendering/GraphicsExecutionContext.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,71 @@ struct VulkanDeviceNativeApi
   PFN_vkDestroyDevice destroyDevice{};
   PFN_vkGetDeviceQueue getDeviceQueue{};
   PFN_vkGetDeviceProcAddr getDeviceProcAddr{vkGetDeviceProcAddr};
+  PFN_vkDeviceWaitIdle waitIdle{vkDeviceWaitIdle};
+};
+
+enum class VulkanTerminalDeviceTeardownDisposition
+{
+  DEVICE_IDLE_PROVEN,
+  DEVICE_LOST_PROVEN,
+};
+
+class VulkanTerminalDeviceTeardownAuthority
+{
+public:
+  VulkanTerminalDeviceTeardownAuthority() = default;
+  VulkanTerminalDeviceTeardownAuthority(const VulkanTerminalDeviceTeardownAuthority&) = delete;
+  VulkanTerminalDeviceTeardownAuthority& operator=(
+      const VulkanTerminalDeviceTeardownAuthority&) = delete;
+  VulkanTerminalDeviceTeardownAuthority(VulkanTerminalDeviceTeardownAuthority&& other) noexcept;
+  VulkanTerminalDeviceTeardownAuthority& operator=(
+      VulkanTerminalDeviceTeardownAuthority&& other) noexcept;
+
+  [[nodiscard]] bool IsValid() const noexcept;
+  [[nodiscard]] VkDevice Device() const noexcept { return m_device; }
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
+  {
+    return m_executionContext;
+  }
+  [[nodiscard]] VulkanTerminalDeviceTeardownDisposition Disposition() const noexcept
+  {
+    return m_disposition;
+  }
+  [[nodiscard]] VkResult Result() const noexcept { return m_result; }
+
+private:
+  friend class VulkanDevice;
+  friend class VulkanRuntimeFoundation;
+
+  VulkanTerminalDeviceTeardownAuthority(
+      VkDevice device,
+      GraphicsExecutionContextIdentity executionContext,
+      VulkanTerminalDeviceTeardownDisposition disposition,
+      VkResult result) noexcept;
+  void Consume() noexcept;
+
+  VkDevice m_device{VK_NULL_HANDLE};
+  GraphicsExecutionContextIdentity m_executionContext;
+  VulkanTerminalDeviceTeardownDisposition m_disposition{
+      VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN};
+  VkResult m_result{VK_NOT_READY};
+  bool m_consumed{};
+};
+
+enum class VulkanDeviceTerminalTeardownStatus
+{
+  AUTHORIZED,
+  INVALID_DEVICE,
+  QUEUE_AUTHORITY_UNAVAILABLE,
+  WAIT_FUNCTION_UNAVAILABLE,
+  WAIT_FAILED,
+};
+
+struct VulkanDeviceTerminalTeardownAttempt
+{
+  VulkanDeviceTerminalTeardownStatus status{VulkanDeviceTerminalTeardownStatus::INVALID_DEVICE};
+  VkResult result{VK_NOT_READY};
+  std::optional<VulkanTerminalDeviceTeardownAuthority> authority;
 };
 
 struct VulkanDeviceResult
@@ -93,7 +159,8 @@ public:
                std::vector<std::string> enabledExtensions = {},
                uint64_t timelineSemaphoreMaxValueDifference = UINT64_MAX,
                VulkanDynamicRenderingCommands dynamicRenderingCommands = {},
-               uint32_t apiVersion = VK_API_VERSION_1_3) noexcept;
+               uint32_t apiVersion = VK_API_VERSION_1_3,
+               PFN_vkDeviceWaitIdle waitIdle = vkDeviceWaitIdle) noexcept;
   ~VulkanDevice();
   VulkanDevice(const VulkanDevice&) = delete;
   VulkanDevice& operator=(const VulkanDevice&) = delete;
@@ -133,6 +200,7 @@ public:
   {
     return m_dynamicRenderingCommands;
   }
+  [[nodiscard]] VulkanDeviceTerminalTeardownAttempt EstablishTerminalTeardownAuthority() noexcept;
 
 private:
   void Reset() noexcept;
@@ -151,6 +219,7 @@ private:
   uint64_t m_timelineSemaphoreMaxValueDifference{UINT64_MAX};
   uint32_t m_apiVersion{VK_API_VERSION_1_3};
   VulkanDynamicRenderingCommands m_dynamicRenderingCommands;
+  PFN_vkDeviceWaitIdle m_waitIdle{vkDeviceWaitIdle};
 };
 
 [[nodiscard]] VulkanDeviceResult CreateVulkanDevice(

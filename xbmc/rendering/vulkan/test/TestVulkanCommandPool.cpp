@@ -16,6 +16,7 @@ const VkQueue Queue = reinterpret_cast<VkQueue>(0x41);
 const VkCommandPool Pool = reinterpret_cast<VkCommandPool>(0x51);
 const VkCommandBuffer Buffer0 = reinterpret_cast<VkCommandBuffer>(0x61);
 const VkCommandBuffer Buffer1 = reinterpret_cast<VkCommandBuffer>(0x62);
+const VkCommandBuffer Buffer2 = reinterpret_cast<VkCommandBuffer>(0x63);
 const VkSemaphore Semaphore = reinterpret_cast<VkSemaphore>(0x71);
 const VkSemaphore AcquireSemaphore = reinterpret_cast<VkSemaphore>(0x72);
 const VkSemaphore RenderFinishedSemaphore = reinterpret_cast<VkSemaphore>(0x73);
@@ -83,7 +84,9 @@ VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice, const VkCommandBufferAllocateI
                                          VkCommandBuffer* buffers)
 {
   ++g_command->allocateCalls; g_command->allocateInfo = *info;
-  buffers[0] = Buffer0; if (info->commandBufferCount > 1) buffers[1] = Buffer1;
+  buffers[0] = Buffer0;
+  if (info->commandBufferCount > 1) buffers[1] = Buffer1;
+  if (info->commandBufferCount > 2) buffers[2] = Buffer2;
   return g_command->allocateResult;
 }
 VKAPI_ATTR VkResult VKAPI_CALL ResetBuffer(VkCommandBuffer, VkCommandBufferResetFlags)
@@ -362,6 +365,270 @@ TEST_F(VulkanCommandPoolTest, ReclaimedSlotResetsAndReuses)
   EXPECT_EQ(command.resetCalls, 2);
 }
 
+TEST_F(VulkanCommandPoolTest, RecordingInstanceChangesWhenSameSlotAndBufferAreReused)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording first;
+  ASSERT_EQ(pool->Begin(first, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(first, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(first, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  completionState.counter = 1;
+  ASSERT_EQ(pool->Poll(first, Identity()), VulkanCommandPollStatus::COMPLETE);
+
+  VulkanCommandRecording second;
+  ASSERT_EQ(pool->Begin(second, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_EQ(second.slot, first.slot);
+  EXPECT_EQ(second.commandBuffer, first.commandBuffer);
+  EXPECT_NE(second.instance, first.instance);
+  EXPECT_EQ(pool->Abort(first, Identity()), VulkanCommandAbortStatus::INVALID_RECORDING);
+  EXPECT_EQ(pool->State(second.slot), VulkanCommandSlotState::RECORDING);
+  EXPECT_EQ(pool->Abort(second, Identity()), VulkanCommandAbortStatus::SUCCESS);
+}
+
+TEST_F(VulkanCommandPoolTest, EveryNormalOperationRejectsAStaleRecordingInstance)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording stale;
+  ASSERT_EQ(pool->Begin(stale, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Abort(stale, Identity()), VulkanCommandAbortStatus::SUCCESS);
+
+  VulkanCommandRecording current;
+  ASSERT_EQ(pool->Begin(current, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(current.slot, stale.slot);
+  ASSERT_EQ(current.commandBuffer, stale.commandBuffer);
+  EXPECT_NE(current.instance, stale.instance);
+  EXPECT_EQ(pool->Abort(stale, Identity()), VulkanCommandAbortStatus::INVALID_RECORDING);
+  EXPECT_EQ(pool->End(stale, Identity()), VulkanCommandEndStatus::INVALID_RECORDING);
+  EXPECT_EQ(pool->Submit(stale, Identity(), *completion), VulkanCommandSubmitStatus::INVALID_COMMAND);
+  EXPECT_EQ(pool->Poll(stale, Identity()), VulkanCommandPollStatus::INVALID_COMMAND);
+  EXPECT_EQ(pool->Wait(stale, Identity(), 0), VulkanCommandPollStatus::INVALID_COMMAND);
+  EXPECT_EQ(pool->State(current.slot), VulkanCommandSlotState::RECORDING);
+
+  ASSERT_EQ(pool->End(current, Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_EQ(pool->Submit(stale, Identity(), *completion), VulkanCommandSubmitStatus::INVALID_COMMAND);
+  ASSERT_EQ(pool->Submit(current, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  const int waitCalls = completionState.waitCalls;
+  EXPECT_EQ(pool->Poll(stale, Identity()), VulkanCommandPollStatus::INVALID_COMMAND);
+  EXPECT_EQ(pool->Wait(stale, Identity(), 10), VulkanCommandPollStatus::INVALID_COMMAND);
+  EXPECT_EQ(completionState.waitCalls, waitCalls);
+  EXPECT_EQ(pool->State(current.slot), VulkanCommandSlotState::SUBMITTED_PENDING);
+  completionState.counter = 1;
+  EXPECT_EQ(pool->Poll(current, Identity()), VulkanCommandPollStatus::COMPLETE);
+}
+
+TEST_F(VulkanCommandPoolTest, ShutdownObligationForRecycledSlotIsRejected)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording first;
+  ASSERT_EQ(pool->Begin(first, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  const auto staleObservation = pool->ObserveShutdown();
+  ASSERT_EQ(staleObservation.status, VulkanCommandShutdownObservationStatus::PROGRESSABLE);
+  ASSERT_EQ(staleObservation.obligations.size(), 1U);
+  ASSERT_EQ(staleObservation.obligations[0].action,
+            VulkanCommandShutdownAction::CANCEL_RECORDING);
+  ASSERT_EQ(pool->ResolveShutdownObligation(staleObservation.obligations[0], 0),
+            VulkanCommandShutdownResolveStatus::RESOLVED);
+
+  VulkanCommandRecording second;
+  ASSERT_EQ(pool->Begin(second, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_EQ(second.slot, first.slot);
+  EXPECT_EQ(second.commandBuffer, first.commandBuffer);
+  EXPECT_NE(second.instance, first.instance);
+  EXPECT_EQ(pool->ResolveShutdownObligation(staleObservation.obligations[0], 0),
+            VulkanCommandShutdownResolveStatus::STALE_OBLIGATION);
+  EXPECT_EQ(pool->State(second.slot), VulkanCommandSlotState::RECORDING);
+  EXPECT_EQ(pool->Abort(second, Identity()), VulkanCommandAbortStatus::SUCCESS);
+}
+
+TEST_F(VulkanCommandPoolTest, ShutdownDiscardsExecutableWithoutSubmission)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+
+  const auto observation = pool->ObserveShutdown();
+  ASSERT_EQ(observation.status, VulkanCommandShutdownObservationStatus::PROGRESSABLE);
+  ASSERT_EQ(observation.obligations.size(), 1U);
+  EXPECT_EQ(observation.obligations[0].action,
+            VulkanCommandShutdownAction::DISCARD_EXECUTABLE);
+  EXPECT_EQ(pool->ResolveShutdownObligation(observation.obligations[0], 0),
+            VulkanCommandShutdownResolveStatus::RESOLVED);
+  EXPECT_EQ(command.submitCalls, 0);
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::FREE);
+  EXPECT_TRUE(pool->IsQuiescent());
+}
+
+TEST_F(VulkanCommandPoolTest, ShutdownWaitValidatesAndConsumesTheObservedExactToken)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+
+  const auto observation = pool->ObserveShutdown();
+  ASSERT_EQ(observation.obligations.size(), 1U);
+  const auto& obligation = observation.obligations[0];
+  ASSERT_EQ(obligation.action, VulkanCommandShutdownAction::WAIT_EXACT_SUBMISSION);
+  ASSERT_EQ(obligation.completion.timelineValue, 1U);
+  auto tampered = obligation;
+  ++tampered.completion.timelineValue;
+  EXPECT_EQ(pool->ResolveShutdownObligation(tampered, 100),
+            VulkanCommandShutdownResolveStatus::STALE_OBLIGATION);
+  EXPECT_EQ(completionState.waitCalls, 0);
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::SUBMITTED_PENDING);
+
+  completionState.waitResult = VK_SUCCESS;
+  EXPECT_EQ(pool->ResolveShutdownObligation(obligation, 100),
+            VulkanCommandShutdownResolveStatus::RESOLVED);
+  EXPECT_EQ(completionState.waitedSemaphore, Semaphore);
+  EXPECT_EQ(completionState.waitedValue, 1U);
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::FREE);
+  EXPECT_TRUE(pool->IsQuiescent());
+}
+
+TEST_F(VulkanCommandPoolTest, PreSubmitMarkerFailureRetainsSafeDiscardProvenance)
+{
+  completionState.queryResult = VK_ERROR_UNKNOWN;
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  VulkanCompletionToken token;
+  EXPECT_EQ(pool->Submit(recording, Identity(), *completion,
+                         VulkanCommandSubmitSynchronization{}, token),
+            VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED);
+  EXPECT_EQ(command.submitCalls, 0);
+
+  const auto observation = pool->ObserveShutdown();
+  ASSERT_EQ(observation.status, VulkanCommandShutdownObservationStatus::PROGRESSABLE);
+  ASSERT_EQ(observation.obligations.size(), 1U);
+  const auto& obligation = observation.obligations[0];
+  EXPECT_EQ(obligation.state, VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE);
+  EXPECT_EQ(obligation.action, VulkanCommandShutdownAction::DISCARD_UNSUBMITTED_FAILURE);
+  EXPECT_EQ(obligation.failure.phase, VulkanCommandShutdownFailurePhase::MARKER_RESERVATION);
+  EXPECT_EQ(obligation.failure.submission, VulkanCommandSubmissionDisposition::NOT_SUBMITTED);
+  EXPECT_EQ(obligation.failure.markerStatus,
+            VulkanCompletionIssueStatus::TIMELINE_QUERY_FAILED);
+  EXPECT_EQ(pool->ResolveShutdownObligation(obligation, 0),
+            VulkanCommandShutdownResolveStatus::RESOLVED);
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::FREE);
+  EXPECT_TRUE(pool->IsQuiescent());
+}
+
+TEST_F(VulkanCommandPoolTest, PreSubmitDeviceLossDoesNotClaimCommandWasSubmitted)
+{
+  completionState.queryResult = VK_ERROR_DEVICE_LOST;
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+
+  VulkanCompletionToken token;
+  EXPECT_EQ(pool->Submit(recording, Identity(), *completion,
+                         VulkanCommandSubmitSynchronization{}, token),
+            VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED);
+  EXPECT_EQ(command.submitCalls, 0);
+  EXPECT_EQ(token.IsValid(), false);
+
+  const auto observation = pool->ObserveShutdown();
+  ASSERT_EQ(observation.status, VulkanCommandShutdownObservationStatus::PROGRESSABLE);
+  ASSERT_EQ(observation.obligations.size(), 1U);
+  EXPECT_EQ(observation.obligations[0].action,
+            VulkanCommandShutdownAction::DISCARD_UNSUBMITTED_FAILURE);
+  EXPECT_EQ(observation.obligations[0].failure.submission,
+            VulkanCommandSubmissionDisposition::NOT_SUBMITTED);
+  EXPECT_EQ(observation.obligations[0].failure.markerStatus,
+            VulkanCompletionIssueStatus::DEVICE_LOST);
+  EXPECT_EQ(pool->ResolveShutdownObligation(observation.obligations[0], 0),
+            VulkanCommandShutdownResolveStatus::RESOLVED);
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::FREE);
+  EXPECT_TRUE(pool->IsQuiescent());
+}
+
+TEST_F(VulkanCommandPoolTest, PostSubmitMarkerFailureIsTerminalAndNeverQuiescent)
+{
+  completionState.queryResult = VK_ERROR_UNKNOWN;
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_EQ(pool->Submit(recording, Identity(), *completion),
+            VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED);
+  EXPECT_EQ(command.submitCalls, 1);
+
+  const auto observation = pool->ObserveShutdown();
+  ASSERT_EQ(observation.status, VulkanCommandShutdownObservationStatus::TERMINAL_FAILURE);
+  ASSERT_EQ(observation.obligations.size(), 1U);
+  const auto& obligation = observation.obligations[0];
+  EXPECT_EQ(obligation.action, VulkanCommandShutdownAction::TERMINAL_FAILURE);
+  EXPECT_EQ(obligation.failure.phase, VulkanCommandShutdownFailurePhase::POST_SUBMISSION_MARKER);
+  EXPECT_EQ(obligation.failure.submission, VulkanCommandSubmissionDisposition::SUBMITTED);
+  EXPECT_EQ(obligation.failure.markerStatus,
+            VulkanCompletionIssueStatus::TIMELINE_QUERY_FAILED);
+  EXPECT_EQ(pool->ResolveShutdownObligation(obligation, 0),
+            VulkanCommandShutdownResolveStatus::TERMINAL_FAILURE);
+  EXPECT_FALSE(pool->IsQuiescent());
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE);
+  EXPECT_FALSE(pool->IsQuiescent());
+}
+
+TEST_F(VulkanCommandPoolTest, QueueSubmitFailureRetainsExactPerSlotResult)
+{
+  command.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_EQ(pool->Submit(recording, Identity(), *completion),
+            VulkanCommandSubmitStatus::QUEUE_SUBMIT_FAILED);
+  EXPECT_EQ(pool->LastSubmitResult(), VK_ERROR_OUT_OF_HOST_MEMORY);
+
+  const auto observation = pool->ObserveShutdown();
+  ASSERT_EQ(observation.status, VulkanCommandShutdownObservationStatus::PROGRESSABLE);
+  ASSERT_EQ(observation.obligations.size(), 1U);
+  const auto& obligation = observation.obligations[0];
+  EXPECT_EQ(obligation.action, VulkanCommandShutdownAction::DISCARD_UNSUBMITTED_FAILURE);
+  EXPECT_EQ(obligation.failure.phase, VulkanCommandShutdownFailurePhase::COMMAND_SUBMISSION);
+  EXPECT_EQ(obligation.failure.submission, VulkanCommandSubmissionDisposition::NOT_SUBMITTED);
+  EXPECT_EQ(obligation.failure.queueSubmitResult, VK_ERROR_OUT_OF_HOST_MEMORY);
+  EXPECT_EQ(pool->ResolveShutdownObligation(obligation, 0),
+            VulkanCommandShutdownResolveStatus::RESOLVED);
+  EXPECT_TRUE(pool->IsQuiescent());
+}
+
+TEST_F(VulkanCommandPoolTest, DeviceLossSubmissionFailureRemainsTerminal)
+{
+  command.submitResult = VK_ERROR_DEVICE_LOST;
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::DEVICE_LOST);
+
+  const auto observation = pool->ObserveShutdown();
+  ASSERT_EQ(observation.status, VulkanCommandShutdownObservationStatus::TERMINAL_FAILURE);
+  ASSERT_EQ(observation.obligations.size(), 1U);
+  EXPECT_EQ(observation.obligations[0].failure.submission,
+            VulkanCommandSubmissionDisposition::UNKNOWN);
+  EXPECT_EQ(observation.obligations[0].failure.queueSubmitResult, VK_ERROR_DEVICE_LOST);
+  EXPECT_EQ(pool->ResolveShutdownObligation(observation.obligations[0], 0),
+            VulkanCommandShutdownResolveStatus::TERMINAL_FAILURE);
+  EXPECT_FALSE(pool->IsQuiescent());
+  EXPECT_FALSE(pool->IsQuiescent());
+}
+
 TEST_F(VulkanCommandPoolTest, SubmitFailureIsNonReusable)
 {
   command.submitResult = VK_ERROR_DEVICE_LOST;
@@ -427,23 +694,6 @@ TEST_F(VulkanCommandPoolTest, NonQuiescentMoveAssignmentRefusesToOverwriteDestin
   EXPECT_EQ(destination->State(0), VulkanCommandSlotState::SUBMITTED_PENDING);
   EXPECT_FALSE(destination->IsQuiescent());
   EXPECT_EQ(source->NativePool(), Pool);
-}
-
-TEST_F(VulkanCommandPoolTest, DeviceTeardownAbandonsNonQuiescentPoolWithoutDestroy)
-{
-  auto pool = Make(1);
-  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
-  VulkanCommandRecording recording;
-  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
-  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
-  ASSERT_EQ(pool->Submit(recording, Identity(), *completion),
-            VulkanCommandSubmitStatus::SUCCESS);
-
-  pool->AbandonForDeviceTeardown();
-
-  EXPECT_EQ(pool->NativePool(), VK_NULL_HANDLE);
-  EXPECT_TRUE(pool->IsQuiescent());
-  EXPECT_EQ(command.destroyCalls, 0);
 }
 
 TEST_F(VulkanCommandPoolTest, MovePreservesPoolAndIdentity)

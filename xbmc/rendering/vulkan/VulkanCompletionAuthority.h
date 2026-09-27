@@ -104,6 +104,7 @@ public:
     return m_queueAuthority;
   }
   [[nodiscard]] VkSemaphore Semaphore() const noexcept { return m_semaphore; }
+  [[nodiscard]] VkDevice Device() const noexcept { return m_device; }
   [[nodiscard]] uint64_t LastAllocatedValue() const noexcept { return m_lastValue; }
   [[nodiscard]] uint64_t MaxTimelineSemaphoreValueDifference() const noexcept
   {

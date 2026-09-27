@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanCompletionAuthority.h"
+#include "VulkanDevice.h"
 #include "VulkanQueueAuthority.h"
 
 #include <cstddef>
@@ -38,6 +39,7 @@ enum class VulkanCommandBeginStatus
   NOT_INITIALIZED,
   CAPACITY_EXHAUSTED,
   RESET_FAILED,
+  RECORDING_ID_EXHAUSTED,
   BEGIN_FAILED,
 };
 
@@ -90,17 +92,103 @@ struct VulkanCommandNativeApi
   PFN_vkQueueSubmit queueSubmit{vkQueueSubmit};
 };
 
+struct VulkanCommandRecordingIdentity
+{
+  uint64_t value{};
+
+  [[nodiscard]] bool IsValid() const noexcept { return value != 0; }
+  bool operator==(const VulkanCommandRecordingIdentity&) const = default;
+};
+
 struct VulkanCommandRecording
 {
   std::size_t slot{static_cast<std::size_t>(-1)};
   VkCommandBuffer commandBuffer{};
   GraphicsExecutionContextIdentity executionContext;
+  VulkanCommandRecordingIdentity instance;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
     return slot != static_cast<std::size_t>(-1) && commandBuffer != VK_NULL_HANDLE &&
-           executionContext.IsValid();
+           executionContext.IsValid() && instance.IsValid();
   }
+};
+
+enum class VulkanCommandShutdownAction
+{
+  CANCEL_RECORDING,
+  DISCARD_EXECUTABLE,
+  DISCARD_UNSUBMITTED_FAILURE,
+  WAIT_EXACT_SUBMISSION,
+  TERMINAL_FAILURE,
+};
+
+enum class VulkanCommandShutdownFailurePhase
+{
+  NONE,
+  MARKER_RESERVATION,
+  COMMAND_SUBMISSION,
+  POST_SUBMISSION_MARKER,
+  COMPLETION_POLL,
+  COMPLETION_WAIT,
+};
+
+enum class VulkanCommandSubmissionDisposition
+{
+  NONE,
+  NOT_SUBMITTED,
+  SUBMITTED,
+  UNKNOWN,
+};
+
+struct VulkanCommandShutdownFailureProvenance
+{
+  VulkanCommandShutdownFailurePhase phase{VulkanCommandShutdownFailurePhase::NONE};
+  VulkanCommandSubmissionDisposition submission{VulkanCommandSubmissionDisposition::NONE};
+  VkResult queueSubmitResult{VK_SUCCESS};
+  VulkanCompletionIssueStatus markerStatus{VulkanCompletionIssueStatus::SUCCESS};
+  VulkanCompletionPollStatus completionStatus{VulkanCompletionPollStatus::COMPLETE};
+
+  bool operator==(const VulkanCommandShutdownFailureProvenance&) const = default;
+};
+
+struct VulkanCommandShutdownObligation
+{
+  std::size_t slot{static_cast<std::size_t>(-1)};
+  VulkanCommandRecordingIdentity instance;
+  VulkanCommandSlotState state{VulkanCommandSlotState::FREE};
+  VulkanCommandShutdownAction action{VulkanCommandShutdownAction::TERMINAL_FAILURE};
+  VulkanCompletionToken completion;
+  VulkanCommandShutdownFailureProvenance failure;
+};
+
+enum class VulkanCommandShutdownObservationStatus
+{
+  QUIESCENT,
+  PROGRESSABLE,
+  TERMINAL_FAILURE,
+};
+
+struct VulkanCommandShutdownObservation
+{
+  VulkanCommandShutdownObservationStatus status{VulkanCommandShutdownObservationStatus::QUIESCENT};
+  bool commandPoolAvailable{true};
+  std::vector<VulkanCommandShutdownObligation> obligations;
+};
+
+enum class VulkanCommandShutdownResolveStatus
+{
+  RESOLVED,
+  PENDING,
+  STALE_OBLIGATION,
+  INVALID_OBLIGATION,
+  RESET_FAILED,
+  WAIT_FAILED,
+  QUERY_FAILED,
+  DEVICE_LOST,
+  WRONG_EXECUTION_DOMAIN,
+  COMPLETION_EVIDENCE_UNAVAILABLE,
+  TERMINAL_FAILURE,
 };
 
 struct VulkanBinarySemaphoreWait
@@ -180,6 +268,10 @@ public:
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity,
       uint64_t timeoutNanoseconds) noexcept;
+  [[nodiscard]] VulkanCommandShutdownObservation ObserveShutdown() const;
+  [[nodiscard]] VulkanCommandShutdownResolveStatus ResolveShutdownObligation(
+      const VulkanCommandShutdownObligation& obligation,
+      uint64_t timeoutNanoseconds) noexcept;
 
   [[nodiscard]] VkCommandPool NativePool() const noexcept { return m_pool; }
   [[nodiscard]] VulkanQueueCoordinate QueueCoordinate() const noexcept { return m_queue; }
@@ -188,25 +280,36 @@ public:
   [[nodiscard]] std::size_t FreeSlots() const noexcept;
   [[nodiscard]] bool IsQuiescent() const noexcept;
   [[nodiscard]] bool CanDestroy() const noexcept { return IsQuiescent(); }
-  // Terminal device teardown only. The device is responsible for reclaiming the native pool.
-  void AbandonForDeviceTeardown() noexcept;
   [[nodiscard]] bool LastSubmitAttempted() const noexcept { return m_lastSubmitAttempted; }
   [[nodiscard]] VkResult LastSubmitResult() const noexcept { return m_lastSubmitResult; }
   [[nodiscard]] VulkanCommandSlotState State(std::size_t slot) const noexcept;
 
 private:
+  friend class VulkanRuntimeFoundation;
+
   struct Slot
   {
     VkCommandBuffer commandBuffer{};
     VulkanCommandSlotState state{VulkanCommandSlotState::FREE};
+    VulkanCommandRecordingIdentity instance;
     VulkanCompletionToken completion;
+    VulkanCommandShutdownFailureProvenance failure;
   };
 
   void Reset() noexcept;
   [[nodiscard]] Slot* Find(const VulkanCommandRecording& recording) noexcept;
   [[nodiscard]] const Slot* Find(const VulkanCommandRecording& recording) const noexcept;
   [[nodiscard]] VulkanCommandPollStatus ApplyCompletion(
-      Slot& slot, VulkanCompletionPollStatus status) noexcept;
+      Slot& slot,
+      VulkanCompletionPollStatus status,
+      VulkanCommandShutdownFailurePhase phase) noexcept;
+  [[nodiscard]] VulkanCommandShutdownAction ShutdownAction(const Slot& slot) const noexcept;
+  [[nodiscard]] bool CanConsumeTerminalAuthority(
+      const VulkanTerminalDeviceTeardownAuthority& authority) const noexcept;
+  void DestroyAfterTerminalAuthority() noexcept;
+  [[nodiscard]] bool MatchesObligation(const Slot& slot,
+                                       const VulkanCommandShutdownObligation& obligation) const noexcept;
+  void ReleaseSlot(Slot& slot) noexcept;
 
   VkDevice m_device{};
   VulkanQueueAuthority* m_queueAuthority{};
@@ -216,6 +319,7 @@ private:
   VulkanCommandNativeApi m_api;
   VkCommandPool m_pool{};
   std::vector<Slot> m_slots;
+  bool m_abandonedForDeviceTeardown{};
   bool m_lastSubmitAttempted{};
   VkResult m_lastSubmitResult{VK_SUCCESS};
 };

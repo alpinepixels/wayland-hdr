@@ -29,6 +29,8 @@ bool g_features{true};
 bool g_split{};
 uint32_t g_selectedApiVersion{VK_API_VERSION_1_3};
 VkPhysicalDeviceVulkan13Features g_enabledDynamic{};
+VkResult g_waitIdleResult{VK_SUCCESS};
+int g_waitIdleCalls{};
 
 VKAPI_ATTR void VKAPI_CALL GetQueues(VkPhysicalDevice, uint32_t* count, VkQueueFamilyProperties* props)
 {
@@ -104,6 +106,11 @@ VKAPI_ATTR VkResult VKAPI_CALL Create(VkPhysicalDevice, const VkDeviceCreateInfo
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL Destroy(VkDevice, const VkAllocationCallbacks*) { ++g_destroyCount; }
+VKAPI_ATTR VkResult VKAPI_CALL WaitIdle(VkDevice)
+{
+  ++g_waitIdleCalls;
+  return g_waitIdleResult;
+}
 VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice, uint32_t, uint32_t, VkQueue* queue)
 {
   *queue = g_queue;
@@ -122,7 +129,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice, const char*
 VulkanDeviceNativeApi Api()
 {
   return {GetQueues, Wayland, Extensions, Features, Properties, Create, Destroy, GetDeviceQueue,
-          GetDeviceProcAddr};
+          GetDeviceProcAddr, WaitIdle};
 }
 VulkanPhysicalDeviceCandidate Selected()
 {
@@ -152,6 +159,8 @@ protected:
     g_selectedApiVersion = VK_API_VERSION_1_3;
     g_enabledDynamic = {};
     g_queue = reinterpret_cast<VkQueue>(0x33);
+    g_waitIdleResult = VK_SUCCESS;
+    g_waitIdleCalls = 0;
   }
 };
 
@@ -165,6 +174,83 @@ TEST_F(VulkanDeviceTest, CombinedCreatesOneQueueInfoAndPublishesIdentity)
   EXPECT_EQ(result.device->ExecutionContext().backendType, GraphicsBackendType::VULKAN);
   EXPECT_EQ(result.device->ExecutionContext().physicalDevice, GraphicsPhysicalDeviceIdentity{7});
   EXPECT_NE(result.device->ExecutionContext().contextGeneration, 0U);
+}
+
+TEST_F(VulkanDeviceTest, DeviceIdleSuccessProducesExactTerminalAuthorityAndClosesQueues)
+{
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  const auto context = result.device->ExecutionContext();
+
+  auto attempt = result.device->EstablishTerminalTeardownAuthority();
+
+  ASSERT_EQ(attempt.status, VulkanDeviceTerminalTeardownStatus::AUTHORIZED);
+  ASSERT_TRUE(attempt.authority);
+  EXPECT_TRUE(attempt.authority->IsValid());
+  EXPECT_EQ(attempt.authority->Disposition(),
+            VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN);
+  EXPECT_EQ(attempt.authority->Device(), result.device->Get());
+  EXPECT_EQ(attempt.authority->ExecutionContext(), context);
+  EXPECT_EQ(attempt.result, VK_SUCCESS);
+  EXPECT_EQ(g_waitIdleCalls, 1);
+  EXPECT_TRUE(result.device->QueueAuthority().IsClosedForTerminalTeardown());
+  EXPECT_FALSE(result.device->QueueAuthority().Queue({0, 0}));
+  EXPECT_FALSE(result.device->QueueAuthority().Acquire({0, 0}));
+}
+
+TEST_F(VulkanDeviceTest, DeviceLostWaitProducesOnlyTheDeviceLostDisposition)
+{
+  g_waitIdleResult = VK_ERROR_DEVICE_LOST;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+
+  auto attempt = result.device->EstablishTerminalTeardownAuthority();
+
+  ASSERT_EQ(attempt.status, VulkanDeviceTerminalTeardownStatus::AUTHORIZED);
+  ASSERT_TRUE(attempt.authority);
+  EXPECT_EQ(attempt.authority->Disposition(),
+            VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN);
+  EXPECT_EQ(attempt.authority->Result(), VK_ERROR_DEVICE_LOST);
+}
+
+TEST_F(VulkanDeviceTest, OtherWaitFailuresProduceNoAuthorityAndMayBeRetried)
+{
+  for (const auto failure : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                             VK_ERROR_UNKNOWN, VK_ERROR_VALIDATION_FAILED_EXT})
+  {
+    g_waitIdleResult = failure;
+    auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                     reinterpret_cast<VkInstance>(0x55));
+    ASSERT_TRUE(result.device);
+
+    auto failed = result.device->EstablishTerminalTeardownAuthority();
+    EXPECT_EQ(failed.status, VulkanDeviceTerminalTeardownStatus::WAIT_FAILED);
+    EXPECT_EQ(failed.result, failure);
+    EXPECT_FALSE(failed.authority);
+    EXPECT_TRUE(result.device->QueueAuthority().IsClosedForTerminalTeardown());
+
+    g_waitIdleResult = VK_SUCCESS;
+    auto retried = result.device->EstablishTerminalTeardownAuthority();
+    EXPECT_EQ(retried.status, VulkanDeviceTerminalTeardownStatus::AUTHORIZED);
+    EXPECT_TRUE(retried.authority.has_value());
+  }
+}
+
+TEST_F(VulkanDeviceTest, RecreatedDeviceGetsAContextThatRejectsStaleAuthorityIdentity)
+{
+  auto first = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                  reinterpret_cast<VkInstance>(0x55));
+  auto second = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(first.device);
+  ASSERT_TRUE(second.device);
+  EXPECT_EQ(first.device->Get(), second.device->Get());
+  EXPECT_NE(first.device->ExecutionContext(), second.device->ExecutionContext());
+  auto firstAuthority = first.device->EstablishTerminalTeardownAuthority();
+  ASSERT_TRUE(firstAuthority.authority);
+  EXPECT_NE(firstAuthority.authority->ExecutionContext(), second.device->ExecutionContext());
 }
 
 TEST_F(VulkanDeviceTest, MissingSwapchainFailsBeforeDeviceCreation)

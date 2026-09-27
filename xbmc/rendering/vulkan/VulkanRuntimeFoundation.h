@@ -25,6 +25,15 @@ enum class VulkanRuntimeFoundationStatus
   COMMAND_POOL_FAILED,
 };
 
+enum class VulkanRuntimeFoundationShutdownProgress
+{
+  QUIESCENT,
+  PROGRESSED,
+  PENDING,
+  TERMINAL_AUTHORITY_REQUIRED,
+  FAILED,
+};
+
 struct VulkanRuntimeFoundationInput
 {
   VulkanNativeApi instanceApi;
@@ -44,7 +53,7 @@ public:
   VulkanRuntimeFoundation& operator=(const VulkanRuntimeFoundation&) = delete;
   VulkanRuntimeFoundation(VulkanRuntimeFoundation&&) noexcept = default;
   VulkanRuntimeFoundation& operator=(VulkanRuntimeFoundation&&) noexcept = default;
-  ~VulkanRuntimeFoundation() = default;
+  ~VulkanRuntimeFoundation();
 
   [[nodiscard]] static std::pair<VulkanRuntimeFoundationStatus,
                                  std::unique_ptr<VulkanRuntimeFoundation>>
@@ -66,8 +75,22 @@ public:
   {
     return m_commands != nullptr && m_commands->IsQuiescent();
   }
-  // Terminal device teardown only. Ordinary runtime retirement must quiesce first.
-  void AbandonForDeviceTeardown() noexcept;
+  [[nodiscard]] VulkanCommandShutdownObservation ObserveShutdown() const
+  {
+    if (m_commands)
+      return m_commands->ObserveShutdown();
+    VulkanCommandShutdownObservation observation;
+    observation.status = VulkanCommandShutdownObservationStatus::TERMINAL_FAILURE;
+    observation.commandPoolAvailable = false;
+    return observation;
+  }
+  //! Block only on exact submitted completion tokens; never turns failed evidence into FREE.
+  [[nodiscard]] VulkanRuntimeFoundationShutdownProgress
+  ProgressShutdownCommands() noexcept;
+  // Consumes only device-owner evidence. Ordinary runtime retirement must
+  // quiesce through exact command completion instead.
+  [[nodiscard]] bool ConsumeTerminalTeardownAuthority(
+      VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
   [[nodiscard]] VulkanDeferredRetirement& Retirement() noexcept { return *m_retirement; }
   [[nodiscard]] const VulkanDeferredRetirement& Retirement() const noexcept
   {
@@ -75,10 +98,13 @@ public:
   }
 
 private:
+  friend class VulkanRuntimeFoundationTestAccess;
+
   std::unique_ptr<VulkanInstance> m_instance;
   std::unique_ptr<VulkanDevice> m_device;
   std::unique_ptr<VulkanCompletionAuthority> m_completion;
   std::unique_ptr<VulkanCommandPool> m_commands;
   std::unique_ptr<VulkanDeferredRetirement> m_retirement;
+  bool m_terminalTeardownAuthorized{};
 };
 } // namespace KODI::RENDERING::VULKAN

@@ -6,6 +6,24 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+VulkanRuntimeFoundation::~VulkanRuntimeFoundation()
+{
+  const bool safeNormalDestruction =
+      (!m_commands || m_commands->IsQuiescent()) &&
+      (!m_retirement || m_retirement->PendingCount() == 0);
+  if (m_terminalTeardownAuthorized || safeNormalDestruction)
+    return;
+
+  CLog::Log(LOGERROR,
+            "VulkanRuntimeFoundation: refusing destruction without exact completion or "
+            "terminal device authority; Vulkan ownership is retained/leaked");
+  static_cast<void>(m_retirement.release());
+  static_cast<void>(m_commands.release());
+  static_cast<void>(m_completion.release());
+  static_cast<void>(m_device.release());
+  static_cast<void>(m_instance.release());
+}
+
 std::pair<VulkanRuntimeFoundationStatus, std::unique_ptr<VulkanRuntimeFoundation>>
 VulkanRuntimeFoundation::Create(const VulkanRuntimeFoundationInput& input)
 {
@@ -63,9 +81,82 @@ VulkanRuntimeFoundation::Create(const VulkanRuntimeFoundationInput& input)
   return {VulkanRuntimeFoundationStatus::SUCCESS, std::move(result)};
 }
 
-void VulkanRuntimeFoundation::AbandonForDeviceTeardown() noexcept
+bool VulkanRuntimeFoundation::ConsumeTerminalTeardownAuthority(
+    VulkanTerminalDeviceTeardownAuthority& authority) noexcept
 {
+  if (m_terminalTeardownAuthorized || !authority.IsValid() || !m_device ||
+      authority.Device() != m_device->Get() ||
+      authority.ExecutionContext() != m_device->ExecutionContext() ||
+      !m_device->QueueAuthority().IsClosedForTerminalTeardown() ||
+      (m_commands && !m_commands->CanConsumeTerminalAuthority(authority)) ||
+      (m_completion &&
+       (m_completion->Device() != authority.Device() ||
+        m_completion->ExecutionContext() != authority.ExecutionContext())) ||
+      (m_retirement && !m_retirement->CanDestroyAfterTerminalAuthority(authority)))
+    return false;
+
+  if (m_retirement)
+    m_retirement->DestroyAfterTerminalAuthority();
   if (m_commands)
-    m_commands->AbandonForDeviceTeardown();
+    m_commands->DestroyAfterTerminalAuthority();
+  authority.Consume();
+  m_terminalTeardownAuthorized = true;
+  return true;
+}
+
+VulkanRuntimeFoundationShutdownProgress
+VulkanRuntimeFoundation::ProgressShutdownCommands() noexcept
+{
+  using Progress = VulkanRuntimeFoundationShutdownProgress;
+  if (!m_commands || !m_completion || !m_device)
+    return Progress::FAILED;
+
+  bool resolvedAny = false;
+  for (;;)
+  {
+    const auto observation = m_commands->ObserveShutdown();
+    if (observation.status == VulkanCommandShutdownObservationStatus::TERMINAL_FAILURE)
+      return Progress::TERMINAL_AUTHORITY_REQUIRED;
+    if (observation.obligations.empty())
+      break;
+
+    bool resolvedThisPass = false;
+    for (const auto& obligation : observation.obligations)
+    {
+      const auto status = m_commands->ResolveShutdownObligation(obligation, UINT64_MAX);
+      switch (status)
+      {
+        case VulkanCommandShutdownResolveStatus::RESOLVED:
+          resolvedAny = true;
+          resolvedThisPass = true;
+          break;
+        case VulkanCommandShutdownResolveStatus::PENDING:
+          return Progress::PENDING;
+        case VulkanCommandShutdownResolveStatus::WAIT_FAILED:
+        case VulkanCommandShutdownResolveStatus::QUERY_FAILED:
+        case VulkanCommandShutdownResolveStatus::DEVICE_LOST:
+        case VulkanCommandShutdownResolveStatus::COMPLETION_EVIDENCE_UNAVAILABLE:
+        case VulkanCommandShutdownResolveStatus::RESET_FAILED:
+        case VulkanCommandShutdownResolveStatus::TERMINAL_FAILURE:
+          return Progress::TERMINAL_AUTHORITY_REQUIRED;
+        case VulkanCommandShutdownResolveStatus::STALE_OBLIGATION:
+        case VulkanCommandShutdownResolveStatus::INVALID_OBLIGATION:
+        case VulkanCommandShutdownResolveStatus::WRONG_EXECUTION_DOMAIN:
+          return Progress::FAILED;
+      }
+    }
+    if (!resolvedThisPass)
+      return Progress::FAILED;
+  }
+
+  if (m_retirement)
+  {
+    m_retirement->Poll();
+    if (m_retirement->PendingCount() != 0)
+      return Progress::TERMINAL_AUTHORITY_REQUIRED;
+  }
+  if (!m_commands->IsQuiescent())
+    return Progress::FAILED;
+  return resolvedAny ? Progress::PROGRESSED : Progress::QUIESCENT;
 }
 } // namespace KODI::RENDERING::VULKAN

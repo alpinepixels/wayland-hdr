@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanCompletionAuthority.h"
+#include "VulkanDevice.h"
 
 #include <memory>
 #include <optional>
@@ -36,6 +37,12 @@ public:
   [[nodiscard]] std::size_t PendingCount() const noexcept { return m_items.size(); }
 
 private:
+  friend class VulkanRuntimeFoundation;
+
+  [[nodiscard]] bool CanDestroyAfterTerminalAuthority(
+      const VulkanTerminalDeviceTeardownAuthority& authority) const noexcept;
+  void DestroyAfterTerminalAuthority() noexcept;
+
   struct Entry
   {
     std::optional<VulkanCompletionToken> token;

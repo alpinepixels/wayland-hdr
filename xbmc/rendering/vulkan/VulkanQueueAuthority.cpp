@@ -1,6 +1,7 @@
 #include "VulkanQueueAuthority.h"
 
 #include <cassert>
+#include <exception>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -45,6 +46,11 @@ bool VulkanQueueAuthority::Contains(VulkanQueueCoordinate coordinate) const noex
 
 std::optional<VkQueue> VulkanQueueAuthority::Queue(VulkanQueueCoordinate coordinate) const noexcept
 {
+  {
+    std::lock_guard admissionLock(m_admissionMutex);
+    if (m_closedForTerminalTeardown)
+      return std::nullopt;
+  }
   const auto* record = Find(coordinate);
   return record ? std::optional<VkQueue>{record->queue} : std::nullopt;
 }
@@ -55,7 +61,48 @@ std::optional<VulkanQueueLock> VulkanQueueAuthority::Acquire(
   auto* record = Find(coordinate);
   if (!record)
     return std::nullopt;
-  return VulkanQueueLock{record->mutex};
+  {
+    std::lock_guard admissionLock(m_admissionMutex);
+    if (m_closedForTerminalTeardown)
+      return std::nullopt;
+  }
+
+  VulkanQueueLock lock{record->mutex};
+  {
+    std::lock_guard admissionLock(m_admissionMutex);
+    if (m_closedForTerminalTeardown)
+      return std::nullopt;
+  }
+  return lock;
+}
+
+bool VulkanQueueAuthority::IsClosedForTerminalTeardown() const noexcept
+{
+  std::lock_guard admissionLock(m_admissionMutex);
+  return m_closedForTerminalTeardown;
+}
+
+std::optional<std::vector<VulkanQueueLock>> VulkanQueueAuthority::CloseAndAcquireAll() noexcept
+{
+  {
+    std::lock_guard admissionLock(m_admissionMutex);
+    m_closedForTerminalTeardown = true;
+  }
+
+  try
+  {
+    std::vector<VulkanQueueLock> locks;
+    locks.reserve(m_records.size());
+    for (const auto& record : m_records)
+      locks.emplace_back(VulkanQueueLock{record->mutex});
+    return locks;
+  }
+  catch (...)
+  {
+    // Admission remains closed. The device owner may retry after this
+    // allocation failure; no new queue operation can enter in the meantime.
+    return std::nullopt;
+  }
 }
 
 void VulkanQueueAuthority::LockCallback(void* context, uint32_t family, uint32_t index) noexcept
@@ -64,8 +111,9 @@ void VulkanQueueAuthority::LockCallback(void* context, uint32_t family, uint32_t
   assert(authority);
   auto lock = authority->Acquire({family, index});
   assert(lock && "libplacebo requested an unregistered Vulkan queue");
-  if (lock)
-    lock->m_lock.release();
+  if (!lock)
+    std::terminate();
+  lock->m_lock.release();
 }
 
 void VulkanQueueAuthority::UnlockCallback(void* context, uint32_t family, uint32_t index) noexcept

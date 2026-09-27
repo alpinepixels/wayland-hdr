@@ -4,6 +4,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #include <wayland-client-core.h>
 #include <vulkan/vulkan_wayland.h>
@@ -47,7 +48,64 @@ VulkanDeviceNativeApi SystemVulkanDeviceNativeApi()
           vkCreateDevice,
           vkDestroyDevice,
           vkGetDeviceQueue,
-          vkGetDeviceProcAddr};
+          vkGetDeviceProcAddr,
+          vkDeviceWaitIdle};
+}
+
+VulkanTerminalDeviceTeardownAuthority::VulkanTerminalDeviceTeardownAuthority(
+    VkDevice device,
+    GraphicsExecutionContextIdentity executionContext,
+    VulkanTerminalDeviceTeardownDisposition disposition,
+    VkResult result) noexcept
+  : m_device(device),
+    m_executionContext(executionContext),
+    m_disposition(disposition),
+    m_result(result)
+{
+}
+
+VulkanTerminalDeviceTeardownAuthority::VulkanTerminalDeviceTeardownAuthority(
+    VulkanTerminalDeviceTeardownAuthority&& other) noexcept
+  : m_device(std::exchange(other.m_device, VK_NULL_HANDLE)),
+    m_executionContext(std::exchange(other.m_executionContext,
+                                    GraphicsExecutionContextIdentity{})),
+    m_disposition(other.m_disposition),
+    m_result(std::exchange(other.m_result, VK_NOT_READY)),
+    m_consumed(std::exchange(other.m_consumed, true))
+{
+}
+
+VulkanTerminalDeviceTeardownAuthority& VulkanTerminalDeviceTeardownAuthority::operator=(
+    VulkanTerminalDeviceTeardownAuthority&& other) noexcept
+{
+  if (this != &other)
+  {
+    m_device = std::exchange(other.m_device, VK_NULL_HANDLE);
+    m_executionContext = std::exchange(other.m_executionContext,
+                                      GraphicsExecutionContextIdentity{});
+    m_disposition = other.m_disposition;
+    m_result = std::exchange(other.m_result, VK_NOT_READY);
+    m_consumed = std::exchange(other.m_consumed, true);
+  }
+  return *this;
+}
+
+bool VulkanTerminalDeviceTeardownAuthority::IsValid() const noexcept
+{
+  if (m_consumed || m_device == VK_NULL_HANDLE || !m_executionContext.IsValid())
+    return false;
+  return (m_disposition == VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN &&
+          m_result == VK_SUCCESS) ||
+         (m_disposition == VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN &&
+          m_result == VK_ERROR_DEVICE_LOST);
+}
+
+void VulkanTerminalDeviceTeardownAuthority::Consume() noexcept
+{
+  m_consumed = true;
+  m_device = VK_NULL_HANDLE;
+  m_executionContext = {};
+  m_result = VK_NOT_READY;
 }
 
 VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device,
@@ -57,7 +115,8 @@ VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice,
                            std::vector<std::string> enabledExtensions,
                            uint64_t timelineSemaphoreMaxValueDifference,
                            VulkanDynamicRenderingCommands dynamicRenderingCommands,
-                           uint32_t apiVersion) noexcept
+                           uint32_t apiVersion,
+                           PFN_vkDeviceWaitIdle waitIdle) noexcept
   : m_instance(instance),
     m_physicalDevice(physicalDevice),
     m_device(device),
@@ -74,7 +133,8 @@ VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice,
     m_enabledExtensions(std::move(enabledExtensions)),
     m_timelineSemaphoreMaxValueDifference(timelineSemaphoreMaxValueDifference),
     m_apiVersion(apiVersion),
-    m_dynamicRenderingCommands(dynamicRenderingCommands)
+    m_dynamicRenderingCommands(dynamicRenderingCommands),
+    m_waitIdle(waitIdle)
 {
   if (m_enabledExtensions.empty())
     m_enabledExtensions.emplace_back(Swapchain);
@@ -109,11 +169,13 @@ VulkanDevice::VulkanDevice(VulkanDevice&& other) noexcept
     m_capabilities(other.m_capabilities),
     m_timelineSemaphoreMaxValueDifference(other.m_timelineSemaphoreMaxValueDifference),
     m_apiVersion(other.m_apiVersion),
-    m_dynamicRenderingCommands(other.m_dynamicRenderingCommands)
+    m_dynamicRenderingCommands(other.m_dynamicRenderingCommands),
+    m_waitIdle(other.m_waitIdle)
 {
   other.m_instance = VK_NULL_HANDLE;
   other.m_physicalDevice = VK_NULL_HANDLE;
   other.m_device = VK_NULL_HANDLE;
+  other.m_waitIdle = nullptr;
   other.m_destroy = nullptr;
   other.m_capabilities = {};
   other.m_dynamicRenderingCommands = {};
@@ -139,9 +201,11 @@ VulkanDevice& VulkanDevice::operator=(VulkanDevice&& other) noexcept
     m_capabilities = other.m_capabilities;
     m_timelineSemaphoreMaxValueDifference = other.m_timelineSemaphoreMaxValueDifference;
     m_dynamicRenderingCommands = other.m_dynamicRenderingCommands;
+    m_waitIdle = other.m_waitIdle;
     other.m_instance = VK_NULL_HANDLE;
     other.m_physicalDevice = VK_NULL_HANDLE;
     other.m_device = VK_NULL_HANDLE;
+    other.m_waitIdle = nullptr;
     other.m_destroy = nullptr;
     other.m_capabilities = {};
     other.m_dynamicRenderingCommands = {};
@@ -158,6 +222,55 @@ void VulkanDevice::Reset() noexcept
   m_instance = VK_NULL_HANDLE;
   m_physicalDevice = VK_NULL_HANDLE;
   m_destroy = nullptr;
+  m_waitIdle = nullptr;
+}
+
+VulkanDeviceTerminalTeardownAttempt VulkanDevice::EstablishTerminalTeardownAuthority() noexcept
+{
+  VulkanDeviceTerminalTeardownAttempt attempt;
+  if (m_device == VK_NULL_HANDLE || !m_identity.IsValid())
+  {
+    attempt.status = VulkanDeviceTerminalTeardownStatus::INVALID_DEVICE;
+    return attempt;
+  }
+  if (!m_waitIdle)
+  {
+    attempt.status = VulkanDeviceTerminalTeardownStatus::WAIT_FUNCTION_UNAVAILABLE;
+    return attempt;
+  }
+  if (!m_queueAuthority)
+  {
+    attempt.status = VulkanDeviceTerminalTeardownStatus::QUEUE_AUTHORITY_UNAVAILABLE;
+    return attempt;
+  }
+
+  auto queueLocks = m_queueAuthority->CloseAndAcquireAll();
+  if (!queueLocks)
+  {
+    attempt.status = VulkanDeviceTerminalTeardownStatus::QUEUE_AUTHORITY_UNAVAILABLE;
+    return attempt;
+  }
+
+  attempt.result = m_waitIdle(m_device);
+  if (attempt.result == VK_SUCCESS)
+  {
+    attempt.status = VulkanDeviceTerminalTeardownStatus::AUTHORIZED;
+    attempt.authority = VulkanTerminalDeviceTeardownAuthority(
+        m_device, m_identity, VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN,
+        attempt.result);
+  }
+  else if (attempt.result == VK_ERROR_DEVICE_LOST)
+  {
+    attempt.status = VulkanDeviceTerminalTeardownStatus::AUTHORIZED;
+    attempt.authority = VulkanTerminalDeviceTeardownAuthority(
+        m_device, m_identity, VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN,
+        attempt.result);
+  }
+  else
+  {
+    attempt.status = VulkanDeviceTerminalTeardownStatus::WAIT_FAILED;
+  }
+  return attempt;
 }
 
 VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
@@ -317,7 +430,8 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
                                                  queues.presentFamily, graphicsQueue, presentQueue,
                                                  identity, std::move(enabledExtensions),
                                                  timelineProperties.maxTimelineSemaphoreValueDifference,
-                                                 dynamicRenderingCommands, selected.apiVersion);
+                                                 dynamicRenderingCommands, selected.apiVersion,
+                                                 api.waitIdle);
   result.status = queues.status == VulkanQueueSelectionStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       ? VulkanDeviceStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       : VulkanDeviceStatus::SUCCESS_SPLIT_GRAPHICS_PRESENT;

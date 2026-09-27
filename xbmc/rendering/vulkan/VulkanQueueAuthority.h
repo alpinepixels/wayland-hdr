@@ -64,6 +64,7 @@ public:
   [[nodiscard]] std::optional<VkQueue> Queue(VulkanQueueCoordinate coordinate) const noexcept;
   [[nodiscard]] std::optional<VulkanQueueLock> Acquire(VulkanQueueCoordinate coordinate) noexcept;
   [[nodiscard]] std::size_t RecordCount() const noexcept { return m_records.size(); }
+  [[nodiscard]] bool IsClosedForTerminalTeardown() const noexcept;
 
   // These are the exact callback signatures required by pl_vulkan_import_params
   // in libplacebo 7.371. The context is this heap-owned, move-stable object.
@@ -77,6 +78,10 @@ public:
   }
 
 private:
+  friend class VulkanDevice;
+
+  [[nodiscard]] std::optional<std::vector<VulkanQueueLock>> CloseAndAcquireAll() noexcept;
+
   struct QueueRecord
   {
     QueueRecord(VulkanQueueCoordinate coordinateIn, VkQueue queueIn)
@@ -95,6 +100,8 @@ private:
 
   GraphicsExecutionContextIdentity m_identity;
   std::vector<std::unique_ptr<QueueRecord>> m_records;
+  mutable std::mutex m_admissionMutex;
+  bool m_closedForTerminalTeardown{};
 };
 
 struct VulkanLibplaceboQueueCallbacks

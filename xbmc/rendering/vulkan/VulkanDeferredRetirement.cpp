@@ -78,4 +78,19 @@ void VulkanDeferredRetirement::AbandonForDeviceTeardown() noexcept
   }
   m_items.clear();
 }
+
+bool VulkanDeferredRetirement::CanDestroyAfterTerminalAuthority(
+    const VulkanTerminalDeviceTeardownAuthority& authority) const noexcept
+{
+  return m_completion && authority.IsValid() &&
+         authority.Device() == m_completion->Device() &&
+         authority.ExecutionContext() == m_completion->ExecutionContext();
+}
+
+void VulkanDeferredRetirement::DestroyAfterTerminalAuthority() noexcept
+{
+  // The device owner has established that submitted work is no longer using
+  // these resources. Let their normal RAII destructors issue vkDestroy*/vkFree*.
+  m_items.clear();
+}
 } // namespace KODI::RENDERING::VULKAN
