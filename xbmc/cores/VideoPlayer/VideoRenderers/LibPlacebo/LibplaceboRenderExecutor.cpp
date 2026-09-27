@@ -422,7 +422,19 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                       : LibplaceboOperationStatus::INVALID_REQUEST,
             std::nullopt};
   }
-  auto params = color ? m_paramsBuilder.Build(*color, fieldRealization)
+  const auto* envelopeSource = color ? &color->source : direct ? &direct->source : nullptr;
+  const bool oneToOneFullFrame =
+      envelopeSource != nullptr && fieldRealization.field == RendererFieldSelection::FULL &&
+      fieldRealization.pass == RendererFieldPass::FRAME &&
+      envelopeSource->layout.cropLeft == 0 && envelopeSource->layout.cropTop == 0 &&
+      envelopeSource->layout.cropRight == 0 && envelopeSource->layout.cropBottom == 0 &&
+      envelopeSource->layout.visibleWidth == target.Descriptor().width &&
+      envelopeSource->layout.visibleHeight == target.Descriptor().height;
+  const bool requestHdr10Containment =
+      color && oneToOneFullFrame &&
+      m_paramsBuilder.CanUseHdr10Containment(*color, fieldRealization);
+  auto params = color ? m_paramsBuilder.Build(*color, fieldRealization,
+                                               requestHdr10Containment)
                       : m_paramsBuilder.BuildDirect(*direct, fieldRealization);
   if (!params.IsSuccess())
   {
@@ -821,14 +833,6 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                            &targetFrame.prepared->Frame(), renderParamsAddress,
                                            lease});
 
-  const auto* envelopeSource = color ? &color->source : direct ? &direct->source : nullptr;
-  const bool oneToOneFullFrame =
-      envelopeSource != nullptr && fieldRealization.field == RendererFieldSelection::FULL &&
-      fieldRealization.pass == RendererFieldPass::FRAME &&
-      envelopeSource->layout.cropLeft == 0 && envelopeSource->layout.cropTop == 0 &&
-      envelopeSource->layout.cropRight == 0 && envelopeSource->layout.cropBottom == 0 &&
-      envelopeSource->layout.visibleWidth == target.Descriptor().width &&
-      envelopeSource->layout.visibleHeight == target.Descriptor().height;
   const auto* const qualificationParamsAddress = &params.prepared->Params();
   const auto samplerQualification =
       m_paramsBuilder.DiagnoseOneToOneSamplerFamily(*qualificationParamsAddress);
@@ -920,6 +924,18 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     gpuStageFences->IssueRenderFence(snapshot, reservation.work, presentation, diagnosticResources,
                                      targetFrame.prepared->Frame().planes[0].texture);
+  }
+
+  if (result.completion && requestHdr10Containment)
+  {
+    result.hdr10Containment = params.prepared->Hdr10ContainmentEvidence();
+    if (!result.hdr10Containment.IsValid())
+    {
+      // The core may have issued commands even if libplacebo skipped or
+      // disabled a required hook. Preserve its exact completion token and
+      // resource ownership, but never publish this target as qualified.
+      result.status = LibplaceboOperationStatus::BACKEND_ERROR;
+    }
   }
 
 

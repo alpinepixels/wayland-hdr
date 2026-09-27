@@ -16,6 +16,21 @@
 
 namespace KODI::VIDEO
 {
+// Qualified ordinary HDR10 PQ is contained to the nominal encoded domain
+// before inverse ST.2084, and the resulting linear target is contained to the
+// exact project PQ ceiling. These are semantic bounds; backend evidence must
+// prove that the corresponding operations actually ran.
+inline constexpr double HDR10_PQ_COMPONENT_MIN = 0.0;
+inline constexpr double HDR10_PQ_COMPONENT_MAX = 1.0;
+inline constexpr double HDR10_PQ_OUTPUT_MAX_NITS = 10000.0;
+
+[[nodiscard]] constexpr double ContainHdr10PqComponent(double component) noexcept
+{
+  return component < HDR10_PQ_COMPONENT_MIN ? HDR10_PQ_COMPONENT_MIN
+         : component > HDR10_PQ_COMPONENT_MAX ? HDR10_PQ_COMPONENT_MAX
+                                              : component;
+}
+
 // Backend execution layers may provide a compact, opaque qualification for
 // reconstruction behavior. Semantic policy consumes only the numeric gain
 // and identity; it does not interpret backend filter configuration.
@@ -33,6 +48,32 @@ struct VideoReconstructionGainQualification
 
   friend bool operator==(const VideoReconstructionGainQualification&,
                          const VideoReconstructionGainQualification&) = default;
+};
+
+// Backend execution evidence that an intermediate transfer domain and the
+// resulting linear target were explicitly contained. The semantic resolver
+// consumes only these numeric facts and their qualification identity; it does
+// not interpret a backend hook, shader, or renderer option.
+struct VideoSignalContainmentQualification
+{
+  double preTransferMinimum{};
+  double preTransferMaximum{};
+  double linearTargetMinimum{};
+  double linearTargetMaximum{};
+  uint64_t qualificationIdentity{};
+  bool valid{false};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return valid && qualificationIdentity != 0 &&
+           std::isfinite(preTransferMinimum) && std::isfinite(preTransferMaximum) &&
+           preTransferMinimum <= preTransferMaximum &&
+           std::isfinite(linearTargetMinimum) && std::isfinite(linearTargetMaximum) &&
+           linearTargetMinimum <= linearTargetMaximum;
+  }
+
+  friend bool operator==(const VideoSignalContainmentQualification&,
+                         const VideoSignalContainmentQualification&) = default;
 };
 
 enum class LinearSignalEnvelopeProvenance

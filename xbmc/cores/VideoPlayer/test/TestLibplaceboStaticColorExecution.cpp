@@ -8,6 +8,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 
 #include <cmath>
 #include <cstdint>
@@ -589,6 +590,61 @@ TEST_F(LibplaceboStaticColorExecutionTest, DefaultSamplerFamilyGainComesFromGene
   unsupported = defaults.prepared->Params();
   unsupported.sigmoid_params = &customSigmoid;
   EXPECT_FALSE(builder.QualifyOneToOneSamplerFamily(unsupported).IsValid());
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       Hdr10ContainmentHookIsRouteScopedAndMoveStable)
+{
+  auto hdr10 = SourceRequest(VideoSourceClassification::HDR10, AVCOL_TRC_SMPTE2084);
+  const VideoSourceColorEncoding hdr10Encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                                AVCOL_SPC_BT2020_NCL,
+                                                VideoColorRange::LIMITED,
+                                                AVCHROMA_LOC_LEFT};
+  hdr10.source = BuildUnknownVideoSourceColorState(
+      16, 8, 16, 8, AV_PIX_FMT_YUV420P10LE, hdr10Encoding);
+  hdr10.source.classification = VideoSourceClassification::HDR10;
+  hdr10.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  hdr10.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  hdr10.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  hdr10.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  hdr10.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  hdr10.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  hdr10.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+  hdr10.processing.colorMap.toneMapParameter = 1.0;
+
+  CLibplaceboRenderParamsBuilder builder;
+  auto ordinary = builder.Build(hdr10, {RendererFieldSelection::FULL, RendererFieldPass::FRAME});
+  ASSERT_TRUE(ordinary.IsSuccess());
+  EXPECT_EQ(ordinary.prepared->Params().num_hooks, 0);
+  EXPECT_FALSE(ordinary.prepared->Hdr10ContainmentEvidence().IsValid());
+
+  auto contained = builder.Build(hdr10,
+                                 {RendererFieldSelection::FULL, RendererFieldPass::FRAME}, true);
+  ASSERT_TRUE(contained.IsSuccess());
+  ASSERT_EQ(contained.prepared->Params().num_hooks, 1);
+  ASSERT_NE(contained.prepared->Params().hooks, nullptr);
+  const pl_hook* const hook = contained.prepared->Params().hooks[0];
+  ASSERT_NE(hook, nullptr);
+  EXPECT_EQ(hook->stages,
+            static_cast<pl_hook_stage>(PL_HOOK_RGB | PL_HOOK_OUTPUT));
+  EXPECT_EQ(hook->input, PL_HOOK_SIG_COLOR);
+  EXPECT_NE(hook->signature, 0U);
+  ASSERT_NE(hook->reset, nullptr);
+  ASSERT_NE(hook->hook, nullptr);
+  EXPECT_FALSE(contained.prepared->Hdr10ContainmentEvidence().IsValid());
+  EXPECT_TRUE(builder.DiagnoseOneToOneSamplerFamily(contained.prepared->Params()).IsValid());
+
+  auto moved = std::move(*contained.prepared);
+  ASSERT_EQ(moved.Params().num_hooks, 1);
+  ASSERT_NE(moved.Params().hooks, nullptr);
+  EXPECT_EQ(moved.Params().hooks[0], hook);
+
+  auto sdr = Request();
+  const auto rejected = builder.Build(
+      sdr, {RendererFieldSelection::FULL, RendererFieldPass::FRAME}, true);
+  EXPECT_EQ(rejected.status, LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST);
+  EXPECT_FALSE(rejected.prepared.has_value());
 }
 
 

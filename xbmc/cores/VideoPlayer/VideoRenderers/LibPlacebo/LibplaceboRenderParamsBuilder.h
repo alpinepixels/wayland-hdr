@@ -7,7 +7,9 @@
 #include "RendererWork.h"
 
 #include <libplacebo/renderer.h>
+#include <libplacebo/shaders/custom.h>
 
+#include <array>
 #include <memory>
 #include <optional>
 
@@ -65,12 +67,24 @@ struct LibplaceboSamplerFamilyQualification
 class LibplaceboPreparedRenderParams
 {
 public:
+  struct ContainmentState
+  {
+    bool enabled{};
+    uint32_t appliedStages{};
+  };
+
   LibplaceboPreparedRenderParams(const LibplaceboPreparedRenderParams&) = delete;
   LibplaceboPreparedRenderParams& operator=(const LibplaceboPreparedRenderParams&) = delete;
   LibplaceboPreparedRenderParams(LibplaceboPreparedRenderParams&&) noexcept = default;
   LibplaceboPreparedRenderParams& operator=(LibplaceboPreparedRenderParams&&) noexcept = default;
 
   [[nodiscard]] const pl_render_params& Params() const { return m_params; }
+  [[nodiscard]] bool Hdr10ContainmentEnabled() const noexcept
+  {
+    return m_containmentState && m_containmentState->enabled;
+  }
+  [[nodiscard]] KODI::VIDEO::VideoSignalContainmentQualification
+  Hdr10ContainmentEvidence() const noexcept;
 
 private:
   friend class CLibplaceboRenderParamsBuilder;
@@ -78,10 +92,16 @@ private:
       std::unique_ptr<pl_color_map_params> colorMap,
       std::unique_ptr<pl_peak_detect_params> peakDetect,
       std::unique_ptr<pl_deinterlace_params> deinterlace,
+      std::unique_ptr<ContainmentState> containmentState,
+      std::unique_ptr<pl_hook> containmentHook,
+      std::unique_ptr<const pl_hook*[]> hookArray,
       pl_render_params params)
     : m_colorMap(std::move(colorMap)),
       m_peakDetect(std::move(peakDetect)),
       m_deinterlace(std::move(deinterlace)),
+      m_containmentState(std::move(containmentState)),
+      m_containmentHook(std::move(containmentHook)),
+      m_hookArray(std::move(hookArray)),
       m_params(params)
   {
   }
@@ -89,6 +109,10 @@ private:
   std::unique_ptr<pl_color_map_params> m_colorMap;
   std::unique_ptr<pl_peak_detect_params> m_peakDetect;
   std::unique_ptr<pl_deinterlace_params> m_deinterlace;
+  std::unique_ptr<ContainmentState> m_containmentState;
+  std::unique_ptr<pl_hook> m_containmentHook;
+  // Heap-backed because pl_render_params retains this pointer across moves.
+  std::unique_ptr<const pl_hook*[]> m_hookArray;
   pl_render_params m_params{};
 };
 
@@ -107,9 +131,14 @@ struct LibplaceboRenderParamsBuildResult
 class CLibplaceboRenderParamsBuilder
 {
 public:
+  [[nodiscard]] bool CanUseHdr10Containment(
+      const KODI::VIDEO::VideoColorRenderRequest& request,
+      RendererFieldRealizationIdentity fieldRealization) const noexcept;
+
   [[nodiscard]] LibplaceboRenderParamsBuildResult Build(
       const KODI::VIDEO::VideoColorRenderRequest& request,
-      RendererFieldRealizationIdentity fieldRealization = {}) const;
+      RendererFieldRealizationIdentity fieldRealization = {},
+      bool enableHdr10Containment = false) const;
   [[nodiscard]] LibplaceboRenderParamsBuildResult BuildDirect(
       const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
       RendererFieldRealizationIdentity fieldRealization = {}) const;

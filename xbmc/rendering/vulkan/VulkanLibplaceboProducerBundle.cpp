@@ -492,7 +492,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   const auto policy = ResolveVideoSignalEnvelopePolicy(
       picture.sourceColorState, color, render.reconstructionGain, width, height,
       field.field == RendererFieldSelection::FULL && field.pass == RendererFieldPass::FRAME,
-      targetReservation.target->Descriptor().identity.targetGeneration);
+      targetReservation.target->Descriptor().identity.targetGeneration,
+      render.hdr10Containment);
   m_signalEnvelopePolicy = policy.identity;
   m_signalEnvelope = policy.envelope;
   if (render.completion &&

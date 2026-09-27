@@ -1,6 +1,8 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "LibplaceboRenderParamsBuilder.h"
 
+#include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
+
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 
 #include <algorithm>
@@ -13,6 +15,148 @@ namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
 {
+constexpr uint32_t HDR10_CONTAINMENT_RGB_STAGE = PL_HOOK_RGB;
+constexpr uint32_t HDR10_CONTAINMENT_OUTPUT_STAGE = PL_HOOK_OUTPUT;
+constexpr uint32_t HDR10_CONTAINMENT_REQUIRED_STAGES =
+    HDR10_CONTAINMENT_RGB_STAGE | HDR10_CONTAINMENT_OUTPUT_STAGE;
+constexpr uint64_t HDR10_CONTAINMENT_HOOK_SIGNATURE = UINT64_C(0x4b4f444948445031);
+static_assert(KODI::VIDEO::HDR10_PQ_COMPONENT_MIN == 0.0 &&
+              KODI::VIDEO::HDR10_PQ_COMPONENT_MAX == 1.0 &&
+              KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS == 10000.0 &&
+              KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT == 203.0F,
+              "Update the route-scoped HDR10 containment shader with semantic bounds");
+
+using ContainmentState = LibplaceboPreparedRenderParams::ContainmentState;
+
+pl_hook_res FailedHdr10ContainmentHook() noexcept
+{
+  pl_hook_res result{};
+  result.failed = true;
+  return result;
+}
+
+void ResetHdr10Containment(void* priv)
+{
+  auto* const state = static_cast<ContainmentState*>(priv);
+  if (state)
+    state->appliedStages = 0;
+}
+
+pl_hook_res ApplyHdr10Containment(void* priv, const pl_hook_params* params)
+{
+  auto* const state = static_cast<ContainmentState*>(priv);
+  if (!state || !state->enabled || !params || !params->sh)
+    return FailedHdr10ContainmentHook();
+
+  const char* body = nullptr;
+  switch (params->stage)
+  {
+    case PL_HOOK_RGB:
+      // This is deliberately before libplacebo's ST.2084 inverse transfer.
+      body = "color.rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));";
+      break;
+    case PL_HOOK_OUTPUT:
+      // The render target is linear BT.2020 with the fixed Kodi working unit
+      // 1.0 = 203 nits. This final explicit producer bound accounts for any
+      // later color-map operation before the target is published.
+      body = "color.rgb = clamp(color.rgb, vec3(0.0), vec3(10000.0 / 203.0));";
+      break;
+    default:
+      return FailedHdr10ContainmentHook();
+  }
+
+  pl_custom_shader shader{};
+  shader.description = "Kodi qualified HDR10 producer containment";
+  shader.body = body;
+  shader.input = PL_SHADER_SIG_COLOR;
+  shader.output = PL_SHADER_SIG_COLOR;
+  if (!pl_shader_custom(params->sh, &shader))
+    return FailedHdr10ContainmentHook();
+
+  state->appliedStages |= static_cast<uint32_t>(params->stage);
+  pl_hook_res result{};
+  result.output = PL_HOOK_SIG_COLOR;
+  result.sh = params->sh;
+  result.repr = params->repr;
+  result.color = params->color;
+  result.components = params->components;
+  result.rect = params->rect;
+  return result;
+}
+
+bool IsOnlyHdr10ContainmentHook(const pl_render_params& params)
+{
+  if (params.num_hooks != 1 || !params.hooks || !params.hooks[0])
+    return false;
+  const auto* const hook = params.hooks[0];
+  return hook->signature == HDR10_CONTAINMENT_HOOK_SIGNATURE &&
+         hook->stages == HDR10_CONTAINMENT_REQUIRED_STAGES &&
+         hook->input == PL_HOOK_SIG_COLOR && hook->hook == ApplyHdr10Containment &&
+         hook->reset == ResetHdr10Containment && hook->priv != nullptr;
+}
+
+bool IsHdr10ContainmentRequestImpl(
+    const KODI::VIDEO::VideoColorRenderRequest& request,
+    const RendererFieldRealizationIdentity& fieldRealization) noexcept
+{
+  using namespace KODI::VIDEO;
+  return request.IsGenerationQualified() && request.source.IsStructurallyValid() &&
+         request.source.classification == VideoSourceClassification::HDR10 &&
+         !request.source.dolbyVision && !request.source.HasUsableDynamicMetadata() &&
+         request.source.layout.pixelStructure.organization == VideoSourcePixelOrganization::YUV &&
+         request.source.encoding.matrix == AVCOL_SPC_BT2020_NCL &&
+         request.source.encoding.primaries == AVCOL_PRI_BT2020 &&
+         request.source.encoding.transfer == AVCOL_TRC_SMPTE2084 &&
+         request.source.layout.pixelStructure.alpha.presence ==
+             VideoSourceAlphaPresence::ABSENT &&
+         request.source.layout.sampleDepth == 10 && request.source.layout.storageDepth == 16 &&
+         request.source.layout.packing.IsStructurallyValid() &&
+         request.source.layout.packing.sampleDepth == request.source.layout.sampleDepth &&
+         request.source.layout.packing.storageDepth == request.source.layout.storageDepth &&
+         request.source.layout.packing.bitShift == 0 &&
+         request.source.layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED &&
+         (request.source.encoding.range == VideoColorRange::LIMITED ||
+          request.source.encoding.range == VideoColorRange::FULL) &&
+         request.execution == ColorExecutionDisposition::QUALIFIED &&
+         request.disposition == PolicyDisposition::SUPPORTED &&
+         request.safeFallbackExecution == SafeFallbackExecution::NONE &&
+         request.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+         request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+         request.processing.toneMap == ToneMapMode::NONE &&
+         request.processing.dynamicMetadata == DynamicMetadataMode::NONE &&
+         request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
+         request.processing.colorMap.toneMapMethod == VideoToneMapMethod::OFF &&
+         request.processing.colorMap.toneMapParameter == 1.0 &&
+         IsVideoColorPeakDetectionQualified(request) &&
+         request.processing.fallback.mode == VideoColorFallbackMode::NONE &&
+         request.processing.fallback.allowedTriggers == VideoColorFallbackTrigger::NONE &&
+         request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+         request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+         request.desiredOutput.renderTarget.mode ==
+             VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT &&
+         request.scanMode == SourceScanMode::PROGRESSIVE && fieldRealization.IsValid() &&
+         fieldRealization.field == RendererFieldSelection::FULL &&
+         fieldRealization.pass == RendererFieldPass::FRAME;
+}
+
+uint64_t Hdr10ContainmentQualificationIdentity()
+{
+  uint64_t hash = UINT64_C(14695981039346656037);
+  for (const uint32_t value : {static_cast<uint32_t>(PL_API_VER),
+                               HDR10_CONTAINMENT_REQUIRED_STAGES,
+                               static_cast<uint32_t>(HDR10_CONTAINMENT_HOOK_SIGNATURE),
+                               static_cast<uint32_t>(HDR10_CONTAINMENT_HOOK_SIGNATURE >> 32),
+                               203U, 10000U})
+  {
+    for (unsigned int shift = 0; shift < 32; shift += 8)
+    {
+      hash ^= static_cast<uint8_t>(value >> shift);
+      hash *= UINT64_C(1099511628211);
+    }
+  }
+  return hash == 0 ? 1 : hash;
+}
+
 void HashByte(uint64_t& hash, uint8_t value)
 {
   hash ^= value;
@@ -108,7 +252,8 @@ SamplerFamilyConfigurationFailure(const pl_render_params& params)
     return Failure::DEINTERLACE_ENABLED;
   if (params.distort_params != nullptr)
     return Failure::DISTORTION_ENABLED;
-  if (params.num_hooks != 0 || params.hooks != nullptr)
+  if ((params.num_hooks != 0 || params.hooks != nullptr) &&
+      !IsOnlyHdr10ContainmentHook(params))
     return Failure::HOOKS_ENABLED;
   if (params.lut != nullptr)
     return Failure::LUT_ENABLED;
@@ -156,6 +301,13 @@ bool PrepareLibplaceboDeinterlaceParams(
 }
 } // namespace
 
+bool CLibplaceboRenderParamsBuilder::CanUseHdr10Containment(
+    const KODI::VIDEO::VideoColorRenderRequest& request,
+    RendererFieldRealizationIdentity fieldRealization) const noexcept
+{
+  return IsHdr10ContainmentRequestImpl(request, fieldRealization);
+}
+
 const char* LibplaceboSamplerFamilyFailureName(LibplaceboSamplerFamilyFailure failure) noexcept
 {
   switch (failure)
@@ -187,11 +339,14 @@ const char* LibplaceboSamplerFamilyFailureName(LibplaceboSamplerFamilyFailure fa
 
 LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
     const KODI::VIDEO::VideoColorRenderRequest& request,
-    RendererFieldRealizationIdentity fieldRealization) const
+    RendererFieldRealizationIdentity fieldRealization,
+    bool enableHdr10Containment) const
 {
   using namespace KODI::VIDEO;
   if (!request.IsGenerationQualified() || !IsVideoColorProcessingStateValid(request.processing) ||
       !IsVideoColorOutputStateValid(request.desiredOutput))
+    return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+  if (enableHdr10Containment && !CanUseHdr10Containment(request, fieldRealization))
     return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
 
   std::unique_ptr<pl_deinterlace_params> deinterlace;
@@ -253,9 +408,44 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
   params.peak_detect_params = peakDetect.get();
   params.deinterlace_params = deinterlace.get();
 
+  std::unique_ptr<LibplaceboPreparedRenderParams::ContainmentState> containmentState;
+  std::unique_ptr<pl_hook> containmentHook;
+  std::unique_ptr<const pl_hook*[]> hookArray;
+  if (enableHdr10Containment)
+  {
+    containmentState = std::make_unique<LibplaceboPreparedRenderParams::ContainmentState>();
+    containmentState->enabled = true;
+    containmentHook = std::make_unique<pl_hook>();
+    containmentHook->stages = static_cast<pl_hook_stage>(HDR10_CONTAINMENT_REQUIRED_STAGES);
+    containmentHook->input = PL_HOOK_SIG_COLOR;
+    containmentHook->priv = containmentState.get();
+    containmentHook->reset = ResetHdr10Containment;
+    containmentHook->hook = ApplyHdr10Containment;
+    containmentHook->signature = HDR10_CONTAINMENT_HOOK_SIGNATURE;
+    hookArray = std::make_unique<const pl_hook*[]>(1);
+    hookArray[0] = containmentHook.get();
+    params.hooks = hookArray.get();
+    params.num_hooks = 1;
+  }
+
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
           LibplaceboPreparedRenderParams{
-              std::move(colorMap), std::move(peakDetect), std::move(deinterlace), params}};
+              std::move(colorMap), std::move(peakDetect), std::move(deinterlace),
+              std::move(containmentState), std::move(containmentHook), std::move(hookArray),
+              params}};
+}
+
+KODI::VIDEO::VideoSignalContainmentQualification
+LibplaceboPreparedRenderParams::Hdr10ContainmentEvidence() const noexcept
+{
+  constexpr uint32_t requiredStages = PL_HOOK_RGB | PL_HOOK_OUTPUT;
+  if (!m_containmentState || !m_containmentState->enabled ||
+      (m_containmentState->appliedStages & requiredStages) != requiredStages)
+    return {};
+  return {KODI::VIDEO::HDR10_PQ_COMPONENT_MIN, KODI::VIDEO::HDR10_PQ_COMPONENT_MAX, 0.0,
+          static_cast<double>(KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
+              static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS))),
+          Hdr10ContainmentQualificationIdentity(), true};
 }
 
 LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
@@ -279,7 +469,7 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
 
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
           LibplaceboPreparedRenderParams{
-              nullptr, nullptr, std::move(deinterlace), params}};
+              nullptr, nullptr, std::move(deinterlace), nullptr, nullptr, nullptr, params}};
 }
 
 KODI::VIDEO::VideoReconstructionGainQualification

@@ -1,6 +1,9 @@
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 
+#include <cmath>
+#include <limits>
+
 #include <gtest/gtest.h>
 
 namespace KODI::VIDEO
@@ -75,6 +78,21 @@ VideoColorRenderRequest QualifiedSdrRequest(const VideoSourceColorState& source)
   return request;
 }
 
+VideoColorRenderRequest QualifiedHdr10Request(const VideoSourceColorState& source)
+{
+  auto request = QualifiedSdrRequest(source);
+  request.execution = ColorExecutionDisposition::QUALIFIED;
+  request.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  request.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+  request.processing.colorMap.toneMapParameter = 1.0;
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  return request;
+}
+
 constexpr VideoReconstructionGainQualification GainEvidence{2.3823, 0x1234, true};
 
 VideoSourceColorState HostShapeTenBitYuvSource()
@@ -87,14 +105,27 @@ VideoSourceColorState HostShapeHdr10YuvSource()
   const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
                                           AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
                                           AVCHROMA_LOC_LEFT};
-  auto source =
-      BuildUnknownVideoSourceColorState(1920, 1080, 1920, 1080, AV_PIX_FMT_YUV420P10LE, encoding);
+  auto source = BuildUnknownVideoSourceColorState(3840, 2160, 3840, 2160,
+                                                   AV_PIX_FMT_YUV420P10LE, encoding);
   source.classification = VideoSourceClassification::HDR10;
   return source;
 }
+
+double DecodeSt2084Nits(double encoded)
+{
+  constexpr double m1 = 2610.0 / 16384.0;
+  constexpr double m2 = 2523.0 / 32.0;
+  constexpr double c1 = 3424.0 / 4096.0;
+  constexpr double c2 = 2413.0 / 128.0;
+  constexpr double c3 = 2392.0 / 128.0;
+  const double powered = std::pow(encoded, 1.0 / m2);
+  const double numerator = std::max(powered - c1, 0.0);
+  const double denominator = c2 - c3 * powered;
+  return std::pow(numerator / denominator, 1.0 / m1) * HDR10_PQ_OUTPUT_MAX_NITS;
+}
 } // namespace
 
-TEST(TestVulkanSignalEnvelopePolicy, Hdr10SemanticsPassBeforeSdrEnvelopeRouteRejects)
+TEST(TestVulkanSignalEnvelopePolicy, Hdr10SourceAdvancesOnlyWithProducerContainmentEvidence)
 {
   const auto source = HostShapeHdr10YuvSource();
   ASSERT_TRUE(source.IsStructurallyValid());
@@ -112,35 +143,101 @@ TEST(TestVulkanSignalEnvelopePolicy, Hdr10SemanticsPassBeforeSdrEnvelopeRouteRej
   EXPECT_EQ(source.encoding.primaries, AVCOL_PRI_BT2020);
   EXPECT_EQ(source.encoding.transfer, AVCOL_TRC_SMPTE2084);
 
-  auto request = QualifiedSdrRequest(source);
-  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
-  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  auto request = QualifiedHdr10Request(source);
 
-  const auto decision =
-      ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920, 1080, true, 19);
-  EXPECT_FALSE(decision.IsQualified());
-  EXPECT_FALSE(decision.envelope.IsKnown());
-  EXPECT_TRUE(decision.diagnostics.requestGenerationEvaluated);
-  EXPECT_TRUE(decision.diagnostics.requestGenerationQualified);
-  EXPECT_TRUE(decision.diagnostics.sourceSemanticEvaluated);
-  EXPECT_TRUE(decision.diagnostics.sourceSemanticValid);
-  EXPECT_TRUE(decision.diagnostics.requestIdentityEvaluated);
-  EXPECT_TRUE(decision.diagnostics.requestIdentityMatch);
-  EXPECT_TRUE(decision.diagnostics.routeEligibilityEvaluated);
-  EXPECT_FALSE(decision.diagnostics.routeEligible);
-  EXPECT_EQ(decision.diagnostics.failure,
-            VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
-  EXPECT_FALSE(decision.diagnostics.targetDomainGateEvaluated);
+  const auto uncontained =
+      ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 3840, 2160, true, 19);
+  EXPECT_FALSE(uncontained.IsQualified());
+  EXPECT_FALSE(uncontained.envelope.IsKnown());
+  EXPECT_TRUE(uncontained.diagnostics.requestGenerationQualified);
+  EXPECT_TRUE(uncontained.diagnostics.sourceSemanticValid);
+  EXPECT_TRUE(uncontained.diagnostics.requestIdentityMatch);
+  EXPECT_TRUE(uncontained.diagnostics.routeEligible);
+  EXPECT_TRUE(uncontained.diagnostics.reconstructionGainValid);
+  EXPECT_TRUE(uncontained.diagnostics.matrixRangeIntervalValid);
+  EXPECT_LT(uncontained.diagnostics.encodedRgb.minimum, 0.0);
+  EXPECT_GT(uncontained.diagnostics.encodedRgb.maximum, 1.0);
+  EXPECT_TRUE(uncontained.diagnostics.containmentEvaluated);
+  EXPECT_FALSE(uncontained.diagnostics.containmentValid);
+  EXPECT_EQ(uncontained.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
+
+  constexpr VideoSignalContainmentQualification containment{
+      HDR10_PQ_COMPONENT_MIN,
+      HDR10_PQ_COMPONENT_MAX,
+      0.0,
+      static_cast<double>(HdrLinearWorkingScale::NitsToWorkingUnits(
+          static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS))),
+      0x9876,
+      true};
+  const auto decision = ResolveVideoSignalEnvelopePolicy(
+      source, request, GainEvidence, 3840, 2160, true, 19, containment);
+  ASSERT_TRUE(decision.IsQualified());
+  EXPECT_EQ(decision.identity.kind,
+            LinearSignalEnvelopePolicyKind::HDR10_YUV_PRE_PQ_CONTAINED);
+  EXPECT_TRUE(decision.envelope.IsAssociatedWith(19));
+  EXPECT_EQ(decision.envelope.domain.primaries, GuiColorPrimaries::BT2020);
+  EXPECT_EQ(decision.envelope.domain.transfer, GuiColorTransfer::LINEAR);
+  EXPECT_FLOAT_EQ(decision.envelope.minimumLinearComponent, 0.0F);
+  EXPECT_FLOAT_EQ(decision.envelope.maximumLinearComponent,
+                  HdrLinearWorkingScale::NitsToWorkingUnits(
+                      static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS)));
+  EXPECT_FLOAT_EQ(HdrLinearWorkingScale::ToNits(decision.envelope.maximumLinearComponent),
+                  static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS));
+  EXPECT_EQ(decision.identity.executionQualificationIdentity,
+            CombineEnvelopeExecutionIdentities(GainEvidence.qualificationIdentity,
+                                               containment.qualificationIdentity));
+  EXPECT_TRUE(decision.diagnostics.transferIntervalValid);
+  EXPECT_TRUE(decision.diagnostics.finalIntervalValid);
+  EXPECT_EQ(decision.diagnostics.containedTransferInput.minimum,
+            HDR10_PQ_COMPONENT_MIN);
+  EXPECT_EQ(decision.diagnostics.containedTransferInput.maximum,
+            HDR10_PQ_COMPONENT_MAX);
 
   request.source.encoding.range = VideoColorRange::FULL;
   const auto mismatched =
-      ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920, 1080, true, 19);
+      ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 3840, 2160, true, 19,
+                                       containment);
   EXPECT_TRUE(mismatched.diagnostics.sourceSemanticValid);
   EXPECT_TRUE(mismatched.diagnostics.requestIdentityEvaluated);
   EXPECT_FALSE(mismatched.diagnostics.requestIdentityMatch);
   EXPECT_EQ(mismatched.diagnostics.failure,
             VideoSignalEnvelopeQualificationFailure::SOURCE_MISMATCH);
   EXPECT_FALSE(mismatched.diagnostics.routeEligibilityEvaluated);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, Hdr10NominalAndOvershootComponentsAreContained)
+{
+  EXPECT_DOUBLE_EQ(ContainHdr10PqComponent(0.0), 0.0);
+  EXPECT_DOUBLE_EQ(ContainHdr10PqComponent(0.25), 0.25);
+  EXPECT_DOUBLE_EQ(ContainHdr10PqComponent(1.0), 1.0);
+  EXPECT_DOUBLE_EQ(ContainHdr10PqComponent(-0.125), 0.0);
+  EXPECT_DOUBLE_EQ(ContainHdr10PqComponent(1.125), 1.0);
+  EXPECT_DOUBLE_EQ(ContainHdr10PqComponent(1.99206), 1.0);
+  EXPECT_DOUBLE_EQ(ContainHdr10PqComponent(2.25), 1.0);
+  EXPECT_TRUE(std::isnan(ContainHdr10PqComponent(std::numeric_limits<double>::quiet_NaN())));
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, ContainedSt2084DomainIsFiniteAndAtMostTenThousandNits)
+{
+  for (int sample = 0; sample <= 1024; ++sample)
+  {
+    const double encoded = static_cast<double>(sample) / 1024.0;
+    const double nits = DecodeSt2084Nits(encoded);
+    EXPECT_TRUE(std::isfinite(nits));
+    EXPECT_GE(nits, 0.0);
+    EXPECT_LE(nits, HDR10_PQ_OUTPUT_MAX_NITS + 0.01);
+  }
+
+  EXPECT_NEAR(DecodeSt2084Nits(HDR10_PQ_COMPONENT_MAX), HDR10_PQ_OUTPUT_MAX_NITS, 0.01);
+  for (const double overshoot : {1.000001, 1.5, 1.99206, 2.25})
+  {
+    const double contained = ContainHdr10PqComponent(overshoot);
+    EXPECT_DOUBLE_EQ(contained, HDR10_PQ_COMPONENT_MAX);
+    const double nits = DecodeSt2084Nits(contained);
+    EXPECT_TRUE(std::isfinite(nits));
+    EXPECT_LE(nits, HDR10_PQ_OUTPUT_MAX_NITS + 0.01);
+  }
 }
 
 TEST(TestVulkanSignalEnvelopePolicy, UnknownAndContradictorySourceClassificationsRemainInvalid)

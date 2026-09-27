@@ -6,6 +6,8 @@
 #pragma once
 
 #include "VideoColorRenderRequest.h"
+#include "VideoColorRenderExecution.h"
+#include "VideoOutputSemanticTypes.h"
 #include "VideoRenderers/RendererQualifiedExecution.h"
 #include "VideoSignalEnvelope.h"
 
@@ -13,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 namespace KODI::VIDEO
 {
@@ -28,6 +31,7 @@ enum class LinearSignalEnvelopePolicyKind
   UNKNOWN,
   SDR_DIRECT_RGB_ONE_TO_ONE,
   SDR_DIRECT_YUV_ONE_TO_ONE,
+  HDR10_YUV_PRE_PQ_CONTAINED,
 };
 
 struct LinearSignalEnvelopePolicyIdentity
@@ -69,6 +73,7 @@ enum class VideoSignalEnvelopeQualificationFailure
   TARGET_DOMAIN_INVALID,
   GENERATION_MISMATCH,
   FINAL_INTERVAL_INVALID,
+  CONTAINMENT_UNQUALIFIED,
 };
 
 [[nodiscard]] inline const char* VideoSignalEnvelopeQualificationFailureName(
@@ -106,6 +111,8 @@ enum class VideoSignalEnvelopeQualificationFailure
       return "GENERATION_MISMATCH";
     case VideoSignalEnvelopeQualificationFailure::FINAL_INTERVAL_INVALID:
       return "FINAL_INTERVAL_INVALID";
+    case VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED:
+      return "CONTAINMENT_UNQUALIFIED";
   }
   return "UNKNOWN_FAILURE";
 }
@@ -140,8 +147,10 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool targetDomainQualified{};
   bool targetOutputEncodingEvaluated{};
   bool targetOutputEncodingSdrBt709{};
+  bool targetOutputEncodingPqBt2020{};
   bool targetOutputModeEvaluated{};
   bool targetOutputModeSdr{};
+  bool targetOutputModeHdrPq{};
   bool targetRenderTargetModeEvaluated{};
   bool targetRenderTargetLinearComposition{};
   bool targetOutputContractEvaluated{};
@@ -166,6 +175,10 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool sourcePrimariesBt709{};
   bool sourceTransferBt709Evaluated{};
   bool sourceTransferBt709{};
+  bool sourcePrimariesBt2020Evaluated{};
+  bool sourcePrimariesBt2020{};
+  bool sourceTransferPqEvaluated{};
+  bool sourceTransferPq{};
   bool reconstructionGainEvaluated{};
   bool reconstructionGainValid{};
   bool sourceOrganizationYuvEvaluated{};
@@ -192,6 +205,11 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool sourceBitShiftSupported{};
   bool sourceAlignmentSupported{};
   bool sourceRangeSupported{};
+  bool sourceMatrixBt2020NclEvaluated{};
+  bool sourceMatrixBt2020Ncl{};
+  bool containmentEvaluated{};
+  bool containmentValid{};
+  VideoSignalInterval containedTransferInput;
   VideoSignalInterval lumaCodeInterval;
   VideoSignalInterval chromaCodeInterval;
   VideoSignalInterval reconstructedLuma;
@@ -252,6 +270,300 @@ struct VideoSignalEnvelopePolicyDecision
   return false;
 }
 
+[[nodiscard]] inline uint64_t CombineEnvelopeExecutionIdentities(uint64_t first,
+                                                                 uint64_t second) noexcept
+{
+  uint64_t hash = UINT64_C(14695981039346656037);
+  for (const uint64_t value : {first, second})
+  {
+    for (unsigned int shift = 0; shift < 64; shift += 8)
+    {
+      hash ^= static_cast<uint8_t>(value >> shift);
+      hash *= UINT64_C(1099511628211);
+    }
+  }
+  return hash == 0 ? 1 : hash;
+}
+
+[[nodiscard]] inline VideoSignalEnvelopePolicyDecision ResolveHdr10SignalEnvelopePolicy(
+    const VideoSourceColorState& source,
+    const VideoColorRenderRequest& request,
+    const VideoReconstructionGainQualification& reconstruction,
+    const VideoSignalContainmentQualification& containment,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    bool fullFrame,
+    uint64_t targetGeneration,
+    VideoSignalEnvelopePolicyDecision decision)
+{
+  const auto unknown = [&decision](VideoSignalEnvelopeQualificationFailure failure) {
+    decision.diagnostics.failure = failure;
+    return decision;
+  };
+  auto& diagnostics = decision.diagnostics;
+
+  diagnostics.routeEligibilityEvaluated = true;
+  diagnostics.routeEligible =
+      request.execution == ColorExecutionDisposition::QUALIFIED &&
+      request.disposition == PolicyDisposition::SUPPORTED &&
+      request.safeFallbackExecution == SafeFallbackExecution::NONE &&
+      request.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+      request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+      request.processing.toneMap == ToneMapMode::NONE &&
+      request.processing.dynamicMetadata == DynamicMetadataMode::NONE && !source.dolbyVision &&
+      !source.HasUsableDynamicMetadata();
+  if (!diagnostics.routeEligible)
+    return unknown(VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
+
+  diagnostics.scanEligibilityEvaluated = true;
+  diagnostics.scanEligible = request.scanMode == SourceScanMode::PROGRESSIVE;
+  if (!diagnostics.scanEligible)
+    return unknown(VideoSignalEnvelopeQualificationFailure::SCAN_UNSUPPORTED);
+
+  diagnostics.fullFrameEligibilityEvaluated = true;
+  diagnostics.fullFrameEligible = fullFrame && source.layout.cropLeft == 0 &&
+                                  source.layout.cropTop == 0 && source.layout.cropRight == 0 &&
+                                  source.layout.cropBottom == 0 &&
+                                  source.layout.visibleWidth == source.layout.decodedWidth &&
+                                  source.layout.visibleHeight == source.layout.decodedHeight;
+  if (!diagnostics.fullFrameEligible)
+    return unknown(VideoSignalEnvelopeQualificationFailure::GEOMETRY_UNSUPPORTED);
+
+  diagnostics.mainExtentEligibilityEvaluated = true;
+  diagnostics.mainExtentEligible = source.layout.visibleWidth == targetWidth &&
+                                   source.layout.visibleHeight == targetHeight;
+  if (!diagnostics.mainExtentEligible)
+    return unknown(VideoSignalEnvelopeQualificationFailure::GEOMETRY_UNSUPPORTED);
+
+  diagnostics.colorMapQualificationEvaluated = true;
+  diagnostics.colorMapQualified =
+      request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
+      request.processing.colorMap.toneMapMethod == VideoToneMapMethod::OFF &&
+      request.processing.colorMap.toneMapParameter == 1.0 &&
+      IsVideoColorPeakDetectionQualified(request) &&
+      request.processing.fallback.mode == VideoColorFallbackMode::NONE &&
+      request.processing.fallback.allowedTriggers == VideoColorFallbackTrigger::NONE;
+  if (!diagnostics.colorMapQualified)
+    return unknown(VideoSignalEnvelopeQualificationFailure::COLOR_MAP_UNQUALIFIED);
+
+  diagnostics.targetDomainGateEvaluated = true;
+  diagnostics.targetOutputEncodingEvaluated = true;
+  diagnostics.targetOutputEncodingPqBt2020 =
+      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020;
+  diagnostics.targetOutputModeEvaluated = true;
+  diagnostics.targetOutputModeHdrPq = request.desiredOutput.mode == VideoOutputMode::HDR_PQ;
+  diagnostics.targetRenderTargetModeEvaluated = true;
+  diagnostics.targetRenderTargetLinearComposition =
+      request.desiredOutput.renderTarget.mode ==
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  diagnostics.targetOutputContractEvaluated = true;
+  diagnostics.targetOutputContractValid = diagnostics.targetOutputEncodingPqBt2020 &&
+                                          diagnostics.targetOutputModeHdrPq &&
+                                          diagnostics.targetRenderTargetLinearComposition &&
+                                          IsVideoColorOutputStateValid(request.desiredOutput) &&
+                                          request.desiredOutput.renderTarget.peakLuminanceNits &&
+                                          std::isfinite(*request.desiredOutput.renderTarget
+                                                             .peakLuminanceNits) &&
+                                          *request.desiredOutput.renderTarget.peakLuminanceNits >
+                                              0.0F;
+  if (!diagnostics.targetOutputContractValid)
+    return unknown(VideoSignalEnvelopeQualificationFailure::TARGET_DOMAIN_INVALID);
+
+  diagnostics.targetEnvironmentPresenceEvaluated = true;
+  diagnostics.targetEnvironmentPresent = request.outputEnvironment.has_value();
+  if (!diagnostics.targetEnvironmentPresent)
+    return unknown(VideoSignalEnvelopeQualificationFailure::TARGET_DOMAIN_INVALID);
+
+  const auto& environment = *request.outputEnvironment;
+  diagnostics.targetEnvironmentFactsEvaluated = true;
+  diagnostics.targetRangeStatusAvailable =
+      environment.rangeStatus == OutputEnvironmentFactStatus::AVAILABLE;
+  diagnostics.targetRangeValuePresent = environment.range.has_value();
+  diagnostics.targetReferenceWhiteStatusAvailable =
+      environment.guiReferenceWhiteStatus == OutputEnvironmentFactStatus::AVAILABLE;
+  diagnostics.targetReferenceWhiteValuePresent = environment.guiReferenceWhiteNits.has_value();
+  diagnostics.targetReferenceWhiteValuePositive =
+      environment.guiReferenceWhiteNits && *environment.guiReferenceWhiteNits > 0.0F;
+  diagnostics.targetEnvironmentHasAuthoritativeFacts = environment.HasAuthoritativeGuiFacts();
+  if (!diagnostics.targetEnvironmentHasAuthoritativeFacts)
+    return unknown(VideoSignalEnvelopeQualificationFailure::TARGET_DOMAIN_INVALID);
+
+  diagnostics.targetEnvironmentCurrentEvaluated = true;
+  diagnostics.targetEnvironmentDisplayGenerationNonzero = environment.displayGeneration != 0;
+  diagnostics.targetEnvironmentSettingsGenerationNonzero = environment.settingsGeneration != 0;
+  diagnostics.targetEnvironmentDisplayGenerationMatches =
+      environment.displayGeneration == request.displayGeneration;
+  diagnostics.targetEnvironmentSettingsGenerationValid = environment.settingsGeneration != 0;
+  diagnostics.targetEnvironmentCurrent = environment.IsValidForDisplay(request.displayGeneration);
+  if (!diagnostics.targetEnvironmentCurrent)
+    return unknown(VideoSignalEnvelopeQualificationFailure::GENERATION_MISMATCH);
+  diagnostics.targetDomainQualified = true;
+
+  diagnostics.sourceTransferPrimariesEvaluated = true;
+  diagnostics.sourcePrimariesBt2020Evaluated = true;
+  diagnostics.sourcePrimariesBt2020 = source.encoding.primaries == AVCOL_PRI_BT2020;
+  diagnostics.sourceTransferPqEvaluated = true;
+  diagnostics.sourceTransferPq = source.encoding.transfer == AVCOL_TRC_SMPTE2084;
+  if (!diagnostics.sourcePrimariesBt2020 || !diagnostics.sourceTransferPq)
+    return unknown(VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
+
+  diagnostics.reconstructionGainEvaluated = true;
+  diagnostics.reconstructionGainValid = reconstruction.IsValid();
+  if (!diagnostics.reconstructionGainValid)
+    return unknown(VideoSignalEnvelopeQualificationFailure::GAIN_INVALID);
+
+  const auto& layout = source.layout;
+  const auto organization = layout.pixelStructure.organization;
+  diagnostics.sourceComponentGateEvaluated = true;
+  diagnostics.sourceOrganizationYuvEvaluated = true;
+  diagnostics.sourceOrganizationYuv = organization == VideoSourcePixelOrganization::YUV;
+  diagnostics.sourceMatrixBt2020NclEvaluated = true;
+  diagnostics.sourceMatrixBt2020Ncl = source.encoding.matrix == AVCOL_SPC_BT2020_NCL;
+  diagnostics.sourceAlphaAbsentEvaluated = true;
+  diagnostics.sourceAlphaAbsent =
+      layout.pixelStructure.alpha.presence == VideoSourceAlphaPresence::ABSENT;
+  diagnostics.sourceSampleDepthSupportedEvaluated = true;
+  diagnostics.sourceSampleDepthSupported = layout.sampleDepth == 10;
+  diagnostics.sourceStorageRepresentationSupportedEvaluated = true;
+  diagnostics.sourceStorageRepresentationSupported = layout.storageDepth == 16;
+  diagnostics.sourcePackingStructurallyValidEvaluated = true;
+  diagnostics.sourcePackingStructurallyValid = layout.packing.IsStructurallyValid();
+  diagnostics.sourcePackingSampleDepthMatchesEvaluated = true;
+  diagnostics.sourcePackingSampleDepthMatches = layout.packing.sampleDepth == layout.sampleDepth;
+  diagnostics.sourceStorageMatchesPackingEvaluated = true;
+  diagnostics.sourceStorageMatchesPacking = layout.packing.storageDepth == layout.storageDepth;
+  diagnostics.sourceBitShiftSupportedEvaluated = true;
+  diagnostics.sourceBitShiftSupported = layout.packing.bitShift == 0;
+  diagnostics.sourceAlignmentSupportedEvaluated = true;
+  diagnostics.sourceAlignmentSupported =
+      layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED;
+  diagnostics.sourceRangeSupportedEvaluated = true;
+  diagnostics.sourceRangeSupported = source.encoding.range == VideoColorRange::LIMITED ||
+                                     source.encoding.range == VideoColorRange::FULL;
+  const bool canonicalHdrStorage = layout.kind == VideoSourceLayoutKind::SOFTWARE_PLANES &&
+                                   diagnostics.sourceOrganizationYuv &&
+                                   diagnostics.sourceMatrixBt2020Ncl &&
+                                   diagnostics.sourceAlphaAbsent &&
+                                   diagnostics.sourceSampleDepthSupported &&
+                                   diagnostics.sourceStorageRepresentationSupported &&
+                                   diagnostics.sourcePackingStructurallyValid &&
+                                   diagnostics.sourcePackingSampleDepthMatches &&
+                                   diagnostics.sourceStorageMatchesPacking &&
+                                   diagnostics.sourceBitShiftSupported &&
+                                   diagnostics.sourceAlignmentSupported &&
+                                   diagnostics.sourceRangeSupported;
+  if (!canonicalHdrStorage)
+    return unknown(VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
+
+  diagnostics.sourceComponentIntervalValid = true;
+  const double gain = reconstruction.maximumGain;
+  const double maxCode = 1023.0;
+  VideoSignalInterval luma{};
+  VideoSignalInterval cb{};
+  VideoSignalInterval cr{};
+  if (source.encoding.range == VideoColorRange::LIMITED)
+  {
+    constexpr double scale = 4.0; // 10-bit limited code values use 4x 8-bit code values.
+    const double yOffset = 16.0 * scale / maxCode;
+    const double yMaximum = 235.0 * scale / maxCode;
+    const double yScale = maxCode / (219.0 * scale);
+    const double cMinimum = 16.0 * scale / maxCode;
+    const double cMaximum = 240.0 * scale / maxCode;
+    const double cCenter = 128.0 * scale / maxCode;
+    const double cScale = maxCode / (224.0 * scale);
+    luma = ScaleAndOffset(ApplyReconstructionGain({yOffset, yMaximum}, gain), yScale,
+                          -yOffset * yScale);
+    cb = ScaleAndOffset(ApplyReconstructionGain({cMinimum, cMaximum}, gain), cScale,
+                        -cCenter * cScale);
+    cr = cb;
+    diagnostics.lumaCodeInterval = {64.0, 940.0};
+    diagnostics.chromaCodeInterval = {64.0, 960.0};
+  }
+  else
+  {
+    const double center = 512.0 / maxCode;
+    const double scale = maxCode / 1024.0;
+    luma = {0.0, 1.0};
+    cb = ScaleAndOffset(ApplyReconstructionGain({0.0, 1.0}, gain), scale, -center * scale);
+    cr = cb;
+    diagnostics.lumaCodeInterval = {0.0, maxCode};
+    diagnostics.chromaCodeInterval = {0.0, maxCode};
+  }
+  diagnostics.reconstructedLuma = luma;
+  diagnostics.reconstructedChromaDifference = cb;
+
+  constexpr double kr = 0.2627;
+  constexpr double kb = 0.0593;
+  constexpr double kg = 1.0 - kr - kb;
+  const auto combine = [](VideoSignalInterval a, double aScale, VideoSignalInterval b,
+                          double bScale, VideoSignalInterval c = {}, double cScale = 0.0) {
+    const auto scaledA = ScaleAndOffset(a, aScale, 0.0);
+    const auto scaledB = ScaleAndOffset(b, bScale, 0.0);
+    const auto scaledC = ScaleAndOffset(c, cScale, 0.0);
+    return VideoSignalInterval{scaledA.minimum + scaledB.minimum + scaledC.minimum,
+                               scaledA.maximum + scaledB.maximum + scaledC.maximum};
+  };
+  const auto red = combine(luma, 1.0, cr, 2.0 * (1.0 - kr));
+  const auto green = combine(luma, 1.0, cb, -2.0 * kb * (1.0 - kb) / kg, cr,
+                             -2.0 * kr * (1.0 - kr) / kg);
+  const auto blue = combine(luma, 1.0, cb, 2.0 * (1.0 - kb));
+  diagnostics.matrixRangeIntervalEvaluated = true;
+  diagnostics.matrixRangeIntervalValid =
+      std::isfinite(red.minimum) && std::isfinite(red.maximum) &&
+      std::isfinite(green.minimum) && std::isfinite(green.maximum) &&
+      std::isfinite(blue.minimum) && std::isfinite(blue.maximum);
+  if (!diagnostics.matrixRangeIntervalValid)
+    return unknown(VideoSignalEnvelopeQualificationFailure::MATRIX_INTERVAL_INVALID);
+  diagnostics.encodedRgb = {std::min({red.minimum, green.minimum, blue.minimum}),
+                            std::max({red.maximum, green.maximum, blue.maximum})};
+
+  diagnostics.containmentEvaluated = true;
+  diagnostics.containmentValid = containment.IsValid() &&
+                                 containment.preTransferMinimum == HDR10_PQ_COMPONENT_MIN &&
+                                 containment.preTransferMaximum == HDR10_PQ_COMPONENT_MAX &&
+                                 containment.linearTargetMinimum == 0.0 &&
+                                 containment.linearTargetMaximum == static_cast<double>(
+                                     HdrLinearWorkingScale::NitsToWorkingUnits(
+                                         static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS)));
+  if (!diagnostics.containmentValid)
+    return unknown(VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
+
+  diagnostics.containedTransferInput = {containment.preTransferMinimum,
+                                        containment.preTransferMaximum};
+  diagnostics.transferIntervalEvaluated = true;
+  diagnostics.transferIntervalValid = std::isfinite(diagnostics.encodedRgb.minimum) &&
+                                      std::isfinite(diagnostics.encodedRgb.maximum) &&
+                                      std::isfinite(containment.linearTargetMaximum);
+  if (!diagnostics.transferIntervalValid)
+    return unknown(VideoSignalEnvelopeQualificationFailure::TRANSFER_INTERVAL_INVALID);
+  diagnostics.linearTarget = {containment.linearTargetMinimum,
+                              containment.linearTargetMaximum};
+  diagnostics.finalIntervalEvaluated = true;
+  diagnostics.finalIntervalValid = diagnostics.linearTarget.minimum >= 0.0 &&
+                                   diagnostics.linearTarget.maximum <= static_cast<double>(
+                                       HdrLinearWorkingScale::NitsToWorkingUnits(
+                                           static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS))) &&
+                                   std::isfinite(diagnostics.linearTarget.maximum);
+  if (!diagnostics.finalIntervalValid)
+    return unknown(VideoSignalEnvelopeQualificationFailure::FINAL_INTERVAL_INVALID);
+
+  const GuiCompositionColorDomain domain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT2020, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+  decision.envelope = LinearSignalEnvelope::Proven(
+      domain, static_cast<float>(diagnostics.linearTarget.minimum),
+      static_cast<float>(diagnostics.linearTarget.maximum),
+      HdrLinearWorkingScale::NITS_PER_UNIT,
+      LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT, targetGeneration);
+  decision.identity = {LinearSignalEnvelopePolicyKind::HDR10_YUV_PRE_PQ_CONTAINED,
+                       request.settingsGeneration,
+                       CombineEnvelopeExecutionIdentities(
+                           reconstruction.qualificationIdentity,
+                           containment.qualificationIdentity)};
+  diagnostics.failure = VideoSignalEnvelopeQualificationFailure::NONE;
+  return decision;
+}
+
 [[nodiscard]] inline VideoSignalEnvelopePolicyDecision ResolveVideoSignalEnvelopePolicy(
     const VideoSourceColorState& source,
     const VideoColorRenderRequest& request,
@@ -259,7 +571,8 @@ struct VideoSignalEnvelopePolicyDecision
     uint32_t targetWidth,
     uint32_t targetHeight,
     bool fullFrame,
-    uint64_t targetGeneration)
+    uint64_t targetGeneration,
+    const VideoSignalContainmentQualification& containment = {})
 {
   VideoSignalEnvelopePolicyDecision decision{
       LinearSignalEnvelope::Unknown({}, targetGeneration), {}, {}};
@@ -281,6 +594,11 @@ struct VideoSignalEnvelopePolicyDecision
   decision.diagnostics.requestIdentityMatch = HasSameSemanticSourceState(source, request.source);
   if (!decision.diagnostics.requestIdentityMatch)
     return unknown(VideoSignalEnvelopeQualificationFailure::SOURCE_MISMATCH);
+
+  if (source.classification == VideoSourceClassification::HDR10)
+    return ResolveHdr10SignalEnvelopePolicy(source, request, reconstruction, containment,
+                                            targetWidth, targetHeight, fullFrame,
+                                            targetGeneration, std::move(decision));
 
   decision.diagnostics.routeEligibilityEvaluated = true;
   decision.diagnostics.routeEligible =

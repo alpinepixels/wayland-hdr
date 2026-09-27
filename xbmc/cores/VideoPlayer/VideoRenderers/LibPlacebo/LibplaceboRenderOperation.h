@@ -84,6 +84,7 @@ struct LibplaceboRenderResult
   std::optional<RendererCompletionToken> completion;
   std::optional<LibplaceboPostRenderReceipt> postRenderReceipt;
   KODI::VIDEO::VideoReconstructionGainQualification reconstructionGain;
+  KODI::VIDEO::VideoSignalContainmentQualification hdr10Containment;
 };
 
 /*!
