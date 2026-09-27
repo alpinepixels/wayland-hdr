@@ -499,6 +499,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       !g_signalEnvelopeProducerDiagnosticEmitted.test_and_set(std::memory_order_relaxed))
   {
     const auto& diagnostic = policy.diagnostics;
+    const bool requestSemanticValid = diagnostic.requestGenerationQualified &&
+                                      diagnostic.sourceSemanticValid;
     const auto* outputEnvironment = color.outputEnvironment ? &*color.outputEnvironment : nullptr;
     CLog::LogF(
         LOGINFO,
@@ -536,7 +538,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
         VIDEO_SIGNAL_ENVELOPE_PACKING_POLICY_VERSION,
         diagnostic.requestGenerationEvaluated, diagnostic.requestGenerationQualified,
-        diagnostic.sourceSemanticValid, diagnostic.sourceSemanticEvaluated,
+        requestSemanticValid, diagnostic.sourceSemanticEvaluated,
         diagnostic.sourceSemanticValid, diagnostic.requestIdentityEvaluated,
         diagnostic.requestIdentityMatch, static_cast<int>(picture.sourceColorState.classification),
         static_cast<int>(picture.sourceColorState.layout.kind),

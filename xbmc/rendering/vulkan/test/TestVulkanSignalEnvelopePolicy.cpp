@@ -81,7 +81,88 @@ VideoSourceColorState HostShapeTenBitYuvSource()
 {
   return CanonicalYuvSdrSource(AV_PIX_FMT_YUV420P10LE);
 }
+
+VideoSourceColorState HostShapeHdr10YuvSource()
+{
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                          AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                          AVCHROMA_LOC_LEFT};
+  auto source =
+      BuildUnknownVideoSourceColorState(1920, 1080, 1920, 1080, AV_PIX_FMT_YUV420P10LE, encoding);
+  source.classification = VideoSourceClassification::HDR10;
+  return source;
+}
 } // namespace
+
+TEST(TestVulkanSignalEnvelopePolicy, Hdr10SemanticsPassBeforeSdrEnvelopeRouteRejects)
+{
+  const auto source = HostShapeHdr10YuvSource();
+  ASSERT_TRUE(source.IsStructurallyValid());
+  EXPECT_EQ(source.classification, VideoSourceClassification::HDR10);
+  EXPECT_EQ(source.layout.pixelStructure.organization, VideoSourcePixelOrganization::YUV);
+  EXPECT_EQ(source.layout.pixelStructure.alpha.presence, VideoSourceAlphaPresence::ABSENT);
+  EXPECT_EQ(source.layout.sampleDepth, 10);
+  EXPECT_EQ(source.layout.storageDepth, 16);
+  EXPECT_EQ(source.layout.packing.sampleDepth, 10);
+  EXPECT_EQ(source.layout.packing.storageDepth, 16);
+  EXPECT_EQ(source.layout.packing.bitShift, 0);
+  EXPECT_EQ(source.layout.packing.alignment, VideoSamplePacking::LSB_ALIGNED);
+  EXPECT_EQ(source.encoding.range, VideoColorRange::LIMITED);
+  EXPECT_EQ(source.encoding.matrix, AVCOL_SPC_BT2020_NCL);
+  EXPECT_EQ(source.encoding.primaries, AVCOL_PRI_BT2020);
+  EXPECT_EQ(source.encoding.transfer, AVCOL_TRC_SMPTE2084);
+
+  auto request = QualifiedSdrRequest(source);
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+
+  const auto decision =
+      ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920, 1080, true, 19);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.envelope.IsKnown());
+  EXPECT_TRUE(decision.diagnostics.requestGenerationEvaluated);
+  EXPECT_TRUE(decision.diagnostics.requestGenerationQualified);
+  EXPECT_TRUE(decision.diagnostics.sourceSemanticEvaluated);
+  EXPECT_TRUE(decision.diagnostics.sourceSemanticValid);
+  EXPECT_TRUE(decision.diagnostics.requestIdentityEvaluated);
+  EXPECT_TRUE(decision.diagnostics.requestIdentityMatch);
+  EXPECT_TRUE(decision.diagnostics.routeEligibilityEvaluated);
+  EXPECT_FALSE(decision.diagnostics.routeEligible);
+  EXPECT_EQ(decision.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
+  EXPECT_FALSE(decision.diagnostics.targetDomainGateEvaluated);
+
+  request.source.encoding.range = VideoColorRange::FULL;
+  const auto mismatched =
+      ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920, 1080, true, 19);
+  EXPECT_TRUE(mismatched.diagnostics.sourceSemanticValid);
+  EXPECT_TRUE(mismatched.diagnostics.requestIdentityEvaluated);
+  EXPECT_FALSE(mismatched.diagnostics.requestIdentityMatch);
+  EXPECT_EQ(mismatched.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::SOURCE_MISMATCH);
+  EXPECT_FALSE(mismatched.diagnostics.routeEligibilityEvaluated);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, UnknownAndContradictorySourceClassificationsRemainInvalid)
+{
+  const auto canonical = HostShapeTenBitYuvSource();
+  for (const auto classification :
+       {VideoSourceClassification::UNKNOWN, VideoSourceClassification::CONTRADICTORY})
+  {
+    auto source = canonical;
+    source.classification = classification;
+    ASSERT_TRUE(source.IsStructurallyValid());
+
+    const auto decision = ResolveVideoSignalEnvelopePolicy(source, QualifiedSdrRequest(source),
+                                                           GainEvidence, 1920, 1080, true, 19);
+    EXPECT_FALSE(decision.IsQualified());
+    EXPECT_FALSE(decision.envelope.IsKnown());
+    EXPECT_FALSE(decision.diagnostics.sourceSemanticValid);
+    EXPECT_EQ(decision.diagnostics.failure,
+              VideoSignalEnvelopeQualificationFailure::REQUEST_INVALID);
+    EXPECT_FALSE(decision.diagnostics.requestIdentityEvaluated);
+  }
+}
 
 TEST(TestVulkanSignalEnvelopePolicy, QualifiedDirectRgbSdrPublishesUnitEnvelope)
 {

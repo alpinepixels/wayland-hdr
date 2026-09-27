@@ -229,6 +229,29 @@ struct VideoSignalEnvelopePolicyDecision
   [[nodiscard]] bool IsQualified() const noexcept { return identity.IsQualified(); }
 };
 
+[[nodiscard]] inline bool IsSourceClassificationResolved(
+    VideoSourceClassification classification) noexcept
+{
+  switch (classification)
+  {
+    case VideoSourceClassification::SDR:
+    case VideoSourceClassification::HDR10:
+    case VideoSourceClassification::HLG:
+    case VideoSourceClassification::HDR10_PLUS:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      return true;
+    case VideoSourceClassification::UNKNOWN:
+    case VideoSourceClassification::CONTRADICTORY:
+      return false;
+  }
+  return false;
+}
+
 [[nodiscard]] inline VideoSignalEnvelopePolicyDecision ResolveVideoSignalEnvelopePolicy(
     const VideoSourceColorState& source,
     const VideoColorRenderRequest& request,
@@ -246,9 +269,8 @@ struct VideoSignalEnvelopePolicyDecision
   };
 
   decision.diagnostics.sourceSemanticEvaluated = true;
-  decision.diagnostics.sourceSemanticValid = source.IsStructurallyValid() &&
-                                             source.classification ==
-                                                 VideoSourceClassification::SDR;
+  decision.diagnostics.sourceSemanticValid =
+      source.IsStructurallyValid() && IsSourceClassificationResolved(source.classification);
   decision.diagnostics.requestGenerationEvaluated = true;
   decision.diagnostics.requestGenerationQualified = request.IsGenerationQualified();
   if (!decision.diagnostics.requestGenerationQualified ||
@@ -262,6 +284,7 @@ struct VideoSignalEnvelopePolicyDecision
 
   decision.diagnostics.routeEligibilityEvaluated = true;
   decision.diagnostics.routeEligible =
+      source.classification == VideoSourceClassification::SDR &&
       request.execution == ColorExecutionDisposition::DIRECT &&
       request.disposition == PolicyDisposition::SUPPORTED &&
       request.safeFallbackExecution == SafeFallbackExecution::NONE &&
