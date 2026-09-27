@@ -1335,6 +1335,7 @@ GUITextureDrawItem ConsumerItem(CTexture& texture, size_t quadCount = 1)
 {
   GUITextureDrawItem item;
   item.texture = &texture;
+  item.sourceColorDomain = KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention();
   item.quads.resize(quadCount);
   for (auto& quad : item.quads)
   {
@@ -1423,6 +1424,19 @@ TEST_F(VulkanGuiOffscreenDrawTest, ConsumerMapsMultiQuadItemAndSharesAssociation
   state->command.counter = UINT64_MAX;
   EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::INCOMPLETE);
   EXPECT_FALSE(consumer->TakeCompletedTarget().has_value());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerRejectsUnknownSourceColorDomainBeforeResolution)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  ConsumerSourceTexture source;
+  auto item = ConsumerItem(source);
+  item.sourceColorDomain = KODI::VIDEO::GuiSourceColorDomain::Unknown();
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::UNSUPPORTED);
+  EXPECT_FALSE(consumer->MaterializationComplete());
+  EXPECT_EQ(consumer->AssociationCount(), 0U);
+  EXPECT_EQ(resolver->EntryCount(), 0U);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, DeferredDescriptorPublicationRemainsIncompleteToConsumer)

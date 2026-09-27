@@ -83,6 +83,7 @@ struct VulkanCompositionRequest
   VulkanCompositionVideoPlacement videoPlacement;
   VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
   VulkanCompositionMode compositionMode{VulkanCompositionMode::VIDEO_GUI};
+  std::optional<float> guiReferenceWhiteNits;
 };
 
 struct VulkanCompositionPushConstants
@@ -92,7 +93,8 @@ struct VulkanCompositionPushConstants
   float outputExtent[2]{};
   float guiToWorking[9]{};
   uint32_t hdrMode{};
-  uint32_t padding[3]{};
+  float guiWhiteScale{1.0F};
+  uint32_t padding[2]{};
 };
 
 static_assert(offsetof(VulkanCompositionPushConstants, videoRect) == 0);
@@ -100,7 +102,8 @@ static_assert(offsetof(VulkanCompositionPushConstants, videoExtent) == 16);
 static_assert(offsetof(VulkanCompositionPushConstants, outputExtent) == 24);
 static_assert(offsetof(VulkanCompositionPushConstants, guiToWorking) == 32);
 static_assert(offsetof(VulkanCompositionPushConstants, hdrMode) == 68);
-static_assert(offsetof(VulkanCompositionPushConstants, padding) == 72);
+static_assert(offsetof(VulkanCompositionPushConstants, guiWhiteScale) == 72);
+static_assert(offsetof(VulkanCompositionPushConstants, padding) == 76);
 static_assert(sizeof(VulkanCompositionPushConstants) == 84);
 
 enum class VulkanCompositionRecordStatus

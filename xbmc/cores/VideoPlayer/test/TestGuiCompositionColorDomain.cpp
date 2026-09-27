@@ -88,6 +88,25 @@ TEST(TestGuiCompositionColorDomain, SourceAndWorkingDomainsAreNotInterchangeable
             GuiColorConversionRequirement::NOT_REQUIRED);
 }
 
+TEST(TestGuiCompositionColorDomain, KodiGuiSourceDomainIsIndependentOfSdrOrHdrWorkingDomain)
+{
+  const auto source = GuiSourceColorDomain::KodiGuiConvention();
+  const GuiCompositionColorDomain sdrWorking{GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                             GuiColorTransfer::LINEAR,
+                                             GuiColorDomainQualification::QUALIFIED};
+  const GuiCompositionColorDomain hdrWorking{GuiColorModel::RGB, GuiColorPrimaries::BT2020,
+                                             GuiColorTransfer::LINEAR,
+                                             GuiColorDomainQualification::QUALIFIED};
+
+  EXPECT_EQ(source.primaries, GuiColorPrimaries::BT709);
+  EXPECT_EQ(source.transfer, GuiColorTransfer::SRGB);
+  EXPECT_EQ(ClassifyGuiColorConversion(source, sdrWorking),
+            GuiColorConversionRequirement::REQUIRED);
+  EXPECT_EQ(ClassifyGuiColorConversion(source, hdrWorking),
+            GuiColorConversionRequirement::REQUIRED);
+  EXPECT_EQ(source, GuiSourceColorDomain::KodiGuiConvention());
+}
+
 TEST(TestGuiCompositionColorDomain, ConversionClassifierIsSemanticOnly)
 {
   const auto source = GuiSourceColorDomain::KodiGuiConvention();

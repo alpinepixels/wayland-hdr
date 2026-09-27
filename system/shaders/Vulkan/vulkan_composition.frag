@@ -10,7 +10,8 @@ layout(push_constant) uniform CompositionPushConstants
   vec2 outputExtent;
   float guiToWorking[9];
   uint hdrMode;
-  uint padding[3];
+  float guiWhiteScale;
+  uint padding[2];
 } pc;
 
 layout(location = 0) in vec2 texCoord;
@@ -23,9 +24,10 @@ void main()
   vec3 guiRgb = gui.rgb;
   if (pc.hdrMode != 0u)
   {
-    guiRgb = vec3(dot(vec3(pc.guiToWorking[0], pc.guiToWorking[1], pc.guiToWorking[2]), gui.rgb),
-                  dot(vec3(pc.guiToWorking[3], pc.guiToWorking[4], pc.guiToWorking[5]), gui.rgb),
-                  dot(vec3(pc.guiToWorking[6], pc.guiToWorking[7], pc.guiToWorking[8]), gui.rgb));
+    vec3 scaledGui = gui.rgb * pc.guiWhiteScale;
+    guiRgb = vec3(dot(vec3(pc.guiToWorking[0], pc.guiToWorking[1], pc.guiToWorking[2]), scaledGui),
+                  dot(vec3(pc.guiToWorking[3], pc.guiToWorking[4], pc.guiToWorking[5]), scaledGui),
+                  dot(vec3(pc.guiToWorking[6], pc.guiToWorking[7], pc.guiToWorking[8]), scaledGui));
   }
 
   vec4 video = vec4(0.0);

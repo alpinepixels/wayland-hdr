@@ -45,6 +45,12 @@ VulkanGuiTextureSourceSnapshotResult CaptureVulkanGuiTextureSourceSnapshot(
     result.status = VulkanGuiTextureSourceSnapshotStatus::UNSUPPORTED_SWIZZLE;
     return result;
   }
+  if (texture.GetColorspace() != KD_TEX_COL_REC709 ||
+      texture.GetTransfer() != KD_TEX_TRANSFER_SRGB)
+  {
+    result.status = VulkanGuiTextureSourceSnapshotStatus::UNSUPPORTED_COLOR_DOMAIN;
+    return result;
+  }
   if (texture.IsMipmapped())
   {
     result.status = VulkanGuiTextureSourceSnapshotStatus::MIPMAPPING_UNSUPPORTED;
@@ -89,6 +95,7 @@ VulkanGuiTextureSourceSnapshotResult CaptureVulkanGuiTextureSourceSnapshot(
     }
     result.snapshot.m_extent = {width, height};
     result.snapshot.m_policy = policy;
+    result.snapshot.m_sourceColorDomain = KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention();
     result.snapshot.m_pixels.resize(rowBytes * height);
     for (uint32_t y = 0; y < height; ++y)
     {

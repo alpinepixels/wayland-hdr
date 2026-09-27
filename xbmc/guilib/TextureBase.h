@@ -74,6 +74,8 @@ public:
   XB_FMT GetFormat() const { return m_format; }
   /*! \brief return the texture swizzle */
   KD_TEX_SWIZ GetSwizzle() const { return m_textureSwizzle; }
+  [[nodiscard]] KD_TEX_COL GetColorspace() const { return m_textureColorspace; }
+  [[nodiscard]] KD_TEX_TRANSFER GetTransfer() const { return m_textureTransfer; }
 
   // allocates staging texture space.
   void Allocate(uint32_t width, uint32_t height, XB_FMT format);

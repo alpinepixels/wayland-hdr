@@ -39,6 +39,7 @@ struct VulkanCompositionFrameInput
   KODI::VIDEO::GuiCompositionColorDomain guiColor;
   bool guiReferenceWhiteIsSdr{false};
   bool guiPremultipliedAlpha{false};
+  std::optional<float> guiReferenceWhiteNits;
   KODI::VIDEO::LinearSignalEnvelope guiSignalEnvelope;
   VulkanCompositionMode compositionMode{VulkanCompositionMode::VIDEO_GUI};
 };

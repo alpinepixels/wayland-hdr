@@ -13,7 +13,7 @@ using namespace KODI::RENDERING::VULKAN::TEST;
 
 namespace
 {
-class SourceTexture final : public CTexture
+class SourceTexture : public CTexture
 {
 public:
   SourceTexture(unsigned int width, unsigned int height, XB_FMT format)
@@ -25,6 +25,11 @@ public:
   void LoadToGPU() override {}
   void BindToUnit(unsigned int) override {}
   void SetTestSwizzle(KD_TEX_SWIZ swizzle) { m_textureSwizzle = swizzle; }
+  void SetSourceSemantics(KD_TEX_COL colorspace, KD_TEX_TRANSFER transfer)
+  {
+    m_textureColorspace = colorspace;
+    m_textureTransfer = transfer;
+  }
 };
 }
 
@@ -42,12 +47,29 @@ TEST(VulkanGuiTextureSourceSnapshotTest, CapturesRGBAAndPolicies)
   EXPECT_EQ(nearest.snapshot.Extent().width, 2U);
   EXPECT_EQ(nearest.snapshot.Extent().height, 2U);
   EXPECT_EQ(nearest.snapshot.SamplingPolicy(), VulkanGuiSamplingPolicy::NEAREST_CLAMP);
+  EXPECT_EQ(nearest.snapshot.SourceColorDomain(),
+            KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention());
   EXPECT_TRUE(std::equal(pixels.begin(), pixels.end(), nearest.snapshot.Pixels().begin()));
 
   texture.SetScalingMethod(TEXTURE_SCALING::LINEAR);
   const auto linear = CaptureVulkanGuiTextureSourceSnapshot(texture);
   ASSERT_EQ(linear.status, VulkanGuiTextureSourceSnapshotStatus::SUCCESS);
   EXPECT_EQ(linear.snapshot.SamplingPolicy(), VulkanGuiSamplingPolicy::LINEAR_CLAMP);
+}
+
+TEST(VulkanGuiTextureSourceSnapshotTest, RejectsNonCanonicalSourceTransferOrPrimaries)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  SourceTexture texture(2, 2, XB_FMT_RGBA8);
+  const std::array<uint8_t, 16> pixels{};
+  texture.Update(2, 2, 8, XB_FMT_RGBA8, pixels.data(), false);
+  texture.SetSourceSemantics(KD_TEX_COL_REC2020, KD_TEX_TRANSFER_SRGB);
+  EXPECT_EQ(CaptureVulkanGuiTextureSourceSnapshot(texture).status,
+            VulkanGuiTextureSourceSnapshotStatus::UNSUPPORTED_COLOR_DOMAIN);
+
+  texture.SetSourceSemantics(KD_TEX_COL_REC709, KD_TEX_TRANSFER_LINEAR);
+  EXPECT_EQ(CaptureVulkanGuiTextureSourceSnapshot(texture).status,
+            VulkanGuiTextureSourceSnapshotStatus::UNSUPPORTED_COLOR_DOMAIN);
 }
 
 TEST(VulkanGuiTextureSourceSnapshotTest, ConvertsA8R8G8B8ToCanonicalRGBA)

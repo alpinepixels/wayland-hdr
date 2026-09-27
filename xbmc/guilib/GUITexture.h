@@ -10,6 +10,7 @@
 
 #include "TextureManager.h"
 #include "TextureScaling.h"
+#include "cores/VideoPlayer/GuiCompositionColorDomain.h"
 #include "guiinfo/GUIInfoColor.h"
 #include "guilib/AspectRatio.h"
 #include "utils/ColorUtils.h"
@@ -95,6 +96,9 @@ struct GUITextureDrawItem
   CTexture* texture{nullptr};
   CTexture* diffuse{nullptr};
   KODI::UTILS::COLOR::Color color{0xffffffff};
+  // Source RGB/tint semantics are producer facts, independent of the eventual working target.
+  KODI::VIDEO::GuiSourceColorDomain sourceColorDomain{
+      KODI::VIDEO::GuiSourceColorDomain::Unknown()};
   float depth{0.0f};
   CRect clip;
   bool hasClip{false};

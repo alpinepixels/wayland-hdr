@@ -972,7 +972,9 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   transform.outputHeight = 4;
   transform.targetFormat = KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
   transform.sdrReferenceWhiteNits = 203.0F;
-  transform.generations = {1, 2, 3, 4, 5, 6, 7, Context().contextGeneration, 8, 9};
+  transform.videoProvenance =
+      KODI::VIDEO::VideoOutputContractGenerations{1, 2, 3, 4, 5, 6, 7,
+                                                 Context().contextGeneration, 8, 9};
   ASSERT_TRUE(transform.IsValid());
 
   VulkanSdrOutputExecutor sdrOutput(*outputPool, sdrOutputPool, *commands, *completion,
@@ -985,7 +987,7 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
                                     completedComposition->view,
                                     compositionEnvelope,
                                     transform,
-                                    transform.generations.renderTargetAdapterGeneration,
+                                    transform.videoProvenance->renderTargetAdapterGeneration,
                                     9,
                                     reinterpret_cast<VkDescriptorSet>(0xe2)};
   ASSERT_EQ(sdrOutput.Execute(std::move(sdrRequest)), VulkanSdrOutputExecutorStatus::SUCCESS);
@@ -1064,6 +1066,7 @@ TEST_F(VulkanCompositionFrameExecutorFixture, HdrTransactionUsesTheRealExecutorP
   ASSERT_TRUE(guiView.IsValid());
   const VkImageView guiImageView = guiView.ImageView();
   const VkImageLayout guiLayout = guiView.Layout();
+  const auto guiSignalEnvelope = guiView.SignalEnvelope();
 
   VulkanCompositionFrameExecutor executor(
       videoPublication, *guiPool, *outputPool, *commands, *completion, *pipeline, Context(),
@@ -1080,6 +1083,14 @@ TEST_F(VulkanCompositionFrameExecutorFixture, HdrTransactionUsesTheRealExecutorP
                     KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
   input.guiReferenceWhiteIsSdr = true;
   input.guiPremultipliedAlpha = true;
+  input.guiReferenceWhiteNits = 250.0F;
+  input.guiSignalEnvelope = guiSignalEnvelope;
+
+  ASSERT_TRUE(input.guiSignalEnvelope.IsKnown());
+  ASSERT_TRUE(input.guiSignalEnvelope.IsAssociatedWith(guiView.Identity().targetGeneration));
+  ASSERT_EQ(input.guiSignalEnvelope.domain.primaries, KODI::VIDEO::GuiColorPrimaries::BT709);
+  ASSERT_FLOAT_EQ(input.guiSignalEnvelope.sdrReferenceWhiteNits,
+                  KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT);
 
   state.counter = 0;
   ASSERT_EQ(executor.Execute(std::move(input)), VulkanCompositionFrameStatus::SUCCESS);
@@ -1097,7 +1108,65 @@ TEST_F(VulkanCompositionFrameExecutorFixture, HdrTransactionUsesTheRealExecutorP
   EXPECT_EQ(completed->view.mode, VulkanCompositionWorkingMode::HDR_LINEAR_BT2020);
   EXPECT_EQ(completed->view.format, VulkanGuiWorkingTargetContract::FORMAT);
   EXPECT_EQ(completed->view.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  EXPECT_EQ(completed->signalEnvelope.domain.primaries,
+            KODI::VIDEO::GuiColorPrimaries::BT2020);
+  // This fixture intentionally publishes an UNKNOWN video envelope. The
+  // composition envelope must therefore remain UNKNOWN even though the GUI
+  // contribution itself was qualified and mapped into the HDR working domain.
+  EXPECT_FALSE(completed->signalEnvelope.IsKnown());
   EXPECT_TRUE(completed->IsValid());
+}
+
+TEST_F(VulkanCompositionFrameExecutorFixture,
+       HdrGuiOnlyTransactionPublishesMappedGuiEnvelope)
+{
+  outputPool.reset();
+  ASSERT_TRUE(BuildOutputFixture(true));
+  std::optional<VulkanGuiCompletedTargetLease> guiLease;
+  ASSERT_TRUE(ProduceGuiLease(guiLease));
+  const auto guiView = guiLease->View();
+  ASSERT_TRUE(guiView.IsValid());
+  const auto guiImageView = guiView.ImageView();
+  const auto guiLayout = guiView.Layout();
+  const auto guiSignalEnvelope = guiView.SignalEnvelope();
+
+  VulkanCompositionFrameExecutor executor(
+      videoPublication, *guiPool, *outputPool, *commands, *completion, *pipeline, pipeline.get(),
+      Context(), CompositionApi());
+  VulkanCompositionFrameInput input;
+  input.guiLease = std::move(*guiLease);
+  input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd3), VK_NULL_HANDLE, guiImageView,
+                       VK_IMAGE_LAYOUT_UNDEFINED, guiLayout, Context(),
+                       VulkanCompositionMode::GUI_ONLY};
+  input.mode = VulkanCompositionWorkingMode::HDR_LINEAR_BT2020;
+  input.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+                    KODI::VIDEO::GuiColorTransfer::LINEAR,
+                    KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  input.guiReferenceWhiteIsSdr = true;
+  input.guiPremultipliedAlpha = true;
+  input.guiReferenceWhiteNits = 250.0F;
+  input.guiSignalEnvelope = guiSignalEnvelope;
+
+  state.counter = 0;
+  const auto executeStatus = executor.Execute(std::move(input));
+  ASSERT_EQ(executeStatus, VulkanCompositionFrameStatus::SUCCESS)
+      << "compositionRecords=" << executor.CompositionRecordCount()
+      << " submissions=" << executor.SubmissionCount()
+      << " markers=" << executor.MarkerAttachmentCount();
+  EXPECT_EQ(executor.Reconcile(), VulkanCompositionFrameStatus::PENDING);
+  state.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(executor.Reconcile(), VulkanCompositionFrameStatus::COMPLETE);
+  auto completed = executor.TakeCompleted();
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(completed->view.mode, VulkanCompositionWorkingMode::HDR_LINEAR_BT2020);
+  ASSERT_TRUE(completed->signalEnvelope.IsKnown());
+  EXPECT_EQ(completed->signalEnvelope.domain.primaries,
+            KODI::VIDEO::GuiColorPrimaries::BT2020);
+  EXPECT_FLOAT_EQ(completed->signalEnvelope.minimumLinearComponent, 0.0F);
+  EXPECT_NEAR(completed->signalEnvelope.maximumLinearComponent, 250.0F / 203.0F, 2e-6F);
+  EXPECT_FLOAT_EQ(completed->signalEnvelope.sdrReferenceWhiteNits,
+                  KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT);
 }
 
 TEST_F(VulkanCompositionFrameExecutorFixture, RepeatedStaticInputsUseIndependentMarkers)

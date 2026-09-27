@@ -171,6 +171,8 @@ VulkanCompositionRequest Request(VulkanCompositionWorkingMode mode =
                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Identity()};
   request.videoPlacement = {0, 0, 64, 32};
   request.mode = mode;
+  if (mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020)
+    request.guiReferenceWhiteNits = 203.0F;
   return request;
 }
 
@@ -224,8 +226,36 @@ TEST_F(VulkanCompositionPrimitiveTest, HdrUsesOnlyTheDeclaredBt709ToBt2020Matrix
             VulkanCompositionRecordStatus::SUCCESS);
   EXPECT_EQ(recordState.drawCount, 1U);
   EXPECT_EQ(recordState.constants.hdrMode, 1U);
+  EXPECT_FLOAT_EQ(recordState.constants.guiWhiteScale, 1.0F);
   for (size_t i = 0; i < BT709_TO_BT2020_LINEAR.size(); ++i)
     EXPECT_FLOAT_EQ(recordState.constants.guiToWorking[i], BT709_TO_BT2020_LINEAR[i]);
+}
+
+TEST_F(VulkanCompositionPrimitiveTest, HdrWhiteScaleAndMatrixAreSharedByBothCompositionRoutes)
+{
+  auto pipeline = MakePipeline();
+  ASSERT_TRUE(pipeline);
+  auto videoRequest = Request(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020);
+  videoRequest.guiReferenceWhiteNits = 250.0F;
+  ASSERT_EQ(RecordVulkanComposition(Buffer, *pipeline, videoRequest, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+  const auto videoConstants = recordState.constants;
+  EXPECT_FLOAT_EQ(videoConstants.guiWhiteScale, 250.0F / 203.0F);
+
+  recordState = {};
+  auto guiOnlyRequest = videoRequest;
+  guiOnlyRequest.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  guiOnlyRequest.video = {};
+  guiOnlyRequest.videoPlacement = {};
+  guiOnlyRequest.descriptors.videoImageView = VK_NULL_HANDLE;
+  guiOnlyRequest.descriptors.videoLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  guiOnlyRequest.descriptors.mode = VulkanCompositionMode::GUI_ONLY;
+  ASSERT_EQ(RecordVulkanComposition(Buffer, *pipeline, guiOnlyRequest, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_EQ(recordState.constants.guiWhiteScale, videoConstants.guiWhiteScale);
+  EXPECT_EQ(std::memcmp(recordState.constants.guiToWorking, videoConstants.guiToWorking,
+                        sizeof(videoConstants.guiToWorking)), 0);
+  EXPECT_EQ(recordState.constants.hdrMode, videoConstants.hdrMode);
 }
 
 TEST_F(VulkanCompositionPrimitiveTest, RejectsContractOrGeometryMismatchBeforeRecording)
@@ -298,4 +328,117 @@ TEST(VulkanCompositionColorTest, ConvertsLinearBt709WithoutTransferOrClamping)
   EXPECT_FLOAT_EQ(converted[0], BT709_TO_BT2020_LINEAR[0]);
   EXPECT_FLOAT_EQ(converted[1], BT709_TO_BT2020_LINEAR[3]);
   EXPECT_FLOAT_EQ(converted[2], BT709_TO_BT2020_LINEAR[6]);
+}
+
+TEST(VulkanCompositionColorTest, MapsLinearGuiAtCandidateWhiteIntoHdrWorkingDomain)
+{
+  EXPECT_FLOAT_EQ(*ResolveGuiHdrWhiteScale(100.0F), 100.0F / 203.0F);
+  EXPECT_FLOAT_EQ(*ResolveGuiHdrWhiteScale(203.0F), 1.0F);
+  EXPECT_FLOAT_EQ(*ResolveGuiHdrWhiteScale(250.0F), 250.0F / 203.0F);
+
+  const auto black = MapLinearGuiBt709ToHdrWorking({0.0F, 0.0F, 0.0F}, 250.0F);
+  EXPECT_NEAR(black[0], 0.0F, 1e-7F);
+  EXPECT_NEAR(black[1], 0.0F, 1e-7F);
+  EXPECT_NEAR(black[2], 0.0F, 1e-7F);
+
+  for (const float referenceWhite : {203.0F, 250.0F})
+  {
+    const float expected = referenceWhite / 203.0F;
+    const auto white = MapLinearGuiBt709ToHdrWorking({1.0F, 1.0F, 1.0F}, referenceWhite);
+    EXPECT_NEAR(white[0], expected, 2e-6F);
+    EXPECT_NEAR(white[1], expected, 2e-6F);
+    EXPECT_NEAR(white[2], expected, 2e-6F);
+    const auto half = MapLinearGuiBt709ToHdrWorking({0.5F, 0.5F, 0.5F}, referenceWhite);
+    EXPECT_NEAR(half[0], expected * 0.5F, 2e-6F);
+    EXPECT_NEAR(half[1], expected * 0.5F, 2e-6F);
+    EXPECT_NEAR(half[2], expected * 0.5F, 2e-6F);
+  }
+
+  for (size_t channel = 0; channel < 3; ++channel)
+  {
+    std::array<float, 3> primary{};
+    primary[channel] = 1.0F;
+    const auto expected = ConvertLinearBt709ToBt2020(primary);
+    const auto actual = MapLinearGuiBt709ToHdrWorking(primary, 203.0F);
+    for (size_t component = 0; component < 3; ++component)
+      EXPECT_FLOAT_EQ(actual[component], expected[component]);
+    const auto scaled = MapLinearGuiBt709ToHdrWorking(primary, 250.0F);
+    for (size_t component = 0; component < 3; ++component)
+      EXPECT_NEAR(scaled[component], expected[component] * (250.0F / 203.0F), 2e-6F);
+  }
+  EXPECT_GT(MapLinearGuiBt709ToHdrWorking({1.0F, 1.0F, 1.0F}, 250.0F)[0], 1.0F);
+  EXPECT_FALSE(ResolveGuiHdrWhiteScale(0.0F));
+}
+
+TEST(VulkanCompositionColorTest, EncodedSrgbReferenceDecodesBeforeWhitePlacement)
+{
+  const auto decodeSrgb = [](float encoded) {
+    return encoded <= 0.04045F ? encoded / 12.92F
+                               : std::pow((encoded + 0.055F) / 1.055F, 2.4F);
+  };
+  const float textureEncoded = 0.5F;
+  const float tintEncoded = 0.8F;
+  const std::array<float, 3> decodedMultiplied{
+      decodeSrgb(textureEncoded) * decodeSrgb(tintEncoded),
+      decodeSrgb(textureEncoded) * decodeSrgb(tintEncoded),
+      decodeSrgb(textureEncoded) * decodeSrgb(tintEncoded)};
+  const auto expected = MapLinearGuiBt709ToHdrWorking(decodedMultiplied, 250.0F);
+  const float encodedMultiplyThenDecode = decodeSrgb(textureEncoded * (250.0F / 203.0F));
+  EXPECT_NEAR(expected[0], ConvertLinearBt709ToBt2020(decodedMultiplied)[0] * (250.0F / 203.0F),
+              1e-7F);
+  EXPECT_NE(expected[0], encodedMultiplyThenDecode * decodeSrgb(tintEncoded));
+}
+
+TEST(VulkanCompositionColorTest, PremultipliedRgbMappingPreservesCoverageAlpha)
+{
+  constexpr std::array<float, 4> input{0.25F, 0.125F, 0.0625F, 0.375F};
+  const auto mappedRgb = MapLinearGuiBt709ToHdrWorking({input[0], input[1], input[2]}, 250.0F);
+  // This mirrors the shader's vec3 mapping and vec4 assembly: transform RGB
+  // only, retain the source coverage component exactly.
+  const std::array<float, 4> mapped{mappedRgb[0], mappedRgb[1], mappedRgb[2], input[3]};
+  EXPECT_FLOAT_EQ(mapped[3], input[3]);
+  EXPECT_GT(mapped[0], 0.0F);
+
+  const auto transparent = MapLinearGuiBt709ToHdrWorking({0.0F, 0.0F, 0.0F}, 250.0F);
+  EXPECT_FLOAT_EQ(transparent[0], 0.0F);
+  EXPECT_FLOAT_EQ(transparent[1], 0.0F);
+  EXPECT_FLOAT_EQ(transparent[2], 0.0F);
+}
+
+TEST(VulkanCompositionColorTest, MapsPremultipliedGuiEnvelopeWithoutChangingWorkingUnit)
+{
+  const GuiCompositionColorDomain linear709{GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                             GuiColorTransfer::LINEAR,
+                                             GuiColorDomainQualification::QUALIFIED};
+  const auto source = LinearSignalEnvelope::Proven(
+      linear709, 0.0F, 1.0F, HdrLinearWorkingScale::NITS_PER_UNIT,
+      LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT, 31);
+  const auto mapped = MapGuiSignalEnvelopeToHdrWorking(source, 250.0F, 31, 42);
+  ASSERT_TRUE(mapped);
+  EXPECT_EQ(mapped->domain.primaries, GuiColorPrimaries::BT2020);
+  EXPECT_FLOAT_EQ(mapped->minimumLinearComponent, 0.0F);
+  EXPECT_NEAR(mapped->maximumLinearComponent, 250.0F / 203.0F, 2e-6F);
+  EXPECT_FLOAT_EQ(mapped->sdrReferenceWhiteNits, HdrLinearWorkingScale::NITS_PER_UNIT);
+  EXPECT_EQ(mapped->compositionGeneration, 42U);
+  EXPECT_FALSE(MapGuiSignalEnvelopeToHdrWorking(source, 250.0F, 30, 42));
+}
+
+TEST(VulkanCompositionColorTest, SourceOverEnvelopeUsesMappedPremultipliedGuiBound)
+{
+  const GuiCompositionColorDomain linear2020{GuiColorModel::RGB, GuiColorPrimaries::BT2020,
+                                             GuiColorTransfer::LINEAR,
+                                             GuiColorDomainQualification::QUALIFIED};
+  const auto destination = LinearSignalEnvelope::Proven(
+      linear2020, 0.0F, 0.2F, HdrLinearWorkingScale::NITS_PER_UNIT,
+      LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT, 7);
+  const auto gui = LinearSignalEnvelope::Proven(
+      linear2020, 0.0F, 250.0F / 203.0F,
+      HdrLinearWorkingScale::NITS_PER_UNIT,
+      LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION, 8);
+  const LinearSignalBlendContract blend{linear2020, GuiBlendOperator::SOURCE_OVER, true, true,
+                                         0.0F, 1.0F, 9};
+  const auto result = DeriveCompositionSignalEnvelope(destination, gui, blend);
+  ASSERT_EQ(result.status, LinearSignalEnvelopeStatus::VALID);
+  EXPECT_FLOAT_EQ(result.envelope.minimumLinearComponent, 0.0F);
+  EXPECT_NEAR(result.envelope.maximumLinearComponent, 250.0F / 203.0F, 2e-6F);
 }

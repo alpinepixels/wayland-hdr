@@ -38,6 +38,8 @@ TEST(GUITextureVulkan, ExportsExactBackendNeutralDrawItem)
   texture.ConsumeDrawItem(item);
 
   EXPECT_EQ(received.color, item.color);
+  EXPECT_EQ(received.sourceColorDomain,
+            KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention());
   EXPECT_FLOAT_EQ(received.depth, item.depth);
   ASSERT_EQ(received.quads.size(), 1U);
   EXPECT_EQ(received.quads[0].vertices[2].x, 3.0f);

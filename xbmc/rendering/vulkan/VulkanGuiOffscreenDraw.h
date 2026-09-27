@@ -4,6 +4,7 @@
 #include "VulkanGuiPipelineSet.h"
 #include "VulkanGuiTextureBindingLease.h"
 #include "VulkanOffscreenDraw.h"
+#include "cores/VideoPlayer/GuiCompositionColorDomain.h"
 
 #include "threads/CriticalSection.h"
 #include "guilib/GUITexture.h"
@@ -25,6 +26,8 @@ struct VulkanGuiDrawRequest
 {
   std::array<VulkanGuiDrawVertex, 4> vertices{};
   KODI::UTILS::COLOR::Color color{0xffffffff};
+  KODI::VIDEO::GuiSourceColorDomain sourceColorDomain{
+      KODI::VIDEO::GuiSourceColorDomain::Unknown()};
   float depth{};
   bool hasClip{false};
   CRect clip;

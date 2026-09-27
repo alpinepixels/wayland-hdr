@@ -18,6 +18,7 @@ const char* SnapshotStatusName(VulkanGuiTextureSourceSnapshotStatus status) noex
     case VulkanGuiTextureSourceSnapshotStatus::UNSUPPORTED_SWIZZLE: return "UNSUPPORTED_SWIZZLE";
     case VulkanGuiTextureSourceSnapshotStatus::UNSUPPORTED_SCALING: return "UNSUPPORTED_SCALING";
     case VulkanGuiTextureSourceSnapshotStatus::MIPMAPPING_UNSUPPORTED: return "MIPMAPPING_UNSUPPORTED";
+    case VulkanGuiTextureSourceSnapshotStatus::UNSUPPORTED_COLOR_DOMAIN: return "UNSUPPORTED_COLOR_DOMAIN";
     case VulkanGuiTextureSourceSnapshotStatus::ALLOCATION_FAILED: return "ALLOCATION_FAILED";
   }
   return "UNKNOWN";

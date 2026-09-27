@@ -289,6 +289,8 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
 
   if (!item.texture)
     return finish(VulkanGuiConsumerStatus::SOURCE_UNAVAILABLE, "texture_pointer_absent");
+  if (item.sourceColorDomain != KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention())
+    return finish(VulkanGuiConsumerStatus::UNSUPPORTED, "source_color_domain_unqualified");
 
   const auto resolved = m_association.Resolve(*item.texture);
   if (resolved.status != VulkanGuiTextureResolveStatus::READY)
@@ -310,9 +312,13 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
   if (!resolved.lease.IsValid())
     return finish(VulkanGuiConsumerStatus::FAILED, "resolved_lease_invalid",
                   static_cast<int>(resolved.status));
+  const auto snapshot = m_association.Snapshot(item.texture->SourceIdentity());
+  if (!snapshot || snapshot->SourceColorDomain() != item.sourceColorDomain)
+    return finish(VulkanGuiConsumerStatus::UNSUPPORTED, "texture_snapshot_color_domain_mismatch");
 
   VulkanGuiDrawRequest request;
   request.color = item.color;
+  request.sourceColorDomain = item.sourceColorDomain;
   request.depth = item.depth;
   request.hasClip = item.hasClip;
   request.clip = item.clip;

@@ -1,5 +1,6 @@
 #include "GUITextureVulkan.h"
 
+#include "cores/VideoPlayer/GuiCompositionColorDomain.h"
 #include "rendering/RenderSystem.h"
 #include "ServiceBroker.h"
 #include "windowing/GraphicContext.h"
@@ -78,6 +79,7 @@ void CGUITextureVulkan::SubmitDrawItem(const GUITextureDrawItem& item)
   if (m_drawSink)
   {
     auto diagnosticItem = item;
+    diagnosticItem.sourceColorDomain = KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention();
     const auto origin = GetGUITextureDrawDiagnosticOrigin();
     diagnosticItem.diagnosticWindowId = origin.windowId;
     diagnosticItem.diagnosticControlId = origin.controlId;
@@ -173,6 +175,7 @@ void CGUITextureVulkan::ConsumeDrawItem(const GUITextureDrawItem& item)
   if (m_drawSink)
   {
     auto diagnosticItem = item;
+    diagnosticItem.sourceColorDomain = KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention();
     const auto origin = GetGUITextureDrawDiagnosticOrigin();
     diagnosticItem.diagnosticWindowId = origin.windowId;
     diagnosticItem.diagnosticControlId = origin.controlId;

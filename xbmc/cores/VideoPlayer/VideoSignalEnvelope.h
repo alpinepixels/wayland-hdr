@@ -177,8 +177,8 @@ struct LinearSignalEnvelopeDerivation
   if (destinationMinimum >= 0.0F && source.minimumLinearComponent >= 0.0F)
   {
     minimum = 0.0F;
-    const auto upperAt = [destinationMaximum](float alpha) {
-      return alpha + destinationMaximum * (1.0F - alpha);
+    const auto upperAt = [destinationMaximum, source](float alpha) {
+      return source.maximumLinearComponent * alpha + destinationMaximum * (1.0F - alpha);
     };
     maximum = std::max(upperAt(alpha0), upperAt(alpha1));
   }

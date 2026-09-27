@@ -3,6 +3,8 @@
 #include "VulkanCompositionColor.h"
 #include "VulkanGuiWorkingTargetContract.h"
 
+#include <cmath>
+
 namespace KODI::RENDERING::VULKAN
 {
 namespace
@@ -41,8 +43,13 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
       (request.gui.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0)
     return VulkanCompositionRecordStatus::INVALID_GUI_CONTRACT;
   if (!request.output.IsValid() || request.output.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
-      request.output.format != VulkanGuiWorkingTargetContract::FORMAT)
+      request.output.format != VulkanGuiWorkingTargetContract::FORMAT ||
+      request.output.mode != request.mode)
     return VulkanCompositionRecordStatus::INVALID_OUTPUT_CONTRACT;
+  if (request.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
+      (!request.guiReferenceWhiteNits ||
+       !ResolveGuiHdrWhiteScale(*request.guiReferenceWhiteNits)))
+    return VulkanCompositionRecordStatus::INVALID_REQUEST;
   if (!request.descriptors.IsValid(request.compositionMode) ||
       request.descriptors.executionContext != request.output.identity.executionContext ||
       request.descriptors.guiImageView != request.gui.imageView ||
@@ -103,6 +110,9 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
   for (size_t i = 0; i < matrix.size(); ++i)
     constants.guiToWorking[i] = matrix[i];
   constants.hdrMode = request.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020;
+  constants.guiWhiteScale = constants.hdrMode
+                                ? *ResolveGuiHdrWhiteScale(*request.guiReferenceWhiteNits)
+                                : 1.0F;
 
   api.bindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Pipeline());
   const VkViewport viewport{0.0F, static_cast<float>(request.output.extent.height),

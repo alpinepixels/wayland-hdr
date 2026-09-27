@@ -1,4 +1,5 @@
 #include "VulkanCompositionFrameExecutor.h"
+#include "VulkanCompositionColor.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/log.h"
@@ -78,7 +79,7 @@ VulkanCompositionRequest VulkanCompositionFrameExecutor::MakeRequest() const noe
                                      m_executionContext,
                                      m_input.guiSignalEnvelope};
   return {video, guiInput, output, m_input.descriptors, m_input.videoPlacement, m_input.mode,
-          m_input.compositionMode};
+          m_input.compositionMode, m_input.guiReferenceWhiteNits};
 }
 
 void VulkanCompositionFrameExecutor::ReleasePreIssue() noexcept
@@ -124,6 +125,9 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   if (m_state != VulkanCompositionFrameStatus::SUCCESS || m_recording.IsValid() ||
       m_completed || !m_videoPublication || !m_guiPool || !m_outputPool || !m_commandPool ||
       !m_completion || !m_pipeline ||
+      (input.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
+       (!input.guiReferenceWhiteNits ||
+        !ResolveGuiHdrWhiteScale(*input.guiReferenceWhiteNits))) ||
       (input.compositionMode == VulkanCompositionMode::GUI_ONLY && !m_guiOnlyPipeline) ||
       !m_executionContext.IsValid() || !SameAuthority() ||
       (input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
@@ -195,6 +199,20 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
               m_outputLease->View().extent.height,
               m_executionContext.contextGeneration);
   }
+  auto mappedGuiEnvelope = m_input.guiSignalEnvelope;
+  if (m_input.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020)
+  {
+    const auto mapped = MapGuiSignalEnvelopeToHdrWorking(
+        m_input.guiSignalEnvelope, *m_input.guiReferenceWhiteNits, m_guiIdentity.targetGeneration,
+        outputIdentity.targetGeneration);
+    if (!mapped)
+    {
+      ReleasePreIssue();
+      m_state = VulkanCompositionFrameStatus::INVALID_INPUT;
+      return m_state;
+    }
+    mappedGuiEnvelope = *mapped;
+  }
   const auto blend = KODI::VIDEO::LinearSignalBlendContract{
       m_input.mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709
           ? KODI::VIDEO::GuiCompositionColorDomain{KODI::VIDEO::GuiColorModel::RGB,
@@ -214,13 +232,15 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   const auto envelope = m_input.compositionMode == VulkanCompositionMode::GUI_ONLY
                             ? KODI::VIDEO::LinearSignalEnvelopeDerivation{
                                   KODI::VIDEO::LinearSignalEnvelopeStatus::VALID,
-                                  KODI::VIDEO::LinearSignalEnvelope::Proven(
-                                      blend.workingDomain, 0.0F, 1.0F,
-                                      m_input.guiSignalEnvelope.sdrReferenceWhiteNits,
-                                      KODI::VIDEO::LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION,
-                                      outputIdentity.targetGeneration)}
+                                  m_input.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020
+                                      ? mappedGuiEnvelope
+                                      : KODI::VIDEO::LinearSignalEnvelope::Proven(
+                                            blend.workingDomain, 0.0F, 1.0F,
+                                            m_input.guiSignalEnvelope.sdrReferenceWhiteNits,
+                                            KODI::VIDEO::LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION,
+                                            outputIdentity.targetGeneration)}
                             : KODI::VIDEO::DeriveCompositionSignalEnvelope(
-                                  m_videoLease->View().signalEnvelope, m_input.guiSignalEnvelope,
+                                  m_videoLease->View().signalEnvelope, mappedGuiEnvelope,
                                   blend);
   const auto& videoEnvelope = m_videoLease ? m_videoLease->View().signalEnvelope
                                            : KODI::VIDEO::LinearSignalEnvelope::Unknown();
