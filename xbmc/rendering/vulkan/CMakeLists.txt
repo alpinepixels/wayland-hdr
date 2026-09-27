@@ -47,9 +47,12 @@ list(APPEND SOURCES VulkanVideoRenderer.cpp)
 list(APPEND SOURCES VulkanRuntimeSdrOutputGraph.cpp)
 list(APPEND SOURCES VulkanRuntimePresentationGraph.cpp)
 list(APPEND SOURCES VulkanSdrOutputPipeline.cpp)
+list(APPEND SOURCES VulkanPqOutputPipeline.cpp)
 list(APPEND SOURCES VulkanRuntimeSdrOutputDescriptor.cpp)
 list(APPEND SOURCES VulkanCompletedSdrOutput.cpp)
 list(APPEND SOURCES VulkanSdrOutputExecutor.cpp)
+list(APPEND SOURCES VulkanPqOutputExecutor.cpp)
+list(APPEND SOURCES VulkanRuntimePqOutputDescriptor.cpp VulkanRuntimePqOutputGraph.cpp)
 
 set(HEADERS VulkanDevice.h
             VulkanNativeOutputPolicy.h
@@ -120,6 +123,9 @@ list(APPEND HEADERS VulkanSdrOutputPipeline.h)
 list(APPEND HEADERS VulkanRuntimeSdrOutputDescriptor.h)
 list(APPEND HEADERS VulkanCompletedSdrOutput.h)
 list(APPEND HEADERS VulkanRuntimePqOutputContract.h)
+list(APPEND HEADERS VulkanPqOutputPipeline.h)
+list(APPEND HEADERS VulkanPqOutputExecutor.h VulkanCompletedPqOutput.h VulkanPqOutputSourceBinding.h)
+list(APPEND HEADERS VulkanRuntimePqOutputDescriptor.h VulkanRuntimePqOutputGraph.h)
 list(APPEND HEADERS VulkanSdrOutputExecutor.h)
 
 list(APPEND SOURCES VulkanCompositionPipeline.cpp)
@@ -206,6 +212,30 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   add_custom_target(vulkan_sdr_output_shader_assets DEPENDS ${VULKAN_SDR_OUTPUT_SHADER_HEADER})
   add_dependencies(rendering_vulkan vulkan_sdr_output_shader_assets)
   target_include_directories(${CORE_LIBRARY} PRIVATE ${VULKAN_SDR_OUTPUT_SHADER_DIR})
+  set(VULKAN_PQ_OUTPUT_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated-vulkan-pq-output-shaders)
+  set(VULKAN_PQ_OUTPUT_SHADER_HEADER ${VULKAN_PQ_OUTPUT_SHADER_DIR}/VulkanPqOutputShaderSet.h)
+  add_custom_command(
+    OUTPUT ${VULKAN_PQ_OUTPUT_SHADER_HEADER}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${VULKAN_PQ_OUTPUT_SHADER_DIR}
+    COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.3
+            -o ${VULKAN_PQ_OUTPUT_SHADER_DIR}/vulkan_pq_output.vert.spv
+            ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_sdr_output.vert
+    COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.3
+            -o ${VULKAN_PQ_OUTPUT_SHADER_DIR}/vulkan_pq_output.frag.spv
+            ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_pq_output.frag
+    COMMAND ${CMAKE_COMMAND}
+            -DINPUT_VERTEX=${VULKAN_PQ_OUTPUT_SHADER_DIR}/vulkan_pq_output.vert.spv
+            -DINPUT_FRAGMENT=${VULKAN_PQ_OUTPUT_SHADER_DIR}/vulkan_pq_output.frag.spv
+            -DOUTPUT=${VULKAN_PQ_OUTPUT_SHADER_HEADER}
+            -DNAME=VulkanPqOutputShaderSet
+            -P ${CMAKE_SOURCE_DIR}/cmake/scripts/GenerateVulkanShaderHeader.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_sdr_output.vert
+            ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_pq_output.frag
+            ${CMAKE_SOURCE_DIR}/cmake/scripts/GenerateVulkanShaderHeader.cmake
+    VERBATIM)
+  add_custom_target(vulkan_pq_output_shader_assets DEPENDS ${VULKAN_PQ_OUTPUT_SHADER_HEADER})
+  add_dependencies(rendering_vulkan vulkan_pq_output_shader_assets)
+  target_include_directories(${CORE_LIBRARY} PRIVATE ${VULKAN_PQ_OUTPUT_SHADER_DIR})
   set(VULKAN_GUI_SHADER_CHECK_OUTPUTS
       ${VULKAN_GUI_SHADER_CHECK_DIR}/vulkan_gui_textured.vert.spv
       ${VULKAN_GUI_SHADER_CHECK_DIR}/vulkan_gui_textured.frag.spv)

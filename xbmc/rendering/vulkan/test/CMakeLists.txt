@@ -186,6 +186,37 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                         ${WAYLAND_CLIENT_LIBRARY} ${VULKAN_LIBRARY})
   set_target_properties(vulkan-sdr-output-host-qualification PROPERTIES FOLDER "Build Utilities/tests")
 
+  add_executable(vulkan-pq-output-host-qualification
+                 VulkanPqOutputHostQualification.cpp
+                 VulkanPqOutputHostQualificationLogStubs.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCommandPool.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompletionAuthority.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompositionTargetPool.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDevice.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDeviceSelection.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanGraphicsPipeline.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanImageLayout.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanInstance.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOffscreenTarget.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOutputNumericalPolicy.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOutputTargetPool.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOutputTransformContract.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOwnedImage.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanPqOutputExecutor.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanPqOutputPipeline.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueAuthority.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueSelection.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanRuntimePqOutputDescriptor.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanRuntimePqOutputGraph.cpp)
+  target_include_directories(vulkan-pq-output-host-qualification PRIVATE ${CMAKE_SOURCE_DIR}/xbmc)
+  target_include_directories(vulkan-pq-output-host-qualification PRIVATE ${FFMPEG_INCLUDE_DIRS})
+  target_include_directories(vulkan-pq-output-host-qualification PRIVATE
+                             ${CMAKE_BINARY_DIR}/build/rendering_vulkan/generated-vulkan-pq-output-shaders)
+  target_link_libraries(vulkan-pq-output-host-qualification PRIVATE
+                        ${APP_NAME_LC}::Fmt ${APP_NAME_LC}::Spdlog
+                        ${WAYLAND_CLIENT_LIBRARY} ${VULKAN_LIBRARY})
+  set_target_properties(vulkan-pq-output-host-qualification PROPERTIES FOLDER "Build Utilities/tests")
+
   add_executable(vulkan-wayland-presentation-host-qualification
                  VulkanWaylandPresentationHostQualification.cpp
                  VulkanSdrOutputHostFixture.cpp

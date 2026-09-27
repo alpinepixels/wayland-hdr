@@ -1,0 +1,94 @@
+#pragma once
+
+#include "VulkanCompletedPqOutput.h"
+#include "VulkanCommandPool.h"
+#include "VulkanPqOutputPipeline.h"
+#include "VulkanPqOutputSourceBinding.h"
+
+#include <optional>
+
+namespace KODI::RENDERING::VULKAN
+{
+enum class VulkanPqOutputExecutorStatus
+{
+  SUCCESS,
+  PENDING,
+  COMPLETE,
+  CONTAINED,
+  INVALID_INPUT,
+  UNKNOWN_INPUT_ENVELOPE,
+  INPUT_OUT_OF_SIGNAL_DOMAIN,
+  OUTPUT_NOT_AVAILABLE,
+  COMMAND_BEGIN_FAILED,
+  COMMAND_END_FAILED,
+  SUBMIT_FAILED,
+  MARKER_FAILED,
+};
+
+struct VulkanPqOutputRequest
+{
+  VulkanCompositionTargetLease sourceLease;
+  VulkanCompositionTargetView sourceView;
+  KODI::VIDEO::LinearSignalEnvelope sourceEnvelope;
+  VulkanOutputTransformContract transform;
+  uint64_t outputTransformGeneration{};
+  VulkanPqOutputSourceBinding sourceBinding;
+};
+
+struct VulkanPqOutputNativeApi
+{
+  PFN_vkCmdBeginRendering beginRendering{vkCmdBeginRendering};
+  PFN_vkCmdEndRendering endRendering{vkCmdEndRendering};
+  PFN_vkCmdBindPipeline bindPipeline{vkCmdBindPipeline};
+  PFN_vkCmdSetViewport setViewport{vkCmdSetViewport};
+  PFN_vkCmdSetScissor setScissor{vkCmdSetScissor};
+  PFN_vkCmdBindDescriptorSets bindDescriptorSets{vkCmdBindDescriptorSets};
+  PFN_vkCmdPushConstants pushConstants{vkCmdPushConstants};
+  PFN_vkCmdDraw draw{vkCmdDraw};
+};
+
+class VulkanPqOutputExecutor final
+{
+public:
+  VulkanPqOutputExecutor(VulkanCompositionTargetPool& sourcePool,
+                         VulkanOutputTargetPool& outputPool,
+                         VulkanCommandPool& commandPool,
+                         VulkanCompletionAuthority& completion,
+                         const VulkanGraphicsPipeline& pipeline,
+                         GraphicsExecutionContextIdentity executionContext,
+                         KODI::VIDEO::OutputOwnerInstanceIdentity candidate,
+                         uint64_t runtimeGeneration,
+                         VulkanPqOutputNativeApi api = {}) noexcept;
+  ~VulkanPqOutputExecutor();
+
+  VulkanPqOutputExecutor(const VulkanPqOutputExecutor&) = delete;
+  VulkanPqOutputExecutor& operator=(const VulkanPqOutputExecutor&) = delete;
+
+  [[nodiscard]] VulkanPqOutputExecutorStatus Execute(VulkanPqOutputRequest request) noexcept;
+  [[nodiscard]] VulkanPqOutputExecutorStatus Reconcile() noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedPqOutput> TakeCompleted() noexcept;
+  [[nodiscard]] VulkanPqOutputExecutorStatus State() const noexcept { return m_state; }
+  [[nodiscard]] bool HasOutputLease() const noexcept { return m_outputLease.IsValid(); }
+  [[nodiscard]] bool HasCompletedResult() const noexcept { return m_completed.has_value(); }
+
+private:
+  void ReleasePreIssue() noexcept;
+  void ContainIssued() noexcept;
+  VulkanCompositionTargetPool* m_sourcePool{};
+  VulkanOutputTargetPool* m_outputPool{};
+  VulkanCommandPool* m_commandPool{};
+  VulkanCompletionAuthority* m_completion{};
+  const VulkanGraphicsPipeline* m_pipeline{};
+  GraphicsExecutionContextIdentity m_executionContext;
+  KODI::VIDEO::OutputOwnerInstanceIdentity m_candidate;
+  uint64_t m_runtimeGeneration{};
+  VulkanPqOutputNativeApi m_api;
+  VulkanPqOutputExecutorStatus m_state{VulkanPqOutputExecutorStatus::COMPLETE};
+  VulkanPqOutputRequest m_request;
+  VulkanOutputTargetLease m_outputLease;
+  VulkanCommandRecording m_recording;
+  VulkanCompletionToken m_token;
+  VulkanPqOutputSignalEnvelope m_outputEnvelope;
+  std::optional<VulkanCompletedPqOutput> m_completed;
+};
+} // namespace KODI::RENDERING::VULKAN
