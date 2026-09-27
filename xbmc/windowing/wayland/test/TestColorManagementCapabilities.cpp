@@ -6,9 +6,18 @@
 #include "windowing/wayland/ColorManagementCapabilities.h"
 #include "windowing/wayland/ColorManager.h"
 #include "windowing/Signals.h"
+#include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
+#include "ServiceBroker.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
+#include "settings/lib/Setting.h"
+#include "windowing/GuiSdrPeakLuminance.h"
+#include "windowing/wayland/WinSystemWaylandVulkan.h"
+#include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 
 #include <limits>
 #include <memory>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -117,6 +126,211 @@ TEST(TestWaylandColorManagementCapabilities, CanonicalQueryPreservesPublicationA
   const auto available = MakeWaylandDisplayCapabilityQuery(state.GetPublication());
   EXPECT_EQ(available.status, DisplayCapabilityQueryStatus::AVAILABLE);
   EXPECT_TRUE(available.capabilities.SupportsHDR10());
+}
+
+TEST(TestWaylandColorManagementCapabilities,
+     EventThreadPublicationIsCoherentForOwnerThreadEnvironmentRefresh)
+{
+  using namespace KODI::VIDEO;
+
+  auto callbackState = std::make_shared<CWaylandColorCapabilityCallbackState>();
+  const auto binding = callbackState->BeginDiscovery(700).bindingGeneration;
+  ASSERT_NE(binding, 0U);
+  auto callbacks = CreateColorManagerCallbackBundle(
+      callbackState, binding,
+      static_cast<uint32_t>(wayland::color_manager_v1_render_intent::perceptual));
+
+  const auto ownerThread = std::this_thread::get_id();
+  std::thread::id eventThread;
+  WaylandColorCapabilityUpdateStatus featureStatus{WaylandColorCapabilityUpdateStatus::INVALID_STATE};
+  WaylandColorCapabilityUpdateStatus intentStatus{WaylandColorCapabilityUpdateStatus::INVALID_STATE};
+  WaylandColorCapabilityUpdateStatus transferStatus{WaylandColorCapabilityUpdateStatus::INVALID_STATE};
+  WaylandColorCapabilityUpdateStatus primariesStatus{WaylandColorCapabilityUpdateStatus::INVALID_STATE};
+  WaylandColorCapabilityUpdateStatus doneStatus{WaylandColorCapabilityUpdateStatus::INVALID_STATE};
+  std::thread eventThreadWriter([&]
+  {
+    eventThread = std::this_thread::get_id();
+    intentStatus = callbacks.supportedIntent(wayland::color_manager_v1_render_intent::perceptual);
+    featureStatus = callbacks.supportedFeature(
+        wayland::color_manager_v1_feature::parametric);
+    transferStatus = callbacks.supportedTransfer(
+        wayland::color_manager_v1_transfer_function::st2084_pq);
+    primariesStatus = callbacks.supportedPrimaries(
+        wayland::color_manager_v1_primaries::bt2020);
+    doneStatus = callbacks.done();
+  });
+  eventThreadWriter.join();
+
+  ASSERT_NE(eventThread, ownerThread);
+  ASSERT_EQ(featureStatus, WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(intentStatus, WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(transferStatus, WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(primariesStatus, WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(doneStatus, WaylandColorCapabilityUpdateStatus::UPDATED);
+
+  // This is the owner-thread read performed before environment resolution: one
+  // mutex-protected value copy contains the completed generation and all its
+  // capability facts, rather than independently sampled callback fields.
+  const auto publication = callbackState->GetPublication();
+  ASSERT_TRUE(publication.IsTrustworthy());
+  const auto query = MakeWaylandDisplayCapabilityQuery(publication);
+  ASSERT_EQ(query.status, DisplayCapabilityQueryStatus::AVAILABLE);
+  ASSERT_TRUE(query.capabilities.SupportsHDR10());
+  EXPECT_TRUE(publication.snapshot.supportsParametricImageDescription);
+  EXPECT_TRUE(publication.snapshot.supportsPqTransfer);
+  EXPECT_TRUE(publication.snapshot.supportsBt2020Primaries);
+  EXPECT_TRUE(publication.snapshot.supportsPerceptualRenderingIntent);
+  EXPECT_TRUE(publication.SupportsPqImageDescription());
+
+  // Feed that exact owner-thread query into the canonical authority that
+  // publishes OutputEnvironmentSnapshot, then verify its generation pair and
+  // environment facts were captured together.
+  VideoColorPolicySnapshots candidate;
+  candidate.display.capabilityQueryStatus = query.status;
+  candidate.display.pqBt2020 = query.capabilities.SupportsHDR10();
+  candidate.hasOutputEnvironment = true;
+  candidate.outputEnvironment.displayQuery = query;
+  candidate.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.range = OutputColorRange::FULL;
+  candidate.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.guiReferenceWhiteNits = 250.0F;
+  candidate.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+
+  VideoColorPolicyAuthority authority;
+  const auto refreshed = authority.Publish(std::move(candidate));
+  ASSERT_TRUE(refreshed.hasOutputEnvironment);
+  ASSERT_TRUE(refreshed.outputEnvironment.HasAuthoritativeGuiFacts());
+  EXPECT_EQ(refreshed.display.capabilityQueryStatus,
+            refreshed.outputEnvironment.displayQuery.status);
+  EXPECT_TRUE(refreshed.outputEnvironment.displayQuery.capabilities.SupportsHDR10());
+  EXPECT_EQ(refreshed.outputEnvironment.Identity(),
+            (OutputEnvironmentIdentity{refreshed.display.generation,
+                                       refreshed.settings.generation}));
+  EXPECT_FLOAT_EQ(*refreshed.outputEnvironment.guiReferenceWhiteNits, 250.0F);
+  EXPECT_EQ(refreshed.outputEnvironment.guiReferenceWhiteProvenance,
+            GuiReferenceWhiteProvenance::USER_POLICY);
+}
+
+TEST(TestWaylandVulkanOutputEnvironmentRefresh,
+     GuiOnlySettingCallbackPublishesAndPropagatesOnOwnerThread)
+{
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::ResolveGuiSdrPeakLuminance;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  ASSERT_NE(settingsComponent, nullptr);
+  const auto settings = settingsComponent->GetSettings();
+  ASSERT_NE(settings, nullptr);
+  const auto systemPeakSetting = std::dynamic_pointer_cast<CSettingBool>(
+      settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE));
+  const auto guiPeakSetting = std::dynamic_pointer_cast<CSettingInt>(
+      settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE));
+  ASSERT_NE(systemPeakSetting, nullptr);
+  ASSERT_NE(guiPeakSetting, nullptr);
+
+  struct SettingRestore
+  {
+    std::shared_ptr<CSettings> settings;
+    bool useSystem{};
+    int guiPercentage{};
+    ~SettingRestore()
+    {
+      settings->SetBool(CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE, useSystem);
+      settings->SetInt(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE, guiPercentage);
+    }
+  } restore{settings, systemPeakSetting->GetValue(), guiPeakSetting->GetValue()};
+
+  ASSERT_TRUE(settings->SetBool(CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE,
+                                false));
+  ASSERT_TRUE(settings->SetInt(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE, 37));
+
+  CWinSystemWaylandVulkan system;
+  WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(
+      system, DisplayCapabilityQuery{DisplayCapabilityQueryStatus::UNSUPPORTED});
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+
+  const auto initial = system.PublishInitialVideoColorPolicySnapshot();
+  ASSERT_TRUE(initial.hasOutputEnvironment);
+  ASSERT_TRUE(initial.outputEnvironment.Identity().IsValid());
+  const auto expectedInitial = ResolveGuiSdrPeakLuminance(false, std::nullopt, 37);
+  ASSERT_EQ(expectedInitial.source, KODI::WINDOWING::GuiSdrPeakSource::USER_SETTING);
+  ASSERT_EQ(initial.outputEnvironment.guiReferenceWhiteStatus,
+            OutputEnvironmentFactStatus::AVAILABLE);
+  ASSERT_EQ(initial.outputEnvironment.guiReferenceWhiteProvenance,
+            GuiReferenceWhiteProvenance::USER_POLICY);
+  ASSERT_FLOAT_EQ(*initial.outputEnvironment.guiReferenceWhiteNits, expectedInitial.nits);
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::InstallEnvironmentRecipe(
+      system, initial.outputEnvironment));
+
+  const OutputEnvironmentIdentity initialIdentity = initial.outputEnvironment.Identity();
+  const auto setting = settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE);
+  ASSERT_NE(setting, nullptr);
+  ASSERT_TRUE(settings->SetInt(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE, 45));
+
+  std::thread::id callbackThread;
+  const std::shared_ptr<const CSetting> callbackSetting = setting;
+  std::thread settingsNotification([&]
+  {
+    callbackThread = std::this_thread::get_id();
+    system.OnSettingChanged(callbackSetting);
+  });
+  settingsNotification.join();
+
+  ASSERT_NE(callbackThread, std::this_thread::get_id());
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::RefreshRequested(system));
+  const auto afterCallback = system.GetVideoColorPolicyAuthority().GetPublished();
+  ASSERT_TRUE(afterCallback.has_value());
+  EXPECT_EQ(afterCallback->outputEnvironment.Identity(), initialIdentity);
+  EXPECT_FLOAT_EQ(*afterCallback->outputEnvironment.guiReferenceWhiteNits,
+                  expectedInitial.nits);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                .outputEnvironment.Identity(),
+            initialIdentity);
+
+  system.ProgressRuntimeStateBeforeRender();
+
+  const auto expectedChanged = ResolveGuiSdrPeakLuminance(false, std::nullopt, 45);
+  const auto refreshed = system.GetVideoColorPolicyAuthority().GetPublished();
+  ASSERT_TRUE(refreshed.has_value());
+  ASSERT_TRUE(refreshed->hasOutputEnvironment);
+  ASSERT_TRUE(refreshed->outputEnvironment.HasAuthoritativeGuiFacts());
+  EXPECT_FLOAT_EQ(*refreshed->outputEnvironment.guiReferenceWhiteNits,
+                  expectedChanged.nits);
+  EXPECT_EQ(refreshed->outputEnvironment.guiReferenceWhiteStatus,
+            OutputEnvironmentFactStatus::AVAILABLE);
+  EXPECT_EQ(refreshed->outputEnvironment.guiReferenceWhiteProvenance,
+            GuiReferenceWhiteProvenance::USER_POLICY);
+  EXPECT_EQ(refreshed->outputEnvironment.Identity().displayGeneration,
+            initialIdentity.displayGeneration);
+  EXPECT_EQ(refreshed->outputEnvironment.Identity().settingsGeneration,
+            initialIdentity.settingsGeneration + 1);
+  EXPECT_EQ(refreshed->display.generation, initial.display.generation);
+  EXPECT_EQ(refreshed->outputEnvironment.displayQuery.status,
+            DisplayCapabilityQueryStatus::UNSUPPORTED);
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RefreshRequested(system));
+
+  const auto& desired = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+  EXPECT_EQ(desired.outputEnvironment.Identity(), refreshed->outputEnvironment.Identity());
+  ASSERT_TRUE(desired.outputEnvironment.guiReferenceWhiteNits.has_value());
+  EXPECT_FLOAT_EQ(*desired.outputEnvironment.guiReferenceWhiteNits, expectedChanged.nits);
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RecipeUpdatePending(system));
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasVideoRequest(system));
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasRenderManager(system));
+
+  // A duplicate notification with no effective setting change may refresh, but must not
+  // advance the environment generation or replace the resolved recipe facts.
+  system.OnSettingChanged(callbackSetting);
+  system.ProgressRuntimeStateBeforeRender();
+  const auto unchanged = system.GetVideoColorPolicyAuthority().GetPublished();
+  ASSERT_TRUE(unchanged.has_value());
+  EXPECT_EQ(unchanged->outputEnvironment.Identity(), refreshed->outputEnvironment.Identity());
+  EXPECT_FLOAT_EQ(*unchanged->outputEnvironment.guiReferenceWhiteNits, expectedChanged.nits);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                .outputEnvironment.Identity(),
+            refreshed->outputEnvironment.Identity());
 }
 
 TEST(TestWaylandColorManagementCapabilities, FaultedAuthorityRemainsDistinctFromUnsupported)
