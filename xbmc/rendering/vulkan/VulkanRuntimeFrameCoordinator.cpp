@@ -1,4 +1,5 @@
 #include "VulkanRuntimeFrameCoordinator.h"
+#include "VulkanCompositionColor.h"
 
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/log.h"
@@ -58,6 +59,30 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressAccep
   return Start(input);
 }
 
+bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !input.videoExpected ||
+      !input.videoFrame || !input.videoFrame->IsValid())
+    return false;
+
+  if (m_input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !m_input.videoFrame)
+    return true;
+
+  const auto& candidate = *input.videoFrame;
+  const auto& accepted = *m_input.videoFrame;
+  return candidate.source.epoch != accepted.source.epoch ||
+         candidate.source.sequence != accepted.source.sequence ||
+         candidate.source.timelineGeneration != accepted.source.timelineGeneration ||
+         candidate.placement.x != accepted.placement.x ||
+         candidate.placement.y != accepted.placement.y ||
+         candidate.placement.width != accepted.placement.width ||
+         candidate.placement.height != accepted.placement.height ||
+         candidate.rendererExecutionGeneration != accepted.rendererExecutionGeneration ||
+         candidate.runtimeGeneration != accepted.runtimeGeneration;
+}
+
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
     const VulkanRuntimeFrameInput& input) noexcept
 {
@@ -110,6 +135,13 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
   if (compositionMode == VulkanCompositionMode::VIDEO_GUI &&
       (!m_output || !input.outputTransform.IsValid() || input.outputTransformGeneration == 0 ||
        input.realizationGeneration == 0))
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+
+  const auto workingDomain = m_composition->WorkingDomain();
+  if (!workingDomain.IsValid() ||
+      (workingDomain.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
+       (!input.guiReferenceWhiteNits ||
+        !ResolveGuiHdrWhiteScale(*input.guiReferenceWhiteNits))))
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
 
   const auto context = m_composition->ExecutionContext();
@@ -213,10 +245,11 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
       std::move(*guiLease),
       m_compositionDescriptor->Binding(),
       input.videoFrame ? input.videoFrame->placement : VulkanCompositionVideoPlacement{},
-      VulkanCompositionWorkingMode::SDR_LINEAR_BT709,
+      workingDomain.mode,
       input.guiColor,
       input.guiReferenceWhiteIsSdr,
       input.guiPremultipliedAlpha,
+      input.guiReferenceWhiteNits,
       guiSignalEnvelope,
       compositionMode};
   const auto compositionResult = m_composition->Executor().Execute(std::move(compositionInput));

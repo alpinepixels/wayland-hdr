@@ -6,7 +6,12 @@
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "rendering/vulkan/VulkanOutputTransformContract.h"
+#include "ServiceBroker.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
+#include "settings/lib/Setting.h"
 #include "WaylandGraphicsDeviceFeedback.h"
+#include "WinEventsWayland.h"
 #include "utils/log.h"
 #include "windowing/WindowSystemFactory.h"
 
@@ -151,6 +156,7 @@ std::unique_ptr<CWinSystemBase> CWinSystemWaylandVulkan::CreateWinSystem()
 
 CWinSystemWaylandVulkan::~CWinSystemWaylandVulkan() noexcept
 {
+  UnregisterOutputEnvironmentSettingsCallback();
   if (m_runtimeController && m_runtimeController->CurrentState() !=
                                  VulkanRuntimeGenerationState::State::NO_RUNTIME)
   {
@@ -163,7 +169,85 @@ bool CWinSystemWaylandVulkan::InitWindowSystem()
 {
   if (m_runtimeController)
     m_runtimeController->ResetShutdownForNewWindowSystem();
-  return CWinSystemWayland::InitWindowSystem();
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  if (!m_outputEnvironmentSettingsCallbackRegistered)
+  {
+    settings->RegisterCallback(
+        this, {CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE,
+               CSettings::SETTING_VIDEOSCREEN_10BITSURFACES,
+               CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE,
+               CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE,
+               CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY});
+    m_outputEnvironmentSettingsCallbackRegistered = true;
+  }
+  if (CWinSystemWayland::InitWindowSystem())
+    return true;
+  UnregisterOutputEnvironmentSettingsCallback();
+  return false;
+}
+
+void CWinSystemWaylandVulkan::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
+{
+  if (!setting)
+    return;
+  const auto& id = setting->GetId();
+  if (id == CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE ||
+      id == CSettings::SETTING_VIDEOSCREEN_10BITSURFACES ||
+      id == CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE ||
+      id == CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE ||
+      id == CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY)
+    m_outputEnvironmentRefreshRequested.store(true, std::memory_order_release);
+}
+
+void CWinSystemWaylandVulkan::OnOutputEnvironmentMayHaveChanged()
+{
+  m_outputEnvironmentRefreshRequested.store(true, std::memory_order_release);
+}
+
+void CWinSystemWaylandVulkan::UnregisterOutputEnvironmentSettingsCallback() noexcept
+{
+  if (!m_outputEnvironmentSettingsCallbackRegistered)
+    return;
+  if (auto settingsComponent = CServiceBroker::GetSettingsComponent())
+  {
+    if (auto settings = settingsComponent->GetSettings())
+      settings->UnregisterCallback(this);
+  }
+  m_outputEnvironmentSettingsCallbackRegistered = false;
+}
+
+void CWinSystemWaylandVulkan::RefreshOutputEnvironmentOnOwnerThread() noexcept
+{
+  const bool refreshRequested =
+      m_outputEnvironmentRefreshRequested.exchange(false, std::memory_order_acq_rel);
+  if (refreshRequested && !RefreshVideoColorPolicyEnvironment())
+  {
+    m_outputEnvironmentRefreshRequested.store(true, std::memory_order_release);
+    return;
+  }
+
+  if (!m_runtimeController)
+    return;
+  const auto published = GetVideoColorPolicyAuthority().GetPublished();
+  if (!published || !published->hasOutputEnvironment ||
+      !published->outputEnvironment.Identity().IsValid())
+    return;
+
+  const auto identity = published->outputEnvironment.Identity();
+  if (!m_runtimeRecipeUpdatePending &&
+      m_runtimeRecipe.outputEnvironment.Identity() == identity)
+    return;
+
+  auto desiredRecipe = m_runtimeRecipe;
+  desiredRecipe.outputEnvironment = published->outputEnvironment;
+  if (m_runtimeController->SetRecipe(desiredRecipe))
+    m_runtimeRecipeUpdatePending = false;
+  else
+    m_runtimeRecipeUpdatePending = true;
+  // Keep the owner-side desired value even when SetRecipe is temporarily rejected by an
+  // activation transaction. The controller's activation-time snapshot check will reject an
+  // obsolete candidate; the next owner-thread progression retries this latest recipe.
+  m_runtimeRecipe = std::move(desiredRecipe);
 }
 
 bool CWinSystemWaylandVulkan::CheckRuntimeOwnerThread() noexcept
@@ -185,6 +269,7 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
 {
   if (!CheckRuntimeOwnerThread())
     return false;
+  RefreshOutputEnvironmentOnOwnerThread();
   if (!m_runtimeController)
   {
     const auto snapshot = GetVulkanNativeSurfaceSnapshot();
@@ -412,6 +497,7 @@ void CWinSystemWaylandVulkan::ProgressRuntimeStateBeforeRender() noexcept
     m_loggedRuntimeStateProgression = true;
   }
   ProcessRuntimeWaylandState();
+  RefreshOutputEnvironmentOnOwnerThread();
 }
 
 std::optional<VulkanRuntimeBundle::OutputRealizationInput>
@@ -421,6 +507,7 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
   const auto preparation = runtime.CompositionGraph()
                                ? runtime.CompositionGraph()->ObserveTargetPreparation()
                                : std::nullopt;
+  const auto& outputPolicy = runtime.OutputPolicy();
   const auto snapshots = GetVideoColorPolicyAuthority().GetPublished();
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
   const auto drawableGeneration = snapshot.geometry.drawableGeneration
@@ -452,6 +539,50 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
             activeGeneration, retiringGeneration);
   if (!preparation)
     return fail("composition_target_preparation_unavailable");
+  if (!outputPolicy || !outputPolicy->IsValid())
+    return fail("candidate_output_policy_unavailable");
+  if (!snapshot.IsValid())
+    return fail("wayland_native_surface_snapshot_invalid");
+
+  const auto intent = outputPolicy->MakeRealizationIntent();
+  if (!intent)
+    return fail("candidate_output_policy_has_no_realization_intent");
+  VulkanRuntimeBundle::OutputRealizationInput output;
+  output.intent = *intent;
+
+  // PQ internal preparation is derived only from the candidate policy and its
+  // HDR composition target. Do not require or publish Wayland presentation facts.
+  if (outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ)
+  {
+    if (drawableGeneration != 0)
+    {
+      output.candidateImageDescription = PrepareCandidatePqImageDescription(
+          runtime.OwnerInstanceIdentity(), runtime.Generation(),
+          {outputPolicy->authorityIdentity, outputPolicy->generation}, snapshot.surfaceIdentity,
+          KODI::WINDOWING::PresentationDrawableGeneration{drawableGeneration});
+    }
+    CLog::Log(LOGINFO,
+              "VULKAN_OUTPUT_RESOLVE stage=PQ_INTERNAL status=SELECTED transfer=PQ "
+              "primaries=BT2020 representation=VK_FORMAT_A2B10G10R10_UNORM_PACK32 "
+              "presentation_format_status=NOT_YET_PREPARED attachment=UNREACHED "
+              "authority={} policyGeneration={}",
+              outputPolicy->authorityIdentity, outputPolicy->generation);
+    output.presentationGeneration = runtime.RealizationKey()
+                                       ? runtime.RealizationKey()->presentation.value
+                                       : 0;
+    return output;
+  }
+
+  if (!presentation.preparing && !presentation.active)
+    return fail("presentation_target_missing");
+
+  const auto presentationGeneration = presentation.preparing
+                                          ? presentation.preparing->generation.value
+                                          : presentation.active->generation.value;
+  output.presentationGeneration = presentationGeneration;
+  output.presentationTargetIdentity = presentation.preparing ? presentation.preparing->identity
+                                                              : presentation.active->identity;
+
   if (!snapshots)
     return fail("video_color_policy_snapshot_unavailable");
   if (!snapshots->HasValidGenerations())
@@ -460,10 +591,6 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
     return fail("output_environment_unavailable");
   if (!snapshots->outputEnvironment.HasAuthoritativeGuiFacts())
     return fail("authoritative_gui_facts_unavailable");
-  if (!presentation.preparing && !presentation.active)
-    return fail("presentation_target_missing");
-  if (!snapshot.IsValid())
-    return fail("wayland_native_surface_snapshot_invalid");
 
   const auto& environment = snapshots->outputEnvironment;
   if (!environment.range)
@@ -529,14 +656,12 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
   const auto transform = ResolveVulkanOutputTransformContract(transformInput, contracts);
   if (!transform.IsValid())
     return fail("vulkan_output_transform_invalid", static_cast<int>(transform.status));
-  const auto presentationGeneration = presentation.preparing
-                                          ? presentation.preparing->generation.value
-                                          : presentation.active->generation.value;
-  VulkanRuntimeBundle::OutputRealizationInput output;
   output.contract = *transform.contract;
-  output.presentationGeneration = presentationGeneration;
-  output.presentationTargetIdentity = presentation.preparing ? presentation.preparing->identity
-                                                              : presentation.active->identity;
+  const auto qualifiedIntent =
+      outputPolicy->MakeRealizationIntent(contracts.contracts.gui.sdrReferenceWhiteNits);
+  if (!qualifiedIntent)
+    return fail("sdr_output_intent_invalid");
+  output.intent = *qualifiedIntent;
   output.outputPipelineApi = m_runtimeRecipe.outputPipelineApi;
   output.outputImageApi = m_runtimeRecipe.outputImageApi;
   output.outputOffscreenApi = m_runtimeRecipe.outputOffscreenApi;
@@ -549,12 +674,42 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
   return output;
 }
 
+VulkanRuntimePresentationEligibility CWinSystemWaylandVulkan::PresentationEligibility(
+    const VulkanRuntimeBundle& candidate) const noexcept
+{
+  const auto policy = candidate.OutputPolicy();
+  if (!policy || policy->encoding != KODI::VIDEO::OutputSurfaceEncoding::PQ)
+    return candidate.PresentationEligibility();
+
+  const auto& description = candidate.CandidateImageDescription();
+  if (description)
+  {
+    const auto surface = GetVulkanNativeSurfaceSnapshot();
+    const auto authority = GetCandidateImageDescriptionAuthoritySnapshot();
+    const auto drawable = surface && surface->geometry.drawableGeneration
+                              ? *surface->geometry.drawableGeneration
+                              : KODI::WINDOWING::PresentationDrawableGeneration{};
+    if (!surface || !description->IsCurrent(
+                        candidate.OwnerInstanceIdentity(), candidate.Generation(),
+                        {policy->authorityIdentity, policy->generation},
+                        surface->surfaceIdentity, drawable, authority))
+    {
+      static_cast<void>(description->MarkStale());
+    }
+  }
+
+  // The prepared description is candidate-owned only. It does not qualify the still-unavailable
+  // packed-10 swapchain/presentation executor and can never make this candidate eligible.
+  return candidate.PresentationEligibility();
+}
+
 bool CWinSystemWaylandVulkan::DestroyWindowSystem()
 {
   if (!CheckRuntimeOwnerThread())
     return false;
   if (m_runtimeController && !DestroyRenderSystem())
     return false;
+  UnregisterOutputEnvironmentSettingsCallback();
   return CWinSystemWayland::DestroyWindowSystem();
 }
 
@@ -634,6 +789,47 @@ VulkanNativeRuntimeBuilderResult CWinSystemWaylandVulkan::BuildCandidate(
         return BuildOutputRealizationInput(candidate, waylandSnapshot);
       }, {}, predecessor);
   return result;
+}
+
+bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
+    const VulkanRuntimeBundle& active,
+    const VulkanNativeRuntimeRecipe& desired,
+    const VulkanNativeRuntimeSnapshot& snapshot) noexcept
+{
+  if (!CheckRuntimeOwnerThread() || !active.IsActive() || !active.CanAcceptNewWork() ||
+      !active.Foundation() || !active.FoundationDomain() ||
+      active.Foundation()->Device().Get() == VK_NULL_HANDLE || !active.PresentationGraph() ||
+      !active.WaylandTarget() || !active.WaylandTarget()->Target().IsReady() ||
+      !active.WaylandTarget()->SurfaceDomain() || !active.RealizationKey())
+    return false;
+
+  const auto* surface = active.WaylandTarget()->SurfaceOwner();
+  if (!surface || !surface->IsValid() || surface->Display() != snapshot.display ||
+      surface->WaylandSurface() != snapshot.surface ||
+      surface->SurfaceIdentity() != snapshot.surfaceIdentity ||
+      desired.foundation.display != snapshot.display || desired.surface != snapshot.surface ||
+      desired.surfaceIdentity != snapshot.surfaceIdentity ||
+      desired.outputTransitionCorrelation || active.OutputTransitionProvenance() ||
+      desired.videoRequest || active.VideoGraph())
+    return false;
+
+  const auto physicalDevice = active.Foundation()->Device().ExecutionContext().physicalDevice;
+  if (!physicalDevice.IsValid() ||
+      (desired.foundation.expectedIdentity &&
+       *desired.foundation.expectedIdentity != physicalDevice) ||
+      (snapshot.physicalDeviceIdentity && *snapshot.physicalDeviceIdentity != physicalDevice))
+    return false;
+
+  // The active runtime must still be the current surface/drawable/presentation realization.
+  // This is freshness needed to keep S1 render-admissible, not a successor-selection key.
+  const auto activeSnapshotKey = MakeVulkanRuntimeRealizationKey(snapshot, physicalDevice);
+  if (!activeSnapshotKey || *activeSnapshotKey != *active.RealizationKey())
+    return false;
+
+  // CreateFromRecipe shares these exact strong lifetime authorities when the device and
+  // surface identities above match. Candidate graphs and image pools are then separately
+  // allocated; their preparation path does not submit command-pool work or create a swapchain.
+  return true;
 }
 
 KODI::RENDERING::VULKAN::CandidatePublicationReadiness
@@ -1165,6 +1361,17 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
             "VULKAN-VIDEO-PREPARE phase=CONTEXT_RESULT status=RETURNED "
             "reason=VOID_CONTEXT_ASSIGNMENT");
   return true;
+}
+
+bool CWinSystemWaylandVulkan::RequestSystemNeutralOutputPolicy(
+    KODI::VIDEO::OutputSurfaceEncoding encoding,
+    KODI::VIDEO::OutputColorPrimaries outputPrimaries) noexcept
+{
+  // Policy selection is frozen into the first runtime recipe. It cannot mutate an active
+  // runtime or bypass the existing output activation coordinator.
+  if (!CheckRuntimeOwnerThread() || m_runtimeController)
+    return false;
+  return m_outputPolicyAuthority.RequestSystemNeutral(encoding, outputPrimaries).Succeeded();
 }
 
 bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager)

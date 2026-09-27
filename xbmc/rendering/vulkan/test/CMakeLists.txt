@@ -1,4 +1,5 @@
 set(SOURCES TestVulkanLifetime.cpp
+            TestVulkanNativeOutputPolicy.cpp
             TestVulkanPresentationState.cpp)
 
 if(CORE_SYSTEM_NAME STREQUAL linux)

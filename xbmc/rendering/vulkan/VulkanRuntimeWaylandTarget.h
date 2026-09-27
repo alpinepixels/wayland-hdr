@@ -21,6 +21,8 @@ enum class VulkanRuntimeWaylandTargetStatus
   OUTPUT_REALIZATION_FAILED,
   SWAPCHAIN_FAILED,
   TARGET_FAILED,
+  STALE_PRESENTATION_FORMAT,
+  TERMINAL_TEARDOWN_STARTED,
 };
 
 [[nodiscard]] const char* VulkanRuntimeWaylandTargetStatusToString(
@@ -63,6 +65,20 @@ public:
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus PrepareOutput(
       const VulkanOutputTransformContract& contract,
       uint64_t presentationGeneration);
+  [[nodiscard]] VulkanRuntimeWaylandTargetStatus PreparePqPresentation(
+      KODI::VIDEO::OutputColorRange range,
+      uint8_t channelDepth,
+      uint64_t presentationGeneration);
+  [[nodiscard]] bool RevalidatePreparedPqPresentation() noexcept;
+  [[nodiscard]] VulkanWaylandOutputRealizationStatus LastPqPresentationFormatStatus() const noexcept
+  {
+    return m_lastPqPresentationFormatStatus;
+  }
+  [[nodiscard]] const std::optional<VulkanWaylandPresentationRepresentation>&
+  PreparedPqPresentationRepresentation() const noexcept
+  {
+    return m_pqPresentationRepresentation;
+  }
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus CommitPresentation(
       uint64_t swapchainGeneration,
       VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
@@ -87,6 +103,11 @@ public:
   [[nodiscard]] const VulkanWaylandSurfaceSnapshot& SurfaceFacts() const noexcept
   {
     return m_surfaceFacts;
+  }
+  [[nodiscard]] const std::optional<VulkanWaylandPresentationFormatContract>&
+  PresentationFormatContract() const noexcept
+  {
+    return m_presentationFormatContract;
   }
   [[nodiscard]] VulkanWaylandSurfaceOwner* SurfaceOwner() noexcept
   {
@@ -120,6 +141,11 @@ private:
   KODI::WINDOWING::PresentationGeometry m_geometry;
   VulkanWaylandSurfaceSnapshot m_surfaceFacts;
   VulkanWaylandOutputRealization m_realization;
+  std::optional<VulkanWaylandPresentationFormatContract> m_presentationFormatContract;
+  std::optional<VulkanWaylandPresentationRepresentation> m_pqPresentationRepresentation;
+  bool m_pqPresentationPrepared{};
+  VulkanWaylandOutputRealizationStatus m_lastPqPresentationFormatStatus{
+      VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT};
   uint64_t m_nextSwapchainGeneration{1};
   uint64_t m_presentationGeneration{};
   VulkanWaylandSurfaceNativeApi m_surfaceApi{};

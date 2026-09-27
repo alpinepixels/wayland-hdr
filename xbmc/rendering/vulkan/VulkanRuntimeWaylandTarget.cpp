@@ -17,6 +17,10 @@ const char* VulkanRuntimeWaylandTargetStatusToString(
       return "output_realization_failed";
     case VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED: return "swapchain_failed";
     case VulkanRuntimeWaylandTargetStatus::TARGET_FAILED: return "target_failed";
+    case VulkanRuntimeWaylandTargetStatus::STALE_PRESENTATION_FORMAT:
+      return "stale_presentation_format";
+    case VulkanRuntimeWaylandTargetStatus::TERMINAL_TEARDOWN_STARTED:
+      return "terminal_teardown_started";
   }
   return "unknown";
 }
@@ -133,14 +137,100 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::PrepareOutput(
     const VulkanOutputTransformContract& contract, uint64_t presentationGeneration)
 {
   if (!m_foundation || !m_surface || !m_surface->IsValid() || m_target.IsReady() ||
-      presentationGeneration == 0)
+      presentationGeneration == 0 || m_pqPresentationPrepared)
     return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
   const auto realization = ResolveVulkanWaylandOutputRealization(contract, m_surfaceFacts);
   if (!realization.IsValid())
     return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
   m_realization = *realization.realization;
+  m_presentationFormatContract = MakeVulkanWaylandPresentationFormatContract(m_realization);
+  if (!m_presentationFormatContract->IsValidFor(m_realization.format,
+                                                m_realization.colorSpace))
+    return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
+  m_pqPresentationPrepared = false;
+  m_pqPresentationRepresentation.reset();
   m_presentationGeneration = presentationGeneration;
   return VulkanRuntimeWaylandTargetStatus::SUCCESS;
+}
+
+VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::PreparePqPresentation(
+    KODI::VIDEO::OutputColorRange range,
+    uint8_t channelDepth,
+    uint64_t presentationGeneration)
+{
+  if (!m_foundation || !m_surface || !m_surface->IsValid() || m_target.IsReady() ||
+      presentationGeneration == 0 || m_pqPresentationPrepared)
+    return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
+  const auto realization = ResolveVulkanWaylandPqOutputRealization(
+      range, channelDepth, m_foundation->Device().ExecutionContext(), m_surfaceFacts);
+  m_lastPqPresentationFormatStatus = realization.status;
+  if (!realization.IsValid())
+    return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
+  const auto presentationContract =
+      MakeVulkanWaylandPresentationFormatContract(*realization.realization);
+  if (!presentationContract.IsValidFor(realization.realization->format,
+                                       realization.realization->colorSpace))
+    return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
+  const VkExtent2D drawableExtent{
+      static_cast<uint32_t>(m_geometry.drawableExtent.Width()),
+      static_cast<uint32_t>(m_geometry.drawableExtent.Height())};
+  if (drawableExtent.width == 0 || drawableExtent.height == 0 ||
+      (IsFixedVulkanSurfaceExtent(m_surfaceFacts.capabilities) &&
+       (m_surfaceFacts.capabilities.currentExtent.width != drawableExtent.width ||
+        m_surfaceFacts.capabilities.currentExtent.height != drawableExtent.height)))
+    return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
+
+  const auto& selectedRealization = *realization.realization;
+  VulkanWaylandPresentationRepresentation representation;
+  representation.signal = presentationContract;
+  representation.format = selectedRealization.format;
+  representation.colorSpace = selectedRealization.colorSpace;
+  representation.extent = drawableExtent;
+  representation.imageUsage = presentationContract.requiredImageUsage;
+  representation.imageCount =
+      ResolveVulkanWaylandSwapchainImageCount(m_surfaceFacts.capabilities);
+  representation.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+  if (!representation.IsValid())
+    return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
+  m_realization = selectedRealization;
+  m_presentationFormatContract = presentationContract;
+  m_pqPresentationRepresentation = representation;
+  m_pqPresentationPrepared = true;
+  m_lastPqPresentationFormatStatus = VulkanWaylandOutputRealizationStatus::VALID;
+  m_presentationGeneration = presentationGeneration;
+  return VulkanRuntimeWaylandTargetStatus::SUCCESS;
+}
+
+bool VulkanRuntimeWaylandTarget::RevalidatePreparedPqPresentation() noexcept
+{
+  if (!m_pqPresentationPrepared || !m_foundation || !m_surface || !m_surface->IsValid() ||
+      !m_presentationFormatContract || !m_pqPresentationRepresentation ||
+      !m_presentationFormatContract->IsValidFor(m_realization.format, m_realization.colorSpace) ||
+      !m_pqPresentationRepresentation->IsValid() ||
+      m_pqPresentationRepresentation->signal != *m_presentationFormatContract ||
+      m_pqPresentationRepresentation->format != m_realization.format ||
+      m_pqPresentationRepresentation->colorSpace != m_realization.colorSpace ||
+      m_pqPresentationRepresentation->extent.width !=
+          static_cast<uint32_t>(m_geometry.drawableExtent.Width()) ||
+      m_pqPresentationRepresentation->extent.height !=
+          static_cast<uint32_t>(m_geometry.drawableExtent.Height()))
+    return false;
+  VulkanWaylandSurfaceSnapshot current;
+  if (!QuerySurfaceFacts(m_foundation->Device().PhysicalDevice(), m_surface->Surface(),
+                         m_surfaceFacts.generation, current, m_surfaceFactsApi))
+  {
+    m_lastPqPresentationFormatStatus = VulkanWaylandOutputRealizationStatus::SURFACE_FACTS_INVALID;
+    return false;
+  }
+  if (ValidateVulkanWaylandPqRepresentationCurrentness(*m_pqPresentationRepresentation,
+                                                        current) !=
+      VulkanWaylandPqRepresentationCurrentness::CURRENT)
+  {
+    m_lastPqPresentationFormatStatus = VulkanWaylandOutputRealizationStatus::STALE_SURFACE;
+    return false;
+  }
+  m_surfaceFacts = std::move(current);
+  return true;
 }
 
 VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentation(
@@ -149,6 +239,8 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentation(
   if (!m_foundation || !m_surface || !m_surface->IsValid() || m_target.IsReady() ||
       m_presentationGeneration == 0 || swapchainGeneration == 0)
     return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
+  if (m_pqPresentationPrepared && !RevalidatePreparedPqPresentation())
+    return VulkanRuntimeWaylandTargetStatus::STALE_PRESENTATION_FORMAT;
   VulkanWaylandSwapchain swapchain;
   VulkanWaylandSwapchainRequest request{
       m_foundation->Device().Get(), m_surface->Surface(), oldSwapchain,
@@ -158,7 +250,10 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentation(
       VkExtent2D{static_cast<uint32_t>(m_geometry.drawableExtent.Width()),
                  static_cast<uint32_t>(m_geometry.drawableExtent.Height())},
       m_surfaceFacts.capabilities, m_foundation->Device().GraphicsFamily(),
-      m_foundation->Device().PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
+      m_foundation->Device().PresentFamily(), VK_PRESENT_MODE_FIFO_KHR,
+      m_presentationFormatContract.value_or(
+          MakeVulkanWaylandPresentationFormatContract(m_realization)),
+      m_pqPresentationRepresentation};
   if (swapchain.Create(request, m_swapchainApi) != VulkanWaylandSwapchainStatus::SUCCESS)
     return VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED;
   VulkanWaylandFrameLifecycle lifecycle(swapchain);

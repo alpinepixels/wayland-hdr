@@ -6,6 +6,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererWork.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
+#include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 
@@ -15,8 +16,52 @@
 
 using namespace KODI::RENDERING::VULKAN;
 
+namespace KODI::RENDERING::VULKAN::TEST
+{
+class VulkanRuntimeBundleTestAccess final
+{
+public:
+  static void ProgressDrain(VulkanRuntimeBundle& bundle) noexcept
+  {
+    static_cast<void>(
+        bundle.ProgressNativeFrame(VulkanRuntimeBundle::NativeFrameProgressMode::DRAIN));
+  }
+
+  static bool SimulateActiveWithInjectedPqTarget(VulkanRuntimeBundle& bundle) noexcept
+  {
+    if (!bundle.m_nativeReady || bundle.m_state != VulkanRuntimeState::PREPARING ||
+        !bundle.m_outputPrepared || !bundle.m_pqOutputContract || !bundle.m_native.pqOutput ||
+        !bundle.m_native.pqPresentation || !bundle.m_native.wayland ||
+        !bundle.m_native.wayland->Target().IsReady() || bundle.m_native.output ||
+        bundle.m_native.presentation ||
+        bundle.m_native.pqOutput->CandidateIdentity() != bundle.m_ownerInstanceIdentity ||
+        bundle.m_native.pqOutput->RuntimeGeneration() != bundle.m_generation)
+      return false;
+
+    // This test-only transition models publication of a fully prepared candidate. Production
+    // activation remains owned by the generation controller and is deliberately not bypassed.
+    bundle.m_state = VulkanRuntimeState::ACTIVE;
+    return true;
+  }
+};
+} // namespace KODI::RENDERING::VULKAN::TEST
+
 namespace
 {
+VKAPI_ATTR VkResult VKAPI_CALL PackedTenBitPqSurfaceFormats(
+    VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
+{
+  if (!formats)
+  {
+    *count = 1;
+    return VK_SUCCESS;
+  }
+  formats[0] = {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                VK_COLOR_SPACE_PASS_THROUGH_EXT};
+  *count = 1;
+  return VK_SUCCESS;
+}
+
 struct VideoGraphAttachState
 {
   pl_log_t log{};
@@ -224,9 +269,56 @@ VulkanRuntimeFrameInput GuiOnlyFrameInput(const VulkanRuntimeBundle& bundle)
   auto input = GuiOnlyFrameInput();
   input.outputTransform = TEST::OutputContract(bundle.CompositionGraph()->ExecutionContext());
   input.outputTransformGeneration =
-      input.outputTransform.generations.renderTargetAdapterGeneration;
+      input.outputTransform.videoProvenance->renderTargetAdapterGeneration;
   input.realizationGeneration = bundle.SwapchainGeneration();
   return input;
+}
+
+VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
+    TEST::NativeGraphState& state,
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system)
+{
+  using KODI::VIDEO::OutputColorPrimaries;
+  using KODI::WINDOWING::WAYLAND::WaylandNativeSurfaceSnapshot;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  if (!system.RequestSystemNeutralOutputPolicy(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                                OutputColorPrimaries::BT2020))
+    return {};
+  auto recipe = TEST::GuiOnlyRecipe();
+  recipe.outputPolicy = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+  const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
+
+  TEST::g_nativeGraphState = &state;
+  TEST::g_state = &state.draw;
+  auto apis = TEST::NativeApis();
+  apis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
+  auto resolver = [&system, &apis](VulkanRuntimeBundle& candidate,
+                                   const VulkanNativeRuntimeSnapshot& fresh)
+      -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
+    const WaylandNativeSurfaceSnapshot native{fresh.display, fresh.surface,
+                                              fresh.surfaceIdentity, fresh.geometry,
+                                              std::nullopt, 0};
+    auto output = WaylandVulkanOutputRealizationTestAccess::BuildOutputRealizationInput(
+        system, candidate, native);
+    if (!output)
+      return std::nullopt;
+    output->outputPipelineApi = TEST::PipelineApi();
+    output->outputImageApi = TEST::ImageApi();
+    output->outputOffscreenApi = TEST::OffscreenApi();
+    output->pqOutputApi = TEST::PqOutputApi();
+    output->descriptorApi = TEST::DescriptorApi();
+    output->presentationApi = apis.presentation;
+    return output;
+  };
+  return VulkanNativeRuntimeBuilder::CreateFromRecipe(recipe, snapshot, resolver, apis);
+}
+
+bool ProgressPqUntilPublished(VulkanRuntimeBundle& bundle)
+{
+  for (unsigned int i = 0; i < 16 && !bundle.PqOutputGraph()->Publication().HasCurrent(); ++i)
+    bundle.ProgressNativeFrameWork();
+  return bundle.PqOutputGraph()->Publication().HasCurrent();
 }
 
 bool CompleteGuiAndStartComposition(VulkanRuntimeBundle& bundle,
@@ -263,6 +355,117 @@ VulkanSdrWaylandPresentationReceipt PresentCurrentOutput(VulkanRuntimeBundle& bu
   request.semaphoreIndex = 0;
   return bundle.PresentationGraph()->Coordinator().Present(request);
 }
+
+struct CandidateDescriptionFacts
+{
+  uint32_t setImageDescriptionCalls{};
+  uint32_t surfaceCommitCalls{};
+  uint32_t restoreCalls{};
+  uint32_t destroyCalls{};
+};
+
+class CCandidateDescriptionExecutor final
+  : public KODI::WINDOWING::WAYLAND::IWaylandImageDescriptionOwnerExecutor
+{
+public:
+  using Task = KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTask;
+
+  KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult Enqueue(
+      Task task) override
+  {
+    if (!task.execute || !task.reconcile)
+      return KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK;
+    m_tasks.emplace_back(std::move(task));
+    return KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED;
+  }
+
+  void Drain()
+  {
+    while (!m_tasks.empty())
+    {
+      auto task = std::move(m_tasks.front());
+      m_tasks.erase(m_tasks.begin());
+      m_executing = true;
+      try
+      {
+        task.execute();
+      }
+      catch (...)
+      {
+        task.reconcile();
+      }
+      m_executing = false;
+    }
+  }
+
+  [[nodiscard]] bool IsExecuting() const noexcept { return m_executing; }
+  void SetExecuting(bool executing) noexcept { m_executing = executing; }
+
+private:
+  std::vector<Task> m_tasks;
+  bool m_executing{};
+};
+
+class CCandidateDescriptionResource final
+  : public KODI::WINDOWING::WAYLAND::IWaylandImageDescriptionPreparationResource
+{
+public:
+  CCandidateDescriptionResource(std::shared_ptr<CandidateDescriptionFacts> facts,
+                                CCandidateDescriptionExecutor& executor)
+    : m_facts(std::move(facts)), m_executor(executor)
+  {
+  }
+
+  void ArmCallbacks() override {}
+  bool AttachOnOwnerThread() override
+  {
+    ++m_facts->setImageDescriptionCalls;
+    ++m_facts->surfaceCommitCalls;
+    return m_executor.IsExecuting();
+  }
+  bool RestoreOnOwnerThread() override
+  {
+    ++m_facts->setImageDescriptionCalls;
+    ++m_facts->surfaceCommitCalls;
+    ++m_facts->restoreCalls;
+    return m_executor.IsExecuting();
+  }
+  void DestroyOnOwnerThread() override
+  {
+    EXPECT_TRUE(m_executor.IsExecuting());
+    ++m_facts->destroyCalls;
+  }
+  bool ReleaseAfterTerminalFailure() override { return false; }
+
+private:
+  std::shared_ptr<CandidateDescriptionFacts> m_facts;
+  CCandidateDescriptionExecutor& m_executor;
+};
+
+class CCandidateDescriptionBackend final
+  : public KODI::WINDOWING::WAYLAND::IWaylandImageDescriptionPreparationBackend
+{
+public:
+  using Callback = KODI::WINDOWING::WAYLAND::CWaylandImageDescriptionPreparationCallback;
+  using Snapshot = KODI::WINDOWING::WAYLAND::WaylandImageDescriptionPreparationSnapshot;
+
+  explicit CCandidateDescriptionBackend(CCandidateDescriptionExecutor& executor)
+    : m_executor(executor)
+  {
+  }
+
+  std::shared_ptr<KODI::WINDOWING::WAYLAND::IWaylandImageDescriptionPreparationResource> Create(
+      const Snapshot&, const Callback& callback) override
+  {
+    callbacks.emplace_back(callback);
+    facts.emplace_back(std::make_shared<CandidateDescriptionFacts>());
+    return std::make_shared<CCandidateDescriptionResource>(facts.back(), m_executor);
+  }
+
+  CCandidateDescriptionExecutor& m_executor;
+  std::vector<Callback> callbacks;
+  std::vector<std::shared_ptr<CandidateDescriptionFacts>> facts;
+};
 } // namespace
 
 TEST(VulkanNativeRuntimeBuilderTest, RejectsMissingAdmissionDisplayBeforeFoundation)
@@ -803,6 +1006,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
     ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
     state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
     ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+    ASSERT_TRUE(bundle.GuiGraph()->Frame().HasUnconsumedCompletedLease());
 
     auto input = GuiOnlyFrameInput(bundle);
     input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
@@ -811,6 +1015,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
         source, {0, 0, 64, 36}, 7, bundle.Generation()};
     ASSERT_EQ(coordinator.Advance(input),
               VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    EXPECT_FALSE(bundle.GuiGraph()->Frame().HasUnconsumedCompletedLease());
     EXPECT_EQ(coordinator.LastAcceptedCompositionMode(),
               VulkanCompositionMode::VIDEO_GUI);
     EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), expectedDrawCount);
@@ -842,6 +1047,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
     EXPECT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::COMPLETE);
     EXPECT_TRUE(bundle.OutputGraph()->Publication().Retire());
     EXPECT_EQ(bundle.OutputGraph()->Targets().State(0), VulkanOutputTargetState::FREE);
+    EXPECT_FALSE(coordinator.HasUnconsumedAcceptedVideoInput(input));
   };
 
   VulkanOutputTargetHandle firstOutputHandle;
@@ -852,6 +1058,12 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(firstOutputHandle.IsValid());
 
   ASSERT_TRUE(PublishVideoTarget(*videoGraph, *bundle.Foundation(), sourceNext, 2, 1));
+  auto nextInput = GuiOnlyFrameInput(bundle);
+  nextInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  nextInput.videoExpected = true;
+  nextInput.videoFrame = VulkanRuntimeFrameInput::VideoFrame{
+      sourceNext, {0, 0, 64, 36}, 7, bundle.Generation()};
+  EXPECT_TRUE(coordinator.HasUnconsumedAcceptedVideoInput(nextInput));
   VulkanOutputTargetHandle secondOutputHandle;
   VulkanCompositionTargetIdentity secondCompositionIdentity;
   uint64_t secondCompositionCompletionValue{};
@@ -1020,6 +1232,447 @@ TEST(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
+     GuiOnlyPqPolicyReachesProductionRealizationIntentWithoutPhysicalFallback)
+{
+  using KODI::VIDEO::OutputColorPrimaries;
+  using KODI::VIDEO::OutputColorTransfer;
+  using KODI::VIDEO::OutputSurfaceEncoding;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::WaylandNativeSurfaceSnapshot;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  TEST::NativeGraphState state;
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(system.RequestSystemNeutralOutputPolicy(OutputSurfaceEncoding::PQ,
+                                                       OutputColorPrimaries::BT2020));
+
+  auto recipe = TEST::GuiOnlyRecipe();
+  recipe.outputPolicy = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+  ASSERT_EQ(recipe.outputPolicy.encoding, OutputSurfaceEncoding::PQ);
+  EXPECT_FALSE(recipe.videoRequest.has_value());
+
+  EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().preparing);
+  EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().active);
+
+  std::optional<VulkanRuntimeBundle::OutputRealizationInput> resolvedOutput;
+  auto resolver = [&system, &resolvedOutput](
+                      VulkanRuntimeBundle& candidate,
+                      const VulkanNativeRuntimeSnapshot& fresh)
+                      -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
+    const WaylandNativeSurfaceSnapshot native{fresh.display, fresh.surface,
+                                              fresh.surfaceIdentity, fresh.geometry,
+                                              std::nullopt, 0};
+    resolvedOutput = WaylandVulkanOutputRealizationTestAccess::BuildOutputRealizationInput(
+        system, candidate, native);
+    return resolvedOutput;
+  };
+
+  TEST::g_nativeGraphState = &state;
+  TEST::g_state = &state.draw;
+  auto nativeApis = TEST::NativeApis();
+  nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
+  const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
+  const auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
+      recipe, snapshot, resolver, nativeApis);
+
+  ASSERT_TRUE(resolvedOutput);
+  EXPECT_EQ(resolvedOutput->intent.transfer, OutputColorTransfer::PQ);
+  EXPECT_EQ(resolvedOutput->intent.outputPrimaries, OutputColorPrimaries::BT2020);
+  EXPECT_FALSE(resolvedOutput->intent.referenceWhiteNits);
+  EXPECT_EQ(resolvedOutput->intent.policy.authorityIdentity,
+            recipe.outputPolicy.authorityIdentity);
+  EXPECT_EQ(resolvedOutput->intent.policy.generation, recipe.outputPolicy.generation);
+  EXPECT_FALSE(resolvedOutput->contract);
+  EXPECT_NE(resolvedOutput->presentationGeneration, 0U);
+
+  ASSERT_EQ(result.status, VulkanNativeRuntimeBuilderStatus::SUCCESS);
+  ASSERT_NE(result.bundle, nullptr);
+  ASSERT_TRUE(result.bundle->PqOutputContract().has_value());
+  ASSERT_TRUE(result.bundle->OutputTransform().IsValid());
+  EXPECT_FALSE(result.bundle->OutputTransform().videoProvenance);
+  EXPECT_EQ(result.bundle->OutputTransform().inputMode,
+            VulkanCompositionWorkingMode::HDR_LINEAR_BT2020);
+  EXPECT_EQ(result.bundle->OutputTransform().surfaceEncoding, OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(result.bundle->OutputTransform().encoding, KODI::VIDEO::OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.bundle->OutputTransform().inputTarget,
+            result.bundle->PqOutputContract()->input.target);
+  EXPECT_EQ(result.bundle->OutputTransform().inputExecutionContext,
+            result.bundle->PqOutputContract()->input.executionContext);
+  EXPECT_EQ(result.bundle->OutputTransform().inputExtent.width,
+            result.bundle->PqOutputContract()->input.extent.width);
+  EXPECT_EQ(result.bundle->OutputTransform().inputExtent.height,
+            result.bundle->PqOutputContract()->input.extent.height);
+  EXPECT_EQ(result.bundle->OutputTransform().inputFormat,
+            result.bundle->PqOutputContract()->input.format);
+  EXPECT_EQ(result.bundle->OutputTransform().inputLayout,
+            result.bundle->PqOutputContract()->input.producedLayout);
+  EXPECT_EQ(result.bundle->OutputTransform().range, KODI::VIDEO::OutputColorRange::FULL);
+  EXPECT_EQ(result.bundle->OutputTransform().channelDepth, 10U);
+  ASSERT_TRUE(result.bundle->OutputEnvironment());
+  EXPECT_EQ(result.bundle->OutputTransform().sdrReferenceWhiteNits,
+            *result.bundle->OutputEnvironment()->guiReferenceWhiteNits);
+  ASSERT_TRUE(result.bundle->RealizationKey());
+  EXPECT_EQ(resolvedOutput->presentationGeneration,
+            result.bundle->RealizationKey()->presentation.value);
+  EXPECT_TRUE(result.bundle->IsInternallyPrepared());
+  EXPECT_FALSE(result.bundle->IsPreparedForActivation());
+  EXPECT_EQ(result.bundle->PresentationEligibility(),
+            VulkanRuntimePresentationEligibility::BLOCKED);
+  EXPECT_EQ(result.bundle->PqOutputContract()->intent.transfer, OutputColorTransfer::PQ);
+  EXPECT_EQ(result.bundle->PqOutputContract()->intent.outputPrimaries,
+            OutputColorPrimaries::BT2020);
+  EXPECT_EQ(result.bundle->PqOutputContract()->outputFormat,
+            VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(result.bundle->PqOutputContract()->channelDepth, 10);
+  EXPECT_EQ(result.bundle->PqOutputContract()->range,
+            KODI::VIDEO::OutputColorRange::FULL);
+  EXPECT_EQ(result.bundle->PqOutputContract()->workingUnitNits, 203.0F);
+  EXPECT_EQ(result.bundle->OutputTransformGeneration(),
+            result.bundle->PqOutputContract()->outputPoolGeneration);
+  EXPECT_NE(result.bundle->PqOutputGraph(), nullptr);
+  EXPECT_EQ(result.bundle->OutputGraph(), nullptr);
+  EXPECT_EQ(result.bundle->PresentationGraph(), nullptr);
+  ASSERT_TRUE(result.bundle->WaylandTarget()->PreparedPqPresentationRepresentation());
+  EXPECT_FALSE(result.bundle->WaylandTarget()->Target().IsReady());
+  EXPECT_EQ(state.swapchainCreates, 0U);
+
+  const auto commit = result.bundle->CommitPresentation(nullptr);
+  EXPECT_EQ(commit.status,
+            VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE);
+  EXPECT_FALSE(commit.irreversiblePresentationAttemptStarted);
+  EXPECT_EQ(state.swapchainCreates, 0U);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ActivatedPqRuntimePublishesTwoFramesAndRetainsEachSourceThroughCopyCompletion)
+{
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+
+  TEST::NativeGraphState state;
+  CWinSystemWaylandVulkan system;
+  auto result = BuildGuiOnlyPqRuntime(state, system);
+  ASSERT_TRUE(result.Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_EQ(bundle.State(), VulkanRuntimeState::PREPARING);
+  ASSERT_NE(bundle.PqOutputGraph(), nullptr);
+  ASSERT_NE(bundle.PqPresentationGraph(), nullptr);
+  EXPECT_EQ(bundle.OutputGraph(), nullptr);
+  EXPECT_EQ(bundle.PresentationGraph(), nullptr);
+  ASSERT_EQ(bundle.PqOutputGraph()->CandidateIdentity(), bundle.OwnerInstanceIdentity());
+  ASSERT_EQ(bundle.PqOutputGraph()->RuntimeGeneration(), bundle.Generation());
+  EXPECT_EQ(bundle.PqOutputGraph()->Format(), VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_FALSE(bundle.PqPresentationGraph()->UsesSdrRoute());
+
+  // A fully prepared but staged candidate may not progress or consume a presentation target.
+  bundle.ProgressNativeFrameWork();
+  EXPECT_EQ(bundle.PresentCompletedNativeFrame().presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE);
+  EXPECT_EQ(state.pqOutputDrawCalls, 0U);
+  EXPECT_EQ(state.outputDrawCalls, 0U);
+  EXPECT_EQ(state.acquisitions, 0U);
+  EXPECT_EQ(state.copyImageCalls, 0U);
+  EXPECT_EQ(state.presents, 0U);
+  EXPECT_EQ(state.swapchainCreates, 0U);
+
+  // This is a fake Vulkan target created by the fixture APIs; it does not commit or mutate a
+  // live Wayland surface. The test adapter only models publication of this prepared candidate.
+  ASSERT_EQ(bundle.WaylandTarget()->CommitPresentation(1),
+            VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  ASSERT_TRUE(TEST::VulkanRuntimeBundleTestAccess::SimulateActiveWithInjectedPqTarget(bundle));
+  ASSERT_TRUE(bundle.IsActive());
+
+  const auto renderPqFrame = [&]() {
+    if (!SubmitEmptyGuiFrame(bundle))
+      return false;
+    return ProgressPqUntilPublished(bundle);
+  };
+
+  ASSERT_TRUE(renderPqFrame());
+  ASSERT_EQ(state.pqOutputDrawCalls, 1U);
+  ASSERT_EQ(state.outputDrawCalls, 0U);
+  ASSERT_EQ(bundle.PqOutputGraph()->Executor().State(), VulkanPqOutputExecutorStatus::COMPLETE);
+  const auto* published1 = bundle.PqOutputGraph()->Publication().Current()
+                               ? &*bundle.PqOutputGraph()->Publication().Current()
+                               : nullptr;
+  ASSERT_NE(published1, nullptr);
+  ASSERT_TRUE(published1->IsValid());
+  EXPECT_EQ(published1->candidate, bundle.OwnerInstanceIdentity());
+  EXPECT_EQ(published1->runtimeGeneration, bundle.Generation());
+  EXPECT_EQ(published1->view.format, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(published1->view.extent.width, 64U);
+  EXPECT_EQ(published1->view.extent.height, 36U);
+  EXPECT_EQ(published1->view.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_EQ(published1->transfer, KODI::VIDEO::OutputColorTransfer::PQ);
+  EXPECT_EQ(published1->primaries, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  EXPECT_EQ(published1->range, KODI::VIDEO::OutputColorRange::FULL);
+  EXPECT_EQ(published1->alpha, VulkanPqOutputAlphaContract::OPAQUE);
+  EXPECT_EQ(published1->completion.semaphore, bundle.Foundation()->Completion().Semaphore());
+  EXPECT_LE(published1->completion.timelineValue, state.completedValue);
+  const auto firstOutputHandle = published1->view.handle;
+
+  // Hold the first completed source while the exact presentation-copy token is pending.
+  state.autoComplete = false;
+  const auto firstPresentation = bundle.PresentCompletedNativeFrame();
+  EXPECT_EQ(firstPresentation.presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+  EXPECT_FALSE(bundle.PqOutputGraph()->Publication().HasCurrent());
+  EXPECT_EQ(state.copyImageCalls, 1U);
+  EXPECT_EQ(state.acquisitions, 1U);
+  EXPECT_EQ(state.presents, 1U);
+  ASSERT_TRUE(bundle.PqPresentationGraph()->IsPending());
+  const auto* pendingCopy = bundle.PqPresentationGraph()->PendingCopyCompletionToken();
+  ASSERT_NE(pendingCopy, nullptr);
+  ASSERT_TRUE(pendingCopy->IsValid());
+  const auto firstCopyToken = *pendingCopy;
+  EXPECT_LT(state.completedValue, firstCopyToken.timelineValue);
+  EXPECT_EQ(bundle.PqOutputGraph()->Targets().State(firstOutputHandle.slot),
+            VulkanOutputTargetState::PENDING);
+  EXPECT_FALSE(bundle.PqOutputGraph()->Targets().HasFreeTarget());
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().presentation);
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().output);
+
+  // A second GUI frame can be submitted, but the single packed-10 target is not reusable until
+  // the first copy's exact timeline completion. No duplicate output or presentation is issued.
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  const auto secondGuiSignal = state.lastTimelineSignalValue;
+  ASSERT_GT(secondGuiSignal, firstCopyToken.timelineValue);
+  bundle.ProgressNativeFrameWork();
+  EXPECT_TRUE(bundle.PqPresentationGraph()->IsPending());
+  EXPECT_EQ(bundle.PqOutputGraph()->Targets().State(firstOutputHandle.slot),
+            VulkanOutputTargetState::PENDING);
+  EXPECT_EQ(state.pqOutputDrawCalls, 1U);
+  EXPECT_EQ(state.copyImageCalls, 1U);
+  EXPECT_EQ(state.acquisitions, 1U);
+  EXPECT_EQ(state.presents, 1U);
+
+  // The timeline value is cumulative: observing the later GUI submission also proves the exact
+  // preceding copy token complete. The bundle releases P1 and accepts the already-submitted P2.
+  state.completedValue = secondGuiSignal;
+  bundle.ProgressNativeFrameWork();
+  EXPECT_FALSE(bundle.PqPresentationGraph()->IsPending());
+  EXPECT_EQ(bundle.PqOutputGraph()->Targets().State(firstOutputHandle.slot),
+            VulkanOutputTargetState::FREE);
+  EXPECT_TRUE(bundle.PqOutputGraph()->CanAcceptComposition());
+
+  state.autoComplete = true;
+  state.completedValue = state.lastTimelineSignalValue;
+  for (unsigned int i = 0; i < 16 && !bundle.PqOutputGraph()->Publication().HasCurrent(); ++i)
+    bundle.ProgressNativeFrameWork();
+  ASSERT_TRUE(bundle.PqOutputGraph()->Publication().HasCurrent());
+  ASSERT_EQ(state.pqOutputDrawCalls, 2U);
+  const auto* published2 = &*bundle.PqOutputGraph()->Publication().Current();
+  ASSERT_TRUE(published2->IsValid());
+  EXPECT_EQ(published2->candidate, bundle.OwnerInstanceIdentity());
+  EXPECT_EQ(published2->runtimeGeneration, bundle.Generation());
+  EXPECT_EQ(published2->view.format, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(published2->view.handle.poolGeneration, firstOutputHandle.poolGeneration);
+  EXPECT_EQ(published2->view.handle.slot, firstOutputHandle.slot);
+  EXPECT_NE(published2->view.handle.slotGeneration, firstOutputHandle.slotGeneration);
+  const auto secondOutputHandle = published2->view.handle;
+  EXPECT_EQ(state.outputDrawCalls, 0U);
+
+  // Retirement is held at QUIESCING while the second copy remains in flight, then progresses
+  // using the exact pending token. No source image is made free by publication or queue present.
+  state.autoComplete = false;
+  EXPECT_EQ(bundle.PresentCompletedNativeFrame().presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+  EXPECT_EQ(state.copyImageCalls, 2U);
+  EXPECT_EQ(state.acquisitions, 2U);
+  EXPECT_EQ(state.presents, 2U);
+  const auto* secondPendingCopy = bundle.PqPresentationGraph()->PendingCopyCompletionToken();
+  ASSERT_NE(secondPendingCopy, nullptr);
+  const auto secondCopyToken = *secondPendingCopy;
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_FALSE(bundle.ProgressQuiesce());
+  EXPECT_EQ(bundle.State(), VulkanRuntimeState::QUIESCING);
+  EXPECT_TRUE(bundle.PqPresentationGraph()->IsPending());
+  EXPECT_FALSE(bundle.PqOutputGraph()->Targets().HasFreeTarget());
+  EXPECT_FALSE(bundle.BeginRetire());
+  EXPECT_LT(state.completedValue, secondCopyToken.timelineValue);
+
+  state.completedValue = secondCopyToken.timelineValue;
+  EXPECT_TRUE(DrainBundle(bundle, state));
+  EXPECT_EQ(bundle.State(), VulkanRuntimeState::QUIESCENT);
+  EXPECT_FALSE(bundle.PqPresentationGraph()->HasOutstandingOwnership());
+  EXPECT_EQ(bundle.PqOutputGraph()->Targets().State(secondOutputHandle.slot),
+            VulkanOutputTargetState::FREE);
+  EXPECT_FALSE(bundle.PqOutputGraph()->HasOutstandingOwnership());
+  EXPECT_TRUE(bundle.Foundation()->Commands().IsQuiescent());
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+  EXPECT_EQ(state.pqOutputDrawCalls, 2U);
+  EXPECT_EQ(state.copyImageCalls, 2U);
+  EXPECT_EQ(state.acquisitions, 2U);
+  EXPECT_EQ(state.presents, 2U);
+
+  ASSERT_TRUE(bundle.BeginRetire());
+  EXPECT_FALSE(bundle.BeginRetire());
+  ASSERT_TRUE(bundle.ReleaseRetiredOutputTarget());
+  const auto imagesDestroyed = state.draw.imageDestroy;
+  EXPECT_TRUE(bundle.ReleaseRetiredOutputTarget());
+  EXPECT_EQ(state.draw.imageDestroy, imagesDestroyed);
+  ASSERT_TRUE(bundle.FinishRetire());
+  EXPECT_FALSE(bundle.FinishRetire());
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, PqCompositionCompleteAtQuiesceDrainsWithoutRestart)
+{
+  KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+  TEST::NativeGraphState state;
+  auto result = BuildGuiOnlyPqRuntime(state, system);
+  ASSERT_TRUE(result.Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_EQ(bundle.WaylandTarget()->CommitPresentation(1),
+            VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  ASSERT_TRUE(TEST::VulkanRuntimeBundleTestAccess::SimulateActiveWithInjectedPqTarget(bundle));
+
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  auto input = GuiOnlyFrameInput(bundle);
+  input.outputTransform = bundle.OutputTransform();
+  input.outputTransformGeneration = bundle.OutputTransformGeneration();
+  input.realizationGeneration = bundle.SwapchainGeneration();
+  ASSERT_TRUE(bundle.OutputEnvironment());
+  input.guiReferenceWhiteNits = bundle.OutputEnvironment()->guiReferenceWhiteNits;
+  ASSERT_EQ(bundle.FrameCoordinator()->Advance(input),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.FrameCoordinator()->Reconcile(),
+            VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE);
+  ASSERT_TRUE(bundle.FrameCoordinator()->HasRetainedComposition());
+  EXPECT_EQ(state.pqOutputDrawCalls, 0U);
+
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  ASSERT_TRUE(DrainBundle(bundle, state));
+  EXPECT_FALSE(bundle.FrameCoordinator()->HasRetainedComposition());
+  EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(state.pqOutputDrawCalls, 1U);
+  EXPECT_EQ(state.copyImageCalls, 1U);
+  EXPECT_EQ(state.acquisitions, 1U);
+  EXPECT_EQ(state.presents, 1U);
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+  EXPECT_TRUE(bundle.Foundation()->Commands().IsQuiescent());
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     StagedPqDescriptionIsCandidateOwnedWithoutMutatingActiveSurface)
+{
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner;
+  using KODI::WINDOWING::WAYLAND::CWaylandImageDescriptionPreparationFactory;
+  using KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionIdentity;
+  using KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionState;
+  using KODI::WINDOWING::WAYLAND::WaylandImageDescriptionCallbackResult;
+  using KODI::WINDOWING::WAYLAND::WaylandImageDescriptionRetirementResult;
+  using KODI::WINDOWING::WAYLAND::WaylandNativeSurfaceSnapshot;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  TEST::NativeGraphState state;
+  auto active = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(active.Succeeded());
+  ASSERT_TRUE(active.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(active.bundle->Activate());
+  ASSERT_TRUE(active.bundle->IsActive());
+  EXPECT_TRUE(active.bundle->BeginFrame());
+
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(system.RequestSystemNeutralOutputPolicy(OutputSurfaceEncoding::PQ,
+                                                       OutputColorPrimaries::BT2020));
+  auto recipe = TEST::GuiOnlyRecipe();
+  recipe.outputPolicy = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+
+  auto executor = std::make_shared<CCandidateDescriptionExecutor>();
+  CCandidateDescriptionBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory{backend, executor};
+  std::shared_ptr<CWaylandCandidateImageDescriptionOwner> resolvedDescription;
+  const auto resolver = [&system, &factory, &resolvedDescription](
+                            VulkanRuntimeBundle& candidate,
+                            const VulkanNativeRuntimeSnapshot& fresh)
+                            -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
+    const WaylandNativeSurfaceSnapshot native{fresh.display, fresh.surface,
+                                              fresh.surfaceIdentity, fresh.geometry,
+                                              std::nullopt, 0};
+    auto output = WaylandVulkanOutputRealizationTestAccess::BuildOutputRealizationInput(
+        system, candidate, native);
+    const auto& policy = candidate.OutputPolicy();
+    if (!output || !policy || !fresh.geometry.drawableGeneration)
+      return std::nullopt;
+
+    const WaylandCandidateImageDescriptionIdentity identity{
+        candidate.OwnerInstanceIdentity(),
+        candidate.Generation(),
+        {policy->authorityIdentity, policy->generation},
+        81,
+        82,
+        83,
+        84,
+        fresh.surfaceIdentity,
+        *fresh.geometry.drawableGeneration};
+    KODI::VIDEO::OutputImageDescriptionContract parameters;
+    parameters.encoding = OutputSurfaceEncoding::PQ;
+    parameters.primaries = OutputColorPrimaries::BT2020;
+    parameters.transfer = OutputColorTransfer::PQ;
+    parameters.range = OutputColorRange::FULL;
+    resolvedDescription = CWaylandCandidateImageDescriptionOwner::Prepare(
+        identity, parameters, factory);
+    if (!resolvedDescription)
+      return std::nullopt;
+    output->candidateImageDescription = resolvedDescription;
+    return output;
+  };
+
+  TEST::g_nativeGraphState = &state;
+  TEST::g_state = &state.draw;
+  const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
+  auto nativeApis = TEST::NativeApis();
+  nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
+  auto staged = VulkanNativeRuntimeBuilder::CreateFromRecipe(
+      recipe, snapshot, resolver, nativeApis, active.bundle.get());
+
+  ASSERT_TRUE(staged.Succeeded());
+  ASSERT_TRUE(staged.bundle);
+  ASSERT_TRUE(resolvedDescription);
+  ASSERT_EQ(resolvedDescription->GetSnapshot().state,
+            WaylandCandidateImageDescriptionState::PENDING);
+  EXPECT_EQ(staged.bundle->CandidateImageDescription().get(), resolvedDescription.get());
+  EXPECT_EQ(staged.bundle->CandidateImageDescription()->GetSnapshot().identity.runtimeCandidate,
+            staged.bundle->OwnerInstanceIdentity());
+  EXPECT_EQ(staged.bundle->CandidateImageDescription()->GetSnapshot().identity.runtimeGeneration,
+            staged.bundle->Generation());
+  EXPECT_EQ(staged.bundle->PresentationEligibility(),
+            VulkanRuntimePresentationEligibility::BLOCKED);
+  EXPECT_TRUE(active.bundle->IsActive());
+  EXPECT_TRUE(active.bundle->BeginFrame());
+
+  executor->Drain();
+  ASSERT_EQ(backend.callbacks.size(), 1U);
+  ASSERT_EQ(backend.callbacks.front().Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(resolvedDescription->GetSnapshot().state,
+            WaylandCandidateImageDescriptionState::READY);
+  EXPECT_EQ(staged.bundle->PresentationEligibility(),
+            VulkanRuntimePresentationEligibility::BLOCKED);
+  EXPECT_EQ(backend.facts.front()->setImageDescriptionCalls, 0U);
+  EXPECT_EQ(backend.facts.front()->surfaceCommitCalls, 0U);
+  EXPECT_EQ(backend.facts.front()->restoreCalls, 0U);
+  EXPECT_TRUE(active.bundle->IsActive());
+  EXPECT_TRUE(active.bundle->BeginFrame());
+
+  const auto physicalCompletion = resolvedDescription->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(physicalCompletion);
+  ASSERT_EQ(resolvedDescription->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  EXPECT_EQ(resolvedDescription->GetSnapshot().state,
+            WaylandCandidateImageDescriptionState::STALE);
+  executor->Drain();
+  EXPECT_TRUE(physicalCompletion->GetSnapshot().complete);
+  EXPECT_EQ(physicalCompletion->GetSnapshot().completionCount, 1U);
+  EXPECT_EQ(backend.facts.front()->destroyCalls, 1U);
+  EXPECT_TRUE(active.bundle->IsActive());
+  EXPECT_TRUE(active.bundle->BeginFrame());
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
      WaylandOutputResolverUsesAuthoritySequenceWithDeferredPresentationSuccessor)
 {
   using namespace KODI::VIDEO;
@@ -1098,6 +1751,15 @@ TEST(VulkanNativeRuntimeBuilderTest,
   const auto output2 = WaylandVulkanOutputRealizationTestAccess::BuildOutputRealizationInput(
       system, *runtime2.bundle, native2);
   ASSERT_TRUE(output2) << "initial runtime output resolver failed";
+  EXPECT_EQ(output2->intent.transfer, OutputColorTransfer::SDR);
+  EXPECT_EQ(output2->intent.outputPrimaries, OutputColorPrimaries::BT709);
+  EXPECT_EQ(output2->intent.referenceWhiteNits, std::optional<float>{203.0F});
+  ASSERT_TRUE(runtime2.bundle->OutputPolicy());
+  EXPECT_EQ(output2->intent.policy.authorityIdentity,
+            runtime2.bundle->OutputPolicy()->authorityIdentity);
+  EXPECT_EQ(output2->intent.policy.generation, runtime2.bundle->OutputPolicy()->generation);
+  ASSERT_TRUE(output2->contract);
+  EXPECT_EQ(output2->contract->encoding, OutputEncoding::SDR_BT709);
 
   // Reproduce the exact former production input: same logical publication generation, changed
   // extent and execution context. The collector must continue to reject it as STALE.
@@ -1151,10 +1813,17 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(runtime3.Succeeded())
       << "generation-3 builder status=" << static_cast<int>(runtime3.status);
   ASSERT_TRUE(resolvedOutput);
+  EXPECT_EQ(resolvedOutput->intent.transfer, OutputColorTransfer::SDR);
+  EXPECT_EQ(resolvedOutput->intent.outputPrimaries, OutputColorPrimaries::BT709);
+  EXPECT_EQ(resolvedOutput->intent.referenceWhiteNits, std::optional<float>{203.0F});
+  EXPECT_EQ(resolvedOutput->intent.policy.authorityIdentity,
+            recipe.outputPolicy.authorityIdentity);
+  EXPECT_EQ(resolvedOutput->intent.policy.generation, recipe.outputPolicy.generation);
   EXPECT_EQ(runtime3.bundle->State(), VulkanRuntimeState::PREPARING);
   EXPECT_EQ(resolvedOutput->presentationGeneration, deferred.preparing->generation.value);
-  EXPECT_EQ(resolvedOutput->contract.inputExtent.width, extent3.width);
-  EXPECT_EQ(resolvedOutput->contract.inputExtent.height, extent3.height);
+  ASSERT_TRUE(resolvedOutput->contract);
+  EXPECT_EQ(resolvedOutput->contract->inputExtent.width, extent3.width);
+  EXPECT_EQ(resolvedOutput->contract->inputExtent.height, extent3.height);
 
   const auto targetStateAfterResolve = presentationAuthority.Snapshot();
   ASSERT_TRUE(targetStateAfterResolve.preparing);
@@ -1527,6 +2196,21 @@ TEST(VulkanNativeRuntimeBuilderTest, AcceptedGuiCompletesAndDrainsAfterQuiesceBe
   EXPECT_GT(state.acquisitions, 0u);
   EXPECT_GT(state.presents, 0u);
   EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+
+  const auto drainedSignals = state.lastTimelineSignalValue;
+  const auto drainedPresents = state.presents;
+  const auto drainedAcquisitions = state.acquisitions;
+  const auto drainedOutputDraws = state.outputDrawCalls;
+  for (unsigned int i = 0; i < 2; ++i)
+  {
+    TEST::VulkanRuntimeBundleTestAccess::ProgressDrain(bundle);
+    EXPECT_TRUE(bundle.ProgressQuiesce());
+  }
+  EXPECT_EQ(state.lastTimelineSignalValue, drainedSignals);
+  EXPECT_EQ(state.presents, drainedPresents);
+  EXPECT_EQ(state.acquisitions, drainedAcquisitions);
+  EXPECT_EQ(state.outputDrawCalls, drainedOutputDraws);
+  EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest, DrainWithoutAcceptedWorkDoesNotCreateWork)
@@ -1546,6 +2230,94 @@ TEST(VulkanNativeRuntimeBuilderTest, DrainWithoutAcceptedWorkDoesNotCreateWork)
   EXPECT_EQ(state.acquisitions, 0u);
   EXPECT_EQ(state.presents, 0u);
   EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     GraphIdleDoesNotPermitRetirementUntilFoundationCommandCompletes)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_TRUE(bundle.Activate());
+
+  auto& foundation = *bundle.Foundation();
+  auto& commands = foundation.Commands();
+  const auto executionContext = foundation.Device().ExecutionContext();
+  state.autoComplete = false;
+
+  VulkanCommandRecording recording;
+  ASSERT_EQ(commands.Begin(recording, executionContext), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(commands.End(recording, executionContext), VulkanCommandEndStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(commands.Submit(recording, executionContext, foundation.Completion(), token),
+            VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_EQ(commands.Poll(recording, executionContext), VulkanCommandPollStatus::PENDING);
+
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+  EXPECT_FALSE(commands.IsQuiescent());
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_EQ(bundle.State(), VulkanRuntimeState::QUIESCING);
+  EXPECT_FALSE(bundle.IsQuiescent());
+  EXPECT_FALSE(bundle.ProgressQuiesce());
+  EXPECT_EQ(bundle.State(), VulkanRuntimeState::QUIESCING);
+  EXPECT_FALSE(bundle.BeginRetire());
+  EXPECT_FALSE(bundle.FinishRetire());
+
+  state.completedValue = token.timelineValue;
+  EXPECT_EQ(commands.Poll(recording, executionContext), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_TRUE(commands.IsQuiescent());
+  EXPECT_TRUE(bundle.ProgressQuiesce());
+  EXPECT_EQ(bundle.State(), VulkanRuntimeState::QUIESCENT);
+  EXPECT_TRUE(bundle.IsQuiescent());
+  ASSERT_TRUE(bundle.BeginRetire());
+  ASSERT_TRUE(bundle.FinishRetire());
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, AcceptedVideoFrameDrainsExactlyOnceAfterQuiesce)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_TRUE(bundle.Activate());
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  const auto attachResult = bundle.AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attachResult.disposition, VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  ASSERT_NE(bundle.VideoGraph(), nullptr);
+
+  const VideoPictureIdentity source{3, 41, 2};
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 41, 0));
+  const VulkanRuntimeFrameInput::VideoFrame videoFrame{
+      source, {0, 0, 64, 36}, 7, bundle.Generation()};
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, videoFrame));
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  const auto submissionsBeforeDrain = bundle.CompositionGraph()->Executor().SubmissionCount();
+
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  ASSERT_TRUE(DrainBundle(bundle, state));
+  EXPECT_EQ(bundle.FrameCoordinator()->LastAcceptedCompositionMode(),
+            VulkanCompositionMode::VIDEO_GUI);
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissionsBeforeDrain + 1);
+  EXPECT_EQ(state.outputDrawCalls, 1U);
+  EXPECT_EQ(state.presents, 1U);
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+  EXPECT_TRUE(bundle.Foundation()->Commands().IsQuiescent());
+
+  const auto signalValue = state.lastTimelineSignalValue;
+  const auto outputDraws = state.outputDrawCalls;
+  const auto presents = state.presents;
+  TEST::VulkanRuntimeBundleTestAccess::ProgressDrain(bundle);
+  EXPECT_EQ(state.lastTimelineSignalValue, signalValue);
+  EXPECT_EQ(state.outputDrawCalls, outputDraws);
+  EXPECT_EQ(state.presents, presents);
+
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
 }
 
 TEST(VulkanNativeRuntimeBuilderTest, NormalProgressReportsOnlyFreshPresentationSubmission)

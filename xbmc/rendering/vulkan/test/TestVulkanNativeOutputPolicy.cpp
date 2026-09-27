@@ -1,0 +1,295 @@
+#include "../VulkanNativeOutputPolicy.h"
+#include "VulkanNativeGraphTestFixture.h"
+#include "windowing/wayland/WinSystemWaylandVulkan.h"
+#include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
+
+#include <gtest/gtest.h>
+
+using namespace KODI::RENDERING::VULKAN;
+
+namespace
+{
+VKAPI_ATTR VkResult VKAPI_CALL PackedTenBitPqSurfaceFormats(
+    VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
+{
+  if (!formats)
+  {
+    *count = 1;
+    return VK_SUCCESS;
+  }
+  formats[0] = {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_PASS_THROUGH_EXT};
+  *count = 1;
+  return VK_SUCCESS;
+}
+} // namespace
+
+TEST(VulkanNativeOutputPolicyTest, DefaultsToSystemNeutralSdr)
+{
+  const VulkanNativeOutputPolicyAuthority authority;
+  const auto snapshot = authority.Current();
+  ASSERT_TRUE(snapshot.IsValid());
+  EXPECT_EQ(snapshot.owner, VulkanNativeOutputPolicyOwner::SYSTEM_NEUTRAL);
+  EXPECT_EQ(snapshot.encoding, KODI::VIDEO::OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(snapshot.outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT709);
+  EXPECT_EQ(snapshot.generation, 1U);
+  EXPECT_TRUE(authority.IsCurrent(snapshot));
+}
+
+TEST(VulkanNativeOutputPolicyTest, AcceptsSystemNeutralSdrAndPqWithoutVideoOwner)
+{
+  VulkanNativeOutputPolicyAuthority authority;
+  const auto sdr = authority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::SDR,
+                                                   KODI::VIDEO::OutputColorPrimaries::BT709);
+  EXPECT_EQ(sdr.status, VulkanNativeOutputPolicyRequestStatus::UNCHANGED);
+
+  const auto pq = authority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                                  KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_EQ(pq.status, VulkanNativeOutputPolicyRequestStatus::ACCEPTED);
+  EXPECT_TRUE(pq.Succeeded());
+  EXPECT_EQ(pq.snapshot.owner, VulkanNativeOutputPolicyOwner::SYSTEM_NEUTRAL);
+  EXPECT_EQ(pq.snapshot.encoding, KODI::VIDEO::OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(pq.snapshot.outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  EXPECT_EQ(pq.snapshot.generation, sdr.snapshot.generation + 1);
+  EXPECT_TRUE(authority.IsCurrent(pq.snapshot));
+  EXPECT_FALSE(authority.IsCurrent(sdr.snapshot));
+}
+
+TEST(VulkanNativeOutputPolicyTest, RejectsUnsupportedPolicyWithoutChangingCurrentRequest)
+{
+  VulkanNativeOutputPolicyAuthority authority;
+  const auto before = authority.Current();
+  const auto result = authority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::HLG,
+                                                      KODI::VIDEO::OutputColorPrimaries::BT2020);
+  EXPECT_EQ(result.status, VulkanNativeOutputPolicyRequestStatus::UNSUPPORTED_POLICY);
+  EXPECT_EQ(authority.Current(), before);
+}
+
+TEST(VulkanNativeOutputPolicyTest, AuthorityIdentityDistinguishesIndependentLifetimes)
+{
+  const VulkanNativeOutputPolicyAuthority first;
+  const VulkanNativeOutputPolicyAuthority second;
+  EXPECT_NE(first.Current().authorityIdentity, second.Current().authorityIdentity);
+  EXPECT_FALSE(second.IsCurrent(first.Current()));
+}
+
+TEST(VulkanNativeOutputPolicyTest,
+     PqSelectionPreparesInternallyButPresentationIsBlockedBeforeCommit)
+{
+  TEST::NativeGraphState state;
+  auto recipe = TEST::GuiOnlyRecipe();
+  VulkanNativeOutputPolicyAuthority policyAuthority;
+  const auto pq = policyAuthority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                                        KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_TRUE(pq.Succeeded());
+  recipe.outputPolicy = pq.snapshot;
+
+  std::optional<VulkanNativeOutputPolicySnapshot> candidatePolicy;
+  std::optional<KODI::VIDEO::OutputRealizationIntent> resolvedIntent;
+  auto resolver = [&candidatePolicy, &resolvedIntent](
+                      VulkanRuntimeBundle& candidate,
+                      const VulkanNativeRuntimeSnapshot& snapshot)
+                      -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
+    candidatePolicy = candidate.OutputPolicy();
+    auto intent = candidatePolicy->MakeRealizationIntent();
+    if (!intent)
+      return std::nullopt;
+    resolvedIntent = *intent;
+    auto output = TEST::GuiOnlyOutputResolver()(candidate, snapshot);
+    if (output)
+      output->intent = *intent;
+    return output;
+  };
+  TEST::g_nativeGraphState = &state;
+  TEST::g_state = &state.draw;
+  const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
+  auto nativeApis = TEST::NativeApis();
+  nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
+  const auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
+      recipe, snapshot, resolver, nativeApis);
+
+  ASSERT_EQ(result.status, VulkanNativeRuntimeBuilderStatus::SUCCESS);
+  ASSERT_NE(result.bundle, nullptr);
+  EXPECT_TRUE(result.bundle->IsInternallyPrepared());
+  EXPECT_FALSE(result.bundle->IsPreparedForActivation());
+  EXPECT_TRUE(result.bundle->IsPreparedWithoutPresentation());
+  EXPECT_EQ(result.bundle->PresentationEligibility(),
+            VulkanRuntimePresentationEligibility::BLOCKED);
+  EXPECT_FALSE(result.bundle->PresentationCommitEntered());
+  ASSERT_TRUE(result.bundle->PqOutputContract().has_value());
+  EXPECT_EQ(result.bundle->PqOutputContract()->intent.transfer,
+            KODI::VIDEO::OutputColorTransfer::PQ);
+  EXPECT_EQ(result.bundle->PqOutputContract()->intent.outputPrimaries,
+            KODI::VIDEO::OutputColorPrimaries::BT2020);
+  EXPECT_NE(result.bundle->PqOutputGraph(), nullptr);
+  EXPECT_EQ(result.bundle->OutputGraph(), nullptr);
+  EXPECT_EQ(result.bundle->PresentationGraph(), nullptr);
+  ASSERT_NE(result.bundle->WaylandTarget(), nullptr);
+  EXPECT_FALSE(result.bundle->WaylandTarget()->Target().IsReady());
+  EXPECT_EQ(state.swapchainCreates, 0U);
+
+  const auto presentation = result.bundle->CommitPresentation(nullptr);
+  EXPECT_EQ(presentation.status,
+            VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE);
+  EXPECT_FALSE(presentation.irreversiblePresentationAttemptStarted);
+  EXPECT_EQ(state.swapchainCreates, 0U);
+  ASSERT_TRUE(candidatePolicy);
+  EXPECT_EQ(*candidatePolicy, pq.snapshot);
+  EXPECT_EQ(candidatePolicy->outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_TRUE(resolvedIntent);
+  EXPECT_EQ(resolvedIntent->transfer, KODI::VIDEO::OutputColorTransfer::PQ);
+  EXPECT_EQ(resolvedIntent->outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  EXPECT_FALSE(resolvedIntent->referenceWhiteNits);
+  EXPECT_EQ(resolvedIntent->policy,
+            (KODI::VIDEO::OutputPolicyGenerationIdentity{pq.snapshot.authorityIdentity,
+                                                         pq.snapshot.generation}));
+  EXPECT_EQ(recipe.outputPolicy.authorityIdentity, candidatePolicy->authorityIdentity);
+  EXPECT_EQ(recipe.outputPolicy.generation, candidatePolicy->generation);
+  EXPECT_EQ(recipe.outputPolicy.outputPrimaries, candidatePolicy->outputPrimaries);
+}
+
+TEST(VulkanNativeOutputPolicyTest, RollbackToSdrCreatesNewSdrIntentGeneration)
+{
+  VulkanNativeOutputPolicyAuthority authority;
+  const auto pq = authority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                                  KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_TRUE(pq.Succeeded());
+  const auto sdr = authority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::SDR,
+                                                   KODI::VIDEO::OutputColorPrimaries::BT709);
+  ASSERT_TRUE(sdr.Succeeded());
+  ASSERT_NE(sdr.snapshot.generation, pq.snapshot.generation);
+  ASSERT_TRUE(authority.IsCurrent(sdr.snapshot));
+  EXPECT_FALSE(authority.IsCurrent(pq.snapshot));
+
+  const auto intent = sdr.snapshot.MakeRealizationIntent(203.0F);
+  ASSERT_TRUE(intent);
+  EXPECT_EQ(intent->transfer, KODI::VIDEO::OutputColorTransfer::SDR);
+  EXPECT_EQ(intent->outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT709);
+  EXPECT_EQ(intent->referenceWhiteNits, std::optional<float>{203.0F});
+  EXPECT_EQ(intent->policy.authorityIdentity, sdr.snapshot.authorityIdentity);
+  EXPECT_EQ(intent->policy.generation, sdr.snapshot.generation);
+}
+
+TEST(VulkanNativeOutputPolicyTest, MismatchedIntentGenerationIsRejectedBeforeRealization)
+{
+  TEST::NativeGraphState state;
+  auto recipe = TEST::GuiOnlyRecipe();
+  VulkanNativeOutputPolicyAuthority authority;
+  const auto pq = authority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                                  KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_TRUE(pq.Succeeded());
+  recipe.outputPolicy = pq.snapshot;
+
+  auto resolver = [](VulkanRuntimeBundle& candidate,
+                     const VulkanNativeRuntimeSnapshot& snapshot)
+                      -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
+    auto output = TEST::GuiOnlyOutputResolver()(candidate, snapshot);
+    if (!output)
+      return std::nullopt;
+    output->intent = *candidate.OutputPolicy()->MakeRealizationIntent();
+    --output->intent.policy.generation;
+    return output;
+  };
+
+  TEST::g_nativeGraphState = &state;
+  TEST::g_state = &state.draw;
+  const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
+  const auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
+      recipe, snapshot, resolver, TEST::NativeApis());
+  EXPECT_EQ(result.status, VulkanNativeRuntimeBuilderStatus::OUTPUT_RESOLUTION_FAILED);
+  EXPECT_FALSE(result.bundle);
+}
+
+TEST(VulkanNativeOutputPolicyTest, StalePolicyGenerationCannotEnterCandidateRealization)
+{
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  CWinSystemWaylandVulkan system;
+  const auto pq = system.RequestSystemNeutralOutputPolicy(
+      KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_TRUE(pq);
+  const auto stale =
+      KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(
+          system);
+  ASSERT_EQ(stale.encoding, KODI::VIDEO::OutputSurfaceEncoding::PQ);
+  ASSERT_TRUE(system.RequestSystemNeutralOutputPolicy(
+      KODI::VIDEO::OutputSurfaceEncoding::SDR, KODI::VIDEO::OutputColorPrimaries::BT709));
+
+  auto recipe = TEST::GuiOnlyRecipe();
+  recipe.outputPolicy = stale;
+  const auto result = system.BuildCandidate(recipe, {}, nullptr);
+  EXPECT_EQ(result.status, VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
+  EXPECT_FALSE(result.bundle);
+  EXPECT_FALSE(result.outputRealization.Succeeded());
+  const auto current =
+      KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(
+          system);
+  EXPECT_EQ(current.encoding, KODI::VIDEO::OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(current.outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT709);
+  EXPECT_NE(current.generation, stale.generation);
+}
+
+TEST(VulkanNativeOutputPolicyTest, SystemNeutralGuiOnlyPathDoesNotRequireVideoPolicyOwner)
+{
+  const auto recipe = TEST::GuiOnlyRecipe();
+  EXPECT_FALSE(recipe.videoRequest.has_value());
+  const auto intent = recipe.outputPolicy.MakeRealizationIntent();
+  ASSERT_TRUE(intent);
+  EXPECT_EQ(intent->transfer, KODI::VIDEO::OutputColorTransfer::SDR);
+  EXPECT_EQ(intent->outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT709);
+  EXPECT_EQ(intent->policy.authorityIdentity, recipe.outputPolicy.authorityIdentity);
+  EXPECT_EQ(intent->policy.generation, recipe.outputPolicy.generation);
+}
+
+TEST(VulkanNativeOutputPolicyTest, OutputPrimariesAreCopiedIndependentlyFromTransfer)
+{
+  VulkanNativeOutputPolicyAuthority authority;
+  const auto request = authority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                                       KODI::VIDEO::OutputColorPrimaries::BT709);
+  ASSERT_EQ(request.status, VulkanNativeOutputPolicyRequestStatus::ACCEPTED);
+  const auto intent = request.snapshot.MakeRealizationIntent();
+  ASSERT_TRUE(intent);
+  EXPECT_EQ(intent->transfer, KODI::VIDEO::OutputColorTransfer::PQ);
+  EXPECT_EQ(intent->outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT709);
+
+  auto unresolved = *intent;
+  unresolved.outputPrimaries.reset();
+  EXPECT_TRUE(unresolved.IsValid());
+  EXPECT_FALSE(unresolved.outputPrimaries);
+}
+
+TEST(VulkanNativeOutputPolicyTest, ChangingOnlyOutputPrimariesAdvancesPolicyGeneration)
+{
+  VulkanNativeOutputPolicyAuthority authority;
+  const auto pqBt2020 = authority.RequestSystemNeutral(
+      KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_EQ(pqBt2020.status, VulkanNativeOutputPolicyRequestStatus::ACCEPTED);
+
+  const auto pqBt709 = authority.RequestSystemNeutral(
+      KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT709);
+  ASSERT_EQ(pqBt709.status, VulkanNativeOutputPolicyRequestStatus::ACCEPTED);
+  EXPECT_EQ(pqBt709.snapshot.encoding, pqBt2020.snapshot.encoding);
+  EXPECT_NE(pqBt709.snapshot.outputPrimaries, pqBt2020.snapshot.outputPrimaries);
+  EXPECT_EQ(pqBt709.snapshot.generation, pqBt2020.snapshot.generation + 1);
+  EXPECT_FALSE(authority.IsCurrent(pqBt2020.snapshot));
+  EXPECT_TRUE(authority.IsCurrent(pqBt709.snapshot));
+}
+
+TEST(VulkanNativeOutputPolicyTest, InvalidOutputPrimariesDoNotChangeCurrentGeneration)
+{
+  VulkanNativeOutputPolicyAuthority authority;
+  const auto before = authority.Current();
+  const auto result = authority.RequestSystemNeutral(
+      KODI::VIDEO::OutputSurfaceEncoding::PQ,
+      static_cast<KODI::VIDEO::OutputColorPrimaries>(-1));
+  EXPECT_EQ(result.status, VulkanNativeOutputPolicyRequestStatus::UNSUPPORTED_POLICY);
+  EXPECT_EQ(authority.Current(), before);
+}
+
+TEST(VulkanNativeOutputPolicyTest, InvalidPolicySnapshotIsRejectedBeforeRuntimeConstruction)
+{
+  auto recipe = TEST::GuiOnlyRecipe();
+  recipe.outputPolicy.generation = 0;
+  TEST::NativeGraphState state;
+  const auto result = TEST::BuildGuiOnlyRuntime(state, 1, recipe);
+  EXPECT_EQ(result.status, VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
+  EXPECT_FALSE(result.bundle);
+}

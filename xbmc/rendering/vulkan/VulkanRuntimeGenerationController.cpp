@@ -3,6 +3,9 @@
 
 #include "utils/log.h"
 
+#include <limits>
+#include <map>
+
 namespace KODI::RENDERING::VULKAN
 {
 namespace
@@ -33,8 +36,41 @@ bool SnapshotMatchesRuntime(const VulkanNativeRuntimeSnapshot& snapshot,
 {
   const auto snapshotKey =
       MakeVulkanRuntimeRealizationKey(snapshot, RuntimePhysicalDevice(runtime));
-  return snapshotKey && runtime.RealizationKey() &&
-         *snapshotKey == *runtime.RealizationKey();
+  if (!snapshotKey || !runtime.RealizationKey() ||
+      *snapshotKey != *runtime.RealizationKey())
+    return false;
+
+  const auto& environment = runtime.OutputEnvironment();
+  if (environment && snapshot.outputEnvironmentIdentity.IsValid())
+    return environment->Identity() == snapshot.outputEnvironmentIdentity;
+  return !environment && !snapshot.outputEnvironmentIdentity.IsValid();
+}
+
+bool NativeSnapshotMatchesRuntime(const VulkanNativeRuntimeSnapshot& snapshot,
+                                  const VulkanRuntimeBundle& runtime) noexcept
+{
+  const auto snapshotKey =
+      MakeVulkanRuntimeRealizationKey(snapshot, RuntimePhysicalDevice(runtime));
+  return snapshotKey && runtime.RealizationKey() && *snapshotKey == *runtime.RealizationKey();
+}
+
+bool RuntimeMatchesDesiredRecipe(const VulkanRuntimeBundle& runtime,
+                                 const VulkanNativeRuntimeRecipe& recipe) noexcept
+{
+  if (runtime.OutputTransitionProvenance() != recipe.outputTransitionCorrelation)
+    return false;
+
+  const auto& environment = runtime.OutputEnvironment();
+  if (environment && environment->Identity() != recipe.outputEnvironment.Identity())
+    return false;
+  if (!environment && recipe.outputEnvironment.Identity().IsValid())
+    return false;
+
+  // Lightweight controller fixtures have no native graph or output-policy owner.
+  if (runtime.HasNativeGraph() &&
+      (!runtime.OutputPolicy() || *runtime.OutputPolicy() != recipe.outputPolicy))
+    return false;
+  return true;
 }
 } // namespace
 
@@ -49,13 +85,38 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
               GenerationStateName(state), m_activationTransaction.has_value());
     return false;
   }
+  if (m_recipeRevision == std::numeric_limits<uint64_t>::max())
+    return false;
   if (m_activationTransaction)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
-              "reason=ACTIVATION_TRANSACTION_PRESENT state={}",
-              GenerationStateName(state));
-    return false;
+    const auto phase = m_activationTransaction->phase;
+    if (phase != ActivationTransactionPhase::PREPARING &&
+        phase != ActivationTransactionPhase::RESERVED &&
+        phase != ActivationTransactionPhase::COMMITTING)
+      return false;
+    const bool postCommit = phase == ActivationTransactionPhase::COMMITTING;
+    // Keep desired state separate from the immutable transaction. Before presentation commit,
+    // ContinueActivationTransaction() will reject a now-stale candidate. After commit, the
+    // candidate and reservation must finish unchanged, then the active/desired mismatch queues
+    // the ordinary successor lifecycle.
+    ++m_recipeRevision;
+    m_recipe = std::move(recipe);
+    m_hasRecipe = true;
+    m_stagedPreparationFailure.reset();
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-PREPARE phase=TRANSACTION_DESIRED_RECIPE_ACCEPTED "
+        "transactionPhase={} transactionCorrelation={} desiredCorrelation={} "
+        "environmentSettingsGeneration={}",
+        postCommit ? "COMMITTING" : "PRECOMMIT",
+        m_activationTransaction->correlation
+            ? m_activationTransaction->correlation->transitionGeneration
+            : 0,
+        m_recipe.outputTransitionCorrelation
+            ? m_recipe.outputTransitionCorrelation->transitionGeneration
+            : 0,
+        m_recipe.outputEnvironment.Identity().settingsGeneration);
+    return true;
   }
   if (state == VulkanRuntimeGenerationState::State::UNAVAILABLE)
   {
@@ -81,14 +142,28 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   }
   const bool transitionChanged =
       m_hasRecipe && m_recipe.outputTransitionCorrelation != recipe.outputTransitionCorrelation;
-  if (transitionChanged && m_active && state == VulkanRuntimeGenerationState::State::ACTIVE)
+  const bool environmentChanged =
+      m_hasRecipe && m_recipe.outputEnvironment.Identity() != recipe.outputEnvironment.Identity();
+  const bool outputPolicyChanged = m_hasRecipe && m_recipe.outputPolicy != recipe.outputPolicy;
+  bool keepActiveForPreparation = false;
+  if ((transitionChanged || environmentChanged || outputPolicyChanged) && m_active &&
+      state == VulkanRuntimeGenerationState::State::ACTIVE)
+  {
+    const auto snapshot = m_host.AcquireSnapshot();
+    keepActiveForPreparation = snapshot && snapshot->drawableGeneration.IsValid() &&
+                               CanStageBesideActive(recipe, *snapshot);
+  }
+  if ((transitionChanged || environmentChanged || outputPolicyChanged) && m_active &&
+      state == VulkanRuntimeGenerationState::State::ACTIVE && !keepActiveForPreparation)
   {
     if (!m_state.RequestReplacement())
     {
       KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
                 "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
-                "reason=REQUEST_REPLACEMENT_REJECTED state={} transitionChanged=1",
-                GenerationStateName(state));
+                "reason=REQUEST_REPLACEMENT_REJECTED state={} transitionChanged={} "
+                "environmentChanged={} outputPolicyChanged={}",
+                GenerationStateName(state), transitionChanged, environmentChanged,
+                outputPolicyChanged);
       return false;
     }
     if (!m_active->BeginQuiesce())
@@ -104,8 +179,11 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   // A committed output transition may supersede the correlation while an earlier runtime
   // generation is draining. Keep the newest exact recipe; activation transactions themselves
   // are immutable and cannot be retargeted.
+  ++m_recipeRevision;
   m_recipe = std::move(recipe);
   m_hasRecipe = true;
+  m_stagedSuccessor.reset();
+  m_stagedPreparationFailure.reset();
   return true;
 }
 
@@ -123,6 +201,10 @@ void VulkanRuntimeGenerationController::RequestShutdown() noexcept
     m_state.RequestShutdown();
     return;
   }
+  // A staged successor is unpublished and presentation-free, so ordinary candidate
+  // destruction is the complete cancellation protocol.
+  m_stagedSuccessor.reset();
+  m_stagedPreparationFailure.reset();
   CancelActivationTransaction();
   m_state.RequestShutdown();
 }
@@ -185,27 +267,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
     case State::NO_RUNTIME:
       return BuildAndPublishInitial(*snapshot);
     case State::ACTIVE:
-    {
-      if (m_active && SnapshotMatchesRuntime(*snapshot, *m_active))
-        return VulkanRuntimeGenerationProgress::CURRENT;
-      const auto observation = m_active &&
-                                       m_active->RealizationKey() &&
-                                       m_active->RealizationKey()->drawable ==
-                                           snapshot->drawableGeneration
-                                   ? (m_state.RequestReplacement()
-                                          ? VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED
-                                          : VulkanRuntimeGenerationState::Observation::REJECTED)
-                                   : m_state.Observe(snapshot->drawableGeneration.value);
-      if (observation != VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED || !m_active ||
-          !m_active->BeginQuiesce())
-      {
-        m_state.Fail();
-        return VulkanRuntimeGenerationProgress::UNAVAILABLE;
-      }
-      CLog::Log(LOGINFO, "VULKAN_GEOMETRY_REREALIZE state=QUIESCING from={} to={}",
-                m_state.AdmittedGeneration(), m_state.LatestRequestedGeneration());
-      return VulkanRuntimeGenerationProgress::WAITING;
-    }
+      return ProgressActiveRuntime(*snapshot);
     case State::QUIESCING:
     {
       static_cast<void>(m_state.Observe(snapshot->drawableGeneration.value));
@@ -226,6 +288,8 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
     case State::REALIZING:
       if (m_state.LatestRequestedGeneration() != snapshot->drawableGeneration.value)
         m_state.CandidateBecameStale(snapshot->drawableGeneration.value);
+      if (m_active && m_stagedSuccessor)
+        return PromoteStagedSuccessor(*snapshot);
       return m_active ? BuildAndPublishReplacement() : BuildAndPublishInitial(*snapshot);
     case State::UNAVAILABLE:
       return VulkanRuntimeGenerationProgress::UNAVAILABLE;
@@ -329,6 +393,178 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
   return ContinueActivationTransaction();
 }
 
+bool VulkanRuntimeGenerationController::CanStageBesideActive(
+    const VulkanNativeRuntimeRecipe& desired,
+    const VulkanNativeRuntimeSnapshot& snapshot) noexcept
+{
+  return !m_state.ShutdownRequested() &&
+         m_state.CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE && m_active &&
+         m_active->IsActive() && m_active->CanAcceptNewWork() && !m_retainedPredecessor &&
+         NativeSnapshotMatchesRuntime(snapshot, *m_active) &&
+         m_host.CanPrepareSuccessorWhileActive(*m_active, desired, snapshot);
+}
+
+VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiveRuntime(
+    const VulkanNativeRuntimeSnapshot& snapshot) noexcept
+{
+  if (!m_active)
+  {
+    m_state.Fail();
+    return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
+
+  if (SnapshotMatchesRuntime(snapshot, *m_active) &&
+      RuntimeMatchesDesiredRecipe(*m_active, m_recipe))
+  {
+    m_stagedSuccessor.reset();
+    m_stagedPreparationFailure.reset();
+    return VulkanRuntimeGenerationProgress::CURRENT;
+  }
+
+  const auto canStage = [&]() noexcept { return CanStageBesideActive(m_recipe, snapshot); };
+  if (m_stagedSuccessor)
+  {
+    auto& staged = *m_stagedSuccessor;
+    const auto latest = m_host.AcquireSnapshot();
+    const bool current = latest && latest->drawableGeneration.IsValid() && staged.candidate &&
+                         staged.recipeRevision == m_recipeRevision &&
+                         staged.realizationKey && staged.candidate->RealizationKey() &&
+                         *staged.realizationKey == *staged.candidate->RealizationKey() &&
+                         SnapshotMatchesRuntime(*latest, *staged.candidate) &&
+                         RuntimeMatchesDesiredRecipe(*staged.candidate, m_recipe) &&
+                         staged.candidate->IsPreparedWithoutPresentation() &&
+                         CanStageBesideActive(m_recipe, *latest);
+    if (current)
+    {
+      const auto eligibility = m_host.PresentationEligibility(*staged.candidate);
+      if (eligibility == VulkanRuntimePresentationEligibility::BLOCKED)
+        return VulkanRuntimeGenerationProgress::CURRENT;
+      if (eligibility == VulkanRuntimePresentationEligibility::ELIGIBLE)
+      {
+        if (!m_state.RequestReplacement() || !m_active->BeginQuiesce())
+        {
+          m_stagedSuccessor.reset();
+          m_state.Fail();
+          return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+        }
+        return VulkanRuntimeGenerationProgress::WAITING;
+      }
+    }
+    m_stagedSuccessor.reset();
+  }
+
+  if (canStage())
+  {
+    const StagedPreparationFailureKey failureKey{m_active->RealizationKey(), m_recipeRevision};
+    if (m_stagedPreparationFailure && *m_stagedPreparationFailure == failureKey)
+      return VulkanRuntimeGenerationProgress::CURRENT;
+
+    auto result = m_host.BuildCandidate(m_recipe, snapshot, m_active.get());
+    if (m_state.ShutdownRequested())
+      return VulkanRuntimeGenerationProgress::WAITING;
+    if (!result.Succeeded() || !result.bundle ||
+        !result.bundle->IsPreparedWithoutPresentation())
+    {
+      m_stagedPreparationFailure = failureKey;
+      CLog::Log(LOGERROR,
+                "VULKAN_RUNTIME_STAGE status=PREPARATION_FAILED drawable_generation={} "
+                "recipe_revision={} builder_status={}",
+                snapshot.drawableGeneration.value, m_recipeRevision,
+                static_cast<int>(result.status));
+      return VulkanRuntimeGenerationProgress::CURRENT;
+    }
+
+    auto candidate = std::move(result.bundle);
+    const auto latest = m_host.AcquireSnapshot();
+    if (!latest || !latest->drawableGeneration.IsValid() ||
+        !SnapshotMatchesRuntime(*latest, *candidate) ||
+        !RuntimeMatchesDesiredRecipe(*candidate, m_recipe) ||
+        !canStage())
+      return VulkanRuntimeGenerationProgress::WAITING;
+
+    StagedSuccessor staged;
+    staged.realizationKey = candidate->RealizationKey();
+    staged.recipeRevision = m_recipeRevision;
+    staged.candidate = std::move(candidate);
+    m_stagedSuccessor.emplace(std::move(staged));
+    m_stagedPreparationFailure.reset();
+
+    const auto eligibility = m_host.PresentationEligibility(*m_stagedSuccessor->candidate);
+    if (eligibility == VulkanRuntimePresentationEligibility::BLOCKED)
+      return VulkanRuntimeGenerationProgress::CURRENT;
+    if (eligibility == VulkanRuntimePresentationEligibility::ELIGIBLE)
+    {
+      if (!m_state.RequestReplacement() || !m_active->BeginQuiesce())
+      {
+        m_stagedSuccessor.reset();
+        m_state.Fail();
+        return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+      }
+      return VulkanRuntimeGenerationProgress::WAITING;
+    }
+
+    m_stagedSuccessor.reset();
+    m_stagedPreparationFailure = failureKey;
+    return VulkanRuntimeGenerationProgress::CURRENT;
+  }
+
+  m_stagedPreparationFailure.reset();
+  m_stagedSuccessor.reset();
+  const auto observation = m_active->RealizationKey() &&
+                                   m_active->RealizationKey()->drawable ==
+                                       snapshot.drawableGeneration
+                               ? (m_state.RequestReplacement()
+                                      ? VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED
+                                      : VulkanRuntimeGenerationState::Observation::REJECTED)
+                               : m_state.Observe(snapshot.drawableGeneration.value);
+  if (observation != VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED ||
+      !m_active->BeginQuiesce())
+  {
+    m_state.Fail();
+    return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
+  CLog::Log(LOGINFO, "VULKAN_GEOMETRY_REREALIZE state=QUIESCING from={} to={}",
+            m_state.AdmittedGeneration(), m_state.LatestRequestedGeneration());
+  return VulkanRuntimeGenerationProgress::WAITING;
+}
+
+VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStagedSuccessor(
+    const VulkanNativeRuntimeSnapshot& snapshot) noexcept
+{
+  if (!m_stagedSuccessor || !m_stagedSuccessor->candidate || !m_active ||
+      m_state.CurrentState() != VulkanRuntimeGenerationState::State::REALIZING)
+    return VulkanRuntimeGenerationProgress::WAITING;
+
+  auto& staged = *m_stagedSuccessor;
+  const auto latest = m_host.AcquireSnapshot();
+  if (!latest || !latest->drawableGeneration.IsValid())
+    return VulkanRuntimeGenerationProgress::WAITING;
+  if (staged.recipeRevision != m_recipeRevision || !staged.realizationKey ||
+      !staged.candidate->RealizationKey() ||
+      *staged.realizationKey != *staged.candidate->RealizationKey() ||
+      !SnapshotMatchesRuntime(snapshot, *staged.candidate) ||
+      !SnapshotMatchesRuntime(*latest, *staged.candidate) ||
+      !RuntimeMatchesDesiredRecipe(*staged.candidate, m_recipe) ||
+      !staged.candidate->IsPreparedWithoutPresentation())
+  {
+    m_stagedSuccessor.reset();
+    return BuildAndPublishReplacement();
+  }
+
+  if (m_host.PresentationEligibility(*staged.candidate) !=
+      VulkanRuntimePresentationEligibility::ELIGIBLE)
+    return VulkanRuntimeGenerationProgress::WAITING;
+
+  ActivationTransaction transaction;
+  transaction.candidate = std::move(staged.candidate);
+  transaction.drawableGeneration = latest->drawableGeneration.value;
+  transaction.realizationKey = transaction.candidate->RealizationKey();
+  transaction.correlation = transaction.candidate->OutputTransitionProvenance();
+  m_stagedSuccessor.reset();
+  m_activationTransaction.emplace(std::move(transaction));
+  return ContinueActivationTransaction();
+}
+
 VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActivationTransaction()
     noexcept
 {
@@ -395,14 +631,56 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
                                ? MakeVulkanRuntimeRealizationKey(
                                      *snapshot, RuntimePhysicalDevice(*transaction.candidate))
                                : std::nullopt;
-  if (snapshot->drawableGeneration.value != transaction.drawableGeneration ||
-      !transaction.realizationKey || !snapshotKey || *snapshotKey != *transaction.realizationKey)
+  if (transaction.phase != Phase::COMMITTING &&
+      (snapshot->drawableGeneration.value != transaction.drawableGeneration ||
+       !transaction.realizationKey || !snapshotKey || *snapshotKey != *transaction.realizationKey))
   {
     const auto generation = snapshot->drawableGeneration.value;
     CancelActivationTransaction();
     m_state.CandidateBecameStale(generation);
     return VulkanRuntimeGenerationProgress::WAITING;
   }
+  if (transaction.phase != Phase::COMMITTING &&
+      (!SnapshotMatchesRuntime(*snapshot, *transaction.candidate) ||
+       !RuntimeMatchesDesiredRecipe(*transaction.candidate, m_recipe)))
+  {
+    const auto generation = snapshot->drawableGeneration.value;
+    CancelActivationTransaction();
+    m_state.CandidateBecameStale(generation);
+    return VulkanRuntimeGenerationProgress::WAITING;
+  }
+
+  const auto presentationEligibility = m_host.PresentationEligibility(*transaction.candidate);
+  if (presentationEligibility != VulkanRuntimePresentationEligibility::ELIGIBLE)
+    return VulkanRuntimeGenerationProgress::WAITING;
+
+  if (!transaction.initial && m_state.CurrentState() ==
+                                  VulkanRuntimeGenerationState::State::ACTIVE)
+  {
+    if (!m_active || !m_state.RequestReplacement() || !m_active->BeginQuiesce())
+    {
+      CancelActivationTransaction();
+      m_state.Fail();
+      return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+    }
+    return VulkanRuntimeGenerationProgress::WAITING;
+  }
+  if (!transaction.initial && m_state.CurrentState() ==
+                                  VulkanRuntimeGenerationState::State::QUIESCING)
+  {
+    if (!m_active || !m_active->ProgressQuiesce() || !m_active->IsQuiescent())
+      return VulkanRuntimeGenerationProgress::WAITING;
+    if (!m_state.MarkQuiescent())
+    {
+      CancelActivationTransaction();
+      m_state.Fail();
+      return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+    }
+    return VulkanRuntimeGenerationProgress::WAITING;
+  }
+  if (!transaction.initial && m_state.CurrentState() !=
+                                  VulkanRuntimeGenerationState::State::REALIZING)
+    return VulkanRuntimeGenerationProgress::WAITING;
 
   if (!transaction.candidatePublicationReady)
   {
@@ -493,6 +771,8 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
                               : std::nullopt;
     if (!finalSnapshot || !finalKey || !transaction.realizationKey ||
         *finalKey != *transaction.realizationKey ||
+        !SnapshotMatchesRuntime(*finalSnapshot, *transaction.candidate) ||
+        !RuntimeMatchesDesiredRecipe(*transaction.candidate, m_recipe) ||
         !finalSnapshot->drawableGeneration.IsValid() ||
         finalSnapshot->drawableGeneration.value != transaction.drawableGeneration)
     {

@@ -388,6 +388,23 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
               drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
     return Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_RESOLUTION_FAILED);
   }
+  const auto& outputPolicy = candidate->OutputPolicy();
+  if (!outputPolicy)
+    return Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_RESOLUTION_FAILED);
+  const auto referenceWhite = outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+                                      output->contract && output->contract->IsValid()
+                                  ? std::optional<float>{output->contract->sdrReferenceWhiteNits}
+                                  : std::nullopt;
+  const auto expectedIntent = outputPolicy->MakeRealizationIntent(referenceWhite);
+  if (!expectedIntent)
+    return Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_RESOLUTION_FAILED);
+  if (!output->intent.IsValid())
+    output->intent = *expectedIntent;
+  else if (output->intent.policy != expectedIntent->policy ||
+           output->intent.transfer != expectedIntent->transfer ||
+           output->intent.outputPrimaries != expectedIntent->outputPrimaries ||
+           output->intent.referenceWhiteNits != expectedIntent->referenceWhiteNits)
+    return Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_RESOLUTION_FAILED);
   CLog::Log(LOGINFO,
             "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
             "candidate_generation={} presentation_generation={} stage=OUTPUT_RESOLVE_COMPLETE "
@@ -420,7 +437,12 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
               static_cast<int>(realization.presentationGraphStatus));
     auto result = Failure(VulkanNativeRuntimeBuilderStatus::OUTPUT_GRAPH_FAILED);
     result.outputRealization = realization;
-    if (realization.status == VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED)
+    if (realization.status ==
+        VulkanRuntimeOutputRealizationStatus::UNSUPPORTED_OUTPUT_INTENT)
+      result.status = VulkanNativeRuntimeBuilderStatus::OUTPUT_INTENT_UNSUPPORTED;
+    else if (realization.status == VulkanRuntimeOutputRealizationStatus::PQ_GRAPH_FAILED)
+      result.status = VulkanNativeRuntimeBuilderStatus::PQ_GRAPH_FAILED;
+    else if (realization.status == VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED)
     {
       result.status = VulkanNativeRuntimeBuilderStatus::WAYLAND_TARGET_FAILED;
       result.waylandTargetStatus = realization.waylandTargetStatus;
@@ -440,7 +462,7 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
             "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
             "candidate_generation={} stage=READY_VERIFY",
             drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
-  if (!candidate->IsPreparedForActivation())
+  if (!candidate->IsInternallyPrepared())
   {
     CLog::Log(LOGINFO,
               "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
@@ -450,8 +472,10 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
   }
   CLog::Log(LOGINFO,
             "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
-            "candidate_generation={} stage=BUILD_COMPLETE status=SUCCESS",
-            drawableGeneration, drawableWidth, drawableHeight, candidate->Generation());
+            "candidate_generation={} stage=BUILD_COMPLETE status=INTERNALLY_PREPARED "
+            "presentation_eligibility={}",
+            drawableGeneration, drawableWidth, drawableHeight, candidate->Generation(),
+            static_cast<int>(candidate->PresentationEligibility()));
   return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(candidate), {}, {}};
 }
 } // namespace KODI::RENDERING::VULKAN

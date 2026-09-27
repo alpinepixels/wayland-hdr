@@ -113,6 +113,15 @@ public:
   std::optional<PresentationSurfaceIdentity> GetPresentationSurfaceIdentity() const override;
   [[nodiscard]] std::optional<WaylandNativeSurfaceSnapshot>
   GetVulkanNativeSurfaceSnapshot() const;
+  [[nodiscard]] WaylandCandidateImageDescriptionAuthoritySnapshot
+  GetCandidateImageDescriptionAuthoritySnapshot() const;
+  [[nodiscard]] std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
+  PrepareCandidatePqImageDescription(
+      KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
+      uint64_t runtimeGeneration,
+      KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
+      PresentationSurfaceIdentity surface,
+      PresentationDrawableGeneration drawable);
   [[nodiscard]] static ZeroSizeConfigureResolution ResolveZeroSizeConfigure(
       CSizeInt configuredSize,
       CSizeInt windowedBufferSize,

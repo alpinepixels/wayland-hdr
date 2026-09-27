@@ -53,6 +53,7 @@ list(APPEND SOURCES VulkanCompletedSdrOutput.cpp)
 list(APPEND SOURCES VulkanSdrOutputExecutor.cpp)
 list(APPEND SOURCES VulkanPqOutputExecutor.cpp)
 list(APPEND SOURCES VulkanRuntimePqOutputDescriptor.cpp VulkanRuntimePqOutputGraph.cpp)
+list(APPEND SOURCES VulkanRuntimePqPresentationGraph.cpp)
 
 set(HEADERS VulkanDevice.h
             VulkanNativeOutputPolicy.h
@@ -122,12 +123,12 @@ set(HEADERS VulkanDevice.h
             VulkanSdrWaylandPresentationCoordinator.h
             VulkanGuiShaderSet.h)
 list(APPEND HEADERS VulkanSdrOutputPipeline.h)
-list(APPEND HEADERS VulkanRuntimeSdrOutputDescriptor.h)
-list(APPEND HEADERS VulkanCompletedSdrOutput.h)
-list(APPEND HEADERS VulkanRuntimePqOutputContract.h)
 list(APPEND HEADERS VulkanPqOutputPipeline.h)
 list(APPEND HEADERS VulkanPqOutputExecutor.h VulkanCompletedPqOutput.h VulkanPqOutputSourceBinding.h)
-list(APPEND HEADERS VulkanRuntimePqOutputDescriptor.h VulkanRuntimePqOutputGraph.h)
+list(APPEND HEADERS VulkanRuntimePqOutputDescriptor.h VulkanRuntimePqOutputGraph.h
+                    VulkanRuntimePqOutputContract.h VulkanRuntimePqPresentationGraph.h)
+list(APPEND HEADERS VulkanRuntimeSdrOutputDescriptor.h)
+list(APPEND HEADERS VulkanCompletedSdrOutput.h)
 list(APPEND HEADERS VulkanSdrOutputExecutor.h)
 
 list(APPEND SOURCES VulkanCompositionPipeline.cpp)

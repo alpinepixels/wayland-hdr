@@ -924,6 +924,27 @@ CWinSystemWayland::GetVulkanNativeSurfaceSnapshot() const
   return snapshot.IsValid() ? std::optional{snapshot} : std::nullopt;
 }
 
+WaylandCandidateImageDescriptionAuthoritySnapshot
+CWinSystemWayland::GetCandidateImageDescriptionAuthoritySnapshot() const
+{
+  return m_colorManager ? m_colorManager->GetCandidateImageDescriptionAuthoritySnapshot()
+                        : WaylandCandidateImageDescriptionAuthoritySnapshot{};
+}
+
+std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
+CWinSystemWayland::PrepareCandidatePqImageDescription(
+    KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
+    uint64_t runtimeGeneration,
+    KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
+    PresentationSurfaceIdentity surface,
+    PresentationDrawableGeneration drawable)
+{
+  return m_colorManager
+             ? m_colorManager->PrepareCandidatePqImageDescription(
+                   runtimeCandidate, runtimeGeneration, outputPolicy, surface, drawable)
+             : nullptr;
+}
+
 std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
 CWinSystemWayland::GetVideoRealizedOutputObservation() const
 {

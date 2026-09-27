@@ -59,6 +59,22 @@ public:
       const VulkanNativeRuntimeRecipe& recipe,
       const VulkanNativeRuntimeSnapshot& snapshot,
       VulkanRuntimeBundle* predecessor) noexcept = 0;
+  //! A capability query: true only when candidate-local preparation can coexist with
+  //! this active runtime without changing any current presentation/resource authority.
+  [[nodiscard]] virtual bool CanPrepareSuccessorWhileActive(
+      const VulkanRuntimeBundle& active,
+      const VulkanNativeRuntimeRecipe& desired,
+      const VulkanNativeRuntimeSnapshot& snapshot) noexcept
+  {
+    return false;
+  }
+  //! Test/platform seam for presentation capability changes. Production defaults to the
+  //! immutable candidate's own preparation facts.
+  [[nodiscard]] virtual VulkanRuntimePresentationEligibility PresentationEligibility(
+      const VulkanRuntimeBundle& candidate) const noexcept
+  {
+    return candidate.PresentationEligibility();
+  }
   //! Reserve candidate-owned coordinator bindings only after snapshot freshness is proven.
   [[nodiscard]] virtual CandidatePublicationReadiness PrepareCandidatePublication(
       VulkanRuntimeBundle&) noexcept
@@ -230,6 +246,12 @@ private:
   [[nodiscard]] VulkanRuntimeGenerationProgress BuildAndPublishInitial(
       const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
   [[nodiscard]] VulkanRuntimeGenerationProgress BuildAndPublishReplacement() noexcept;
+  [[nodiscard]] VulkanRuntimeGenerationProgress ProgressActiveRuntime(
+      const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
+  [[nodiscard]] VulkanRuntimeGenerationProgress PromoteStagedSuccessor(
+      const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
+  [[nodiscard]] bool CanStageBesideActive(const VulkanNativeRuntimeRecipe& desired,
+                                         const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
   [[nodiscard]] bool RetireActive() noexcept;
   [[nodiscard]] VulkanRuntimeGenerationProgress ContinueActivationTransaction() noexcept;
   void CancelActivationTransaction() noexcept;
@@ -260,12 +282,30 @@ private:
     ActivationTransaction* transaction{};
   };
 
+  struct StagedSuccessor
+  {
+    std::unique_ptr<VulkanRuntimeBundle> candidate;
+    std::optional<VulkanRuntimeRealizationKey> realizationKey;
+    uint64_t recipeRevision{};
+  };
+
+  struct StagedPreparationFailureKey
+  {
+    std::optional<VulkanRuntimeRealizationKey> activeKey;
+    uint64_t recipeRevision{};
+    friend bool operator==(const StagedPreparationFailureKey&,
+                           const StagedPreparationFailureKey&) = default;
+  };
+
   VulkanRuntimeGenerationHost& m_host;
   VulkanRuntimeGenerationState m_state;
   VulkanNativeRuntimeRecipe m_recipe;
   std::unique_ptr<VulkanRuntimeBundle> m_active;
   std::unique_ptr<VulkanRuntimeBundle> m_retainedPredecessor;
   std::optional<ActivationTransaction> m_activationTransaction;
+  std::optional<StagedSuccessor> m_stagedSuccessor;
+  std::optional<StagedPreparationFailureKey> m_stagedPreparationFailure;
+  uint64_t m_recipeRevision{};
   bool m_hasRecipe{};
   bool m_shutdownAfterCommit{};
 };

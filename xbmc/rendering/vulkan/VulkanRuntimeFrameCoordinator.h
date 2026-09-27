@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <optional>
+#include <optional>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -63,6 +64,7 @@ struct VulkanRuntimeFrameInput
   KODI::VIDEO::GuiCompositionColorDomain guiColor;
   bool guiReferenceWhiteIsSdr{true};
   bool guiPremultipliedAlpha{true};
+  std::optional<float> guiReferenceWhiteNits;
   VulkanOutputTransformContract outputTransform;
   uint64_t outputTransformGeneration{};
   uint64_t realizationGeneration{};
@@ -108,6 +110,11 @@ public:
   //! output work, but it never begins a producer frame or admits source work.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressAccepted(
       const VulkanRuntimeFrameInput& input) noexcept;
+  //! True if input carries a valid VIDEO_GUI frame identity that has not yet
+  //! been accepted by this coordinator. Stable GUI content is intentionally not
+  //! an admission token.
+  [[nodiscard]] bool HasUnconsumedAcceptedVideoInput(
+      const VulkanRuntimeFrameInput& input) const noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Reconcile() noexcept;
   //! Binds a newly admitted video graph without replacing the coordinator.
   //! Existing GUI-only work may already be pending in the shared composition

@@ -5,7 +5,9 @@
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "windowing/wayland/WinSystemWayland.h"
+#include "settings/lib/ISettingCallback.h"
 
+#include <atomic>
 #include <memory>
 #include <cstdint>
 #include <optional>
@@ -24,7 +26,8 @@ class WaylandVulkanOutputRealizationTestAccess;
 //! candidate is never active until a complete graph bundle is attached.
 class CWinSystemWaylandVulkan final : public CWinSystemWayland,
                                       public KODI::RENDERING::VULKAN::CRenderSystemVulkan,
-                                      public KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost
+                                      public KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost,
+                                      public ISettingCallback
 {
 public:
   using CWinSystemWayland::Register;
@@ -38,8 +41,12 @@ public:
   CRenderSystemBase* GetRenderSystem() override { return this; }
 
   bool InitWindowSystem() override;
+  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
   bool InitRenderSystem() override;
   bool PrepareVideoRenderer(CRenderManager& renderManager) override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimePresentationEligibility
+  PresentationEligibility(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate) const noexcept override;
   bool BeginRender() override;
   GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
   void EndGuiComposite() override;
@@ -54,6 +61,10 @@ public:
   [[nodiscard]] bool AdmitNativeVideo(
       const KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleRequest& request,
       CRenderManager& renderManager) noexcept;
+  //! Selects recipe policy before runtime construction; this never realizes or activates output.
+  [[nodiscard]] bool RequestSystemNeutralOutputPolicy(
+      KODI::VIDEO::OutputSurfaceEncoding encoding,
+      KODI::VIDEO::OutputColorPrimaries outputPrimaries) noexcept;
   void OnVideoOutputTransitionRequested(
       const KODI::VIDEO::OutputTransitionCorrelation& correlation,
       CRenderManager& renderManager) override;
@@ -70,6 +81,10 @@ public:
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor) noexcept override;
+  [[nodiscard]] bool CanPrepareSuccessorWhileActive(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::CandidatePublicationReadiness PrepareCandidatePublication(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   void CancelCandidatePublication(
@@ -119,12 +134,22 @@ private:
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
 
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
+  [[nodiscard]] bool EnsureFinalShutdownAuthority(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
+  [[nodiscard]] bool ConsumeFinalShutdownAuthorities() noexcept;
+  void RefreshOutputEnvironmentOnOwnerThread() noexcept;
+  void UnregisterOutputEnvironmentSettingsCallback() noexcept;
   void PublishCurrentVideoFrame() noexcept;
   [[nodiscard]] std::optional<
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput>
   BuildOutputRealizationInput(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
                               const WaylandNativeSurfaceSnapshot& snapshot) noexcept;
   void SetContextSize(CSizeInt size) override { m_contextSize = size; }
+
+protected:
+  void OnOutputEnvironmentMayHaveChanged() override;
+
+private:
 
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
   CRenderManager* m_renderManager{};
@@ -135,6 +160,9 @@ private:
   KODI::RENDERING::VULKAN::VulkanRuntimeBundle* m_stagedHostBundle{};
   uint64_t m_hostActivationTicketGeneration{};
   std::thread::id m_runtimeOwnerThread;
+  std::atomic<bool> m_outputEnvironmentRefreshRequested{false};
+  bool m_outputEnvironmentSettingsCallbackRegistered{};
+  bool m_runtimeRecipeUpdatePending{};
   bool m_loggedRuntimeStateProgression{};
   CSizeInt m_contextSize;
   bool m_guiCompositeAdmitted{};

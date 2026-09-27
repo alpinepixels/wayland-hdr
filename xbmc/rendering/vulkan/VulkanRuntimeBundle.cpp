@@ -1,4 +1,5 @@
 #include "VulkanRuntimeBundle.h"
+#include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "VulkanVideoRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
@@ -50,6 +51,8 @@ const char* VulkanRuntimeOutputRealizationStatusToString(
   {
     case VulkanRuntimeOutputRealizationStatus::SUCCESS: return "SUCCESS";
     case VulkanRuntimeOutputRealizationStatus::INVALID_STATE: return "INVALID_STATE";
+    case VulkanRuntimeOutputRealizationStatus::UNSUPPORTED_OUTPUT_INTENT:
+      return "UNSUPPORTED_OUTPUT_INTENT";
     case VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT: return "INVALID_CONTRACT";
     case VulkanRuntimeOutputRealizationStatus::INVALID_PRESENTATION_GENERATION:
       return "INVALID_PRESENTATION_GENERATION";
@@ -59,8 +62,13 @@ const char* VulkanRuntimeOutputRealizationStatusToString(
       return "WAYLAND_TARGET_FAILED";
     case VulkanRuntimeOutputRealizationStatus::OUTPUT_GRAPH_FAILED:
       return "OUTPUT_GRAPH_FAILED";
+    case VulkanRuntimeOutputRealizationStatus::PQ_GRAPH_FAILED: return "PQ_GRAPH_FAILED";
     case VulkanRuntimeOutputRealizationStatus::PRESENTATION_GRAPH_FAILED:
       return "PRESENTATION_GRAPH_FAILED";
+    case VulkanRuntimeOutputRealizationStatus::PQ_PRESENTATION_GRAPH_FAILED:
+      return "PQ_PRESENTATION_GRAPH_FAILED";
+    case VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE:
+      return "PRESENTATION_CONTRACT_UNAVAILABLE";
   }
   return "UNKNOWN";
 }
@@ -132,7 +140,8 @@ VulkanRuntimeBundle::VulkanRuntimeBundle(VulkanRuntimeCapabilities capabilities)
 
 bool VulkanRuntimeBundle::MarkReady(VulkanRuntimeCapabilities capabilities) noexcept
 {
-  if ((m_state != VulkanRuntimeState::UNINITIALIZED && m_state != VulkanRuntimeState::PREPARING) ||
+  if (m_native.pqOutput ||
+      (m_state != VulkanRuntimeState::UNINITIALIZED && m_state != VulkanRuntimeState::PREPARING) ||
       (m_activationPrepared && !m_outputPrepared))
     return false;
   m_capabilities = std::move(capabilities);
@@ -181,12 +190,15 @@ bool VulkanRuntimeBundle::BeginQuiesce() noexcept
   if (m_state == VulkanRuntimeState::QUIESCING || m_state == VulkanRuntimeState::QUIESCENT)
     return true;
   if (m_state != VulkanRuntimeState::ACTIVE && m_state != VulkanRuntimeState::READY &&
-      !(m_state == VulkanRuntimeState::PREPARING && m_outputPrepared))
+      !(m_state == VulkanRuntimeState::PREPARING && m_nativeReady))
     return false;
   m_state = VulkanRuntimeState::QUIESCING;
   if (m_native.video)
     m_native.video->SetAcceptingNewWork(false);
-  if (ObserveOutstandingOwnership().Empty())
+  // Empty graph ownership is not sufficient to stop quiesce progression: a graph's submitted
+  // command slot may still be pending at the shared foundation. Keep the bundle QUIESCING until
+  // both authorities report drained; IsQuiescent() remains the full retirement predicate.
+  if (ObserveOutstandingOwnership().Empty() && (!Foundation() || Foundation()->IsQuiescent()))
     m_state = VulkanRuntimeState::QUIESCENT;
   return true;
 }
@@ -199,7 +211,12 @@ VulkanRuntimeOutstandingOwnership VulkanRuntimeBundle::ObserveOutstandingOwnersh
   ownership.gui = m_native.gui && m_native.gui->HasOutstandingOwnership();
   ownership.composition = m_native.composition && m_native.composition->HasOutstandingOwnership();
   ownership.output = m_native.output && m_native.output->HasOutstandingOwnership();
+  ownership.output = ownership.output ||
+                     (m_native.pqOutput && m_native.pqOutput->HasOutstandingOwnership());
   ownership.presentation = m_native.presentation && m_native.presentation->Coordinator().IsPending();
+  ownership.presentation = ownership.presentation ||
+                          (m_native.pqPresentation &&
+                           m_native.pqPresentation->HasOutstandingOwnership());
   ownership.video = m_native.video && m_native.video->HasOutstandingOwnership();
   return ownership;
 }
@@ -207,7 +224,7 @@ VulkanRuntimeOutstandingOwnership VulkanRuntimeBundle::ObserveOutstandingOwnersh
 bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
 {
   if (m_state == VulkanRuntimeState::QUIESCENT)
-    return true;
+    return IsQuiescent();
   if (m_state != VulkanRuntimeState::QUIESCING)
     return false;
 
@@ -226,6 +243,12 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
 VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::RealizeOutput(
     const OutputRealizationInput& input) noexcept
 {
+  if (input.intent.transfer == KODI::VIDEO::OutputColorTransfer::PQ)
+  {
+    VulkanRuntimeOutputRealizationResult result;
+    result.status = VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE;
+    return result;
+  }
   auto result = PrepareOutput(input);
   if (!result.Succeeded())
     return result;
@@ -237,10 +260,150 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
 {
   VulkanRuntimeOutputRealizationResult result;
   auto* foundation = Foundation();
-  if (!m_nativeReady || m_native.output || !foundation || !m_native.wayland ||
+  if (!m_nativeReady || m_native.output || m_native.pqOutput || !foundation || !m_native.wayland ||
       !m_native.composition || m_state != VulkanRuntimeState::PREPARING)
     return result;
-  if (!input.contract.IsValid())
+  if (!input.intent.IsValid())
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+    return result;
+  }
+  if (!m_outputPolicy ||
+      input.intent.policy.authorityIdentity != m_outputPolicy->authorityIdentity ||
+      input.intent.policy.generation != m_outputPolicy->generation)
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+    return result;
+  }
+  if (input.intent.transfer == KODI::VIDEO::OutputColorTransfer::HLG)
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::UNSUPPORTED_OUTPUT_INTENT;
+    return result;
+  }
+  if (input.intent.transfer == KODI::VIDEO::OutputColorTransfer::PQ)
+  {
+    const auto expectedIntent = m_outputPolicy->MakeRealizationIntent();
+    const auto preparation = m_native.composition->ObserveTargetPreparation();
+    if (input.candidateImageDescription)
+    {
+      const auto description = input.candidateImageDescription->GetSnapshot();
+      const auto& identity = description.identity;
+      const KODI::VIDEO::OutputPolicyGenerationIdentity policy{
+          m_outputPolicy->authorityIdentity, m_outputPolicy->generation};
+      if (!m_realizationKey || !identity.IsValid() ||
+          description.state == KODI::WINDOWING::WAYLAND::
+                                   WaylandCandidateImageDescriptionState::STALE ||
+          identity.runtimeCandidate != m_ownerInstanceIdentity ||
+          identity.runtimeGeneration != m_generation || identity.outputPolicy != policy ||
+          identity.surface != m_realizationKey->surface ||
+          identity.drawable.value != m_realizationKey->drawable.value)
+      {
+        result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+        return result;
+      }
+    }
+    if (!expectedIntent || input.intent != *expectedIntent || input.contract || !preparation ||
+        !preparation->IsValid() || !m_outputEnvironment ||
+        !m_outputEnvironment->HasAuthoritativeGuiFacts() ||
+        !std::isfinite(*m_outputEnvironment->guiReferenceWhiteNits) ||
+        input.intent.outputPrimaries != KODI::VIDEO::OutputColorPrimaries::BT2020 ||
+        m_native.video ||
+        preparation->mode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 ||
+        m_nextOutputPoolGeneration == 0 ||
+        m_nextOutputPoolGeneration == std::numeric_limits<uint64_t>::max())
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+      return result;
+    }
+
+    VulkanRuntimePqOutputContract contract{
+        input.intent, m_ownerInstanceIdentity, *preparation,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32, KODI::VIDEO::OutputColorRange::FULL,
+        10, KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT,
+        m_nextOutputPoolGeneration};
+    if (!contract.IsValid())
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+      return result;
+    }
+
+    const auto transform = ResolveVulkanGuiOnlyPqOutputTransformContract(
+        contract, *m_outputEnvironment);
+    if (!transform.IsValid())
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+      return result;
+    }
+
+    const uint64_t presentationGeneration =
+        m_realizationKey ? m_realizationKey->presentation.value : input.presentationGeneration;
+    if (presentationGeneration == 0)
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_PRESENTATION_GENERATION;
+      return result;
+    }
+
+    VulkanRuntimePqOutputGraphInput graphInput{
+        foundation->Device(), foundation->Commands(), foundation->Completion(),
+        m_native.composition->Targets(), m_ownerInstanceIdentity, m_generation,
+        preparation->extent, contract.outputFormat,
+        contract.outputPoolGeneration, input.outputPipelineApi, input.outputImageApi,
+        input.outputOffscreenApi, input.pqOutputApi, input.descriptorApi};
+    auto graphResult = VulkanRuntimePqOutputGraph::Create(graphInput);
+    result.pqGraphStatus = graphResult.first;
+    if (graphResult.first != VulkanRuntimePqOutputGraphStatus::SUCCESS || !graphResult.second)
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::PQ_GRAPH_FAILED;
+      return result;
+    }
+
+    result.waylandTargetStatus = m_native.wayland->PreparePqPresentation(
+        contract.range, contract.channelDepth, presentationGeneration);
+    if (result.waylandTargetStatus != VulkanRuntimeWaylandTargetStatus::SUCCESS)
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED;
+      return result;
+    }
+
+    VulkanRuntimePqPresentationGraphInput pqPresentationInput{
+        *foundation, *m_native.wayland, *graphResult.second, input.presentationApi};
+    auto pqPresentationResult = VulkanRuntimePqPresentationGraph::Create(pqPresentationInput);
+    result.pqPresentationGraphStatus = pqPresentationResult.first;
+    if (pqPresentationResult.first != VulkanRuntimePqPresentationGraphStatus::SUCCESS ||
+        !pqPresentationResult.second)
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::PQ_PRESENTATION_GRAPH_FAILED;
+      return result;
+    }
+
+    m_native.pqOutput = std::move(graphResult.second);
+    m_native.pqPresentation = std::move(pqPresentationResult.second);
+    m_candidateImageDescription = input.candidateImageDescription;
+    m_pqOutputContract = std::move(contract);
+    m_pendingPresentationGeneration = presentationGeneration;
+    m_pendingPresentationApi = input.presentationApi;
+    m_pendingOldSwapchain = input.oldSwapchain;
+    m_pendingSwapchainGeneration = input.swapchainGeneration;
+    m_outputTransform = *transform.contract;
+    m_outputTransformGeneration = contract.outputPoolGeneration;
+    m_presentationTargetIdentity = input.presentationTargetIdentity;
+    ++m_nextOutputPoolGeneration;
+    m_outputPrepared = true;
+    result.status = VulkanRuntimeOutputRealizationStatus::SUCCESS;
+    return result;
+  }
+  if (!input.contract || !input.contract->IsValid() ||
+      !input.contract->HasValidVideoProvenance())
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+    return result;
+  }
+  const auto& transform = *input.contract;
+  const auto expectedIntent = m_outputPolicy->MakeRealizationIntent(
+      std::optional<float>{transform.sdrReferenceWhiteNits});
+  if (!expectedIntent || input.intent != *expectedIntent ||
+      input.intent.transfer != transform.transfer ||
+      input.intent.outputPrimaries != transform.primaries)
   {
     result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
     return result;
@@ -256,7 +419,7 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
     return result;
   }
   result.waylandTargetStatus =
-      m_native.wayland->PrepareOutput(input.contract, input.presentationGeneration);
+      m_native.wayland->PrepareOutput(transform, input.presentationGeneration);
   if (result.waylandTargetStatus != VulkanRuntimeWaylandTargetStatus::SUCCESS)
   {
     result.status = VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED;
@@ -290,8 +453,8 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
   else
     m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
         *m_native.gui, *m_native.composition, *m_native.output);
-  m_outputTransform = input.contract;
-  m_outputTransformGeneration = input.contract.generations.renderTargetAdapterGeneration;
+  m_outputTransform = transform;
+  m_outputTransformGeneration = transform.videoProvenance->renderTargetAdapterGeneration;
   m_presentationTargetIdentity = input.presentationTargetIdentity;
   result.status = VulkanRuntimeOutputRealizationStatus::SUCCESS;
   return result;
@@ -300,12 +463,17 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
 VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
     VulkanRuntimeBundle* predecessor) noexcept
 {
+  m_presentationCommitEntered = true;
   VulkanRuntimeOutputRealizationResult result;
   auto* foundation = Foundation();
   if (!m_nativeReady || !m_outputPrepared || !m_native.output || !m_native.wayland ||
       !foundation || m_native.presentation || m_state != VulkanRuntimeState::PREPARING ||
       m_pendingPresentationGeneration == 0)
+  {
+    if (m_native.pqOutput && m_pqOutputContract)
+      result.status = VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE;
     return result;
+  }
 
   VkSwapchainKHR oldSwapchain = m_pendingOldSwapchain;
   uint64_t swapchainGeneration = m_pendingSwapchainGeneration;
@@ -399,7 +567,8 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
             m_native.composition != nullptr, m_frameCoordinator != nullptr,
             m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
             stateAllowsAttach);
-  if (!m_nativeReady || m_native.video || !foundation || !m_native.gui || !m_native.composition ||
+  if (!m_nativeReady || m_native.video || m_pqOutputContract || !foundation || !m_native.gui ||
+      !m_native.composition ||
       !stateAllowsAttach)
   {
     const char* reason = !m_nativeReady ? "NATIVE_NOT_READY" :
@@ -652,6 +821,8 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
                     KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
   input.guiReferenceWhiteIsSdr = true;
   input.guiPremultipliedAlpha = true;
+  if (m_outputEnvironment && m_outputEnvironment->HasAuthoritativeGuiFacts())
+    input.guiReferenceWhiteNits = m_outputEnvironment->guiReferenceWhiteNits;
   input.outputTransform = m_outputTransform;
   input.outputTransformGeneration = m_outputTransformGeneration;
   input.realizationGeneration = m_realizationGeneration;
@@ -678,6 +849,23 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
               m_native.video->Producer().HasActiveTransaction());
   }
 
+  if (m_native.pqPresentation && m_native.pqPresentation->IsPending())
+  {
+    const auto status = m_native.pqPresentation->Reconcile();
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-FRAME-DISPATCH PQ_PRESENTATION_RECONCILE status={} pendingAfter={}",
+        static_cast<int>(status), m_native.pqPresentation->IsPending());
+  }
+  if (m_native.pqOutput &&
+      m_native.pqOutput->Executor().State() == VulkanPqOutputExecutorStatus::PENDING)
+  {
+    const auto status = m_native.pqOutput->Reconcile();
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+                               "VULKAN-FRAME-DISPATCH PQ_OUTPUT_RECONCILE status={} published={}",
+                               static_cast<int>(status),
+                               m_native.pqOutput->Publication().HasCurrent());
+  }
+
   auto* presentation = m_native.presentation ? &m_native.presentation->Coordinator() : nullptr;
   if (presentation && presentation->IsPending())
   {
@@ -694,10 +882,11 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
     }
   }
 
-  // ProgressAccepted only consumes GUI/video work that was already accepted
-  // by their producer owners. It never begins a GUI frame or admits a video
-  // producer request; those gates are held at BeginFrame()/VulkanRuntimeVideoGraph.
-  // Drain mode must therefore continue this progression after admission closes.
+  // Reconcile an accepted coordinator transaction regardless of mode. Once it
+  // reaches COMPLETE, however, DRAIN may start another composition only when a
+  // concrete pre-quiesce input remains unconsumed: a completed GUI lease or a
+  // new exact VIDEO_GUI input identity. Reacquiring retained GUI content alone
+  // would manufacture another frame after the finite accepted work set ended.
   if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::PENDING)
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
@@ -718,16 +907,75 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
               m_native.composition->Executor().HasPendingCompletionToken(),
               m_native.composition->Executor().PendingCompletionValue());
   }
+  else if (m_frameCoordinator->State() ==
+               VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE &&
+           m_native.pqOutput)
+  {
+    if (!m_native.pqOutput->CanAcceptComposition())
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-FRAME-DISPATCH PQ_OUTPUT_WAIT reason=TARGET_OR_PUBLICATION_OWNED "
+          "compositionRetained=1 outputState={} publicationCurrent={}",
+          static_cast<int>(m_native.pqOutput->Executor().State()),
+          m_native.pqOutput->Publication().HasCurrent());
+    }
+    else
+    {
+      auto completed = m_frameCoordinator->TakeCompletedComposition();
+      if (!completed)
+      {
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGERROR, "VULKAN-FRAME-DISPATCH PQ_OUTPUT_FAILED predicate=TAKE_COMPOSITION");
+      }
+      else
+      {
+        const auto status = m_native.pqOutput->ExecuteComposition(
+            std::move(*completed), m_outputTransform, m_outputTransformGeneration);
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGINFO,
+            "VULKAN-FRAME-DISPATCH PQ_OUTPUT_EXECUTE status={} outputState={} "
+            "sourceRetained={}",
+            static_cast<int>(status), static_cast<int>(m_native.pqOutput->Executor().State()),
+            m_native.pqOutput->Executor().HasOutputLease());
+      }
+    }
+  }
   else if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
            m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=PROGRESS_ACCEPTED "
-              "stateBefore={}",
-              static_cast<int>(m_frameCoordinator->State()));
-    const auto status = m_frameCoordinator->ProgressAccepted(input);
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_PROGRESS status={}",
-              static_cast<int>(status));
+    if (m_native.pqOutput && !m_native.pqOutput->CanAcceptComposition())
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-FRAME-DISPATCH PQ_FRAME_ADMISSION blocked=1 outputState={} publicationCurrent={}",
+          static_cast<int>(m_native.pqOutput->Executor().State()),
+          m_native.pqOutput->Publication().HasCurrent());
+    }
+    else if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE &&
+             mode == NativeFrameProgressMode::DRAIN &&
+             !m_native.gui->Frame().HasUnconsumedCompletedLease() &&
+             !m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=STOP_DRAIN "
+          "reason=ACCEPTED_WORK_EXHAUSTED state={} completedGuiLease=0 "
+          "unconsumedVideoInput=0",
+          static_cast<int>(m_frameCoordinator->State()));
+    }
+    else if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=PROGRESS_ACCEPTED "
+          "stateBefore={}",
+          static_cast<int>(m_frameCoordinator->State()));
+      const auto status = m_frameCoordinator->ProgressAccepted(input);
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_PROGRESS status={}",
+          static_cast<int>(status));
+    }
   }
   else if (m_frameCoordinator->State() ==
            VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED)
@@ -769,6 +1017,24 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
   if ((mode == NativeFrameProgressMode::NORMAL && !IsActive()) ||
       (mode == NativeFrameProgressMode::DRAIN && m_state != VulkanRuntimeState::QUIESCING))
     return result;
+
+  if (m_pqOutputContract)
+  {
+    if (!m_native.pqOutput || !m_native.pqPresentation || !m_native.wayland)
+      return result;
+    const auto status = m_native.pqPresentation->PresentCompletedOutput();
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-FRAME-DISPATCH PQ_PRESENTATION_SUBMIT status={} outputPublished={} "
+        "presentationPending={} targetReady={}",
+        static_cast<int>(status), m_native.pqOutput->Publication().HasCurrent(),
+        m_native.pqPresentation->IsPending(), m_native.wayland->Target().IsReady());
+    if (status == VulkanRuntimePqPresentationGraphStatus::SUBMITTED)
+      result.presentation = VulkanNativePresentationDisposition::SUBMITTED;
+    else if (status == VulkanRuntimePqPresentationGraphStatus::FAILED)
+      result.presentation = VulkanNativePresentationDisposition::FAILED;
+    return result;
+  }
 
   auto* presentation = m_native.presentation ? &m_native.presentation->Coordinator() : nullptr;
 
@@ -877,17 +1143,22 @@ bool VulkanRuntimeBundle::ReleaseRetiredOutputTarget() noexcept
   if (!m_nativeReady ||
       (m_state != VulkanRuntimeState::QUIESCENT && m_state != VulkanRuntimeState::RETIRING))
     return false;
-  if (!m_native.output)
+  if (!m_native.output && !m_native.pqOutput)
     return true;
-  if (m_native.output->HasOutstandingOwnership() ||
-      (m_native.presentation && m_native.presentation->Coordinator().IsPending()))
+  if ((m_native.output && m_native.output->HasOutstandingOwnership()) ||
+      (m_native.pqOutput && m_native.pqOutput->HasOutstandingOwnership()) ||
+      (m_native.presentation && m_native.presentation->Coordinator().IsPending()) ||
+      (m_native.pqPresentation && m_native.pqPresentation->HasOutstandingOwnership()))
     return false;
 
   // The frame coordinator and presentation graph borrow the persistent output graph. Tear
   // those dependents down first; the remaining pool/image lifetime then ends at graph reset.
   m_frameCoordinator.reset();
+  m_native.pqPresentation.reset();
   m_native.presentation.reset();
   m_native.output.reset();
+  m_native.pqOutput.reset();
+  m_pqOutputContract.reset();
   return true;
 }
 
@@ -895,8 +1166,10 @@ bool VulkanRuntimeBundle::ReleaseRetiredWaylandTarget() noexcept
 {
   if (!m_nativeReady || !m_native.wayland ||
       (m_state != VulkanRuntimeState::QUIESCENT && m_state != VulkanRuntimeState::RETIRING) ||
-      (m_native.presentation && m_native.presentation->Coordinator().IsPending()))
+      (m_native.presentation && m_native.presentation->Coordinator().IsPending()) ||
+      (m_native.pqPresentation && m_native.pqPresentation->HasOutstandingOwnership()))
     return false;
+  m_native.pqPresentation.reset();
   if (!m_native.wayland->Target().IsReady())
     return true;
 
@@ -911,7 +1184,9 @@ bool VulkanRuntimeBundle::BeginRetire() noexcept
 {
   if (m_activationPrepared)
     return false;
-  if (m_nativeReady && m_state != VulkanRuntimeState::QUIESCENT)
+  // QUIESCENT is the graph-level state. Retirement also requires the shared foundation's
+  // command pool to have released every submitted slot.
+  if (m_nativeReady && !IsQuiescent())
     return false;
   if (!m_nativeReady && m_state != VulkanRuntimeState::ACTIVE &&
       m_state != VulkanRuntimeState::READY && m_state != VulkanRuntimeState::QUIESCENT)

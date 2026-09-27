@@ -11,6 +11,9 @@
 #include "VulkanRuntimeVideoGraph.h"
 #include "VulkanRuntimeCompositionGraph.h"
 #include "VulkanRuntimeSdrOutputGraph.h"
+#include "VulkanRuntimePqOutputGraph.h"
+#include "VulkanRuntimePqOutputContract.h"
+#include "VulkanRuntimePqPresentationGraph.h"
 #include "VulkanRuntimePresentationGraph.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "VulkanRuntimeFrameCoordinator.h"
@@ -21,6 +24,17 @@
 #include "cores/VideoPlayer/VideoColorPolicy.h"
 
 class CRenderManager;
+
+namespace KODI::RENDERING::VULKAN::TEST
+{
+class VulkanRuntimeBundleTestAccess;
+class VulkanRuntimeGenerationControllerTestAccess;
+}
+
+namespace KODI::WINDOWING::WAYLAND
+{
+class CWaylandCandidateImageDescriptionOwner;
+}
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -72,12 +86,37 @@ enum class VulkanRuntimeOutputRealizationStatus
 {
   SUCCESS,
   INVALID_STATE,
+  UNSUPPORTED_OUTPUT_INTENT,
   INVALID_CONTRACT,
   INVALID_PRESENTATION_GENERATION,
   TARGET_PREPARATION_UNAVAILABLE,
   WAYLAND_TARGET_FAILED,
   OUTPUT_GRAPH_FAILED,
+  PQ_GRAPH_FAILED,
   PRESENTATION_GRAPH_FAILED,
+  PQ_PRESENTATION_GRAPH_FAILED,
+  PRESENTATION_CONTRACT_UNAVAILABLE,
+};
+
+//! Candidate presentation readiness is distinct from candidate-local preparation.
+//! BLOCKED candidates are complete and presentation-free, but must not enter the
+//! activation transaction until the presentation authority changes.
+enum class VulkanRuntimePresentationEligibility
+{
+  NOT_PREPARED,
+  BLOCKED,
+  ELIGIBLE,
+};
+
+enum class VulkanRuntimeCandidateImageDescriptionRetirementStatus
+{
+  NOT_REQUIRED,
+  PENDING,
+  COMPLETE,
+  OWNER_UNAVAILABLE,
+  OWNER_ADMISSION_CLOSED,
+  IDENTITY_MISMATCH,
+  RETIREMENT_FAILED,
 };
 
 struct VulkanRuntimeOutputRealizationResult
@@ -90,6 +129,9 @@ struct VulkanRuntimeOutputRealizationResult
       VulkanRuntimeSdrOutputGraphStatus::INVALID_INPUT};
   VulkanRuntimePresentationGraphStatus presentationGraphStatus{
       VulkanRuntimePresentationGraphStatus::INVALID_INPUT};
+  VulkanRuntimePqOutputGraphStatus pqGraphStatus{VulkanRuntimePqOutputGraphStatus::INVALID_INPUT};
+  VulkanRuntimePqPresentationGraphStatus pqPresentationGraphStatus{
+      VulkanRuntimePqPresentationGraphStatus::INVALID_INPUT};
   bool irreversiblePresentationAttemptStarted{};
 
   [[nodiscard]] bool Succeeded() const noexcept
@@ -147,7 +189,9 @@ public:
     std::unique_ptr<VulkanRuntimeVideoGraph> video;
     std::unique_ptr<VulkanRuntimeCompositionGraph> composition;
     std::unique_ptr<VulkanRuntimeSdrOutputGraph> output;
+    std::unique_ptr<VulkanRuntimePqOutputGraph> pqOutput;
     std::unique_ptr<VulkanRuntimePresentationGraph> presentation;
+    std::unique_ptr<VulkanRuntimePqPresentationGraph> pqPresentation;
   };
   using BeginCallback = bool (*)(void*) noexcept;
   using EndCallback = bool (*)(void*) noexcept;
@@ -156,17 +200,23 @@ public:
 
   struct OutputRealizationInput
   {
-    VulkanOutputTransformContract contract;
+    KODI::VIDEO::OutputRealizationIntent intent;
+    // Present for the existing video/system output-contract route. GUI-only PQ
+    // derives its transform from immutable candidate-owned authorities instead.
+    std::optional<VulkanOutputTransformContract> contract;
     uint64_t presentationGeneration{};
     KODI::VIDEO::PresentationTargetIdentity presentationTargetIdentity;
     VulkanGraphicsPipelineNativeApi outputPipelineApi{};
     VulkanOwnedImageNativeApi outputImageApi{};
     VulkanOffscreenNativeApi outputOffscreenApi{};
     VulkanSdrOutputNativeApi outputApi{};
+    VulkanPqOutputNativeApi pqOutputApi{};
     VulkanDescriptorNativeApi descriptorApi{};
     VulkanWaylandPresentationNativeApi presentationApi{};
     VkSwapchainKHR oldSwapchain{VK_NULL_HANDLE};
     uint64_t swapchainGeneration{};
+    std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
+        candidateImageDescription;
   };
 
   struct Callbacks
@@ -214,6 +264,31 @@ public:
                          m_outputPrepared && m_native.output && m_native.wayland &&
                          m_native.wayland->IsCoreReady());
   }
+  [[nodiscard]] bool IsInternallyPrepared() const noexcept
+  {
+    return IsPreparedForActivation() ||
+           (m_nativeReady && m_state == VulkanRuntimeState::PREPARING && m_outputPrepared &&
+            m_native.pqOutput && m_pqOutputContract && m_native.wayland &&
+            m_native.wayland->IsCoreReady());
+  }
+  [[nodiscard]] bool IsPreparedWithoutPresentation() const noexcept
+  {
+    // OutputRealizationInput may carry a prospective logical target identity. That identity is
+    // not current-presentation authority: the irreversible boundary is presentation commit and
+    // binding the native presentation graph/target below.
+    return IsInternallyPrepared() && m_state == VulkanRuntimeState::PREPARING &&
+           m_native.wayland && m_native.wayland->IsCoreReady() &&
+           !m_native.wayland->Target().IsReady() && !m_native.presentation &&
+           !m_presentationCommitEntered && m_realizationGeneration == 0;
+  }
+  [[nodiscard]] VulkanRuntimePresentationEligibility PresentationEligibility() const noexcept
+  {
+    if (IsPreparedForActivation())
+      return VulkanRuntimePresentationEligibility::ELIGIBLE;
+    if (IsInternallyPrepared())
+      return VulkanRuntimePresentationEligibility::BLOCKED;
+    return VulkanRuntimePresentationEligibility::NOT_PREPARED;
+  }
   [[nodiscard]] bool PrepareActivation() noexcept;
   void CommitPreparedActivation() noexcept;
   void CancelPreparedActivation() noexcept;
@@ -223,6 +298,8 @@ public:
   }
   [[nodiscard]] bool BeginQuiesce() noexcept;
   [[nodiscard]] bool ProgressQuiesce() noexcept;
+  // QUIESCENT is the graph-level state; this query also requires the shared command pool to be
+  // quiescent before the runtime is eligible for retirement.
   [[nodiscard]] bool IsQuiescent() const noexcept
   {
     return m_state == VulkanRuntimeState::QUIESCENT &&
@@ -311,9 +388,67 @@ public:
   }
   [[nodiscard]] VulkanRuntimeGuiGraph* GuiGraph() noexcept { return m_native.gui.get(); }
   [[nodiscard]] VulkanRuntimeVideoGraph* VideoGraph() noexcept { return m_native.video.get(); }
+  [[nodiscard]] const VulkanRuntimeVideoGraph* VideoGraph() const noexcept
+  {
+    return m_native.video.get();
+  }
   [[nodiscard]] VulkanRuntimeWaylandTarget* WaylandTarget() noexcept { return m_native.wayland.get(); }
+  [[nodiscard]] const VulkanRuntimeWaylandTarget* WaylandTarget() const noexcept
+  {
+    return m_native.wayland.get();
+  }
   [[nodiscard]] VulkanRuntimeSdrOutputGraph* OutputGraph() noexcept { return m_native.output.get(); }
+  [[nodiscard]] VulkanRuntimePqOutputGraph* PqOutputGraph() noexcept
+  {
+    return m_native.pqOutput.get();
+  }
+  [[nodiscard]] const std::shared_ptr<
+      KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>&
+  CandidateImageDescription() const noexcept
+  {
+    return m_candidateImageDescription;
+  }
+  //! Starts candidate-local Wayland image-description retirement without dropping its owner.
+  [[nodiscard]] VulkanRuntimeCandidateImageDescriptionRetirementStatus
+  ProgressCandidateImageDescriptionRetirement() noexcept;
+  //! True only when this bundle's exact candidate owner has no physical resource or has an exact
+  //! terminal completion record.
+  [[nodiscard]] bool IsCandidateImageDescriptionRetirementTerminal() const noexcept;
+  //! Progresses a quiescent failed candidate through owner retirement and bundle terminalization.
+  //! COMPLETE means both runtime-owned graph resources are safe to release and the exact
+  //! candidate image-description owner is absent or physically terminal.
+  [[nodiscard]] VulkanRuntimeCandidateImageDescriptionRetirementStatus
+  ProgressFailedCandidateRetirement() noexcept;
+  [[nodiscard]] bool IsFailedCandidateTerminal() const noexcept;
+  [[nodiscard]] bool PresentationCommitEntered() const noexcept
+  {
+    return m_presentationCommitEntered;
+  }
+  [[nodiscard]] const std::optional<VulkanRuntimePqOutputContract>& PqOutputContract() const noexcept
+  {
+    return m_pqOutputContract;
+  }
+  [[nodiscard]] const VulkanOutputTransformContract& OutputTransform() const noexcept
+  {
+    return m_outputTransform;
+  }
+  [[nodiscard]] uint64_t OutputTransformGeneration() const noexcept
+  {
+    return m_outputTransformGeneration;
+  }
   [[nodiscard]] VulkanRuntimePresentationGraph* PresentationGraph() noexcept
+  {
+    return m_native.presentation.get();
+  }
+  [[nodiscard]] VulkanRuntimePqPresentationGraph* PqPresentationGraph() noexcept
+  {
+    return m_native.pqPresentation.get();
+  }
+  [[nodiscard]] const VulkanRuntimePqPresentationGraph* PqPresentationGraph() const noexcept
+  {
+    return m_native.pqPresentation.get();
+  }
+  [[nodiscard]] const VulkanRuntimePresentationGraph* PresentationGraph() const noexcept
   {
     return m_native.presentation.get();
   }
@@ -361,6 +496,9 @@ public:
   [[nodiscard]] bool FinishRetire() noexcept;
 
 private:
+  friend class TEST::VulkanRuntimeBundleTestAccess;
+  friend class TEST::VulkanRuntimeGenerationControllerTestAccess;
+
   enum class NativeFrameProgressMode
   {
     NORMAL,
@@ -387,6 +525,13 @@ private:
   VkSwapchainKHR m_pendingOldSwapchain{VK_NULL_HANDLE};
   uint64_t m_pendingSwapchainGeneration{};
   NativeGraphSet m_native;
+  // Declared after m_native so this candidate-scoped Wayland resource retires before the
+  // candidate's other runtime graph owners are destroyed.
+  std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
+      m_candidateImageDescription;
+  // Admission closure is permanent for this exact owner-executor lifetime. Cache it so a
+  // non-progressable candidate does not repeatedly submit an impossible retirement request.
+  bool m_candidateImageDescriptionAdmissionClosed{};
   std::unique_ptr<VulkanRuntimeFrameCoordinator> m_frameCoordinator;
   bool m_videoFrameExpected{};
   std::optional<VulkanRuntimeFrameInput::VideoFrame> m_presentedVideoFrame;
@@ -396,6 +541,8 @@ private:
   uint64_t m_realizationGeneration{};
   std::optional<VulkanOutputTargetHandle> m_lastPresentedOutput;
   uint64_t m_nextOutputPoolGeneration{1};
+  std::optional<VulkanRuntimePqOutputContract> m_pqOutputContract;
+  bool m_presentationCommitEntered{};
 };
 
 } // namespace KODI::RENDERING::VULKAN
