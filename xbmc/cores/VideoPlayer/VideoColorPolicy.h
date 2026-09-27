@@ -78,6 +78,21 @@ enum class GuiReferenceWhiteProvenance
   POLICY_FALLBACK,
 };
 
+struct OutputEnvironmentIdentity
+{
+  uint64_t displayGeneration{0};
+  // Generation of effective settings-derived output-environment facts, not
+  // VideoColorPolicySettings::generation.
+  uint64_t settingsGeneration{0};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return displayGeneration != 0 && settingsGeneration != 0;
+  }
+  friend bool operator==(const OutputEnvironmentIdentity&,
+                         const OutputEnvironmentIdentity&) = default;
+};
+
 struct OutputEnvironmentSnapshot
 {
   // The one raw display query sampled for this output decision.  Range and
@@ -89,15 +104,22 @@ struct OutputEnvironmentSnapshot
   OutputEnvironmentFactStatus guiReferenceWhiteStatus{OutputEnvironmentFactStatus::UNKNOWN};
   std::optional<float> guiReferenceWhiteNits;
   GuiReferenceWhiteProvenance guiReferenceWhiteProvenance{GuiReferenceWhiteProvenance::NONE};
-  // Existing independent semantic domains form the immutable environment
-  // identity; no parallel global generation is introduced.
+  // Display capabilities and settings-derived output-environment facts have
+  // independent semantic generations. This is intentionally not the broader
+  // video-policy settings generation.
   uint64_t displayGeneration{0};
+  // Generation of effective settings-derived output-environment facts, not
+  // the broader video-policy settings generation.
   uint64_t settingsGeneration{0};
 
-  [[nodiscard]] bool IsCurrentFor(uint64_t display, uint64_t settings) const
+  [[nodiscard]] OutputEnvironmentIdentity Identity() const noexcept
   {
-    return displayGeneration != 0 && settingsGeneration != 0 && displayGeneration == display &&
-           settingsGeneration == settings;
+    return {displayGeneration, settingsGeneration};
+  }
+
+  [[nodiscard]] bool IsValidForDisplay(uint64_t display) const noexcept
+  {
+    return displayGeneration != 0 && settingsGeneration != 0 && displayGeneration == display;
   }
 
   [[nodiscard]] bool HasAuthoritativeGuiFacts() const

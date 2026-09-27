@@ -434,7 +434,7 @@ TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionRequiresCurrentQuali
   EXPECT_EQ(BuildTarget(*target, request).status,
             LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE);
   request.outputEnvironment = LinearEnvironment();
-  request.outputEnvironment->settingsGeneration = 99;
+  request.outputEnvironment->displayGeneration = 99;
   EXPECT_EQ(BuildTarget(*target, request).status,
             LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE);
 }

@@ -341,7 +341,7 @@ struct GuiCompositePreparationRequest
   [[nodiscard]] bool IsValid() const
   {
     if (!authorization.IsValid() ||
-        !environment.IsCurrentFor(authorization.displayGeneration, authorization.settingsGeneration) ||
+        !environment.IsValidForDisplay(authorization.displayGeneration) ||
         !environment.HasAuthoritativeGuiFacts())
     {
       return false;
@@ -374,10 +374,7 @@ struct GuiCompositePreparationRequest
          left.authorization.rendererGeneration == right.authorization.rendererGeneration &&
          left.authorization.displayGeneration == right.authorization.displayGeneration &&
          left.authorization.settingsGeneration == right.authorization.settingsGeneration &&
-         left.environment.IsCurrentFor(right.environment.displayGeneration,
-                                       right.environment.settingsGeneration) &&
-         right.environment.IsCurrentFor(left.environment.displayGeneration,
-                                        left.environment.settingsGeneration) &&
+         left.environment.Identity() == right.environment.Identity() &&
          HasSameGuiCompositeContract(left.contract, right.contract);
 }
 
@@ -393,10 +390,9 @@ struct GuiCompositePreparationRequest
          left.authorization.displayGeneration == right.authorization.displayGeneration &&
          left.authorization.settingsGeneration == right.authorization.settingsGeneration &&
          HasSameOutputEnvironmentSnapshot(left.environment, right.environment) &&
-         left.environment.IsCurrentFor(right.authorization.displayGeneration,
-                                       right.authorization.settingsGeneration) &&
-         right.environment.IsCurrentFor(left.authorization.displayGeneration,
-                                        left.authorization.settingsGeneration) &&
+         left.environment.Identity() == right.environment.Identity() &&
+         left.environment.IsValidForDisplay(right.authorization.displayGeneration) &&
+         right.environment.IsValidForDisplay(left.authorization.displayGeneration) &&
          HasSameGuiCompositeContract(left.contract, right.contract);
 }
 
@@ -782,8 +778,8 @@ public:
         m_active->request.authorization.rendererGeneration != successorAuthorization.rendererGeneration ||
         m_active->request.authorization.displayGeneration != successorAuthorization.displayGeneration ||
         m_active->request.authorization.settingsGeneration != successorAuthorization.settingsGeneration ||
-        !m_active->request.environment.IsCurrentFor(successorAuthorization.displayGeneration,
-                                             successorAuthorization.settingsGeneration))
+        !m_active->request.environment.IsValidForDisplay(
+            successorAuthorization.displayGeneration))
     {
       return GuiCompositeParticipantStatus::STALE;
     }
@@ -820,10 +816,16 @@ private:
   {
     return m_active && m_activePhysicalResourceAvailable &&
            m_active->request.authorization.rendererGeneration == request.authorization.rendererGeneration &&
-           m_active->request.environment.IsCurrentFor(request.authorization.displayGeneration,
-                                                       request.authorization.settingsGeneration) &&
-           request.environment.IsCurrentFor(m_active->request.authorization.displayGeneration,
-                                            m_active->request.authorization.settingsGeneration) &&
+           m_active->request.authorization.displayGeneration ==
+               request.authorization.displayGeneration &&
+           m_active->request.authorization.settingsGeneration ==
+               request.authorization.settingsGeneration &&
+           m_active->request.environment.IsValidForDisplay(
+               request.authorization.displayGeneration) &&
+           request.environment.IsValidForDisplay(
+               m_active->request.authorization.displayGeneration) &&
+           HasSameOutputEnvironmentSnapshot(m_active->request.environment, request.environment) &&
+           m_active->request.environment.Identity() == request.environment.Identity() &&
            HasSameGuiCompositeContract(m_active->request.contract, request.contract);
   }
 

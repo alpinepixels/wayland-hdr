@@ -94,6 +94,11 @@ KODI::VIDEO::PresentationTargetCoordinatorResult CWinSystemBase::PublishGuiPrese
 
 KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::PublishInitialVideoColorPolicySnapshot()
 {
+  return m_videoColorPolicyAuthority->Publish(ResolveVideoColorPolicyEnvironment());
+}
+
+KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::ResolveVideoColorPolicyEnvironment()
+{
   using namespace KODI::VIDEO;
 
   VideoColorPolicySnapshots candidate;
@@ -122,6 +127,21 @@ KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::PublishInitialVideoColorP
                 ? GuiReferenceWhiteProvenance::USER_POLICY
                 : GuiReferenceWhiteProvenance::POLICY_FALLBACK;
   candidate.hasOutputEnvironment = true;
+  return candidate;
+}
+
+std::optional<KODI::VIDEO::VideoColorPolicySnapshots>
+CWinSystemBase::RefreshVideoColorPolicyEnvironment()
+{
+  auto previous = m_videoColorPolicyAuthority->GetLastPublished();
+  if (!previous)
+    return std::nullopt;
+
+  auto environment = ResolveVideoColorPolicyEnvironment();
+  auto candidate = std::move(*previous);
+  candidate.display = std::move(environment.display);
+  candidate.outputEnvironment = std::move(environment.outputEnvironment);
+  candidate.hasOutputEnvironment = environment.hasOutputEnvironment;
   return m_videoColorPolicyAuthority->Publish(std::move(candidate));
 }
 

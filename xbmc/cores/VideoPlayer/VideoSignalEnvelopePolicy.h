@@ -159,7 +159,7 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool targetEnvironmentDisplayGenerationNonzero{};
   bool targetEnvironmentSettingsGenerationNonzero{};
   bool targetEnvironmentDisplayGenerationMatches{};
-  bool targetEnvironmentSettingsGenerationMatches{};
+  bool targetEnvironmentSettingsGenerationValid{};
   bool targetEnvironmentCurrent{};
   bool sourceTransferPrimariesEvaluated{};
   bool sourcePrimariesBt709Evaluated{};
@@ -351,10 +351,10 @@ struct VideoSignalEnvelopePolicyDecision
   diagnostics.targetEnvironmentSettingsGenerationNonzero = environment.settingsGeneration != 0;
   diagnostics.targetEnvironmentDisplayGenerationMatches =
       environment.displayGeneration == request.displayGeneration;
-  diagnostics.targetEnvironmentSettingsGenerationMatches =
-      environment.settingsGeneration == request.settingsGeneration;
+  diagnostics.targetEnvironmentSettingsGenerationValid =
+      environment.settingsGeneration != 0;
   diagnostics.targetEnvironmentCurrent =
-      environment.IsCurrentFor(request.displayGeneration, request.settingsGeneration);
+      environment.IsValidForDisplay(request.displayGeneration);
   if (!diagnostics.targetEnvironmentCurrent)
     return unknown(VideoSignalEnvelopeQualificationFailure::GENERATION_MISMATCH);
   diagnostics.targetDomainQualified = true;

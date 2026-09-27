@@ -136,6 +136,14 @@ public:
   //! Publish the conservative GUI-only policy available before VideoPlayer exists.
   KODI::VIDEO::VideoColorPolicySnapshots PublishInitialVideoColorPolicySnapshot();
 
+  //! Resolve only display/output-environment facts, independently of video source state.
+  [[nodiscard]] KODI::VIDEO::VideoColorPolicySnapshots
+  ResolveVideoColorPolicyEnvironment();
+
+  //! Refresh the published environment while preserving the last video-policy facts.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoColorPolicySnapshots>
+  RefreshVideoColorPolicyEnvironment();
+
   //! Publish the startup output-preparation facts that exist before a renderer is created.
   void PublishInitialVideoOutputPreparation(
       const KODI::VIDEO::VideoColorPolicySnapshots& colorPolicy);

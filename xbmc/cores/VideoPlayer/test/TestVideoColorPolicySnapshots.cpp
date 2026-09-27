@@ -27,6 +27,20 @@ VideoColorPolicySnapshots Candidate()
   return candidate;
 }
 
+VideoColorPolicySnapshots CandidateWithEnvironment()
+{
+  auto candidate = Candidate();
+  candidate.hasOutputEnvironment = true;
+  candidate.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.range = OutputColorRange::FULL;
+  candidate.outputEnvironment.guiReferenceWhiteStatus =
+      OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  candidate.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  return candidate;
+}
+
 VideoAuthorityRevocationRequest Request(VideoAuthorityRevocationEvent event)
 {
   using Event = VideoAuthorityRevocationEvent;
@@ -255,7 +269,8 @@ TEST(TestVideoColorPolicyAuthority, ExistsBeforeRenderManagerAndPublishesEnviron
   ASSERT_TRUE(published.hasOutputEnvironment);
   EXPECT_TRUE(published.outputEnvironment.HasAuthoritativeGuiFacts());
   EXPECT_EQ(published.outputEnvironment.displayGeneration, published.display.generation);
-  EXPECT_EQ(published.outputEnvironment.settingsGeneration, published.settings.generation);
+  EXPECT_EQ(published.outputEnvironment.settingsGeneration, 1U);
+  EXPECT_NE(published.outputEnvironment.settingsGeneration, 0U);
 }
 
 TEST(TestVideoColorPolicyAuthority, EquivalentPublicationPreservesAllGenerations)
@@ -291,6 +306,142 @@ TEST(TestVideoColorPolicyAuthority, ComponentChangesAdvanceOnlyTheirDomain)
   EXPECT_EQ(settingsChanged.renderer.generation, displayChanged.renderer.generation);
   EXPECT_EQ(settingsChanged.display.generation, displayChanged.display.generation);
   EXPECT_NE(settingsChanged.settings.generation, displayChanged.settings.generation);
+}
+
+TEST(TestVideoColorPolicySnapshots, VideoOnlySettingsPreserveOutputEnvironmentIdentity)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(CandidateWithEnvironment());
+  auto changed = CandidateWithEnvironment();
+  changed.settings.rendererPreference = RendererPreference::COLOR_PROCESSOR;
+
+  const auto published = owner.Publish(changed);
+  EXPECT_EQ(published.settings.generation, initial.settings.generation + 1U);
+  EXPECT_EQ(published.display.generation, initial.display.generation);
+  EXPECT_EQ(published.outputEnvironment.settingsGeneration,
+            initial.outputEnvironment.settingsGeneration);
+  EXPECT_EQ(published.outputEnvironment.Identity(), initial.outputEnvironment.Identity());
+  EXPECT_EQ(published.outputEnvironment.guiReferenceWhiteNits,
+            initial.outputEnvironment.guiReferenceWhiteNits);
+  EXPECT_EQ(published.outputEnvironment.range, initial.outputEnvironment.range);
+}
+
+TEST(TestVideoColorPolicySnapshots, EffectiveGuiReferenceWhiteChangeAdvancesEnvironmentDomain)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(CandidateWithEnvironment());
+  auto changed = CandidateWithEnvironment();
+  changed.outputEnvironment.guiReferenceWhiteNits = 250.0F;
+
+  const auto published = owner.Publish(changed);
+  EXPECT_EQ(published.settings.generation, initial.settings.generation + 1U);
+  EXPECT_EQ(published.outputEnvironment.settingsGeneration,
+            initial.outputEnvironment.settingsGeneration + 1U);
+  EXPECT_NE(published.outputEnvironment.Identity(), initial.outputEnvironment.Identity());
+  EXPECT_FLOAT_EQ(*initial.outputEnvironment.guiReferenceWhiteNits, 203.0F);
+  EXPECT_FLOAT_EQ(*published.outputEnvironment.guiReferenceWhiteNits, 250.0F);
+}
+
+TEST(TestVideoColorPolicySnapshots, EffectiveRangeChangeAdvancesEnvironmentDomain)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(CandidateWithEnvironment());
+  auto changed = CandidateWithEnvironment();
+  changed.outputEnvironment.range = OutputColorRange::LIMITED;
+
+  const auto published = owner.Publish(changed);
+  EXPECT_EQ(published.outputEnvironment.settingsGeneration,
+            initial.outputEnvironment.settingsGeneration + 1U);
+  EXPECT_EQ(published.display.generation, initial.display.generation);
+  EXPECT_EQ(published.outputEnvironment.range, OutputColorRange::LIMITED);
+}
+
+TEST(TestVideoColorPolicySnapshots, DisplayOnlyChangeAdvancesOnlyDisplayEnvironmentIdentity)
+{
+  VideoColorPolicySnapshotOwner owner;
+  auto initialCandidate = CandidateWithEnvironment();
+  initialCandidate.outputEnvironment.displayQuery.status =
+      DisplayCapabilityQueryStatus::AVAILABLE;
+  initialCandidate.outputEnvironment.displayQuery.peakLuminanceNits = 500.0F;
+  const auto initial = owner.Publish(initialCandidate);
+
+  auto changed = initialCandidate;
+  changed.outputEnvironment.displayQuery.peakLuminanceNits = 750.0F;
+  const auto published = owner.Publish(changed);
+  EXPECT_EQ(published.outputEnvironment.settingsGeneration,
+            initial.outputEnvironment.settingsGeneration);
+  EXPECT_EQ(published.display.generation, initial.display.generation + 1U);
+  EXPECT_EQ(published.settings.generation, initial.settings.generation);
+  EXPECT_NE(published.outputEnvironment.Identity(), initial.outputEnvironment.Identity());
+}
+
+TEST(TestVideoColorPolicySnapshots, IdenticalEffectiveEnvironmentDoesNotAdvanceItsGeneration)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(CandidateWithEnvironment());
+  auto equivalent = CandidateWithEnvironment();
+  equivalent.settings.rendererPreference = RendererPreference::COLOR_PROCESSOR;
+  const auto changedVideoPolicy = owner.Publish(equivalent);
+  const auto repeated = owner.Publish(equivalent);
+
+  EXPECT_EQ(changedVideoPolicy.outputEnvironment.settingsGeneration,
+            initial.outputEnvironment.settingsGeneration);
+  EXPECT_EQ(repeated.outputEnvironment.settingsGeneration,
+            changedVideoPolicy.outputEnvironment.settingsGeneration);
+  EXPECT_EQ(repeated.outputEnvironment.Identity(), changedVideoPolicy.outputEnvironment.Identity());
+}
+
+TEST(TestVideoColorPolicySnapshots, MixedChangesAdvanceBothSettingsDomainsIndependently)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(CandidateWithEnvironment());
+  auto videoOnly = CandidateWithEnvironment();
+  videoOnly.settings.rendererPreference = RendererPreference::COLOR_PROCESSOR;
+  const auto videoChanged = owner.Publish(videoOnly);
+
+  auto changed = CandidateWithEnvironment();
+  changed.settings.rendererPreference = RendererPreference::COLOR_PROCESSOR;
+  changed.outputEnvironment.guiReferenceWhiteNits = 250.0F;
+
+  const auto published = owner.Publish(changed);
+  EXPECT_EQ(videoChanged.settings.generation, initial.settings.generation + 1U);
+  EXPECT_EQ(videoChanged.outputEnvironment.settingsGeneration,
+            initial.outputEnvironment.settingsGeneration);
+  EXPECT_EQ(published.settings.generation, videoChanged.settings.generation + 1U);
+  EXPECT_EQ(published.outputEnvironment.settingsGeneration,
+            videoChanged.outputEnvironment.settingsGeneration + 1U);
+  EXPECT_NE(published.settings.generation,
+            published.outputEnvironment.settingsGeneration);
+}
+
+TEST(TestVideoColorPolicySnapshots, RevocationNeverReusesEnvironmentSettingsIdentity)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(CandidateWithEnvironment());
+  ASSERT_TRUE(initial.HasValidGenerations());
+  const auto revoked = owner.Revoke(Request(VideoAuthorityRevocationEvent::OWNERSHIP_CONTAINMENT),
+                                    GetAuthorityTuple(initial));
+  ASSERT_EQ(revoked.outcome, VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
+
+  const auto republished = owner.Publish(CandidateWithEnvironment());
+  EXPECT_EQ(republished.outputEnvironment.settingsGeneration,
+            initial.outputEnvironment.settingsGeneration + 1U);
+  EXPECT_NE(republished.outputEnvironment.Identity(), initial.outputEnvironment.Identity());
+  EXPECT_TRUE(republished.HasValidGenerations());
+}
+
+TEST(TestVideoColorPolicySnapshots, ReferenceWhiteValuesRemainRepresentable)
+{
+  VideoColorPolicySnapshotOwner owner;
+  auto candidate = CandidateWithEnvironment();
+  for (const float nits : {100.0F, 203.0F, 250.0F, 1000.0F})
+  {
+    candidate.outputEnvironment.guiReferenceWhiteNits = nits;
+    const auto published = owner.Publish(candidate);
+    ASSERT_TRUE(published.outputEnvironment.HasAuthoritativeGuiFacts());
+    EXPECT_FLOAT_EQ(*published.outputEnvironment.guiReferenceWhiteNits, nits);
+    EXPECT_TRUE(published.outputEnvironment.Identity().IsValid());
+  }
 }
 
 TEST(TestVideoColorPolicySnapshots, ConservativePqDisplayPublishesNamedTargetPeak)

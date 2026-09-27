@@ -300,6 +300,7 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
       if (m_colorManager)
         static_cast<void>(
             m_colorManager->SetOutput(output->GetGlobalName(), output->GetWaylandOutput()));
+      OnOutputEnvironmentMayHaveChanged();
       UpdateBufferScale();
       UpdateTouchDpi();
     }
@@ -328,6 +329,7 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
         static_cast<void>(m_colorManager->SetOutput(
             replacementOutput->GetGlobalName(), replacementOutput->GetWaylandOutput()));
       }
+      OnOutputEnvironmentMayHaveChanged();
 
       UpdateBufferScale();
       UpdateTouchDpi();
@@ -1627,6 +1629,7 @@ void CWinSystemWayland::OnOutputDone(std::uint32_t name)
 
   UpdateDisplayOutputAuthority();
   UpdateBufferScale();
+  OnOutputEnvironmentMayHaveChanged();
 }
 
 void CWinSystemWayland::UpdateDisplayOutputAuthority()
@@ -1689,6 +1692,7 @@ void CWinSystemWayland::OnOutputRemoved(std::uint32_t name)
     if (m_colorManager)
       static_cast<void>(m_colorManager->UnsetOutput(name));
     m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_HOTPLUG);
+    OnOutputEnvironmentMayHaveChanged();
   }
 }
 
@@ -2165,6 +2169,7 @@ CWinSystemWayland::GetOutputImageDescriptionPreparationPlatform()
 
 void CWinSystemWayland::QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event)
 {
+  OnOutputEnvironmentMayHaveChanged();
   const WinSystemWaylandMessagePayload::MsgOutputAuthorityInvalidation message{event};
   m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_AUTHORITY_INVALIDATION, &message,
                             sizeof(message));

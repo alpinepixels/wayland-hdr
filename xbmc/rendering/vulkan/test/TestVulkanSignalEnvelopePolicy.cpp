@@ -126,10 +126,11 @@ TEST(TestVulkanSignalEnvelopePolicy, PolicyGenerationChangesWithSettings)
   auto source = RgbSdrSource();
   auto request = QualifiedSdrRequest(source);
   request.settingsGeneration = 9;
-  request.outputEnvironment->settingsGeneration = 9;
+  ASSERT_EQ(request.outputEnvironment->settingsGeneration, 4U);
   const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
                                                          1080, true, 17);
   ASSERT_TRUE(decision.IsQualified());
+  EXPECT_TRUE(decision.diagnostics.targetEnvironmentCurrent);
   EXPECT_EQ(decision.identity.generation, 9);
   EXPECT_EQ(decision.envelope.compositionGeneration, 17);
 }

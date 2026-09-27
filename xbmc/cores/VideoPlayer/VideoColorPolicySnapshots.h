@@ -118,6 +118,9 @@ public:
 private:
   std::optional<VideoColorPolicySnapshots> m_published;
   std::optional<VideoColorPolicySnapshots> m_lastPublished;
+  // Monotonic even across snapshots without an environment and authority
+  // revocation, so an old environment identity is never reused.
+  uint64_t m_outputEnvironmentSettingsGeneration{0};
   VideoColorPolicySnapshotAuthorityState m_state{
       VideoColorPolicySnapshotAuthorityState::NEVER_PUBLISHED};
 };

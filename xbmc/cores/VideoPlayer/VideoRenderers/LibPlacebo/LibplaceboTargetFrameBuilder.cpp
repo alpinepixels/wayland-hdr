@@ -289,8 +289,7 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
   const bool linear = targetTransfer == PL_COLOR_TRC_LINEAR;
   if (linear && (!request.outputEnvironment ||
                  !request.outputEnvironment->HasAuthoritativeGuiFacts() ||
-                 !request.outputEnvironment->IsCurrentFor(request.displayGeneration,
-                                                          request.settingsGeneration)))
+                 !request.outputEnvironment->IsValidForDisplay(request.displayGeneration)))
     return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE, std::nullopt};
   switch (request.desiredOutput.encoding)
   {

@@ -54,7 +54,10 @@ VideoColorPolicySnapshotAuthorityTuple GetAuthorityTuple(const VideoColorPolicyS
 
 bool VideoColorPolicySnapshots::HasValidGenerations() const
 {
-  return renderer.generation != 0 && display.generation != 0 && settings.generation != 0;
+  return renderer.generation != 0 && display.generation != 0 && settings.generation != 0 &&
+         (!hasOutputEnvironment ||
+          (outputEnvironment.Identity().IsValid() &&
+           outputEnvironment.displayGeneration == display.generation));
 }
 
 bool HasSameRendererColorCapabilities(const RendererColorCapabilities& left,
@@ -217,8 +220,17 @@ VideoColorPolicySnapshots VideoColorPolicySnapshotOwner::Publish(
 
   if (candidate.hasOutputEnvironment)
   {
+    const bool sameEnvironmentSettings =
+        m_state == VideoColorPolicySnapshotAuthorityState::CURRENT && m_published &&
+        candidate.hasOutputEnvironment == m_published->hasOutputEnvironment &&
+        (!candidate.hasOutputEnvironment ||
+         HasSameOutputEnvironmentPolicyFacts(candidate.outputEnvironment,
+                                             m_published->outputEnvironment));
+    m_outputEnvironmentSettingsGeneration =
+        sameEnvironmentSettings ? m_outputEnvironmentSettingsGeneration
+                                : NextSemanticGeneration(m_outputEnvironmentSettingsGeneration);
     candidate.outputEnvironment.displayGeneration = candidate.display.generation;
-    candidate.outputEnvironment.settingsGeneration = candidate.settings.generation;
+    candidate.outputEnvironment.settingsGeneration = m_outputEnvironmentSettingsGeneration;
   }
 
   m_published = candidate;

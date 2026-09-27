@@ -185,7 +185,7 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
   if (policy.outputEnvironment)
   {
     const auto& environment = *policy.outputEnvironment;
-    if (!environment.IsCurrentFor(policy.displayGeneration, policy.settingsGeneration) ||
+    if (!environment.IsValidForDisplay(policy.displayGeneration) ||
         !environment.HasAuthoritativeGuiFacts())
     {
       result.status = VideoOutputContractBuildStatus::UNAVAILABLE_OUTPUT_ENVIRONMENT;
@@ -332,7 +332,7 @@ std::optional<GuiCompositePreparationRequest> BuildGuiCompositePreparationReques
     return std::nullopt;
 
   const auto& environment = *policy.outputEnvironment;
-  if (!environment.IsCurrentFor(policy.displayGeneration, policy.settingsGeneration) ||
+  if (!environment.IsValidForDisplay(policy.displayGeneration) ||
       !environment.HasAuthoritativeGuiFacts())
   {
     return std::nullopt;

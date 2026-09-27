@@ -167,6 +167,9 @@ public:
   bool MessagePump() override;
 
 protected:
+  //! Called on Wayland output/surface events that may change output-environment facts.
+  virtual void OnOutputEnvironmentMayHaveChanged() {}
+
   void QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event);
   std::unique_ptr<KODI::WINDOWING::IOSScreenSaver> GetOSScreenSaverImpl() override;
   CSizeInt GetBufferSize() const

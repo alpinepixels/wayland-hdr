@@ -635,8 +635,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         "environmentCurrentEvaluated={} environmentDisplayGeneration={} "
         "requestDisplayGeneration={} environmentDisplayGenerationNonzero={} "
         "environmentDisplayGenerationMatches={} environmentSettingsGeneration={} "
-        "requestSettingsGeneration={} environmentSettingsGenerationNonzero={} "
-        "environmentSettingsGenerationMatches={} environmentCurrent={} "
+        "videoPolicySettingsGeneration={} environmentSettingsGenerationNonzero={} "
+        "environmentSettingsGenerationValid={} environmentCurrent={} "
         "outputSignalDecision={} outputSignalEquivalence={} "
         "targetMinimumLuminancePresent={} targetMinimumLuminanceNits={} "
         "targetPeakLuminancePresent={} targetPeakLuminanceNits={} "
@@ -672,7 +672,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         diagnostic.targetEnvironmentDisplayGenerationMatches,
         outputEnvironment ? outputEnvironment->settingsGeneration : 0,
         color.settingsGeneration, diagnostic.targetEnvironmentSettingsGenerationNonzero,
-        diagnostic.targetEnvironmentSettingsGenerationMatches,
+        diagnostic.targetEnvironmentSettingsGenerationValid,
         diagnostic.targetEnvironmentCurrent,
         static_cast<int>(color.desiredOutput.outputSignal.decision),
         static_cast<int>(color.desiredOutput.outputSignal.equivalence),
