@@ -44,6 +44,18 @@ TEST(VulkanImageLayoutTest, SupportsShaderReadTransferReadbackRoundTrip)
   EXPECT_EQ(intent.dstAccess, VK_ACCESS_SHADER_READ_BIT);
 }
 
+TEST(VulkanImageLayoutTest, SupportsTransferClearToColorAttachmentUse)
+{
+  VulkanImageLayoutBarrierIntent intent{};
+  ASSERT_TRUE(GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, intent));
+  EXPECT_EQ(intent.srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+  EXPECT_EQ(intent.srcAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
+  EXPECT_EQ(intent.dstStage, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+  EXPECT_EQ(intent.dstAccess,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+}
+
 struct State
 {
   VkImageMemoryBarrier barrier{};

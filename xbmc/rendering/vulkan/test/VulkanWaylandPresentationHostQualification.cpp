@@ -473,8 +473,8 @@ int Run()
   realizationContract.outputHeight = extent.height;
   realizationContract.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
   realizationContract.sdrReferenceWhiteNits = 203.0F;
-  realizationContract.generations = {1, 1, 1, SurfaceGeneration, 1, 1, 1,
-                                     identity.contextGeneration, 1, 1};
+  realizationContract.videoProvenance = KODI::VIDEO::VideoOutputContractGenerations{
+      1, 1, 1, SurfaceGeneration, 1, 1, 1, identity.contextGeneration, 1, 1};
   VulkanWaylandSurfaceSnapshot surfaceSnapshot{SurfaceGeneration, capabilities, formats};
   const auto realization = ResolveVulkanWaylandOutputRealization(realizationContract,
                                                                   surfaceSnapshot);
@@ -495,7 +495,8 @@ int Run()
                                                  realization.realization->format,
                                                  VK_COLOR_SPACE_PASS_THROUGH_EXT, extent,
                                                  capabilities, device->GraphicsFamily(),
-                                                 device->PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
+                                                 device->PresentFamily(), VK_PRESENT_MODE_FIFO_KHR,
+                                                 {}, {}};
   if (swapchain.Create(swapchainRequest) != VulkanWaylandSwapchainStatus::SUCCESS)
     return Blocked("swapchain", "create");
   VulkanWaylandFrameLifecycle lifecycle(swapchain);

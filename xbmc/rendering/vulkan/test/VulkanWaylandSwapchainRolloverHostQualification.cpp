@@ -337,8 +337,9 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
   contract.outputHeight = extent.height;
   contract.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
   contract.sdrReferenceWhiteNits = 203.0F;
-  contract.generations = {1, 1, 1, generation, generation, generation, generation,
-                          identity.contextGeneration, generation, generation};
+  contract.videoProvenance = KODI::VIDEO::VideoOutputContractGenerations{
+      1, 1, 1, generation, generation, generation, generation,
+      identity.contextGeneration, generation, generation};
   VulkanWaylandSurfaceSnapshot snapshot{generation, capabilities, formats};
   const auto realization = ResolveVulkanWaylandOutputRealization(contract, snapshot);
   if (!realization.IsValid())
@@ -360,7 +361,7 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
       device.Get(), surface->Surface(), oldSwapchain, identity, generation,
       surface->SurfaceGeneration(),
       realization.realization->format, VK_COLOR_SPACE_PASS_THROUGH_EXT, extent, capabilities,
-      device.GraphicsFamily(), device.PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
+      device.GraphicsFamily(), device.PresentFamily(), VK_PRESENT_MODE_FIFO_KHR, {}, {}};
   VulkanWaylandSwapchainNativeApi nativeApi{};
   nativeApi.destroySwapchain = TraceDestroySwapchain;
   const auto swapchainStatus = swapchain.Create(swapchainRequest, nativeApi);

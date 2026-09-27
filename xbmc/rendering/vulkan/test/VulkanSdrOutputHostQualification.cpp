@@ -203,7 +203,7 @@ int main()
                                     OutputColorRange::LIMITED, 8, OutputEncoding::SDR_BT709,
                                     transform.outputWidth, transform.outputHeight,
                                     transform.targetFormat, {}, {}, HdrOutputLuminanceSource::NONE,
-                                    203.0F, transform.generations},
+                                    203.0F, *transform.videoProvenance},
       0.0, 0, 1);
   const bool policy = fullBlack.IsValid() && fullWhite.IsValid() && limitedBlack.IsValid() &&
                       oracle.value >= 0.0 && oracle.value <= 1.0;
