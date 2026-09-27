@@ -5,8 +5,15 @@
 
 #include <optional>
 
+namespace KODI::VIDEO
+{
+struct OutputEnvironmentSnapshot;
+}
+
 namespace KODI::RENDERING::VULKAN
 {
+struct VulkanRuntimePqOutputContract;
+
 struct VulkanOutputTransformInput
 {
   VulkanCompositionTargetIdentity target;
@@ -44,9 +51,12 @@ struct VulkanOutputTransformContract
   KODI::VIDEO::HdrOutputLuminanceSource luminanceSource{
       KODI::VIDEO::HdrOutputLuminanceSource::NONE};
   float sdrReferenceWhiteNits{};
-  KODI::VIDEO::VideoOutputContractGenerations generations;
+  // Video-output adapter/policy provenance is route-specific. GUI-only output
+  // transforms have no VideoOutputContractGenerations and leave this absent.
+  std::optional<KODI::VIDEO::VideoOutputContractGenerations> videoProvenance;
 
   [[nodiscard]] bool IsValid() const noexcept;
+  [[nodiscard]] bool HasValidVideoProvenance() const noexcept;
   friend bool operator==(const VulkanOutputTransformContract&,
                          const VulkanOutputTransformContract&) noexcept = default;
 };
@@ -80,4 +90,11 @@ struct VulkanOutputTransformResolveResult
 [[nodiscard]] VulkanOutputTransformResolveResult ResolveVulkanOutputTransformContract(
     const VulkanOutputTransformInput& input,
     const KODI::VIDEO::VideoOutputContractBuildResult& output) noexcept;
+
+//! Builds the pixel/execution contract for the candidate-owned GUI-only PQ path.
+//! Video provenance is intentionally absent; candidate, composition, PQ target,
+//! and immutable output-environment facts remain independently authoritative.
+[[nodiscard]] VulkanOutputTransformResolveResult ResolveVulkanGuiOnlyPqOutputTransformContract(
+    const VulkanRuntimePqOutputContract& output,
+    const KODI::VIDEO::OutputEnvironmentSnapshot& environment) noexcept;
 } // namespace KODI::RENDERING::VULKAN

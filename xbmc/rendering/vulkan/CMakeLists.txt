@@ -1,4 +1,5 @@
 set(SOURCES VulkanLifetime.cpp
+            VulkanNativeOutputPolicy.cpp
             VulkanCompletionAuthority.cpp
             VulkanDeferredRetirement.cpp
             VulkanCommandPool.cpp
@@ -51,6 +52,7 @@ list(APPEND SOURCES VulkanCompletedSdrOutput.cpp)
 list(APPEND SOURCES VulkanSdrOutputExecutor.cpp)
 
 set(HEADERS VulkanDevice.h
+            VulkanNativeOutputPolicy.h
             VulkanCompletionAuthority.h
             VulkanDeferredRetirement.h
             VulkanGuiResourceRetirement.h
@@ -117,6 +119,7 @@ set(HEADERS VulkanDevice.h
 list(APPEND HEADERS VulkanSdrOutputPipeline.h)
 list(APPEND HEADERS VulkanRuntimeSdrOutputDescriptor.h)
 list(APPEND HEADERS VulkanCompletedSdrOutput.h)
+list(APPEND HEADERS VulkanRuntimePqOutputContract.h)
 list(APPEND HEADERS VulkanSdrOutputExecutor.h)
 
 list(APPEND SOURCES VulkanCompositionPipeline.cpp)

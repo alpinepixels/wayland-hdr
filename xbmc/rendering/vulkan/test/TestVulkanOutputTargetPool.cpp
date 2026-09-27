@@ -1,8 +1,10 @@
 #include "rendering/vulkan/VulkanOutputTargetPool.h"
+#include "rendering/vulkan/VulkanCompletedSdrOutput.h"
 
 #include "VulkanTestFixtureHelpers.h"
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -118,9 +120,92 @@ TEST_F(VulkanOutputTargetPoolTest, SrgbAndUnsupportedFormatAreRejected)
   EXPECT_FALSE(unsupported->IsValid());
 }
 
+TEST_F(VulkanOutputTargetPoolTest, PackedTenBitFormatsAreAcceptedWithExactViewIdentity)
+{
+  for (const auto format : {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                            VK_FORMAT_A2R10G10B10_UNORM_PACK32})
+  {
+    auto pool = MakePool(format);
+    ASSERT_TRUE(pool->IsValid());
+    EXPECT_EQ(pool->Format(), format);
+    VulkanOutputTargetLease lease;
+    ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+    EXPECT_TRUE(lease.View().IsValid());
+    EXPECT_EQ(lease.View().format, format);
+  }
+}
+
+TEST(VulkanOutputTargetPoolFormatTest, TenBitRepresentationDoesNotImplySdrOrPqSemantics)
+{
+  for (const auto format : {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                            VK_FORMAT_A2R10G10B10_UNORM_PACK32})
+  {
+    EXPECT_TRUE(IsVulkanOutputTargetFormat(format));
+    EXPECT_FALSE(IsVulkanSdrOutputTargetFormat(format));
+  }
+  EXPECT_TRUE(IsVulkanSdrOutputTargetFormat(VK_FORMAT_B8G8R8A8_UNORM));
+  EXPECT_TRUE(IsVulkanSdrOutputTargetFormat(VK_FORMAT_R8G8B8A8_UNORM));
+}
+
+TEST_F(VulkanOutputTargetPoolTest, TargetViewRejectsUnsupportedFormat)
+{
+  VulkanOutputTargetView view;
+  view.image = TEST::Image;
+  view.imageView = TEST::View;
+  view.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  view.extent = {640, 360};
+  view.handle = {9, 0, 1, 2, 3, TEST::Identity()};
+  EXPECT_FALSE(view.IsValid());
+}
+
+TEST_F(VulkanOutputTargetPoolTest, SeparatePoolsNeverReuseAnAllocationAcrossFormats)
+{
+  auto sdrPool = MakePool(VK_FORMAT_R8G8B8A8_UNORM);
+  auto pqPool = MakePool(VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  ASSERT_TRUE(sdrPool->IsValid());
+  ASSERT_TRUE(pqPool->IsValid());
+
+  VulkanOutputTargetLease sdrLease;
+  ASSERT_EQ(sdrPool->Acquire(sdrLease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto sdrHandle = sdrLease.Handle();
+  ASSERT_EQ(sdrLease.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+  VulkanOutputTargetLease pqLease;
+  ASSERT_EQ(pqPool->Acquire(pqLease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(pqLease.View().format, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_NE(pqLease.Handle(), sdrHandle);
+
+  ASSERT_EQ(pqLease.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+  VulkanOutputTargetLease sdrAgain;
+  ASSERT_EQ(sdrPool->Acquire(sdrAgain), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(sdrAgain.View().format, VK_FORMAT_R8G8B8A8_UNORM);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, PackedTenBitTargetCannotBePublishedAsCompletedSdrOutput)
+{
+  auto pool = MakePool(VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  ASSERT_TRUE(pool->IsValid());
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  auto view = lease.View();
+  view.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  VulkanCompositionTargetIdentity source{1, 2, 3, 4, 5, TEST::Identity()};
+  VulkanCompletedSdrOutput output{std::move(lease), view, source, TEST::Identity(), 1, 1,
+                                  Marker()};
+  EXPECT_FALSE(output.IsValid());
+  VulkanCompletedSdrOutputPublication publication;
+  EXPECT_FALSE(publication.Publish(std::move(output)));
+  EXPECT_FALSE(publication.Current().has_value());
+}
+
 TEST_F(VulkanOutputTargetPoolTest, MissingTransferUsageIsRejected)
 {
   auto pool = MakePool(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+  EXPECT_FALSE(pool->IsValid());
+}
+
+TEST_F(VulkanOutputTargetPoolTest, MissingColorAttachmentUsageIsRejected)
+{
+  auto pool = MakePool(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
   EXPECT_FALSE(pool->IsValid());
 }
 

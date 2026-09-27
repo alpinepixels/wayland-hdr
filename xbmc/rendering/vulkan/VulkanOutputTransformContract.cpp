@@ -1,6 +1,8 @@
 #include "VulkanOutputTransformContract.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
+#include "VulkanRuntimePqOutputContract.h"
+#include "cores/VideoPlayer/VideoColorPolicy.h"
 
 #include <cmath>
 #include <utility>
@@ -63,7 +65,12 @@ bool VulkanOutputTransformContract::IsValid() const noexcept
          encoding != KODI::VIDEO::OutputEncoding::INVALID &&
          targetFormat != KODI::VIDEO::VideoRenderTargetFormat::RGBA8 &&
          std::isfinite(sdrReferenceWhiteNits) && sdrReferenceWhiteNits > 0.0F &&
-         ValidGenerations(generations);
+         (!videoProvenance || ValidGenerations(*videoProvenance));
+}
+
+bool VulkanOutputTransformContract::HasValidVideoProvenance() const noexcept
+{
+  return videoProvenance && ValidGenerations(*videoProvenance);
 }
 
 VulkanOutputTransformResolveResult ResolveVulkanOutputTransformContract(
@@ -153,7 +160,61 @@ VulkanOutputTransformResolveResult ResolveVulkanOutputTransformContract(
   contract.peakLuminanceNits = output.contracts.target.peakLuminanceNits;
   contract.luminanceSource = output.contracts.target.luminanceSource;
   contract.sdrReferenceWhiteNits = output.contracts.gui.sdrReferenceWhiteNits;
-  contract.generations = output.generations;
+  contract.videoProvenance = output.generations;
+  result.status = VulkanOutputTransformResolveStatus::VALID;
+  result.contract = std::move(contract);
+  return result;
+}
+
+VulkanOutputTransformResolveResult ResolveVulkanGuiOnlyPqOutputTransformContract(
+    const VulkanRuntimePqOutputContract& output,
+    const KODI::VIDEO::OutputEnvironmentSnapshot& environment) noexcept
+{
+  VulkanOutputTransformResolveResult result;
+  if (!output.IsValid())
+  {
+    result.status = VulkanOutputTransformResolveStatus::INVALID_OUTPUT_CONTRACT;
+    return result;
+  }
+  if (!environment.Identity().IsValid() || !environment.HasAuthoritativeGuiFacts() ||
+      !environment.guiReferenceWhiteNits ||
+      !std::isfinite(*environment.guiReferenceWhiteNits) ||
+      *environment.guiReferenceWhiteNits <= 0.0F)
+  {
+    result.status = VulkanOutputTransformResolveStatus::REFERENCE_WHITE_UNQUALIFIED;
+    return result;
+  }
+
+  const auto& input = output.input;
+  VulkanOutputTransformContract contract;
+  contract.inputTarget = input.target;
+  contract.inputExecutionContext = input.executionContext;
+  contract.inputExtent = input.extent;
+  contract.inputFormat = input.format;
+  contract.inputLayout = input.producedLayout;
+  contract.inputMode = input.mode;
+  // Completed composition targets guarantee the SDR-reference-white and
+  // premultiplied-alpha contracts; the PQ executor rejects anything else.
+  contract.inputReferenceWhiteIsSdr = true;
+  contract.inputPremultipliedAlpha = true;
+  contract.surfaceEncoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  contract.primaries = *output.intent.outputPrimaries;
+  contract.transfer = output.intent.transfer;
+  contract.range = output.range;
+  contract.channelDepth = output.channelDepth;
+  contract.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  contract.outputWidth = input.extent.width;
+  contract.outputHeight = input.extent.height;
+  contract.targetFormat = KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  contract.sdrReferenceWhiteNits = *environment.guiReferenceWhiteNits;
+  // The candidate's packed target generation is carried separately by the
+  // runtime output contract; no video-generation tuple is fabricated here.
+  if (!contract.IsValid())
+  {
+    result.status = VulkanOutputTransformResolveStatus::INVALID_OUTPUT_CONTRACT;
+    return result;
+  }
+
   result.status = VulkanOutputTransformResolveStatus::VALID;
   result.contract = std::move(contract);
   return result;

@@ -41,7 +41,6 @@ VulkanOutputTransformContract Contract(OutputColorRange range = OutputColorRange
   contract.peakLuminanceNits = 1000.0F;
   contract.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
   contract.sdrReferenceWhiteNits = 203.0F;
-  contract.generations = {1, 2, 3, 4, 5, 6, 7, 19, 8, 9};
   return contract;
 }
 
@@ -54,6 +53,20 @@ float ReferencePq(float nits)
   constexpr float c3 = (2392.0F / 4096.0F) * 32.0F;
   const float p = std::pow(nits / 10000.0F, m1);
   return std::pow((c1 + c2 * p) / (1.0F + c3 * p), m2);
+}
+
+double IndependentPqReference(double nits)
+{
+  constexpr double m1 = 2610.0 / 16384.0;
+  constexpr double m2 = (2523.0 / 4096.0) * 128.0;
+  constexpr double c1 = 3424.0 / 4096.0;
+  constexpr double c2 = (2413.0 / 4096.0) * 32.0;
+  constexpr double c3 = (2392.0 / 4096.0) * 32.0;
+  if (nits == 0.0)
+    return std::pow(c1, m2);
+  const double normalized = nits / 10000.0;
+  const double powered = std::pow(normalized, m1);
+  return std::pow((c1 + c2 * powered) / (1.0 + c3 * powered), m2);
 }
 
 VulkanOutputTransformContract SdrContract(OutputColorRange range = OutputColorRange::FULL,
@@ -84,13 +97,159 @@ TEST(VulkanOutputNumericalPolicyTest, EvaluatesKnownPqPoints)
               ReferencePq(2030.0F), 1.0e-7F);
 }
 
-TEST(VulkanOutputNumericalPolicyTest, AcceptsExactTenThousandNitsOnly)
+TEST(VulkanOutputNumericalPolicyTest, PqDomainLimitUsesFixedHdrWorkingScale)
 {
   auto contract = Contract();
   contract.sdrReferenceWhiteNits = 1000.0F;
-  EXPECT_TRUE(EvaluateVulkanOutputTransferReference(contract, 10.0F).IsValid());
-  EXPECT_EQ(EvaluateVulkanOutputTransferReference(contract, 10.000001F).status,
+  EXPECT_TRUE(EvaluateVulkanOutputTransferReference(contract, 49.0F).IsValid());
+  EXPECT_EQ(EvaluateVulkanOutputTransferReference(contract, 50.0F).status,
             VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, PqReferenceMatchesIndependentHighPrecisionVectors)
+{
+  struct Vector
+  {
+    double nits;
+    double encoded;
+  };
+  constexpr std::array<Vector, 11> vectors{{
+      {0.0, 7.3095590257839665e-7},
+      {0.1, 0.06233686566269587},
+      {1.0, 0.1499457321001802},
+      {10.0, 0.2996990924209860},
+      {100.0, 0.5080784215173990},
+      {101.5, 0.5095734436684075},
+      {203.0, 0.5806888810416109},
+      {406.0, 0.6541758317576151},
+      {1000.0, 0.7518270962470410},
+      {4000.0, 0.9025723933109373},
+      {10000.0, 1.0},
+  }};
+  const auto contract = Contract();
+  for (const auto& vector : vectors)
+  {
+    const float working = static_cast<float>(vector.nits / 203.0);
+    const auto result = EvaluateVulkanOutputTransferReference(contract, working);
+    ASSERT_TRUE(result.IsValid()) << "nits=" << vector.nits;
+    EXPECT_NEAR(IndependentPqReference(vector.nits), vector.encoded, 2.0e-15)
+        << "reference vector nits=" << vector.nits;
+    EXPECT_NEAR(result.value, vector.encoded, 3.0e-6) << "nits=" << vector.nits;
+  }
+}
+
+TEST(VulkanOutputNumericalPolicyTest, ExactPqMaximumIsAcceptedAndNextRepresentableValueRejected)
+{
+  const auto contract = Contract();
+  const float maximumWorking = 10000.0F / HdrLinearWorkingScale::NITS_PER_UNIT;
+  EXPECT_TRUE(EvaluateVulkanOutputTransferReference(contract, maximumWorking).IsValid());
+  EXPECT_EQ(EvaluateVulkanOutputTransferReference(
+                contract, std::nextafter(maximumWorking, std::numeric_limits<float>::infinity()))
+                .status,
+            VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, PqInputEnvelopeMustBeKnownCurrentAndInsideAbsoluteDomain)
+{
+  const auto contract = Contract();
+  constexpr GuiCompositionColorDomain domain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT2020, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+  const auto known = LinearSignalEnvelope::Proven(
+      domain, -0.1F, 1000.0F / 203.0F, 203.0F,
+      LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION, 17);
+  const auto valid = QualifyVulkanPqInputEnvelope(contract, known, 17, 23);
+  ASSERT_TRUE(valid.IsValid());
+  EXPECT_FLOAT_EQ(valid.outputEnvelope.minimumAbsoluteNits, 0.0F);
+  EXPECT_NEAR(valid.outputEnvelope.maximumAbsoluteNits, 1000.0F, 1.0e-4F);
+  EXPECT_EQ(valid.outputEnvelope.targetGeneration, 23U);
+
+  EXPECT_EQ(QualifyVulkanPqInputEnvelope(contract, LinearSignalEnvelope::Unknown(domain, 17), 17,
+                                         23)
+                .status,
+            VulkanPqEnvelopeQualificationStatus::UNKNOWN);
+  EXPECT_EQ(QualifyVulkanPqInputEnvelope(contract, known, 18, 23).status,
+            VulkanPqEnvelopeQualificationStatus::STALE_GENERATION);
+  const auto tooBright = LinearSignalEnvelope::Proven(
+      domain, 0.0F, 50.0F, 203.0F, LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION, 17);
+  EXPECT_EQ(QualifyVulkanPqInputEnvelope(contract, tooBright, 17, 23).status,
+            VulkanPqEnvelopeQualificationStatus::OUT_OF_SIGNAL_DOMAIN);
+  const auto nonFinite = LinearSignalEnvelope::Proven(
+      domain, 0.0F, std::numeric_limits<float>::infinity(), 203.0F,
+      LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION, 17);
+  EXPECT_EQ(QualifyVulkanPqInputEnvelope(contract, nonFinite, 17, 23).status,
+            VulkanPqEnvelopeQualificationStatus::INVALID_ENVELOPE);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, PqEnvelopeAppliesNegativePolicyAndLimitedTenBitRange)
+{
+  const auto contract = Contract(OutputColorRange::LIMITED, 10);
+  constexpr GuiCompositionColorDomain domain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT2020, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+  const auto input = LinearSignalEnvelope::Proven(
+      domain, -0.5F, 10000.0F / 203.0F, 203.0F,
+      LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION, 31);
+  const auto result = QualifyVulkanPqInputEnvelope(contract, input, 31, 47);
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_FLOAT_EQ(result.outputEnvelope.minimumAbsoluteNits, 0.0F);
+  EXPECT_FLOAT_EQ(result.outputEnvelope.maximumAbsoluteNits, 10000.0F);
+  const auto expectedMinimumCode = EvaluateVulkanRgbOutputRangeReference(
+      IndependentPqReference(0.0), OutputColorRange::LIMITED, 10);
+  ASSERT_TRUE(expectedMinimumCode.IsValid());
+  EXPECT_NEAR(result.outputEnvelope.minimumNormalizedCode,
+              expectedMinimumCode.value, 1.0e-7F);
+  EXPECT_NEAR(result.outputEnvelope.maximumNormalizedCode, 940.0F / 1023.0F, 1.0e-7F);
+  EXPECT_EQ(result.outputEnvelope.targetGeneration, 47U);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, PqEnvelopeRejectsUnsupportedWorkingOrOutputSemantics)
+{
+  constexpr GuiCompositionColorDomain domain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT2020, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+  const auto input = LinearSignalEnvelope::Proven(
+      domain, 0.0F, 1.0F, 203.0F, LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION, 5);
+  auto sdr = Contract();
+  sdr.inputMode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  sdr.surfaceEncoding = OutputSurfaceEncoding::SDR;
+  sdr.primaries = OutputColorPrimaries::BT709;
+  sdr.transfer = OutputColorTransfer::SDR;
+  sdr.encoding = OutputEncoding::SDR_BT709;
+  EXPECT_EQ(QualifyVulkanPqInputEnvelope(sdr, input, 5, 6).status,
+            VulkanPqEnvelopeQualificationStatus::UNSUPPORTED_DOMAIN);
+
+  auto pq8 = Contract(OutputColorRange::FULL, 8);
+  EXPECT_EQ(QualifyVulkanPqInputEnvelope(pq8, input, 5, 6).status,
+            VulkanPqEnvelopeQualificationStatus::UNSUPPORTED_DOMAIN);
+
+  auto wrongWhite = input;
+  wrongWhite.sdrReferenceWhiteNits = 250.0F;
+  EXPECT_EQ(QualifyVulkanPqInputEnvelope(Contract(), wrongWhite, 5, 6).status,
+            VulkanPqEnvelopeQualificationStatus::UNSUPPORTED_DOMAIN);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, HdrWorkingScaleDefinesNitsPerComponent)
+{
+  EXPECT_FLOAT_EQ(HdrLinearWorkingScale::NITS_PER_UNIT, 203.0F);
+  EXPECT_FLOAT_EQ(HdrLinearWorkingScale::ToNits(0.0F), 0.0F);
+  EXPECT_FLOAT_EQ(HdrLinearWorkingScale::ToNits(1.0F), 203.0F);
+  EXPECT_FLOAT_EQ(HdrLinearWorkingScale::ToNits(0.5F), 101.5F);
+  EXPECT_FLOAT_EQ(HdrLinearWorkingScale::ToNits(2.0F), 406.0F);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, GuiReferenceWhiteDoesNotChangeHdrWorkingScale)
+{
+  for (const float guiReferenceWhiteNits : {100.0F, 203.0F, 250.0F, 1000.0F})
+  {
+    auto contract = Contract();
+    contract.sdrReferenceWhiteNits = guiReferenceWhiteNits;
+
+    const auto result = EvaluateVulkanOutputTransferReference(contract, 1.0F);
+    ASSERT_TRUE(result.IsValid());
+    EXPECT_NEAR(result.value, ReferencePq(203.0F), 1.0e-7F);
+    EXPECT_FLOAT_EQ(contract.sdrReferenceWhiteNits, guiReferenceWhiteNits);
+  }
 }
 
 TEST(VulkanOutputNumericalPolicyTest, SanitizesNegativeFiniteInput)

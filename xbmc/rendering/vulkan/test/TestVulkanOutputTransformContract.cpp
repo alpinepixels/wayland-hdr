@@ -141,8 +141,9 @@ TEST(VulkanOutputTransformContractTest, PreservesOutputFactsAndGenerations)
   EXPECT_FLOAT_EQ(*result.contract->minimumLuminanceNits, 0.1F);
   EXPECT_FLOAT_EQ(*result.contract->peakLuminanceNits, 1000.0F);
   EXPECT_EQ(result.contract->luminanceSource, HdrOutputLuminanceSource::ACTIVE_DISPLAY);
-  EXPECT_EQ(result.contract->generations.executionContextGeneration, 19U);
-  EXPECT_EQ(result.contract->generations.metadataPreparedResourceGeneration, 6U);
+  ASSERT_TRUE(result.contract->HasValidVideoProvenance());
+  EXPECT_EQ(result.contract->videoProvenance->executionContextGeneration, 19U);
+  EXPECT_EQ(result.contract->videoProvenance->metadataPreparedResourceGeneration, 6U);
 }
 
 TEST(VulkanOutputTransformContractTest, RejectsInvalidInputAndOutputFacts)
@@ -196,8 +197,24 @@ TEST(VulkanOutputTransformContractTest, AcceptsNativeSdrWithoutPreparedResources
       Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), output);
   ASSERT_TRUE(result.IsValid());
   EXPECT_TRUE(result.contract->IsValid());
-  EXPECT_EQ(result.contract->generations.metadataPreparedResourceGeneration, 0U);
-  EXPECT_EQ(result.contract->generations.guiPreparedResourceGeneration, 0U);
+  ASSERT_TRUE(result.contract->videoProvenance);
+  EXPECT_EQ(result.contract->videoProvenance->metadataPreparedResourceGeneration, 0U);
+  EXPECT_EQ(result.contract->videoProvenance->guiPreparedResourceGeneration, 0U);
+}
+
+TEST(VulkanOutputTransformContractTest, PixelContractCanBeValidWithoutVideoProvenance)
+{
+  auto resolved = ResolveVulkanOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020), Output(OutputSurfaceEncoding::PQ));
+  ASSERT_TRUE(resolved.IsValid());
+
+  auto transform = *resolved.contract;
+  transform.videoProvenance.reset();
+  EXPECT_TRUE(transform.IsValid());
+  EXPECT_FALSE(transform.HasValidVideoProvenance());
+
+  transform.videoProvenance.emplace();
+  EXPECT_FALSE(transform.IsValid());
 }
 
 TEST(VulkanOutputTransformContractTest, RejectsEachMissingMandatoryGeneration)

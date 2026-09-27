@@ -10,6 +10,14 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+inline constexpr VkImageUsageFlags VULKAN_OUTPUT_TARGET_REQUIRED_USAGE =
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+//! Physical image representations accepted by the generic offscreen output-target owner.
+//! This does not assign transfer, primaries, range, or other signal semantics.
+[[nodiscard]] bool IsVulkanOutputTargetFormat(VkFormat format) noexcept;
+[[nodiscard]] bool IsVulkanSdrOutputTargetFormat(VkFormat format) noexcept;
+
 struct VulkanOutputTargetHandle
 {
   uint64_t poolGeneration{};
@@ -41,7 +49,7 @@ struct VulkanOutputTargetView
   [[nodiscard]] bool IsValid() const noexcept
   {
     return image != VK_NULL_HANDLE && imageView != VK_NULL_HANDLE &&
-           (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM) &&
+           IsVulkanOutputTargetFormat(format) &&
            extent.width != 0 && extent.height != 0 && handle.IsValid();
   }
 };

@@ -20,7 +20,8 @@ struct VulkanCompletedSdrOutput
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return lease.IsValid() && view.IsValid() && executionContext.IsValid() &&
+    return lease.IsValid() && view.IsValid() && IsVulkanSdrOutputTargetFormat(view.format) &&
+           executionContext.IsValid() &&
            view.handle.executionContext == executionContext && source.IsValid() &&
            source.executionContext == executionContext && outputTransformGeneration != 0 &&
            realizationGeneration != 0 && completion.IsValid() &&

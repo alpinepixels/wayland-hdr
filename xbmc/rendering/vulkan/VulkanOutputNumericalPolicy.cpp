@@ -1,5 +1,7 @@
 #include "VulkanOutputNumericalPolicy.h"
 
+#include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -7,12 +9,7 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
-constexpr float ST2084_M1 = 2610.0F / 16384.0F;
-constexpr float ST2084_M2 = (2523.0F / 4096.0F) * 128.0F;
-constexpr float ST2084_C1 = 3424.0F / 4096.0F;
-constexpr float ST2084_C2 = (2413.0F / 4096.0F) * 32.0F;
-constexpr float ST2084_C3 = (2392.0F / 4096.0F) * 32.0F;
-constexpr float ST2084_MAX_NITS = 10000.0F;
+constexpr auto PQ_CONSTANTS = GetVulkanPqOetfConstants();
 constexpr float SDR_BT1886_GAMMA = 2.4F;
 constexpr float SDR_BT1886_NORMALIZED_BLACK = 0.001F;
 constexpr float SDR_BT1886_NORMALIZED_WHITE = 1.0F;
@@ -42,14 +39,16 @@ VulkanOutputTransferResult EvaluateVulkanOutputTransferReference(
   if (!std::isfinite(component))
     return {VulkanOutputTransferStatus::NON_FINITE_INPUT, 0.0F};
 
-  const float absoluteNits = std::max(component, 0.0F) * contract.sdrReferenceWhiteNits;
-  if (!std::isfinite(absoluteNits) || absoluteNits > ST2084_MAX_NITS)
+  // sdrReferenceWhiteNits is retained as GUI/environment contract data; it does not define
+  // HDR_LINEAR_BT2020 component units.
+  const float absoluteNits = std::max(component, 0.0F) * PQ_CONSTANTS.nitsPerWorkingUnit;
+  if (!std::isfinite(absoluteNits) || absoluteNits > PQ_CONSTANTS.maximumNits)
     return {VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN, 0.0F};
 
-  const float p = std::pow(absoluteNits / ST2084_MAX_NITS, ST2084_M1);
-  const float encoded = std::pow((ST2084_C1 + ST2084_C2 * p) /
-                                     (1.0F + ST2084_C3 * p),
-                                 ST2084_M2);
+  const float p = std::pow(absoluteNits / PQ_CONSTANTS.maximumNits, PQ_CONSTANTS.m1);
+  const float encoded = std::pow((PQ_CONSTANTS.c1 + PQ_CONSTANTS.c2 * p) /
+                                     (1.0F + PQ_CONSTANTS.c3 * p),
+                                 PQ_CONSTANTS.m2);
   return {VulkanOutputTransferStatus::VALID, encoded};
 }
 
@@ -126,6 +125,62 @@ VulkanOutputRgbTransferResult EvaluateVulkanOutputRgbTransferReference(
   result.status = VulkanOutputTransferStatus::VALID;
   result.alpha = 1.0F;
   return result;
+}
+
+VulkanPqEnvelopeQualificationResult QualifyVulkanPqInputEnvelope(
+    const VulkanOutputTransformContract& contract,
+    const KODI::VIDEO::LinearSignalEnvelope& inputEnvelope,
+    uint64_t inputTargetGeneration,
+    uint64_t outputTargetGeneration) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!inputEnvelope.IsKnown())
+    return {VulkanPqEnvelopeQualificationStatus::UNKNOWN, {}};
+  if (!inputEnvelope.IsStructurallyValid() || inputTargetGeneration == 0 ||
+      outputTargetGeneration == 0)
+    return {VulkanPqEnvelopeQualificationStatus::INVALID_ENVELOPE, {}};
+  if (!inputEnvelope.IsAssociatedWith(inputTargetGeneration))
+    return {VulkanPqEnvelopeQualificationStatus::STALE_GENERATION, {}};
+
+  const GuiCompositionColorDomain expectedDomain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT2020, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+  if (!IsPqContract(contract) || contract.channelDepth != 10 ||
+      (contract.range != OutputColorRange::FULL && contract.range != OutputColorRange::LIMITED) ||
+      inputEnvelope.domain != expectedDomain ||
+      inputEnvelope.sdrReferenceWhiteNits != HdrLinearWorkingScale::NITS_PER_UNIT)
+    return {VulkanPqEnvelopeQualificationStatus::UNSUPPORTED_DOMAIN, {}};
+
+  const auto& constants = PQ_CONSTANTS;
+  const float minimumWorking = std::max(inputEnvelope.minimumLinearComponent, 0.0F);
+  const float maximumWorking = std::max(inputEnvelope.maximumLinearComponent, 0.0F);
+  const float minimumNits = minimumWorking * constants.nitsPerWorkingUnit;
+  const float maximumNits = maximumWorking * constants.nitsPerWorkingUnit;
+  if (!std::isfinite(minimumNits) || !std::isfinite(maximumNits) ||
+      maximumNits > constants.maximumNits)
+    return {VulkanPqEnvelopeQualificationStatus::OUT_OF_SIGNAL_DOMAIN, {}};
+
+  const auto minimumPq = EvaluateVulkanOutputTransferReference(contract, minimumWorking);
+  const auto maximumPq = EvaluateVulkanOutputTransferReference(contract, maximumWorking);
+  if (!minimumPq.IsValid() || !maximumPq.IsValid())
+    return {minimumPq.status == VulkanOutputTransferStatus::NON_FINITE_INPUT ||
+                    maximumPq.status == VulkanOutputTransferStatus::NON_FINITE_INPUT
+                ? VulkanPqEnvelopeQualificationStatus::INVALID_ENVELOPE
+                : VulkanPqEnvelopeQualificationStatus::OUT_OF_SIGNAL_DOMAIN,
+            {}};
+
+  const auto minimumCode = EvaluateVulkanRgbOutputRangeReference(
+      minimumPq.value, contract.range, contract.channelDepth);
+  const auto maximumCode = EvaluateVulkanRgbOutputRangeReference(
+      maximumPq.value, contract.range, contract.channelDepth);
+  if (!minimumCode.IsValid() || !maximumCode.IsValid())
+    return {VulkanPqEnvelopeQualificationStatus::UNSUPPORTED_DOMAIN, {}};
+  VulkanPqOutputSignalEnvelope envelope{static_cast<float>(minimumCode.value),
+                                        static_cast<float>(maximumCode.value), minimumNits,
+                                        maximumNits, outputTargetGeneration};
+  if (!envelope.IsValid())
+    return {VulkanPqEnvelopeQualificationStatus::INVALID_ENVELOPE, {}};
+  return {VulkanPqEnvelopeQualificationStatus::VALID, envelope};
 }
 
 VulkanRgbOutputRangeResult EvaluateVulkanRgbOutputRangeReference(

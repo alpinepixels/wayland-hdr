@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <atomic>
+#include <cmath>
 #include <optional>
 
 namespace KODI::VIDEO
@@ -74,6 +75,67 @@ enum class OutputColorTransfer
   SDR,
   PQ,
   HLG,
+};
+
+// Kodi's normalized linear HDR working space follows libplacebo PL_HDR_NORM:
+// one component unit is PL_COLOR_SDR_WHITE (203 nits). This is a fixed unit
+// definition, not the variable GUI/reference white carried by output policy.
+struct HdrLinearWorkingScale final
+{
+  static constexpr float NITS_PER_UNIT = 203.0F;
+
+  [[nodiscard]] static constexpr float ToNits(float workingComponent) noexcept
+  {
+    return workingComponent * NITS_PER_UNIT;
+  }
+
+  [[nodiscard]] static constexpr float NitsToWorkingUnits(float nits) noexcept
+  {
+    return nits / NITS_PER_UNIT;
+  }
+};
+
+// Provenance for a system-neutral request that is being carried toward output
+// realization. This is policy identity only; it is not a physical output or
+// presentation generation.
+struct OutputPolicyGenerationIdentity
+{
+  uint64_t authorityIdentity{0};
+  uint64_t generation{0};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return authorityIdentity != 0 && generation != 0;
+  }
+  friend bool operator==(const OutputPolicyGenerationIdentity&,
+                         const OutputPolicyGenerationIdentity&) = default;
+};
+
+// Partial, system-neutral output intent. Unknown colour-space/reference-white
+// facts remain absent until an authority actually supplies them. This is not
+// evidence that any physical output path can realize the request.
+struct OutputRealizationIntent
+{
+  OutputPolicyGenerationIdentity policy;
+  OutputColorTransfer transfer{OutputColorTransfer::SDR};
+  // Target/output primaries are independent of transfer and retain their
+  // domain explicitly while the intent crosses runtime boundaries.
+  std::optional<OutputColorPrimaries> outputPrimaries;
+  std::optional<float> referenceWhiteNits;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    const bool validTransfer = transfer == OutputColorTransfer::SDR ||
+                               transfer == OutputColorTransfer::PQ ||
+                               transfer == OutputColorTransfer::HLG;
+    const bool validPrimaries = !outputPrimaries ||
+                                *outputPrimaries == OutputColorPrimaries::BT709 ||
+                                *outputPrimaries == OutputColorPrimaries::BT2020;
+    return policy.IsValid() && validTransfer && validPrimaries &&
+           (!referenceWhiteNits ||
+            (std::isfinite(*referenceWhiteNits) && *referenceWhiteNits > 0.0F));
+  }
+  friend bool operator==(const OutputRealizationIntent&, const OutputRealizationIntent&) = default;
 };
 
 } // namespace KODI::VIDEO

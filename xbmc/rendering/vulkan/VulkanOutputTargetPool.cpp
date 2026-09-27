@@ -6,6 +6,18 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+bool IsVulkanOutputTargetFormat(VkFormat format) noexcept
+{
+  return IsVulkanSdrOutputTargetFormat(format) ||
+         format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+         format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+}
+
+bool IsVulkanSdrOutputTargetFormat(VkFormat format) noexcept
+{
+  return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM;
+}
+
 namespace
 {
 std::atomic<uint64_t> g_nextOutputTargetGeneration{1};
@@ -14,11 +26,6 @@ uint64_t NextGeneration()
 {
   const auto value = g_nextOutputTargetGeneration.fetch_add(1, std::memory_order_relaxed);
   return value == 0 ? g_nextOutputTargetGeneration.fetch_add(1, std::memory_order_relaxed) : value;
-}
-
-bool IsAllowedFormat(VkFormat format)
-{
-  return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM;
 }
 
 bool ValidToken(const VulkanCompletionToken& token,
@@ -111,7 +118,7 @@ VulkanOutputTargetPool::VulkanOutputTargetPool(
     m_poolGeneration(poolGeneration)
 {
   if (!m_executionContext.IsValid() || m_poolGeneration == 0 || m_extent.width == 0 ||
-      m_extent.height == 0 || !IsAllowedFormat(m_format) ||
+      m_extent.height == 0 || !IsVulkanOutputTargetFormat(m_format) ||
       m_completion->ExecutionContext() != m_executionContext || targets.empty())
     return;
 
@@ -121,9 +128,8 @@ VulkanOutputTargetPool::VulkanOutputTargetPool(
     if (!target || target->State() != VulkanOffscreenTargetState::READY ||
         target->ExecutionContext() != m_executionContext || target->Image() == nullptr ||
         !target->Image()->IsValid() || target->Image()->Format() != m_format ||
-        (target->Image()->Usage() &
-         (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) !=
-            (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        (target->Image()->Usage() & VULKAN_OUTPUT_TARGET_REQUIRED_USAGE) !=
+            VULKAN_OUTPUT_TARGET_REQUIRED_USAGE ||
         target->Image()->Extent().width != m_extent.width ||
         target->Image()->Extent().height != m_extent.height ||
         target->Image()->Layout() != VK_IMAGE_LAYOUT_UNDEFINED)

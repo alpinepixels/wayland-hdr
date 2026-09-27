@@ -23,6 +23,10 @@ GraphicsExecutionContextIdentity Identity(uint64_t generation = 19)
 
 struct State
 {
+  VkFormat expectedFormat{VK_FORMAT_R8G8B8A8_UNORM};
+  VkImageUsageFlags expectedUsage{VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                  VK_IMAGE_USAGE_SAMPLED_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
   VkImageFormatProperties formatProperties{{1280, 720, 1}, 4, 4, VK_SAMPLE_COUNT_1_BIT, 0};
   VkMemoryRequirements requirements{4096, 256, 0x3};
   VkPhysicalDeviceMemoryProperties memoryProperties{};
@@ -56,11 +60,10 @@ VKAPI_ATTR VkResult VKAPI_CALL GetFormatProperties(VkPhysicalDevice, VkFormat fo
                                                      VkImageFormatProperties* properties)
 {
   ++g_state->formatCalls;
-  EXPECT_EQ(format, VK_FORMAT_R8G8B8A8_UNORM);
+  EXPECT_EQ(format, g_state->expectedFormat);
   EXPECT_EQ(type, VK_IMAGE_TYPE_2D);
   EXPECT_EQ(tiling, VK_IMAGE_TILING_OPTIMAL);
-  EXPECT_EQ(usage, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+  EXPECT_EQ(usage, g_state->expectedUsage);
   EXPECT_EQ(flags, 0U);
   *properties = g_state->formatProperties;
   return g_state->formatResult;
@@ -113,11 +116,13 @@ VulkanOwnedImageNativeApi Api()
 }
 
 VulkanOwnedImageRequest Request(GraphicsExecutionContextIdentity identity = Identity(),
-                                VkExtent2D extent = {640, 360})
+                                VkExtent2D extent = {640, 360},
+                                VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
+                                VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
 {
-  return {identity, VK_FORMAT_R8G8B8A8_UNORM, extent,
-          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-              VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+  return {identity, format, extent, usage};
 }
 } // namespace
 
@@ -173,6 +178,44 @@ TEST_F(VulkanOwnedImageTest, ExactNativeCreateParameters)
   EXPECT_EQ(state.viewInfo.subresourceRange.aspectMask, VK_IMAGE_ASPECT_COLOR_BIT);
   EXPECT_EQ(state.viewInfo.subresourceRange.levelCount, 1U);
   EXPECT_EQ(state.viewInfo.subresourceRange.layerCount, 1U);
+}
+
+TEST_F(VulkanOwnedImageTest, BothPackedTenBitFormatsCreateColorTransferSourceImagesAndViews)
+{
+  constexpr VkImageUsageFlags outputUsage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  for (const auto format : {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                            VK_FORMAT_A2R10G10B10_UNORM_PACK32})
+  {
+    state.expectedFormat = format;
+    state.expectedUsage = outputUsage;
+    auto result = CreateVulkanOwnedImage(Api(), Physical, Device,
+                                        Request(Identity(), {640, 360}, format, outputUsage));
+    ASSERT_EQ(result.status, VulkanOwnedImageCreateStatus::SUCCESS);
+    ASSERT_TRUE(result.image);
+    EXPECT_EQ(result.image->Format(), format);
+    EXPECT_EQ(result.image->Usage(), outputUsage);
+    EXPECT_EQ(state.imageInfo.format, format);
+    EXPECT_EQ(state.imageInfo.usage, outputUsage);
+    EXPECT_EQ(state.viewInfo.format, format);
+    EXPECT_EQ(state.viewInfo.components.r, VK_COMPONENT_SWIZZLE_IDENTITY);
+    EXPECT_EQ(state.viewInfo.components.g, VK_COMPONENT_SWIZZLE_IDENTITY);
+    EXPECT_EQ(state.viewInfo.components.b, VK_COMPONENT_SWIZZLE_IDENTITY);
+    EXPECT_EQ(state.viewInfo.components.a, VK_COMPONENT_SWIZZLE_IDENTITY);
+  }
+}
+
+TEST_F(VulkanOwnedImageTest, PackedTenBitImageCapabilityFailureRejectsBeforeCreation)
+{
+  state.expectedFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  state.expectedUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  state.formatResult = VK_ERROR_FORMAT_NOT_SUPPORTED;
+  auto result = CreateVulkanOwnedImage(
+      Api(), Physical, Device,
+      Request(Identity(), {640, 360}, state.expectedFormat, state.expectedUsage));
+  EXPECT_EQ(result.status, VulkanOwnedImageCreateStatus::FORMAT_NOT_SUPPORTED);
+  EXPECT_FALSE(result.image);
+  EXPECT_EQ(state.createImageCalls, 0);
 }
 
 TEST_F(VulkanOwnedImageTest, DeviceLocalSelectionIsLowestCompatible)
