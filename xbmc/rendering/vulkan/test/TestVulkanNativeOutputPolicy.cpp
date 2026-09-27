@@ -73,7 +73,7 @@ TEST(VulkanNativeOutputPolicyTest, AuthorityIdentityDistinguishesIndependentLife
 }
 
 TEST(VulkanNativeOutputPolicyTest,
-     PqSelectionPreparesInternallyButPresentationIsBlockedBeforeCommit)
+     PqSelectionPreparesAndCommitsTheQualifiedWaylandTarget)
 {
   TEST::NativeGraphState state;
   auto recipe = TEST::GuiOnlyRecipe();
@@ -110,10 +110,10 @@ TEST(VulkanNativeOutputPolicyTest,
   ASSERT_EQ(result.status, VulkanNativeRuntimeBuilderStatus::SUCCESS);
   ASSERT_NE(result.bundle, nullptr);
   EXPECT_TRUE(result.bundle->IsInternallyPrepared());
-  EXPECT_FALSE(result.bundle->IsPreparedForActivation());
+  EXPECT_TRUE(result.bundle->IsPreparedForActivation());
   EXPECT_TRUE(result.bundle->IsPreparedWithoutPresentation());
   EXPECT_EQ(result.bundle->PresentationEligibility(),
-            VulkanRuntimePresentationEligibility::BLOCKED);
+            VulkanRuntimePresentationEligibility::ELIGIBLE);
   EXPECT_FALSE(result.bundle->PresentationCommitEntered());
   ASSERT_TRUE(result.bundle->PqOutputContract().has_value());
   EXPECT_EQ(result.bundle->PqOutputContract()->intent.transfer,
@@ -128,10 +128,14 @@ TEST(VulkanNativeOutputPolicyTest,
   EXPECT_EQ(state.swapchainCreates, 0U);
 
   const auto presentation = result.bundle->CommitPresentation(nullptr);
-  EXPECT_EQ(presentation.status,
-            VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE);
-  EXPECT_FALSE(presentation.irreversiblePresentationAttemptStarted);
-  EXPECT_EQ(state.swapchainCreates, 0U);
+  ASSERT_TRUE(presentation.Succeeded());
+  EXPECT_TRUE(presentation.irreversiblePresentationAttemptStarted);
+  EXPECT_TRUE(result.bundle->WaylandTarget()->Target().IsReady());
+  EXPECT_TRUE(result.bundle->IsPreparedForActivation());
+  EXPECT_FALSE(result.bundle->IsPreparedWithoutPresentation());
+  EXPECT_EQ(result.bundle->PresentationEligibility(),
+            VulkanRuntimePresentationEligibility::ELIGIBLE);
+  EXPECT_EQ(state.swapchainCreates, 1U);
   ASSERT_TRUE(candidatePolicy);
   EXPECT_EQ(*candidatePolicy, pq.snapshot);
   EXPECT_EQ(candidatePolicy->outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT2020);

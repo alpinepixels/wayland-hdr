@@ -90,8 +90,9 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
   KODI_VULKAN_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_START mode={} videoGraph={} outputGraph={} "
-      "guiState={}",
+      "pqOutputGraph={} guiState={}",
       static_cast<int>(compositionMode), m_video != nullptr, m_output != nullptr,
+      m_pqOutput != nullptr,
       m_gui ? static_cast<int>(m_gui->Frame().State()) : -1);
   if (!m_gui || !m_composition || (compositionMode == VulkanCompositionMode::VIDEO_GUI && !m_video))
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
@@ -133,7 +134,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
   }
 
   if (compositionMode == VulkanCompositionMode::VIDEO_GUI &&
-      (!m_output || !input.outputTransform.IsValid() || input.outputTransformGeneration == 0 ||
+      ((!m_output && !m_pqOutput) || !input.outputTransform.IsValid() ||
+       input.outputTransformGeneration == 0 ||
        input.realizationGeneration == 0))
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
 
@@ -148,7 +150,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
   if (!SameContext(context, m_gui->ExecutionContext()) ||
       !SameContext(context, m_composition->ExecutionContext()) ||
       (m_video && !SameContext(context, m_video->ExecutionContext())) ||
-      (m_output && !SameContext(context, m_output->ExecutionContext())))
+      (m_output && !SameContext(context, m_output->ExecutionContext())) ||
+      (m_pqOutput && !SameContext(context, m_pqOutput->ExecutionContext())))
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
 
   const auto* current = static_cast<const VulkanCompletedVideoTarget*>(nullptr);
@@ -357,7 +360,8 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeFrameCoordinator::AttachVideoGr
   const auto context = m_composition->ExecutionContext();
   if (!SameContext(context, video.ExecutionContext()) ||
       !SameContext(context, m_gui->ExecutionContext()) ||
-      (m_output && !SameContext(context, m_output->ExecutionContext())))
+      (m_output && !SameContext(context, m_output->ExecutionContext())) ||
+      (m_pqOutput && !SameContext(context, m_pqOutput->ExecutionContext())))
     return {VulkanRuntimeVideoGraphAttachDisposition::REJECTED, "EXECUTION_CONTEXT_MISMATCH"};
   if (!video.SetAttachmentPending())
     return {VulkanRuntimeVideoGraphAttachDisposition::REJECTED,
@@ -400,6 +404,23 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeFrameCoordinator::AttachVideoGr
           "COORDINATOR_TRANSACTION_IN_FLIGHT"};
 }
 
+bool VulkanRuntimeFrameCoordinator::AttachPqOutputGraph(
+    VulkanRuntimePqOutputGraph& output) noexcept
+{
+  if (!m_gui || !m_composition || m_output || m_pqOutput ||
+      m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      !SameContext(m_composition->ExecutionContext(), m_gui->ExecutionContext()) ||
+      !SameContext(m_composition->ExecutionContext(), output.ExecutionContext()) ||
+      m_composition->Executor().State() == VulkanCompositionFrameStatus::PENDING ||
+      m_composition->Executor().State() == VulkanCompositionFrameStatus::COMPLETE ||
+      m_composition->Executor().HasCompletedResult() || m_composition->Executor().HasGuiLease() ||
+      m_composition->Executor().HasVideoLease() || m_composition->Executor().HasOutputLease() ||
+      m_compositionTarget || output.HasOutstandingOwnership() || !output.CanAcceptComposition())
+    return false;
+  m_pqOutput = &output;
+  return true;
+}
+
 bool VulkanRuntimeFrameCoordinator::ActivatePendingVideoGraph() noexcept
 {
   if (!m_pendingVideo)
@@ -425,7 +446,8 @@ bool VulkanRuntimeFrameCoordinator::ActivatePendingVideoGraph() noexcept
       SameContext(m_pendingVideoExecutionContext, m_composition->ExecutionContext()) &&
       SameContext(m_pendingVideoExecutionContext, m_gui->ExecutionContext()) &&
       SameContext(m_pendingVideoExecutionContext, video->ExecutionContext()) &&
-      (!m_output || SameContext(m_pendingVideoExecutionContext, m_output->ExecutionContext()));
+      (!m_output || SameContext(m_pendingVideoExecutionContext, m_output->ExecutionContext())) &&
+      (!m_pqOutput || SameContext(m_pendingVideoExecutionContext, m_pqOutput->ExecutionContext()));
   if (!identityValid)
   {
     if (!video->CancelPendingAttachment())

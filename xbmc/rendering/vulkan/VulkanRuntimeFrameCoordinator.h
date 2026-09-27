@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanRuntimeCompositionGraph.h"
+#include "VulkanRuntimePqOutputGraph.h"
 #include "VulkanRuntimeSdrOutputGraph.h"
 #include "VulkanRuntimeVideoGraph.h"
 
@@ -84,6 +85,13 @@ public:
   {
   }
   VulkanRuntimeFrameCoordinator(VulkanRuntimeGuiGraph& gui,
+                                VulkanRuntimeVideoGraph& video,
+                                VulkanRuntimeCompositionGraph& composition,
+                                VulkanRuntimePqOutputGraph& output) noexcept
+    : m_gui(&gui), m_video(&video), m_composition(&composition), m_pqOutput(&output)
+  {
+  }
+  VulkanRuntimeFrameCoordinator(VulkanRuntimeGuiGraph& gui,
                                 VulkanRuntimeCompositionGraph& composition) noexcept
     : m_gui(&gui), m_composition(&composition)
   {
@@ -92,6 +100,12 @@ public:
                                 VulkanRuntimeCompositionGraph& composition,
                                 VulkanRuntimeSdrOutputGraph& output) noexcept
     : m_gui(&gui), m_composition(&composition), m_output(&output)
+  {
+  }
+  VulkanRuntimeFrameCoordinator(VulkanRuntimeGuiGraph& gui,
+                                VulkanRuntimeCompositionGraph& composition,
+                                VulkanRuntimePqOutputGraph& output) noexcept
+    : m_gui(&gui), m_composition(&composition), m_pqOutput(&output)
   {
   }
   VulkanRuntimeFrameCoordinator(VulkanRuntimeGuiGraph& gui,
@@ -121,6 +135,7 @@ public:
   //! executor and must retain its original reconciliation owner.
   [[nodiscard]] VulkanRuntimeVideoGraphAttachResult AttachVideoGraph(
       VulkanRuntimeVideoGraph& video, uint64_t runtimeGeneration) noexcept;
+  [[nodiscard]] bool AttachPqOutputGraph(VulkanRuntimePqOutputGraph& output) noexcept;
   [[nodiscard]] bool CancelPendingVideoGraph(VulkanRuntimeVideoGraph& video) noexcept;
   [[nodiscard]] bool HasPendingVideoGraphAttachment() const noexcept
   {
@@ -157,6 +172,7 @@ private:
   uint64_t m_pendingVideoRuntimeGeneration{};
   VulkanRuntimeCompositionGraph* m_composition{};
   VulkanRuntimeSdrOutputGraph* m_output{};
+  VulkanRuntimePqOutputGraph* m_pqOutput{};
   VulkanRuntimeFrameCoordinatorStatus m_state{
       VulkanRuntimeFrameCoordinatorStatus::COMPLETE};
   VulkanRuntimeFrameInput m_input;

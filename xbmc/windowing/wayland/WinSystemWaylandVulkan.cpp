@@ -1079,8 +1079,9 @@ VulkanRuntimePresentationEligibility CWinSystemWaylandVulkan::PresentationEligib
     }
   }
 
-  // The prepared description is candidate-owned only. It does not qualify the still-unavailable
-  // packed-10 swapchain/presentation executor and can never make this candidate eligible.
+  // The candidate's packed-10 output and presentation contracts establish pre-commit
+  // eligibility. The generation controller still owns the irreversible swapchain commit; this
+  // candidate-owned image description does not claim that the surface has already been mutated.
   return candidate.PresentationEligibility();
 }
 

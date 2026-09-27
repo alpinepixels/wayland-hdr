@@ -163,7 +163,8 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
                         VulkanRuntimeFoundation& foundation,
                         const VideoPictureIdentity& source,
                         uint64_t workGeneration,
-                        std::size_t slotIndex)
+                        std::size_t slotIndex,
+                        bool hdr10 = false)
 {
   auto& producer = graph.Producer();
   const auto context = graph.ExecutionContext();
@@ -217,9 +218,15 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
   nativeState.completedValue = std::max(nativeState.completedValue,
                                         nativeState.lastTimelineSignalValue);
   const KODI::VIDEO::GuiCompositionColorDomain color{
-      KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+      KODI::VIDEO::GuiColorModel::RGB,
+      hdr10 ? KODI::VIDEO::GuiColorPrimaries::BT2020
+            : KODI::VIDEO::GuiColorPrimaries::BT709,
       KODI::VIDEO::GuiColorTransfer::LINEAR,
       KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  const float maximumLinearComponent =
+      hdr10 ? KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
+                  static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS))
+            : 1.0F;
   const auto targetGeneration = target.Descriptor().identity.targetGeneration;
   const VulkanCompletedVideoTargetCandidate candidate{
       source,
@@ -233,11 +240,12 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
       true,
       true,
       KODI::VIDEO::LinearSignalEnvelope::Proven(
-          color, 0.0F, 1.0F, 203.0F,
+          color, 0.0F, maximumLinearComponent, 203.0F,
           KODI::VIDEO::LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT,
           targetGeneration),
-      {KODI::VIDEO::LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE, workGeneration,
-       workGeneration}};
+      {hdr10 ? KODI::VIDEO::LinearSignalEnvelopePolicyKind::HDR10_YUV_PRE_PQ_CONTAINED
+             : KODI::VIDEO::LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE,
+       workGeneration, workGeneration}};
   return producer.Publication().Publish(
              producer.TargetPool(), target, candidate,
              VideoSourceLifetimeIdentity::FromPicture(source)) ==
@@ -299,7 +307,8 @@ VulkanRuntimeFrameInput GuiOnlyFrameInput(const VulkanRuntimeBundle& bundle)
 
 VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
     TEST::NativeGraphState& state,
-    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system)
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system,
+    VideoGraphAttachState* videoAttachState = nullptr)
 {
   using KODI::VIDEO::OutputColorPrimaries;
   using KODI::WINDOWING::WAYLAND::WaylandNativeSurfaceSnapshot;
@@ -310,6 +319,11 @@ VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
     return {};
   auto recipe = TEST::GuiOnlyRecipe();
   recipe.outputPolicy = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+  if (videoAttachState)
+  {
+    g_videoGraphAttachState = videoAttachState;
+    recipe.videoRequest = VideoGraphAttachRequest();
+  }
   const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
 
   TEST::g_nativeGraphState = &state;
@@ -1255,7 +1269,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
-     GuiOnlyPqPolicyReachesProductionRealizationIntentWithoutPhysicalFallback)
+     GuiOnlyPqPolicyReachesPackedTenBitWaylandTargetCommit)
 {
   using KODI::VIDEO::OutputColorPrimaries;
   using KODI::VIDEO::OutputColorTransfer;
@@ -1338,9 +1352,9 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(resolvedOutput->presentationGeneration,
             result.bundle->RealizationKey()->presentation.value);
   EXPECT_TRUE(result.bundle->IsInternallyPrepared());
-  EXPECT_FALSE(result.bundle->IsPreparedForActivation());
+  EXPECT_TRUE(result.bundle->IsPreparedForActivation());
   EXPECT_EQ(result.bundle->PresentationEligibility(),
-            VulkanRuntimePresentationEligibility::BLOCKED);
+            VulkanRuntimePresentationEligibility::ELIGIBLE);
   EXPECT_EQ(result.bundle->PqOutputContract()->intent.transfer, OutputColorTransfer::PQ);
   EXPECT_EQ(result.bundle->PqOutputContract()->intent.outputPrimaries,
             OutputColorPrimaries::BT2020);
@@ -1358,12 +1372,19 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(result.bundle->WaylandTarget()->PreparedPqPresentationRepresentation());
   EXPECT_FALSE(result.bundle->WaylandTarget()->Target().IsReady());
   EXPECT_EQ(state.swapchainCreates, 0U);
+  EXPECT_TRUE(result.bundle->IsPreparedForActivation());
+  EXPECT_EQ(result.bundle->PresentationEligibility(),
+            VulkanRuntimePresentationEligibility::ELIGIBLE);
 
   const auto commit = result.bundle->CommitPresentation(nullptr);
-  EXPECT_EQ(commit.status,
-            VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE);
-  EXPECT_FALSE(commit.irreversiblePresentationAttemptStarted);
-  EXPECT_EQ(state.swapchainCreates, 0U);
+  ASSERT_TRUE(commit.Succeeded());
+  EXPECT_TRUE(commit.irreversiblePresentationAttemptStarted);
+  EXPECT_TRUE(result.bundle->WaylandTarget()->Target().IsReady());
+  EXPECT_TRUE(result.bundle->IsPreparedForActivation());
+  EXPECT_FALSE(result.bundle->IsPreparedWithoutPresentation());
+  EXPECT_EQ(result.bundle->PresentationEligibility(),
+            VulkanRuntimePresentationEligibility::ELIGIBLE);
+  EXPECT_EQ(state.swapchainCreates, 1U);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
@@ -1553,6 +1574,103 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(bundle.FinishRetire());
 }
 
+TEST(VulkanNativeRuntimeBuilderTest,
+     Hdr10VideoGuiEnvelopeReachesPreparedPqPresentationBoundary)
+{
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+
+  TEST::NativeGraphState state;
+  VideoGraphAttachState videoAttachState;
+  CWinSystemWaylandVulkan system;
+  auto result = BuildGuiOnlyPqRuntime(state, system, &videoAttachState);
+  ASSERT_TRUE(result.Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_NE(bundle.VideoGraph(), nullptr);
+  ASSERT_NE(bundle.PqOutputGraph(), nullptr);
+  ASSERT_NE(bundle.PqPresentationGraph(), nullptr);
+  ASSERT_EQ(videoAttachState.imports, 1U);
+  ASSERT_EQ(bundle.OutputPolicy()->encoding, KODI::VIDEO::OutputSurfaceEncoding::PQ);
+  ASSERT_TRUE(bundle.IsPreparedForActivation());
+  ASSERT_EQ(bundle.PresentationEligibility(), VulkanRuntimePresentationEligibility::ELIGIBLE);
+
+  ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(bundle.Activate());
+  ASSERT_TRUE(bundle.IsActive());
+  ASSERT_TRUE(bundle.WaylandTarget()->Target().IsReady());
+
+  const VideoPictureIdentity source{7, 44, 2};
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 44, 0, true));
+  const auto& producerPublication = bundle.VideoGraph()->Producer().Publication().Current();
+  ASSERT_TRUE(producerPublication);
+  ASSERT_TRUE(producerPublication->IsStructurallyValid());
+  EXPECT_EQ(producerPublication->color.primaries, KODI::VIDEO::GuiColorPrimaries::BT2020);
+  EXPECT_FLOAT_EQ(producerPublication->signalEnvelope.minimumLinearComponent, 0.0F);
+  EXPECT_FLOAT_EQ(
+      producerPublication->signalEnvelope.maximumLinearComponent,
+      KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
+          static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS)));
+
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  auto input = GuiOnlyFrameInput(bundle);
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.videoExpected = true;
+  input.videoFrame = VulkanRuntimeFrameInput::VideoFrame{
+      source, {0, 0, 64, 36}, 7, bundle.Generation()};
+  input.outputTransform = bundle.OutputTransform();
+  input.outputTransformGeneration = bundle.OutputTransformGeneration();
+  input.realizationGeneration = bundle.SwapchainGeneration();
+  ASSERT_TRUE(bundle.OutputEnvironment());
+  input.guiReferenceWhiteNits = bundle.OutputEnvironment()->guiReferenceWhiteNits;
+  ASSERT_EQ(bundle.FrameCoordinator()->Advance(input),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  EXPECT_EQ(bundle.FrameCoordinator()->LastAcceptedCompositionMode(),
+            VulkanCompositionMode::VIDEO_GUI);
+
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  bundle.ProgressNativeFrameWork();
+  ASSERT_EQ(bundle.FrameCoordinator()->State(),
+            VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE);
+  EXPECT_EQ(state.pqOutputDrawCalls, 0U);
+
+  bundle.ProgressNativeFrameWork();
+  ASSERT_EQ(state.pqOutputDrawCalls, 1U);
+  ASSERT_EQ(bundle.PqOutputGraph()->Executor().State(), VulkanPqOutputExecutorStatus::PENDING);
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  bundle.ProgressNativeFrameWork();
+  ASSERT_EQ(bundle.PqOutputGraph()->Executor().State(), VulkanPqOutputExecutorStatus::COMPLETE);
+  const auto* const pqOutput = bundle.PqOutputGraph()->Publication().Current()
+                                   ? &*bundle.PqOutputGraph()->Publication().Current()
+                                   : nullptr;
+  ASSERT_NE(pqOutput, nullptr);
+  ASSERT_TRUE(pqOutput->IsValid());
+  EXPECT_EQ(pqOutput->transfer, KODI::VIDEO::OutputColorTransfer::PQ);
+  EXPECT_EQ(pqOutput->primaries, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  EXPECT_EQ(pqOutput->view.format, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_TRUE(bundle.PqPresentationGraph()->CanPresent());
+  ASSERT_NE(bundle.PqPresentationGraph()->ReadyOutput(), nullptr);
+
+  const auto presentation = bundle.PresentCompletedNativeFrame();
+  EXPECT_EQ(presentation.presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+  EXPECT_EQ(state.presents, 1U);
+  EXPECT_EQ(state.copyImageCalls, 1U);
+  EXPECT_TRUE(bundle.PqPresentationGraph()->IsPending());
+
+  const auto* pendingCopy = bundle.PqPresentationGraph()->PendingCopyCompletionToken();
+  ASSERT_NE(pendingCopy, nullptr);
+  state.completedValue = pendingCopy->timelineValue;
+  bundle.ProgressNativeFrameWork();
+  EXPECT_FALSE(bundle.PqPresentationGraph()->IsPending());
+  EXPECT_FALSE(bundle.PqOutputGraph()->HasOutstandingOwnership());
+
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(bundle, state));
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
 TEST(VulkanNativeRuntimeBuilderTest, PqCompositionCompleteAtQuiesceDrainsWithoutRestart)
 {
   KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
@@ -1681,7 +1799,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(staged.bundle->CandidateImageDescription()->GetSnapshot().identity.runtimeGeneration,
             staged.bundle->Generation());
   EXPECT_EQ(staged.bundle->PresentationEligibility(),
-            VulkanRuntimePresentationEligibility::BLOCKED);
+            VulkanRuntimePresentationEligibility::ELIGIBLE);
   EXPECT_TRUE(active.bundle->IsActive());
   EXPECT_TRUE(active.bundle->BeginFrame());
 
@@ -1691,7 +1809,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_EQ(resolvedDescription->GetSnapshot().state,
             WaylandCandidateImageDescriptionState::READY);
   EXPECT_EQ(staged.bundle->PresentationEligibility(),
-            VulkanRuntimePresentationEligibility::BLOCKED);
+            VulkanRuntimePresentationEligibility::ELIGIBLE);
   EXPECT_EQ(backend.facts.front()->setImageDescriptionCalls, 0U);
   EXPECT_EQ(backend.facts.front()->surfaceCommitCalls, 0U);
   EXPECT_EQ(backend.facts.front()->restoreCalls, 0U);

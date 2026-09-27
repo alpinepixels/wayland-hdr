@@ -262,9 +262,18 @@ public:
   [[nodiscard]] bool IsActive() const noexcept { return m_state == VulkanRuntimeState::ACTIVE; }
   [[nodiscard]] bool IsPreparedForActivation() const noexcept
   {
-    return IsReady() || (m_nativeReady && m_state == VulkanRuntimeState::PREPARING &&
-                         m_outputPrepared && m_native.output && m_native.wayland &&
-                         m_native.wayland->IsCoreReady());
+    if (IsReady())
+      return true;
+    if (!m_nativeReady || m_state != VulkanRuntimeState::PREPARING || !m_outputPrepared ||
+        !m_native.wayland || !m_native.wayland->IsCoreReady())
+      return false;
+
+    if (m_native.output && !m_native.pqOutput && !m_native.pqPresentation)
+      return true;
+
+    const auto& pqRepresentation = m_native.wayland->PreparedPqPresentationRepresentation();
+    return m_native.pqOutput && m_native.pqPresentation && m_pqOutputContract &&
+           m_pqOutputContract->IsValid() && pqRepresentation && pqRepresentation->IsValid();
   }
   [[nodiscard]] bool IsInternallyPrepared() const noexcept
   {

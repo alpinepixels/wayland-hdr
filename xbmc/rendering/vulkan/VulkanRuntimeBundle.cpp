@@ -262,9 +262,16 @@ VulkanRuntimeBundle::CreateNative(NativeGraphSet graphSet)
     bundle->m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
         *bundle->m_native.gui, *bundle->m_native.video, *bundle->m_native.composition,
         *bundle->m_native.output);
+  else if (bundle->m_native.pqOutput && bundle->m_native.video)
+    bundle->m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+        *bundle->m_native.gui, *bundle->m_native.video, *bundle->m_native.composition,
+        *bundle->m_native.pqOutput);
   else if (bundle->m_native.output)
     bundle->m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
         *bundle->m_native.gui, *bundle->m_native.composition, *bundle->m_native.output);
+  else if (bundle->m_native.pqOutput)
+    bundle->m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
+        *bundle->m_native.gui, *bundle->m_native.composition, *bundle->m_native.pqOutput);
   else
     bundle->m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
         *bundle->m_native.gui, *bundle->m_native.composition);
@@ -552,7 +559,6 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
         !m_outputEnvironment->HasAuthoritativeGuiFacts() ||
         !std::isfinite(*m_outputEnvironment->guiReferenceWhiteNits) ||
         input.intent.outputPrimaries != KODI::VIDEO::OutputColorPrimaries::BT2020 ||
-        m_native.video ||
         preparation->mode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 ||
         m_nextOutputPoolGeneration == 0 ||
         m_nextOutputPoolGeneration == std::numeric_limits<uint64_t>::max())
@@ -618,6 +624,12 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
         !pqPresentationResult.second)
     {
       result.status = VulkanRuntimeOutputRealizationStatus::PQ_PRESENTATION_GRAPH_FAILED;
+      return result;
+    }
+
+    if (!m_frameCoordinator || !m_frameCoordinator->AttachPqOutputGraph(*graphResult.second))
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_STATE;
       return result;
     }
 
@@ -711,8 +723,14 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
   m_presentationCommitEntered = true;
   VulkanRuntimeOutputRealizationResult result;
   auto* foundation = Foundation();
-  if (!m_nativeReady || !m_outputPrepared || !m_native.output || !m_native.wayland ||
-      !foundation || m_native.presentation || m_state != VulkanRuntimeState::PREPARING ||
+  const bool pqRoute = m_pqOutputContract.has_value();
+  const bool outputGraphReady = pqRoute
+                                    ? m_native.pqOutput && m_native.pqPresentation &&
+                                          !m_native.output && !m_native.presentation
+                                    : m_native.output && !m_native.pqOutput &&
+                                          !m_native.pqPresentation && !m_native.presentation;
+  if (!m_nativeReady || !m_outputPrepared || !outputGraphReady || !m_native.wayland ||
+      !foundation || m_state != VulkanRuntimeState::PREPARING ||
       m_pendingPresentationGeneration == 0)
   {
     if (m_native.pqOutput && m_pqOutputContract)
@@ -766,26 +784,32 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
   // This call is the irreversible presentation-generation boundary. From this point onward,
   // failure is fail-closed; the predecessor is never described as resumable.
   result.irreversiblePresentationAttemptStarted = true;
-  result.waylandTargetStatus =
-      m_native.wayland->RealizeOutput(m_outputTransform, m_pendingPresentationGeneration,
-                                      swapchainGeneration, oldSwapchain);
+  result.waylandTargetStatus = pqRoute
+                                   ? m_native.wayland->CommitPresentation(swapchainGeneration,
+                                                                          oldSwapchain)
+                                   : m_native.wayland->RealizeOutput(
+                                         m_outputTransform, m_pendingPresentationGeneration,
+                                         swapchainGeneration, oldSwapchain);
   if (result.waylandTargetStatus != VulkanRuntimeWaylandTargetStatus::SUCCESS)
   {
     result.status = VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED;
     return result;
   }
 
-  VulkanRuntimePresentationGraphInput presentationInput{
-      *foundation, *m_native.wayland, *m_native.output, m_pendingPresentationApi};
-  auto presentationResult = VulkanRuntimePresentationGraph::Create(presentationInput);
-  result.presentationGraphStatus = presentationResult.first;
-  if (presentationResult.first != VulkanRuntimePresentationGraphStatus::SUCCESS ||
-      !presentationResult.second)
+  if (!pqRoute)
   {
-    result.status = VulkanRuntimeOutputRealizationStatus::PRESENTATION_GRAPH_FAILED;
-    return result;
+    VulkanRuntimePresentationGraphInput presentationInput{
+        *foundation, *m_native.wayland, *m_native.output, m_pendingPresentationApi};
+    auto presentationResult = VulkanRuntimePresentationGraph::Create(presentationInput);
+    result.presentationGraphStatus = presentationResult.first;
+    if (presentationResult.first != VulkanRuntimePresentationGraphStatus::SUCCESS ||
+        !presentationResult.second)
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::PRESENTATION_GRAPH_FAILED;
+      return result;
+    }
+    m_native.presentation = std::move(presentationResult.second);
   }
-  m_native.presentation = std::move(presentationResult.second);
   m_realizationGeneration = m_native.wayland->Target().Identity().swapchainGeneration;
   m_lastPresentedOutput.reset();
   m_state = VulkanRuntimeState::READY;
@@ -812,7 +836,7 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
             m_native.composition != nullptr, m_frameCoordinator != nullptr,
             m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
             stateAllowsAttach);
-  if (!m_nativeReady || m_native.video || m_pqOutputContract || !foundation || !m_native.gui ||
+  if (!m_nativeReady || m_native.video || !foundation || !m_native.gui ||
       !m_native.composition ||
       !stateAllowsAttach)
   {
