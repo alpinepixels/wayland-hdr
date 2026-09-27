@@ -71,7 +71,9 @@ struct WaylandColorManagerCallbackBundle
 };
 
 [[nodiscard]] WaylandColorManagerCallbackBundle CreateColorManagerCallbackBundle(
-    std::weak_ptr<CWaylandColorCapabilityCallbackState> callbackState, uint64_t bindingGeneration);
+    std::weak_ptr<CWaylandColorCapabilityCallbackState> callbackState,
+    uint64_t bindingGeneration,
+    uint32_t perceptualIntentValue = UINT32_MAX);
 [[nodiscard]] bool IsWaylandColorCapabilityLoss(
     const WaylandColorCapabilityPublication& previous,
     WaylandColorCapabilityUpdateStatus removalStatus);
@@ -285,6 +287,15 @@ public:
   bool IsHDRDisplay() const;
   DisplayCapabilityQuery QueryDisplayCapabilities() const;
   WaylandColorCapabilityPublication GetColorCapabilityPublication() const;
+  [[nodiscard]] WaylandCandidateImageDescriptionAuthoritySnapshot
+  GetCandidateImageDescriptionAuthoritySnapshot() const;
+  [[nodiscard]] std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
+  PrepareCandidatePqImageDescription(
+      KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
+      uint64_t runtimeGeneration,
+      KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
+      KODI::WINDOWING::PresentationSurfaceIdentity surface,
+      KODI::WINDOWING::PresentationDrawableGeneration drawable);
   [[nodiscard]] std::optional<WaylandAuthoritativeActiveOutputSnapshot>
   GetActiveOutputSnapshot() const
   {

@@ -6,6 +6,9 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoOutputCoordinator.h"
+#include "ColorManagementCapabilities.h"
+#include "windowing/PresentationGeometry.h"
+#include "windowing/PresentationSurfaceIdentity.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -29,6 +32,31 @@ struct WaylandImageDescriptionRequestQualification
   }
 };
 
+//! Exact immutable ownership key for a candidate-local PQ description. The physical resource
+//! generation remains internal to the preparation factory and is not presentation authority.
+struct WaylandCandidateImageDescriptionIdentity
+{
+  KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate;
+  uint64_t runtimeGeneration{0};
+  KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy;
+  uint64_t colorManagerOwnerIdentity{0};
+  uint32_t capabilityGlobalName{0};
+  uint64_t capabilityBindingGeneration{0};
+  uint64_t capabilityGeneration{0};
+  KODI::WINDOWING::PresentationSurfaceIdentity surface;
+  KODI::WINDOWING::PresentationDrawableGeneration drawable;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return runtimeCandidate.IsValid() && runtimeGeneration != 0 && outputPolicy.IsValid() &&
+           colorManagerOwnerIdentity != 0 && capabilityGlobalName != 0 &&
+           capabilityBindingGeneration != 0 && capabilityGeneration != 0 && surface.IsValid() &&
+           drawable.IsValid();
+  }
+  friend bool operator==(const WaylandCandidateImageDescriptionIdentity&,
+                         const WaylandCandidateImageDescriptionIdentity&) = default;
+};
+
 struct WaylandImageDescriptionPreparationRequest
 {
   uint64_t bindingGeneration{0};
@@ -41,6 +69,7 @@ struct WaylandImageDescriptionPreparationRequest
   uint64_t revocationGeneration{0};
   KODI::VIDEO::OutputImageDescriptionContract parameters;
   WaylandImageDescriptionRequestQualification qualification;
+  std::optional<WaylandCandidateImageDescriptionIdentity> candidateIdentity;
 
   [[nodiscard]] bool IsValid() const;
 };
@@ -338,6 +367,7 @@ public:
 
 enum class WaylandImageDescriptionPreparationCreateStatus
 {
+  NOT_REQUESTED,
   CREATED,
   INVALID_REQUEST,
   PHYSICAL_CREATE_FAILED,
@@ -453,6 +483,73 @@ private:
   const std::shared_ptr<IWaylandImageDescriptionPreparationEventDispatcher> m_eventDispatcher;
   std::mutex m_mutex;
   uint64_t m_lastPreparedResourceGeneration{0};
+};
+
+enum class WaylandCandidateImageDescriptionState
+{
+  NOT_PREPARED,
+  PENDING,
+  READY,
+  FAILED,
+  STALE,
+  RETIRING,
+  COMPLETE,
+};
+
+struct WaylandCandidateImageDescriptionSnapshot
+{
+  WaylandCandidateImageDescriptionIdentity identity;
+  WaylandCandidateImageDescriptionState state{
+      WaylandCandidateImageDescriptionState::NOT_PREPARED};
+  WaylandImageDescriptionPreparationCreateStatus createStatus{
+      WaylandImageDescriptionPreparationCreateStatus::NOT_REQUESTED};
+  uint64_t preparedResourceGeneration{0};
+  uint32_t physicalCompletionCount{0};
+};
+
+//! Candidate-lifetime wrapper. It deliberately exposes observation and retirement only: callers
+//! cannot request attachment or transfer the physical resource into active-output ownership.
+class CWaylandCandidateImageDescriptionOwner final
+{
+public:
+  [[nodiscard]] static std::shared_ptr<CWaylandCandidateImageDescriptionOwner> Prepare(
+      WaylandCandidateImageDescriptionIdentity identity,
+      KODI::VIDEO::OutputImageDescriptionContract parameters,
+      CWaylandImageDescriptionPreparationFactory& factory);
+  [[nodiscard]] static std::shared_ptr<CWaylandCandidateImageDescriptionOwner> NotPrepared(
+      WaylandCandidateImageDescriptionIdentity identity);
+  [[nodiscard]] static std::shared_ptr<CWaylandCandidateImageDescriptionOwner> Failed(
+      WaylandCandidateImageDescriptionIdentity identity,
+      WaylandImageDescriptionPreparationCreateStatus status);
+
+  CWaylandCandidateImageDescriptionOwner(const CWaylandCandidateImageDescriptionOwner&) = delete;
+  CWaylandCandidateImageDescriptionOwner& operator=(
+      const CWaylandCandidateImageDescriptionOwner&) = delete;
+  ~CWaylandCandidateImageDescriptionOwner();
+
+  [[nodiscard]] WaylandCandidateImageDescriptionSnapshot GetSnapshot() const;
+  [[nodiscard]] bool IsCurrent(
+      KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
+      uint64_t runtimeGeneration,
+      KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
+      KODI::WINDOWING::PresentationSurfaceIdentity surface,
+      KODI::WINDOWING::PresentationDrawableGeneration drawable,
+      const WaylandCandidateImageDescriptionAuthoritySnapshot& authority) const;
+  [[nodiscard]] WaylandImageDescriptionRetirementResult MarkStale();
+  [[nodiscard]] std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
+  GetPhysicalCompletionRecord() const;
+
+private:
+  CWaylandCandidateImageDescriptionOwner(
+      WaylandCandidateImageDescriptionIdentity identity,
+      WaylandImageDescriptionPreparationCreateStatus createStatus,
+      std::shared_ptr<CWaylandImageDescriptionPreparation> preparation);
+
+  const WaylandCandidateImageDescriptionIdentity m_identity;
+  const WaylandImageDescriptionPreparationCreateStatus m_createStatus;
+  const std::shared_ptr<CWaylandImageDescriptionPreparation> m_preparation;
+  mutable std::mutex m_mutex;
+  bool m_stale{false};
 };
 
 } // namespace KODI::WINDOWING::WAYLAND

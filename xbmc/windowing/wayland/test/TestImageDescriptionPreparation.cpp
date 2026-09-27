@@ -253,6 +253,26 @@ WaylandImageDescriptionPreparationRequest Request(uint64_t binding = 11,
   return result;
 }
 
+WaylandCandidateImageDescriptionIdentity CandidateIdentity(uint64_t capabilityGeneration = 12)
+{
+  return {{100}, 2, {3, 4}, 5, 6, 7, capabilityGeneration, {8}, {9}};
+}
+
+WaylandCandidateImageDescriptionAuthoritySnapshot CandidateAuthority(
+    const WaylandCandidateImageDescriptionIdentity& identity)
+{
+  WaylandColorCapabilityPublication publication;
+  publication.snapshot.status = WaylandColorCapabilityStatus::AVAILABLE;
+  publication.snapshot.supportsParametricImageDescription = true;
+  publication.snapshot.supportsPqTransfer = true;
+  publication.snapshot.supportsBt2020Primaries = true;
+  publication.snapshot.supportsPerceptualRenderingIntent = true;
+  publication.snapshot.generation = identity.capabilityGeneration;
+  publication.activeGlobalName = identity.capabilityGlobalName;
+  publication.activeBindingGeneration = identity.capabilityBindingGeneration;
+  return {publication, identity.colorManagerOwnerIdentity};
+}
+
 std::shared_ptr<CWaylandImageDescriptionPreparation> Create(
     CWaylandImageDescriptionPreparationFactory& factory,
     CFakeOwnerExecutor& executor,
@@ -2957,6 +2977,156 @@ TEST(TestWaylandImageDescriptionPreparation,
   EXPECT_EQ(complete.completionCount, 1U);
   EXPECT_EQ(backend.facts[0]->destroyAttemptCount, 2U);
   EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+}
+
+TEST(TestWaylandCandidateImageDescriptionOwner,
+     ReadyRemainsCandidateOwnedAndStalePendingIgnoresLateCallback)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  const auto identity = CandidateIdentity();
+
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  parameters.encoding = OutputSurfaceEncoding::PQ;
+  parameters.primaries = OutputColorPrimaries::BT2020;
+  parameters.transfer = OutputColorTransfer::PQ;
+  parameters.range = OutputColorRange::FULL;
+  auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(identity, parameters, factory);
+  ASSERT_TRUE(owner);
+  ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::PENDING);
+  ASSERT_EQ(backend.createCount, 1U);
+  executor->Drain();
+  ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::PENDING);
+
+  EXPECT_TRUE(owner->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration,
+                               identity.outputPolicy, identity.surface, identity.drawable,
+                               CandidateAuthority(identity)));
+  EXPECT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+  EXPECT_EQ(backend.facts[0]->attachCount, 0U);
+  EXPECT_EQ(backend.facts[0]->restoreCount, 0U);
+
+  const auto completion = owner->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(completion);
+  EXPECT_EQ(owner->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  EXPECT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::STALE);
+  EXPECT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::CLEANUP_ONLY);
+  EXPECT_EQ(backend.facts[0]->attachCount, 0U);
+  executor->Drain();
+  EXPECT_TRUE(completion->GetSnapshot().complete);
+  EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
+  EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+}
+
+TEST(TestWaylandCandidateImageDescriptionOwner,
+     FailedAndReadyResourcesRetireExactlyOnceWithCandidate)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  auto identity = CandidateIdentity();
+
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  parameters.encoding = OutputSurfaceEncoding::PQ;
+  parameters.primaries = OutputColorPrimaries::BT2020;
+  parameters.transfer = OutputColorTransfer::PQ;
+  parameters.range = OutputColorRange::FULL;
+  auto failed = CWaylandCandidateImageDescriptionOwner::Prepare(identity, parameters, factory);
+  ASSERT_TRUE(failed);
+  executor->Drain();
+  EXPECT_EQ(backend.callbacks[0].Failed(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(failed->GetSnapshot().state, WaylandCandidateImageDescriptionState::FAILED);
+  const auto failedCompletion = failed->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(failedCompletion);
+  EXPECT_EQ(failed->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+  EXPECT_TRUE(failedCompletion->GetSnapshot().complete);
+  EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+  EXPECT_EQ(failedCompletion->GetSnapshot().completionCount, 1U);
+
+  identity.capabilityGeneration++;
+  auto ready = CWaylandCandidateImageDescriptionOwner::Prepare(identity, parameters, factory);
+  ASSERT_TRUE(ready);
+  executor->Drain();
+  ASSERT_EQ(backend.callbacks[1].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(ready->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+  const auto readyCompletion = ready->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(readyCompletion);
+  EXPECT_FALSE(ready->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration,
+                                identity.outputPolicy, identity.surface, identity.drawable,
+                                CandidateAuthority(CandidateIdentity())));
+  EXPECT_FALSE(ready->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration,
+                                identity.outputPolicy,
+                                KODI::WINDOWING::PresentationSurfaceIdentity{identity.surface.generation + 1},
+                                identity.drawable, CandidateAuthority(identity)));
+  EXPECT_FALSE(ready->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration,
+                                identity.outputPolicy, identity.surface,
+                                KODI::WINDOWING::PresentationDrawableGeneration{
+                                    identity.drawable.value + 1},
+                                CandidateAuthority(identity)));
+  EXPECT_FALSE(ready->IsCurrent(
+      KODI::VIDEO::OutputOwnerInstanceIdentity{identity.runtimeCandidate.value + 1},
+      identity.runtimeGeneration, identity.outputPolicy, identity.surface, identity.drawable,
+      CandidateAuthority(identity)));
+  EXPECT_FALSE(ready->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration + 1,
+                                identity.outputPolicy, identity.surface, identity.drawable,
+                                CandidateAuthority(identity)));
+  EXPECT_FALSE(ready->IsCurrent(
+      identity.runtimeCandidate, identity.runtimeGeneration,
+      KODI::VIDEO::OutputPolicyGenerationIdentity{identity.outputPolicy.authorityIdentity + 1,
+                                                  identity.outputPolicy.generation},
+      identity.surface, identity.drawable, CandidateAuthority(identity)));
+  EXPECT_EQ(ready->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+  EXPECT_TRUE(readyCompletion->GetSnapshot().complete);
+  EXPECT_EQ(backend.facts[1]->destroyCount, 1U);
+  EXPECT_EQ(readyCompletion->GetSnapshot().completionCount, 1U);
+}
+
+TEST(TestWaylandCandidateImageDescriptionOwner,
+     RepeatedStaleProgressRetriesRejectedTaskWithoutDuplicateAcceptedRetirement)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  parameters.encoding = OutputSurfaceEncoding::PQ;
+  parameters.primaries = OutputColorPrimaries::BT2020;
+  parameters.transfer = OutputColorTransfer::PQ;
+  parameters.range = OutputColorRange::FULL;
+  auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(
+      CandidateIdentity(), parameters, factory);
+  ASSERT_TRUE(owner);
+  executor->Drain();
+  ASSERT_EQ(backend.callbacks.size(), 1U);
+  ASSERT_EQ(backend.callbacks.front().Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto completion = owner->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(completion);
+
+  executor->SetForcedResult(WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED);
+  EXPECT_EQ(owner->MarkStale(), WaylandImageDescriptionRetirementResult::ADMISSION_CLOSED);
+  auto rejected = completion->GetSnapshot();
+  EXPECT_TRUE(rejected.retirementRequested);
+  EXPECT_FALSE(rejected.complete);
+  EXPECT_EQ(rejected.cleanupState,
+            WaylandImageDescriptionPhysicalCleanupState::SUBMISSION_REJECTED);
+
+  executor->SetForcedResult(WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED);
+  EXPECT_EQ(owner->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  ASSERT_EQ(executor->Pending(), 1U);
+  EXPECT_EQ(owner->MarkStale(), WaylandImageDescriptionRetirementResult::DUPLICATE);
+  EXPECT_EQ(executor->Pending(), 1U);
+
+  executor->Drain();
+  const auto terminal = completion->GetSnapshot();
+  EXPECT_TRUE(terminal.complete);
+  EXPECT_EQ(terminal.cleanupState, WaylandImageDescriptionPhysicalCleanupState::COMPLETE);
+  EXPECT_EQ(terminal.completionCount, 1U);
+  EXPECT_EQ(backend.facts.front()->destroyCount, 1U);
 }
 
 

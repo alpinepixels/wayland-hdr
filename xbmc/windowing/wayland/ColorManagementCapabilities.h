@@ -62,6 +62,9 @@ struct WaylandColorCapabilitySnapshot
   bool supportsMasteringLuminance{false};
   bool supportsMaxCll{false};
   bool supportsMaxFall{false};
+  // A candidate PQ image description requires this exact rendering intent. Keep it in the
+  // generation-bearing publication rather than consulting the callback mask separately.
+  bool supportsPerceptualRenderingIntent{false};
   uint64_t generation{0};
 
   [[nodiscard]] bool IsStructurallyValid() const;
@@ -117,8 +120,29 @@ struct WaylandColorCapabilityPublication
     return publicationStatus == WaylandColorCapabilityPublicationStatus::TRUSTED &&
            snapshot.IsStructurallyValid();
   }
+
+  [[nodiscard]] bool SupportsPqImageDescription() const noexcept
+  {
+    return IsTrustworthy() && snapshot.status == WaylandColorCapabilityStatus::AVAILABLE &&
+           snapshot.supportsParametricImageDescription && snapshot.supportsPqTransfer &&
+           snapshot.supportsBt2020Primaries && snapshot.supportsPerceptualRenderingIntent &&
+           activeGlobalName != 0 && activeBindingGeneration != 0;
+  }
 };
 
+struct WaylandCandidateImageDescriptionAuthoritySnapshot
+{
+  WaylandColorCapabilityPublication publication;
+  uint64_t colorManagerOwnerIdentity{0};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return colorManagerOwnerIdentity != 0 && publication.IsTrustworthy();
+  }
+};
+
+// One coherent read boundary for the callback publication and the long-lived Wayland color-manager
+// owner identity used by candidate-scoped description preparation.
 class CWaylandColorCapabilityState
 {
 public:
@@ -131,6 +155,8 @@ public:
       uint64_t bindingGeneration, WaylandColorCapabilityTransfer transfer);
   [[nodiscard]] WaylandColorCapabilityUpdateStatus AdvertisePrimaries(
       uint64_t bindingGeneration, WaylandColorCapabilityPrimaries primaries);
+  [[nodiscard]] WaylandColorCapabilityUpdateStatus AdvertisePerceptualRenderingIntent(
+      uint64_t bindingGeneration);
   [[nodiscard]] WaylandColorCapabilityUpdateStatus CompleteDiscovery(uint64_t bindingGeneration);
   [[nodiscard]] WaylandColorCapabilityUpdateStatus ResetUnavailable(uint32_t globalName,
                                                                     uint64_t bindingGeneration);
@@ -178,7 +204,9 @@ class CWaylandColorCapabilityCallbackState
 public:
   [[nodiscard]] WaylandColorCapabilityBindingResult BeginDiscovery(uint32_t globalName);
   [[nodiscard]] WaylandColorCapabilityUpdateStatus HandleIntent(uint64_t bindingGeneration,
-                                                                uint32_t intent);
+                                                                uint32_t intent,
+                                                                uint32_t perceptualIntentValue =
+                                                                    UINT32_MAX);
   [[nodiscard]] WaylandColorCapabilityUpdateStatus HandleFeature(
       uint64_t bindingGeneration, WaylandColorCapabilityFeature feature, uint32_t protocolFeature);
   [[nodiscard]] WaylandColorCapabilityUpdateStatus HandleTransfer(

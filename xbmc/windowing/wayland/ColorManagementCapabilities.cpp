@@ -30,7 +30,8 @@ bool HasSameSemantics(const WaylandColorCapabilitySnapshot& left,
          left.supportsMasteringDisplayPrimaries == right.supportsMasteringDisplayPrimaries &&
          left.supportsMasteringLuminance == right.supportsMasteringLuminance &&
          left.supportsMaxCll == right.supportsMaxCll &&
-         left.supportsMaxFall == right.supportsMaxFall;
+         left.supportsMaxFall == right.supportsMaxFall &&
+         left.supportsPerceptualRenderingIntent == right.supportsPerceptualRenderingIntent;
 }
 
 bool HasAnySupport(const WaylandColorCapabilitySnapshot& snapshot)
@@ -39,7 +40,8 @@ bool HasAnySupport(const WaylandColorCapabilitySnapshot& snapshot)
          snapshot.advertisesHlgTransfer || snapshot.supportsBt709Primaries ||
          snapshot.supportsBt2020Primaries || snapshot.supportsParametricImageDescription ||
          snapshot.supportsMasteringDisplayPrimaries || snapshot.supportsMasteringLuminance ||
-         snapshot.supportsMaxCll || snapshot.supportsMaxFall;
+         snapshot.supportsMaxCll || snapshot.supportsMaxFall ||
+         snapshot.supportsPerceptualRenderingIntent;
 }
 } // namespace
 
@@ -240,6 +242,29 @@ WaylandColorCapabilityUpdateStatus CWaylandColorCapabilityState::AdvertisePrimar
   return status;
 }
 
+WaylandColorCapabilityUpdateStatus
+CWaylandColorCapabilityState::AdvertisePerceptualRenderingIntent(uint64_t bindingGeneration)
+{
+  std::unique_lock lock(m_mutex);
+  const auto bindingStatus = ValidateBindingLocked(bindingGeneration);
+  if (bindingStatus != WaylandColorCapabilityUpdateStatus::UNCHANGED)
+  {
+    RecordResultLocked(bindingStatus);
+    return bindingStatus;
+  }
+  if (m_snapshot.status != WaylandColorCapabilityStatus::INCOMPLETE)
+  {
+    RecordResultLocked(WaylandColorCapabilityUpdateStatus::INVALID_STATE);
+    return WaylandColorCapabilityUpdateStatus::INVALID_STATE;
+  }
+
+  auto candidate = m_snapshot;
+  candidate.supportsPerceptualRenderingIntent = true;
+  const auto status = PublishLocked(candidate);
+  RecordResultLocked(status);
+  return status;
+}
+
 WaylandColorCapabilityUpdateStatus CWaylandColorCapabilityState::CompleteDiscovery(
     uint64_t bindingGeneration)
 {
@@ -357,10 +382,13 @@ WaylandColorCapabilityBindingResult CWaylandColorCapabilityCallbackState::BeginD
 }
 
 WaylandColorCapabilityUpdateStatus CWaylandColorCapabilityCallbackState::HandleIntent(
-    uint64_t bindingGeneration, uint32_t intent)
+    uint64_t bindingGeneration, uint32_t intent, uint32_t perceptualIntentValue)
 {
   std::unique_lock lock(m_mutex);
-  const auto status = m_capabilityState.ValidateBinding(bindingGeneration);
+  const auto status = intent == perceptualIntentValue
+                          ? m_capabilityState.AdvertisePerceptualRenderingIntent(
+                                bindingGeneration)
+                          : m_capabilityState.ValidateBinding(bindingGeneration);
   if (IsAccepted(status))
     SetBit(m_intents, intent);
   return status;

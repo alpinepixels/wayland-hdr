@@ -443,10 +443,173 @@ WaylandImageDescriptionRetirementResult CWaylandImageDescriptionPromotedPhysical
 
 bool WaylandImageDescriptionPreparationRequest::IsValid() const
 {
+  if (candidateIdentity)
+  {
+    using namespace KODI::VIDEO;
+    const bool noActiveOutputAuthority = bindingGeneration == 0 && surfaceLifetimeToken == 0 &&
+                                         outputCommandMailboxGeneration == 0 &&
+                                         transitionGeneration == 0 && rendererGeneration == 0 &&
+                                         displayGeneration == 0 && settingsGeneration == 0 &&
+                                         revocationGeneration == 0 &&
+                                         qualification.requestGeneration == 0 &&
+                                         qualification.qualificationGeneration == 0;
+    const bool guiOnlyPq = parameters.encoding == OutputSurfaceEncoding::PQ &&
+                           parameters.primaries == OutputColorPrimaries::BT2020 &&
+                           parameters.transfer == OutputColorTransfer::PQ &&
+                           parameters.range == OutputColorRange::FULL &&
+                           !parameters.staticMetadata.masteringDisplay &&
+                           !parameters.staticMetadata.contentLight;
+    return candidateIdentity->IsValid() && noActiveOutputAuthority && guiOnlyPq &&
+           IsValidParameters(parameters);
+  }
   return bindingGeneration != 0 && surfaceLifetimeToken != 0 &&
          outputCommandMailboxGeneration != 0 && transitionGeneration != 0 &&
          rendererGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0 &&
          revocationGeneration != 0 && qualification.IsValid() && IsValidParameters(parameters);
+}
+
+CWaylandCandidateImageDescriptionOwner::CWaylandCandidateImageDescriptionOwner(
+    WaylandCandidateImageDescriptionIdentity identity,
+    WaylandImageDescriptionPreparationCreateStatus createStatus,
+    std::shared_ptr<CWaylandImageDescriptionPreparation> preparation)
+  : m_identity(std::move(identity)),
+    m_createStatus(createStatus),
+    m_preparation(std::move(preparation))
+{
+}
+
+std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
+CWaylandCandidateImageDescriptionOwner::Prepare(
+    WaylandCandidateImageDescriptionIdentity identity,
+    KODI::VIDEO::OutputImageDescriptionContract parameters,
+    CWaylandImageDescriptionPreparationFactory& factory)
+{
+  WaylandImageDescriptionPreparationRequest request;
+  request.parameters = std::move(parameters);
+  request.candidateIdentity = identity;
+  const auto result = factory.Create(request);
+  return std::shared_ptr<CWaylandCandidateImageDescriptionOwner>(
+      new CWaylandCandidateImageDescriptionOwner(std::move(identity), result.status,
+                                                 std::move(result.preparation)));
+}
+
+std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
+CWaylandCandidateImageDescriptionOwner::NotPrepared(
+    WaylandCandidateImageDescriptionIdentity identity)
+{
+  if (!identity.IsValid())
+    return {};
+  return std::shared_ptr<CWaylandCandidateImageDescriptionOwner>(
+      new CWaylandCandidateImageDescriptionOwner(
+          std::move(identity), WaylandImageDescriptionPreparationCreateStatus::NOT_REQUESTED,
+          nullptr));
+}
+
+std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
+CWaylandCandidateImageDescriptionOwner::Failed(
+    WaylandCandidateImageDescriptionIdentity identity,
+    WaylandImageDescriptionPreparationCreateStatus status)
+{
+  if (!identity.IsValid() || status == WaylandImageDescriptionPreparationCreateStatus::CREATED ||
+      status == WaylandImageDescriptionPreparationCreateStatus::NOT_REQUESTED)
+    return {};
+  return std::shared_ptr<CWaylandCandidateImageDescriptionOwner>(
+      new CWaylandCandidateImageDescriptionOwner(std::move(identity), status, nullptr));
+}
+
+CWaylandCandidateImageDescriptionOwner::~CWaylandCandidateImageDescriptionOwner()
+{
+  if (m_preparation)
+    static_cast<void>(m_preparation->Retire());
+}
+
+WaylandCandidateImageDescriptionSnapshot CWaylandCandidateImageDescriptionOwner::GetSnapshot() const
+{
+  std::unique_lock lock(m_mutex);
+  WaylandCandidateImageDescriptionSnapshot result;
+  result.identity = m_identity;
+  result.createStatus = m_createStatus;
+  if (m_stale)
+  {
+    result.state = WaylandCandidateImageDescriptionState::STALE;
+    if (m_preparation)
+    {
+      const auto prepared = m_preparation->GetSnapshot();
+      result.preparedResourceGeneration = prepared.preparedResourceGeneration;
+      result.physicalCompletionCount = prepared.physicalCompletionCount;
+    }
+    return result;
+  }
+  if (!m_preparation)
+  {
+    result.state = m_createStatus == WaylandImageDescriptionPreparationCreateStatus::NOT_REQUESTED
+                       ? WaylandCandidateImageDescriptionState::NOT_PREPARED
+                       : WaylandCandidateImageDescriptionState::FAILED;
+    return result;
+  }
+
+  const auto prepared = m_preparation->GetSnapshot();
+  result.preparedResourceGeneration = prepared.preparedResourceGeneration;
+  result.physicalCompletionCount = prepared.physicalCompletionCount;
+  switch (prepared.state)
+  {
+    case WaylandImageDescriptionPreparationState::ABSENT:
+    case WaylandImageDescriptionPreparationState::FAILED:
+      result.state = WaylandCandidateImageDescriptionState::FAILED;
+      break;
+    case WaylandImageDescriptionPreparationState::PREPARING:
+      result.state = WaylandCandidateImageDescriptionState::PENDING;
+      break;
+    case WaylandImageDescriptionPreparationState::READY:
+      result.state = WaylandCandidateImageDescriptionState::READY;
+      break;
+    case WaylandImageDescriptionPreparationState::PROMOTED:
+      result.state = WaylandCandidateImageDescriptionState::STALE;
+      break;
+    case WaylandImageDescriptionPreparationState::RETIRING:
+      result.state = WaylandCandidateImageDescriptionState::RETIRING;
+      break;
+    case WaylandImageDescriptionPreparationState::COMPLETE:
+      result.state = WaylandCandidateImageDescriptionState::COMPLETE;
+      break;
+  }
+  return result;
+}
+
+bool CWaylandCandidateImageDescriptionOwner::IsCurrent(
+    KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
+    uint64_t runtimeGeneration,
+    KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
+    KODI::WINDOWING::PresentationSurfaceIdentity surface,
+    KODI::WINDOWING::PresentationDrawableGeneration drawable,
+    const WaylandCandidateImageDescriptionAuthoritySnapshot& authority) const
+{
+  std::unique_lock lock(m_mutex);
+  return !m_stale && authority.publication.SupportsPqImageDescription() &&
+         authority.colorManagerOwnerIdentity == m_identity.colorManagerOwnerIdentity &&
+         authority.publication.activeGlobalName == m_identity.capabilityGlobalName &&
+         authority.publication.activeBindingGeneration == m_identity.capabilityBindingGeneration &&
+         authority.publication.snapshot.generation == m_identity.capabilityGeneration &&
+         runtimeCandidate == m_identity.runtimeCandidate &&
+         runtimeGeneration == m_identity.runtimeGeneration && outputPolicy == m_identity.outputPolicy &&
+         surface == m_identity.surface && drawable == m_identity.drawable;
+}
+
+WaylandImageDescriptionRetirementResult CWaylandCandidateImageDescriptionOwner::MarkStale()
+{
+  {
+    std::unique_lock lock(m_mutex);
+    m_stale = true;
+  }
+  // The physical lifetime makes duplicate accepted requests idempotent. Always delegate so a
+  // prior owner-task admission failure can be retried while this candidate owner is still held.
+  return m_preparation ? m_preparation->Retire() : WaylandImageDescriptionRetirementResult::STALE;
+}
+
+std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
+CWaylandCandidateImageDescriptionOwner::GetPhysicalCompletionRecord() const
+{
+  return m_preparation ? m_preparation->GetPhysicalCompletionRecord() : nullptr;
 }
 
 WaylandImageDescriptionPhysicalCompletionSnapshot CWaylandImageDescriptionPhysicalCompletionRecord::

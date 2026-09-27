@@ -211,16 +211,19 @@ KODI::WINDOWING::WAYLAND::WaylandColorCapabilityPrimaries KODI::WINDOWING::WAYLA
 KODI::WINDOWING::WAYLAND::WaylandColorManagerCallbackBundle KODI::WINDOWING::WAYLAND::
     CreateColorManagerCallbackBundle(
         std::weak_ptr<CWaylandColorCapabilityCallbackState> callbackState,
-        uint64_t bindingGeneration)
+        uint64_t bindingGeneration,
+        uint32_t perceptualIntentValue)
 {
   WaylandColorManagerCallbackBundle callbacks;
   callbacks.supportedIntent =
-      [callbackState, bindingGeneration](wayland::color_manager_v1_render_intent intent)
+      [callbackState, bindingGeneration, perceptualIntentValue](
+          wayland::color_manager_v1_render_intent intent)
   {
     const auto state = callbackState.lock();
     if (!state)
       return WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED;
-    return state->HandleIntent(bindingGeneration, static_cast<uint32_t>(intent));
+    return state->HandleIntent(bindingGeneration, static_cast<uint32_t>(intent),
+                               perceptualIntentValue);
   };
   callbacks.supportedFeature =
       [callbackState, bindingGeneration](wayland::color_manager_v1_feature feature)
@@ -1108,7 +1111,9 @@ void CColorManager::OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy)
       m_preparationPlatform->BindFactory(m_preparationFactory.get());
   }
 
-  auto callbacks = CreateColorManagerCallbackBundle(m_callbackState, bindingGeneration);
+  auto callbacks = CreateColorManagerCallbackBundle(
+      m_callbackState, bindingGeneration,
+      static_cast<uint32_t>(wayland::color_manager_v1_render_intent::perceptual));
   m_colorManager.on_supported_intent() = std::move(callbacks.supportedIntent);
   m_colorManager.on_supported_feature() = std::move(callbacks.supportedFeature);
   m_colorManager.on_supported_tf_named() = std::move(callbacks.supportedTransfer);
@@ -2413,6 +2418,72 @@ WaylandColorCapabilityPublication CColorManager::GetColorCapabilityPublication()
   return m_callbackState->GetPublication();
 }
 
+WaylandCandidateImageDescriptionAuthoritySnapshot
+CColorManager::GetCandidateImageDescriptionAuthoritySnapshot() const
+{
+  const auto owner = m_preparationOwner ? m_preparationOwner->GetSnapshot().ownerIdentity : 0;
+  return {m_callbackState->GetPublication(), owner};
+}
+
+std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
+CColorManager::PrepareCandidatePqImageDescription(
+    KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
+    uint64_t runtimeGeneration,
+    KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
+    KODI::WINDOWING::PresentationSurfaceIdentity surface,
+    KODI::WINDOWING::PresentationDrawableGeneration drawable)
+{
+  const auto authority = GetCandidateImageDescriptionAuthoritySnapshot();
+  if (!authority.IsValid())
+    return {};
+
+  WaylandCandidateImageDescriptionIdentity identity{
+      runtimeCandidate, runtimeGeneration, outputPolicy, authority.colorManagerOwnerIdentity,
+      authority.publication.activeGlobalName, authority.publication.activeBindingGeneration,
+      authority.publication.snapshot.generation, surface, drawable};
+  if (!identity.IsValid())
+    return {};
+
+  if (!authority.publication.SupportsPqImageDescription())
+    return CWaylandCandidateImageDescriptionOwner::NotPrepared(std::move(identity));
+
+  if (!m_colorManager || !m_preparationOwnerExecutor)
+  {
+    return CWaylandCandidateImageDescriptionOwner::Failed(
+        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE);
+  }
+
+  const auto expectedIdentity = identity;
+  const auto callbackState = m_callbackState;
+  auto protocolFactory = CreateWaylandImageDescriptionProtocolObjectFactory(
+      m_colorManager, callbackState,
+      [callbackState, expectedIdentity](const WaylandImageDescriptionPreparationRequest& request)
+      {
+        if (!request.IsValid() || !request.candidateIdentity ||
+            *request.candidateIdentity != expectedIdentity)
+          return false;
+        const auto publication = callbackState->GetPublication();
+        return publication.SupportsPqImageDescription() &&
+               publication.activeGlobalName == expectedIdentity.capabilityGlobalName &&
+               publication.activeBindingGeneration == expectedIdentity.capabilityBindingGeneration &&
+               publication.snapshot.generation == expectedIdentity.capabilityGeneration;
+      },
+      {}, {});
+  if (!protocolFactory)
+    return CWaylandCandidateImageDescriptionOwner::Failed(
+        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE);
+
+  CWaylandImageDescriptionPreparationBackend backend{std::move(protocolFactory)};
+  CWaylandImageDescriptionPreparationFactory factory{backend, m_preparationOwnerExecutor};
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  parameters.encoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  parameters.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  parameters.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  parameters.range = KODI::VIDEO::OutputColorRange::FULL;
+  return CWaylandCandidateImageDescriptionOwner::Prepare(
+      std::move(identity), std::move(parameters), factory);
+}
+
 void CColorManager::SetDisplayMetadata(
     wayland::image_description_creator_params_v1_t& descriptionCreator,
     const VideoPicture* videoPicture)
@@ -2542,6 +2613,23 @@ DisplayCapabilityQuery CColorManager::QueryDisplayCapabilities() const
 WaylandColorCapabilityPublication CColorManager::GetColorCapabilityPublication() const
 {
   return m_callbackState->GetPublication();
+}
+
+WaylandCandidateImageDescriptionAuthoritySnapshot
+CColorManager::GetCandidateImageDescriptionAuthoritySnapshot() const
+{
+  return {};
+}
+
+std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
+CColorManager::PrepareCandidatePqImageDescription(
+    KODI::VIDEO::OutputOwnerInstanceIdentity /*runtimeCandidate*/,
+    uint64_t /*runtimeGeneration*/,
+    KODI::VIDEO::OutputPolicyGenerationIdentity /*outputPolicy*/,
+    KODI::WINDOWING::PresentationSurfaceIdentity /*surface*/,
+    KODI::WINDOWING::PresentationDrawableGeneration /*drawable*/)
+{
+  return {};
 }
 
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>

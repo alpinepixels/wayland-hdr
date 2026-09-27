@@ -81,6 +81,8 @@ OutputImageDescriptionPreparationSubmissionStatus MapCreateStatus(
 {
   switch (status)
   {
+    case WaylandImageDescriptionPreparationCreateStatus::NOT_REQUESTED:
+      return OutputImageDescriptionPreparationSubmissionStatus::INVALID;
     case WaylandImageDescriptionPreparationCreateStatus::CREATED:
       return OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED;
     case WaylandImageDescriptionPreparationCreateStatus::OWNER_ADMISSION_CLOSED:
@@ -620,7 +622,8 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
       command.authorization.settingsGeneration,
       owner.revocationGeneration,
       command.parameters,
-      {command.requestGeneration, command.collectorQualificationGeneration}};
+      {command.requestGeneration, command.collectorQualificationGeneration},
+      std::nullopt};
   if (!request.IsValid() || !m_owner->ValidateRequest(request))
     return OutputImageDescriptionPreparationSubmissionStatus::STALE;
 

@@ -120,29 +120,59 @@ public:
     if (!m_validator(m_preparation.request))
       throw std::runtime_error("Wayland image-description request is no longer current");
 
+    std::optional<WaylandColorCapabilityPublication> candidatePublication;
+    if (m_preparation.request.candidateIdentity)
+    {
+      const auto& identity = *m_preparation.request.candidateIdentity;
+      candidatePublication = m_callbackState->GetPublication();
+      if (!candidatePublication->SupportsPqImageDescription() ||
+          candidatePublication->activeGlobalName != identity.capabilityGlobalName ||
+          candidatePublication->activeBindingGeneration != identity.capabilityBindingGeneration ||
+          candidatePublication->snapshot.generation != identity.capabilityGeneration)
+      {
+        throw std::runtime_error("Wayland candidate PQ description authority is stale");
+      }
+    }
+
     const auto parameters =
         BuildWaylandImageDescriptionProtocolParameters(m_preparation.request.parameters);
     if (!parameters)
       throw std::invalid_argument("Unsupported Wayland image-description contract");
 
-    if (!m_callbackState->IsFeatureSupported(
-            static_cast<uint32_t>(wayland::color_manager_v1_feature::parametric)))
+    const bool candidateScoped = m_preparation.request.candidateIdentity.has_value();
+    if (candidateScoped)
+    {
+      if (!candidatePublication || !candidatePublication->SupportsPqImageDescription())
+        throw std::runtime_error("Wayland candidate PQ description capabilities are unavailable");
+    }
+    else if (!m_callbackState->IsFeatureSupported(
+                 static_cast<uint32_t>(wayland::color_manager_v1_feature::parametric)))
     {
       throw std::runtime_error("Wayland parametric image descriptions are unsupported");
     }
 
     constexpr auto renderIntent = wayland::color_manager_v1_render_intent::perceptual;
-    if (!m_callbackState->IsIntentSupported(static_cast<uint32_t>(renderIntent)))
+    if (candidateScoped
+            ? !candidatePublication->snapshot.supportsPerceptualRenderingIntent
+            : !m_callbackState->IsIntentSupported(static_cast<uint32_t>(renderIntent)))
       throw std::runtime_error("Wayland perceptual render intent is unsupported");
 
-    if (!m_callbackState->IsTransferSupported(
-            static_cast<uint32_t>(parameters->transfer)))
+    const bool transferSupported =
+        candidateScoped
+            ? parameters->transfer == wayland::color_manager_v1_transfer_function::st2084_pq &&
+                  candidatePublication->snapshot.supportsPqTransfer
+            : m_callbackState->IsTransferSupported(static_cast<uint32_t>(parameters->transfer));
+    if (!transferSupported)
     {
       throw std::runtime_error("Wayland transfer function is unsupported");
     }
 
-    if (!m_callbackState->IsPrimariesSupported(
-            static_cast<uint32_t>(parameters->primaries)))
+    const bool primariesSupported =
+        candidateScoped
+            ? parameters->primaries == wayland::color_manager_v1_primaries::bt2020 &&
+                  candidatePublication->snapshot.supportsBt2020Primaries
+            : m_callbackState->IsPrimariesSupported(static_cast<uint32_t>(parameters->primaries));
+    if (!primariesSupported)
     {
       throw std::runtime_error("Wayland color primaries are unsupported");
     }
@@ -200,7 +230,7 @@ public:
 
   bool AttachOnOwnerThread() override
   {
-    if (!m_imageDescription || !m_attachmentHandler)
+    if (m_preparation.request.candidateIdentity || !m_imageDescription || !m_attachmentHandler)
       return false;
 
     // The raw image-description handle never leaves this retained protocol object. The receiver
@@ -220,7 +250,8 @@ public:
 
   bool RestoreOnOwnerThread() override
   {
-    if (!m_imageDescription || !m_restorationAttachmentHandler)
+    if (m_preparation.request.candidateIdentity || !m_imageDescription ||
+        !m_restorationAttachmentHandler)
       return false;
 
     // The raw image-description handle stays inside this protocol object. The restoration
@@ -283,8 +314,12 @@ public:
       const WaylandImageDescriptionPreparationSnapshot& preparation,
       const CWaylandImageDescriptionPreparationCallback& callback) override
   {
-    if (!m_colorManager || !m_callbackState || !m_validator || !m_attachmentHandler ||
-        !m_restorationAttachmentHandler ||
+    const bool candidateScoped = preparation.request.candidateIdentity.has_value();
+    const bool hasAttachmentHandlers = m_attachmentHandler && m_restorationAttachmentHandler;
+    const bool handlersMatchScope = candidateScoped ? !m_attachmentHandler &&
+                                                           !m_restorationAttachmentHandler
+                                                     : hasAttachmentHandlers;
+    if (!m_colorManager || !m_callbackState || !m_validator || !handlersMatchScope ||
         preparation.state != WaylandImageDescriptionPreparationState::PREPARING ||
         preparation.preparedResourceGeneration == 0 || !preparation.request.IsValid())
     {
@@ -462,8 +497,10 @@ CreateWaylandImageDescriptionProtocolObjectFactory(
     WaylandImageDescriptionAttachmentHandler attachmentHandler,
     WaylandImageDescriptionRestorationAttachmentHandler restorationAttachmentHandler)
 {
-  if (!colorManager || !callbackState || !validator || !attachmentHandler ||
-      !restorationAttachmentHandler)
+  const bool bothAttachmentHandlers = attachmentHandler && restorationAttachmentHandler;
+  const bool noAttachmentHandlers = !attachmentHandler && !restorationAttachmentHandler;
+  if (!colorManager || !callbackState || !validator ||
+      (!bothAttachmentHandlers && !noAttachmentHandlers))
     return {};
 
   return std::make_shared<CWaylandImageDescriptionProtocolObjectFactory>(
