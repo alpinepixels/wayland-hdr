@@ -177,6 +177,7 @@ class CWaylandImageDescriptionPhysicalCompletionRecord
 public:
   [[nodiscard]] WaylandImageDescriptionPhysicalCompletionSnapshot GetSnapshot() const;
   [[nodiscard]] bool WaitForComplete(std::chrono::milliseconds timeout) const;
+  [[nodiscard]] bool WaitForComplete() const;
 
 private:
   friend class CWaylandImageDescriptionPhysicalLifetime;

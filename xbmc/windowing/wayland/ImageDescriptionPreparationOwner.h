@@ -67,6 +67,7 @@ public:
   [[nodiscard]] bool ReleaseCompletedPreparation();
 
   [[nodiscard]] bool PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout);
+  [[nodiscard]] bool PrepareForOwnerAdmissionClose();
 
   [[nodiscard]] WaylandImageDescriptionPreparationOwnerSnapshot GetSnapshot() const;
 
@@ -80,6 +81,8 @@ private:
   [[nodiscard]] KODI::VIDEO::VideoAuthorityTargetResult FailedCleanupResult(
       uint64_t preparedResourceGeneration) const;
   [[nodiscard]] bool AdvanceRevocationGenerationLocked();
+  [[nodiscard]] bool PrepareForOwnerAdmissionCloseImpl(
+      std::optional<std::chrono::milliseconds> timeout);
 
   const uint64_t m_ownerIdentity;
   mutable std::mutex m_mutex;

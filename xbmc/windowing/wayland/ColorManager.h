@@ -361,8 +361,8 @@ public:
   GetOutputImageDescriptionPreparationPlatform() const;
   size_t ProcessOutputImageDescriptionPreparationEvents(size_t maximumEvents);
   void BeginOwnerAdmissionClose();
-  [[nodiscard]] bool WaitForOwnerAdmissionQuiescence(std::chrono::milliseconds timeout);
-  [[nodiscard]] bool PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout);
+  [[nodiscard]] bool WaitForOwnerAdmissionQuiescence();
+  [[nodiscard]] bool PrepareForOwnerAdmissionClose();
 
 private:
   // Phase-12 uses Phase-9 liveness only to describe an exact unresolved

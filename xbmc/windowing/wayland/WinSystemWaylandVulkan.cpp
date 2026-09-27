@@ -167,8 +167,15 @@ CWinSystemWaylandVulkan::~CWinSystemWaylandVulkan() noexcept
 
 bool CWinSystemWaylandVulkan::InitWindowSystem()
 {
+  // An unconsumed final-shutdown authority still owns the execution domain. It must never be
+  // silently dropped in order to reuse this window-system object.
+  if (!m_finalShutdownAuthorities.empty())
+    return false;
   if (m_runtimeController)
     m_runtimeController->ResetShutdownForNewWindowSystem();
+  m_finalShutdownRequested = false;
+  m_finalWindowDestructionPrepared = false;
+  m_lastRuntimeShutdownProgress.reset();
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   if (!m_outputEnvironmentSettingsCallbackRegistered)
   {
@@ -707,7 +714,7 @@ bool CWinSystemWaylandVulkan::DestroyWindowSystem()
 {
   if (!CheckRuntimeOwnerThread())
     return false;
-  if (m_runtimeController && !DestroyRenderSystem())
+  if (!m_finalWindowDestructionPrepared && !PrepareWindowSystemDestruction())
     return false;
   UnregisterOutputEnvironmentSettingsCallback();
   return CWinSystemWayland::DestroyWindowSystem();
@@ -717,19 +724,180 @@ bool CWinSystemWaylandVulkan::DestroyRenderSystem()
 {
   if (!CheckRuntimeOwnerThread())
     return false;
+  m_finalShutdownRequested = true;
+  m_lastRuntimeShutdownProgress.reset();
   if (m_runtimeController)
   {
     m_runtimeController->RequestShutdown();
     const auto result = m_runtimeController->Progress();
+    m_lastRuntimeShutdownProgress = result;
     return result == VulkanRuntimeGenerationProgress::SHUTDOWN &&
            CRenderSystemVulkan::DestroyRenderSystem();
   }
-  if (!m_runtimeController)
-    return CRenderSystemVulkan::DestroyRenderSystem();
-  m_runtimeController->RequestShutdown();
-  const auto result = m_runtimeController->Progress();
-  return result == VulkanRuntimeGenerationProgress::SHUTDOWN &&
-         CRenderSystemVulkan::DestroyRenderSystem();
+  return CRenderSystemVulkan::DestroyRenderSystem();
+}
+
+bool CWinSystemWaylandVulkan::PrepareWindowSystemDestruction()
+{
+  if (!CheckRuntimeOwnerThread())
+    return false;
+  if (m_finalWindowDestructionPrepared)
+    return true;
+
+  m_finalShutdownRequested = true;
+  if (m_runtimeController)
+  {
+    const auto result = m_runtimeController->ProgressFinalShutdown();
+    m_lastRuntimeShutdownProgress = result;
+    if (result != VulkanRuntimeGenerationProgress::SHUTDOWN)
+    {
+      CLog::Log(LOGERROR,
+                "WAYLAND-VULKAN-SHUTDOWN failed before window destruction progress={}",
+                static_cast<int>(result));
+      return false;
+    }
+  }
+
+  if (!ConsumeFinalShutdownAuthorities())
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND-VULKAN-SHUTDOWN terminal Foundation teardown was not authorized");
+    return false;
+  }
+
+  if (!CRenderSystemVulkan::DestroyRenderSystem())
+  {
+    CLog::Log(LOGERROR, "WAYLAND-VULKAN-SHUTDOWN render-system retirement failed");
+    return false;
+  }
+
+  // The Vulkan controller is now terminal, so this common Wayland boundary may revoke
+  // ColorManager producers and drain their accepted owner work while the pump and surface live.
+  if (!PrepareWaylandWindowDestruction())
+    return false;
+
+  m_finalWindowDestructionPrepared = true;
+  return true;
+}
+
+bool CWinSystemWaylandVulkan::DestroyWindow()
+{
+  if (!m_finalWindowDestructionPrepared)
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND-VULKAN-SHUTDOWN refusing native window destruction before terminal runtime");
+    return false;
+  }
+  return CWinSystemWayland::DestroyWindow();
+}
+
+VulkanRuntimeShutdownWaitStatus CWinSystemWaylandVulkan::WaitForFinalShutdownOwnerTasks() noexcept
+{
+  if (!CheckRuntimeOwnerThread())
+    return VulkanRuntimeShutdownWaitStatus::WOULD_DEADLOCK;
+  switch (CWinEventsWayland::WaitForOwnerTasks())
+  {
+    case WaylandOwnerTaskWaitStatus::COMPLETE:
+      return VulkanRuntimeShutdownWaitStatus::COMPLETE;
+    case WaylandOwnerTaskWaitStatus::NO_PENDING_TASKS:
+      return VulkanRuntimeShutdownWaitStatus::NO_PENDING_TASKS;
+    case WaylandOwnerTaskWaitStatus::OWNER_UNAVAILABLE:
+      return VulkanRuntimeShutdownWaitStatus::OWNER_UNAVAILABLE;
+    case WaylandOwnerTaskWaitStatus::ADMISSION_CLOSED:
+      return VulkanRuntimeShutdownWaitStatus::OWNER_ADMISSION_CLOSED;
+    case WaylandOwnerTaskWaitStatus::WOULD_DEADLOCK:
+      return VulkanRuntimeShutdownWaitStatus::WOULD_DEADLOCK;
+  }
+  return VulkanRuntimeShutdownWaitStatus::OWNER_UNAVAILABLE;
+}
+
+bool CWinSystemWaylandVulkan::EnsureFinalShutdownAuthority(
+    VulkanRuntimeBundle& runtime) noexcept
+{
+  if (!m_finalShutdownRequested || !CheckRuntimeOwnerThread() || !runtime.Foundation() ||
+      (runtime.State() != VulkanRuntimeState::QUIESCING &&
+       runtime.State() != VulkanRuntimeState::QUIESCENT &&
+       runtime.State() != VulkanRuntimeState::RETIRING))
+    return false;
+
+  const auto& foundation = runtime.FoundationDomain();
+  if (!foundation)
+    return false;
+  const auto existing = std::find_if(
+      m_finalShutdownAuthorities.begin(), m_finalShutdownAuthorities.end(),
+      [&foundation](const auto& entry) { return entry.foundation == foundation; });
+  if (existing != m_finalShutdownAuthorities.end())
+    return existing->authority && existing->authority->IsValid() &&
+           existing->authority->Device() == foundation->Device().Get() &&
+           existing->authority->ExecutionContext() == foundation->Device().ExecutionContext();
+
+  auto attempt = foundation->Device().EstablishTerminalTeardownAuthority();
+  if (attempt.status != VulkanDeviceTerminalTeardownStatus::AUTHORIZED || !attempt.authority)
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND-VULKAN-SHUTDOWN terminal device authority failed status={} VkResult={}",
+              static_cast<int>(attempt.status), static_cast<int>(attempt.result));
+    return false;
+  }
+
+  FinalShutdownFoundationAuthority entry;
+  entry.foundation = foundation;
+  entry.authority = std::move(attempt.authority);
+  m_finalShutdownAuthorities.emplace_back(std::move(entry));
+  return true;
+}
+
+bool CWinSystemWaylandVulkan::AuthorizeFinalShutdownRuntime(
+    VulkanRuntimeBundle& runtime) noexcept
+{
+  return EnsureFinalShutdownAuthority(runtime);
+}
+
+bool CWinSystemWaylandVulkan::HasFinalShutdownAuthority(
+    const VulkanRuntimeBundle& runtime) const noexcept
+{
+  const auto& foundation = runtime.FoundationDomain();
+  if (!foundation)
+    return false;
+  const auto existing = std::find_if(
+      m_finalShutdownAuthorities.begin(), m_finalShutdownAuthorities.end(),
+      [&foundation](const auto& entry) { return entry.foundation == foundation; });
+  return existing != m_finalShutdownAuthorities.end() && existing->authority &&
+         existing->authority->IsValid() &&
+         existing->authority->Device() == foundation->Device().Get() &&
+         existing->authority->ExecutionContext() == foundation->Device().ExecutionContext();
+}
+
+bool CWinSystemWaylandVulkan::FinalizeRuntimeForFinalShutdown(
+    VulkanRuntimeBundle& runtime) noexcept
+{
+  if (!m_finalShutdownRequested || !CheckRuntimeOwnerThread() ||
+      !runtime.IsCandidateImageDescriptionRetirementTerminal())
+    return false;
+  const auto& foundation = runtime.FoundationDomain();
+  if (!foundation)
+    return false;
+  const auto authority = std::find_if(
+      m_finalShutdownAuthorities.begin(), m_finalShutdownAuthorities.end(),
+      [&foundation](const auto& entry) { return entry.foundation == foundation; });
+  return authority != m_finalShutdownAuthorities.end() && authority->authority &&
+         runtime.FinalizeForTerminalShutdown(*authority->authority);
+}
+
+bool CWinSystemWaylandVulkan::ConsumeFinalShutdownAuthorities() noexcept
+{
+  for (auto& entry : m_finalShutdownAuthorities)
+  {
+    if (entry.consumed)
+      continue;
+    if (!entry.foundation || !entry.authority || !entry.authority->IsValid() ||
+        !entry.foundation->ConsumeTerminalTeardownAuthority(*entry.authority))
+      return false;
+    entry.authority.reset();
+    entry.consumed = true;
+  }
+  m_finalShutdownAuthorities.clear();
+  return true;
 }
 
 std::optional<VulkanNativeRuntimeSnapshot> CWinSystemWaylandVulkan::AcquireSnapshot() noexcept
@@ -1079,6 +1247,9 @@ void CWinSystemWaylandVulkan::OutputActivationCommitted(
 bool CWinSystemWaylandVulkan::RetiredRuntimeResourcesTerminal(
     const VulkanRuntimeBundle& runtime) const noexcept
 {
+  if (!runtime.IsCandidateImageDescriptionRetirementTerminal())
+    return false;
+
   const auto& correlation = runtime.OutputTransitionProvenance();
   if (!correlation)
     return true;
@@ -1112,38 +1283,146 @@ bool CWinSystemWaylandVulkan::RetiredRuntimeResourcesTerminal(
 bool CWinSystemWaylandVulkan::ProgressRetiredRuntimeResources(
     VulkanRuntimeBundle& runtime) noexcept
 {
+  return ProgressRetiredRuntimeResourcesWithStatus(runtime) ==
+         VulkanRuntimeRetiredResourcesProgress::COMPLETE;
+}
+
+VulkanRuntimeRetiredResourcesProgress
+CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
+    VulkanRuntimeBundle& runtime) noexcept
+{
+  using Progress = VulkanRuntimeRetiredResourcesProgress;
+  if (!CheckRuntimeOwnerThread())
+    return Progress::OWNER_UNAVAILABLE;
+
+  const auto candidateDescription = runtime.ProgressCandidateImageDescriptionRetirement();
+  if (candidateDescription ==
+      VulkanRuntimeCandidateImageDescriptionRetirementStatus::OWNER_UNAVAILABLE)
+    return Progress::OWNER_UNAVAILABLE;
+  if (candidateDescription ==
+      VulkanRuntimeCandidateImageDescriptionRetirementStatus::OWNER_ADMISSION_CLOSED)
+    return Progress::OWNER_ADMISSION_CLOSED;
+  if (candidateDescription == VulkanRuntimeCandidateImageDescriptionRetirementStatus::
+                                  IDENTITY_MISMATCH ||
+      candidateDescription == VulkanRuntimeCandidateImageDescriptionRetirementStatus::
+                                  RETIREMENT_FAILED)
+    return Progress::FAILED;
+  const bool candidateDescriptionTerminal =
+      candidateDescription ==
+          VulkanRuntimeCandidateImageDescriptionRetirementStatus::NOT_REQUIRED ||
+      candidateDescription == VulkanRuntimeCandidateImageDescriptionRetirementStatus::COMPLETE;
+
+  const bool terminalAuthority = HasFinalShutdownAuthority(runtime);
+  if (!runtime.IsQuiescent() && !terminalAuthority)
+    return Progress::PENDING;
+
   const auto& correlation = runtime.OutputTransitionProvenance();
   if (!correlation)
-    return true;
-  if (!CheckRuntimeOwnerThread() || !m_renderManager || !runtime.IsQuiescent())
-    return false;
+  {
+    if (!candidateDescriptionTerminal)
+      return Progress::PENDING;
+    if (terminalAuthority && !runtime.IsFinalShutdownTerminal() &&
+        !FinalizeRuntimeForFinalShutdown(runtime))
+      return Progress::FAILED;
+    return runtime.IsQuiescent() || runtime.IsFinalShutdownTerminal()
+               ? Progress::COMPLETE
+               : Progress::PENDING;
+  }
+  if (!m_renderManager)
+    return Progress::FAILED;
 
   try
   {
-    const auto bindings = m_renderManager->GetVulkanOutputOwnerBindings(*correlation);
+    auto bindings = m_renderManager->GetVulkanOutputOwnerBindings(*correlation);
     if (bindings.empty())
-      return false;
+      return Progress::FAILED;
+
+    if (terminalAuthority && !runtime.IsQuiescent() && !runtime.IsFinalShutdownTerminal())
+    {
+      // External metadata/GUI owners still require their own exact owner-thread retirement.
+      // Terminal device authority only substitutes for Vulkan-owned physical retirement.
+      for (const auto& binding : bindings)
+      {
+        if (binding.correlation != *correlation)
+          return Progress::FAILED;
+        if (binding.lifecycle == KODI::VIDEO::OutputOwnerBindingLifecycle::TERMINAL)
+          continue;
+        if (binding.lifecycle != KODI::VIDEO::OutputOwnerBindingLifecycle::RETIRING ||
+            !binding.requirement.HasToken())
+          return Progress::FAILED;
+        if (binding.kind == KODI::VIDEO::OutputResourceKind::METADATA &&
+            (!binding.ownerResourceGeneration ||
+             !IsImageDescriptionResourceTerminal(*binding.ownerResourceGeneration)))
+          return Progress::PENDING;
+        if (binding.kind == KODI::VIDEO::OutputResourceKind::GUI_COMPOSITE &&
+            (!binding.ownerResourceGeneration ||
+             !IsGuiCompositeResourceTerminal(
+                 {*binding.ownerResourceGeneration})))
+          return Progress::PENDING;
+      }
+      if (!FinalizeRuntimeForFinalShutdown(runtime))
+        return Progress::FAILED;
+      for (const auto& binding : bindings)
+      {
+        if ((binding.kind != KODI::VIDEO::OutputResourceKind::SURFACE &&
+             binding.kind != KODI::VIDEO::OutputResourceKind::RENDER_TARGET) ||
+            binding.lifecycle == KODI::VIDEO::OutputOwnerBindingLifecycle::TERMINAL)
+          continue;
+        if (binding.ownerInstanceIdentity != runtime.OwnerInstanceIdentity() ||
+            !binding.requirement.HasToken())
+          return Progress::FAILED;
+        const auto completed = m_renderManager->CompleteVulkanOutputOwnerResourceRetirement(
+            *correlation, binding.kind, *binding.requirement.token,
+            KODI::VIDEO::OutputResourceCompletion::TERMINAL_SUCCESS);
+        if (completed.status != KODI::VIDEO::OutputOwnerRetirementStatus::UPDATED &&
+            completed.status != KODI::VIDEO::OutputOwnerRetirementStatus::COMPLETE &&
+            completed.status != KODI::VIDEO::OutputOwnerRetirementStatus::
+                                    TERMINAL_AFTER_COORDINATOR_INVALIDATION)
+          return Progress::FAILED;
+      }
+      bindings = m_renderManager->GetVulkanOutputOwnerBindings(*correlation);
+    }
+
     for (const auto& binding : bindings)
     {
       if (binding.correlation != *correlation)
-        return false;
+        return Progress::FAILED;
       if (binding.lifecycle == KODI::VIDEO::OutputOwnerBindingLifecycle::TERMINAL)
         continue;
       if (binding.lifecycle == KODI::VIDEO::OutputOwnerBindingLifecycle::FAILED ||
           binding.lifecycle != KODI::VIDEO::OutputOwnerBindingLifecycle::RETIRING ||
           !binding.requirement.HasToken())
-        return false;
+        return Progress::FAILED;
 
       bool ownerTerminal = false;
       switch (binding.kind)
       {
         case KODI::VIDEO::OutputResourceKind::SURFACE:
-          ownerTerminal = binding.ownerInstanceIdentity == runtime.OwnerInstanceIdentity() &&
-                          runtime.ReleaseRetiredWaylandTarget();
+          if (runtime.IsFinalShutdownTerminal())
+            ownerTerminal = binding.ownerInstanceIdentity == runtime.OwnerInstanceIdentity();
+          else if (binding.ownerInstanceIdentity == runtime.OwnerInstanceIdentity())
+          {
+            auto* wayland = runtime.WaylandTarget();
+            if (!wayland || !wayland->Target().IsReady())
+              ownerTerminal = runtime.ReleaseRetiredWaylandTarget();
+            else if (wayland->Target().CanDestroy())
+              ownerTerminal = runtime.ReleaseRetiredWaylandTarget();
+            else if (m_finalShutdownRequested && EnsureFinalShutdownAuthority(runtime))
+            {
+              const auto authority = std::find_if(
+                  m_finalShutdownAuthorities.begin(), m_finalShutdownAuthorities.end(),
+                  [&runtime](const auto& entry)
+                  { return entry.foundation == runtime.FoundationDomain(); });
+              ownerTerminal = authority != m_finalShutdownAuthorities.end() &&
+                              authority->authority &&
+                              runtime.DestroyWaylandTargetForFinalShutdown(*authority->authority);
+            }
+          }
           break;
         case KODI::VIDEO::OutputResourceKind::RENDER_TARGET:
           ownerTerminal = binding.ownerInstanceIdentity == runtime.OwnerInstanceIdentity() &&
-                          runtime.ReleaseRetiredOutputTarget();
+                          (runtime.IsFinalShutdownTerminal() ||
+                           runtime.ReleaseRetiredOutputTarget());
           break;
         case KODI::VIDEO::OutputResourceKind::METADATA:
           ownerTerminal = binding.ownerResourceGeneration &&
@@ -1156,7 +1435,7 @@ bool CWinSystemWaylandVulkan::ProgressRetiredRuntimeResources(
           break;
       }
       if (!ownerTerminal)
-        return false;
+        return Progress::PENDING;
 
       const auto completed = m_renderManager->CompleteVulkanOutputOwnerResourceRetirement(
           *correlation, binding.kind, *binding.requirement.token,
@@ -1165,13 +1444,15 @@ bool CWinSystemWaylandVulkan::ProgressRetiredRuntimeResources(
           completed.status != KODI::VIDEO::OutputOwnerRetirementStatus::COMPLETE &&
           completed.status !=
               KODI::VIDEO::OutputOwnerRetirementStatus::TERMINAL_AFTER_COORDINATOR_INVALIDATION)
-        return false;
+        return Progress::FAILED;
     }
-    return RetiredRuntimeResourcesTerminal(runtime);
+    return candidateDescriptionTerminal && RetiredRuntimeResourcesTerminal(runtime)
+               ? Progress::COMPLETE
+               : Progress::PENDING;
   }
   catch (...)
   {
-    return false;
+    return Progress::FAILED;
   }
 }
 
@@ -1191,15 +1472,42 @@ bool CWinSystemWaylandVulkan::Activate(VulkanRuntimeBundle& runtime) noexcept
 
 bool CWinSystemWaylandVulkan::Retire(VulkanRuntimeBundle& runtime) noexcept
 {
-  return CRenderSystemVulkan::RuntimeBundle() == &runtime &&
-         CRenderSystemVulkan::DestroyRenderSystem();
+  if (CRenderSystemVulkan::RuntimeBundle() != &runtime)
+    return false;
+
+  auto* wayland = runtime.WaylandTarget();
+  if (wayland && wayland->Target().IsReady())
+  {
+    if (wayland->Target().CanDestroy())
+    {
+      if (!runtime.ReleaseRetiredWaylandTarget())
+        return false;
+    }
+    else
+    {
+      if (!EnsureFinalShutdownAuthority(runtime))
+        return false;
+      const auto authority = std::find_if(
+          m_finalShutdownAuthorities.begin(), m_finalShutdownAuthorities.end(),
+          [&runtime](const auto& entry)
+          { return entry.foundation == runtime.FoundationDomain(); });
+      if (authority == m_finalShutdownAuthorities.end() || !authority->authority ||
+          !runtime.DestroyWaylandTargetForFinalShutdown(*authority->authority))
+        return false;
+    }
+  }
+  return CRenderSystemVulkan::DestroyRenderSystem();
 }
 
 bool CWinSystemWaylandVulkan::RetireSupersededRuntime(VulkanRuntimeBundle& runtime) noexcept
 {
   if (!CheckRuntimeOwnerThread() || CRenderSystemVulkan::RuntimeBundle() == &runtime ||
-      !runtime.IsQuiescent() || !RetiredRuntimeResourcesTerminal(runtime) ||
-      !runtime.BeginRetire() || !runtime.FinishRetire())
+      (!runtime.IsQuiescent() &&
+       !(m_finalShutdownRequested && runtime.IsFinalShutdownTerminal())) ||
+      !RetiredRuntimeResourcesTerminal(runtime))
+    return false;
+  if (!runtime.IsFinalShutdownTerminal() &&
+      (!runtime.BeginRetire() || !runtime.FinishRetire()))
     return false;
   Detach(runtime);
   return true;

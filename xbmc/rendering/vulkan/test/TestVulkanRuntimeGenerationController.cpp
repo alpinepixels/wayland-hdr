@@ -5,20 +5,201 @@
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#include "windowing/wayland/ImageDescriptionPreparation.h"
+#include "windowing/wayland/WinSystemWaylandVulkan.h"
+#include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 #include "windowing/wayland/WaylandRuntimeStateProtocol.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace KODI::RENDERING::VULKAN;
 
+namespace KODI::RENDERING::VULKAN::TEST
+{
+class VulkanRuntimeGenerationControllerTestAccess final
+{
+public:
+  static bool AttachCandidateImageDescription(
+      VulkanRuntimeBundle& runtime,
+      std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner> owner)
+  {
+    if (!owner || runtime.m_candidateImageDescription)
+      return false;
+    runtime.m_candidateImageDescription = std::move(owner);
+    return true;
+  }
+};
+} // namespace KODI::RENDERING::VULKAN::TEST
+
 namespace
 {
+unsigned int g_failOutputImageCreateCalls{};
+
+VKAPI_ATTR VkResult VKAPI_CALL PackedTenBitPqSurfaceFormats(
+    VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
+{
+  if (!formats)
+  {
+    *count = 1;
+    return VK_SUCCESS;
+  }
+  if (*count == 0)
+    return VK_INCOMPLETE;
+  formats[0] = {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_PASS_THROUGH_EXT};
+  *count = 1;
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL FailOutputImageCreate(VkDevice,
+                                                      const VkImageCreateInfo*,
+                                                      const VkAllocationCallbacks*,
+                                                      VkImage*)
+{
+  ++g_failOutputImageCreateCalls;
+  return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+struct StagedPqDescriptionFacts
+{
+  unsigned int setImageDescriptionCalls{};
+  unsigned int surfaceCommitCalls{};
+  unsigned int destroyCalls{};
+};
+
+class StagedPqDescriptionOwnerExecutor final
+  : public KODI::WINDOWING::WAYLAND::IWaylandImageDescriptionOwnerExecutor
+{
+public:
+  using Task = KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTask;
+
+  KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult Enqueue(
+      Task task) override
+  {
+    if (!task.execute || !task.reconcile)
+      return KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK;
+    ++enqueueCalls;
+    if (nextEnqueueResult)
+    {
+      const auto result = *nextEnqueueResult;
+      nextEnqueueResult.reset();
+      if (result != KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
+        return result;
+    }
+    if (deferTasks)
+    {
+      pending.emplace_back(std::move(task));
+      return KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED;
+    }
+    task.execute();
+    return KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED;
+  }
+
+  void DrainOne()
+  {
+    if (pending.empty())
+      return;
+    auto task = std::move(pending.front());
+    pending.pop_front();
+    try
+    {
+      task.execute();
+    }
+    catch (...)
+    {
+      task.reconcile();
+    }
+    ++executedTasks;
+  }
+
+  bool deferTasks{};
+  std::optional<KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult>
+      nextEnqueueResult;
+  size_t enqueueCalls{};
+  size_t executedTasks{};
+  std::deque<Task> pending;
+};
+
+class StagedPqDescriptionResource final
+  : public KODI::WINDOWING::WAYLAND::IWaylandImageDescriptionPreparationResource
+{
+public:
+  explicit StagedPqDescriptionResource(std::shared_ptr<StagedPqDescriptionFacts> facts)
+    : m_facts(std::move(facts))
+  {
+  }
+
+  void ArmCallbacks() override {}
+  bool AttachOnOwnerThread() override
+  {
+    ++m_facts->setImageDescriptionCalls;
+    ++m_facts->surfaceCommitCalls;
+    return true;
+  }
+  bool RestoreOnOwnerThread() override
+  {
+    ++m_facts->setImageDescriptionCalls;
+    ++m_facts->surfaceCommitCalls;
+    return true;
+  }
+  void DestroyOnOwnerThread() override { ++m_facts->destroyCalls; }
+  bool ReleaseAfterTerminalFailure() override { return false; }
+
+private:
+  std::shared_ptr<StagedPqDescriptionFacts> m_facts;
+};
+
+class StagedPqDescriptionBackend final
+  : public KODI::WINDOWING::WAYLAND::IWaylandImageDescriptionPreparationBackend
+{
+public:
+  using Callback = KODI::WINDOWING::WAYLAND::CWaylandImageDescriptionPreparationCallback;
+  using Snapshot = KODI::WINDOWING::WAYLAND::WaylandImageDescriptionPreparationSnapshot;
+
+  std::shared_ptr<KODI::WINDOWING::WAYLAND::IWaylandImageDescriptionPreparationResource> Create(
+      const Snapshot&, const Callback& callback) override
+  {
+    callbacks.push_back(callback);
+    facts.push_back(std::make_shared<StagedPqDescriptionFacts>());
+    return std::make_shared<StagedPqDescriptionResource>(facts.back());
+  }
+
+  std::vector<Callback> callbacks;
+  std::vector<std::shared_ptr<StagedPqDescriptionFacts>> facts;
+};
+
+KODI::WINDOWING::WAYLAND::WaylandImageDescriptionCallbackResult MakeLatestStagedPqDescriptionReady(
+    StagedPqDescriptionBackend& backend)
+{
+  if (backend.callbacks.empty())
+    return KODI::WINDOWING::WAYLAND::WaylandImageDescriptionCallbackResult::OWNER_EXPIRED;
+  return backend.callbacks.back().Ready();
+}
+
+KODI::VIDEO::VideoColorPolicySnapshots EnvironmentCandidate(float guiWhiteNits)
+{
+  KODI::VIDEO::VideoColorPolicySnapshots candidate;
+  candidate.renderer.sourceImport = KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  candidate.display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  candidate.display.pqBt2020 = true;
+  candidate.hasOutputEnvironment = true;
+  candidate.outputEnvironment.rangeStatus = KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.range = KODI::VIDEO::OutputColorRange::FULL;
+  candidate.outputEnvironment.guiReferenceWhiteStatus =
+      KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.guiReferenceWhiteNits = guiWhiteNits;
+  candidate.outputEnvironment.guiReferenceWhiteProvenance =
+      KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY;
+  return candidate;
+}
+
 VulkanNativeRuntimeSnapshot Snapshot(uint64_t generation)
 {
   VulkanNativeRuntimeSnapshot snapshot;
@@ -37,6 +218,7 @@ public:
   VulkanRuntimeGenerationController* controller{};
   std::vector<std::string> calls;
   std::vector<uint64_t> builds;
+  std::vector<VulkanNativeRuntimeRecipe> builtRecipes;
   std::vector<VulkanRuntimeBundle*> attached;
   std::vector<VulkanRuntimeBundle*> retired;
   std::vector<std::string> candidatePublicationEvents;
@@ -50,6 +232,12 @@ public:
   bool publishedCandidateWasActive{};
   bool shutdownDuringNextBuild{};
   bool shutdownDuringNextHostCommit{};
+  bool holdRetiredResources{};
+  bool ownerTaskPending{};
+  unsigned int finalOwnerWaitCalls{};
+  std::vector<std::string> retiredCapabilityIds;
+  std::optional<KODI::VIDEO::OutputEnvironmentIdentity>
+      environmentChangeDuringHostActivation;
   unsigned int baseRenderCalls{};
   uint64_t hostTicketGeneration{};
   VulkanRuntimeBundle* staged{};
@@ -60,13 +248,22 @@ public:
     return current;
   }
 
-  VulkanNativeRuntimeBuilderResult BuildCandidate(const VulkanNativeRuntimeRecipe&,
+  void SetDrawableSnapshot(uint64_t generation)
+  {
+    const auto environmentIdentity = current ? current->outputEnvironmentIdentity
+                                             : KODI::VIDEO::OutputEnvironmentIdentity{};
+    current = Snapshot(generation);
+    current->outputEnvironmentIdentity = environmentIdentity;
+  }
+
+  VulkanNativeRuntimeBuilderResult BuildCandidate(const VulkanNativeRuntimeRecipe& recipe,
                                                    const VulkanNativeRuntimeSnapshot& snapshot,
                                                    VulkanRuntimeBundle*)
       noexcept override
   {
     calls.emplace_back("build");
     builds.push_back(snapshot.drawableGeneration.value);
+    builtRecipes.push_back(recipe);
     if (shutdownDuringNextBuild && controller)
     {
       shutdownDuringNextBuild = false;
@@ -75,6 +272,7 @@ public:
     if (changeGenerationDuringNextBuild)
     {
       current = Snapshot(changeGenerationDuringNextBuild);
+      current->outputEnvironmentIdentity = recipe.outputEnvironment.Identity();
       changeGenerationDuringNextBuild = 0;
     }
     if (failBuild)
@@ -87,6 +285,9 @@ public:
     if (!realizationKey || !candidate->SetRealizationKey(*realizationKey))
       return {VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED, {}, {}, {}};
     if (!candidate->MarkReady(std::move(capabilities)))
+      return {VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED, {}, {}, {}};
+    if (recipe.outputEnvironment.Identity().IsValid() &&
+        !candidate->SetOutputEnvironment(recipe.outputEnvironment))
       return {VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED, {}, {}, {}};
     return {VulkanNativeRuntimeBuilderStatus::SUCCESS, std::move(candidate), {}, {}};
   }
@@ -114,6 +315,11 @@ public:
       return std::nullopt;
     }
     staged = &runtime;
+    if (environmentChangeDuringHostActivation && current)
+    {
+      current->outputEnvironmentIdentity = *environmentChangeDuringHostActivation;
+      environmentChangeDuringHostActivation.reset();
+    }
     return HostActivationTicket{++hostTicketGeneration, &runtime};
   }
 
@@ -170,7 +376,34 @@ public:
     if (!runtime.BeginRetire() || !runtime.FinishRetire())
       return false;
     retired.push_back(&runtime);
+    retiredCapabilityIds.emplace_back(runtime.Capabilities().vendor);
     return true;
+  }
+
+  bool RetiredRuntimeResourcesTerminal(const VulkanRuntimeBundle&) const noexcept override
+  {
+    return !holdRetiredResources;
+  }
+
+  VulkanRuntimeRetiredResourcesProgress ProgressRetiredRuntimeResourcesWithStatus(
+      VulkanRuntimeBundle&) noexcept override
+  {
+    calls.emplace_back("retired_resources_progress");
+    return holdRetiredResources ? VulkanRuntimeRetiredResourcesProgress::PENDING
+                                : VulkanRuntimeRetiredResourcesProgress::COMPLETE;
+  }
+
+  VulkanRuntimeShutdownWaitStatus WaitForFinalShutdownOwnerTasks() noexcept override
+  {
+    ++finalOwnerWaitCalls;
+    calls.emplace_back("final_owner_wait");
+    if (ownerTaskPending)
+    {
+      ownerTaskPending = false;
+      holdRetiredResources = false;
+      return VulkanRuntimeShutdownWaitStatus::COMPLETE;
+    }
+    return VulkanRuntimeShutdownWaitStatus::NO_PENDING_TASKS;
   }
 
   void Detach(VulkanRuntimeBundle& runtime) noexcept override
@@ -196,7 +429,9 @@ struct VulkanRuntimeGenerationControllerTest : testing::Test
   void SetUp() override
   {
     host.controller = &controller;
-    ASSERT_TRUE(controller.SetRecipe({}));
+    auto recipe = TEST::GuiOnlyRecipe();
+    host.current->outputEnvironmentIdentity = recipe.outputEnvironment.Identity();
+    ASSERT_TRUE(controller.SetRecipe(recipe));
   }
 
   void PublishInitial()
@@ -209,14 +444,48 @@ struct VulkanRuntimeGenerationControllerTest : testing::Test
 class NativeGraphRuntimeHost : public VulkanRuntimeGenerationHost
 {
 public:
+  using DescriptionFactory =
+      KODI::WINDOWING::WAYLAND::CWaylandImageDescriptionPreparationFactory;
+
+  NativeGraphRuntimeHost()
+    : descriptionOwnerExecutor(
+          std::make_shared<StagedPqDescriptionOwnerExecutor>()),
+      descriptionFactory(std::make_unique<DescriptionFactory>(descriptionBackend,
+                                                               descriptionOwnerExecutor))
+  {
+  }
+
   VulkanNativeRuntimeRecipe recipe{TEST::GuiOnlyRecipe()};
   uint64_t drawableGeneration{1};
+  std::shared_ptr<StagedPqDescriptionOwnerExecutor> descriptionOwnerExecutor;
+  StagedPqDescriptionBackend descriptionBackend;
+  std::unique_ptr<DescriptionFactory> descriptionFactory;
+  bool prepareCandidateImageDescriptionForNextBuild{};
+  std::weak_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
+      lastCandidateImageDescriptionOwner;
+  std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandImageDescriptionPhysicalCompletionRecord>
+      lastCandidateImageDescriptionCompletion;
   std::vector<std::unique_ptr<TEST::NativeGraphState>> states;
   std::vector<VulkanRuntimeBundle*> attached;
   std::vector<VulkanRuntimeBundle*> retired;
   std::vector<VulkanRuntimeBundle*> detached;
   std::vector<uint64_t> builtDrawableGenerations;
+  std::vector<KODI::VIDEO::OutputEnvironmentIdentity> builtEnvironmentIdentities;
+  std::vector<std::optional<KODI::VIDEO::OutputTransitionCorrelation>>
+      builtTransitionCorrelations;
+  std::vector<std::optional<KODI::VIDEO::OutputTransitionCorrelation>>
+      outputActivationCorrelations;
   std::vector<bool> retiredAfterQuiescence;
+  struct TerminalAuthorityEntry
+  {
+    std::shared_ptr<VulkanRuntimeFoundation> foundation;
+    std::optional<VulkanTerminalDeviceTeardownAuthority> authority;
+  };
+  std::vector<TerminalAuthorityEntry> terminalAuthorities;
+  unsigned int terminalAuthorityAttempts{};
+  unsigned int terminalRuntimeFinalizations{};
+  bool retiredAfterTerminalAuthority{};
+  bool retiredWithNormalQuiescence{};
   VulkanRuntimeGenerationController* controller{};
   unsigned int baseRenderCalls{};
   uint64_t hostTicketGeneration{};
@@ -225,12 +494,35 @@ public:
       phaseObservedAfterRuntimeBeforeOutputCommit;
   VulkanRuntimeBundle* staged{};
   VulkanRuntimeBundle* preparedCandidate{};
+  VulkanRuntimeBundle* lastBuiltCandidate{};
   bool returnBusyOnce{};
   bool busyReturned{};
+  bool returnStaleAfterBusy{};
+  bool staleReturned{};
+  bool failNextSwapchainCreate{};
+  bool shutdownDuringNextSwapchainCreate{};
+  bool shutdownRequestedFromSwapchainCreate{};
+  bool retiredOutputResourcesTerminal{};
+  CandidatePublicationReadiness candidatePublicationReadiness{
+      CandidatePublicationReadiness::READY};
+  VulkanRuntimeBundle* publicationCandidate{};
   unsigned int outputActivationCalls{};
+  unsigned int candidatePublicationPrepareCalls{};
+  unsigned int candidatePublicationCancelCalls{};
+  unsigned int hostActivationPrepareCalls{};
   unsigned int hostActivationCommits{};
+  unsigned int hostActivationCancels{};
   unsigned int runtimePublishedCalls{};
   unsigned int outputActivationCommittedCalls{};
+  unsigned int outputActivationCancellationCalls{};
+  unsigned int outputDeferralFinishCalls{};
+  bool allowActiveCandidatePreparation{};
+  bool failPqTargetPreparation{};
+  std::optional<VulkanRuntimePresentationEligibility> presentationEligibilityOverride;
+  unsigned int activeCandidatePreparationChecks{};
+  VulkanNativeRuntimeBuilderStatus lastBuilderStatus{
+      VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS};
+  VulkanRuntimeOutputRealizationResult lastOutputRealization;
 
   std::optional<VulkanNativeRuntimeSnapshot> AcquireSnapshot() noexcept override
   {
@@ -246,14 +538,156 @@ public:
       VulkanRuntimeBundle* predecessor) noexcept override
   {
     builtDrawableGenerations.push_back(snapshot.drawableGeneration.value);
+    builtEnvironmentIdentities.push_back(candidateRecipe.outputEnvironment.Identity());
+    builtTransitionCorrelations.push_back(candidateRecipe.outputTransitionCorrelation);
     states.emplace_back(std::make_unique<TEST::NativeGraphState>());
-    return TEST::BuildGuiOnlyRuntime(*states.back(), snapshot.drawableGeneration.value,
-                                     candidateRecipe, {64, 36}, predecessor);
+    auto& candidateState = *states.back();
+    if (failNextSwapchainCreate)
+    {
+      candidateState.swapchainCreateResult = VK_ERROR_INITIALIZATION_FAILED;
+      failNextSwapchainCreate = false;
+    }
+    if (shutdownDuringNextSwapchainCreate)
+    {
+      candidateState.beforeSwapchainCreateContext = this;
+      candidateState.beforeSwapchainCreate = [](void* context) noexcept {
+        auto& host = *static_cast<NativeGraphRuntimeHost*>(context);
+        host.shutdownDuringNextSwapchainCreate = false;
+        host.shutdownRequestedFromSwapchainCreate = true;
+        if (host.controller)
+          host.controller->RequestShutdown();
+      };
+    }
+    if (candidateRecipe.outputPolicy.encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ)
+    {
+      auto buildRecipe = candidateRecipe;
+      if (failPqTargetPreparation)
+        buildRecipe.outputImageApi.createImage = FailOutputImageCreate;
+      auto& state = *states.back();
+      TEST::g_nativeGraphState = &state;
+      TEST::g_state = &state.draw;
+      state.surfaceExtent = snapshot.guiExtent;
+      state.draw.maxImageExtent = {snapshot.guiExtent.width, snapshot.guiExtent.height, 1};
+      auto nativeApis = TEST::NativeApis();
+      nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
+      const auto resolveOutput = [this](VulkanRuntimeBundle& candidate,
+                                        const VulkanNativeRuntimeSnapshot& fresh)
+          -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
+        auto output = TEST::PqInternalOutputResolver()(candidate, fresh);
+        if (!output || !candidate.OutputPolicy() || !fresh.geometry.drawableGeneration)
+          return std::nullopt;
+
+        const auto& policy = *candidate.OutputPolicy();
+        const KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionIdentity identity{
+            candidate.OwnerInstanceIdentity(), candidate.Generation(),
+            {policy.authorityIdentity, policy.generation}, 81, 82, 83, 84,
+            fresh.surfaceIdentity, *fresh.geometry.drawableGeneration};
+        KODI::VIDEO::OutputImageDescriptionContract parameters;
+        parameters.encoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+        parameters.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+        parameters.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+        parameters.range = KODI::VIDEO::OutputColorRange::FULL;
+        auto description = KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner::Prepare(
+            identity, parameters, *descriptionFactory);
+        if (!description)
+          return std::nullopt;
+        output->candidateImageDescription = std::move(description);
+        return output;
+      };
+      auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
+          buildRecipe, snapshot, resolveOutput, nativeApis, predecessor);
+      if (result.Succeeded() && result.bundle && result.bundle->CandidateImageDescription())
+        static_cast<void>(MakeLatestStagedPqDescriptionReady(descriptionBackend));
+      lastBuilderStatus = result.status;
+      lastOutputRealization = result.outputRealization;
+      lastBuiltCandidate = result.bundle.get();
+      return result;
+    }
+    auto result = TEST::BuildGuiOnlyRuntime(*states.back(), snapshot.drawableGeneration.value,
+                                            candidateRecipe, {64, 36}, predecessor);
+    if (prepareCandidateImageDescriptionForNextBuild && result.Succeeded() && result.bundle)
+    {
+      prepareCandidateImageDescriptionForNextBuild = false;
+      const auto& policy = result.bundle->OutputPolicy();
+      const auto& realization = result.bundle->RealizationKey();
+      if (!policy || !realization)
+        return {VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED, {}, {}, {}};
+      const KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionIdentity identity{
+          result.bundle->OwnerInstanceIdentity(), result.bundle->Generation(),
+          {policy->authorityIdentity, policy->generation}, 81, 82, 83, 84,
+          realization->surface, realization->drawable};
+      KODI::VIDEO::OutputImageDescriptionContract parameters;
+      parameters.encoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+      parameters.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+      parameters.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+      parameters.range = KODI::VIDEO::OutputColorRange::FULL;
+      auto owner = KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner::Prepare(
+          identity, parameters, *descriptionFactory);
+      if (!owner)
+        return {VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED, {}, {}, {}};
+      lastCandidateImageDescriptionCompletion = owner->GetPhysicalCompletionRecord();
+      lastCandidateImageDescriptionOwner = owner;
+      // The preparation factory's ArmCallbacks task is owner-thread work too. Complete it before
+      // simulating the asynchronous READY event.
+      descriptionOwnerExecutor->DrainOne();
+      const auto ready = MakeLatestStagedPqDescriptionReady(descriptionBackend);
+      if (ready != KODI::WINDOWING::WAYLAND::WaylandImageDescriptionCallbackResult::ACCEPTED)
+        return {VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED, {}, {}, {}};
+      // Reject the next enqueue specifically at the later retirement request, not during owner
+      // preparation.
+      descriptionOwnerExecutor->nextEnqueueResult =
+          KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE;
+      if (!KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+              AttachCandidateImageDescription(*result.bundle, std::move(owner)))
+        return {VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED, {}, {}, {}};
+    }
+    lastBuilderStatus = result.status;
+    lastOutputRealization = result.outputRealization;
+    lastBuiltCandidate = result.bundle.get();
+    return result;
+  }
+
+  bool CanPrepareSuccessorWhileActive(
+      const VulkanRuntimeBundle& active,
+      const VulkanNativeRuntimeRecipe& desired,
+      const VulkanNativeRuntimeSnapshot& snapshot) noexcept override
+  {
+    ++activeCandidatePreparationChecks;
+    if (!allowActiveCandidatePreparation || !active.IsActive() || desired.videoRequest ||
+        desired.outputTransitionCorrelation || active.VideoGraph() ||
+        active.OutputTransitionProvenance())
+      return false;
+    const auto key = MakeVulkanRuntimeRealizationKey(
+        snapshot, active.Foundation() ? active.Foundation()->Device().ExecutionContext().physicalDevice
+                                      : KODI::RENDERING::GraphicsPhysicalDeviceIdentity::UNKNOWN);
+    return key && active.RealizationKey() && *key == *active.RealizationKey() &&
+           (!desired.foundation.expectedIdentity ||
+            *desired.foundation.expectedIdentity == key->physicalDevice);
+  }
+
+  VulkanRuntimePresentationEligibility PresentationEligibility(
+      const VulkanRuntimeBundle& candidate) const noexcept override
+  {
+    return presentationEligibilityOverride.value_or(candidate.PresentationEligibility());
+  }
+
+  CandidatePublicationReadiness PrepareCandidatePublication(
+      VulkanRuntimeBundle& candidate) noexcept override
+  {
+    ++candidatePublicationPrepareCalls;
+    publicationCandidate = &candidate;
+    return candidatePublicationReadiness;
+  }
+
+  void CancelCandidatePublication(VulkanRuntimeBundle&) noexcept override
+  {
+    ++candidatePublicationCancelCalls;
   }
 
   std::optional<HostActivationTicket> PrepareHostActivation(
       VulkanRuntimeBundle& runtime) noexcept override
   {
+    ++hostActivationPrepareCalls;
     if (staged || !runtime.PrepareActivation())
       return std::nullopt;
     staged = &runtime;
@@ -273,12 +707,122 @@ public:
 
   void CancelHostActivation(HostActivationTicket ticket) noexcept override
   {
+    ++hostActivationCancels;
     if (staged && ticket.candidate == staged)
       staged->CancelPreparedActivation();
     staged = nullptr;
   }
 
+  void CancelOutputActivationTransaction(
+      const OutputActivationPreparationTicket&,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation&) noexcept override
+  {
+    ++outputActivationCancellationCalls;
+  }
+
+  void FinishOutputActivationCancellation(
+      const OutputActivationPreparationTicket&) noexcept override
+  {
+    ++outputDeferralFinishCalls;
+  }
+
   void RuntimePublished(VulkanRuntimeBundle&) noexcept override { ++runtimePublishedCalls; }
+
+  bool RetiredRuntimeResourcesTerminal(const VulkanRuntimeBundle& runtime) const noexcept override
+  {
+    return runtime.IsCandidateImageDescriptionRetirementTerminal() &&
+           (retiredOutputResourcesTerminal ||
+            !runtime.OutputTransitionProvenance().has_value());
+  }
+
+  bool ProgressRetiredRuntimeResources(VulkanRuntimeBundle& runtime) noexcept override
+  {
+    return ProgressRetiredRuntimeResourcesWithStatus(runtime) ==
+           VulkanRuntimeRetiredResourcesProgress::COMPLETE;
+  }
+
+  VulkanRuntimeRetiredResourcesProgress ProgressRetiredRuntimeResourcesWithStatus(
+      VulkanRuntimeBundle& runtime) noexcept override
+  {
+    using Progress = VulkanRuntimeRetiredResourcesProgress;
+    if (!runtime.IsQuiescent())
+      return Progress::PENDING;
+    const auto candidateStatus = runtime.ProgressCandidateImageDescriptionRetirement();
+    if (candidateStatus ==
+        VulkanRuntimeCandidateImageDescriptionRetirementStatus::OWNER_UNAVAILABLE)
+      return Progress::OWNER_UNAVAILABLE;
+    if (candidateStatus ==
+        VulkanRuntimeCandidateImageDescriptionRetirementStatus::OWNER_ADMISSION_CLOSED)
+      return Progress::OWNER_ADMISSION_CLOSED;
+    if (candidateStatus ==
+            VulkanRuntimeCandidateImageDescriptionRetirementStatus::IDENTITY_MISMATCH ||
+        candidateStatus ==
+            VulkanRuntimeCandidateImageDescriptionRetirementStatus::RETIREMENT_FAILED)
+      return Progress::FAILED;
+    const bool candidateTerminal =
+        candidateStatus == VulkanRuntimeCandidateImageDescriptionRetirementStatus::NOT_REQUIRED ||
+        candidateStatus == VulkanRuntimeCandidateImageDescriptionRetirementStatus::COMPLETE;
+    return candidateTerminal &&
+                   (retiredOutputResourcesTerminal ||
+                    !runtime.OutputTransitionProvenance().has_value())
+               ? Progress::COMPLETE
+               : Progress::PENDING;
+  }
+
+  bool AuthorizeFinalShutdownRuntime(VulkanRuntimeBundle& runtime) noexcept override
+  {
+    ++terminalAuthorityAttempts;
+    const auto& foundation = runtime.FoundationDomain();
+    if (!foundation)
+      return false;
+    const auto found = std::find_if(
+        terminalAuthorities.begin(), terminalAuthorities.end(),
+        [&foundation](const auto& entry) { return entry.foundation == foundation; });
+    if (found != terminalAuthorities.end())
+      return found->authority && found->authority->IsValid();
+    auto attempt = foundation->Device().EstablishTerminalTeardownAuthority();
+    if (attempt.status != VulkanDeviceTerminalTeardownStatus::AUTHORIZED ||
+        !attempt.authority)
+      return false;
+    terminalAuthorities.push_back({foundation, std::move(attempt.authority)});
+    return true;
+  }
+
+  bool HasFinalShutdownAuthority(const VulkanRuntimeBundle& runtime) const noexcept override
+  {
+    const auto& foundation = runtime.FoundationDomain();
+    const auto found = std::find_if(
+        terminalAuthorities.begin(), terminalAuthorities.end(),
+        [&foundation](const auto& entry) { return entry.foundation == foundation; });
+    return found != terminalAuthorities.end() && found->authority &&
+           found->authority->IsValid();
+  }
+
+  bool FinalizeRuntimeForFinalShutdown(VulkanRuntimeBundle& runtime) noexcept override
+  {
+    const auto& foundation = runtime.FoundationDomain();
+    const auto found = std::find_if(
+        terminalAuthorities.begin(), terminalAuthorities.end(),
+        [&foundation](const auto& entry) { return entry.foundation == foundation; });
+    if (found == terminalAuthorities.end() || !found->authority ||
+        !runtime.FinalizeForTerminalShutdown(*found->authority))
+      return false;
+    ++terminalRuntimeFinalizations;
+    return true;
+  }
+
+  bool ConsumeTerminalAuthorities() noexcept
+  {
+    for (auto& entry : terminalAuthorities)
+    {
+      if (!entry.foundation || !entry.authority ||
+          !entry.foundation->ConsumeTerminalTeardownAuthority(*entry.authority))
+        return false;
+      entry.authority.reset();
+    }
+    terminalAuthorities.clear();
+    return true;
+  }
 
   void OutputActivationCommitted(
       VulkanRuntimeBundle*,
@@ -321,10 +865,16 @@ public:
       void* commitContext) noexcept override
   {
     ++outputActivationCalls;
+    outputActivationCorrelations.push_back(reservation.correlation);
     if (returnBusyOnce && !busyReturned)
     {
       busyReturned = true;
       return KODI::VIDEO::OutputActivationCommitGateResult::BUSY;
+    }
+    if (returnStaleAfterBusy && busyReturned && !staleReturned)
+    {
+      staleReturned = true;
+      return KODI::VIDEO::OutputActivationCommitGateResult::STALE;
     }
     if (!reservation.IsValid() || !commitHostAndRuntime || !commitHostAndRuntime(commitContext))
       return KODI::VIDEO::OutputActivationCommitGateResult::STALE;
@@ -347,7 +897,10 @@ public:
   bool Retire(VulkanRuntimeBundle& runtime) noexcept override
   {
     retiredAfterQuiescence.push_back(runtime.IsQuiescent());
-    if (!runtime.BeginRetire() || !runtime.FinishRetire())
+    retiredWithNormalQuiescence = runtime.IsQuiescent();
+    retiredAfterTerminalAuthority = runtime.IsFinalShutdownTerminal();
+    if (!runtime.IsFinalShutdownTerminal() &&
+        (!runtime.BeginRetire() || !runtime.FinishRetire()))
       return false;
     retired.push_back(&runtime);
     return true;
@@ -408,6 +961,653 @@ struct VulkanNativeGraphGenerationControllerTest : testing::Test
     return controller.IsActive() && controller.AdmittedGeneration() == generation;
   }
 };
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       RetainedRuntimeWithoutCandidateImageDescriptionHasNoExtraRetirementRequirement)
+{
+  auto* const runtime = controller.ActiveRuntime();
+  ASSERT_NE(runtime, nullptr);
+  EXPECT_EQ(runtime->CandidateImageDescription(), nullptr);
+  EXPECT_EQ(runtime->ProgressCandidateImageDescriptionRetirement(),
+            VulkanRuntimeCandidateImageDescriptionRetirementStatus::NOT_REQUIRED);
+  EXPECT_TRUE(runtime->IsCandidateImageDescriptionRetirementTerminal());
+
+  host.drawableGeneration = 2;
+  ASSERT_TRUE(DrainUntilGeneration(2));
+  ASSERT_EQ(host.retired.size(), 1U);
+  EXPECT_EQ(controller.RuntimeInstanceGeneration(), 2U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       FinalShutdownUsesDeviceAuthorityWithoutFabricatingCommandPoolQuiescence)
+{
+  auto* const runtime = controller.ActiveRuntime();
+  ASSERT_NE(runtime, nullptr);
+  auto foundation = runtime->FoundationDomain();
+  ASSERT_TRUE(foundation);
+  auto& state = *host.states.front();
+  state.autoComplete = false;
+
+  VulkanCommandRecording recording;
+  const auto identity = foundation->Device().ExecutionContext();
+  ASSERT_EQ(foundation->Commands().Begin(recording, identity),
+            VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(foundation->Commands().End(recording, identity), VulkanCommandEndStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(foundation->Commands().Submit(recording, identity, foundation->Completion(), token),
+            VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_TRUE(token.IsValid());
+  ASSERT_FALSE(foundation->IsQuiescent());
+
+  // Completion evidence is deliberately unavailable, while the terminal device wait itself is
+  // successful. Final shutdown must use the distinct device authority, destroy WSI in order, and
+  // never rewrite the submitted command slot into normal COMPLETE/FREE state.
+  state.waitResult = VK_ERROR_DEVICE_LOST;
+  controller.RequestShutdown();
+  EXPECT_EQ(controller.ProgressFinalShutdown(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(host.terminalAuthorityAttempts, 1U);
+  EXPECT_EQ(host.terminalRuntimeFinalizations, 1U);
+  EXPECT_TRUE(host.retiredAfterTerminalAuthority);
+  EXPECT_FALSE(host.retiredWithNormalQuiescence);
+  EXPECT_EQ(controller.ActiveRuntime(), nullptr);
+  EXPECT_FALSE(foundation->Commands().IsQuiescent());
+  EXPECT_FALSE(foundation->IsQuiescent());
+  EXPECT_EQ(state.shutdownEvents,
+            (std::vector<std::string>{"device_idle", "swapchain", "surface"}));
+
+  ASSERT_TRUE(host.ConsumeTerminalAuthorities());
+  EXPECT_FALSE(foundation->Commands().IsQuiescent());
+  EXPECT_FALSE(foundation->IsQuiescent());
+  EXPECT_EQ(state.shutdownEvents,
+            (std::vector<std::string>{"device_idle", "swapchain", "surface"}));
+  EXPECT_EQ(controller.ProgressFinalShutdown(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(host.terminalAuthorityAttempts, 1U);
+  foundation.reset();
+  EXPECT_EQ(state.shutdownEvents,
+            (std::vector<std::string>{"device_idle", "swapchain", "surface", "device",
+                                      "instance"}));
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       WaylandHostRequiresCandidateOwnerTaskCompletionBeforeTerminal)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+
+  CWinSystemWaylandVulkan waylandHost;
+  ASSERT_TRUE(KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess::
+                  EstablishOwnerThread(waylandHost));
+  auto* const runtime = controller.ActiveRuntime();
+  ASSERT_NE(runtime, nullptr);
+  ASSERT_TRUE(runtime->BeginQuiesce());
+  ASSERT_TRUE(runtime->IsQuiescent());
+  ASSERT_TRUE(runtime->OutputPolicy());
+  ASSERT_TRUE(runtime->RealizationKey());
+  const auto& policy = *runtime->OutputPolicy();
+  const auto& realization = *runtime->RealizationKey();
+  const WaylandCandidateImageDescriptionIdentity identity{
+      runtime->OwnerInstanceIdentity(), runtime->Generation(),
+      {policy.authorityIdentity, policy.generation}, 81, 82, 83, 84, realization.surface,
+      realization.drawable};
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  parameters.encoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  parameters.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  parameters.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  parameters.range = KODI::VIDEO::OutputColorRange::FULL;
+  auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(
+      identity, parameters, *host.descriptionFactory);
+  ASSERT_TRUE(owner);
+  ASSERT_EQ(MakeLatestStagedPqDescriptionReady(host.descriptionBackend),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+  const auto completion = owner->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(completion);
+  ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+                  AttachCandidateImageDescription(*runtime, std::move(owner)));
+
+  host.descriptionOwnerExecutor->deferTasks = true;
+  EXPECT_FALSE(waylandHost.ProgressRetiredRuntimeResources(*runtime));
+  auto pending = completion->GetSnapshot();
+  EXPECT_TRUE(pending.retirementRequested);
+  EXPECT_FALSE(pending.complete);
+  EXPECT_FALSE(waylandHost.RetiredRuntimeResourcesTerminal(*runtime));
+  ASSERT_EQ(host.descriptionOwnerExecutor->pending.size(), 1U);
+
+  host.descriptionOwnerExecutor->DrainOne();
+  ASSERT_TRUE(completion->GetSnapshot().complete);
+  EXPECT_TRUE(waylandHost.ProgressRetiredRuntimeResources(*runtime));
+  EXPECT_TRUE(waylandHost.RetiredRuntimeResourcesTerminal(*runtime));
+  EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 1U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       WaylandHostPreservesClosedCandidateOwnerAdmissionResult)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+
+  CWinSystemWaylandVulkan waylandHost;
+  ASSERT_TRUE(KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess::
+                  EstablishOwnerThread(waylandHost));
+  auto* const runtime = controller.ActiveRuntime();
+  ASSERT_NE(runtime, nullptr);
+  ASSERT_TRUE(runtime->BeginQuiesce());
+  ASSERT_TRUE(runtime->IsQuiescent());
+  ASSERT_TRUE(runtime->OutputPolicy());
+  ASSERT_TRUE(runtime->RealizationKey());
+  const auto& policy = *runtime->OutputPolicy();
+  const auto& realization = *runtime->RealizationKey();
+  const WaylandCandidateImageDescriptionIdentity identity{
+      runtime->OwnerInstanceIdentity(), runtime->Generation(),
+      {policy.authorityIdentity, policy.generation}, 81, 82, 83, 84, realization.surface,
+      realization.drawable};
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  parameters.encoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  parameters.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  parameters.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  parameters.range = KODI::VIDEO::OutputColorRange::FULL;
+  auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(
+      identity, parameters, *host.descriptionFactory);
+  ASSERT_TRUE(owner);
+  ASSERT_EQ(MakeLatestStagedPqDescriptionReady(host.descriptionBackend),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto completion = owner->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(completion);
+  ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+                  AttachCandidateImageDescription(*runtime, std::move(owner)));
+
+  const auto enqueueCallsBeforeRetirement = host.descriptionOwnerExecutor->enqueueCalls;
+  host.descriptionOwnerExecutor->nextEnqueueResult =
+      WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED;
+  EXPECT_EQ(waylandHost.ProgressRetiredRuntimeResourcesWithStatus(*runtime),
+            VulkanRuntimeRetiredResourcesProgress::OWNER_ADMISSION_CLOSED);
+  EXPECT_EQ(waylandHost.ProgressRetiredRuntimeResourcesWithStatus(*runtime),
+            VulkanRuntimeRetiredResourcesProgress::OWNER_ADMISSION_CLOSED);
+  EXPECT_FALSE(waylandHost.RetiredRuntimeResourcesTerminal(*runtime));
+  EXPECT_FALSE(completion->GetSnapshot().complete);
+  EXPECT_EQ(completion->GetSnapshot().completionCount, 0U);
+  EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCallsBeforeRetirement + 1U);
+  EXPECT_TRUE(host.descriptionOwnerExecutor->pending.empty());
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 0U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       RetainedRuntimeWaitsForExactCandidateOwnerTaskBeforeDroppingBundle)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_TRUE(predecessor->OutputPolicy());
+  ASSERT_TRUE(predecessor->RealizationKey());
+  const auto& policy = *predecessor->OutputPolicy();
+  const auto& realization = *predecessor->RealizationKey();
+  const WaylandCandidateImageDescriptionIdentity identity{
+      predecessor->OwnerInstanceIdentity(), predecessor->Generation(),
+      {policy.authorityIdentity, policy.generation}, 81, 82, 83, 84, realization.surface,
+      realization.drawable};
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  parameters.encoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  parameters.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  parameters.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  parameters.range = KODI::VIDEO::OutputColorRange::FULL;
+  auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(
+      identity, parameters, *host.descriptionFactory);
+  ASSERT_TRUE(owner);
+  ASSERT_EQ(MakeLatestStagedPqDescriptionReady(host.descriptionBackend),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+  // Candidate description preparation has not attached to or committed the Wayland surface.
+  ASSERT_EQ(host.descriptionBackend.facts.back()->setImageDescriptionCalls, 0U);
+  ASSERT_EQ(host.descriptionBackend.facts.back()->surfaceCommitCalls, 0U);
+  const auto completion = owner->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(completion);
+  std::weak_ptr<CWaylandCandidateImageDescriptionOwner> weakOwner = owner;
+  ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+                  AttachCandidateImageDescription(*predecessor, std::move(owner)));
+
+  host.descriptionOwnerExecutor->deferTasks = true;
+  host.drawableGeneration = 2;
+  ASSERT_TRUE(DrainUntilGeneration(2));
+  ASSERT_NE(controller.ActiveRuntime(), predecessor);
+  ASSERT_EQ(host.retired.size(), 0U);
+  ASSERT_FALSE(weakOwner.expired());
+  auto requested = completion->GetSnapshot();
+  EXPECT_TRUE(requested.retirementRequested);
+  EXPECT_FALSE(requested.complete);
+  ASSERT_EQ(host.descriptionOwnerExecutor->pending.size(), 1U);
+
+  const auto enqueueCountAfterRequest = host.descriptionOwnerExecutor->enqueueCalls;
+  for (unsigned int i = 0; i < 4; ++i)
+  {
+    static_cast<void>(controller.Progress());
+    EXPECT_FALSE(weakOwner.expired());
+    EXPECT_EQ(host.retired.size(), 0U);
+    EXPECT_EQ(host.descriptionOwnerExecutor->pending.size(), 1U);
+    EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCountAfterRequest);
+  }
+
+  host.descriptionOwnerExecutor->DrainOne();
+  auto completed = completion->GetSnapshot();
+  ASSERT_TRUE(completed.complete);
+  EXPECT_EQ(completed.completionCount, 1U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 1U);
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  ASSERT_EQ(host.retired.size(), 1U);
+  EXPECT_EQ(host.retired.front(), predecessor);
+  EXPECT_TRUE(weakOwner.expired());
+  // Dropping the now-terminal bundle must not submit a second owner-thread destruction task.
+  EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCountAfterRequest);
+  EXPECT_EQ(host.descriptionOwnerExecutor->pending.size(), 0U);
+  EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 1U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       ClosedOwnerAdmissionKeepsRetainedPredecessorOwned)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_TRUE(predecessor->OutputPolicy());
+  ASSERT_TRUE(predecessor->RealizationKey());
+  const auto& policy = *predecessor->OutputPolicy();
+  const auto& realization = *predecessor->RealizationKey();
+  const WaylandCandidateImageDescriptionIdentity identity{
+      predecessor->OwnerInstanceIdentity(), predecessor->Generation(),
+      {policy.authorityIdentity, policy.generation}, 81, 82, 83, 84, realization.surface,
+      realization.drawable};
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  parameters.encoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  parameters.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  parameters.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  parameters.range = KODI::VIDEO::OutputColorRange::FULL;
+  auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(
+      identity, parameters, *host.descriptionFactory);
+  ASSERT_TRUE(owner);
+  ASSERT_EQ(MakeLatestStagedPqDescriptionReady(host.descriptionBackend),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto completion = owner->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(completion);
+  std::weak_ptr<CWaylandCandidateImageDescriptionOwner> weakOwner = owner;
+  ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+                  AttachCandidateImageDescription(*predecessor, std::move(owner)));
+
+  host.descriptionOwnerExecutor->deferTasks = true;
+  const auto enqueueCallsBeforeRetirement = host.descriptionOwnerExecutor->enqueueCalls;
+  host.descriptionOwnerExecutor->nextEnqueueResult =
+      WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED;
+  host.drawableGeneration = 2;
+
+  VulkanRuntimeGenerationProgress progress = VulkanRuntimeGenerationProgress::WAITING;
+  for (unsigned int i = 0; i < 96 &&
+                          progress != VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED;
+       ++i)
+  {
+    if (!host.states.empty())
+    {
+      auto& state = *host.states.back();
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    }
+    progress = controller.Progress();
+  }
+
+  ASSERT_EQ(progress, VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED);
+  auto* const successor = controller.ActiveRuntime();
+  ASSERT_NE(successor, nullptr);
+  EXPECT_NE(successor, predecessor);
+  EXPECT_EQ(controller.AdmittedGeneration(), 2U);
+  EXPECT_EQ(predecessor->CandidateImageDescription().get(), weakOwner.lock().get());
+  EXPECT_FALSE(weakOwner.expired());
+  EXPECT_TRUE(host.retired.empty());
+  EXPECT_FALSE(controller.ActiveRuntime() == predecessor);
+  EXPECT_FALSE(controller.ActiveRuntime()->CandidateImageDescription() ==
+               predecessor->CandidateImageDescription());
+
+  const auto closed = completion->GetSnapshot();
+  EXPECT_TRUE(closed.retirementRequested);
+  EXPECT_FALSE(closed.complete);
+  EXPECT_EQ(closed.completionCount, 0U);
+  EXPECT_EQ(closed.ownerTaskSubmission, WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED);
+  EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCallsBeforeRetirement + 1U);
+  EXPECT_TRUE(host.descriptionOwnerExecutor->pending.empty());
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 0U);
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED);
+  EXPECT_FALSE(weakOwner.expired());
+  EXPECT_TRUE(host.retired.empty());
+  EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCallsBeforeRetirement + 1U);
+  EXPECT_FALSE(completion->GetSnapshot().complete);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 0U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       CompletedCandidateDescriptionFromAnotherRuntimeCannotSatisfyRetirement)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+
+  auto* const runtime = controller.ActiveRuntime();
+  ASSERT_NE(runtime, nullptr);
+  ASSERT_TRUE(runtime->OutputPolicy());
+  ASSERT_TRUE(runtime->RealizationKey());
+  const auto& policy = *runtime->OutputPolicy();
+  const auto& realization = *runtime->RealizationKey();
+  WaylandCandidateImageDescriptionIdentity staleIdentity{
+      runtime->OwnerInstanceIdentity(), runtime->Generation() + 1,
+      {policy.authorityIdentity, policy.generation}, 81, 82, 83, 84, realization.surface,
+      realization.drawable};
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  parameters.encoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  parameters.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  parameters.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  parameters.range = KODI::VIDEO::OutputColorRange::FULL;
+  auto staleOwner = CWaylandCandidateImageDescriptionOwner::Prepare(
+      staleIdentity, parameters, *host.descriptionFactory);
+  ASSERT_TRUE(staleOwner);
+  ASSERT_EQ(MakeLatestStagedPqDescriptionReady(host.descriptionBackend),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto staleCompletion = staleOwner->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(staleCompletion);
+  ASSERT_EQ(staleOwner->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  ASSERT_TRUE(staleCompletion->GetSnapshot().complete);
+  ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+                  AttachCandidateImageDescription(*runtime, std::move(staleOwner)));
+
+  EXPECT_FALSE(runtime->IsCandidateImageDescriptionRetirementTerminal());
+  EXPECT_EQ(runtime->ProgressCandidateImageDescriptionRetirement(),
+            VulkanRuntimeCandidateImageDescriptionRetirementStatus::IDENTITY_MISMATCH);
+  EXPECT_FALSE(runtime->CandidateImageDescription()->GetSnapshot().identity.runtimeGeneration ==
+               runtime->Generation());
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       StagesPresentationBlockedSuccessorWithoutDisturbingActivePredecessor)
+{
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  const auto publicationPrepareCallsBefore = host.candidatePublicationPrepareCalls;
+  auto* const predecessorFoundation = predecessor->FoundationDomain().get();
+  auto* const predecessorSurface = predecessor->WaylandTarget()->SurfaceDomain().get();
+  auto& predecessorState = *host.states.front();
+
+  VulkanNativeOutputPolicyAuthority policy;
+  ASSERT_TRUE(policy.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                          KODI::VIDEO::OutputColorPrimaries::BT2020)
+                  .Succeeded());
+  auto successorRecipe = host.recipe;
+  successorRecipe.outputPolicy = policy.Current();
+  host.recipe = successorRecipe;
+  host.allowActiveCandidatePreparation = true;
+  host.candidatePublicationReadiness = CandidatePublicationReadiness::WAITING;
+  ASSERT_TRUE(controller.SetRecipe(successorRecipe));
+
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::ACTIVE);
+  EXPECT_EQ(controller.ActiveRuntime(), predecessor);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+
+  auto* const successor = host.lastBuiltCandidate;
+  ASSERT_NE(successor, nullptr)
+      << "builds=" << host.builtDrawableGenerations.size()
+      << " builderStatus=" << static_cast<int>(host.lastBuilderStatus)
+      << " outputStatus=" << static_cast<int>(host.lastOutputRealization.status)
+      << " waylandStatus=" << static_cast<int>(host.lastOutputRealization.waylandTargetStatus)
+      << " pqGraphStatus=" << static_cast<int>(host.lastOutputRealization.pqGraphStatus)
+      << " pqPresentationStatus="
+      << static_cast<int>(host.lastOutputRealization.pqPresentationGraphStatus)
+      << " activePreparationChecks=" << host.activeCandidatePreparationChecks
+      << " controllerState=" << static_cast<int>(controller.CurrentState())
+      << " activeRuntime=" << predecessor
+      << " activeState=" << static_cast<int>(predecessor->State())
+      << " desiredPolicyGeneration=" << host.recipe.outputPolicy.generation;
+  ASSERT_NE(successor, predecessor);
+  EXPECT_EQ(successor->State(), VulkanRuntimeState::PREPARING);
+  EXPECT_TRUE(successor->IsInternallyPrepared());
+  EXPECT_TRUE(successor->IsPreparedWithoutPresentation());
+  EXPECT_EQ(successor->PresentationEligibility(),
+            VulkanRuntimePresentationEligibility::BLOCKED);
+  EXPECT_NE(successor->PqOutputGraph(), nullptr);
+  EXPECT_NE(successor->PqPresentationGraph(), nullptr);
+  EXPECT_EQ(successor->OutputGraph(), nullptr);
+  EXPECT_EQ(successor->PresentationGraph(), nullptr);
+  EXPECT_FALSE(successor->PresentationCommitEntered());
+  ASSERT_NE(successor->CandidateImageDescription(), nullptr);
+  const auto description = successor->CandidateImageDescription()->GetSnapshot();
+  EXPECT_EQ(description.state,
+            KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionState::READY);
+  EXPECT_EQ(description.identity.runtimeCandidate, successor->OwnerInstanceIdentity());
+  EXPECT_EQ(description.identity.runtimeGeneration, successor->Generation());
+  ASSERT_TRUE(successor->OutputPolicy());
+  EXPECT_EQ(description.identity.outputPolicy,
+            (KODI::VIDEO::OutputPolicyGenerationIdentity{
+                successor->OutputPolicy()->authorityIdentity,
+                successor->OutputPolicy()->generation}));
+  EXPECT_EQ(description.identity.surface, successor->RealizationKey()->surface);
+  EXPECT_EQ(description.identity.drawable.value, successor->RealizationKey()->drawable.value);
+  ASSERT_NE(successor->WaylandTarget(), nullptr);
+  EXPECT_FALSE(successor->WaylandTarget()->Target().IsReady());
+  ASSERT_TRUE(successor->WaylandTarget()->PreparedPqPresentationRepresentation());
+  const auto& representation =
+      *successor->WaylandTarget()->PreparedPqPresentationRepresentation();
+  EXPECT_TRUE(representation.IsValid());
+  EXPECT_EQ(representation.format, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(representation.colorSpace, VK_COLOR_SPACE_PASS_THROUGH_EXT);
+  EXPECT_EQ(representation.signal.signal, VulkanWaylandPresentationSignal::PQ);
+  EXPECT_EQ(representation.signal.transfer, KODI::VIDEO::OutputColorTransfer::PQ);
+  EXPECT_EQ(representation.signal.primaries, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  EXPECT_EQ(successor->FoundationDomain().get(), predecessorFoundation);
+  EXPECT_EQ(successor->WaylandTarget()->SurfaceDomain().get(), predecessorSurface);
+  EXPECT_NE(&successor->CompositionGraph()->Targets(),
+            &predecessor->CompositionGraph()->Targets());
+  EXPECT_NE(&successor->PqOutputGraph()->Targets(), &predecessor->OutputGraph()->Targets());
+  ASSERT_EQ(host.states.size(), 2U);
+  EXPECT_EQ(host.states.back()->pqOutputDrawCalls, 0U);
+  EXPECT_EQ(host.states.back()->outputDrawCalls, 0U);
+  EXPECT_EQ(host.states.back()->copyImageCalls, 0U);
+  EXPECT_EQ(host.states.back()->acquisitions, 0U);
+  EXPECT_EQ(host.states.back()->presents, 0U);
+  EXPECT_EQ(host.states.back()->swapchainCreates, 0U);
+  EXPECT_EQ(host.states.back()->lastTimelineSignalValue, 0U);
+  ASSERT_FALSE(host.descriptionBackend.facts.empty());
+  EXPECT_EQ(host.descriptionBackend.facts.back()->setImageDescriptionCalls, 0U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->surfaceCommitCalls, 0U);
+  EXPECT_EQ(predecessorState.swapchainCreates, 1U);
+
+  EXPECT_EQ(host.candidatePublicationPrepareCalls, publicationPrepareCallsBefore);
+  EXPECT_EQ(host.outputActivationCalls, 0U);
+  EXPECT_EQ(host.hostActivationPrepareCalls, 1U); // Initial S1 only.
+  EXPECT_EQ(controller.ActiveRuntime(), predecessor);
+  EXPECT_TRUE(controller.IsActive());
+  EXPECT_TRUE(controller.BeginRender());
+  EXPECT_EQ(host.baseRenderCalls, 1U);
+
+  // The test-host seam makes this exact staged candidate presentation-eligible. It must
+  // be revalidated, then quiesce S1 before the same candidate enters the ordinary tx.
+  host.presentationEligibilityOverride = VulkanRuntimePresentationEligibility::ELIGIBLE;
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::QUIESCING);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::QUIESCENT);
+  EXPECT_EQ(host.candidatePublicationPrepareCalls, publicationPrepareCallsBefore);
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::PREPARING);
+  EXPECT_EQ(host.publicationCandidate, successor);
+  EXPECT_EQ(host.lastBuiltCandidate, successor);
+  EXPECT_EQ(host.builtDrawableGenerations, (std::vector<uint64_t>{1, 1}));
+  EXPECT_EQ(host.candidatePublicationPrepareCalls, publicationPrepareCallsBefore + 1U);
+  EXPECT_EQ(host.hostActivationPrepareCalls, 1U);
+  EXPECT_FALSE(successor->PresentationCommitEntered());
+  EXPECT_EQ(host.states.back()->swapchainCreates, 0U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       RapidDesiredUpdatesDiscardStagedCandidateAndBuildOnlyLatestRecipe)
+{
+  const auto publicationPrepareCallsBefore = host.candidatePublicationPrepareCalls;
+  VulkanNativeOutputPolicyAuthority policy;
+  ASSERT_TRUE(policy.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                          KODI::VIDEO::OutputColorPrimaries::BT2020)
+                  .Succeeded());
+  auto r2 = host.recipe;
+  r2.outputPolicy = policy.Current();
+  host.recipe = r2;
+  host.allowActiveCandidatePreparation = true;
+  ASSERT_TRUE(controller.SetRecipe(r2));
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  auto* const stale = host.lastBuiltCandidate;
+  ASSERT_NE(stale, nullptr)
+      << "builds=" << host.builtDrawableGenerations.size()
+      << " builderStatus=" << static_cast<int>(host.lastBuilderStatus)
+      << " outputStatus=" << static_cast<int>(host.lastOutputRealization.status)
+      << " waylandStatus=" << static_cast<int>(host.lastOutputRealization.waylandTargetStatus)
+      << " pqGraphStatus=" << static_cast<int>(host.lastOutputRealization.pqGraphStatus)
+      << " pqPresentationStatus="
+      << static_cast<int>(host.lastOutputRealization.pqPresentationGraphStatus)
+      << " activePreparationChecks=" << host.activeCandidatePreparationChecks
+      << " controllerState=" << static_cast<int>(controller.CurrentState())
+      << " activeRuntime=" << controller.ActiveRuntime()
+      << " activeState=" << static_cast<int>(controller.ActiveRuntime()->State())
+      << " desiredPolicyGeneration=" << host.recipe.outputPolicy.generation;
+  const auto staleOwnerIdentity = stale->OwnerInstanceIdentity();
+  auto& staleState = *host.states.back();
+  ASSERT_EQ(host.builtEnvironmentIdentities.size(), 2U);
+  EXPECT_EQ(stale->PresentationEligibility(), VulkanRuntimePresentationEligibility::BLOCKED);
+
+  auto r3 = r2;
+  r3.outputEnvironment = TEST::OutputEnvironment(1, 2, 250.0F);
+  host.recipe = r3;
+  ASSERT_TRUE(controller.SetRecipe(r3));
+  EXPECT_TRUE(controller.IsActive());
+  EXPECT_EQ(controller.ActiveRuntime(), host.attached.front());
+  EXPECT_GT(staleState.draw.imageDestroy, 0);
+  EXPECT_EQ(host.candidatePublicationPrepareCalls, publicationPrepareCallsBefore);
+
+  auto r4 = r2;
+  r4.outputEnvironment = TEST::OutputEnvironment(1, 3, 300.0F);
+  host.recipe = r4;
+  ASSERT_TRUE(controller.SetRecipe(r4));
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_TRUE(controller.IsActive());
+  ASSERT_NE(host.lastBuiltCandidate, nullptr);
+  EXPECT_NE(host.lastBuiltCandidate->OwnerInstanceIdentity(), staleOwnerIdentity);
+  ASSERT_EQ(host.builtEnvironmentIdentities.size(), 3U);
+  EXPECT_EQ(host.builtEnvironmentIdentities[1], r2.outputEnvironment.Identity());
+  EXPECT_EQ(host.builtEnvironmentIdentities[2], r4.outputEnvironment.Identity());
+  EXPECT_EQ(std::find(host.builtEnvironmentIdentities.begin(),
+                      host.builtEnvironmentIdentities.end(), r3.outputEnvironment.Identity()),
+            host.builtEnvironmentIdentities.end());
+  EXPECT_EQ(host.candidatePublicationPrepareCalls, publicationPrepareCallsBefore);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::ACTIVE);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       PqTargetPreparationFailureLeavesActiveRuntimeUsableAndDoesNotRetryContinuously)
+{
+  VulkanNativeOutputPolicyAuthority policy;
+  ASSERT_TRUE(policy.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                          KODI::VIDEO::OutputColorPrimaries::BT2020)
+                  .Succeeded());
+  auto successorRecipe = host.recipe;
+  successorRecipe.outputPolicy = policy.Current();
+  host.recipe = successorRecipe;
+  host.allowActiveCandidatePreparation = true;
+  host.failPqTargetPreparation = true;
+  g_failOutputImageCreateCalls = 0;
+  const auto publicationPrepareCallsBefore = host.candidatePublicationPrepareCalls;
+  ASSERT_TRUE(controller.SetRecipe(successorRecipe));
+
+  const auto buildCount = host.builtDrawableGenerations.size();
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(g_failOutputImageCreateCalls, 1U);
+  EXPECT_EQ(host.builtDrawableGenerations.size(), buildCount + 1U);
+  EXPECT_TRUE(controller.IsActive());
+  EXPECT_EQ(controller.ActiveRuntime(), host.attached.front());
+  EXPECT_EQ(controller.ActiveRuntime()->State(), VulkanRuntimeState::ACTIVE);
+  EXPECT_TRUE(controller.BeginRender());
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(g_failOutputImageCreateCalls, 1U);
+  EXPECT_EQ(host.builtDrawableGenerations.size(), buildCount + 1U);
+  EXPECT_EQ(host.candidatePublicationPrepareCalls, publicationPrepareCallsBefore);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       IncompatibleExecutionDomainUsesExistingQuiesceFirstReplacementPath)
+{
+  VulkanNativeOutputPolicyAuthority policy;
+  ASSERT_TRUE(policy.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                          KODI::VIDEO::OutputColorPrimaries::BT2020)
+                  .Succeeded());
+  auto successorRecipe = host.recipe;
+  successorRecipe.outputPolicy = policy.Current();
+  successorRecipe.foundation.expectedIdentity =
+      KODI::RENDERING::GraphicsPhysicalDeviceIdentity{999};
+  host.recipe = successorRecipe;
+  host.allowActiveCandidatePreparation = true;
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_TRUE(controller.SetRecipe(successorRecipe));
+
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::QUIESCING);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::QUIESCENT);
+  EXPECT_EQ(host.builtDrawableGenerations, (std::vector<uint64_t>{1}));
+  EXPECT_EQ(controller.ActiveRuntime(), nullptr);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       DrawableChangeIsFreshnessFailureAndUsesQuiesceFirstPath)
+{
+  VulkanNativeOutputPolicyAuthority policy;
+  ASSERT_TRUE(policy.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                          KODI::VIDEO::OutputColorPrimaries::BT2020)
+                  .Succeeded());
+  auto successorRecipe = host.recipe;
+  successorRecipe.outputPolicy = policy.Current();
+  host.recipe = successorRecipe;
+  host.allowActiveCandidatePreparation = true;
+  auto* const predecessor = controller.ActiveRuntime();
+  host.drawableGeneration = 2;
+  ASSERT_TRUE(controller.SetRecipe(successorRecipe));
+
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::QUIESCING);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::QUIESCENT);
+  EXPECT_EQ(host.builtDrawableGenerations, (std::vector<uint64_t>{1}));
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       PresentationEligibleSdrCandidateStagesOnlyBeforePredecessorQuiescence)
+{
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  auto successorRecipe = host.recipe;
+  successorRecipe.outputEnvironment = TEST::OutputEnvironment(1, 2, 250.0F);
+  host.recipe = successorRecipe;
+  host.allowActiveCandidatePreparation = true;
+  host.candidatePublicationReadiness = CandidatePublicationReadiness::WAITING;
+  ASSERT_TRUE(controller.SetRecipe(successorRecipe));
+  EXPECT_TRUE(controller.IsActive());
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+
+  auto* const successor = host.lastBuiltCandidate;
+  ASSERT_NE(successor, nullptr);
+  EXPECT_TRUE(successor->IsPreparedWithoutPresentation());
+  EXPECT_EQ(successor->PresentationEligibility(), VulkanRuntimePresentationEligibility::ELIGIBLE);
+  EXPECT_FALSE(successor->PresentationCommitEntered());
+  EXPECT_FALSE(successor->WaylandTarget()->Target().IsReady());
+  ASSERT_EQ(host.states.size(), 2U);
+  EXPECT_EQ(host.states.back()->swapchainCreates, 0U);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::QUIESCENT);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::QUIESCING);
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::PREPARING);
+  EXPECT_EQ(host.publicationCandidate, successor);
+  EXPECT_EQ(host.builtDrawableGenerations, (std::vector<uint64_t>{1, 1}));
+}
 
 class FractionalScaleNativeGraphRuntimeHost final : public NativeGraphRuntimeHost
 {
@@ -583,6 +1783,208 @@ TEST_F(VulkanRuntimeGenerationControllerTest, InitialPublicationUsesRealBundleAn
   EXPECT_EQ(host.candidatePublicationEvents,
             (std::vector<std::string>{"prepare", "published"}));
   EXPECT_TRUE(host.publishedCandidateWasActive);
+  ASSERT_TRUE(controller.ActiveRuntime()->OutputEnvironment());
+  EXPECT_EQ(controller.ActiveRuntime()->OutputEnvironment()->Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{1, 1}));
+  EXPECT_FLOAT_EQ(*controller.ActiveRuntime()->OutputEnvironment()->guiReferenceWhiteNits,
+                  203.0F);
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest,
+       EnvironmentChangeReplacesCandidateWithoutChangingDrawable)
+{
+  PublishInitial();
+  const auto originalEnvironment = *controller.ActiveRuntime()->OutputEnvironment();
+  const auto originalRuntimeGeneration = controller.RuntimeInstanceGeneration();
+
+  auto successorRecipe = TEST::GuiOnlyRecipe();
+  successorRecipe.outputEnvironment = TEST::OutputEnvironment(1, 2, 250.0F);
+  host.current->outputEnvironmentIdentity = successorRecipe.outputEnvironment.Identity();
+
+  ASSERT_TRUE(controller.SetRecipe(successorRecipe));
+  bool replaced = false;
+  for (unsigned int i = 0; i < 8 && !replaced; ++i)
+  {
+    const auto progress = controller.Progress();
+    ASSERT_NE(progress, VulkanRuntimeGenerationProgress::UNAVAILABLE);
+    replaced = progress == VulkanRuntimeGenerationProgress::CURRENT;
+  }
+  ASSERT_TRUE(replaced);
+
+  ASSERT_TRUE(controller.IsActive());
+  const auto* successor = controller.ActiveRuntime();
+  ASSERT_NE(successor, nullptr);
+  ASSERT_TRUE(successor->OutputEnvironment());
+  EXPECT_EQ(successor->OutputEnvironment()->Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{1, 2}));
+  EXPECT_FLOAT_EQ(*successor->OutputEnvironment()->guiReferenceWhiteNits, 250.0F);
+  EXPECT_EQ(successor->RealizationKey()->drawable.value, 1U);
+  EXPECT_EQ(controller.AdmittedGeneration(), 1U);
+  EXPECT_EQ(controller.RuntimeInstanceGeneration(), originalRuntimeGeneration + 1);
+  EXPECT_EQ(originalEnvironment.Identity(), (KODI::VIDEO::OutputEnvironmentIdentity{1, 1}));
+  EXPECT_FLOAT_EQ(*originalEnvironment.guiReferenceWhiteNits, 203.0F);
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest,
+       PublishedEnvironmentChangeReplacesNoVideoRecipeOnSameDrawable)
+{
+  KODI::VIDEO::VideoColorPolicySnapshotOwner environmentAuthority;
+  auto candidate = EnvironmentCandidate(203.0F);
+  auto published = environmentAuthority.Publish(candidate);
+
+  // Advance the real snapshot authority's independent identities to the specified
+  // D4/E10 starting point without involving video or changing drawable facts.
+  for (float white : {250.0F, 100.0F, 250.0F, 100.0F, 250.0F, 100.0F, 250.0F, 100.0F,
+                      203.0F})
+  {
+    candidate = EnvironmentCandidate(white);
+    published = environmentAuthority.Publish(candidate);
+  }
+  for (bool hdrEnabled : {true, false, true})
+  {
+    candidate = EnvironmentCandidate(203.0F);
+    candidate.display.hdrEnabled = hdrEnabled;
+    published = environmentAuthority.Publish(candidate);
+  }
+  ASSERT_EQ(published.outputEnvironment.Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{4, 10}));
+  ASSERT_FLOAT_EQ(*published.outputEnvironment.guiReferenceWhiteNits, 203.0F);
+
+  VulkanNativeOutputPolicyAuthority policyAuthority;
+  ASSERT_TRUE(policyAuthority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                                    KODI::VIDEO::OutputColorPrimaries::BT2020)
+                  .Succeeded());
+  ASSERT_TRUE(policyAuthority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::SDR,
+                                                    KODI::VIDEO::OutputColorPrimaries::BT2020)
+                  .Succeeded());
+  ASSERT_TRUE(policyAuthority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                                    KODI::VIDEO::OutputColorPrimaries::BT709)
+                  .Succeeded());
+  ASSERT_TRUE(policyAuthority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::SDR,
+                                                    KODI::VIDEO::OutputColorPrimaries::BT709)
+                  .Succeeded());
+  const auto policyP5 = policyAuthority.Current();
+  ASSERT_EQ(policyP5.generation, 5U);
+
+  auto recipe = TEST::GuiOnlyRecipe();
+  recipe.outputPolicy = policyP5;
+  recipe.outputEnvironment = published.outputEnvironment;
+  ASSERT_FALSE(recipe.videoRequest.has_value());
+  ASSERT_FALSE(recipe.outputTransitionCorrelation.has_value());
+  host.current->outputEnvironmentIdentity = recipe.outputEnvironment.Identity();
+  ASSERT_TRUE(controller.SetRecipe(recipe));
+  PublishInitial();
+
+  auto* const c1 = controller.ActiveRuntime();
+  ASSERT_NE(c1, nullptr);
+  const auto c1PhysicalKey = c1->RealizationKey();
+  const auto c1RuntimeGeneration = controller.RuntimeInstanceGeneration();
+  ASSERT_TRUE(c1PhysicalKey);
+  const auto c1Environment = *c1->OutputEnvironment();
+  EXPECT_EQ(c1Environment.Identity(), (KODI::VIDEO::OutputEnvironmentIdentity{4, 10}));
+  EXPECT_FLOAT_EQ(*c1Environment.guiReferenceWhiteNits, 203.0F);
+  EXPECT_EQ(c1Environment.guiReferenceWhiteStatus,
+            KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE);
+  EXPECT_EQ(c1Environment.guiReferenceWhiteProvenance,
+            KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY);
+  EXPECT_EQ(recipe.outputPolicy, policyP5);
+  auto mutatedC1Environment = c1Environment;
+  mutatedC1Environment.guiReferenceWhiteNits = 250.0F;
+  EXPECT_FALSE(c1->SetOutputEnvironment(mutatedC1Environment));
+  ASSERT_TRUE(c1->OutputEnvironment());
+  EXPECT_FLOAT_EQ(*c1->OutputEnvironment()->guiReferenceWhiteNits, 203.0F);
+
+  candidate = *environmentAuthority.GetPublished();
+  candidate.outputEnvironment.guiReferenceWhiteNits = 250.0F;
+  published = environmentAuthority.Publish(candidate);
+  ASSERT_EQ(published.outputEnvironment.Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{4, 11}));
+  ASSERT_FLOAT_EQ(*published.outputEnvironment.guiReferenceWhiteNits, 250.0F);
+
+  // This is the exact immutable value copied by the owner-thread runtime refresh into
+  // the persisted desired recipe; no picture, video request, correlation, or drawable
+  // mutation participates in environment propagation.
+  auto desiredRecipe = recipe;
+  desiredRecipe.outputEnvironment = published.outputEnvironment;
+  host.current->outputEnvironmentIdentity = desiredRecipe.outputEnvironment.Identity();
+  ASSERT_TRUE(controller.SetRecipe(desiredRecipe));
+
+  bool current = false;
+  for (unsigned int i = 0; i < 8 && !current; ++i)
+  {
+    const auto progress = controller.Progress();
+    ASSERT_NE(progress, VulkanRuntimeGenerationProgress::UNAVAILABLE);
+    current = progress == VulkanRuntimeGenerationProgress::CURRENT;
+  }
+  ASSERT_TRUE(current);
+
+  const auto* const c2 = controller.ActiveRuntime();
+  ASSERT_NE(c2, nullptr);
+  EXPECT_EQ(controller.RuntimeInstanceGeneration(), c1RuntimeGeneration + 1U);
+  ASSERT_TRUE(c2->OutputEnvironment());
+  EXPECT_EQ(*c2->RealizationKey(), *c1PhysicalKey);
+  EXPECT_EQ(c2->OutputEnvironment()->Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{4, 11}));
+  EXPECT_FLOAT_EQ(*c2->OutputEnvironment()->guiReferenceWhiteNits, 250.0F);
+  EXPECT_EQ(c2->OutputEnvironment()->guiReferenceWhiteStatus,
+            KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE);
+  EXPECT_EQ(c2->OutputEnvironment()->guiReferenceWhiteProvenance,
+            KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY);
+  ASSERT_GE(host.builtRecipes.size(), 2U);
+  EXPECT_EQ(host.builtRecipes.back().outputPolicy, policyP5);
+  EXPECT_EQ(host.builtRecipes.back().outputEnvironment.Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{4, 11}));
+  EXPECT_FLOAT_EQ(*host.builtRecipes.back().outputEnvironment.guiReferenceWhiteNits, 250.0F);
+  EXPECT_FALSE(host.builtRecipes.back().videoRequest.has_value());
+  EXPECT_FALSE(host.builtRecipes.back().outputTransitionCorrelation.has_value());
+
+  // The captured predecessor facts remain E10/203, and the working coordinate remains
+  // fixed regardless of GUI reference white.
+  EXPECT_EQ(c1Environment.Identity(), (KODI::VIDEO::OutputEnvironmentIdentity{4, 10}));
+  EXPECT_FLOAT_EQ(*c1Environment.guiReferenceWhiteNits, 203.0F);
+  EXPECT_FLOAT_EQ(KODI::VIDEO::HdrLinearWorkingScale::ToNits(1.0F), 203.0F);
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest,
+       EnvironmentChangingDuringPreparedActivationRejectsStaleCandidate)
+{
+  PublishInitial();
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  const auto initialRuntimeGeneration = controller.RuntimeInstanceGeneration();
+  host.candidatePublicationEvents.clear();
+  host.publishedCandidateWasActive = false;
+  auto successorRecipe = TEST::GuiOnlyRecipe();
+  successorRecipe.outputEnvironment = TEST::OutputEnvironment(1, 2, 250.0F);
+  host.current->outputEnvironmentIdentity = successorRecipe.outputEnvironment.Identity();
+  host.candidatePublicationReadiness = CandidatePublicationReadiness::WAITING;
+  ASSERT_TRUE(controller.SetRecipe(successorRecipe));
+  for (unsigned int i = 0; i < 8 && host.candidatePublicationEvents.empty(); ++i)
+    ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::PREPARING);
+  ASSERT_EQ(host.candidatePublicationEvents, (std::vector<std::string>{"prepare"}));
+
+  host.environmentChangeDuringHostActivation = KODI::VIDEO::OutputEnvironmentIdentity{1, 3};
+  host.candidatePublicationReadiness = CandidatePublicationReadiness::READY;
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_FALSE(host.publishedCandidateWasActive);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
+  EXPECT_EQ(controller.ActiveRuntime(), nullptr); // Admission is closed while replacement realizes.
+  EXPECT_EQ(controller.RuntimeInstanceGeneration(), initialRuntimeGeneration);
+  EXPECT_EQ(host.attached, (std::vector<VulkanRuntimeBundle*>{predecessor}));
+  EXPECT_TRUE(host.retired.empty());
+
+  successorRecipe.outputEnvironment = TEST::OutputEnvironment(1, 3, 300.0F);
+  ASSERT_TRUE(controller.SetRecipe(successorRecipe));
+  host.current->outputEnvironmentIdentity = successorRecipe.outputEnvironment.Identity();
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  ASSERT_TRUE(controller.IsActive());
+  ASSERT_TRUE(controller.ActiveRuntime()->OutputEnvironment());
+  EXPECT_EQ(controller.ActiveRuntime()->OutputEnvironment()->Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{1, 3}));
+  EXPECT_FLOAT_EQ(*controller.ActiveRuntime()->OutputEnvironment()->guiReferenceWhiteNits,
+                  300.0F);
 }
 
 TEST_F(VulkanRuntimeGenerationControllerTest,
@@ -603,6 +2005,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
   // The next ordinary snapshot observation is sufficient to request replacement;
   // startup does not need a synchronous geometry-settlement roundtrip.
   auto fractional = Snapshot(2);
+  fractional.outputEnvironmentIdentity = host.current->outputEnvironmentIdentity;
   fractional.geometry = {{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
                           KODI::WINDOWING::PresentationGeneration{2},
                           KODI::WINDOWING::PresentationDrawableGeneration{2}};
@@ -671,7 +2074,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest, IdleReplacementRetainsPredecessorU
 {
   PublishInitial();
   host.calls.clear();
-  host.current = Snapshot(2);
+  host.SetDrawableSnapshot(2);
 
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING); // Begin quiesce
   ASSERT_EQ(host.attached.size(), 1u);
@@ -696,7 +2099,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest, StaleGenerationClosesBeginRenderAd
   PublishInitial();
   EXPECT_TRUE(controller.BeginRender());
   EXPECT_EQ(host.baseRenderCalls, 1u);
-  host.current = Snapshot(2);
+  host.SetDrawableSnapshot(2);
   EXPECT_FALSE(controller.BeginRender());
   EXPECT_FALSE(controller.CanBeginRender(1));
   EXPECT_FALSE(controller.CanBeginRender(2));
@@ -706,9 +2109,9 @@ TEST_F(VulkanRuntimeGenerationControllerTest, StaleGenerationClosesBeginRenderAd
 TEST_F(VulkanRuntimeGenerationControllerTest, GenerationCoalescesWhileOldBundleDrains)
 {
   PublishInitial();
-  host.current = Snapshot(2);
+  host.SetDrawableSnapshot(2);
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
-  host.current = Snapshot(3);
+  host.SetDrawableSnapshot(3);
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   EXPECT_EQ(controller.LatestRequestedGeneration(), 3u);
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
@@ -718,7 +2121,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest, GenerationCoalescesWhileOldBundleD
 TEST_F(VulkanRuntimeGenerationControllerTest, CandidateThatTurnsStaleIsDiscardedAndRetriedOnNextCall)
 {
   PublishInitial();
-  host.current = Snapshot(2);
+  host.SetDrawableSnapshot(2);
   static_cast<void>(controller.Progress());
   static_cast<void>(controller.Progress());
   host.changeGenerationDuringNextBuild = 3;
@@ -733,7 +2136,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest, CandidateThatTurnsStaleIsDiscarded
 TEST_F(VulkanRuntimeGenerationControllerTest, RepeatedStaleCandidatesAreBoundedToOneBuildPerCall)
 {
   PublishInitial();
-  host.current = Snapshot(2);
+  host.SetDrawableSnapshot(2);
   static_cast<void>(controller.Progress());
   static_cast<void>(controller.Progress());
   host.changeGenerationDuringNextBuild = 3;
@@ -749,7 +2152,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest, RepeatedStaleCandidatesAreBoundedT
 TEST_F(VulkanRuntimeGenerationControllerTest, BuilderFailureAfterRetirementDoesNotResurrectOldRuntime)
 {
   PublishInitial();
-  host.current = Snapshot(2);
+  host.SetDrawableSnapshot(2);
   static_cast<void>(controller.Progress());
   static_cast<void>(controller.Progress());
   host.failBuild = true;
@@ -784,13 +2187,58 @@ TEST_F(VulkanRuntimeGenerationControllerTest, CandidateActivationPreparationFail
 TEST_F(VulkanRuntimeGenerationControllerTest, ShutdownWhileQuiescingDrainsAndNeverBuildsReplacement)
 {
   PublishInitial();
-  host.current = Snapshot(2);
+  host.SetDrawableSnapshot(2);
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   controller.RequestShutdown();
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::SHUTDOWN);
   EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::NO_RUNTIME);
   EXPECT_EQ(host.builds, (std::vector<uint64_t>{1}));
   EXPECT_EQ(controller.ActiveRuntime(), nullptr);
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest, FinalShutdownUsesFastPathWhenNoOwnerWorkIsPending)
+{
+  PublishInitial();
+
+  EXPECT_EQ(controller.ProgressFinalShutdown(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(controller.ActiveRuntime(), nullptr);
+  EXPECT_EQ(host.finalOwnerWaitCalls, 0U);
+  EXPECT_EQ(host.retired.size(), 1U);
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest,
+       FinalShutdownWaitsForRetainedOwnerWorkBeforeRetiringAnyRuntime)
+{
+  PublishInitial();
+  host.holdRetiredResources = true;
+  host.SetDrawableSnapshot(2);
+  bool successorPublished{false};
+  for (unsigned int attempt = 0; attempt < 16; ++attempt)
+  {
+    const auto progress = controller.Progress();
+    if (controller.IsActive() && controller.AdmittedGeneration() == 2)
+    {
+      successorPublished = true;
+      break;
+    }
+    if (progress == VulkanRuntimeGenerationProgress::UNAVAILABLE ||
+        progress == VulkanRuntimeGenerationProgress::SHUTDOWN)
+      break;
+  }
+  ASSERT_TRUE(successorPublished);
+  ASSERT_TRUE(host.retired.empty());
+  ASSERT_EQ(host.retiredCapabilityIds.size(), 0U);
+
+  // The predecessor remains owned while its exact owner-side retirement is pending. Final
+  // shutdown must quiesce the active successor, wait for that completion signal, then retire
+  // predecessor and successor in order without requesting a rendered frame.
+  host.ownerTaskPending = true;
+  EXPECT_EQ(controller.ProgressFinalShutdown(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(host.finalOwnerWaitCalls, 1U);
+  EXPECT_EQ(host.retired.size(), 2U);
+  EXPECT_EQ(host.retiredCapabilityIds, (std::vector<std::string>{"1", "2"}));
+  EXPECT_EQ(controller.ActiveRuntime(), nullptr);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::NO_RUNTIME);
 }
 
 TEST_F(VulkanRuntimeGenerationControllerTest, ShutdownDuringBuildDiscardsUnpublishedCandidate)
@@ -822,7 +2270,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest, TwoCompleteReplacementTransactions
   PublishInitial();
   for (uint64_t generation : {2u, 3u})
   {
-    host.current = Snapshot(generation);
+    host.SetDrawableSnapshot(generation);
     ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
     ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
     ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
@@ -919,7 +2367,672 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
-       TwoCompleteNativeReplacementCyclesDrainGuiAndClearThenLoad)
+       DeferredShutdownSurvivesBusyThenStaleAndRetiresCandidateBeforePredecessor)
+{
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  const auto initialHostCommits = host.hostActivationCommits;
+  const auto initialPublications = host.runtimePublishedCalls;
+  const auto initialOutputCommits = host.outputActivationCommittedCalls;
+
+  auto replacementRecipe = host.recipe;
+  replacementRecipe.outputTransitionCorrelation = KODI::VIDEO::OutputTransitionCorrelation{{81}, 2};
+  host.recipe = replacementRecipe;
+  host.drawableGeneration = 2;
+  host.returnBusyOnce = true;
+  host.returnStaleAfterBusy = true;
+  ASSERT_TRUE(controller.SetRecipe(replacementRecipe));
+
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_TRUE(host.busyReturned);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::COMMITTING);
+  auto* const failedCandidate = host.preparedCandidate;
+  ASSERT_NE(failedCandidate, nullptr);
+
+  controller.RequestShutdown();
+  controller.RequestShutdown();
+  EXPECT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::COMMITTING);
+  EXPECT_EQ(host.hostActivationCommits, initialHostCommits);
+  EXPECT_EQ(host.runtimePublishedCalls, initialPublications);
+  EXPECT_EQ(host.outputActivationCommittedCalls, initialOutputCommits);
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::UNAVAILABLE);
+  EXPECT_TRUE(host.staleReturned);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::IRREVERSIBLE_FAILED);
+  EXPECT_EQ(host.staged, failedCandidate);
+  ASSERT_EQ(host.attached.size(), 1U);
+  EXPECT_EQ(host.attached.front(), predecessor);
+  EXPECT_TRUE(host.retired.empty());
+  EXPECT_EQ(host.hostActivationCommits, initialHostCommits);
+  EXPECT_EQ(host.runtimePublishedCalls, initialPublications);
+  EXPECT_EQ(host.outputActivationCommittedCalls, initialOutputCommits);
+
+  // A repeated shutdown request after failure is idempotent. The next transaction pass must
+  // perform the existing failed-candidate cleanup without needing another request later.
+  controller.RequestShutdown();
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.ActivationPhase(), std::nullopt);
+  EXPECT_EQ(host.staged, nullptr);
+  EXPECT_EQ(host.hostActivationCancels, 1U);
+  EXPECT_EQ(host.candidatePublicationCancelCalls, 1U);
+  EXPECT_EQ(host.outputActivationCancellationCalls, 1U);
+  EXPECT_EQ(host.outputDeferralFinishCalls, 1U);
+  ASSERT_EQ(host.attached.size(), 1U);
+  EXPECT_EQ(host.attached.front(), predecessor);
+  EXPECT_TRUE(host.retired.empty());
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::NO_RUNTIME);
+  EXPECT_EQ(controller.ActiveRuntime(), nullptr);
+  ASSERT_EQ(host.retired.size(), 1U);
+  EXPECT_EQ(host.retired.front(), predecessor);
+  EXPECT_EQ(host.hostActivationCancels, 1U);
+  EXPECT_EQ(host.candidatePublicationCancelCalls, 1U);
+  EXPECT_EQ(host.outputActivationCancellationCalls, 1U);
+  EXPECT_EQ(host.outputDeferralFinishCalls, 1U);
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(host.retired.size(), 1U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       FailedCandidateRetainsPresentationFoundationAndDescriptionUntilTerminal)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  auto replacementRecipe = host.recipe;
+  replacementRecipe.outputTransitionCorrelation = KODI::VIDEO::OutputTransitionCorrelation{{81}, 2};
+  host.recipe = replacementRecipe;
+  host.drawableGeneration = 2;
+  host.returnBusyOnce = true;
+  host.returnStaleAfterBusy = true;
+  host.prepareCandidateImageDescriptionForNextBuild = true;
+  host.descriptionOwnerExecutor->deferTasks = true;
+  ASSERT_TRUE(controller.SetRecipe(replacementRecipe));
+
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_TRUE(host.busyReturned);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::COMMITTING);
+  auto* const failedCandidate = host.preparedCandidate;
+  ASSERT_NE(failedCandidate, nullptr);
+  ASSERT_NE(failedCandidate->WaylandTarget(), nullptr);
+  ASSERT_TRUE(failedCandidate->WaylandTarget()->Target().IsReady());
+  ASSERT_TRUE(failedCandidate->WaylandTarget()->Target().CanDestroy());
+  ASSERT_NE(failedCandidate->CandidateImageDescription(), nullptr);
+  ASSERT_NE(host.lastCandidateImageDescriptionCompletion, nullptr);
+  ASSERT_EQ(host.states.size(), 2U);
+
+  // Make an exact Foundation command-pool obligation outstanding after candidate presentation
+  // preparation. The candidate has not rendered or acquired a swapchain image.
+  auto& candidateState = *host.states.back();
+  const auto swapchainDestroyCount = [&candidateState] {
+    return std::count(candidateState.shutdownEvents.begin(), candidateState.shutdownEvents.end(),
+                      "swapchain");
+  };
+  const auto destroysBeforeFailedCleanup = swapchainDestroyCount();
+  EXPECT_GE(candidateState.swapchainCreates, 1U);
+  candidateState.autoComplete = false;
+  auto& foundation = *failedCandidate->Foundation();
+  auto& commands = foundation.Commands();
+  const auto executionContext = foundation.Device().ExecutionContext();
+  VulkanCommandRecording recording;
+  ASSERT_EQ(commands.Begin(recording, executionContext), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(commands.End(recording, executionContext), VulkanCommandEndStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(commands.Submit(recording, executionContext, foundation.Completion(), token),
+            VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_EQ(commands.Poll(recording, executionContext), VulkanCommandPollStatus::PENDING);
+
+  controller.RequestShutdown();
+  controller.RequestShutdown();
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::UNAVAILABLE);
+  ASSERT_TRUE(host.staleReturned);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::IRREVERSIBLE_FAILED);
+  EXPECT_EQ(host.attached, (std::vector<VulkanRuntimeBundle*>{predecessor}));
+  EXPECT_TRUE(host.retired.empty());
+
+  // Foundation completion is a separate prerequisite. Until it is observed, the candidate owner
+  // is untouched and the failed transaction continues to own the complete candidate bundle.
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(failedCandidate->State(), VulkanRuntimeState::QUIESCING);
+  EXPECT_FALSE(failedCandidate->IsQuiescent());
+  EXPECT_FALSE(host.lastCandidateImageDescriptionCompletion->GetSnapshot().retirementRequested);
+  EXPECT_EQ(swapchainDestroyCount(), destroysBeforeFailedCleanup);
+  EXPECT_TRUE(host.retired.empty());
+
+  candidateState.completedValue = token.timelineValue;
+  ASSERT_EQ(commands.Poll(recording, executionContext), VulkanCommandPollStatus::COMPLETE);
+  for (unsigned int i = 0; i < 64 && !failedCandidate->IsQuiescent(); ++i)
+    EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(failedCandidate->State(), VulkanRuntimeState::QUIESCENT);
+  EXPECT_TRUE(failedCandidate->IsQuiescent());
+  auto completion = host.lastCandidateImageDescriptionCompletion->GetSnapshot();
+  EXPECT_TRUE(completion.retirementRequested);
+  EXPECT_FALSE(completion.complete);
+  EXPECT_EQ(completion.cleanupState, WaylandImageDescriptionPhysicalCleanupState::SUBMISSION_REJECTED);
+  EXPECT_EQ(completion.ownerTaskSubmission,
+            WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE);
+  EXPECT_EQ(host.descriptionOwnerExecutor->pending.size(), 0U);
+  EXPECT_TRUE(host.retired.empty());
+
+  // Retry owner-task admission through the existing idempotent path, then prove neither physical
+  // owner is released early while that Wayland task remains queued.
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  completion = host.lastCandidateImageDescriptionCompletion->GetSnapshot();
+  EXPECT_TRUE(completion.retirementRequested);
+  EXPECT_FALSE(completion.complete);
+  EXPECT_EQ(completion.cleanupState, WaylandImageDescriptionPhysicalCleanupState::QUEUED);
+  ASSERT_EQ(host.descriptionOwnerExecutor->pending.size(), 1U);
+  EXPECT_TRUE(host.retired.empty());
+  EXPECT_TRUE(failedCandidate->WaylandTarget()->Target().CanDestroy());
+  EXPECT_EQ(swapchainDestroyCount(), destroysBeforeFailedCleanup);
+
+  const auto enqueueCount = host.descriptionOwnerExecutor->enqueueCalls;
+  for (unsigned int i = 0; i < 3; ++i)
+  {
+    controller.RequestShutdown();
+    EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+    EXPECT_EQ(controller.ActivationPhase(),
+              VulkanRuntimeGenerationController::ActivationTransactionPhase::IRREVERSIBLE_FAILED);
+    EXPECT_FALSE(host.lastCandidateImageDescriptionOwner.expired());
+    EXPECT_EQ(host.descriptionOwnerExecutor->pending.size(), 1U);
+    EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCount);
+    EXPECT_TRUE(host.retired.empty());
+  }
+
+  host.descriptionOwnerExecutor->DrainOne();
+  completion = host.lastCandidateImageDescriptionCompletion->GetSnapshot();
+  ASSERT_TRUE(completion.complete);
+  EXPECT_EQ(completion.completionCount, 1U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 1U);
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.ActivationPhase(), std::nullopt);
+  EXPECT_TRUE(host.lastCandidateImageDescriptionOwner.expired());
+  EXPECT_EQ(completion.completionCount, 1U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 1U);
+  EXPECT_EQ(swapchainDestroyCount(), destroysBeforeFailedCleanup + 1);
+  EXPECT_EQ(host.attached, (std::vector<VulkanRuntimeBundle*>{predecessor}));
+  EXPECT_TRUE(host.retired.empty());
+  EXPECT_EQ(host.baseRenderCalls, 0U);
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::NO_RUNTIME);
+  EXPECT_EQ(host.retired, (std::vector<VulkanRuntimeBundle*>{predecessor}));
+  EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCount);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       ShutdownDuringIrreversiblePresentationFailureRetiresCandidateAndKeepsPredecessor)
+{
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  const auto initialHostCommits = host.hostActivationCommits;
+  const auto initialPublications = host.runtimePublishedCalls;
+  const auto initialOutputCommits = host.outputActivationCommittedCalls;
+  auto replacementRecipe = host.recipe;
+  replacementRecipe.outputTransitionCorrelation = KODI::VIDEO::OutputTransitionCorrelation{{81}, 2};
+  host.recipe = replacementRecipe;
+  host.drawableGeneration = 2;
+  host.failNextSwapchainCreate = true;
+  host.shutdownDuringNextSwapchainCreate = true;
+  ASSERT_TRUE(controller.SetRecipe(replacementRecipe));
+
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::UNAVAILABLE);
+
+  ASSERT_TRUE(host.shutdownRequestedFromSwapchainCreate);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::IRREVERSIBLE_FAILED);
+  ASSERT_EQ(host.states.size(), 2U);
+  EXPECT_EQ(host.states.back()->swapchainCreates, 1U);
+  EXPECT_EQ(host.states.back()->swapchainCreateResult, VK_ERROR_INITIALIZATION_FAILED);
+  ASSERT_NE(host.staged, nullptr);
+  EXPECT_EQ(host.staged, host.preparedCandidate);
+  ASSERT_EQ(host.attached.size(), 1U);
+  EXPECT_EQ(host.attached.front(), predecessor);
+  EXPECT_TRUE(host.retired.empty());
+  EXPECT_EQ(host.hostActivationCommits, initialHostCommits);
+  EXPECT_EQ(host.runtimePublishedCalls, initialPublications);
+  EXPECT_EQ(host.outputActivationCommittedCalls, initialOutputCommits);
+
+  // The failed candidate remains transaction-owned through one retirement progression. The
+  // still-attached predecessor is retired only by the subsequent shutdown progression.
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.ActivationPhase(), std::nullopt);
+  EXPECT_EQ(host.staged, nullptr);
+  EXPECT_EQ(host.hostActivationCancels, 1U);
+  EXPECT_EQ(host.candidatePublicationCancelCalls, 1U);
+  EXPECT_EQ(host.outputActivationCancellationCalls, 1U);
+  EXPECT_EQ(host.outputDeferralFinishCalls, 1U);
+  ASSERT_EQ(host.attached.size(), 1U);
+  EXPECT_EQ(host.attached.front(), predecessor);
+  EXPECT_TRUE(host.retired.empty());
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::NO_RUNTIME);
+  ASSERT_EQ(host.retired.size(), 1U);
+  EXPECT_EQ(host.retired.front(), predecessor);
+  EXPECT_EQ(host.hostActivationCancels, 1U);
+  EXPECT_EQ(host.candidatePublicationCancelCalls, 1U);
+  EXPECT_EQ(host.outputActivationCancellationCalls, 1U);
+  EXPECT_EQ(host.outputDeferralFinishCalls, 1U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       ShutdownDuringIrreversibleFailureRetainsPreparedDescriptionUntilOwnerTaskCompletes)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  auto replacementRecipe = host.recipe;
+  replacementRecipe.outputTransitionCorrelation = KODI::VIDEO::OutputTransitionCorrelation{{81}, 2};
+  host.recipe = replacementRecipe;
+  host.drawableGeneration = 2;
+  host.failNextSwapchainCreate = true;
+  host.shutdownDuringNextSwapchainCreate = true;
+  host.prepareCandidateImageDescriptionForNextBuild = true;
+  host.descriptionOwnerExecutor->deferTasks = true;
+  ASSERT_TRUE(controller.SetRecipe(replacementRecipe));
+
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::UNAVAILABLE);
+  ASSERT_TRUE(host.shutdownRequestedFromSwapchainCreate);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::IRREVERSIBLE_FAILED);
+
+  auto* const failedCandidate = host.lastBuiltCandidate;
+  ASSERT_NE(failedCandidate, nullptr);
+  ASSERT_EQ(failedCandidate, host.preparedCandidate);
+  ASSERT_NE(failedCandidate->CandidateImageDescription(), nullptr);
+  ASSERT_NE(host.lastCandidateImageDescriptionCompletion, nullptr);
+  ASSERT_FALSE(host.lastCandidateImageDescriptionOwner.expired());
+  auto description = failedCandidate->CandidateImageDescription()->GetSnapshot();
+  EXPECT_EQ(description.state, WaylandCandidateImageDescriptionState::READY);
+  EXPECT_EQ(description.identity.runtimeCandidate, failedCandidate->OwnerInstanceIdentity());
+  EXPECT_EQ(description.identity.runtimeGeneration, failedCandidate->Generation());
+  ASSERT_TRUE(failedCandidate->OutputPolicy());
+  EXPECT_EQ(description.identity.outputPolicy,
+            (KODI::VIDEO::OutputPolicyGenerationIdentity{
+                failedCandidate->OutputPolicy()->authorityIdentity,
+                failedCandidate->OutputPolicy()->generation}));
+  ASSERT_TRUE(failedCandidate->RealizationKey());
+  EXPECT_EQ(description.identity.surface, failedCandidate->RealizationKey()->surface);
+  EXPECT_EQ(description.identity.drawable, failedCandidate->RealizationKey()->drawable);
+
+  // Preparation produced a real owner resource, but this failed candidate never attached its
+  // image description to the surface or committed the surface.
+  ASSERT_FALSE(host.descriptionBackend.facts.empty());
+  EXPECT_EQ(host.descriptionBackend.facts.back()->setImageDescriptionCalls, 0U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->surfaceCommitCalls, 0U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 0U);
+  auto completion = host.lastCandidateImageDescriptionCompletion->GetSnapshot();
+  EXPECT_FALSE(completion.retirementRequested);
+  EXPECT_FALSE(completion.complete);
+
+  const auto initialHostCancels = host.hostActivationCancels;
+  const auto initialPublicationCancels = host.candidatePublicationCancelCalls;
+  const auto initialOutputCancels = host.outputActivationCancellationCalls;
+  const auto initialDeferralFinishes = host.outputDeferralFinishCalls;
+  const auto enqueueCallsBeforeRetirement = host.descriptionOwnerExecutor->enqueueCalls;
+  controller.RequestShutdown();
+  controller.RequestShutdown();
+
+  // The first owner-task admission is rejected. The exact candidate remains in the failed
+  // transaction, and another controller progression retries through the owner's idempotent API.
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::IRREVERSIBLE_FAILED);
+  EXPECT_EQ(failedCandidate->State(), VulkanRuntimeState::QUIESCENT);
+  EXPECT_TRUE(host.retired.empty());
+  EXPECT_FALSE(host.lastCandidateImageDescriptionOwner.expired());
+  completion = host.lastCandidateImageDescriptionCompletion->GetSnapshot();
+  EXPECT_TRUE(completion.retirementRequested);
+  EXPECT_FALSE(completion.complete);
+  EXPECT_EQ(completion.cleanupState, WaylandImageDescriptionPhysicalCleanupState::SUBMISSION_REJECTED);
+  EXPECT_TRUE(host.descriptionOwnerExecutor->pending.empty());
+  EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCallsBeforeRetirement + 1U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 0U);
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  completion = host.lastCandidateImageDescriptionCompletion->GetSnapshot();
+  EXPECT_TRUE(completion.retirementRequested);
+  EXPECT_FALSE(completion.complete);
+  EXPECT_EQ(completion.cleanupState, WaylandImageDescriptionPhysicalCleanupState::QUEUED);
+  ASSERT_EQ(host.descriptionOwnerExecutor->pending.size(), 1U);
+  EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCallsBeforeRetirement + 2U);
+
+  const auto enqueueCount = host.descriptionOwnerExecutor->enqueueCalls;
+  for (unsigned int i = 0; i < 4; ++i)
+  {
+    controller.RequestShutdown();
+    EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+    EXPECT_EQ(controller.ActivationPhase(),
+              VulkanRuntimeGenerationController::ActivationTransactionPhase::IRREVERSIBLE_FAILED);
+    EXPECT_TRUE(host.retired.empty());
+    EXPECT_FALSE(host.lastCandidateImageDescriptionOwner.expired());
+    EXPECT_EQ(host.descriptionOwnerExecutor->pending.size(), 1U);
+    EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCount);
+    EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 0U);
+  }
+
+  host.descriptionOwnerExecutor->DrainOne();
+  completion = host.lastCandidateImageDescriptionCompletion->GetSnapshot();
+  ASSERT_TRUE(completion.complete);
+  EXPECT_EQ(completion.completionCount, 1U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 1U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->setImageDescriptionCalls, 0U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->surfaceCommitCalls, 0U);
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.ActivationPhase(), std::nullopt);
+  EXPECT_TRUE(host.lastCandidateImageDescriptionOwner.expired());
+  EXPECT_TRUE(host.descriptionOwnerExecutor->pending.empty());
+  EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCount);
+  EXPECT_EQ(completion.completionCount, 1U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 1U);
+  EXPECT_EQ(host.hostActivationCancels, initialHostCancels + 1);
+  EXPECT_EQ(host.candidatePublicationCancelCalls, initialPublicationCancels + 1);
+  EXPECT_EQ(host.outputActivationCancellationCalls, initialOutputCancels + 1);
+  EXPECT_EQ(host.outputDeferralFinishCalls, initialDeferralFinishes + 1);
+  ASSERT_EQ(host.attached.size(), 1U);
+  EXPECT_EQ(host.attached.front(), predecessor);
+  EXPECT_TRUE(host.retired.empty());
+  EXPECT_EQ(host.baseRenderCalls, 0U);
+
+  // Shutdown continues with the predecessor only after the failed candidate transaction has
+  // cleared. No BeginRender/ordinary frame is needed to reach this point.
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::NO_RUNTIME);
+  EXPECT_EQ(controller.ActiveRuntime(), nullptr);
+  ASSERT_EQ(host.retired.size(), 1U);
+  EXPECT_EQ(host.retired.front(), predecessor);
+  EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCount);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 1U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       ClosedOwnerAdmissionRemainsDistinctAndRetainsFailedCandidate)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+
+  auto replacementRecipe = host.recipe;
+  replacementRecipe.outputTransitionCorrelation = KODI::VIDEO::OutputTransitionCorrelation{{81}, 2};
+  host.recipe = replacementRecipe;
+  host.drawableGeneration = 2;
+  host.failNextSwapchainCreate = true;
+  host.shutdownDuringNextSwapchainCreate = true;
+  host.prepareCandidateImageDescriptionForNextBuild = true;
+  host.descriptionOwnerExecutor->deferTasks = true;
+  ASSERT_TRUE(controller.SetRecipe(replacementRecipe));
+
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::UNAVAILABLE);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::IRREVERSIBLE_FAILED);
+  auto* const failedCandidate = host.lastBuiltCandidate;
+  ASSERT_NE(failedCandidate, nullptr);
+  ASSERT_NE(failedCandidate->CandidateImageDescription(), nullptr);
+  ASSERT_NE(host.lastCandidateImageDescriptionCompletion, nullptr);
+  ASSERT_FALSE(host.lastCandidateImageDescriptionOwner.expired());
+  ASSERT_FALSE(failedCandidate->IsFailedCandidateTerminal());
+
+  const auto enqueueCallsBeforeRetirement = host.descriptionOwnerExecutor->enqueueCalls;
+  host.descriptionOwnerExecutor->nextEnqueueResult = WaylandImageDescriptionOwnerTaskEnqueueResult::
+      ADMISSION_CLOSED;
+  controller.RequestShutdown();
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED);
+  EXPECT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::IRREVERSIBLE_FAILED);
+  EXPECT_EQ(failedCandidate->ProgressCandidateImageDescriptionRetirement(),
+            VulkanRuntimeCandidateImageDescriptionRetirementStatus::OWNER_ADMISSION_CLOSED);
+  EXPECT_EQ(failedCandidate->ProgressFailedCandidateRetirement(),
+            VulkanRuntimeCandidateImageDescriptionRetirementStatus::OWNER_ADMISSION_CLOSED);
+  EXPECT_FALSE(failedCandidate->IsCandidateImageDescriptionRetirementTerminal());
+  EXPECT_FALSE(failedCandidate->IsFailedCandidateTerminal());
+  EXPECT_FALSE(host.lastCandidateImageDescriptionOwner.expired());
+  EXPECT_TRUE(host.retired.empty());
+
+  const auto completion = host.lastCandidateImageDescriptionCompletion->GetSnapshot();
+  EXPECT_TRUE(completion.retirementRequested);
+  EXPECT_FALSE(completion.complete);
+  EXPECT_EQ(completion.completionCount, 0U);
+  EXPECT_EQ(completion.cleanupState, WaylandImageDescriptionPhysicalCleanupState::SUBMISSION_REJECTED);
+  EXPECT_EQ(completion.ownerTaskSubmission,
+            WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED);
+  EXPECT_TRUE(host.descriptionOwnerExecutor->pending.empty());
+  EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCallsBeforeRetirement + 1U);
+  EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 0U);
+
+  for (unsigned int i = 0; i < 3; ++i)
+  {
+    EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED);
+    EXPECT_EQ(controller.ActivationPhase(),
+              VulkanRuntimeGenerationController::ActivationTransactionPhase::IRREVERSIBLE_FAILED);
+    EXPECT_FALSE(host.lastCandidateImageDescriptionOwner.expired());
+    EXPECT_TRUE(host.retired.empty());
+    EXPECT_TRUE(host.descriptionOwnerExecutor->pending.empty());
+    EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCallsBeforeRetirement + 1U);
+    EXPECT_FALSE(host.lastCandidateImageDescriptionCompletion->GetSnapshot().complete);
+    EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 0U);
+  }
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       DeferredShutdownAfterBusySuccessPublishesCoherentlyThenRetiresBothRuntimes)
+{
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  const auto initialHostCommits = host.hostActivationCommits;
+  const auto initialPublications = host.runtimePublishedCalls;
+  const auto initialOutputCommits = host.outputActivationCommittedCalls;
+
+  auto replacementRecipe = host.recipe;
+  replacementRecipe.outputTransitionCorrelation = KODI::VIDEO::OutputTransitionCorrelation{{81}, 2};
+  host.recipe = replacementRecipe;
+  host.drawableGeneration = 2;
+  host.returnBusyOnce = true;
+  ASSERT_TRUE(controller.SetRecipe(replacementRecipe));
+
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
+  ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_TRUE(host.busyReturned);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::COMMITTING);
+  auto* const candidate = host.preparedCandidate;
+  ASSERT_NE(candidate, nullptr);
+  controller.RequestShutdown();
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(controller.ActivationPhase(), std::nullopt);
+  EXPECT_EQ(controller.ActiveRuntime(), candidate);
+  EXPECT_EQ(host.hostActivationCommits, initialHostCommits + 1U);
+  EXPECT_EQ(host.runtimePublishedCalls, initialPublications + 1U);
+  EXPECT_EQ(host.outputActivationCommittedCalls, initialOutputCommits + 1U);
+  ASSERT_EQ(host.retired.size(), 1U);
+  EXPECT_EQ(host.retired.front(), predecessor);
+
+  VulkanRuntimeGenerationProgress progress = VulkanRuntimeGenerationProgress::WAITING;
+  for (unsigned int i = 0; i < 16 && progress == VulkanRuntimeGenerationProgress::WAITING; ++i)
+    progress = controller.Progress();
+  EXPECT_EQ(progress, VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::NO_RUNTIME);
+  EXPECT_EQ(controller.ActiveRuntime(), nullptr);
+  ASSERT_EQ(host.retired.size(), 2U);
+  EXPECT_EQ(host.retired[0], predecessor);
+  EXPECT_EQ(host.retired[1], candidate);
+  EXPECT_EQ(host.hostActivationCommits, initialHostCommits + 1U);
+  EXPECT_EQ(host.runtimePublishedCalls, initialPublications + 1U);
+  EXPECT_EQ(host.outputActivationCommittedCalls, initialOutputCommits + 1U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       CommittedBusyTransactionFinishesThenConvergesToLatestDesiredRecipe)
+{
+  host.retiredOutputResourcesTerminal = true;
+  const auto* original = controller.ActiveRuntime();
+  ASSERT_NE(original, nullptr);
+  const auto initialHostCommits = host.hostActivationCommits;
+  const auto initialPublications = host.runtimePublishedCalls;
+  const auto initialOutputCommits = host.outputActivationCommittedCalls;
+
+  auto e2 = host.recipe;
+  e2.outputEnvironment = TEST::OutputEnvironment(1, 2, 250.0F);
+  e2.outputTransitionCorrelation = KODI::VIDEO::OutputTransitionCorrelation{{81}, 2};
+  host.recipe = e2;
+  host.returnBusyOnce = true;
+  ASSERT_TRUE(controller.SetRecipe(e2));
+
+  for (unsigned int i = 0; i < 16 && !host.busyReturned; ++i)
+    EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_TRUE(host.busyReturned);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::COMMITTING);
+  auto* const committedCandidate = host.preparedCandidate;
+  ASSERT_NE(committedCandidate, nullptr);
+  ASSERT_TRUE(committedCandidate->OutputEnvironment());
+  EXPECT_EQ(committedCandidate->OutputEnvironment()->Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{1, 2}));
+  EXPECT_EQ(committedCandidate->OutputTransitionProvenance(), e2.outputTransitionCorrelation);
+
+  for (const auto [generation, white] :
+       {std::pair{3u, 300.0F}, std::pair{4u, 400.0F}, std::pair{5u, 500.0F}})
+  {
+    auto latest = host.recipe;
+    latest.outputEnvironment = TEST::OutputEnvironment(1, generation, white);
+    // The committed transaction remains tied to E2's exact correlation while
+    // only its desired environment advances.
+    latest.outputTransitionCorrelation = e2.outputTransitionCorrelation;
+    host.recipe = latest;
+    ASSERT_TRUE(controller.SetRecipe(latest));
+    EXPECT_EQ(controller.ActivationPhase(),
+              VulkanRuntimeGenerationController::ActivationTransactionPhase::COMMITTING);
+    EXPECT_EQ(host.preparedCandidate, committedCandidate);
+    EXPECT_EQ(committedCandidate->OutputEnvironment()->Identity(),
+              (KODI::VIDEO::OutputEnvironmentIdentity{1, 2}));
+    EXPECT_EQ(committedCandidate->OutputTransitionProvenance(), e2.outputTransitionCorrelation);
+  }
+
+  // BUSY retries the original E2 output reservation. E2 is published coherently, but it is
+  // deliberately not reported CURRENT against desired E5.
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.ActivationPhase(), std::nullopt);
+  EXPECT_FALSE(controller.IsActive());
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::QUIESCING);
+  ASSERT_EQ(host.attached.back(), committedCandidate);
+  EXPECT_EQ(committedCandidate->OutputEnvironment()->Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{1, 2}));
+  EXPECT_EQ(committedCandidate->OutputTransitionProvenance(), e2.outputTransitionCorrelation);
+  EXPECT_EQ(host.outputActivationCalls, 2u);
+  EXPECT_EQ(host.outputActivationCorrelations,
+            (std::vector<std::optional<KODI::VIDEO::OutputTransitionCorrelation>>{
+                e2.outputTransitionCorrelation, e2.outputTransitionCorrelation}));
+  EXPECT_EQ(host.hostActivationCommits, initialHostCommits + 1);
+  EXPECT_EQ(host.runtimePublishedCalls, initialPublications + 1);
+  EXPECT_EQ(host.outputActivationCommittedCalls, initialOutputCommits + 1);
+  EXPECT_EQ(host.builtDrawableGenerations, (std::vector<uint64_t>{1, 1}));
+
+  // The next normal controller progression advances the already requested replacement through
+  // quiescence. No intermediate E3/E4 candidates are built, and the drawable identity remains
+  // unchanged.
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
+  bool convergedToE5 = false;
+  for (unsigned int i = 0; i < 48 && !convergedToE5; ++i)
+  {
+    const auto progress = controller.Progress();
+    ASSERT_NE(progress, VulkanRuntimeGenerationProgress::UNAVAILABLE);
+    ASSERT_NE(progress, VulkanRuntimeGenerationProgress::SHUTDOWN);
+    const auto* active = controller.ActiveRuntime();
+    convergedToE5 = active && active->OutputEnvironment() &&
+                     active->OutputEnvironment()->Identity() ==
+                         (KODI::VIDEO::OutputEnvironmentIdentity{1, 5}) &&
+                     active->OutputTransitionProvenance() == host.recipe.outputTransitionCorrelation;
+  }
+  ASSERT_TRUE(convergedToE5);
+  EXPECT_EQ(host.builtDrawableGenerations, (std::vector<uint64_t>{1, 1, 1}));
+  EXPECT_EQ(host.builtEnvironmentIdentities,
+            (std::vector<KODI::VIDEO::OutputEnvironmentIdentity>{{1, 1}, {1, 2}, {1, 5}}));
+  EXPECT_EQ(host.builtTransitionCorrelations,
+            (std::vector<std::optional<KODI::VIDEO::OutputTransitionCorrelation>>{
+                std::nullopt, e2.outputTransitionCorrelation,
+                host.recipe.outputTransitionCorrelation}));
+  EXPECT_EQ(std::count(host.retired.begin(), host.retired.end(), committedCandidate), 1);
+  EXPECT_EQ(host.retired.size(), 2u);
+  EXPECT_TRUE(std::all_of(host.retiredAfterQuiescence.begin(),
+                          host.retiredAfterQuiescence.end(), [](bool quiescent) {
+                            return quiescent;
+                          }));
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       PreCommitDesiredRecipeChangeRejectsThePreparedCandidate)
+{
+  auto* const predecessor = controller.ActiveRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  const auto predecessorEnvironment = *predecessor->OutputEnvironment();
+  host.publicationCandidate = nullptr;
+  auto e2 = host.recipe;
+  e2.outputEnvironment = TEST::OutputEnvironment(1, 2, 250.0F);
+  e2.outputTransitionCorrelation = KODI::VIDEO::OutputTransitionCorrelation{{81}, 2};
+  host.recipe = e2;
+  host.candidatePublicationReadiness = CandidatePublicationReadiness::WAITING;
+  ASSERT_TRUE(controller.SetRecipe(e2));
+
+  for (unsigned int i = 0; i < 12 && !host.publicationCandidate; ++i)
+    EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_NE(host.publicationCandidate, nullptr);
+  ASSERT_EQ(controller.ActivationPhase(),
+            VulkanRuntimeGenerationController::ActivationTransactionPhase::PREPARING);
+  auto* const staleCandidate = host.publicationCandidate;
+  EXPECT_EQ(staleCandidate->OutputEnvironment()->Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{1, 2}));
+
+  auto e3 = e2;
+  e3.outputEnvironment = TEST::OutputEnvironment(1, 3, 300.0F);
+  // Only environment identity changes; the exact transition correlation is stable.
+  e3.outputTransitionCorrelation = e2.outputTransitionCorrelation;
+  host.recipe = e3;
+  ASSERT_TRUE(controller.SetRecipe(e3));
+  host.candidatePublicationReadiness = CandidatePublicationReadiness::READY;
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_EQ(controller.ActivationPhase(), std::nullopt);
+  EXPECT_FALSE(controller.IsActive());
+  EXPECT_TRUE(std::find(host.attached.begin(), host.attached.end(), staleCandidate) ==
+              host.attached.end());
+  EXPECT_EQ(host.attached.front(), predecessor);
+  EXPECT_TRUE(host.retired.empty());
+  EXPECT_EQ(predecessorEnvironment.Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{1, 1}));
+  EXPECT_FLOAT_EQ(*predecessorEnvironment.guiReferenceWhiteNits, 203.0F);
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  ASSERT_TRUE(controller.IsActive());
+  ASSERT_NE(controller.ActiveRuntime(), nullptr);
+  EXPECT_EQ(controller.ActiveRuntime()->OutputEnvironment()->Identity(),
+            (KODI::VIDEO::OutputEnvironmentIdentity{1, 3}));
+  EXPECT_EQ(controller.ActiveRuntime()->OutputTransitionProvenance(),
+            e3.outputTransitionCorrelation);
+  EXPECT_EQ(host.builtEnvironmentIdentities,
+            (std::vector<KODI::VIDEO::OutputEnvironmentIdentity>{{1, 1}, {1, 2}, {1, 3}}));
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       TwoCompleteNativeReplacementCyclesDrainGuiAndReconstructOnBackTarget)
 {
   for (uint64_t generation : {2u, 3u})
   {
@@ -954,29 +3067,63 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
     {
       auto* replacement = controller.ActiveRuntime();
       auto& replacementState = *host.states.back();
+      const auto completeGuiFrameToRetirement = [replacement]() {
+        if (!replacement || !replacement->IsActive() || !replacement->FrameCoordinator() ||
+            !replacement->OutputGraph() || !replacement->PresentationGraph())
+          return false;
+
+        // Admit exactly the GUI frame just ended, then drive its existing transaction directly.
+        // Re-entering normal native progression after completion would legitimately admit another
+        // frame from retained GUI content, so it cannot be used as a "wait until globally empty"
+        // loop for an active runtime.
+        replacement->ProgressNativeFrameWork();
+        auto& frameCoordinator = *replacement->FrameCoordinator();
+        for (unsigned int i = 0;
+             i < 8 && frameCoordinator.State() == VulkanRuntimeFrameCoordinatorStatus::PENDING;
+             ++i)
+          static_cast<void>(frameCoordinator.Reconcile());
+        if (frameCoordinator.State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+            !replacement->OutputGraph()->Publication().Current())
+          return false;
+
+        const auto submission = replacement->PresentCompletedNativeFrame();
+        if (submission.presentation !=
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
+          return false;
+        auto& presentation = replacement->PresentationGraph()->Coordinator();
+        for (unsigned int i = 0; i < 8 && presentation.IsPending(); ++i)
+          static_cast<void>(presentation.Reconcile());
+        if (presentation.IsPending() ||
+            (replacement->OutputGraph()->Publication().Current() &&
+             !replacement->OutputGraph()->Publication().Retire()))
+          return false;
+        return replacement->ObserveOutstandingOwnership().Empty() &&
+               replacement->Foundation()->Commands().IsQuiescent();
+      };
+
       auto& gui = replacement->GuiGraph()->Frame();
       ASSERT_EQ(gui.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
       EXPECT_EQ(replacementState.draw.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
       ASSERT_EQ(gui.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
-      for (unsigned int i = 0; i < 32 &&
-                               !replacement->ObserveOutstandingOwnership().Empty();
-           ++i)
-      {
-        replacement->ProgressNativeFrameWork();
-        static_cast<void>(replacement->PresentCompletedNativeFrame());
-      }
-      ASSERT_TRUE(replacement->ObserveOutstandingOwnership().Empty());
+      ASSERT_TRUE(completeGuiFrameToRetirement())
+          << "coordinator="
+          << static_cast<int>(replacement->FrameCoordinator()->State())
+          << " composition="
+          << static_cast<int>(replacement->CompositionGraph()->Executor().State())
+          << " output=" << static_cast<int>(replacement->OutputGraph()->Executor().State())
+          << " presentationPending="
+          << replacement->PresentationGraph()->Coordinator().IsPending()
+          << " commandFree=" << replacement->Foundation()->Commands().FreeSlots()
+          << " completed=" << replacementState.completedValue
+          << " signaled=" << replacementState.lastTimelineSignalValue;
       ASSERT_EQ(gui.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
-      EXPECT_EQ(replacementState.draw.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_LOAD);
+      EXPECT_EQ(replacementState.draw.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
       ASSERT_EQ(gui.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
-      for (unsigned int i = 0; i < 32 &&
-                               !replacement->ObserveOutstandingOwnership().Empty();
-           ++i)
-      {
-        replacement->ProgressNativeFrameWork();
-        static_cast<void>(replacement->PresentCompletedNativeFrame());
-      }
-      ASSERT_TRUE(replacement->ObserveOutstandingOwnership().Empty());
+      ASSERT_TRUE(completeGuiFrameToRetirement());
+      EXPECT_FALSE(replacement->ObserveOutstandingOwnership().gui);
+      EXPECT_FALSE(replacement->CompositionGraph()->Targets().HasOutstandingOwnership());
+      EXPECT_FALSE(replacement->OutputGraph()->Targets().HasOutstandingOwnership());
+      EXPECT_TRUE(replacement->Foundation()->Commands().IsQuiescent());
     }
   }
 
@@ -1212,7 +3359,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
     value.outputTransform = TEST::OutputContract(
         oldRuntime->CompositionGraph()->ExecutionContext());
     value.outputTransformGeneration =
-        value.outputTransform.generations.renderTargetAdapterGeneration;
+        value.outputTransform.videoProvenance->renderTargetAdapterGeneration;
     value.realizationGeneration = oldRuntime->SwapchainGeneration();
     return value;
   };

@@ -42,6 +42,52 @@ const char* RuntimeVideoGraphStatusName(VulkanRuntimeVideoGraphStatus status) no
   }
   return "UNKNOWN";
 }
+
+bool CandidateImageDescriptionIdentityMatches(
+    const VulkanRuntimeBundle& runtime,
+    const KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionSnapshot& description)
+{
+  const auto& policy = runtime.OutputPolicy();
+  const auto& realization = runtime.RealizationKey();
+  const auto& identity = description.identity;
+  return identity.IsValid() && policy && realization &&
+         identity.runtimeCandidate == runtime.OwnerInstanceIdentity() &&
+         identity.runtimeGeneration == runtime.Generation() &&
+         identity.outputPolicy ==
+             KODI::VIDEO::OutputPolicyGenerationIdentity{policy->authorityIdentity,
+                                                         policy->generation} &&
+         identity.surface == realization->surface && identity.drawable == realization->drawable;
+}
+
+bool CandidateImageDescriptionRetirementIsTerminal(const VulkanRuntimeBundle& runtime)
+{
+  const auto& owner = runtime.CandidateImageDescription();
+  if (!owner)
+    return true;
+
+  const auto description = owner->GetSnapshot();
+  if (!CandidateImageDescriptionIdentityMatches(runtime, description))
+    return false;
+
+  const auto completion = owner->GetPhysicalCompletionRecord();
+  if (!completion)
+  {
+    // NOT_REQUESTED and failed creation results have no accepted physical owner. A CREATED
+    // preparation without its exact record is an ownership-accounting failure, not terminal.
+    return description.createStatus !=
+               KODI::WINDOWING::WAYLAND::WaylandImageDescriptionPreparationCreateStatus::CREATED &&
+           description.preparedResourceGeneration == 0;
+  }
+
+  const auto physical = completion->GetSnapshot();
+  return description.createStatus ==
+             KODI::WINDOWING::WAYLAND::WaylandImageDescriptionPreparationCreateStatus::CREATED &&
+         description.preparedResourceGeneration != 0 &&
+         physical.preparedResourceGeneration == description.preparedResourceGeneration &&
+         physical.complete && physical.completionCount == 1 &&
+         physical.cleanupState == KODI::WINDOWING::WAYLAND::
+                                     WaylandImageDescriptionPhysicalCleanupState::COMPLETE;
+}
 } // namespace
 
 const char* VulkanRuntimeOutputRealizationStatusToString(
@@ -79,6 +125,97 @@ VulkanRuntimeBundle::~VulkanRuntimeBundle()
     m_native.video->Invalidate();
 }
 
+VulkanRuntimeCandidateImageDescriptionRetirementStatus
+VulkanRuntimeBundle::ProgressCandidateImageDescriptionRetirement() noexcept
+{
+  using Status = VulkanRuntimeCandidateImageDescriptionRetirementStatus;
+  try
+  {
+    const auto& owner = m_candidateImageDescription;
+    if (!owner)
+      return Status::NOT_REQUIRED;
+    if (!CandidateImageDescriptionIdentityMatches(*this, owner->GetSnapshot()))
+      return Status::IDENTITY_MISMATCH;
+    if (CandidateImageDescriptionRetirementIsTerminal(*this))
+      return Status::COMPLETE;
+    if (m_candidateImageDescriptionAdmissionClosed)
+      return Status::OWNER_ADMISSION_CLOSED;
+
+    const auto result = owner->MarkStale();
+    if (CandidateImageDescriptionRetirementIsTerminal(*this))
+      return Status::COMPLETE;
+    switch (result)
+    {
+      case KODI::WINDOWING::WAYLAND::WaylandImageDescriptionRetirementResult::ACCEPTED:
+      case KODI::WINDOWING::WAYLAND::WaylandImageDescriptionRetirementResult::DUPLICATE:
+        return Status::PENDING;
+      case KODI::WINDOWING::WAYLAND::WaylandImageDescriptionRetirementResult::OWNER_UNAVAILABLE:
+        return Status::OWNER_UNAVAILABLE;
+      case KODI::WINDOWING::WAYLAND::WaylandImageDescriptionRetirementResult::ADMISSION_CLOSED:
+        m_candidateImageDescriptionAdmissionClosed = true;
+        return Status::OWNER_ADMISSION_CLOSED;
+      case KODI::WINDOWING::WAYLAND::WaylandImageDescriptionRetirementResult::STALE:
+      case KODI::WINDOWING::WAYLAND::WaylandImageDescriptionRetirementResult::INVALID_OWNER_TASK:
+        return Status::RETIREMENT_FAILED;
+    }
+  }
+  catch (...)
+  {
+    return Status::RETIREMENT_FAILED;
+  }
+  return Status::RETIREMENT_FAILED;
+}
+
+bool VulkanRuntimeBundle::IsCandidateImageDescriptionRetirementTerminal() const noexcept
+{
+  try
+  {
+    return CandidateImageDescriptionRetirementIsTerminal(*this);
+  }
+  catch (...)
+  {
+    return false;
+  }
+}
+
+VulkanRuntimeCandidateImageDescriptionRetirementStatus
+VulkanRuntimeBundle::ProgressFailedCandidateRetirement() noexcept
+{
+  using Status = VulkanRuntimeCandidateImageDescriptionRetirementStatus;
+
+  // Runtime graph quiescence and Foundation command-pool quiescence remain independent
+  // prerequisites. They are not inferred from image-description completion.
+  if (m_state != VulkanRuntimeState::RETIRING && m_state != VulkanRuntimeState::TERMINAL &&
+      !IsQuiescent())
+    return Status::PENDING;
+
+  const auto ownerStatus = ProgressCandidateImageDescriptionRetirement();
+  if (ownerStatus == Status::PENDING || ownerStatus == Status::OWNER_UNAVAILABLE ||
+      ownerStatus == Status::OWNER_ADMISSION_CLOSED ||
+      ownerStatus == Status::IDENTITY_MISMATCH || ownerStatus == Status::RETIREMENT_FAILED)
+    return ownerStatus;
+  if (ownerStatus != Status::NOT_REQUIRED && ownerStatus != Status::COMPLETE)
+    return Status::RETIREMENT_FAILED;
+  if (!IsCandidateImageDescriptionRetirementTerminal())
+    return Status::RETIREMENT_FAILED;
+
+  if (m_state == VulkanRuntimeState::TERMINAL)
+    return IsFailedCandidateTerminal() ? Status::COMPLETE : Status::RETIREMENT_FAILED;
+
+  if (m_state == VulkanRuntimeState::QUIESCENT && !BeginRetire())
+    return Status::RETIREMENT_FAILED;
+  if (m_state != VulkanRuntimeState::RETIRING || !FinishRetire())
+    return Status::RETIREMENT_FAILED;
+
+  return IsFailedCandidateTerminal() ? Status::COMPLETE : Status::RETIREMENT_FAILED;
+}
+
+bool VulkanRuntimeBundle::IsFailedCandidateTerminal() const noexcept
+{
+  return m_state == VulkanRuntimeState::TERMINAL &&
+         IsCandidateImageDescriptionRetirementTerminal();
+}
+
 VIDEOPLAYER::RendererCreationContext VulkanRuntimeBundle::RendererContext() const noexcept
 {
   if (!m_native.video)
@@ -95,7 +232,10 @@ std::pair<VulkanRuntimeBundle::NativeCreateStatus, std::unique_ptr<VulkanRuntime
 VulkanRuntimeBundle::CreateNative(NativeGraphSet graphSet)
 {
   if (!graphSet.foundation || !graphSet.wayland || !graphSet.gui ||
-      !graphSet.composition || (graphSet.presentation && !graphSet.output))
+      !graphSet.composition || (graphSet.presentation && !graphSet.output) ||
+      (graphSet.pqOutput && (graphSet.output || graphSet.presentation)) ||
+      (graphSet.pqPresentation &&
+       (!graphSet.pqOutput || graphSet.output || graphSet.presentation)))
     return {NativeCreateStatus::INVALID_GRAPH, nullptr};
   const auto* foundation = graphSet.foundation.get();
   const auto identity = foundation->Device().ExecutionContext();
@@ -105,7 +245,10 @@ VulkanRuntimeBundle::CreateNative(NativeGraphSet graphSet)
       graphSet.wayland->SurfaceOwner()->ExecutionContext() != identity ||
       (graphSet.video && graphSet.video->ExecutionContext() != identity) ||
       (graphSet.output && graphSet.output->ExecutionContext() != identity) ||
-      (graphSet.presentation && graphSet.presentation->ExecutionContext() != identity))
+      (graphSet.pqOutput && graphSet.output) ||
+      (graphSet.presentation && graphSet.presentation->ExecutionContext() != identity) ||
+      (graphSet.pqPresentation &&
+       graphSet.pqPresentation->ExecutionContext() != identity))
   {
     return {NativeCreateStatus::IDENTITY_MISMATCH, nullptr};
   }
@@ -219,6 +362,108 @@ VulkanRuntimeOutstandingOwnership VulkanRuntimeBundle::ObserveOutstandingOwnersh
                            m_native.pqPresentation->HasOutstandingOwnership());
   ownership.video = m_native.video && m_native.video->HasOutstandingOwnership();
   return ownership;
+}
+
+std::vector<uint64_t> VulkanRuntimeBundle::ShutdownProgressSnapshot() const
+{
+  std::vector<uint64_t> snapshot;
+  const auto add = [&snapshot](uint64_t value) { snapshot.emplace_back(value); };
+  add(static_cast<uint64_t>(m_state));
+  add(m_generation);
+  const auto ownership = ObserveOutstandingOwnership();
+  add(ownership.gui);
+  add(ownership.composition);
+  add(ownership.output);
+  add(ownership.presentation);
+  add(ownership.video);
+
+  if (const auto* foundation = Foundation())
+  {
+    add(1);
+    const auto commands = foundation->ObserveShutdown();
+    add(static_cast<uint64_t>(commands.status));
+    add(commands.obligations.size());
+    for (const auto& obligation : commands.obligations)
+    {
+      add(obligation.slot);
+      add(obligation.instance.value);
+      add(static_cast<uint64_t>(obligation.state));
+      add(static_cast<uint64_t>(obligation.action));
+      add(static_cast<uint64_t>(obligation.failure.phase));
+      add(static_cast<uint64_t>(obligation.failure.completionStatus));
+      add(obligation.completion.timelineValue);
+    }
+  }
+  else
+    add(0);
+
+  if (m_native.gui)
+    add(static_cast<uint64_t>(m_native.gui->Frame().State()));
+  if (m_native.video)
+  {
+    add(m_native.video->HasPendingSubmission());
+    add(m_native.video->Producer().HasActiveTransaction());
+  }
+  if (m_frameCoordinator)
+    add(static_cast<uint64_t>(m_frameCoordinator->State()));
+  if (m_native.composition)
+  {
+    add(static_cast<uint64_t>(m_native.composition->Executor().State()));
+    add(m_native.composition->Executor().HasPendingCompletionToken());
+    add(m_native.composition->Executor().PendingCompletionValue());
+    add(m_native.composition->Executor().HasOutputLease());
+    add(m_native.composition->Publication().Current().has_value());
+  }
+  if (m_native.output)
+  {
+    add(static_cast<uint64_t>(m_native.output->Executor().State()));
+    add(m_native.output->Executor().HasOutputLease());
+    add(m_native.output->Publication().Current().has_value());
+  }
+  if (m_native.pqOutput)
+  {
+    add(static_cast<uint64_t>(m_native.pqOutput->Executor().State()));
+    add(m_native.pqOutput->Publication().Current().has_value());
+  }
+  if (m_native.presentation)
+    add(m_native.presentation->Coordinator().IsPending());
+  if (m_native.pqPresentation)
+  {
+    add(m_native.pqPresentation->IsPending());
+    add(m_native.pqPresentation->HasOutstandingOwnership());
+  }
+  if (m_native.wayland)
+  {
+    const auto& target = m_native.wayland->Target();
+    add(target.IsReady());
+    if (const auto* swapchain = target.Swapchain())
+    {
+      add(swapchain->Generation());
+      add(swapchain->ImageCount());
+    }
+    if (const auto* lifecycle = target.Lifecycle())
+    {
+      const auto* swapchain = target.Swapchain();
+      if (swapchain)
+      {
+        for (uint32_t index = 0; index < swapchain->ImageCount(); ++index)
+          add(static_cast<uint64_t>(lifecycle->State(index)));
+      }
+    }
+  }
+  if (m_candidateImageDescription)
+  {
+    const auto description = m_candidateImageDescription->GetSnapshot();
+    add(static_cast<uint64_t>(description.state));
+    if (const auto completion = m_candidateImageDescription->GetPhysicalCompletionRecord())
+    {
+      const auto completionSnapshot = completion->GetSnapshot();
+      add(completionSnapshot.retirementRequested);
+      add(completionSnapshot.complete);
+      add(completionSnapshot.completionCount);
+    }
+  }
+  return snapshot;
 }
 
 bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
@@ -1178,6 +1423,56 @@ bool VulkanRuntimeBundle::ReleaseRetiredWaylandTarget() noexcept
   m_frameCoordinator.reset();
   m_native.presentation.reset();
   return m_native.wayland->DestroyForDestructiveActivation();
+}
+
+bool VulkanRuntimeBundle::DestroyWaylandTargetForFinalShutdown(
+    const VulkanTerminalDeviceTeardownAuthority& authority) noexcept
+{
+  if (!m_nativeReady || !m_native.wayland || !Foundation() ||
+      (m_state != VulkanRuntimeState::QUIESCING &&
+       m_state != VulkanRuntimeState::QUIESCENT && m_state != VulkanRuntimeState::RETIRING) ||
+      !authority.IsValid() || authority.Device() != Foundation()->Device().Get() ||
+      authority.ExecutionContext() != Foundation()->Device().ExecutionContext())
+    return false;
+  if ((m_native.presentation && m_native.presentation->Coordinator().IsPending()) ||
+      (m_native.pqPresentation && m_native.pqPresentation->HasOutstandingOwnership()))
+    return false;
+  if (m_native.wayland->DestroyForFinalShutdown(authority) !=
+      VulkanWaylandPresentationShutdownStatus::DESTROYED)
+    return false;
+  return true;
+}
+
+bool VulkanRuntimeBundle::FinalizeForTerminalShutdown(
+    const VulkanTerminalDeviceTeardownAuthority& authority) noexcept
+{
+  if (!m_native.foundation || !authority.IsValid() ||
+      authority.Device() != m_native.foundation->Device().Get() ||
+      authority.ExecutionContext() != m_native.foundation->Device().ExecutionContext() ||
+      m_state == VulkanRuntimeState::ACTIVE || m_state == VulkanRuntimeState::UNINITIALIZED ||
+      m_state == VulkanRuntimeState::TERMINAL || m_activationPrepared ||
+      !IsCandidateImageDescriptionRetirementTerminal())
+    return false;
+
+  // Drop borrowers first. Their destructors may contain submitted work, but the exact terminal
+  // authority proves the device can no longer access any generation-local resource. Such cleanup
+  // is deliberately terminal-only and never changes command-pool slot or normal quiescence state.
+  m_frameCoordinator.reset();
+  m_native.pqPresentation.reset();
+  m_native.presentation.reset();
+  if (m_native.wayland && !DestroyWaylandTargetForFinalShutdown(authority))
+    return false;
+  m_native.wayland.reset();
+  m_native.pqOutput.reset();
+  m_native.output.reset();
+  m_pqOutputContract.reset();
+  m_native.composition.reset();
+  m_native.video.reset();
+  m_native.gui.reset();
+  m_nativeReady = false;
+  m_finalShutdownTerminal = true;
+  m_state = VulkanRuntimeState::TERMINAL;
+  return true;
 }
 
 bool VulkanRuntimeBundle::BeginRetire() noexcept

@@ -7,6 +7,8 @@
 #include "windowing/wayland/WinEventsWayland.h"
 #include "windowing/wayland/WinSystemWayland.h"
 #include "windowing/wayland/WinSystemWaylandEGLContext.h"
+#include "windowing/wayland/WinSystemWaylandVulkan.h"
+#include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 
 #include <atomic>
 #include <mutex>
@@ -91,6 +93,16 @@ TEST(TestWaylandOwnerTaskExecutor, CompletedWindowSystemDestructionReportsSucces
   EXPECT_TRUE(system.DestroyWindowSystem());
 }
 
+TEST(TestWaylandOwnerTaskExecutor,
+     VulkanNativeWindowDestructionIsRejectedBeforeFinalRuntimeShutdown)
+{
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(TEST::WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+
+  EXPECT_FALSE(system.DestroyWindow());
+  EXPECT_FALSE(system.LastRuntimeShutdownProgress().has_value());
+}
+
 TEST(TestWaylandOwnerTaskExecutor, HeldOpenGLRetirementVetoesEglDestroyUntilRetry)
 {
   CVetoableWaylandEGLWindowSystem system;
@@ -173,6 +185,52 @@ TEST(TestWaylandOwnerTaskExecutor, AcceptedTasksExecuteExactlyOnceInOrderOnOwner
 
   EXPECT_EQ(order, (std::vector<int>{1, 2}));
   EXPECT_NE(executionThread, callerThread);
+  EXPECT_EQ(executor.OutstandingTaskCount(), 0U);
+}
+
+TEST(TestWaylandOwnerTaskExecutor, ShutdownWaitObservesAcceptedTaskTerminalAccounting)
+{
+  CEvent taskStarted;
+  CEvent releaseTask;
+  CEvent waiterStarted;
+  CWaylandOwnerTaskExecutor executor([] {});
+  std::atomic_uint executions{0};
+  std::atomic_uint reconciliations{0};
+  ASSERT_EQ(executor.Enqueue({[&]
+                              {
+                                ++executions;
+                                taskStarted.Set();
+                                releaseTask.Wait();
+                              },
+                              [&] { ++reconciliations; }}),
+            WaylandOwnerTaskEnqueueResult::ACCEPTED);
+
+  std::thread owner([&] { EXPECT_EQ(executor.ExecuteBatch(1), 1U); });
+  const bool taskDidStart = taskStarted.Wait(std::chrono::seconds(2));
+  if (!taskDidStart)
+  {
+    releaseTask.Set();
+    owner.join();
+    FAIL() << "accepted task did not start on the owner thread";
+    return;
+  }
+  std::atomic<WaylandOwnerTaskWaitResult> result{WaylandOwnerTaskWaitResult::WOULD_DEADLOCK};
+  std::thread waiter([&]
+                     {
+                       waiterStarted.Set();
+                       result = executor.WaitForOutstandingTasks();
+                     });
+  const bool waiterDidStart = waiterStarted.Wait(std::chrono::seconds(2));
+  EXPECT_EQ(executor.OutstandingTaskCount(), 1U);
+  releaseTask.Set();
+  owner.join();
+  waiter.join();
+
+  EXPECT_TRUE(waiterDidStart);
+  EXPECT_TRUE(result == WaylandOwnerTaskWaitResult::COMPLETE ||
+              result == WaylandOwnerTaskWaitResult::ALREADY_IDLE);
+  EXPECT_EQ(executions.load(), 1U);
+  EXPECT_EQ(reconciliations.load(), 0U);
   EXPECT_EQ(executor.OutstandingTaskCount(), 0U);
 }
 

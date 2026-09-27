@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <optional>
 #include <thread>
+#include <vector>
 
 class CRenderManager;
 
@@ -53,7 +54,23 @@ public:
   void ObserveGuiRenderExecution(bool executed) override;
   void PresentRender(bool rendered, bool videoLayer) override;
   bool DestroyRenderSystem() override;
+  bool PrepareWindowSystemDestruction() override;
+  bool DestroyWindow() override;
   bool DestroyWindowSystem() override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeShutdownWaitStatus
+  WaitForFinalShutdownOwnerTasks() noexcept override;
+  [[nodiscard]] bool AuthorizeFinalShutdownRuntime(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] bool HasFinalShutdownAuthority(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept override;
+  [[nodiscard]] bool FinalizeRuntimeForFinalShutdown(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] std::optional<
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress>
+  LastRuntimeShutdownProgress() const noexcept
+  {
+    return m_lastRuntimeShutdownProgress;
+  }
 
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeOutputRealizationResult
   RealizeNativeOutput(
@@ -122,6 +139,9 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept override;
   [[nodiscard]] bool ProgressRetiredRuntimeResources(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress
+  ProgressRetiredRuntimeResourcesWithStatus(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   [[nodiscard]] bool Attach(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   [[nodiscard]] bool Activate(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   [[nodiscard]] bool Retire(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
@@ -152,6 +172,17 @@ protected:
 private:
 
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
+  std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress>
+      m_lastRuntimeShutdownProgress;
+  struct FinalShutdownFoundationAuthority
+  {
+    std::shared_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeFoundation> foundation;
+    std::optional<KODI::RENDERING::VULKAN::VulkanTerminalDeviceTeardownAuthority> authority;
+    bool consumed{};
+  };
+  std::vector<FinalShutdownFoundationAuthority> m_finalShutdownAuthorities;
+  bool m_finalShutdownRequested{};
+  bool m_finalWindowDestructionPrepared{};
   CRenderManager* m_renderManager{};
   KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe m_runtimeRecipe;
   KODI::RENDERING::VULKAN::VulkanNativeOutputPolicyAuthority m_outputPolicyAuthority;

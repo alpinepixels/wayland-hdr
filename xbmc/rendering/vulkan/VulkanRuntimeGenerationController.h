@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -14,6 +15,27 @@ enum class CandidatePublicationReadiness
   READY,
   WAITING,
   FAILED,
+};
+
+//! Result of progressing the resources retained by a superseded runtime.
+//! OWNER_ADMISSION_CLOSED is permanent for that owner-executor lifetime and must not be treated
+//! as a retryable wait.
+enum class VulkanRuntimeRetiredResourcesProgress
+{
+  COMPLETE,
+  PENDING,
+  OWNER_UNAVAILABLE,
+  OWNER_ADMISSION_CLOSED,
+  FAILED,
+};
+
+enum class VulkanRuntimeShutdownWaitStatus
+{
+  COMPLETE,
+  NO_PENDING_TASKS,
+  OWNER_UNAVAILABLE,
+  OWNER_ADMISSION_CLOSED,
+  WOULD_DEADLOCK,
 };
 
 //! Platform and render-system effects required by the production generation transaction.
@@ -146,6 +168,39 @@ public:
   {
     return true;
   }
+  //! Typed companion preserves owner-task admission outcomes. Existing hosts that only implement
+  //! the boolean hook retain their historical COMPLETE/PENDING behavior.
+  [[nodiscard]] virtual VulkanRuntimeRetiredResourcesProgress
+  ProgressRetiredRuntimeResourcesWithStatus(VulkanRuntimeBundle& runtime) noexcept
+  {
+    return ProgressRetiredRuntimeResources(runtime)
+               ? VulkanRuntimeRetiredResourcesProgress::COMPLETE
+               : VulkanRuntimeRetiredResourcesProgress::PENDING;
+  }
+  //! Wait only when a concrete owner task is outstanding; the default host has no such authority.
+  [[nodiscard]] virtual VulkanRuntimeShutdownWaitStatus
+  WaitForFinalShutdownOwnerTasks() noexcept
+  {
+    return VulkanRuntimeShutdownWaitStatus::NO_PENDING_TASKS;
+  }
+  //! Used only after exact Foundation completion became unprovable. The host establishes final
+  //! device authority while producers are stopped, then terminalizes a bundle without claiming
+  //! ordinary runtime or Foundation quiescence.
+  [[nodiscard]] virtual bool AuthorizeFinalShutdownRuntime(
+      VulkanRuntimeBundle&) noexcept
+  {
+    return false;
+  }
+  [[nodiscard]] virtual bool HasFinalShutdownAuthority(
+      const VulkanRuntimeBundle&) const noexcept
+  {
+    return false;
+  }
+  [[nodiscard]] virtual bool FinalizeRuntimeForFinalShutdown(
+      VulkanRuntimeBundle&) noexcept
+  {
+    return false;
+  }
   [[nodiscard]] virtual bool RetireSupersededRuntime(VulkanRuntimeBundle& runtime) noexcept
   {
     if (!Retire(runtime))
@@ -167,6 +222,9 @@ enum class VulkanRuntimeGenerationProgress
 {
   CURRENT,
   WAITING,
+  //! Required Wayland owner work cannot be admitted for this executor lifetime. Ownership remains
+  //! retained; this is a shutdown-order failure, not a condition that Progress() can retry.
+  OWNER_ADMISSION_CLOSED,
   UNAVAILABLE,
   SHUTDOWN,
 };
@@ -199,10 +257,13 @@ public:
       m_state.ResetShutdown();
   }
   [[nodiscard]] VulkanRuntimeGenerationProgress Progress() noexcept;
+  //! Final-only event-driven driver. Ordinary Progress() remains nonblocking.
+  [[nodiscard]] VulkanRuntimeGenerationProgress ProgressFinalShutdown() noexcept;
   [[nodiscard]] bool BeginRender() noexcept
   {
     m_host.ProgressRuntimeStateBeforeRender();
-    return Progress() == VulkanRuntimeGenerationProgress::CURRENT &&
+    const auto progress = Progress();
+    return progress == VulkanRuntimeGenerationProgress::CURRENT &&
            CanBeginRender(AdmittedGeneration()) && m_host.BeginBaseRender();
   }
   void RequestShutdown() noexcept;
@@ -254,8 +315,10 @@ private:
                                          const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
   [[nodiscard]] bool RetireActive() noexcept;
   [[nodiscard]] VulkanRuntimeGenerationProgress ContinueActivationTransaction() noexcept;
+  void ConsumeDeferredShutdownRequest() noexcept;
   void CancelActivationTransaction() noexcept;
-  void ReapRetainedPredecessor() noexcept;
+  [[nodiscard]] VulkanRuntimeRetiredResourcesProgress ReapRetainedPredecessor() noexcept;
+  [[nodiscard]] std::vector<uint64_t> ShutdownProgressSnapshot() const;
   static bool CommitHostAndRuntime(void* context) noexcept;
 
   struct ActivationTransaction

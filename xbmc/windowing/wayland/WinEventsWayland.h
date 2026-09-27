@@ -12,10 +12,12 @@
 #include "threads/CriticalSection.h"
 
 #include <cstdint>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <queue>
+#include <thread>
 
 namespace wayland
 {
@@ -45,6 +47,22 @@ enum class WaylandOwnerTaskExecutorState
   CLOSED,
 };
 
+enum class WaylandOwnerTaskWaitResult
+{
+  ALREADY_IDLE,
+  COMPLETE,
+  WOULD_DEADLOCK,
+};
+
+enum class WaylandOwnerTaskWaitStatus
+{
+  NO_PENDING_TASKS,
+  COMPLETE,
+  OWNER_UNAVAILABLE,
+  ADMISSION_CLOSED,
+  WOULD_DEADLOCK,
+};
+
 struct WaylandOwnerTask
 {
   std::function<void()> execute;
@@ -65,6 +83,8 @@ public:
   [[nodiscard]] WaylandOwnerTaskEnqueueResult Enqueue(WaylandOwnerTask task);
   void CloseAdmission();
   [[nodiscard]] size_t ExecuteBatch(size_t maximumTasks);
+  //! Wait for an event-driven terminal count of accepted tasks. This must be called off-owner.
+  [[nodiscard]] WaylandOwnerTaskWaitResult WaitForOutstandingTasks();
   [[nodiscard]] bool HasPendingTasks() const;
   [[nodiscard]] uint64_t OutstandingTaskCount() const;
   [[nodiscard]] WaylandOwnerTaskExecutorState GetState() const;
@@ -75,7 +95,9 @@ private:
 
   const std::function<void()> m_wakeOwner;
   mutable std::mutex m_mutex;
+  std::condition_variable m_tasksChanged;
   std::deque<WaylandOwnerTask> m_tasks;
+  std::thread::id m_ownerThread;
   WaylandOwnerTaskExecutorState m_state{WaylandOwnerTaskExecutorState::RUNNING};
   uint64_t m_outstandingTasks{0};
 };
@@ -91,6 +113,8 @@ public:
   static void RoundtripQueue(wayland::event_queue_t const& queue);
   /// Transfer one task to the current display's Wayland owner thread without waiting.
   [[nodiscard]] static WaylandOwnerTaskEnqueueResult EnqueueOwnerTask(WaylandOwnerTask task);
+  //! Event-wait accepted owner work while keeping the message-pump lifetime leased.
+  [[nodiscard]] static WaylandOwnerTaskWaitStatus WaitForOwnerTasks();
 
 private:
   friend class CWinSystemWayland;

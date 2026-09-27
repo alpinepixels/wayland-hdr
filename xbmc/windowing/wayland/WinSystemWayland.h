@@ -49,6 +49,11 @@ namespace WINDOWING
 namespace WAYLAND
 {
 
+namespace TEST
+{
+class WaylandVulkanOutputRealizationTestAccess;
+}
+
 class CRegistry;
 class CWaylandGraphicsDeviceFeedback;
 class CWindowDecorator;
@@ -262,6 +267,8 @@ protected:
   virtual std::unique_ptr<CSeat> CreateSeat(std::uint32_t name, wayland::seat_t& seat);
 
 private:
+  friend class TEST::WaylandVulkanOutputRealizationTestAccess;
+
   // IInputHandler
   void OnEnter(InputType type) override;
   void OnLeave(InputType type) override;
@@ -475,6 +482,9 @@ private:
   bool m_isInitialSetFullScreen{true};
 
   std::unique_ptr<CColorManager> m_colorManager;
+  // Overrides only the external display query in deterministic integration tests. Production
+  // leaves this empty and continues to query the initialized CColorManager.
+  std::optional<DisplayCapabilityQuery> m_displayCapabilityQueryForTesting;
   bool m_hdrActive{false};
 };
 

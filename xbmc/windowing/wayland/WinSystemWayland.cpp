@@ -512,7 +512,7 @@ bool CWinSystemWayland::PrepareWaylandWindowDestruction()
       CLog::Log(LOGERROR, "WAYLAND-QUIESCENCE destruction=FAILED stage=GUI_RETIREMENT");
       return false;
     }
-    if (!m_colorManager->WaitForOwnerAdmissionQuiescence(2s))
+    if (!m_colorManager->WaitForOwnerAdmissionQuiescence())
     {
       CLog::Log(LOGERROR,
                 "WAYLAND-QUIESCENCE destruction=FAILED stage=OWNER_ADMISSION_CLOSE unresolved cleanup");
@@ -2277,11 +2277,19 @@ HDR_STATUS CWinSystemWayland::GetOSHDRStatus()
 
 bool CWinSystemWayland::IsHDRDisplay()
 {
+  if (m_displayCapabilityQueryForTesting)
+  {
+    const auto& query = *m_displayCapabilityQueryForTesting;
+    return query.status == DisplayCapabilityQueryStatus::AVAILABLE &&
+           (query.capabilities.SupportsHDR10() || query.capabilities.SupportsHLG());
+  }
   return m_colorManager->IsHDRDisplay();
 }
 
 DisplayCapabilityQuery CWinSystemWayland::QueryDisplayCapabilities() const
 {
+  if (m_displayCapabilityQueryForTesting)
+    return *m_displayCapabilityQueryForTesting;
   return m_colorManager->QueryDisplayCapabilities();
 }
 

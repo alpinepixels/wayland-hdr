@@ -1156,7 +1156,7 @@ void CColorManager::OnColorManagerRemoved(uint32_t name)
 
 CColorManager::~CColorManager()
 {
-  if (!PrepareForOwnerAdmissionClose(std::chrono::seconds{2}))
+  if (!PrepareForOwnerAdmissionClose())
   {
     // Destruction would invalidate the last owner able to reconcile accepted
     // Wayland owner-thread work. The public window-system teardown reports
@@ -2156,11 +2156,14 @@ void CColorManager::BeginOwnerAdmissionClose()
     m_restorationSurfaceTarget->Close();
 }
 
-bool CColorManager::WaitForOwnerAdmissionQuiescence(std::chrono::milliseconds timeout)
+bool CColorManager::WaitForOwnerAdmissionQuiescence()
 {
-  LogPreparationQuiescenceLiveness("before-drain", timeout);
+  // These durations only control diagnostic liveness classification; all shutdown
+  // completion below is driven by the exact owner-task/completion condition events.
+  constexpr auto livenessThreshold = std::chrono::seconds{2};
+  LogPreparationQuiescenceLiveness("before-drain", livenessThreshold);
   const bool restorationTasksDrained =
-      !m_restorationTaskBarrier || m_restorationTaskBarrier->CloseAndDrain(timeout);
+      !m_restorationTaskBarrier || m_restorationTaskBarrier->CloseAndDrain();
   const auto retirementAttempts = m_activeOutputTransactionCoordinator->RetryPendingRetirements();
   const bool retirementSubmitted = std::none_of(
       retirementAttempts.cbegin(), retirementAttempts.cend(),
@@ -2171,9 +2174,9 @@ bool CColorManager::WaitForOwnerAdmissionQuiescence(std::chrono::milliseconds ti
                result == WaylandImageDescriptionRetirementResult::INVALID_OWNER_TASK;
       });
   const bool transactionCleanupComplete =
-      retirementSubmitted && m_activeOutputTransactionCoordinator->WaitForPendingRetirements(timeout);
+      retirementSubmitted && m_activeOutputTransactionCoordinator->WaitForPendingRetirements();
   const bool preparationOwnerClosed =
-      !m_preparationOwner || m_preparationOwner->PrepareForOwnerAdmissionClose(timeout);
+      !m_preparationOwner || m_preparationOwner->PrepareForOwnerAdmissionClose();
   // GUI bundles are physically retired by the current EGL/GL owner after the
   // coordinator has revoked their exact authority. A closed coordinator is
   // not itself GUI physical completion.
@@ -2182,14 +2185,14 @@ bool CColorManager::WaitForOwnerAdmissionQuiescence(std::chrono::milliseconds ti
   const bool quiescent = restorationTasksDrained && transactionCleanupComplete &&
                          preparationOwnerClosed && guiCompositeQuiescent;
   if (!quiescent)
-    LogPreparationQuiescenceLiveness("unresolved", timeout);
+    LogPreparationQuiescenceLiveness("unresolved", livenessThreshold);
   return quiescent;
 }
 
-bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout)
+bool CColorManager::PrepareForOwnerAdmissionClose()
 {
   BeginOwnerAdmissionClose();
-  return WaitForOwnerAdmissionQuiescence(timeout);
+  return WaitForOwnerAdmissionQuiescence();
 }
 
 void CColorManager::LogPreparationQuiescenceLiveness(std::string_view stage,
@@ -2705,12 +2708,12 @@ void CColorManager::BeginOwnerAdmissionClose()
 {
 }
 
-bool CColorManager::WaitForOwnerAdmissionQuiescence(std::chrono::milliseconds /*timeout*/)
+bool CColorManager::WaitForOwnerAdmissionQuiescence()
 {
   return true;
 }
 
-bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds /*timeout*/)
+bool CColorManager::PrepareForOwnerAdmissionClose()
 {
   return true;
 }

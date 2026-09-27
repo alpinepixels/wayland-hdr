@@ -627,6 +627,13 @@ bool CWaylandImageDescriptionPhysicalCompletionRecord::WaitForComplete(
   return m_completeCondition.wait_for(lock, timeout, [this] { return m_complete; });
 }
 
+bool CWaylandImageDescriptionPhysicalCompletionRecord::WaitForComplete() const
+{
+  std::unique_lock lock(m_mutex);
+  m_completeCondition.wait(lock, [this] { return m_complete; });
+  return true;
+}
+
 void CWaylandImageDescriptionPhysicalCompletionRecord::MarkRetirementRequested()
 {
   std::unique_lock lock(m_mutex);

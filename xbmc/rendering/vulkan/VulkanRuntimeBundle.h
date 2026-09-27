@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 #include "VulkanRuntimeFoundation.h"
 #include "VulkanRuntimeWaylandTarget.h"
 #include "VulkanRuntimeGuiGraph.h"
@@ -306,6 +307,8 @@ public:
            (!Foundation() || Foundation()->IsQuiescent());
   }
   [[nodiscard]] VulkanRuntimeOutstandingOwnership ObserveOutstandingOwnership() const noexcept;
+  //! Exact observable state used to distinguish immediate drain progress from a wait dependency.
+  [[nodiscard]] std::vector<uint64_t> ShutdownProgressSnapshot() const;
   [[nodiscard]] const VulkanRuntimeCapabilities& Capabilities() const noexcept
   {
     return m_capabilities;
@@ -492,6 +495,17 @@ public:
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
   [[nodiscard]] bool ReleaseRetiredWaylandTarget() noexcept;
+  [[nodiscard]] bool DestroyWaylandTargetForFinalShutdown(
+      const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
+  //! Final-use-only cleanup after exact device-idle/device-lost authority. This does not mark
+  //! the runtime quiescent or recycle command slots; it releases generation-local owners so the
+  //! Foundation can consume terminal authority and destroy the device.
+  [[nodiscard]] bool FinalizeForTerminalShutdown(
+      const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
+  [[nodiscard]] bool IsFinalShutdownTerminal() const noexcept
+  {
+    return m_finalShutdownTerminal;
+  }
   [[nodiscard]] bool BeginRetire() noexcept;
   [[nodiscard]] bool FinishRetire() noexcept;
 
@@ -518,6 +532,7 @@ private:
   std::optional<KODI::VIDEO::OutputEnvironmentSnapshot> m_outputEnvironment;
   std::optional<VulkanRuntimeRealizationKey> m_realizationKey;
   bool m_nativeReady{};
+  bool m_finalShutdownTerminal{};
   bool m_activationPrepared{};
   bool m_outputPrepared{};
   uint64_t m_pendingPresentationGeneration{};

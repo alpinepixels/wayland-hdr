@@ -437,6 +437,17 @@ bool CWaylandImageDescriptionPreparationOwner::ReleaseCompletedPreparation()
 bool CWaylandImageDescriptionPreparationOwner::PrepareForOwnerAdmissionClose(
     std::chrono::milliseconds timeout)
 {
+  return PrepareForOwnerAdmissionCloseImpl(timeout);
+}
+
+bool CWaylandImageDescriptionPreparationOwner::PrepareForOwnerAdmissionClose()
+{
+  return PrepareForOwnerAdmissionCloseImpl(std::nullopt);
+}
+
+bool CWaylandImageDescriptionPreparationOwner::PrepareForOwnerAdmissionCloseImpl(
+    std::optional<std::chrono::milliseconds> timeout)
+{
   std::shared_ptr<CWaylandImageDescriptionPreparation> preparation;
   {
     std::unique_lock lock(m_mutex);
@@ -472,7 +483,7 @@ bool CWaylandImageDescriptionPreparationOwner::PrepareForOwnerAdmissionClose(
     return false;
   }
 
-  if (!completion->WaitForComplete(timeout))
+  if (timeout ? !completion->WaitForComplete(*timeout) : !completion->WaitForComplete())
     return false;
 
   std::unique_lock lock(m_mutex);

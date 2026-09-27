@@ -2016,6 +2016,17 @@ public:
     return true;
   }
 
+  [[nodiscard]] bool WaitForPendingRetirements() const
+  {
+    for (const auto& handle : GetIncompleteRetirementHandles())
+    {
+      const auto completion = handle->GetCompletionRecord();
+      if (!completion || !completion->WaitForComplete())
+        return false;
+    }
+    return true;
+  }
+
   [[nodiscard]] bool IsGuiCompositeQuiescent() const
   {
     std::scoped_lock lock(m_mutex);
@@ -2462,6 +2473,15 @@ public:
     std::unique_lock lock(state->mutex);
     state->closed = true;
     return state->condition.wait_for(lock, timeout, [&state] { return state->outstanding == 0; });
+  }
+
+  [[nodiscard]] bool CloseAndDrain()
+  {
+    const auto state = m_state;
+    std::unique_lock lock(state->mutex);
+    state->closed = true;
+    state->condition.wait(lock, [&state] { return state->outstanding == 0; });
+    return true;
   }
 
   [[nodiscard]] uint64_t OutstandingTaskCount() const

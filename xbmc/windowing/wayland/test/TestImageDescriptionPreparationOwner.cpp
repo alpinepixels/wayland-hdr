@@ -10,7 +10,9 @@
 
 #include <array>
 #include <deque>
+#include <future>
 #include <memory>
+#include <thread>
 #include <utility>
 
 using namespace KODI::VIDEO;
@@ -653,6 +655,36 @@ TEST(TestWaylandImageDescriptionPreparationOwner, PreCloseWaitRequiresPhysicalCo
   executor->ExecuteAll();
   EXPECT_TRUE(owner.PrepareForOwnerAdmissionClose(std::chrono::milliseconds{0}));
   EXPECT_TRUE(owner.GetSnapshot().shutdownComplete);
+  EXPECT_EQ(backend.resource->destroyCount, 1U);
+}
+
+TEST(TestWaylandImageDescriptionPreparationOwner,
+     FinalCloseWaitsForAcceptedPhysicalRetirementWithoutATimer)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakeBackend backend;
+  CWaylandImageDescriptionPreparationOwner owner(76);
+  ASSERT_TRUE(owner.SetBindingGeneration(11));
+  ASSERT_NE(owner.BeginSurfaceLifetime(), 0U);
+
+  const auto preparation = CreatePreparation(owner, backend, executor);
+  ASSERT_TRUE(owner.AdoptPreparation(preparation));
+  const auto retirement = owner.Revoke(SurfaceReplacement());
+  ASSERT_EQ(retirement.outcome, VideoAuthorityTargetOutcome::CLEANUP_PENDING);
+  ASSERT_EQ(executor->tasks.size(), 1U);
+
+  std::promise<bool> closePromise;
+  auto closeResult = closePromise.get_future();
+  std::thread closer([&owner, promise = std::move(closePromise)]() mutable
+                     { promise.set_value(owner.PrepareForOwnerAdmissionClose()); });
+
+  // Complete the exact already-accepted owner task. The close waits on its completion record;
+  // no duration or retry loop authorizes releasing the preparation owner.
+  executor->ExecuteAll();
+  EXPECT_TRUE(closeResult.get());
+  closer.join();
+  EXPECT_TRUE(owner.GetSnapshot().shutdownComplete);
+  EXPECT_TRUE(preparation->GetPhysicalCompletionRecord()->GetSnapshot().complete);
   EXPECT_EQ(backend.resource->destroyCount, 1U);
 }
 

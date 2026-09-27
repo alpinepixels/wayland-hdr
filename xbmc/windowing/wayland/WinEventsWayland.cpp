@@ -75,6 +75,17 @@ void CWaylandOwnerTaskExecutor::CloseAdmission()
 
 size_t CWaylandOwnerTaskExecutor::ExecuteBatch(size_t maximumTasks)
 {
+  {
+    std::unique_lock lock(m_mutex);
+    if (m_ownerThread == std::thread::id{})
+      m_ownerThread = std::this_thread::get_id();
+    else if (m_ownerThread != std::this_thread::get_id())
+    {
+      CLog::Log(LOGFATAL, "Wayland owner-task executor was driven from multiple threads");
+      std::terminate();
+    }
+  }
+
   const auto reconcile = [](WaylandOwnerTask& task)
   {
     if (!task.reconcile)
@@ -137,6 +148,17 @@ uint64_t CWaylandOwnerTaskExecutor::OutstandingTaskCount() const
   return m_outstandingTasks;
 }
 
+WaylandOwnerTaskWaitResult CWaylandOwnerTaskExecutor::WaitForOutstandingTasks()
+{
+  std::unique_lock lock(m_mutex);
+  if (m_ownerThread != std::thread::id{} && m_ownerThread == std::this_thread::get_id())
+    return WaylandOwnerTaskWaitResult::WOULD_DEADLOCK;
+  if (m_outstandingTasks == 0)
+    return WaylandOwnerTaskWaitResult::ALREADY_IDLE;
+  m_tasksChanged.wait(lock, [this] { return m_outstandingTasks == 0; });
+  return WaylandOwnerTaskWaitResult::COMPLETE;
+}
+
 WaylandOwnerTaskExecutorState CWaylandOwnerTaskExecutor::GetState() const
 {
   std::unique_lock lock(m_mutex);
@@ -145,15 +167,18 @@ WaylandOwnerTaskExecutorState CWaylandOwnerTaskExecutor::GetState() const
 
 void CWaylandOwnerTaskExecutor::CompleteOne()
 {
-  std::unique_lock lock(m_mutex);
-  if (m_outstandingTasks == 0)
   {
-    CLog::Log(LOGFATAL, "Wayland owner-task accounting underflow");
-    std::terminate();
+    std::unique_lock lock(m_mutex);
+    if (m_outstandingTasks == 0)
+    {
+      CLog::Log(LOGFATAL, "Wayland owner-task accounting underflow");
+      std::terminate();
+    }
+    --m_outstandingTasks;
+    if (m_state == WaylandOwnerTaskExecutorState::CLOSING && m_outstandingTasks == 0)
+      m_state = WaylandOwnerTaskExecutorState::CLOSED;
   }
-  --m_outstandingTasks;
-  if (m_state == WaylandOwnerTaskExecutorState::CLOSING && m_outstandingTasks == 0)
-    m_state = WaylandOwnerTaskExecutorState::CLOSED;
+  m_tasksChanged.notify_all();
 }
 
 void CWaylandOwnerTaskExecutor::WakeOwner() const
@@ -267,6 +292,11 @@ public:
   WaylandOwnerTaskEnqueueResult EnqueueOwnerTask(WaylandOwnerTask task)
   {
     return m_ownerTasks.Enqueue(std::move(task));
+  }
+
+  WaylandOwnerTaskWaitResult WaitForOwnerTasks()
+  {
+    return m_ownerTasks.WaitForOutstandingTasks();
   }
 
 private:
@@ -497,6 +527,30 @@ WaylandOwnerTaskEnqueueResult CWinEventsWayland::EnqueueOwnerTask(WaylandOwnerTa
   }
   CMessagePumpCall owner{ownerThread};
   return owner.Get()->EnqueueOwnerTask(std::move(task));
+}
+
+WaylandOwnerTaskWaitStatus CWinEventsWayland::WaitForOwnerTasks()
+{
+  CWinEventsWaylandThread* ownerThread{nullptr};
+  {
+    std::unique_lock lock(g_WlMessagePumpMutex);
+    if (g_WlOwnerAdmissionClosed)
+      return WaylandOwnerTaskWaitStatus::ADMISSION_CLOSED;
+    if (!g_WlMessagePump)
+      return WaylandOwnerTaskWaitStatus::OWNER_UNAVAILABLE;
+    ++g_WlMessagePumpActiveCalls;
+    ownerThread = g_WlMessagePump.get();
+  }
+  CMessagePumpCall owner{ownerThread};
+  switch (owner.Get()->WaitForOwnerTasks())
+  {
+    case WaylandOwnerTaskWaitResult::ALREADY_IDLE:
+      return WaylandOwnerTaskWaitStatus::NO_PENDING_TASKS;
+    case WaylandOwnerTaskWaitResult::COMPLETE: return WaylandOwnerTaskWaitStatus::COMPLETE;
+    case WaylandOwnerTaskWaitResult::WOULD_DEADLOCK:
+      return WaylandOwnerTaskWaitStatus::WOULD_DEADLOCK;
+  }
+  return WaylandOwnerTaskWaitStatus::OWNER_UNAVAILABLE;
 }
 
 bool CWinEventsWayland::MessagePump()
