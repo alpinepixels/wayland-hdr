@@ -3021,6 +3021,72 @@ TEST(TestWaylandCandidateImageDescriptionOwner,
 }
 
 TEST(TestWaylandCandidateImageDescriptionOwner,
+     AttachmentAcceptanceIsQueuedUntilExactOwnerThreadMarshalCompletes)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  const auto identity = CandidateIdentity();
+
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  parameters.encoding = OutputSurfaceEncoding::PQ;
+  parameters.primaries = OutputColorPrimaries::BT2020;
+  parameters.transfer = OutputColorTransfer::PQ;
+  parameters.range = KODI::VIDEO::OutputColorRange::FULL;
+  auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(identity, parameters, factory);
+  ASSERT_TRUE(owner);
+  executor->Drain();
+  ASSERT_EQ(backend.callbacks.size(), 1U);
+  ASSERT_EQ(backend.callbacks.front().Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+  ASSERT_EQ(owner->GetSnapshot().attachmentState,
+            WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED);
+
+  EXPECT_EQ(owner->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  EXPECT_EQ(owner->GetSnapshot().attachmentState,
+            WaylandCandidateImageDescriptionAttachmentState::QUEUED);
+  EXPECT_EQ(executor->Pending(), 1U);
+  EXPECT_EQ(backend.facts.front()->attachCount, 0U);
+  EXPECT_FALSE(backend.facts.front()->attachedOffOwnerThread);
+
+  executor->DrainOne();
+  EXPECT_EQ(owner->GetSnapshot().attachmentState,
+            WaylandCandidateImageDescriptionAttachmentState::MARSHALLED);
+  EXPECT_EQ(backend.facts.front()->attachCount, 1U);
+  EXPECT_FALSE(backend.facts.front()->attachedOffOwnerThread);
+  EXPECT_EQ(owner->RequestAttachment(), WaylandImageDescriptionAttachmentResult::DUPLICATE);
+  EXPECT_EQ(executor->Pending(), 0U);
+}
+
+TEST(TestWaylandCandidateImageDescriptionSurfaceGate,
+     DrawableChangeDoesNotReleasePendingCandidateWriteAuthority)
+{
+  WaylandCandidateImageDescriptionSurfaceGate gate;
+  const auto identity = CandidateIdentity();
+  gate.BindSurface(identity.surface, identity.drawable);
+
+  ASSERT_TRUE(gate.SetCandidateAuthority(identity));
+  EXPECT_FALSE(gate.CanMutateUnscoped());
+  EXPECT_TRUE(gate.CanMutateCandidate(identity));
+
+  auto replacement = identity;
+  ++replacement.drawable.value;
+  gate.UpdatePresentationTarget(replacement.surface, replacement.drawable);
+
+  EXPECT_FALSE(gate.CanMutateCandidate(identity));
+  EXPECT_FALSE(gate.CanMutateUnscoped());
+  EXPECT_FALSE(gate.SetCandidateAuthority(replacement));
+  EXPECT_FALSE(gate.ClearCandidateAuthority(replacement));
+  EXPECT_FALSE(gate.CanMutateUnscoped());
+
+  EXPECT_TRUE(gate.ClearCandidateAuthority(identity));
+  EXPECT_TRUE(gate.CanMutateUnscoped());
+  gate.ClearSurface();
+  EXPECT_TRUE(gate.CanMutateUnscoped());
+}
+
+TEST(TestWaylandCandidateImageDescriptionOwner,
      FailedAndReadyResourcesRetireExactlyOnceWithCandidate)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();

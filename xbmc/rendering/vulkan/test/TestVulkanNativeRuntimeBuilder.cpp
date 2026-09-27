@@ -2,6 +2,7 @@
 #include "../VulkanVideoRenderer.h"
 #include "VulkanNativeGraphTestFixture.h"
 #include "../VulkanLibplaceboRenderTargetProvider.h"
+#include "../VulkanPqSurfaceActivation.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererWork.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
@@ -48,6 +49,28 @@ public:
 
 namespace
 {
+VulkanPqSurfaceActivationIdentity MakePqSurfaceActivationIdentity(
+    uint64_t candidate = 1, uint64_t runtimeGeneration = 2, uint64_t surfaceGeneration = 3,
+    uint64_t drawableGeneration = 4, uint64_t presentationGeneration = 5,
+    uint64_t swapchainGeneration = 6)
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+  using namespace KODI::WINDOWING::WAYLAND;
+  const PresentationSurfaceIdentity surface{surfaceGeneration};
+  const PresentationDrawableGeneration drawable{drawableGeneration};
+  const KODI::VIDEO::OutputOwnerInstanceIdentity candidateIdentity{candidate};
+  const OutputPolicyGenerationIdentity policy{7, 8};
+  const WaylandCandidateImageDescriptionIdentity description{
+      candidateIdentity, runtimeGeneration, policy, 9, 10, 11, 12, surface, drawable};
+  const KODI::RENDERING::GraphicsExecutionContextIdentity execution{
+      KODI::RENDERING::GraphicsBackendType::VULKAN,
+      KODI::RENDERING::GraphicsPhysicalDeviceIdentity{13}, 14};
+  const VulkanWaylandPresentationTargetIdentity target{
+      surface, drawable, presentationGeneration, swapchainGeneration, execution};
+  return {description, target};
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL PackedTenBitPqSurfaceFormats(
     VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
 {
@@ -2525,4 +2548,119 @@ TEST(VulkanNativeRuntimeBuilderTest, DrainReleasesPresentedOutputForRetainedComp
   EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
   EXPECT_EQ(state.outputDrawCalls, 2u);
   EXPECT_EQ(state.presents, 2u);
+}
+
+TEST(VulkanPqSurfaceActivationTest,
+     OwnerTaskAcceptanceIsNotMarshalAndExactMarshalGatesFirstPresent)
+{
+  VulkanPqSurfaceActivation activation;
+  const auto identity = MakePqSurfaceActivationIdentity();
+  EXPECT_FALSE(activation.CanArm(identity, false, true));
+  EXPECT_FALSE(activation.CanArm(identity, true, false));
+  EXPECT_TRUE(activation.CanArm(identity, true, true));
+  ASSERT_TRUE(activation.Arm(identity));
+
+  EXPECT_EQ(activation.Phase(), VulkanPqSurfaceActivationPhase::ATTACHMENT_QUEUED);
+  EXPECT_FALSE(activation.CanPresentFirst(identity, true));
+  EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(identity.target.surface));
+  EXPECT_FALSE(activation.ShouldDeferSurfaceCommit(
+      KODI::WINDOWING::PresentationSurfaceIdentity{identity.target.surface.generation + 1}));
+
+  ASSERT_TRUE(activation.MarkDescriptionMarshalled(identity));
+  EXPECT_FALSE(activation.CanPresentFirst(identity, false));
+  EXPECT_TRUE(activation.CanPresentFirst(identity, true));
+
+  auto staleTarget = identity;
+  ++staleTarget.target.swapchainGeneration;
+  EXPECT_FALSE(activation.CanPresentFirst(staleTarget, true));
+  EXPECT_TRUE(activation.MarkFirstPresentationSubmitted(identity));
+  EXPECT_FALSE(activation.MarkFirstPresentationSubmitted(identity));
+  EXPECT_EQ(activation.Phase(), VulkanPqSurfaceActivationPhase::PHYSICALLY_CURRENT);
+  EXPECT_TRUE(activation.IsPhysicallyCurrent(identity));
+  EXPECT_FALSE(activation.ShouldDeferSurfaceCommit(identity.target.surface));
+  EXPECT_FALSE(activation.ShouldDeferSurfaceCommit(
+      KODI::WINDOWING::PresentationSurfaceIdentity{identity.target.surface.generation + 1}));
+  EXPECT_FALSE(activation.CanArm(identity, true, true)); // Steady-state frame: no reattachment.
+}
+
+TEST(VulkanPqSurfaceActivationTest, StaleCandidateBeforeMarshalCanBeCanceledAndReplaced)
+{
+  VulkanPqSurfaceActivation activation;
+  const auto oldIdentity = MakePqSurfaceActivationIdentity(1, 2, 3, 4, 5, 6);
+  const auto replacement = MakePqSurfaceActivationIdentity(2, 3, 3, 4, 7, 8);
+
+  ASSERT_TRUE(activation.Arm(oldIdentity));
+  ASSERT_TRUE(activation.CancelBeforeMarshal(oldIdentity));
+  EXPECT_FALSE(activation.ShouldDeferSurfaceCommit(oldIdentity.target.surface));
+  ASSERT_TRUE(activation.Arm(replacement));
+  EXPECT_FALSE(activation.CanPresentFirst(oldIdentity, true));
+  EXPECT_FALSE(activation.CanPresentFirst(replacement, true));
+  EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(replacement.target.surface));
+}
+
+TEST(VulkanPqSurfaceActivationTest,
+     PostMarshalFailurePoisonsOnlyExactSurfaceUntilSurfaceDestruction)
+{
+  VulkanPqSurfaceActivation activation;
+  const auto oldIdentity = MakePqSurfaceActivationIdentity();
+  ASSERT_TRUE(activation.Arm(oldIdentity));
+  ASSERT_TRUE(activation.MarkDescriptionMarshalled(oldIdentity));
+  ASSERT_TRUE(activation.PoisonAfterMarshal(oldIdentity));
+
+  EXPECT_TRUE(activation.IsPoisonedSurface(oldIdentity.target.surface));
+  EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(oldIdentity.target.surface));
+  EXPECT_FALSE(activation.Arm(oldIdentity));
+
+  const auto newSurfaceIdentity = MakePqSurfaceActivationIdentity(2, 3, 30, 31, 32, 33);
+  ASSERT_TRUE(activation.Arm(newSurfaceIdentity));
+  EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(oldIdentity.target.surface));
+  EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(newSurfaceIdentity.target.surface));
+  activation.ForgetDestroyedSurface(oldIdentity.target.surface);
+  EXPECT_FALSE(activation.ShouldDeferSurfaceCommit(oldIdentity.target.surface));
+  EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(newSurfaceIdentity.target.surface));
+}
+
+TEST(VulkanPqSurfaceActivationTest, UncertainAttachmentMutationFailsClosedForExactSurface)
+{
+  VulkanPqSurfaceActivation activation;
+  const auto identity = MakePqSurfaceActivationIdentity();
+  ASSERT_TRUE(activation.Arm(identity));
+  ASSERT_TRUE(activation.PoisonUncertainMutation(identity));
+  EXPECT_EQ(activation.Phase(), VulkanPqSurfaceActivationPhase::POISONED);
+  EXPECT_FALSE(activation.CanPresentFirst(identity, true));
+  EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(identity.target.surface));
+  EXPECT_FALSE(activation.ShouldDeferSurfaceCommit(
+      KODI::WINDOWING::PresentationSurfaceIdentity{identity.target.surface.generation + 1}));
+}
+
+TEST(VulkanPqSurfaceActivationTest, SubmittedButUnreconciledTransitionFailsClosed)
+{
+  VulkanPqSurfaceActivation activation;
+  const auto identity = MakePqSurfaceActivationIdentity();
+  ASSERT_TRUE(activation.Arm(identity));
+  ASSERT_TRUE(activation.MarkDescriptionMarshalled(identity));
+
+  // Models the production guard when queue presentation was accepted but the exact transition
+  // could not be advanced to PHYSICALLY_CURRENT.
+  activation.PoisonSurface(identity.target.surface);
+  EXPECT_EQ(activation.Phase(), VulkanPqSurfaceActivationPhase::POISONED);
+  EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(identity.target.surface));
+  EXPECT_FALSE(activation.IsPhysicallyCurrent(identity));
+}
+
+TEST(VulkanPqSurfaceActivationTest, StaleDrawableAfterMarshalBlocksThatSurface)
+{
+  VulkanPqSurfaceActivation activation;
+  const auto identity = MakePqSurfaceActivationIdentity();
+  ASSERT_TRUE(activation.Arm(identity));
+  ASSERT_TRUE(activation.MarkDescriptionMarshalled(identity));
+
+  auto replacementTarget = identity;
+  ++replacementTarget.target.drawable.value;
+  ++replacementTarget.target.presentationGeneration;
+  ++replacementTarget.target.swapchainGeneration;
+  EXPECT_FALSE(activation.CanPresentFirst(replacementTarget, true));
+  activation.PoisonSurface(identity.target.surface);
+  EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(identity.target.surface));
+  EXPECT_FALSE(activation.CanArm(replacementTarget, true, true));
 }

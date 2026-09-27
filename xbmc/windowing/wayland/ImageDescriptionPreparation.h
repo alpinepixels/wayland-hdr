@@ -57,6 +57,70 @@ struct WaylandCandidateImageDescriptionIdentity
                          const WaylandCandidateImageDescriptionIdentity&) = default;
 };
 
+//! Owner-thread surface write gate for the pending image-description state. A candidate owns the
+//! next main-surface commit once attached; changing the drawable does not release that ownership.
+//! The gate is externally serialized by its surface target while the native protocol call runs.
+class WaylandCandidateImageDescriptionSurfaceGate final
+{
+public:
+  void BindSurface(KODI::WINDOWING::PresentationSurfaceIdentity surface,
+                   KODI::WINDOWING::PresentationDrawableGeneration drawable) noexcept
+  {
+    m_surface = surface;
+    m_drawable = drawable;
+    m_candidate.reset();
+  }
+
+  void UpdatePresentationTarget(KODI::WINDOWING::PresentationSurfaceIdentity surface,
+                                KODI::WINDOWING::PresentationDrawableGeneration drawable) noexcept
+  {
+    if (surface == m_surface)
+      m_drawable = drawable;
+  }
+
+  [[nodiscard]] bool SetCandidateAuthority(
+      const WaylandCandidateImageDescriptionIdentity& identity) noexcept
+  {
+    if (!identity.IsValid() || identity.surface != m_surface || identity.drawable != m_drawable ||
+        (m_candidate && *m_candidate != identity))
+      return false;
+    m_candidate = identity;
+    return true;
+  }
+
+  [[nodiscard]] bool ClearCandidateAuthority(
+      const WaylandCandidateImageDescriptionIdentity& identity) noexcept
+  {
+    if (!m_candidate || *m_candidate != identity)
+      return false;
+    m_candidate.reset();
+    return true;
+  }
+
+  [[nodiscard]] bool CanMutateUnscoped() const noexcept { return !m_candidate; }
+
+  [[nodiscard]] bool CanMutateCandidate(
+      const WaylandCandidateImageDescriptionIdentity& identity) const noexcept
+  {
+    return m_candidate && *m_candidate == identity && identity.surface == m_surface &&
+           identity.drawable == m_drawable;
+  }
+
+  [[nodiscard]] bool HasCandidateAuthority() const noexcept { return m_candidate.has_value(); }
+
+  void ClearSurface() noexcept
+  {
+    m_surface = {};
+    m_drawable = {};
+    m_candidate.reset();
+  }
+
+private:
+  KODI::WINDOWING::PresentationSurfaceIdentity m_surface;
+  KODI::WINDOWING::PresentationDrawableGeneration m_drawable;
+  std::optional<WaylandCandidateImageDescriptionIdentity> m_candidate;
+};
+
 struct WaylandImageDescriptionPreparationRequest
 {
   uint64_t bindingGeneration{0};
@@ -146,6 +210,13 @@ struct WaylandImageDescriptionOwnerTask
 {
   std::function<void()> execute;
   std::function<void()> reconcile;
+};
+
+enum class WaylandCandidateImageDescriptionAttachmentExecutionResult
+{
+  REJECTED_BEFORE_MARSHAL,
+  MARSHALLED,
+  MUTATION_UNCERTAIN,
 };
 
 enum class WaylandImageDescriptionPhysicalCleanupState
@@ -351,6 +422,13 @@ public:
   virtual ~IWaylandImageDescriptionPreparationResource() = default;
   virtual void ArmCallbacks() = 0;
   [[nodiscard]] virtual bool AttachOnOwnerThread() = 0;
+  [[nodiscard]] virtual WaylandCandidateImageDescriptionAttachmentExecutionResult
+  AttachCandidateOnOwnerThread()
+  {
+    return AttachOnOwnerThread()
+               ? WaylandCandidateImageDescriptionAttachmentExecutionResult::MARSHALLED
+               : WaylandCandidateImageDescriptionAttachmentExecutionResult::MUTATION_UNCERTAIN;
+  }
   [[nodiscard]] virtual bool RestoreOnOwnerThread() = 0;
   virtual void DestroyOnOwnerThread() = 0;
   [[nodiscard]] virtual bool ReleaseAfterTerminalFailure() = 0;
@@ -409,6 +487,16 @@ enum class WaylandImageDescriptionAttachmentResult
   ADMISSION_CLOSED,
   OWNER_UNAVAILABLE,
   INVALID_OWNER_TASK,
+  MUTATION_UNCERTAIN,
+};
+
+enum class WaylandCandidateImageDescriptionAttachmentState
+{
+  NOT_REQUESTED,
+  QUEUED,
+  MARSHALLED,
+  REJECTED_BEFORE_MARSHAL,
+  MUTATION_UNCERTAIN,
 };
 
 class CWaylandImageDescriptionPreparation
@@ -423,6 +511,8 @@ public:
   [[nodiscard]] WaylandImageDescriptionPreparationSnapshot GetSnapshot() const;
   [[nodiscard]] std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
   GetPhysicalCompletionRecord() const;
+  [[nodiscard]] WaylandCandidateImageDescriptionAttachmentState
+  CandidateAttachmentState() const;
   [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment();
   // expected carries the immutable creation-time identity captured by the retained protocol
   // object. READY is validated from this preparation's current authoritative state because an
@@ -506,10 +596,12 @@ struct WaylandCandidateImageDescriptionSnapshot
       WaylandImageDescriptionPreparationCreateStatus::NOT_REQUESTED};
   uint64_t preparedResourceGeneration{0};
   uint32_t physicalCompletionCount{0};
+  WaylandCandidateImageDescriptionAttachmentState attachmentState{
+      WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED};
 };
 
-//! Candidate-lifetime wrapper. It deliberately exposes observation and retirement only: callers
-//! cannot request attachment or transfer the physical resource into active-output ownership.
+//! Candidate-lifetime wrapper. Candidate attachment is a separate exact owner-thread operation;
+//! it does not promote the resource into active-output ownership.
 class CWaylandCandidateImageDescriptionOwner final
 {
 public:
@@ -529,6 +621,7 @@ public:
   ~CWaylandCandidateImageDescriptionOwner();
 
   [[nodiscard]] WaylandCandidateImageDescriptionSnapshot GetSnapshot() const;
+  [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment();
   [[nodiscard]] bool IsCurrent(
       KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
       uint64_t runtimeGeneration,

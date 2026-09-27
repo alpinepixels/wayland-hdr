@@ -69,6 +69,13 @@ public:
     return m_protocolObject && m_protocolObject->AttachOnOwnerThread();
   }
 
+  WaylandCandidateImageDescriptionAttachmentExecutionResult AttachCandidateOnOwnerThread() override
+  {
+    return m_protocolObject ? m_protocolObject->AttachCandidateOnOwnerThread()
+                            : WaylandCandidateImageDescriptionAttachmentExecutionResult::
+                                  REJECTED_BEFORE_MARSHAL;
+  }
+
   bool RestoreOnOwnerThread() override
   {
     return m_protocolObject && m_protocolObject->RestoreOnOwnerThread();
@@ -99,6 +106,7 @@ public:
       WaylandImageDescriptionRequestValidator validator,
       WaylandImageDescriptionAttachmentHandler attachmentHandler,
       WaylandImageDescriptionRestorationAttachmentHandler restorationAttachmentHandler,
+      WaylandCandidateImageDescriptionAttachmentHandler candidateAttachmentHandler,
       WaylandImageDescriptionPreparationSnapshot preparation,
       CWaylandImageDescriptionPreparationCallback callback)
     : m_colorManager(std::move(colorManager)),
@@ -106,6 +114,7 @@ public:
       m_validator(std::move(validator)),
       m_attachmentHandler(std::move(attachmentHandler)),
       m_restorationAttachmentHandler(std::move(restorationAttachmentHandler)),
+      m_candidateAttachmentHandler(std::move(candidateAttachmentHandler)),
       m_preparation(std::move(preparation)),
       m_callback(std::move(callback))
   {
@@ -230,7 +239,7 @@ public:
 
   bool AttachOnOwnerThread() override
   {
-    if (m_preparation.request.candidateIdentity || !m_imageDescription || !m_attachmentHandler)
+    if (!m_imageDescription || !m_attachmentHandler)
       return false;
 
     // The raw image-description handle never leaves this retained protocol object. The receiver
@@ -246,6 +255,32 @@ public:
         };
 
     return m_attachmentHandler(m_preparation, std::move(nativeAttachment));
+  }
+
+  WaylandCandidateImageDescriptionAttachmentExecutionResult AttachCandidateOnOwnerThread() override
+  {
+    using Result = WaylandCandidateImageDescriptionAttachmentExecutionResult;
+    if (!m_imageDescription || !m_preparation.request.candidateIdentity ||
+        !m_candidateAttachmentHandler)
+      return Result::REJECTED_BEFORE_MARSHAL;
+
+    WaylandImageDescriptionNativeAttachment nativeAttachment =
+        [this](wayland::color_management_surface_v1_t surface,
+               wayland::color_manager_v1_render_intent renderIntent)
+        {
+          if (!surface || !m_imageDescription)
+            return false;
+          surface.set_image_description(m_imageDescription, renderIntent);
+          return true;
+        };
+    try
+    {
+      return m_candidateAttachmentHandler(m_preparation, std::move(nativeAttachment));
+    }
+    catch (...)
+    {
+      return Result::MUTATION_UNCERTAIN;
+    }
   }
 
   bool RestoreOnOwnerThread() override
@@ -287,6 +322,7 @@ private:
   WaylandImageDescriptionRequestValidator m_validator;
   WaylandImageDescriptionAttachmentHandler m_attachmentHandler;
   WaylandImageDescriptionRestorationAttachmentHandler m_restorationAttachmentHandler;
+  WaylandCandidateImageDescriptionAttachmentHandler m_candidateAttachmentHandler;
   const WaylandImageDescriptionPreparationSnapshot m_preparation;
   const CWaylandImageDescriptionPreparationCallback m_callback;
   wayland::image_description_v1_t m_imageDescription;
@@ -301,12 +337,14 @@ public:
       std::shared_ptr<CWaylandColorCapabilityCallbackState> callbackState,
       WaylandImageDescriptionRequestValidator validator,
       WaylandImageDescriptionAttachmentHandler attachmentHandler,
-      WaylandImageDescriptionRestorationAttachmentHandler restorationAttachmentHandler)
+      WaylandImageDescriptionRestorationAttachmentHandler restorationAttachmentHandler,
+      WaylandCandidateImageDescriptionAttachmentHandler candidateAttachmentHandler)
     : m_colorManager(std::move(colorManager)),
       m_callbackState(std::move(callbackState)),
       m_validator(std::move(validator)),
       m_attachmentHandler(std::move(attachmentHandler)),
-      m_restorationAttachmentHandler(std::move(restorationAttachmentHandler))
+      m_restorationAttachmentHandler(std::move(restorationAttachmentHandler)),
+      m_candidateAttachmentHandler(std::move(candidateAttachmentHandler))
   {
   }
 
@@ -316,9 +354,11 @@ public:
   {
     const bool candidateScoped = preparation.request.candidateIdentity.has_value();
     const bool hasAttachmentHandlers = m_attachmentHandler && m_restorationAttachmentHandler;
-    const bool handlersMatchScope = candidateScoped ? !m_attachmentHandler &&
-                                                           !m_restorationAttachmentHandler
-                                                     : hasAttachmentHandlers;
+    const bool handlersMatchScope = candidateScoped
+                                        ? !m_attachmentHandler &&
+                                              !m_restorationAttachmentHandler &&
+                                              static_cast<bool>(m_candidateAttachmentHandler)
+                                        : hasAttachmentHandlers && !m_candidateAttachmentHandler;
     if (!m_colorManager || !m_callbackState || !m_validator || !handlersMatchScope ||
         preparation.state != WaylandImageDescriptionPreparationState::PREPARING ||
         preparation.preparedResourceGeneration == 0 || !preparation.request.IsValid())
@@ -328,7 +368,7 @@ public:
 
     return std::make_unique<CWaylandImageDescriptionProtocolObject>(
         m_colorManager, m_callbackState, m_validator, m_attachmentHandler,
-        m_restorationAttachmentHandler, preparation, callback);
+        m_restorationAttachmentHandler, m_candidateAttachmentHandler, preparation, callback);
   }
 
 private:
@@ -337,6 +377,7 @@ private:
   const WaylandImageDescriptionRequestValidator m_validator;
   const WaylandImageDescriptionAttachmentHandler m_attachmentHandler;
   const WaylandImageDescriptionRestorationAttachmentHandler m_restorationAttachmentHandler;
+  const WaylandCandidateImageDescriptionAttachmentHandler m_candidateAttachmentHandler;
 };
 } // namespace
 
@@ -495,17 +536,23 @@ CreateWaylandImageDescriptionProtocolObjectFactory(
     std::shared_ptr<CWaylandColorCapabilityCallbackState> callbackState,
     WaylandImageDescriptionRequestValidator validator,
     WaylandImageDescriptionAttachmentHandler attachmentHandler,
-    WaylandImageDescriptionRestorationAttachmentHandler restorationAttachmentHandler)
+    WaylandImageDescriptionRestorationAttachmentHandler restorationAttachmentHandler,
+    WaylandCandidateImageDescriptionAttachmentHandler candidateAttachmentHandler)
 {
-  const bool bothAttachmentHandlers = attachmentHandler && restorationAttachmentHandler;
-  const bool noAttachmentHandlers = !attachmentHandler && !restorationAttachmentHandler;
+  const bool genericAttachmentHandlers = attachmentHandler && restorationAttachmentHandler &&
+                                         !candidateAttachmentHandler;
+  const bool candidateAttachmentOnly = !attachmentHandler && !restorationAttachmentHandler &&
+                                       candidateAttachmentHandler;
+  const bool noAttachmentHandlers = !attachmentHandler && !restorationAttachmentHandler &&
+                                    !candidateAttachmentHandler;
   if (!colorManager || !callbackState || !validator ||
-      (!bothAttachmentHandlers && !noAttachmentHandlers))
+      (!genericAttachmentHandlers && !candidateAttachmentOnly && !noAttachmentHandlers))
     return {};
 
   return std::make_shared<CWaylandImageDescriptionProtocolObjectFactory>(
       std::move(colorManager), std::move(callbackState), std::move(validator),
-      std::move(attachmentHandler), std::move(restorationAttachmentHandler));
+      std::move(attachmentHandler), std::move(restorationAttachmentHandler),
+      std::move(candidateAttachmentHandler));
 }
 
 } // namespace KODI::WINDOWING::WAYLAND

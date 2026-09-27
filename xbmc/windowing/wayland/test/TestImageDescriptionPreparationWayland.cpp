@@ -20,7 +20,16 @@ using KODI::VIDEO::OutputColorPrimaries;
 using KODI::VIDEO::OutputColorRange;
 using KODI::VIDEO::OutputColorTransfer;
 using KODI::VIDEO::OutputImageDescriptionContract;
+using KODI::VIDEO::OutputOwnerInstanceIdentity;
+using KODI::VIDEO::OutputPolicyGenerationIdentity;
 using KODI::VIDEO::OutputSurfaceEncoding;
+
+WaylandCandidateImageDescriptionIdentity CandidateIdentity()
+{
+  return {OutputOwnerInstanceIdentity{100}, 2, OutputPolicyGenerationIdentity{3, 4}, 5, 6,
+          7, 8, KODI::WINDOWING::PresentationSurfaceIdentity{9},
+          KODI::WINDOWING::PresentationDrawableGeneration{10}};
+}
 
 WaylandImageDescriptionPreparationRequest Request()
 {
@@ -100,6 +109,8 @@ private:
 struct ProtocolFacts
 {
   uint32_t createAndArmCount{0};
+  uint32_t attachCount{0};
+  uint32_t candidateAttachCount{0};
   uint32_t destroyCount{0};
   uint32_t releaseAfterTerminalFailureCount{0};
   bool throwOnCreateAndArm{false};
@@ -134,7 +145,15 @@ public:
 
   bool AttachOnOwnerThread() override
   {
+    ++m_facts->attachCount;
     return false;
+  }
+
+  WaylandCandidateImageDescriptionAttachmentExecutionResult AttachCandidateOnOwnerThread()
+      override
+  {
+    ++m_facts->candidateAttachCount;
+    return WaylandCandidateImageDescriptionAttachmentExecutionResult::MARSHALLED;
   }
 
   bool RestoreOnOwnerThread() override
@@ -302,6 +321,37 @@ TEST(TestWaylandImageDescriptionPreparationProtocol,
   EXPECT_EQ(protocolFactory->resources[0]->destroyCount, 1U);
   EXPECT_TRUE(completion->GetSnapshot().complete);
   EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
+}
+
+TEST(TestWaylandImageDescriptionPreparationProtocol,
+     CandidateAttachmentUsesTypedOwnerMarshalPath)
+{
+  auto protocolFactory = std::make_shared<CFakeProtocolFactory>();
+  CWaylandImageDescriptionPreparationBackend backend(protocolFactory);
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(
+      CandidateIdentity(), Contract(OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+                                   OutputColorTransfer::PQ),
+      factory);
+  ASSERT_TRUE(owner);
+  executor->Drain();
+  ASSERT_EQ(protocolFactory->resources.size(), 1U);
+  ASSERT_TRUE(protocolFactory->resources.front()->ready);
+  protocolFactory->resources.front()->ready();
+  ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+  EXPECT_EQ(protocolFactory->resources.front()->attachCount, 0U);
+
+  EXPECT_EQ(owner->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  EXPECT_EQ(owner->GetSnapshot().attachmentState,
+            WaylandCandidateImageDescriptionAttachmentState::QUEUED);
+  EXPECT_EQ(protocolFactory->resources.front()->candidateAttachCount, 0U);
+  executor->Drain();
+
+  EXPECT_EQ(owner->GetSnapshot().attachmentState,
+            WaylandCandidateImageDescriptionAttachmentState::MARSHALLED);
+  EXPECT_EQ(protocolFactory->resources.front()->candidateAttachCount, 1U);
+  EXPECT_EQ(protocolFactory->resources.front()->attachCount, 0U);
 }
 
 TEST(TestWaylandImageDescriptionPreparationProtocol,

@@ -89,17 +89,45 @@ constexpr double MIN_LUM_FACTOR = 10'000.0;
 class KODI::WINDOWING::WAYLAND::CColorManager::CWaylandColorManagementSurfaceRestorationTarget
 {
 public:
-  void SetSurface(wayland::color_management_surface_v1_t surface)
+  void SetSurface(wayland::color_management_surface_v1_t surface,
+                  PresentationSurfaceIdentity surfaceIdentity,
+                  PresentationDrawableGeneration drawable)
   {
     std::scoped_lock lock(m_mutex);
     if (!m_closed)
+    {
       m_surface = std::move(surface);
+      m_writeGate.BindSurface(surfaceIdentity, drawable);
+    }
+  }
+
+  void UpdatePresentationTarget(PresentationSurfaceIdentity surfaceIdentity,
+                                PresentationDrawableGeneration drawable)
+  {
+    std::scoped_lock lock(m_mutex);
+    if (!m_closed && m_surface)
+      m_writeGate.UpdatePresentationTarget(surfaceIdentity, drawable);
+  }
+
+  [[nodiscard]] bool SetCandidateAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& identity)
+  {
+    std::scoped_lock lock(m_mutex);
+    return !m_closed && m_surface && m_writeGate.SetCandidateAuthority(identity);
+  }
+
+  [[nodiscard]] bool ClearCandidateAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& identity)
+  {
+    std::scoped_lock lock(m_mutex);
+    return !m_closed && m_surface && m_writeGate.ClearCandidateAuthority(identity);
   }
 
   void ClearSurface()
   {
     std::scoped_lock lock(m_mutex);
     m_surface = {};
+    m_writeGate.ClearSurface();
   }
 
   void Close()
@@ -107,22 +135,21 @@ public:
     std::scoped_lock lock(m_mutex);
     m_closed = true;
     m_surface = {};
+    m_writeGate.ClearSurface();
   }
 
-  [[nodiscard]] bool Attach(WaylandImageDescriptionNativeAttachment nativeAttachment) const
+  [[nodiscard]] bool Attach(WaylandImageDescriptionNativeAttachment nativeAttachment)
   {
     if (!nativeAttachment)
       return false;
-    wayland::color_management_surface_v1_t surface;
-    {
-      std::scoped_lock lock(m_mutex);
-      if (m_closed || !m_surface)
-        return false;
-      surface = m_surface;
-    }
+    std::scoped_lock lock(m_mutex);
+    // While a candidate PQ transition owns the next main-surface commit, no other image
+    // description writer may replace its pending double-buffered surface state.
+    if (m_closed || !m_surface || !m_writeGate.CanMutateUnscoped())
+      return false;
     try
     {
-      return nativeAttachment(surface, wayland::color_manager_v1_render_intent::perceptual);
+      return nativeAttachment(m_surface, wayland::color_manager_v1_render_intent::perceptual);
     }
     catch (...)
     {
@@ -130,18 +157,37 @@ public:
     }
   }
 
-  [[nodiscard]] bool Unset() const
+  [[nodiscard]] WaylandCandidateImageDescriptionAttachmentExecutionResult AttachCandidate(
+      const WaylandCandidateImageDescriptionIdentity& expectedIdentity,
+      WaylandImageDescriptionNativeAttachment nativeAttachment) const
   {
-    wayland::color_management_surface_v1_t surface;
-    {
-      std::scoped_lock lock(m_mutex);
-      if (m_closed || !m_surface)
-        return false;
-      surface = m_surface;
-    }
+    using Result = WaylandCandidateImageDescriptionAttachmentExecutionResult;
+    if (!nativeAttachment || !expectedIdentity.IsValid())
+      return Result::REJECTED_BEFORE_MARSHAL;
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || !m_surface || !m_writeGate.CanMutateCandidate(expectedIdentity))
+      return Result::REJECTED_BEFORE_MARSHAL;
     try
     {
-      surface.unset_image_description();
+      // Keep the exact surface and candidate qualification locked across the protocol call.
+      return nativeAttachment(m_surface, wayland::color_manager_v1_render_intent::perceptual)
+                 ? Result::MARSHALLED
+                 : Result::REJECTED_BEFORE_MARSHAL;
+    }
+    catch (...)
+    {
+      return Result::MUTATION_UNCERTAIN;
+    }
+  }
+
+  [[nodiscard]] bool Unset()
+  {
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || !m_surface || !m_writeGate.CanMutateUnscoped())
+      return false;
+    try
+    {
+      m_surface.unset_image_description();
       return true;
     }
     catch (...)
@@ -153,6 +199,7 @@ public:
 private:
   mutable std::mutex m_mutex;
   wayland::color_management_surface_v1_t m_surface;
+  WaylandCandidateImageDescriptionSurfaceGate m_writeGate;
   bool m_closed{false};
 };
 
@@ -1332,7 +1379,9 @@ CColorManager::GetCurrentOutputCapabilityQuerySnapshot() const
   return m_currentOutputCapabilityQueryState->GetSnapshot();
 }
 
-void CColorManager::SetSurface(const wayland::surface_t& surface)
+void CColorManager::SetSurface(const wayland::surface_t& surface,
+                               PresentationSurfaceIdentity surfaceIdentity,
+                               PresentationDrawableGeneration drawable)
 {
   UnsetSurface();
   if (!m_colorManager)
@@ -1348,8 +1397,30 @@ void CColorManager::SetSurface(const wayland::surface_t& surface)
   }
   else if (m_restorationSurfaceTarget)
   {
-    m_restorationSurfaceTarget->SetSurface(m_colorManagementSurface);
+    m_restorationSurfaceTarget->SetSurface(m_colorManagementSurface, surfaceIdentity, drawable);
   }
+}
+
+void CColorManager::UpdateSurfacePresentationTarget(
+    PresentationSurfaceIdentity surfaceIdentity,
+    PresentationDrawableGeneration drawable)
+{
+  if (m_restorationSurfaceTarget)
+    m_restorationSurfaceTarget->UpdatePresentationTarget(surfaceIdentity, drawable);
+}
+
+bool CColorManager::SetCandidatePqAttachmentAuthority(
+    const WaylandCandidateImageDescriptionIdentity& identity)
+{
+  return m_restorationSurfaceTarget &&
+         m_restorationSurfaceTarget->SetCandidateAttachmentAuthority(identity);
+}
+
+bool CColorManager::ClearCandidatePqAttachmentAuthority(
+    const WaylandCandidateImageDescriptionIdentity& identity)
+{
+  return m_restorationSurfaceTarget &&
+         m_restorationSurfaceTarget->ClearCandidateAttachmentAuthority(identity);
 }
 
 void CColorManager::UnsetSurface()
@@ -1960,8 +2031,10 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
 
   const auto execution = ExecuteWaylandImageDescriptionActivation(
       providers, preparation, *m_activationMutationTicketTracker, true,
-      [this, nativeAttachment = std::move(nativeAttachment), renderIntent]() mutable
-      { return nativeAttachment(m_colorManagementSurface, renderIntent); }, hooks);
+      [target = m_restorationSurfaceTarget,
+       nativeAttachment = std::move(nativeAttachment)]() mutable
+      { return target && target->Attach(std::move(nativeAttachment)); },
+      hooks);
 
   const auto ticket = execution.ticketId != 0
                           ? m_activationMutationTicketTracker->GetSnapshot(execution.ticketId)
@@ -2131,7 +2204,8 @@ size_t CColorManager::ProcessOutputImageDescriptionPreparationEvents(size_t maxi
   if (m_preparationOwner)
   {
     const auto owner = m_preparationOwner->GetSnapshot();
-    if (owner.preparedResourceGeneration != 0)
+    if (owner.preparedResourceGeneration != 0 &&
+        !m_preparationOwner->HasCandidateScopedPreparation())
       static_cast<void>(m_preparationOwner->RequestAttachment(owner.preparedResourceGeneration));
   }
 
@@ -2263,11 +2337,12 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
         gui ? static_cast<int>(gui->state) : -1,
         gui && gui->active ? gui->active->resource.generation : 0,
         gui && gui->ready ? gui->ready->resource.generation : 0);
-    m_colorManagementSurface.unset_image_description();
+    const bool unsetIssued = m_restorationSurfaceTarget && m_restorationSurfaceTarget->Unset();
     const auto activeAfter = m_activeOutputTransactionCoordinator->GetSnapshot();
     CLog::LogF(LOGINFO,
-               "WAYLAND-SDR-TEARDOWN native-unset issued activeState={} activeKind={} "
+               "WAYLAND-SDR-TEARDOWN native-unset {} activeState={} activeKind={} "
                "activeResource={}",
+               unsetIssued ? "issued" : "rejected",
                activeAfter ? static_cast<int>(activeAfter->state) : -1,
                activeAfter ? static_cast<int>(activeAfter->identity.kind) : -1,
                activeAfter ? activeAfter->identity.GetPreparedResourceGeneration() : 0);
@@ -2371,9 +2446,16 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
 
   // set_image_description replaces the pending surface state and has copy
   // semantics, so the ready description may be released after this request.
-  m_colorManagementSurface.set_image_description(imageDescription, renderIntent);
-
-  return true;
+  return m_restorationSurfaceTarget &&
+         m_restorationSurfaceTarget->Attach(
+             [&imageDescription](wayland::color_management_surface_v1_t surface,
+                                wayland::color_manager_v1_render_intent intent)
+             {
+               if (!surface || !imageDescription)
+                 return false;
+               surface.set_image_description(imageDescription, intent);
+               return true;
+             });
 }
 
 bool CColorManager::SetColorOutputSignal(const KODI::VIDEO::VideoOutputColorState& output)
@@ -2471,7 +2553,23 @@ CColorManager::PrepareCandidatePqImageDescription(
                publication.activeBindingGeneration == expectedIdentity.capabilityBindingGeneration &&
                publication.snapshot.generation == expectedIdentity.capabilityGeneration;
       },
-      {}, {});
+      {}, {},
+      [target = m_restorationSurfaceTarget, callbackState, expectedIdentity](
+          const WaylandImageDescriptionPreparationSnapshot& preparation,
+          WaylandImageDescriptionNativeAttachment nativeAttachment)
+      {
+        using Result = WaylandCandidateImageDescriptionAttachmentExecutionResult;
+        if (!target || !preparation.request.candidateIdentity ||
+            *preparation.request.candidateIdentity != expectedIdentity)
+          return Result::REJECTED_BEFORE_MARSHAL;
+        const auto publication = callbackState->GetPublication();
+        if (!publication.SupportsPqImageDescription() ||
+            publication.activeGlobalName != expectedIdentity.capabilityGlobalName ||
+            publication.activeBindingGeneration != expectedIdentity.capabilityBindingGeneration ||
+            publication.snapshot.generation != expectedIdentity.capabilityGeneration)
+          return Result::REJECTED_BEFORE_MARSHAL;
+        return target->AttachCandidate(expectedIdentity, std::move(nativeAttachment));
+      });
   if (!protocolFactory)
     return CWaylandCandidateImageDescriptionOwner::Failed(
         std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE);
@@ -2584,8 +2682,28 @@ CColorManager::GetCurrentOutputCapabilityQuerySnapshot() const
   return {};
 }
 
-void CColorManager::SetSurface(const wayland::surface_t& /*surface*/)
+void CColorManager::SetSurface(const wayland::surface_t& /*surface*/,
+                               PresentationSurfaceIdentity /*surfaceIdentity*/,
+                               PresentationDrawableGeneration /*drawable*/)
 {
+}
+
+void CColorManager::UpdateSurfacePresentationTarget(
+    PresentationSurfaceIdentity /*surfaceIdentity*/,
+    PresentationDrawableGeneration /*drawable*/)
+{
+}
+
+bool CColorManager::SetCandidatePqAttachmentAuthority(
+    const WaylandCandidateImageDescriptionIdentity& /*identity*/)
+{
+  return false;
+}
+
+bool CColorManager::ClearCandidatePqAttachmentAuthority(
+    const WaylandCandidateImageDescriptionIdentity& /*identity*/)
+{
+  return false;
 }
 
 void CColorManager::UnsetSurface()

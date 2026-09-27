@@ -99,9 +99,11 @@ public:
 
   CWaylandImageDescriptionPhysicalLifetime(
       uint64_t generation,
+      bool candidateScoped,
       std::shared_ptr<IWaylandImageDescriptionOwnerExecutor> executor,
       std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord> completion)
     : m_generation(generation),
+      m_candidateScoped(candidateScoped),
       m_executor(std::move(executor)),
       m_completion(std::move(completion))
   {
@@ -230,9 +232,13 @@ public:
       std::unique_lock lock(m_mutex);
       if (m_operationState != TerminalOperationState::ACTIVE)
         return WaylandImageDescriptionAttachmentResult::STALE;
+      if (m_attachmentState ==
+          WaylandCandidateImageDescriptionAttachmentState::MUTATION_UNCERTAIN)
+        return WaylandImageDescriptionAttachmentResult::MUTATION_UNCERTAIN;
       if (m_attachmentQueued || m_attached)
         return WaylandImageDescriptionAttachmentResult::DUPLICATE;
       m_attachmentQueued = true;
+      m_attachmentState = WaylandCandidateImageDescriptionAttachmentState::QUEUED;
     }
 
     const auto submission = m_executor->Enqueue(
@@ -243,8 +249,15 @@ public:
     {
       std::unique_lock lock(m_mutex);
       m_attachmentQueued = false;
+      m_attachmentState = WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED;
     }
     return MapAttachmentResult(submission);
+  }
+
+  [[nodiscard]] WaylandCandidateImageDescriptionAttachmentState CandidateAttachmentState() const
+  {
+    std::unique_lock lock(m_mutex);
+    return m_attachmentState;
   }
 
   // A promoted LKG may be reattached, but only while this exact physical lifetime is still
@@ -268,21 +281,55 @@ public:
 private:
   void AttachOnOwnerThread()
   {
-    std::shared_ptr<IWaylandImageDescriptionPreparationResource> resource;
+    if (!m_candidateScoped)
     {
+      std::shared_ptr<IWaylandImageDescriptionPreparationResource> resource;
+      {
+        std::unique_lock lock(m_mutex);
+        if (m_operationState != TerminalOperationState::ACTIVE || !m_attachmentQueued ||
+            m_attached)
+          return;
+        resource = m_resource;
+      }
+
+      const bool attached = resource && resource->AttachOnOwnerThread();
       std::unique_lock lock(m_mutex);
-      if (m_operationState != TerminalOperationState::ACTIVE || !m_attachmentQueued || m_attached)
-        return;
-      resource = m_resource;
+      if (m_operationState == TerminalOperationState::ACTIVE && m_attachmentQueued)
+      {
+        m_attachmentQueued = false;
+        m_attached = attached;
+        m_attachmentState = attached ? WaylandCandidateImageDescriptionAttachmentState::MARSHALLED
+                                     : WaylandCandidateImageDescriptionAttachmentState::
+                                           REJECTED_BEFORE_MARSHAL;
+      }
+      return;
     }
 
-    const bool attached = resource && resource->AttachOnOwnerThread();
-
     std::unique_lock lock(m_mutex);
-    if (m_operationState == TerminalOperationState::ACTIVE && m_attachmentQueued)
+    if (m_operationState != TerminalOperationState::ACTIVE || !m_attachmentQueued || m_attached)
+      return;
+
+    // Serialize attachment with retirement. Otherwise MarkStale() could retire this exact
+    // protocol object while set_image_description() is in flight, losing whether the mutation
+    // was marshalled before the lifetime became stale.
+    const auto result = m_resource
+                            ? m_resource->AttachCandidateOnOwnerThread()
+                            : WaylandCandidateImageDescriptionAttachmentExecutionResult::
+                                  REJECTED_BEFORE_MARSHAL;
+    m_attachmentQueued = false;
+    m_attached = result ==
+                 WaylandCandidateImageDescriptionAttachmentExecutionResult::MARSHALLED;
+    switch (result)
     {
-      m_attachmentQueued = false;
-      m_attached = attached;
+      case WaylandCandidateImageDescriptionAttachmentExecutionResult::REJECTED_BEFORE_MARSHAL:
+        m_attachmentState = WaylandCandidateImageDescriptionAttachmentState::REJECTED_BEFORE_MARSHAL;
+        break;
+      case WaylandCandidateImageDescriptionAttachmentExecutionResult::MARSHALLED:
+        m_attachmentState = WaylandCandidateImageDescriptionAttachmentState::MARSHALLED;
+        break;
+      case WaylandCandidateImageDescriptionAttachmentExecutionResult::MUTATION_UNCERTAIN:
+        m_attachmentState = WaylandCandidateImageDescriptionAttachmentState::MUTATION_UNCERTAIN;
+        break;
     }
   }
 
@@ -290,7 +337,10 @@ private:
   {
     std::unique_lock lock(m_mutex);
     if (m_operationState == TerminalOperationState::ACTIVE)
+    {
       m_attachmentQueued = false;
+      m_attachmentState = WaylandCandidateImageDescriptionAttachmentState::MUTATION_UNCERTAIN;
+    }
   }
 
   [[nodiscard]] WaylandImageDescriptionRetirementResult SubmitDestruction()
@@ -377,13 +427,16 @@ private:
   }
 
   const uint64_t m_generation;
+  const bool m_candidateScoped;
   const std::shared_ptr<IWaylandImageDescriptionOwnerExecutor> m_executor;
   const std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord> m_completion;
-  std::mutex m_mutex;
+  mutable std::mutex m_mutex;
   TerminalOperationState m_operationState{TerminalOperationState::ACTIVE};
   bool m_retirementPending{false};
   bool m_attachmentQueued{false};
   bool m_attached{false};
+  WaylandCandidateImageDescriptionAttachmentState m_attachmentState{
+      WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED};
   std::shared_ptr<IWaylandImageDescriptionPreparationResource> m_resource;
   std::weak_ptr<CWaylandImageDescriptionPreparation> m_logicalOwner;
   std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> m_cleanupHold;
@@ -537,6 +590,7 @@ WaylandCandidateImageDescriptionSnapshot CWaylandCandidateImageDescriptionOwner:
       const auto prepared = m_preparation->GetSnapshot();
       result.preparedResourceGeneration = prepared.preparedResourceGeneration;
       result.physicalCompletionCount = prepared.physicalCompletionCount;
+      result.attachmentState = m_preparation->CandidateAttachmentState();
     }
     return result;
   }
@@ -551,6 +605,7 @@ WaylandCandidateImageDescriptionSnapshot CWaylandCandidateImageDescriptionOwner:
   const auto prepared = m_preparation->GetSnapshot();
   result.preparedResourceGeneration = prepared.preparedResourceGeneration;
   result.physicalCompletionCount = prepared.physicalCompletionCount;
+  result.attachmentState = m_preparation->CandidateAttachmentState();
   switch (prepared.state)
   {
     case WaylandImageDescriptionPreparationState::ABSENT:
@@ -574,6 +629,22 @@ WaylandCandidateImageDescriptionSnapshot CWaylandCandidateImageDescriptionOwner:
       break;
   }
   return result;
+}
+
+WaylandImageDescriptionAttachmentResult
+CWaylandCandidateImageDescriptionOwner::RequestAttachment()
+{
+  {
+    std::unique_lock lock(m_mutex);
+    if (m_stale || !m_preparation)
+      return WaylandImageDescriptionAttachmentResult::STALE;
+  }
+  const auto preparation = m_preparation->GetSnapshot();
+  if (preparation.state != WaylandImageDescriptionPreparationState::READY)
+    return preparation.state == WaylandImageDescriptionPreparationState::PREPARING
+               ? WaylandImageDescriptionAttachmentResult::NOT_READY
+               : WaylandImageDescriptionAttachmentResult::STALE;
+  return m_preparation->RequestAttachment();
 }
 
 bool CWaylandCandidateImageDescriptionOwner::IsCurrent(
@@ -734,6 +805,18 @@ WaylandImageDescriptionAttachmentResult CWaylandImageDescriptionPreparation::Req
     lifetime = m_physicalLifetime;
   }
   return lifetime ? lifetime->RequestAttachment() : WaylandImageDescriptionAttachmentResult::STALE;
+}
+
+WaylandCandidateImageDescriptionAttachmentState
+CWaylandImageDescriptionPreparation::CandidateAttachmentState() const
+{
+  std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> lifetime;
+  {
+    std::unique_lock lock(m_mutex);
+    lifetime = m_physicalLifetime;
+  }
+  return lifetime ? lifetime->CandidateAttachmentState()
+                  : WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED;
 }
 
 WaylandImageDescriptionPromotionTransferResult
@@ -922,7 +1005,7 @@ WaylandImageDescriptionPreparationCreateResult CWaylandImageDescriptionPreparati
   auto completion = std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>(
       new CWaylandImageDescriptionPhysicalCompletionRecord(generation));
   auto lifetime = std::make_shared<CWaylandImageDescriptionPhysicalLifetime>(
-      generation, m_ownerExecutor, completion);
+      generation, request.candidateIdentity.has_value(), m_ownerExecutor, completion);
   auto preparation = std::shared_ptr<CWaylandImageDescriptionPreparation>(
       new CWaylandImageDescriptionPreparation(request, generation));
   const CWaylandImageDescriptionPreparationCallback callback{

@@ -127,6 +127,10 @@ public:
       KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
       PresentationSurfaceIdentity surface,
       PresentationDrawableGeneration drawable);
+  [[nodiscard]] bool SetCandidatePqAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& identity);
+  [[nodiscard]] bool ClearCandidatePqAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& identity);
   [[nodiscard]] static ZeroSizeConfigureResolution ResolveZeroSizeConfigure(
       CSizeInt configuredSize,
       CSizeInt windowedBufferSize,
@@ -209,7 +213,8 @@ protected:
   }
   IShellSurface* GetShellSurface() { return m_shellSurface.get(); }
 
-  uint64_t PrepareFramePresentation();
+  uint64_t PrepareFramePresentation(bool requestPresentationFeedback = true,
+                                   bool waitForFrameCallback = true);
   //! Mark the prepared wp_presentation_feedback request as belonging to a
   //! successful native Vulkan queue-present submission.
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId);

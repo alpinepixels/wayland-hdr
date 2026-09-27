@@ -165,6 +165,7 @@ public:
     NONE,
     SUBMITTED,
     FAILED,
+    DEFER_SURFACE_COMMIT,
   };
 
   struct VulkanNativeFrameProgressResult

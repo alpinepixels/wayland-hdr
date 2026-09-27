@@ -339,6 +339,270 @@ bool CWinSystemWaylandVulkan::BeginRender()
   return false;
 }
 
+CWinSystemWaylandVulkan::PqFrameReadiness
+CWinSystemWaylandVulkan::PreparePqSurfaceActivation(VulkanRuntimeBundle& runtime) noexcept
+{
+  using AttachmentState = WaylandCandidateImageDescriptionAttachmentState;
+  using Phase = VulkanPqSurfaceActivationPhase;
+
+  const auto policy = runtime.OutputPolicy();
+  const bool pqSelected = policy && policy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  const auto currentSurface = GetVulkanNativeSurfaceSnapshot();
+  const auto currentTarget = runtime.WaylandTarget() &&
+                                     runtime.WaylandTarget()->Target().IsReady()
+                                 ? std::optional{runtime.WaylandTarget()->Target().Identity()}
+                                 : std::nullopt;
+
+  std::shared_ptr<CWaylandCandidateImageDescriptionOwner> descriptionOwner =
+      pqSelected ? runtime.CandidateImageDescription() : nullptr;
+  std::optional<VulkanPqSurfaceActivationIdentity> currentIdentity;
+  if (pqSelected && descriptionOwner && currentTarget && currentSurface &&
+      currentTarget->surface == currentSurface->surfaceIdentity &&
+      currentTarget->drawable == currentSurface->geometry.drawableGeneration.value_or(
+                                     PresentationDrawableGeneration{}))
+  {
+    currentIdentity = VulkanPqSurfaceActivationIdentity{descriptionOwner->GetSnapshot().identity,
+                                                        *currentTarget};
+    if (!currentIdentity->IsValid() ||
+        currentIdentity->description.runtimeCandidate != runtime.OwnerInstanceIdentity() ||
+        currentIdentity->description.runtimeGeneration != runtime.Generation() ||
+        currentIdentity->description.outputPolicy !=
+            KODI::VIDEO::OutputPolicyGenerationIdentity{policy->authorityIdentity,
+                                                       policy->generation})
+      currentIdentity.reset();
+  }
+
+  const auto transition = m_pqSurfaceActivation.Transition();
+  if (transition)
+  {
+    const auto ownerSnapshot = m_pqSurfaceActivationOwner
+                                   ? std::optional{m_pqSurfaceActivationOwner->GetSnapshot()}
+                                   : std::nullopt;
+    if (ownerSnapshot &&
+        ownerSnapshot->attachmentState == AttachmentState::MARSHALLED &&
+        m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
+    {
+      static_cast<void>(m_pqSurfaceActivation.MarkDescriptionMarshalled(*transition));
+    }
+    else if (ownerSnapshot && ownerSnapshot->attachmentState == AttachmentState::MUTATION_UNCERTAIN)
+    {
+      if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
+        static_cast<void>(m_pqSurfaceActivation.PoisonUncertainMutation(*transition));
+      FailPqSurfaceActivation(transition->target.surface, "DESCRIPTION_MUTATION_UNCERTAIN");
+      return PqFrameReadiness::FAILED_CLOSED;
+    }
+
+    if (!pqSelected || !currentIdentity || *currentIdentity != *transition ||
+        descriptionOwner != m_pqSurfaceActivationOwner)
+    {
+      if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
+      {
+        CancelPqSurfaceActivationBeforeMarshal();
+        if (m_pqSurfaceActivation.Phase() == Phase::POISONED)
+          return PqFrameReadiness::FAILED_CLOSED;
+      }
+      else if (m_pqSurfaceActivation.Phase() == Phase::DESCRIPTION_MARSHALLED)
+      {
+        static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
+        FailPqSurfaceActivation(transition->target.surface,
+                                "IDENTITY_CHANGED_AFTER_DESCRIPTION_MARSHAL");
+        return PqFrameReadiness::FAILED_CLOSED;
+      }
+    }
+  }
+
+  if (!pqSelected)
+    return PqFrameReadiness::NOT_PQ;
+  if (!runtime.IsActive())
+  {
+    if (m_pqSurfaceActivation.Phase() == Phase::DESCRIPTION_MARSHALLED)
+    {
+      const auto armed = m_pqSurfaceActivation.Transition();
+      const auto surface = armed ? armed->target.surface
+                                 : currentIdentity ? currentIdentity->target.surface
+                                                   : PresentationSurfaceIdentity{};
+      if (armed)
+        static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*armed));
+      FailPqSurfaceActivation(surface, "RUNTIME_INACTIVE_AFTER_DESCRIPTION_MARSHAL");
+      return PqFrameReadiness::FAILED_CLOSED;
+    }
+    if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
+    {
+      CancelPqSurfaceActivationBeforeMarshal();
+      if (m_pqSurfaceActivation.Phase() == Phase::POISONED)
+        return PqFrameReadiness::FAILED_CLOSED;
+    }
+    return PqFrameReadiness::WAITING;
+  }
+  if (!currentIdentity || !descriptionOwner)
+    return PqFrameReadiness::WAITING;
+
+  const auto authority = GetCandidateImageDescriptionAuthoritySnapshot();
+  if (!descriptionOwner->IsCurrent(
+          runtime.OwnerInstanceIdentity(), runtime.Generation(),
+          currentIdentity->description.outputPolicy, currentIdentity->target.surface,
+          currentIdentity->target.drawable, authority))
+  {
+    if (m_pqSurfaceActivation.HasTransition() &&
+        m_pqSurfaceActivation.Phase() == Phase::DESCRIPTION_MARSHALLED)
+    {
+      static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*currentIdentity));
+      FailPqSurfaceActivation(currentIdentity->target.surface,
+                              "CANDIDATE_AUTHORITY_STALE_AFTER_MARSHAL");
+      return PqFrameReadiness::FAILED_CLOSED;
+    }
+    return PqFrameReadiness::WAITING;
+  }
+
+  auto* output = runtime.PqOutputGraph();
+  auto* presentation = runtime.PqPresentationGraph();
+  const auto* readyOutput = presentation ? presentation->ReadyOutput() : nullptr;
+  const bool destinationReady =
+      output && presentation && presentation->CanPresent() && readyOutput &&
+      readyOutput->candidate == runtime.OwnerInstanceIdentity() &&
+      readyOutput->runtimeGeneration == runtime.Generation() &&
+      readyOutput->executionContext == presentation->ExecutionContext() &&
+      readyOutput->view.handle.targetGeneration == readyOutput->signalEnvelope.targetGeneration &&
+      currentTarget && currentTarget->IsValid();
+
+  const auto snapshot = descriptionOwner->GetSnapshot();
+  const bool hasTransition = m_pqSurfaceActivation.Transition().has_value();
+  if (snapshot.attachmentState == AttachmentState::MUTATION_UNCERTAIN)
+  {
+    if (!hasTransition && m_pqSurfaceActivation.Arm(*currentIdentity))
+      m_pqSurfaceActivationOwner = descriptionOwner;
+    if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
+      static_cast<void>(m_pqSurfaceActivation.PoisonUncertainMutation(*currentIdentity));
+    FailPqSurfaceActivation(currentIdentity->target.surface, "DESCRIPTION_MUTATION_UNCERTAIN");
+    return PqFrameReadiness::FAILED_CLOSED;
+  }
+
+  if (!hasTransition && m_pqSurfaceActivation.IsPhysicallyCurrent(*currentIdentity))
+    return destinationReady ? PqFrameReadiness::STEADY_STATE : PqFrameReadiness::WAITING;
+
+  if (!hasTransition)
+  {
+    if (!m_pqSurfaceActivation.CanArm(
+            *currentIdentity,
+            snapshot.state == WaylandCandidateImageDescriptionState::READY, destinationReady))
+      return PqFrameReadiness::WAITING;
+    if (!m_pqSurfaceActivation.Arm(*currentIdentity))
+      return PqFrameReadiness::WAITING;
+    m_pqSurfaceActivationOwner = descriptionOwner;
+    if (!SetCandidatePqAttachmentAuthority(currentIdentity->description))
+    {
+      static_cast<void>(descriptionOwner->MarkStale());
+      static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(*currentIdentity));
+      m_pqSurfaceActivationOwner.reset();
+      return PqFrameReadiness::WAITING;
+    }
+
+    if (snapshot.attachmentState == AttachmentState::QUEUED)
+      return PqFrameReadiness::WAITING;
+    if (snapshot.attachmentState == AttachmentState::MARSHALLED)
+    {
+      if (!m_pqSurfaceActivation.MarkDescriptionMarshalled(*currentIdentity))
+      {
+        FailPqSurfaceActivation(currentIdentity->target.surface,
+                                "UNTRACKED_MARSHALLED_DESCRIPTION");
+        return PqFrameReadiness::FAILED_CLOSED;
+      }
+      return m_pqSurfaceActivation.CanPresentFirst(*currentIdentity, destinationReady)
+                 ? PqFrameReadiness::FIRST_PRESENT_READY
+                 : PqFrameReadiness::WAITING;
+    }
+    if (snapshot.attachmentState == AttachmentState::REJECTED_BEFORE_MARSHAL)
+    {
+      static_cast<void>(ClearCandidatePqAttachmentAuthority(currentIdentity->description));
+      static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(*currentIdentity));
+      m_pqSurfaceActivationOwner.reset();
+      return PqFrameReadiness::WAITING;
+    }
+
+    const auto queued = descriptionOwner->RequestAttachment();
+    if (queued != WaylandImageDescriptionAttachmentResult::ACCEPTED)
+    {
+      if (queued == WaylandImageDescriptionAttachmentResult::MUTATION_UNCERTAIN)
+      {
+        static_cast<void>(m_pqSurfaceActivation.PoisonUncertainMutation(*currentIdentity));
+        FailPqSurfaceActivation(currentIdentity->target.surface,
+                                "ATTACHMENT_REQUEST_MUTATION_UNCERTAIN");
+        return PqFrameReadiness::FAILED_CLOSED;
+      }
+      static_cast<void>(ClearCandidatePqAttachmentAuthority(currentIdentity->description));
+      static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(*currentIdentity));
+      m_pqSurfaceActivationOwner.reset();
+      return PqFrameReadiness::WAITING;
+    }
+    return PqFrameReadiness::WAITING;
+  }
+
+  if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
+  {
+    if (snapshot.attachmentState == AttachmentState::MARSHALLED)
+      static_cast<void>(m_pqSurfaceActivation.MarkDescriptionMarshalled(*currentIdentity));
+    else if (snapshot.attachmentState == AttachmentState::REJECTED_BEFORE_MARSHAL)
+    {
+      CancelPqSurfaceActivationBeforeMarshal();
+      return PqFrameReadiness::WAITING;
+    }
+    else
+      return PqFrameReadiness::WAITING;
+  }
+
+  if (m_pqSurfaceActivation.CanPresentFirst(*currentIdentity, destinationReady))
+    return PqFrameReadiness::FIRST_PRESENT_READY;
+  return PqFrameReadiness::WAITING;
+}
+
+void CWinSystemWaylandVulkan::CancelPqSurfaceActivationBeforeMarshal() noexcept
+{
+  const auto transition = m_pqSurfaceActivation.Transition();
+  if (!transition || m_pqSurfaceActivation.Phase() !=
+                         VulkanPqSurfaceActivationPhase::ATTACHMENT_QUEUED)
+    return;
+
+  if (m_pqSurfaceActivationOwner)
+  {
+    static_cast<void>(m_pqSurfaceActivationOwner->MarkStale());
+    const auto attachment = m_pqSurfaceActivationOwner->GetSnapshot().attachmentState;
+    if (attachment == WaylandCandidateImageDescriptionAttachmentState::MARSHALLED)
+    {
+      static_cast<void>(m_pqSurfaceActivation.MarkDescriptionMarshalled(*transition));
+      static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
+      FailPqSurfaceActivation(transition->target.surface,
+                              "STALE_CANDIDATE_MARSHALLED_DURING_CANCELLATION");
+      return;
+    }
+    if (attachment == WaylandCandidateImageDescriptionAttachmentState::MUTATION_UNCERTAIN)
+    {
+      static_cast<void>(m_pqSurfaceActivation.PoisonUncertainMutation(*transition));
+      FailPqSurfaceActivation(transition->target.surface,
+                              "STALE_CANDIDATE_MUTATION_UNCERTAIN");
+      return;
+    }
+  }
+  static_cast<void>(ClearCandidatePqAttachmentAuthority(transition->description));
+  static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(*transition));
+  m_pqSurfaceActivationOwner.reset();
+}
+
+void CWinSystemWaylandVulkan::FailPqSurfaceActivation(
+    PresentationSurfaceIdentity surface, const char* reason) noexcept
+{
+  // Every caller reaches this method only after mutation is marshalled/uncertain or after the
+  // first presentation failed. Preserve the exact surface barrier even if the local transition
+  // record itself was unexpectedly lost or no longer matches. Keep the image-description write
+  // authority too: a marshalled/uncertain request remains pending surface state until destruction.
+  m_pqSurfaceActivation.PoisonSurface(surface);
+  m_finalShutdownRequested = true;
+  if (m_runtimeController)
+    m_runtimeController->RequestShutdown();
+  CLog::Log(LOGERROR,
+            "WAYLAND-VULKAN-PQ activation poisoned surface={} reason={}; requesting terminal runtime shutdown",
+            surface.generation, reason ? reason : "UNKNOWN");
+}
+
 GuiCompositeRenderDisposition CWinSystemWaylandVulkan::BeginGuiComposite(bool guiWillRender)
 {
   m_guiCompositeAdmitted = false;
@@ -390,14 +654,56 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
 
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_RENDER rendered={} videoLayer={}",
             rendered, videoLayer);
-  const uint64_t presentationFeedbackId = PrepareFramePresentation();
-
-  VulkanRuntimeBundle::VulkanNativePresentationDisposition disposition =
-      VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE;
+  VulkanRuntimeBundle* runtime = nullptr;
+  PqFrameReadiness pqReadiness = PqFrameReadiness::NOT_PQ;
   if (m_runtimeController)
   {
     PublishCurrentVideoFrame();
-    if (auto* runtime = m_runtimeController->ActiveRuntime())
+    runtime = m_runtimeController->ActiveRuntime();
+  }
+  if (runtime)
+    pqReadiness = PreparePqSurfaceActivation(*runtime);
+  else if (const auto transition = m_pqSurfaceActivation.Transition())
+  {
+    if (m_pqSurfaceActivation.Phase() == VulkanPqSurfaceActivationPhase::DESCRIPTION_MARSHALLED)
+    {
+      static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
+      FailPqSurfaceActivation(transition->target.surface, "ACTIVE_RUNTIME_DISAPPEARED_AFTER_MARSHAL");
+      pqReadiness = PqFrameReadiness::FAILED_CLOSED;
+    }
+    else if (m_pqSurfaceActivation.Phase() == VulkanPqSurfaceActivationPhase::ATTACHMENT_QUEUED)
+    {
+      CancelPqSurfaceActivationBeforeMarshal();
+      if (m_pqSurfaceActivation.Phase() == VulkanPqSurfaceActivationPhase::POISONED)
+        pqReadiness = PqFrameReadiness::FAILED_CLOSED;
+    }
+  }
+
+  uint64_t presentationFeedbackId{};
+  const bool pqSelected = pqReadiness != PqFrameReadiness::NOT_PQ;
+  if (!pqSelected)
+  {
+    presentationFeedbackId = PrepareFramePresentation();
+  }
+  else
+  {
+    // Pacing is still driven by the Wayland frame callback, but presentation feedback is
+    // created only after the exact activation identity has been revalidated below.
+    static_cast<void>(PrepareFramePresentation(false, true));
+    if (runtime)
+      pqReadiness = PreparePqSurfaceActivation(*runtime);
+    if (pqReadiness == PqFrameReadiness::FIRST_PRESENT_READY ||
+        pqReadiness == PqFrameReadiness::STEADY_STATE)
+      presentationFeedbackId = PrepareFramePresentation(true, false);
+  }
+
+  VulkanRuntimeBundle::VulkanNativePresentationDisposition disposition =
+      VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE;
+  if (runtime)
+  {
+    if (pqReadiness == PqFrameReadiness::NOT_PQ ||
+        pqReadiness == PqFrameReadiness::FIRST_PRESENT_READY ||
+        pqReadiness == PqFrameReadiness::STEADY_STATE)
     {
       disposition = runtime->PresentCompletedNativeFrame(presentationFeedbackId).presentation;
       if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
@@ -409,8 +715,76 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                   "presentationFeedbackId={} result={}",
                   presentationFeedbackId, associated ? "ASSOCIATED" : "NOT_FOUND");
       }
+
+      if (pqReadiness == PqFrameReadiness::FIRST_PRESENT_READY)
+      {
+        const auto transition = m_pqSurfaceActivation.Transition();
+        if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
+        {
+          if (transition && m_pqSurfaceActivation.MarkFirstPresentationSubmitted(*transition))
+          {
+            static_cast<void>(ClearCandidatePqAttachmentAuthority(transition->description));
+            m_pqSurfaceActivationOwner.reset();
+            KODI_VULKAN_DIAGNOSTIC_LOG(
+                LOGINFO,
+                "VULKAN-PQ-ACTIVATION phase=PHYSICAL_CURRENT candidate={} runtimeGeneration={} "
+                "surface={} drawable={} presentationGeneration={} swapchainGeneration={}",
+                transition->description.runtimeCandidate.value,
+                transition->description.runtimeGeneration, transition->target.surface.generation,
+                transition->target.drawable.value, transition->target.presentationGeneration,
+                transition->target.swapchainGeneration);
+          }
+          else
+          {
+            FailPqSurfaceActivation(
+                transition ? transition->target.surface :
+                             GetPresentationSurfaceIdentity().value_or(PresentationSurfaceIdentity{}),
+                "FIRST_PQ_PRESENT_SUBMITTED_WITH_UNRECONCILED_ACTIVATION");
+            disposition =
+                VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
+          }
+        }
+        else if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::FAILED)
+        {
+          if (transition)
+            static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
+          FailPqSurfaceActivation(
+              transition ? transition->target.surface :
+                           GetPresentationSurfaceIdentity().value_or(PresentationSurfaceIdentity{}),
+              "FIRST_PQ_PRESENT_FAILED_AFTER_DESCRIPTION_MARSHAL");
+          disposition =
+              VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
+        }
+        else if (disposition !=
+                 VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
+        {
+          // Acquire-not-ready and other nonterminal no-submit outcomes retain the exact barrier.
+          disposition =
+              VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
+        }
+      }
+      else if (pqReadiness == PqFrameReadiness::FAILED_CLOSED ||
+               (pqReadiness == PqFrameReadiness::WAITING &&
+                m_pqSurfaceActivation.ShouldDeferSurfaceCommit(
+                    GetPresentationSurfaceIdentity().value_or(PresentationSurfaceIdentity{}))))
+      {
+        disposition =
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
+      }
     }
+    else if (pqReadiness == PqFrameReadiness::FAILED_CLOSED ||
+             m_pqSurfaceActivation.ShouldDeferSurfaceCommit(
+                 GetPresentationSurfaceIdentity().value_or(PresentationSurfaceIdentity{})))
+      disposition =
+          VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
   }
+  if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE &&
+      m_pqSurfaceActivation.ShouldDeferSurfaceCommit(
+          GetPresentationSurfaceIdentity().value_or(PresentationSurfaceIdentity{})))
+  {
+    disposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
+  }
+
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_DISPOSITION status={} "
             "presentationFeedbackId={} feedbackAvailable={}",
@@ -788,7 +1162,14 @@ bool CWinSystemWaylandVulkan::DestroyWindow()
               "WAYLAND-VULKAN-SHUTDOWN refusing native window destruction before terminal runtime");
     return false;
   }
-  return CWinSystemWayland::DestroyWindow();
+  const auto destroyedSurface = GetPresentationSurfaceIdentity();
+  const bool destroyed = CWinSystemWayland::DestroyWindow();
+  if (destroyed && destroyedSurface)
+  {
+    m_pqSurfaceActivation.ForgetDestroyedSurface(*destroyedSurface);
+    m_pqSurfaceActivationOwner.reset();
+  }
+  return destroyed;
 }
 
 VulkanRuntimeShutdownWaitStatus CWinSystemWaylandVulkan::WaitForFinalShutdownOwnerTasks() noexcept

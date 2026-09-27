@@ -70,6 +70,7 @@ public:
   [[nodiscard]] bool PrepareForOwnerAdmissionClose();
 
   [[nodiscard]] WaylandImageDescriptionPreparationOwnerSnapshot GetSnapshot() const;
+  [[nodiscard]] bool HasCandidateScopedPreparation() const;
 
 private:
   [[nodiscard]] KODI::VIDEO::VideoAuthorityTargetResult RevokeCurrentPreparation();

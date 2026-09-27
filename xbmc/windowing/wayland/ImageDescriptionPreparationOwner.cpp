@@ -511,4 +511,11 @@ CWaylandImageDescriptionPreparationOwner::GetSnapshot() const
           m_shutdownComplete};
 }
 
+bool CWaylandImageDescriptionPreparationOwner::HasCandidateScopedPreparation() const
+{
+  std::unique_lock lock(m_mutex);
+  return m_currentPreparation &&
+         m_currentPreparation->GetSnapshot().request.candidateIdentity.has_value();
+}
+
 } // namespace KODI::WINDOWING::WAYLAND

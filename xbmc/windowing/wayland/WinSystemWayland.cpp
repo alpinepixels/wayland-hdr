@@ -471,7 +471,9 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
   //   stopped then.
   CWinEventsWayland::SetDisplay(&m_connection->GetDisplay());
 
-  m_colorManager->SetSurface(m_surface);
+  m_colorManager->SetSurface(
+      m_surface, m_presentationSurfaceIdentity.value_or(PresentationSurfaceIdentity{}),
+      m_presentationGeometry.drawableGeneration.value_or(PresentationDrawableGeneration{}));
 
   return true;
 }
@@ -943,6 +945,19 @@ CWinSystemWayland::PrepareCandidatePqImageDescription(
              ? m_colorManager->PrepareCandidatePqImageDescription(
                    runtimeCandidate, runtimeGeneration, outputPolicy, surface, drawable)
              : nullptr;
+}
+
+bool CWinSystemWayland::SetCandidatePqAttachmentAuthority(
+    const WaylandCandidateImageDescriptionIdentity& identity)
+{
+  return m_colorManager &&
+         m_colorManager->SetCandidatePqAttachmentAuthority(identity);
+}
+
+bool CWinSystemWayland::ClearCandidatePqAttachmentAuthority(
+    const WaylandCandidateImageDescriptionIdentity& identity)
+{
+  return m_colorManager && m_colorManager->ClearCandidatePqAttachmentAuthority(identity);
 }
 
 std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
@@ -1454,6 +1469,13 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
 
   SizeUpdateInformation changes{m_surfaceSize != oldSurfaceSize, m_bufferSize != oldBufferSize, m_configuredSize != oldConfiguredSize, m_scale != oldBufferScale};
 
+  if (m_colorManager && m_presentationSurfaceIdentity)
+  {
+    m_colorManager->UpdateSurfacePresentationTarget(
+        *m_presentationSurfaceIdentity,
+        m_presentationGeometry.drawableGeneration.value_or(PresentationDrawableGeneration{}));
+  }
+
   if (changes.surfaceSizeChanged)
   {
     CLog::LogF(LOGINFO, "Surface size changed: {}x{} -> {}x{}", oldSurfaceSize.Width(),
@@ -1852,12 +1874,13 @@ timespec CWinSystemWayland::GetPresentationClockTime()
   return time;
 }
 
-uint64_t CWinSystemWayland::PrepareFramePresentation()
+uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFeedback,
+                                                     bool waitForFrameCallback)
 {
   uint64_t feedbackId{};
   // Continuously measure display latency (i.e. time between when the frame was rendered
   // and when it becomes visible to the user) to correct AV sync
-  if (m_presentation)
+  if (m_presentation && requestPresentationFeedback)
   {
     auto tStart = GetPresentationClockTime();
     // wp_presentation_feedback creation is coupled to the surface's next commit.
@@ -1953,6 +1976,8 @@ uint64_t CWinSystemWayland::PrepareFramePresentation()
     };
   }
 
+  if (waitForFrameCallback)
+  {
   // Now wait for the frame callback that tells us that it is a good time to start drawing
   //
   // To sum up, we:
@@ -1996,6 +2021,7 @@ uint64_t CWinSystemWayland::PrepareFramePresentation()
     {
       m_frameCallbackEvent.Set();
     };
+  }
   }
   return feedbackId;
 }

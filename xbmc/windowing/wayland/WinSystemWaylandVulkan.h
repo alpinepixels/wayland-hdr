@@ -3,6 +3,7 @@
 #include "rendering/vulkan/CRenderSystemVulkan.h"
 #include "rendering/vulkan/VulkanNativeOutputPolicy.h"
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
+#include "rendering/vulkan/VulkanPqSurfaceActivation.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "windowing/wayland/WinSystemWayland.h"
 #include "settings/lib/ISettingCallback.h"
@@ -153,7 +154,22 @@ public:
 private:
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
 
+  enum class PqFrameReadiness
+  {
+    NOT_PQ,
+    WAITING,
+    FIRST_PRESENT_READY,
+    STEADY_STATE,
+    FAILED_CLOSED,
+  };
+
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
+  [[nodiscard]] PqFrameReadiness PreparePqSurfaceActivation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
+  void CancelPqSurfaceActivationBeforeMarshal() noexcept;
+  void FailPqSurfaceActivation(
+      KODI::WINDOWING::PresentationSurfaceIdentity surface,
+      const char* reason) noexcept;
   [[nodiscard]] bool EnsureFinalShutdownAuthority(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
   [[nodiscard]] bool ConsumeFinalShutdownAuthorities() noexcept;
@@ -174,6 +190,9 @@ private:
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress>
       m_lastRuntimeShutdownProgress;
+  KODI::RENDERING::VULKAN::VulkanPqSurfaceActivation m_pqSurfaceActivation;
+  std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
+      m_pqSurfaceActivationOwner;
   struct FinalShutdownFoundationAuthority
   {
     std::shared_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeFoundation> foundation;

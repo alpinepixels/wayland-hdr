@@ -274,7 +274,16 @@ public:
                          OutputChangeHandler outputChangeHandler = {});
   ~CColorManager();
 
-  void SetSurface(const wayland::surface_t& surface);
+  void SetSurface(const wayland::surface_t& surface,
+                  KODI::WINDOWING::PresentationSurfaceIdentity surfaceIdentity = {},
+                  KODI::WINDOWING::PresentationDrawableGeneration drawable = {});
+  void UpdateSurfacePresentationTarget(
+      KODI::WINDOWING::PresentationSurfaceIdentity surfaceIdentity,
+      KODI::WINDOWING::PresentationDrawableGeneration drawable);
+  [[nodiscard]] bool SetCandidatePqAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& identity);
+  [[nodiscard]] bool ClearCandidatePqAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& identity);
   void UnsetSurface();
 
   bool SetOutput(uint32_t outputGlobalName, const wayland::output_t& output);

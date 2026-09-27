@@ -78,6 +78,13 @@ public:
   virtual ~IWaylandImageDescriptionProtocolObject() = default;
   virtual void CreateAndArmOnOwnerThread() = 0;
   [[nodiscard]] virtual bool AttachOnOwnerThread() = 0;
+  [[nodiscard]] virtual WaylandCandidateImageDescriptionAttachmentExecutionResult
+  AttachCandidateOnOwnerThread()
+  {
+    return AttachOnOwnerThread()
+               ? WaylandCandidateImageDescriptionAttachmentExecutionResult::MARSHALLED
+               : WaylandCandidateImageDescriptionAttachmentExecutionResult::MUTATION_UNCERTAIN;
+  }
   [[nodiscard]] virtual bool RestoreOnOwnerThread() = 0;
   virtual void DestroyOnOwnerThread() = 0;
   [[nodiscard]] virtual bool ReleaseAfterTerminalFailure() = 0;
@@ -120,6 +127,10 @@ using WaylandImageDescriptionNativeAttachment =
 using WaylandImageDescriptionAttachmentHandler =
     std::function<bool(const WaylandImageDescriptionPreparationSnapshot& preparation,
                        WaylandImageDescriptionNativeAttachment nativeAttachment)>;
+using WaylandCandidateImageDescriptionAttachmentHandler =
+    std::function<WaylandCandidateImageDescriptionAttachmentExecutionResult(
+        const WaylandImageDescriptionPreparationSnapshot& preparation,
+        WaylandImageDescriptionNativeAttachment nativeAttachment)>;
 // Restoration has no preparation-owner transition. It may only invoke the same opaque native
 // attachment operation retained by a promoted physical lifetime.
 using WaylandImageDescriptionRestorationAttachmentHandler =
@@ -133,6 +144,7 @@ CreateWaylandImageDescriptionProtocolObjectFactory(
     std::shared_ptr<CWaylandColorCapabilityCallbackState> callbackState,
     WaylandImageDescriptionRequestValidator validator,
     WaylandImageDescriptionAttachmentHandler attachmentHandler,
-    WaylandImageDescriptionRestorationAttachmentHandler restorationAttachmentHandler);
+    WaylandImageDescriptionRestorationAttachmentHandler restorationAttachmentHandler,
+    WaylandCandidateImageDescriptionAttachmentHandler candidateAttachmentHandler = {});
 
 } // namespace KODI::WINDOWING::WAYLAND
