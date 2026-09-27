@@ -1412,12 +1412,28 @@ TEST(VulkanNativeRuntimeBuilderTest,
 
   // Hold the first completed source while the exact presentation-copy token is pending.
   state.autoComplete = false;
+  state.acquireResult = VK_NOT_READY;
+  const auto waitingForAcquire = bundle.PresentCompletedNativeFrame();
+  EXPECT_EQ(waitingForAcquire.presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE);
+  EXPECT_FALSE(bundle.PqOutputGraph()->Publication().HasCurrent());
+  const auto* retainedForFirstPresent = bundle.PqPresentationGraph()->ReadyOutput();
+  ASSERT_NE(retainedForFirstPresent, nullptr);
+  EXPECT_EQ(retainedForFirstPresent->view.handle, firstOutputHandle);
+  EXPECT_TRUE(bundle.PqPresentationGraph()->CanPresent());
+  EXPECT_EQ(state.acquisitions, 1U);
+  EXPECT_EQ(state.copyImageCalls, 0U);
+  EXPECT_EQ(state.presents, 0U);
+
+  // The acquire retry must keep the exact completed source eligible even though publication
+  // ownership has already moved into the presentation executor.
+  state.acquireResult = VK_SUCCESS;
   const auto firstPresentation = bundle.PresentCompletedNativeFrame();
   EXPECT_EQ(firstPresentation.presentation,
             VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
   EXPECT_FALSE(bundle.PqOutputGraph()->Publication().HasCurrent());
   EXPECT_EQ(state.copyImageCalls, 1U);
-  EXPECT_EQ(state.acquisitions, 1U);
+  EXPECT_EQ(state.acquisitions, 2U);
   EXPECT_EQ(state.presents, 1U);
   ASSERT_TRUE(bundle.PqPresentationGraph()->IsPending());
   const auto* pendingCopy = bundle.PqPresentationGraph()->PendingCopyCompletionToken();
@@ -1442,7 +1458,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
             VulkanOutputTargetState::PENDING);
   EXPECT_EQ(state.pqOutputDrawCalls, 1U);
   EXPECT_EQ(state.copyImageCalls, 1U);
-  EXPECT_EQ(state.acquisitions, 1U);
+  EXPECT_EQ(state.acquisitions, 2U);
   EXPECT_EQ(state.presents, 1U);
 
   // The timeline value is cumulative: observing the later GUI submission also proves the exact
@@ -1477,7 +1493,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(bundle.PresentCompletedNativeFrame().presentation,
             VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
   EXPECT_EQ(state.copyImageCalls, 2U);
-  EXPECT_EQ(state.acquisitions, 2U);
+  EXPECT_EQ(state.acquisitions, 3U);
   EXPECT_EQ(state.presents, 2U);
   const auto* secondPendingCopy = bundle.PqPresentationGraph()->PendingCopyCompletionToken();
   ASSERT_NE(secondPendingCopy, nullptr);
@@ -1501,7 +1517,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
   EXPECT_EQ(state.pqOutputDrawCalls, 2U);
   EXPECT_EQ(state.copyImageCalls, 2U);
-  EXPECT_EQ(state.acquisitions, 2U);
+  EXPECT_EQ(state.acquisitions, 3U);
   EXPECT_EQ(state.presents, 2U);
 
   ASSERT_TRUE(bundle.BeginRetire());

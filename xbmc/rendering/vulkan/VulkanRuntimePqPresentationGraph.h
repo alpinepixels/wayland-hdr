@@ -46,6 +46,9 @@ public:
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   [[nodiscard]] bool IsPending() const noexcept;
+  //! Exact completed output retained for a first-present retry or awaiting its initial acquire.
+  //! This is distinct from Publication().Current() after ownership has moved into the executor.
+  [[nodiscard]] const VulkanCompletedPqOutput* ReadyOutput() const noexcept;
   [[nodiscard]] const VulkanCompletionToken* PendingCopyCompletionToken() const noexcept
   {
     return m_executor ? &m_executor->CompletionToken() : nullptr;

@@ -34,6 +34,10 @@ public:
                                                         uint64_t timeout = 0) noexcept;
   [[nodiscard]] VulkanWaylandPresentationStatus Reconcile() noexcept;
   [[nodiscard]] bool HasCompletedSource() const noexcept { return m_output.has_value(); }
+  [[nodiscard]] const VulkanCompletedPqOutput* CompletedSource() const noexcept
+  {
+    return m_output ? &*m_output : nullptr;
+  }
   [[nodiscard]] const VulkanWaylandAcquiredImage& AcquiredImage() const noexcept
   {
     return m_acquired;

@@ -52,16 +52,29 @@ VulkanRuntimePqPresentationGraph::Create(const VulkanRuntimePqPresentationGraphI
 
 bool VulkanRuntimePqPresentationGraph::CanPresent() const noexcept
 {
-  if (!m_foundation || !m_wayland || !m_output || !m_wayland->Target().IsReady() ||
-      !m_output->Publication().HasCurrent() ||
-      (m_executor && m_executor->State() != VulkanWaylandPresentationStatus::COMPLETE))
+  if (!m_foundation || !m_wayland || !m_output || !m_wayland->Target().IsReady())
+    return false;
+  const auto* output = ReadyOutput();
+  if (!output)
     return false;
   const auto* swapchain = m_wayland->Target().Swapchain();
   const auto* lifecycle = m_wayland->Target().Lifecycle();
   return swapchain && lifecycle && swapchain->IsValid() &&
          swapchain->ExecutionContext() == m_identity &&
-         IsVulkanPqPresentationCompatible(*m_output->Publication().Current(),
-                                         m_wayland->Realization(), *swapchain);
+         IsVulkanPqPresentationCompatible(*output, m_wayland->Realization(), *swapchain);
+}
+
+const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() const noexcept
+{
+  if (m_executor)
+  {
+    if (m_executor->State() != VulkanWaylandPresentationStatus::COMPLETE)
+      return nullptr;
+    return m_executor->CompletedSource();
+  }
+  return m_output && m_output->Publication().Current()
+             ? &*m_output->Publication().Current()
+             : nullptr;
 }
 
 VulkanRuntimePqPresentationGraphStatus
