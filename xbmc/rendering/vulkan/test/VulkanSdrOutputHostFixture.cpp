@@ -118,7 +118,8 @@ VulkanOutputTransformContract Contract(const VulkanCompositionTargetView& source
   result.outputHeight = source.extent.height;
   result.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
   result.sdrReferenceWhiteNits = 203.0F;
-  result.generations = {1, 1, 1, 1, 1, 1, 1, executionGeneration, 1, 1};
+  result.videoProvenance = KODI::VIDEO::VideoOutputContractGenerations{
+      1, 1, 1, 1, 1, 1, 1, executionGeneration, 1, 1};
   return result;
 }
 
