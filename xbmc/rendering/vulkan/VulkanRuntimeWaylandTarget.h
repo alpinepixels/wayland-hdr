@@ -82,6 +82,14 @@ public:
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus CommitPresentation(
       uint64_t swapchainGeneration,
       VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
+  [[nodiscard]] VulkanWaylandPresentationShutdownStatus InspectFinalShutdown(
+      const VulkanTerminalDeviceTeardownAuthority* authority,
+      const VulkanWaylandPresentationTargetIdentity& expectedIdentity) const noexcept;
+  [[nodiscard]] VulkanWaylandPresentationShutdownStatus DestroyForFinalShutdown(
+      const VulkanTerminalDeviceTeardownAuthority& authority,
+      const VulkanWaylandPresentationTargetIdentity& expectedIdentity) noexcept;
+  [[nodiscard]] VulkanWaylandPresentationShutdownStatus DestroyForFinalShutdown(
+      const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
 
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus RealizeOutput(
       const VulkanOutputTransformContract& contract,

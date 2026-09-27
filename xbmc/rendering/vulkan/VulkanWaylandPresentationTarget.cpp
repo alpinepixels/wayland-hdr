@@ -1,5 +1,7 @@
 #include "VulkanWaylandPresentationTarget.h"
 
+#include "VulkanDevice.h"
+
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -54,5 +56,53 @@ bool VulkanWaylandPresentationTarget::DestroyForDestructiveActivation() noexcept
   m_identity = {};
   m_ready = false;
   return true;
+}
+
+VulkanWaylandPresentationShutdownStatus VulkanWaylandPresentationTarget::InspectFinalShutdown(
+    const VulkanTerminalDeviceTeardownAuthority* authority,
+    const VulkanWaylandPresentationTargetIdentity& expectedIdentity) const noexcept
+{
+  if (!m_ready)
+    return VulkanWaylandPresentationShutdownStatus::NOT_READY;
+  if (expectedIdentity != m_identity)
+    return VulkanWaylandPresentationShutdownStatus::STALE_TARGET;
+  if (!m_surface || !m_surface->IsValid() || !m_swapchain.IsValid() ||
+      m_surface->SurfaceIdentity() != m_identity.surface ||
+      m_surface->ExecutionContext() != m_identity.executionContext ||
+      m_swapchain.Generation() != m_identity.swapchainGeneration ||
+      m_swapchain.SurfaceGeneration() != m_identity.surface.generation ||
+      m_swapchain.ExecutionContext() != m_identity.executionContext ||
+      m_swapchain.ImageCount() == 0)
+    return VulkanWaylandPresentationShutdownStatus::INVALID_TARGET_STATE;
+
+  if (!authority)
+    return CanDestroy() ? VulkanWaylandPresentationShutdownStatus::NORMALLY_RETIRABLE
+                        : VulkanWaylandPresentationShutdownStatus::WAITING_FOR_TERMINAL_DEVICE_AUTHORITY;
+  if (!authority->IsValid() || authority->Device() != m_swapchain.Device() ||
+      authority->ExecutionContext() != m_identity.executionContext)
+    return VulkanWaylandPresentationShutdownStatus::INVALID_AUTHORITY;
+
+  // Device-idle/device-lost authority proves queue work is terminal. Vulkan WSI permits the
+  // swapchain to be destroyed while the presentation engine still references a presented image;
+  // its backing memory remains implementation-owned until that reference ends.
+  return VulkanWaylandPresentationShutdownStatus::TERMINALLY_DESTRUCTIBLE;
+}
+
+VulkanWaylandPresentationShutdownStatus VulkanWaylandPresentationTarget::DestroyForFinalShutdown(
+    const VulkanTerminalDeviceTeardownAuthority& authority,
+    const VulkanWaylandPresentationTargetIdentity& expectedIdentity) noexcept
+{
+  const auto readiness = InspectFinalShutdown(&authority, expectedIdentity);
+  if (readiness != VulkanWaylandPresentationShutdownStatus::TERMINALLY_DESTRUCTIBLE)
+    return readiness;
+
+  // Do not fabricate PRESENTED -> FREE. Terminal destruction ends this lifecycle as a whole.
+  m_swapchain.Destroy();
+  m_surface.reset();
+  m_lifecycle = {};
+  m_geometry = {};
+  m_identity = {};
+  m_ready = false;
+  return VulkanWaylandPresentationShutdownStatus::DESTROYED;
 }
 } // namespace KODI::RENDERING::VULKAN

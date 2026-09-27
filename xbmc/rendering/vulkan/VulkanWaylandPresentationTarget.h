@@ -36,6 +36,21 @@ enum class VulkanWaylandPresentationTargetStatus
   NOT_QUIESCENT,
 };
 
+//! Final-shutdown disposition for a target whose ordinary image-reacquire lifecycle may not finish.
+enum class VulkanWaylandPresentationShutdownStatus
+{
+  NOT_READY,
+  NORMALLY_RETIRABLE,
+  WAITING_FOR_TERMINAL_DEVICE_AUTHORITY,
+  TERMINALLY_DESTRUCTIBLE,
+  INVALID_AUTHORITY,
+  STALE_TARGET,
+  INVALID_TARGET_STATE,
+  DESTROYED,
+};
+
+class VulkanTerminalDeviceTeardownAuthority;
+
 //! Native realization bound to one immutable logical presentation snapshot.
 //! It does not own or recreate the logical PresentationTargetCoordinator.
 class VulkanWaylandPresentationTarget final
@@ -57,6 +72,12 @@ public:
   [[nodiscard]] bool IsReady() const noexcept { return m_ready; }
   [[nodiscard]] bool CanDestroy() const noexcept;
   [[nodiscard]] bool DestroyForDestructiveActivation() noexcept;
+  [[nodiscard]] VulkanWaylandPresentationShutdownStatus InspectFinalShutdown(
+      const VulkanTerminalDeviceTeardownAuthority* authority,
+      const VulkanWaylandPresentationTargetIdentity& expectedIdentity) const noexcept;
+  [[nodiscard]] VulkanWaylandPresentationShutdownStatus DestroyForFinalShutdown(
+      const VulkanTerminalDeviceTeardownAuthority& authority,
+      const VulkanWaylandPresentationTargetIdentity& expectedIdentity) noexcept;
   [[nodiscard]] const VulkanWaylandPresentationTargetIdentity& Identity() const noexcept
   {
     return m_identity;
@@ -75,7 +96,12 @@ public:
     return m_geometry;
   }
   [[nodiscard]] VulkanWaylandSwapchain* Swapchain() noexcept { return &m_swapchain; }
+  [[nodiscard]] const VulkanWaylandSwapchain* Swapchain() const noexcept { return &m_swapchain; }
   [[nodiscard]] VulkanWaylandFrameLifecycle* Lifecycle() noexcept { return &m_lifecycle; }
+  [[nodiscard]] const VulkanWaylandFrameLifecycle* Lifecycle() const noexcept
+  {
+    return &m_lifecycle;
+  }
 
 private:
   std::shared_ptr<VulkanWaylandSurfaceOwner> m_surface;

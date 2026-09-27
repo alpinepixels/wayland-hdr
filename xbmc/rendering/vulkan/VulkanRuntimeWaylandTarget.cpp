@@ -1,5 +1,6 @@
 #include "VulkanRuntimeWaylandTarget.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -236,6 +237,9 @@ bool VulkanRuntimeWaylandTarget::RevalidatePreparedPqPresentation() noexcept
 VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentation(
     uint64_t swapchainGeneration, VkSwapchainKHR oldSwapchain)
 {
+  if (m_foundation &&
+      m_foundation->Device().QueueAuthority().IsClosedForTerminalTeardown())
+    return VulkanRuntimeWaylandTargetStatus::TERMINAL_TEARDOWN_STARTED;
   if (!m_foundation || !m_surface || !m_surface->IsValid() || m_target.IsReady() ||
       m_presentationGeneration == 0 || swapchainGeneration == 0)
     return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
@@ -266,5 +270,60 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentation(
                     m_geometry, identity) != VulkanWaylandPresentationTargetStatus::READY)
     return VulkanRuntimeWaylandTargetStatus::TARGET_FAILED;
   return VulkanRuntimeWaylandTargetStatus::SUCCESS;
+}
+
+VulkanWaylandPresentationShutdownStatus VulkanRuntimeWaylandTarget::InspectFinalShutdown(
+    const VulkanTerminalDeviceTeardownAuthority* authority,
+    const VulkanWaylandPresentationTargetIdentity& expectedIdentity) const noexcept
+{
+  return m_target.InspectFinalShutdown(authority, expectedIdentity);
+}
+
+VulkanWaylandPresentationShutdownStatus VulkanRuntimeWaylandTarget::DestroyForFinalShutdown(
+    const VulkanTerminalDeviceTeardownAuthority& authority,
+    const VulkanWaylandPresentationTargetIdentity& expectedIdentity) noexcept
+{
+  const auto status = m_target.DestroyForFinalShutdown(authority, expectedIdentity);
+  if (status != VulkanWaylandPresentationShutdownStatus::DESTROYED)
+    return status;
+
+  // The target drops its reference only after destroying VkSwapchainKHR. Drop the runtime owner's
+  // corresponding reference afterward so VkSurfaceKHR destruction cannot precede swapchain
+  // destruction. Shared successor/predecessor domains remain alive until their final owner exits.
+  m_surface.reset();
+  m_foundation = nullptr;
+  m_presentationGeneration = 0;
+  m_pqPresentationRepresentation.reset();
+  m_presentationFormatContract.reset();
+  m_pqPresentationPrepared = false;
+  return status;
+}
+
+VulkanWaylandPresentationShutdownStatus VulkanRuntimeWaylandTarget::DestroyForFinalShutdown(
+    const VulkanTerminalDeviceTeardownAuthority& authority) noexcept
+{
+  if (!m_foundation || !authority.IsValid() ||
+      authority.Device() != m_foundation->Device().Get() ||
+      authority.ExecutionContext() != m_foundation->Device().ExecutionContext())
+    return VulkanWaylandPresentationShutdownStatus::INVALID_AUTHORITY;
+
+  if (m_target.IsReady())
+    return DestroyForFinalShutdown(authority, m_target.Identity());
+
+  // A core-ready candidate can own VkSurfaceKHR before a swapchain exists. There is no
+  // presentation lifecycle to retire in this case; dropping the sole owner here preserves the
+  // same surface-before-wl_surface order without manufacturing a target generation.
+  if (m_surface &&
+      (!m_surface->IsValid() || m_surface->Instance() != m_foundation->Instance().Get() ||
+       m_surface->ExecutionContext() != authority.ExecutionContext() ||
+       !m_surface->SurfaceIdentity().IsValid()))
+    return VulkanWaylandPresentationShutdownStatus::INVALID_TARGET_STATE;
+  m_surface.reset();
+  m_foundation = nullptr;
+  m_presentationGeneration = 0;
+  m_pqPresentationRepresentation.reset();
+  m_presentationFormatContract.reset();
+  m_pqPresentationPrepared = false;
+  return VulkanWaylandPresentationShutdownStatus::DESTROYED;
 }
 } // namespace KODI::RENDERING::VULKAN

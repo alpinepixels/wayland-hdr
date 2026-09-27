@@ -45,6 +45,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanWaylandSurfaceOwner.cpp TestVulkanWaylandSwapchain.cpp
                       TestVulkanPqWaylandPresentationExecutor.cpp)
   list(APPEND SOURCES TestVulkanWaylandFrameLifecycle.cpp)
+  list(APPEND SOURCES TestVulkanWaylandPresentationShutdown.cpp)
   list(APPEND SOURCES TestVulkanSdrWaylandPresentationCoordinator.cpp)
   list(APPEND SOURCES TestVulkanSignalEnvelope.cpp TestVulkanSignalEnvelopePolicy.cpp)
   list(APPEND SOURCES TestVulkanDiagnosticControl.cpp)
