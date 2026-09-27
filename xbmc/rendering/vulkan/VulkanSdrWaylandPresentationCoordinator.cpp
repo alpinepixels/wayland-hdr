@@ -2,6 +2,21 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+bool IsVulkanSdrPresentationCompatible(
+    const VulkanWaylandOutputRealization& realization,
+    VkFormat completedOutputFormat,
+    VkFormat swapchainFormat) noexcept
+{
+  return realization.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+         realization.primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+         realization.transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
+         realization.colorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT &&
+         IsVulkanSdrOutputTargetFormat(realization.format) &&
+         completedOutputFormat == realization.format &&
+         swapchainFormat == VK_FORMAT_B8G8R8A8_UNORM &&
+         swapchainFormat == realization.format;
+}
+
 VulkanSdrWaylandPresentationCoordinator::VulkanSdrWaylandPresentationCoordinator(
     VulkanWaylandPresentationTarget& target,
     VulkanCommandPool& commandPool,
@@ -43,12 +58,13 @@ bool VulkanSdrWaylandPresentationCoordinator::ValidateRequest(
       request.realization.executionContext != request.executionContext ||
       request.realization.generations.executionContextGeneration !=
           request.executionContext.contextGeneration ||
-      m_target->Swapchain()->Format() != VK_FORMAT_B8G8R8A8_UNORM ||
       request.publication->Current() == std::nullopt)
     return false;
   const auto& output = *request.publication->Current();
   return output.executionContext == request.executionContext &&
-         output.realizationGeneration == request.realizationGeneration && output.IsValid();
+         output.realizationGeneration == request.realizationGeneration && output.IsValid() &&
+         IsVulkanSdrPresentationCompatible(request.realization, output.view.format,
+                                          m_target->Swapchain()->Format());
 }
 
 VulkanSdrWaylandPresentationReceipt

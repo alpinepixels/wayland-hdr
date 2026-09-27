@@ -24,11 +24,32 @@ GraphicsExecutionContextIdentity Identity{GraphicsBackendType::VULKAN,
 int destroySwapchainCalls{};
 VkSwapchainKHR lastOldSwapchain{};
 VkResult createSwapchainResult{VK_SUCCESS};
+VkFormat lastFormat{VK_FORMAT_UNDEFINED};
+VkColorSpaceKHR lastColorSpace{VK_COLOR_SPACE_MAX_ENUM_KHR};
+VkExtent2D lastExtent{};
+VkImageUsageFlags lastUsage{};
+uint32_t lastImageCount{};
+VkSharingMode lastSharingMode{VK_SHARING_MODE_EXCLUSIVE};
+std::vector<uint32_t> lastQueueFamilies;
+VkCompositeAlphaFlagBitsKHR lastCompositeAlpha{};
+VkPresentModeKHR lastPresentMode{VK_PRESENT_MODE_MAX_ENUM_KHR};
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchain(VkDevice, const VkSwapchainCreateInfoKHR* info,
                                                 const VkAllocationCallbacks*, VkSwapchainKHR* out)
 {
   lastOldSwapchain = info->oldSwapchain;
+  lastFormat = info->imageFormat;
+  lastColorSpace = info->imageColorSpace;
+  lastExtent = info->imageExtent;
+  lastUsage = info->imageUsage;
+  lastImageCount = info->minImageCount;
+  lastSharingMode = info->imageSharingMode;
+  lastQueueFamilies.clear();
+  if (info->queueFamilyIndexCount != 0)
+    lastQueueFamilies.assign(info->pQueueFamilyIndices,
+                             info->pQueueFamilyIndices + info->queueFamilyIndexCount);
+  lastCompositeAlpha = info->compositeAlpha;
+  lastPresentMode = info->presentMode;
   if (createSwapchainResult != VK_SUCCESS)
     return createSwapchainResult;
   *out = Swapchain;
@@ -73,6 +94,28 @@ VKAPI_ATTR VkResult VKAPI_CALL Acquire(VkDevice, VkSwapchainKHR, uint64_t, VkSem
   return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL Present(VkQueue, const VkPresentInfoKHR*) { return VK_SUCCESS; }
+
+VulkanWaylandPresentationFormatContract PqContract()
+{
+  VulkanWaylandPresentationFormatContract contract;
+  contract.signal = VulkanWaylandPresentationSignal::PQ;
+  contract.surfaceEncoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  contract.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  contract.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  contract.range = KODI::VIDEO::OutputColorRange::FULL;
+  contract.channelDepth = 10;
+  contract.requiredImageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  contract.alphaOpaque = true;
+  contract.requireOpaqueComposite = true;
+  return contract;
+}
+
+VulkanWaylandPresentationRepresentation PqRepresentation(VkExtent2D extent = {1920, 1080})
+{
+  return {PqContract(), VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+          VK_COLOR_SPACE_PASS_THROUGH_EXT, extent, VK_IMAGE_USAGE_TRANSFER_DST_BIT, 2,
+          VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR};
+}
 } // namespace
 
 VulkanWaylandSwapchainRequest Request()
@@ -104,6 +147,16 @@ TEST(TestVulkanWaylandSwapchain, CreatesExactGenerationOwnedImagesAndSemaphores)
                                          Present}),
             VulkanWaylandSwapchainStatus::SUCCESS);
   EXPECT_EQ(lastOldSwapchain, OldSwapchain);
+  EXPECT_EQ(lastFormat, VK_FORMAT_B8G8R8A8_UNORM);
+  EXPECT_EQ(lastColorSpace, VK_COLOR_SPACE_PASS_THROUGH_EXT);
+  EXPECT_EQ(lastExtent.width, 1920U);
+  EXPECT_EQ(lastExtent.height, 1080U);
+  EXPECT_EQ(lastUsage, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  EXPECT_EQ(lastImageCount, 2U);
+  EXPECT_EQ(lastSharingMode, VK_SHARING_MODE_EXCLUSIVE);
+  EXPECT_TRUE(lastQueueFamilies.empty());
+  EXPECT_EQ(lastCompositeAlpha, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+  EXPECT_EQ(lastPresentMode, VK_PRESENT_MODE_FIFO_KHR);
   EXPECT_EQ(swapchain.ImageCount(), 2U);
   EXPECT_EQ(swapchain.Image(1), Image1);
   EXPECT_EQ(swapchain.ImageView(1), View1);
@@ -117,6 +170,57 @@ TEST(TestVulkanWaylandSwapchain, CreatesExactGenerationOwnedImagesAndSemaphores)
             VulkanWaylandPresentStatus::SUCCESS);
   swapchain.Destroy();
   EXPECT_EQ(destroySwapchainCalls, 1);
+}
+
+TEST(TestVulkanWaylandSwapchain, CreatesExactPackedTenBitPqRepresentation)
+{
+  auto request = Request();
+  request.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  request.presentationContract = PqContract();
+  request.presentationRepresentation = PqRepresentation(request.extent);
+  request.graphicsFamily = 2;
+  request.presentFamily = 5;
+  VulkanWaylandSwapchain swapchain;
+  ASSERT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages, CreateView,
+                                       DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+                                       Present}),
+            VulkanWaylandSwapchainStatus::SUCCESS);
+  EXPECT_EQ(lastFormat, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(lastColorSpace, VK_COLOR_SPACE_PASS_THROUGH_EXT);
+  EXPECT_EQ(lastUsage, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  EXPECT_EQ(lastSharingMode, VK_SHARING_MODE_CONCURRENT);
+  EXPECT_EQ(lastQueueFamilies, (std::vector<uint32_t>{2, 5}));
+  EXPECT_EQ(lastCompositeAlpha, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+  EXPECT_EQ(swapchain.PresentationContract(), PqContract());
+  ASSERT_TRUE(swapchain.PresentationRepresentation().has_value());
+  EXPECT_EQ(*swapchain.PresentationRepresentation(), PqRepresentation(request.extent));
+}
+
+TEST(TestVulkanWaylandSwapchain, RejectsAlternatePackedFormatForPqContract)
+{
+  auto request = Request();
+  request.format = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+  request.presentationContract = PqContract();
+  request.presentationRepresentation = PqRepresentation(request.extent);
+  VulkanWaylandSwapchain swapchain;
+  EXPECT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages, CreateView,
+                                       DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+                                       Present}),
+            VulkanWaylandSwapchainStatus::INVALID_REQUEST);
+}
+
+TEST(TestVulkanWaylandSwapchain, PqRequiresOpaqueCompositeAlpha)
+{
+  auto request = Request();
+  request.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  request.presentationContract = PqContract();
+  request.presentationRepresentation = PqRepresentation(request.extent);
+  request.capabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+  VulkanWaylandSwapchain swapchain;
+  EXPECT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages, CreateView,
+                                       DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+                                       Present}),
+            VulkanWaylandSwapchainStatus::OPAQUE_COMPOSITE_UNSUPPORTED);
 }
 
 TEST(TestVulkanWaylandSwapchain, RejectsMissingTransferDestinationUsage)

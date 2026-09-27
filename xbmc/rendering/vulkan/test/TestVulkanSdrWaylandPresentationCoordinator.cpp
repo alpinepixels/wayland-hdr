@@ -39,3 +39,26 @@ TEST(VulkanSdrWaylandPresentationCoordinatorTest, NullPublicationIsRejectedBefor
   EXPECT_EQ(coordinator.Present(request).result,
             VulkanSdrWaylandPresentationResult::STALE_SOURCE);
 }
+
+TEST(VulkanSdrWaylandPresentationCoordinatorTest, PresentationGuardRejectsPackedTenBitAndPq)
+{
+  VulkanWaylandOutputRealization sdr;
+  sdr.format = VK_FORMAT_B8G8R8A8_UNORM;
+  sdr.colorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+  sdr.surfaceEncoding = KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  sdr.primaries = KODI::VIDEO::OutputColorPrimaries::BT709;
+  sdr.transfer = KODI::VIDEO::OutputColorTransfer::SDR;
+  EXPECT_TRUE(IsVulkanSdrPresentationCompatible(
+      sdr, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM));
+
+  sdr.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  EXPECT_FALSE(IsVulkanSdrPresentationCompatible(
+      sdr, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_B8G8R8A8_UNORM));
+
+  sdr.format = VK_FORMAT_B8G8R8A8_UNORM;
+  sdr.surfaceEncoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  sdr.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  sdr.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  EXPECT_FALSE(IsVulkanSdrPresentationCompatible(
+      sdr, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM));
+}

@@ -116,6 +116,8 @@ set(HEADERS VulkanDevice.h
             VulkanWaylandSurfaceFacts.h
             VulkanWaylandFrameLifecycle.h
             VulkanWaylandPresentationExecutor.h
+            VulkanPqWaylandPresentationExecutor.h
+            VulkanWaylandPresentationFormat.h
             VulkanWaylandPresentationTarget.h
             VulkanSdrWaylandPresentationCoordinator.h
             VulkanGuiShaderSet.h)
@@ -134,7 +136,8 @@ list(APPEND SOURCES VulkanOutputNumericalPolicy.cpp)
 list(APPEND SOURCES VulkanWaylandOutputRealization.cpp)
 list(APPEND SOURCES VulkanWaylandSurfaceFacts.cpp)
 list(APPEND SOURCES VulkanWaylandSurfaceOwner.cpp VulkanWaylandSwapchain.cpp)
-list(APPEND SOURCES VulkanWaylandFrameLifecycle.cpp VulkanWaylandPresentationExecutor.cpp)
+list(APPEND SOURCES VulkanWaylandFrameLifecycle.cpp VulkanWaylandPresentationExecutor.cpp
+                    VulkanPqWaylandPresentationExecutor.cpp)
 list(APPEND SOURCES VulkanWaylandPresentationTarget.cpp)
 list(APPEND SOURCES VulkanSdrWaylandPresentationCoordinator.cpp)
 list(APPEND SOURCES VulkanCompletedVideoTargetPublication.cpp)

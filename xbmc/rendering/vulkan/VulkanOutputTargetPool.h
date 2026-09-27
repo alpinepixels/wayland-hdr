@@ -130,10 +130,21 @@ public:
       const VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus ReleaseAcquired() noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus RetireComplete() noexcept;
+  //! Bind a later read/copy submission to a producer-complete target lease.
+  [[nodiscard]] VulkanOutputTargetPoolStatus MarkCompletedReadSubmitted(
+      const VulkanCompletionToken& token) noexcept;
+  //! Observe completion of the exact later read/copy submission.
+  [[nodiscard]] VulkanOutputTargetPoolStatus Poll() noexcept;
   [[nodiscard]] bool RecordLayoutBarrier(VkCommandBuffer commandBuffer,
                                           VkImageLayout oldLayout,
                                           VkImageLayout newLayout) noexcept;
   [[nodiscard]] bool CommitLayout(VkImageLayout expectedOld, VkImageLayout newLayout) noexcept;
+  //! Read-only source transition authority for a lease whose producer completion is COMPLETE.
+  [[nodiscard]] bool RecordCompletedReadLayoutBarrier(VkCommandBuffer commandBuffer,
+                                                       VkImageLayout oldLayout,
+                                                       VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool CommitCompletedReadLayout(VkImageLayout expectedOld,
+                                                VkImageLayout newLayout) noexcept;
 
 private:
   friend class VulkanOutputTargetPool;
@@ -177,6 +188,8 @@ public:
       const VulkanOutputTargetHandle& handle) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus RetireComplete(
       VulkanOutputTargetLease& lease) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus MarkCompletedReadSubmitted(
+      VulkanOutputTargetLease& lease, const VulkanCompletionToken& token) noexcept;
   [[nodiscard]] bool RecordLayoutBarrier(const VulkanOutputTargetLease& lease,
                                          VkCommandBuffer commandBuffer,
                                          VkImageLayout oldLayout,
@@ -184,6 +197,13 @@ public:
   [[nodiscard]] bool CommitLayout(const VulkanOutputTargetLease& lease,
                                   VkImageLayout expectedOld,
                                   VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool RecordCompletedReadLayoutBarrier(const VulkanOutputTargetLease& lease,
+                                                       VkCommandBuffer commandBuffer,
+                                                       VkImageLayout oldLayout,
+                                                       VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool CommitCompletedReadLayout(VulkanOutputTargetLease& lease,
+                                                VkImageLayout expectedOld,
+                                                VkImageLayout newLayout) noexcept;
 
   [[nodiscard]] VulkanOutputTargetState State(std::size_t slot) const noexcept;
   [[nodiscard]] std::size_t TargetCount() const noexcept { return m_targets.size(); }

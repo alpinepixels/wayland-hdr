@@ -91,6 +91,18 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetLease::RetireComplete() noexcept
   return m_pool ? m_pool->RetireComplete(*this) : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
 }
 
+VulkanOutputTargetPoolStatus VulkanOutputTargetLease::MarkCompletedReadSubmitted(
+    const VulkanCompletionToken& token) noexcept
+{
+  return m_pool ? m_pool->MarkCompletedReadSubmitted(*this, token)
+                : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetLease::Poll() noexcept
+{
+  return m_pool ? m_pool->Poll(m_handle) : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+}
+
 bool VulkanOutputTargetLease::RecordLayoutBarrier(VkCommandBuffer commandBuffer,
                                                   VkImageLayout oldLayout,
                                                   VkImageLayout newLayout) noexcept
@@ -102,6 +114,20 @@ bool VulkanOutputTargetLease::CommitLayout(VkImageLayout expectedOld,
                                            VkImageLayout newLayout) noexcept
 {
   return m_pool && m_pool->CommitLayout(*this, expectedOld, newLayout);
+}
+
+bool VulkanOutputTargetLease::RecordCompletedReadLayoutBarrier(VkCommandBuffer commandBuffer,
+                                                               VkImageLayout oldLayout,
+                                                               VkImageLayout newLayout) noexcept
+{
+  return m_pool && m_pool->RecordCompletedReadLayoutBarrier(*this, commandBuffer, oldLayout,
+                                                              newLayout);
+}
+
+bool VulkanOutputTargetLease::CommitCompletedReadLayout(VkImageLayout expectedOld,
+                                                        VkImageLayout newLayout) noexcept
+{
+  return m_pool && m_pool->CommitCompletedReadLayout(*this, expectedOld, newLayout);
 }
 
 VulkanOutputTargetPool::VulkanOutputTargetPool(
@@ -283,6 +309,26 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::RetireComplete(
   return VulkanOutputTargetPoolStatus::RETIRED;
 }
 
+VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkCompletedReadSubmitted(
+    VulkanOutputTargetLease& lease, const VulkanCompletionToken& token) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!target || !lease.m_active || target->state != VulkanOutputTargetState::COMPLETE ||
+      target->token.semaphore != VK_NULL_HANDLE)
+    return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  if (!ValidToken(token, *m_completion, m_executionContext))
+  {
+    // Work may already have been submitted by the caller. Without its exact
+    // completion identity this live-device resource cannot safely be reused.
+    Contain(*target);
+    InvalidateLease(lease);
+    return VulkanOutputTargetPoolStatus::CONTAINED;
+  }
+  target->token = token;
+  target->state = VulkanOutputTargetState::PENDING;
+  return VulkanOutputTargetPoolStatus::PENDING;
+}
+
 bool VulkanOutputTargetPool::RecordLayoutBarrier(const VulkanOutputTargetLease& lease,
                                                 VkCommandBuffer commandBuffer,
                                                 VkImageLayout oldLayout,
@@ -303,6 +349,34 @@ bool VulkanOutputTargetPool::CommitLayout(const VulkanOutputTargetLease& lease,
       !target->target->Resource()->CommitRecordedLayout(expectedOld, newLayout))
     return false;
   target->view.layout = newLayout;
+  return true;
+}
+
+bool VulkanOutputTargetPool::RecordCompletedReadLayoutBarrier(
+    const VulkanOutputTargetLease& lease,
+    VkCommandBuffer commandBuffer,
+    VkImageLayout oldLayout,
+    VkImageLayout newLayout) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  return target != nullptr && lease.m_active && target->state == VulkanOutputTargetState::COMPLETE &&
+         target->token.semaphore == VK_NULL_HANDLE && target->target && target->target->Resource() &&
+         target->view.layout == oldLayout && commandBuffer != VK_NULL_HANDLE &&
+         target->target->Resource()->RecordLayoutBarrier(commandBuffer, oldLayout, newLayout);
+}
+
+bool VulkanOutputTargetPool::CommitCompletedReadLayout(VulkanOutputTargetLease& lease,
+                                                       VkImageLayout expectedOld,
+                                                       VkImageLayout newLayout) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!target || !lease.m_active || target->state != VulkanOutputTargetState::COMPLETE ||
+      target->token.semaphore != VK_NULL_HANDLE || !target->target ||
+      !target->target->Resource() || target->view.layout != expectedOld ||
+      !target->target->Resource()->CommitRecordedLayout(expectedOld, newLayout))
+    return false;
+  target->view.layout = newLayout;
+  lease.m_view.layout = newLayout;
   return true;
 }
 

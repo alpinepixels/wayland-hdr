@@ -1,9 +1,11 @@
 #pragma once
 
 #include "VulkanPresentationState.h"
+#include "VulkanWaylandPresentationFormat.h"
 #include "VulkanWaylandSurfaceOwner.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace KODI::RENDERING::VULKAN
@@ -23,7 +25,12 @@ struct VulkanWaylandSwapchainRequest
   uint32_t graphicsFamily{};
   uint32_t presentFamily{};
   VkPresentModeKHR presentMode{VK_PRESENT_MODE_FIFO_KHR};
+  VulkanWaylandPresentationFormatContract presentationContract;
+  std::optional<VulkanWaylandPresentationRepresentation> presentationRepresentation;
 };
+
+[[nodiscard]] uint32_t ResolveVulkanWaylandSwapchainImageCount(
+    const VkSurfaceCapabilitiesKHR& capabilities) noexcept;
 
 struct VulkanWaylandSwapchainNativeApi
 {
@@ -45,6 +52,7 @@ enum class VulkanWaylandSwapchainStatus
   UNSUPPORTED_FORMAT,
   INVALID_EXTENT,
   TRANSFER_DESTINATION_UNSUPPORTED,
+  OPAQUE_COMPOSITE_UNSUPPORTED,
   CREATE_FAILED,
   IMAGE_QUERY_FAILED,
   IMAGE_VIEW_FAILED,
@@ -98,10 +106,24 @@ public:
   void Destroy() noexcept;
 
   [[nodiscard]] bool IsValid() const noexcept { return m_swapchain != VK_NULL_HANDLE; }
+  [[nodiscard]] VkDevice Device() const noexcept { return m_device; }
   [[nodiscard]] VkSwapchainKHR Swapchain() const noexcept { return m_swapchain; }
   [[nodiscard]] VkResult LastCreateResult() const noexcept { return m_lastCreateResult; }
   [[nodiscard]] VkFormat Format() const noexcept { return m_format; }
   [[nodiscard]] VkColorSpaceKHR ColorSpace() const noexcept { return m_colorSpace; }
+  [[nodiscard]] VkCompositeAlphaFlagBitsKHR CompositeAlpha() const noexcept
+  {
+    return m_compositeAlpha;
+  }
+  [[nodiscard]] const VulkanWaylandPresentationFormatContract& PresentationContract() const noexcept
+  {
+    return m_presentationContract;
+  }
+  [[nodiscard]] const std::optional<VulkanWaylandPresentationRepresentation>&
+  PresentationRepresentation() const noexcept
+  {
+    return m_presentationRepresentation;
+  }
   [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
   [[nodiscard]] uint64_t Generation() const noexcept { return m_swapchainGeneration; }
   [[nodiscard]] uint64_t SurfaceGeneration() const noexcept { return m_surfaceGeneration; }
@@ -141,10 +163,13 @@ private:
   VkResult m_lastCreateResult{VK_SUCCESS};
   VkFormat m_format{VK_FORMAT_UNDEFINED};
   VkColorSpaceKHR m_colorSpace{VK_COLOR_SPACE_MAX_ENUM_KHR};
+  VkCompositeAlphaFlagBitsKHR m_compositeAlpha{VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR};
   VkExtent2D m_extent{};
   uint64_t m_swapchainGeneration{};
   uint64_t m_surfaceGeneration{};
   GraphicsExecutionContextIdentity m_executionContext;
+  VulkanWaylandPresentationFormatContract m_presentationContract;
+  std::optional<VulkanWaylandPresentationRepresentation> m_presentationRepresentation;
   VulkanWaylandSwapchainNativeApi m_api;
   std::vector<ImageRecord> m_images;
 };

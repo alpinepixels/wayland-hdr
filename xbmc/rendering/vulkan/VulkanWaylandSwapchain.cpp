@@ -20,19 +20,16 @@ uint64_t HandleValue(Handle handle) noexcept
     return static_cast<uint64_t>(handle);
 }
 
-bool ValidFormat(VkFormat format) noexcept
-{
-  return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM;
-}
+} // namespace
 
-uint32_t ChooseImageCount(const VkSurfaceCapabilitiesKHR& capabilities) noexcept
+uint32_t ResolveVulkanWaylandSwapchainImageCount(
+    const VkSurfaceCapabilitiesKHR& capabilities) noexcept
 {
   uint32_t count = capabilities.minImageCount + 1;
   if (capabilities.maxImageCount != 0)
     count = std::min(count, capabilities.maxImageCount);
   return count;
 }
-} // namespace
 
 VulkanWaylandSwapchain::~VulkanWaylandSwapchain()
 {
@@ -45,10 +42,13 @@ VulkanWaylandSwapchain::VulkanWaylandSwapchain(VulkanWaylandSwapchain&& other) n
     m_lastCreateResult(std::exchange(other.m_lastCreateResult, VK_SUCCESS)),
     m_format(other.m_format),
     m_colorSpace(other.m_colorSpace),
+    m_compositeAlpha(other.m_compositeAlpha),
     m_extent(other.m_extent),
     m_swapchainGeneration(std::exchange(other.m_swapchainGeneration, 0)),
     m_surfaceGeneration(std::exchange(other.m_surfaceGeneration, 0)),
     m_executionContext(other.m_executionContext),
+    m_presentationContract(other.m_presentationContract),
+    m_presentationRepresentation(std::move(other.m_presentationRepresentation)),
     m_api(other.m_api),
     m_images(std::move(other.m_images))
 {
@@ -65,10 +65,13 @@ VulkanWaylandSwapchain& VulkanWaylandSwapchain::operator=(
     m_lastCreateResult = std::exchange(other.m_lastCreateResult, VK_SUCCESS);
     m_format = other.m_format;
     m_colorSpace = other.m_colorSpace;
+    m_compositeAlpha = other.m_compositeAlpha;
     m_extent = other.m_extent;
     m_swapchainGeneration = std::exchange(other.m_swapchainGeneration, 0);
     m_surfaceGeneration = std::exchange(other.m_surfaceGeneration, 0);
     m_executionContext = other.m_executionContext;
+    m_presentationContract = other.m_presentationContract;
+    m_presentationRepresentation = std::move(other.m_presentationRepresentation);
     m_api = other.m_api;
     m_images = std::move(other.m_images);
   }
@@ -84,26 +87,49 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   if (request.device == VK_NULL_HANDLE || request.surface == VK_NULL_HANDLE ||
       !request.executionContext.IsValid() || request.swapchainGeneration == 0 ||
       request.surfaceGeneration == 0 || request.extent.width == 0 || request.extent.height == 0 ||
-      !ValidFormat(request.format) || request.colorSpace != VK_COLOR_SPACE_PASS_THROUGH_EXT ||
+      !request.presentationContract.IsValidFor(request.format, request.colorSpace) ||
       request.presentMode != VK_PRESENT_MODE_FIFO_KHR ||
       api.createSwapchain == nullptr ||
       api.destroySwapchain == nullptr || api.getSwapchainImages == nullptr ||
       api.createImageView == nullptr || api.destroyImageView == nullptr ||
       api.createSemaphore == nullptr || api.destroySemaphore == nullptr)
     return VulkanWaylandSwapchainStatus::INVALID_REQUEST;
+  const uint32_t resolvedImageCount =
+      ResolveVulkanWaylandSwapchainImageCount(request.capabilities);
+  if (request.presentationContract.signal == VulkanWaylandPresentationSignal::PQ &&
+      !request.presentationRepresentation)
+    return VulkanWaylandSwapchainStatus::INVALID_REQUEST;
+  if (request.presentationRepresentation)
+  {
+    const auto& representation = *request.presentationRepresentation;
+    if (!representation.IsValid() || representation.signal != request.presentationContract ||
+        representation.format != request.format || representation.colorSpace != request.colorSpace ||
+        representation.extent.width != request.extent.width ||
+        representation.extent.height != request.extent.height ||
+        representation.imageUsage != request.presentationContract.requiredImageUsage ||
+        representation.imageCount != resolvedImageCount)
+      return VulkanWaylandSwapchainStatus::INVALID_REQUEST;
+  }
   if ((request.capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0)
     return VulkanWaylandSwapchainStatus::TRANSFER_DESTINATION_UNSUPPORTED;
+  if (request.presentationContract.requireOpaqueComposite &&
+      ((request.capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0 ||
+       (request.presentationRepresentation &&
+        request.presentationRepresentation->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)))
+    return VulkanWaylandSwapchainStatus::OPAQUE_COMPOSITE_UNSUPPORTED;
 
   VkSwapchainCreateInfoKHR createInfo{};
   createInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
   createInfo.surface = request.surface;
   createInfo.oldSwapchain = request.oldSwapchain;
-  createInfo.minImageCount = ChooseImageCount(request.capabilities);
+  createInfo.minImageCount = request.presentationRepresentation
+                                 ? request.presentationRepresentation->imageCount
+                                 : resolvedImageCount;
   createInfo.imageFormat = request.format;
   createInfo.imageColorSpace = request.colorSpace;
   createInfo.imageExtent = request.extent;
   createInfo.imageArrayLayers = 1;
-  createInfo.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  createInfo.imageUsage = request.presentationContract.requiredImageUsage;
   createInfo.imageSharingMode = request.graphicsFamily == request.presentFamily
                                     ? VK_SHARING_MODE_EXCLUSIVE
                                     : VK_SHARING_MODE_CONCURRENT;
@@ -114,8 +140,11 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
     createInfo.pQueueFamilyIndices = families;
   }
   createInfo.preTransform = request.capabilities.currentTransform;
-  createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-  if ((request.capabilities.supportedCompositeAlpha & createInfo.compositeAlpha) == 0)
+  createInfo.compositeAlpha = request.presentationRepresentation
+                                  ? request.presentationRepresentation->compositeAlpha
+                                  : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+  if (!request.presentationRepresentation &&
+      (request.capabilities.supportedCompositeAlpha & createInfo.compositeAlpha) == 0)
   {
     constexpr VkCompositeAlphaFlagBitsKHR candidates[] = {
         VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
@@ -132,6 +161,9 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   }
   if ((request.capabilities.supportedCompositeAlpha & createInfo.compositeAlpha) == 0)
     return VulkanWaylandSwapchainStatus::INVALID_REQUEST;
+  if (request.presentationContract.requireOpaqueComposite &&
+      createInfo.compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+    return VulkanWaylandSwapchainStatus::OPAQUE_COMPOSITE_UNSUPPORTED;
   createInfo.presentMode = request.presentMode;
   createInfo.clipped = VK_TRUE;
 
@@ -216,10 +248,13 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   m_swapchain = swapchain;
   m_format = request.format;
   m_colorSpace = request.colorSpace;
+  m_compositeAlpha = createInfo.compositeAlpha;
   m_extent = request.extent;
   m_swapchainGeneration = request.swapchainGeneration;
   m_surfaceGeneration = request.surfaceGeneration;
   m_executionContext = request.executionContext;
+  m_presentationContract = request.presentationContract;
+  m_presentationRepresentation = request.presentationRepresentation;
   m_api = api;
   m_images = std::move(records);
   CLog::Log(LOGINFO,
@@ -252,10 +287,13 @@ void VulkanWaylandSwapchain::Destroy() noexcept
   m_lastCreateResult = VK_SUCCESS;
   m_format = VK_FORMAT_UNDEFINED;
   m_colorSpace = VK_COLOR_SPACE_MAX_ENUM_KHR;
+  m_compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
   m_extent = {};
   m_swapchainGeneration = 0;
   m_surfaceGeneration = 0;
+  m_presentationRepresentation.reset();
   m_executionContext = {};
+  m_presentationContract = {};
 }
 
 VkImage VulkanWaylandSwapchain::Image(uint32_t index) const noexcept

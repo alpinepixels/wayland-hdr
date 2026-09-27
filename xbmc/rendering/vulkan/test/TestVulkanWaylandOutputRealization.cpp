@@ -43,7 +43,8 @@ VulkanOutputTransformContract Contract(OutputEncoding encoding = OutputEncoding:
   value.outputHeight = 1080;
   value.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
   value.sdrReferenceWhiteNits = 203.0F;
-  value.generations = {1, 2, 3, 4, 5, 6, 7, 23, 8, 9};
+  value.videoProvenance = KODI::VIDEO::VideoOutputContractGenerations{1, 2, 3, 4, 5, 6, 7,
+                                                                    23, 8, 9};
   return value;
 }
 
@@ -51,7 +52,9 @@ VulkanWaylandSurfaceSnapshot Surface(std::initializer_list<VkSurfaceFormatKHR> f
 {
   VulkanWaylandSurfaceSnapshot value;
   value.generation = 4;
-  value.capabilities.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  value.capabilities.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  value.capabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
   value.formats = formats;
   return value;
 }
@@ -72,6 +75,15 @@ TEST(VulkanWaylandOutputRealizationTest, SdrEightBitSelectsUnorm)
   EXPECT_EQ(result.realization->colorSpace, VK_COLOR_SPACE_PASS_THROUGH_EXT);
 }
 
+TEST(VulkanWaylandOutputRealizationTest, SdrRequiresVideoOutputProvenance)
+{
+  auto contract = Contract();
+  contract.videoProvenance.reset();
+  const auto result = ResolveVulkanWaylandOutputRealization(
+      contract, Surface({Format(VK_FORMAT_B8G8R8A8_UNORM)}));
+  EXPECT_EQ(result.status, VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT);
+}
+
 TEST(VulkanWaylandOutputRealizationTest, SdrEightBitUsesExactPreferredBgraFormat)
 {
   const auto result = ResolveVulkanWaylandOutputRealization(
@@ -84,7 +96,7 @@ TEST(VulkanWaylandOutputRealizationTest, SdrEightBitUsesExactPreferredBgraFormat
 TEST(VulkanWaylandOutputRealizationTest, NativeSurfaceAndSemanticAdapterGenerationsAreIndependent)
 {
   auto contract = Contract();
-  contract.generations.surfaceAdapterGeneration = 7;
+  contract.videoProvenance->surfaceAdapterGeneration = 7;
   auto surface = Surface({Format(VK_FORMAT_B8G8R8A8_UNORM)});
   surface.generation = 41;
 
@@ -122,13 +134,13 @@ TEST(VulkanWaylandOutputRealizationTest, PreferredPackedFormatWins)
   EXPECT_EQ(result.realization->format, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
 }
 
-TEST(VulkanWaylandOutputRealizationTest, AlternatePackedFormatIsAccepted)
+TEST(VulkanWaylandOutputRealizationTest, PqAlternatePackedFormatIsDetectedButRejected)
 {
   const auto result = ResolveVulkanWaylandOutputRealization(
       Contract(OutputEncoding::PQ_BT2020, 10),
       Surface({Format(VK_FORMAT_A2R10G10B10_UNORM_PACK32)}));
-  ASSERT_TRUE(result.IsValid());
-  EXPECT_EQ(result.realization->format, VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+  EXPECT_EQ(result.status,
+            VulkanWaylandOutputRealizationStatus::PQ_ALTERNATE_FORMAT_UNQUALIFIED);
 }
 
 TEST(VulkanWaylandOutputRealizationTest, EnumerationOrderDoesNotChangeSelection)
@@ -152,6 +164,71 @@ TEST(VulkanWaylandOutputRealizationTest, SrgbFormatsAreNeverSelected)
       Contract(), Surface({Format(VK_FORMAT_R8G8B8A8_SRGB),
                            Format(VK_FORMAT_B8G8R8A8_SRGB)}));
   EXPECT_EQ(result.status, VulkanWaylandOutputRealizationStatus::NO_COMPATIBLE_FORMAT);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, PqRequiresExactA2b10PassThroughPair)
+{
+  const auto result = ResolveVulkanWaylandOutputRealization(
+      Contract(OutputEncoding::PQ_BT2020, 10),
+      Surface({Format(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT)}));
+  EXPECT_EQ(result.status, VulkanWaylandOutputRealizationStatus::PASS_THROUGH_UNAVAILABLE);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, PqRequiresTransferDestinationSurfaceUsage)
+{
+  auto surface = Surface({Format(VK_FORMAT_A2B10G10R10_UNORM_PACK32)});
+  surface.capabilities.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  const auto result = ResolveVulkanWaylandOutputRealization(
+      Contract(OutputEncoding::PQ_BT2020, 10), surface);
+  EXPECT_EQ(result.status,
+            VulkanWaylandOutputRealizationStatus::TRANSFER_DESTINATION_UNSUPPORTED);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, PreparedPqRepresentationMustRemainCurrent)
+{
+  auto current = Surface({Format(VK_FORMAT_A2B10G10R10_UNORM_PACK32)});
+  current.capabilities.currentExtent = {1920, 1080};
+  current.capabilities.minImageCount = 1;
+  const auto selected = ResolveVulkanWaylandPqOutputRealization(
+      OutputColorRange::FULL, 10, Context(), current);
+  ASSERT_TRUE(selected.IsValid());
+  VulkanWaylandPresentationRepresentation representation{
+      MakeVulkanWaylandPresentationFormatContract(*selected.realization),
+      selected.realization->format,
+      selected.realization->colorSpace,
+      {1920, 1080},
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      2,
+      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR};
+  ASSERT_TRUE(representation.IsValid());
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, current),
+            VulkanWaylandPqRepresentationCurrentness::CURRENT);
+
+  auto changedFormat = current;
+  changedFormat.formats = {Format(VK_FORMAT_A2R10G10B10_UNORM_PACK32)};
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, changedFormat),
+            VulkanWaylandPqRepresentationCurrentness::FORMAT_PAIR_DISAPPEARED);
+
+  auto changedUsage = current;
+  changedUsage.capabilities.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, changedUsage),
+            VulkanWaylandPqRepresentationCurrentness::TRANSFER_DESTINATION_UNSUPPORTED);
+
+  auto changedAlpha = current;
+  changedAlpha.capabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, changedAlpha),
+            VulkanWaylandPqRepresentationCurrentness::OPAQUE_COMPOSITE_UNSUPPORTED);
+
+  auto changedExtent = current;
+  changedExtent.capabilities.currentExtent = {1280, 720};
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, changedExtent),
+            VulkanWaylandPqRepresentationCurrentness::EXTENT_CHANGED);
+
+  auto changedImageCount = current;
+  changedImageCount.capabilities.minImageCount = 2;
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation,
+                                                              changedImageCount),
+            VulkanWaylandPqRepresentationCurrentness::IMAGE_COUNT_CHANGED);
 }
 
 TEST(VulkanWaylandOutputRealizationTest, Hdr10ColorspaceIsNotSelected)
@@ -191,7 +268,7 @@ TEST(VulkanWaylandOutputRealizationTest, TenBitNeverFallsBackToEightBit)
 {
   const auto result = ResolveVulkanWaylandOutputRealization(
       Contract(OutputEncoding::PQ_BT2020, 10), Surface({Format(VK_FORMAT_B8G8R8A8_UNORM)}));
-  EXPECT_EQ(result.status, VulkanWaylandOutputRealizationStatus::NO_COMPATIBLE_FORMAT);
+  EXPECT_EQ(result.status, VulkanWaylandOutputRealizationStatus::PQ_PACKED10_UNAVAILABLE);
 }
 
 TEST(VulkanWaylandOutputRealizationTest, UnsupportedChannelDepthFailsClosed)

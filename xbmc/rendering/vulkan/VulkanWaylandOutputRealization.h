@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanOutputTransformContract.h"
+#include "VulkanWaylandPresentationFormat.h"
 #include "VulkanWaylandSurfaceFacts.h"
 
 #include <cstdint>
@@ -26,6 +27,10 @@ enum class VulkanWaylandOutputRealizationStatus
   UNSUPPORTED_OUTPUT_ENCODING,
   UNSUPPORTED_CHANNEL_DEPTH,
   HLG_NUMERICAL_POLICY_UNRESOLVED,
+  PQ_ALTERNATE_FORMAT_UNQUALIFIED,
+  PQ_PACKED10_UNAVAILABLE,
+  TRANSFER_DESTINATION_UNSUPPORTED,
+  STALE_SURFACE,
 };
 
 enum class VulkanWaylandStoragePrecision
@@ -124,7 +129,34 @@ struct VulkanWaylandOutputRealizationResult
   }
 };
 
+enum class VulkanWaylandPqRepresentationCurrentness
+{
+  CURRENT,
+  INVALID_REPRESENTATION,
+  FORMAT_PAIR_DISAPPEARED,
+  TRANSFER_DESTINATION_UNSUPPORTED,
+  OPAQUE_COMPOSITE_UNSUPPORTED,
+  EXTENT_CHANGED,
+  IMAGE_COUNT_CHANGED,
+};
+
 [[nodiscard]] VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
     const VulkanOutputTransformContract& contract,
     const VulkanWaylandSurfaceSnapshot& surface) noexcept;
+
+//! Resolve the format-only portion for the already-qualified internal PQ contract.
+//! It intentionally selects only A2B10G10R10 + PASS_THROUGH and never attaches it.
+[[nodiscard]] VulkanWaylandOutputRealizationResult ResolveVulkanWaylandPqOutputRealization(
+    KODI::VIDEO::OutputColorRange range,
+    uint8_t channelDepth,
+    const GraphicsExecutionContextIdentity& executionContext,
+    const VulkanWaylandSurfaceSnapshot& surface) noexcept;
+
+[[nodiscard]] VulkanWaylandPresentationFormatContract MakeVulkanWaylandPresentationFormatContract(
+    const VulkanWaylandOutputRealization& realization) noexcept;
+
+[[nodiscard]] VulkanWaylandPqRepresentationCurrentness
+ValidateVulkanWaylandPqRepresentationCurrentness(
+    const VulkanWaylandPresentationRepresentation& representation,
+    const VulkanWaylandSurfaceSnapshot& currentSurface) noexcept;
 } // namespace KODI::RENDERING::VULKAN

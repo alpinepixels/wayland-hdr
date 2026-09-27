@@ -79,6 +79,12 @@ struct VulkanSdrWaylandPresentationReceipt
   bool successorRequested{};
 };
 
+//! True only for the existing SDR source/swapchain representation and signal contract.
+[[nodiscard]] bool IsVulkanSdrPresentationCompatible(
+    const VulkanWaylandOutputRealization& realization,
+    VkFormat completedOutputFormat,
+    VkFormat swapchainFormat) noexcept;
+
 //! The production boundary between the completed SDR publication and native WSI.
 class VulkanSdrWaylandPresentationCoordinator final
 {
