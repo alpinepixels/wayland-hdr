@@ -129,6 +129,16 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool requestIdentityMatch{};
   bool routeEligibilityEvaluated{};
   bool routeEligible{};
+  bool routeSourceHdr10{};
+  bool routeExecutionQualified{};
+  bool routeDispositionSupported{};
+  bool routeNoSafeFallback{};
+  bool routeProcessingPathColorProcessor{};
+  bool routeNoDolbyVisionReshape{};
+  bool routeToneMapNone{};
+  bool routeDynamicMetadataNone{};
+  bool routeSourceNotDolbyVision{};
+  bool routeNoUsableDynamicMetadata{};
   bool scanEligibilityEvaluated{};
   bool scanEligible{};
   bool fullFrameEligibilityEvaluated{};
@@ -209,6 +219,10 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool sourceMatrixBt2020Ncl{};
   bool containmentEvaluated{};
   bool containmentValid{};
+  bool containmentExecutionIdentityEvaluated{};
+  bool containmentExecutionIdentityMatches{};
+  bool containmentPreTransferApplied{};
+  bool containmentLinearTargetApplied{};
   VideoSignalInterval containedTransferInput;
   VideoSignalInterval lumaCodeInterval;
   VideoSignalInterval chromaCodeInterval;
@@ -290,6 +304,7 @@ struct VideoSignalEnvelopePolicyDecision
     const VideoColorRenderRequest& request,
     const VideoReconstructionGainQualification& reconstruction,
     const VideoSignalContainmentQualification& containment,
+    uint64_t producerOperationGeneration,
     uint32_t targetWidth,
     uint32_t targetHeight,
     bool fullFrame,
@@ -303,15 +318,25 @@ struct VideoSignalEnvelopePolicyDecision
   auto& diagnostics = decision.diagnostics;
 
   diagnostics.routeEligibilityEvaluated = true;
+  diagnostics.routeSourceHdr10 = source.classification == VideoSourceClassification::HDR10;
+  diagnostics.routeExecutionQualified = request.execution == ColorExecutionDisposition::QUALIFIED;
+  diagnostics.routeDispositionSupported = request.disposition == PolicyDisposition::SUPPORTED;
+  diagnostics.routeNoSafeFallback = request.safeFallbackExecution == SafeFallbackExecution::NONE;
+  diagnostics.routeProcessingPathColorProcessor =
+      request.processing.path == ProcessingPath::COLOR_PROCESSOR;
+  diagnostics.routeNoDolbyVisionReshape =
+      request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE;
+  diagnostics.routeToneMapNone = request.processing.toneMap == ToneMapMode::NONE;
+  diagnostics.routeDynamicMetadataNone =
+      request.processing.dynamicMetadata == DynamicMetadataMode::NONE;
+  diagnostics.routeSourceNotDolbyVision = !source.dolbyVision;
+  diagnostics.routeNoUsableDynamicMetadata = !source.HasUsableDynamicMetadata();
   diagnostics.routeEligible =
-      request.execution == ColorExecutionDisposition::QUALIFIED &&
-      request.disposition == PolicyDisposition::SUPPORTED &&
-      request.safeFallbackExecution == SafeFallbackExecution::NONE &&
-      request.processing.path == ProcessingPath::COLOR_PROCESSOR &&
-      request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
-      request.processing.toneMap == ToneMapMode::NONE &&
-      request.processing.dynamicMetadata == DynamicMetadataMode::NONE && !source.dolbyVision &&
-      !source.HasUsableDynamicMetadata();
+      diagnostics.routeSourceHdr10 && diagnostics.routeExecutionQualified &&
+      diagnostics.routeDispositionSupported && diagnostics.routeNoSafeFallback &&
+      diagnostics.routeProcessingPathColorProcessor && diagnostics.routeNoDolbyVisionReshape &&
+      diagnostics.routeToneMapNone && diagnostics.routeDynamicMetadataNone &&
+      diagnostics.routeSourceNotDolbyVision && diagnostics.routeNoUsableDynamicMetadata;
   if (!diagnostics.routeEligible)
     return unknown(VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
 
@@ -518,13 +543,26 @@ struct VideoSignalEnvelopePolicyDecision
                             std::max({red.maximum, green.maximum, blue.maximum})};
 
   diagnostics.containmentEvaluated = true;
-  diagnostics.containmentValid = containment.IsValid() &&
-                                 containment.preTransferMinimum == HDR10_PQ_COMPONENT_MIN &&
-                                 containment.preTransferMaximum == HDR10_PQ_COMPONENT_MAX &&
-                                 containment.linearTargetMinimum == 0.0 &&
-                                 containment.linearTargetMaximum == static_cast<double>(
-                                     HdrLinearWorkingScale::NitsToWorkingUnits(
-                                         static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS)));
+  diagnostics.containmentExecutionIdentityEvaluated = true;
+  diagnostics.containmentPreTransferApplied = containment.preTransferContainmentApplied;
+  diagnostics.containmentLinearTargetApplied = containment.linearTargetContainmentApplied;
+  diagnostics.containmentExecutionIdentityMatches =
+      containment.execution.presentation.epoch == request.identity.epoch &&
+      containment.execution.presentation.sequence == request.identity.sequence &&
+      containment.execution.presentation.timelineGeneration ==
+          request.identity.timelineGeneration &&
+      containment.execution.targetGeneration == targetGeneration &&
+      producerOperationGeneration != 0 &&
+      containment.execution.operationGeneration == producerOperationGeneration;
+  diagnostics.containmentValid =
+      containment.IsValid() && diagnostics.containmentExecutionIdentityMatches &&
+      containment.preTransferContainmentApplied && containment.linearTargetContainmentApplied &&
+      containment.preTransferMinimum == HDR10_PQ_COMPONENT_MIN &&
+      containment.preTransferMaximum == HDR10_PQ_COMPONENT_MAX &&
+      containment.linearTargetMinimum == 0.0 &&
+      containment.linearTargetMaximum ==
+          static_cast<double>(HdrLinearWorkingScale::NitsToWorkingUnits(
+              static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS)));
   if (!diagnostics.containmentValid)
     return unknown(VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
 
@@ -572,7 +610,8 @@ struct VideoSignalEnvelopePolicyDecision
     uint32_t targetHeight,
     bool fullFrame,
     uint64_t targetGeneration,
-    const VideoSignalContainmentQualification& containment = {})
+    const VideoSignalContainmentQualification& containment = {},
+    uint64_t producerOperationGeneration = 0)
 {
   VideoSignalEnvelopePolicyDecision decision{
       LinearSignalEnvelope::Unknown({}, targetGeneration), {}, {}};
@@ -597,8 +636,8 @@ struct VideoSignalEnvelopePolicyDecision
 
   if (source.classification == VideoSourceClassification::HDR10)
     return ResolveHdr10SignalEnvelopePolicy(source, request, reconstruction, containment,
-                                            targetWidth, targetHeight, fullFrame,
-                                            targetGeneration, std::move(decision));
+                                            producerOperationGeneration, targetWidth, targetHeight,
+                                            fullFrame, targetGeneration, std::move(decision));
 
   decision.diagnostics.routeEligibilityEvaluated = true;
   decision.diagnostics.routeEligible =

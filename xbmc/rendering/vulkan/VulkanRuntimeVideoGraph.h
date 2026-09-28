@@ -135,6 +135,10 @@ public:
   {
     return m_producer && m_producer->SupportsFieldAwareExecution();
   }
+  [[nodiscard]] bool SupportsHdr10SignalContainment() const noexcept
+  {
+    return m_producer && m_producer->SupportsHdr10SignalContainment();
+  }
   [[nodiscard]] uint32_t PresentationBufferCapacity() const noexcept
   {
     return m_producer ? m_producer->PresentationBufferCapacity() : 0;

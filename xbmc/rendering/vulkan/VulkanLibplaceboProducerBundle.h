@@ -123,6 +123,10 @@ public:
   {
     return m_executor != nullptr;
   }
+  [[nodiscard]] bool SupportsHdr10SignalContainment() const noexcept
+  {
+    return m_executor != nullptr;
+  }
 
   [[nodiscard]] bool PrepareTarget(
       const KODI::VIDEO::LIBPLACEBO::RendererSlotHandle& slot,

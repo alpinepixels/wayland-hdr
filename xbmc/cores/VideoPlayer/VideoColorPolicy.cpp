@@ -236,6 +236,16 @@ bool CanUseHdr10PeakDetection(const VideoSourceColorState& source,
          CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
 }
 
+bool CanUseHdr10SignalContainment(const VideoSourceColorState& source,
+                                  const RendererColorCapabilities& renderer,
+                                  const VideoColorPolicySettings& settings,
+                                  SourceScanMode scanMode)
+{
+  return source.classification == VideoSourceClassification::HDR10 && !source.dolbyVision &&
+         !source.HasUsableDynamicMetadata() && renderer.hdr10SignalContainment &&
+         CanUseColorProcessor(settings) && IsImportable(renderer, scanMode);
+}
+
 bool NativePresentationAvailable(const RendererColorCapabilities& renderer)
 {
   return renderer.nativePlatformPresentation &&
@@ -499,7 +509,8 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
       if (!IsImportable(renderer, scanMode))
         return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                             ImportFailureReason(scanMode));
-      processing.path = CanUseHdr10PeakDetection(source, renderer, settings, scanMode)
+      processing.path = (CanUseHdr10PeakDetection(source, renderer, settings, scanMode) ||
+                         CanUseHdr10SignalContainment(source, renderer, settings, scanMode))
                             ? ProcessingPath::COLOR_PROCESSOR
                             : ProcessingPath::DIRECT;
     }

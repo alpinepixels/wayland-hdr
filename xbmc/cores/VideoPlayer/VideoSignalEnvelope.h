@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "DVDCodecs/Video/VideoFrameIdentity.h"
 #include "GuiCompositionAlphaBlend.h"
 
 #include <algorithm>
@@ -56,6 +57,21 @@ struct VideoReconstructionGainQualification
 // not interpret a backend hook, shader, or renderer option.
 struct VideoSignalContainmentQualification
 {
+  struct ExecutionIdentity
+  {
+    VideoPictureIdentity presentation;
+    uint64_t targetGeneration{};
+    uint64_t operationGeneration{};
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+      return presentation.IsPresentationAdmissible() && targetGeneration != 0 &&
+             operationGeneration != 0;
+    }
+    friend bool operator==(const ExecutionIdentity&, const ExecutionIdentity&) = default;
+  } execution;
+  bool preTransferContainmentApplied{};
+  bool linearTargetContainmentApplied{};
   double preTransferMinimum{};
   double preTransferMaximum{};
   double linearTargetMinimum{};
@@ -65,11 +81,11 @@ struct VideoSignalContainmentQualification
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return valid && qualificationIdentity != 0 &&
+    return valid && execution.IsValid() && preTransferContainmentApplied &&
+           linearTargetContainmentApplied && qualificationIdentity != 0 &&
            std::isfinite(preTransferMinimum) && std::isfinite(preTransferMaximum) &&
-           preTransferMinimum <= preTransferMaximum &&
-           std::isfinite(linearTargetMinimum) && std::isfinite(linearTargetMaximum) &&
-           linearTargetMinimum <= linearTargetMaximum;
+           preTransferMinimum <= preTransferMaximum && std::isfinite(linearTargetMinimum) &&
+           std::isfinite(linearTargetMaximum) && linearTargetMinimum <= linearTargetMaximum;
   }
 
   friend bool operator==(const VideoSignalContainmentQualification&,

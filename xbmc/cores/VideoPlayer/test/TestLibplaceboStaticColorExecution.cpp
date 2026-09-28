@@ -3,17 +3,20 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderParamsBuilder.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboSourceFrameDescription.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h"
-#include "cores/VideoPlayer/VideoColorRenderExecution.h"
-#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -633,6 +636,49 @@ TEST_F(LibplaceboStaticColorExecutionTest,
   ASSERT_NE(hook->reset, nullptr);
   ASSERT_NE(hook->hook, nullptr);
   EXPECT_FALSE(contained.prepared->Hdr10ContainmentEvidence().IsValid());
+  ASSERT_TRUE(contained.prepared->BindHdr10ContainmentExecution({hdr10.identity, 19, 29}));
+
+  pl_shader_params shaderParameters{};
+  shaderParameters.glsl.version = 450;
+  pl_shader shader = pl_shader_alloc(nullptr, &shaderParameters);
+  ASSERT_NE(shader, nullptr);
+  hook->reset(hook->priv);
+  pl_hook_params hookParameters{};
+  hookParameters.sh = shader;
+  hookParameters.stage = PL_HOOK_RGB;
+  const auto rgbResult = hook->hook(hook->priv, &hookParameters);
+  EXPECT_FALSE(rgbResult.failed);
+  EXPECT_FALSE(contained.prepared->Hdr10ContainmentEvidence().IsValid());
+  hookParameters.stage = PL_HOOK_OUTPUT;
+  const auto outputResult = hook->hook(hook->priv, &hookParameters);
+  EXPECT_FALSE(outputResult.failed);
+  const auto containmentEvidence = contained.prepared->Hdr10ContainmentEvidence();
+  ASSERT_TRUE(containmentEvidence.IsValid());
+  EXPECT_EQ(containmentEvidence.execution.presentation.sequence, hdr10.identity.sequence);
+  EXPECT_EQ(containmentEvidence.execution.targetGeneration, 19U);
+  EXPECT_EQ(containmentEvidence.execution.operationGeneration, 29U);
+
+  hook->reset(hook->priv);
+  hookParameters.stage = PL_HOOK_RGB;
+  EXPECT_FALSE(hook->hook(hook->priv, &hookParameters).failed);
+  EXPECT_FALSE(contained.prepared->Hdr10ContainmentEvidence().IsValid());
+  hookParameters.sh = nullptr;
+  hookParameters.stage = PL_HOOK_OUTPUT;
+  EXPECT_TRUE(hook->hook(hook->priv, &hookParameters).failed);
+  EXPECT_FALSE(contained.prepared->Hdr10ContainmentEvidence().IsValid());
+
+  const auto* const shaderResult = pl_shader_finalize(shader);
+  ASSERT_NE(shaderResult, nullptr);
+  const std::string_view shaderSource{shaderResult->glsl};
+  const auto preTransferClamp =
+      shaderSource.find("color.rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));");
+  const auto linearTargetClamp =
+      shaderSource.find("color.rgb = clamp(color.rgb, vec3(0.0), vec3(10000.0 / 203.0));");
+  ASSERT_NE(preTransferClamp, std::string_view::npos);
+  ASSERT_NE(linearTargetClamp, std::string_view::npos);
+  EXPECT_LT(preTransferClamp, linearTargetClamp);
+
+  pl_shader_free(&shader);
   EXPECT_TRUE(builder.DiagnoseOneToOneSamplerFamily(contained.prepared->Params()).IsValid());
 
   auto moved = std::move(*contained.prepared);
@@ -647,6 +693,39 @@ TEST_F(LibplaceboStaticColorExecutionTest,
   EXPECT_FALSE(rejected.prepared.has_value());
 }
 
+TEST_F(LibplaceboStaticColorExecutionTest, Hdr10ContainmentBoundsActualLibplaceboPqLinearization)
+{
+  constexpr float maximumWorkingValue =
+      static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS) / PL_COLOR_SDR_WHITE;
+  const std::array<float, 8> reconstructedValues{-0.125F,   0.0F, 0.25F,    1.0F,
+                                                 1.000001F, 1.5F, 1.99206F, 2.25F};
+
+  for (const float reconstructed : reconstructedValues)
+  {
+    const float contained = std::clamp(reconstructed, static_cast<float>(HDR10_PQ_COMPONENT_MIN),
+                                       static_cast<float>(HDR10_PQ_COMPONENT_MAX));
+    ASSERT_GE(contained, 0.0F);
+    ASSERT_LE(contained, 1.0F);
+    EXPECT_FLOAT_EQ(contained, reconstructed < 0.0F   ? 0.0F
+                               : reconstructed > 1.0F ? 1.0F
+                                                      : reconstructed);
+
+    float rgb[3]{contained, contained, contained};
+    pl_color_linearize(&pl_color_space_hdr10, rgb);
+    for (const float linear : rgb)
+    {
+      EXPECT_TRUE(std::isfinite(linear));
+      EXPECT_GE(linear, 0.0F);
+      EXPECT_LE(linear, maximumWorkingValue);
+    }
+  }
+
+  float peak[3]{1.0F, 1.0F, 1.0F};
+  pl_color_linearize(&pl_color_space_hdr10, peak);
+  EXPECT_NEAR(peak[0], maximumWorkingValue, 1e-4F);
+  EXPECT_NEAR(peak[1], maximumWorkingValue, 1e-4F);
+  EXPECT_NEAR(peak[2], maximumWorkingValue, 1e-4F);
+}
 
 TEST_F(LibplaceboStaticColorExecutionTest,
        ExactBobParamsAreExplicitAndMoveStable)

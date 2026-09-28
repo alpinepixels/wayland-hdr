@@ -71,6 +71,7 @@ public:
   {
     bool enabled{};
     uint32_t appliedStages{};
+    KODI::VIDEO::VideoSignalContainmentQualification::ExecutionIdentity execution;
   };
 
   LibplaceboPreparedRenderParams(const LibplaceboPreparedRenderParams&) = delete;
@@ -82,6 +83,15 @@ public:
   [[nodiscard]] bool Hdr10ContainmentEnabled() const noexcept
   {
     return m_containmentState && m_containmentState->enabled;
+  }
+  [[nodiscard]] bool BindHdr10ContainmentExecution(
+      KODI::VIDEO::VideoSignalContainmentQualification::ExecutionIdentity identity) noexcept
+  {
+    if (!Hdr10ContainmentEnabled() || !identity.IsValid() ||
+        m_containmentState->execution.IsValid() || m_containmentState->appliedStages != 0)
+      return false;
+    m_containmentState->execution = identity;
+    return true;
   }
   [[nodiscard]] KODI::VIDEO::VideoSignalContainmentQualification
   Hdr10ContainmentEvidence() const noexcept;

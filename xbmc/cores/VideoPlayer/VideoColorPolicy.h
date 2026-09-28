@@ -384,6 +384,10 @@ struct RendererColorCapabilities
   HlgProcessingCapability hlg{HlgProcessingCapability::NONE};
   Hdr10PlusCapability hdr10Plus{Hdr10PlusCapability::NONE};
   bool pqToneMapping{false};
+  // The renderer can run the narrowly qualified HDR10-to-linear producer
+  // route with explicit pre-transfer and linear-target containment. This is
+  // distinct from both general PQ tone mapping and temporal peak detection.
+  bool hdr10SignalContainment{false};
   // The active renderer/backend supports libplacebo's immediate temporal
   // source-peak detection prerequisites. This is intentionally distinct from
   // general PQ tone mapping.

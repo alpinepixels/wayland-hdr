@@ -153,6 +153,16 @@ TEST(TestVulkanSignalEnvelopePolicy, Hdr10SourceAdvancesOnlyWithProducerContainm
   EXPECT_TRUE(uncontained.diagnostics.sourceSemanticValid);
   EXPECT_TRUE(uncontained.diagnostics.requestIdentityMatch);
   EXPECT_TRUE(uncontained.diagnostics.routeEligible);
+  EXPECT_TRUE(uncontained.diagnostics.routeSourceHdr10);
+  EXPECT_TRUE(uncontained.diagnostics.routeExecutionQualified);
+  EXPECT_TRUE(uncontained.diagnostics.routeDispositionSupported);
+  EXPECT_TRUE(uncontained.diagnostics.routeNoSafeFallback);
+  EXPECT_TRUE(uncontained.diagnostics.routeProcessingPathColorProcessor);
+  EXPECT_TRUE(uncontained.diagnostics.routeNoDolbyVisionReshape);
+  EXPECT_TRUE(uncontained.diagnostics.routeToneMapNone);
+  EXPECT_TRUE(uncontained.diagnostics.routeDynamicMetadataNone);
+  EXPECT_TRUE(uncontained.diagnostics.routeSourceNotDolbyVision);
+  EXPECT_TRUE(uncontained.diagnostics.routeNoUsableDynamicMetadata);
   EXPECT_TRUE(uncontained.diagnostics.reconstructionGainValid);
   EXPECT_TRUE(uncontained.diagnostics.matrixRangeIntervalValid);
   EXPECT_LT(uncontained.diagnostics.encodedRgb.minimum, 0.0);
@@ -162,16 +172,19 @@ TEST(TestVulkanSignalEnvelopePolicy, Hdr10SourceAdvancesOnlyWithProducerContainm
   EXPECT_EQ(uncontained.diagnostics.failure,
             VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
 
-  constexpr VideoSignalContainmentQualification containment{
+  const VideoSignalContainmentQualification containment{
+      {request.identity, 19, 29},
+      true,
+      true,
       HDR10_PQ_COMPONENT_MIN,
       HDR10_PQ_COMPONENT_MAX,
       0.0,
-      static_cast<double>(HdrLinearWorkingScale::NitsToWorkingUnits(
-          static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS))),
+      static_cast<double>(
+          HdrLinearWorkingScale::NitsToWorkingUnits(static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS))),
       0x9876,
       true};
-  const auto decision = ResolveVideoSignalEnvelopePolicy(
-      source, request, GainEvidence, 3840, 2160, true, 19, containment);
+  const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 3840, 2160,
+                                                         true, 19, containment, 29);
   ASSERT_TRUE(decision.IsQualified());
   EXPECT_EQ(decision.identity.kind,
             LinearSignalEnvelopePolicyKind::HDR10_YUV_PRE_PQ_CONTAINED);
@@ -193,6 +206,28 @@ TEST(TestVulkanSignalEnvelopePolicy, Hdr10SourceAdvancesOnlyWithProducerContainm
             HDR10_PQ_COMPONENT_MIN);
   EXPECT_EQ(decision.diagnostics.containedTransferInput.maximum,
             HDR10_PQ_COMPONENT_MAX);
+
+  auto staleOperation = containment;
+  staleOperation.execution.operationGeneration++;
+  const auto staleOperationDecision = ResolveVideoSignalEnvelopePolicy(
+      source, request, GainEvidence, 3840, 2160, true, 19, staleOperation, 29);
+  EXPECT_TRUE(staleOperationDecision.diagnostics.routeEligible);
+  EXPECT_FALSE(staleOperationDecision.diagnostics.containmentExecutionIdentityMatches);
+  EXPECT_FALSE(staleOperationDecision.IsQualified());
+  EXPECT_EQ(staleOperationDecision.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
+
+  auto staleFrame = containment;
+  staleFrame.execution.presentation.sequence++;
+  EXPECT_FALSE(ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 3840, 2160, true, 19,
+                                                staleFrame, 29)
+                   .IsQualified());
+
+  auto staleTarget = containment;
+  staleTarget.execution.targetGeneration++;
+  EXPECT_FALSE(ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 3840, 2160, true, 19,
+                                                staleTarget, 29)
+                   .IsQualified());
 
   request.source.encoding.range = VideoColorRange::FULL;
   const auto mismatched =

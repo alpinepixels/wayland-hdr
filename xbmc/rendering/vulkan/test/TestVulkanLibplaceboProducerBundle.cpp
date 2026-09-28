@@ -1,12 +1,12 @@
-#include "rendering/vulkan/VulkanLibplaceboProducerBundle.h"
-
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
-
-#include <gtest/gtest.h>
+#include "rendering/vulkan/VulkanLibplaceboProducerBundle.h"
 
 #include <cmath>
+
+#include <gtest/gtest.h>
+#include <libplacebo/shaders.h>
 
 using namespace KODI::RENDERING;
 using namespace KODI::RENDERING::VULKAN;
@@ -35,6 +35,9 @@ struct State
   int renderCalls{};
   uint64_t completionCounter{};
   uint64_t submittedMarker{};
+  bool invokeContainmentHooks{};
+  int missingContainmentStage{-1};
+  int failedContainmentStage{-1};
   VkResult counterResult{VK_SUCCESS};
   pl_fmt_t targetFormat{};
   pl_tex_t targetTexture{};
@@ -60,9 +63,35 @@ pl_vulkan Import(pl_log, const pl_vulkan_import_params* params)
 void DestroyVulkan(pl_vulkan*) { ++g_state->destroyCalls; }
 pl_renderer CreateRenderer(pl_log, pl_gpu) { return reinterpret_cast<pl_renderer>(0x77); }
 void DestroyRenderer(pl_renderer*) {}
-bool Render(pl_renderer, const pl_frame*, const pl_frame*, const pl_render_params*)
+bool Render(pl_renderer, const pl_frame*, const pl_frame*, const pl_render_params* params)
 {
   ++g_state->renderCalls;
+  if (g_state->invokeContainmentHooks && params && params->num_hooks > 0 && params->hooks)
+  {
+    pl_shader_params shaderParameters{};
+    shaderParameters.glsl.version = 450;
+    pl_shader shader = pl_shader_alloc(nullptr, &shaderParameters);
+    if (!shader)
+      return false;
+    for (int index = 0; index < params->num_hooks; ++index)
+    {
+      const pl_hook* hook = params->hooks[index];
+      if (!hook || !hook->hook)
+        continue;
+      if (hook->reset)
+        hook->reset(hook->priv);
+      for (const int stage : {PL_HOOK_RGB, PL_HOOK_OUTPUT})
+      {
+        if (!(hook->stages & stage) || stage == g_state->missingContainmentStage)
+          continue;
+        pl_hook_params hookParams{};
+        hookParams.stage = static_cast<pl_hook_stage>(stage);
+        hookParams.sh = stage == g_state->failedContainmentStage ? nullptr : shader;
+        static_cast<void>(hook->hook(hook->priv, &hookParams));
+      }
+    }
+    pl_shader_free(&shader);
+  }
   return true;
 }
 VkSemaphore CreateSemaphore(pl_gpu, const pl_vulkan_sem_params*) { return g_state->semaphore; }
@@ -313,6 +342,44 @@ VideoColorRenderRequest YuvDirectRequest()
   return request;
 }
 
+VideoColorRenderRequest Hdr10ContainedPqRequest(RendererColorCapabilities& renderer,
+                                                DisplayColorCapabilities& display,
+                                                VideoColorPolicySettings& settings)
+{
+  auto request = YuvDirectRequest();
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                          AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                          AVCHROMA_LOC_LEFT};
+  request.source =
+      BuildUnknownVideoSourceColorState(16, 8, 16, 8, AV_PIX_FMT_YUV420P10LE, encoding);
+  request.source.classification = VideoSourceClassification::HDR10;
+
+  renderer.generation = request.rendererGeneration;
+  renderer.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  renderer.renderTargetMode = VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  renderer.hdr10SignalContainment = true;
+  renderer.pqToneMapping = false;
+  renderer.peakDetection = false;
+
+  display.generation = request.displayGeneration;
+  display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  display.hdrEnabled = true;
+  display.pqBt2020 = true;
+  display.peakLuminanceNits = 1000.0F;
+  display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  settings.generation = request.settingsGeneration;
+
+  const auto policy = ResolveVideoColorPolicy({request.source, SourceScanMode::PROGRESSIVE},
+                                              renderer, display, settings);
+  request.disposition = policy.disposition;
+  request.execution = policy.execution;
+  request.safeFallbackExecution = policy.safeFallbackExecution;
+  request.reason = policy.reason;
+  request.processing = policy.processing;
+  request.desiredOutput = policy.desiredOutput;
+  return request;
+}
+
 QualifiedVideoExecution DirectExecution(const VideoColorRenderRequest& request)
 {
   DirectVideoExecutionAuthorization direct;
@@ -497,6 +564,124 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   bundle.reset();
   EXPECT_EQ(importer.releases, 2);
   g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     Hdr10ContainmentEvidenceIsProducedOnlyAfterBothCurrentOperationHooks)
+{
+  State state;
+  state.invokeContainmentHooks = true;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto request = MakeRequest(device);
+  auto created = VulkanLibplaceboProducerBundle::Create(request);
+  ASSERT_TRUE(created.Succeeded());
+  auto bundle = std::move(created.bundle);
+
+  RendererColorCapabilities rendererCapabilities;
+  DisplayColorCapabilities displayCapabilities;
+  VideoColorPolicySettings settings;
+  auto color = Hdr10ContainedPqRequest(rendererCapabilities, displayCapabilities, settings);
+  ASSERT_EQ(color.execution, ColorExecutionDisposition::QUALIFIED);
+  ASSERT_EQ(color.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_FALSE(rendererCapabilities.peakDetection);
+  EXPECT_FALSE(rendererCapabilities.pqToneMapping);
+  EXPECT_TRUE(rendererCapabilities.hdr10SignalContainment);
+  ASSERT_TRUE(color.IsGenerationQualified());
+
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  SourceImporter importer;
+  const auto field =
+      RendererFieldRealizationIdentity{RendererFieldSelection::FULL, RendererFieldPass::FRAME};
+  const auto render = bundle->ExecuteProduction(picture, QualifiedVideoExecution::Process(color),
+                                                field, color, importer, 16, 8);
+  ASSERT_EQ(render.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(render.work.IsValid());
+  ASSERT_TRUE(render.completion.has_value());
+  ASSERT_TRUE(render.hdr10Containment.IsValid());
+  EXPECT_EQ(render.hdr10Containment.execution.presentation.sequence, color.identity.sequence);
+  ASSERT_NE(bundle->Target(), nullptr);
+  const auto targetGeneration = bundle->Target()->Descriptor().identity.targetGeneration;
+  EXPECT_EQ(render.hdr10Containment.execution.targetGeneration, targetGeneration);
+  EXPECT_EQ(render.hdr10Containment.execution.operationGeneration, render.work.workGeneration);
+
+  const auto envelope = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, render.reconstructionGain, 16, 8, true, targetGeneration,
+      render.hdr10Containment, render.work.workGeneration);
+  ASSERT_TRUE(envelope.IsQualified());
+  EXPECT_TRUE(envelope.diagnostics.routeEligible);
+  EXPECT_TRUE(envelope.diagnostics.containmentExecutionIdentityMatches);
+  EXPECT_FALSE(bundle->Publication().Current());
+
+  state.completionCounter = state.submittedMarker;
+  const GuiCompositionColorDomain hdrDomain{GuiColorModel::RGB, GuiColorPrimaries::BT2020,
+                                            GuiColorTransfer::LINEAR,
+                                            GuiColorDomainQualification::QUALIFIED};
+  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, color.identity, hdrDomain).status,
+            RendererCompletionReconcileStatus::SUCCESS);
+  const auto published = bundle->Publication().Current();
+  ASSERT_TRUE(published);
+  EXPECT_TRUE(published->signalEnvelope.IsKnown());
+  EXPECT_TRUE(published->signalEnvelope.IsAssociatedWith(targetGeneration));
+  bundle.reset();
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest, Hdr10HookOmissionOrFailureNeverQualifiesEnvelope)
+{
+  for (const auto [missingStage, failedStage] :
+       {std::pair{static_cast<int>(PL_HOOK_RGB), -1},
+        std::pair{static_cast<int>(PL_HOOK_OUTPUT), -1},
+        std::pair{-1, static_cast<int>(PL_HOOK_RGB)},
+        std::pair{-1, static_cast<int>(PL_HOOK_OUTPUT)}, std::pair{-1, -1}})
+  {
+    State state;
+    state.invokeContainmentHooks = missingStage != -1 || failedStage != -1;
+    state.missingContainmentStage = missingStage;
+    state.failedContainmentStage = failedStage;
+    g_state = &state;
+    auto device = MakeDevice();
+    auto created = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+    ASSERT_TRUE(created.Succeeded());
+    auto bundle = std::move(created.bundle);
+    RendererColorCapabilities rendererCapabilities;
+    DisplayColorCapabilities displayCapabilities;
+    VideoColorPolicySettings settings;
+    auto color = Hdr10ContainedPqRequest(rendererCapabilities, displayCapabilities, settings);
+    VideoPicture picture;
+    picture.identity = color.identity;
+    picture.sourceColorState = color.source;
+    SourceImporter importer;
+    const auto field =
+        RendererFieldRealizationIdentity{RendererFieldSelection::FULL, RendererFieldPass::FRAME};
+
+    const auto render = bundle->ExecuteProduction(picture, QualifiedVideoExecution::Process(color),
+                                                  field, color, importer, 16, 8);
+    EXPECT_EQ(render.status, LibplaceboOperationStatus::BACKEND_ERROR);
+    EXPECT_TRUE(render.completion.has_value());
+    EXPECT_FALSE(render.hdr10Containment.IsValid());
+    ASSERT_NE(bundle->Target(), nullptr);
+    const auto targetGeneration = bundle->Target()->Descriptor().identity.targetGeneration;
+    const auto decision = ResolveVideoSignalEnvelopePolicy(
+        picture.sourceColorState, color, render.reconstructionGain, 16, 8, true, targetGeneration,
+        render.hdr10Containment, render.work.workGeneration);
+    EXPECT_FALSE(decision.IsQualified());
+    EXPECT_FALSE(decision.envelope.IsKnown());
+    EXPECT_EQ(decision.diagnostics.failure,
+              VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
+
+    state.completionCounter = state.submittedMarker;
+    const GuiCompositionColorDomain hdrDomain{GuiColorModel::RGB, GuiColorPrimaries::BT2020,
+                                              GuiColorTransfer::LINEAR,
+                                              GuiColorDomainQualification::QUALIFIED};
+    static_cast<void>(ReconcileAtIdentityLifetime(*bundle, color.identity, hdrDomain));
+    const auto publication = bundle->Publication().Current();
+    EXPECT_FALSE(publication && publication->signalEnvelope.IsKnown());
+    bundle.reset();
+    g_state = nullptr;
+  }
 }
 
 TEST(VulkanLibplaceboProducerBundleTest,

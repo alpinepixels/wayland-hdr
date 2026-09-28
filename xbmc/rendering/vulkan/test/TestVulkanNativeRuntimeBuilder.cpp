@@ -1,19 +1,26 @@
+#include "../VulkanLibplaceboRenderTargetProvider.h"
 #include "../VulkanNativeRuntimeBuilder.h"
+#include "../VulkanPqSurfaceActivation.h"
 #include "../VulkanVideoRenderer.h"
 #include "VulkanNativeGraphTestFixture.h"
-#include "../VulkanLibplaceboRenderTargetProvider.h"
-#include "../VulkanPqSurfaceActivation.h"
-#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
-#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererWork.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboImportedResource.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderParamsBuilder.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererWork.h"
+#include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 
-#include <gtest/gtest.h>
-
+#include <algorithm>
 #include <vector>
+
+#include <gtest/gtest.h>
+#include <libplacebo/shaders.h>
 
 using namespace KODI::RENDERING::VULKAN;
 
@@ -92,9 +99,14 @@ struct VideoGraphAttachState
   pl_gpu_t gpu{};
   pl_fmt_t targetFormats[2]{};
   pl_tex_t targetTextures[2]{};
+  uintptr_t rendererToken{0x990};
+  VkSemaphore renderSemaphore{reinterpret_cast<VkSemaphore>(0x991)};
   unsigned int wrappedTargets{};
   unsigned int imports{};
   unsigned int destroys{};
+  unsigned int renderCalls{};
+  unsigned int rgbContainmentCalls{};
+  unsigned int outputContainmentCalls{};
 };
 
 VideoGraphAttachState* g_videoGraphAttachState{};
@@ -149,6 +161,135 @@ bool AttachHoldTarget(pl_gpu, const pl_vulkan_hold_params* params)
   return true;
 }
 
+pl_renderer AttachCreateRenderer(pl_log, pl_gpu)
+{
+  return reinterpret_cast<pl_renderer>(&g_videoGraphAttachState->rendererToken);
+}
+
+void AttachDestroyRenderer(pl_renderer* renderer)
+{
+  if (renderer)
+    *renderer = nullptr;
+}
+
+bool AttachRender(pl_renderer, const pl_frame*, const pl_frame*, const pl_render_params* params)
+{
+  ++g_videoGraphAttachState->renderCalls;
+  if (!params || !params->hooks)
+    return params && params->num_hooks == 0;
+
+  pl_shader_params shaderParameters{};
+  shaderParameters.glsl.version = 450;
+  pl_shader shader = pl_shader_alloc(nullptr, &shaderParameters);
+  if (!shader)
+    return false;
+
+  bool success = true;
+  for (int index = 0; index < params->num_hooks; ++index)
+  {
+    const pl_hook* hook = params->hooks[index];
+    if (!hook || !hook->hook)
+    {
+      success = false;
+      break;
+    }
+    if (hook->reset)
+      hook->reset(hook->priv);
+    for (const int stage : {PL_HOOK_RGB, PL_HOOK_OUTPUT})
+    {
+      if (!(hook->stages & stage))
+        continue;
+      pl_hook_params hookParams{};
+      hookParams.stage = static_cast<pl_hook_stage>(stage);
+      hookParams.sh = shader;
+      const auto result = hook->hook(hook->priv, &hookParams);
+      if (result.failed)
+        success = false;
+      else if (stage == PL_HOOK_RGB)
+        ++g_videoGraphAttachState->rgbContainmentCalls;
+      else
+        ++g_videoGraphAttachState->outputContainmentCalls;
+    }
+  }
+  pl_shader_free(&shader);
+  return success;
+}
+
+void AttachFlush(pl_gpu)
+{
+}
+
+VkSemaphore AttachCreateSemaphore(pl_gpu, const pl_vulkan_sem_params*)
+{
+  return g_videoGraphAttachState->renderSemaphore;
+}
+
+void AttachDestroySemaphore(pl_gpu, VkSemaphore* semaphore)
+{
+  if (semaphore)
+    *semaphore = VK_NULL_HANDLE;
+}
+
+class Hdr10TestSourceImporter final : public KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter
+{
+public:
+  KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind Kind() const override
+  {
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::SOFTWARE;
+  }
+
+  KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission CanImport(
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest& request) const override
+  {
+    return request.IsStructurallyValid()
+               ? KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED
+               : KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::INVALID_REQUEST;
+  }
+
+  KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportResult Import(
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest& request) override
+  {
+    using namespace KODI::VIDEO;
+    using namespace KODI::VIDEO::LIBPLACEBO;
+    const auto decoded = DescribeDecodedImage(request.picture->sourceColorState.layout);
+    const auto layout = decoded ? DescribeLibplaceboImportedResourceLayout(*decoded) : std::nullopt;
+    if (!layout)
+      return {LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+
+    std::vector<LibplaceboImportedImageDescriptor> images;
+    for (const auto& plane : layout->planes)
+      images.push_back({plane.planeIndex, plane.width, plane.height});
+    LibplaceboImportedResourceBundle imported{
+        request.resource,
+        request.expectedExecutionContext,
+        Kind(),
+        std::move(images),
+        LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
+        *layout};
+    for (std::size_t index = 0; index < imported.images.size(); ++index)
+    {
+      auto& plane = imported.planes.emplace_back();
+      plane.descriptor = imported.images[index];
+      plane.texture = reinterpret_cast<pl_tex>(0xA00 + index);
+      plane.plane.texture = plane.texture;
+      const auto& planeLayout = layout->planes[index];
+      plane.plane.components = planeLayout.componentCount;
+      for (uint8_t component = 0; component < planeLayout.componentCount; ++component)
+        plane.plane.component_mapping[component] = planeLayout.componentMapping[component];
+    }
+    return {LibplaceboOperationStatus::SUCCESS, std::move(imported)};
+  }
+
+  KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus Retire(
+      KODI::VIDEO::LIBPLACEBO::LibplaceboImportedResourceBundle& imported,
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot&) override
+  {
+    imported.planes.clear();
+    imported.images.clear();
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS;
+  }
+};
+
 VulkanLibplaceboProducerBundleRequest VideoGraphAttachRequest()
 {
   VulkanLibplaceboProducerBundleRequest request;
@@ -156,6 +297,9 @@ VulkanLibplaceboProducerBundleRequest VideoGraphAttachRequest()
                         AttachDestroyVulkan};
   request.targetApi = {TEST::ImageApi(), AttachWrapTarget, AttachDestroyTargetTexture,
                        AttachReleaseTarget, AttachHoldTarget};
+  request.rendererApi = {AttachCreateRenderer, AttachDestroyRenderer, AttachRender, nullptr};
+  request.completionProviderApi = {AttachFlush};
+  request.executionApi = {AttachFlush, AttachCreateSemaphore, AttachDestroySemaphore};
   return request;
 }
 
@@ -163,8 +307,7 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
                         VulkanRuntimeFoundation& foundation,
                         const VideoPictureIdentity& source,
                         uint64_t workGeneration,
-                        std::size_t slotIndex,
-                        bool hdr10 = false)
+                        std::size_t slotIndex)
 {
   auto& producer = graph.Producer();
   const auto context = graph.ExecutionContext();
@@ -218,15 +361,9 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
   nativeState.completedValue = std::max(nativeState.completedValue,
                                         nativeState.lastTimelineSignalValue);
   const KODI::VIDEO::GuiCompositionColorDomain color{
-      KODI::VIDEO::GuiColorModel::RGB,
-      hdr10 ? KODI::VIDEO::GuiColorPrimaries::BT2020
-            : KODI::VIDEO::GuiColorPrimaries::BT709,
-      KODI::VIDEO::GuiColorTransfer::LINEAR,
-      KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
-  const float maximumLinearComponent =
-      hdr10 ? KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
-                  static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS))
-            : 1.0F;
+      KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+      KODI::VIDEO::GuiColorTransfer::LINEAR, KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  constexpr float maximumLinearComponent = 1.0F;
   const auto targetGeneration = target.Descriptor().identity.targetGeneration;
   const VulkanCompletedVideoTargetCandidate candidate{
       source,
@@ -243,9 +380,8 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
           color, 0.0F, maximumLinearComponent, 203.0F,
           KODI::VIDEO::LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT,
           targetGeneration),
-      {hdr10 ? KODI::VIDEO::LinearSignalEnvelopePolicyKind::HDR10_YUV_PRE_PQ_CONTAINED
-             : KODI::VIDEO::LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE,
-       workGeneration, workGeneration}};
+      {KODI::VIDEO::LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE, workGeneration,
+       workGeneration}};
   return producer.Publication().Publish(
              producer.TargetPool(), target, candidate,
              VideoSourceLifetimeIdentity::FromPicture(source)) ==
@@ -1599,11 +1735,131 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(bundle.WaylandTarget()->Target().IsReady());
 
   const VideoPictureIdentity source{7, 44, 2};
-  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 44, 0, true));
+  const KODI::VIDEO::VideoSourceColorEncoding hdr10Encoding{
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto sourceState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
+      64, 36, 64, 36, AV_PIX_FMT_YUV420P10LE, hdr10Encoding);
+  sourceState.classification = KODI::VIDEO::VideoSourceClassification::HDR10;
+
+  VulkanVideoRenderer renderer(*bundle.VideoGraph(), bundle.VideoGraph()->RuntimeValidityToken());
+  auto rendererCapabilities = renderer.GetColorCapabilities();
+  rendererCapabilities.generation = bundle.Generation();
+  ASSERT_TRUE(rendererCapabilities.hdr10SignalContainment);
+  EXPECT_FALSE(rendererCapabilities.pqToneMapping);
+  EXPECT_FALSE(rendererCapabilities.peakDetection);
+
+  ASSERT_TRUE(bundle.OutputEnvironment());
+  KODI::VIDEO::DisplayColorCapabilities displayCapabilities;
+  displayCapabilities.generation = bundle.OutputEnvironment()->displayGeneration;
+  displayCapabilities.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  displayCapabilities.hdrEnabled = true;
+  displayCapabilities.pqBt2020 = true;
+  displayCapabilities.peakLuminanceNits = 1000.0F;
+  displayCapabilities.luminanceSource = KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  KODI::VIDEO::VideoColorPolicySettings colorSettings;
+  colorSettings.generation = bundle.OutputEnvironment()->settingsGeneration;
+  colorSettings.peakDetectionPreference = KODI::VIDEO::VideoPeakDetectionPreference::OFF;
+  const auto colorPolicy = KODI::VIDEO::ResolveVideoColorPolicy(
+      {sourceState, KODI::VIDEO::SourceScanMode::PROGRESSIVE}, rendererCapabilities,
+      displayCapabilities, colorSettings);
+  ASSERT_EQ(colorPolicy.disposition, KODI::VIDEO::PolicyDisposition::SUPPORTED);
+  ASSERT_EQ(colorPolicy.execution, KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
+  ASSERT_EQ(colorPolicy.processing.path, KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR);
+
+  KODI::VIDEO::VideoColorRenderRequest colorRequest;
+  colorRequest.identity = source;
+  colorRequest.handle = {0, source.sequence};
+  colorRequest.source = sourceState;
+  colorRequest.processing = colorPolicy.processing;
+  colorRequest.desiredOutput = colorPolicy.desiredOutput;
+  colorRequest.disposition = colorPolicy.disposition;
+  colorRequest.execution = colorPolicy.execution;
+  colorRequest.safeFallbackExecution = colorPolicy.safeFallbackExecution;
+  colorRequest.reason = colorPolicy.reason;
+  colorRequest.rendererGeneration = colorPolicy.rendererGeneration;
+  colorRequest.rendererExecutionGeneration =
+      bundle.Foundation()->Device().ExecutionContext().contextGeneration;
+  colorRequest.displayGeneration = colorPolicy.displayGeneration;
+  colorRequest.settingsGeneration = colorPolicy.settingsGeneration;
+  colorRequest.scanMode = KODI::VIDEO::SourceScanMode::PROGRESSIVE;
+  colorRequest.displayPeakLuminanceNits = displayCapabilities.peakLuminanceNits;
+  colorRequest.outputEnvironment = bundle.OutputEnvironment();
+  // This is the exact qualified transport layout the source importer will
+  // realize for canonical YUV420P10LE software planes.
+  colorRequest.importedLayout = {
+      3, 3, {{{1, 0, 0}, {1, 1, 1}, {1, 1, 1}}}, sourceState.layout.packing};
+  const KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field{
+      KODI::VIDEO::LIBPLACEBO::RendererFieldSelection::FULL,
+      KODI::VIDEO::LIBPLACEBO::RendererFieldPass::FRAME};
+  ASSERT_TRUE(colorRequest.IsGenerationQualified());
+  EXPECT_FALSE(bundle.VideoGraph()->Producer().Publication().Current());
+  EXPECT_EQ(videoAttachState.renderCalls, 0U);
+  EXPECT_EQ(videoAttachState.rgbContainmentCalls, 0U);
+  EXPECT_EQ(videoAttachState.outputContainmentCalls, 0U);
+  KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderParamsBuilder containmentPlanner;
+  EXPECT_TRUE(containmentPlanner.CanUseHdr10Containment(colorRequest, field));
+
+  VideoPicture picture;
+  picture.identity = source;
+  picture.sourceColorState = sourceState;
+  Hdr10TestSourceImporter importer;
+  const auto render = bundle.VideoGraph()->Producer().ExecuteProduction(
+      picture, KODI::VIDEO::QualifiedVideoExecution::Process(colorRequest), field, colorRequest,
+      importer, 64, 36);
+  ASSERT_EQ(render.status, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+      << "imports=" << videoAttachState.imports << " renderCalls=" << videoAttachState.renderCalls
+      << " rgbHooks=" << videoAttachState.rgbContainmentCalls
+      << " outputHooks=" << videoAttachState.outputContainmentCalls;
+  ASSERT_TRUE(render.completion.has_value());
+  ASSERT_TRUE(render.hdr10ContainmentConfigured);
+  ASSERT_TRUE(render.hdr10Containment.IsValid());
+  EXPECT_EQ(videoAttachState.renderCalls, 1U);
+  EXPECT_EQ(videoAttachState.rgbContainmentCalls, 1U);
+  EXPECT_EQ(videoAttachState.outputContainmentCalls, 1U);
+  ASSERT_NE(bundle.VideoGraph()->Producer().Target(), nullptr);
+  const auto producerTargetGeneration =
+      bundle.VideoGraph()->Producer().Target()->Descriptor().identity.targetGeneration;
+  const auto envelopeDecision = KODI::VIDEO::ResolveVideoSignalEnvelopePolicy(
+      sourceState, colorRequest, render.reconstructionGain, 64, 36, true, producerTargetGeneration,
+      render.hdr10Containment, render.work.workGeneration);
+  ASSERT_TRUE(envelopeDecision.IsQualified());
+  EXPECT_TRUE(envelopeDecision.diagnostics.routeEligible);
+  EXPECT_TRUE(envelopeDecision.diagnostics.containmentPreTransferApplied);
+  EXPECT_TRUE(envelopeDecision.diagnostics.containmentLinearTargetApplied);
+  EXPECT_FALSE(bundle.VideoGraph()->Producer().Publication().Current());
+
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_TRUE(bundle.VideoGraph()->Producer().HasActiveTransaction());
+  ASSERT_NE(bundle.VideoGraph()->Producer().Target(), nullptr);
+  const auto renderUse = bundle.VideoGraph()->Producer().Target()->FindOutstandingRenderUse(
+      render.work, bundle.Foundation()->Device().ExecutionContext());
+  ASSERT_TRUE(renderUse);
+  const auto slotSnapshot = bundle.VideoGraph()->Producer().Slots().Snapshot(render.work.slot);
+  ASSERT_TRUE(slotSnapshot);
+  const auto slotResource =
+      std::find_if(slotSnapshot->resourceStates.begin(), slotSnapshot->resourceStates.end(),
+                   [&](const auto& resource) { return resource.lease == render.work.resource; });
+  ASSERT_NE(slotResource, slotSnapshot->resourceStates.end());
+  ASSERT_EQ(slotResource->renderWork.size(), 1U);
+  EXPECT_EQ(slotResource->renderWork.front().completion.work, render.work);
+  EXPECT_EQ(slotResource->renderWork.front().presentation.sequence,
+            renderUse->presentation.sequence);
+  EXPECT_EQ(slotResource->renderWork.front().target, renderUse->content.target);
+  EXPECT_EQ(slotResource->renderWork.front().content, renderUse->content);
+  const KODI::VIDEO::GuiCompositionColorDomain hdrDomain{
+      KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT2020,
+      KODI::VIDEO::GuiColorTransfer::LINEAR, KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  const auto producerCompletion = bundle.VideoGraph()->Producer().Reconcile(
+      source, VideoSourceLifetimeIdentity::FromPicture(source), hdrDomain, true, true);
+  ASSERT_EQ(producerCompletion.status,
+            KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS);
   const auto& producerPublication = bundle.VideoGraph()->Producer().Publication().Current();
   ASSERT_TRUE(producerPublication);
   ASSERT_TRUE(producerPublication->IsStructurallyValid());
+  ASSERT_TRUE(producerPublication->signalEnvelope.IsKnown());
   EXPECT_EQ(producerPublication->color.primaries, KODI::VIDEO::GuiColorPrimaries::BT2020);
+  EXPECT_TRUE(producerPublication->referenceWhiteIsSdr);
   EXPECT_FLOAT_EQ(producerPublication->signalEnvelope.minimumLinearComponent, 0.0F);
   EXPECT_FLOAT_EQ(
       producerPublication->signalEnvelope.maximumLinearComponent,

@@ -169,6 +169,7 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
       m_graph->SupportsSoftwareImport(), m_graph->SupportsHardwareImport(),
       m_graph->SupportsFieldAwareExecution());
   capabilities.renderTargetMode = m_graph->Producer().ColorMode();
+  capabilities.hdr10SignalContainment = m_graph->SupportsHdr10SignalContainment();
   return capabilities;
 }
 

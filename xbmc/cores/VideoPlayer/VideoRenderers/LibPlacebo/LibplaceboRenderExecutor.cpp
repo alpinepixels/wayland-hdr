@@ -27,6 +27,7 @@ std::mutex g_imageQualityDiagnosticMutex;
 std::string g_lastSourceDiagnosticKey;
 std::string g_lastParamsDiagnosticKey;
 std::string g_lastTargetDiagnosticKey;
+std::string g_lastHdr10ContainmentConfigDiagnosticKey;
 
 bool ShouldEmitImageQualityDiagnostic(std::string& lastKey, const std::string& key)
 {
@@ -452,6 +453,48 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
             std::nullopt};
   }
 
+  if (color && color->source.classification == KODI::VIDEO::VideoSourceClassification::HDR10)
+  {
+    const auto& effectiveParams = params.prepared->Params();
+    const auto* const hook = effectiveParams.num_hooks == 1 && effectiveParams.hooks
+                                 ? effectiveParams.hooks[0]
+                                 : nullptr;
+    const bool containmentConfigured = requestHdr10Containment &&
+                                       params.prepared->Hdr10ContainmentEnabled() && hook &&
+                                       hook->stages == (PL_HOOK_RGB | PL_HOOK_OUTPUT);
+    std::ostringstream configKey;
+    configKey << color->rendererGeneration << ':' << color->rendererExecutionGeneration << ':'
+              << color->displayGeneration << ':' << color->settingsGeneration << ':'
+              << target.Descriptor().identity.targetGeneration << ':' << PL_API_VER;
+    if (ShouldEmitImageQualityDiagnostic(g_lastHdr10ContainmentConfigDiagnosticKey,
+                                         configKey.str()))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGINFO,
+          "VULKAN-HDR10-CONTAINMENT phase=CONFIGURATION source={}:{}:{} "
+          "rendererGeneration={} executionGeneration={} displayGeneration={} "
+          "settingsGeneration={} targetGeneration={} libplaceboApiVersion={} "
+          "oneToOneFullFrame={} containmentCandidate={} containmentConfigured={} "
+          "hookCount={} hookStages={} hookSignature={} execution={} disposition={} "
+          "safeFallbackExecution={} processingPath={} reshape={} toneMap={} "
+          "dynamicMetadata={} colorMapMode={} outputEncoding={} outputMode={}",
+          presentation.epoch, presentation.sequence, presentation.timelineGeneration,
+          color->rendererGeneration, color->rendererExecutionGeneration, color->displayGeneration,
+          color->settingsGeneration, target.Descriptor().identity.targetGeneration, PL_API_VER,
+          oneToOneFullFrame, requestHdr10Containment, containmentConfigured,
+          effectiveParams.num_hooks, hook ? static_cast<uint32_t>(hook->stages) : 0U,
+          hook ? hook->signature : uint64_t{0}, static_cast<int>(color->execution),
+          static_cast<int>(color->disposition), static_cast<int>(color->safeFallbackExecution),
+          static_cast<int>(color->processing.path),
+          static_cast<int>(color->processing.dolbyVisionReshape),
+          static_cast<int>(color->processing.toneMap),
+          static_cast<int>(color->processing.dynamicMetadata),
+          static_cast<int>(color->processing.colorMap.mode),
+          static_cast<int>(color->desiredOutput.encoding),
+          static_cast<int>(color->desiredOutput.mode));
+    }
+  }
+
   // All transient descriptions were built from this one immutable S08
   // transport. DIRECT stays separate from PROCESS while sharing exact work
   // reservation and completion ownership.
@@ -480,6 +523,14 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                                       snapshot.executionContext, fieldRealization);
   if (!reservation.IsAccepted())
     return {{}, ToStatus(reservation.status), std::nullopt};
+  if (requestHdr10Containment && !params.prepared->BindHdr10ContainmentExecution(
+                                     {presentation, target.Descriptor().identity.targetGeneration,
+                                      reservation.work.workGeneration}))
+  {
+    if (!m_workCoordinator.CancelPreIssue(slots, target, reservation))
+      return {reservation.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
+    return {reservation.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
+  }
   const auto completionReservation =
       completionProvider.Reserve(RendererCompletionKey::Render(reservation.work),
                                  snapshot.executionContext, snapshot.executionDomain);
@@ -832,6 +883,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   auto result = core.ExecuteRenderRequest({std::move(authority), &sourceFrame.Frame(),
                                            &targetFrame.prepared->Frame(), renderParamsAddress,
                                            lease});
+  result.hdr10ContainmentConfigured = requestHdr10Containment;
 
   const auto* const qualificationParamsAddress = &params.prepared->Params();
   const auto samplerQualification =

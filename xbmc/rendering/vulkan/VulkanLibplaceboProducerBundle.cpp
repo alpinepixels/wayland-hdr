@@ -9,6 +9,8 @@
 namespace
 {
 std::atomic_flag g_signalEnvelopeProducerDiagnosticEmitted = ATOMIC_FLAG_INIT;
+std::atomic_flag g_hdr10ContainmentExecutionDiagnosticEmitted = ATOMIC_FLAG_INIT;
+std::atomic_flag g_hdr10ContainmentPublicationDiagnosticEmitted = ATOMIC_FLAG_INIT;
 
 using namespace KODI::VIDEO;
 using namespace KODI::VIDEO::LIBPLACEBO;
@@ -492,10 +494,32 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   const auto policy = ResolveVideoSignalEnvelopePolicy(
       picture.sourceColorState, color, render.reconstructionGain, width, height,
       field.field == RendererFieldSelection::FULL && field.pass == RendererFieldPass::FRAME,
-      targetReservation.target->Descriptor().identity.targetGeneration,
-      render.hdr10Containment);
+      targetReservation.target->Descriptor().identity.targetGeneration, render.hdr10Containment,
+      render.work.workGeneration);
   m_signalEnvelopePolicy = policy.identity;
   m_signalEnvelope = policy.envelope;
+  if (picture.sourceColorState.classification == VideoSourceClassification::HDR10 &&
+      render.completion &&
+      !g_hdr10ContainmentExecutionDiagnosticEmitted.test_and_set(std::memory_order_relaxed))
+  {
+    const auto& evidence = render.hdr10Containment;
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VULKAN-HDR10-CONTAINMENT phase=EXECUTION source={}:{}:{} configured={} "
+        "routeAdmitted={} rgbContainmentExecuted={} outputContainmentExecuted={} "
+        "evidenceValid={} evidenceIdentityMatches={} evidenceTargetGeneration={} "
+        "targetGeneration={} evidenceOperationGeneration={} operationGeneration={} "
+        "envelopeKnown={} policyFailure={}",
+        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+        render.hdr10ContainmentConfigured, policy.diagnostics.routeEligible,
+        evidence.preTransferContainmentApplied, evidence.linearTargetContainmentApplied,
+        evidence.IsValid(), policy.diagnostics.containmentExecutionIdentityMatches,
+        evidence.execution.targetGeneration,
+        targetReservation.target->Descriptor().identity.targetGeneration,
+        evidence.execution.operationGeneration, render.work.workGeneration,
+        policy.envelope.IsKnown(),
+        KODI::VIDEO::VideoSignalEnvelopeQualificationFailureName(policy.diagnostics.failure));
+  }
   if (render.completion &&
       !g_signalEnvelopeProducerDiagnosticEmitted.test_and_set(std::memory_order_relaxed))
   {
@@ -522,7 +546,13 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         "bitShiftSupportedEvaluated={} bitShiftSupported={} "
         "alignmentSupportedEvaluated={} alignmentSupported={} "
         "rangeKnownSupportedEvaluated={} rangeKnownSupported={} "
-        "primaries={} transfer={} directRouteEligible={} "
+        "primaries={} transfer={} directRouteEligible={} routeSourceHdr10={} "
+        "routeExecutionQualified={} routeDispositionSupported={} routeNoSafeFallback={} "
+        "routeProcessingPathColorProcessor={} routeNoDolbyVisionReshape={} "
+        "routeToneMapNone={} routeDynamicMetadataNone={} routeSourceNotDolbyVision={} "
+        "routeNoUsableDynamicMetadata={} requestExecution={} requestDisposition={} "
+        "safeFallbackExecution={} processingPath={} reshape={} toneMap={} dynamicMetadata={} "
+        "sourceDolbyVision={} sourceUsableDynamicMetadata={} "
         "scanEligible={} fullFrameEligible={} mainExtentEligible={} "
         "preparedParamsPresent=true preparedParamsIdentity=logged-by-LIBPLACEBO "
         "samplerFamilyAttempted=true samplerFamilyValid={} familyGainValid={} familyGain={} "
@@ -537,11 +567,11 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         "targetDomainQualified={} finalIntervalValid={} finalMinimum={} finalMaximum={} "
         "policyResult={} policyFailure={}",
         picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
-        VIDEO_SIGNAL_ENVELOPE_PACKING_POLICY_VERSION,
-        diagnostic.requestGenerationEvaluated, diagnostic.requestGenerationQualified,
-        requestSemanticValid, diagnostic.sourceSemanticEvaluated,
-        diagnostic.sourceSemanticValid, diagnostic.requestIdentityEvaluated,
-        diagnostic.requestIdentityMatch, static_cast<int>(picture.sourceColorState.classification),
+        VIDEO_SIGNAL_ENVELOPE_PACKING_POLICY_VERSION, diagnostic.requestGenerationEvaluated,
+        diagnostic.requestGenerationQualified, requestSemanticValid,
+        diagnostic.sourceSemanticEvaluated, diagnostic.sourceSemanticValid,
+        diagnostic.requestIdentityEvaluated, diagnostic.requestIdentityMatch,
+        static_cast<int>(picture.sourceColorState.classification),
         static_cast<int>(picture.sourceColorState.layout.kind),
         static_cast<int>(picture.sourceColorState.layout.pixelStructure.organization),
         static_cast<int>(picture.sourceColorState.layout.pixelStructure.alpha.presence),
@@ -562,32 +592,39 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         diagnostic.sourcePackingStructurallyValidEvaluated,
         diagnostic.sourcePackingStructurallyValid,
         diagnostic.sourcePackingSampleDepthMatchesEvaluated,
-        diagnostic.sourcePackingSampleDepthMatches,
-        diagnostic.sourceStorageMatchesPackingEvaluated,
+        diagnostic.sourcePackingSampleDepthMatches, diagnostic.sourceStorageMatchesPackingEvaluated,
         diagnostic.sourceStorageMatchesPacking, diagnostic.sourceBitShiftSupportedEvaluated,
         diagnostic.sourceBitShiftSupported, diagnostic.sourceAlignmentSupportedEvaluated,
         diagnostic.sourceAlignmentSupported, diagnostic.sourceRangeSupportedEvaluated,
         diagnostic.sourceRangeSupported,
         static_cast<int>(picture.sourceColorState.encoding.primaries),
         static_cast<int>(picture.sourceColorState.encoding.transfer), diagnostic.routeEligible,
-        diagnostic.scanEligible,
+        diagnostic.routeSourceHdr10, diagnostic.routeExecutionQualified,
+        diagnostic.routeDispositionSupported, diagnostic.routeNoSafeFallback,
+        diagnostic.routeProcessingPathColorProcessor, diagnostic.routeNoDolbyVisionReshape,
+        diagnostic.routeToneMapNone, diagnostic.routeDynamicMetadataNone,
+        diagnostic.routeSourceNotDolbyVision, diagnostic.routeNoUsableDynamicMetadata,
+        static_cast<int>(color.execution), static_cast<int>(color.disposition),
+        static_cast<int>(color.safeFallbackExecution), static_cast<int>(color.processing.path),
+        static_cast<int>(color.processing.dolbyVisionReshape),
+        static_cast<int>(color.processing.toneMap),
+        static_cast<int>(color.processing.dynamicMetadata),
+        picture.sourceColorState.dolbyVision.has_value(),
+        picture.sourceColorState.HasUsableDynamicMetadata(), diagnostic.scanEligible,
         diagnostic.fullFrameEligible, diagnostic.mainExtentEligible,
-        render.reconstructionGain.IsValid(),
-        render.reconstructionGain.IsValid(), render.reconstructionGain.maximumGain,
-        render.reconstructionGain.qualificationIdentity, diagnostic.sourceComponentIntervalValid,
-        diagnostic.lumaCodeInterval.minimum, diagnostic.lumaCodeInterval.maximum,
-        diagnostic.chromaCodeInterval.minimum, diagnostic.chromaCodeInterval.maximum,
-        diagnostic.reconstructedLuma.minimum, diagnostic.reconstructedLuma.maximum,
-        diagnostic.reconstructedChromaDifference.minimum,
-        diagnostic.reconstructedChromaDifference.maximum,
-        diagnostic.matrixRangeIntervalEvaluated, diagnostic.matrixRangeIntervalValid,
-        diagnostic.encodedRgb.minimum, diagnostic.encodedRgb.maximum,
-        diagnostic.transferIntervalEvaluated, diagnostic.transferIntervalValid,
-        diagnostic.colorMapQualificationEvaluated, diagnostic.colorMapQualified,
-        diagnostic.targetDomainGateEvaluated,
+        render.reconstructionGain.IsValid(), render.reconstructionGain.IsValid(),
+        render.reconstructionGain.maximumGain, render.reconstructionGain.qualificationIdentity,
+        diagnostic.sourceComponentIntervalValid, diagnostic.lumaCodeInterval.minimum,
+        diagnostic.lumaCodeInterval.maximum, diagnostic.chromaCodeInterval.minimum,
+        diagnostic.chromaCodeInterval.maximum, diagnostic.reconstructedLuma.minimum,
+        diagnostic.reconstructedLuma.maximum, diagnostic.reconstructedChromaDifference.minimum,
+        diagnostic.reconstructedChromaDifference.maximum, diagnostic.matrixRangeIntervalEvaluated,
+        diagnostic.matrixRangeIntervalValid, diagnostic.encodedRgb.minimum,
+        diagnostic.encodedRgb.maximum, diagnostic.transferIntervalEvaluated,
+        diagnostic.transferIntervalValid, diagnostic.colorMapQualificationEvaluated,
+        diagnostic.colorMapQualified, diagnostic.targetDomainGateEvaluated,
         diagnostic.targetDomainQualified, diagnostic.finalIntervalValid,
-        diagnostic.linearTarget.minimum, diagnostic.linearTarget.maximum,
-        policy.IsQualified(),
+        diagnostic.linearTarget.minimum, diagnostic.linearTarget.maximum, policy.IsQualified(),
         KODI::VIDEO::VideoSignalEnvelopeQualificationFailureName(diagnostic.failure));
     CLog::LogF(
         LOGINFO,
@@ -946,6 +983,20 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
                presentationSource.epoch, presentationSource.sequence,
                presentationSource.timelineGeneration, currentLifetime.epoch,
                currentLifetime.timelineGeneration, sourceLifetimeCurrent);
+    if (published && candidate.signalEnvelope.IsKnown() &&
+        candidate.signalEnvelopePolicy.kind ==
+            KODI::VIDEO::LinearSignalEnvelopePolicyKind::HDR10_YUV_PRE_PQ_CONTAINED &&
+        !g_hdr10ContainmentPublicationDiagnosticEmitted.test_and_set(std::memory_order_relaxed))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGINFO,
+          "VULKAN-HDR10-CONTAINMENT phase=PUBLICATION source={}:{}:{} targetGeneration={} "
+          "imageGeneration={} envelopeKnown={} minimum={} maximum={} publicationStatus={}",
+          candidate.source.epoch, candidate.source.sequence, candidate.source.timelineGeneration,
+          candidate.targetGeneration, candidate.imageGeneration, candidate.signalEnvelope.IsKnown(),
+          candidate.signalEnvelope.minimumLinearComponent,
+          candidate.signalEnvelope.maximumLinearComponent, static_cast<int>(publicationStatus));
+    }
   };
   const auto result = m_executor->MaintainCompletions(
       *m_backend, *m_completionProvider, *m_slots,

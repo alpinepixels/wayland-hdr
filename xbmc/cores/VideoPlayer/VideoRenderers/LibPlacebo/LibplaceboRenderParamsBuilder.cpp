@@ -440,12 +440,19 @@ LibplaceboPreparedRenderParams::Hdr10ContainmentEvidence() const noexcept
 {
   constexpr uint32_t requiredStages = PL_HOOK_RGB | PL_HOOK_OUTPUT;
   if (!m_containmentState || !m_containmentState->enabled ||
-      (m_containmentState->appliedStages & requiredStages) != requiredStages)
+      (m_containmentState->appliedStages & requiredStages) != requiredStages ||
+      !m_containmentState->execution.IsValid())
     return {};
-  return {KODI::VIDEO::HDR10_PQ_COMPONENT_MIN, KODI::VIDEO::HDR10_PQ_COMPONENT_MAX, 0.0,
+  return {m_containmentState->execution,
+          (m_containmentState->appliedStages & PL_HOOK_RGB) != 0,
+          (m_containmentState->appliedStages & PL_HOOK_OUTPUT) != 0,
+          KODI::VIDEO::HDR10_PQ_COMPONENT_MIN,
+          KODI::VIDEO::HDR10_PQ_COMPONENT_MAX,
+          0.0,
           static_cast<double>(KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
               static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS))),
-          Hdr10ContainmentQualificationIdentity(), true};
+          Hdr10ContainmentQualificationIdentity(),
+          true};
 }
 
 LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(

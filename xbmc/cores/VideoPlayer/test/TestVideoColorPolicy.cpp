@@ -650,6 +650,26 @@ TEST(TestVideoColorPolicy, PeakDetectionRequiresItsOwnRendererCapability)
   EXPECT_EQ(available.processing.colorMap.peakDetection, VideoPeakDetectionMode::ENABLED);
 }
 
+TEST(TestVideoColorPolicy, VulkanHdr10ContainmentAdmitsPqProcessingWithoutPeakDetection)
+{
+  auto settings = Settings();
+  settings.peakDetectionPreference = VideoPeakDetectionPreference::AUTO;
+
+  auto renderer = Renderer();
+  renderer.pqToneMapping = false;
+  renderer.peakDetection = false;
+  renderer.hdr10SignalContainment = true;
+  const auto result =
+      Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::NONE);
+  EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
+  EXPECT_EQ(result.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+}
+
 TEST(TestVideoColorPolicy, StaticOutputMetadataRequiresProvenUnchangedSignal)
 {
   auto source = Source(VideoSourceClassification::HDR10);
