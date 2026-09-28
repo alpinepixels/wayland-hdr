@@ -36,6 +36,7 @@ public:
   {
     return m_completedLease && m_completedLease->IsValid();
   }
+  [[nodiscard]] bool HasCurrentContent() const noexcept;
   [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept;
   [[nodiscard]] bool MaterializationComplete() const noexcept

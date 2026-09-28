@@ -144,6 +144,7 @@ public:
   // after the prior consumer use has completed. This does not expose or mutate
   // content while its slot is owned by GUI recording or an in-flight reader.
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentContentLease() noexcept;
+  [[nodiscard]] bool HasCurrentContent() const noexcept;
   [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus MarkGuiPending(const VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus CancelGuiFrame(VulkanGuiFrameExecutor& executor,

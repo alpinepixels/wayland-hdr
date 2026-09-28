@@ -72,7 +72,35 @@ bool RuntimeMatchesDesiredRecipe(const VulkanRuntimeBundle& runtime,
     return false;
   return true;
 }
+
+std::shared_ptr<VulkanRuntimeBundle> ShareCandidate(
+    std::unique_ptr<VulkanRuntimeBundle> candidate) noexcept
+{
+  if (!candidate)
+    return {};
+  try
+  {
+    return std::shared_ptr<VulkanRuntimeBundle>{std::move(candidate)};
+  }
+  catch (...)
+  {
+    return {};
+  }
+}
 } // namespace
+
+VulkanRuntimeGenerationController::~VulkanRuntimeGenerationController()
+{
+  m_executionAuthority->ClearAll();
+  // Runtime bundles are owner-thread objects. Controller shutdown must have drained every lease
+  // before this destructor; a lease intentionally pins its Record (and therefore the bundle).
+  assert(!m_activeExecutionRecord || m_activeExecutionRecord->OutstandingLeases() == 0);
+  assert(!m_retainedExecutionRecord || m_retainedExecutionRecord->OutstandingLeases() == 0);
+  assert(!m_activationTransaction || !m_activationTransaction->executionRecord ||
+         m_activationTransaction->executionRecord->OutstandingLeases() == 0);
+  assert(!m_stagedSuccessor || !m_stagedSuccessor->executionRecord ||
+         m_stagedSuccessor->executionRecord->OutstandingLeases() == 0);
+}
 
 bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe recipe) noexcept
 {
@@ -166,6 +194,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
                 outputPolicyChanged);
       return false;
     }
+    m_executionAuthority->ClearActive(m_activeExecutionRecord);
     if (!m_active->BeginQuiesce())
     {
       m_state.Fail();
@@ -182,7 +211,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   ++m_recipeRevision;
   m_recipe = std::move(recipe);
   m_hasRecipe = true;
-  m_stagedSuccessor.reset();
+  RevokeStagedSuccessor();
   m_stagedPreparationFailure.reset();
   return true;
 }
@@ -201,10 +230,9 @@ void VulkanRuntimeGenerationController::RequestShutdown() noexcept
     m_state.RequestShutdown();
     return;
   }
-  // A staged successor is unpublished and presentation-free, so ordinary candidate
-  // destruction is the complete cancellation protocol.
-  m_stagedSuccessor.reset();
+  RevokeStagedSuccessor();
   m_stagedPreparationFailure.reset();
+  m_executionAuthority->ClearActive(m_activeExecutionRecord);
   CancelActivationTransaction();
   m_state.RequestShutdown();
 }
@@ -226,14 +254,19 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
     // the active generation can still submit or reconcile work.
     if (m_active)
     {
-      if ((m_active->IsActive() || m_active->State() == VulkanRuntimeState::READY) &&
-          !m_active->BeginQuiesce())
+      if (m_active->IsActive() || m_active->State() == VulkanRuntimeState::READY)
       {
-        m_state.Fail();
-        return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+        m_executionAuthority->ClearActive(m_activeExecutionRecord);
+        if (!m_active->BeginQuiesce())
+        {
+          m_state.Fail();
+          return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+        }
       }
       if (m_active->State() == VulkanRuntimeState::QUIESCING)
         static_cast<void>(m_active->ProgressQuiesce());
+      if (m_stagedSuccessor && !ProgressStagedSuccessorRetirement())
+        return VulkanRuntimeGenerationProgress::WAITING;
       if (!m_active->IsQuiescent() && !m_host.HasFinalShutdownAuthority(*m_active))
         return VulkanRuntimeGenerationProgress::WAITING;
 
@@ -278,6 +311,13 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
     m_state.FinishShutdown();
     return VulkanRuntimeGenerationProgress::SHUTDOWN;
   }
+
+  // A pre-commit cancellation can retain an execution candidate until its exact renderer leases
+  // drain. Keep that owner progressing even if rejecting the candidate moved the controller to
+  // UNAVAILABLE; a renderer-thread lease release must never become the last bundle owner.
+  if (m_state.CurrentState() == State::UNAVAILABLE && m_stagedSuccessor &&
+      m_stagedSuccessor->stale && !ProgressStagedSuccessorRetirement())
+    return VulkanRuntimeGenerationProgress::WAITING;
 
   if (ReapRetainedPredecessor() ==
       VulkanRuntimeRetiredResourcesProgress::OWNER_ADMISSION_CLOSED)
@@ -354,7 +394,23 @@ std::vector<uint64_t> VulkanRuntimeGenerationController::ShutdownProgressSnapsho
   else
     snapshot.emplace_back(UINT64_MAX);
   if (m_stagedSuccessor)
+  {
     snapshot.emplace_back(reinterpret_cast<uintptr_t>(m_stagedSuccessor->candidate.get()));
+    snapshot.emplace_back(m_stagedSuccessor->stale);
+    snapshot.emplace_back(m_stagedSuccessor->executionRecord
+                              ? m_stagedSuccessor->executionRecord->OutstandingLeases()
+                              : 0);
+  }
+  else
+    snapshot.emplace_back(0);
+  const auto addLeaseCount = [&snapshot](const auto& record)
+  {
+    snapshot.emplace_back(record ? record->OutstandingLeases() : 0);
+  };
+  addLeaseCount(m_activeExecutionRecord);
+  addLeaseCount(m_retainedExecutionRecord);
+  if (m_activationTransaction)
+    addLeaseCount(m_activationTransaction->executionRecord);
   else
     snapshot.emplace_back(0);
 
@@ -459,6 +515,7 @@ void VulkanRuntimeGenerationController::ConsumeDeferredShutdownRequest() noexcep
     return;
 
   m_shutdownAfterCommit = false;
+  m_executionAuthority->ClearActive(m_activeExecutionRecord);
   m_state.RequestShutdown();
 }
 
@@ -476,7 +533,19 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
     m_state.Fail();
     return VulkanRuntimeGenerationProgress::UNAVAILABLE;
   }
-  auto candidate = std::move(result.bundle);
+  auto candidate = ShareCandidate(std::move(result.bundle));
+  if (!candidate)
+  {
+    m_state.Fail();
+    return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
+  candidate->SetExecutionAuthority(m_executionAuthority);
+  auto executionRecord = m_executionAuthority->CreateRecord(candidate);
+  if (!executionRecord)
+  {
+    m_state.Fail();
+    return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
   const auto latest = m_host.AcquireSnapshot();
   if (m_state.ShutdownRequested())
   {
@@ -495,6 +564,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
   }
   ActivationTransaction transaction;
   transaction.candidate = std::move(candidate);
+  transaction.executionRecord = std::move(executionRecord);
   transaction.initial = true;
   transaction.drawableGeneration = snapshot.drawableGeneration.value;
   transaction.realizationKey = transaction.candidate->RealizationKey();
@@ -534,7 +604,19 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
     m_state.Fail();
     return VulkanRuntimeGenerationProgress::UNAVAILABLE;
   }
-  auto candidate = std::move(result.bundle);
+  auto candidate = ShareCandidate(std::move(result.bundle));
+  if (!candidate)
+  {
+    m_state.Fail();
+    return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
+  candidate->SetExecutionAuthority(m_executionAuthority);
+  auto executionRecord = m_executionAuthority->CreateRecord(candidate);
+  if (!executionRecord)
+  {
+    m_state.Fail();
+    return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
   const auto latest = m_host.AcquireSnapshot();
   if (m_state.ShutdownRequested())
   {
@@ -553,6 +635,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
   }
   ActivationTransaction transaction;
   transaction.candidate = std::move(candidate);
+  transaction.executionRecord = std::move(executionRecord);
   transaction.drawableGeneration = snapshot->drawableGeneration.value;
   transaction.realizationKey = transaction.candidate->RealizationKey();
   transaction.correlation = transaction.candidate->OutputTransitionProvenance();
@@ -571,6 +654,54 @@ bool VulkanRuntimeGenerationController::CanStageBesideActive(
          m_host.CanPrepareSuccessorWhileActive(*m_active, desired, snapshot);
 }
 
+void VulkanRuntimeGenerationController::RevokeStagedSuccessor() noexcept
+{
+  if (!m_stagedSuccessor || m_stagedSuccessor->stale)
+    return;
+  auto& staged = *m_stagedSuccessor;
+  m_executionAuthority->ClearCandidate(staged.executionRecord);
+  staged.executionPublished = false;
+  staged.stale = true;
+  if (staged.candidate && staged.candidate->State() != VulkanRuntimeState::QUIESCING &&
+      staged.candidate->State() != VulkanRuntimeState::QUIESCENT)
+    static_cast<void>(staged.candidate->BeginQuiesce());
+}
+
+bool VulkanRuntimeGenerationController::ProgressStagedSuccessorRetirement() noexcept
+{
+  if (!m_stagedSuccessor)
+    return true;
+  auto& staged = *m_stagedSuccessor;
+  if (!staged.stale || !staged.candidate)
+    return false;
+
+  m_executionAuthority->ClearCandidate(staged.executionRecord);
+  if (staged.executionRecord && staged.executionRecord->OutstandingLeases() != 0)
+    return false;
+
+  auto& candidate = *staged.candidate;
+  if (candidate.State() != VulkanRuntimeState::QUIESCING &&
+      candidate.State() != VulkanRuntimeState::QUIESCENT && !candidate.BeginQuiesce())
+    return false;
+  if (candidate.State() == VulkanRuntimeState::QUIESCING)
+    static_cast<void>(candidate.ProgressQuiesce());
+  if (!candidate.IsQuiescent())
+    return false;
+
+  const auto retirement = m_host.ProgressRetiredRuntimeResourcesWithStatus(candidate);
+  if (retirement == VulkanRuntimeRetiredResourcesProgress::OWNER_ADMISSION_CLOSED ||
+      retirement == VulkanRuntimeRetiredResourcesProgress::OWNER_UNAVAILABLE ||
+      retirement == VulkanRuntimeRetiredResourcesProgress::PENDING)
+    return false;
+  if (retirement != VulkanRuntimeRetiredResourcesProgress::COMPLETE ||
+      !m_host.RetiredRuntimeResourcesTerminal(candidate) ||
+      !m_host.RetireSupersededRuntime(candidate))
+    return false;
+
+  m_stagedSuccessor.reset();
+  return true;
+}
+
 VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiveRuntime(
     const VulkanNativeRuntimeSnapshot& snapshot) noexcept
 {
@@ -580,10 +711,15 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     return VulkanRuntimeGenerationProgress::UNAVAILABLE;
   }
 
+  if (m_stagedSuccessor && m_stagedSuccessor->stale)
+  {
+    if (!ProgressStagedSuccessorRetirement())
+      return VulkanRuntimeGenerationProgress::CURRENT;
+  }
+
   if (SnapshotMatchesRuntime(snapshot, *m_active) &&
       RuntimeMatchesDesiredRecipe(*m_active, m_recipe))
   {
-    m_stagedSuccessor.reset();
     m_stagedPreparationFailure.reset();
     return VulkanRuntimeGenerationProgress::CURRENT;
   }
@@ -594,6 +730,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     auto& staged = *m_stagedSuccessor;
     const auto latest = m_host.AcquireSnapshot();
     const bool current = latest && latest->drawableGeneration.IsValid() && staged.candidate &&
+                         !staged.stale &&
                          staged.recipeRevision == m_recipeRevision &&
                          staged.realizationKey && staged.candidate->RealizationKey() &&
                          *staged.realizationKey == *staged.candidate->RealizationKey() &&
@@ -603,21 +740,62 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                          CanStageBesideActive(m_recipe, *latest);
     if (current)
     {
+      const bool needsCandidateExecution = staged.candidate->RequiresCandidateVideoExecution();
+      if (needsCandidateExecution)
+      {
+        staged.candidate->ProgressCandidateVideoExecution();
+        if (staged.candidate->IsCandidateVideoExecutionReady() &&
+            !staged.executionPublished && !staged.executionClosed)
+        {
+          m_executionAuthority->PublishCandidate(staged.executionRecord);
+          staged.executionPublished = true;
+          KODI_VULKAN_DIAGNOSTIC_LOG(
+              LOGINFO,
+              "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} authority=AVAILABLE "
+              "presentation=UNCHANGED",
+              staged.candidate->OwnerInstanceIdentity().value, staged.candidate->Generation());
+        }
+        if (!staged.candidate->IsCandidateVideoExecutionReady())
+          return VulkanRuntimeGenerationProgress::CURRENT;
+      }
+
       const auto eligibility = m_host.PresentationEligibility(*staged.candidate);
       if (eligibility == VulkanRuntimePresentationEligibility::BLOCKED)
         return VulkanRuntimeGenerationProgress::CURRENT;
       if (eligibility == VulkanRuntimePresentationEligibility::ELIGIBLE)
       {
+        // Close candidate renderer admission before beginning the existing presentation
+        // activation transaction. Leases already issued remain pinned to this same candidate;
+        // they do not change which runtime is presentation ACTIVE.
+        if (needsCandidateExecution)
+        {
+          m_executionAuthority->ClearCandidate(staged.executionRecord);
+          staged.executionPublished = false;
+          staged.executionClosed = true;
+        }
+        m_executionAuthority->ClearActive(m_activeExecutionRecord);
         if (!m_state.RequestReplacement() || !m_active->BeginQuiesce())
         {
-          m_stagedSuccessor.reset();
           m_state.Fail();
           return VulkanRuntimeGenerationProgress::UNAVAILABLE;
         }
         return VulkanRuntimeGenerationProgress::WAITING;
       }
+      if (eligibility == VulkanRuntimePresentationEligibility::NOT_PREPARED)
+      {
+        RevokeStagedSuccessor();
+        static_cast<void>(ProgressStagedSuccessorRetirement());
+        m_stagedPreparationFailure =
+            StagedPreparationFailureKey{m_active->RealizationKey(), m_recipeRevision};
+        return VulkanRuntimeGenerationProgress::CURRENT;
+      }
     }
-    m_stagedSuccessor.reset();
+    else
+    {
+      RevokeStagedSuccessor();
+      if (!ProgressStagedSuccessorRetirement())
+        return VulkanRuntimeGenerationProgress::CURRENT;
+    }
   }
 
   if (canStage())
@@ -641,7 +819,19 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       return VulkanRuntimeGenerationProgress::CURRENT;
     }
 
-    auto candidate = std::move(result.bundle);
+    auto candidate = ShareCandidate(std::move(result.bundle));
+    if (!candidate)
+    {
+      m_stagedPreparationFailure = failureKey;
+      return VulkanRuntimeGenerationProgress::CURRENT;
+    }
+    candidate->SetExecutionAuthority(m_executionAuthority);
+    auto executionRecord = m_executionAuthority->CreateRecord(candidate);
+    if (!executionRecord)
+    {
+      m_stagedPreparationFailure = failureKey;
+      return VulkanRuntimeGenerationProgress::CURRENT;
+    }
     const auto latest = m_host.AcquireSnapshot();
     if (!latest || !latest->drawableGeneration.IsValid() ||
         !SnapshotMatchesRuntime(*latest, *candidate) ||
@@ -653,30 +843,44 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     staged.realizationKey = candidate->RealizationKey();
     staged.recipeRevision = m_recipeRevision;
     staged.candidate = std::move(candidate);
+    staged.executionRecord = std::move(executionRecord);
     m_stagedSuccessor.emplace(std::move(staged));
     m_stagedPreparationFailure.reset();
 
-    const auto eligibility = m_host.PresentationEligibility(*m_stagedSuccessor->candidate);
-    if (eligibility == VulkanRuntimePresentationEligibility::BLOCKED)
-      return VulkanRuntimeGenerationProgress::CURRENT;
-    if (eligibility == VulkanRuntimePresentationEligibility::ELIGIBLE)
+    // Preserve the existing same-call activation progression for candidates that need no
+    // candidate-side video execution. A PQ video successor is different: its presentation
+    // eligibility is intentionally deferred until this exact candidate has completed PQ output.
+    if (!m_stagedSuccessor->candidate->RequiresCandidateVideoExecution())
     {
-      if (!m_state.RequestReplacement() || !m_active->BeginQuiesce())
+      const auto eligibility = m_host.PresentationEligibility(*m_stagedSuccessor->candidate);
+      if (eligibility == VulkanRuntimePresentationEligibility::BLOCKED)
+        return VulkanRuntimeGenerationProgress::CURRENT;
+      if (eligibility == VulkanRuntimePresentationEligibility::ELIGIBLE)
       {
-        m_stagedSuccessor.reset();
-        m_state.Fail();
-        return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+        m_executionAuthority->ClearActive(m_activeExecutionRecord);
+        if (!m_state.RequestReplacement() || !m_active->BeginQuiesce())
+        {
+          RevokeStagedSuccessor();
+          m_state.Fail();
+          return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+        }
+        return VulkanRuntimeGenerationProgress::WAITING;
       }
-      return VulkanRuntimeGenerationProgress::WAITING;
-    }
 
-    m_stagedSuccessor.reset();
-    m_stagedPreparationFailure = failureKey;
+      RevokeStagedSuccessor();
+      static_cast<void>(ProgressStagedSuccessorRetirement());
+      m_stagedPreparationFailure = failureKey;
+    }
     return VulkanRuntimeGenerationProgress::CURRENT;
   }
 
   m_stagedPreparationFailure.reset();
-  m_stagedSuccessor.reset();
+  if (m_stagedSuccessor)
+  {
+    RevokeStagedSuccessor();
+    if (!ProgressStagedSuccessorRetirement())
+      return VulkanRuntimeGenerationProgress::CURRENT;
+  }
   const auto observation = m_active->RealizationKey() &&
                                    m_active->RealizationKey()->drawable ==
                                        snapshot.drawableGeneration
@@ -684,6 +888,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                                       ? VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED
                                       : VulkanRuntimeGenerationState::Observation::REJECTED)
                                : m_state.Observe(snapshot.drawableGeneration.value);
+  m_executionAuthority->ClearActive(m_activeExecutionRecord);
   if (observation != VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED ||
       !m_active->BeginQuiesce())
   {
@@ -712,9 +917,14 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
       !SnapshotMatchesRuntime(snapshot, *staged.candidate) ||
       !SnapshotMatchesRuntime(*latest, *staged.candidate) ||
       !RuntimeMatchesDesiredRecipe(*staged.candidate, m_recipe) ||
-      !staged.candidate->IsPreparedWithoutPresentation())
+      !staged.candidate->IsPreparedWithoutPresentation() ||
+      (staged.candidate->RequiresCandidateVideoExecution() &&
+       (!staged.candidate->IsCandidateVideoExecutionReady() ||
+        !staged.candidate->HasCompletedPqOutputForPresentation())))
   {
-    m_stagedSuccessor.reset();
+    RevokeStagedSuccessor();
+    if (!ProgressStagedSuccessorRetirement())
+      return VulkanRuntimeGenerationProgress::WAITING;
     return BuildAndPublishReplacement();
   }
 
@@ -724,6 +934,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
 
   ActivationTransaction transaction;
   transaction.candidate = std::move(staged.candidate);
+  transaction.executionRecord = std::move(staged.executionRecord);
   transaction.drawableGeneration = latest->drawableGeneration.value;
   transaction.realizationKey = transaction.candidate->RealizationKey();
   transaction.correlation = transaction.candidate->OutputTransitionProvenance();
@@ -740,8 +951,24 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     return VulkanRuntimeGenerationProgress::WAITING;
   auto& transaction = *m_activationTransaction;
   if (transaction.phase == Phase::CANCELLED)
+  {
+    if (transaction.cancelledLeaseRetirementRequired)
+    {
+      if (m_stagedSuccessor)
+      {
+        if (!m_stagedSuccessor->stale)
+          RevokeStagedSuccessor();
+        if (!ProgressStagedSuccessorRetirement())
+          return VulkanRuntimeGenerationProgress::WAITING;
+      }
+      RetainCancelledCandidateForLeaseRetirement(transaction);
+      m_activationTransaction.reset();
+      return VulkanRuntimeGenerationProgress::WAITING;
+    }
+    m_activationTransaction.reset();
     return m_state.ShutdownRequested() ? VulkanRuntimeGenerationProgress::WAITING
-                                      : VulkanRuntimeGenerationProgress::UNAVAILABLE;
+                                       : VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
   if (transaction.phase == Phase::IRREVERSIBLE_FAILED)
   {
     if (!m_state.ShutdownRequested())
@@ -858,6 +1085,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
   if (!transaction.initial && m_state.CurrentState() ==
                                   VulkanRuntimeGenerationState::State::ACTIVE)
   {
+    m_executionAuthority->ClearActive(m_activeExecutionRecord);
     if (!m_active || !m_state.RequestReplacement() || !m_active->BeginQuiesce())
     {
       CancelActivationTransaction();
@@ -896,6 +1124,8 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
       return VulkanRuntimeGenerationProgress::UNAVAILABLE;
     }
     transaction.candidatePublicationReady = true;
+    if (transaction.candidate->OutputTransitionProvenance())
+      transaction.candidate->SetOutputOwnerBindingsPublished(true);
   }
 
   if (transaction.correlation && !transaction.outputReservation.IsValid())
@@ -1088,6 +1318,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     return VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED;
   if (!RuntimeMatchesDesiredRecipe(*candidate, m_recipe))
   {
+    m_executionAuthority->ClearActive(m_activeExecutionRecord);
     if (!m_active || !m_state.RequestReplacement() || !m_active->BeginQuiesce())
     {
       m_state.Fail();
@@ -1125,9 +1356,15 @@ bool VulkanRuntimeGenerationController::CommitHostAndRuntime(void* context) noex
 
   controller.m_host.CommitHostActivation(*transaction.hostTicket);
   if (!transaction.initial)
+  {
     controller.m_retainedPredecessor = std::move(controller.m_active);
+    controller.m_retainedExecutionRecord = std::move(controller.m_activeExecutionRecord);
+  }
   controller.m_active = std::move(transaction.candidate);
+  controller.m_activeExecutionRecord = std::move(transaction.executionRecord);
   controller.m_state.CommitPublication(*transaction.runtimeTicket);
+  controller.m_executionAuthority->PublishActiveAndClearCandidate(
+      controller.m_activeExecutionRecord);
   controller.m_host.RuntimePublished(*controller.m_active);
   return true;
 }
@@ -1152,10 +1389,50 @@ void VulkanRuntimeGenerationController::CancelActivationTransaction() noexcept
                                              transaction.outputReservation);
   if (transaction.candidatePublicationAttempted && transaction.candidate)
     m_host.CancelCandidatePublication(*transaction.candidate);
-  transaction.candidate.reset();
+  m_executionAuthority->ClearCandidate(transaction.executionRecord);
+  transaction.cancelledLeaseRetirementRequired =
+      transaction.executionRecord && transaction.executionRecord->OutstandingLeases() != 0;
+  if (transaction.cancelledLeaseRetirementRequired && m_stagedSuccessor)
+  {
+    // Normally the activation transaction owns the former staged candidate, so another staged
+    // owner cannot coexist here. If it does, stop admission to it and let the cancelled
+    // transaction retire it before taking ownership of this candidate.
+    RevokeStagedSuccessor();
+  }
+  else if (transaction.cancelledLeaseRetirementRequired)
+  {
+    RetainCancelledCandidateForLeaseRetirement(transaction);
+    transaction.cancelledLeaseRetirementRequired = false;
+  }
+  else
+  {
+    assert(!transaction.executionRecord || transaction.executionRecord->OutstandingLeases() == 0);
+    transaction.candidate.reset();
+    transaction.executionRecord.reset();
+  }
   if (transaction.outputPreparation.deferralBegun)
     m_host.FinishOutputActivationCancellation(transaction.outputPreparation);
-  m_activationTransaction.reset();
+  if (!transaction.cancelledLeaseRetirementRequired)
+    m_activationTransaction.reset();
+}
+
+void VulkanRuntimeGenerationController::RetainCancelledCandidateForLeaseRetirement(
+    ActivationTransaction& transaction) noexcept
+{
+  assert(transaction.cancelledLeaseRetirementRequired);
+  assert(!m_stagedSuccessor);
+  if (!transaction.cancelledLeaseRetirementRequired || m_stagedSuccessor ||
+      !transaction.candidate || !transaction.executionRecord)
+    return;
+
+  StagedSuccessor retirement;
+  retirement.candidate = std::move(transaction.candidate);
+  retirement.executionRecord = std::move(transaction.executionRecord);
+  retirement.realizationKey = retirement.candidate->RealizationKey();
+  retirement.recipeRevision = m_recipeRevision;
+  retirement.stale = true;
+  retirement.executionClosed = true;
+  m_stagedSuccessor.emplace(std::move(retirement));
 }
 
 VulkanRuntimeRetiredResourcesProgress
@@ -1164,6 +1441,8 @@ VulkanRuntimeGenerationController::ReapRetainedPredecessor() noexcept
   using Progress = VulkanRuntimeRetiredResourcesProgress;
   if (!m_retainedPredecessor)
     return Progress::COMPLETE;
+  if (m_retainedExecutionRecord && m_retainedExecutionRecord->OutstandingLeases() != 0)
+    return Progress::PENDING;
 
   const auto progress =
       m_host.ProgressRetiredRuntimeResourcesWithStatus(*m_retainedPredecessor);
@@ -1174,6 +1453,7 @@ VulkanRuntimeGenerationController::ReapRetainedPredecessor() noexcept
   if (!m_host.RetireSupersededRuntime(*m_retainedPredecessor))
     return Progress::PENDING;
 
+  m_retainedExecutionRecord.reset();
   m_retainedPredecessor.reset();
   return Progress::COMPLETE;
 }
@@ -1183,10 +1463,13 @@ bool VulkanRuntimeGenerationController::RetireActive() noexcept
   if (!m_active ||
       (!m_active->IsQuiescent() &&
        !(m_state.ShutdownRequested() && m_active->IsFinalShutdownTerminal())) ||
+      (m_activeExecutionRecord && m_activeExecutionRecord->OutstandingLeases() != 0) ||
       !m_host.Retire(*m_active))
     return false;
+  m_executionAuthority->ClearActive(m_activeExecutionRecord);
   m_host.Detach(*m_active);
   m_active.reset();
+  m_activeExecutionRecord.reset();
   return true;
 }
 } // namespace KODI::RENDERING::VULKAN

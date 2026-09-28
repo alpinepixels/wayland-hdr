@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanNativeRuntimeBuilder.h"
+#include "VulkanRuntimeExecutionAuthority.h"
 #include "VulkanRuntimeGenerationState.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 
@@ -10,6 +11,11 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace TEST
+{
+class VulkanRuntimeGenerationControllerTestAccess;
+}
+
 enum class CandidatePublicationReadiness
 {
   READY,
@@ -243,10 +249,11 @@ public:
     IRREVERSIBLE_FAILED,
   };
 
-  explicit VulkanRuntimeGenerationController(VulkanRuntimeGenerationHost& host) noexcept
-    : m_host{host}
+  explicit VulkanRuntimeGenerationController(VulkanRuntimeGenerationHost& host)
+    : m_host{host}, m_executionAuthority{std::make_shared<VulkanRuntimeExecutionAuthority>()}
   {
   }
+  ~VulkanRuntimeGenerationController();
   VulkanRuntimeGenerationController(const VulkanRuntimeGenerationController&) = delete;
   VulkanRuntimeGenerationController& operator=(const VulkanRuntimeGenerationController&) = delete;
 
@@ -291,6 +298,13 @@ public:
   {
     return IsActive() ? m_active.get() : nullptr;
   }
+  [[nodiscard]] VulkanRuntimeBundle* StagedExecutionRuntime() const noexcept
+  {
+    return m_state.CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
+                   m_stagedSuccessor && !m_stagedSuccessor->stale
+               ? m_stagedSuccessor->candidate.get()
+               : nullptr;
+  }
   [[nodiscard]] bool IsActive() const noexcept
   {
     return m_state.CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
@@ -304,6 +318,10 @@ public:
   }
 
 private:
+  friend class TEST::VulkanRuntimeGenerationControllerTestAccess;
+
+  struct ActivationTransaction;
+
   [[nodiscard]] VulkanRuntimeGenerationProgress BuildAndPublishInitial(
       const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
   [[nodiscard]] VulkanRuntimeGenerationProgress BuildAndPublishReplacement() noexcept;
@@ -314,9 +332,12 @@ private:
   [[nodiscard]] bool CanStageBesideActive(const VulkanNativeRuntimeRecipe& desired,
                                          const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
   [[nodiscard]] bool RetireActive() noexcept;
+  void RevokeStagedSuccessor() noexcept;
+  [[nodiscard]] bool ProgressStagedSuccessorRetirement() noexcept;
   [[nodiscard]] VulkanRuntimeGenerationProgress ContinueActivationTransaction() noexcept;
   void ConsumeDeferredShutdownRequest() noexcept;
   void CancelActivationTransaction() noexcept;
+  void RetainCancelledCandidateForLeaseRetirement(ActivationTransaction& transaction) noexcept;
   [[nodiscard]] VulkanRuntimeRetiredResourcesProgress ReapRetainedPredecessor() noexcept;
   [[nodiscard]] std::vector<uint64_t> ShutdownProgressSnapshot() const;
   static bool CommitHostAndRuntime(void* context) noexcept;
@@ -324,7 +345,8 @@ private:
   struct ActivationTransaction
   {
     ActivationTransactionPhase phase{ActivationTransactionPhase::PREPARING};
-    std::unique_ptr<VulkanRuntimeBundle> candidate;
+    std::shared_ptr<VulkanRuntimeBundle> candidate;
+    VulkanRuntimeExecutionAuthority::RecordHandle executionRecord;
     bool initial{};
     uint64_t drawableGeneration{};
     std::optional<VulkanRuntimeRealizationKey> realizationKey;
@@ -337,6 +359,7 @@ private:
     KODI::VIDEO::OutputCoordinatorActivationReservation outputReservation;
     bool candidatePublicationAttempted{};
     bool candidatePublicationReady{};
+    bool cancelledLeaseRetirementRequired{};
   };
 
   struct CommitContext
@@ -347,9 +370,13 @@ private:
 
   struct StagedSuccessor
   {
-    std::unique_ptr<VulkanRuntimeBundle> candidate;
+    std::shared_ptr<VulkanRuntimeBundle> candidate;
+    VulkanRuntimeExecutionAuthority::RecordHandle executionRecord;
     std::optional<VulkanRuntimeRealizationKey> realizationKey;
     uint64_t recipeRevision{};
+    bool stale{};
+    bool executionPublished{};
+    bool executionClosed{};
   };
 
   struct StagedPreparationFailureKey
@@ -361,10 +388,13 @@ private:
   };
 
   VulkanRuntimeGenerationHost& m_host;
+  std::shared_ptr<VulkanRuntimeExecutionAuthority> m_executionAuthority;
   VulkanRuntimeGenerationState m_state;
   VulkanNativeRuntimeRecipe m_recipe;
-  std::unique_ptr<VulkanRuntimeBundle> m_active;
-  std::unique_ptr<VulkanRuntimeBundle> m_retainedPredecessor;
+  std::shared_ptr<VulkanRuntimeBundle> m_active;
+  VulkanRuntimeExecutionAuthority::RecordHandle m_activeExecutionRecord;
+  std::shared_ptr<VulkanRuntimeBundle> m_retainedPredecessor;
+  VulkanRuntimeExecutionAuthority::RecordHandle m_retainedExecutionRecord;
   std::optional<ActivationTransaction> m_activationTransaction;
   std::optional<StagedSuccessor> m_stagedSuccessor;
   std::optional<StagedPreparationFailureKey> m_stagedPreparationFailure;

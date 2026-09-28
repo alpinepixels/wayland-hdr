@@ -36,6 +36,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanPresentationState.cpp)
 list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanRuntimeGenerationState.cpp
                     VulkanRuntimeGenerationController.cpp
+                    VulkanRuntimeExecutionAuthority.cpp
                     VulkanGuiFrameBridge.cpp
                     VulkanRuntimeFrameCoordinator.cpp
                     VulkanRuntimeFoundation.cpp VulkanRuntimeWaylandTarget.cpp

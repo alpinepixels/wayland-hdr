@@ -7,9 +7,12 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "VulkanRuntimeBundle.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <utility>
 
@@ -146,7 +149,8 @@ CBaseRenderer* VulkanVideoRenderer::Create(
   if (!context.vulkanVideoGraph || !context.vulkanVideoRuntimeValid ||
       !context.vulkanVideoRuntimeValid->load(std::memory_order_acquire))
     return nullptr;
-  return new VulkanVideoRenderer(*context.vulkanVideoGraph, context.vulkanVideoRuntimeValid);
+  return new VulkanVideoRenderer(*context.vulkanVideoGraph, context.vulkanVideoRuntimeValid,
+                                 context.vulkanRuntimeExecutionAuthority);
 }
 
 void VulkanVideoRenderer::Register()
@@ -157,8 +161,15 @@ void VulkanVideoRenderer::Register()
 
 bool VulkanVideoRenderer::Configure(const VideoPicture& picture, float fps, unsigned int orientation)
 {
-  m_configured = m_graph != nullptr && m_runtimeValid &&
-                 m_runtimeValid->load(std::memory_order_acquire) &&
+  auto configurationLease = AcquireConfigurationLease();
+  auto* graph = configurationLease && configurationLease.Runtime()
+                    ? configurationLease.Runtime()->VideoGraphForExecution()
+                    : m_executionAuthority ? nullptr : m_graph;
+  const auto runtimeValid = m_executionAuthority
+                                ? graph ? graph->RuntimeValidityToken() : nullptr
+                                : m_runtimeValid;
+  m_configured = graph != nullptr && runtimeValid &&
+                 runtimeValid->load(std::memory_order_acquire) &&
                  picture.sourceColorState.layout.IsStructurallyValid();
   if (m_configured)
   {
@@ -191,6 +202,29 @@ bool VulkanVideoRenderer::Configure(const VideoPicture& picture, float fps, unsi
   return m_configured;
 }
 
+void VulkanVideoRenderer::SetCurrentSourceLifetimeAuthority(
+    const ::VideoSourceLifetimeIdentity& lifetime) noexcept
+{
+  m_sourceLifetime = lifetime.IsValid()
+                         ? std::optional<::VideoSourceLifetimeIdentity>{lifetime}
+                         : std::nullopt;
+  const auto apply = [&lifetime](VulkanRuntimeExecutionAuthority::Lease& lease) {
+    auto* runtime = lease.Runtime();
+    auto* graph = runtime ? runtime->VideoGraphForExecution() : nullptr;
+    if (graph)
+      graph->SetCanonicalSourceLifetimeAuthority(lifetime);
+  };
+  if (m_executionAuthority)
+  {
+    auto candidate = m_executionAuthority->AcquireCandidate();
+    apply(candidate);
+    auto active = m_executionAuthority->AcquireActive();
+    apply(active);
+  }
+  else if (m_graph)
+    m_graph->SetCanonicalSourceLifetimeAuthority(lifetime);
+}
+
 unsigned int VulkanVideoRenderer::RenderManagerBufferCountForProducerCapacity(
     uint32_t producerCapacity) noexcept
 {
@@ -206,14 +240,42 @@ unsigned int VulkanVideoRenderer::RenderManagerBufferCountForProducerCapacity(
 CRenderInfo VulkanVideoRenderer::GetRenderInfo()
 {
   CRenderInfo info;
-  if (!m_graph)
+  auto configurationLease = AcquireConfigurationLease();
+  auto* graph = configurationLease && configurationLease.Runtime()
+                    ? configurationLease.Runtime()->VideoGraphForExecution()
+                    : m_executionAuthority ? nullptr : m_graph;
+  if (!graph)
     return info;
 
   info.max_buffer_size = RenderManagerBufferCountForProducerCapacity(
-      m_graph->PresentationBufferCapacity());
+      graph->PresentationBufferCapacity());
   info.max_past_frames = 0;
   info.max_future_frames = 0;
   return info;
+}
+
+VulkanRuntimeExecutionAuthority::Lease
+VulkanVideoRenderer::AcquireConfigurationLease() const noexcept
+{
+  if (!m_executionAuthority)
+    return {};
+  auto candidate = m_executionAuthority->AcquireCandidate();
+  if (candidate && candidate.Runtime() && candidate.Runtime()->VideoGraphForExecution())
+    return candidate;
+  auto active = m_executionAuthority->AcquireActive();
+  if (active && active.Runtime() && active.Runtime()->VideoGraphForExecution())
+    return active;
+  return {};
+}
+
+bool VulkanVideoRenderer::IsConfigured()
+{
+  if (!m_configured)
+    return false;
+  if (!m_executionAuthority)
+    return m_graph != nullptr;
+  auto lease = AcquireConfigurationLease();
+  return lease && lease.Runtime() && lease.Runtime()->VideoGraphForExecution();
 }
 
 KODI::VIDEO::RendererQualifiedExecutionClass
@@ -228,8 +290,22 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorO
   using KODI::VIDEO::ColorOutputSignalSubmissionStatus;
   m_outputSignalAcknowledgement.reset();
   const uint64_t rendererExecutionGeneration = GetRendererExecutionGeneration();
+  VulkanRuntimeExecutionAuthority::Lease executionLease;
+  VulkanRuntimeVideoGraph* graph = m_graph;
+  std::shared_ptr<std::atomic_bool> runtimeValid = m_runtimeValid;
+  if (m_executionAuthority)
+  {
+    executionLease = m_executionAuthority->AcquireForOutput(output);
+    graph = executionLease && executionLease.Runtime()
+                ? executionLease.Runtime()->VideoGraphForExecution()
+                : nullptr;
+    runtimeValid = graph ? graph->RuntimeValidityToken() : nullptr;
+  }
   const char* failure = OutputSignalSupportFailure(
-      output, m_graph, m_runtimeValid, rendererExecutionGeneration);
+      output, graph, runtimeValid, rendererExecutionGeneration);
+  if (!failure && m_executionAuthority &&
+      !m_executionAuthority->IsCurrent(executionLease, output))
+    failure = "EXECUTION_AUTHORITY_STALE";
   if (failure)
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(
@@ -237,20 +313,20 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorO
         "VULKAN-VIDEO OUTPUT_SIGNAL_ACK result=REJECTED reason={} encoding={} mode={} "
         "runtimeGeneration={} rendererExecutionGeneration={} physicalActivation=UNCHANGED",
         failure, static_cast<int>(output.encoding), static_cast<int>(output.mode),
-        m_graph ? m_graph->RuntimeGeneration() : 0, rendererExecutionGeneration);
+        graph ? graph->RuntimeGeneration() : 0, rendererExecutionGeneration);
     return ColorOutputSignalSubmissionStatus::REJECTED;
   }
 
   m_outputSignalAcknowledgement = OutputSignalAcknowledgement{
-      output, m_graph, m_runtimeValid, m_graph->OutputPolicy(), m_graph->RuntimeGeneration(),
-      rendererExecutionGeneration};
+      output, graph, runtimeValid, graph->OutputPolicy(), graph->RuntimeGeneration(),
+      rendererExecutionGeneration, std::move(executionLease)};
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
       "VULKAN-VIDEO OUTPUT_SIGNAL_ACK result=ACCEPTED encoding={} mode={} "
       "policyGeneration={} runtimeGeneration={} rendererExecutionGeneration={} "
       "physicalActivation=UNCHANGED",
       static_cast<int>(output.encoding), static_cast<int>(output.mode),
-      m_graph->OutputPolicy()->generation, m_graph->RuntimeGeneration(),
+      graph->OutputPolicy()->generation, graph->RuntimeGeneration(),
       rendererExecutionGeneration);
   return ColorOutputSignalSubmissionStatus::ACCEPTED;
 }
@@ -274,27 +350,29 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
   if (!request.IsGenerationQualified() ||
       !ValidateVideoColorRenderRequestTransport(request, request.handle, request.identity))
     return reject(RendererQualifiedExecutionRejection::INVALID_REQUEST, "INVALID_REQUEST");
-  if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
-      m_graph->RuntimeValidityToken() != m_runtimeValid ||
-      m_graph->AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE ||
-      !m_graph->IsAcceptingNewWork() || m_graph->RuntimeGeneration() == 0)
-    return reject(RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE,
-                  "RUNTIME_OR_GRAPH_UNAVAILABLE");
-  if (request.rendererExecutionGeneration == 0 ||
-      request.rendererExecutionGeneration != GetRendererExecutionGeneration())
-    return reject(RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION,
-                  "STALE_RENDERER_EXECUTION_GENERATION");
   if (!m_outputSignalAcknowledgement)
     return reject(RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE,
                   "OUTPUT_SIGNAL_NOT_ACKNOWLEDGED");
 
   const auto& acknowledgement = *m_outputSignalAcknowledgement;
-  if (acknowledgement.graph != m_graph ||
-      acknowledgement.runtimeValidity != m_runtimeValid ||
+  auto* graph = acknowledgement.graph;
+  if (!graph || (m_executionAuthority &&
+                 (!acknowledgement.executionLease ||
+                  !m_executionAuthority->IsCurrent(acknowledgement.executionLease,
+                                                   request.desiredOutput))) ||
       !acknowledgement.runtimeValidity ||
       !acknowledgement.runtimeValidity->load(std::memory_order_acquire) ||
-      acknowledgement.runtimeGeneration != m_graph->RuntimeGeneration() ||
-      acknowledgement.outputPolicy != m_graph->OutputPolicy() ||
+      graph->RuntimeValidityToken() != acknowledgement.runtimeValidity ||
+      graph->AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE ||
+      !graph->IsAcceptingNewWork() || graph->RuntimeGeneration() == 0)
+    return reject(RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE,
+                  "EXECUTION_AUTHORITY_OR_GRAPH_UNAVAILABLE");
+  if (request.rendererExecutionGeneration == 0 ||
+      request.rendererExecutionGeneration != GetRendererExecutionGeneration())
+    return reject(RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION,
+                  "STALE_RENDERER_EXECUTION_GENERATION");
+  if (acknowledgement.runtimeGeneration != graph->RuntimeGeneration() ||
+      acknowledgement.outputPolicy != graph->OutputPolicy() ||
       acknowledgement.rendererExecutionGeneration != GetRendererExecutionGeneration())
     return reject(RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE,
                   "STALE_OUTPUT_SIGNAL_ACKNOWLEDGEMENT");
@@ -314,7 +392,7 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       request.processing.dynamicMetadata != DynamicMetadataMode::NONE ||
       request.processing.colorMap.mode != VideoColorMapMode::DISPLAY_PEAK_ADAPTATION ||
       request.processing.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED ||
-      !m_graph->SupportsHdr10SignalContainment())
+      !graph->SupportsHdr10SignalContainment())
     return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
                   "HDR10_PQ_ROUTE_UNSUPPORTED");
 
@@ -334,9 +412,14 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
 
 RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const
 {
-  if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
-      !m_graph->IsAcceptingNewWork() ||
-      m_graph->AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
+  auto configurationLease = AcquireConfigurationLease();
+  auto* graph = configurationLease && configurationLease.Runtime()
+                    ? configurationLease.Runtime()->VideoGraphForExecution()
+                    : m_executionAuthority ? nullptr : m_graph;
+  const auto runtimeValid = graph ? graph->RuntimeValidityToken() : m_runtimeValid;
+  if (!graph || !runtimeValid || !runtimeValid->load(std::memory_order_acquire) ||
+      !graph->IsAcceptingNewWork() ||
+      graph->AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
     return RendererSubmissionCapacity::BLOCKED;
   return RendererSubmissionCapacity::UNKNOWN;
 }
@@ -344,14 +427,19 @@ RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const
 KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities() const
 {
   KODI::VIDEO::RendererColorCapabilities capabilities;
-  if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
+  auto configurationLease = AcquireConfigurationLease();
+  auto* graph = configurationLease && configurationLease.Runtime()
+                    ? configurationLease.Runtime()->VideoGraphForExecution()
+                    : m_executionAuthority ? nullptr : m_graph;
+  const auto runtimeValid = graph ? graph->RuntimeValidityToken() : m_runtimeValid;
+  if (!graph || !runtimeValid || !runtimeValid->load(std::memory_order_acquire))
     return capabilities;
 
   capabilities.sourceImport = VulkanRuntimeVideoGraph::ResolveSourceImportCapability(
-      m_graph->SupportsSoftwareImport(), m_graph->SupportsHardwareImport(),
-      m_graph->SupportsFieldAwareExecution());
-  capabilities.renderTargetMode = m_graph->Producer().ColorMode();
-  capabilities.hdr10SignalContainment = m_graph->SupportsHdr10SignalContainment();
+      graph->SupportsSoftwareImport(), graph->SupportsHardwareImport(),
+      graph->SupportsFieldAwareExecution());
+  capabilities.renderTargetMode = graph->Producer().ColorMode();
+  capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
   return capabilities;
 }
 
@@ -368,6 +456,7 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
     const KODI::VIDEO::QualifiedVideoExecution& execution)
 {
   auto acknowledgement = std::exchange(m_outputSignalAcknowledgement, std::nullopt);
+  auto* graph = acknowledgement ? acknowledgement->graph : nullptr;
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
       "VULKAN-VIDEO SUBMIT_VIDEO_PICTURE called=true ackPresent={} identity={}:{}:{} "
@@ -380,11 +469,15 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   const auto* desiredOutput = processRequest ? &processRequest->desiredOutput
                               : directAuthorization ? &directAuthorization->desiredOutput
                                                     : nullptr;
-  if (!acknowledgement || !desiredOutput || acknowledgement->graph != m_graph ||
-      acknowledgement->runtimeValidity != m_runtimeValid || !m_runtimeValid ||
-      !m_runtimeValid->load(std::memory_order_acquire) || !m_graph ||
-      acknowledgement->runtimeGeneration != m_graph->RuntimeGeneration() ||
-      acknowledgement->outputPolicy != m_graph->OutputPolicy() ||
+  if (!acknowledgement || !desiredOutput || !graph ||
+      (m_executionAuthority &&
+       (!acknowledgement->executionLease ||
+        !m_executionAuthority->IsCurrent(acknowledgement->executionLease, *desiredOutput))) ||
+      !acknowledgement->runtimeValidity ||
+      !acknowledgement->runtimeValidity->load(std::memory_order_acquire) ||
+      graph->RuntimeValidityToken() != acknowledgement->runtimeValidity ||
+      acknowledgement->runtimeGeneration != graph->RuntimeGeneration() ||
+      acknowledgement->outputPolicy != graph->OutputPolicy() ||
       acknowledgement->rendererExecutionGeneration != GetRendererExecutionGeneration() ||
       execution.RendererExecutionGeneration() != GetRendererExecutionGeneration() ||
       !SameOutputState(*desiredOutput, acknowledgement->output))
@@ -396,7 +489,8 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
     return {RendererSubmissionStatus::STALE_HANDLE,
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
-  if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+  if (!graph || !acknowledgement->runtimeValidity ||
+      !acknowledgement->runtimeValidity->load(std::memory_order_acquire) ||
       !m_configured || !handle.HasGeneration() || !picture.identity.IsValid() ||
       !execution.IsGenerationQualified() || execution.Handle() == nullptr ||
       *execution.Handle() != handle || execution.Identity() == nullptr ||
@@ -409,16 +503,41 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   // RenderManager supplies a generation-qualified current source here. Make
   // that authority available before reconciling older pending work, so seek
   // invalidation cannot be replaced by the old transaction's stored identity.
-  m_graph->SetPublicationSourceAuthority(picture.identity);
+  if (m_sourceLifetime)
+    graph->SetCanonicalSourceLifetimeAuthority(*m_sourceLifetime);
+  graph->SetPublicationSourceAuthority(picture.identity);
 
-  if (m_graph->HasPendingSubmission() || m_graph->Producer().HasActiveTransaction())
+  const auto frameKey = FrameKey(handle);
+  bool executionLeasePinned = false;
+  if (acknowledgement->executionLease)
   {
-    const auto completion = m_graph->ReconcilePendingSubmission();
+    try
+    {
+      const auto [entry, inserted] = m_frameExecutionLeases.try_emplace(
+          frameKey, std::move(acknowledgement->executionLease));
+      static_cast<void>(entry);
+      if (!inserted)
+        return {RendererSubmissionStatus::STALE_HANDLE,
+                RendererSubmissionDisposition::CALLER_RETAINED};
+      executionLeasePinned = true;
+    }
+    catch (...)
+    {
+      return {RendererSubmissionStatus::BACKEND_ERROR,
+              RendererSubmissionDisposition::CALLER_RETAINED};
+    }
+  }
+
+  if (graph->HasPendingSubmission() || graph->Producer().HasActiveTransaction())
+  {
+    const auto completion = graph->ReconcilePendingSubmission();
     const bool terminal =
         completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS ||
         completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED;
-    if (!terminal || m_graph->HasOutstandingOwnership())
+    if (!terminal || graph->HasOutstandingOwnership())
     {
+      if (executionLeasePinned)
+        m_frameExecutionLeases.erase(frameKey);
       return {completion.status ==
                       KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING
                   ? RendererSubmissionStatus::RETRY_LATER
@@ -445,16 +564,18 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   const auto& layout = picture.sourceColorState.layout;
   const uint32_t width = layout.visibleWidth != 0 ? layout.visibleWidth : layout.decodedWidth;
   const uint32_t height = layout.visibleHeight != 0 ? layout.visibleHeight : layout.decodedHeight;
-  const auto render = m_graph->Submit(picture, execution, {}, color, width, height);
+  const auto render = graph->Submit(picture, execution, {}, color, width, height);
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=GRAPH_RESULT status={}({}) sourceLayout={} "
              "pixelFormat={} width={} height={} rendererExecutionGeneration={} "
              "graphExecutionContextGeneration={}",
              OperationStatusName(render.status), static_cast<int>(render.status),
              static_cast<int>(layout.kind), static_cast<int>(layout.pixelFormat), width, height,
-             execution.RendererExecutionGeneration(), m_graph->ExecutionContext().contextGeneration);
+             execution.RendererExecutionGeneration(), graph->ExecutionContext().contextGeneration);
   if (render.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
   {
+    if (executionLeasePinned)
+      m_frameExecutionLeases.erase(frameKey);
     return {render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER
                 ? RendererSubmissionStatus::RETRY_LATER
                 : RendererSubmissionStatus::BACKEND_ERROR,
@@ -471,28 +592,71 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
 void VulkanVideoRenderer::RenderUpdate(const RenderFrameHandle& handle,
                                        const RenderFrameHandle&, bool, unsigned int, unsigned int)
 {
-  if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
+  VulkanRuntimeExecutionAuthority::Lease configurationLease;
+  VulkanRuntimeVideoGraph* graph = nullptr;
+  if (const auto frame = m_frameExecutionLeases.find(FrameKey(handle));
+      frame != m_frameExecutionLeases.end() && frame->second.Runtime())
+    graph = frame->second.Runtime()->VideoGraphForExecution();
+  else
+  {
+    configurationLease = AcquireConfigurationLease();
+    graph = configurationLease && configurationLease.Runtime()
+                ? configurationLease.Runtime()->VideoGraphForExecution()
+                : m_executionAuthority ? nullptr : m_graph;
+  }
+  const auto runtimeValid = graph ? graph->RuntimeValidityToken() : m_runtimeValid;
+  if (!graph || !runtimeValid || !runtimeValid->load(std::memory_order_acquire))
     return;
   // Refresh the shared presentation geometry authority for resize, view-mode,
   // calibration, and fractional-scale changes before the bridge samples it.
   if (CServiceBroker::GetWinSystem())
     ManageRenderArea();
-  static_cast<void>(m_graph->ReconcilePendingSubmission());
+  static_cast<void>(graph->ReconcilePendingSubmission());
 }
 
 RendererRetirementNotificationStatus VulkanVideoRenderer::RetireFrame(
     const RenderFrameHandle& handle, RendererRetirementReason reason)
 {
-  if (!m_graph)
+  const auto frame = m_frameExecutionLeases.find(FrameKey(handle));
+  VulkanRuntimeVideoGraph* graph =
+      frame != m_frameExecutionLeases.end() && frame->second.Runtime()
+          ? frame->second.Runtime()->VideoGraphForExecution()
+          : nullptr;
+  VulkanRuntimeExecutionAuthority::Lease configurationLease;
+  if (!graph)
+  {
+    configurationLease = AcquireConfigurationLease();
+    graph = configurationLease && configurationLease.Runtime()
+                ? configurationLease.Runtime()->VideoGraphForExecution()
+                : m_executionAuthority ? nullptr : m_graph;
+  }
+  if (!graph)
     return RendererRetirementNotificationStatus::CONTEXT_UNAVAILABLE;
-  return m_graph->RetireFrame(handle, reason);
+  return graph->RetireFrame(handle, reason);
 }
 
 RendererReleaseStatus VulkanVideoRenderer::TryReleaseBuffer(const RenderFrameHandle& handle)
 {
-  if (!m_graph)
+  const auto frameKey = FrameKey(handle);
+  const auto frame = m_frameExecutionLeases.find(frameKey);
+  VulkanRuntimeVideoGraph* graph =
+      frame != m_frameExecutionLeases.end() && frame->second.Runtime()
+          ? frame->second.Runtime()->VideoGraphForExecution()
+          : nullptr;
+  VulkanRuntimeExecutionAuthority::Lease configurationLease;
+  if (!graph)
+  {
+    configurationLease = AcquireConfigurationLease();
+    graph = configurationLease && configurationLease.Runtime()
+                ? configurationLease.Runtime()->VideoGraphForExecution()
+                : m_executionAuthority ? nullptr : m_graph;
+  }
+  if (!graph)
     return RendererReleaseStatus::BACKEND_ERROR;
-  return m_graph->TryReleaseBuffer(handle);
+  const auto status = graph->TryReleaseBuffer(handle);
+  if (status == RendererReleaseStatus::RELEASED && frame != m_frameExecutionLeases.end())
+    m_frameExecutionLeases.erase(frame);
+  return status;
 }
 
 void VulkanVideoRenderer::UnInit()
@@ -506,10 +670,38 @@ void VulkanVideoRenderer::UnInit()
 
 bool VulkanVideoRenderer::Flush(bool)
 {
-  if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
+  std::vector<VulkanRuntimeVideoGraph*> graphs;
+  graphs.reserve(m_frameExecutionLeases.size() + 1);
+  for (const auto& [key, lease] : m_frameExecutionLeases)
+  {
+    static_cast<void>(key);
+    if (lease.Runtime() && lease.Runtime()->VideoGraphForExecution())
+      graphs.emplace_back(lease.Runtime()->VideoGraphForExecution());
+  }
+  VulkanRuntimeExecutionAuthority::Lease configurationLease = AcquireConfigurationLease();
+  auto* current = configurationLease && configurationLease.Runtime()
+                      ? configurationLease.Runtime()->VideoGraphForExecution()
+                      : m_executionAuthority ? nullptr : m_graph;
+  if (current)
+    graphs.emplace_back(current);
+  if (graphs.empty())
     return false;
-  m_graph->SetPublicationSourceAuthority(std::nullopt);
-  static_cast<void>(m_graph->ReconcilePendingSubmission());
-  return !m_graph->Producer().HasActiveTransaction();
+
+  std::sort(graphs.begin(), graphs.end(), std::less<VulkanRuntimeVideoGraph*>{});
+  graphs.erase(std::unique(graphs.begin(), graphs.end()), graphs.end());
+  bool complete = true;
+  for (auto* graph : graphs)
+  {
+    const auto runtimeValid = graph->RuntimeValidityToken();
+    if (!runtimeValid || !runtimeValid->load(std::memory_order_acquire))
+    {
+      complete = false;
+      continue;
+    }
+    graph->SetPublicationSourceAuthority(std::nullopt);
+    static_cast<void>(graph->ReconcilePendingSubmission());
+    complete = complete && !graph->Producer().HasActiveTransaction();
+  }
+  return complete;
 }
 } // namespace KODI::RENDERING::VULKAN

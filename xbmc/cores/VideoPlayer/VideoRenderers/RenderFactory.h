@@ -15,11 +15,13 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace KODI::RENDERING::VULKAN
 {
 class VulkanRuntimeVideoGraph;
+class VulkanRuntimeExecutionAuthority;
 }
 
 namespace VIDEOPLAYER
@@ -27,8 +29,21 @@ namespace VIDEOPLAYER
 
 struct RendererCreationContext
 {
+  RendererCreationContext() = default;
+  RendererCreationContext(
+      KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph* videoGraph,
+      std::shared_ptr<std::atomic_bool> runtimeValid,
+      std::shared_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeExecutionAuthority> executionAuthority = {})
+    : vulkanVideoGraph{videoGraph},
+      vulkanVideoRuntimeValid{std::move(runtimeValid)},
+      vulkanRuntimeExecutionAuthority{std::move(executionAuthority)}
+  {
+  }
+
   KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph* vulkanVideoGraph{};
   std::shared_ptr<std::atomic_bool> vulkanVideoRuntimeValid;
+  std::shared_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeExecutionAuthority>
+      vulkanRuntimeExecutionAuthority;
 };
 
 typedef CBaseRenderer* (*CreateRenderer)(CVideoBuffer *buffer);

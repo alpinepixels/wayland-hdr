@@ -1,8 +1,10 @@
 #pragma once
 
+#include "VulkanRuntimeExecutionAuthority.h"
 #include "VulkanRuntimeVideoGraph.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 
+#include <map>
 #include <optional>
 
 namespace KODI::RENDERING::VULKAN
@@ -15,8 +17,11 @@ public:
   static void Register();
 
   VulkanVideoRenderer(VulkanRuntimeVideoGraph& graph,
-                      std::shared_ptr<std::atomic_bool> runtimeValid) noexcept
-    : m_graph(&graph), m_runtimeValid(std::move(runtimeValid))
+                      std::shared_ptr<std::atomic_bool> runtimeValid,
+                      std::shared_ptr<VulkanRuntimeExecutionAuthority> executionAuthority = {}) noexcept
+    : m_graph(&graph),
+      m_runtimeValid(std::move(runtimeValid)),
+      m_executionAuthority(std::move(executionAuthority))
   {
   }
   ~VulkanVideoRenderer() override = default;
@@ -24,7 +29,7 @@ public:
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;
   CRenderInfo GetRenderInfo() override;
   RendererSubmissionCapacity GetSubmissionCapacity() const override;
-  bool IsConfigured() override { return m_configured && m_graph != nullptr; }
+  bool IsConfigured() override;
   // Native Vulkan video is consumed by the non-GUI RenderManager pass and is
   // then composed with GUI content by the Vulkan runtime. It is neither a
   // legacy GUI-layer renderer nor an independent hardware video plane.
@@ -42,11 +47,7 @@ public:
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override;
   void SetCurrentSourceLifetimeAuthority(
-      const ::VideoSourceLifetimeIdentity& lifetime) noexcept override
-  {
-    if (m_graph)
-      m_graph->SetCanonicalSourceLifetimeAuthority(lifetime);
-  }
+      const ::VideoSourceLifetimeIdentity& lifetime) noexcept override;
   RendererRetirementNotificationStatus RetireFrame(
       const RenderFrameHandle& handle, RendererRetirementReason reason) override;
   RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override;
@@ -77,6 +78,7 @@ private:
     std::optional<VulkanNativeOutputPolicySnapshot> outputPolicy;
     uint64_t runtimeGeneration{};
     uint64_t rendererExecutionGeneration{};
+    VulkanRuntimeExecutionAuthority::Lease executionLease;
   };
 
   struct ConfigurationKey
@@ -102,8 +104,18 @@ private:
 
   VulkanRuntimeVideoGraph* m_graph{};
   std::shared_ptr<std::atomic_bool> m_runtimeValid;
+  std::shared_ptr<VulkanRuntimeExecutionAuthority> m_executionAuthority;
   std::optional<OutputSignalAcknowledgement> m_outputSignalAcknowledgement;
+  std::map<std::pair<int, uint64_t>, VulkanRuntimeExecutionAuthority::Lease>
+      m_frameExecutionLeases;
+  std::optional<::VideoSourceLifetimeIdentity> m_sourceLifetime;
   bool m_configured{};
   std::optional<ConfigurationKey> m_configurationKey;
+
+  [[nodiscard]] VulkanRuntimeExecutionAuthority::Lease AcquireConfigurationLease() const noexcept;
+  [[nodiscard]] static std::pair<int, uint64_t> FrameKey(const RenderFrameHandle& handle) noexcept
+  {
+    return {handle.index, handle.generation};
+  }
 };
 } // namespace KODI::RENDERING::VULKAN

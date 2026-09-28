@@ -1822,7 +1822,12 @@ TEST(VulkanNativeRuntimeBuilderTest,
   CWinSystemWaylandVulkan system;
   auto result = BuildGuiOnlyPqRuntime(state, system, &videoAttachState);
   ASSERT_TRUE(result.Succeeded());
-  auto& bundle = *result.bundle;
+  auto bundleOwner = std::shared_ptr<VulkanRuntimeBundle>{std::move(result.bundle)};
+  ASSERT_NE(bundleOwner, nullptr);
+  auto& bundle = *bundleOwner;
+  auto executionAuthority = std::make_shared<VulkanRuntimeExecutionAuthority>();
+  bundle.SetExecutionAuthority(executionAuthority);
+  executionAuthority->PublishCandidate(executionAuthority->CreateRecord(bundleOwner));
   ASSERT_NE(bundle.VideoGraph(), nullptr);
   ASSERT_NE(bundle.PqOutputGraph(), nullptr);
   ASSERT_NE(bundle.PqPresentationGraph(), nullptr);
@@ -1844,7 +1849,8 @@ TEST(VulkanNativeRuntimeBuilderTest,
       64, 36, 64, 36, AV_PIX_FMT_YUV420P10LE, hdr10Encoding);
   sourceState.classification = KODI::VIDEO::VideoSourceClassification::HDR10;
 
-  VulkanVideoRenderer renderer(*bundle.VideoGraph(), bundle.VideoGraph()->RuntimeValidityToken());
+  VulkanVideoRenderer renderer(*bundle.VideoGraph(), bundle.VideoGraph()->RuntimeValidityToken(),
+                               executionAuthority);
   auto rendererCapabilities = renderer.GetColorCapabilities();
   ASSERT_TRUE(rendererCapabilities.hdr10SignalContainment);
   EXPECT_FALSE(rendererCapabilities.pqToneMapping);
@@ -1905,6 +1911,14 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_EQ(colorPolicy.disposition, KODI::VIDEO::PolicyDisposition::SUPPORTED);
   ASSERT_EQ(colorPolicy.execution, KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
   ASSERT_EQ(colorPolicy.processing.path, KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR);
+  {
+    auto candidateLease = executionAuthority->AcquireForOutput(colorPolicy.desiredOutput);
+    ASSERT_TRUE(candidateLease);
+    EXPECT_EQ(candidateLease.SelectedRoute(),
+              VulkanRuntimeExecutionAuthority::Route::STAGED_CANDIDATE);
+    EXPECT_EQ(candidateLease.Runtime(), &bundle);
+    EXPECT_TRUE(executionAuthority->IsCurrent(candidateLease, colorPolicy.desiredOutput));
+  }
 
   const auto reservation = renderManager.ReservePresentation(source);
   ASSERT_TRUE(reservation);
@@ -2113,7 +2127,8 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(CTestVulkanNativeTransportAccess::ClearCompletedFrameAndDetach(renderManager));
   renderManagerCleanup.Dismiss();
   renderer.UnInit();
-  result.bundle.reset();
+  executionAuthority->ClearCandidate({});
+  bundleOwner.reset();
   g_videoGraphAttachState = nullptr;
 }
 

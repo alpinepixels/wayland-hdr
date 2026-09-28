@@ -136,7 +136,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
   if (compositionMode == VulkanCompositionMode::VIDEO_GUI &&
       ((!m_output && !m_pqOutput) || !input.outputTransform.IsValid() ||
        input.outputTransformGeneration == 0 ||
-       input.realizationGeneration == 0))
+       (m_output && input.realizationGeneration == 0)))
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
 
   const auto workingDomain = m_composition->WorkingDomain();

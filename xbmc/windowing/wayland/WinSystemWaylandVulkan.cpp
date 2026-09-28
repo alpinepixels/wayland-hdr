@@ -887,6 +887,9 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
               "VULKAN-VIDEO-FRAME-BRIDGE EXPECTATION old=unknown new=0 "
               "reason=RENDERER_NOT_CONFIGURED");
     static_cast<void>(runtime->SetPresentedVideoFrame(false, std::nullopt));
+    if (auto* staged = m_runtimeController->StagedExecutionRuntime();
+        staged && staged != runtime && staged->HasNativeGraph())
+      static_cast<void>(staged->SetPresentedVideoFrame(false, std::nullopt));
     return;
   }
 
@@ -907,8 +910,10 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
             presentation.geometry.has_value(),
             presentation.rendererCapabilities.rendererExecutionGeneration != 0);
 
-  if (presentation.IsCurrent() && presentation.geometry && placement &&
-      presentation.rendererCapabilities.rendererExecutionGeneration != 0)
+  const bool haveExactVideoFrame = presentation.IsCurrent() && presentation.geometry && placement &&
+                                   presentation.rendererCapabilities
+                                           .rendererExecutionGeneration != 0;
+  if (haveExactVideoFrame)
   {
     videoFrame = VulkanRuntimeFrameInput::VideoFrame{
         presentation.identity, *placement,
@@ -919,6 +924,24 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
               "WAYLAND-VULKAN current video frame rejected by runtime generation contract");
+  }
+
+  if (auto* staged = m_runtimeController->StagedExecutionRuntime();
+      staged && staged != runtime && staged->HasNativeGraph())
+  {
+    std::optional<VulkanRuntimeFrameInput::VideoFrame> stagedFrame;
+    if (haveExactVideoFrame && staged->VideoGraph())
+    {
+      stagedFrame = VulkanRuntimeFrameInput::VideoFrame{
+          presentation.identity, *placement,
+          presentation.rendererCapabilities.rendererExecutionGeneration, staged->Generation()};
+    }
+    if (!staged->SetPresentedVideoFrame(true, std::move(stagedFrame)))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGERROR,
+          "WAYLAND-VULKAN staged current video frame rejected by candidate generation contract");
+    }
   }
 }
 
@@ -1131,6 +1154,13 @@ VulkanRuntimePresentationEligibility CWinSystemWaylandVulkan::PresentationEligib
       static_cast<void>(description->MarkStale());
     }
   }
+
+  // Renderer execution readiness is candidate-scoped and is not presentation ACTIVE. Keep the
+  // SDR predecessor presentation-current until this exact candidate has produced and completed
+  // a PQ output publication. The controller then advances the same candidate into the existing
+  // presentation activation transaction.
+  if (!candidate.HasCompletedPqOutputForPresentation())
+    return VulkanRuntimePresentationEligibility::BLOCKED;
 
   // The candidate's packed-10 output and presentation contracts establish pre-commit
   // eligibility. The generation controller still owns the irreversible swapchain commit; this
@@ -1407,13 +1437,27 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
     return false;
 
   const auto* surface = active.WaylandTarget()->SurfaceOwner();
+  const auto& activePolicy = active.OutputPolicy();
+  const bool pqVideoSuccessor = desired.outputTransitionCorrelation &&
+                                desired.outputTransitionCorrelation->IsValid() &&
+                                desired.videoRequest && activePolicy &&
+                                activePolicy->encoding ==
+                                    KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+                                desired.outputPolicy.IsValid() &&
+                                desired.outputPolicy.encoding ==
+                                    KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+                                desired.outputPolicy.outputPrimaries ==
+                                    KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+                                !active.OutputTransitionProvenance();
+  const bool existingNonVideoSuccessor = !desired.outputTransitionCorrelation &&
+                                         !desired.videoRequest && !active.VideoGraph();
   if (!surface || !surface->IsValid() || surface->Display() != snapshot.display ||
       surface->WaylandSurface() != snapshot.surface ||
       surface->SurfaceIdentity() != snapshot.surfaceIdentity ||
       desired.foundation.display != snapshot.display || desired.surface != snapshot.surface ||
       desired.surfaceIdentity != snapshot.surfaceIdentity ||
-      desired.outputTransitionCorrelation || active.OutputTransitionProvenance() ||
-      desired.videoRequest || active.VideoGraph())
+      active.OutputTransitionProvenance() ||
+      (!pqVideoSuccessor && !existingNonVideoSuccessor))
     return false;
 
   const auto physicalDevice = active.Foundation()->Device().ExecutionContext().physicalDevice;
@@ -1444,10 +1488,12 @@ CWinSystemWaylandVulkan::PrepareCandidatePublication(
     return CandidatePublicationReadiness::READY;
 
   auto* output = runtime.OutputGraph();
+  auto* pqOutput = runtime.PqOutputGraph();
+  VulkanOutputTargetPool* targets = output ? &output->Targets()
+                                            : pqOutput ? &pqOutput->Targets() : nullptr;
   auto* wayland = runtime.WaylandTarget();
   if (!CheckRuntimeOwnerThread() || !m_renderManager || !runtime.IsPreparedForActivation() ||
-      !output || !wayland ||
-      !output->Targets().IsValid() || output->Targets().TargetCount() == 0 ||
+      !targets || !wayland || !targets->IsValid() || targets->TargetCount() == 0 ||
       !wayland->IsCoreReady() || !wayland->SurfaceFacts().IsValid())
     return CandidatePublicationReadiness::FAILED;
 
@@ -1486,6 +1532,8 @@ void CWinSystemWaylandVulkan::CancelCandidatePublication(VulkanRuntimeBundle& ru
               static_cast<int>(status), correlation->coordinatorLifetimeIdentity.value,
               correlation->transitionGeneration, runtime.OwnerInstanceIdentity().value);
   }
+  else
+    runtime.SetOutputOwnerBindingsPublished(false);
 }
 
 std::optional<VulkanRuntimeGenerationHost::HostActivationTicket>
@@ -1695,7 +1743,7 @@ bool CWinSystemWaylandVulkan::RetiredRuntimeResourcesTerminal(
   {
     const auto bindings = m_renderManager->GetVulkanOutputOwnerBindings(*correlation);
     if (bindings.empty())
-      return false;
+      return !runtime.HasOutputOwnerBindingsPublished();
     return std::all_of(bindings.begin(), bindings.end(), [&runtime, &correlation](const auto& binding)
     {
       if (binding.correlation != *correlation)
@@ -1770,7 +1818,7 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
   {
     auto bindings = m_renderManager->GetVulkanOutputOwnerBindings(*correlation);
     if (bindings.empty())
-      return Progress::FAILED;
+      return runtime.HasOutputOwnerBindingsPublished() ? Progress::FAILED : Progress::COMPLETE;
 
     if (terminalAuthority && !runtime.IsQuiescent() && !runtime.IsFinalShutdownTerminal())
     {

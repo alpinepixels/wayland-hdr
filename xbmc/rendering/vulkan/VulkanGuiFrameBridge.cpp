@@ -72,6 +72,12 @@ bool VulkanGuiFrameBridge::ConsumeFullReconstructionRequest() noexcept
   return m_pool && m_pool->ConsumeFullReconstructionRequest();
 }
 
+bool VulkanGuiFrameBridge::HasCurrentContent() const noexcept
+{
+  return (m_completedLease && m_completedLease->IsValid()) ||
+         (m_pool && m_pool->HasCurrentContent());
+}
+
 std::optional<VulkanCompletedDrawTarget> VulkanGuiFrameBridge::TakeCompletedTarget() noexcept
 {
   return m_consumer ? m_consumer->TakeCompletedTarget() : std::nullopt;

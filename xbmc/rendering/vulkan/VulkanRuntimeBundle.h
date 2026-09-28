@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <optional>
@@ -35,6 +36,11 @@ class VulkanRuntimeGenerationControllerTestAccess;
 namespace KODI::WINDOWING::WAYLAND
 {
 class CWaylandCandidateImageDescriptionOwner;
+}
+
+namespace KODI::RENDERING::VULKAN
+{
+class VulkanRuntimeExecutionAuthority;
 }
 
 namespace KODI::RENDERING::VULKAN
@@ -405,6 +411,10 @@ public:
   {
     return m_native.video.get();
   }
+  [[nodiscard]] VulkanRuntimeVideoGraph* VideoGraphForExecution() const noexcept
+  {
+    return m_videoExecutionGraph.load(std::memory_order_acquire);
+  }
   [[nodiscard]] VulkanRuntimeWaylandTarget* WaylandTarget() noexcept { return m_native.wayland.get(); }
   [[nodiscard]] const VulkanRuntimeWaylandTarget* WaylandTarget() const noexcept
   {
@@ -479,6 +489,31 @@ public:
   }
   [[nodiscard]] VIDEOPLAYER::RendererCreationContext RendererContext() const noexcept;
   void PublishRendererContext(CRenderManager& renderManager) const noexcept;
+  void SetExecutionAuthority(
+      const std::shared_ptr<VulkanRuntimeExecutionAuthority>& authority) noexcept
+  {
+    m_executionAuthority = authority;
+  }
+  void SetOutputOwnerBindingsPublished(bool published) noexcept
+  {
+    m_outputOwnerBindingsPublished = published;
+  }
+  [[nodiscard]] bool HasOutputOwnerBindingsPublished() const noexcept
+  {
+    return m_outputOwnerBindingsPublished;
+  }
+  [[nodiscard]] bool IsCandidateVideoExecutionReady() const noexcept
+  {
+    return m_candidateVideoExecutionReady;
+  }
+  [[nodiscard]] bool RequiresCandidateVideoExecution() const noexcept
+  {
+    return m_state == VulkanRuntimeState::PREPARING && m_nativeReady && m_native.video &&
+           m_native.pqOutput && m_native.pqPresentation && m_outputPolicy &&
+           m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  }
+  void ProgressCandidateVideoExecution() noexcept;
+  [[nodiscard]] bool HasCompletedPqOutputForPresentation() const noexcept;
 
   void SetCallbacks(Callbacks callbacks) noexcept { m_callbacks = callbacks; }
   [[nodiscard]] bool MarkReady(VulkanRuntimeCapabilities capabilities) noexcept;
@@ -523,10 +558,41 @@ private:
   friend class TEST::VulkanRuntimeBundleTestAccess;
   friend class TEST::VulkanRuntimeGenerationControllerTestAccess;
 
+  class MovableVideoGraphPointer
+  {
+  public:
+    MovableVideoGraphPointer() = default;
+    MovableVideoGraphPointer(const MovableVideoGraphPointer&) = delete;
+    MovableVideoGraphPointer& operator=(const MovableVideoGraphPointer&) = delete;
+    MovableVideoGraphPointer(MovableVideoGraphPointer&& other) noexcept
+      : m_value{other.m_value.exchange(nullptr, std::memory_order_acq_rel)}
+    {
+    }
+    MovableVideoGraphPointer& operator=(MovableVideoGraphPointer&& other) noexcept
+    {
+      if (this != &other)
+        m_value.store(other.m_value.exchange(nullptr, std::memory_order_acq_rel),
+                      std::memory_order_release);
+      return *this;
+    }
+    [[nodiscard]] VulkanRuntimeVideoGraph* load(std::memory_order order) const noexcept
+    {
+      return m_value.load(order);
+    }
+    void store(VulkanRuntimeVideoGraph* value, std::memory_order order) noexcept
+    {
+      m_value.store(value, order);
+    }
+
+  private:
+    std::atomic<VulkanRuntimeVideoGraph*> m_value{};
+  };
+
   enum class NativeFrameProgressMode
   {
     NORMAL,
     DRAIN,
+    CANDIDATE_EXECUTION,
   };
   void ProgressNativeFrameWork(NativeFrameProgressMode mode) noexcept;
   VulkanNativeFrameProgressResult PresentCompletedNativeFrame(
@@ -539,17 +605,22 @@ private:
   KODI::VIDEO::OutputOwnerInstanceIdentity m_ownerInstanceIdentity;
   std::optional<KODI::VIDEO::OutputTransitionCorrelation> m_outputTransitionCorrelation;
   std::optional<VulkanNativeOutputPolicySnapshot> m_outputPolicy;
+  std::weak_ptr<VulkanRuntimeExecutionAuthority> m_executionAuthority;
   std::optional<KODI::VIDEO::OutputEnvironmentSnapshot> m_outputEnvironment;
   std::optional<VulkanRuntimeRealizationKey> m_realizationKey;
   bool m_nativeReady{};
   bool m_finalShutdownTerminal{};
   bool m_activationPrepared{};
   bool m_outputPrepared{};
+  bool m_candidateGuiBootstrapSubmitted{};
+  bool m_candidateVideoExecutionReady{};
+  bool m_outputOwnerBindingsPublished{};
   uint64_t m_pendingPresentationGeneration{};
   VulkanWaylandPresentationNativeApi m_pendingPresentationApi{};
   VkSwapchainKHR m_pendingOldSwapchain{VK_NULL_HANDLE};
   uint64_t m_pendingSwapchainGeneration{};
   NativeGraphSet m_native;
+  MovableVideoGraphPointer m_videoExecutionGraph;
   // Declared after m_native so this candidate-scoped Wayland resource retires before the
   // candidate's other runtime graph owners are destroyed.
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
