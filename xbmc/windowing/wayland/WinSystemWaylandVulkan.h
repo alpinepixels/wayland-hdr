@@ -85,6 +85,7 @@ public:
       KODI::VIDEO::OutputColorPrimaries outputPrimaries) noexcept;
   void OnVideoOutputTransitionRequested(
       const KODI::VIDEO::OutputTransitionCorrelation& correlation,
+      const KODI::VIDEO::VideoOutputColorState* desiredOutput,
       CRenderManager& renderManager) override;
 
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RuntimeBundle() const noexcept
@@ -174,6 +175,9 @@ private:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
   [[nodiscard]] bool ConsumeFinalShutdownAuthorities() noexcept;
   void RefreshOutputEnvironmentOnOwnerThread() noexcept;
+  [[nodiscard]] bool UpdateRuntimeRecipeForVideoOutputTransition(
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      const KODI::VIDEO::VideoOutputColorState* desiredOutput) noexcept;
   void UnregisterOutputEnvironmentSettingsCallback() noexcept;
   void PublishCurrentVideoFrame() noexcept;
   [[nodiscard]] std::optional<

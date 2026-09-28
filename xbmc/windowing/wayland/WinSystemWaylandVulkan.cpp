@@ -20,6 +20,7 @@
 #include <cmath>
 #include <limits>
 #include <thread>
+#include <utility>
 
 using namespace KODI::RENDERING::VULKAN;
 
@@ -255,6 +256,58 @@ void CWinSystemWaylandVulkan::RefreshOutputEnvironmentOnOwnerThread() noexcept
   // activation transaction. The controller's activation-time snapshot check will reject an
   // obsolete candidate; the next owner-thread progression retries this latest recipe.
   m_runtimeRecipe = std::move(desiredRecipe);
+}
+
+bool CWinSystemWaylandVulkan::UpdateRuntimeRecipeForVideoOutputTransition(
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    const KODI::VIDEO::VideoOutputColorState* desiredOutput) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!correlation.IsValid() || !CheckRuntimeOwnerThread())
+    return false;
+
+  auto desiredRecipe = m_runtimeRecipe;
+  desiredRecipe.outputTransitionCorrelation = correlation;
+
+  if (desiredOutput && IsVideoColorOutputStateValid(*desiredOutput))
+  {
+    std::optional<std::pair<OutputSurfaceEncoding, OutputColorPrimaries>> selection;
+    if (desiredOutput->encoding == OutputEncoding::SDR_BT709 &&
+        desiredOutput->mode == VideoOutputMode::SDR)
+      selection = std::pair{OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709};
+    else if (desiredOutput->encoding == OutputEncoding::PQ_BT2020 &&
+             desiredOutput->mode == VideoOutputMode::HDR_PQ)
+      selection = std::pair{OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020};
+
+    if (selection)
+    {
+      const auto request =
+          m_outputPolicyAuthority.RequestSystemNeutral(selection->first, selection->second);
+      if (!request.Succeeded())
+      {
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGERROR,
+            "VULKAN-VIDEO-POLICY transition rejected policy request status={} correlation={}:{}",
+            static_cast<int>(request.status), correlation.coordinatorLifetimeIdentity.value,
+            correlation.transitionGeneration);
+      }
+      else
+        desiredRecipe.outputPolicy = request.snapshot;
+    }
+  }
+
+  const bool recipePublished =
+      !m_runtimeController || m_runtimeController->SetRecipe(desiredRecipe);
+  m_runtimeRecipe = std::move(desiredRecipe);
+  m_runtimeRecipeUpdatePending = !recipePublished;
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      recipePublished ? LOGINFO : LOGWARNING,
+      "VULKAN-VIDEO-POLICY transition correlation={}:{} outputPolicy={}/{} recipeStatus={} retryPending={}",
+      correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration,
+      static_cast<int>(m_runtimeRecipe.outputPolicy.encoding),
+      static_cast<int>(m_runtimeRecipe.outputPolicy.outputPrimaries),
+      recipePublished ? "ACCEPTED" : "RETRY_PENDING", m_runtimeRecipeUpdatePending);
+  return recipePublished;
 }
 
 bool CWinSystemWaylandVulkan::CheckRuntimeOwnerThread() noexcept
@@ -2127,21 +2180,17 @@ bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager
 
 void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
     const KODI::VIDEO::OutputTransitionCorrelation& correlation,
+    const KODI::VIDEO::VideoOutputColorState* desiredOutput,
     CRenderManager& renderManager)
 {
   if (!correlation.IsValid() || !CheckRuntimeOwnerThread())
     return;
   m_renderManager = &renderManager;
-  auto recipe = m_runtimeRecipe;
-  recipe.outputTransitionCorrelation = correlation;
-  if (m_runtimeController && !m_runtimeController->SetRecipe(recipe))
-  {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
-              "WAYLAND-VULKAN output transition recipe rejected coordinator_lifetime={} "
-              "transition={}",
-              correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration);
-    return;
-  }
-  m_runtimeRecipe = std::move(recipe);
+  if (!UpdateRuntimeRecipeForVideoOutputTransition(correlation, desiredOutput))
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "WAYLAND-VULKAN output transition recipe remains pending coordinator_lifetime={} "
+        "transition={}",
+        correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration);
 }
 } // namespace KODI::WINDOWING::WAYLAND

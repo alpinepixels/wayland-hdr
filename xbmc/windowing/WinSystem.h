@@ -192,13 +192,16 @@ public:
   {
     return std::nullopt;
   }
-  //! Opaque provenance notification for the exact accepted video-output transition. Backends
-  //! may carry it into their candidate recipe without taking output-coordinator policy ownership.
+  //! Notification for the exact accepted video-output transition. desiredOutput is the immutable
+  //! output intent from that command when one exists; the correlation remains the coordinator's
+  //! exact transition identity and is not an output-policy generation.
   virtual void OnVideoOutputTransitionRequested(
       const KODI::VIDEO::OutputTransitionCorrelation& correlation,
+      const KODI::VIDEO::VideoOutputColorState* desiredOutput,
       CRenderManager& renderManager)
   {
     static_cast<void>(correlation);
+    static_cast<void>(desiredOutput);
     static_cast<void>(renderManager);
   }
   //! Prepare the platform-native video renderer contract before renderer

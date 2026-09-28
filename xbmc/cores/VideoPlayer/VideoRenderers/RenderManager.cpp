@@ -6975,7 +6975,11 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
     if (committed && observation.correlation)
     {
       if (auto* winSystem = CServiceBroker::GetWinSystem())
-        winSystem->OnVideoOutputTransitionRequested(*observation.correlation, *this);
+      {
+        const auto* desiredOutput = event->command ? &event->command->policy.desiredOutput : nullptr;
+        winSystem->OnVideoOutputTransitionRequested(*observation.correlation, desiredOutput,
+                                                    *this);
+      }
     }
 
     if (committed && event->command && event->command->preparation && observation.correlation)

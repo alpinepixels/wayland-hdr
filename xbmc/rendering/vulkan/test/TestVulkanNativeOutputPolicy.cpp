@@ -173,6 +173,78 @@ TEST(VulkanNativeOutputPolicyTest, RollbackToSdrCreatesNewSdrIntentGeneration)
   EXPECT_EQ(intent->policy.generation, sdr.snapshot.generation);
 }
 
+TEST(VulkanNativeOutputPolicyTest,
+     CorrelatedHdrAndSdrOutputTransitionsRequalifyRuntimeRecipePolicy)
+{
+  using KODI::VIDEO::OutputColorPrimaries;
+  using KODI::VIDEO::OutputEncoding;
+  using KODI::VIDEO::OutputSurfaceEncoding;
+  using KODI::VIDEO::OutputTransitionCorrelation;
+  using KODI::VIDEO::VideoOutputColorState;
+  using KODI::VIDEO::VideoOutputMode;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::InstallRuntimeRecipeController(system));
+
+  const auto initial = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+  ASSERT_EQ(initial.encoding, OutputSurfaceEncoding::SDR);
+  ASSERT_EQ(initial.outputPrimaries, OutputColorPrimaries::BT709);
+
+  VideoOutputColorState hdr;
+  hdr.encoding = OutputEncoding::PQ_BT2020;
+  hdr.mode = VideoOutputMode::HDR_PQ;
+  hdr.renderTarget.peakLuminanceNits = 1000.0F;
+  hdr.renderTarget.luminanceSource = KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  ASSERT_TRUE(KODI::VIDEO::IsVideoColorOutputStateValid(hdr));
+
+  const OutputTransitionCorrelation hdrCorrelation{{45}, 7};
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::ApplyVideoOutputTransition(
+      system, hdrCorrelation, &hdr));
+  const auto& pqRecipe = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+  EXPECT_EQ(pqRecipe.outputTransitionCorrelation, hdrCorrelation);
+  EXPECT_EQ(pqRecipe.outputPolicy.encoding, OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(pqRecipe.outputPolicy.outputPrimaries, OutputColorPrimaries::BT2020);
+  EXPECT_EQ(pqRecipe.outputPolicy.generation, initial.generation + 1);
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RecipeUpdatePending(system));
+
+  VideoOutputColorState sdr;
+  sdr.encoding = OutputEncoding::SDR_BT709;
+  sdr.mode = VideoOutputMode::SDR;
+  ASSERT_TRUE(KODI::VIDEO::IsVideoColorOutputStateValid(sdr));
+
+  const OutputTransitionCorrelation sdrCorrelation{{45}, 8};
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::ApplyVideoOutputTransition(
+      system, sdrCorrelation, &sdr));
+  const auto& sdrRecipe = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+  EXPECT_EQ(sdrRecipe.outputTransitionCorrelation, sdrCorrelation);
+  EXPECT_EQ(sdrRecipe.outputPolicy.encoding, OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(sdrRecipe.outputPolicy.outputPrimaries, OutputColorPrimaries::BT709);
+  EXPECT_EQ(sdrRecipe.outputPolicy.generation, initial.generation + 2);
+}
+
+TEST(VulkanNativeOutputPolicyTest, UnqualifiedOutputTransitionDoesNotInventPolicy)
+{
+  using KODI::VIDEO::OutputTransitionCorrelation;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::InstallRuntimeRecipeController(system));
+  const auto initial = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+
+  const OutputTransitionCorrelation correlation{{46}, 3};
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::ApplyVideoOutputTransition(
+      system, correlation, nullptr));
+
+  const auto& recipe = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+  EXPECT_EQ(recipe.outputTransitionCorrelation, correlation);
+  EXPECT_EQ(recipe.outputPolicy, initial);
+}
+
 TEST(VulkanNativeOutputPolicyTest, MismatchedIntentGenerationIsRejectedBeforeRealization)
 {
   TEST::NativeGraphState state;

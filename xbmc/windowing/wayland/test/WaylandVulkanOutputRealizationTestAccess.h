@@ -62,6 +62,22 @@ public:
     return system.m_outputPolicyAuthority.Current();
   }
 
+  static bool InstallRuntimeRecipeController(CWinSystemWaylandVulkan& system)
+  {
+    system.m_runtimeRecipe.outputPolicy = system.m_outputPolicyAuthority.Current();
+    system.m_runtimeController =
+        std::make_unique<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController>(system);
+    return system.m_runtimeController->SetRecipe(system.m_runtimeRecipe);
+  }
+
+  static bool ApplyVideoOutputTransition(
+      CWinSystemWaylandVulkan& system,
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      const KODI::VIDEO::VideoOutputColorState* output)
+  {
+    return system.UpdateRuntimeRecipeForVideoOutputTransition(correlation, output);
+  }
+
   static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput>
   BuildOutputRealizationInput(CWinSystemWaylandVulkan& system,
                               KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
