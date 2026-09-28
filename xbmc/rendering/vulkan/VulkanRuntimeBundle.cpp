@@ -850,7 +850,7 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
               "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=REJECTED reason={}", reason);
     return {VulkanRuntimeVideoGraphAttachDisposition::REJECTED, reason};
   }
-  VulkanRuntimeVideoGraphInput graphInput{*foundation, request};
+  VulkanRuntimeVideoGraphInput graphInput{*foundation, request, m_generation, m_outputPolicy};
   auto result = VulkanRuntimeVideoGraph::Create(graphInput);
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status={} graphPresent={}",

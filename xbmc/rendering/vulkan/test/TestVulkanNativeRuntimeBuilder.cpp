@@ -12,6 +12,8 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererWork.h"
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
+#include "cores/VideoPlayer/DVDClock.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
@@ -24,8 +26,108 @@
 
 using namespace KODI::RENDERING::VULKAN;
 
+class CTestVulkanNativeTransportAccess final
+{
+public:
+  static bool BindRenderer(CRenderManager& manager, CBaseRenderer* renderer)
+  {
+    return manager.SetRendererForLifecycleTest(renderer, true);
+  }
+
+  static void ConfigurePresentationPool(CRenderManager& manager, int size)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    manager.m_acceptingPresentations = true;
+    manager.m_admissionClosurePendingRevocation = false;
+    manager.SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RUNNING);
+    manager.m_QueueSize = size;
+    manager.m_current = RenderFrameHandle::ReservedPresentation();
+    manager.m_past = {};
+    manager.m_queued.clear();
+    for (auto& slot : manager.m_slots)
+      slot = {};
+    for (auto& handle : manager.m_backendHandles)
+      handle = {};
+    for (int index = 1; index < size; ++index)
+      manager.m_slots[index].state = CRenderManager::RenderSlotState::FREE;
+  }
+
+  static KODI::VIDEO::VideoColorPolicySnapshots PublishPolicySnapshots(
+      CRenderManager& manager, KODI::VIDEO::VideoColorPolicySnapshots snapshots)
+  {
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> revocation;
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.PublishColorPolicySnapshotsLocked(std::move(snapshots), revocation);
+  }
+
+  static bool ClearCompletedFrameAndDetach(CRenderManager& manager)
+  {
+    {
+      std::unique_lock lock(manager.m_presentlock);
+      manager.m_acceptingPresentations = false;
+      manager.SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
+      manager.m_QueueSize = 0;
+      manager.m_current = {};
+      manager.m_past = {};
+      manager.m_queued.clear();
+      manager.m_presentstep = CRenderManager::PRESENT_IDLE;
+      for (auto& slot : manager.m_slots)
+        slot = {};
+      for (auto& handle : manager.m_backendHandles)
+        handle = {};
+    }
+    return manager.SetRendererForLifecycleTest(nullptr, true);
+  }
+
+  static uint64_t RendererExecutionGeneration(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_statelock);
+    return manager.m_rendererExecutionGeneration;
+  }
+};
+
+class CTestVulkanNativeRenderMsg final : public IRenderMsg
+{
+protected:
+  void VideoParamsChange() override {}
+  void GetDebugInfo(std::string&, std::string&, std::string&) override {}
+  void UpdateClockSync(bool) override {}
+  void UpdateRenderInfo(CRenderInfo&) override {}
+  void UpdateRenderBuffers(int, int, int) override {}
+  void UpdateGuiRender(bool) override {}
+  void UpdateVideoRender(bool) override {}
+  CVideoSettings GetVideoSettings() const override { return {}; }
+};
+
+class CTestVulkanNativeRenderManagerCleanup final
+{
+public:
+  explicit CTestVulkanNativeRenderManagerCleanup(CRenderManager& manager) : m_manager(manager) {}
+  ~CTestVulkanNativeRenderManagerCleanup()
+  {
+    if (m_armed)
+      static_cast<void>(CTestVulkanNativeTransportAccess::ClearCompletedFrameAndDetach(m_manager));
+  }
+  void Dismiss() noexcept { m_armed = false; }
+
+private:
+  CRenderManager& m_manager;
+  bool m_armed{true};
+};
+
 namespace KODI::RENDERING::VULKAN::TEST
 {
+class VulkanRuntimeVideoGraphTestAccess final
+{
+public:
+  static void SetSoftwareImporter(
+      VulkanRuntimeVideoGraph& graph,
+      std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> importer)
+  {
+    graph.m_softwareImporter = std::move(importer);
+  }
+};
+
 class VulkanRuntimeBundleTestAccess final
 {
 public:
@@ -1744,7 +1846,6 @@ TEST(VulkanNativeRuntimeBuilderTest,
 
   VulkanVideoRenderer renderer(*bundle.VideoGraph(), bundle.VideoGraph()->RuntimeValidityToken());
   auto rendererCapabilities = renderer.GetColorCapabilities();
-  rendererCapabilities.generation = bundle.Generation();
   ASSERT_TRUE(rendererCapabilities.hdr10SignalContainment);
   EXPECT_FALSE(rendererCapabilities.pqToneMapping);
   EXPECT_FALSE(rendererCapabilities.peakDetection);
@@ -1758,18 +1859,58 @@ TEST(VulkanNativeRuntimeBuilderTest,
   displayCapabilities.peakLuminanceNits = 1000.0F;
   displayCapabilities.luminanceSource = KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
   KODI::VIDEO::VideoColorPolicySettings colorSettings;
-  colorSettings.generation = bundle.OutputEnvironment()->settingsGeneration;
+  colorSettings.rendererPreference = KODI::VIDEO::RendererPreference::COLOR_PROCESSOR;
   colorSettings.peakDetectionPreference = KODI::VIDEO::VideoPeakDetectionPreference::OFF;
-  const auto colorPolicy = KODI::VIDEO::ResolveVideoColorPolicy(
-      {sourceState, KODI::VIDEO::SourceScanMode::PROGRESSIVE}, rendererCapabilities,
-      displayCapabilities, colorSettings);
+
+  VideoPicture picture;
+  picture.identity = source;
+  picture.sourcePacketSequence = source.sequence;
+  picture.sourceContributorIdentity = {source.sequence, source.timelineGeneration};
+  picture.sourceColorState = sourceState;
+  picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState = KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+      picture.sourceScanState);
+  picture.iWidth = 64;
+  picture.iHeight = 36;
+  picture.iDisplayWidth = 64;
+  picture.iDisplayHeight = 36;
+  ASSERT_TRUE(renderer.Configure(picture, 59.94F, 0));
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(source.timelineGeneration);
+  CTestVulkanNativeRenderMsg renderMsg;
+  CRenderManager renderManager(clock, &renderMsg);
+  CTestVulkanNativeRenderManagerCleanup renderManagerCleanup(renderManager);
+  ASSERT_TRUE(CTestVulkanNativeTransportAccess::BindRenderer(renderManager, &renderer));
+  const auto renderInfo = renderer.GetRenderInfo();
+  ASSERT_GT(renderInfo.max_buffer_size, 1);
+  CTestVulkanNativeTransportAccess::ConfigurePresentationPool(renderManager,
+                                                               renderInfo.max_buffer_size);
+
+  KODI::VIDEO::VideoColorPolicySnapshots policyCandidate;
+  policyCandidate.renderer = rendererCapabilities;
+  policyCandidate.display = displayCapabilities;
+  policyCandidate.settings = colorSettings;
+  policyCandidate.hasOutputEnvironment = true;
+  policyCandidate.outputEnvironment = *bundle.OutputEnvironment();
+  const auto publishedPolicySnapshots =
+      CTestVulkanNativeTransportAccess::PublishPolicySnapshots(renderManager,
+                                                                std::move(policyCandidate));
+  ASSERT_TRUE(publishedPolicySnapshots.HasValidGenerations());
+  auto colorPolicy = KODI::VIDEO::ResolveVideoColorPolicy(
+      {sourceState, KODI::VIDEO::SourceScanMode::PROGRESSIVE},
+      publishedPolicySnapshots.renderer, publishedPolicySnapshots.display,
+      publishedPolicySnapshots.settings);
+  colorPolicy.outputEnvironment = publishedPolicySnapshots.outputEnvironment;
   ASSERT_EQ(colorPolicy.disposition, KODI::VIDEO::PolicyDisposition::SUPPORTED);
   ASSERT_EQ(colorPolicy.execution, KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
   ASSERT_EQ(colorPolicy.processing.path, KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR);
 
+  const auto reservation = renderManager.ReservePresentation(source);
+  ASSERT_TRUE(reservation);
   KODI::VIDEO::VideoColorRenderRequest colorRequest;
   colorRequest.identity = source;
-  colorRequest.handle = {0, source.sequence};
+  colorRequest.handle = reservation->handle;
   colorRequest.source = sourceState;
   colorRequest.processing = colorPolicy.processing;
   colorRequest.desiredOutput = colorPolicy.desiredOutput;
@@ -1779,81 +1920,110 @@ TEST(VulkanNativeRuntimeBuilderTest,
   colorRequest.reason = colorPolicy.reason;
   colorRequest.rendererGeneration = colorPolicy.rendererGeneration;
   colorRequest.rendererExecutionGeneration =
-      bundle.Foundation()->Device().ExecutionContext().contextGeneration;
+      CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager);
   colorRequest.displayGeneration = colorPolicy.displayGeneration;
   colorRequest.settingsGeneration = colorPolicy.settingsGeneration;
   colorRequest.scanMode = KODI::VIDEO::SourceScanMode::PROGRESSIVE;
   colorRequest.displayPeakLuminanceNits = displayCapabilities.peakLuminanceNits;
-  colorRequest.outputEnvironment = bundle.OutputEnvironment();
-  // This is the exact qualified transport layout the source importer will
-  // realize for canonical YUV420P10LE software planes.
-  colorRequest.importedLayout = {
+  colorRequest.outputEnvironment = publishedPolicySnapshots.outputEnvironment;
+  ASSERT_TRUE(colorRequest.IsGenerationQualified());
+
+  // The standalone planner check supplies the canonical imported layout. The
+  // real RenderManager transport intentionally carries no backend-imported
+  // layout; the runtime graph's importer establishes that during submission.
+  auto containmentRequest = colorRequest;
+  containmentRequest.importedLayout = {
       3, 3, {{{1, 0, 0}, {1, 1, 1}, {1, 1, 1}}}, sourceState.layout.packing};
   const KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field{
       KODI::VIDEO::LIBPLACEBO::RendererFieldSelection::FULL,
       KODI::VIDEO::LIBPLACEBO::RendererFieldPass::FRAME};
-  ASSERT_TRUE(colorRequest.IsGenerationQualified());
   EXPECT_FALSE(bundle.VideoGraph()->Producer().Publication().Current());
   EXPECT_EQ(videoAttachState.renderCalls, 0U);
   EXPECT_EQ(videoAttachState.rgbContainmentCalls, 0U);
   EXPECT_EQ(videoAttachState.outputContainmentCalls, 0U);
   KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderParamsBuilder containmentPlanner;
-  EXPECT_TRUE(containmentPlanner.CanUseHdr10Containment(colorRequest, field));
+  EXPECT_TRUE(containmentPlanner.CanUseHdr10Containment(containmentRequest, field));
 
-  VideoPicture picture;
-  picture.identity = source;
-  picture.sourceColorState = sourceState;
-  Hdr10TestSourceImporter importer;
-  const auto render = bundle.VideoGraph()->Producer().ExecuteProduction(
-      picture, KODI::VIDEO::QualifiedVideoExecution::Process(colorRequest), field, colorRequest,
-      importer, 64, 36);
-  ASSERT_EQ(render.status, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
-      << "imports=" << videoAttachState.imports << " renderCalls=" << videoAttachState.renderCalls
-      << " rgbHooks=" << videoAttachState.rgbContainmentCalls
-      << " outputHooks=" << videoAttachState.outputContainmentCalls;
-  ASSERT_TRUE(render.completion.has_value());
-  ASSERT_TRUE(render.hdr10ContainmentConfigured);
-  ASSERT_TRUE(render.hdr10Containment.IsValid());
+  TEST::VulkanRuntimeVideoGraphTestAccess::SetSoftwareImporter(
+      *bundle.VideoGraph(), std::make_unique<Hdr10TestSourceImporter>());
+
+  // RenderManager owns the real qualified ordering: policy transport,
+  // renderer output-signal acknowledgement, exact admission, and submission.
+  ASSERT_FALSE(bundle.PqPresentationGraph()->CanPresent());
+  const auto preflightSignal = renderer.SubmitColorOutputSignal(colorPolicy.desiredOutput);
+  ASSERT_EQ(preflightSignal, KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED)
+      << "outputValid=" << KODI::VIDEO::IsVideoColorOutputStateValid(colorPolicy.desiredOutput)
+      << " runtimeGeneration=" << bundle.VideoGraph()->RuntimeGeneration()
+      << " attachmentState=" << static_cast<int>(bundle.VideoGraph()->AttachmentState())
+      << " accepting=" << bundle.VideoGraph()->IsAcceptingNewWork()
+      << " policyPresent=" << bundle.VideoGraph()->OutputPolicy().has_value()
+      << " policyEncoding="
+      << (bundle.VideoGraph()->OutputPolicy()
+              ? static_cast<int>(bundle.VideoGraph()->OutputPolicy()->encoding)
+              : -1)
+      << " policyPrimaries="
+      << (bundle.VideoGraph()->OutputPolicy()
+              ? static_cast<int>(bundle.VideoGraph()->OutputPolicy()->outputPrimaries)
+              : -1)
+      << " targetMode=" << static_cast<int>(colorPolicy.desiredOutput.renderTarget.mode)
+      << " graphTargetMode=" << static_cast<int>(bundle.VideoGraph()->Producer().ColorMode())
+      << " signalDecision=" << static_cast<int>(colorPolicy.desiredOutput.outputSignal.decision)
+      << " signalEquivalence="
+      << static_cast<int>(colorPolicy.desiredOutput.outputSignal.equivalence)
+      << " mastering="
+      << colorPolicy.desiredOutput.outputSignal.staticMetadata.masteringDisplay.has_value()
+      << " contentLight="
+      << colorPolicy.desiredOutput.outputSignal.staticMetadata.contentLight.has_value();
+  volatile std::atomic_bool stop{false};
+  const auto submission = renderManager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, colorPolicy);
+  ASSERT_EQ(submission.result, CRenderManager::PictureSubmissionResult::ACCEPTED)
+      << "renderCalls=" << videoAttachState.renderCalls
+      << " rgbContainment=" << videoAttachState.rgbContainmentCalls
+      << " outputContainment=" << videoAttachState.outputContainmentCalls
+      << " activeProducerTransaction="
+      << bundle.VideoGraph()->Producer().HasActiveTransaction();
   EXPECT_EQ(videoAttachState.renderCalls, 1U);
   EXPECT_EQ(videoAttachState.rgbContainmentCalls, 1U);
   EXPECT_EQ(videoAttachState.outputContainmentCalls, 1U);
-  ASSERT_NE(bundle.VideoGraph()->Producer().Target(), nullptr);
-  const auto producerTargetGeneration =
-      bundle.VideoGraph()->Producer().Target()->Descriptor().identity.targetGeneration;
-  const auto envelopeDecision = KODI::VIDEO::ResolveVideoSignalEnvelopePolicy(
-      sourceState, colorRequest, render.reconstructionGain, 64, 36, true, producerTargetGeneration,
-      render.hdr10Containment, render.work.workGeneration);
-  ASSERT_TRUE(envelopeDecision.IsQualified());
-  EXPECT_TRUE(envelopeDecision.diagnostics.routeEligible);
-  EXPECT_TRUE(envelopeDecision.diagnostics.containmentPreTransferApplied);
-  EXPECT_TRUE(envelopeDecision.diagnostics.containmentLinearTargetApplied);
+  EXPECT_FALSE(bundle.PqPresentationGraph()->CanPresent());
+  EXPECT_TRUE(bundle.VideoGraph()->Producer().HasActiveTransaction());
   EXPECT_FALSE(bundle.VideoGraph()->Producer().Publication().Current());
 
+  const auto currentExecutionGeneration =
+      CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager);
+  ASSERT_NE(currentExecutionGeneration, 0U);
+  ASSERT_EQ(renderer.SubmitColorOutputSignal(colorPolicy.desiredOutput),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
+  auto staleRendererRequest = colorRequest;
+  ++staleRendererRequest.rendererExecutionGeneration;
+  EXPECT_EQ(renderer.AdmitQualifiedExecution(staleRendererRequest).rejection,
+            KODI::VIDEO::RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
+  EXPECT_TRUE(renderer.AdmitQualifiedExecution(colorRequest).IsAccepted());
+
+  auto unsupportedOutput = colorPolicy.desiredOutput;
+  unsupportedOutput.encoding = KODI::VIDEO::OutputEncoding::HLG_BT2020;
+  unsupportedOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_HLG;
+  ASSERT_TRUE(KODI::VIDEO::IsVideoColorOutputStateValid(unsupportedOutput));
+  EXPECT_EQ(renderer.SubmitColorOutputSignal(unsupportedOutput),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED);
+  EXPECT_FALSE(renderer.AdmitQualifiedExecution(colorRequest).IsAccepted());
+  EXPECT_EQ(renderer.SubmitColorOutputSignal({}),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED);
+  EXPECT_FALSE(renderer.AdmitQualifiedExecution(colorRequest).IsAccepted());
+  EXPECT_EQ(videoAttachState.renderCalls, 1U);
+
   state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
-  ASSERT_TRUE(bundle.VideoGraph()->Producer().HasActiveTransaction());
-  ASSERT_NE(bundle.VideoGraph()->Producer().Target(), nullptr);
-  const auto renderUse = bundle.VideoGraph()->Producer().Target()->FindOutstandingRenderUse(
-      render.work, bundle.Foundation()->Device().ExecutionContext());
-  ASSERT_TRUE(renderUse);
-  const auto slotSnapshot = bundle.VideoGraph()->Producer().Slots().Snapshot(render.work.slot);
-  ASSERT_TRUE(slotSnapshot);
-  const auto slotResource =
-      std::find_if(slotSnapshot->resourceStates.begin(), slotSnapshot->resourceStates.end(),
-                   [&](const auto& resource) { return resource.lease == render.work.resource; });
-  ASSERT_NE(slotResource, slotSnapshot->resourceStates.end());
-  ASSERT_EQ(slotResource->renderWork.size(), 1U);
-  EXPECT_EQ(slotResource->renderWork.front().completion.work, render.work);
-  EXPECT_EQ(slotResource->renderWork.front().presentation.sequence,
-            renderUse->presentation.sequence);
-  EXPECT_EQ(slotResource->renderWork.front().target, renderUse->content.target);
-  EXPECT_EQ(slotResource->renderWork.front().content, renderUse->content);
-  const KODI::VIDEO::GuiCompositionColorDomain hdrDomain{
-      KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT2020,
-      KODI::VIDEO::GuiColorTransfer::LINEAR, KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
-  const auto producerCompletion = bundle.VideoGraph()->Producer().Reconcile(
-      source, VideoSourceLifetimeIdentity::FromPicture(source), hdrDomain, true, true);
-  ASSERT_EQ(producerCompletion.status,
-            KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS);
+  ASSERT_TRUE(bundle.VideoGraph()->HasPendingSubmission());
+  bundle.ProgressNativeFrameWork();
+  EXPECT_FALSE(bundle.VideoGraph()->HasPendingSubmission());
+  EXPECT_FALSE(bundle.VideoGraph()->Producer().HasActiveTransaction());
+  EXPECT_EQ(videoAttachState.renderCalls, 1U);
+  EXPECT_EQ(videoAttachState.rgbContainmentCalls, 1U);
+  EXPECT_EQ(videoAttachState.outputContainmentCalls, 1U);
+  ASSERT_TRUE(bundle.VideoGraph()->Producer().Publication().Current());
+
   const auto& producerPublication = bundle.VideoGraph()->Producer().Publication().Current();
   ASSERT_TRUE(producerPublication);
   ASSERT_TRUE(producerPublication->IsStructurallyValid());
@@ -1921,8 +2091,28 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(bundle.PqPresentationGraph()->IsPending());
   EXPECT_FALSE(bundle.PqOutputGraph()->HasOutstandingOwnership());
 
+  EXPECT_EQ(renderer.RetireFrame(reservation->handle, RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  auto releaseStatus = renderer.TryReleaseBuffer(reservation->handle);
+  for (unsigned int attempt = 0; attempt < 8 && releaseStatus == RendererReleaseStatus::PENDING;
+       ++attempt)
+  {
+    bundle.ProgressNativeFrameWork();
+    releaseStatus = renderer.TryReleaseBuffer(reservation->handle);
+  }
+  EXPECT_EQ(releaseStatus, RendererReleaseStatus::RELEASED);
+
+  ASSERT_EQ(renderer.SubmitColorOutputSignal(colorPolicy.desiredOutput),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
   ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_EQ(renderer.AdmitQualifiedExecution(colorRequest).rejection,
+            KODI::VIDEO::RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+  EXPECT_EQ(renderer.SubmitColorOutputSignal(colorPolicy.desiredOutput),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED);
   EXPECT_TRUE(DrainBundle(bundle, state));
+  ASSERT_TRUE(CTestVulkanNativeTransportAccess::ClearCompletedFrameAndDetach(renderManager));
+  renderManagerCleanup.Dismiss();
+  renderer.UnInit();
   result.bundle.reset();
   g_videoGraphAttachState = nullptr;
 }

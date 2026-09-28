@@ -2,6 +2,8 @@
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "ServiceBroker.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
@@ -9,6 +11,7 @@
 
 #include <atomic>
 #include <limits>
+#include <utility>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -52,6 +55,69 @@ bool SameIdentity(const VideoPictureIdentity& left, const VideoPictureIdentity& 
 {
   return left.epoch == right.epoch && left.sequence == right.sequence &&
          left.timelineGeneration == right.timelineGeneration;
+}
+
+bool SameOutputState(const KODI::VIDEO::VideoOutputColorState& left,
+                     const KODI::VIDEO::VideoOutputColorState& right)
+{
+  return KODI::VIDEO::HasSameQualifiedPhysicalOutput(left, right) &&
+         left.renderTarget.mode == right.renderTarget.mode;
+}
+
+const char* OutputSignalSupportFailure(
+    const KODI::VIDEO::VideoOutputColorState& output,
+    VulkanRuntimeVideoGraph* graph,
+    const std::shared_ptr<std::atomic_bool>& runtimeValidity,
+    uint64_t rendererExecutionGeneration) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!IsVideoColorOutputStateValid(output))
+    return "INVALID_OUTPUT_STATE";
+  if (!graph || !runtimeValidity || !runtimeValidity->load(std::memory_order_acquire) ||
+      graph->RuntimeValidityToken() != runtimeValidity)
+    return "RUNTIME_UNAVAILABLE";
+  if (graph->RuntimeGeneration() == 0)
+    return "RUNTIME_GENERATION_UNAVAILABLE";
+  if (graph->AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE ||
+      !graph->IsAcceptingNewWork())
+    return "VIDEO_GRAPH_NOT_ACTIVE";
+  if (rendererExecutionGeneration == 0)
+    return "RENDERER_EXECUTION_GENERATION_UNAVAILABLE";
+  const auto& policy = graph->OutputPolicy();
+  if (!policy || !policy->IsValid())
+    return "OUTPUT_POLICY_UNAVAILABLE";
+  if (output.renderTarget.mode !=
+          VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT ||
+      output.renderTarget.mode != graph->Producer().ColorMode())
+    return "RENDER_TARGET_MODE_UNSUPPORTED";
+
+  switch (output.encoding)
+  {
+    case OutputEncoding::SDR_BT709:
+      if (output.mode != VideoOutputMode::SDR ||
+          policy->encoding != OutputSurfaceEncoding::SDR ||
+          policy->outputPrimaries != OutputColorPrimaries::BT709)
+        return "SDR_POLICY_MISMATCH";
+      return nullptr;
+    case OutputEncoding::PQ_BT2020:
+      if (output.mode != VideoOutputMode::HDR_PQ ||
+          policy->encoding != OutputSurfaceEncoding::PQ ||
+          policy->outputPrimaries != OutputColorPrimaries::BT2020)
+        return "PQ_POLICY_MISMATCH";
+      if (!graph->SupportsHdr10SignalContainment())
+        return "HDR10_CONTAINMENT_UNAVAILABLE";
+      if (output.outputSignal.decision != OutputStaticMetadataDecision::OMIT ||
+          output.outputSignal.equivalence != OutputMetadataEquivalence::NOT_PROVEN ||
+          output.outputSignal.staticMetadata.masteringDisplay ||
+          output.outputSignal.staticMetadata.contentLight)
+        return "PQ_SIGNAL_METADATA_UNSUPPORTED";
+      return nullptr;
+    case OutputEncoding::HLG_BT2020:
+    case OutputEncoding::NATIVE_DOLBY_VISION:
+    case OutputEncoding::INVALID:
+      return "OUTPUT_ENCODING_UNSUPPORTED";
+  }
+  return "OUTPUT_ENCODING_UNSUPPORTED";
 }
 
 }
@@ -150,6 +216,122 @@ CRenderInfo VulkanVideoRenderer::GetRenderInfo()
   return info;
 }
 
+KODI::VIDEO::RendererQualifiedExecutionClass
+VulkanVideoRenderer::GetQualifiedExecutionClass() const
+{
+  return KODI::VIDEO::RendererQualifiedExecutionClass::MODERN_QUALIFIED_EXECUTOR;
+}
+
+KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorOutputSignal(
+    const KODI::VIDEO::VideoOutputColorState& output)
+{
+  using KODI::VIDEO::ColorOutputSignalSubmissionStatus;
+  m_outputSignalAcknowledgement.reset();
+  const uint64_t rendererExecutionGeneration = GetRendererExecutionGeneration();
+  const char* failure = OutputSignalSupportFailure(
+      output, m_graph, m_runtimeValid, rendererExecutionGeneration);
+  if (failure)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VULKAN-VIDEO OUTPUT_SIGNAL_ACK result=REJECTED reason={} encoding={} mode={} "
+        "runtimeGeneration={} rendererExecutionGeneration={} physicalActivation=UNCHANGED",
+        failure, static_cast<int>(output.encoding), static_cast<int>(output.mode),
+        m_graph ? m_graph->RuntimeGeneration() : 0, rendererExecutionGeneration);
+    return ColorOutputSignalSubmissionStatus::REJECTED;
+  }
+
+  m_outputSignalAcknowledgement = OutputSignalAcknowledgement{
+      output, m_graph, m_runtimeValid, m_graph->OutputPolicy(), m_graph->RuntimeGeneration(),
+      rendererExecutionGeneration};
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-VIDEO OUTPUT_SIGNAL_ACK result=ACCEPTED encoding={} mode={} "
+      "policyGeneration={} runtimeGeneration={} rendererExecutionGeneration={} "
+      "physicalActivation=UNCHANGED",
+      static_cast<int>(output.encoding), static_cast<int>(output.mode),
+      m_graph->OutputPolicy()->generation, m_graph->RuntimeGeneration(),
+      rendererExecutionGeneration);
+  return ColorOutputSignalSubmissionStatus::ACCEPTED;
+}
+
+KODI::VIDEO::RendererQualifiedExecutionAdmission
+VulkanVideoRenderer::AdmitQualifiedExecution(
+    const KODI::VIDEO::VideoColorRenderRequest& request) const
+{
+  using namespace KODI::VIDEO;
+  const auto reject = [&](RendererQualifiedExecutionRejection reason, const char* reasonName) {
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VULKAN-VIDEO QUALIFIED_EXECUTION_ADMISSION result=REJECTED reason={} "
+        "identity={}:{}:{} handle={} rendererGeneration={} rendererExecutionGeneration={}",
+        reasonName, request.identity.epoch, request.identity.sequence,
+        request.identity.timelineGeneration, request.handle.ToString(),
+        request.rendererGeneration, request.rendererExecutionGeneration);
+    return RejectRendererQualifiedExecution(request, reason);
+  };
+
+  if (!request.IsGenerationQualified() ||
+      !ValidateVideoColorRenderRequestTransport(request, request.handle, request.identity))
+    return reject(RendererQualifiedExecutionRejection::INVALID_REQUEST, "INVALID_REQUEST");
+  if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+      m_graph->RuntimeValidityToken() != m_runtimeValid ||
+      m_graph->AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE ||
+      !m_graph->IsAcceptingNewWork() || m_graph->RuntimeGeneration() == 0)
+    return reject(RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE,
+                  "RUNTIME_OR_GRAPH_UNAVAILABLE");
+  if (request.rendererExecutionGeneration == 0 ||
+      request.rendererExecutionGeneration != GetRendererExecutionGeneration())
+    return reject(RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION,
+                  "STALE_RENDERER_EXECUTION_GENERATION");
+  if (!m_outputSignalAcknowledgement)
+    return reject(RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE,
+                  "OUTPUT_SIGNAL_NOT_ACKNOWLEDGED");
+
+  const auto& acknowledgement = *m_outputSignalAcknowledgement;
+  if (acknowledgement.graph != m_graph ||
+      acknowledgement.runtimeValidity != m_runtimeValid ||
+      !acknowledgement.runtimeValidity ||
+      !acknowledgement.runtimeValidity->load(std::memory_order_acquire) ||
+      acknowledgement.runtimeGeneration != m_graph->RuntimeGeneration() ||
+      acknowledgement.outputPolicy != m_graph->OutputPolicy() ||
+      acknowledgement.rendererExecutionGeneration != GetRendererExecutionGeneration())
+    return reject(RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE,
+                  "STALE_OUTPUT_SIGNAL_ACKNOWLEDGEMENT");
+  if (!SameOutputState(request.desiredOutput, acknowledgement.output))
+    return reject(RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE,
+                  "OUTPUT_SIGNAL_MISMATCH");
+  if (request.disposition != PolicyDisposition::SUPPORTED ||
+      request.execution != ColorExecutionDisposition::QUALIFIED ||
+      request.safeFallbackExecution != SafeFallbackExecution::NONE ||
+      request.processing.path != ProcessingPath::COLOR_PROCESSOR)
+    return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
+                  "QUALIFIED_PROCESSING_UNSUPPORTED");
+  if (request.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
+      request.source.classification != VideoSourceClassification::HDR10 ||
+      request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::NONE ||
+      request.processing.toneMap != ToneMapMode::NONE ||
+      request.processing.dynamicMetadata != DynamicMetadataMode::NONE ||
+      request.processing.colorMap.mode != VideoColorMapMode::DISPLAY_PEAK_ADAPTATION ||
+      request.processing.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED ||
+      !m_graph->SupportsHdr10SignalContainment())
+    return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
+                  "HDR10_PQ_ROUTE_UNSUPPORTED");
+
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-VIDEO QUALIFIED_EXECUTION_ADMISSION result=ACCEPTED reason=EXACT_OUTPUT_ACK "
+      "identity={}:{}:{} handle={} rendererGeneration={} rendererExecutionGeneration={} "
+      "runtimeGeneration={} policyGeneration={}",
+      request.identity.epoch, request.identity.sequence, request.identity.timelineGeneration,
+      request.handle.ToString(), request.rendererGeneration,
+      request.rendererExecutionGeneration, acknowledgement.runtimeGeneration,
+      acknowledgement.outputPolicy ? acknowledgement.outputPolicy->generation : 0);
+  return {RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
+          RendererQualifiedExecutionRejection::NONE, request.identity, request.handle,
+          request.rendererGeneration, request.rendererExecutionGeneration};
+}
+
 RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const
 {
   if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
@@ -185,13 +367,44 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
     const RenderFrameHandle& handle,
     const KODI::VIDEO::QualifiedVideoExecution& execution)
 {
+  auto acknowledgement = std::exchange(m_outputSignalAcknowledgement, std::nullopt);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-VIDEO SUBMIT_VIDEO_PICTURE called=true ackPresent={} identity={}:{}:{} "
+      "handle={} rendererExecutionGeneration={}",
+      acknowledgement.has_value(), picture.identity.epoch, picture.identity.sequence,
+      picture.identity.timelineGeneration, handle.ToString(),
+      execution.RendererExecutionGeneration());
+  const auto* processRequest = execution.ProcessRequest();
+  const auto* directAuthorization = execution.DirectAuthorization();
+  const auto* desiredOutput = processRequest ? &processRequest->desiredOutput
+                              : directAuthorization ? &directAuthorization->desiredOutput
+                                                    : nullptr;
+  if (!acknowledgement || !desiredOutput || acknowledgement->graph != m_graph ||
+      acknowledgement->runtimeValidity != m_runtimeValid || !m_runtimeValid ||
+      !m_runtimeValid->load(std::memory_order_acquire) || !m_graph ||
+      acknowledgement->runtimeGeneration != m_graph->RuntimeGeneration() ||
+      acknowledgement->outputPolicy != m_graph->OutputPolicy() ||
+      acknowledgement->rendererExecutionGeneration != GetRendererExecutionGeneration() ||
+      execution.RendererExecutionGeneration() != GetRendererExecutionGeneration() ||
+      !SameOutputState(*desiredOutput, acknowledgement->output))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO SUBMIT_VIDEO_PICTURE result=REJECTED "
+        "reason=ACKNOWLEDGEMENT_MISMATCH");
+    return {RendererSubmissionStatus::STALE_HANDLE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
   if (!m_graph || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
       !m_configured || !handle.HasGeneration() || !picture.identity.IsValid() ||
       !execution.IsGenerationQualified() || execution.Handle() == nullptr ||
       *execution.Handle() != handle || execution.Identity() == nullptr ||
       !SameIdentity(*execution.Identity(), picture.identity) ||
       execution.RendererExecutionGeneration() != GetRendererExecutionGeneration())
+  {
     return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
+  }
 
   // RenderManager supplies a generation-qualified current source here. Make
   // that authority available before reconciling older pending work, so seek
@@ -241,10 +454,12 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
              static_cast<int>(layout.kind), static_cast<int>(layout.pixelFormat), width, height,
              execution.RendererExecutionGeneration(), m_graph->ExecutionContext().contextGeneration);
   if (render.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+  {
     return {render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER
                 ? RendererSubmissionStatus::RETRY_LATER
                 : RendererSubmissionStatus::BACKEND_ERROR,
             RendererSubmissionDisposition::CALLER_RETAINED};
+  }
 
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-COMPLETION SUBMISSION_ACCEPTED source={}:{}:{} handle={} "
                      "owner=runtime_graph",
@@ -282,6 +497,7 @@ RendererReleaseStatus VulkanVideoRenderer::TryReleaseBuffer(const RenderFrameHan
 
 void VulkanVideoRenderer::UnInit()
 {
+  m_outputSignalAcknowledgement.reset();
   m_configured = false;
   m_configurationKey.reset();
   m_graph = nullptr;

@@ -397,6 +397,9 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
     return invalid(imported.status);
   }
+
+  const auto qualifiedImportedLayout =
+      KODI::VIDEO::LIBPLACEBO::ToQualifiedImportedLayout(imported.imported->layout);
   const auto attachStatus = m_slots->AttachImportedResource(
       staged.handle, resources.primary, snapshot.executionContext, *imported.imported, importer,
       snapshot);
@@ -408,6 +411,23 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
     return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
   }
+
+  if (!qualifiedImportedLayout)
+  {
+    const bool rolledBack = RollbackImportedResource(
+        staged.handle, resources.primary, snapshot, importer);
+    return invalid(rolledBack ? LibplaceboOperationStatus::INVALID_REQUEST
+                              : LibplaceboOperationStatus::BACKEND_ERROR);
+  }
+
+  // The exact qualified plane topology is execution evidence produced by the
+  // importer. Bind it to call-scoped copies only after import; never infer it
+  // from source format semantics or mutate the RenderManager-owned request.
+  QualifiedVideoExecution executionWithImportedLayout = execution;
+  VideoColorRenderRequest colorWithImportedLayout = color;
+  colorWithImportedLayout.importedLayout = *qualifiedImportedLayout;
+  if (auto* process = std::get_if<VideoColorRenderRequest>(&executionWithImportedLayout.value))
+    process->importedLayout = *qualifiedImportedLayout;
 
   // Reclaim displaced stable targets only after observing the exact
   // publication/read authority. This is nonblocking and leaves any target
@@ -468,7 +488,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
 
   const auto render = m_executor->ExecutePrimary(
       *m_backend, *m_core, *m_completionProvider, *m_slots, *targetReservation.target, staged.handle,
-      picture.identity, resources.primary, execution, field);
+      picture.identity, resources.primary, executionWithImportedLayout, field);
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=EXECUTE_PRIMARY status={}({}) workValid={} "
              "completionPresent={}",
@@ -492,7 +512,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   m_work = render.work;
   m_source = picture.identity;
   const auto policy = ResolveVideoSignalEnvelopePolicy(
-      picture.sourceColorState, color, render.reconstructionGain, width, height,
+      picture.sourceColorState, colorWithImportedLayout, render.reconstructionGain, width, height,
       field.field == RendererFieldSelection::FULL && field.pass == RendererFieldPass::FRAME,
       targetReservation.target->Descriptor().identity.targetGeneration, render.hdr10Containment,
       render.work.workGeneration);

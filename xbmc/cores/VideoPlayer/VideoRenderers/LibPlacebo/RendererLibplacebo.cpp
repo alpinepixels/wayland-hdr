@@ -264,46 +264,6 @@ void LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason reason,
              KODI::VIDEO::PresentationCadenceNoDrawReasonName(reason));
 }
 
-std::optional<KODI::VIDEO::VideoColorImportedLayout> ToQualifiedImportedLayout(
-    const KODI::VIDEO::LIBPLACEBO::LibplaceboImportedResourceLayout& layout)
-{
-  if (!layout.IsStructurallyValid() || layout.planes.size() > 3)
-    return std::nullopt;
-  KODI::VIDEO::VideoColorImportedLayout result;
-  result.importedTextureCount = static_cast<uint8_t>(layout.planes.size());
-  result.libplaceboPlaneCount = result.importedTextureCount;
-  // LibplaceboImportedResourceLayout records the physical sample/storage
-  // depths and exact bit shift. Under VideoStoragePacking's invariant a
-  // non-zero shift is uniquely MSB-aligned; zero shift is the canonical
-  // LSB-aligned representation. Do not drop this semantic when publishing
-  // the qualified imported layout.
-  const auto alignment =
-      layout.bitShift == 0
-          ? KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED
-          : KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED;
-  result.packing = {layout.sampleDepth, layout.storageDepth,
-                    layout.bitShift, alignment};
-  for (std::size_t index = 0; index < layout.planes.size(); ++index)
-  {
-    const auto& plane = layout.planes[index];
-    if (plane.width == 0 || plane.height == 0)
-      return std::nullopt;
-    std::optional<uint8_t> widthShift;
-    std::optional<uint8_t> heightShift;
-    for (uint8_t shift = 0; shift <= 2; ++shift)
-    {
-      if (plane.width == ((layout.decodedWidth + (1U << shift) - 1U) >> shift))
-        widthShift = shift;
-      if (plane.height == ((layout.decodedHeight + (1U << shift) - 1U) >> shift))
-        heightShift = shift;
-    }
-    if (!widthShift || !heightShift)
-      return std::nullopt;
-    result.planes[index] = {plane.componentCount, *widthShift, *heightShift};
-  }
-  return result.IsStructurallyValid() ? std::optional{result} : std::nullopt;
-}
-
 std::optional<KODI::VIDEO::VideoImportedRepresentation> ToImportedRepresentation(
     const KODI::VIDEO::LIBPLACEBO::LibplaceboImportedResourceBundle& bundle)
 {

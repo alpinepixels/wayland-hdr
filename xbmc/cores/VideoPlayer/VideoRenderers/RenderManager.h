@@ -94,6 +94,7 @@ class CRenderManager
 {
   friend class CTestRenderManagerFlushAccess;
   friend class CTestRendererExecutionGenerationAccess;
+  friend class CTestVulkanNativeTransportAccess;
   friend class CVideoPlayer;
 
 public:

@@ -36,6 +36,11 @@ public:
       const VideoPicture& picture,
       const RenderFrameHandle& handle,
       const KODI::VIDEO::QualifiedVideoExecution& execution) override;
+  KODI::VIDEO::RendererQualifiedExecutionClass GetQualifiedExecutionClass() const override;
+  KODI::VIDEO::RendererQualifiedExecutionAdmission AdmitQualifiedExecution(
+      const KODI::VIDEO::VideoColorRenderRequest& request) const override;
+  KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
+      const KODI::VIDEO::VideoOutputColorState& output) override;
   void SetCurrentSourceLifetimeAuthority(
       const ::VideoSourceLifetimeIdentity& lifetime) noexcept override
   {
@@ -64,6 +69,16 @@ public:
       uint32_t producerCapacity) noexcept;
 
 private:
+  struct OutputSignalAcknowledgement
+  {
+    KODI::VIDEO::VideoOutputColorState output;
+    VulkanRuntimeVideoGraph* graph{};
+    std::shared_ptr<std::atomic_bool> runtimeValidity;
+    std::optional<VulkanNativeOutputPolicySnapshot> outputPolicy;
+    uint64_t runtimeGeneration{};
+    uint64_t rendererExecutionGeneration{};
+  };
+
   struct ConfigurationKey
   {
     uint32_t width{};
@@ -87,6 +102,7 @@ private:
 
   VulkanRuntimeVideoGraph* m_graph{};
   std::shared_ptr<std::atomic_bool> m_runtimeValid;
+  std::optional<OutputSignalAcknowledgement> m_outputSignalAcknowledgement;
   bool m_configured{};
   std::optional<ConfigurationKey> m_configurationKey;
 };

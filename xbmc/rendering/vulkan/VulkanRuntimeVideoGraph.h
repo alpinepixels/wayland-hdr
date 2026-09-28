@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanLibplaceboProducerBundle.h"
+#include "VulkanNativeOutputPolicy.h"
 #include "VulkanRuntimeFoundation.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
@@ -15,6 +16,11 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace TEST
+{
+class VulkanRuntimeVideoGraphTestAccess;
+}
+
 enum class VulkanRuntimeVideoGraphStatus
 {
   SUCCESS,
@@ -37,6 +43,20 @@ struct VulkanRuntimeVideoGraphInput
 {
   VulkanRuntimeFoundation& foundation;
   VulkanLibplaceboProducerBundleRequest request;
+  uint64_t runtimeGeneration{};
+  std::optional<VulkanNativeOutputPolicySnapshot> outputPolicy;
+
+  VulkanRuntimeVideoGraphInput(
+      VulkanRuntimeFoundation& foundation,
+      VulkanLibplaceboProducerBundleRequest request,
+      uint64_t runtimeGeneration = 0,
+      std::optional<VulkanNativeOutputPolicySnapshot> outputPolicy = std::nullopt)
+    : foundation(foundation),
+      request(std::move(request)),
+      runtimeGeneration(runtimeGeneration),
+      outputPolicy(std::move(outputPolicy))
+  {
+  }
 };
 
 class VulkanRuntimeVideoGraph final
@@ -163,6 +183,11 @@ public:
   {
     return m_identity;
   }
+  [[nodiscard]] uint64_t RuntimeGeneration() const noexcept { return m_runtimeGeneration; }
+  [[nodiscard]] const std::optional<VulkanNativeOutputPolicySnapshot>& OutputPolicy() const noexcept
+  {
+    return m_outputPolicy;
+  }
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept
   {
     return m_producer &&
@@ -180,6 +205,8 @@ public:
   [[nodiscard]] RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle);
 
 private:
+  friend class TEST::VulkanRuntimeVideoGraphTestAccess;
+
   VulkanRuntimeVideoGraph(VulkanRuntimeFoundation& foundation,
                           std::unique_ptr<VulkanLibplaceboProducerBundle> producer,
                           std::unique_ptr<KODI::RENDERING::IGraphicsExecutionContextObserver>
@@ -190,14 +217,18 @@ private:
                               vaapiImporter,
                           std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter>
                               vaapiExporter,
-                          GraphicsExecutionContextIdentity identity) noexcept
+                          GraphicsExecutionContextIdentity identity,
+                          uint64_t runtimeGeneration,
+                          std::optional<VulkanNativeOutputPolicySnapshot> outputPolicy) noexcept
     : m_foundation(&foundation),
       m_producer(std::move(producer)),
       m_contextObserver(std::move(contextObserver)),
       m_softwareImporter(std::move(softwareImporter)),
       m_vaapiImporter(std::move(vaapiImporter)),
       m_vaapiExporter(std::move(vaapiExporter)),
-      m_identity(identity)
+      m_identity(identity),
+      m_runtimeGeneration(runtimeGeneration),
+      m_outputPolicy(std::move(outputPolicy))
   {
   }
 
@@ -208,6 +239,8 @@ private:
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_vaapiImporter;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter> m_vaapiExporter;
   GraphicsExecutionContextIdentity m_identity;
+  const uint64_t m_runtimeGeneration{};
+  const std::optional<VulkanNativeOutputPolicySnapshot> m_outputPolicy;
   std::shared_ptr<std::atomic_bool> m_runtimeValid{std::make_shared<std::atomic_bool>(true)};
   std::atomic_bool m_acceptingNewWork{true};
   std::atomic<VulkanVideoGraphAttachmentState> m_attachmentState{

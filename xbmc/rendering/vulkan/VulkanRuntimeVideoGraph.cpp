@@ -267,6 +267,13 @@ RendererReleaseStatus VulkanRuntimeVideoGraph::TryReleaseBuffer(const RenderFram
 std::pair<VulkanRuntimeVideoGraphStatus, std::unique_ptr<VulkanRuntimeVideoGraph>>
 VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
 {
+  if (input.outputPolicy && !input.outputPolicy->IsValid())
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+              "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status=INVALID_INPUT "
+              "reason=OUTPUT_POLICY_INVALID");
+    return {VulkanRuntimeVideoGraphStatus::INVALID_INPUT, nullptr};
+  }
   if (!input.foundation.HasDevice() || input.foundation.Device().Get() == VK_NULL_HANDLE)
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
@@ -303,6 +310,6 @@ VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
           std::unique_ptr<VulkanRuntimeVideoGraph>(new VulkanRuntimeVideoGraph(
               input.foundation, std::move(result.bundle), std::move(contextObserver),
               std::move(softwareImporter), std::move(vaapiImporter), std::move(vaapiExporter),
-              identity))};
+              identity, input.runtimeGeneration, input.outputPolicy))};
 }
 } // namespace KODI::RENDERING::VULKAN

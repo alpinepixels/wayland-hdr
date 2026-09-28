@@ -11,6 +11,7 @@
 #include "GraphicsExecutionContext.h"
 #include "PresentationResources.h"
 #include "cores/VideoPlayer/VideoColorState.h"
+#include "cores/VideoPlayer/VideoColorRenderRequest.h"
 
 #include <array>
 #include <cstdint>
@@ -179,6 +180,49 @@ struct LibplaceboImportedResourceLayout
     return true;
   }
 };
+
+// Convert the completed libplacebo import's physical plane realization into
+// the qualified request's renderer-facing layout evidence. This deliberately
+// derives only from the imported layout, never from AVPixelFormat or another
+// source-semantic table.
+inline std::optional<KODI::VIDEO::VideoColorImportedLayout>
+ToQualifiedImportedLayout(const LibplaceboImportedResourceLayout& layout)
+{
+  if (!layout.IsStructurallyValid() || layout.planes.size() > 3)
+    return std::nullopt;
+
+  KODI::VIDEO::VideoColorImportedLayout result;
+  result.importedTextureCount = static_cast<uint8_t>(layout.planes.size());
+  result.libplaceboPlaneCount = result.importedTextureCount;
+  // A non-zero shift is uniquely MSB-aligned under VideoStoragePacking's
+  // invariant; zero shift is the canonical LSB-aligned representation.
+  const auto alignment =
+      layout.bitShift == 0 ? KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED
+                           : KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED;
+  result.packing = {layout.sampleDepth, layout.storageDepth, layout.bitShift, alignment};
+
+  for (std::size_t index = 0; index < layout.planes.size(); ++index)
+  {
+    const auto& plane = layout.planes[index];
+    if (plane.width == 0 || plane.height == 0)
+      return std::nullopt;
+
+    std::optional<uint8_t> widthShift;
+    std::optional<uint8_t> heightShift;
+    for (uint8_t shift = 0; shift <= 2; ++shift)
+    {
+      if (plane.width == ((layout.decodedWidth + (1U << shift) - 1U) >> shift))
+        widthShift = shift;
+      if (plane.height == ((layout.decodedHeight + (1U << shift) - 1U) >> shift))
+        heightShift = shift;
+    }
+    if (!widthShift || !heightShift)
+      return std::nullopt;
+    result.planes[index] = {plane.componentCount, *widthShift, *heightShift};
+  }
+
+  return result.IsStructurallyValid() ? std::optional{result} : std::nullopt;
+}
 
 /*!
  * \brief Translate one canonical decoded-image component semantic to libplacebo.
