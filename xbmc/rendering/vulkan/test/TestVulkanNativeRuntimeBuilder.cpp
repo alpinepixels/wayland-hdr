@@ -2132,6 +2132,330 @@ TEST(VulkanNativeRuntimeBuilderTest,
   g_videoGraphAttachState = nullptr;
 }
 
+TEST(VulkanNativeRuntimeBuilderTest,
+     ActiveSdrCapacityIsNotBlockedByStagedRuntimeWithoutVideoGraph)
+{
+  TEST::NativeGraphState state;
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+
+  auto sdrBuild = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(sdrBuild.Succeeded());
+  auto sdr = std::shared_ptr<VulkanRuntimeBundle>{std::move(sdrBuild.bundle)};
+  ASSERT_NE(sdr, nullptr);
+  ASSERT_EQ(sdr->VideoGraph(), nullptr);
+  ASSERT_TRUE(sdr->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(sdr->Activate());
+  const auto attachResult = sdr->AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attachResult.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  ASSERT_NE(sdr->VideoGraph(), nullptr);
+
+  auto candidateBuild = TEST::BuildGuiOnlyRuntime(state, 2);
+  ASSERT_TRUE(candidateBuild.Succeeded());
+  auto candidate = std::shared_ptr<VulkanRuntimeBundle>{std::move(candidateBuild.bundle)};
+  ASSERT_NE(candidate, nullptr);
+  ASSERT_EQ(candidate->VideoGraph(), nullptr);
+
+  auto executionAuthority = std::make_shared<VulkanRuntimeExecutionAuthority>();
+  sdr->SetExecutionAuthority(executionAuthority);
+  candidate->SetExecutionAuthority(executionAuthority);
+  auto sdrRecord = executionAuthority->CreateRecord(sdr);
+  auto candidateRecord = executionAuthority->CreateRecord(candidate);
+  ASSERT_NE(sdrRecord, nullptr);
+  ASSERT_NE(candidateRecord, nullptr);
+  executionAuthority->PublishActive(sdrRecord);
+  executionAuthority->PublishCandidate(candidateRecord);
+
+  // A staged runtime may not yet contain its video graph. Capacity is a hint for
+  // the renderer's currently executable path, so that incomplete candidate must not
+  // shadow the active SDR predecessor.
+  VulkanVideoRenderer renderer(*sdr->VideoGraph(), sdr->VideoGraph()->RuntimeValidityToken(),
+                               executionAuthority);
+  EXPECT_TRUE(sdr->VideoGraph()->IsAcceptingNewWork());
+  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
+  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
+
+  renderer.UnInit();
+  executionAuthority->ClearAll();
+  ASSERT_TRUE(candidate->BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(*candidate, state));
+  ASSERT_TRUE(candidate->BeginRetire());
+  ASSERT_TRUE(candidate->FinishRetire());
+  candidate.reset();
+  ASSERT_TRUE(sdr->BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(*sdr, state));
+  ASSERT_TRUE(sdr->DetachVideoGraph());
+  ASSERT_TRUE(sdr->BeginRetire());
+  ASSERT_TRUE(sdr->FinishRetire());
+  sdr.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ActiveSdrExecutionPresentsAndReleasesTwoConsecutiveFrames)
+{
+  TEST::NativeGraphState state;
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+
+  auto build = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(build.Succeeded());
+  auto bundleOwner = std::shared_ptr<VulkanRuntimeBundle>{std::move(build.bundle)};
+  ASSERT_NE(bundleOwner, nullptr);
+  auto& bundle = *bundleOwner;
+  ASSERT_EQ(bundle.VideoGraph(), nullptr);
+  ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(bundle.Activate());
+  const auto attachResult = bundle.AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attachResult.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  ASSERT_NE(bundle.VideoGraph(), nullptr);
+
+  auto candidateRecipe = TEST::GuiOnlyRecipe();
+  VulkanNativeOutputPolicyAuthority candidatePolicyAuthority;
+  const auto candidatePqPolicy = candidatePolicyAuthority.RequestSystemNeutral(
+      KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_TRUE(candidatePqPolicy.Succeeded());
+  candidateRecipe.outputPolicy = candidatePqPolicy.snapshot;
+
+  VulkanNativeRuntimeAdmissionFacts candidateFacts;
+  candidateFacts.outputPolicy = candidateRecipe.outputPolicy;
+  candidateFacts.outputEnvironment = candidateRecipe.outputEnvironment;
+  candidateFacts.foundation = candidateRecipe.foundation;
+  candidateFacts.surface = candidateRecipe.surface;
+  candidateFacts.surfaceIdentity = candidateRecipe.surfaceIdentity;
+  candidateFacts.drawableGeneration = {2};
+  candidateFacts.geometry = TEST::GuiOnlySnapshot(candidateRecipe, 2).geometry;
+  candidateFacts.guiExtent = {64, 36};
+  candidateFacts.guiTargetGeneration = candidateRecipe.guiTargetGeneration;
+  candidateFacts.guiPoolGeneration = candidateRecipe.guiPoolGeneration;
+  candidateFacts.guiDescriptorCapacity = candidateRecipe.guiDescriptorCapacity;
+  candidateFacts.samplerApi = candidateRecipe.samplerApi;
+  candidateFacts.descriptorApi = candidateRecipe.descriptorApi;
+  candidateFacts.guiPipelineApi = candidateRecipe.guiPipelineApi;
+  candidateFacts.guiImageApi = candidateRecipe.guiImageApi;
+  candidateFacts.guiOffscreenApi = candidateRecipe.guiOffscreenApi;
+  candidateFacts.guiDrawApi = candidateRecipe.guiDrawApi;
+  candidateFacts.compositionPoolGeneration = candidateRecipe.compositionPoolGeneration;
+  candidateFacts.compositionPipelineApi = candidateRecipe.compositionPipelineApi;
+  candidateFacts.compositionImageApi = candidateRecipe.compositionImageApi;
+  candidateFacts.compositionOffscreenApi = candidateRecipe.compositionOffscreenApi;
+  candidateFacts.compositionApi = candidateRecipe.compositionApi;
+  TEST::g_nativeGraphState = &state;
+  TEST::g_state = &state.draw;
+  auto candidateBuild =
+      VulkanNativeRuntimeBuilder::CreateCore(candidateFacts, TEST::NativeApis());
+  ASSERT_TRUE(candidateBuild.Succeeded());
+  auto stagedCandidate =
+      std::shared_ptr<VulkanRuntimeBundle>{std::move(candidateBuild.bundle)};
+  ASSERT_NE(stagedCandidate, nullptr);
+  ASSERT_TRUE(stagedCandidate->OutputPolicy());
+  ASSERT_EQ(stagedCandidate->OutputPolicy()->encoding,
+            KODI::VIDEO::OutputSurfaceEncoding::PQ);
+  ASSERT_EQ(stagedCandidate->VideoGraph(), nullptr);
+
+  auto executionAuthority = std::make_shared<VulkanRuntimeExecutionAuthority>();
+  bundle.SetExecutionAuthority(executionAuthority);
+  stagedCandidate->SetExecutionAuthority(executionAuthority);
+  auto activeRecord = executionAuthority->CreateRecord(bundleOwner);
+  auto candidateRecord = executionAuthority->CreateRecord(stagedCandidate);
+  ASSERT_NE(activeRecord, nullptr);
+  ASSERT_NE(candidateRecord, nullptr);
+  executionAuthority->PublishActive(activeRecord);
+  executionAuthority->PublishCandidate(candidateRecord);
+
+  TEST::VulkanRuntimeVideoGraphTestAccess::SetSoftwareImporter(
+      *bundle.VideoGraph(), std::make_unique<Hdr10TestSourceImporter>());
+
+  const KODI::VIDEO::VideoSourceColorEncoding sdrEncoding{
+      AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto sourceState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
+      64, 36, 64, 36, AV_PIX_FMT_YUV420P10LE, sdrEncoding);
+  sourceState.classification = KODI::VIDEO::VideoSourceClassification::SDR;
+
+  const auto populatePicture = [&sourceState](VideoPicture& picture,
+                                               const VideoPictureIdentity& identity) {
+    picture.identity = identity;
+    picture.sourcePacketSequence = identity.sequence;
+    picture.sourceContributorIdentity = {identity.sequence, identity.timelineGeneration};
+    picture.sourceColorState = sourceState;
+    picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+    picture.executionScanState =
+        KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+    picture.iWidth = 64;
+    picture.iHeight = 36;
+    picture.iDisplayWidth = 64;
+    picture.iDisplayHeight = 36;
+  };
+
+  const VideoPictureIdentity firstSource{4, 233, 1};
+  VideoPicture firstPicture;
+  populatePicture(firstPicture, firstSource);
+  VulkanVideoRenderer renderer(*bundle.VideoGraph(),
+                               bundle.VideoGraph()->RuntimeValidityToken(), executionAuthority);
+  ASSERT_TRUE(renderer.Configure(firstPicture, 59.94F, 0));
+  const auto rendererCapabilities = renderer.GetColorCapabilities();
+  ASSERT_EQ(rendererCapabilities.renderTargetMode,
+            KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT);
+
+  ASSERT_TRUE(bundle.OutputEnvironment());
+  KODI::VIDEO::DisplayColorCapabilities displayCapabilities;
+  displayCapabilities.generation = bundle.OutputEnvironment()->displayGeneration;
+  displayCapabilities.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  displayCapabilities.peakLuminanceNits = 250.0F;
+  displayCapabilities.luminanceSource = KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  KODI::VIDEO::VideoColorPolicySettings colorSettings;
+  colorSettings.rendererPreference = KODI::VIDEO::RendererPreference::COLOR_PROCESSOR;
+  colorSettings.peakDetectionPreference = KODI::VIDEO::VideoPeakDetectionPreference::OFF;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(firstSource.timelineGeneration);
+  CTestVulkanNativeRenderMsg renderMsg;
+  CRenderManager renderManager(clock, &renderMsg);
+  CTestVulkanNativeRenderManagerCleanup renderManagerCleanup(renderManager);
+  ASSERT_TRUE(CTestVulkanNativeTransportAccess::BindRenderer(renderManager, &renderer));
+  const auto renderInfo = renderer.GetRenderInfo();
+  ASSERT_GT(renderInfo.max_buffer_size, 2);
+  CTestVulkanNativeTransportAccess::ConfigurePresentationPool(renderManager,
+                                                               renderInfo.max_buffer_size);
+
+  KODI::VIDEO::VideoColorPolicySnapshots policyCandidate;
+  policyCandidate.renderer = rendererCapabilities;
+  policyCandidate.display = displayCapabilities;
+  policyCandidate.settings = colorSettings;
+  policyCandidate.hasOutputEnvironment = true;
+  policyCandidate.outputEnvironment = *bundle.OutputEnvironment();
+  const auto snapshots = CTestVulkanNativeTransportAccess::PublishPolicySnapshots(
+      renderManager, std::move(policyCandidate));
+  ASSERT_TRUE(snapshots.HasValidGenerations());
+  auto colorPolicy = KODI::VIDEO::ResolveVideoColorPolicy(
+      {sourceState, KODI::VIDEO::SourceScanMode::PROGRESSIVE}, snapshots.renderer,
+      snapshots.display, snapshots.settings);
+  ASSERT_EQ(colorPolicy.disposition, KODI::VIDEO::PolicyDisposition::SUPPORTED);
+  ASSERT_EQ(colorPolicy.execution, KODI::VIDEO::ColorExecutionDisposition::DIRECT);
+  ASSERT_EQ(colorPolicy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::SDR_BT709);
+  ASSERT_EQ(colorPolicy.desiredOutput.mode, KODI::VIDEO::VideoOutputMode::SDR);
+  colorPolicy.outputEnvironment = snapshots.outputEnvironment;
+
+  auto submitAndPresent = [&](const VideoPictureIdentity& source,
+                              const VideoPicture& picture,
+                              uint32_t expectedPresentCount,
+                              RenderFrameHandle& presentedHandle) {
+    ASSERT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
+    const auto reservation = renderManager.ReservePresentation(source);
+    ASSERT_TRUE(reservation);
+    presentedHandle = reservation->handle;
+
+    ASSERT_EQ(renderer.SubmitColorOutputSignal(colorPolicy.desiredOutput),
+              KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
+    volatile std::atomic_bool stop{false};
+    const auto submission = renderManager.AddVideoPicture(
+        picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+        CRenderManager::PresentationRequestType::NORMAL, *reservation, colorPolicy);
+    ASSERT_EQ(submission.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+    EXPECT_TRUE(bundle.VideoGraph()->Producer().HasActiveTransaction());
+    EXPECT_EQ(attachState.renderCalls, expectedPresentCount + 1);
+
+    const VulkanRuntimeFrameInput::VideoFrame videoFrame{
+        source, {0, 0, 64, 36},
+        CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager),
+        bundle.Generation()};
+    ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, videoFrame));
+    ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+
+    VulkanRuntimeBundle::VulkanNativeFrameProgressResult presentation;
+    for (unsigned int attempt = 0; attempt < 32 && state.presents == expectedPresentCount;
+         ++attempt)
+    {
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+      bundle.ProgressNativeFrameWork();
+      presentation = bundle.PresentCompletedNativeFrame();
+    }
+    if (state.presents != expectedPresentCount + 1)
+    {
+      ADD_FAILURE() << "native presentation did not submit: coordinator="
+                    << static_cast<int>(bundle.FrameCoordinator()->State())
+                    << " videoPending=" << bundle.VideoGraph()->HasPendingSubmission()
+                    << " producerActive="
+                    << bundle.VideoGraph()->Producer().HasActiveTransaction()
+                    << " producerPublication="
+                    << bundle.VideoGraph()->Producer().Publication().Current().has_value()
+                    << " composition="
+                    << static_cast<int>(bundle.CompositionGraph()->Executor().State())
+                    << " output=" << static_cast<int>(bundle.OutputGraph()->Executor().State())
+                    << " outputPublication="
+                    << bundle.OutputGraph()->Publication().Current().has_value()
+                    << " presentationPending="
+                    << bundle.PresentationGraph()->Coordinator().IsPending()
+                    << " gui=" << static_cast<int>(bundle.GuiGraph()->Frame().State())
+                    << " acquisitions=" << state.acquisitions
+                    << " copies=" << state.copyImageCalls
+                    << " outputDrawCalls=" << state.outputDrawCalls
+                    << " finalDisposition=" << static_cast<int>(presentation.presentation);
+      return;
+    }
+    EXPECT_EQ(presentation.presentation,
+              VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+    EXPECT_FALSE(bundle.VideoGraph()->HasPendingSubmission());
+    ASSERT_TRUE(bundle.VideoGraph()->Producer().Publication().FindExact(source));
+    EXPECT_TRUE(bundle.OutputGraph()->Publication().Current());
+    EXPECT_TRUE(bundle.PresentationGraph()->Coordinator().IsPending());
+
+    for (unsigned int attempt = 0;
+         attempt < 16 && bundle.PresentationGraph()->Coordinator().IsPending(); ++attempt)
+    {
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+      bundle.ProgressNativeFrameWork();
+    }
+    EXPECT_FALSE(bundle.PresentationGraph()->Coordinator().IsPending());
+    EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+
+    EXPECT_EQ(renderer.RetireFrame(reservation->handle,
+                                  RendererRetirementReason::PRESENTATION_SUPERSEDED),
+              RendererRetirementNotificationStatus::ACCEPTED);
+    EXPECT_EQ(renderer.TryReleaseBuffer(reservation->handle), RendererReleaseStatus::RELEASED);
+    EXPECT_EQ(activeRecord->OutstandingLeases(), 0U);
+    EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
+  };
+
+  RenderFrameHandle firstHandle;
+  submitAndPresent(firstSource, firstPicture, 0, firstHandle);
+  EXPECT_TRUE(firstHandle.HasGeneration());
+
+  const VideoPictureIdentity secondSource{4, 234, 1};
+  VideoPicture secondPicture;
+  populatePicture(secondPicture, secondSource);
+  RenderFrameHandle secondHandle;
+  submitAndPresent(secondSource, secondPicture, 1, secondHandle);
+  EXPECT_TRUE(secondHandle.HasGeneration());
+  EXPECT_NE(secondHandle, firstHandle);
+  EXPECT_EQ(state.presents, 2U);
+  EXPECT_EQ(attachState.renderCalls, 2U);
+
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(bundle, state));
+  EXPECT_FALSE(bundle.PresentationGraph()->Coordinator().IsPending());
+  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::BLOCKED);
+
+  renderer.UnInit();
+  executionAuthority->ClearAll();
+  ASSERT_TRUE(CTestVulkanNativeTransportAccess::ClearCompletedFrameAndDetach(renderManager));
+  renderManagerCleanup.Dismiss();
+  ASSERT_TRUE(stagedCandidate->BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(*stagedCandidate, state));
+  ASSERT_TRUE(stagedCandidate->BeginRetire());
+  ASSERT_TRUE(stagedCandidate->FinishRetire());
+  stagedCandidate.reset();
+  ASSERT_TRUE(bundle.DetachVideoGraph());
+  ASSERT_TRUE(bundle.BeginRetire());
+  ASSERT_TRUE(bundle.FinishRetire());
+  bundleOwner.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
 TEST(VulkanNativeRuntimeBuilderTest, PqCompositionCompleteAtQuiesceDrainsWithoutRestart)
 {
   KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;

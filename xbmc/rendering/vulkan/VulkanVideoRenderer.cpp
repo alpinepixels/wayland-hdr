@@ -412,10 +412,33 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
 
 RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const
 {
-  auto configurationLease = AcquireConfigurationLease();
-  auto* graph = configurationLease && configurationLease.Runtime()
-                    ? configurationLease.Runtime()->VideoGraphForExecution()
-                    : m_executionAuthority ? nullptr : m_graph;
+  const auto graphCanAccept = [](VulkanRuntimeBundle* runtime) noexcept {
+    auto* graph = runtime ? runtime->VideoGraphForExecution() : nullptr;
+    if (!graph)
+      return false;
+    const auto runtimeValid = graph->RuntimeValidityToken();
+    return runtimeValid && runtimeValid->load(std::memory_order_acquire) &&
+           graph->IsAcceptingNewWork() &&
+           graph->AttachmentState() == VulkanVideoGraphAttachmentState::ACTIVE;
+  };
+
+  if (m_executionAuthority)
+  {
+    // Capacity is a renderer-wide hint, not an output-specific execution grant. A closed or
+    // not-yet-admissible staged candidate must not hide the still-usable presentation-active
+    // predecessor (notably for ordinary SDR). Exact output routing and currentness remain the
+    // responsibility of SubmitColorOutputSignal()/AdmitQualifiedExecution().
+    auto active = m_executionAuthority->AcquireActive();
+    if (active && graphCanAccept(active.Runtime()))
+      return RendererSubmissionCapacity::UNKNOWN;
+
+    auto candidate = m_executionAuthority->AcquireCandidate();
+    if (candidate && graphCanAccept(candidate.Runtime()))
+      return RendererSubmissionCapacity::UNKNOWN;
+    return RendererSubmissionCapacity::BLOCKED;
+  }
+
+  auto* graph = m_graph;
   const auto runtimeValid = graph ? graph->RuntimeValidityToken() : m_runtimeValid;
   if (!graph || !runtimeValid || !runtimeValid->load(std::memory_order_acquire) ||
       !graph->IsAcceptingNewWork() ||
