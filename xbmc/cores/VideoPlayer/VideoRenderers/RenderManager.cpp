@@ -2358,12 +2358,14 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
   std::optional<PresentationTargetInstance> retiredByReconcile;
   bool stopAfterReconcile{false};
   {
+    // Canonical RenderManager lock order: state -> presentation.
+    // Keep renderer-generation validation coherent with target reconciliation.
+    std::unique_lock stateLock(m_statelock);
     std::unique_lock lock(m_presentlock);
-    {
-      std::unique_lock stateLock(m_statelock);
-      if (m_rendererExecutionGeneration != participant.rendererExecutionGeneration)
-        return;
-    }
+
+    if (m_rendererExecutionGeneration != participant.rendererExecutionGeneration)
+      return;
+
     const auto before = m_presentationTargetAuthority.Snapshot();
     const auto result = m_presentationTargetAuthority.ReconcileCandidate(candidate);
     const auto after = m_presentationTargetAuthority.Snapshot();
