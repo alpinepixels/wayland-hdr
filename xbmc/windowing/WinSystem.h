@@ -423,6 +423,11 @@ public:
    */
   virtual bool SetVideoOutput(const VideoPicture* videoPicture) { return false; }
 
+  //! Revoke an exact non-owning RenderManager publication at its terminal
+  //! ownership boundary. Window systems that do not retain RenderManager
+  //! state need no special handling.
+  virtual void DetachVideoRenderManager(CRenderManager& renderManager) {}
+
   // A backend may retain an application-control presentation surface while a
   // qualified video-output transaction is terminally rejected. This query
   // gates only video drawing; it must not be used to suppress normal GUI

@@ -2790,6 +2790,57 @@ struct PresentationTargetRetirementTestContext
                          outputPreparationAuthority};
 };
 
+
+TEST(TestRenderManagerFlush, ShutdownWithoutRendererPreservesApplicationColorPolicy)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  PresentationTargetAuthority presentation;
+  VideoColorPolicyAuthority colorPolicy;
+  VideoOutputPreparationAuthority outputPreparation;
+  CRenderManager manager(clock, nullptr, presentation, colorPolicy, outputPreparation);
+
+  // Model the application/window-system-owned GUI policy that remains after
+  // the renderer participant has been terminally detached.
+  VideoColorPolicySnapshots guiPolicy;
+  guiPolicy.hasOutputEnvironment = true;
+  guiPolicy.outputEnvironment.displayQuery.status =
+      DisplayCapabilityQueryStatus::AVAILABLE;
+  guiPolicy.outputEnvironment.rangeStatus =
+      OutputEnvironmentFactStatus::AVAILABLE;
+  guiPolicy.outputEnvironment.range = OutputColorRange::FULL;
+  guiPolicy.outputEnvironment.guiReferenceWhiteStatus =
+      OutputEnvironmentFactStatus::AVAILABLE;
+  guiPolicy.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  guiPolicy.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::SYSTEM_POLICY;
+
+  const auto published = colorPolicy.Publish(std::move(guiPolicy));
+  ASSERT_TRUE(published.HasValidGenerations());
+  ASSERT_TRUE(published.hasOutputEnvironment);
+  ASSERT_TRUE(published.outputEnvironment.Identity().IsValid());
+
+  const auto before = colorPolicy.GetPublished();
+  ASSERT_TRUE(before);
+
+  // A repeated CloseFile/flush after renderer teardown has no renderer
+  // participant left to revoke. It may still reconcile other shutdown
+  // authorities, but it must preserve the application-owned GUI policy.
+  ASSERT_TRUE(manager.Flush(false, {RenderFlushReason::SHUTDOWN}));
+
+  const auto after = colorPolicy.GetPublished();
+  ASSERT_TRUE(after);
+  EXPECT_TRUE(after->hasOutputEnvironment);
+  EXPECT_TRUE(after->outputEnvironment.Identity().IsValid());
+
+  EXPECT_EQ(after->renderer.generation, before->renderer.generation);
+  EXPECT_EQ(after->display.generation, before->display.generation);
+  EXPECT_EQ(after->settings.generation, before->settings.generation);
+  EXPECT_EQ(after->outputEnvironment.Identity(),
+            before->outputEnvironment.Identity());
+}
+
 KODI::VIDEO::VideoColorPolicyResult AuthoritativeOutputPolicy(
     CRenderManager& manager,
     KODI::VIDEO::OutputEncoding encoding);
@@ -7334,7 +7385,20 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
 TEST(TestRenderManagerPolicyInputRevocation, DirectReconfigureAndShutdownPathsReturnTypedResults)
 {
   CDVDClock clock;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
   CRenderManager manager(clock, nullptr);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset()
+    {
+      static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+    }
+  } rendererReset{manager};
+
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
   const auto first = CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {});
   const auto reconfigure =

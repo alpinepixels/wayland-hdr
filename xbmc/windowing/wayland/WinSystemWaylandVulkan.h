@@ -46,6 +46,8 @@ public:
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
   bool InitRenderSystem() override;
   bool PrepareVideoRenderer(CRenderManager& renderManager) override;
+  void DetachVideoRenderManager(CRenderManager& renderManager) override;
+  bool SetVideoOutput(const VideoPicture* videoPicture) override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimePresentationEligibility
   PresentationEligibility(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate) const noexcept override;

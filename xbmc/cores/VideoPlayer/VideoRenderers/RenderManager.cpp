@@ -4547,6 +4547,18 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   m_playerPort->UpdateRenderInfo(detachedRenderInfo);
 
   m_captureBlit.reset();
+
+  // The window system may hold a non-owning RenderManager reference published
+  // during video renderer admission. Revoke that exact borrow at the
+  // manager-owned terminal boundary: all producer/physical ownership has been
+  // reconciled, the renderer is unpublished, and this RenderManager is still
+  // alive.
+  //
+  // Do not put this in the renderer destructor: renderer instances can be
+  // destroyed/replaced while the same RenderManager remains authoritative.
+  if (auto* winSystem = CServiceBroker::GetWinSystem())
+    winSystem->DetachVideoRenderManager(*this);
+
   delete rendererToDelete;
 
   lock.lock();
@@ -13016,10 +13028,13 @@ CRenderManager::PrepareRendererFlushLocked(
         KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
   }
 
-  if (event == KODI::VIDEO::VideoAuthorityRevocationEvent::FLUSH_INVALIDATE ||
-      event == KODI::VIDEO::VideoAuthorityRevocationEvent::RENDERER_RECONFIGURE ||
-      event ==
-          KODI::VIDEO::VideoAuthorityRevocationEvent::SHUTDOWN)
+  // Policy qualification belongs to the renderer participant. Once the
+  // renderer has been terminally detached, a later flush must not revoke the
+  // application-owned GUI policy that replaced it.
+  if (m_pRenderer &&
+      (event == KODI::VIDEO::VideoAuthorityRevocationEvent::FLUSH_INVALIDATE ||
+       event == KODI::VIDEO::VideoAuthorityRevocationEvent::RENDERER_RECONFIGURE ||
+       event == KODI::VIDEO::VideoAuthorityRevocationEvent::SHUTDOWN))
   {
     const auto current =
         m_colorPolicySnapshotOwner.GetPublished();

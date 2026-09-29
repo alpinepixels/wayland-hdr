@@ -2200,6 +2200,64 @@ bool CWinSystemWaylandVulkan::RequestSystemNeutralOutputPolicy(
   return m_outputPolicyAuthority.RequestSystemNeutral(encoding, outputPrimaries).Succeeded();
 }
 
+void CWinSystemWaylandVulkan::DetachVideoRenderManager(CRenderManager& renderManager)
+{
+  // The RenderManager publication is a non-owning borrow. Only the exact
+  // manager that established the publication may revoke it.
+  if (m_renderManager != &renderManager)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-FRAME-BRIDGE RENDER_MANAGER state=DETACH_IGNORED "
+        "reason=OWNER_MISMATCH published={} requested={}",
+        static_cast<void*>(m_renderManager),
+        static_cast<void*>(&renderManager));
+    return;
+  }
+
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-VIDEO-FRAME-BRIDGE RENDER_MANAGER state=REVOKED "
+      "reason=RENDER_MANAGER_TERMINAL_DETACH");
+
+  m_renderManager = nullptr;
+
+  // Video presentation is no longer expected after terminal RenderManager
+  // teardown. This changes frame composition only; the runtime/video graph
+  // remains reusable for a subsequent player instance.
+  if (m_runtimeController)
+  {
+    auto* const active = m_runtimeController->ActiveRuntime();
+    if (active && active->HasNativeGraph())
+    {
+      static_cast<void>(
+          active->SetPresentedVideoFrame(false, std::nullopt));
+    }
+
+    if (auto* staged = m_runtimeController->StagedExecutionRuntime();
+        staged && staged != active && staged->HasNativeGraph())
+    {
+      static_cast<void>(
+          staged->SetPresentedVideoFrame(false, std::nullopt));
+    }
+  }
+
+  // RenderManager is only a participant in the application-lifetime
+  // color-policy authority. Its shutdown correctly revokes renderer-qualified
+  // facts. Once that participant is detached, restore the window-system-owned
+  // conservative GUI policy instead of leaving the current authority empty or
+  // treating retained history as current authority.
+  static_cast<void>(PublishInitialVideoColorPolicySnapshot());
+}
+
+bool CWinSystemWaylandVulkan::SetVideoOutput(const VideoPicture* videoPicture)
+{
+  // Native Vulkan does not use the legacy VideoPicture output selector.
+  // RenderManager lifetime is handled explicitly by DetachVideoRenderManager().
+  static_cast<void>(videoPicture);
+  return false;
+}
+
 bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager)
 {
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-VIDEO-PREPARE phase=ENTER override=CWinSystemWaylandVulkan");
