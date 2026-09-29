@@ -26,6 +26,38 @@ public:
     STAGED_CANDIDATE,
   };
 
+  enum class ExecutionBlockReason
+  {
+    NONE,
+    NO_PUBLISHED_RECORD,
+    RUNTIME_UNAVAILABLE,
+    VIDEO_GRAPH_UNAVAILABLE,
+    RUNTIME_INVALID,
+    ATTACHMENT_INACTIVE,
+    ADMISSION_CLOSED,
+  };
+
+  struct RouteExecutionObservation
+  {
+    Route route{Route::ACTIVE};
+    bool published{};
+    bool executable{};
+    ExecutionBlockReason blockReason{ExecutionBlockReason::NO_PUBLISHED_RECORD};
+    KODI::VIDEO::OutputOwnerInstanceIdentity owner;
+    uint64_t runtimeGeneration{};
+    uint64_t authorityGeneration{};
+    uintptr_t graphIdentity{};
+    bool runtimeValid{};
+    bool attachmentActive{};
+    bool accepting{};
+  };
+
+  struct ExecutionObservation
+  {
+    RouteExecutionObservation active;
+    RouteExecutionObservation candidate;
+  };
+
   class Lease;
 
   class Record final
@@ -130,6 +162,16 @@ public:
 
   [[nodiscard]] Lease AcquireForOutput(
       const KODI::VIDEO::VideoOutputColorState& output) const noexcept;
+  //! Resolves an output to a record that is both policy-matching and currently
+  //! executable. Unlike AcquireForOutput(), this is an execution grant rather
+  //! than a lifetime/identity pin.
+  [[nodiscard]] Lease AcquireExecutableForOutput(
+      const KODI::VIDEO::VideoOutputColorState& output) const noexcept;
+  //! Returns one currently executable record for renderer-wide capacity observation.
+  //! Presentation-active execution remains preferred so a staged candidate cannot
+  //! hide a still-usable predecessor.
+  [[nodiscard]] Lease AcquireExecutable() const noexcept;
+  [[nodiscard]] ExecutionObservation ObserveExecution() const noexcept;
   [[nodiscard]] Lease AcquireActive() const noexcept;
   [[nodiscard]] Lease AcquireCandidate() const noexcept;
   [[nodiscard]] bool IsCurrent(
@@ -137,6 +179,11 @@ public:
       const KODI::VIDEO::VideoOutputColorState& output) const noexcept;
 
 private:
+  [[nodiscard]] static ExecutionBlockReason ExecutionBlockReasonFor(
+      const Record& record) noexcept;
+  [[nodiscard]] static RouteExecutionObservation ObserveRecord(
+      const RecordHandle& record, Route route) noexcept;
+  [[nodiscard]] static bool IsExecutable(const Record& record) noexcept;
   [[nodiscard]] static bool MatchesOutput(
       const Record& record,
       const KODI::VIDEO::VideoOutputColorState& output) noexcept;

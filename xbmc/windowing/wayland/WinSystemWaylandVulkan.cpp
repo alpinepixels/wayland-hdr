@@ -1438,6 +1438,8 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
 
   const auto* surface = active.WaylandTarget()->SurfaceOwner();
   const auto& activePolicy = active.OutputPolicy();
+  const auto& activeEnvironment = active.OutputEnvironment();
+
   const bool pqVideoSuccessor = desired.outputTransitionCorrelation &&
                                 desired.outputTransitionCorrelation->IsValid() &&
                                 desired.videoRequest && activePolicy &&
@@ -1449,6 +1451,27 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
                                 desired.outputPolicy.outputPrimaries ==
                                     KODI::VIDEO::OutputColorPrimaries::BT2020 &&
                                 !active.OutputTransitionProvenance();
+
+  // An output-environment refresh does not require the current SDR video
+  // generation to stop accepting work before its successor can be prepared.
+  // The physical output policy is unchanged; only the immutable environment
+  // facts consumed by the replacement generation differ. Keep the current
+  // runtime authoritative until the replacement is fully prepared, then let
+  // the existing staged-successor activation transaction close admission,
+  // quiesce the predecessor and publish the successor atomically.
+  const bool sdrEnvironmentVideoSuccessor =
+      !desired.outputTransitionCorrelation &&
+      desired.videoRequest &&
+      active.VideoGraph() &&
+      activePolicy &&
+      activePolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      activePolicy->outputPrimaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+      desired.outputPolicy.IsValid() &&
+      desired.outputPolicy == *activePolicy &&
+      activeEnvironment &&
+      desired.outputEnvironment.Identity().IsValid() &&
+      activeEnvironment->Identity() != desired.outputEnvironment.Identity();
+
   const bool existingNonVideoSuccessor = !desired.outputTransitionCorrelation &&
                                          !desired.videoRequest && !active.VideoGraph();
   if (!surface || !surface->IsValid() || surface->Display() != snapshot.display ||
@@ -1457,8 +1480,20 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
       desired.foundation.display != snapshot.display || desired.surface != snapshot.surface ||
       desired.surfaceIdentity != snapshot.surfaceIdentity ||
       active.OutputTransitionProvenance() ||
-      (!pqVideoSuccessor && !existingNonVideoSuccessor))
+      (!pqVideoSuccessor && !sdrEnvironmentVideoSuccessor &&
+       !existingNonVideoSuccessor))
     return false;
+
+  if (sdrEnvironmentVideoSuccessor)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-RUNTIME-STAGING route=SDR_ENVIRONMENT_SUCCESSOR "
+        "activeGeneration={} policy={}/{} environmentChanged=true",
+        active.Generation(),
+        static_cast<int>(activePolicy->encoding),
+        static_cast<int>(activePolicy->outputPrimaries));
+  }
 
   const auto physicalDevice = active.Foundation()->Device().ExecutionContext().physicalDevice;
   if (!physicalDevice.IsValid() ||

@@ -2133,6 +2133,97 @@ TEST(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
+     WaylandHostStagesEnvironmentOnlySdrVideoSuccessorBesideActiveRuntime)
+{
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  TEST::NativeGraphState state;
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+
+  auto build = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(build.Succeeded());
+
+  auto activeOwner =
+      std::shared_ptr<VulkanRuntimeBundle>{std::move(build.bundle)};
+  ASSERT_NE(activeOwner, nullptr);
+
+  auto& active = *activeOwner;
+
+  ASSERT_TRUE(active.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(active.Activate());
+  ASSERT_TRUE(active.IsActive());
+  ASSERT_TRUE(active.CanAcceptNewWork());
+
+  const auto attach = active.AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attach.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  ASSERT_NE(active.VideoGraph(), nullptr);
+  ASSERT_TRUE(active.VideoGraph()->IsAcceptingNewWork());
+
+  ASSERT_TRUE(active.OutputPolicy());
+  ASSERT_TRUE(active.OutputEnvironment());
+  ASSERT_EQ(active.OutputPolicy()->encoding,
+            KODI::VIDEO::OutputSurfaceEncoding::SDR);
+  ASSERT_EQ(active.OutputPolicy()->outputPrimaries,
+            KODI::VIDEO::OutputColorPrimaries::BT709);
+
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(
+      WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+
+  auto desired = TEST::GuiOnlyRecipe();
+
+  // Preserve the exact physical SDR policy and native realization. Only the
+  // immutable output-environment identity changes.
+  desired.outputPolicy = *active.OutputPolicy();
+  desired.outputEnvironment = TEST::OutputEnvironment(1, 2, 250.0F);
+  desired.videoRequest = VideoGraphAttachRequest();
+  desired.outputTransitionCorrelation.reset();
+
+  ASSERT_NE(active.OutputEnvironment()->Identity(),
+            desired.outputEnvironment.Identity());
+
+  auto snapshot = TEST::GuiOnlySnapshot(desired, 1);
+
+  EXPECT_TRUE(
+      WaylandVulkanOutputRealizationTestAccess::
+          CanPrepareSuccessorWhileActive(system, active, desired, snapshot));
+
+  // This qualification is intentionally narrow. With no environment change,
+  // there is no environment-only successor to stage.
+  auto unchanged = desired;
+  unchanged.outputEnvironment = *active.OutputEnvironment();
+  auto unchangedSnapshot = TEST::GuiOnlySnapshot(unchanged, 1);
+
+  EXPECT_FALSE(
+      WaylandVulkanOutputRealizationTestAccess::
+          CanPrepareSuccessorWhileActive(
+              system, active, unchanged, unchangedSnapshot));
+
+  // Likewise, an active video runtime must not be classified through the old
+  // non-video successor route.
+  auto noVideoRequest = desired;
+  noVideoRequest.videoRequest.reset();
+  auto noVideoSnapshot = TEST::GuiOnlySnapshot(noVideoRequest, 1);
+
+  EXPECT_FALSE(
+      WaylandVulkanOutputRealizationTestAccess::
+          CanPrepareSuccessorWhileActive(
+              system, active, noVideoRequest, noVideoSnapshot));
+
+  ASSERT_TRUE(active.BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(active, state));
+  ASSERT_TRUE(active.DetachVideoGraph());
+  ASSERT_TRUE(active.BeginRetire());
+  ASSERT_TRUE(active.FinishRetire());
+
+  activeOwner.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
      ActiveSdrCapacityIsNotBlockedByStagedRuntimeWithoutVideoGraph)
 {
   TEST::NativeGraphState state;
@@ -2175,6 +2266,44 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_TRUE(sdr->VideoGraph()->IsAcceptingNewWork());
   EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
   EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
+
+  // Both records describe SDR output, but the staged candidate deliberately
+  // has no video graph yet. Output-specific execution must therefore resolve
+  // to the executable active predecessor, matching the generic capacity view.
+  ASSERT_TRUE(sdr->OutputPolicy());
+  ASSERT_TRUE(candidate->OutputPolicy());
+  ASSERT_EQ(sdr->OutputPolicy()->encoding, KODI::VIDEO::OutputSurfaceEncoding::SDR);
+  ASSERT_EQ(candidate->OutputPolicy()->encoding, KODI::VIDEO::OutputSurfaceEncoding::SDR);
+
+  KODI::VIDEO::VideoOutputColorState sdrOutput;
+  sdrOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  sdrOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  sdrOutput.renderTarget.mode =
+      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  ASSERT_TRUE(KODI::VIDEO::IsVideoColorOutputStateValid(sdrOutput));
+
+  auto executable = executionAuthority->AcquireExecutable();
+  ASSERT_TRUE(executable);
+  EXPECT_EQ(executable.SelectedRoute(), VulkanRuntimeExecutionAuthority::Route::ACTIVE);
+  EXPECT_EQ(executable.Runtime(), sdr.get());
+
+  // Policy matching is deliberately broader than execution readiness. The
+  // candidate remains the matching lifetime/identity owner even though it has
+  // no executable video graph yet.
+  auto matchingLease = executionAuthority->AcquireForOutput(sdrOutput);
+  ASSERT_TRUE(matchingLease);
+  EXPECT_EQ(matchingLease.SelectedRoute(),
+            VulkanRuntimeExecutionAuthority::Route::STAGED_CANDIDATE);
+  EXPECT_EQ(matchingLease.Runtime(), candidate.get());
+  EXPECT_TRUE(executionAuthority->IsCurrent(matchingLease, sdrOutput));
+
+  // Actual frame execution must skip that non-executable candidate and remain
+  // on the still-usable active predecessor.
+  auto outputLease = executionAuthority->AcquireExecutableForOutput(sdrOutput);
+  ASSERT_TRUE(outputLease);
+  EXPECT_EQ(outputLease.SelectedRoute(), VulkanRuntimeExecutionAuthority::Route::ACTIVE);
+  EXPECT_EQ(outputLease.Runtime(), sdr.get());
+  EXPECT_TRUE(executionAuthority->IsCurrent(outputLease, sdrOutput));
 
   renderer.UnInit();
   executionAuthority->ClearAll();

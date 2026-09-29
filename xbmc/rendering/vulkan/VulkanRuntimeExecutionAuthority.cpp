@@ -147,6 +147,37 @@ VulkanRuntimeExecutionAuthority::Lease VulkanRuntimeExecutionAuthority::AcquireF
   return {};
 }
 
+VulkanRuntimeExecutionAuthority::Lease
+VulkanRuntimeExecutionAuthority::AcquireExecutableForOutput(
+    const KODI::VIDEO::VideoOutputColorState& output) const noexcept
+{
+  std::lock_guard lock(m_mutex);
+  if (m_candidate && MatchesOutput(*m_candidate, output) && IsExecutable(*m_candidate))
+    return Pin(m_candidate, Route::STAGED_CANDIDATE);
+  if (m_active && MatchesOutput(*m_active, output) && IsExecutable(*m_active))
+    return Pin(m_active, Route::ACTIVE);
+  return {};
+}
+
+VulkanRuntimeExecutionAuthority::Lease VulkanRuntimeExecutionAuthority::AcquireExecutable()
+    const noexcept
+{
+  std::lock_guard lock(m_mutex);
+  if (m_active && IsExecutable(*m_active))
+    return Pin(m_active, Route::ACTIVE);
+  if (m_candidate && IsExecutable(*m_candidate))
+    return Pin(m_candidate, Route::STAGED_CANDIDATE);
+  return {};
+}
+
+VulkanRuntimeExecutionAuthority::ExecutionObservation
+VulkanRuntimeExecutionAuthority::ObserveExecution() const noexcept
+{
+  std::lock_guard lock(m_mutex);
+  return {ObserveRecord(m_active, Route::ACTIVE),
+          ObserveRecord(m_candidate, Route::STAGED_CANDIDATE)};
+}
+
 VulkanRuntimeExecutionAuthority::Lease VulkanRuntimeExecutionAuthority::AcquireActive() const noexcept
 {
   std::lock_guard lock(m_mutex);
@@ -177,6 +208,68 @@ bool VulkanRuntimeExecutionAuthority::IsCurrent(
   if (lease.m_route == Route::STAGED_CANDIDATE)
     return m_candidate == lease.m_record || m_active == lease.m_record;
   return m_active == lease.m_record;
+}
+
+VulkanRuntimeExecutionAuthority::ExecutionBlockReason
+VulkanRuntimeExecutionAuthority::ExecutionBlockReasonFor(const Record& record) noexcept
+{
+  auto* const runtime = record.Runtime();
+  if (!runtime)
+    return ExecutionBlockReason::RUNTIME_UNAVAILABLE;
+
+  auto* const graph = runtime->VideoGraphForExecution();
+  if (!graph)
+    return ExecutionBlockReason::VIDEO_GRAPH_UNAVAILABLE;
+
+  const auto runtimeValidity = graph->RuntimeValidityToken();
+  if (!runtimeValidity || !runtimeValidity->load(std::memory_order_acquire))
+    return ExecutionBlockReason::RUNTIME_INVALID;
+
+  if (graph->AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
+    return ExecutionBlockReason::ATTACHMENT_INACTIVE;
+
+  if (!graph->IsAcceptingNewWork())
+    return ExecutionBlockReason::ADMISSION_CLOSED;
+
+  return ExecutionBlockReason::NONE;
+}
+
+VulkanRuntimeExecutionAuthority::RouteExecutionObservation
+VulkanRuntimeExecutionAuthority::ObserveRecord(const RecordHandle& record, Route route) noexcept
+{
+  RouteExecutionObservation observation;
+  observation.route = route;
+
+  if (!record)
+    return observation;
+
+  observation.published = true;
+  observation.owner = record->OwnerIdentity();
+  observation.runtimeGeneration = record->RuntimeGeneration();
+  observation.authorityGeneration = record->AuthorityGeneration();
+
+  auto* const runtime = record->Runtime();
+  auto* const graph = runtime ? runtime->VideoGraphForExecution() : nullptr;
+  observation.graphIdentity = reinterpret_cast<uintptr_t>(graph);
+
+  if (graph)
+  {
+    const auto runtimeValidity = graph->RuntimeValidityToken();
+    observation.runtimeValid =
+        runtimeValidity && runtimeValidity->load(std::memory_order_acquire);
+    observation.attachmentActive =
+        graph->AttachmentState() == VulkanVideoGraphAttachmentState::ACTIVE;
+    observation.accepting = graph->IsAcceptingNewWork();
+  }
+
+  observation.blockReason = ExecutionBlockReasonFor(*record);
+  observation.executable = observation.blockReason == ExecutionBlockReason::NONE;
+  return observation;
+}
+
+bool VulkanRuntimeExecutionAuthority::IsExecutable(const Record& record) noexcept
+{
+  return ExecutionBlockReasonFor(record) == ExecutionBlockReason::NONE;
 }
 
 bool VulkanRuntimeExecutionAuthority::MatchesOutput(

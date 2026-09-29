@@ -295,7 +295,7 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorO
   std::shared_ptr<std::atomic_bool> runtimeValid = m_runtimeValid;
   if (m_executionAuthority)
   {
-    executionLease = m_executionAuthority->AcquireForOutput(output);
+    executionLease = m_executionAuthority->AcquireExecutableForOutput(output);
     graph = executionLease && executionLease.Runtime()
                 ? executionLease.Runtime()->VideoGraphForExecution()
                 : nullptr;
@@ -412,29 +412,38 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
 
 RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const
 {
-  const auto graphCanAccept = [](VulkanRuntimeBundle* runtime) noexcept {
-    auto* graph = runtime ? runtime->VideoGraphForExecution() : nullptr;
-    if (!graph)
-      return false;
-    const auto runtimeValid = graph->RuntimeValidityToken();
-    return runtimeValid && runtimeValid->load(std::memory_order_acquire) &&
-           graph->IsAcceptingNewWork() &&
-           graph->AttachmentState() == VulkanVideoGraphAttachmentState::ACTIVE;
-  };
-
   if (m_executionAuthority)
   {
     // Capacity is a renderer-wide hint, not an output-specific execution grant. A closed or
     // not-yet-admissible staged candidate must not hide the still-usable presentation-active
     // predecessor (notably for ordinary SDR). Exact output routing and currentness remain the
     // responsibility of SubmitColorOutputSignal()/AdmitQualifiedExecution().
-    auto active = m_executionAuthority->AcquireActive();
-    if (active && graphCanAccept(active.Runtime()))
+    auto executable = m_executionAuthority->AcquireExecutable();
+    if (executable)
       return RendererSubmissionCapacity::UNKNOWN;
 
-    auto candidate = m_executionAuthority->AcquireCandidate();
-    if (candidate && graphCanAccept(candidate.Runtime()))
-      return RendererSubmissionCapacity::UNKNOWN;
+    const auto observation = m_executionAuthority->ObserveExecution();
+    const auto& active = observation.active;
+    const auto& candidate = observation.candidate;
+
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VULKAN-VIDEO CAPACITY result=BLOCKED "
+        "activePublished={} activeExecutable={} activeReason={} "
+        "activeOwner={} activeRuntimeGeneration={} activeAuthorityGeneration={} "
+        "activeGraph={} activeRuntimeValid={} activeAttachmentActive={} activeAccepting={} "
+        "candidatePublished={} candidateExecutable={} candidateReason={} "
+        "candidateOwner={} candidateRuntimeGeneration={} candidateAuthorityGeneration={} "
+        "candidateGraph={} candidateRuntimeValid={} candidateAttachmentActive={} "
+        "candidateAccepting={}",
+        active.published, active.executable, static_cast<int>(active.blockReason),
+        active.owner.value, active.runtimeGeneration, active.authorityGeneration,
+        active.graphIdentity, active.runtimeValid, active.attachmentActive, active.accepting,
+        candidate.published, candidate.executable, static_cast<int>(candidate.blockReason),
+        candidate.owner.value, candidate.runtimeGeneration, candidate.authorityGeneration,
+        candidate.graphIdentity, candidate.runtimeValid, candidate.attachmentActive,
+        candidate.accepting);
+
     return RendererSubmissionCapacity::BLOCKED;
   }
 

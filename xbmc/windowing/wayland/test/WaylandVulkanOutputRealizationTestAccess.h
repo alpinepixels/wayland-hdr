@@ -85,5 +85,15 @@ public:
   {
     return system.BuildOutputRealizationInput(runtime, snapshot);
   }
+
+  static bool CanPrepareSuccessorWhileActive(
+      CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept
+  {
+    return system.CanPrepareSuccessorWhileActive(active, desired, snapshot);
+  }
+
 };
 } // namespace KODI::WINDOWING::WAYLAND::TEST
