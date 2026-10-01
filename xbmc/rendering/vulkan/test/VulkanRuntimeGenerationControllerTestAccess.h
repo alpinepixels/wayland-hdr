@@ -1,0 +1,75 @@
+#pragma once
+
+#include "../VulkanRuntimeGenerationController.h"
+
+#include <memory>
+
+namespace KODI::RENDERING::VULKAN::TEST
+{
+class VulkanRuntimeGenerationControllerTestAccess final
+{
+public:
+  static std::shared_ptr<VulkanRuntimeExecutionAuthority> ExecutionAuthority(
+      VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_executionAuthority;
+  }
+
+  static VulkanRuntimeExecutionAuthority::RecordHandle StagedExecutionRecord(
+      VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_stagedSuccessor ? controller.m_stagedSuccessor->executionRecord
+                                        : VulkanRuntimeExecutionAuthority::RecordHandle{};
+  }
+
+  static std::weak_ptr<VulkanRuntimeBundle> StagedCandidate(
+      VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_stagedSuccessor ? controller.m_stagedSuccessor->candidate
+                                        : std::weak_ptr<VulkanRuntimeBundle>{};
+  }
+
+  static std::optional<VulkanRuntimeOutputRealizationResult> PresentationCommitResult(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_activationTransaction
+               ? controller.m_activationTransaction->presentationCommitResult
+               : std::nullopt;
+  }
+
+  static bool AttachCandidateImageDescription(
+      VulkanRuntimeBundle& runtime,
+      std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner> owner)
+  {
+    if (!owner || runtime.m_candidateImageDescription)
+      return false;
+    runtime.m_candidateImageDescription = std::move(owner);
+    return true;
+  }
+
+  //! Installs an already activated fixture bundle as the controller's committed current runtime.
+  static bool InstallCommittedRuntime(VulkanRuntimeGenerationController& controller,
+                                      std::unique_ptr<VulkanRuntimeBundle> runtime)
+  {
+    if (!runtime || !runtime->IsActive() || controller.m_currentRuntime)
+      return false;
+    auto sharedRuntime = std::shared_ptr<VulkanRuntimeBundle>{std::move(runtime)};
+    auto executionRecord = controller.m_executionAuthority->CreateRecord(sharedRuntime);
+    if (!executionRecord || !controller.m_state.PublishInitial(sharedRuntime->Generation()))
+      return false;
+    controller.m_currentRuntime = std::move(sharedRuntime);
+    controller.m_activeExecutionRecord = std::move(executionRecord);
+    controller.m_executionAuthority->PublishActive(controller.m_activeExecutionRecord);
+    return true;
+  }
+
+  static std::shared_ptr<VulkanRuntimeBundle> TakeCommittedRuntime(
+      VulkanRuntimeGenerationController& controller)
+  {
+    controller.m_executionAuthority->ClearActive(controller.m_activeExecutionRecord);
+    controller.m_activeExecutionRecord.reset();
+    controller.m_state.FinishShutdown();
+    return std::move(controller.m_currentRuntime);
+  }
+};
+} // namespace KODI::RENDERING::VULKAN::TEST

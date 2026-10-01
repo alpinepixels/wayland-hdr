@@ -53,6 +53,19 @@ bool UsesQualifiedPresentationDrawContract(const CBaseRenderer* renderer)
   return dynamic_cast<const CRendererLibplacebo*>(renderer) != nullptr;
 }
 
+bool IsSameCanonicalIdleSdrIntent(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& existing,
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& requested)
+{
+  using namespace KODI::VIDEO;
+  return existing.authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL &&
+         requested.authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL &&
+         !existing.preparation && !requested.preparation && !existing.guiPreparation &&
+         !requested.guiPreparation &&
+         HasSameQualifiedPhysicalAuthorization(existing.authorization, requested.authorization) &&
+         HasSameQualifiedOutputPolicyContract(existing.policy, requested.policy);
+}
+
 KODI::VIDEO::PresentationTargetAuthority& LegacyTestPresentationTargetAuthority()
 {
   static thread_local KODI::VIDEO::PresentationTargetAuthority authority;
@@ -1608,6 +1621,129 @@ KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::RegisterVulkanRuntimeOutpu
   return m_outputShadowObserver.RegisterRuntimeOutputOwnersCandidate(correlation, ownerIdentity);
 }
 
+bool CRenderManager::StageVulkanExistingOutputBaseline(
+    KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner,
+    uint64_t runtimeGeneration,
+    KODI::WINDOWING::PresentationSurfaceIdentity surface,
+    KODI::WINDOWING::PresentationDrawableGeneration drawable,
+    uint64_t presentationGeneration,
+    uint64_t swapchainGeneration,
+    uint64_t executionContextGeneration,
+    const KODI::VIDEO::OutputSurfacePreparationProducerFacts& surfaceFacts)
+{
+  const auto presentation = m_presentationTargetAuthority.Snapshot();
+  const auto qualification = OutputPreparationCollectorQualificationGeneration();
+  std::lock_guard lock(m_outputShadowMutex);
+  CLog::Log(LOGINFO,
+            "BASELINE-ADOPT stage=ENTER coordinatorActivePresent={} runtimePresent={} "
+            "runtimeOwner={} runtimeGeneration={} presentationActivePresent={} "
+            "surfacePresent={} surfaceGeneration={} drawableGeneration={} "
+            "presentationGeneration={} runtimeOutputTargetPresent={} guiPresent=unknown "
+            "metadataRequirement=NATIVE_SDR qualification={}",
+            m_outputShadowObserver.Coordinator().GetActive().has_value(), runtimeOwner.IsValid(),
+            runtimeOwner.value, runtimeGeneration, presentation.active.has_value(),
+            surface.IsValid(), swapchainGeneration, drawable.value, presentationGeneration,
+            runtimeGeneration != 0 && swapchainGeneration != 0 && executionContextGeneration != 0,
+            qualification);
+
+  const char* rejectReason = nullptr;
+  if (!runtimeOwner.IsValid())
+    rejectReason = "INVALID_RUNTIME_OWNER";
+  else if (runtimeGeneration == 0)
+    rejectReason = "INVALID_RUNTIME_GENERATION";
+  else if (!surface.IsValid())
+    rejectReason = "INVALID_SURFACE";
+  else if (!drawable.IsValid())
+    rejectReason = "INVALID_DRAWABLE";
+  else if (presentationGeneration == 0)
+    rejectReason = "INVALID_PRESENTATION_GENERATION";
+  else if (swapchainGeneration == 0)
+    rejectReason = "INVALID_SWAPCHAIN_GENERATION";
+  else if (executionContextGeneration == 0)
+    rejectReason = "INVALID_EXECUTION_CONTEXT_GENERATION";
+  else if (!surfaceFacts.IsValid() ||
+           surfaceFacts.availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE)
+    rejectReason = "SURFACE_PREPARATION_UNAVAILABLE";
+  else if (!presentation.active)
+    rejectReason = "NO_ACTIVE_PRESENTATION_TARGET";
+  else if (!presentation.active->AdmitsNewUse())
+    rejectReason = "PRESENTATION_TARGET_NOT_ADMITTING_USE";
+  else if (presentation.active->generation.value != presentationGeneration)
+    rejectReason = "PRESENTATION_GENERATION_MISMATCH";
+  else if (presentation.active->identity.surface != surface)
+    rejectReason = "PRESENTATION_SURFACE_MISMATCH";
+  else if (presentation.active->identity.drawable != drawable)
+    rejectReason = "PRESENTATION_DRAWABLE_MISMATCH";
+
+  if (rejectReason)
+  {
+    CLog::Log(LOGWARNING, "BASELINE-ADOPT stage=REJECT reason={}", rejectReason);
+    return false;
+  }
+
+  KODI::VIDEO::OutputExistingPhysicalBaselineFacts facts{
+      {presentation.active->generation, presentation.active->identity}, runtimeOwner,
+      runtimeGeneration, swapchainGeneration, executionContextGeneration, surfaceFacts};
+  const auto& coordinator = m_outputShadowObserver.Coordinator();
+  const auto& active = coordinator.GetActive();
+  const auto& pending = coordinator.GetPending();
+  if (pending)
+  {
+    CLog::Log(LOGWARNING, "BASELINE-ADOPT stage=REJECT reason=COORDINATOR_PENDING");
+    return false;
+  }
+  if (active)
+  {
+    const auto targetUse =
+        KODI::VIDEO::PresentationTargetUseCorrelation{presentation.active->generation,
+                                                      presentation.active->identity};
+    const auto bindings = m_outputShadowObserver.OwnerBindingsFor(active->ownerIdentity);
+    const auto hasExactActiveBinding = [&](KODI::VIDEO::OutputResourceKind kind,
+                                           const std::optional<KODI::VIDEO::OutputResourceToken>& token)
+    {
+      return token && std::count_if(bindings.begin(), bindings.end(),
+                                    [&](const auto& binding)
+      {
+        return binding.kind == kind && binding.lifecycle ==
+                   KODI::VIDEO::OutputOwnerBindingLifecycle::ACTIVE &&
+               binding.ownerInstanceIdentity == runtimeOwner &&
+               binding.requirement.HasToken() && binding.requirement.token == token;
+      }) == 1;
+    };
+    const bool exactActiveBaseline =
+        active->authorization.targetUse == targetUse && active->resources.surface &&
+        active->resources.runtimeOutputTarget &&
+        active->resources.runtimeOutputTarget->state ==
+            KODI::VIDEO::OutputResourceRequirementState::READY &&
+        active->contracts.surface.encoding == surfaceFacts.encoding &&
+        active->contracts.surface.channelDepth == surfaceFacts.channelDepth &&
+        active->contracts.surface.range == *surfaceFacts.range &&
+        hasExactActiveBinding(KODI::VIDEO::OutputResourceKind::SURFACE,
+                              active->resources.surface) &&
+        hasExactActiveBinding(KODI::VIDEO::OutputResourceKind::RUNTIME_OUTPUT_TARGET,
+                              active->resources.runtimeOutputTarget->token);
+    if (exactActiveBaseline)
+    {
+      CLog::Log(LOGINFO,
+                "BASELINE-ADOPT stage=ALREADY_ACTIVE activeOwner={} runtimeOwner={} "
+                "runtimeGeneration={} swapchainGeneration={}",
+                active->ownerIdentity.value, runtimeOwner.value, runtimeGeneration,
+                swapchainGeneration);
+      return true;
+    }
+    CLog::Log(LOGWARNING, "BASELINE-ADOPT stage=REJECT reason=ACTIVE_OWNER_MISMATCH");
+    return false;
+  }
+  const bool staged = m_outputShadowObserver.StageExistingPhysicalBaseline(std::move(facts));
+  if (!staged)
+    CLog::Log(LOGWARNING,
+              "BASELINE-ADOPT stage=REJECT reason=OBSERVER_REJECTED_BASELINE_FACTS");
+  else
+    CLog::Log(LOGINFO, "BASELINE-ADOPT stage=STAGED runtimeOwner={} runtimeGeneration={}",
+              runtimeOwner.value, runtimeGeneration);
+  return staged;
+}
+
 KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::CancelVulkanRuntimeOutputOwnersCandidate(
     KODI::VIDEO::OutputTransitionCorrelation correlation,
     KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity)
@@ -1621,6 +1757,13 @@ std::vector<KODI::VIDEO::OutputOwnerResourceBinding> CRenderManager::GetVulkanOu
 {
   std::lock_guard lock(m_outputShadowMutex);
   return m_outputShadowObserver.OwnerBindingsFor(correlation);
+}
+
+std::vector<KODI::VIDEO::OutputOwnerResourceBinding> CRenderManager::GetVulkanOutputOwnerBindings(
+    KODI::VIDEO::OutputActiveOwnerIdentity ownerIdentity) const
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  return m_outputShadowObserver.OwnerBindingsFor(ownerIdentity);
 }
 
 KODI::VIDEO::OutputOwnerRetirementResult
@@ -1649,18 +1792,109 @@ CRenderManager::CompleteVulkanOutputOwnerResourceRetirement(
       correlation.transitionGeneration, kind, token, completion);
 }
 
-bool CRenderManager::BeginVulkanOutputActivationDeferral(
+KODI::VIDEO::OutputOwnerRetirementResult
+CRenderManager::CompleteVulkanOutputOwnerResourceRetirement(
+    KODI::VIDEO::OutputActiveOwnerIdentity ownerIdentity,
+    KODI::VIDEO::OutputResourceKind kind,
+    KODI::VIDEO::OutputResourceToken token,
+    KODI::VIDEO::OutputResourceCompletion completion)
+{
+  using namespace KODI::VIDEO;
+  if (!ownerIdentity.IsValid() || !token.IsValid())
+    return {OutputOwnerRetirementStatus::STALE,
+            {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION}};
+  std::lock_guard lock(m_outputShadowMutex);
+  const auto bindings = m_outputShadowObserver.OwnerBindingsFor(ownerIdentity);
+  const auto exact = std::count_if(bindings.begin(), bindings.end(), [kind, token](const auto& binding)
+  {
+    return binding.kind == kind && binding.requirement.HasToken() &&
+           binding.requirement.token == token &&
+           binding.lifecycle == OutputOwnerBindingLifecycle::RETIRING;
+  });
+  if (exact != 1)
+    return {OutputOwnerRetirementStatus::STALE,
+            {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION}};
+  return m_outputShadowObserver.CompleteOwnerResourceRetirement(
+      ownerIdentity, kind, token, completion);
+}
+
+CRenderManager::VulkanOutputActivationDeferralResult
+CRenderManager::BeginVulkanOutputActivationDeferral(
     KODI::VIDEO::OutputTransitionCorrelation correlation)
 {
   std::lock_guard lock(m_outputShadowMutex);
-  const auto& pending = m_outputShadowObserver.Coordinator().GetPending();
-  if (!correlation.IsValid() || !pending ||
-      m_outputShadowObserver.Coordinator().Correlate(pending->transitionGeneration) != correlation ||
-      (pending->state != KODI::VIDEO::PendingOutputState::READY &&
-       pending->state != KODI::VIDEO::PendingOutputState::PREVIOUS_SURFACE_DESTROYED))
-    return false;
-  return m_outputAuthorizationMailbox.BeginActivationDeferral(correlation);
-}
+
+  const auto& coordinator = m_outputShadowObserver.Coordinator();
+  const auto& pending = coordinator.GetPending();
+  const auto pendingCorrelation =
+      pending ? coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
+
+  const bool pendingStateEligible = pending &&
+      (pending->state == KODI::VIDEO::PendingOutputState::READY ||
+       pending->state ==
+           KODI::VIDEO::PendingOutputState::PREVIOUS_SURFACE_DESTROYED);
+
+  const bool correlationMatches =
+      pendingCorrelation && *pendingCorrelation == correlation;
+
+  if (!correlation.IsValid() || !pending || !correlationMatches)
+  {
+    CLog::Log(
+        LOGERROR,
+        "R1-OUTPUT-DEFERRAL result=FAILED stage=STALE_PENDING_AUTHORITY "
+        "correlationValid={} pendingPresent={} pendingState={} "
+        "correlationMatches={}",
+        correlation.IsValid(),
+        pending.has_value(),
+        pending ? static_cast<int>(pending->state) : -1,
+        correlationMatches);
+    return VulkanOutputActivationDeferralResult::STALE_CORRELATION;
+  }
+  if (!pendingStateEligible)
+  {
+    CLog::Log(
+        LOGINFO,
+        "R1-OUTPUT-DEFERRAL result=WAITING stage=PENDING_NOT_READY "
+        "pendingState={} correlationMatches=true",
+        static_cast<int>(pending->state));
+    return VulkanOutputActivationDeferralResult::WAITING_FOR_PENDING_READY;
+  }
+
+  const bool begun =
+      m_outputAuthorizationMailbox.BeginActivationDeferral(correlation);
+
+  if (!begun)
+  {
+    const auto existing =
+        m_outputAuthorizationMailbox.ActivationDeferral();
+
+    if (existing == correlation)
+      return VulkanOutputActivationDeferralResult::BEGUN;
+
+    CLog::Log(
+        LOGINFO,
+        "R1-OUTPUT-DEFERRAL result=WAITING stage=MAILBOX "
+        "mailboxEmpty={} pendingCount={} activationDeferred={} "
+        "existingLifetime={} existingTransition={}",
+        m_outputAuthorizationMailbox.Empty(),
+        m_outputAuthorizationMailbox.PendingCount(),
+        m_outputAuthorizationMailbox.ActivationDeferred(),
+        existing ? existing->coordinatorLifetimeIdentity.value : 0,
+        existing ? existing->transitionGeneration : 0);
+  }
+  else
+  {
+    CLog::Log(
+        LOGINFO,
+        "R1-OUTPUT-DEFERRAL result=READY "
+        "mailboxEmpty={} pendingCount={}",
+        m_outputAuthorizationMailbox.Empty(),
+        m_outputAuthorizationMailbox.PendingCount());
+  }
+
+    return begun ? VulkanOutputActivationDeferralResult::BEGUN
+                 : VulkanOutputActivationDeferralResult::WAITING_FOR_PENDING_READY;
+  }
 
 KODI::VIDEO::OutputCoordinatorResult CRenderManager::BeginVulkanDestructiveActivation(
     KODI::VIDEO::OutputTransitionCorrelation correlation)
@@ -1687,8 +1921,31 @@ bool CRenderManager::RequiresVulkanDestructiveActivation(
     KODI::VIDEO::OutputTransitionCorrelation correlation) const
 {
   std::lock_guard lock(m_outputShadowMutex);
-  return m_outputAuthorizationMailbox.ActivationDeferral() == correlation &&
-         m_outputShadowObserver.RequiresCoordinatorDestructiveSurfaceActivation(correlation);
+
+  const bool deferralMatches =
+      m_outputAuthorizationMailbox.ActivationDeferral() == correlation;
+
+  const auto& coordinator = m_outputShadowObserver.Coordinator();
+  const auto& active = coordinator.GetActive();
+  const auto& pending = coordinator.GetPending();
+
+  const bool destructive =
+      deferralMatches &&
+      m_outputShadowObserver.RequiresCoordinatorDestructiveSurfaceActivation(correlation);
+
+  CLog::Log(
+      LOGINFO,
+      "R1-DESTRUCTIVE-CLASSIFY result={} deferralMatch={} "
+      "activePresent={} pendingPresent={} pendingState={} "
+      "pendingTransition={}",
+      destructive,
+      deferralMatches,
+      active.has_value(),
+      pending.has_value(),
+      pending ? static_cast<int>(pending->state) : -1,
+      pending ? pending->transitionGeneration : 0);
+
+  return destructive;
 }
 
 std::optional<uint64_t> CRenderManager::VulkanDestructiveActivationAttempt(
@@ -1739,6 +1996,42 @@ bool CRenderManager::EndVulkanOutputActivationDeferral(
   if (ended)
     DrainOutputShadowMailbox();
   return ended;
+}
+
+void CRenderManager::RequalifyCurrentOutputTargetAfterVulkanActivation()
+{
+  PresentationFrame current;
+  {
+    std::unique_lock lock(m_presentlock);
+    current = GetCurrentPresentation();
+
+    if (!current.identity.IsPresentationAdmissible() ||
+        !current.handle.QueueIndexValid(m_QueueSize) ||
+        !current.handle.HasGeneration() ||
+        m_current != current.handle)
+    {
+      return;
+    }
+  }
+
+  {
+    std::unique_lock lock(m_presentlock);
+    CLog::Log(
+        LOGINFO,
+        "R1-BOOTSTRAP-STATE frame={} accepting={} lifecycle={} "
+        "rendererPresent={} qualification={}",
+        current.handle.ToString(),
+        m_acceptingPresentations,
+        static_cast<int>(m_schedulerLifecycle),
+        m_pRenderer != nullptr,
+        m_outputPreparationAuthority.QualificationGeneration());
+  }
+
+  CLog::Log(LOGINFO,
+            "R1-ACTIVATION-TARGET-BOOTSTRAP frame={}",
+            current.handle.ToString());
+
+  PrepareQualifiedOutputTargetBeforePresentationAdmission(current);
 }
 
 KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::PrepareVulkanOutputActivation(
@@ -1890,6 +2183,7 @@ void CRenderManager::PrepareQualifiedOutputTargetBeforePresentationAdmission(
 
   m_pRenderer->PrepareQualifiedOutputRenderTarget(
       renderedFrame.handle, preparationFieldFlags);
+
   CollectOutputPreparationProducerSnapshotsAfterRender(renderedFrame);
 }
 
@@ -1916,15 +2210,45 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
     const auto current = BuildCurrentOutputAuthorizationCommandLocked(
         renderedFrame, m_dvdClock.GetTimingSnapshot().timelineGeneration);
     if (!current)
+    {
+      CLog::Log(
+          LOGERROR,
+          "R1-COLLECT-BLOCK reason=NO_CURRENT frame={} accepting={} lifecycle={}",
+          renderedFrame.handle.ToString(),
+          m_acceptingPresentations,
+          static_cast<int>(m_schedulerLifecycle));
       return;
+    }
 
     const uint64_t collectorQualificationGeneration =
         m_outputPreparationAuthority.QualificationGeneration();
-    if (ValidateOutputPreparationCollectorPublicationLocked(
-            collectorQualificationGeneration))
+
+    if (const auto rejection =
+            ValidateOutputPreparationCollectorPublicationLocked(
+                collectorQualificationGeneration))
     {
+      CLog::Log(
+          LOGERROR,
+          "R1-COLLECT-BLOCK reason=VALIDATION status={} frame={} "
+          "accepting={} lifecycle={} qualification={}",
+          static_cast<int>(rejection->status),
+          renderedFrame.handle.ToString(),
+          m_acceptingPresentations,
+          static_cast<int>(m_schedulerLifecycle),
+          collectorQualificationGeneration);
       return;
     }
+
+    CLog::Log(
+        LOGINFO,
+        "R1-T-COLLECT frame={} targetValid={} producerGeneration={} "
+        "targetExecution={} rendererGeneration={} qualification={}",
+        renderedFrame.handle.ToString(),
+        targetSnapshot.IsValid(),
+        targetSnapshot.publicationGeneration,
+        targetSnapshot.facts.executionContextGeneration,
+        current->authorization.rendererGeneration,
+        collectorQualificationGeneration);
 
     const auto accepted =
         [](const OutputPreparationPublicationResult& result)
@@ -2073,64 +2397,80 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
           m_outputPreparationTargetCollection.identity.timelineGeneration ==
               renderedFrame.identity.timelineGeneration &&
           m_outputPreparationTargetCollection.handle == renderedFrame.handle &&
-          m_outputPreparationTargetCollection.rendererGeneration == rendererGeneration;
+          m_outputPreparationTargetCollection.rendererGeneration == rendererGeneration &&
+          m_outputPreparationAuthority.HasExactRenderTargetQualification(
+              current->authorization,
+              targetSnapshot.facts.executionContextGeneration);
 
       if (!sameTargetCollection)
       {
-        if (m_outputPreparationTargetLogicalPublicationGeneration ==
-            std::numeric_limits<uint64_t>::max())
+        const auto& facts = targetSnapshot.facts;
+
+        // Render-target publication ordering is application-lifetime state.
+        // Candidate preparation and presentation-qualified collection share
+        // this authority, so neither RenderManager nor the producer may
+        // independently manufacture the next ordering value.
+        //
+        // The producer publication generation remains physical-lifetime
+        // evidence only. The authority allocates the logical collector
+        // publication generation atomically.
+        const VideoRenderTargetPreparationPublication publication{
+            0,
+            facts.availability,
+            renderedFrame.identity,
+            renderedFrame.handle,
+            rendererGeneration,
+            facts.executionContextGeneration,
+            facts.encoding,
+            facts.range,
+            facts.allocationWidth,
+            facts.allocationHeight,
+            facts.format,
+            facts.nativeHlg,
+            false};
+
+        const auto result =
+            m_outputPreparationAuthority.PublishNextRenderTarget(publication);
+
+        CLog::Log(
+            LOGINFO,
+            "R1-T-PUBLISH frame={} status={} assignedGeneration={} "
+            "producerGeneration={} systemNeutral=false",
+            renderedFrame.handle.ToString(),
+            static_cast<int>(result.status),
+            result.publicationGeneration,
+            targetSnapshot.publicationGeneration);
+
+        if (accepted(result))
         {
-          CLog::LogF(LOGERROR,
-                     "OUTPUT-PREPARATION target logical publication generation exhausted "
-                     "identity={}:{}:{} handle={}",
-                     renderedFrame.identity.epoch, renderedFrame.identity.sequence,
-                     renderedFrame.identity.timelineGeneration,
-                     renderedFrame.handle.ToString());
-        }
-        else
-        {
-          const uint64_t logicalPublicationGeneration =
-              m_outputPreparationTargetLogicalPublicationGeneration + 1;
-          const auto& facts = targetSnapshot.facts;
-          const VideoRenderTargetPreparationPublication publication{
-              logicalPublicationGeneration,
-              facts.availability,
+          // Retain the existing observable state, but it is now a mirror of
+          // the application-lifetime authority rather than an allocator.
+          m_outputPreparationTargetLogicalPublicationGeneration =
+              result.publicationGeneration;
+
+          m_outputPreparationTargetCollection = {
+              collectorQualificationGeneration,
+              targetSnapshot.publicationGeneration,
               renderedFrame.identity,
               renderedFrame.handle,
-              rendererGeneration,
-              facts.executionContextGeneration,
-              facts.encoding,
-              facts.range,
-              facts.allocationWidth,
-              facts.allocationHeight,
-              facts.format,
-              facts.nativeHlg};
+              rendererGeneration};
 
-          const auto result =
-              m_outputPreparationAuthority.PublishRenderTarget(publication);
-          if (accepted(result))
-          {
-            m_outputPreparationTargetLogicalPublicationGeneration =
-                logicalPublicationGeneration;
-            m_outputPreparationTargetCollection = {
-                collectorQualificationGeneration,
-                targetSnapshot.publicationGeneration,
-                renderedFrame.identity,
-                renderedFrame.handle,
-                rendererGeneration};
-            anyAccepted = true;
-            requiresOutputTupleRequalification =
-                requiresOutputTupleRequalification ||
-                result.status == OutputPreparationPublicationStatus::PUBLISHED;
-          }
-          else if (result.status == OutputPreparationPublicationStatus::STALE)
-          {
-            // Keep ordering monotonic even if this candidate collided with a
-            // pre-existing higher/equal collector publication. No producer or
-            // physical generation is advanced by this recovery.
-            m_outputPreparationTargetLogicalPublicationGeneration =
-                logicalPublicationGeneration;
-          }
+          anyAccepted = true;
+          requiresOutputTupleRequalification =
+              requiresOutputTupleRequalification ||
+              result.status == OutputPreparationPublicationStatus::PUBLISHED;
+        }
+        else if (result.status ==
+                 OutputPreparationPublicationStatus::GENERATION_EXHAUSTED)
+        {
+          CLog::LogF(
+              LOGERROR,
+              "OUTPUT-PREPARATION application-lifetime target publication "
+              "generation exhausted identity={}:{}:{} handle={}",
+              renderedFrame.identity.epoch,
+              renderedFrame.identity.sequence,
+              renderedFrame.identity.timelineGeneration,
+              renderedFrame.handle.ToString());
         }
       }
     }
@@ -2469,6 +2809,16 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
               ? PresentationTargetReadiness::NOT_READY
               : PresentationTargetReadiness::UNKNOWN;
 
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (winSystem && winSystem->UsesPlatformPresentationActivation())
+  {
+    // Vulkan/Wayland role promotion is committed only by the runtime's reserved physical
+    // activation transaction. RenderManager contributes realization/use evidence but cannot
+    // independently make a target ACTIVE from a post-render observation.
+    ApplyPresentationTargetRetirementProgress();
+    return;
+  }
+
   std::optional<PresentationTargetInstance> cancelledBinding;
   std::optional<PresentationTargetInstance> retiredPredecessor;
   {
@@ -2496,8 +2846,12 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
           PresentationTargetReadiness::READY,
           outputAfter.readiness,
           realizationReadiness};
-      const auto activationResult =
-          m_presentationTargetAuthority.ActivateSuccessor(evidence, expectedActive);
+      const auto activationTicket =
+          m_presentationTargetAuthority.PrepareActivation(evidence, expectedActive);
+      const auto activationResult = activationTicket
+                                        ? m_presentationTargetAuthority.CommitActivation(
+                                              *activationTicket)
+                                        : PresentationTargetCoordinatorResult::ACTIVATION_NOT_READY;
       const auto afterActivation = m_presentationTargetAuthority.Snapshot();
 
       if (activationResult == PresentationTargetCoordinatorResult::ACCEPTED)
@@ -4463,29 +4817,38 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
     m_publishedRendererCapabilities.reset();
   }
 
-  std::vector<KODI::VIDEO::PresentationTargetInstance> shutdownTargetRetirements;
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || !winSystem->UsesPlatformPresentationActivation())
   {
-    std::unique_lock presentationLock(m_presentlock);
-    const auto snapshot = m_presentationTargetAuthority.Snapshot();
-    if (snapshot.preparing)
+    // Legacy renderer backends keep their established target teardown behavior. For
+    // platform-activated presentation (Wayland Vulkan), this RenderManager owns only video
+    // participation: the application-lifetime window-system authority owns ACTIVE/PREPARING/
+    // RETIRING physical targets. Stop must not retire a still-valid GUI target; terminal
+    // window-system destruction retires it after the native surface is actually destroyed.
+    std::vector<KODI::VIDEO::PresentationTargetInstance> shutdownTargetRetirements;
     {
-      shutdownTargetRetirements.push_back(*snapshot.preparing);
-      static_cast<void>(m_presentationTargetAuthority.MarkTerminal(
-          snapshot.preparing->generation));
+      std::unique_lock presentationLock(m_presentlock);
+      const auto snapshot = m_presentationTargetAuthority.Snapshot();
+      if (snapshot.preparing)
+      {
+        shutdownTargetRetirements.push_back(*snapshot.preparing);
+        static_cast<void>(m_presentationTargetAuthority.MarkTerminal(
+            snapshot.preparing->generation));
+      }
+      if (snapshot.active &&
+          m_presentationTargetAuthority.BeginRetirement(snapshot.active->generation) ==
+              KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED)
+      {
+        shutdownTargetRetirements.push_back(*snapshot.active);
+      }
+      else if (snapshot.retiring)
+      {
+        shutdownTargetRetirements.push_back(*snapshot.retiring);
+      }
     }
-    if (snapshot.active &&
-        m_presentationTargetAuthority.BeginRetirement(snapshot.active->generation) ==
-            KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED)
-    {
-      shutdownTargetRetirements.push_back(*snapshot.active);
-    }
-    else if (snapshot.retiring)
-    {
-      shutdownTargetRetirements.push_back(*snapshot.retiring);
-    }
+    for (const auto& target : shutdownTargetRetirements)
+      RequestPresentationTargetRetirement(target);
   }
-  for (const auto& target : shutdownTargetRetirements)
-    RequestPresentationTargetRetirement(target);
 
   const bool reconciled = ReconcileRendererShutdown(
       MAX_SHUTDOWN_ATTEMPTS,
@@ -5710,8 +6073,10 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
 void CRenderManager::RevokeOutputShadowAuthorizationLocked(
     AuthorityRevocationSnapshot& snapshot,
     const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
-    std::optional<uint64_t> expectedQualificationGeneration)
+    std::optional<uint64_t> expectedQualificationGeneration,
+    bool preserveCommittedOutput)
 {
+  using KODI::VIDEO::CurrentOutputInvalidationMode;
   using KODI::VIDEO::CurrentOutputMailboxEventType;
   using KODI::VIDEO::CurrentOutputMailboxResult;
   using KODI::VIDEO::VideoAuthorityRevocationScope;
@@ -5818,7 +6183,10 @@ void CRenderManager::RevokeOutputShadowAuthorizationLocked(
     return;
   }
 
-  const auto invalidation = m_outputAuthorizationMailbox.Invalidate();
+  const auto invalidation = m_outputAuthorizationMailbox.Invalidate(
+      preserveCommittedOutput
+          ? CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT
+          : CurrentOutputInvalidationMode::DISCARD_COORDINATOR);
   if (invalidation == CurrentOutputMailboxResult::INVALIDATED ||
       invalidation == CurrentOutputMailboxResult::DEFERRED)
   {
@@ -6122,7 +6490,8 @@ CRenderManager::BeginAuthorityRevocationLocked(
           VideoAuthorityRevocationTarget::OUTPUT_SHADOW_AUTHORIZATION))
   {
     RevokeOutputShadowAuthorizationLocked(
-        snapshot, request, std::nullopt);
+        snapshot, request, std::nullopt,
+        preserveOutputPreparationCollector);
   }
 
   if (mapped(
@@ -6949,7 +7318,7 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
       auto* winSystem = CServiceBroker::GetWinSystem();
       if (!winSystem)
         return;
-      const auto status = winSystem->SubmitCurrentOutputAuthorizationCommandWithStatus(
+      const auto status = winSystem->DeliverCurrentOutputAuthorizationCommandWithStatus(
           *event->command);
       using DeliveryStatus =
           KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
@@ -9450,6 +9819,28 @@ bool CRenderManager::RequestCanonicalIdleSdrSuccessor()
       return false;
 
     std::unique_lock shadowLock(m_outputShadowMutex);
+    // CloseFile may be entered again by CVideoPlayer destruction after the
+    // application stop path. Preserve the exact in-flight physical command;
+    // publishing an equivalent command would advance the mailbox generation
+    // and make its eventual completion stale.
+    const auto pending = m_outputAuthorizationMailbox.Peek();
+    if (pending && pending->type == CurrentOutputMailboxEventType::COMMAND && pending->command &&
+        IsSameCanonicalIdleSdrIntent(*pending->command, *command))
+      return true;
+
+    // Once this exact intent has crossed to the application/platform completion owner, this
+    // player-local mailbox is terminal. Repeated CloseFile must not issue a fresh transaction.
+    if (m_transferredCanonicalIdleSdrSuccessor &&
+        IsSameCanonicalIdleSdrIntent(*m_transferredCanonicalIdleSdrSuccessor, *command))
+      return true;
+
+    // Once the exact system-neutral intent has logically committed, repeated
+    // teardown is also a no-op. A changed environment/authority does not match
+    // and therefore still produces a causally newer successor.
+    const auto& current = m_outputShadowObserver.CurrentCommand();
+    if (current && IsSameCanonicalIdleSdrIntent(*current, *command))
+      return true;
+
     if (m_outputAuthorizationMailbox.Publish(*command) !=
         CurrentOutputMailboxResult::PUBLISHED)
     {
@@ -9462,7 +9853,13 @@ bool CRenderManager::RequestCanonicalIdleSdrSuccessor()
     return false;
 
   auto* winSystem = CServiceBroker::GetWinSystem();
-  if (!winSystem || !winSystem->SubmitCurrentOutputAuthorizationCommand(*command))
+  using DeliveryStatus = CurrentOutputAuthorizationCommandDeliveryStatus;
+  const auto delivery = winSystem
+                            ? winSystem->DeliverCurrentOutputAuthorizationCommandWithStatus(
+                                  *command)
+                            : DeliveryStatus::UNAVAILABLE;
+  if (delivery != DeliveryStatus::ACCEPTED && delivery != DeliveryStatus::DUPLICATE &&
+      delivery != DeliveryStatus::PENDING)
   {
     // The platform never accepted this exact successor. Remove the pending
     // logical transport before an observer can claim canonical SDR.
@@ -9474,55 +9871,28 @@ bool CRenderManager::RequestCanonicalIdleSdrSuccessor()
     return false;
   }
 
-  // A system-neutral successor has no video target to collect. Keep its exact
-  // command pending until the platform reports physical completion; accepting
-  // the command alone must never fabricate canonical SDR authority.
+  // The platform has accepted the exact system-neutral transaction. Transfer this mailbox
+  // entry without updating the player-local shadow: physical/current output truth remains with
+  // the platform coordinator and its application-scoped terminal ledger.
+  {
+    std::unique_lock shadowLock(m_outputShadowMutex);
+    const auto transfer = m_outputAuthorizationMailbox.TransferSystemNeutralToPlatform(*command);
+    if (transfer != CurrentOutputMailboxResult::TRANSFERRED_TO_PLATFORM)
+    {
+      CLog::LogF(LOGERROR,
+                 "OUTPUT-IDLE-SDR-SUCCESSOR state=FAILED reason=mailbox-transfer status={}",
+                 static_cast<int>(transfer));
+      return false;
+    }
+    m_transferredCanonicalIdleSdrSuccessor = *command;
+  }
   CLog::LogF(LOGINFO,
-             "OUTPUT-IDLE-SDR-SUCCESSOR state=REQUESTED mailbox={} qualification={} "
+             "OUTPUT-IDLE-SDR-SUCCESSOR state=TRANSFERRED_TO_PLATFORM mailbox={} qualification={} "
              "renderer={} display={} settings={}",
              command->mailboxGeneration, command->qualificationGeneration,
              command->authorization.rendererGeneration, command->authorization.displayGeneration,
              command->authorization.settingsGeneration);
   return true;
-}
-
-void CRenderManager::CompleteCanonicalIdleSdrSuccessor(
-    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command, bool physicalSuccess)
-{
-  using namespace KODI::VIDEO;
-
-  if (!command.IsTransportValid() ||
-      command.authorization.owner != OutputAuthorizationOwner::SYSTEM_NEUTRAL)
-  {
-    return;
-  }
-
-  bool exactPending{false};
-  {
-    std::unique_lock shadowLock(m_outputShadowMutex);
-    const auto pending = m_outputAuthorizationMailbox.LatestCommand();
-    exactPending = pending && pending->authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL &&
-                   pending->mailboxGeneration == command.mailboxGeneration &&
-                   pending->qualificationGeneration == command.qualificationGeneration &&
-                   pending->authorization.rendererGeneration == command.authorization.rendererGeneration &&
-                   pending->authorization.displayGeneration == command.authorization.displayGeneration &&
-                   pending->authorization.settingsGeneration == command.authorization.settingsGeneration;
-    if (!exactPending)
-      return;
-    if (!physicalSuccess)
-      static_cast<void>(m_outputAuthorizationMailbox.Invalidate());
-  }
-
-  // On success this consumes and commits the exact pending canonical command.
-  // On failure it consumes the matching invalidation, leaving no false SDR
-  // shadow while the platform/coordinator retains its exact cleanup state.
-  DrainOutputShadowMailbox();
-  CLog::LogF(LOGINFO,
-             "OUTPUT-IDLE-SDR-SUCCESSOR state={} mailbox={} qualification={} "
-             "renderer={} display={} settings={}",
-             physicalSuccess ? "LOGICAL_COMMIT" : "FAILED", command.mailboxGeneration,
-             command.qualificationGeneration, command.authorization.rendererGeneration,
-             command.authorization.displayGeneration, command.authorization.settingsGeneration);
 }
 
 bool CRenderManager::SupportsPresentationHistory(const CRenderInfo& info)
@@ -11027,12 +11397,21 @@ CRenderManager::GetPresentationTargetRealizationObservation() const
 std::optional<KODI::VIDEO::PresentationTargetRetirementEvidence>
 CRenderManager::ObservePresentationTargetRetirementEvidence(
     const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
-    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity) const
+    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
+    std::string* diagnosticReason) const
 {
   using namespace KODI::VIDEO;
+  const auto setReason = [diagnosticReason](const char* reason)
+  {
+    if (diagnosticReason)
+      *diagnosticReason = reason;
+  };
 
   if (!targetGeneration.IsValid() || !targetIdentity.IsValid())
+  {
+    setReason("INVALID_TARGET_IDENTITY");
     return std::nullopt;
+  }
 
   const PresentationTargetUseCorrelation target{targetGeneration, targetIdentity};
   PresentationTargetRetirementEvidence evidence{targetGeneration, targetIdentity};
@@ -11041,7 +11420,10 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
     const auto targetSnapshot = m_presentationTargetAuthority.Snapshot();
     if (!targetSnapshot.retiring || targetSnapshot.retiring->generation != targetGeneration ||
         targetSnapshot.retiring->identity != targetIdentity)
+    {
+      setReason("TARGET_NOT_EXACT_RETIRING_INSTANCE");
       return std::nullopt;
+    }
 
     evidence.frameReferences = PresentationTargetRetirementEvidenceState::COMPLETE;
     for (int index = 0; index < m_QueueSize; ++index)
@@ -11089,12 +11471,15 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
   observeGui(guiFirst);
   observeGui(guiSecond);
   if (guiFirst == ObservedState::UNKNOWN || guiFirst != guiSecond)
+  {
+    setReason("GUI_EVIDENCE_UNKNOWN_OR_CHANGED_DURING_OBSERVATION");
     return std::nullopt;
+  }
   evidence.guiReferences = guiFirst == ObservedState::OUTSTANDING
                                ? PresentationTargetRetirementEvidenceState::OUTSTANDING
                                : PresentationTargetRetirementEvidenceState::COMPLETE;
 
-  const auto observeB3 = [this, &target](ObservedState& state)
+  const auto observeB3 = [this, &target, &setReason](ObservedState& state)
   {
     std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity> provenance;
     std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity> terminalities;
@@ -11135,6 +11520,7 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
     {
       if (!observation.current || observation.rendererExecutionGeneration == 0)
       {
+        setReason("REALIZATION_PARTICIPANT_NOT_CURRENT");
         return;
       }
       if (observation.realization && observation.realization->IsStructurallyValid() &&
@@ -11170,6 +11556,7 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
       {
         // We know this execution lifetime retained the target, but have no
         // exact displaced terminal proof and no live observation for it.
+        setReason("REALIZATION_PROVENANCE_HAS_NO_EXACT_TERMINALITY");
         return;
       }
 
@@ -11185,6 +11572,7 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
         {
           state = ObservedState::OUTSTANDING;
         }
+        setReason("REALIZATION_RETIREMENT_OBSERVATION_MISSING_OR_EMPTY");
         return;
       }
 
@@ -11194,11 +11582,13 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
             realization.binding.targetGeneration != target.targetGeneration ||
             realization.binding.targetIdentity != target.targetIdentity)
         {
+          setReason("REALIZATION_RETIREMENT_IDENTITY_MISMATCH");
           return;
         }
         if (realization.lifecycle != PresentationTargetRealizationLifecycle::TERMINAL)
         {
           state = ObservedState::OUTSTANDING;
+          setReason("REALIZATION_NOT_TERMINAL");
           return;
         }
       }
@@ -11211,7 +11601,11 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
   observeB3(b3First);
   observeB3(b3Second);
   if (b3First == ObservedState::UNKNOWN || b3First != b3Second)
+  {
+    if (!diagnosticReason || diagnosticReason->empty())
+      setReason("REALIZATION_EVIDENCE_UNKNOWN_OR_CHANGED_DURING_OBSERVATION");
     return std::nullopt;
+  }
   evidence.realization = b3First == ObservedState::OUTSTANDING
                              ? PresentationTargetRetirementEvidenceState::OUTSTANDING
                              : PresentationTargetRetirementEvidenceState::COMPLETE;
@@ -11228,7 +11622,10 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
   }
   if (outputFirst == PresentationTargetRetirementEvidenceState::UNKNOWN ||
       outputFirst != outputSecond)
+  {
+    setReason("OUTPUT_EVIDENCE_UNKNOWN_OR_CHANGED_DURING_OBSERVATION");
     return std::nullopt;
+  }
   evidence.output = outputFirst;
 
   {
@@ -11236,8 +11633,12 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
     const auto targetSnapshot = m_presentationTargetAuthority.Snapshot();
     if (!targetSnapshot.retiring || targetSnapshot.retiring->generation != targetGeneration ||
         targetSnapshot.retiring->identity != targetIdentity)
+    {
+      setReason("RETIRING_TARGET_CHANGED_DURING_OBSERVATION");
       return std::nullopt;
+    }
   }
+  setReason("EVIDENCE_AVAILABLE");
   return evidence;
 }
 
@@ -11276,8 +11677,57 @@ void CRenderManager::ApplyPresentationTargetRetirementProgress()
     retiring = snapshot.retiring;
   }
 
+  std::string unavailableReason;
   const auto evidence = ObservePresentationTargetRetirementEvidence(
-      retiring->generation, retiring->identity);
+      retiring->generation, retiring->identity, &unavailableReason);
+
+  const auto stateName = [](KODI::VIDEO::PresentationTargetRetirementEvidenceState state)
+  {
+    using State = KODI::VIDEO::PresentationTargetRetirementEvidenceState;
+    switch (state)
+    {
+      case State::UNKNOWN: return "UNKNOWN";
+      case State::OUTSTANDING: return "OUTSTANDING";
+      case State::COMPLETE: return "COMPLETE";
+    }
+    return "INVALID";
+  };
+  const std::string signature =
+      std::to_string(retiring->generation.value) + ":" +
+      (evidence ? std::string{"AVAILABLE:"} + stateName(evidence->frameReferences) + ":" +
+                      stateName(evidence->guiReferences) + ":" +
+                      stateName(evidence->realization) + ":" + stateName(evidence->output)
+                : "UNAVAILABLE:" + unavailableReason);
+  bool logEvidenceChange{false};
+  {
+    std::unique_lock lock(m_presentlock);
+    if (m_lastPresentationTargetRetirementDiagnostic != signature)
+    {
+      m_lastPresentationTargetRetirementDiagnostic = signature;
+      logEvidenceChange = true;
+    }
+  }
+  if (logEvidenceChange)
+  {
+    if (evidence)
+      CLog::Log(LOGINFO,
+                "PRESENTATION-TARGET-RETIREMENT generation={} frameReferences={} "
+                "guiReferences={} rendererRealization={} outputResources={} result={}",
+                retiring->generation.value, stateName(evidence->frameReferences),
+                stateName(evidence->guiReferences), stateName(evidence->realization),
+                stateName(evidence->output),
+                QualifyPresentationTargetRetirement(
+                    m_presentationTargetAuthority.Snapshot(), *evidence) ==
+                        PresentationTargetCoordinatorResult::ACCEPTED
+                    ? "READY_TO_TERMINALIZE"
+                    : "BLOCKED");
+    else
+      CLog::Log(LOGINFO,
+                "PRESENTATION-TARGET-RETIREMENT generation={} result=EVIDENCE_UNAVAILABLE "
+                "reason={}",
+                retiring->generation.value, unavailableReason);
+  }
+
   if (!evidence)
     return;
 

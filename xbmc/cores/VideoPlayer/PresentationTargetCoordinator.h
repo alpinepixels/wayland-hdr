@@ -63,6 +63,23 @@ struct PresentationTargetActivationEvidence
   PresentationTargetReadiness realization{PresentationTargetReadiness::UNKNOWN};
 };
 
+//! One-use authorization issued by the presentation conductor for an exact role handoff.
+struct PresentationTargetActivationTicket
+{
+  PresentationTargetGeneration generation;
+  PresentationTargetIdentity identity;
+  std::optional<PresentationTargetGeneration> expectedActive;
+  std::uint64_t serial{};
+  bool reaffirmsActive{};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return generation.IsValid() && identity.IsValid() && serial != 0;
+  }
+  friend bool operator==(const PresentationTargetActivationTicket&,
+                         const PresentationTargetActivationTicket&) = default;
+};
+
 enum class PresentationTargetRetirementEvidenceState
 {
   UNKNOWN,
@@ -163,6 +180,8 @@ public:
       std::optional<PresentationTargetGeneration> expectedActive);
 
   [[nodiscard]] PresentationTargetCoordinatorResult Activate(
+      PresentationTargetGeneration generation);
+  [[nodiscard]] PresentationTargetCoordinatorResult InvalidateActive(
       PresentationTargetGeneration generation);
   [[nodiscard]] PresentationTargetCoordinatorResult BeginRetirement(
       PresentationTargetGeneration generation);

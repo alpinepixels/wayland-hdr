@@ -54,8 +54,6 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::ReconcileCand
 {
   if (candidate.availability == PresentationTargetCandidateAvailability::UNKNOWN)
   {
-    if (m_active)
-      m_active->useAdmission = PresentationTargetUseAdmission::CLOSED;
     return PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN;
   }
 
@@ -65,12 +63,6 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::ReconcileCand
     {
       const auto generation = m_preparing->generation;
       (void)MarkTerminal(generation);
-    }
-    if (m_active)
-    {
-      m_active->useAdmission = PresentationTargetUseAdmission::CLOSED;
-      if (!m_retiring)
-        (void)BeginRetirement(m_active->generation);
     }
     return PresentationTargetCoordinatorResult::CANDIDATE_UNAVAILABLE;
   }
@@ -169,6 +161,25 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::BeginRetireme
                     : PresentationTargetCoordinatorResult::INVALID_STATE;
   if (m_retiring)
     return PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
+
+  auto instance = std::move(*m_active);
+  m_active.reset();
+  instance.lifecycle = PresentationTargetLifecycle::RETIRING;
+  instance.useAdmission = PresentationTargetUseAdmission::CLOSED;
+  m_retiring = std::move(instance);
+  return PresentationTargetCoordinatorResult::ACCEPTED;
+}
+
+PresentationTargetCoordinatorResult PresentationTargetCoordinator::InvalidateActive(
+    PresentationTargetGeneration generation)
+{
+  if (!generation.IsValid())
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (!m_active || m_active->generation != generation)
+    return m_active ? PresentationTargetCoordinatorResult::STALE_GENERATION
+                    : PresentationTargetCoordinatorResult::INVALID_STATE;
+  if (m_retiring)
+    return PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED;
 
   auto instance = std::move(*m_active);
   m_active.reset();

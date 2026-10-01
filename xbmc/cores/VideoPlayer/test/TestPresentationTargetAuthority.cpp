@@ -25,6 +25,25 @@ PresentationTargetIdentity Identity(uint64_t value)
       KODI::WINDOWING::PresentationSurfaceIdentity{value},
       KODI::WINDOWING::PresentationDrawableGeneration{value}, SdrProjection(), Requirements());
 }
+
+PresentationTargetCoordinatorResult ActivateReadyTarget(PresentationTargetAuthority& authority,
+                                                          PresentationTargetGeneration generation)
+{
+  const auto snapshot = authority.Snapshot();
+  const auto target = snapshot.preparing;
+  if (!target || target->generation != generation)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+
+  const PresentationTargetActivationEvidence evidence{
+      generation, target->identity, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+  const auto ticket = authority.PrepareActivation(evidence, snapshot.active
+                                                               ? std::optional{snapshot.active->generation}
+                                                               : std::nullopt);
+  if (!ticket)
+    return PresentationTargetCoordinatorResult::INVALID_STATE;
+  return authority.CommitActivation(*ticket);
+}
 } // namespace
 
 TEST(TestPresentationTargetAuthority, ExistsBeforeRenderManagerParticipation)
@@ -42,7 +61,8 @@ TEST(TestPresentationTargetAuthority, GenerationContinuesAcrossOwnerParticipatio
   PresentationTargetAuthority authority;
   const auto first = authority.BeginPreparing(Identity(1));
   ASSERT_TRUE(first);
-  ASSERT_EQ(authority.Activate(*first), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(ActivateReadyTarget(authority, *first),
+            PresentationTargetCoordinatorResult::ACCEPTED);
   ASSERT_EQ(authority.BeginRetirement(*first), PresentationTargetCoordinatorResult::ACCEPTED);
   ASSERT_EQ(authority.MarkTerminal(*first), PresentationTargetCoordinatorResult::ACCEPTED);
 
@@ -129,4 +149,63 @@ TEST(TestPresentationTargetAuthority, InvalidSemanticTargetDoesNotAllocate)
   EXPECT_EQ(authority.PublishSemanticTarget({}),
             PresentationTargetCoordinatorResult::INVALID_IDENTITY);
   EXPECT_TRUE(authority.Snapshot().IsUnavailable());
+}
+
+TEST(TestPresentationTargetAuthority, ExactActivationTicketFreezesRolesUntilCommit)
+{
+  PresentationTargetAuthority authority;
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, Identity(1)}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto initial = authority.Snapshot();
+  ASSERT_TRUE(initial.preparing);
+
+  const PresentationTargetActivationEvidence ready{
+      initial.preparing->generation, initial.preparing->identity,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY};
+  const auto ticket = authority.PrepareActivation(ready, std::nullopt);
+  ASSERT_TRUE(ticket);
+  EXPECT_TRUE(authority.IsActivationTicketCurrent(*ticket));
+  EXPECT_FALSE(authority.Snapshot().active);
+  EXPECT_TRUE(authority.Snapshot().preparing);
+
+  EXPECT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, Identity(2)}),
+            PresentationTargetCoordinatorResult::SLOT_OCCUPIED);
+  EXPECT_FALSE(authority.BeginPreparing(Identity(2)));
+  EXPECT_EQ(authority.CommitActivation(*ticket),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  const auto committed = authority.Snapshot();
+  ASSERT_TRUE(committed.active);
+  EXPECT_EQ(committed.active->generation, ticket->generation);
+  EXPECT_EQ(committed.active->identity, ticket->identity);
+  EXPECT_FALSE(committed.preparing);
+  EXPECT_FALSE(authority.IsActivationTicketCurrent(*ticket));
+}
+
+TEST(TestPresentationTargetAuthority, CancelledOrMismatchedTicketCannotPromoteCandidate)
+{
+  PresentationTargetAuthority authority;
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, Identity(1)}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto preparing = authority.Snapshot().preparing;
+  ASSERT_TRUE(preparing);
+  const PresentationTargetActivationEvidence ready{
+      preparing->generation, preparing->identity, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+  const auto ticket = authority.PrepareActivation(ready, std::nullopt);
+  ASSERT_TRUE(ticket);
+
+  auto forged = *ticket;
+  forged.serial++;
+  EXPECT_EQ(authority.CommitActivation(forged),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  EXPECT_TRUE(authority.CancelActivation(*ticket));
+  EXPECT_EQ(authority.CommitActivation(*ticket),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  EXPECT_TRUE(authority.Snapshot().preparing);
+  EXPECT_FALSE(authority.Snapshot().active);
 }

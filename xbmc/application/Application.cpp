@@ -229,6 +229,8 @@ CApplication::CApplication(void)
     m_playerEvent(true, true)
 {
   TiXmlBase::SetCondenseWhiteSpace(false);
+  m_systemNeutralOutputCompletionLedger =
+      std::make_shared<KODI::VIDEO::SystemNeutralOutputCompletionLedger>();
 
 #ifdef HAVE_X11
   XInitThreads();
@@ -245,6 +247,8 @@ CApplication::CApplication(void)
 
 CApplication::~CApplication(void)
 {
+  if (m_systemNeutralOutputCompletionLedger)
+    m_systemNeutralOutputCompletionLedger->CancelPending();
   DeregisterComponent(typeid(CApplicationStackHelper));
   DeregisterComponent(typeid(CApplicationVolumeHandling));
   DeregisterComponent(typeid(CApplicationSkinHandling));
@@ -458,6 +462,9 @@ bool CApplication::CreateGUI()
     CServiceBroker::UnregisterWinSystem();
     return false;
   }
+
+  m_pWinSystem->SetSystemNeutralOutputCompletionLedger(
+      m_systemNeutralOutputCompletionLedger);
 
   // Retrieve the matching resolution based on GUI settings
   bool sav_res = false;
@@ -1835,6 +1842,12 @@ bool CApplication::Cleanup()
                   "APPLICATION-QUIESCENCE window-system preparation left unresolved physical work");
         return false;
       }
+
+      // All ordinary owner-thread progression has completed. Any remaining accepted neutral
+      // transactions are explicitly terminally cancelled before the platform drops its callback.
+      if (m_systemNeutralOutputCompletionLedger)
+        m_systemNeutralOutputCompletionLedger->CancelPending();
+      winSystem->SetSystemNeutralOutputCompletionLedger({});
 
       if (!winSystem->DestroyWindow())
       {

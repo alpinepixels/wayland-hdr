@@ -560,7 +560,7 @@ inline KODI::VIDEO::PresentationTargetIdentity PresentationIdentity(
   KODI::VIDEO::PresentationTargetFormatAlphaRequirements format{
       KODI::VIDEO::PresentationTargetComponentModel::RGB,
       KODI::VIDEO::PresentationTargetPrecisionRequirement::UNKNOWN,
-      KODI::VIDEO::PresentationTargetAlphaRequirement::NOT_REQUIRED};
+      KODI::VIDEO::PresentationTargetAlphaRequirement::UNKNOWN};
   return {surface, drawable, projection, format};
 }
 

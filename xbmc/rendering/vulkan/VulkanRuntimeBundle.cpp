@@ -721,7 +721,8 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
 }
 
 VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
-    VulkanRuntimeBundle* predecessor) noexcept
+    VulkanRuntimeBundle* predecessor,
+    bool predecessorSurfaceDestructionAuthorized) noexcept
 {
   m_presentationCommitEntered = true;
   VulkanRuntimeOutputRealizationResult result;
@@ -746,39 +747,68 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
   if (predecessor)
   {
     auto* oldWayland = predecessor->WaylandTarget();
-    if (!predecessor->IsQuiescent() || !oldWayland || !oldWayland->Target().IsReady() ||
+    auto* candidateSurface = m_native.wayland->SurfaceOwner();
+    if (!predecessor->IsQuiescent() || !oldWayland || !candidateSurface ||
+        !candidateSurface->IsValid() ||
         !predecessor->FoundationDomain() || predecessor->FoundationDomain() != FoundationDomain())
     {
       result.status = VulkanRuntimeOutputRealizationStatus::INVALID_STATE;
       return result;
     }
-    const bool sameSurfaceDomain =
-        oldWayland->SurfaceDomain() == m_native.wayland->SurfaceDomain();
-    if (sameSurfaceDomain)
+
+    if (oldWayland->Target().IsReady())
     {
-      if (oldWayland->Target().Identity().surface !=
-              m_native.wayland->SurfaceOwner()->SurfaceIdentity() ||
-          !oldWayland->Target().Swapchain() ||
-          oldWayland->Target().Swapchain()->Swapchain() == VK_NULL_HANDLE ||
-          oldWayland->Target().Identity().swapchainGeneration ==
-              std::numeric_limits<uint64_t>::max())
+      const bool sameSurfaceDomain =
+          oldWayland->SurfaceDomain() == m_native.wayland->SurfaceDomain();
+      if (sameSurfaceDomain)
+      {
+        if (oldWayland->Target().Identity().surface != candidateSurface->SurfaceIdentity() ||
+            !oldWayland->Target().Swapchain() ||
+            oldWayland->Target().Swapchain()->Swapchain() == VK_NULL_HANDLE ||
+            oldWayland->Target().Identity().swapchainGeneration ==
+                std::numeric_limits<uint64_t>::max())
+        {
+          result.status = VulkanRuntimeOutputRealizationStatus::INVALID_STATE;
+          return result;
+        }
+        oldSwapchain = oldWayland->Target().Swapchain()->Swapchain();
+        swapchainGeneration = oldWayland->Target().Identity().swapchainGeneration + 1;
+      }
+      else if (oldWayland->Target().Identity().surface == candidateSurface->SurfaceIdentity())
       {
         result.status = VulkanRuntimeOutputRealizationStatus::INVALID_STATE;
         return result;
       }
-      oldSwapchain = oldWayland->Target().Swapchain()->Swapchain();
-      swapchainGeneration = oldWayland->Target().Identity().swapchainGeneration + 1;
+      else if (oldSwapchain != VK_NULL_HANDLE)
+      {
+        result.status = VulkanRuntimeOutputRealizationStatus::INVALID_STATE;
+        return result;
+      }
     }
-    else if (oldWayland->Target().Identity().surface ==
-             m_native.wayland->SurfaceOwner()->SurfaceIdentity())
+    else
     {
-      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_STATE;
-      return result;
-    }
-    else if (oldSwapchain != VK_NULL_HANDLE)
-    {
-      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_STATE;
-      return result;
+      // A destructive output transition has already retired the predecessor swapchain. Reuse
+      // its exact identity only when the output-activation protocol confirms that retirement;
+      // never pass the destroyed VkSwapchain handle into successor creation.
+      const auto& retiredIdentity = oldWayland->DestructivelyRetiredTargetIdentity();
+      if (!predecessorSurfaceDestructionAuthorized || !retiredIdentity ||
+          !retiredIdentity->IsValid() || oldSwapchain != VK_NULL_HANDLE ||
+          oldWayland->SurfaceDomain() || !oldWayland->Target().Swapchain() ||
+          oldWayland->Target().Swapchain()->IsValid() ||
+          retiredIdentity->executionContext != candidateSurface->ExecutionContext())
+      {
+        result.status = VulkanRuntimeOutputRealizationStatus::INVALID_STATE;
+        return result;
+      }
+      if (retiredIdentity->surface == candidateSurface->SurfaceIdentity())
+      {
+        if (retiredIdentity->swapchainGeneration == std::numeric_limits<uint64_t>::max())
+        {
+          result.status = VulkanRuntimeOutputRealizationStatus::INVALID_STATE;
+          return result;
+        }
+        swapchainGeneration = retiredIdentity->swapchainGeneration + 1;
+      }
     }
   }
   if (swapchainGeneration == 0)
@@ -1077,6 +1107,7 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
   const bool candidateExecution = mode == NativeFrameProgressMode::CANDIDATE_EXECUTION;
   if ((mode == NativeFrameProgressMode::NORMAL && !IsActive()) ||
       (mode == NativeFrameProgressMode::DRAIN && m_state != VulkanRuntimeState::QUIESCING) ||
+      mode == NativeFrameProgressMode::PRESENTATION_OWNER ||
       (candidateExecution &&
        (m_state != VulkanRuntimeState::PREPARING || !m_native.video || !m_native.pqOutput ||
         !m_native.pqPresentation)) ||
@@ -1375,12 +1406,36 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(uint64_t presentationFeedbackId
 }
 
 VulkanRuntimeBundle::VulkanNativeFrameProgressResult
+VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
+    const KODI::VIDEO::PresentationTargetGeneration& generation,
+    const KODI::VIDEO::PresentationTargetIdentity& identity,
+    uint64_t presentationFeedbackId) noexcept
+{
+  if (!generation.IsValid() || !identity.IsValid() ||
+      m_presentationTargetIdentity != identity || !m_native.wayland ||
+      !m_native.wayland->Target().IsReady())
+    return {};
+
+  const auto& nativeTarget = m_native.wayland->Target().Identity();
+  if (nativeTarget.presentationGeneration != generation.value ||
+      nativeTarget.surface != identity.surface || nativeTarget.drawable != identity.drawable)
+    return {};
+
+  return PresentCompletedNativeFrame(NativeFrameProgressMode::PRESENTATION_OWNER,
+                                     presentationFeedbackId);
+}
+
+VulkanRuntimeBundle::VulkanNativeFrameProgressResult
 VulkanRuntimeBundle::PresentCompletedNativeFrame(
     NativeFrameProgressMode mode, uint64_t presentationFeedbackId) noexcept
 {
   VulkanNativeFrameProgressResult result;
+  const bool presentationOwnerState =
+      m_state == VulkanRuntimeState::ACTIVE || m_state == VulkanRuntimeState::QUIESCING ||
+      m_state == VulkanRuntimeState::QUIESCENT;
   if ((mode == NativeFrameProgressMode::NORMAL && !IsActive()) ||
-      (mode == NativeFrameProgressMode::DRAIN && m_state != VulkanRuntimeState::QUIESCING))
+      (mode == NativeFrameProgressMode::DRAIN && m_state != VulkanRuntimeState::QUIESCING) ||
+      (mode == NativeFrameProgressMode::PRESENTATION_OWNER && !presentationOwnerState))
     return result;
 
   if (m_pqOutputContract)

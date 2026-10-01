@@ -593,6 +593,10 @@ protected:
   bool m_bAbortRequest;
   bool m_error;
   bool m_bCloseRequest;
+  // CloseFile is also called from the destructor after the application-level
+  // stop path. Remember successful terminal teardown so that this legitimate
+  // repeated call cannot reset a still-pending canonical idle-output command.
+  bool m_closeFinalized{false};
 
   ECacheState  m_caching;
   XbmcThreads::EndTime<> m_cachingTimer;

@@ -11,10 +11,64 @@
 #include <cmath>
 #include <limits>
 
+#include "utils/log.h"
+
 namespace KODI::VIDEO
 {
 namespace
 {
+struct CoordinatorStateSnapshot
+{
+  uint64_t activeOwner{};
+  uint64_t activeTransition{};
+  uint64_t activeCorrelationLifetime{};
+  uint64_t activeCorrelationTransition{};
+  uint64_t pendingTransition{};
+  int pendingState{-1};
+};
+
+CoordinatorStateSnapshot SnapshotState(const std::optional<ActiveOutputRecord>& active,
+                                       const std::optional<PendingOutputRecord>& pending)
+{
+  CoordinatorStateSnapshot snapshot;
+  if (active)
+  {
+    snapshot.activeOwner = active->ownerIdentity.value;
+    snapshot.activeTransition = active->transitionGeneration;
+    if (active->transitionProvenance)
+      snapshot.activeCorrelationLifetime =
+          active->transitionProvenance->coordinatorLifetimeIdentity.value;
+    if (active->transitionProvenance)
+      snapshot.activeCorrelationTransition =
+          active->transitionProvenance->transitionGeneration;
+  }
+  if (pending)
+  {
+    snapshot.pendingTransition = pending->transitionGeneration;
+    snapshot.pendingState = static_cast<int>(pending->state);
+  }
+  return snapshot;
+}
+
+void LogStateMutation(const char* operation,
+                      const std::optional<OutputTransitionCorrelation>& incoming,
+                      const char* result, const CoordinatorStateSnapshot& before,
+                      const CoordinatorStateSnapshot& after)
+{
+  CLog::Log(LOGINFO,
+            "OUTPUT-COORDINATOR-MUTATION operation={} incoming={}:{} result={} "
+            "activeOwner={}->{} activeTransition={}->{} activeCorrelation={}:{}->{}:{} "
+            "pending={}/{}->{} /{}",
+            operation,
+            incoming ? incoming->coordinatorLifetimeIdentity.value : 0,
+            incoming ? incoming->transitionGeneration : 0, result,
+            before.activeOwner, after.activeOwner, before.activeTransition,
+            after.activeTransition, before.activeCorrelationLifetime,
+            before.activeCorrelationTransition, after.activeCorrelationLifetime,
+            after.activeCorrelationTransition, before.pendingTransition, before.pendingState,
+            after.pendingTransition, after.pendingState);
+}
+
 std::optional<OutputCoordinatorLifetimeIdentity> AllocateCoordinatorLifetimeIdentity()
 {
   static std::atomic<uint64_t> nextIdentity{0};
@@ -127,6 +181,7 @@ bool SameToken(const std::optional<OutputResourceToken>& left,
 const std::optional<OutputResourceToken>& Token(const OutputResourceTokens& resources,
                                                 OutputResourceKind kind)
 {
+  static const std::optional<OutputResourceToken> noToken;
   switch (kind)
   {
     case OutputResourceKind::SURFACE:
@@ -135,6 +190,8 @@ const std::optional<OutputResourceToken>& Token(const OutputResourceTokens& reso
       return resources.metadata.token;
     case OutputResourceKind::RENDER_TARGET:
       return resources.target.token;
+    case OutputResourceKind::RUNTIME_OUTPUT_TARGET:
+      return resources.runtimeOutputTarget ? resources.runtimeOutputTarget->token : noToken;
     case OutputResourceKind::GUI_COMPOSITE:
       return resources.gui.token;
   }
@@ -151,6 +208,8 @@ const RetiringOutputResource& Resource(const RetiringOutputRecord& record, Outpu
       return record.metadata;
     case OutputResourceKind::RENDER_TARGET:
       return record.target;
+    case OutputResourceKind::RUNTIME_OUTPUT_TARGET:
+      return record.runtimeOutputTarget;
     case OutputResourceKind::GUI_COMPOSITE:
       return record.gui;
   }
@@ -173,6 +232,8 @@ RetiringOutputResource* Resource(RetiringOutputRecord& record, OutputResourceKin
       return &record.metadata;
     case OutputResourceKind::RENDER_TARGET:
       return &record.target;
+    case OutputResourceKind::RUNTIME_OUTPUT_TARGET:
+      return &record.runtimeOutputTarget;
     case OutputResourceKind::GUI_COMPOSITE:
       return &record.gui;
   }
@@ -185,6 +246,7 @@ VideoOutputCoordinator::VideoOutputCoordinator(OutputCoordinatorGenerationState 
     m_outputGeneration(generations.outputGeneration),
     m_activationAttemptGeneration(generations.activationAttemptGeneration),
     m_resourceTokenGeneration(generations.resourceTokenGeneration),
+    m_activeOwnerGeneration(generations.activeOwnerGeneration),
     m_coordinatorLifetimeIdentity(generations.coordinatorLifetimeIdentity)
 {
   if (!m_coordinatorLifetimeIdentity.IsValid())
@@ -292,7 +354,8 @@ bool RetiringOutputRecord::IsTerminallyComplete() const
     return resource.state == OutputResourceRetirementState::NOT_REQUIRED ||
            resource.state == OutputResourceRetirementState::COMPLETE;
   };
-  return complete(surface) && complete(metadata) && complete(target) && complete(gui);
+  return complete(surface) && complete(metadata) && complete(target) &&
+         complete(runtimeOutputTarget) && complete(gui);
 }
 
 std::optional<uint64_t> VideoOutputCoordinator::AllocateTransitionGeneration()
@@ -328,14 +391,25 @@ std::optional<OutputResourceToken> VideoOutputCoordinator::AllocateResourceToken
   return OutputResourceToken{*next};
 }
 
+std::optional<OutputActiveOwnerIdentity> VideoOutputCoordinator::AllocateActiveOwnerIdentity()
+{
+  const auto next = NextOutputCoordinatorGeneration(m_activeOwnerGeneration);
+  if (!next)
+    return std::nullopt;
+  m_activeOwnerGeneration = *next;
+  return OutputActiveOwnerIdentity{*next};
+}
+
 void VideoOutputCoordinator::RetireResources(uint64_t retirementGeneration,
                                              const OutputResourceTokens& resources,
                                              std::optional<uint64_t> outputGeneration,
-                                             std::optional<PresentationTargetUseCorrelation> targetUse)
+                                             std::optional<PresentationTargetUseCorrelation> targetUse,
+                                             OutputActiveOwnerIdentity ownerIdentity)
 {
   if (!Token(resources, OutputResourceKind::SURFACE) &&
       !Token(resources, OutputResourceKind::METADATA) &&
       !Token(resources, OutputResourceKind::RENDER_TARGET) &&
+      !Token(resources, OutputResourceKind::RUNTIME_OUTPUT_TARGET) &&
       !Token(resources, OutputResourceKind::GUI_COMPOSITE))
     return;
   m_retiring.push_back(
@@ -343,7 +417,8 @@ void VideoOutputCoordinator::RetireResources(uint64_t retirementGeneration,
        MakeRetiringResource(Token(resources, OutputResourceKind::SURFACE)),
        MakeRetiringResource(Token(resources, OutputResourceKind::METADATA)),
        MakeRetiringResource(Token(resources, OutputResourceKind::RENDER_TARGET)),
-       MakeRetiringResource(Token(resources, OutputResourceKind::GUI_COMPOSITE))});
+       MakeRetiringResource(Token(resources, OutputResourceKind::RUNTIME_OUTPUT_TARGET)),
+       MakeRetiringResource(Token(resources, OutputResourceKind::GUI_COMPOSITE)), ownerIdentity});
 }
 
 PresentationTargetRetirementEvidenceState
@@ -395,14 +470,19 @@ void VideoOutputCoordinator::CancelPendingForReplacement()
 {
   if (!m_pending)
     return;
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(m_pending->transitionGeneration);
   RetireResources(m_pending->transitionGeneration, m_pending->preparedResources, std::nullopt);
   m_pending.reset();
+  LogStateMutation("cancel-pending-for-replacement", correlation, "CANCELLED", before,
+                   SnapshotState(m_active, m_pending));
 }
 
 OutputCoordinatorResult VideoOutputCoordinator::Request(
     const OutputPresentationAuthorization& authorization,
     const VideoOutputContracts& contracts,
-    uint64_t deadline)
+    uint64_t deadline,
+    bool forceSuccessor)
 {
   // A prepared activation owns the next authoritative tuple. Do not let a concurrent request
   // silently invalidate its ticket; the integration transaction either commits it or explicitly
@@ -436,8 +516,22 @@ OutputCoordinatorResult VideoOutputCoordinator::Request(
                 ? std::optional<uint64_t>{m_pending->destructiveActivation->generation}
                 : std::nullopt};
 
-  if (m_active && HasSameVideoOutputContracts(m_active->contracts, contracts))
+  // A forced physical successor may be semantically equal to the active output. Repeated
+  // publication of that exact desired request must reuse its pending correlation before the
+  // active-equivalence fast path is considered.
+  if (m_pending && SameAuthorization(m_pending->authorization, authorization) &&
+      HasSameVideoOutputContracts(m_pending->contracts, contracts))
   {
+    OutputCoordinatorResult result{OutputCoordinatorResultCode::REQUESTED,
+                                   m_pending->transitionGeneration};
+    result.correlation = Correlate(m_pending->transitionGeneration);
+    return result;
+  }
+
+  if (!forceSuccessor && m_active &&
+      HasSameVideoOutputContracts(m_active->contracts, contracts))
+  {
+    const auto before = SnapshotState(m_active, m_pending);
     m_preparedActivation.reset();
     std::optional<uint64_t> cancelled;
     if (m_pending)
@@ -450,23 +544,18 @@ OutputCoordinatorResult VideoOutputCoordinator::Request(
         cancelled ? OutputCoordinatorResultCode::CANCELLED_OLDER_PENDING
                   : OutputCoordinatorResultCode::REBOUND_ACTIVE,
         m_active->transitionGeneration, m_active->outputGeneration, cancelled};
-    result.correlation = Correlate(m_active->transitionGeneration);
+    // REBOUND_ACTIVE resolves against existing ownership; its historical provenance is not a
+    // pending activation correlation and must not be propagated to a new runtime transaction.
+    if (before.pendingTransition != 0)
+      LogStateMutation("request-rebound-active", std::nullopt,
+                       cancelled ? "CANCELLED_OLDER_PENDING" : "REBOUND_ACTIVE", before,
+                       SnapshotState(m_active, m_pending));
     return result;
   }
 
   std::optional<uint64_t> cancelled;
   if (m_pending)
-  {
-    if (SameAuthorization(m_pending->authorization, authorization) &&
-        HasSameVideoOutputContracts(m_pending->contracts, contracts))
-    {
-      OutputCoordinatorResult result{OutputCoordinatorResultCode::REQUESTED,
-                                     m_pending->transitionGeneration};
-      result.correlation = Correlate(m_pending->transitionGeneration);
-      return result;
-    }
     cancelled = m_pending->transitionGeneration;
-  }
 
   const auto generation = AllocateTransitionGeneration();
   if (!generation)
@@ -475,6 +564,7 @@ OutputCoordinatorResult VideoOutputCoordinator::Request(
       *generation, PendingOutputState::REQUESTED, authorization, contracts, {}, std::nullopt,
       deadline};
   m_preparedActivation.reset();
+  const auto before = SnapshotState(m_active, m_pending);
   if (m_pending)
     CancelPendingForReplacement();
   m_pending = std::move(replacement);
@@ -483,7 +573,78 @@ OutputCoordinatorResult VideoOutputCoordinator::Request(
                 : OutputCoordinatorResultCode::REQUESTED,
       *generation, std::nullopt, cancelled};
   result.correlation = Correlate(*generation);
+  LogStateMutation("request-pending", result.correlation,
+                   cancelled ? "CANCELLED_OLDER_PENDING" : "REQUESTED", before,
+                   SnapshotState(m_active, m_pending));
   return result;
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::AdoptExistingOutputBaseline(
+    const OutputPresentationAuthorization& authorization,
+    const VideoOutputContracts& contracts,
+    const OutputResourceTokens& resources)
+{
+  if (m_active || m_pending || m_preparedActivation || !m_retiring.empty())
+    return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
+  if (!m_coordinatorLifetimeIdentity.IsValid() || !authorization.IsValid())
+    return {OutputCoordinatorResultCode::INVALID_AUTHORIZATION};
+  if (!ValidContracts(contracts))
+    return {OutputCoordinatorResultCode::INVALID_CONTRACT};
+  if (!resources.surface || !resources.surface->IsValid() ||
+      !resources.runtimeOutputTarget || !resources.runtimeOutputTarget->IsWellFormed() ||
+      resources.runtimeOutputTarget->state != OutputResourceRequirementState::READY ||
+      resources.target.state != OutputResourceRequirementState::NOT_REQUIRED ||
+      !resources.metadata.IsWellFormed() || !resources.gui.IsWellFormed())
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+
+  constexpr OutputResourceKind kinds[]{OutputResourceKind::SURFACE,
+                                       OutputResourceKind::METADATA,
+                                       OutputResourceKind::RENDER_TARGET,
+                                       OutputResourceKind::RUNTIME_OUTPUT_TARGET,
+                                       OutputResourceKind::GUI_COMPOSITE};
+  for (size_t i = 0; i < std::size(kinds); ++i)
+  {
+    const auto& token = Token(resources, kinds[i]);
+    if (token && !token->IsValid())
+      return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+    for (size_t j = i + 1; token && j < std::size(kinds); ++j)
+    {
+      if (SameToken(token, Token(resources, kinds[j])))
+        return {OutputCoordinatorResultCode::DUPLICATE_RESOURCE_OWNERSHIP};
+    }
+  }
+
+  const auto outputGeneration = AllocateOutputGeneration();
+  const auto ownerIdentity = AllocateActiveOwnerIdentity();
+  if (!outputGeneration || !ownerIdentity)
+    return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED};
+
+  ActiveOutputRecord baseline;
+  baseline.outputGeneration = *outputGeneration;
+  baseline.transitionGeneration = 0;
+  baseline.authorization = authorization;
+  baseline.contracts = contracts;
+  baseline.resources = resources;
+  baseline.physicalAvailability = ActiveOutputRecord::PhysicalAvailability::DRAWABLE;
+  baseline.ownerIdentity = *ownerIdentity;
+  baseline.transitionProvenance.reset();
+  m_active = std::move(baseline);
+  LogStateMutation("adopt-existing-baseline", std::nullopt, "ADOPTED_BASELINE",
+                   SnapshotState(std::nullopt, std::nullopt),
+                   SnapshotState(m_active, m_pending));
+  return {OutputCoordinatorResultCode::ADOPTED_BASELINE, 0, *outputGeneration};
+}
+
+bool VideoOutputCoordinator::RequalifyActive() noexcept
+{
+  if (!GetDrawableActive())
+    return false;
+  if (m_pending && m_pending->destructiveActivation)
+    return false;
+
+  m_preparedActivation.reset();
+  CancelPendingForReplacement();
+  return true;
 }
 
 OutputCoordinatorResult VideoOutputCoordinator::MarkReady(uint64_t transitionGeneration,
@@ -505,12 +666,15 @@ OutputCoordinatorResult VideoOutputCoordinator::MarkReady(uint64_t transitionGen
                                                OutputContractAction::REBUILD_RENDER_TARGET,
                                                OutputContractAction::UPDATE_GUI_COMPOSITE};
   const auto validForChange = [](const OutputResourceRequirement& requirement,
-                                 OutputContractAction action)
+                                 OutputContractAction action,
+                                 bool allowPhysicalReplacementWhenSemanticsMatch)
   {
     if (!requirement.IsWellFormed())
       return false;
     if (action == OutputContractAction::NONE)
     {
+      if (allowPhysicalReplacementWhenSemanticsMatch)
+        return true;
       // No replacement resource is supplied for an unchanged component. REQUIRED_NOT_READY is
       // the default and is harmless here because the active resource is transferred below.
       return requirement.state != OutputResourceRequirementState::READY;
@@ -518,13 +682,17 @@ OutputCoordinatorResult VideoOutputCoordinator::MarkReady(uint64_t transitionGen
     return requirement.state == OutputResourceRequirementState::READY ||
            requirement.state == OutputResourceRequirementState::NOT_REQUIRED;
   };
-  if (!validForChange(prerequisites.metadata, changes.metadata) ||
-      !validForChange(prerequisites.target, changes.target) ||
-      !validForChange(prerequisites.gui, changes.gui))
+  if (!validForChange(prerequisites.metadata, changes.metadata, true) ||
+      !validForChange(prerequisites.target, changes.target, false) ||
+      !validForChange(prerequisites.gui, changes.gui, false) ||
+      (prerequisites.runtimeOutputTarget &&
+       (!prerequisites.runtimeOutputTarget->IsWellFormed() ||
+        prerequisites.runtimeOutputTarget->state ==
+            OutputResourceRequirementState::REQUIRED_NOT_READY)))
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
-
   constexpr OutputResourceKind kinds[]{OutputResourceKind::METADATA,
                                        OutputResourceKind::RENDER_TARGET,
+                                       OutputResourceKind::RUNTIME_OUTPUT_TARGET,
                                        OutputResourceKind::GUI_COMPOSITE};
   for (const auto kind : kinds)
   {
@@ -534,8 +702,76 @@ OutputCoordinatorResult VideoOutputCoordinator::MarkReady(uint64_t transitionGen
                     { return SameToken(prepared, Resource(record, kind).token); }))
       return {OutputCoordinatorResultCode::DUPLICATE_RESOURCE_OWNERSHIP, transitionGeneration};
   }
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
   m_pending->preparedResources = prerequisites;
   m_pending->state = PendingOutputState::READY;
+  LogStateMutation("mark-ready", correlation, "READY", before,
+                   SnapshotState(m_active, m_pending));
+  return {OutputCoordinatorResultCode::READY, transitionGeneration};
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::BindRuntimeOutputTarget(
+    uint64_t transitionGeneration,
+    OutputResourceRequirement requirement)
+{
+  if (!m_pending)
+    return {OutputCoordinatorResultCode::NO_PENDING_TRANSITION};
+  if (m_pending->transitionGeneration != transitionGeneration)
+    return {OutputCoordinatorResultCode::STALE_TRANSITION, transitionGeneration};
+  if (m_pending->state != PendingOutputState::REQUESTED &&
+      m_pending->state != PendingOutputState::READY &&
+      !(m_pending->state == PendingOutputState::PREVIOUS_SURFACE_DESTROYED &&
+        m_pending->destructiveActivation &&
+        m_pending->destructiveActivation->previousSurface &&
+        *m_pending->destructiveActivation->previousSurface !=
+            PreviousSurfaceDisposition::PRESERVED))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
+  if (!requirement.IsWellFormed() ||
+      requirement.state == OutputResourceRequirementState::REQUIRED_NOT_READY ||
+      m_pending->preparedResources.runtimeOutputTarget)
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
+
+  if (requirement.HasToken())
+  {
+    const auto same = [&requirement](const std::optional<OutputResourceToken>& token)
+    { return token && token->generation == requirement.token->generation; };
+    constexpr OutputResourceKind kinds[]{OutputResourceKind::SURFACE,
+                                         OutputResourceKind::METADATA,
+                                         OutputResourceKind::RENDER_TARGET,
+                                         OutputResourceKind::RUNTIME_OUTPUT_TARGET,
+                                         OutputResourceKind::GUI_COMPOSITE};
+    if (m_active)
+    {
+      for (const auto kind : kinds)
+      {
+        if (same(Token(m_active->resources, kind)))
+          return {OutputCoordinatorResultCode::DUPLICATE_RESOURCE_OWNERSHIP,
+                  transitionGeneration};
+      }
+    }
+    for (const auto kind : kinds)
+    {
+      if (kind != OutputResourceKind::RUNTIME_OUTPUT_TARGET &&
+          same(Token(m_pending->preparedResources, kind)))
+        return {OutputCoordinatorResultCode::DUPLICATE_RESOURCE_OWNERSHIP,
+                transitionGeneration};
+    }
+    for (const auto& retiring : m_retiring)
+    {
+      for (const auto kind : kinds)
+      {
+        if (same(Resource(retiring, kind).token))
+          return {OutputCoordinatorResultCode::DUPLICATE_RESOURCE_OWNERSHIP,
+                  transitionGeneration};
+      }
+    }
+  }
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
+  m_pending->preparedResources.runtimeOutputTarget = std::move(requirement);
+  LogStateMutation("bind-runtime-output-target", correlation, "READY", before,
+                   SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::READY, transitionGeneration};
 }
 
@@ -562,7 +798,13 @@ OutputCoordinatorResult VideoOutputCoordinator::ReplaceCancelledRuntimeCandidate
            !requirement.token;
   };
   const auto& previous = m_pending->preparedResources;
-  if (!reset(previous.metadata) || !reset(previous.target) || !reset(previous.gui))
+  const bool runtimeTargetIsCandidateBinding =
+      !previous.runtimeOutputTarget ||
+      (prerequisites.runtimeOutputTarget &&
+       previous.runtimeOutputTarget->state == prerequisites.runtimeOutputTarget->state &&
+       previous.runtimeOutputTarget->token == prerequisites.runtimeOutputTarget->token);
+  if (!reset(previous.metadata) || !reset(previous.target) || !reset(previous.gui) ||
+      !runtimeTargetIsCandidateBinding)
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
 
   const VideoOutputContractChangePlan changes =
@@ -572,22 +814,32 @@ OutputCoordinatorResult VideoOutputCoordinator::ReplaceCancelledRuntimeCandidate
                                                OutputContractAction::REBUILD_RENDER_TARGET,
                                                OutputContractAction::UPDATE_GUI_COMPOSITE};
   const auto validForChange = [](const OutputResourceRequirement& requirement,
-                                 OutputContractAction action)
+                                 OutputContractAction action,
+                                 bool allowPhysicalReplacementWhenSemanticsMatch = false)
   {
     if (!requirement.IsWellFormed())
       return false;
     if (action == OutputContractAction::NONE)
+    {
+      if (allowPhysicalReplacementWhenSemanticsMatch)
+        return true;
       return requirement.state != OutputResourceRequirementState::READY;
+    }
     return requirement.state == OutputResourceRequirementState::READY ||
            requirement.state == OutputResourceRequirementState::NOT_REQUIRED;
   };
-  if (!validForChange(prerequisites.metadata, changes.metadata) ||
+  if (!validForChange(prerequisites.metadata, changes.metadata, true) ||
       !validForChange(prerequisites.target, changes.target) ||
-      !validForChange(prerequisites.gui, changes.gui))
+      !validForChange(prerequisites.gui, changes.gui) ||
+      (prerequisites.runtimeOutputTarget &&
+       (!prerequisites.runtimeOutputTarget->IsWellFormed() ||
+        prerequisites.runtimeOutputTarget->state ==
+            OutputResourceRequirementState::REQUIRED_NOT_READY)))
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
 
   constexpr OutputResourceKind kinds[]{OutputResourceKind::METADATA,
                                        OutputResourceKind::RENDER_TARGET,
+                                       OutputResourceKind::RUNTIME_OUTPUT_TARGET,
                                        OutputResourceKind::GUI_COMPOSITE};
   for (const auto kind : kinds)
   {
@@ -597,13 +849,17 @@ OutputCoordinatorResult VideoOutputCoordinator::ReplaceCancelledRuntimeCandidate
                     { return SameToken(prepared, Resource(record, kind).token); }))
       return {OutputCoordinatorResultCode::DUPLICATE_RESOURCE_OWNERSHIP, transitionGeneration};
   }
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
   m_pending->preparedResources = prerequisites;
+  LogStateMutation("replace-cancelled-runtime-candidate", correlation, "READY", before,
+                   SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::READY, transitionGeneration};
 }
 
 bool VideoOutputCoordinator::DiscardPreparedRuntimeCandidate(
     uint64_t transitionGeneration,
-    std::optional<OutputResourceToken> targetToken) noexcept
+    std::optional<OutputResourceToken> runtimeOutputTargetToken) noexcept
 {
   if (m_preparedActivation || !m_pending ||
       m_pending->transitionGeneration != transitionGeneration)
@@ -617,18 +873,24 @@ bool VideoOutputCoordinator::DiscardPreparedRuntimeCandidate(
       *m_pending->destructiveActivation->previousSurface != PreviousSurfaceDisposition::PRESERVED;
   if (!ordinaryReady && !destroyedSurfaceReady)
     return false;
-  const auto& preparedTarget = m_pending->preparedResources.target;
-  if ((targetToken && !targetToken->IsValid()) ||
-      preparedTarget.HasToken() != targetToken.has_value() ||
-      (targetToken &&
-       preparedTarget.token->generation != targetToken->generation))
+  const auto& preparedTarget = m_pending->preparedResources.runtimeOutputTarget;
+  if ((runtimeOutputTargetToken && !runtimeOutputTargetToken->IsValid()) ||
+      (preparedTarget &&
+       (preparedTarget->HasToken() != runtimeOutputTargetToken.has_value() ||
+        (runtimeOutputTargetToken &&
+         preparedTarget->token->generation != runtimeOutputTargetToken->generation))) ||
+      (!preparedTarget && runtimeOutputTargetToken))
     return false;
 
   // The candidate never became ACTIVE, so this is cancellation of an unpublished lease rather
   // than retirement of an installed owner. Resource token generations remain consumed forever.
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
   m_pending->preparedResources = {};
   if (ordinaryReady)
     m_pending->state = PendingOutputState::REQUESTED;
+  LogStateMutation("discard-prepared-runtime-candidate", correlation, "DISCARDED", before,
+                   SnapshotState(m_active, m_pending));
   return true;
 }
 
@@ -651,9 +913,13 @@ OutputCoordinatorResult VideoOutputCoordinator::BeginDestructiveActivation(
   const auto attemptGeneration = AllocateActivationAttemptGeneration();
   if (!attemptGeneration)
     return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED, transitionGeneration};
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
   m_pending->destructiveActivation =
       DestructiveActivationAttempt{*attemptGeneration, std::nullopt, std::nullopt};
   m_pending->state = PendingOutputState::ACTIVATING;
+  LogStateMutation("begin-destructive-activation", correlation, "ACTIVATING", before,
+                   SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED,
           transitionGeneration,
           std::nullopt,
@@ -673,8 +939,12 @@ bool VideoOutputCoordinator::AbortDestructiveActivationBeforeDisposition(
       m_pending->destructiveActivation->previousSurface)
     return false;
 
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
   m_pending->destructiveActivation.reset();
   m_pending->state = PendingOutputState::READY;
+  LogStateMutation("abort-destructive-activation", correlation, "READY", before,
+                   SnapshotState(m_active, m_pending));
   return true;
 }
 
@@ -696,10 +966,14 @@ OutputCoordinatorResult VideoOutputCoordinator::RecordPreviousSurfaceDisposition
       (!m_active && disposition != PreviousSurfaceDisposition::NOT_PRESENT))
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
 
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
   m_pending->destructiveActivation->previousSurface = disposition;
   if (disposition == PreviousSurfaceDisposition::PRESERVED)
   {
     m_pending->state = PendingOutputState::ACTIVATION_FAILED_PRESERVED;
+    LogStateMutation("record-previous-surface", correlation, "PRESERVED", before,
+                     SnapshotState(m_active, m_pending));
     return {OutputCoordinatorResultCode::PREVIOUS_SURFACE_PRESERVED,
             transitionGeneration,
             m_active ? std::optional<uint64_t>{m_active->outputGeneration} : std::nullopt,
@@ -716,6 +990,8 @@ OutputCoordinatorResult VideoOutputCoordinator::RecordPreviousSurfaceDisposition
         ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED;
   }
   m_pending->state = PendingOutputState::PREVIOUS_SURFACE_DESTROYED;
+  LogStateMutation("record-previous-surface", correlation, "DESTROYED", before,
+                   SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED,
           transitionGeneration,
           std::nullopt,
@@ -786,7 +1062,8 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
                                      OutputResourceRequirement& nextResource,
                                      OutputResourceRequirement& retiredResource)
     {
-      if (action == OutputContractAction::NONE)
+      if (action == OutputContractAction::NONE &&
+          nextResource.state == OutputResourceRequirementState::REQUIRED_NOT_READY)
         nextResource = activeResource;
       else if (activeResource.state == OutputResourceRequirementState::READY)
         retiredResource = activeResource;
@@ -799,6 +1076,21 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
                      replacedResources.target);
     transferResource(changes.gui, m_active->resources.gui, nextResources.gui,
                      replacedResources.gui);
+
+    // Runtime output graphs/pools are physical owners of one immutable runtime generation. Their
+    // replacement is independent of semantic target-contract equality. An absent candidate
+    // binding means this transition does not replace that owner; explicit NOT_REQUIRED retires
+    // it without fabricating a successor token.
+    if (nextResources.runtimeOutputTarget)
+    {
+      if (m_active->resources.runtimeOutputTarget &&
+          m_active->resources.runtimeOutputTarget->state ==
+              OutputResourceRequirementState::READY)
+        replacedResources.runtimeOutputTarget =
+            m_active->resources.runtimeOutputTarget;
+    }
+    else
+      nextResources.runtimeOutputTarget = m_active->resources.runtimeOutputTarget;
   }
   if (surfaceChanges)
     nextResources.surface = surfaceToken;
@@ -820,6 +1112,8 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
                          Token(replacedResources, OutputResourceKind::METADATA)) ||
       duplicatesReplaced(Token(nextResources, OutputResourceKind::RENDER_TARGET),
                          Token(replacedResources, OutputResourceKind::RENDER_TARGET)) ||
+      duplicatesReplaced(Token(nextResources, OutputResourceKind::RUNTIME_OUTPUT_TARGET),
+                         Token(replacedResources, OutputResourceKind::RUNTIME_OUTPUT_TARGET)) ||
       duplicatesReplaced(Token(nextResources, OutputResourceKind::GUI_COMPOSITE),
                          Token(replacedResources, OutputResourceKind::GUI_COMPOSITE)))
     return {OutputCoordinatorResultCode::DUPLICATE_RESOURCE_OWNERSHIP, transitionGeneration};
@@ -844,6 +1138,9 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
                            case OutputResourceKind::RENDER_TARGET:
                              resource = &record.target;
                              break;
+                           case OutputResourceKind::RUNTIME_OUTPUT_TARGET:
+                             resource = &record.runtimeOutputTarget;
+                             break;
                            case OutputResourceKind::GUI_COMPOSITE:
                              resource = &record.gui;
                              break;
@@ -857,6 +1154,8 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
                       Token(nextResources, OutputResourceKind::METADATA)) ||
       tokenIsRetiring(OutputResourceKind::RENDER_TARGET,
                       Token(nextResources, OutputResourceKind::RENDER_TARGET)) ||
+      tokenIsRetiring(OutputResourceKind::RUNTIME_OUTPUT_TARGET,
+                      Token(nextResources, OutputResourceKind::RUNTIME_OUTPUT_TARGET)) ||
       tokenIsRetiring(OutputResourceKind::GUI_COMPOSITE,
                       Token(nextResources, OutputResourceKind::GUI_COMPOSITE)))
     return {OutputCoordinatorResultCode::DUPLICATE_RESOURCE_OWNERSHIP, transitionGeneration};
@@ -865,10 +1164,16 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
   if (!outputGeneration)
     return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED, transitionGeneration};
 
+  const auto ownerIdentity = AllocateActiveOwnerIdentity();
+  if (!ownerIdentity)
+    return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED, transitionGeneration};
+
   std::optional<RetiringOutputRecord> retiring;
   const bool hasReplacedResources = Token(replacedResources, OutputResourceKind::SURFACE) ||
                                     Token(replacedResources, OutputResourceKind::METADATA) ||
                                     Token(replacedResources, OutputResourceKind::RENDER_TARGET) ||
+                                    Token(replacedResources,
+                                          OutputResourceKind::RUNTIME_OUTPUT_TARGET) ||
                                     Token(replacedResources, OutputResourceKind::GUI_COMPOSITE);
   if (m_active && hasReplacedResources)
   {
@@ -881,24 +1186,31 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
       return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
     }
     retiring = RetiringOutputRecord{
-        m_active->transitionGeneration,
+        0,
         m_active->outputGeneration,
         m_active->authorization.targetUse,
         RetiringOutputState::PENDING,
         MakeRetiringResource(replacedResources.surface),
         MakeRetiringResource(replacedResources.metadata.token),
         MakeRetiringResource(replacedResources.target.token),
-        MakeRetiringResource(replacedResources.gui.token)};
+        MakeRetiringResource(replacedResources.runtimeOutputTarget
+                                 ? replacedResources.runtimeOutputTarget->token
+                                 : std::nullopt),
+        MakeRetiringResource(replacedResources.gui.token),
+        m_active->ownerIdentity};
   }
 
   const auto nextTicket = NextOutputCoordinatorGeneration(m_activationTicketGeneration);
   if (!nextTicket)
     return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED, transitionGeneration};
   ticket = {*nextTicket, transitionGeneration, *outputGeneration, activationAttemptGeneration,
-            surfaceToken};
+            surfaceToken, *ownerIdentity};
   m_activationTicketGeneration = *nextTicket;
   ActiveOutputRecord nextActive{*outputGeneration, transitionGeneration, m_pending->authorization,
-                                m_pending->contracts, nextResources};
+                                m_pending->contracts, nextResources,
+                                ActiveOutputRecord::PhysicalAvailability::DRAWABLE, *ownerIdentity,
+                                OutputTransitionCorrelation{m_coordinatorLifetimeIdentity,
+                                                            transitionGeneration}};
   m_preparedActivation.emplace(PreparedActivation{ticket, std::move(nextActive),
                                                   std::move(retiring)});
   return {OutputCoordinatorResultCode::ACTIVATION_PREPARED,
@@ -921,12 +1233,16 @@ void VideoOutputCoordinator::CommitActivation(OutputCoordinatorActivationTicket 
   if (!IsActivationTicketCurrent(ticket))
     return;
 
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(ticket.transitionGeneration);
   auto prepared = std::move(*m_preparedActivation);
   m_preparedActivation.reset();
   if (prepared.retiring)
     m_retiring.push_back(std::move(*prepared.retiring));
   m_active = std::move(prepared.active);
   m_pending.reset();
+  LogStateMutation("commit-activation", correlation, "ACTIVATED", before,
+                   SnapshotState(m_active, m_pending));
 }
 
 void VideoOutputCoordinator::CancelActivation(OutputCoordinatorActivationTicket ticket) noexcept
@@ -952,9 +1268,13 @@ OutputCoordinatorResult VideoOutputCoordinator::FailPending(uint64_t transitionG
       failure == OutputTransitionFailure::RESTORATION_FAILED ||
       failure == OutputTransitionFailure::CANCELLED)
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
   m_preparedActivation.reset();
   RetireResources(m_pending->transitionGeneration, m_pending->preparedResources, std::nullopt);
   m_pending.reset();
+  LogStateMutation("fail-pending", correlation, "FAILED_PRESERVED_ACTIVE", before,
+                   SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::FAILED_PRESERVED_ACTIVE, transitionGeneration,
           m_active ? std::optional<uint64_t>{m_active->outputGeneration} : std::nullopt,
           std::nullopt, failure};
@@ -979,9 +1299,14 @@ OutputCoordinatorResult VideoOutputCoordinator::FailDestructiveActivation(
     if (m_active || m_pending->state != PendingOutputState::PREVIOUS_SURFACE_DESTROYED ||
         failure != OutputTransitionFailure::DESTRUCTIVE_ACTIVATION_FAILED)
       return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
+    const auto before = SnapshotState(m_active, m_pending);
+    const auto correlation = Correlate(transitionGeneration);
     m_preparedActivation.reset();
     RetireResources(m_pending->transitionGeneration, m_pending->preparedResources, std::nullopt);
     m_pending.reset();
+    LogStateMutation("fail-destructive-activation", correlation,
+                     "ACTIVATION_FAILED_INACTIVE", before,
+                     SnapshotState(m_active, m_pending));
     return {OutputCoordinatorResultCode::ACTIVATION_FAILED_INACTIVE,
             transitionGeneration,
             std::nullopt,
@@ -989,9 +1314,13 @@ OutputCoordinatorResult VideoOutputCoordinator::FailDestructiveActivation(
             failure,
             activationAttemptGeneration};
   }
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
   m_preparedActivation.reset();
   RetireResources(m_pending->transitionGeneration, m_pending->preparedResources, std::nullopt);
   m_pending.reset();
+  LogStateMutation("fail-destructive-activation", correlation, "FAILED_PRESERVED_ACTIVE",
+                   before, SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::FAILED_PRESERVED_ACTIVE,
           transitionGeneration,
           m_active ? std::optional<uint64_t>{m_active->outputGeneration} : std::nullopt,
@@ -1037,12 +1366,16 @@ OutputCoordinatorResult VideoOutputCoordinator::RestoreActive(
             OutputTransitionFailure::NONE,
             activationAttemptGeneration};
 
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
   m_preparedActivation.reset();
   RetireResources(m_pending->transitionGeneration, m_pending->preparedResources, std::nullopt);
   m_active->resources.surface = restoredSurfaceToken;
   m_active->physicalAvailability = ActiveOutputRecord::PhysicalAvailability::DRAWABLE;
   m_active->outputGeneration = *outputGeneration;
   m_pending.reset();
+  LogStateMutation("restore-active", correlation, "RESTORED_ACTIVE", before,
+                   SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::RESTORED_ACTIVE,
           transitionGeneration,
           *outputGeneration,
@@ -1066,13 +1399,18 @@ OutputCoordinatorResult VideoOutputCoordinator::FailRestoration(
       m_active->IsDrawable())
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
   m_preparedActivation.reset();
+  const auto before = SnapshotState(m_active, m_pending);
+  const auto correlation = Correlate(transitionGeneration);
   OutputResourceTokens survivingActiveResources = m_active->resources;
   survivingActiveResources.surface.reset();
   RetireResources(m_active->transitionGeneration, survivingActiveResources,
-                  m_active->outputGeneration, m_active->authorization.targetUse);
+                  m_active->outputGeneration, m_active->authorization.targetUse,
+                  m_active->ownerIdentity);
   RetireResources(m_pending->transitionGeneration, m_pending->preparedResources, std::nullopt);
   m_active.reset();
   m_pending.reset();
+  LogStateMutation("fail-restoration", correlation, "RESTORATION_FAILED_INACTIVE", before,
+                   SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::RESTORATION_FAILED_INACTIVE,
           transitionGeneration,
           std::nullopt,
@@ -1085,6 +1423,7 @@ bool VideoOutputCoordinator::HasDuplicateResourceOwnership() const
 {
   constexpr OutputResourceKind kinds[]{OutputResourceKind::SURFACE, OutputResourceKind::METADATA,
                                        OutputResourceKind::RENDER_TARGET,
+                                       OutputResourceKind::RUNTIME_OUTPUT_TARGET,
                                        OutputResourceKind::GUI_COMPOSITE};
   for (const auto kind : kinds)
   {
@@ -1116,6 +1455,38 @@ OutputCoordinatorResult VideoOutputCoordinator::CompleteRetiringResource(
   const auto it =
       std::find_if(m_retiring.begin(), m_retiring.end(), [retirementGeneration](const auto& record)
                    { return record.retirementGeneration == retirementGeneration; });
+  if (it == m_retiring.end())
+    return {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION};
+  RetiringOutputResource* resource = Resource(*it, kind);
+  if (!resource || !resource->token || resource->token->generation != resourceGeneration ||
+      resource->state != OutputResourceRetirementState::PENDING)
+    return {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION};
+  resource->state = completion == OutputResourceCompletion::TERMINAL_SUCCESS
+                        ? OutputResourceRetirementState::COMPLETE
+                        : OutputResourceRetirementState::FAILED;
+  if (completion == OutputResourceCompletion::TERMINAL_FAILURE)
+  {
+    it->state = RetiringOutputState::FAILED;
+    return {OutputCoordinatorResultCode::RETIREMENT_UPDATED};
+  }
+  if (it->IsTerminallyComplete())
+  {
+    m_retiring.erase(it);
+    return {OutputCoordinatorResultCode::RETIREMENT_COMPLETE};
+  }
+  return {OutputCoordinatorResultCode::RETIREMENT_UPDATED};
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::CompleteRetiringResource(
+    OutputActiveOwnerIdentity ownerIdentity,
+    OutputResourceKind kind,
+    uint64_t resourceGeneration,
+    OutputResourceCompletion completion)
+{
+  if (!ownerIdentity.IsValid() || resourceGeneration == 0)
+    return {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION};
+  const auto it = std::find_if(m_retiring.begin(), m_retiring.end(), [ownerIdentity](const auto& record)
+  { return record.ownerIdentity == ownerIdentity; });
   if (it == m_retiring.end())
     return {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION};
   RetiringOutputResource* resource = Resource(*it, kind);

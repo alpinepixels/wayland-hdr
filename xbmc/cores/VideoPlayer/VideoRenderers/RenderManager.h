@@ -101,6 +101,13 @@ public:
   static constexpr unsigned int PRESENTATION_PAST_FRAME_CAPACITY = 1;
   static constexpr unsigned int PRESENTATION_FUTURE_FRAME_CAPACITY = 0;
 
+  enum class VulkanOutputActivationDeferralResult
+  {
+    BEGUN,
+    WAITING_FOR_PENDING_READY,
+    STALE_CORRELATION,
+  };
+
   enum class BufferWaitResult
   {
     AVAILABLE,
@@ -293,6 +300,7 @@ public:
   private:
     ProducersQuiesced() = default;
     friend class CVideoPlayer;
+    friend class CTestRenderManagerFlushAccess;
   };
 
   CRenderManager(CDVDClock& clock, IRenderMsg* player);
@@ -318,7 +326,8 @@ public:
   [[nodiscard]] std::optional<KODI::VIDEO::PresentationTargetRetirementEvidence>
   ObservePresentationTargetRetirementEvidence(
       const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
-      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity) const;
+      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
+      std::string* diagnosticReason = nullptr) const;
   bool BindPresentationTargetRealization(
       const KODI::VIDEO::PresentationTargetRealizationBinding& binding);
   [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
@@ -416,21 +425,45 @@ public:
   [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus RegisterVulkanRuntimeOutputOwnersCandidate(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);
+  [[nodiscard]] bool StageVulkanExistingOutputBaseline(
+      KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner,
+      uint64_t runtimeGeneration,
+      KODI::WINDOWING::PresentationSurfaceIdentity surface,
+      KODI::WINDOWING::PresentationDrawableGeneration drawable,
+      uint64_t presentationGeneration,
+      uint64_t swapchainGeneration,
+      uint64_t executionContextGeneration,
+      const KODI::VIDEO::OutputSurfacePreparationProducerFacts& surfaceFacts);
   [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus CancelVulkanRuntimeOutputOwnersCandidate(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);
   [[nodiscard]] std::vector<KODI::VIDEO::OutputOwnerResourceBinding>
   GetVulkanOutputOwnerBindings(KODI::VIDEO::OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] std::vector<KODI::VIDEO::OutputOwnerResourceBinding>
+  GetVulkanOutputOwnerBindings(KODI::VIDEO::OutputActiveOwnerIdentity ownerIdentity) const;
   [[nodiscard]] KODI::VIDEO::OutputOwnerRetirementResult
   CompleteVulkanOutputOwnerResourceRetirement(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       KODI::VIDEO::OutputResourceKind kind,
       KODI::VIDEO::OutputResourceToken token,
       KODI::VIDEO::OutputResourceCompletion completion);
-  [[nodiscard]] bool BeginVulkanOutputActivationDeferral(
+  [[nodiscard]] KODI::VIDEO::OutputOwnerRetirementResult
+  CompleteVulkanOutputOwnerResourceRetirement(
+      KODI::VIDEO::OutputActiveOwnerIdentity ownerIdentity,
+      KODI::VIDEO::OutputResourceKind kind,
+      KODI::VIDEO::OutputResourceToken token,
+      KODI::VIDEO::OutputResourceCompletion completion);
+  [[nodiscard]] VulkanOutputActivationDeferralResult BeginVulkanOutputActivationDeferral(
       KODI::VIDEO::OutputTransitionCorrelation correlation);
   [[nodiscard]] bool EndVulkanOutputActivationDeferral(
       KODI::VIDEO::OutputTransitionCorrelation correlation);
+
+  // Re-prepare and recollect the exact currently-presented renderer target
+  // after a Vulkan runtime successor becomes authoritative. This does not
+  // grant presentation admission; the existing exact-target qualification
+  // remains authoritative.
+  void RequalifyCurrentOutputTargetAfterVulkanActivation();
+
   [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus PrepareVulkanOutputActivation(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       std::optional<KODI::VIDEO::OutputResourceToken> surfaceToken,
@@ -509,8 +542,6 @@ public:
   // The platform reports the exact terminal physical outcome for a previously
   // accepted system-neutral successor. Only physical success may make its
   // output-shadow command current.
-  void CompleteCanonicalIdleSdrSuccessor(
-      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command, bool physicalSuccess);
 
   /*!
    * \brief True if any subtitle/overlay is visible on the current presented
@@ -733,6 +764,8 @@ protected:
   // bounded records let retirement combine displaced and live realizations.
   std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity>
       m_presentationTargetRealizationProvenance;
+  // Last state-change signature for bounded presentation-retirement diagnostics only.
+  std::string m_lastPresentationTargetRetirementDiagnostic;
   std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;
   // Published only after a configured renderer has accepted its execution
   // generation. Virtual capability calls that build it occur while the
@@ -1020,7 +1053,8 @@ protected:
   void RevokeOutputShadowAuthorizationLocked(
       AuthorityRevocationSnapshot& snapshot,
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
-      std::optional<uint64_t> expectedQualificationGeneration);
+      std::optional<uint64_t> expectedQualificationGeneration,
+      bool preserveCommittedOutput = false);
   void LogOutputShadowAuthorizationRevocation(
       const AuthorityRevocationSnapshot& snapshot) const;
   void RevokeOutputPreparationCollectorLocked(
@@ -1122,6 +1156,8 @@ protected:
   std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
       m_outputImageDescriptionPreparationPlatform;
   KODI::VIDEO::CurrentOutputAuthorizationMailbox m_outputAuthorizationMailbox;
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+      m_transferredCanonicalIdleSdrSuccessor;
   KODI::VIDEO::VideoOutputShadowObserver m_outputShadowObserver;
   mutable KODI::VIDEO::VideoRuntimeQualificationProbe m_runtimeQualificationProbe;
   mutable std::string m_lastDolbyVisionSourceDiagnostic;

@@ -30,7 +30,7 @@ enum class VulkanPqSurfaceActivationPhase
   IDLE,
   ATTACHMENT_QUEUED,
   DESCRIPTION_MARSHALLED,
-  PHYSICALLY_CURRENT,
+  FIRST_PRESENT_SUBMITTED,
   POISONED,
 };
 
@@ -50,8 +50,8 @@ public:
       // A new wl_surface identity is a new physical lifetime. A poison record is never
       // transferred to it; retain the old surface's commit barrier until destruction is proven.
       m_transition.reset();
-      m_phase = m_physicalCurrent ? VulkanPqSurfaceActivationPhase::PHYSICALLY_CURRENT
-                                  : VulkanPqSurfaceActivationPhase::IDLE;
+      m_phase = m_firstPresentSubmitted ? VulkanPqSurfaceActivationPhase::FIRST_PRESENT_SUBMITTED
+                                        : VulkanPqSurfaceActivationPhase::IDLE;
     }
     if (m_transition)
       return false;
@@ -68,7 +68,8 @@ public:
         m_phase == VulkanPqSurfaceActivationPhase::POISONED && m_transition &&
         m_transition->target.surface != identity.target.surface;
     return candidateDescriptionReady && pqOutputAndDestinationReady && identity.IsValid() &&
-           !IsPhysicallyCurrent(identity) && (!m_transition || replacesPoisonedSurfaceTransition) &&
+           !HasFirstPresentation(identity) &&
+           (!m_transition || replacesPoisonedSurfaceTransition) &&
            !IsPoisonedSurface(identity.target.surface);
   }
 
@@ -89,8 +90,8 @@ public:
         !m_transition || *m_transition != identity)
       return false;
     m_transition.reset();
-    m_phase = m_physicalCurrent ? VulkanPqSurfaceActivationPhase::PHYSICALLY_CURRENT
-                                : VulkanPqSurfaceActivationPhase::IDLE;
+    m_phase = m_firstPresentSubmitted ? VulkanPqSurfaceActivationPhase::FIRST_PRESENT_SUBMITTED
+                                      : VulkanPqSurfaceActivationPhase::IDLE;
     return true;
   }
 
@@ -108,9 +109,9 @@ public:
   {
     if (!CanPresentFirst(identity, true))
       return false;
-    m_physicalCurrent = identity;
+    m_firstPresentSubmitted = identity;
     m_transition.reset();
-    m_phase = VulkanPqSurfaceActivationPhase::PHYSICALLY_CURRENT;
+    m_phase = VulkanPqSurfaceActivationPhase::FIRST_PRESENT_SUBMITTED;
     return true;
   }
 
@@ -151,11 +152,11 @@ public:
       m_phase = VulkanPqSurfaceActivationPhase::POISONED;
   }
 
-  [[nodiscard]] bool IsPhysicallyCurrent(
+  //! Records the PQ protocol's first accepted present, not physical-current authority.
+  [[nodiscard]] bool HasFirstPresentation(
       const VulkanPqSurfaceActivationIdentity& identity) const noexcept
   {
-    return m_phase == VulkanPqSurfaceActivationPhase::PHYSICALLY_CURRENT &&
-           m_physicalCurrent && *m_physicalCurrent == identity;
+    return m_firstPresentSubmitted && *m_firstPresentSubmitted == identity;
   }
 
   [[nodiscard]] bool ShouldDeferSurfaceCommit(
@@ -181,13 +182,14 @@ public:
     std::erase(m_poisonedSurfaces, surface);
     if (m_transition && m_transition->target.surface == surface)
       m_transition.reset();
-    if (m_physicalCurrent && m_physicalCurrent->target.surface == surface)
-      m_physicalCurrent.reset();
+    if (m_firstPresentSubmitted && m_firstPresentSubmitted->target.surface == surface)
+      m_firstPresentSubmitted.reset();
     if (!m_transition)
       m_phase = !m_poisonedSurfaces.empty()
                     ? VulkanPqSurfaceActivationPhase::POISONED
-                    : (m_physicalCurrent ? VulkanPqSurfaceActivationPhase::PHYSICALLY_CURRENT
-                                         : VulkanPqSurfaceActivationPhase::IDLE);
+                    : (m_firstPresentSubmitted
+                           ? VulkanPqSurfaceActivationPhase::FIRST_PRESENT_SUBMITTED
+                           : VulkanPqSurfaceActivationPhase::IDLE);
   }
 
   [[nodiscard]] bool HasTransition() const noexcept { return m_transition.has_value(); }
@@ -197,9 +199,10 @@ public:
   {
     return m_transition;
   }
-  [[nodiscard]] const std::optional<VulkanPqSurfaceActivationIdentity>& PhysicalCurrent() const noexcept
+  [[nodiscard]] const std::optional<VulkanPqSurfaceActivationIdentity>&
+  FirstPresentationSubmitted() const noexcept
   {
-    return m_physicalCurrent;
+    return m_firstPresentSubmitted;
   }
 
 private:
@@ -222,7 +225,7 @@ private:
 
   VulkanPqSurfaceActivationPhase m_phase{VulkanPqSurfaceActivationPhase::IDLE};
   std::optional<VulkanPqSurfaceActivationIdentity> m_transition;
-  std::optional<VulkanPqSurfaceActivationIdentity> m_physicalCurrent;
+  std::optional<VulkanPqSurfaceActivationIdentity> m_firstPresentSubmitted;
   std::vector<KODI::WINDOWING::PresentationSurfaceIdentity> m_poisonedSurfaces;
   bool m_globalCommitPoisoned{false};
 };

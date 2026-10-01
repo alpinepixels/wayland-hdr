@@ -40,6 +40,10 @@ class CServiceManager;
 class CSettingsComponent;
 class CSplash;
 class CWinSystemBase;
+namespace KODI::VIDEO
+{
+class SystemNeutralOutputCompletionLedger;
+}
 
 namespace ADDON
 {
@@ -208,6 +212,8 @@ protected:
   std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> m_pAnnouncementManager;
   std::unique_ptr<CGUIComponent> m_pGUI;
   std::unique_ptr<CWinSystemBase> m_pWinSystem;
+  std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger>
+      m_systemNeutralOutputCompletionLedger;
   std::unique_ptr<ActiveAE::CActiveAE> m_pActiveAE;
   std::shared_ptr<CApplicationMessageHandling> m_pMsgHandling;
 

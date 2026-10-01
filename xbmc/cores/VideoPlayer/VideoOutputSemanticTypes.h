@@ -43,6 +43,17 @@ struct OutputOwnerInstanceIdentity
   bool operator==(const OutputOwnerInstanceIdentity&) const = default;
 };
 
+// Opaque coordinator-owned identity for one currently authoritative set of physical output
+// resources. It is independent of transition, runtime, presentation, and resource generations.
+struct OutputActiveOwnerIdentity
+{
+  uint64_t value{0};
+
+  [[nodiscard]] bool IsValid() const { return value != 0; }
+  friend bool operator==(const OutputActiveOwnerIdentity&,
+                         const OutputActiveOwnerIdentity&) = default;
+};
+
 [[nodiscard]] inline std::optional<OutputOwnerInstanceIdentity>
 AllocateOutputOwnerInstanceIdentity() noexcept
 {

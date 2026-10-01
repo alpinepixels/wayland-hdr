@@ -129,11 +129,20 @@ public:
   {
     return m_surface;
   }
+  [[nodiscard]] const std::optional<VulkanWaylandPresentationTargetIdentity>&
+  DestructivelyRetiredTargetIdentity() const noexcept
+  {
+    return m_destructivelyRetiredTargetIdentity;
+  }
   [[nodiscard]] bool IsCoreReady() const noexcept { return m_surface && m_surface->IsValid(); }
   [[nodiscard]] bool DestroyForDestructiveActivation() noexcept
   {
-    if (!m_target.DestroyForDestructiveActivation())
+    if (!m_target.IsReady())
       return false;
+    const auto identity = m_target.Identity();
+    if (!identity.IsValid() || !m_target.DestroyForDestructiveActivation())
+      return false;
+    m_destructivelyRetiredTargetIdentity = identity;
     m_surface.reset();
     return true;
   }
@@ -151,6 +160,7 @@ private:
   VulkanWaylandOutputRealization m_realization;
   std::optional<VulkanWaylandPresentationFormatContract> m_presentationFormatContract;
   std::optional<VulkanWaylandPresentationRepresentation> m_pqPresentationRepresentation;
+  std::optional<VulkanWaylandPresentationTargetIdentity> m_destructivelyRetiredTargetIdentity;
   bool m_pqPresentationPrepared{};
   VulkanWaylandOutputRealizationStatus m_lastPqPresentationFormatStatus{
       VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT};

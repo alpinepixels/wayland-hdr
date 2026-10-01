@@ -475,6 +475,266 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
   return capabilities;
 }
 
+
+KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
+VulkanVideoRenderer::GetOutputPreparationRenderTargetSnapshot() const
+{
+  return m_outputPreparationTargetProducer.GetSnapshot();
+}
+
+VulkanRuntimeVideoGraph* VulkanVideoRenderer::FrameGraphForOutputPreparation(
+    const RenderFrameHandle& handle) const noexcept
+{
+  const auto frame = m_frameExecutionLeases.find(FrameKey(handle));
+
+  if (frame != m_frameExecutionLeases.end() && frame->second.Runtime())
+    return frame->second.Runtime()->VideoGraphForExecution();
+
+  // Exact-frame qualification must never migrate to whichever runtime happens
+  // to be configuration-current.
+  return m_executionAuthority ? nullptr : m_graph;
+}
+
+void VulkanVideoRenderer::RetireOutputPreparationTarget() noexcept
+{
+  static_cast<void>(
+      m_outputPreparationTargetProducer.RetirePhysicalLifetime());
+  m_outputPreparationPublicationIdentity.reset();
+}
+
+void VulkanVideoRenderer::PublishOutputPreparationTarget(
+    VulkanRuntimeVideoGraph& graph,
+    const RenderFrameHandle& handle,
+    uint32_t fieldFlags) noexcept
+{
+  using namespace KODI::VIDEO;
+
+  const auto frameKey = FrameKey(handle);
+  const auto frame = m_frameOutputPreparation.find(frameKey);
+
+  if (frame == m_frameOutputPreparation.end() ||
+      frame->second.graph != &graph ||
+      FrameGraphForOutputPreparation(handle) != &graph)
+  {
+    RetireOutputPreparationTarget();
+
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "R1-NATIVE-T-PREP result=WAIT "
+        "reason=FRAME_AUTHORITY_MISSING handle={}",
+        handle.ToString());
+    return;
+  }
+
+  // Field-qualified preparation belongs to R2b.
+  if (fieldFlags != 0)
+  {
+    RetireOutputPreparationTarget();
+
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "R1-NATIVE-T-PREP result=WAIT "
+        "reason=FIELD_ROUTE_NOT_R1 handle={} fieldFlags={}",
+        handle.ToString(), fieldFlags);
+    return;
+  }
+
+  // R1 shared S/I/T/G qualification is the ordinary SDR route.
+  if (frame->second.encoding != OutputEncoding::SDR_BT709)
+  {
+    RetireOutputPreparationTarget();
+
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "R1-NATIVE-T-PREP result=WAIT "
+        "reason=NON_SDR_ROUTE handle={} encoding={}",
+        handle.ToString(),
+        static_cast<int>(frame->second.encoding));
+    return;
+  }
+
+  const auto runtimeValid = graph.RuntimeValidityToken();
+
+  if (!runtimeValid || !runtimeValid->load(std::memory_order_acquire))
+  {
+    RetireOutputPreparationTarget();
+
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "R1-NATIVE-T-PREP result=WAIT "
+        "reason=RUNTIME_INVALID handle={}",
+        handle.ToString());
+    return;
+  }
+
+  auto& publication = graph.Producer().Publication();
+
+  // Use the retained exact-source publication, not merely Current(). A frame
+  // can legitimately remain pinned to its predecessor runtime across an SDR
+  // environment successor.
+  const auto* target = publication.FindExact(frame->second.source);
+
+  if (!target || !target->IsStructurallyValid())
+  {
+    RetireOutputPreparationTarget();
+
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "R1-NATIVE-T-PREP result=WAIT "
+        "reason=EXACT_COMPLETED_TARGET_MISSING "
+        "handle={} source={}:{}:{}",
+        handle.ToString(),
+        frame->second.source.epoch,
+        frame->second.source.sequence,
+        frame->second.source.timelineGeneration);
+    return;
+  }
+
+  if (target->executionContext != graph.ExecutionContext() ||
+      target->format != VK_FORMAT_R16G16B16A16_SFLOAT ||
+      target->color.model != GuiColorModel::RGB ||
+      target->color.primaries != GuiColorPrimaries::BT709 ||
+      target->color.transfer != GuiColorTransfer::LINEAR ||
+      target->color.qualification != GuiColorDomainQualification::QUALIFIED ||
+      !target->referenceWhiteIsSdr ||
+      !target->alphaOpaque)
+  {
+    RetireOutputPreparationTarget();
+
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGERROR,
+        "R1-NATIVE-T-PREP result=REJECT "
+        "reason=COMPLETED_TARGET_CONTRACT "
+        "handle={} targetExecution={} graphExecution={} "
+        "format={} model={} primaries={} transfer={} qualification={} "
+        "referenceWhiteIsSdr={} alphaOpaque={}",
+        handle.ToString(),
+        target->executionContext.contextGeneration,
+        graph.ExecutionContext().contextGeneration,
+        static_cast<int>(target->format),
+        static_cast<int>(target->color.model),
+        static_cast<int>(target->color.primaries),
+        static_cast<int>(target->color.transfer),
+        static_cast<int>(target->color.qualification),
+        target->referenceWhiteIsSdr,
+        target->alphaOpaque);
+    return;
+  }
+
+  // Physical preparation lifetime follows the native physical target, not the
+  // RenderFrameHandle.
+  const OutputPreparationPublicationIdentity identity{
+      &graph,
+      target->executionContext,
+      target->targetGeneration,
+      target->imageGeneration};
+
+  const bool samePhysicalTarget =
+      m_outputPreparationPublicationIdentity &&
+      m_outputPreparationPublicationIdentity->graph == identity.graph &&
+      m_outputPreparationPublicationIdentity->executionContext ==
+          identity.executionContext &&
+      m_outputPreparationPublicationIdentity->targetGeneration ==
+          identity.targetGeneration &&
+      m_outputPreparationPublicationIdentity->imageGeneration ==
+          identity.imageGeneration;
+
+  const auto accepted = [](const auto& result)
+  {
+    return result.status ==
+               OutputPreparationProducerPublicationStatus::PUBLISHED ||
+           result.status ==
+               OutputPreparationProducerPublicationStatus::UNCHANGED;
+  };
+
+  if (!samePhysicalTarget)
+  {
+    const auto begin =
+        m_outputPreparationTargetProducer.BeginPhysicalLifetime(
+            target->executionContext.contextGeneration,
+            OutputEncoding::SDR_BT709,
+            VideoRenderTargetFormat::RGBA16_FLOAT,
+            OutputPreparationSupport::UNSUPPORTED);
+
+    if (!accepted(begin))
+    {
+      RetireOutputPreparationTarget();
+
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "R1-NATIVE-T-PREP result=REJECT "
+          "reason=BEGIN_PUBLICATION handle={} status={}",
+          handle.ToString(),
+          static_cast<int>(begin.status));
+      return;
+    }
+  }
+
+  const auto prepared =
+      m_outputPreparationTargetProducer.PublishAvailable(
+          target->executionContext.contextGeneration,
+          OutputEncoding::SDR_BT709,
+          OutputColorRange::FULL,
+          target->extent.width,
+          target->extent.height,
+          VideoRenderTargetFormat::RGBA16_FLOAT,
+          OutputPreparationSupport::UNSUPPORTED);
+
+  if (!accepted(prepared))
+  {
+    RetireOutputPreparationTarget();
+
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGERROR,
+        "R1-NATIVE-T-PREP result=REJECT "
+        "reason=AVAILABLE_PUBLICATION handle={} status={}",
+        handle.ToString(),
+        static_cast<int>(prepared.status));
+    return;
+  }
+
+  m_outputPreparationPublicationIdentity = identity;
+
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "R1-NATIVE-T-PREP result=READY "
+      "handle={} source={}:{}:{} execution={} "
+      "targetGeneration={} imageGeneration={} producerGeneration={}",
+      handle.ToString(),
+      target->source.epoch,
+      target->source.sequence,
+      target->source.timelineGeneration,
+      target->executionContext.contextGeneration,
+      target->targetGeneration,
+      target->imageGeneration,
+      prepared.publicationGeneration);
+}
+
+void VulkanVideoRenderer::PrepareQualifiedOutputRenderTarget(
+    const RenderFrameHandle& handle,
+    uint32_t fieldFlags)
+{
+  auto* graph = FrameGraphForOutputPreparation(handle);
+
+  if (!graph)
+  {
+    RetireOutputPreparationTarget();
+
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "R1-NATIVE-T-PREP result=WAIT "
+        "reason=FRAME_GRAPH_MISSING handle={}",
+        handle.ToString());
+    return;
+  }
+
+  // One normal completion progression only. No retry/fallback loop.
+  if (graph->HasPendingSubmission())
+    static_cast<void>(graph->ReconcilePendingSubmission());
+
+  PublishOutputPreparationTarget(*graph, handle, fieldFlags);
+}
+
 bool VulkanVideoRenderer::ConfigChanged(const VideoPicture& picture)
 {
   if (!m_configured || !m_configurationKey)
@@ -614,6 +874,27 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
+  try
+  {
+    m_frameOutputPreparation.insert_or_assign(
+        frameKey,
+        FrameOutputPreparationRecord{
+            picture.identity,
+            desiredOutput->encoding,
+            graph});
+  }
+  catch (...)
+  {
+    // Submission is already backend-retained. Do not fabricate rollback.
+    RetireOutputPreparationTarget();
+
+    CLog::Log(
+        LOGERROR,
+        "R1-NATIVE-T-PREP result=REJECT "
+        "reason=FRAME_PREPARATION_RECORD_ALLOCATION handle={}",
+        handle.ToString());
+  }
+
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-COMPLETION SUBMISSION_ACCEPTED source={}:{}:{} handle={} "
                      "owner=runtime_graph",
              picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
@@ -644,6 +925,7 @@ void VulkanVideoRenderer::RenderUpdate(const RenderFrameHandle& handle,
   if (CServiceBroker::GetWinSystem())
     ManageRenderArea();
   static_cast<void>(graph->ReconcilePendingSubmission());
+  PublishOutputPreparationTarget(*graph, handle, 0);
 }
 
 RendererRetirementNotificationStatus VulkanVideoRenderer::RetireFrame(
@@ -686,13 +968,40 @@ RendererReleaseStatus VulkanVideoRenderer::TryReleaseBuffer(const RenderFrameHan
   if (!graph)
     return RendererReleaseStatus::BACKEND_ERROR;
   const auto status = graph->TryReleaseBuffer(handle);
-  if (status == RendererReleaseStatus::RELEASED && frame != m_frameExecutionLeases.end())
-    m_frameExecutionLeases.erase(frame);
+  if (status == RendererReleaseStatus::RELEASED)
+  {
+    const auto preparation = m_frameOutputPreparation.find(frameKey);
+
+    if (preparation != m_frameOutputPreparation.end())
+    {
+      const auto* exact =
+          graph->Producer().Publication().FindExact(
+              preparation->second.source);
+
+      if (!exact ||
+          (m_outputPreparationPublicationIdentity &&
+           m_outputPreparationPublicationIdentity->graph == graph &&
+           m_outputPreparationPublicationIdentity->targetGeneration ==
+               exact->targetGeneration &&
+           m_outputPreparationPublicationIdentity->imageGeneration ==
+               exact->imageGeneration))
+      {
+        RetireOutputPreparationTarget();
+      }
+
+      m_frameOutputPreparation.erase(preparation);
+    }
+
+    if (frame != m_frameExecutionLeases.end())
+      m_frameExecutionLeases.erase(frame);
+  }
   return status;
 }
 
 void VulkanVideoRenderer::UnInit()
 {
+  RetireOutputPreparationTarget();
+  m_frameOutputPreparation.clear();
   m_outputSignalAcknowledgement.reset();
   m_configured = false;
   m_configurationKey.reset();

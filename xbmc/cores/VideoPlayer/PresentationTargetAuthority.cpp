@@ -8,6 +8,8 @@
 
 #include "PresentationTargetAuthority.h"
 
+#include <limits>
+
 namespace KODI::VIDEO
 {
 
@@ -21,6 +23,8 @@ std::optional<PresentationTargetGeneration> PresentationTargetAuthority::BeginPr
     const PresentationTargetIdentity& identity)
 {
   std::scoped_lock lock(m_mutex);
+  if (m_activationTicket)
+    return std::nullopt;
   return m_coordinator.BeginPreparing(identity);
 }
 
@@ -28,6 +32,8 @@ PresentationTargetCoordinatorResult PresentationTargetAuthority::ReconcileCandid
     const PresentationTargetCandidateObservation& candidate)
 {
   std::scoped_lock lock(m_mutex);
+  if (m_activationTicket)
+    return PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
   return m_coordinator.ReconcileCandidate(candidate);
 }
 
@@ -38,47 +44,151 @@ PresentationTargetCoordinatorResult PresentationTargetAuthority::PublishSemantic
     return PresentationTargetCoordinatorResult::INVALID_IDENTITY;
 
   std::scoped_lock lock(m_mutex);
+  if (m_activationTicket)
+    return PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
   const auto before = m_coordinator.Snapshot();
   const auto result = m_coordinator.ReconcileCandidate(
       {PresentationTargetCandidateAvailability::AVAILABLE, identity});
   if (result != PresentationTargetCoordinatorResult::ACCEPTED)
     return result;
-
   const auto after = m_coordinator.Snapshot();
   if (after.active && after.active->identity == identity)
     return PresentationTargetCoordinatorResult::ACCEPTED;
   if (!after.preparing || after.preparing->identity != identity)
     return PresentationTargetCoordinatorResult::INVALID_STATE;
 
+  // This compatibility path is retained for backends whose legacy platform target is already
+  // physically realized when published. Native Vulkan overrides the publication hook and only
+  // reconciles PREPARING; it must obtain a conductor activation ticket after real WSI readiness.
   const PresentationTargetActivationEvidence evidence{
-      after.preparing->generation,
-      identity,
-      PresentationTargetReadiness::READY,
-      PresentationTargetReadiness::READY,
-      PresentationTargetReadiness::READY};
+      after.preparing->generation, identity, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
   return m_coordinator.ActivateSuccessor(
       evidence, before.active ? std::optional{before.active->generation} : std::nullopt);
 }
 
-PresentationTargetCoordinatorResult PresentationTargetAuthority::ActivateSuccessor(
+std::optional<PresentationTargetActivationTicket> PresentationTargetAuthority::PrepareActivation(
     const PresentationTargetActivationEvidence& evidence,
     std::optional<PresentationTargetGeneration> expectedActive)
 {
   std::scoped_lock lock(m_mutex);
-  return m_coordinator.ActivateSuccessor(evidence, expectedActive);
+  if (!evidence.generation.IsValid() || !evidence.identity.IsValid() ||
+      evidence.candidateCurrent != PresentationTargetReadiness::READY ||
+      evidence.output != PresentationTargetReadiness::READY ||
+      evidence.realization != PresentationTargetReadiness::READY)
+    return std::nullopt;
+
+  const auto snapshot = m_coordinator.Snapshot();
+  const bool successorMatches =
+      snapshot.preparing && snapshot.preparing->generation == evidence.generation &&
+      snapshot.preparing->identity == evidence.identity &&
+      ((expectedActive && snapshot.active && snapshot.active->generation == *expectedActive) ||
+       (!expectedActive && !snapshot.active));
+  const bool activeReaffirmed =
+      snapshot.active && snapshot.active->generation == evidence.generation &&
+      snapshot.active->identity == evidence.identity && expectedActive == evidence.generation &&
+      !snapshot.preparing;
+  if ((!successorMatches && !activeReaffirmed) ||
+      (snapshot.active && snapshot.retiring && !activeReaffirmed))
+    return std::nullopt;
+
+  if (m_activationTicket)
+  {
+    if (m_activationTicket->generation == evidence.generation &&
+        m_activationTicket->identity == evidence.identity &&
+        m_activationTicket->expectedActive == expectedActive)
+      return m_activationTicket;
+    return std::nullopt;
+  }
+  if (m_activationTicketSerial == std::numeric_limits<std::uint64_t>::max())
+    return std::nullopt;
+
+  m_activationTicket = PresentationTargetActivationTicket{
+      evidence.generation, evidence.identity, expectedActive, ++m_activationTicketSerial,
+      activeReaffirmed};
+  return m_activationTicket;
 }
 
-PresentationTargetCoordinatorResult PresentationTargetAuthority::Activate(
+bool PresentationTargetAuthority::IsActivationTicketCurrent(
+    const PresentationTargetActivationTicket& ticket) const
+{
+  std::scoped_lock lock(m_mutex);
+  if (!ticket.IsValid() || !m_activationTicket || *m_activationTicket != ticket)
+    return false;
+  const auto snapshot = m_coordinator.Snapshot();
+  const bool targetCurrent =
+      ticket.reaffirmsActive
+          ? (snapshot.active && snapshot.active->generation == ticket.generation &&
+             snapshot.active->identity == ticket.identity && !snapshot.preparing)
+          : (snapshot.preparing && snapshot.preparing->generation == ticket.generation &&
+             snapshot.preparing->identity == ticket.identity);
+  return targetCurrent &&
+          ((ticket.expectedActive && snapshot.active &&
+           snapshot.active->generation == *ticket.expectedActive) ||
+          (!ticket.expectedActive && !snapshot.active)) &&
+         (ticket.reaffirmsActive || !snapshot.active || !snapshot.retiring);
+}
+
+PresentationTargetCoordinatorResult PresentationTargetAuthority::CommitActivation(
+    const PresentationTargetActivationTicket& ticket)
+{
+  std::scoped_lock lock(m_mutex);
+  if (!ticket.IsValid() || !m_activationTicket || *m_activationTicket != ticket)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  const auto snapshot = m_coordinator.Snapshot();
+  const bool targetCurrent =
+      ticket.reaffirmsActive
+          ? (snapshot.active && snapshot.active->generation == ticket.generation &&
+             snapshot.active->identity == ticket.identity && !snapshot.preparing)
+          : (snapshot.preparing && snapshot.preparing->generation == ticket.generation &&
+             snapshot.preparing->identity == ticket.identity);
+  if (!targetCurrent ||
+      (ticket.expectedActive && (!snapshot.active ||
+                                 snapshot.active->generation != *ticket.expectedActive)) ||
+      (!ticket.expectedActive && snapshot.active) ||
+      (snapshot.active && snapshot.retiring && !ticket.reaffirmsActive))
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+
+  if (ticket.reaffirmsActive)
+  {
+    m_activationTicket.reset();
+    return PresentationTargetCoordinatorResult::ACCEPTED;
+  }
+
+  const PresentationTargetActivationEvidence evidence{
+      ticket.generation, ticket.identity, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+  const auto result = m_coordinator.ActivateSuccessor(evidence, ticket.expectedActive);
+  if (result == PresentationTargetCoordinatorResult::ACCEPTED)
+    m_activationTicket.reset();
+  return result;
+}
+
+bool PresentationTargetAuthority::CancelActivation(
+    const PresentationTargetActivationTicket& ticket)
+{
+  std::scoped_lock lock(m_mutex);
+  if (!ticket.IsValid() || !m_activationTicket || *m_activationTicket != ticket)
+    return false;
+  m_activationTicket.reset();
+  return true;
+}
+
+PresentationTargetCoordinatorResult PresentationTargetAuthority::InvalidateActive(
     PresentationTargetGeneration generation)
 {
   std::scoped_lock lock(m_mutex);
-  return m_coordinator.Activate(generation);
+  if (m_activationTicket)
+    return PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
+  return m_coordinator.InvalidateActive(generation);
 }
 
 PresentationTargetCoordinatorResult PresentationTargetAuthority::BeginRetirement(
     PresentationTargetGeneration generation)
 {
   std::scoped_lock lock(m_mutex);
+  if (m_activationTicket)
+    return PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
   return m_coordinator.BeginRetirement(generation);
 }
 
@@ -86,6 +196,8 @@ PresentationTargetCoordinatorResult PresentationTargetAuthority::MarkTerminal(
     PresentationTargetGeneration generation)
 {
   std::scoped_lock lock(m_mutex);
+  if (m_activationTicket)
+    return PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
   return m_coordinator.MarkTerminal(generation);
 }
 
@@ -99,6 +211,8 @@ PresentationTargetCoordinatorResult PresentationTargetAuthority::CompleteRetirem
 void PresentationTargetAuthority::Reset()
 {
   std::scoped_lock lock(m_mutex);
+  if (m_activationTicket)
+    return;
   m_coordinator.Reset();
 }
 

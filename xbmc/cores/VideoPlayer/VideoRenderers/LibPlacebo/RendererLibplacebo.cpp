@@ -2798,15 +2798,44 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   // producer facts needed by output qualification, and never invokes the
   // presenter. This breaks the qualified-output bootstrap dependency without
   // manufacturing physical presentation authority.
-  if (!m_graph || m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
-      !m_graph->IsExactCurrent() || !handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  const bool graphPresent = m_graph != nullptr;
+  const bool lifecycleQualified =
+      m_lifecycle == StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED;
+  const bool exactCurrent = graphPresent && m_graph->IsExactCurrent();
+  const bool queueIndexValid = handle.QueueIndexValid(NUM_BUFFERS);
+  const bool handleGenerationValid = handle.HasGeneration();
+
+  if (!graphPresent || !lifecycleQualified || !exactCurrent ||
+      !queueIndexValid || !handleGenerationValid)
   {
+    CLog::Log(
+        LOGERROR,
+        "R1-LP-T-PREP gate=ENTRY result=REJECT "
+        "graphPresent={} lifecycleQualified={} exactCurrent={} "
+        "queueIndexValid={} handleGenerationValid={} handle={}",
+        graphPresent,
+        lifecycleQualified,
+        exactCurrent,
+        queueIndexValid,
+        handleGenerationValid,
+        handle.ToString());
     return;
   }
 
   const auto backend = m_graph->backend->Snapshot();
-  if (!backend.IsReady() || backend.executionContext.contextGeneration != m_graph->contextGeneration)
+  if (!backend.IsReady() ||
+      backend.executionContext.contextGeneration != m_graph->contextGeneration)
+  {
+    CLog::Log(
+        LOGERROR,
+        "R1-LP-T-PREP gate=BACKEND result=REJECT "
+        "backendReady={} backendExecution={} graphContext={} handle={}",
+        backend.IsReady(),
+        backend.executionContext.contextGeneration,
+        m_graph->contextGeneration,
+        handle.ToString());
     return;
+  }
 
   // Blocked preparation may inspect only the exact staged execution value.
   // It may not import the picture, reserve renderer work, or call
@@ -2817,10 +2846,35 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   if (const auto* staged =
           m_graph->slots->FindStagedSubmission(handle, backend.executionContext, &stagedSlot))
   {
-    if (!staged->picture || !staged->execution.IsGenerationQualified() ||
-        staged->execution.Handle() == nullptr || *staged->execution.Handle() != handle ||
-        staged->execution.RendererExecutionGeneration() != GetRendererExecutionGeneration())
+    const bool picturePresent = staged->picture != nullptr;
+    const bool executionQualified =
+        staged->execution.IsGenerationQualified();
+    const bool executionHandlePresent =
+        staged->execution.Handle() != nullptr;
+    const bool executionHandleMatch =
+        executionHandlePresent && *staged->execution.Handle() == handle;
+    const bool rendererGenerationMatch =
+        staged->execution.RendererExecutionGeneration() ==
+        GetRendererExecutionGeneration();
+
+    if (!picturePresent || !executionQualified ||
+        !executionHandlePresent || !executionHandleMatch ||
+        !rendererGenerationMatch)
     {
+      CLog::Log(
+          LOGERROR,
+          "R1-LP-T-PREP gate=STAGED result=REJECT "
+          "picturePresent={} executionQualified={} "
+          "handlePresent={} handleMatch={} rendererGenerationMatch={} "
+          "stagedRenderer={} renderer={} handle={}",
+          picturePresent,
+          executionQualified,
+          executionHandlePresent,
+          executionHandleMatch,
+          rendererGenerationMatch,
+          staged->execution.RendererExecutionGeneration(),
+          GetRendererExecutionGeneration(),
+          handle.ToString());
       return;
     }
 
@@ -2831,8 +2885,22 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   }
   else
   {
+    CLog::Log(
+        LOGERROR,
+        "R1-LP-T-PREP gate=STAGED_LOOKUP result=REJECT "
+        "reason=NO_EXACT_STAGED_SUBMISSION handle={} execution={}",
+        handle.ToString(),
+        backend.executionContext.contextGeneration);
     return;
   }
+
+  CLog::Log(
+      LOGINFO,
+      "R1-LP-T-PREP gate=STAGED_LOOKUP result=READY "
+      "handle={} execution={} renderer={}",
+      handle.ToString(),
+      backend.executionContext.contextGeneration,
+      GetRendererExecutionGeneration());
 
   CStandaloneOpenGLInvocationStateGuard glInvocationState;
 

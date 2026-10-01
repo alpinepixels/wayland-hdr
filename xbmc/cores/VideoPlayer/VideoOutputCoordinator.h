@@ -47,6 +47,8 @@ struct PhysicalOutputSurfaceContract
 
 struct OutputImageDescriptionContract
 {
+  // Semantic output requirements only. Native image-description objects and their physical
+  // lifetime identities are represented by preparation/resource-owner bindings, not here.
   OutputSurfaceEncoding encoding{OutputSurfaceEncoding::SDR};
   OutputColorPrimaries primaries{OutputColorPrimaries::BT709};
   OutputColorTransfer transfer{OutputColorTransfer::SDR};
@@ -204,6 +206,11 @@ struct OutputResourceTokens
   OutputResourceRequirement metadata;
   OutputResourceRequirement target;
   OutputResourceRequirement gui;
+  // Physical lifetime of a runtime-generation-local output graph/pool. This is independent of
+  // semantic target-contract equality: a successor runtime may require a new owner while the
+  // target contract itself remains unchanged. Absence means this transition does not replace
+  // that physical owner; NOT_REQUIRED explicitly means the successor has no such owner.
+  std::optional<OutputResourceRequirement> runtimeOutputTarget;
 };
 
 struct ActiveOutputRecord
@@ -220,6 +227,10 @@ struct ActiveOutputRecord
   VideoOutputContracts contracts;
   OutputResourceTokens resources;
   PhysicalAvailability physicalAvailability{PhysicalAvailability::DRAWABLE};
+  // Active resource-set ownership is independent of the transition that created it. Adopted
+  // startup output has a valid owner identity and no transition generation/provenance.
+  OutputActiveOwnerIdentity ownerIdentity;
+  std::optional<OutputTransitionCorrelation> transitionProvenance;
 
   [[nodiscard]] bool IsDrawable() const
   {
@@ -280,6 +291,7 @@ enum class OutputResourceKind
   SURFACE,
   METADATA,
   RENDER_TARGET,
+  RUNTIME_OUTPUT_TARGET,
   GUI_COMPOSITE,
 };
 
@@ -311,6 +323,8 @@ enum class RetiringOutputState
 
 struct RetiringOutputRecord
 {
+  // Kept only for unpublished candidate rollback. Active-resource retirement is keyed by
+  // ownerIdentity and exact resource token instead.
   uint64_t retirementGeneration{0};
   std::optional<uint64_t> outputGeneration;
   std::optional<PresentationTargetUseCorrelation> targetUse;
@@ -318,7 +332,9 @@ struct RetiringOutputRecord
   RetiringOutputResource surface;
   RetiringOutputResource metadata;
   RetiringOutputResource target;
+  RetiringOutputResource runtimeOutputTarget;
   RetiringOutputResource gui;
+  OutputActiveOwnerIdentity ownerIdentity;
 
   [[nodiscard]] bool IsTerminallyComplete() const;
 };
@@ -327,6 +343,7 @@ enum class OutputCoordinatorResultCode
 {
   REQUESTED,
   REBOUND_ACTIVE,
+  ADOPTED_BASELINE,
   READY,
   DESTRUCTIVE_ACTIVATION_STARTED,
   PREVIOUS_SURFACE_PRESERVED,
@@ -363,6 +380,7 @@ struct OutputCoordinatorGenerationState
   // Preserved when an observer reconstructs the logical coordinator while native owners may
   // still be reporting terminal events. A new coordinator lifetime receives a new identity.
   OutputCoordinatorLifetimeIdentity coordinatorLifetimeIdentity;
+  uint64_t activeOwnerGeneration{0};
 };
 
 struct OutputCoordinatorResult
@@ -399,10 +417,12 @@ struct OutputCoordinatorActivationTicket
   uint64_t outputGeneration{};
   std::optional<uint64_t> activationAttemptGeneration;
   std::optional<OutputResourceToken> surfaceToken;
+  OutputActiveOwnerIdentity successorOwnerIdentity;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return value != 0 && transitionGeneration != 0 && outputGeneration != 0;
+    return value != 0 && transitionGeneration != 0 && outputGeneration != 0 &&
+           successorOwnerIdentity.IsValid();
   }
   friend bool operator==(const OutputCoordinatorActivationTicket&,
                          const OutputCoordinatorActivationTicket&) = default;
@@ -426,10 +446,11 @@ public:
   [[nodiscard]] const std::optional<PendingOutputRecord>& GetPending() const { return m_pending; }
   [[nodiscard]] const std::vector<RetiringOutputRecord>& GetRetiring() const { return m_retiring; }
   [[nodiscard]] std::optional<OutputResourceToken> AllocateResourceToken();
+  [[nodiscard]] std::optional<OutputActiveOwnerIdentity> AllocateActiveOwnerIdentity();
   [[nodiscard]] OutputCoordinatorGenerationState GenerationState() const
   {
     return {m_transitionGeneration, m_outputGeneration, m_activationAttemptGeneration,
-            m_resourceTokenGeneration, m_coordinatorLifetimeIdentity};
+            m_resourceTokenGeneration, m_coordinatorLifetimeIdentity, m_activeOwnerGeneration};
   }
   [[nodiscard]] OutputCoordinatorLifetimeIdentity LifetimeIdentity() const
   {
@@ -444,9 +465,21 @@ public:
   [[nodiscard]] OutputCoordinatorResult Request(
       const OutputPresentationAuthorization& authorization,
       const VideoOutputContracts& contracts,
-      uint64_t deadline);
+      uint64_t deadline,
+      bool forceSuccessor = false);
+  //! Installs an already-authoritative physical output as the initial active record. This is
+  //! adoption only: it allocates no transition and performs no platform activation.
+  [[nodiscard]] OutputCoordinatorResult AdoptExistingOutputBaseline(
+      const OutputPresentationAuthorization& authorization,
+      const VideoOutputContracts& contracts,
+      const OutputResourceTokens& resources);
+  //! Cancel only unpublished transition state while retaining the exact drawable active tuple and
+  //! existing retiring resources. Used for logical requalification, not physical invalidation.
+  [[nodiscard]] bool RequalifyActive() noexcept;
   [[nodiscard]] OutputCoordinatorResult MarkReady(uint64_t transitionGeneration,
                                                   const OutputResourceTokens& prerequisites);
+  [[nodiscard]] OutputCoordinatorResult BindRuntimeOutputTarget(
+      uint64_t transitionGeneration, OutputResourceRequirement requirement);
   //! Rebind a cancelled candidate after this exact destructive surface attempt. The pending
   //! transition remains non-drawable; this only replaces its unpublished resource prerequisites.
   [[nodiscard]] OutputCoordinatorResult ReplaceCancelledRuntimeCandidate(
@@ -457,7 +490,7 @@ public:
   //! consumed; the pending transition returns to REQUESTED so a different staged owner can bind.
   [[nodiscard]] bool DiscardPreparedRuntimeCandidate(
       uint64_t transitionGeneration,
-      std::optional<OutputResourceToken> targetToken) noexcept;
+      std::optional<OutputResourceToken> runtimeOutputTargetToken) noexcept;
   [[nodiscard]] OutputCoordinatorResult BeginDestructiveActivation(uint64_t transitionGeneration);
   //! Abort only an activation attempt whose predecessor-surface disposition has not been recorded.
   [[nodiscard]] bool AbortDestructiveActivationBeforeDisposition(
@@ -495,6 +528,11 @@ public:
       OutputResourceKind kind,
       uint64_t resourceGeneration,
       OutputResourceCompletion completion);
+  [[nodiscard]] OutputCoordinatorResult CompleteRetiringResource(
+      OutputActiveOwnerIdentity ownerIdentity,
+      OutputResourceKind kind,
+      uint64_t resourceGeneration,
+      OutputResourceCompletion completion);
   [[nodiscard]] bool HasDuplicateResourceOwnership() const;
 
 private:
@@ -504,7 +542,8 @@ private:
   void RetireResources(uint64_t retirementGeneration,
                        const OutputResourceTokens& resources,
                        std::optional<uint64_t> outputGeneration,
-                       std::optional<PresentationTargetUseCorrelation> targetUse = std::nullopt);
+                       std::optional<PresentationTargetUseCorrelation> targetUse = std::nullopt,
+                       OutputActiveOwnerIdentity ownerIdentity = {});
   void CancelPendingForReplacement();
 
   struct PreparedActivation
@@ -522,6 +561,7 @@ private:
   uint64_t m_outputGeneration{0};
   uint64_t m_activationAttemptGeneration{0};
   uint64_t m_resourceTokenGeneration{0};
+  uint64_t m_activeOwnerGeneration{0};
   uint64_t m_activationTicketGeneration{0};
   OutputCoordinatorLifetimeIdentity m_coordinatorLifetimeIdentity;
 };

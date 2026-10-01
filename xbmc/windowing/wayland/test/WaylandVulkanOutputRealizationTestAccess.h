@@ -1,6 +1,7 @@
 #pragma once
 
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
+#include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
 
 #include <thread>
 
@@ -19,6 +20,45 @@ public:
   static bool EstablishOwnerThread(CWinSystemWaylandVulkan& system)
   {
     return system.CheckRuntimeOwnerThread();
+  }
+
+  static bool PrepareAndDestroyWindowForTesting(CWinSystemWaylandVulkan& system)
+  {
+    return system.PrepareWindowSystemDestruction() && system.DestroyWindow();
+  }
+
+  static bool InstallCommittedRuntime(
+      CWinSystemWaylandVulkan& system,
+      std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeBundle> runtime)
+  {
+    if (system.m_runtimeController || !runtime)
+      return false;
+    auto controller = std::make_unique<
+        KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController>(system);
+    if (!KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+            InstallCommittedRuntime(*controller, std::move(runtime)))
+      return false;
+    system.m_runtimeController = std::move(controller);
+    return true;
+  }
+
+  static std::shared_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeBundle>
+  TakeCommittedRuntime(CWinSystemWaylandVulkan& system)
+  {
+    if (!system.m_runtimeController)
+      return {};
+    auto runtime = KODI::RENDERING::VULKAN::TEST::
+        VulkanRuntimeGenerationControllerTestAccess::TakeCommittedRuntime(
+            *system.m_runtimeController);
+    system.m_runtimeController.reset();
+    return runtime;
+  }
+
+  static void CommitOutputActivation(
+      CWinSystemWaylandVulkan& system,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime)
+  {
+    static_cast<void>(system.PublishActiveOutputPreparationFacts(runtime));
   }
 
   static bool RefreshRequested(const CWinSystemWaylandVulkan& system)
@@ -49,6 +89,19 @@ public:
   static bool HasVideoRequest(const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeRecipe.videoRequest.has_value();
+  }
+
+  static void SetVideoRuntimeIntent(CWinSystemWaylandVulkan& system)
+  {
+    system.m_runtimeRecipe.videoRequest =
+        KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleRequest{};
+    system.m_runtimeRecipe.outputTransitionCorrelation =
+        KODI::VIDEO::OutputTransitionCorrelation{{7}, 9};
+  }
+
+  static void ClearVideoRuntimeIntentAfterRendererShutdown(CWinSystemWaylandVulkan& system)
+  {
+    system.ClearVideoRuntimeIntentAfterRendererShutdown();
   }
 
   static bool HasRenderManager(const CWinSystemWaylandVulkan& system)

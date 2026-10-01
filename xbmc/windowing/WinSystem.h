@@ -31,6 +31,7 @@
 #include "utils/HDRCapabilities.h"
 
 #include <functional>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -120,6 +121,10 @@ public:
   {
     return *m_presentationTargetAuthority;
   }
+  const KODI::VIDEO::PresentationTargetAuthority& GetPresentationTargetAuthority() const noexcept
+  {
+    return *m_presentationTargetAuthority;
+  }
 
   //! Shared immutable video color-policy history for the application lifetime.
   KODI::VIDEO::VideoColorPolicyAuthority& GetVideoColorPolicyAuthority() noexcept
@@ -149,9 +154,13 @@ public:
       const KODI::VIDEO::VideoColorPolicySnapshots& colorPolicy);
 
   //! Publishes the current platform-neutral GUI presentation target facts.
-  KODI::VIDEO::PresentationTargetCoordinatorResult PublishGuiPresentationTarget(
+  virtual KODI::VIDEO::PresentationTargetCoordinatorResult PublishGuiPresentationTarget(
       const std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>& surface,
       const std::optional<KODI::WINDOWING::PresentationDrawableGeneration>& drawable);
+
+  //! True when a platform/runtime transaction, rather than RenderManager post-render, commits
+  //! physical presentation-target role changes. This is backend-neutral: it carries no WSI data.
+  [[nodiscard]] virtual bool UsesPlatformPresentationActivation() const noexcept { return false; }
 
   virtual const std::string GetName() { return "platform default"; }
 
@@ -351,20 +360,54 @@ public:
   {
     return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
   }
+  // The application-owned ledger is only a lifetime bridge for exact terminal results. It does
+  // not represent current output state; the platform coordinator remains authoritative.
+  virtual void SetSystemNeutralOutputCompletionLedger(
+      std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> ledger)
+  {
+    m_systemNeutralOutputCompletionLedger = std::move(ledger);
+  }
+  [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+  DeliverCurrentOutputAuthorizationCommandWithStatus(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+  {
+    using Delivery = KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
+    using LedgerResult = KODI::VIDEO::SystemNeutralOutputCompletionLedgerResult;
+    auto ledger = m_systemNeutralOutputCompletionLedger;
+    const bool systemNeutral =
+        command.authorization.owner == KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+    bool preparedByThisCall{false};
+    if (systemNeutral && ledger)
+    {
+      const auto prepared = ledger->Prepare(command);
+      if (prepared != LedgerResult::PREPARED && prepared != LedgerResult::DUPLICATE)
+        return Delivery::REJECTED;
+      preparedByThisCall = prepared == LedgerResult::PREPARED;
+    }
+    const auto status = SubmitCurrentOutputAuthorizationCommandWithStatus(command);
+    const bool accepted = status == Delivery::ACCEPTED || status == Delivery::DUPLICATE ||
+                         status == Delivery::PENDING;
+    if (systemNeutral && ledger && preparedByThisCall)
+    {
+      if (accepted)
+      {
+        if (ledger->Accept(command) != LedgerResult::ACCEPTED)
+          return Delivery::INVALID;
+      }
+      else
+      {
+        static_cast<void>(ledger->RejectAdmission(command));
+      }
+    }
+    return status;
+  }
   [[nodiscard]] virtual bool SubmitCurrentOutputAuthorizationCommand(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
   {
-    const auto status = SubmitCurrentOutputAuthorizationCommandWithStatus(command);
+    const auto status = DeliverCurrentOutputAuthorizationCommandWithStatus(command);
     return status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED ||
            status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE ||
            status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING;
-  }
-  // Physical output completion is backend-owned. This callback returns exact
-  // system-neutral idle-successor terminal evidence to the existing output
-  // shadow; it grants neither mutation nor presentation authority.
-  virtual void SetCanonicalIdleSdrSuccessorCompletionHandler(
-      std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> handler)
-  {
   }
   virtual std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetImageDescriptionActivationMailboxAuthorityTarget()
@@ -600,6 +643,9 @@ public:
   virtual bool HasContext() { return false; }
 
 protected:
+  std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger>
+      m_systemNeutralOutputCompletionLedger;
+
   void UpdateDesktopResolution(RESOLUTION_INFO& newRes, const std::string &output, int width, int height, float refreshRate, uint32_t dwFlags);
   void UpdateDesktopResolution(RESOLUTION_INFO& newRes,
                                const std::string& output,

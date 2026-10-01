@@ -29,13 +29,19 @@ public:
       const PresentationTargetIdentity& identity);
   [[nodiscard]] PresentationTargetCoordinatorResult ReconcileCandidate(
       const PresentationTargetCandidateObservation& candidate);
-  //! Publishes a fully-qualified backend-neutral semantic target atomically.
+  //! Legacy immediate-realization compatibility path. Native Vulkan geometry publication must
+  //! use ReconcileCandidate() and obtain a physical activation ticket after WSI readiness.
   [[nodiscard]] PresentationTargetCoordinatorResult PublishSemanticTarget(
       const PresentationTargetIdentity& identity);
-  [[nodiscard]] PresentationTargetCoordinatorResult ActivateSuccessor(
+  [[nodiscard]] std::optional<PresentationTargetActivationTicket> PrepareActivation(
       const PresentationTargetActivationEvidence& evidence,
       std::optional<PresentationTargetGeneration> expectedActive);
-  [[nodiscard]] PresentationTargetCoordinatorResult Activate(
+  [[nodiscard]] bool IsActivationTicketCurrent(
+      const PresentationTargetActivationTicket& ticket) const;
+  [[nodiscard]] PresentationTargetCoordinatorResult CommitActivation(
+      const PresentationTargetActivationTicket& ticket);
+  [[nodiscard]] bool CancelActivation(const PresentationTargetActivationTicket& ticket);
+  [[nodiscard]] PresentationTargetCoordinatorResult InvalidateActive(
       PresentationTargetGeneration generation);
   [[nodiscard]] PresentationTargetCoordinatorResult BeginRetirement(
       PresentationTargetGeneration generation);
@@ -48,6 +54,8 @@ public:
 private:
   mutable std::mutex m_mutex;
   PresentationTargetCoordinator m_coordinator;
+  std::optional<PresentationTargetActivationTicket> m_activationTicket;
+  std::uint64_t m_activationTicketSerial{};
 };
 
 } // namespace KODI::VIDEO

@@ -33,6 +33,7 @@ public:
   Create(const VulkanRuntimeSdrOutputGraphInput& input);
   [[nodiscard]] VulkanSdrOutputExecutor& Executor() noexcept { return *m_executor; }
   [[nodiscard]] VulkanOutputTargetPool& Targets() noexcept { return *m_targets; }
+  [[nodiscard]] const VulkanOutputTargetPool& Targets() const noexcept { return *m_targets; }
   [[nodiscard]] VulkanCompletedSdrOutputPublication& Publication() noexcept { return m_publication; }
   [[nodiscard]] const VulkanWaylandOutputRealization& Realization() const noexcept { return m_realization; }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }

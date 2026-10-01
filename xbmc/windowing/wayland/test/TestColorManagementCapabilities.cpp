@@ -345,6 +345,25 @@ TEST(TestWaylandColorManagementCapabilities, FaultedAuthorityRemainsDistinctFrom
   EXPECT_NE(query.status, DisplayCapabilityQueryStatus::UNSUPPORTED);
 }
 
+TEST(TestWaylandColorManagementCapabilities,
+     RendererShutdownRemovesVideoOnlyDesiredRuntimeIntent)
+{
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  CWinSystemWaylandVulkan system;
+  WaylandVulkanOutputRealizationTestAccess::SetVideoRuntimeIntent(system);
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::HasVideoRequest(system));
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                  .outputTransitionCorrelation.has_value());
+
+  WaylandVulkanOutputRealizationTestAccess::ClearVideoRuntimeIntentAfterRendererShutdown(system);
+
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasVideoRequest(system));
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                   .outputTransitionCorrelation.has_value());
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RecipeUpdatePending(system));
+}
+
 TEST(TestWaylandColorManagementCapabilities, NormalizesNamedTransfersAndPrimaries)
 {
   CWaylandColorCapabilityState state;
@@ -798,6 +817,53 @@ TEST(TestWaylandColorManagementCapabilities, CopiedProductionCallbacksAreSafeAft
   EXPECT_EQ(callbacks.supportedPrimaries(wayland::color_manager_v1_primaries::bt2020),
             WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED);
   EXPECT_EQ(callbacks.done(), WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED);
+}
+
+TEST(TestWaylandPresentationShutdown, SurfaceDestructionTerminalizesActiveTarget)
+{
+  using namespace KODI::VIDEO;
+
+  CWinSystemWaylandVulkan system;
+  auto& authority = system.GetPresentationTargetAuthority();
+  const PresentationTargetOutputProjection output{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  const auto requirements = BuildPresentationTargetFormatAlphaRequirements(output);
+  ASSERT_TRUE(requirements);
+  const auto activeIdentity = BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{31},
+      KODI::WINDOWING::PresentationDrawableGeneration{4}, output, *requirements);
+  ASSERT_TRUE(activeIdentity);
+  const auto activeGeneration = authority.BeginPreparing(*activeIdentity);
+  ASSERT_TRUE(activeGeneration);
+  const PresentationTargetActivationEvidence activeEvidence{
+      *activeGeneration, *activeIdentity, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+  const auto activeTicket = authority.PrepareActivation(activeEvidence, std::nullopt);
+  ASSERT_TRUE(activeTicket);
+  ASSERT_EQ(authority.CommitActivation(*activeTicket),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  const auto preparingIdentity = BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{31},
+      KODI::WINDOWING::PresentationDrawableGeneration{5}, output, *requirements);
+  ASSERT_TRUE(preparingIdentity);
+  ASSERT_TRUE(authority.BeginPreparing(*preparingIdentity));
+
+  // Exercise actual final window-system preparation and the derived/base DestroyWindow path.
+  // This fixture has no initialized native surface or runtime, but it does have an active
+  // application target whose authority must become terminal at successful window teardown.
+  ASSERT_TRUE(TEST::WaylandVulkanOutputRealizationTestAccess::
+                  PrepareAndDestroyWindowForTesting(system));
+
+  const auto terminal = authority.Snapshot();
+  EXPECT_FALSE(terminal.active);
+  EXPECT_FALSE(terminal.preparing);
+  EXPECT_FALSE(terminal.retiring);
+  ASSERT_TRUE(terminal.terminal);
+  EXPECT_EQ(terminal.terminal->generation, *activeGeneration);
+  EXPECT_EQ(terminal.terminal->identity, *activeIdentity);
+  EXPECT_EQ(terminal.terminal->lifecycle, PresentationTargetLifecycle::TERMINAL);
 }
 
 } // namespace KODI::WINDOWING::WAYLAND

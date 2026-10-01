@@ -382,7 +382,7 @@ TEST(TestPresentationTargetCoordinator, UnknownAndUnavailableCloseOrCancelFailCl
   EXPECT_EQ(coordinator.Snapshot().terminal->generation, preparing);
 }
 
-TEST(TestPresentationTargetCoordinator, UnknownCurrentnessReopensExactActiveUse)
+TEST(TestPresentationTargetCoordinator, CandidateUnknownDoesNotInvalidateActivePhysicalTarget)
 {
   PresentationTargetCoordinator coordinator;
   ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
@@ -393,7 +393,7 @@ TEST(TestPresentationTargetCoordinator, UnknownCurrentnessReopensExactActiveUse)
   EXPECT_EQ(coordinator.ReconcileCandidate({PresentationTargetCandidateAvailability::UNKNOWN,
                                             std::nullopt}),
             PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN);
-  EXPECT_FALSE(RequireActive(coordinator).AdmitsNewUse());
+  EXPECT_TRUE(RequireActive(coordinator).AdmitsNewUse());
   EXPECT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
             PresentationTargetCoordinatorResult::ACCEPTED);
   EXPECT_TRUE(RequireActive(coordinator).AdmitsNewUse());
@@ -401,6 +401,29 @@ TEST(TestPresentationTargetCoordinator, UnknownCurrentnessReopensExactActiveUse)
   EXPECT_EQ(RequireActive(coordinator).identity, Identity());
   EXPECT_FALSE(coordinator.Snapshot().preparing);
   EXPECT_FALSE(coordinator.Snapshot().retiring);
+}
+
+TEST(TestPresentationTargetCoordinator, ExplicitActiveInvalidationBeginsPhysicalRetirement)
+{
+  PresentationTargetCoordinator coordinator;
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto activeGeneration = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.Activate(activeGeneration),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  EXPECT_EQ(coordinator.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::UNAVAILABLE, std::nullopt}),
+            PresentationTargetCoordinatorResult::CANDIDATE_UNAVAILABLE);
+  EXPECT_TRUE(RequireActive(coordinator).AdmitsNewUse());
+  EXPECT_FALSE(coordinator.Snapshot().retiring);
+
+  EXPECT_EQ(coordinator.InvalidateActive(activeGeneration),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_FALSE(coordinator.Snapshot().active);
+  ASSERT_TRUE(coordinator.Snapshot().retiring);
+  EXPECT_EQ(coordinator.Snapshot().retiring->generation, activeGeneration);
+  EXPECT_FALSE(coordinator.Snapshot().retiring->AdmitsNewUse());
 }
 
 TEST(TestPresentationTargetCoordinator, SuccessorActivationIsExactAndFailureAtomic)

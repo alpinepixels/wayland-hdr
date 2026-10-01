@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+
 #include "rendering/vulkan/CRenderSystemVulkan.h"
 #include "rendering/vulkan/VulkanNativeOutputPolicy.h"
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
@@ -90,10 +92,20 @@ public:
       const KODI::VIDEO::VideoOutputColorState* desiredOutput,
       CRenderManager& renderManager) override;
 
+  [[nodiscard]] KODI::VIDEO::OutputSurfacePreparationProducerSnapshot
+  GetOutputPreparationSurfaceSnapshot() const override;
+  [[nodiscard]] KODI::VIDEO::GuiCompositePreparationProducerSnapshot
+  GetOutputPreparationGuiSnapshot() const override;
+
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RuntimeBundle() const noexcept
   {
-    return m_runtimeController ? m_runtimeController->ActiveRuntime() : nullptr;
+    return m_runtimeController ? m_runtimeController->CurrentExecutionRuntime() : nullptr;
   }
+
+  KODI::VIDEO::PresentationTargetCoordinatorResult PublishGuiPresentationTarget(
+      const std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>& surface,
+      const std::optional<KODI::WINDOWING::PresentationDrawableGeneration>& drawable) override;
+  [[nodiscard]] bool UsesPlatformPresentationActivation() const noexcept override { return true; }
 
   [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot>
   AcquireSnapshot() noexcept override;
@@ -103,6 +115,11 @@ public:
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor) noexcept override;
   [[nodiscard]] bool CanPrepareSuccessorWhileActive(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::CandidateBuildReadiness
+  EvaluateCandidateBuildReadiness(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept override;
@@ -138,9 +155,12 @@ public:
   void OutputActivationCommitted(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override;
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket) noexcept override;
   [[nodiscard]] bool RetiredRuntimeResourcesTerminal(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept override;
+  [[nodiscard]] bool RuntimeRequiredByPresentationAuthority(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   [[nodiscard]] bool ProgressRetiredRuntimeResources(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress
@@ -177,11 +197,24 @@ private:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
   [[nodiscard]] bool ConsumeFinalShutdownAuthorities() noexcept;
   void RefreshOutputEnvironmentOnOwnerThread() noexcept;
+  void ClearVideoRuntimeIntentAfterRendererShutdown() noexcept;
+  //! Retire presentation roles only after terminal native-surface destruction succeeded.
+  void RetirePresentationTargetsAfterSurfaceDestruction() noexcept;
   [[nodiscard]] bool UpdateRuntimeRecipeForVideoOutputTransition(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       const KODI::VIDEO::VideoOutputColorState* desiredOutput) noexcept;
   void UnregisterOutputEnvironmentSettingsCallback() noexcept;
   void PublishCurrentVideoFrame() noexcept;
+  enum class OutputPreparationFactsStatus
+  {
+    READY,
+    WAITING_FOR_ACTIVE_PRESENTATION_RUNTIME,
+    REJECTED,
+  };
+  [[nodiscard]] OutputPreparationFactsStatus PublishActiveOutputPreparationFacts(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
+  void RetireActiveOutputPreparationFacts(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
   [[nodiscard]] std::optional<
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput>
   BuildOutputRealizationInput(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
@@ -192,6 +225,11 @@ protected:
   void OnOutputEnvironmentMayHaveChanged() override;
 
 private:
+
+  KODI::VIDEO::OutputSurfacePreparationProducerOwner m_outputPreparationSurfaceOwner;
+  KODI::VIDEO::GuiCompositePreparationProducerOwner m_outputPreparationGuiOwner;
+  KODI::VIDEO::OutputOwnerInstanceIdentity m_outputPreparationRuntimeOwner;
+  uint64_t m_outputPreparationSwapchainGeneration{};
 
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress>
@@ -220,6 +258,8 @@ private:
   bool m_outputEnvironmentSettingsCallbackRegistered{};
   bool m_runtimeRecipeUpdatePending{};
   bool m_loggedRuntimeStateProgression{};
+  // Diagnostic deduplication only; physical presentation authority remains canonical.
+  uint64_t m_lastUnresolvedPresentationTargetGeneration{};
   CSizeInt m_contextSize;
   bool m_guiCompositeAdmitted{};
   bool m_guiRenderExecuted{};

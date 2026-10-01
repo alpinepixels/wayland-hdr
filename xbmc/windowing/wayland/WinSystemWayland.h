@@ -166,10 +166,8 @@ public:
   [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
-  [[nodiscard]] bool SubmitCurrentOutputAuthorizationCommand(
-      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
-  void SetCanonicalIdleSdrSuccessorCompletionHandler(
-      std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> handler) override;
+  void SetSystemNeutralOutputCompletionLedger(
+      std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> ledger) override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetImageDescriptionActivationMailboxAuthorityTarget() override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>

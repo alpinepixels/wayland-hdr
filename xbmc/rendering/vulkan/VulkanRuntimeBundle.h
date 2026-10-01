@@ -24,6 +24,7 @@
 #include <string>
 #include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
+#include "cores/VideoPlayer/PresentationTargetCoordinator.h"
 
 class CRenderManager;
 
@@ -46,6 +47,8 @@ class VulkanRuntimeExecutionAuthority;
 namespace KODI::RENDERING::VULKAN
 {
 
+// Runtime lifecycle/execution admission only. Physical presentation roles are owned by the
+// backend-neutral PresentationTargetAuthority and must not be inferred from this enum.
 enum class VulkanRuntimeState
 {
   UNINITIALIZED,
@@ -334,6 +337,11 @@ public:
   {
     return m_realizationKey;
   }
+  [[nodiscard]] const KODI::VIDEO::PresentationTargetIdentity&
+  OutputPresentationTargetIdentity() const noexcept
+  {
+    return m_presentationTargetIdentity;
+  }
   [[nodiscard]] bool SetRealizationKey(VulkanRuntimeRealizationKey key) noexcept
   {
     if (!key.IsValid() || m_realizationKey ||
@@ -348,6 +356,18 @@ public:
   [[nodiscard]] KODI::VIDEO::OutputOwnerInstanceIdentity OwnerInstanceIdentity() const noexcept
   {
     return m_ownerInstanceIdentity;
+  }
+  [[nodiscard]] KODI::VIDEO::OutputActiveOwnerIdentity ActiveOutputOwnerIdentity() const noexcept
+  {
+    return m_activeOutputOwnerIdentity;
+  }
+  [[nodiscard]] bool SetActiveOutputOwnerIdentity(
+      KODI::VIDEO::OutputActiveOwnerIdentity identity) noexcept
+  {
+    if (!identity.IsValid() || m_activeOutputOwnerIdentity.IsValid())
+      return false;
+    m_activeOutputOwnerIdentity = identity;
+    return true;
   }
   [[nodiscard]] const std::optional<KODI::VIDEO::OutputTransitionCorrelation>&
   OutputTransitionProvenance() const noexcept
@@ -401,6 +421,11 @@ public:
   {
     return m_nativeReady;
   }
+  [[nodiscard]] bool IsVideoFrameExpected() const noexcept { return m_videoFrameExpected; }
+  [[nodiscard]] bool HasPresentedVideoFrame() const noexcept
+  {
+    return m_presentedVideoFrame.has_value();
+  }
   [[nodiscard]] uint64_t SwapchainGeneration() const noexcept
   {
     return m_native.wayland ? m_native.wayland->Target().Identity().swapchainGeneration : 0;
@@ -421,7 +446,15 @@ public:
     return m_native.wayland.get();
   }
   [[nodiscard]] VulkanRuntimeSdrOutputGraph* OutputGraph() noexcept { return m_native.output.get(); }
+  [[nodiscard]] const VulkanRuntimeSdrOutputGraph* OutputGraph() const noexcept
+  {
+    return m_native.output.get();
+  }
   [[nodiscard]] VulkanRuntimePqOutputGraph* PqOutputGraph() noexcept
+  {
+    return m_native.pqOutput.get();
+  }
+  [[nodiscard]] const VulkanRuntimePqOutputGraph* PqOutputGraph() const noexcept
   {
     return m_native.pqOutput.get();
   }
@@ -523,7 +556,8 @@ public:
   [[nodiscard]] VulkanRuntimeOutputRealizationResult PrepareOutput(
       const OutputRealizationInput& input) noexcept;
   [[nodiscard]] VulkanRuntimeOutputRealizationResult CommitPresentation(
-      VulkanRuntimeBundle* predecessor) noexcept;
+      VulkanRuntimeBundle* predecessor,
+      bool predecessorSurfaceDestructionAuthorized = false) noexcept;
   [[nodiscard]] VulkanRuntimeVideoGraphAttachResult AttachVideoGraph(
       const VulkanLibplaceboProducerBundleRequest& request) noexcept;
   //! Roll back a newly attached, not-yet-used video graph during admission.
@@ -535,6 +569,12 @@ public:
   [[nodiscard]] bool EndFrame() noexcept;
   void ProgressNativeFrameWork() noexcept;
   [[nodiscard]] VulkanNativeFrameProgressResult PresentCompletedNativeFrame(
+      uint64_t presentationFeedbackId = 0) noexcept;
+  //! Present only as the exact owner resolved for the shared ACTIVE presentation target. This
+  //! may submit already-completed output while general runtime execution is quiescing/quiescent.
+  [[nodiscard]] VulkanNativeFrameProgressResult PresentCompletedOutputForPresentationTarget(
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity,
       uint64_t presentationFeedbackId = 0) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
@@ -593,6 +633,7 @@ private:
     NORMAL,
     DRAIN,
     CANDIDATE_EXECUTION,
+    PRESENTATION_OWNER,
   };
   void ProgressNativeFrameWork(NativeFrameProgressMode mode) noexcept;
   VulkanNativeFrameProgressResult PresentCompletedNativeFrame(
@@ -603,6 +644,7 @@ private:
   Callbacks m_callbacks;
   uint64_t m_generation{1};
   KODI::VIDEO::OutputOwnerInstanceIdentity m_ownerInstanceIdentity;
+  KODI::VIDEO::OutputActiveOwnerIdentity m_activeOutputOwnerIdentity;
   std::optional<KODI::VIDEO::OutputTransitionCorrelation> m_outputTransitionCorrelation;
   std::optional<VulkanNativeOutputPolicySnapshot> m_outputPolicy;
   std::weak_ptr<VulkanRuntimeExecutionAuthority> m_executionAuthority;

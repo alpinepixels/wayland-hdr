@@ -2,6 +2,7 @@
 
 #include "VulkanRuntimeExecutionAuthority.h"
 #include "VulkanRuntimeVideoGraph.h"
+#include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 
 #include <map>
@@ -62,6 +63,18 @@ public:
                     unsigned int alpha) override;
   bool RenderCapture(int, CRenderCapture*) override { return false; }
   KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
+
+  KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
+  GetOutputPreparationRenderTargetSnapshot() const override;
+
+  void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle) override
+  {
+    PrepareQualifiedOutputRenderTarget(handle, 0);
+  }
+
+  void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle,
+                                          uint32_t fieldFlags) override;
+
   bool ConfigChanged(const VideoPicture& picture) override;
   bool SupportsMultiPassRendering() override { return false; }
   bool Supports(ESCALINGMETHOD) const override { return false; }
@@ -101,6 +114,39 @@ private:
     [[nodiscard]] bool IsValid() const noexcept;
     [[nodiscard]] bool operator==(const ConfigurationKey&) const noexcept = default;
   };
+
+  struct FrameOutputPreparationRecord
+  {
+    ::VideoPictureIdentity source;
+    KODI::VIDEO::OutputEncoding encoding{KODI::VIDEO::OutputEncoding::INVALID};
+    VulkanRuntimeVideoGraph* graph{};
+  };
+
+  struct OutputPreparationPublicationIdentity
+  {
+    const VulkanRuntimeVideoGraph* graph{};
+    GraphicsExecutionContextIdentity executionContext;
+    uint64_t targetGeneration{};
+    uint64_t imageGeneration{};
+  };
+
+  [[nodiscard]] VulkanRuntimeVideoGraph* FrameGraphForOutputPreparation(
+      const RenderFrameHandle& handle) const noexcept;
+
+  void PublishOutputPreparationTarget(VulkanRuntimeVideoGraph& graph,
+                                      const RenderFrameHandle& handle,
+                                      uint32_t fieldFlags) noexcept;
+
+  void RetireOutputPreparationTarget() noexcept;
+
+  KODI::VIDEO::VideoRenderTargetPreparationProducerOwner
+      m_outputPreparationTargetProducer;
+
+  std::map<std::pair<int, uint64_t>, FrameOutputPreparationRecord>
+      m_frameOutputPreparation;
+
+  std::optional<OutputPreparationPublicationIdentity>
+      m_outputPreparationPublicationIdentity;
 
   VulkanRuntimeVideoGraph* m_graph{};
   std::shared_ptr<std::atomic_bool> m_runtimeValid;

@@ -56,6 +56,7 @@ public:
 
   [[nodiscard]] VulkanPqOutputExecutor& Executor() noexcept { return *m_executor; }
   [[nodiscard]] VulkanOutputTargetPool& Targets() noexcept { return *m_targets; }
+  [[nodiscard]] const VulkanOutputTargetPool& Targets() const noexcept { return *m_targets; }
   [[nodiscard]] const VulkanCompletedPqOutputPublication& Publication() const noexcept
   {
     return m_publication;

@@ -6,6 +6,7 @@
 #include "VideoOutputPreparationCollector.h"
 
 #include "VideoColorRenderExecution.h"
+#include "utils/log.h"
 
 #include <algorithm>
 #include <cmath>
@@ -346,6 +347,47 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
       executionContextGeneration == 0 ||
       target.executionContextGeneration != executionContextGeneration)
   {
+    const bool identityMatch =
+        SameIdentity(target.identity, authorization.identity);
+    const bool handleMatch =
+        target.handle == authorization.handle;
+    const bool rendererMatch =
+        target.rendererGeneration == authorization.rendererGeneration;
+    const bool executionMatch =
+        target.executionContextGeneration == executionContextGeneration;
+    const bool neutralPair =
+        target.systemNeutral &&
+        authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+
+    CLog::Log(
+        LOGERROR,
+        "R1-T-STALE "
+        "targetNeutral={} authOwner={} neutralPair={} "
+        "identityMatch={} "
+        "targetIdentity={}:{}:{} authIdentity={}:{}:{} "
+        "handleMatch={} targetHandle={} authHandle={} "
+        "rendererMatch={} targetRenderer={} authRenderer={} "
+        "executionMatch={} targetExecution={} requestedExecution={}",
+        target.systemNeutral,
+        static_cast<int>(authorization.owner),
+        neutralPair,
+        identityMatch,
+        target.identity.epoch,
+        target.identity.sequence,
+        target.identity.timelineGeneration,
+        authorization.identity.epoch,
+        authorization.identity.sequence,
+        authorization.identity.timelineGeneration,
+        handleMatch,
+        target.handle.ToString(),
+        authorization.handle.ToString(),
+        rendererMatch,
+        target.rendererGeneration,
+        authorization.rendererGeneration,
+        executionMatch,
+        target.executionContextGeneration,
+        executionContextGeneration);
+
     result.status = VideoOutputPreparationStatus::STALE_RENDER_TARGET;
     return result;
   }

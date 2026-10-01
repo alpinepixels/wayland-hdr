@@ -6,6 +6,7 @@
 #pragma once
 
 #include "VideoOutputContractBuilder.h"
+#include "VideoOutputPreparationProducer.h"
 #include "VideoColorRenderExecution.h"
 #include "VideoGuiCompositeParticipant.h"
 
@@ -13,6 +14,8 @@
 #include <cstddef>
 #include <optional>
 #include <deque>
+#include <mutex>
+#include <memory>
 #include <vector>
 
 class CTestRenderManagerFlushAccess;
@@ -175,6 +178,16 @@ enum class CurrentOutputMailboxEventType
   INVALIDATION,
 };
 
+// Logical output qualification can be revoked without implying that the
+// committed physical output ceased to exist. Generic invalidation still tears
+// down coordinator state; collector-originated output requalification may
+// preserve the exact committed output as the predecessor baseline.
+enum class CurrentOutputInvalidationMode
+{
+  DISCARD_COORDINATOR,
+  REQUALIFY_COMMITTED_OUTPUT,
+};
+
 struct CurrentOutputMailboxEvent
 {
   CurrentOutputMailboxEventType type{CurrentOutputMailboxEventType::INVALIDATION};
@@ -183,6 +196,28 @@ struct CurrentOutputMailboxEvent
   // Commands published while runtime activation is deferred have not yet crossed the platform
   // handoff boundary. The drain must deliver them before applying their shadow event.
   bool requiresPlatformHandoff{false};
+  CurrentOutputInvalidationMode invalidationMode{
+      CurrentOutputInvalidationMode::DISCARD_COORDINATOR};
+};
+
+// Exact physical facts for an already-live Vulkan output. The window system stages these only
+// after validating its active runtime/Wayland target against PresentationTargetAuthority; the
+// observer later adopts them only when a qualified output command names that same target.
+struct OutputExistingPhysicalBaselineFacts
+{
+  PresentationTargetUseCorrelation targetUse;
+  OutputOwnerInstanceIdentity runtimeOwner;
+  uint64_t runtimeGeneration{0};
+  uint64_t swapchainGeneration{0};
+  uint64_t executionContextGeneration{0};
+  OutputSurfacePreparationProducerFacts surface;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return targetUse.IsValid() && runtimeOwner.IsValid() && runtimeGeneration != 0 &&
+           swapchainGeneration != 0 && executionContextGeneration != 0 && surface.IsValid() &&
+           surface.availability == OutputPreparationAvailability::AVAILABLE;
+  }
 };
 
 enum class CurrentOutputMailboxResult
@@ -190,16 +225,66 @@ enum class CurrentOutputMailboxResult
   PUBLISHED,
   INVALIDATED,
   EMPTY,
+  TRANSFERRED_TO_PLATFORM,
   GENERATION_EXHAUSTED,
   ALLOCATION_FAILED,
   DEFERRED,
+};
+
+enum class SystemNeutralOutputCompletionLedgerResult
+{
+  PREPARED,
+  ACCEPTED,
+  COMPLETED_SUCCESS,
+  COMPLETED_FAILURE,
+  CANCELLED,
+  DUPLICATE,
+  STALE,
+  INVALID,
+};
+
+// Application-scoped transport ledger for exact system-neutral output commands. This records
+// command admission and terminal delivery only; physical/current output truth remains owned by
+// the platform output coordinator.
+class SystemNeutralOutputCompletionLedger
+{
+public:
+  [[nodiscard]] SystemNeutralOutputCompletionLedgerResult Prepare(
+      const CurrentOutputAuthorizationCommand& command);
+  [[nodiscard]] SystemNeutralOutputCompletionLedgerResult Accept(
+      const CurrentOutputAuthorizationCommand& command);
+  [[nodiscard]] SystemNeutralOutputCompletionLedgerResult RejectAdmission(
+      const CurrentOutputAuthorizationCommand& command);
+  [[nodiscard]] SystemNeutralOutputCompletionLedgerResult Complete(
+      const CurrentOutputAuthorizationCommand& command, bool physicalSuccess);
+  void CancelPending() noexcept;
+
+private:
+  struct Entry
+  {
+    CurrentOutputAuthorizationCommand command;
+    SystemNeutralOutputCompletionLedgerResult result{
+        SystemNeutralOutputCompletionLedgerResult::PREPARED};
+  };
+
+  [[nodiscard]] Entry* FindExact(const CurrentOutputAuthorizationCommand& command) noexcept;
+  [[nodiscard]] const Entry* FindExact(
+      const CurrentOutputAuthorizationCommand& command) const noexcept;
+  [[nodiscard]] bool HasConflictingIdentity(
+      const CurrentOutputAuthorizationCommand& command) const noexcept;
+
+  std::mutex m_mutex;
+  std::vector<Entry> m_entries;
+  bool m_cancelled{false};
 };
 
 class CurrentOutputAuthorizationMailbox
 {
 public:
   [[nodiscard]] CurrentOutputMailboxResult Publish(CurrentOutputAuthorizationCommand command);
-  [[nodiscard]] CurrentOutputMailboxResult Invalidate();
+  [[nodiscard]] CurrentOutputMailboxResult Invalidate(
+      CurrentOutputInvalidationMode mode =
+          CurrentOutputInvalidationMode::DISCARD_COORDINATOR);
   // Unlike Peek(), this exposes the exact latest command even while a prior invalidation is still
   // pending for the shadow observer. It is used only by the publisher to copy its just-assigned
   // transport command before releasing the mailbox lock.
@@ -207,6 +292,8 @@ public:
   [[nodiscard]] std::optional<CurrentOutputMailboxEvent> Peek() const;
   [[nodiscard]] bool Matches(const CurrentOutputMailboxEvent& event) const;
   [[nodiscard]] bool Consume(const CurrentOutputMailboxEvent& event);
+  [[nodiscard]] CurrentOutputMailboxResult TransferSystemNeutralToPlatform(
+      const CurrentOutputAuthorizationCommand& command);
   [[nodiscard]] std::optional<CurrentOutputMailboxEvent> Take();
   [[nodiscard]] bool BeginActivationDeferral(OutputTransitionCorrelation correlation);
   [[nodiscard]] bool EndActivationDeferral(OutputTransitionCorrelation correlation) noexcept;
@@ -236,6 +323,8 @@ private:
   uint64_t m_mailboxGeneration{0};
   uint64_t m_qualificationGeneration{1};
   std::optional<uint64_t> m_pendingInvalidation;
+  CurrentOutputInvalidationMode m_pendingInvalidationMode{
+      CurrentOutputInvalidationMode::DISCARD_COORDINATOR};
   std::optional<CurrentOutputAuthorizationCommand> m_latestCommand;
   std::optional<OutputTransitionCorrelation> m_activationDeferral;
   std::deque<CurrentOutputMailboxEvent> m_activationDeferredEvents;
@@ -315,11 +404,21 @@ struct OutputOwnerRetirementResult
 // allocated by VideoOutputCoordinator. The owner generation remains provenance, never the token.
 struct OutputOwnerResourceBinding
 {
-  OutputTransitionCorrelation correlation;
+  // Optional immutable creation provenance. Startup-adopted physical resources have no creating
+  // output transition.
+  std::optional<OutputTransitionCorrelation> correlation;
+  // Current coordinator owner. It is assigned on activation/adoption and transferred without
+  // changing the physical token or creation provenance.
+  OutputActiveOwnerIdentity currentOwner;
   OutputResourceKind kind{OutputResourceKind::METADATA};
   OutputResourceRequirement requirement;
+  // For METADATA this is the exact promoted Wayland preparation lifetime, owned by the active
+  // output authority outside VulkanRuntimeBundle. It is not the candidate-local PQ image
+  // description held and retired by a runtime bundle.
   std::optional<uint64_t> ownerResourceGeneration;
+  // Current runtime owner where applicable. Creation owner remains separately auditable.
   std::optional<OutputOwnerInstanceIdentity> ownerInstanceIdentity;
+  std::optional<OutputOwnerInstanceIdentity> creationOwnerInstanceIdentity;
   OutputOwnerBindingLifecycle lifecycle{OutputOwnerBindingLifecycle::PENDING};
 };
 
@@ -332,8 +431,10 @@ struct OutputOwnerBindingPromotionTicket
   OutputCoordinatorActivationTicket activation;
   uint64_t bindingRevision{};
   std::vector<size_t> activate;
+  std::vector<size_t> transfer;
   std::vector<size_t> retire;
   std::vector<size_t> terminalize;
+  std::optional<OutputOwnerInstanceIdentity> successorOwnerInstanceIdentity;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -388,6 +489,8 @@ public:
       std::optional<OutputResourceToken> surfaceToken,
       std::optional<uint64_t> activationAttemptGeneration,
       OutputCoordinatorActivationTicket& ticket);
+  [[nodiscard]] bool StageExistingPhysicalBaseline(
+      OutputExistingPhysicalBaselineFacts facts) noexcept;
   [[nodiscard]] OutputCoordinatorResult BeginCoordinatorDestructiveActivation(
       OutputTransitionCorrelation correlation);
   [[nodiscard]] bool AbortCoordinatorDestructiveActivationBeforeDisposition(
@@ -445,6 +548,8 @@ public:
   }
   [[nodiscard]] std::vector<OutputOwnerResourceBinding> OwnerBindingsFor(
       OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] std::vector<OutputOwnerResourceBinding> OwnerBindingsFor(
+      OutputActiveOwnerIdentity ownerIdentity) const;
   [[nodiscard]] OutputOwnerBindingStatus MarkOwnerBindingsActive(
       OutputTransitionCorrelation correlation);
   [[nodiscard]] OutputOwnerBindingStatus PrepareOwnerBindingPromotion(
@@ -458,8 +563,17 @@ public:
       uint64_t retirementGeneration,
       OutputResourceKind kind,
       OutputResourceToken token);
+  [[nodiscard]] OutputOwnerBindingStatus MarkOwnerBindingRetiring(
+      OutputActiveOwnerIdentity ownerIdentity,
+      OutputResourceKind kind,
+      OutputResourceToken token);
   [[nodiscard]] OutputOwnerRetirementResult CompleteOwnerResourceRetirement(
       uint64_t retirementGeneration,
+      OutputResourceKind kind,
+      OutputResourceToken token,
+      OutputResourceCompletion completion);
+  [[nodiscard]] OutputOwnerRetirementResult CompleteOwnerResourceRetirement(
+      OutputActiveOwnerIdentity ownerIdentity,
       OutputResourceKind kind,
       OutputResourceToken token,
       OutputResourceCompletion completion);
@@ -483,6 +597,11 @@ private:
       OutputTransitionCorrelation correlation,
       OutputResourceKind kind,
       OutputOwnerBindingLifecycle lifecycle) const noexcept;
+  [[nodiscard]] bool RequiresMetadataOwnerReplacement(
+      const VideoOutputContractChangePlan& changes,
+      const PendingOutputRecord& pending) const noexcept;
+  [[nodiscard]] bool MetadataPhysicalPreparationMatchesActive(
+      const OutputImageDescriptionPreparation& requested) const noexcept;
   void MarkCorrelationBindingsRetiring(OutputTransitionCorrelation correlation) noexcept;
   void BumpOwnerBindingRevision() noexcept;
 
@@ -493,6 +612,9 @@ private:
   uint64_t m_ownerBindingRevision{1};
   uint64_t m_qualificationGeneration{1};
   uint64_t m_observationGeneration{0};
+  bool m_requiresRequalification{false};
+  std::optional<OutputExistingPhysicalBaselineFacts> m_existingPhysicalBaseline;
+  bool m_baselineAdoptionDecisionLogged{false};
   std::optional<VideoOutputShadowClassification> m_lastLoggedClassification;
   std::optional<VideoOutputShadowReason> m_lastLoggedReason;
 };

@@ -228,6 +228,9 @@ bool CWinSystemWayland::DestroyWindowSystem()
               "WAYLAND-QUIESCENCE destruction=FAILED stage=WINDOW_CLOSE unresolved output work");
     return false;
   }
+  if (m_systemNeutralOutputCompletionLedger)
+    m_systemNeutralOutputCompletionLedger->CancelPending();
+  SetSystemNeutralOutputCompletionLedger({});
   m_colorManager.reset();
   // wl_display_disconnect frees all proxy objects, so we have to make sure
   // all stuff is gone on the C++ side before that
@@ -2126,27 +2129,36 @@ void CWinSystemWayland::SubmitSurfaceActivationAuthorization(
     static_cast<void>(m_colorManager->SubmitSurfaceActivationMailbox(authorization));
 }
 
-bool CWinSystemWayland::SubmitCurrentOutputAuthorizationCommand(
-    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
-{
-  const auto status = SubmitCurrentOutputAuthorizationCommandWithStatus(command);
-  return status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED ||
-         status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE ||
-         status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING;
-}
-
 KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
 CWinSystemWayland::SubmitCurrentOutputAuthorizationCommandWithStatus(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
 {
+  if (command.authorization.owner == KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL &&
+      !m_systemNeutralOutputCompletionLedger)
+    return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
   return SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(command, false);
 }
 
-void CWinSystemWayland::SetCanonicalIdleSdrSuccessorCompletionHandler(
-    std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> handler)
+void CWinSystemWayland::SetSystemNeutralOutputCompletionLedger(
+    std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> ledger)
 {
+  CWinSystemBase::SetSystemNeutralOutputCompletionLedger(ledger);
   if (m_colorManager)
-    m_colorManager->SetCanonicalIdleSdrSuccessorCompletionHandler(std::move(handler));
+  {
+    if (!ledger)
+    {
+      m_colorManager->SetCanonicalIdleSdrSuccessorCompletionHandler({});
+      return;
+    }
+    const std::weak_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> weakLedger = ledger;
+    m_colorManager->SetCanonicalIdleSdrSuccessorCompletionHandler(
+        [weakLedger](const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+                     bool physicalSuccess)
+        {
+          if (const auto locked = weakLedger.lock())
+            static_cast<void>(locked->Complete(command, physicalSuccess));
+        });
+  }
 }
 
 KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus

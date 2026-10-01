@@ -173,18 +173,105 @@ TEST(TestVideoOutputCoordinator, OrthogonalOwnershipCoexists)
   EXPECT_EQ(coordinator.GetRetiring().size(), 1U);
 }
 
+TEST(TestVideoOutputCoordinator, AdoptsExistingOutputWithoutTransitionProvenance)
+{
+  VideoOutputCoordinator coordinator;
+  OutputResourceTokens baseline;
+  baseline.surface = OutputResourceToken{41};
+  baseline.metadata = OutputResourceRequirement::NotRequired();
+  baseline.target = OutputResourceRequirement::NotRequired();
+  baseline.runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{42});
+  baseline.gui = OutputResourceRequirement::NotRequired();
+
+  const auto adopted = coordinator.AdoptExistingOutputBaseline(Neutral(), Sdr(), baseline);
+  ASSERT_EQ(adopted.code, OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  ASSERT_TRUE(coordinator.GetActive());
+  const auto& active = *coordinator.GetActive();
+  EXPECT_EQ(active.transitionGeneration, 0U);
+  EXPECT_FALSE(active.transitionProvenance);
+  EXPECT_TRUE(active.ownerIdentity.IsValid());
+  EXPECT_NE(coordinator.GetDrawableActive(), nullptr);
+  EXPECT_EQ(coordinator.GenerationState().transitionGeneration, 0U);
+  EXPECT_TRUE(coordinator.GetPending() == std::nullopt);
+  EXPECT_TRUE(coordinator.GetRetiring().empty());
+}
+
+TEST(TestVideoOutputCoordinator, FirstSuccessorUsesAdoptedBaselineAndReplacesRuntimeTarget)
+{
+  VideoOutputCoordinator coordinator;
+  OutputResourceTokens baseline;
+  baseline.surface = OutputResourceToken{41};
+  baseline.metadata = OutputResourceRequirement::NotRequired();
+  baseline.target = OutputResourceRequirement::NotRequired();
+  baseline.runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{42});
+  baseline.gui = OutputResourceRequirement::NotRequired();
+  ASSERT_EQ(coordinator.AdoptExistingOutputBaseline(Neutral(), Sdr(), baseline).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto predecessorOwner = coordinator.GetActive()->ownerIdentity;
+
+  auto successorContracts = Sdr();
+  successorContracts.gui.sdrReferenceWhiteNits = 250.0F;
+  const auto request = coordinator.Request(Presentation(2, 2), successorContracts, 200);
+  ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  OutputResourceTokens prerequisites;
+  prerequisites.metadata = OutputResourceRequirement::NotRequired();
+  prerequisites.target = OutputResourceRequirement::NotRequired();
+  prerequisites.runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{43});
+  prerequisites.gui = OutputResourceRequirement::NotRequired();
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, prerequisites).code,
+            OutputCoordinatorResultCode::READY);
+
+  OutputCoordinatorActivationTicket ticket;
+  ASSERT_EQ(coordinator.PrepareActivation(request.transitionGeneration, std::nullopt, std::nullopt,
+                                          ticket)
+                .code,
+            OutputCoordinatorResultCode::ACTIVATION_PREPARED);
+  EXPECT_TRUE(ticket.successorOwnerIdentity.IsValid());
+  coordinator.CommitActivation(ticket);
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->resources.surface, baseline.surface);
+  EXPECT_NE(coordinator.GetActive()->ownerIdentity, predecessorOwner);
+  ASSERT_EQ(coordinator.GetRetiring().size(), 1U);
+  EXPECT_EQ(coordinator.GetRetiring().front().ownerIdentity, predecessorOwner);
+  EXPECT_EQ(coordinator.GetRetiring().front().runtimeOutputTarget.token,
+            std::optional<OutputResourceToken>{OutputResourceToken{42}});
+  EXPECT_EQ(coordinator.GetRetiring().front().surface.state,
+            OutputResourceRetirementState::NOT_REQUIRED);
+}
+
 TEST(TestVideoOutputCoordinator, SameContractsRebindWithoutChangingResources)
 {
   VideoOutputCoordinator coordinator;
   const ActiveOutputRecord first = Activate(coordinator, Presentation(), Pq());
   const auto rebound = coordinator.Request(Presentation(2, 2), Pq(), 200);
   EXPECT_EQ(rebound.code, OutputCoordinatorResultCode::REBOUND_ACTIVE);
+  EXPECT_FALSE(rebound.correlation);
   ASSERT_TRUE(coordinator.GetActive());
   EXPECT_EQ(coordinator.GetActive()->outputGeneration, first.outputGeneration);
   EXPECT_EQ(coordinator.GetActive()->resources.surface->generation,
             first.resources.surface->generation);
   EXPECT_EQ(coordinator.GetActive()->authorization.identity.sequence, 2U);
   EXPECT_FALSE(coordinator.GetPending());
+}
+
+TEST(TestVideoOutputCoordinator, RepeatedForcedPhysicalSuccessorKeepsPendingCorrelation)
+{
+  VideoOutputCoordinator coordinator;
+  static_cast<void>(Activate(coordinator, Presentation(), Sdr()));
+
+  // The output semantics can be unchanged while a runtime-local physical target still requires
+  // a successor owner set. A duplicate of that exact request must not rebound to ACTIVE.
+  const auto first = coordinator.Request(Presentation(2, 2), Sdr(), 200, true);
+  ASSERT_EQ(first.code, OutputCoordinatorResultCode::REQUESTED);
+  ASSERT_TRUE(first.correlation);
+  ASSERT_TRUE(coordinator.GetPending());
+
+  const auto repeated = coordinator.Request(Presentation(2, 2), Sdr(), 200);
+  EXPECT_EQ(repeated.code, OutputCoordinatorResultCode::REQUESTED);
+  EXPECT_EQ(repeated.transitionGeneration, first.transitionGeneration);
+  EXPECT_EQ(repeated.correlation, first.correlation);
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->transitionGeneration, first.transitionGeneration);
 }
 
 TEST(TestVideoOutputCoordinator, ActiveRebindAtomicallyCancelsIncompatiblePending)
@@ -197,6 +284,7 @@ TEST(TestVideoOutputCoordinator, ActiveRebindAtomicallyCancelsIncompatiblePendin
 
   const auto rebound = coordinator.Request(Presentation(3, 3), Sdr(), 300);
   EXPECT_EQ(rebound.code, OutputCoordinatorResultCode::CANCELLED_OLDER_PENDING);
+  EXPECT_FALSE(rebound.correlation);
   EXPECT_EQ(rebound.cancelledTransitionGeneration, pending.transitionGeneration);
   ASSERT_TRUE(coordinator.GetActive());
   EXPECT_EQ(coordinator.GetActive()->outputGeneration, active.outputGeneration);

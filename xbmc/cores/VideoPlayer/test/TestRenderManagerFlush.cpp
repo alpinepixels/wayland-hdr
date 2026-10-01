@@ -9,6 +9,7 @@
 #include <array>
 #include <type_traits>
 #include "ServiceBroker.h"
+#include "cores/IPlayerCallback.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMEFlush.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererFallbackPolicy.h"
@@ -16,12 +17,14 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
+#include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
 #include "rendering/vulkan/test/VulkanNativeGraphTestFixture.h"
 #include "messaging/ApplicationMessenger.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushTransaction.h"
 #include "windowing/WinSystem.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
+#include "jobs/JobManager.h"
 
 #include <future>
 #include <limits>
@@ -101,6 +104,24 @@ public:
   {
     return outputAuthorityInvalidationHandlers.Register(handler);
   }
+  void SetSystemNeutralOutputCompletionLedger(
+      std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> ledger) override
+  {
+    CWinSystemBase::SetSystemNeutralOutputCompletionLedger(ledger);
+    if (!ledger)
+    {
+      idleSdrCompletionHandler = {};
+      return;
+    }
+    const std::weak_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> weakLedger = ledger;
+    idleSdrCompletionHandler =
+        [this, weakLedger](const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+                           bool physicalSuccess)
+    {
+      if (const auto locked = weakLedger.lock())
+        completionResult = locked->Complete(command, physicalSuccess);
+    };
+  }
   void EmitOutputAuthorityInvalidation(OutputAuthorityInvalidation event)
   {
     outputAuthorityInvalidationHandlers.Invoke(event);
@@ -113,11 +134,32 @@ public:
   std::vector<KODI::VIDEO::CurrentOutputAuthorizationCommand> commands;
   std::optional<KODI::WINDOWING::PresentationGeometry> presentationGeometry;
   std::optional<KODI::WINDOWING::PresentationSurfaceIdentity> presentationSurfaceIdentity;
+  std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)>
+      idleSdrCompletionHandler;
+  std::optional<KODI::VIDEO::SystemNeutralOutputCompletionLedgerResult> completionResult;
   KODI::VIDEO::QualifiedOutputPresentationReadiness qualifiedOutputReadiness{
       KODI::VIDEO::QualifiedOutputPresentationReadiness::UNKNOWN};
 
 private:
   KODI::CSignalHandlerList<OutputAuthorityInvalidationHandler> outputAuthorityInvalidationHandlers;
+};
+
+class CTestPlayerCallback final : public IPlayerCallback
+{
+public:
+  void OnPlayBackEnded() override {}
+  void OnPlayBackStarted(const CFileItem&) override {}
+  void OnPlayBackStopped() override {}
+  void OnPlayBackError() override {}
+  void OnQueueNextItem() override {}
+};
+
+class CTestVideoPlayerForIdleCompletion final : public CVideoPlayer
+{
+public:
+  using CVideoPlayer::CVideoPlayer;
+  CRenderManager& RenderManagerForTest() { return m_renderManager; }
+  void MarkCloseFinalizedForTest() { m_closeFinalized = true; }
 };
 
 class CVideoPlayerAuthorityRouterProbe final : public CVideoPlayer
@@ -142,6 +184,50 @@ public:
 
 private:
   CWinSystemBase* m_previous;
+};
+
+class CScopedJobManagerRegistration final
+{
+public:
+  CScopedJobManagerRegistration()
+  {
+    if (!CServiceBroker::GetJobManager())
+    {
+      CServiceBroker::RegisterJobManager(std::make_shared<CJobManager>());
+      m_registered = true;
+    }
+  }
+  ~CScopedJobManagerRegistration()
+  {
+    if (m_registered)
+      CServiceBroker::UnregisterJobManager();
+  }
+
+private:
+  bool m_registered{false};
+};
+
+class CScopedProcessThreadMessenger final
+{
+public:
+  CScopedProcessThreadMessenger()
+      : m_previous(CServiceBroker::GetAppMessenger()),
+        m_messenger(std::make_shared<KODI::MESSAGING::CApplicationMessenger>())
+  {
+    m_messenger->SetProcessThread(std::this_thread::get_id());
+    CServiceBroker::RegisterAppMessenger(m_messenger);
+  }
+  ~CScopedProcessThreadMessenger()
+  {
+    if (m_previous)
+      CServiceBroker::RegisterAppMessenger(m_previous);
+    else
+      CServiceBroker::UnregisterAppMessenger();
+  }
+
+private:
+  std::shared_ptr<KODI::MESSAGING::CApplicationMessenger> m_previous;
+  std::shared_ptr<KODI::MESSAGING::CApplicationMessenger> m_messenger;
 };
 
 class CTestSubmissionRenderer final : public CBaseRenderer
@@ -849,11 +935,44 @@ public:
            KODI::VIDEO::CurrentOutputMailboxResult::PUBLISHED;
   }
 
-  static void CompleteIdleSdr(CRenderManager& manager,
-                              const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
-                              bool physicalSuccess)
+  static KODI::VIDEO::CurrentOutputMailboxResult InitializeOutputShadowQualification(
+      CRenderManager& manager)
   {
-    manager.CompleteCanonicalIdleSdrSuccessor(command, physicalSuccess);
+    KODI::VIDEO::CurrentOutputMailboxResult result;
+    {
+      std::unique_lock lock(manager.m_outputShadowMutex);
+      result = manager.m_outputAuthorizationMailbox.Invalidate();
+    }
+    if (result == KODI::VIDEO::CurrentOutputMailboxResult::INVALIDATED)
+      manager.DrainOutputShadowMailbox();
+    return result;
+  }
+
+  static std::optional<KODI::VIDEO::VideoOutputShadowObservation>
+  ObserveNextOutputShadowEvent(CRenderManager& manager, std::string& baselineInputs)
+  {
+    using namespace KODI::VIDEO;
+    std::unique_lock lock(manager.m_outputShadowMutex);
+    const auto event = manager.m_outputAuthorizationMailbox.Peek();
+    if (!event)
+      return std::nullopt;
+    baselineInputs = BaselineAdoptionInputs(manager);
+    const auto observation =
+        manager.m_outputShadowObserver.Observe(*event, event->qualificationGeneration);
+    if (observation.reason != VideoOutputShadowReason::GENERATION_EXHAUSTED)
+      static_cast<void>(manager.m_outputAuthorizationMailbox.Consume(*event));
+    return observation;
+  }
+
+  static KODI::VIDEO::CurrentOutputMailboxResult TransferIdleSdr(
+      CRenderManager& manager,
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+  {
+    std::unique_lock lock(manager.m_outputShadowMutex);
+    const auto result = manager.m_outputAuthorizationMailbox.TransferSystemNeutralToPlatform(command);
+    if (result == KODI::VIDEO::CurrentOutputMailboxResult::TRANSFERRED_TO_PLATFORM)
+      manager.m_transferredCanonicalIdleSdrSuccessor = command;
+    return result;
   }
 
   static const std::optional<KODI::VIDEO::PendingOutputRecord>& ShadowPending(
@@ -894,6 +1013,71 @@ public:
     return manager.m_outputShadowObserver.Coordinator().GetActive().has_value();
   }
 
+  static int ShadowLastReason(const CRenderManager& manager)
+  {
+    return manager.m_outputShadowObserver.m_lastLoggedReason
+               ? static_cast<int>(*manager.m_outputShadowObserver.m_lastLoggedReason)
+               : -1;
+  }
+
+  static int ShadowLastClassification(const CRenderManager& manager)
+  {
+    return manager.m_outputShadowObserver.m_lastLoggedClassification
+               ? static_cast<int>(*manager.m_outputShadowObserver.m_lastLoggedClassification)
+               : -1;
+  }
+
+  static bool ShadowHasAuthorization(const CRenderManager& manager)
+  {
+    return manager.m_outputShadowObserver.Authorization().has_value();
+  }
+
+  static std::string ShadowMailboxState(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_outputShadowMutex);
+    const auto event = manager.m_outputAuthorizationMailbox.Peek();
+    return fmt::format("count={} mailboxQualification={} observerQualification={} eventType={} ",
+                       manager.m_outputAuthorizationMailbox.PendingCount(),
+                       manager.m_outputAuthorizationMailbox.QualificationGeneration(),
+                       manager.m_outputShadowObserver.m_qualificationGeneration,
+                       event ? static_cast<int>(event->type) : -1);
+  }
+
+  static std::string BaselineAdoptionInputs(CRenderManager& manager)
+  {
+    const auto event = manager.m_outputAuthorizationMailbox.Peek();
+    if (!event || !event->command || !event->command->preparation)
+      return "event/command/preparation missing";
+    const auto& baseline = manager.m_outputShadowObserver.m_existingPhysicalBaseline;
+    const auto& preparation = *event->command->preparation;
+    const auto built = BuildVideoOutputContracts(event->command->policy, preparation);
+    const bool targetMatches = baseline && event->command->authorization.targetUse &&
+                               *event->command->authorization.targetUse == baseline->targetUse;
+    const bool surfaceMatches =
+        baseline && built.IsValid() &&
+        built.contracts.surface.encoding == baseline->surface.encoding &&
+        built.contracts.surface.channelDepth == baseline->surface.channelDepth &&
+        built.contracts.surface.range == baseline->surface.range;
+    return fmt::format(
+        "baselinePresent={} targetMatches={} surfaceMatches={} baselineTarget={}:{} "
+        "commandTarget={}:{} "
+        "baselineSurface={}/{}/{} commandSurface={}/{}/{}",
+        baseline.has_value(), targetMatches, surfaceMatches,
+        baseline ? baseline->targetUse.targetGeneration.value : 0,
+        baseline ? baseline->targetUse.targetIdentity.drawable.value : 0,
+        event->command->authorization.targetUse
+            ? event->command->authorization.targetUse->targetGeneration.value
+            : 0,
+        event->command->authorization.targetUse
+            ? event->command->authorization.targetUse->targetIdentity.drawable.value
+            : 0,
+        baseline ? static_cast<int>(baseline->surface.encoding) : -1,
+        baseline ? baseline->surface.channelDepth : 0,
+        baseline && baseline->surface.range ? static_cast<int>(*baseline->surface.range) : -1,
+        static_cast<int>(built.contracts.surface.encoding), built.contracts.surface.channelDepth,
+        static_cast<int>(built.contracts.surface.range));
+  }
+
   static std::optional<KODI::VIDEO::OutputPresentationAuthorization> ShadowAuthorization(
       const CRenderManager& manager)
   {
@@ -911,6 +1095,12 @@ public:
   {
     std::unique_lock lock(manager.m_outputShadowMutex);
     return manager.m_outputAuthorizationMailbox.LatestCommand();
+  }
+
+  static size_t OutputAuthorizationPendingCount(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_outputShadowMutex);
+    return manager.m_outputAuthorizationMailbox.PendingCount();
   }
 
   static bool PublishOutputAuthorization(CRenderManager& manager,
@@ -2209,6 +2399,11 @@ public:
     return manager.SetRendererForLifecycleTest(renderer, true);
   }
 
+  static bool UnInit(CRenderManager& manager)
+  {
+    return manager.UnInit(CRenderManager::ProducersQuiesced{});
+  }
+
   static bool TrySetRendererOffThread(CRenderManager& manager,
                                       CBaseRenderer* renderer)
   {
@@ -2679,16 +2874,13 @@ public:
   static KODI::VIDEO::PresentationTargetGeneration RetireTarget(
       CRenderManager& manager, const KODI::VIDEO::PresentationTargetIdentity& identity)
   {
-    std::unique_lock lock(manager.m_presentlock);
-    const auto generation = manager.m_presentationTargetAuthority.BeginPreparing(identity);
-    EXPECT_TRUE(generation);
-    if (!generation)
+    const auto generation = ActivateTarget(manager, identity);
+    if (!generation.IsValid())
       return {};
-    EXPECT_EQ(manager.m_presentationTargetAuthority.Activate(*generation),
+    std::unique_lock lock(manager.m_presentlock);
+    EXPECT_EQ(manager.m_presentationTargetAuthority.BeginRetirement(generation),
               KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED);
-    EXPECT_EQ(manager.m_presentationTargetAuthority.BeginRetirement(*generation),
-              KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED);
-    return *generation;
+    return generation;
   }
 
   static KODI::VIDEO::PresentationTargetGeneration ActivateTarget(
@@ -2697,7 +2889,19 @@ public:
     std::unique_lock lock(manager.m_presentlock);
     const auto generation = manager.m_presentationTargetAuthority.BeginPreparing(identity);
     EXPECT_TRUE(generation);
-    EXPECT_EQ(manager.m_presentationTargetAuthority.Activate(*generation),
+    if (!generation)
+      return {};
+    const KODI::VIDEO::PresentationTargetActivationEvidence evidence{
+        *generation, identity, KODI::VIDEO::PresentationTargetReadiness::READY,
+        KODI::VIDEO::PresentationTargetReadiness::READY,
+        KODI::VIDEO::PresentationTargetReadiness::READY};
+    const auto snapshot = manager.m_presentationTargetAuthority.Snapshot();
+    const auto ticket = manager.m_presentationTargetAuthority.PrepareActivation(
+        evidence, snapshot.active ? std::optional{snapshot.active->generation} : std::nullopt);
+    EXPECT_TRUE(ticket);
+    if (!ticket)
+      return {};
+    EXPECT_EQ(manager.m_presentationTargetAuthority.CommitActivation(*ticket),
               KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED);
     return *generation;
   }
@@ -2779,6 +2983,53 @@ KODI::VIDEO::PresentationTargetRealizationParticipantObservation TargetParticipa
   return participant;
 }
 
+TEST(TestRenderManagerShutdownAdmission,
+     VideoUnInitPreservesPlatformOwnedActivePresentationTarget)
+{
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+
+  CScopedProcessThreadMessenger processThread;
+  CWinSystemWaylandVulkan system;
+  CScopedWinSystemRegistration winSystemRegistration{&system};
+  auto& presentation = system.GetPresentationTargetAuthority();
+  CTestRenderMsg renderMsg;
+  CDVDClock clock;
+  CRenderManager manager(clock, &renderMsg, presentation,
+                         system.GetVideoColorPolicyAuthority(),
+                         system.GetVideoOutputPreparationAuthority());
+
+  const auto target = CTestRenderManagerFlushAccess::Target();
+  const auto generation = presentation.BeginPreparing(target);
+  ASSERT_TRUE(generation);
+  const PresentationTargetActivationEvidence evidence{
+      *generation, target, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+  const auto ticket = presentation.PrepareActivation(evidence, std::nullopt);
+  ASSERT_TRUE(ticket);
+  ASSERT_EQ(presentation.CommitActivation(*ticket), PresentationTargetCoordinatorResult::ACCEPTED);
+
+  bool rendererDestroyed = false;
+  auto* renderer = new CTestSubmissionRenderer(RendererSubmissionStatus::ACCEPTED,
+                                                RendererSubmissionCapacity::AVAILABLE);
+  renderer->destructionObserver = [&] { rendererDestroyed = true; };
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, renderer));
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::UnInit(manager));
+  EXPECT_TRUE(rendererDestroyed);
+  EXPECT_FALSE(manager.IsConfigured());
+
+  const auto afterStop = presentation.Snapshot();
+  ASSERT_TRUE(afterStop.active);
+  EXPECT_EQ(afterStop.active->generation, *generation);
+  EXPECT_EQ(afterStop.active->identity, target);
+  EXPECT_EQ(afterStop.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(afterStop.active->useAdmission, PresentationTargetUseAdmission::OPEN);
+  EXPECT_FALSE(afterStop.preparing);
+  EXPECT_FALSE(afterStop.retiring);
+}
+
 struct PresentationTargetRetirementTestContext
 {
   CDVDClock clock;
@@ -2843,7 +3094,8 @@ TEST(TestRenderManagerFlush, ShutdownWithoutRendererPreservesApplicationColorPol
 
 KODI::VIDEO::VideoColorPolicyResult AuthoritativeOutputPolicy(
     CRenderManager& manager,
-    KODI::VIDEO::OutputEncoding encoding);
+    KODI::VIDEO::OutputEncoding encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020,
+    float guiReferenceWhiteNits = 203.0F);
 
 struct IntegratedWaylandRuntimeHost final : KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost
 {
@@ -2867,6 +3119,19 @@ struct IntegratedWaylandRuntimeHost final : KODI::RENDERING::VULKAN::VulkanRunti
   std::vector<KODI::RENDERING::VULKAN::VulkanRuntimeBundle*> attached;
   unsigned int buildCount{};
   int lastBuildStatus{-1};
+  bool hostActivationAttempted{};
+  bool hostActivationReturned{};
+  bool hostCandidatePrepared{};
+  bool hostCandidateIdentityValid{};
+  bool hostCandidateMatchesPreparing{};
+  bool hostCandidateMatchesActive{};
+  bool hostHadRetiring{};
+  std::optional<HostActivationTicket> lastHostTicket;
+  bool hostCommitCalled{};
+  bool runtimePublishedCalled{};
+  bool outputActivationCommittedCalled{};
+  bool hostActivationCancelled{};
+  mutable bool hostTicketCurrentAtCheck{};
   KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController controller{*this};
 
   explicit IntegratedWaylandRuntimeHost(
@@ -2955,11 +3220,42 @@ struct IntegratedWaylandRuntimeHost final : KODI::RENDERING::VULKAN::VulkanRunti
   std::optional<HostActivationTicket> PrepareHostActivation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override
   {
-    return system.PrepareHostActivation(runtime);
+    hostCommitCalled = false;
+    runtimePublishedCalled = false;
+    outputActivationCommittedCalled = false;
+    hostActivationCancelled = false;
+    hostActivationAttempted = true;
+    const auto snapshot = system.GetPresentationTargetAuthority().Snapshot();
+    const auto& identity = runtime.OutputPresentationTargetIdentity();
+    hostCandidatePrepared = runtime.IsPreparedForActivation();
+    hostCandidateIdentityValid = identity.IsValid();
+    hostCandidateMatchesPreparing =
+        snapshot.preparing && snapshot.preparing->identity == identity;
+    hostCandidateMatchesActive = snapshot.active && snapshot.active->identity == identity;
+    hostHadRetiring = snapshot.retiring.has_value();
+    const auto ticket = system.PrepareHostActivation(runtime);
+    hostActivationReturned = ticket.has_value();
+    lastHostTicket = ticket;
+    if (ticket)
+      hostTicketCurrentAtCheck = system.IsHostActivationCurrent(*ticket);
+    return ticket;
+  }
+
+  bool RuntimeRequiredByPresentationAuthority(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override
+  {
+    const auto snapshot = system.GetPresentationTargetAuthority().Snapshot();
+    const auto owns = [&](const auto& target)
+    {
+      return target && controller.FindCommittedRuntimeForPresentationTarget(
+                           target->generation, target->identity) == &runtime;
+    };
+    return owns(snapshot.active) || owns(snapshot.retiring);
   }
 
   void CommitHostActivation(HostActivationTicket ticket) noexcept override
   {
+    hostCommitCalled = true;
     system.CommitHostActivation(ticket);
     if (ticket.IsValid())
       attached.push_back(ticket.candidate);
@@ -2967,7 +3263,30 @@ struct IntegratedWaylandRuntimeHost final : KODI::RENDERING::VULKAN::VulkanRunti
 
   void CancelHostActivation(HostActivationTicket ticket) noexcept override
   {
+    hostActivationCancelled = true;
     system.CancelHostActivation(ticket);
+  }
+
+  bool IsHostActivationCurrent(HostActivationTicket ticket) const noexcept override
+  {
+    hostTicketCurrentAtCheck = system.IsHostActivationCurrent(ticket);
+    return hostTicketCurrentAtCheck;
+  }
+
+  void RuntimePublished(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override
+  {
+    runtimePublishedCalled = true;
+    system.RuntimePublished(runtime);
+  }
+
+  void OutputActivationCommitted(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const HostActivationTicket& ticket) noexcept override
+  {
+    outputActivationCommittedCalled = true;
+    system.OutputActivationCommitted(predecessor, candidate, reservation, ticket);
   }
 
   bool Activate(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override
@@ -3010,6 +3329,7 @@ struct IntegratedOutputActivationHost final
   : KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost
 {
   CRenderManager& manager;
+  KODI::VIDEO::PresentationTargetAuthority& presentation;
   KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe recipe{
       KODI::RENDERING::VULKAN::TEST::GuiOnlyRecipe()};
   KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot current;
@@ -3021,14 +3341,14 @@ struct IntegratedOutputActivationHost final
   bool sawTargetRetirementBeforeRelease{};
   std::vector<uint64_t> releasedTargetTokens;
   std::vector<KODI::VIDEO::OutputOwnerRetirementStatus> targetCompletionStatuses;
-  int lastCandidateReadiness{-1};
   int lastBuildStatus{-1};
-  int lastOutputPreparation{-1};
-  int lastCoordinatorPreparation{-1};
-  std::string lastActivationStage{"not_started"};
   KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController controller{*this};
 
-  explicit IntegratedOutputActivationHost(CRenderManager& renderManager) : manager{renderManager} {}
+  IntegratedOutputActivationHost(CRenderManager& renderManager,
+                                 KODI::VIDEO::PresentationTargetAuthority& targetAuthority)
+    : manager{renderManager}, presentation{targetAuthority}
+  {
+  }
 
   static KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot Snapshot(
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe,
@@ -3074,8 +3394,33 @@ struct IntegratedOutputActivationHost final
     state.draw.maxImageExtent = {snapshot.guiExtent.width, snapshot.guiExtent.height, 1};
     TEST::g_nativeGraphState = &state;
     TEST::g_state = &state.draw;
+    const auto guiOnlyOutputResolver =
+        [](VulkanRuntimeBundle& bundle, const VulkanNativeRuntimeSnapshot& fresh)
+        -> std::optional<VulkanRuntimeBundle::OutputRealizationInput>
+    {
+      auto resolved = TEST::GuiOnlyOutputResolver()(bundle, fresh);
+      if (!resolved || !resolved->contract)
+        return std::nullopt;
+      const auto& contract = *resolved->contract;
+      const KODI::VIDEO::PresentationTargetOutputProjection projection{
+          contract.surfaceEncoding, contract.primaries, contract.transfer, contract.range,
+          contract.encoding};
+      if (!projection.IsValid())
+        return std::nullopt;
+      const auto requirements =
+          KODI::VIDEO::BuildPresentationTargetFormatAlphaRequirements(projection);
+      const auto identity = requirements
+                                ? KODI::VIDEO::BuildPresentationTargetIdentity(
+                                      fresh.surfaceIdentity, fresh.drawableGeneration, projection,
+                                      *requirements)
+                                : std::nullopt;
+      if (!identity)
+        return std::nullopt;
+      resolved->presentationTargetIdentity = *identity;
+      return resolved;
+    };
     auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
-        candidateRecipe, snapshot, TEST::GuiOnlyOutputResolver(), TEST::NativeApis(), predecessor);
+        candidateRecipe, snapshot, guiOnlyOutputResolver, TEST::NativeApis(), predecessor);
     lastBuildStatus = static_cast<int>(result.status);
     return result;
   }
@@ -3086,38 +3431,22 @@ struct IntegratedOutputActivationHost final
     using namespace KODI::VIDEO;
     const auto& correlation = runtime.OutputTransitionProvenance();
     if (!correlation)
-    {
-      lastCandidateReadiness =
-          static_cast<int>(KODI::RENDERING::VULKAN::CandidatePublicationReadiness::READY);
       return KODI::RENDERING::VULKAN::CandidatePublicationReadiness::READY;
-    }
     if (!runtime.OutputGraph() || !runtime.WaylandTarget() ||
         runtime.OutputGraph()->Targets().TargetCount() == 0 ||
-        !runtime.WaylandTarget()->Target().IsReady())
-    {
-      lastCandidateReadiness =
-          static_cast<int>(KODI::RENDERING::VULKAN::CandidatePublicationReadiness::FAILED);
+        !runtime.WaylandTarget()->IsCoreReady() ||
+        !runtime.WaylandTarget()->SurfaceFacts().IsValid() ||
+        !runtime.IsPreparedForActivation())
       return KODI::RENDERING::VULKAN::CandidatePublicationReadiness::FAILED;
-    }
     const auto status = manager.RegisterVulkanRuntimeOutputOwnersCandidate(
         *correlation, runtime.OwnerInstanceIdentity());
     if (status == OutputOwnerBindingStatus::BOUND ||
         status == OutputOwnerBindingStatus::DUPLICATE ||
         status == OutputOwnerBindingStatus::NOT_REQUIRED)
-    {
-      lastCandidateReadiness =
-          static_cast<int>(KODI::RENDERING::VULKAN::CandidatePublicationReadiness::READY);
       return KODI::RENDERING::VULKAN::CandidatePublicationReadiness::READY;
-    }
     if (status == OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE ||
         status == OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET)
-    {
-      lastCandidateReadiness =
-          static_cast<int>(KODI::RENDERING::VULKAN::CandidatePublicationReadiness::WAITING);
       return KODI::RENDERING::VULKAN::CandidatePublicationReadiness::WAITING;
-    }
-    lastCandidateReadiness =
-        static_cast<int>(KODI::RENDERING::VULKAN::CandidatePublicationReadiness::FAILED);
     return KODI::RENDERING::VULKAN::CandidatePublicationReadiness::FAILED;
   }
 
@@ -3136,9 +3465,44 @@ struct IntegratedOutputActivationHost final
   {
     if (stagedHost || nextHostTicket == 0 || !runtime.PrepareActivation())
       return std::nullopt;
+    const auto snapshot = presentation.Snapshot();
+    const auto& identity = runtime.OutputPresentationTargetIdentity();
+    const auto target = snapshot.preparing && snapshot.preparing->identity == identity
+                            ? snapshot.preparing
+                            : (snapshot.active && snapshot.active->identity == identity
+                                   ? snapshot.active
+                                   : std::nullopt);
+    if (!target)
+      return std::nullopt;
+    const bool reaffirm = snapshot.active &&
+                          snapshot.active->generation == target->generation &&
+                          !snapshot.preparing;
+    const KODI::VIDEO::PresentationTargetActivationEvidence evidence{
+        target->generation, target->identity, KODI::VIDEO::PresentationTargetReadiness::READY,
+        KODI::VIDEO::PresentationTargetReadiness::READY,
+        KODI::VIDEO::PresentationTargetReadiness::READY};
+    const auto presentationTicket = presentation.PrepareActivation(
+        evidence, reaffirm ? std::optional{target->generation}
+                           : (snapshot.active
+                                  ? std::optional{snapshot.active->generation}
+                                  : std::nullopt));
+    if (!presentationTicket)
+      return std::nullopt;
     hostTicketGeneration = nextHostTicket++;
     stagedHost = &runtime;
-    return HostActivationTicket{hostTicketGeneration, &runtime};
+    return HostActivationTicket{hostTicketGeneration, &runtime, presentationTicket};
+  }
+
+  bool RuntimeRequiredByPresentationAuthority(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override
+  {
+    const auto snapshot = presentation.Snapshot();
+    const auto owns = [&](const auto& target)
+    {
+      return target && controller.FindCommittedRuntimeForPresentationTarget(
+                           target->generation, target->identity) == &runtime;
+    };
+    return owns(snapshot.active) || owns(snapshot.retiring);
   }
 
   void CommitHostActivation(HostActivationTicket ticket) noexcept override
@@ -3155,6 +3519,8 @@ struct IntegratedOutputActivationHost final
     if (IsHostActivationCurrent(ticket))
     {
       ticket.candidate->CancelPreparedActivation();
+      if (ticket.presentation)
+        static_cast<void>(presentation.CancelActivation(*ticket.presentation));
       stagedHost = nullptr;
     }
   }
@@ -3162,7 +3528,8 @@ struct IntegratedOutputActivationHost final
   bool IsHostActivationCurrent(HostActivationTicket ticket) const noexcept override
   {
     return ticket.IsValid() && ticket.value == hostTicketGeneration &&
-           ticket.candidate == stagedHost;
+           ticket.candidate == stagedHost && ticket.presentation &&
+           presentation.IsActivationTicketCurrent(*ticket.presentation);
   }
 
   OutputActivationPreparation PrepareOutputActivation(
@@ -3172,31 +3539,22 @@ struct IntegratedOutputActivationHost final
       KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override
   {
     using namespace KODI::VIDEO;
-    lastActivationStage = "output_prepare_entry";
     reservation = {};
     const auto& correlation = candidate.OutputTransitionProvenance();
     if (!correlation || !correlation->IsValid())
-    {
-      lastActivationStage = "candidate_correlation";
-      lastOutputPreparation = static_cast<int>(OutputActivationPreparation::FAILED);
       return OutputActivationPreparation::FAILED;
-    }
     if (!preparation.IsValid())
       preparation.correlation = *correlation;
     if (preparation.correlation != *correlation)
-    {
-      lastActivationStage = "preparation_correlation";
-      lastOutputPreparation = static_cast<int>(OutputActivationPreparation::FAILED);
       return OutputActivationPreparation::FAILED;
-    }
     if (!preparation.deferralBegun)
     {
-      if (!manager.BeginVulkanOutputActivationDeferral(*correlation))
-      {
-        lastActivationStage = "mailbox_deferral";
-        lastOutputPreparation = static_cast<int>(OutputActivationPreparation::WAITING);
+      const auto deferral = manager.BeginVulkanOutputActivationDeferral(*correlation);
+      if (deferral == CRenderManager::VulkanOutputActivationDeferralResult::STALE_CORRELATION)
+        return OutputActivationPreparation::FAILED;
+      if (deferral ==
+          CRenderManager::VulkanOutputActivationDeferralResult::WAITING_FOR_PENDING_READY)
         return OutputActivationPreparation::WAITING;
-      }
       preparation.deferralBegun = true;
     }
 
@@ -3212,12 +3570,7 @@ struct IntegratedOutputActivationHost final
           const auto begun = manager.BeginVulkanDestructiveActivation(*correlation);
           if (begun.code != OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED ||
               !begun.activationAttemptGeneration)
-          {
-            lastActivationStage =
-                "begin_destructive:" + std::to_string(static_cast<int>(begun.code));
-            lastOutputPreparation = static_cast<int>(OutputActivationPreparation::FAILED);
             return OutputActivationPreparation::FAILED;
-          }
           preparation.activationAttemptGeneration = begun.activationAttemptGeneration;
         }
       }
@@ -3230,11 +3583,7 @@ struct IntegratedOutputActivationHost final
           auto* previous = predecessor->WaylandTarget();
           if (!predecessor->IsQuiescent() || !previous || !previous->Target().IsReady() ||
               !previous->DestroyForDestructiveActivation())
-          {
-            lastActivationStage = "predecessor_surface_wait";
-            lastOutputPreparation = static_cast<int>(OutputActivationPreparation::WAITING);
             return OutputActivationPreparation::WAITING;
-          }
           preparation.previousSurfaceDestructionPerformed = true;
           disposition = PreviousSurfaceDisposition::DESTROYED;
         }
@@ -3242,64 +3591,23 @@ struct IntegratedOutputActivationHost final
             *correlation, *preparation.activationAttemptGeneration, disposition);
         if (recorded.code != OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED)
         {
-          const auto active = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
-          size_t matchingActiveSurfaceBindings{};
-          if (active)
-          {
-            const auto activeCorrelation = CTestRenderManagerFlushAccess::ShadowCorrelation(
-                manager, active->transitionGeneration);
-            if (activeCorrelation)
-            {
-              const auto bindings = manager.GetVulkanOutputOwnerBindings(*activeCorrelation);
-              matchingActiveSurfaceBindings = std::count_if(
-                  bindings.begin(), bindings.end(), [&active](const auto& binding)
-                  {
-                    return binding.kind == OutputResourceKind::SURFACE &&
-                           binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE &&
-                           binding.requirement.HasToken() &&
-                           active->resources.surface == binding.requirement.token;
-                  });
-            }
-          }
-          lastActivationStage = "record_disposition:" +
-                               std::to_string(static_cast<int>(recorded.code)) +
-                               ":active=" + std::to_string(active.has_value()) +
-                               ":surface=" +
-                               std::to_string(active && active->resources.surface.has_value()) +
-                               ":matches=" + std::to_string(matchingActiveSurfaceBindings);
-          lastOutputPreparation = static_cast<int>(OutputActivationPreparation::FAILED);
           return OutputActivationPreparation::FAILED;
         }
         preparation.previousSurfaceDestroyed = true;
       }
       preparation.candidateSurfaceToken = manager.PreparedVulkanSurfaceOwnerToken(*correlation);
       if (!preparation.candidateSurfaceToken)
-      {
-        lastActivationStage = "candidate_surface_token";
-        lastOutputPreparation = static_cast<int>(OutputActivationPreparation::WAITING);
         return OutputActivationPreparation::WAITING;
-      }
     }
 
     const auto status = manager.PrepareVulkanOutputActivation(
         *correlation, preparation.candidateSurfaceToken,
         preparation.activationAttemptGeneration, reservation);
-    lastCoordinatorPreparation = static_cast<int>(status);
     if (status == OutputOwnerBindingStatus::BOUND)
-    {
-      lastActivationStage = "coordinator_reserved";
-      lastOutputPreparation = static_cast<int>(OutputActivationPreparation::READY);
       return OutputActivationPreparation::READY;
-    }
     if (status == OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE ||
         status == OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET)
-    {
-      lastActivationStage = "coordinator_waiting";
-      lastOutputPreparation = static_cast<int>(OutputActivationPreparation::WAITING);
       return OutputActivationPreparation::WAITING;
-    }
-    lastActivationStage = "coordinator_failed";
-    lastOutputPreparation = static_cast<int>(OutputActivationPreparation::FAILED);
     return OutputActivationPreparation::FAILED;
   }
 
@@ -3339,8 +3647,11 @@ struct IntegratedOutputActivationHost final
   void OutputActivationCommitted(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle*,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle&,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& ticket) noexcept override
   {
+    if (ticket.presentation)
+      static_cast<void>(presentation.CommitActivation(*ticket.presentation));
     if (reservation.IsValid())
       static_cast<void>(manager.EndVulkanOutputActivationDeferral(reservation.correlation));
   }
@@ -3348,40 +3659,49 @@ struct IntegratedOutputActivationHost final
   bool RetiredRuntimeResourcesTerminal(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept override
   {
-    if (!runtime.OutputTransitionProvenance())
+    const auto ownerIdentity = runtime.ActiveOutputOwnerIdentity();
+    const auto& correlation = runtime.OutputTransitionProvenance();
+    if (!ownerIdentity.IsValid() && !correlation)
       return true;
-    const auto bindings = manager.GetVulkanOutputOwnerBindings(*runtime.OutputTransitionProvenance());
-    return !bindings.empty() && std::all_of(bindings.begin(), bindings.end(), [](const auto& binding)
-    {
-      return binding.lifecycle == KODI::VIDEO::OutputOwnerBindingLifecycle::TERMINAL;
-    });
+    const auto bindings = ownerIdentity.IsValid()
+                              ? manager.GetVulkanOutputOwnerBindings(ownerIdentity)
+                              : manager.GetVulkanOutputOwnerBindings(*correlation);
+    return !bindings.empty() &&
+           std::all_of(
+               bindings.begin(), bindings.end(), [](const auto& binding)
+               { return binding.lifecycle == KODI::VIDEO::OutputOwnerBindingLifecycle::TERMINAL; });
   }
 
   bool ProgressRetiredRuntimeResources(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override
   {
     using namespace KODI::VIDEO;
+    const auto ownerIdentity = runtime.ActiveOutputOwnerIdentity();
     const auto& correlation = runtime.OutputTransitionProvenance();
-    if (!correlation)
+    if (!ownerIdentity.IsValid() && !correlation)
       return true;
     if (!runtime.IsQuiescent())
       return false;
-    const auto bindings = manager.GetVulkanOutputOwnerBindings(*correlation);
+    const auto bindings = ownerIdentity.IsValid()
+                              ? manager.GetVulkanOutputOwnerBindings(ownerIdentity)
+                              : manager.GetVulkanOutputOwnerBindings(*correlation);
     for (const auto& binding : bindings)
     {
       if (binding.lifecycle == OutputOwnerBindingLifecycle::TERMINAL)
         continue;
-      if (binding.kind != OutputResourceKind::RENDER_TARGET ||
+      if (binding.kind != OutputResourceKind::RUNTIME_OUTPUT_TARGET ||
           binding.lifecycle != OutputOwnerBindingLifecycle::RETIRING ||
+          (ownerIdentity.IsValid() && binding.currentOwner != ownerIdentity) ||
           binding.ownerInstanceIdentity != runtime.OwnerInstanceIdentity() ||
           !binding.requirement.HasToken())
         return false;
       const auto retiring = CTestRenderManagerFlushAccess::ShadowRetiringOutputs(manager);
-      const auto exactRecord = std::find_if(retiring.begin(), retiring.end(),
-          [&binding, &correlation](const auto& record)
+      const auto exactRecord = std::find_if(
+          retiring.begin(), retiring.end(),
+          [&binding, &ownerIdentity](const auto& record)
           {
-            return record.retirementGeneration == correlation->transitionGeneration &&
-                   record.target.token == binding.requirement.token;
+            return (!ownerIdentity.IsValid() || record.ownerIdentity == ownerIdentity) &&
+                   record.runtimeOutputTarget.token == binding.requirement.token;
           });
       if (exactRecord == retiring.end())
         return false;
@@ -3389,9 +3709,13 @@ struct IntegratedOutputActivationHost final
       if (!runtime.ReleaseRetiredOutputTarget())
         return false;
       releasedTargetTokens.push_back(binding.requirement.token->generation);
-      const auto completion = manager.CompleteVulkanOutputOwnerResourceRetirement(
-          *correlation, binding.kind, *binding.requirement.token,
-          OutputResourceCompletion::TERMINAL_SUCCESS);
+      const auto completion = ownerIdentity.IsValid()
+                                  ? manager.CompleteVulkanOutputOwnerResourceRetirement(
+                                        ownerIdentity, binding.kind, *binding.requirement.token,
+                                        OutputResourceCompletion::TERMINAL_SUCCESS)
+                                  : manager.CompleteVulkanOutputOwnerResourceRetirement(
+                                        *correlation, binding.kind, *binding.requirement.token,
+                                        OutputResourceCompletion::TERMINAL_SUCCESS);
       targetCompletionStatuses.push_back(completion.status);
       if (completion.status != OutputOwnerRetirementStatus::COMPLETE &&
           completion.status != OutputOwnerRetirementStatus::UPDATED)
@@ -3407,6 +3731,9 @@ struct IntegratedOutputActivationHost final
 
   bool Retire(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override
   {
+    if (const auto* wayland = runtime.WaylandTarget();
+        wayland && wayland->Target().IsReady() && !wayland->Target().CanDestroy())
+      return false;
     const bool retired = runtime.BeginRetire() && runtime.FinishRetire();
     if (retired && hostActive == &runtime)
       hostActive = nullptr;
@@ -3429,7 +3756,7 @@ struct IntegratedOutputActivationHost final
 };
 
 TEST(TestRenderManagerIntegratedOutputActivation,
-     RuntimeAndCoordinatorAdvanceTogetherWhilePresentationRetainsIndependentRoles)
+     GoldenLifecycleKeepsPhysicalOwnerIndependentFromCurrentExecutionRuntime)
 {
   using namespace KODI::VIDEO;
   using namespace KODI::RENDERING::VULKAN;
@@ -3454,41 +3781,170 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   } rendererReset{manager};
 
   auto target1 = CTestRenderManagerFlushAccess::Target();
-  auto target2 = target1;
-  auto target3 = target1;
-  target1.surface = KODI::WINDOWING::PresentationSurfaceIdentity{1};
-  target1.drawable = KODI::WINDOWING::PresentationDrawableGeneration{1};
-  target2.surface = KODI::WINDOWING::PresentationSurfaceIdentity{1};
-  target2.drawable = KODI::WINDOWING::PresentationDrawableGeneration{2};
-  target3.surface = KODI::WINDOWING::PresentationSurfaceIdentity{1};
-  target3.drawable = KODI::WINDOWING::PresentationDrawableGeneration{3};
-  ASSERT_EQ(presentation.PublishSemanticTarget(target1),
+  target1 = KODI::RENDERING::VULKAN::TEST::PresentationIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{7},
+      KODI::WINDOWING::PresentationDrawableGeneration{1});
+  target1.formatAlpha.alpha = PresentationTargetAlphaRequirement::UNKNOWN;
+  auto target2 = KODI::RENDERING::VULKAN::TEST::PresentationIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{7},
+      KODI::WINDOWING::PresentationDrawableGeneration{2});
+  target2.formatAlpha.alpha = PresentationTargetAlphaRequirement::UNKNOWN;
+  auto target3 = KODI::RENDERING::VULKAN::TEST::PresentationIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{7},
+      KODI::WINDOWING::PresentationDrawableGeneration{3});
+  target3.formatAlpha.alpha = PresentationTargetAlphaRequirement::UNKNOWN;
+  ASSERT_EQ(presentation.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, target1}),
             PresentationTargetCoordinatorResult::ACCEPTED);
-  ASSERT_EQ(presentation.PublishSemanticTarget(target2),
+  ASSERT_EQ(presentation.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, target2}),
             PresentationTargetCoordinatorResult::ACCEPTED);
-  EXPECT_EQ(presentation.PublishSemanticTarget(target3),
-            PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED);
   auto presentationState = presentation.Snapshot();
-  ASSERT_TRUE(presentationState.preparing && presentationState.active &&
-              presentationState.retiring);
+  ASSERT_TRUE(presentationState.preparing && presentationState.terminal);
+  EXPECT_FALSE(presentationState.active);
+  EXPECT_FALSE(presentationState.retiring);
+  EXPECT_EQ(presentationState.preparing->identity, target2);
+  EXPECT_EQ(presentationState.terminal->identity, target1);
+
+  IntegratedOutputActivationHost host{manager, presentation};
+  ASSERT_TRUE(host.controller.SetRecipe(host.recipe));
+  host.current = IntegratedOutputActivationHost::Snapshot(host.recipe, 2);
+  host.current.surfaceIdentity = target2.surface;
+  const auto initialProgress = host.ProgressUntilSettled();
+  ASSERT_EQ(initialProgress, VulkanRuntimeGenerationProgress::CURRENT)
+      << "buildStatus=" << host.lastBuildStatus
+      << " controllerState=" << static_cast<int>(host.controller.CurrentState())
+      << " active=" << (host.controller.CurrentExecutionRuntime() != nullptr);
+  auto* runtime2 = host.controller.CurrentExecutionRuntime();
+  ASSERT_NE(runtime2, nullptr);
+  ASSERT_TRUE(runtime2->WaylandTarget());
+  ASSERT_TRUE(runtime2->WaylandTarget()->Target().IsReady());
+  ASSERT_EQ(runtime2->OutputPresentationTargetIdentity(), target2);
+  EXPECT_EQ(runtime2->WaylandTarget()->Target().Identity().presentationGeneration, 2U);
+
+  // A successor observation is independent from the now physically active target 2.
+  ASSERT_EQ(presentation.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, target3}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  presentationState = presentation.Snapshot();
+  ASSERT_TRUE(presentationState.preparing && presentationState.active);
+  EXPECT_FALSE(presentationState.retiring);
   EXPECT_EQ(presentationState.preparing->identity, target3);
   EXPECT_EQ(presentationState.active->identity, target2);
-  EXPECT_EQ(presentationState.retiring->identity, target1);
+  target3 = presentationState.preparing->identity;
 
-  IntegratedOutputActivationHost host{manager};
-  host.current = IntegratedOutputActivationHost::Snapshot(host.recipe, 2);
+  // Keep target 2's exact WSI image in use while the committed runtime advances to target 3.
+  // This models the live retained-predecessor interval rather than assuming that the newest
+  // runtime's presentation generation is the shared authority's ACTIVE generation.
+  KODI::RENDERING::VULKAN::VulkanWaylandAcquiredImage target2Acquired;
+  ASSERT_EQ(runtime2->WaylandTarget()->Target().Lifecycle()->Acquire(
+                *runtime2->WaylandTarget()->Target().Swapchain(), 0, 0, target2Acquired),
+            KODI::RENDERING::VULKAN::VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_FALSE(runtime2->WaylandTarget()->Target().CanDestroy());
+
+  host.current = IntegratedOutputActivationHost::Snapshot(host.recipe, 3);
+  host.current.surfaceIdentity = target3.surface;
+  const auto successorProgress = host.ProgressUntilSettled();
+  const auto presentationCommitResult =
+      KODI::RENDERING::VULKAN::TEST::
+          VulkanRuntimeGenerationControllerTestAccess::PresentationCommitResult(host.controller);
+  ASSERT_EQ(successorProgress, VulkanRuntimeGenerationProgress::CURRENT)
+      << "presentationCommitAttempted=" << presentationCommitResult.has_value()
+      << " presentationCommitStatus="
+      << (presentationCommitResult ? static_cast<int>(presentationCommitResult->status) : -1)
+      << " waylandStatus="
+      << (presentationCommitResult
+              ? static_cast<int>(presentationCommitResult->waylandTargetStatus)
+              : -1);
+  auto* runtime3 = host.controller.CurrentExecutionRuntime();
+  ASSERT_NE(runtime3, nullptr);
+  ASSERT_TRUE(runtime3->WaylandTarget());
+  EXPECT_EQ(runtime3->WaylandTarget()->Target().Identity().presentationGeneration, 3U);
+  EXPECT_EQ(presentation.Snapshot().active->generation.value, 3U);
+  EXPECT_FALSE(presentation.Snapshot().preparing);
+  EXPECT_EQ(presentation.Snapshot().retiring->generation.value, 2U);
+  const auto activePresentation3 = presentation.Snapshot().active;
+  ASSERT_TRUE(activePresentation3);
+  auto* presentationRuntime3 = host.controller.FindCommittedRuntimeForPresentationTarget(
+      activePresentation3->generation, activePresentation3->identity);
+  ASSERT_NE(presentationRuntime3, nullptr);
+  EXPECT_EQ(presentationRuntime3, runtime3);
+  EXPECT_EQ(presentationRuntime3, host.controller.CurrentExecutionRuntime());
+  EXPECT_EQ(presentationRuntime3->OutputPresentationTargetIdentity(), target3);
+  const auto retiredPresentation2 = presentation.Snapshot().retiring;
+  ASSERT_TRUE(retiredPresentation2);
+  auto* presentationRuntime2 = host.controller.FindCommittedRuntimeForPresentationTarget(
+      retiredPresentation2->generation, retiredPresentation2->identity);
+  ASSERT_NE(presentationRuntime2, nullptr);
+  EXPECT_EQ(presentationRuntime2, runtime2);
+  auto mismatchedActiveIdentity = activePresentation3->identity;
+  mismatchedActiveIdentity.drawable = KODI::WINDOWING::PresentationDrawableGeneration{99};
+  EXPECT_EQ(host.controller.FindCommittedRuntimeForPresentationTarget(
+                activePresentation3->generation, mismatchedActiveIdentity),
+            nullptr)
+      << "no exact committed owner means WAIT; another runtime must not substitute";
+  EXPECT_EQ(host.controller.CurrentExecutionRuntime(), runtime3);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+
+  auto* baselineRuntime = host.controller.FindCommittedRuntimeForPresentationTarget(
+      activePresentation3->generation, activePresentation3->identity);
+  ASSERT_NE(baselineRuntime, nullptr);
+  EXPECT_EQ(baselineRuntime, runtime3);
+  const auto& baselineNativeIdentity = baselineRuntime->WaylandTarget()->Target().Identity();
+  EXPECT_EQ(baselineNativeIdentity.surface, presentation.Snapshot().active->identity.surface);
+  EXPECT_EQ(baselineNativeIdentity.drawable, activePresentation3->identity.drawable);
+  EXPECT_EQ(baselineNativeIdentity.presentationGeneration,
+            activePresentation3->generation.value);
+  EXPECT_TRUE(baselineNativeIdentity.executionContext.IsValid());
+  EXPECT_NE(baselineNativeIdentity.swapchainGeneration, 0U);
+  EXPECT_EQ(baselineRuntime->OutputPresentationTargetIdentity(),
+            activePresentation3->identity);
+  EXPECT_EQ(runtime3->WaylandTarget()->Target().Identity().presentationGeneration,
+            activePresentation3->generation.value);
 
   CRecordingOutputCommandWinSystem livePlatform;
-  livePlatform.presentationSurfaceIdentity = KODI::WINDOWING::PresentationSurfaceIdentity{1};
+  livePlatform.presentationSurfaceIdentity = target2.surface;
   livePlatform.presentationGeometry = host.current.geometry;
+  livePlatform.presentationGeometry->drawableGeneration = target3.drawable;
+  livePlatform.presentationGeometry->generation = KODI::WINDOWING::PresentationGeneration{3};
   livePlatform.qualifiedOutputReadiness = QualifiedOutputPresentationReadiness::READY;
   CScopedWinSystemRegistration livePlatformRegistration{&livePlatform};
 
-  const auto publishOutputRequest = [&](uint64_t frameSequence, uint64_t surfaceGeneration,
-                                        uint8_t channelDepth, uint64_t targetGeneration,
-                                        uint32_t targetWidth, uint32_t targetHeight,
-                                        PresentationTargetInstance targetUse)
-      -> std::optional<OutputTransitionCorrelation> {
+  // Production startup has a physically active GUI/runtime/presentation tuple
+  // before video preparation, while the output coordinator is still empty.
+  const auto& baselineRealization = baselineRuntime->WaylandTarget()->Realization();
+  const OutputOwnerInstanceIdentity baselineRuntimeOwner =
+      baselineRuntime->OwnerInstanceIdentity();
+  const OutputSurfacePreparationProducerFacts baselineSurface{
+      OutputPreparationAvailability::AVAILABLE, baselineRealization.surfaceEncoding,
+      baselineRealization.channelDepth, baselineRealization.range,
+      OutputPreparationSupport::UNSUPPORTED};
+  ASSERT_TRUE(manager.StageVulkanExistingOutputBaseline(
+      baselineRuntimeOwner, baselineRuntime->Generation(),
+      baselineRuntime->WaylandTarget()->Target().Identity().surface,
+      baselineRuntime->WaylandTarget()->Target().Identity().drawable,
+      baselineRuntime->WaylandTarget()->Target().Identity().presentationGeneration,
+      baselineRuntime->WaylandTarget()->Target().Identity().swapchainGeneration,
+      baselineRuntime->WaylandTarget()->Target().Identity().executionContext.contextGeneration,
+      baselineSurface));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  // Production has already established the observer's qualification epoch by
+  // the time its first preparation command is delivered. Model that non-owner
+  // lifecycle event explicitly; it must not create coordinator ownership.
+  ASSERT_EQ(CTestRenderManagerFlushAccess::InitializeOutputShadowQualification(manager),
+            CurrentOutputMailboxResult::INVALIDATED);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+
+  std::optional<OutputEnvironmentSnapshot> latestOutputEnvironment;
+  const auto publishOutputRequest =
+      [&](uint64_t frameSequence, uint64_t surfaceGeneration, uint8_t channelDepth,
+          uint64_t targetGeneration, uint32_t targetWidth, uint32_t targetHeight,
+          PresentationTargetInstance targetUse,
+          float guiReferenceWhiteNits) -> std::optional<OutputTransitionCorrelation>
+  {
     auto preparation = CTestRenderManagerFlushAccess::OutputPreparation(OutputEncoding::SDR_BT709);
     preparation.surface.generation = surfaceGeneration;
     preparation.surface.channelDepth = channelDepth;
@@ -3500,93 +3956,171 @@ TEST(TestRenderManagerIntegratedOutputActivation,
     preparation.target.allocationWidth = targetWidth;
     preparation.target.allocationHeight = targetHeight;
     preparation.gui.preparedResourceGeneration = 0;
-    CTestRenderManagerFlushAccess::SetOutputAdapterPreparationSnapshotForTest(manager,
-                                                                              preparation);
+    preparation.gui.sdrReferenceWhiteNits = guiReferenceWhiteNits;
+    CTestRenderManagerFlushAccess::SetOutputAdapterPreparationSnapshotForTest(manager, preparation);
 
-    auto policy = AuthoritativeOutputPolicy(manager, OutputEncoding::SDR_BT709);
-    auto frame = CTestRenderManagerFlushAccess::MakeSingleFieldPolicyFrame(
-        1, frameSequence, policy);
+    auto policy =
+        AuthoritativeOutputPolicy(manager, OutputEncoding::SDR_BT709, guiReferenceWhiteNits);
+    latestOutputEnvironment = policy.outputEnvironment;
+    auto frame =
+        CTestRenderManagerFlushAccess::MakeSingleFieldPolicyFrame(1, frameSequence, policy);
     frame.targetUse = PresentationTargetUseCorrelation{targetUse.generation, targetUse.identity};
     CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
     const auto command = CTestRenderManagerFlushAccess::OutputAuthorization(manager, frame, 1);
-    if (!command ||
-        !CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *command))
+    EXPECT_TRUE(command) << "frame=" << frame.handle.ToString();
+    if (!command || !CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *command))
       return std::nullopt;
-    CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+    if (frameSequence == 72001)
+    {
+      std::string baselineInputs;
+      const auto observation =
+          CTestRenderManagerFlushAccess::ObserveNextOutputShadowEvent(manager, baselineInputs);
+      EXPECT_TRUE(observation);
+      if (observation)
+      {
+        EXPECT_NE(observation->classification, VideoOutputShadowClassification::REJECTED)
+            << "reason=" << static_cast<int>(observation->reason)
+            << " build=" << static_cast<int>(observation->buildStatus) << " " << baselineInputs;
+      }
+    }
+    else
+    {
+      CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+    }
     return CTestRenderManagerFlushAccess::ShadowPendingCorrelation(manager);
   };
 
-  auto correlation2 = publishOutputRequest(72002, 10, 8, 20, 1920, 1080,
-                                             *presentationState.active);
-  ASSERT_TRUE(correlation2);
+  const auto initialBaselineObservation =
+      publishOutputRequest(72001, 10, 8, 20, 1920, 1080, *activePresentation3, 203.0F);
+  EXPECT_FALSE(initialBaselineObservation);
+  auto coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
+  ASSERT_TRUE(coordinatorActive)
+      << "pending=" << CTestRenderManagerFlushAccess::ShadowPending(manager).has_value()
+      << " lastReason=" << CTestRenderManagerFlushAccess::ShadowLastReason(manager)
+      << " authorization=" << CTestRenderManagerFlushAccess::ShadowHasAuthorization(manager)
+      << " mailbox=" << CTestRenderManagerFlushAccess::ShadowMailboxState(manager);
+  EXPECT_TRUE(coordinatorActive->ownerIdentity.IsValid());
+  EXPECT_EQ(coordinatorActive->transitionGeneration, 0U)
+      << "first coordinator ownership mutation must adopt the live baseline";
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+
+  // Release the modeled target-2 WSI use only after the exact target-2 baseline has been
+  // adopted. The runtime controller may now retire that predecessor on its normal exact
+  // CanDestroy boundary while target 3 remains independently PREPARING.
+  ASSERT_EQ(runtime2->WaylandTarget()->Target().Lifecycle()->AbandonAcquired(target2Acquired),
+            VulkanWaylandFrameStatus::SUCCESS);
+
+  const auto retiringTarget2 = presentation.Snapshot().retiring;
+  ASSERT_TRUE(retiringTarget2);
+  const auto target2Presentation = *retiringTarget2;
+  std::string target2RetirementReason;
+  const auto target2RetirementEvidence = manager.ObservePresentationTargetRetirementEvidence(
+      target2Presentation.generation, target2Presentation.identity, &target2RetirementReason);
+  ASSERT_TRUE(target2RetirementEvidence) << target2RetirementReason;
+  EXPECT_EQ(target2RetirementEvidence->frameReferences,
+            PresentationTargetRetirementEvidenceState::COMPLETE);
+  EXPECT_EQ(target2RetirementEvidence->guiReferences,
+            PresentationTargetRetirementEvidenceState::COMPLETE);
+  EXPECT_EQ(target2RetirementEvidence->realization,
+            PresentationTargetRetirementEvidenceState::COMPLETE);
+  EXPECT_EQ(target2RetirementEvidence->output,
+            PresentationTargetRetirementEvidenceState::COMPLETE);
+  manager.FrameMove();
+  presentationState = presentation.Snapshot();
+  ASSERT_TRUE(presentationState.terminal);
+  EXPECT_EQ(presentationState.terminal->identity, target2);
+  EXPECT_FALSE(presentationState.retiring);
+
+  // A changed SDR GUI reference white is an environment successor, not a
+  // surface replacement; it should keep the same active surface non-destructive.
+  auto correlation2 =
+      publishOutputRequest(72002, 10, 8, 20, 1920, 1080, *presentationState.active, 250.0F);
+  ASSERT_TRUE(correlation2) << "active=" << CTestRenderManagerFlushAccess::ShadowHasActive(manager)
+                            << " pending="
+                            << CTestRenderManagerFlushAccess::ShadowPending(manager).has_value()
+                            << " classification="
+                            << CTestRenderManagerFlushAccess::ShadowLastClassification(manager)
+                            << " reason="
+                            << CTestRenderManagerFlushAccess::ShadowLastReason(manager) << " "
+                            << CTestRenderManagerFlushAccess::ShadowMailboxState(manager);
+  const auto pending2 = CTestRenderManagerFlushAccess::ShadowPending(manager);
+  ASSERT_TRUE(pending2);
+  EXPECT_EQ(pending2->contracts.surface.encoding, coordinatorActive->contracts.surface.encoding);
+  EXPECT_EQ(pending2->contracts.surface.channelDepth,
+            coordinatorActive->contracts.surface.channelDepth);
+  EXPECT_EQ(pending2->contracts.surface.range, coordinatorActive->contracts.surface.range);
+  EXPECT_FALSE(pending2->destructiveActivation);
   host.recipe.outputTransitionCorrelation = correlation2;
+  ASSERT_TRUE(latestOutputEnvironment);
+  host.recipe.outputEnvironment = *latestOutputEnvironment;
+  host.current.outputEnvironmentIdentity = latestOutputEnvironment->Identity();
   ASSERT_TRUE(host.controller.SetRecipe(host.recipe));
   ASSERT_EQ(host.ProgressUntilSettled(), VulkanRuntimeGenerationProgress::CURRENT);
   ASSERT_TRUE(host.controller.IsActive());
-  ASSERT_EQ(host.controller.AdmittedGeneration(), 2U);
-  ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 1U);
-  auto coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
+  ASSERT_EQ(host.controller.AdmittedGeneration(), 3U);
+  ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 3U);
+  coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
   ASSERT_TRUE(coordinatorActive);
-  ASSERT_EQ(manager.GetVulkanOutputOwnerBindings(*correlation2).size(), 4U);
+  ASSERT_EQ(manager.GetVulkanOutputOwnerBindings(*correlation2).size(), 2U);
   const auto bindings2 = manager.GetVulkanOutputOwnerBindings(*correlation2);
-  const auto targetBinding2 = std::find_if(bindings2.begin(), bindings2.end(), [](const auto& binding)
-  {
-    return binding.kind == OutputResourceKind::RENDER_TARGET &&
-           binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
-  });
+  const auto targetBinding2 =
+      std::find_if(bindings2.begin(), bindings2.end(),
+                   [](const auto& binding)
+                   {
+                     return binding.kind == OutputResourceKind::RUNTIME_OUTPUT_TARGET &&
+                            binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+                   });
   ASSERT_NE(targetBinding2, bindings2.end());
   ASSERT_TRUE(targetBinding2->requirement.HasToken());
   const auto targetToken2 = *targetBinding2->requirement.token;
-  EXPECT_EQ(coordinatorActive->resources.target.token, targetToken2);
-  EXPECT_EQ(coordinatorActive->resources.target.state, OutputResourceRequirementState::READY);
+  EXPECT_FALSE(coordinatorActive->resources.target.HasToken());
+  EXPECT_EQ(coordinatorActive->resources.target.state,
+            OutputResourceRequirementState::NOT_REQUIRED);
+  ASSERT_TRUE(coordinatorActive->resources.runtimeOutputTarget);
+  EXPECT_EQ(coordinatorActive->resources.runtimeOutputTarget->token, targetToken2);
+  EXPECT_EQ(coordinatorActive->resources.runtimeOutputTarget->state,
+            OutputResourceRequirementState::READY);
 
-  // Gen3 output publication is independent of the existing PresentationTarget roles: the
-  // presentation successor can remain PREPARING while the coordinator/runtime pair commits.
-  auto correlation3 = publishOutputRequest(72003, 11, 10, 21, 1280, 720,
-                                             *presentationState.preparing);
+  // This output-only successor changes resource ownership without inventing a second physical
+  // presentation target. It is bound to the exact ACTIVE target 3.
+  auto correlation3 =
+      publishOutputRequest(72003, 11, 10, 21, 1280, 720, *presentationState.active, 250.0F);
   ASSERT_TRUE(correlation3);
   host.recipe.outputTransitionCorrelation = correlation3;
   host.current = IntegratedOutputActivationHost::Snapshot(host.recipe, 3);
+  host.current.surfaceIdentity = target3.surface;
   ASSERT_TRUE(host.controller.SetRecipe(host.recipe));
   const auto generation3Progress = host.ProgressUntilSettled();
-  ASSERT_EQ(generation3Progress, VulkanRuntimeGenerationProgress::CURRENT)
-      << "stage=" << host.lastActivationStage << " build=" << host.lastBuildStatus
-      << " candidateReadiness=" << host.lastCandidateReadiness
-      << " outputPreparation=" << host.lastOutputPreparation
-      << " coordinatorPreparation=" << host.lastCoordinatorPreparation
-      << " state=" << static_cast<int>(host.controller.CurrentState());
+  ASSERT_EQ(generation3Progress, VulkanRuntimeGenerationProgress::CURRENT);
   ASSERT_TRUE(host.controller.IsActive());
   ASSERT_EQ(host.controller.AdmittedGeneration(), 3U);
-  ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 2U);
-  ASSERT_EQ(host.controller.ActiveRuntime()->State(), VulkanRuntimeState::ACTIVE);
+  ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 4U);
+  ASSERT_EQ(host.controller.CurrentExecutionRuntime()->State(), VulkanRuntimeState::ACTIVE);
   coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
   ASSERT_TRUE(coordinatorActive);
   EXPECT_EQ(coordinatorActive->transitionGeneration, correlation3->transitionGeneration);
+  EXPECT_EQ(manager.BeginVulkanOutputActivationDeferral(*correlation3),
+            CRenderManager::VulkanOutputActivationDeferralResult::STALE_CORRELATION);
   ASSERT_TRUE(host.sawTargetRetirementBeforeRelease);
   ASSERT_EQ(host.releasedTargetTokens, (std::vector<uint64_t>{targetToken2.generation}));
   ASSERT_EQ(host.targetCompletionStatuses,
             (std::vector<OutputOwnerRetirementStatus>{OutputOwnerRetirementStatus::COMPLETE}));
   presentationState = presentation.Snapshot();
-  ASSERT_TRUE(presentationState.preparing && presentationState.active &&
-              presentationState.retiring);
-  EXPECT_EQ(presentationState.preparing->identity, target3);
-  EXPECT_EQ(presentationState.active->identity, target2);
-  EXPECT_EQ(presentationState.retiring->identity, target1);
-  const auto target2Presentation = *presentationState.active;
-  manager.FrameMove();
-  presentationState = presentation.Snapshot();
-  ASSERT_TRUE(presentationState.terminal);
-  EXPECT_EQ(presentationState.terminal->identity, target1);
+  ASSERT_TRUE(presentationState.active);
   EXPECT_FALSE(presentationState.retiring);
+  EXPECT_FALSE(presentationState.preparing);
+  EXPECT_EQ(presentationState.active->identity, target3);
+  ASSERT_TRUE(presentationState.terminal);
+  EXPECT_EQ(presentationState.terminal->identity, target2);
 
-  // Publish a coherent successor frame and let RenderManager perform the ordinary
-  // PREPARING -> ACTIVE handoff. The Vulkan runtime transaction remains independent.
+  // The Vulkan activation ticket already advanced the physical authority atomically with the
+  // runtime publication. A later RenderManager observation must not perform a second handoff.
   livePlatform.presentationGeometry = host.current.geometry;
   renderer.presentationTargetParticipantObservation.participation =
       PresentationTargetRealizationParticipation::PARTICIPATING;
   renderer.presentationTargetParticipantObservation.realizationIdentity =
-      TargetRealizationBinding(presentationState.preparing->generation,
-                              presentationState.preparing->identity)
+      TargetRealizationBinding(presentationState.active->generation,
+                               presentationState.active->identity)
           .realizationIdentity;
   const auto liveOutputCommand = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
   ASSERT_TRUE(liveOutputCommand && liveOutputCommand->preparation);
@@ -3601,7 +4135,7 @@ TEST(TestRenderManagerIntegratedOutputActivation,
       livePlatform.presentationSurfaceIdentity,
       livePlatform.presentationGeometry->drawableGeneration, *liveProjection, *liveRequirements);
   ASSERT_TRUE(liveCandidate);
-  EXPECT_EQ(*liveCandidate, presentationState.preparing->identity);
+  EXPECT_EQ(*liveCandidate, presentationState.active->identity);
   CTestRenderManagerFlushAccess::ReconcileLivePresentationTargetAfterRender(manager);
   presentationState = presentation.Snapshot();
   ASSERT_TRUE(presentationState.active)
@@ -3626,19 +4160,28 @@ TEST(TestRenderManagerIntegratedOutputActivation,
               ? livePlatform.presentationGeometry->drawableGeneration->value
               : 0);
   EXPECT_EQ(presentationState.active->identity, target3);
+  auto* target3Runtime = host.controller.CurrentExecutionRuntime();
+  ASSERT_NE(target3Runtime, nullptr);
+  EXPECT_EQ(target3Runtime->OutputPresentationTargetIdentity(), target3);
+  EXPECT_EQ(host.controller.FindCommittedRuntimeForPresentationTarget(
+                presentationState.active->generation, presentationState.active->identity),
+            target3Runtime);
   if (presentationState.retiring)
   {
     EXPECT_EQ(presentationState.retiring->identity, target2);
+    EXPECT_EQ(host.controller.FindCommittedRuntimeForPresentationTarget(
+                  presentationState.retiring->generation,
+                  presentationState.retiring->identity),
+              runtime2);
     manager.FrameMove();
     presentationState = presentation.Snapshot();
   }
   ASSERT_TRUE(presentationState.terminal);
   EXPECT_EQ(presentationState.terminal->identity, target2);
 
-  // Exercise the live Gen3 GUI target after RenderManager has independently advanced
-  // presentation from PREPARING to ACTIVE and retired target 2.
+  // Exercise the live Gen3 GUI target while target 3 remains the physical ACTIVE target.
   host.AdvanceFakeCompletion();
-  auto* generation3Runtime = host.controller.ActiveRuntime();
+  auto* generation3Runtime = host.controller.CurrentExecutionRuntime();
   ASSERT_NE(generation3Runtime, nullptr);
   auto& generation3Frame = generation3Runtime->GuiGraph()->Frame();
   ASSERT_EQ(generation3Frame.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
@@ -3651,7 +4194,8 @@ TEST(TestRenderManagerIntegratedOutputActivation,
             VulkanGuiTargetPoolStatus::ACQUIRED);
   guiLease.reset();
   ASSERT_EQ(generation3Frame.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
-  ASSERT_EQ(host.states.back()->draw.attachmentLoadOps.back(), VK_ATTACHMENT_LOAD_OP_LOAD);
+  ASSERT_EQ(host.states.back()->draw.attachmentLoadOps.back(), VK_ATTACHMENT_LOAD_OP_CLEAR);
+  EXPECT_TRUE(generation3Runtime->GuiGraph()->Targets().ConsumeFullReconstructionRequest());
   ASSERT_EQ(generation3Frame.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(generation3Frame.Poll(), VulkanGuiConsumerStatus::RECORDED);
   guiLease = generation3Frame.TakeCompletedLease();
@@ -3668,6 +4212,12 @@ TEST(TestRenderManagerIntegratedOutputActivation,
                           [](const auto& binding)
                           { return binding.lifecycle == OutputOwnerBindingLifecycle::TERMINAL; }));
 
+  manager.FrameMove();
+  presentationState = presentation.Snapshot();
+  EXPECT_FALSE(presentationState.retiring);
+  ASSERT_TRUE(presentationState.terminal);
+  EXPECT_EQ(presentationState.terminal->identity, target2);
+
   auto target4 = target3;
   target4.drawable = KODI::WINDOWING::PresentationDrawableGeneration{4};
   ASSERT_TRUE(presentation.BeginPreparing(target4));
@@ -3680,15 +4230,16 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   EXPECT_EQ(coordinatorActive->transitionGeneration, correlation3->transitionGeneration);
 
   auto correlation4 = publishOutputRequest(72004, 12, 12, 22, 640, 360,
-                                             *presentationState.active);
+                                             *presentationState.active, 250.0F);
   ASSERT_TRUE(correlation4);
   host.recipe.outputTransitionCorrelation = correlation4;
   host.current = IntegratedOutputActivationHost::Snapshot(host.recipe, 4);
+  host.current.surfaceIdentity = target4.surface;
   ASSERT_TRUE(host.controller.SetRecipe(host.recipe));
   ASSERT_EQ(host.ProgressUntilSettled(), VulkanRuntimeGenerationProgress::CURRENT);
   ASSERT_TRUE(host.controller.IsActive());
   ASSERT_EQ(host.controller.AdmittedGeneration(), 4U);
-  ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 3U);
+  ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 5U);
   coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
   ASSERT_TRUE(coordinatorActive);
   EXPECT_EQ(coordinatorActive->transitionGeneration, correlation4->transitionGeneration);
@@ -3700,7 +4251,7 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   host.controller.RequestShutdown();
   EXPECT_EQ(host.ProgressUntilSettled(), VulkanRuntimeGenerationProgress::SHUTDOWN);
   EXPECT_FALSE(host.controller.IsActive());
-  EXPECT_EQ(host.controller.ActiveRuntime(), nullptr);
+  EXPECT_EQ(host.controller.CurrentExecutionRuntime(), nullptr);
 }
 
 TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
@@ -3729,7 +4280,7 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
   ASSERT_TRUE(CTestRenderManagerFlushAccess::UsesAuthorities(manager, presentation, colorPolicy,
                                                               outputPreparation));
 
-  const auto reconcileSuccessorThroughRenderManager =
+  [[maybe_unused]] const auto reconcileSuccessorThroughRenderManager =
       [&](const PresentationTargetInstance& successor,
           const PresentationTargetInstance& retainedActive, uint64_t drawableGeneration,
           uint32_t width, uint32_t height, double scale, uint64_t frameSequence) {
@@ -3808,6 +4359,15 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
         if (!candidateIdentity || *candidateIdentity != successor.identity)
           return false;
 
+        if (system.UsesPlatformPresentationActivation())
+        {
+          const auto after = presentation.Snapshot();
+          EXPECT_TRUE(after.active);
+          EXPECT_FALSE(after.preparing);
+          return after.active && after.active->generation == successor.generation &&
+                 after.active->identity == successor.identity;
+        }
+
         CTestRenderManagerFlushAccess::ReconcileLivePresentationTargetAfterRender(manager);
         EXPECT_GT(renderer.presentationTargetBindingCalls, 0U);
         const auto after = presentation.Snapshot();
@@ -3855,44 +4415,65 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
                                                 KODI::WINDOWING::PresentationDrawableGeneration{1}),
             PresentationTargetCoordinatorResult::ACCEPTED);
   auto targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.active);
-  const auto identity1 = targetState.active->identity;
+  ASSERT_TRUE(targetState.preparing);
+  EXPECT_FALSE(targetState.active);
+  EXPECT_FALSE(targetState.retiring);
+  const auto identity1 = targetState.preparing->identity;
   ASSERT_EQ(system.PublishGuiPresentationTarget(KODI::WINDOWING::PresentationSurfaceIdentity{1},
                                                 KODI::WINDOWING::PresentationDrawableGeneration{2}),
             PresentationTargetCoordinatorResult::ACCEPTED);
   targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.active && targetState.retiring);
-  EXPECT_FALSE(targetState.preparing);
-  EXPECT_EQ(targetState.active->generation.value, 2U);
-  EXPECT_EQ(targetState.retiring->identity, identity1);
-  const auto identity2 = targetState.active->identity;
+  ASSERT_TRUE(targetState.preparing);
+  EXPECT_FALSE(targetState.active);
+  EXPECT_FALSE(targetState.retiring);
+  ASSERT_TRUE(targetState.terminal);
+  EXPECT_EQ(targetState.terminal->identity, identity1);
+  EXPECT_EQ(targetState.preparing->generation.value, 2U);
+  const auto identity2 = targetState.preparing->identity;
 
-  // The initial runtime build consumes the already ACTIVE target 2 while
-  // target 1 remains RETIRING; it must not be modeled as a preparing-target
-  // resolution.
+  // Geometry churn before any physical realization cancels target 1. The first runtime is
+  // built for PREPARING target 2; no ghost ACTIVE/RETIRING roles are fabricated.
 
   IntegratedWaylandRuntimeHost host{system};
   host.renderManager = &manager;
   host.current = IntegratedWaylandRuntimeHost::Snapshot(host.recipe, 2, 2259, 1271, 1.0);
   ASSERT_TRUE(host.controller.SetRecipe(host.recipe));
-  ASSERT_EQ(host.controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  const auto initialRuntimeProgress = host.controller.Progress();
+  ASSERT_EQ(initialRuntimeProgress, VulkanRuntimeGenerationProgress::CURRENT)
+      << "buildStatus=" << host.lastBuildStatus
+      << " hostAttempted=" << host.hostActivationAttempted
+      << " hostReturned=" << host.hostActivationReturned
+      << " candidatePrepared=" << host.hostCandidatePrepared
+      << " candidateIdentityValid=" << host.hostCandidateIdentityValid
+      << " matchPreparing=" << host.hostCandidateMatchesPreparing
+      << " matchActive=" << host.hostCandidateMatchesActive
+      << " hadRetiring=" << host.hostHadRetiring
+      << " hostCommit=" << host.hostCommitCalled
+      << " hostCancelled=" << host.hostActivationCancelled
+      << " hostTicketCurrent=" << host.hostTicketCurrentAtCheck
+      << " runtimePublished=" << host.runtimePublishedCalled
+      << " outputActivationCommitted=" << host.outputActivationCommittedCalled
+      << " authorityActive=" << presentation.Snapshot().active.has_value()
+      << " authorityPreparing=" << presentation.Snapshot().preparing.has_value()
+      << " authorityRetiring=" << presentation.Snapshot().retiring.has_value();
   ASSERT_TRUE(host.controller.IsActive());
   ASSERT_EQ(host.controller.AdmittedGeneration(), 2U);
   ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 1U);
-  ASSERT_EQ(host.controller.ActiveRuntime()->State(), VulkanRuntimeState::ACTIVE);
+  ASSERT_EQ(host.controller.CurrentExecutionRuntime()->State(), VulkanRuntimeState::ACTIVE);
   ASSERT_EQ(host.outputPublicationGenerations.back(), 1U);
   ASSERT_EQ(host.outputResolutions.size(), 1U);
-  EXPECT_FALSE(host.outputResolutions.back().hadPreparing);
-  ASSERT_TRUE(host.outputResolutions.back().active);
-  EXPECT_EQ(host.outputResolutions.back().active->identity, identity2);
-  EXPECT_EQ(host.outputResolutions.back().retiring->identity, identity1);
+  EXPECT_TRUE(host.outputResolutions.back().hadPreparing);
+  ASSERT_TRUE(host.outputResolutions.back().preparing);
+  EXPECT_EQ(host.outputResolutions.back().preparing->identity, identity2);
+  EXPECT_FALSE(host.outputResolutions.back().active);
+  EXPECT_FALSE(host.outputResolutions.back().retiring);
   ASSERT_TRUE(host.outputResolutions.back().resolved);
   EXPECT_EQ(host.outputResolutions.back().resolved->presentationTargetIdentity, identity2);
   EXPECT_EQ(host.outputResolutions.back().resolved->presentationGeneration,
-            host.outputResolutions.back().active->generation.value);
+            host.outputResolutions.back().preparing->generation.value);
 
   auto& firstState = *host.states.back();
-  auto* firstRuntime = host.controller.ActiveRuntime();
+  auto* firstRuntime = host.controller.CurrentExecutionRuntime();
   auto& firstGui = firstRuntime->GuiGraph()->Frame();
   ASSERT_EQ(firstGui.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(firstGui.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
@@ -3909,18 +4490,17 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
   firstState.autoComplete = false;
   ASSERT_EQ(firstGui.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(firstGui.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
-  EXPECT_TRUE(host.controller.ActiveRuntime()->ObserveOutstandingOwnership().gui);
+  EXPECT_TRUE(host.controller.CurrentExecutionRuntime()->ObserveOutstandingOwnership().gui);
 
   ASSERT_EQ(system.PublishGuiPresentationTarget(KODI::WINDOWING::PresentationSurfaceIdentity{1},
                                                 KODI::WINDOWING::PresentationDrawableGeneration{3}),
-            PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED);
+            PresentationTargetCoordinatorResult::ACCEPTED);
   targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.preparing && targetState.active && targetState.retiring);
+  ASSERT_TRUE(targetState.preparing && targetState.active);
+  EXPECT_FALSE(targetState.retiring);
   EXPECT_EQ(targetState.preparing->generation.value, 3U);
   EXPECT_EQ(targetState.active->identity, identity2);
-  EXPECT_EQ(targetState.retiring->identity, identity1);
   const auto identity3 = targetState.preparing->identity;
-  const auto target1 = *targetState.retiring;
 
   // This is the host's first replacement: output resolution must prefer the
   // PREPARING successor even though ACTIVE target 2 and RETIRING target 1
@@ -3928,56 +4508,75 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
   host.current = IntegratedWaylandRuntimeHost::Snapshot(host.recipe, 3, 3840, 2161, 1.7);
   EXPECT_EQ(host.controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   EXPECT_EQ(host.controller.CurrentState(), VulkanRuntimeGenerationState::State::QUIESCING);
-  ASSERT_EQ(host.ProgressUntilSettled(), VulkanRuntimeGenerationProgress::CURRENT);
+  const auto replacementProgress = host.ProgressUntilSettled();
+  const auto replacementCommit =
+          KODI::RENDERING::VULKAN::TEST::
+          VulkanRuntimeGenerationControllerTestAccess::PresentationCommitResult(
+              host.controller);
+  ASSERT_EQ(replacementProgress, VulkanRuntimeGenerationProgress::CURRENT)
+      << "hostCommit=" << host.hostCommitCalled
+      << " hostCancelled=" << host.hostActivationCancelled
+      << " hostTicketCurrent=" << host.hostTicketCurrentAtCheck
+      << " runtimePublished=" << host.runtimePublishedCalled
+      << " outputActivationCommitted=" << host.outputActivationCommittedCalled
+      << " presentationCommitAttempted=" << replacementCommit.has_value()
+      << " presentationCommitStatus="
+      << (replacementCommit ? static_cast<int>(replacementCommit->status) : -1)
+      << " waylandStatus="
+      << (replacementCommit ? static_cast<int>(replacementCommit->waylandTargetStatus) : -1)
+      << " buildStatus=" << host.lastBuildStatus << " buildCount=" << host.buildCount
+      << " outputResolutions=" << host.outputResolutions.size()
+      << " hostAttempted=" << host.hostActivationAttempted
+      << " hostReturned=" << host.hostActivationReturned
+      << " candidatePrepared=" << host.hostCandidatePrepared
+      << " candidateIdentityValid=" << host.hostCandidateIdentityValid
+      << " matchesPreparing=" << host.hostCandidateMatchesPreparing
+      << " matchesActive=" << host.hostCandidateMatchesActive
+      << " hadRetiring=" << host.hostHadRetiring
+      << " authorityActive=" << presentation.Snapshot().active.has_value()
+      << " authorityPreparing=" << presentation.Snapshot().preparing.has_value()
+      << " authorityRetiring=" << presentation.Snapshot().retiring.has_value()
+      << " renderSystemBundle=" << (system.RuntimeBundle() != nullptr)
+      << " renderSystemBundleState="
+      << (system.RuntimeBundle() ? static_cast<int>(system.RuntimeBundle()->State()) : -1)
+      << " renderSystemBundleQuiescent="
+      << (system.RuntimeBundle() && system.RuntimeBundle()->IsQuiescent())
+      << " renderSystemFrameOpen=" << system.IsFrameOpen()
+      << " state=" << static_cast<int>(host.controller.CurrentState());
   ASSERT_TRUE(host.controller.IsActive());
   ASSERT_EQ(host.controller.AdmittedGeneration(), 3U);
   ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 2U);
-  ASSERT_EQ(host.controller.ActiveRuntime()->State(), VulkanRuntimeState::ACTIVE);
-  EXPECT_EQ(host.controller.ActiveRuntime()->WaylandTarget()->Geometry().drawableExtent.Width(),
+  ASSERT_EQ(host.controller.CurrentExecutionRuntime()->State(), VulkanRuntimeState::ACTIVE);
+  EXPECT_EQ(host.controller.CurrentExecutionRuntime()->WaylandTarget()->Geometry().drawableExtent.Width(),
             3840);
-  EXPECT_EQ(host.controller.ActiveRuntime()->WaylandTarget()->Geometry().drawableExtent.Height(),
+  EXPECT_EQ(host.controller.CurrentExecutionRuntime()->WaylandTarget()->Geometry().drawableExtent.Height(),
             2161);
   ASSERT_EQ(host.outputResolutions.size(), 2U);
   EXPECT_TRUE(host.outputResolutions.back().hadPreparing);
   ASSERT_TRUE(host.outputResolutions.back().preparing);
   EXPECT_EQ(host.outputResolutions.back().preparing->identity, identity3);
   EXPECT_EQ(host.outputResolutions.back().active->identity, identity2);
-  EXPECT_EQ(host.outputResolutions.back().retiring->identity, identity1);
+  EXPECT_FALSE(host.outputResolutions.back().retiring);
   ASSERT_TRUE(host.outputResolutions.back().resolved);
   EXPECT_EQ(host.outputResolutions.back().resolved->presentationTargetIdentity, identity3);
   EXPECT_EQ(host.outputResolutions.back().resolved->presentationGeneration,
             host.outputResolutions.back().preparing->generation.value);
   EXPECT_GT(host.outputPublicationGenerations.back(), host.outputPublicationGenerations.front());
   targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.preparing && targetState.active && targetState.retiring);
-  EXPECT_EQ(targetState.preparing->identity, identity3);
-  EXPECT_EQ(targetState.active->identity, identity2);
-  EXPECT_EQ(targetState.retiring->identity, identity1);
-
-  const auto target1Evidence =
-      manager.ObservePresentationTargetRetirementEvidence(target1.generation, target1.identity);
-  ASSERT_TRUE(target1Evidence);
-  EXPECT_EQ(target1Evidence->frameReferences, PresentationTargetRetirementEvidenceState::COMPLETE);
-  EXPECT_EQ(target1Evidence->guiReferences, PresentationTargetRetirementEvidenceState::COMPLETE);
-  EXPECT_EQ(target1Evidence->realization, PresentationTargetRetirementEvidenceState::COMPLETE);
-  EXPECT_EQ(target1Evidence->output, PresentationTargetRetirementEvidenceState::COMPLETE);
-  manager.FrameMove();
-  targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.terminal);
-  EXPECT_EQ(targetState.terminal->identity, identity1);
-  EXPECT_FALSE(targetState.retiring);
-
-  ASSERT_TRUE(reconcileSuccessorThroughRenderManager(
-      *targetState.preparing, *targetState.active, 3, 3840, 2161, 1.7, 70003));
-  targetState = presentation.Snapshot();
   ASSERT_TRUE(targetState.active && targetState.retiring);
   EXPECT_FALSE(targetState.preparing);
   EXPECT_EQ(targetState.active->identity, identity3);
   EXPECT_EQ(targetState.retiring->identity, identity2);
-  EXPECT_EQ(host.controller.ActiveRuntime()->WaylandTarget()->Target().Identity().presentationGeneration,
+  EXPECT_EQ(host.controller.FindCommittedRuntimeForPresentationTarget(
+                targetState.active->generation, targetState.active->identity),
+            host.controller.CurrentExecutionRuntime());
+  ASSERT_NE(host.controller.FindCommittedRuntimeForPresentationTarget(
+                targetState.retiring->generation, targetState.retiring->identity),
+            nullptr);
+  EXPECT_EQ(host.controller.CurrentExecutionRuntime()->WaylandTarget()->Target().Identity().presentationGeneration,
             targetState.active->generation.value);
 
-  auto* generation3Runtime = host.controller.ActiveRuntime();
+  auto* generation3Runtime = host.controller.CurrentExecutionRuntime();
   host.UseLatestNativeState();
   auto& generation3Frame = generation3Runtime->GuiGraph()->Frame();
   ASSERT_EQ(generation3Frame.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
@@ -3990,7 +4589,10 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
             VulkanGuiTargetPoolStatus::ACQUIRED);
   guiLease.reset();
   ASSERT_EQ(generation3Frame.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
-  ASSERT_EQ(host.states.back()->draw.attachmentLoadOps.back(), VK_ATTACHMENT_LOAD_OP_LOAD);
+  // The new runtime owns a distinct, generation-local GUI target. Its next acquired slot has
+  // never contained this frame's GUI image, so preserving LOAD semantics would expose undefined
+  // contents; only the current slot can be incrementally loaded.
+  ASSERT_EQ(host.states.back()->draw.attachmentLoadOps.back(), VK_ATTACHMENT_LOAD_OP_CLEAR);
   ASSERT_EQ(generation3Frame.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(generation3Frame.Poll(), VulkanGuiConsumerStatus::RECORDED);
   guiLease = generation3Frame.TakeCompletedLease();
@@ -3999,24 +4601,29 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
             VulkanGuiTargetPoolStatus::ACQUIRED);
   guiLease.reset();
 
+  manager.FrameMove();
+  targetState = presentation.Snapshot();
+  EXPECT_FALSE(targetState.retiring);
+  ASSERT_TRUE(targetState.terminal);
+  EXPECT_EQ(targetState.terminal->identity, identity2);
+
   ASSERT_EQ(system.PublishGuiPresentationTarget(KODI::WINDOWING::PresentationSurfaceIdentity{1},
                                                 KODI::WINDOWING::PresentationDrawableGeneration{4}),
-            PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED);
+            PresentationTargetCoordinatorResult::ACCEPTED);
   targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.preparing && targetState.active && targetState.retiring);
+  ASSERT_TRUE(targetState.preparing && targetState.active);
+  EXPECT_FALSE(targetState.retiring);
   const auto identity4 = targetState.preparing->identity;
   EXPECT_EQ(targetState.preparing->identity, identity4);
   EXPECT_EQ(targetState.active->identity, identity3);
-  EXPECT_EQ(targetState.retiring->identity, identity2);
-  const auto target2 = *targetState.retiring;
   host.current = IntegratedWaylandRuntimeHost::Snapshot(host.recipe, 4, 3840, 2160, 1.7);
   EXPECT_EQ(host.controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   const auto generation4Progress = host.ProgressUntilSettled();
   ASSERT_EQ(generation4Progress, VulkanRuntimeGenerationProgress::CURRENT)
       << "controllerState=" << static_cast<int>(host.controller.CurrentState())
       << " activeRuntimeState="
-      << (host.controller.ActiveRuntime()
-              ? static_cast<int>(host.controller.ActiveRuntime()->State())
+      << (host.controller.CurrentExecutionRuntime()
+              ? static_cast<int>(host.controller.CurrentExecutionRuntime()->State())
               : -1)
       << " activationPhase="
       << (host.controller.ActivationPhase()
@@ -4032,40 +4639,49 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
   ASSERT_TRUE(host.outputResolutions.back().preparing);
   EXPECT_EQ(host.outputResolutions.back().preparing->identity, identity4);
   EXPECT_EQ(host.outputResolutions.back().active->identity, identity3);
-  EXPECT_EQ(host.outputResolutions.back().retiring->identity, identity2);
+  EXPECT_FALSE(host.outputResolutions.back().retiring);
   ASSERT_TRUE(host.outputResolutions.back().resolved);
   EXPECT_EQ(host.outputResolutions.back().resolved->presentationTargetIdentity, identity4);
   EXPECT_EQ(host.outputResolutions.back().resolved->presentationGeneration,
             host.outputResolutions.back().preparing->generation.value);
+  targetState = presentation.Snapshot();
+  ASSERT_TRUE(targetState.active && targetState.retiring);
+  EXPECT_FALSE(targetState.preparing);
+  EXPECT_EQ(targetState.active->identity, identity4);
+  EXPECT_EQ(targetState.retiring->identity, identity3);
+  const auto target2 = *targetState.retiring;
   const auto target2Evidence =
       manager.ObservePresentationTargetRetirementEvidence(target2.generation, target2.identity);
   const auto target2OutputEvidence = CTestRenderManagerFlushAccess::ObserveOutputRetirement(
       manager, {target2.generation, target2.identity});
-  EXPECT_EQ(target2OutputEvidence.status, PresentationTargetRetirementEvidenceState::UNKNOWN);
-  EXPECT_FALSE(target2Evidence);
-  EXPECT_TRUE(target2OutputEvidence.pendingMatch);
+  EXPECT_EQ(target2OutputEvidence.status, PresentationTargetRetirementEvidenceState::COMPLETE);
+  ASSERT_TRUE(target2Evidence);
+  EXPECT_EQ(target2Evidence->output, PresentationTargetRetirementEvidenceState::COMPLETE);
+  EXPECT_FALSE(target2OutputEvidence.pendingMatch);
   EXPECT_FALSE(target2OutputEvidence.pendingTargetToken);
-  // This legacy runtime fixture does not carry the coordinator correlation
-  // or bind its persistent target owner. RenderManager must not fabricate
-  // output retirement completion for that missing ownership evidence.
+  // This exact target has no output-owner binding in the fixture, so there is no
+  // coordinator-owned output resource to retain for its physical retirement.
   manager.FrameMove();
   targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.preparing && targetState.active && targetState.retiring);
-  EXPECT_EQ(targetState.preparing->identity, identity4);
-  EXPECT_EQ(targetState.active->identity, identity3);
-  EXPECT_EQ(targetState.retiring->identity, identity2);
+  ASSERT_TRUE(targetState.active);
+  EXPECT_FALSE(targetState.preparing);
+  EXPECT_EQ(targetState.active->identity, identity4);
+  EXPECT_FALSE(targetState.retiring);
+  ASSERT_TRUE(targetState.terminal);
+  EXPECT_EQ(targetState.terminal->identity, identity3);
+
   const auto buildCountBeforeShutdown = host.buildCount;
   host.controller.RequestShutdown();
   host.UseLatestNativeState();
   EXPECT_EQ(host.controller.Progress(), VulkanRuntimeGenerationProgress::SHUTDOWN);
   EXPECT_EQ(host.controller.RuntimeInstanceGeneration(), 3U);
   EXPECT_EQ(host.buildCount, buildCountBeforeShutdown);
-  EXPECT_EQ(host.controller.ActiveRuntime(), nullptr);
+  EXPECT_EQ(host.controller.CurrentExecutionRuntime(), nullptr);
   const auto shutdownTargets = presentation.Snapshot();
-  ASSERT_TRUE(shutdownTargets.preparing && shutdownTargets.active && shutdownTargets.retiring);
-  EXPECT_EQ(shutdownTargets.preparing->identity, identity4);
-  EXPECT_EQ(shutdownTargets.active->identity, identity3);
-  EXPECT_EQ(shutdownTargets.retiring->identity, identity2);
+  ASSERT_TRUE(shutdownTargets.active);
+  EXPECT_FALSE(shutdownTargets.preparing);
+  EXPECT_EQ(shutdownTargets.active->identity, identity4);
+  EXPECT_FALSE(shutdownTargets.retiring);
 
 }
 
@@ -4076,9 +4692,9 @@ TEST(TestRenderManagerPresentationTargetRetirementApplication,
 
   PresentationTargetRetirementTestContext context;
   auto& manager = context.manager;
-  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
-                                   RendererSubmissionCapacity::AVAILABLE);
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  auto* renderer = new CTestSubmissionRenderer(RendererSubmissionStatus::ACCEPTED,
+                                                RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, renderer));
   CTestRenderManagerFlushAccess::SetConfigured(manager, true);
 
   auto first = CTestRenderManagerFlushAccess::Target();
@@ -4667,7 +5283,8 @@ TEST(TestRenderManagerConfigure, PostCapabilityQueryRevalidationRejectsStaleTran
 
 KODI::VIDEO::VideoColorPolicyResult AuthoritativeOutputPolicy(
     CRenderManager& manager,
-    KODI::VIDEO::OutputEncoding encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020)
+    KODI::VIDEO::OutputEncoding encoding,
+    float guiReferenceWhiteNits)
 {
   using namespace KODI::VIDEO;
 
@@ -4680,7 +5297,7 @@ KODI::VIDEO::VideoColorPolicyResult AuthoritativeOutputPolicy(
   snapshots.outputEnvironment.range = OutputColorRange::FULL;
   snapshots.outputEnvironment.guiReferenceWhiteStatus =
       OutputEnvironmentFactStatus::AVAILABLE;
-  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = guiReferenceWhiteNits;
   snapshots.outputEnvironment.guiReferenceWhiteProvenance =
       GuiReferenceWhiteProvenance::USER_POLICY;
 
@@ -4720,7 +5337,6 @@ struct Stage4APublications
   KODI::VIDEO::GuiCompositePreparationPublication gui;
 };
 
-
 struct Stage6ProducerSnapshots
 {
   KODI::VIDEO::OutputSurfacePreparationProducerSnapshot surface;
@@ -4731,28 +5347,16 @@ struct Stage6ProducerSnapshots
 Stage6ProducerSnapshots MakeStage6ProducerSnapshots()
 {
   using namespace KODI::VIDEO;
-  return {
-      {11,
-       {OutputPreparationAvailability::AVAILABLE,
-        OutputSurfaceEncoding::PQ,
-        10,
-        OutputColorRange::FULL,
-        OutputPreparationSupport::UNSUPPORTED}},
-      {21,
-       {OutputPreparationAvailability::AVAILABLE,
-        7,
-        OutputEncoding::PQ_BT2020,
-        OutputColorRange::FULL,
-        1920,
-        1080,
-        VideoRenderTargetFormat::RGBA16_FLOAT,
-        OutputPreparationSupport::UNSUPPORTED}},
-      {31,
-       {OutputPreparationAvailability::AVAILABLE,
-        GuiCompositeEncoding::SDR_IN_PQ,
-        203.0F,
-        OutputColorRange::FULL,
-        OutputPreparationSupport::UNSUPPORTED}}};
+  return {{11,
+           {OutputPreparationAvailability::AVAILABLE, OutputSurfaceEncoding::PQ, 10,
+            OutputColorRange::FULL, OutputPreparationSupport::UNSUPPORTED}},
+          {21,
+           {OutputPreparationAvailability::AVAILABLE, 7, OutputEncoding::PQ_BT2020,
+            OutputColorRange::FULL, 1920, 1080, VideoRenderTargetFormat::RGBA16_FLOAT,
+            OutputPreparationSupport::UNSUPPORTED}},
+          {31,
+           {OutputPreparationAvailability::AVAILABLE, GuiCompositeEncoding::SDR_IN_PQ, 203.0F,
+            OutputColorRange::FULL, OutputPreparationSupport::UNSUPPORTED}}};
 }
 
 Stage6ProducerSnapshots MakeNativeSdrProducerSnapshots()
@@ -12137,6 +12741,189 @@ TEST(TestRenderManagerOutputShadow, SurfaceReplacementPendingHandoffStillDrainsE
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
 }
 
+TEST(TestRenderManagerOutputShadow,
+     RepeatedCanonicalIdleSdrRequestPreservesTransferredExactCommand)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  const auto published = CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+  ASSERT_TRUE(published.outputEnvironment.HasAuthoritativeGuiFacts());
+
+  const auto request = CTestRenderManagerFlushAccess::IdleSdrAuthorization(manager);
+  ASSERT_TRUE(request);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *request));
+  const auto exactPending = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  ASSERT_TRUE(exactPending);
+  SystemNeutralOutputCompletionLedger ledger;
+  ASSERT_EQ(ledger.Prepare(*exactPending), SystemNeutralOutputCompletionLedgerResult::PREPARED);
+  ASSERT_EQ(ledger.Accept(*exactPending), SystemNeutralOutputCompletionLedgerResult::ACCEPTED);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::TransferIdleSdr(manager, *exactPending),
+            CurrentOutputMailboxResult::TRANSFERRED_TO_PLATFORM);
+
+  // A repeated CloseFile/UnInit path sees terminal player-local transfer and does not publish
+  // another mailbox command.
+  EXPECT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+  EXPECT_EQ(ledger.Complete(*exactPending, true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+
+  // A later duplicate stop remains idempotent after physical terminal delivery.
+  EXPECT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+}
+
+TEST(TestRenderManagerOutputShadow,
+     IdleSdrCompletionWorksWithoutImageDescriptionPreparationPlatform)
+{
+  using namespace KODI::VIDEO;
+
+  CScopedJobManagerRegistration registeredJobManager;
+
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  ASSERT_FALSE(winSystem.GetOutputImageDescriptionPreparationPlatform());
+  auto completionLedger = std::make_shared<SystemNeutralOutputCompletionLedger>();
+  winSystem.SetSystemNeutralOutputCompletionLedger(completionLedger);
+
+  CTestPlayerCallback playerCallback;
+  auto player = std::make_unique<CTestVideoPlayerForIdleCompletion>(playerCallback);
+  ASSERT_TRUE(winSystem.idleSdrCompletionHandler);
+
+  auto& manager = player->RenderManagerForTest();
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  const auto published = CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+  ASSERT_TRUE(published.outputEnvironment.HasAuthoritativeGuiFacts());
+
+  ASSERT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  const auto exactIdleCommand = winSystem.commands.front();
+  ASSERT_EQ(exactIdleCommand.authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+  ASSERT_TRUE(exactIdleCommand.IsTransportValid());
+  const auto stillInstalledCompletionHandler = winSystem.idleSdrCompletionHandler;
+
+  // Repeated CloseFile/UnInit convergence observes the transferred exact command and does not
+  // issue a new platform transaction.
+  ASSERT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+
+  // The platform callback targets the application-scoped ledger, not the player's shadow.
+  ASSERT_TRUE(winSystem.idleSdrCompletionHandler);
+  EXPECT_EQ(completionLedger->Prepare(exactIdleCommand),
+            SystemNeutralOutputCompletionLedgerResult::DUPLICATE);
+  winSystem.idleSdrCompletionHandler(exactIdleCommand, true);
+  ASSERT_EQ(winSystem.completionResult,
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+
+  // Repeated CloseFile calls after logical commit use the production
+  // close-finalized path and remain a no-op for this exact intent.
+  player->MarkCloseFinalizedForTest();
+  EXPECT_TRUE(player->CloseFile());
+  EXPECT_TRUE(player->CloseFile());
+  EXPECT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+
+  // The application-scoped owner remains installed when the player dies. Its exact terminal
+  // record rejects a duplicate callback.
+  player.reset();
+  stillInstalledCompletionHandler(exactIdleCommand, true);
+  EXPECT_EQ(winSystem.completionResult, SystemNeutralOutputCompletionLedgerResult::STALE);
+}
+
+TEST(TestRenderManagerOutputShadow,
+     AcceptedIdleSdrCompletionOwnerSurvivesVideoPlayerDestruction)
+{
+  using namespace KODI::VIDEO;
+
+  CScopedProcessThreadMessenger registeredProcessThread;
+  CScopedJobManagerRegistration registeredJobManager;
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  ASSERT_FALSE(winSystem.GetOutputImageDescriptionPreparationPlatform());
+  auto applicationCompletionLedger = std::make_shared<SystemNeutralOutputCompletionLedger>();
+  winSystem.SetSystemNeutralOutputCompletionLedger(applicationCompletionLedger);
+
+  CTestPlayerCallback playerCallback;
+  auto player = std::make_unique<CTestVideoPlayerForIdleCompletion>(playerCallback);
+  auto& manager = player->RenderManagerForTest();
+
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  const auto published = CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+  ASSERT_TRUE(published.outputEnvironment.HasAuthoritativeGuiFacts());
+
+  // Exercise the real CloseFile path: it finalizes renderer teardown, submits
+  // the canonical idle request, and returns without waiting for Wayland's
+  // owner-task terminal completion.
+  ASSERT_TRUE(player->CloseFile());
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+  const auto exactAcceptedCommand = winSystem.commands.front();
+  ASSERT_TRUE(exactAcceptedCommand.IsTransportValid());
+  ASSERT_EQ(exactAcceptedCommand.authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+  const auto queuedCompletionTask = winSystem.idleSdrCompletionHandler;
+  ASSERT_TRUE(queuedCompletionTask);
+
+  // ClosePlayer's final local shared_ptr destruction runs the repeat-close path; transferred
+  // local transport state makes it idempotent without requiring the player's shadow to commit.
+  ASSERT_TRUE(player->CloseFile());
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  player.reset();
+
+  // The terminal callback is retained by the application/platform bridge and remains valid
+  // after CVideoPlayer and its embedded RenderManager die.
+  EXPECT_TRUE(winSystem.idleSdrCompletionHandler)
+      << "application-scoped exact completion bridge was removed with CVideoPlayer";
+  auto mismatchedCommand = exactAcceptedCommand;
+  ++mismatchedCommand.qualificationGeneration;
+  queuedCompletionTask(mismatchedCommand, true);
+  EXPECT_EQ(winSystem.completionResult, SystemNeutralOutputCompletionLedgerResult::STALE);
+  queuedCompletionTask(exactAcceptedCommand, true);
+  EXPECT_EQ(winSystem.completionResult,
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+  queuedCompletionTask(exactAcceptedCommand, true);
+  EXPECT_EQ(winSystem.completionResult, SystemNeutralOutputCompletionLedgerResult::STALE);
+
+  SystemNeutralOutputCompletionLedger shutdownLedger;
+  ASSERT_EQ(shutdownLedger.Prepare(exactAcceptedCommand),
+            SystemNeutralOutputCompletionLedgerResult::PREPARED);
+  ASSERT_EQ(shutdownLedger.Accept(exactAcceptedCommand),
+            SystemNeutralOutputCompletionLedgerResult::ACCEPTED);
+  shutdownLedger.CancelPending();
+  EXPECT_EQ(shutdownLedger.Complete(exactAcceptedCommand, true),
+            SystemNeutralOutputCompletionLedgerResult::STALE);
+  winSystem.SetSystemNeutralOutputCompletionLedger({});
+  EXPECT_FALSE(winSystem.idleSdrCompletionHandler);
+}
+
 TEST(TestRenderManagerOutputImageDescriptionPreparation,
      SurfaceReplacementReissuesCurrentAuthorizationForLateInitialProducers)
 {
@@ -16693,7 +17480,7 @@ TEST(TestRenderManagerOutputShadow, HdrGuiBootstrapPrecedesCompleteAdapterPrepar
 }
 
 TEST(TestRenderManagerOutputShadow,
-     CanonicalIdleSdrWaitsForExactPhysicalCompletionWithoutFabricatingPresentation)
+     CanonicalIdleSdrCompletionTransfersOutOfPlayerShadowAndRemainsExact)
 {
   using namespace KODI::VIDEO;
 
@@ -16731,27 +17518,35 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_EQ(pending->authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
 
-  // A failed Wayland unset cannot create a logical SDR shadow.
-  CTestRenderManagerFlushAccess::CompleteIdleSdr(manager, *pending, false);
+  SystemNeutralOutputCompletionLedger ledger;
+  ASSERT_EQ(ledger.Prepare(*pending), SystemNeutralOutputCompletionLedgerResult::PREPARED);
+  ASSERT_EQ(ledger.Accept(*pending), SystemNeutralOutputCompletionLedgerResult::ACCEPTED);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::TransferIdleSdr(manager, *pending),
+            CurrentOutputMailboxResult::TRANSFERRED_TO_PLATFORM);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+
+  // Physical terminal evidence is recorded by the long-lived ledger. It does not mutate the
+  // dying player's local shadow into current-output truth.
+  EXPECT_EQ(ledger.Complete(*pending, false),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_FAILURE);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
 
-  // The exact newly published successor becomes current only after its own
-  // physical completion. A stale completion from the failed request cannot
-  // commit the replacement.
+  // A replacement command is independent and exact. A late result for the failed command
+  // cannot complete it.
   ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *command));
   const auto successor = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
   ASSERT_TRUE(successor);
   EXPECT_GT(successor->mailboxGeneration, pending->mailboxGeneration);
-  CTestRenderManagerFlushAccess::CompleteIdleSdr(manager, *pending, true);
+  ASSERT_EQ(ledger.Prepare(*successor), SystemNeutralOutputCompletionLedgerResult::PREPARED);
+  ASSERT_EQ(ledger.Accept(*successor), SystemNeutralOutputCompletionLedgerResult::ACCEPTED);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::TransferIdleSdr(manager, *successor),
+            CurrentOutputMailboxResult::TRANSFERRED_TO_PLATFORM);
+  EXPECT_EQ(ledger.Complete(*pending, true), SystemNeutralOutputCompletionLedgerResult::STALE);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
 
-  CTestRenderManagerFlushAccess::CompleteIdleSdr(manager, *successor, true);
-  const auto active = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
-  ASSERT_TRUE(active);
-  EXPECT_EQ(active->authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
-  EXPECT_EQ(active->policy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
-  EXPECT_EQ(active->policy.outputEnvironment->range, OutputColorRange::FULL);
-  EXPECT_EQ(active->policy.outputEnvironment->guiReferenceWhiteNits, 203.0F);
+  EXPECT_EQ(ledger.Complete(*successor, true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
 }
 
 TEST(TestRenderManagerOutputImageDescriptionPreparation,

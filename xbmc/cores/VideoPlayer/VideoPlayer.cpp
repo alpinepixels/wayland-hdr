@@ -92,12 +92,6 @@ private:
 
 struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
 {
-  struct IdleSdrCompletionState
-  {
-    std::mutex mutex;
-    CRenderManager* manager{nullptr};
-  };
-
   KODI::CSignalRegistration registration;
   KODI::CSignalRegistration qualifiedNativePresentationRegistration;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> preparingResourceOwner;
@@ -120,7 +114,6 @@ struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
       imageDescriptionPreparationPlatform;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter>
       imageDescriptionPreparationCommitter;
-  std::shared_ptr<IdleSdrCompletionState> idleSdrCompletionState;
 };
 
 #include <algorithm>
@@ -1019,43 +1012,16 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
       imageDescriptionPreparationPlatform->SetCommitter(committer);
       m_renderManager.SetOutputImageDescriptionPreparationPlatform(
           imageDescriptionPreparationPlatform);
-      auto idleSdrCompletionState =
-          std::make_shared<PlatformAuthorityInvalidationRegistration::IdleSdrCompletionState>();
-      idleSdrCompletionState->manager = &m_renderManager;
-      system->SetCanonicalIdleSdrSuccessorCompletionHandler(
-          [state = std::weak_ptr<PlatformAuthorityInvalidationRegistration::IdleSdrCompletionState>{
-               idleSdrCompletionState}](
-              const KODI::VIDEO::CurrentOutputAuthorizationCommand& command, bool physicalSuccess)
-          {
-            if (const auto locked = state.lock())
-            {
-              std::scoped_lock lock(locked->mutex);
-              if (locked->manager)
-                locked->manager->CompleteCanonicalIdleSdrSuccessor(command, physicalSuccess);
-            }
-          });
       m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationPlatform =
           std::move(imageDescriptionPreparationPlatform);
       m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationCommitter =
           std::move(committer);
-      m_platformAuthorityInvalidationRegistration->idleSdrCompletionState =
-          std::move(idleSdrCompletionState);
     }
   }
 }
 
 CVideoPlayer::~CVideoPlayer()
 {
-  if (m_platformAuthorityInvalidationRegistration &&
-      m_platformAuthorityInvalidationRegistration->idleSdrCompletionState)
-  {
-    std::scoped_lock lock(m_platformAuthorityInvalidationRegistration->idleSdrCompletionState->mutex);
-    m_platformAuthorityInvalidationRegistration->idleSdrCompletionState->manager = nullptr;
-  }
-
-  if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
-    system->SetCanonicalIdleSdrSuccessorCompletionHandler({});
-
   if (m_platformAuthorityInvalidationRegistration)
   {
     CLog::LogF(LOGDEBUG, "PLATFORM-AUTHORITY video signal registration reset");
@@ -1200,6 +1166,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
   m_bAbortRequest = false;
   m_error = false;
   m_bCloseRequest = false;
+  m_closeFinalized = false;
   m_outputAdmission.Open();
   CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_ENTER attempt={} threadRunning=0",
             attempt);
@@ -1240,6 +1207,14 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
 
 bool CVideoPlayer::CloseFile(bool reopen)
 {
+  if (m_closeFinalized)
+  {
+    // Do not repeat UnInit(): it invalidates output-shadow state. Re-observing
+    // the exact idle command is harmless while pending/committed, and allows a
+    // causally newer request if the platform explicitly failed the prior one.
+    return m_renderManager.RequestCanonicalIdleSdrSuccessor();
+  }
+
   CLog::Log(LOGINFO, "CVideoPlayer::CloseFile()");
 
   // Terminal control outranks transport capacity. Close() publishes CLOSED
@@ -1290,11 +1265,14 @@ bool CVideoPlayer::CloseFile(bool reopen)
   // reconciled. Restore canonical idle SDR with the existing exact output
   // command transport: this is system-neutral output authority, not a fake
   // VideoPicture or a compatibility SetHDR(false) policy decision.
-  if (rendererShutdownComplete && !m_renderManager.RequestCanonicalIdleSdrSuccessor())
+  const bool idleSdrAccepted =
+      rendererShutdownComplete && m_renderManager.RequestCanonicalIdleSdrSuccessor();
+  if (rendererShutdownComplete && !idleSdrAccepted)
   {
     CLog::Log(LOGWARNING,
               "OUTPUT-IDLE-SDR-SUCCESSOR state=FAILED reason=platform-or-snapshot-unavailable");
   }
+  m_closeFinalized = idleSdrAccepted;
 
   m_Edl.Clear();
   CServiceBroker::GetDataCacheCore().Reset();
