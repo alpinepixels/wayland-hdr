@@ -8,10 +8,14 @@
 
 #include "FileItem.h"
 #include "FileItemList.h"
+#include "ServiceBroker.h"
 #include "URL.h"
 #include "filesystem/Directory.h"
 #include "filesystem/StackDirectory.h"
+#include "settings/AdvancedSettings.h"
+#include "settings/SettingsComponent.h"
 #include "test/TestUtils.h"
+#include "utils/RegExp.h"
 #include "utils/URIUtils.h"
 #include "video/VideoFileItemClassify.h"
 
@@ -29,7 +33,20 @@ using ::testing::WithParamInterface;
 namespace
 {
 const std::string VIDEO_EXTENSIONS = ".mpg|.mpeg|.mp4|.mkv|.mk3d|.iso";
+
+int SizeAfterStacking(const std::vector<std::string>& fileNames)
+{
+  CFileItemList items{R"(D:\Movies\Movie folder\)"};
+  for (const auto& name : fileNames)
+  {
+    const auto item{std::make_shared<CFileItem>(items.GetPath() + name, false)};
+    item->SetLabel(name);
+    items.Add(item);
+  }
+  items.Stack();
+  return items.Size();
 }
+} // namespace
 
 class TestStacks : public ::testing::Test
 {
@@ -127,6 +144,84 @@ TEST_F(TestStacks, TestMovieFilesStackFolderFilesPart)
     EXPECT_EQ(items.Get(0)->IsStack(), true);
     EXPECT_EQ(items.Get(0)->IsFolder(), false);
   }
+}
+
+TEST_F(TestStacks, TestFilesOnlyStackWhenOnlyTheirVolumeDiffers)
+{
+  // Parts of a stack differ only in their volume, so a file whose name matches a stack
+  // expression must not stack with one whose name differs elsewhere as well
+
+  // a movie and its trailer both yield the title 'it cha' and the volume 'pte'
+  EXPECT_EQ(SizeAfterStacking({"It Chapter Two (2019).mp4", "It Chapter Two (2019)-trailer.mp4"}),
+            2);
+
+  // three unrelated films all yield the title 'ca' and the volume 'pta'
+  EXPECT_EQ(SizeAfterStacking({"Captain America - The First Avenger (2011).mp4",
+                               "Captain Phillips (2013).mp4",
+                               "Captain America - The Winter Soldier (2014).mp4"}),
+            3);
+
+  // sequels are not parts of one another
+  EXPECT_EQ(
+      SizeAfterStacking({"John Wick - Chapter 2 (2017).mp4", "John Wick - Chapter 4 (2023).mp4"}),
+      2);
+
+  // real parts still stack, whatever else the name carries..
+  EXPECT_EQ(SizeAfterStacking({"Movie (2001) part1 [1080p].mkv", "Movie (2001) part2 [1080p].mkv"}),
+            1);
+
+  // ..including parts that are not in the same container
+  EXPECT_EQ(SizeAfterStacking({"Movie (2001) cd1.avi", "Movie (2001) cd2.mkv"}), 1);
+
+  // but the same part in two containers is two versions of that part, not a stack
+  EXPECT_EQ(SizeAfterStacking({"Movie (2001) cd1.avi", "Movie (2001) cd1.mkv"}), 2);
+}
+
+TEST_F(TestStacks, TestFolderStacksIgnoreAnyFurtherCapturesOfTheirExpression)
+{
+  // A custom <folderstacking> expression may capture more than the title and the volume
+  const auto advancedSettings{CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
+  const auto folderStackRegExps{advancedSettings->m_folderStackRegExps};
+
+  CRegExp regExp{true, CRegExp::autoUtf8};
+  EXPECT_TRUE(regExp.RegComp("()((?:p(?:(?:ar)?t)[ _.-]*([0-9])))$"));
+  advancedSettings->m_folderStackRegExps = {regExp};
+
+  const std::string movieFolder =
+      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_subfolder_parts/Movie_(2001)");
+  CFileItemList items;
+  CDirectory::GetDirectory(movieFolder, items, "", DIR_FLAG_DEFAULTS);
+  EXPECT_EQ(items.Size(), 3);
+
+  items.Stack();
+  EXPECT_EQ(items.Size(), 1);
+
+  advancedSettings->m_folderStackRegExps = folderStackRegExps;
+}
+
+TEST_F(TestStacks, TestLoneFolderStackPartStaysAFolder)
+{
+  // A folder that looks like a part of a folder stack but has no other part to stack with must
+  // stay a folder, so that it is still listed and scanned as a movie folder of its own
+  const std::string movieFolder{
+      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_subfolder_parts/Movie_(2001)")};
+  CFileItemList items{movieFolder};
+
+  const auto part{
+      std::make_shared<CFileItem>(URIUtils::AddFileToFolder(movieFolder, "part_1"), true)};
+  part->SetLabel("part_1");
+  items.Add(part);
+
+  // an unrelated movie, so that the list is not a single item
+  items.Add(std::make_shared<CFileItem>(
+      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_ab/Movie-(2001)/Movie-(2001)A.mp4"),
+      false));
+
+  items.Stack();
+
+  EXPECT_EQ(items.Size(), 2);
+  EXPECT_EQ(part->IsFolder(), true);
+  EXPECT_EQ(part->IsStack(), false);
 }
 
 TEST_F(TestStacks, TestMovieFilesStackFolderFilesPart2)
@@ -313,6 +408,59 @@ TEST_F(TestStacks, TestStackBasePathIsIndependentOfPlaylistResolution)
       CStackDirectory::GetBasePath(
           R"(stack://bluray://D%3a%5cMovies%5cMovie_PART1%5c/BDMV/PLAYLIST/00800.mpls , )"
           R"(bluray://udf%3a%2f%2fD%253a%255cMovies%255cMovie.CD2.iso%2f/BDMV/PLAYLIST/01003.mpls)"));
+}
+
+TEST_F(TestStacks, TestRelativePartPlaylists)
+{
+  // On import the parts are resolved against the nfo's folder, ie. the stack's base path, and have
+  // to give back the paths that stacking finds
+  const auto check = [](const std::string& stackPath, const std::string& base,
+                        const std::vector<StackPartPlaylist>& expected,
+                        const std::vector<std::string>& resolved)
+  {
+    const std::vector<StackPartPlaylist> parts{
+        CStackDirectory::GetRelativePartPlaylists(stackPath)};
+    ASSERT_EQ(parts.size(), expected.size()) << stackPath;
+    EXPECT_EQ(CStackDirectory::GetBasePath(stackPath), base);
+    for (size_t i{0}; i < parts.size(); ++i)
+    {
+      EXPECT_EQ(parts[i].file, expected[i].file);
+      EXPECT_EQ(parts[i].playlist, expected[i].playlist);
+      EXPECT_EQ(URIUtils::AddFileToFolder(base, parts[i].file), resolved[i]);
+    }
+  };
+
+  // Folder stack of disc images
+  check(
+      R"(stack://bluray://udf%3a%2f%2fD%253a%255cMovies%255cMovie_PART1%255cmovie.iso%2f/BDMV/PLAYLIST/01003.mpls , )"
+      R"(bluray://udf%3a%2f%2fD%253a%255cMovies%255cMovie_PART2%255cmovie.iso%2f/BDMV/PLAYLIST/01004.mpls)",
+      R"(D:\Movies\)", {{"Movie_PART1/movie.iso", 1003}, {"Movie_PART2/movie.iso", 1004}},
+      {R"(D:\Movies\Movie_PART1\movie.iso)", R"(D:\Movies\Movie_PART2\movie.iso)"});
+
+  // Folder stack of BDMV folders
+  check(R"(stack://bluray://D%3a%5cMovies%5cMovie_PART1%5c/BDMV/PLAYLIST/00800.mpls , )"
+        R"(bluray://D%3a%5cMovies%5cMovie_PART2%5c/BDMV/PLAYLIST/00801.mpls)",
+        R"(D:\Movies\)",
+        {{"Movie_PART1/BDMV/index.bdmv", 800}, {"Movie_PART2/BDMV/index.bdmv", 801}},
+        {R"(D:\Movies\Movie_PART1\BDMV\index.bdmv)", R"(D:\Movies\Movie_PART2\BDMV\index.bdmv)"});
+
+  // Only the parts with a playlist are recorded
+  check(R"(stack://bluray://D%3a%5cMovies%5cMovie_PART1%5c/BDMV/PLAYLIST/00800.mpls , )"
+        R"(D:\Movies\Movie_PART2\movie.mkv)",
+        R"(D:\Movies\)", {{"Movie_PART1/BDMV/index.bdmv", 800}},
+        {R"(D:\Movies\Movie_PART1\BDMV\index.bdmv)"});
+
+  // File stack of disc images on a network share
+  check(
+      "stack://bluray://udf%3a%2f%2fsmb%253a%252f%252fsomepath%252fmovie.cd1.iso%2f/BDMV/"
+      "PLAYLIST/00800.mpls , bluray://udf%3a%2f%2fsmb%253a%252f%252fsomepath%252fmovie.cd2.iso%2f/"
+      "BDMV/PLAYLIST/00800.mpls",
+      "smb://somepath/", {{"movie.cd1.iso", 800}, {"movie.cd2.iso", 800}},
+      {"smb://somepath/movie.cd1.iso", "smb://somepath/movie.cd2.iso"});
+
+  // An unresolved stack has nothing to record
+  check(R"(stack://D:\Movies\Movie_PART1\movie.iso , D:\Movies\Movie_PART2\movie.iso)",
+        R"(D:\Movies\)", {}, {});
 }
 
 TEST_F(TestStacks, TestSameDiscStack)
@@ -645,7 +793,15 @@ constexpr TestStackData Stacks[] = {
      .basePath = "smb://somepath/movie/",
      .firstPath =
          "bluray://udf%3a%2f%2fsmb%253a%252f%252fsomepath%252fmovie_part_1%252fmovie.iso%2f/BDMV/"
-         "PLAYLIST/00800.mpls"}};
+         "PLAYLIST/00800.mpls"},
+    {.path = "stack://bluray://"
+             "udf%3a%2f%2fsmb%253a%252f%252fsomepath%252fmovie%2520disc%25201.iso%2f/BDMV/"
+             "PLAYLIST/01003.mpls , "
+             "bluray://udf%3a%2f%2fsmb%253a%252f%252fsomepath%252fmovie%2520disc%25202.iso%2f/BDMV/"
+             "PLAYLIST/01003.mpls",
+     .basePath = "smb://somepath/movie.iso",
+     .firstPath = "bluray://udf%3a%2f%2fsmb%253a%252f%252fsomepath%252fmovie%2520disc%25201.iso%2f/"
+                  "BDMV/PLAYLIST/01003.mpls"}};
 
 TEST_P(TestGetStackedTitlePath, GetStackedTitlePath)
 {

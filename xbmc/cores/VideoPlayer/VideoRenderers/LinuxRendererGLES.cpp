@@ -80,7 +80,7 @@ CLinuxRendererGLES::CLinuxRendererGLES()
   std::tie(m_useDithering, m_ditherDepth) = CServiceBroker::GetWinSystem()->GetDitherSettings();
   if (m_useDithering)
   {
-    if (m_renderSystem && !m_renderSystem->IsExtSupported("GL_EXT_texture_norm16"))
+    if (m_renderSystem && !CGLExtensions::IsExtensionSupported(CGLExtensions::EXT_texture_norm16))
     {
       CLog::Log(LOGWARNING,
                 "GLES: dithering requested but GL_EXT_texture_norm16 not supported, disabling");
@@ -591,31 +591,35 @@ RendererFlushResult CLinuxRendererGLES::FlushWithDisposition(bool saveBuffers)
 {
   RendererFlushResult result;
 
-  // GLES flush destroys textures and imported buffers regardless of saveBuffers.
-  // Capture the generation before releasing it so RenderManager can retire the
-  // exact lifetime that reached physical completion.
+  // Preserve currently held textures/picture references when requested so
+  // the renderer can continue presenting the last frame. Only a destructive
+  // flush retires exact slot generations.
   glFinish();
-  for (int i = 0; i < m_NumYUVBuffers; i++)
+  if (!saveBuffers)
   {
-    RendererFlushSlotDisposition disposition;
-    disposition.index = i;
-    disposition.generation = m_buffers[i].generation;
-    disposition.releaseStatus = RendererReleaseStatus::RELEASED;
+    for (int i = 0; i < m_NumYUVBuffers; i++)
+    {
+      RendererFlushSlotDisposition disposition;
+      disposition.index = i;
+      disposition.generation = m_buffers[i].generation;
+      disposition.releaseStatus = RendererReleaseStatus::RELEASED;
 
-    ReleaseBuffer(i);
-    DeleteTexture(i);
+      ReleaseBuffer(i);
+      DeleteTexture(i);
 
-    m_buffers[i].identity.Reset();
-    m_buffers[i].sourcePacketSequence = 0;
-    m_buffers[i].generation = 0;
+      m_buffers[i].identity.Reset();
+      m_buffers[i].sourcePacketSequence = 0;
+      m_buffers[i].generation = 0;
 
-    result.slots.emplace_back(disposition);
+      result.slots.emplace_back(disposition);
+    }
+
+    m_iYUVRenderBuffer = 0;
+    m_bValidated = false;
   }
 
   glFinish();
-  m_bValidated = false;
   m_fbo.fbo.Cleanup();
-  m_iYUVRenderBuffer = 0;
 
   result.gpuIdle = true;
   return result;
@@ -897,7 +901,8 @@ void CLinuxRendererGLES::UpdateVideoFilter()
   // TODO: GL also checks nonLinStretchChanged and cmsChanged in the early exit
   // and the reload check below. Add when non-linear stretch and CMS are ported to GLES.
   if (m_scalingMethodGui == m_videoSettings.m_ScalingMethod &&
-      viewRect.Height() == m_lastViewRect.Height() && viewRect.Width() == m_lastViewRect.Width())
+      viewRect.Height() == m_lastViewRect.Height() && viewRect.Width() == m_lastViewRect.Width() &&
+      srcRect.Height() == m_lastSourceRect.Height() && srcRect.Width() == m_lastSourceRect.Width())
   {
     return;
   }
@@ -906,9 +911,11 @@ void CLinuxRendererGLES::UpdateVideoFilter()
   if (m_scalingMethod != m_videoSettings.m_ScalingMethod)
     m_reloadShaders = true;
 
+  const ESCALINGMETHOD previousMethod = m_scalingMethod;
   m_scalingMethodGui = m_videoSettings.m_ScalingMethod;
   m_scalingMethod = m_scalingMethodGui;
   m_lastViewRect = viewRect;
+  m_lastSourceRect = srcRect;
 
   if(!Supports(m_scalingMethod))
   {
@@ -944,6 +951,9 @@ void CLinuxRendererGLES::UpdateVideoFilter()
     else
       m_scalingMethod = VS_SCALINGMETHOD_LINEAR;
   }
+
+  if (m_scalingMethod != previousMethod)
+    m_reloadShaders = true;
 
   switch (m_scalingMethod)
   {
@@ -2190,7 +2200,7 @@ void CLinuxRendererGLES::DeletePackedYUVTexture(int index)
 
 bool CLinuxRendererGLES::CreatePackedYUVTexture(int index)
 {
-  if (!CServiceBroker::GetRenderSystem()->IsExtSupported("GL_EXT_texture_format_BGRA8888"))
+  if (!CGLExtensions::IsExtensionSupported(CGLExtensions::EXT_texture_format_BGRA8888))
   {
     CLog::Log(LOGERROR, "CLinuxRendererGLES::CreatePackedYUVTexture - "
                         "GL_EXT_texture_format_BGRA8888 not supported");
@@ -2329,8 +2339,10 @@ bool CLinuxRendererGLES::SupportsMultiPassRendering()
 
 float CLinuxRendererGLES::ScalingAboveThreshold() const
 {
-  float scaleX = m_destRect.Width() / static_cast<float>(m_sourceWidth);
-  float scaleY = m_destRect.Height() / static_cast<float>(m_sourceHeight);
+  // Empty until ManageRenderArea has run, then the per-eye crop of a stereo source
+  CRect source = m_sourceRect.IsEmpty() ? CRect(0, 0, m_sourceWidth, m_sourceHeight) : m_sourceRect;
+  float scaleX = m_destRect.Width() / source.Width();
+  float scaleY = m_destRect.Height() / source.Height();
   float scaleFactor = (scaleX + scaleY) / 2.0f;
   float scalePercent = fabs(1.0f - scaleFactor) * 100;
   int minScale = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(

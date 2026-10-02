@@ -534,7 +534,9 @@ TEST(TestEvent, GroupTimedWait)
   EXPECT_FALSE(w3.waiting.load());
   EXPECT_TRUE(w3.result.load() == NULL);
 
-  group_wait w4(group, 50ms);
+  // this one is ended by event1 below rather than by its timeout, so the
+  // timeout only has to be long enough never to fire
+  group_wait w4(group, 60000ms);
   thread waitThread4(w4);
   EventSetOnExit releaseGroupWaiter{&event1};
 

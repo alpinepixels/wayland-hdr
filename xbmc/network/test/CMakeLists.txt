@@ -1,4 +1,5 @@
-set(SOURCES TestEventServer.cpp
+set(SOURCES TestDNSNameCache.cpp
+            TestEventServer.cpp
             TestNetwork.cpp
             TestNetworkFileItemClassify.cpp)
 

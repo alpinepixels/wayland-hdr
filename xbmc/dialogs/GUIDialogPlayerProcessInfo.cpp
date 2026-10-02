@@ -123,19 +123,19 @@ std::optional<int> VideoFieldLabel(PlayerInfoVideoField field)
   switch (field)
   {
     case PlayerInfoVideoField::FORMAT:
-      return 39213;
+      return 39277;
     case PlayerInfoVideoField::CODEC:
-      return 39214;
+      return 39278;
     case PlayerInfoVideoField::PICTURE:
-      return 39215;
+      return 39279;
     case PlayerInfoVideoField::COLOUR:
       return 737;
     case PlayerInfoVideoField::BIT_DEPTH:
       return 39226;
     case PlayerInfoVideoField::STRUCTURE:
-      return 39216;
+      return 39280;
     case PlayerInfoVideoField::METADATA:
-      return 39217;
+      return 39281;
     case PlayerInfoVideoField::DECODE:
       return 39218;
     case PlayerInfoVideoField::RENDERER:
@@ -244,7 +244,7 @@ std::optional<int> AudioFieldLabel(PlayerInfoAudioField field)
   switch (field)
   {
     case PlayerInfoAudioField::FORMAT:
-      return 39213;
+      return 39277;
     case PlayerInfoAudioField::PROFILE:
       return 39225;
     case PlayerInfoAudioField::CHANNELS:

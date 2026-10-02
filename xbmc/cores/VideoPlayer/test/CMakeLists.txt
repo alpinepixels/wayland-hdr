@@ -70,6 +70,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoPicture.cpp
             TestSourceContributorIdentity.cpp
             TestPlaybackTimePublication.cpp
+            TestVideoCodecPictureFormat.cpp
             TestVideoPlayer.cpp
             TestVideoPlayerAudioTimelineAdmission.cpp
             TestVideoPlayerVideoRecovery.cpp)

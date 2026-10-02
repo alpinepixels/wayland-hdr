@@ -11,6 +11,7 @@
 #include "ActiveAE.h"
 #include "AudioDiagnostics.h"
 #include "cores/AudioEngine/AEResampleFactory.h"
+#include "cores/AudioEngine/Sinks/AESinkNULL.h"
 #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
@@ -132,13 +133,7 @@ void CActiveAESink::Dispose()
   m_controlPort.Purge();
   m_dataPort.Purge();
 
-  if (m_sink)
-  {
-    m_sink->Drain();
-    m_sink->Deinitialize();
-    m_sink.reset();
-  }
-  RetirePhysicalOutputRealization();
+  CloseSink();
 
   m_sampleOfSilence.pkt.reset();
 
@@ -260,6 +255,9 @@ bool CActiveAESink::SupportsFormat(const std::string &device, AEAudioFormat &for
 
 bool CActiveAESink::NeedIECPacking()
 {
+  if (m_extReserved)
+    return true;
+
   std::unique_lock lock(m_sinkInfoLock);
   const AESinkDevice dev = CAESinkFactory::ParseDevice(m_device);
 
@@ -546,13 +544,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
 
         case CSinkControlProtocol::UNCONFIGURE:
           ReturnBuffers();
-          if (m_sink)
-          {
-            m_sink->Drain();
-            m_sink->Deinitialize();
-            m_sink.reset();
-            RetirePhysicalOutputRealization();
-          }
+          CloseSink();
           m_state = S_TOP_UNCONFIGURED;
           msg->Reply(CSinkControlProtocol::ACC);
           return;
@@ -662,6 +654,31 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           SetSilenceTimer();
           m_extTimeout = 0ms;
           return;
+
+        case CSinkControlProtocol::RESERVE:
+        {
+          const bool reserve = *reinterpret_cast<bool*>(msg->data);
+
+          if (reserve != m_extReserved)
+          {
+            m_extReserved = reserve;
+
+            ReturnPendingTransport();
+            RetireOldSinkDomain();
+            CloseSink(false);
+
+            if (m_state == S_TOP_CONFIGURED_IDLE ||
+                m_state == S_TOP_CONFIGURED_PLAY ||
+                m_state == S_TOP_CONFIGURED_SILENCE)
+            {
+              m_state = S_TOP_CONFIGURED_SUSPEND;
+              m_extTimeout = 0ms;
+            }
+          }
+
+          msg->Reply(CSinkControlProtocol::ACC);
+          return;
+        }
 
         case CSinkControlProtocol::STREAMING:
           m_extStreaming = *(bool*)msg->data;
@@ -1243,6 +1260,7 @@ void CActiveAESink::Process()
   m_extTimeout = 1000ms;
   m_bStateMachineSelfTrigger = false;
   m_extAppFocused = true;
+  m_extReserved = false;
 
   while (!m_bStop)
   {
@@ -1632,14 +1650,9 @@ void CActiveAESink::OpenSink()
   }
   ResetPhysicalCarrierRealizationState();
 
-  CLog::Log(LOGINFO, "CActiveAESink::OpenSink - initialize sink");
+  CLog::LogF(LOGINFO, "initialize sink");
 
-  if (m_sink)
-  {
-    m_sink->Drain();
-    m_sink->Deinitialize();
-    m_sink.reset();
-  }
+  CloseSink();
 
   // get the display name of the device
   GetDeviceFriendlyName(dev.name);
@@ -1649,40 +1662,28 @@ void CActiveAESink::OpenSink()
 
   // WARNING: this changes format and does not use passthrough
   m_sinkFormat = m_requestedFormat;
-  CLog::Log(LOGDEBUG, "CActiveAESink::OpenSink - trying to open device {}", device);
+  std::string openedDeviceName;
 
-  // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
-  auto createResult =
-      CAESinkFactory::CreateWithResult(
-          device,
-          m_sinkFormat);
-
-  m_sinkOpenTransientTopology =
-      createResult.status ==
-      AESinkCreateStatus::TRANSIENT_TOPOLOGY;
-
-  m_sink =
-      std::move(createResult.sink);
-
-  // PCM retains the legacy last-resort fallback. A raw request is tied to its
-  // exact validated endpoint and must never migrate to another sink.
-  std::optional<AESinkDevice> fallback;
-  if (!passthrough && !m_sink &&
-      !m_sinkOpenTransientTopology)
+  if (m_extReserved)
   {
-    std::unique_lock lock(m_sinkInfoLock);
-    if (!m_sinkInfoList.empty() && !m_sinkInfoList.front().m_deviceInfoList.empty())
-      fallback = AESinkDevice{m_sinkInfoList.front().m_sinkName,
-                              m_sinkInfoList.front().m_deviceInfoList.front().m_deviceName, {}};
+    CLog::LogF(LOGDEBUG, "device {} is reserved, discarding output", device);
+
+    auto nullSink =
+        std::make_unique<CAESinkNULL>(
+            m_reservedCacheTotal,
+            m_reservedLatency);
+
+    if (nullSink->Initialize(m_sinkFormat, device))
+      m_sink = std::move(nullSink);
   }
-  if (fallback.has_value())
+  else
   {
-    dev = *fallback;
-    GetDeviceFriendlyName(dev.name);
-    device = dev.driver.empty() ? dev.name : dev.driver + ":" + dev.name;
-    m_sinkFormat = m_requestedFormat;
-    CLog::Log(LOGDEBUG, "CActiveAESink::OpenSink - trying to open device {}", device);
-    createResult =
+    CLog::Log(
+        LOGDEBUG,
+        "CActiveAESink::OpenSink - trying to open device {}",
+        device);
+
+    auto createResult =
         CAESinkFactory::CreateWithResult(
             device,
             m_sinkFormat);
@@ -1691,8 +1692,58 @@ void CActiveAESink::OpenSink()
         createResult.status ==
         AESinkCreateStatus::TRANSIENT_TOPOLOGY;
 
-    m_sink =
-        std::move(createResult.sink);
+    openedDeviceName = createResult.openedDevice;
+    m_sink = std::move(createResult.sink);
+
+    std::optional<AESinkDevice> fallback;
+
+    if (!passthrough &&
+        !m_sink &&
+        !m_sinkOpenTransientTopology)
+    {
+      std::unique_lock lock(m_sinkInfoLock);
+
+      if (!m_sinkInfoList.empty() &&
+          !m_sinkInfoList.front().m_deviceInfoList.empty())
+      {
+        fallback =
+            AESinkDevice{
+                m_sinkInfoList.front().m_sinkName,
+                m_sinkInfoList.front().m_deviceInfoList.front().m_deviceName,
+                {}};
+      }
+    }
+
+    if (fallback.has_value())
+    {
+      dev = *fallback;
+
+      GetDeviceFriendlyName(dev.name);
+
+      device =
+          dev.driver.empty()
+              ? dev.name
+              : dev.driver + ":" + dev.name;
+
+      m_sinkFormat = m_requestedFormat;
+
+      CLog::Log(
+          LOGDEBUG,
+          "CActiveAESink::OpenSink - trying to open fallback device {}",
+          device);
+
+      createResult =
+          CAESinkFactory::CreateWithResult(
+              device,
+              m_sinkFormat);
+
+      m_sinkOpenTransientTopology =
+          createResult.status ==
+          AESinkCreateStatus::TRANSIENT_TOPOLOGY;
+
+      openedDeviceName = createResult.openedDevice;
+      m_sink = std::move(createResult.sink);
+    }
   }
 
   if (!m_sink)
@@ -1721,7 +1772,7 @@ void CActiveAESink::OpenSink()
   // advertises capacity. The signal is only a retry hint; generation is still
   // revalidated immediately before every physical write.
   m_sink->SetTransportWakeup(&m_outMsgEvent);
-  m_device = !createResult.openedDevice.empty() ? createResult.openedDevice : device;
+  m_device = !openedDeviceName.empty() ? openedDeviceName : device;
   const AESinkDevice openedDevice = CAESinkFactory::ParseDevice(m_device);
   GetDeviceFriendlyName(openedDevice.name);
 
@@ -1739,7 +1790,13 @@ void CActiveAESink::OpenSink()
     m_sinkFormat.m_dataFormat = AE_FMT_S32NE;
 #endif
 
-  CLog::Log(LOGDEBUG, "CActiveAESink::OpenSink - {} Initialized:", m_sink->GetName());
+  if (!m_extReserved)
+  {
+    m_reservedCacheTotal = std::chrono::duration<double>(m_sink->GetCacheTotal());
+    m_reservedLatency = std::chrono::duration<double>(m_sink->GetLatency());
+  }
+
+  CLog::LogF(LOGDEBUG, "{} Initialized:", m_sink->GetName());
   CLog::Log(LOGDEBUG, "  Output Device : {}", m_deviceFriendlyName);
   CLog::Log(LOGDEBUG, "  Sample Rate   : {}", m_sinkFormat.m_sampleRate);
   CLog::Log(LOGDEBUG, "  Sample Format : {}", CAEUtil::DataFormatToStr(m_sinkFormat.m_dataFormat));
@@ -1773,7 +1830,7 @@ void CActiveAESink::OpenSink()
 
 void CActiveAESink::PublishPhysicalOutputRealization()
 {
-  if (!m_sink)
+  if (!m_sink || m_extReserved)
   {
     RetirePhysicalOutputRealization();
     return;
@@ -1797,6 +1854,20 @@ void CActiveAESink::PublishPhysicalOutputRealization()
 void CActiveAESink::RetirePhysicalOutputRealization()
 {
   m_physicalOutputRealization.reset();
+}
+
+void CActiveAESink::CloseSink(const bool drain)
+{
+  RetirePhysicalOutputRealization();
+
+  if (!m_sink)
+    return;
+
+  if (drain)
+    m_sink->Drain();
+
+  m_sink->Deinitialize();
+  m_sink.reset();
 }
 
 void CActiveAESink::ReturnBuffers()

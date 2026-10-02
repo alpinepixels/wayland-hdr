@@ -1,9 +1,12 @@
 set(SOURCES TestGUIControlFactory.cpp
+            TestGUIControlGroup.cpp
             TestGamesGUIInfo.cpp
             TestSystemGUIInfo.cpp
             TestVideoGUIInfoPresentation.cpp
             TestGUIFixedListContainer.cpp
+            TestGUIPanelContainer.cpp
             TestGUILabel.cpp
+            TestGUIListItemLayout.cpp
             TestGUITextLayout.cpp
             TestGUIWindowOnAction.cpp
             TestGUITextureDrawItem.cpp

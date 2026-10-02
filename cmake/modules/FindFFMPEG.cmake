@@ -199,6 +199,9 @@ macro(buildFFMPEG)
                       COMMAND ${CMAKE_COMMAND} -E copy
                       ${CMAKE_SOURCE_DIR}/tools/depends/target/ffmpeg/002-ffmpeg-libavutil-common-h-cpp11-constant-macros.patch
                       <SOURCE_DIR>
+                      COMMAND ${CMAKE_COMMAND} -E copy
+                      ${CMAKE_SOURCE_DIR}/tools/depends/target/ffmpeg/008-ffmpeg-all-pgssubdec-use-caller-colorspace.patch
+                      <SOURCE_DIR>
     )
 
     if(NOT DISABLE_FFMPEG_SOURCE_PLUGINS)
@@ -231,8 +234,7 @@ macro(buildFFMPEG)
     ${postproc_pkg_config_search}
     swscale=`PKG_CONFIG_PATH=${DEPENDS_PATH}/lib/pkgconfig ${PKG_CONFIG_EXECUTABLE} --libs --static libswscale`
     swresample=`PKG_CONFIG_PATH=${DEPENDS_PATH}/lib/pkgconfig ${PKG_CONFIG_EXECUTABLE} --libs --static libswresample`
-    gnutls=`PKG_CONFIG_PATH=${DEPENDS_PATH}/lib/pkgconfig/ ${PKG_CONFIG_EXECUTABLE}  --libs-only-l --static --silence-errors gnutls`
-    ${xcode_linker} $@ $avcodec $avformat $avfilter $avutil $swscale $swresample $postproc $gnutls
+    ${xcode_linker} $@ $avcodec $avformat $avfilter $avutil $swscale $swresample $postproc
   else
     ${xcode_linker} $@
   fi")
@@ -292,13 +294,13 @@ else()
   # have latest version to properly track rebuiling.
   if(KODI_DEPENDSBUILD OR (WIN32 OR WINDOWS_STORE))
     # required ffmpeg library versions - tools/depends/target/ffmpeg versions
-    set(REQUIRED_FFMPEG_VERSION 9.0.1)
-    set(_avutil_ver "=61.1.101")
-    set(_avcodec_ver "=63.1.101")
-    set(_avformat_ver "=63.1.101")
-    set(_avfilter_ver "=12.1.101")
-    set(_swscale_ver "=10.1.101")
-    set(_swresample_ver "=7.1.101")
+    set(REQUIRED_FFMPEG_VERSION 9.0.2)
+    set(_avutil_ver "=61.1.102")
+    set(_avcodec_ver "=63.1.102")
+    set(_avformat_ver "=63.1.102")
+    set(_avfilter_ver "=12.1.102")
+    set(_swscale_ver "=10.1.102")
+    set(_swresample_ver "=7.1.102")
     set(_postproc_ver "=59.1.100")
   else()
     # required ffmpeg library versions - minimum supported API compat versions

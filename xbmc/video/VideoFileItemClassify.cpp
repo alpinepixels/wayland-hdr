@@ -82,6 +82,11 @@ bool IsProtectedBlurayDisc(const CFileItem& item)
   return CFileUtils::Exists(path);
 }
 
+bool IsBrowsableFolder(const CFileItem& item)
+{
+  return item.IsFolder() && !item.GetProperty("IsHybridFolder").asBoolean(false);
+}
+
 bool IsSubtitle(const CFileItem& item)
 {
   return item.GetURL().HasExtension(
@@ -115,6 +120,10 @@ bool IsVideo(const CFileItem& item)
     return false;
 
   if (URIUtils::IsDVD(item.GetPath()))
+    return true;
+
+  // IsDVD() above asks whether the path is on optical media, not whether it names a disc.
+  if (URIUtils::IsBlurayPath(item.GetPath()) || URIUtils::IsProtocol(item.GetPath(), "dvd"))
     return true;
 
   std::string extension;

@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -132,6 +133,19 @@ const char* AudioTimelineAppendFailureName(
   }
 
   return "UNKNOWN";
+}
+
+//! \brief Retry interval for a sink that will not open, doubling to a ceiling.
+//! A device that returns announces itself, so only a fault that clears by itself needs the
+//! interval to stay short.
+std::chrono::milliseconds ErrorRetryDelay(unsigned int consecutiveFailures)
+{
+  constexpr std::chrono::milliseconds FIRST{500};
+  constexpr std::chrono::milliseconds CEILING{30000};
+
+  const unsigned int doublings = std::min(consecutiveFailures ? consecutiveFailures - 1 : 0u, 8u);
+  const std::chrono::milliseconds delay{FIRST.count() * (1LL << doublings)};
+  return std::min(delay, CEILING);
 }
 
 bool IsDefaultDevice(const AESinkDevice& device)
@@ -1783,6 +1797,21 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         case CActiveAEControlProtocol::APPFOCUSED:
           m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::APPFOCUSED, msg->data, sizeof(bool));
           return;
+        case CActiveAEControlProtocol::YIELDDEVICE:
+        {
+          Message* sinkReply = nullptr;
+          bool success = false;
+          if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::RESERVE, &sinkReply, 1s,
+                                                      msg->data, sizeof(bool)))
+          {
+            success = sinkReply->signal == CSinkControlProtocol::ACC;
+            sinkReply->Release();
+          }
+          if (!success)
+            CLog::LogF(LOGERROR, "sink failed to handle the yield request");
+          msg->Reply(success ? CActiveAEControlProtocol::ACC : CActiveAEControlProtocol::ERR);
+          return;
+        }
         case CActiveAEControlProtocol::STREAMRESAMPLEMODE:
           MsgStreamParameter *par;
           par = reinterpret_cast<MsgStreamParameter*>(msg->data);
@@ -1907,7 +1936,29 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
       break;
 
     case AE_TOP_ERROR:
-      if (port == NULL) // timeout
+      if (port == &m_controlPort)
+      {
+        switch (signal)
+        {
+          case CActiveAEControlProtocol::DEVICECHANGE:
+          case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+          case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
+            if (m_extTimeout != 0ms)
+            {
+              m_sink.EnumerateSinkList(true, "");
+              m_extErrorRetries = 0;
+              m_extTimeout = 0ms;
+            }
+            return;
+          case CActiveAEControlProtocol::RECONFIGURE:
+            m_extErrorRetries = 0;
+            m_extTimeout = 0ms;
+            return;
+          default:
+            break;
+        }
+      }
+      else if (port == NULL) // timeout
       {
         switch (signal)
         {
@@ -1918,13 +1969,14 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           Configure();
           if (!m_extError)
           {
+            m_extErrorRetries = 0;
             m_state = AE_TOP_CONFIGURED_PLAY;
             m_extTimeout = 0ms;
           }
           else
           {
             m_state = AE_TOP_ERROR;
-            m_extTimeout = 500ms;
+            m_extTimeout = ErrorRetryDelay(++m_extErrorRetries);
           }
           return;
         default:
@@ -2084,6 +2136,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           }
           m_extLastDeviceChange.push(now);
           m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECHANGE);
+          m_extErrorRetries = 0;
           StartTopologyArbitration(TopologyChangeScope::FULL_DEVICE_CHANGE);
           return;
         }
@@ -3964,21 +4017,28 @@ void CActiveAE::UnconfigureSink()
 void CActiveAE::FallbackTopologyChange(TopologyChangeScope scope)
 {
   UnconfigureSink();
+
   if (scope == TopologyChangeScope::FULL_DEVICE_CHANGE)
     m_sink.EnumerateSinkList(true, "");
+
   LoadSettings();
   ValidateOutputDevices(false);
+
+  m_extErrorRetries = 0;
   m_extError = false;
+
   Configure();
+
   if (!m_extError)
   {
+    m_extErrorRetries = 0;
     m_state = AE_TOP_CONFIGURED_PLAY;
     m_extTimeout = 0ms;
   }
   else
   {
     m_state = AE_TOP_ERROR;
-    m_extTimeout = 500ms;
+    m_extTimeout = ErrorRetryDelay(++m_extErrorRetries);
   }
 }
 
@@ -4104,6 +4164,7 @@ void CActiveAE::HandleTopologyResult(const SinkTopologyResult& result)
   m_currentDeviceFollowsDefault =
       IsDefaultDevice(configuredDevice) ||
       !IsSameDevice(m_openedDriver, m_openedDevice, configuredDevice);
+  m_extErrorRetries = 0;
   m_extError = false;
   m_extTimeout = 0ms;
   m_state = AE_TOP_CONFIGURED_PLAY;
@@ -5599,6 +5660,7 @@ void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultD
 
   if (!INTERNAL::ShouldReconfigure(decision))
   {
+    m_extErrorRetries = 0;
     LoadSettings();
     ValidateOutputDevices(false);
     return;
@@ -5848,6 +5910,31 @@ bool CActiveAE::Resume()
 bool CActiveAE::IsSuspended()
 {
   return m_stats.IsSuspended();
+}
+
+bool CActiveAE::YieldDevice()
+{
+  return SendYieldDevice(true);
+}
+
+bool CActiveAE::ReclaimDevice()
+{
+  return SendYieldDevice(false);
+}
+
+bool CActiveAE::SendYieldDevice(bool yield)
+{
+  Message* reply = nullptr;
+  if (!m_controlPort.SendOutMessageSync(CActiveAEControlProtocol::YIELDDEVICE, &reply, 2s, &yield,
+                                        sizeof(bool)))
+  {
+    CLog::LogF(LOGERROR, "timed out");
+    return false;
+  }
+
+  const bool success = reply->signal == CActiveAEControlProtocol::ACC;
+  reply->Release();
+  return success;
 }
 
 float CActiveAE::GetVolume()
