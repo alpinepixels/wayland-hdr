@@ -1,4 +1,6 @@
 #include "VulkanVideoRenderer.h"
+
+#include "VulkanVideoRenderTargetPreparation.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "ServiceBroker.h"
@@ -8,6 +10,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "VulkanRuntimeBundle.h"
+#include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -69,6 +72,8 @@ bool SameOutputState(const KODI::VIDEO::VideoOutputColorState& left,
 
 const char* OutputSignalSupportFailure(
     const KODI::VIDEO::VideoOutputColorState& output,
+    const KODI::VIDEO::OutputImageDescriptionContract* imageDescription,
+    const VulkanRuntimeBundle* runtime,
     VulkanRuntimeVideoGraph* graph,
     const std::shared_ptr<std::atomic_bool>& runtimeValidity,
     uint64_t rendererExecutionGeneration) noexcept
@@ -109,11 +114,56 @@ const char* OutputSignalSupportFailure(
         return "PQ_POLICY_MISMATCH";
       if (!graph->SupportsHdr10SignalContainment())
         return "HDR10_CONTAINMENT_UNAVAILABLE";
-      if (output.outputSignal.decision != OutputStaticMetadataDecision::OMIT ||
-          output.outputSignal.equivalence != OutputMetadataEquivalence::NOT_PROVEN ||
-          output.outputSignal.staticMetadata.masteringDisplay ||
-          output.outputSignal.staticMetadata.contentLight)
-        return "PQ_SIGNAL_METADATA_UNSUPPORTED";
+      if (!imageDescription)
+        return "OUTPUT_IMAGE_DESCRIPTION_CONTRACT_UNAVAILABLE";
+      if (imageDescription->encoding != OutputSurfaceEncoding::PQ ||
+          imageDescription->primaries != OutputColorPrimaries::BT2020 ||
+          imageDescription->transfer != OutputColorTransfer::PQ ||
+          (imageDescription->range != OutputColorRange::FULL &&
+           imageDescription->range != OutputColorRange::LIMITED) ||
+          !imageDescription->staticMetadata.IsStructurallyValid())
+        return "OUTPUT_IMAGE_DESCRIPTION_CONTRACT_INVALID";
+      if (output.outputSignal.decision == OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE &&
+          output.outputSignal.equivalence == OutputMetadataEquivalence::PROVEN_SOURCE)
+      {
+        if (!HasSameStaticHdrMetadata(imageDescription->staticMetadata,
+                                      output.outputSignal.staticMetadata))
+          return "OUTPUT_IMAGE_DESCRIPTION_SOURCE_METADATA_MISMATCH";
+      }
+      else if (output.outputSignal.decision == OutputStaticMetadataDecision::OMIT &&
+               output.outputSignal.equivalence == OutputMetadataEquivalence::NOT_PROVEN)
+      {
+        if (imageDescription->staticMetadata.masteringDisplay ||
+            imageDescription->staticMetadata.contentLight)
+          return "OUTPUT_IMAGE_DESCRIPTION_UNQUALIFIED_METADATA";
+      }
+      else
+        return "OUTPUT_IMAGE_DESCRIPTION_METADATA_POLICY_UNSUPPORTED";
+
+      if (!runtime || !runtime->CandidateImageDescription())
+        return "CANDIDATE_IMAGE_DESCRIPTION_UNAVAILABLE";
+      {
+        const auto candidate = runtime->CandidateImageDescription()->GetSnapshot();
+        const auto policyIdentity =
+            OutputPolicyGenerationIdentity{policy->authorityIdentity, policy->generation};
+        if (candidate.identity.runtimeCandidate != runtime->OwnerInstanceIdentity() ||
+            candidate.identity.runtimeGeneration != runtime->Generation() ||
+            candidate.identity.outputPolicy != policyIdentity ||
+            candidate.identity.surface != runtime->OutputPresentationTargetIdentity().surface ||
+            candidate.identity.drawable.value !=
+                runtime->OutputPresentationTargetIdentity().drawable.value)
+          return "CANDIDATE_IMAGE_DESCRIPTION_IDENTITY_MISMATCH";
+        if (candidate.createStatus !=
+                KODI::WINDOWING::WAYLAND::WaylandImageDescriptionPreparationCreateStatus::CREATED ||
+            (candidate.state !=
+                 KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionState::PENDING &&
+             candidate.state !=
+                 KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionState::READY))
+          return "CANDIDATE_IMAGE_DESCRIPTION_NOT_PREPARED";
+        if (!candidate.parameters ||
+            !HasSameOutputImageDescriptionContract(*candidate.parameters, *imageDescription))
+          return "CANDIDATE_IMAGE_DESCRIPTION_CONTRACT_MISMATCH";
+      }
       return nullptr;
     case OutputEncoding::HLG_BT2020:
     case OutputEncoding::NATIVE_DOLBY_VISION:
@@ -287,22 +337,32 @@ VulkanVideoRenderer::GetQualifiedExecutionClass() const
 KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorOutputSignal(
     const KODI::VIDEO::VideoOutputColorState& output)
 {
+  return SubmitColorOutputSignal(output, nullptr);
+}
+
+KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorOutputSignal(
+    const KODI::VIDEO::VideoOutputColorState& output,
+    const KODI::VIDEO::OutputImageDescriptionContract* imageDescription)
+{
   using KODI::VIDEO::ColorOutputSignalSubmissionStatus;
   m_outputSignalAcknowledgement.reset();
   const uint64_t rendererExecutionGeneration = GetRendererExecutionGeneration();
   VulkanRuntimeExecutionAuthority::Lease executionLease;
+  VulkanRuntimeBundle* runtimeBundle{};
   VulkanRuntimeVideoGraph* graph = m_graph;
   std::shared_ptr<std::atomic_bool> runtimeValid = m_runtimeValid;
   if (m_executionAuthority)
   {
     executionLease = m_executionAuthority->AcquireExecutableForOutput(output);
+    runtimeBundle = executionLease ? executionLease.Runtime() : nullptr;
     graph = executionLease && executionLease.Runtime()
                 ? executionLease.Runtime()->VideoGraphForExecution()
                 : nullptr;
     runtimeValid = graph ? graph->RuntimeValidityToken() : nullptr;
   }
   const char* failure = OutputSignalSupportFailure(
-      output, graph, runtimeValid, rendererExecutionGeneration);
+      output, imageDescription, runtimeBundle, graph, runtimeValid,
+      rendererExecutionGeneration);
   if (!failure && m_executionAuthority &&
       !m_executionAuthority->IsCurrent(executionLease, output))
     failure = "EXECUTION_AUTHORITY_STALE";
@@ -318,7 +378,9 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorO
   }
 
   m_outputSignalAcknowledgement = OutputSignalAcknowledgement{
-      output, graph, runtimeValid, graph->OutputPolicy(), graph->RuntimeGeneration(),
+      output,
+      imageDescription ? std::optional{*imageDescription} : std::nullopt,
+      graph, runtimeValid, graph->OutputPolicy(), graph->RuntimeGeneration(),
       rendererExecutionGeneration, std::move(executionLease)};
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
@@ -539,20 +601,9 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
     return;
   }
 
-  // R1 shared S/I/T/G qualification is the ordinary SDR route.
-  if (frame->second.encoding != OutputEncoding::SDR_BT709)
-  {
-    RetireOutputPreparationTarget();
-
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO,
-        "R1-NATIVE-T-PREP result=WAIT "
-        "reason=NON_SDR_ROUTE handle={} encoding={}",
-        handle.ToString(),
-        static_cast<int>(frame->second.encoding));
-    return;
-  }
-
+  // This producer qualifies the completed linear video render target for the
+  // exact output route. SDR and PQ are currently qualified; HLG and other
+  // routes remain fail-closed until their target contracts are implemented.
   const auto runtimeValid = graph.RuntimeValidityToken();
 
   if (!runtimeValid || !runtimeValid->load(std::memory_order_acquire))
@@ -590,14 +641,11 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
     return;
   }
 
-  if (target->executionContext != graph.ExecutionContext() ||
-      target->format != VK_FORMAT_R16G16B16A16_SFLOAT ||
-      target->color.model != GuiColorModel::RGB ||
-      target->color.primaries != GuiColorPrimaries::BT709 ||
-      target->color.transfer != GuiColorTransfer::LINEAR ||
-      target->color.qualification != GuiColorDomainQualification::QUALIFIED ||
-      !target->referenceWhiteIsSdr ||
-      !target->alphaOpaque)
+  const auto facts = ResolveVulkanVideoRenderTargetPreparationFacts(
+      target, frame->second.source, graph.ExecutionContext(), frame->second.encoding,
+      frame->second.outputRange);
+
+  if (!facts)
   {
     RetireOutputPreparationTarget();
 
@@ -607,7 +655,7 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
         "reason=COMPLETED_TARGET_CONTRACT "
         "handle={} targetExecution={} graphExecution={} "
         "format={} model={} primaries={} transfer={} qualification={} "
-        "referenceWhiteIsSdr={} alphaOpaque={}",
+        "referenceWhiteIsSdr={} alphaOpaque={} sourceMatch={}",
         handle.ToString(),
         target->executionContext.contextGeneration,
         graph.ExecutionContext().contextGeneration,
@@ -617,7 +665,10 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
         static_cast<int>(target->color.transfer),
         static_cast<int>(target->color.qualification),
         target->referenceWhiteIsSdr,
-        target->alphaOpaque);
+        target->alphaOpaque,
+        target->source.epoch == frame->second.source.epoch &&
+            target->source.sequence == frame->second.source.sequence &&
+            target->source.timelineGeneration == frame->second.source.timelineGeneration);
     return;
   }
 
@@ -651,9 +702,7 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
   {
     const auto begin =
         m_outputPreparationTargetProducer.BeginPhysicalLifetime(
-            target->executionContext.contextGeneration,
-            OutputEncoding::SDR_BT709,
-            VideoRenderTargetFormat::RGBA16_FLOAT,
+            facts->executionContextGeneration, facts->encoding, facts->format,
             OutputPreparationSupport::UNSUPPORTED);
 
     if (!accepted(begin))
@@ -672,13 +721,8 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
 
   const auto prepared =
       m_outputPreparationTargetProducer.PublishAvailable(
-          target->executionContext.contextGeneration,
-          OutputEncoding::SDR_BT709,
-          OutputColorRange::FULL,
-          target->extent.width,
-          target->extent.height,
-          VideoRenderTargetFormat::RGBA16_FLOAT,
-          OutputPreparationSupport::UNSUPPORTED);
+          facts->executionContextGeneration, facts->encoding, *facts->range,
+          facts->allocationWidth, facts->allocationHeight, facts->format, facts->nativeHlg);
 
   if (!accepted(prepared))
   {
@@ -881,6 +925,11 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
         FrameOutputPreparationRecord{
             picture.identity,
             desiredOutput->encoding,
+            acknowledgement->imageDescription
+                ? std::optional{acknowledgement->imageDescription->range}
+                : (desiredOutput->encoding == KODI::VIDEO::OutputEncoding::SDR_BT709
+                       ? std::optional{KODI::VIDEO::OutputColorRange::FULL}
+                       : std::nullopt),
             graph});
   }
   catch (...)

@@ -11,9 +11,11 @@
 #include "VideoColorPolicy.h"
 #include "VideoOutputSemanticTypes.h"
 #include "VideoRenderers/RenderFrameHandle.h"
+#include "windowing/RuntimeOutputRequest.h"
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace KODI::VIDEO
@@ -22,11 +24,33 @@ namespace KODI::VIDEO
 enum class OutputAuthorizationOwner
 {
   PRESENTATION,
+  RUNTIME_OUTPUT_REQUEST,
   SYSTEM_NEUTRAL,
 };
 
 struct OutputPresentationAuthorization
 {
+  OutputPresentationAuthorization() = default;
+  OutputPresentationAuthorization(
+      OutputAuthorizationOwner owner,
+      VideoPictureIdentity identity,
+      RenderFrameHandle handle,
+      uint64_t rendererGeneration,
+      uint64_t displayGeneration,
+      uint64_t settingsGeneration,
+      std::optional<PresentationTargetUseCorrelation> targetUse,
+      std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest = std::nullopt)
+    : owner(owner),
+      identity(identity),
+      handle(handle),
+      rendererGeneration(rendererGeneration),
+      displayGeneration(displayGeneration),
+      settingsGeneration(settingsGeneration),
+      targetUse(std::move(targetUse)),
+      runtimeOutputRequest(std::move(runtimeOutputRequest))
+  {
+  }
+
   OutputAuthorizationOwner owner{OutputAuthorizationOwner::PRESENTATION};
   VideoPictureIdentity identity;
   RenderFrameHandle handle;
@@ -34,6 +58,9 @@ struct OutputPresentationAuthorization
   uint64_t displayGeneration{0};
   uint64_t settingsGeneration{0};
   std::optional<PresentationTargetUseCorrelation> targetUse;
+  // Exact application output intent for non-video transitions. This is request
+  // provenance, not presentation/currentness authority.
+  std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
 
   [[nodiscard]] bool IsValid() const;
 };
@@ -95,12 +122,26 @@ struct GuiCompositeContract
   OutputColorRange range{OutputColorRange::FULL};
 };
 
+enum class OutputParticipantComposition
+{
+  VIDEO_GUI,
+  GUI_ONLY,
+};
+
 struct VideoOutputContracts
 {
   PhysicalOutputSurfaceContract surface;
   OutputImageDescriptionContract metadata;
+  // T-specific facts. They are meaningful only when videoRenderTargetRequired is true.
   VideoRenderTargetContract target;
   GuiCompositeContract gui;
+  OutputParticipantComposition participants{OutputParticipantComposition::VIDEO_GUI};
+  bool videoRenderTargetRequired{true};
+  // Generic output geometry/execution identity is owned by the candidate output
+  // resource (G for GUI-only, T for VIDEO_GUI), never by an absent T.
+  uint32_t outputWidth{0};
+  uint32_t outputHeight{0};
+  uint64_t executionContextGeneration{0};
 };
 
 enum class OutputContractAction
@@ -223,6 +264,9 @@ struct ActiveOutputRecord
 
   uint64_t outputGeneration{0};
   uint64_t transitionGeneration{0};
+  // Physical presentation identity is also present for an adopted startup baseline, which has
+  // no transition authorization or historical request.
+  std::optional<PresentationTargetUseCorrelation> targetUse;
   OutputPresentationAuthorization authorization;
   VideoOutputContracts contracts;
   OutputResourceTokens resources;
@@ -470,7 +514,7 @@ public:
   //! Installs an already-authoritative physical output as the initial active record. This is
   //! adoption only: it allocates no transition and performs no platform activation.
   [[nodiscard]] OutputCoordinatorResult AdoptExistingOutputBaseline(
-      const OutputPresentationAuthorization& authorization,
+      PresentationTargetUseCorrelation targetUse,
       const VideoOutputContracts& contracts,
       const OutputResourceTokens& resources);
   //! Cancel only unpublished transition state while retaining the exact drawable active tuple and

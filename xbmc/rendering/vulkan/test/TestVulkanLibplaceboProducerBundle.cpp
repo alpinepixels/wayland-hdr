@@ -818,6 +818,50 @@ TEST(VulkanLibplaceboProducerBundleTest, SeekTimelineRevocationContainsStaleComp
 }
 
 TEST(VulkanLibplaceboProducerBundleTest,
+     CompletionPublishesWhenReplacementGraphUsesUnchangedCanonicalLifetime)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto result = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_TRUE(result.Succeeded());
+  auto bundle = std::move(result.bundle);
+  SourceImporter importer;
+
+  auto color = Request();
+  color.identity = {3, 35, 3};
+  color.handle = {0, 35};
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  const auto execution = QualifiedVideoExecution::Process(color);
+  const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                      RendererFieldPass::FRAME};
+  ASSERT_EQ(bundle->ExecuteProduction(picture, execution, field, color, importer, 320, 180).status,
+            LibplaceboOperationStatus::SUCCESS);
+
+  // A newly published graph must start with the manager's already-current
+  // lifetime. Completion of a frame from that unchanged epoch/timeline is
+  // current and may publish normally.
+  state.completionCounter = state.submittedMarker;
+  const GuiCompositionColorDomain colorDomain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+  const auto completed = ReconcileAtIdentityLifetime(*bundle, {3, 34, 3}, colorDomain);
+  EXPECT_EQ(completed.status, RendererCompletionReconcileStatus::SUCCESS);
+  ASSERT_TRUE(bundle->Publication().Current());
+  EXPECT_EQ(bundle->Publication().Current()->source.epoch, picture.identity.epoch);
+  EXPECT_EQ(bundle->Publication().Current()->source.sequence, picture.identity.sequence);
+  EXPECT_EQ(bundle->Publication().Current()->source.timelineGeneration,
+            picture.identity.timelineGeneration);
+  EXPECT_FALSE(bundle->HasActiveTransaction());
+
+  bundle.reset();
+  EXPECT_EQ(importer.releases, 1);
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
      CompletedSuccessorPublishesWhilePresentationLagsWithinTheSameSourceLifetime)
 {
   State state;

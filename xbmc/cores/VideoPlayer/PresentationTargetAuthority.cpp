@@ -201,6 +201,23 @@ PresentationTargetCoordinatorResult PresentationTargetAuthority::MarkTerminal(
   return m_coordinator.MarkTerminal(generation);
 }
 
+PresentationTargetCoordinatorResult PresentationTargetAuthority::CancelPreparing(
+    PresentationTargetGeneration generation,
+    const PresentationTargetIdentity& identity)
+{
+  std::scoped_lock lock(m_mutex);
+  if (!generation.IsValid() || !identity.IsValid())
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (m_activationTicket)
+    return PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
+  const auto snapshot = m_coordinator.Snapshot();
+  if (!snapshot.preparing || snapshot.preparing->generation != generation)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (snapshot.preparing->identity != identity)
+    return PresentationTargetCoordinatorResult::IDENTITY_MISMATCH;
+  return m_coordinator.MarkTerminal(generation);
+}
+
 PresentationTargetCoordinatorResult PresentationTargetAuthority::CompleteRetirement(
     const PresentationTargetRetirementEvidence& evidence)
 {

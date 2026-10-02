@@ -54,6 +54,66 @@ enum class VulkanRuntimeShutdownWaitStatus
   WOULD_DEADLOCK,
 };
 
+enum class VulkanRuntimePresentationArmState
+{
+  NOT_REQUIRED,
+  HELD_FOR_CORRELATION,
+  ARMED,
+};
+
+struct VulkanRuntimeStagedPreparationObservation
+{
+  VulkanVideoOutputPreparationIntent intent;
+  KODI::VIDEO::OutputOwnerInstanceIdentity candidateOwner;
+  uint64_t candidateRuntimeGeneration{};
+  std::optional<VulkanRuntimeRealizationKey> realizationKey;
+  VulkanRuntimePresentationArmState armState{VulkanRuntimePresentationArmState::NOT_REQUIRED};
+};
+
+struct VulkanRuntimeStagedOutputRequestObservation
+{
+  KODI::WINDOWING::RuntimeOutputRequest request;
+  KODI::VIDEO::OutputOwnerInstanceIdentity candidateOwner;
+  uint64_t candidateRuntimeGeneration{};
+  std::optional<VulkanRuntimeRealizationKey> realizationKey;
+  VulkanRuntimePresentationArmState armState{VulkanRuntimePresentationArmState::NOT_REQUIRED};
+  std::optional<KODI::VIDEO::OutputTransitionCorrelation> presentationCorrelation;
+  std::optional<KODI::VIDEO::RuntimeOutputCandidateScope> candidateScope;
+  struct SigtQualification
+  {
+    uint64_t requestGeneration{};
+    KODI::VIDEO::PresentationTargetGeneration presentationGeneration;
+    KODI::VIDEO::PresentationTargetIdentity presentationIdentity;
+    uint64_t imageDescriptionResourceGeneration{};
+    uint64_t guiTargetPoolGeneration{};
+    uint64_t executionContextGeneration{};
+    bool surfaceQualified{};
+    bool imageDescriptionQualified{};
+    bool guiQualified{};
+    enum class VideoRenderTargetRequirement
+    {
+      REQUIRED,
+      NOT_REQUIRED,
+    } videoRenderTarget{VideoRenderTargetRequirement::REQUIRED};
+
+    [[nodiscard]] bool IsValidFor(
+        const KODI::WINDOWING::RuntimeOutputRequest& outputRequest) const noexcept
+    {
+      return outputRequest.IsValid() &&
+             requestGeneration == outputRequest.generation &&
+             outputRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+             outputRequest.participants ==
+                 KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+             presentationGeneration.IsValid() && presentationIdentity.IsValid() &&
+             imageDescriptionResourceGeneration != 0 && guiTargetPoolGeneration != 0 &&
+             executionContextGeneration != 0 && surfaceQualified &&
+             imageDescriptionQualified && guiQualified &&
+             videoRenderTarget == VideoRenderTargetRequirement::NOT_REQUIRED;
+    }
+  };
+  std::optional<SigtQualification> sigtQualification;
+};
+
 //! Platform and render-system effects required by the production generation transaction.
 //! Implementations supply authorities; they do not own or mirror generation policy.
 class VulkanRuntimeGenerationHost
@@ -92,8 +152,23 @@ public:
 
   virtual ~VulkanRuntimeGenerationHost() = default;
   [[nodiscard]] virtual std::optional<VulkanNativeRuntimeSnapshot> AcquireSnapshot() noexcept = 0;
+  //! Read-only platform authority view for bounded staging diagnostics. This never grants or
+  //! changes physical-presentation ownership.
+  [[nodiscard]] virtual KODI::VIDEO::PresentationTargetCoordinatorSnapshot
+  ObservePresentationTargets() const
+  {
+    return {};
+  }
   //! Progress platform-owned state before BeginRender takes its freshness snapshot.
   virtual void ProgressRuntimeStateBeforeRender() noexcept {}
+  //! Revalidates the exact generic output candidate and its existing coordinator correlation
+  //! immediately before GUI-only ARM. This grants no physical presentation currentness.
+  [[nodiscard]] virtual bool IsRuntimeOutputCandidateArmCurrent(
+      const KODI::VIDEO::RuntimeOutputCandidateScope&,
+      KODI::VIDEO::OutputTransitionCorrelation) noexcept
+  {
+    return false;
+  }
   [[nodiscard]] virtual VulkanNativeRuntimeBuilderResult BuildCandidate(
       const VulkanNativeRuntimeRecipe& recipe,
       const VulkanNativeRuntimeSnapshot& snapshot,
@@ -291,6 +366,11 @@ public:
   VulkanRuntimeGenerationController& operator=(const VulkanRuntimeGenerationController&) = delete;
 
   [[nodiscard]] bool SetRecipe(VulkanNativeRuntimeRecipe recipe) noexcept;
+  //! True when replacing the desired recipe cannot invalidate a target already past the
+  //! cancelable activation boundary.
+  [[nodiscard]] bool CanCancelPreparingPresentationTarget(
+      KODI::VIDEO::PresentationTargetGeneration generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity) const noexcept;
   void ResetShutdownForNewWindowSystem() noexcept
   {
     if (!m_currentRuntime && m_state.CurrentState() == VulkanRuntimeGenerationState::State::NO_RUNTIME)
@@ -376,6 +456,20 @@ public:
                ? m_stagedSuccessor->candidate.get()
                : nullptr;
   }
+  [[nodiscard]] std::optional<VulkanRuntimeStagedPreparationObservation>
+  StagedPreparationObservation() const noexcept;
+  [[nodiscard]] std::optional<VulkanRuntimeStagedOutputRequestObservation>
+  StagedOutputRequestObservation() const noexcept;
+  //! Arms only the exact staged candidate/intent named by a post-submission binding. The caller
+  //! must construct that binding from the exact current-frame authorization which yielded the
+  //! supplied coordinator correlation.
+  [[nodiscard]] bool ArmStagedCandidateForPresentation(
+      const VulkanVideoOutputPresentationBinding& binding) noexcept;
+  //! Arms an exact GUI-only RuntimeOutputRequest candidate after the generic coordinator has
+  //! accepted its PENDING correlation. No video intent or render-target identity is involved.
+  [[nodiscard]] bool ArmStagedRuntimeOutputCandidate(
+      const KODI::VIDEO::RuntimeOutputCandidateScope& scope,
+      KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept;
   [[nodiscard]] bool IsActive() const noexcept
   {
     return m_state.CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
@@ -452,6 +546,11 @@ private:
     bool executionClosed{};
     bool candidatePublicationAttempted{};
     bool candidatePublicationReady{};
+    std::optional<VulkanVideoOutputPreparationIntent> preparationIntent;
+    std::optional<KODI::WINDOWING::RuntimeOutputRequest> outputRequest;
+    std::optional<KODI::VIDEO::OutputTransitionCorrelation> presentationCorrelation;
+    std::optional<KODI::VIDEO::RuntimeOutputCandidateScope> outputCandidateScope;
+    VulkanRuntimePresentationArmState presentationArm{VulkanRuntimePresentationArmState::NOT_REQUIRED};
   };
 
   struct StagedPreparationFailureKey
@@ -476,5 +575,7 @@ private:
   uint64_t m_recipeRevision{};
   bool m_hasRecipe{};
   bool m_shutdownAfterCommit{};
+  std::vector<uint64_t> m_lastStageGateDiagnostic;
+  std::vector<uint64_t> m_lastRetainedReapDiagnostic;
 };
 } // namespace KODI::RENDERING::VULKAN

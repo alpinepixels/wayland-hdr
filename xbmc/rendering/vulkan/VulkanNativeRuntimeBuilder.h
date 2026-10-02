@@ -3,6 +3,10 @@
 #include "VulkanRuntimeBundle.h"
 #include "VulkanRuntimeWaylandTarget.h"
 #include "VulkanNativeOutputPolicy.h"
+#include "cores/VideoPlayer/VideoOutputCoordinator.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "cores/VideoPlayer/PresentationTargetIdentity.h"
+#include "windowing/RuntimeOutputRequest.h"
 
 #include <cstdint>
 #include <functional>
@@ -24,12 +28,109 @@ struct VulkanNativeRuntimeApis
   VulkanSdrOutputNativeApi output{};
 };
 
+//! Immutable, pre-submission identity for preparing a video execution route. This is deliberately
+//! distinct from OutputTransitionCorrelation: it authorizes neither coordinator state nor physical
+//! presentation. Its target identity is nominated by PresentationTargetAuthority before the
+//! candidate is built and remains bound to that exact PREPARING target.
+struct VulkanVideoOutputPreparationIntent
+{
+  ::VideoPictureIdentity sourceIdentity;
+  uint64_t intentGeneration{};
+  uint64_t rendererLifecycleGeneration{};
+  uint64_t rendererExecutionGeneration{};
+  uint64_t rendererPolicyGeneration{};
+  uint64_t displayPolicyGeneration{};
+  uint64_t settingsPolicyGeneration{};
+  uint64_t outputPolicyAuthorityIdentity{};
+  uint64_t outputPolicyGeneration{};
+  KODI::VIDEO::PresentationTargetGeneration presentationTargetGeneration;
+  KODI::VIDEO::PresentationTargetIdentity presentationTargetIdentity;
+  KODI::VIDEO::OutputEncoding desiredEncoding{KODI::VIDEO::OutputEncoding::INVALID};
+  KODI::VIDEO::VideoOutputMode desiredMode{KODI::VIDEO::VideoOutputMode::INVALID};
+  std::optional<KODI::VIDEO::OutputImageDescriptionContract> outputImageDescription;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return sourceIdentity.IsPresentationAdmissible() && intentGeneration != 0 &&
+           rendererLifecycleGeneration != 0 && rendererExecutionGeneration != 0 &&
+           rendererPolicyGeneration != 0 && displayPolicyGeneration != 0 &&
+           settingsPolicyGeneration != 0 && outputPolicyAuthorityIdentity != 0 &&
+           outputPolicyGeneration != 0 && presentationTargetGeneration.IsValid() &&
+           presentationTargetIdentity.IsValid() &&
+           desiredEncoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+           desiredMode == KODI::VIDEO::VideoOutputMode::HDR_PQ && outputImageDescription &&
+           outputImageDescription->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+           outputImageDescription->primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+           outputImageDescription->transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
+           outputImageDescription->range == presentationTargetIdentity.output.range &&
+           (outputImageDescription->range == KODI::VIDEO::OutputColorRange::FULL ||
+            outputImageDescription->range == KODI::VIDEO::OutputColorRange::LIMITED) &&
+           outputImageDescription->staticMetadata.IsStructurallyValid();
+  }
+
+  friend bool operator==(const VulkanVideoOutputPreparationIntent& left,
+                         const VulkanVideoOutputPreparationIntent& right) noexcept
+  {
+    return left.sourceIdentity.epoch == right.sourceIdentity.epoch &&
+           left.sourceIdentity.timelineGeneration == right.sourceIdentity.timelineGeneration &&
+           left.intentGeneration == right.intentGeneration &&
+           left.rendererLifecycleGeneration == right.rendererLifecycleGeneration &&
+           left.rendererExecutionGeneration == right.rendererExecutionGeneration &&
+           left.rendererPolicyGeneration == right.rendererPolicyGeneration &&
+           left.displayPolicyGeneration == right.displayPolicyGeneration &&
+           left.settingsPolicyGeneration == right.settingsPolicyGeneration &&
+           left.outputPolicyAuthorityIdentity == right.outputPolicyAuthorityIdentity &&
+           left.outputPolicyGeneration == right.outputPolicyGeneration &&
+           left.presentationTargetGeneration == right.presentationTargetGeneration &&
+           left.presentationTargetIdentity == right.presentationTargetIdentity &&
+           left.desiredEncoding == right.desiredEncoding && left.desiredMode == right.desiredMode &&
+           left.outputImageDescription.has_value() == right.outputImageDescription.has_value() &&
+           (!left.outputImageDescription ||
+            KODI::VIDEO::HasSameOutputImageDescriptionContract(
+                *left.outputImageDescription, *right.outputImageDescription));
+  }
+};
+
+//! Exact later binding from a coordinator transition to the staged execution-only candidate.
+//! Candidate owner/generation prevent a correlation from being attached to a newer PQ candidate.
+struct VulkanVideoOutputPresentationBinding
+{
+  VulkanVideoOutputPreparationIntent intent;
+  KODI::VIDEO::OutputPresentationAuthorization authorization;
+  KODI::VIDEO::OutputCoordinatorResult coordinatorRequest;
+  KODI::VIDEO::OutputOwnerInstanceIdentity candidateOwner;
+  uint64_t candidateRuntimeGeneration{};
+  std::optional<VulkanRuntimeRealizationKey> realizationKey;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return intent.IsValid() && authorization.IsValid() &&
+           authorization.owner == KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION &&
+           authorization.identity.epoch == intent.sourceIdentity.epoch &&
+           authorization.identity.timelineGeneration == intent.sourceIdentity.timelineGeneration &&
+           authorization.rendererGeneration == intent.rendererPolicyGeneration &&
+           authorization.displayGeneration == intent.displayPolicyGeneration &&
+           authorization.settingsGeneration == intent.settingsPolicyGeneration &&
+           coordinatorRequest.code == KODI::VIDEO::OutputCoordinatorResultCode::REQUESTED &&
+           coordinatorRequest.correlation && coordinatorRequest.correlation->IsValid() &&
+           coordinatorRequest.correlation->transitionGeneration ==
+               coordinatorRequest.transitionGeneration &&
+           candidateOwner.IsValid() && candidateRuntimeGeneration != 0 && realizationKey.has_value();
+  }
+
+  [[nodiscard]] KODI::VIDEO::OutputTransitionCorrelation Correlation() const noexcept
+  {
+    return coordinatorRequest.correlation.value_or(KODI::VIDEO::OutputTransitionCorrelation{});
+  }
+};
+
 //! All facts required to construct one native runtime generation.  This is an
 //! admission-time value object; frame and media state deliberately do not
 //! belong here.
 struct VulkanNativeRuntimeAdmissionFacts
 {
   std::optional<KODI::VIDEO::OutputTransitionCorrelation> outputTransitionCorrelation;
+  std::optional<VulkanVideoOutputPreparationIntent> videoOutputPreparationIntent;
   VulkanNativeOutputPolicySnapshot outputPolicy;
   KODI::VIDEO::OutputEnvironmentSnapshot outputEnvironment;
   VulkanRuntimeFoundationInput foundation;
@@ -63,7 +164,6 @@ struct VulkanNativeRuntimeAdmissionFacts
   VulkanGraphicsPipelineNativeApi outputPipelineApi{};
   VulkanOwnedImageNativeApi outputImageApi{};
   VulkanOffscreenNativeApi outputOffscreenApi{};
-
 };
 
 //! Stable owner-side inputs for rebuilding a runtime against a fresh
@@ -71,7 +171,9 @@ struct VulkanNativeRuntimeAdmissionFacts
 //! output contract, and extents deliberately do not belong here.
 struct VulkanNativeRuntimeRecipe
 {
+  std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
   std::optional<KODI::VIDEO::OutputTransitionCorrelation> outputTransitionCorrelation;
+  std::optional<VulkanVideoOutputPreparationIntent> videoOutputPreparationIntent;
   VulkanNativeOutputPolicySnapshot outputPolicy;
   KODI::VIDEO::OutputEnvironmentSnapshot outputEnvironment;
   VulkanRuntimeFoundationInput foundation;

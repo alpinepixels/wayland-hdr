@@ -27,6 +27,128 @@ namespace
 {
 unsigned int g_failOutputImageCreateCalls{};
 
+KODI::VIDEO::OutputImageDescriptionContract MakePqDescriptionContract(
+    KODI::VIDEO::OutputColorRange range)
+{
+  return {KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT2020,
+          KODI::VIDEO::OutputColorTransfer::PQ, range, {}};
+}
+
+std::optional<KODI::VIDEO::PresentationTargetIdentity> MakeTestPqPresentationIdentity(
+    const VulkanNativeRuntimeSnapshot& snapshot,
+    KODI::VIDEO::OutputColorRange range)
+{
+  using namespace KODI::VIDEO;
+  PresentationTargetOutputProjection output;
+  output.surfaceEncoding = OutputSurfaceEncoding::PQ;
+  output.primaries = OutputColorPrimaries::BT2020;
+  output.transfer = OutputColorTransfer::PQ;
+  output.range = range;
+  output.targetEncoding = OutputEncoding::PQ_BT2020;
+  const auto formatAlpha = BuildPresentationTargetFormatAlphaRequirements(output);
+  if (!formatAlpha)
+    return std::nullopt;
+  return BuildPresentationTargetIdentity(snapshot.surfaceIdentity, snapshot.drawableGeneration,
+                                         output, *formatAlpha);
+}
+
+struct VideoPreparationTestApiState
+{
+  pl_log_t log{};
+  pl_vulkan_t vulkan{};
+  pl_gpu_t gpu{};
+  pl_fmt_t formats[2]{};
+  pl_tex_t textures[2]{};
+  uintptr_t rendererToken{0xA71};
+  VkSemaphore semaphore{reinterpret_cast<VkSemaphore>(0xA72)};
+  unsigned int wrappedTargets{};
+};
+
+VideoPreparationTestApiState* g_videoPreparationTestApiState{};
+
+pl_log VideoPreparationCreateLog(int, const pl_log_params*)
+{
+  return &g_videoPreparationTestApiState->log;
+}
+void VideoPreparationDestroyLog(pl_log*) {}
+pl_vulkan VideoPreparationImportVulkan(pl_log, const pl_vulkan_import_params*)
+{
+  g_videoPreparationTestApiState->vulkan.gpu = &g_videoPreparationTestApiState->gpu;
+  return &g_videoPreparationTestApiState->vulkan;
+}
+void VideoPreparationDestroyVulkan(pl_vulkan*) {}
+pl_tex VideoPreparationWrapTarget(pl_gpu, const pl_vulkan_wrap_params* params)
+{
+  auto& state = *g_videoPreparationTestApiState;
+  if (!params || state.wrappedTargets >= 2)
+    return nullptr;
+  const auto index = state.wrappedTargets++;
+  auto& format = state.formats[index];
+  format.num_components = 4;
+  format.component_depth[0] = 16;
+  format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+  auto& texture = state.textures[index];
+  texture.params.w = params->width;
+  texture.params.h = params->height;
+  texture.params.format = &format;
+  texture.params.renderable = true;
+  texture.params.sampleable = true;
+  return &texture;
+}
+void VideoPreparationDestroyTexture(pl_gpu, pl_tex* texture)
+{
+  if (texture)
+    *texture = nullptr;
+}
+void VideoPreparationReleaseTarget(pl_gpu, const pl_vulkan_release_params*) {}
+bool VideoPreparationHoldTarget(pl_gpu, const pl_vulkan_hold_params* params)
+{
+  if (!params || !params->out_layout)
+    return false;
+  *params->out_layout = VK_IMAGE_LAYOUT_GENERAL;
+  return true;
+}
+pl_renderer VideoPreparationCreateRenderer(pl_log, pl_gpu)
+{
+  return reinterpret_cast<pl_renderer>(&g_videoPreparationTestApiState->rendererToken);
+}
+void VideoPreparationDestroyRenderer(pl_renderer* renderer)
+{
+  if (renderer)
+    *renderer = nullptr;
+}
+bool VideoPreparationRender(pl_renderer, const pl_frame*, const pl_frame*,
+                            const pl_render_params*)
+{
+  return true;
+}
+void VideoPreparationFlush(pl_gpu) {}
+VkSemaphore VideoPreparationCreateSemaphore(pl_gpu, const pl_vulkan_sem_params*)
+{
+  return g_videoPreparationTestApiState->semaphore;
+}
+void VideoPreparationDestroySemaphore(pl_gpu, VkSemaphore* semaphore)
+{
+  if (semaphore)
+    *semaphore = VK_NULL_HANDLE;
+}
+
+VulkanLibplaceboProducerBundleRequest VideoPreparationVideoRequest()
+{
+  VulkanLibplaceboProducerBundleRequest request;
+  request.backendApi = {VideoPreparationCreateLog, VideoPreparationDestroyLog,
+                        VideoPreparationImportVulkan, VideoPreparationDestroyVulkan};
+  request.targetApi = {TEST::ImageApi(), VideoPreparationWrapTarget,
+                       VideoPreparationDestroyTexture, VideoPreparationReleaseTarget,
+                       VideoPreparationHoldTarget};
+  request.rendererApi = {VideoPreparationCreateRenderer, VideoPreparationDestroyRenderer,
+                         VideoPreparationRender, nullptr};
+  request.completionProviderApi = {VideoPreparationFlush};
+  request.executionApi = {VideoPreparationFlush, VideoPreparationCreateSemaphore,
+                          VideoPreparationDestroySemaphore};
+  return request;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL PackedTenBitPqSurfaceFormats(
     VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
 {
@@ -439,6 +561,12 @@ public:
   {
   }
 
+  ~NativeGraphRuntimeHost() override
+  {
+    if (g_videoPreparationTestApiState == &videoPreparationApiState)
+      g_videoPreparationTestApiState = nullptr;
+  }
+
   VulkanNativeRuntimeRecipe recipe{TEST::GuiOnlyRecipe()};
   uint64_t drawableGeneration{1};
   std::shared_ptr<StagedPqDescriptionOwnerExecutor> descriptionOwnerExecutor;
@@ -450,6 +578,7 @@ public:
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandImageDescriptionPhysicalCompletionRecord>
       lastCandidateImageDescriptionCompletion;
   std::vector<std::unique_ptr<TEST::NativeGraphState>> states;
+  VideoPreparationTestApiState videoPreparationApiState;
   std::vector<VulkanRuntimeBundle*> attached;
   std::vector<VulkanRuntimeBundle*> retired;
   std::vector<VulkanRuntimeBundle*> detached;
@@ -552,6 +681,20 @@ public:
     if (candidateRecipe.outputPolicy.encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ)
     {
       auto buildRecipe = candidateRecipe;
+      if (!buildRecipe.videoOutputPreparationIntent)
+      {
+        // This controller-only fake host has no live PresentationTargetAuthority. Give
+        // GUI-only/legacy test candidates a concrete, test-local PQ target identity; production
+        // Wayland construction always supplies the identity from PTA in BuildOutputRealizationInput.
+        const auto target = MakeTestPqPresentationIdentity(
+            snapshot, candidateRecipe.outputEnvironment.range.value_or(
+                          KODI::VIDEO::OutputColorRange::FULL));
+        if (!target)
+          return {VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED, {}, {}, {}};
+        buildRecipe.videoOutputPreparationIntent.reset();
+      }
+      if (buildRecipe.videoOutputPreparationIntent)
+        g_videoPreparationTestApiState = &videoPreparationApiState;
       if (failPqTargetPreparation)
         buildRecipe.outputImageApi.createImage = FailOutputImageCreate;
       auto& state = *states.back();
@@ -561,12 +704,31 @@ public:
       state.draw.maxImageExtent = {snapshot.guiExtent.width, snapshot.guiExtent.height, 1};
       auto nativeApis = TEST::NativeApis();
       nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
-      const auto resolveOutput = [this](VulkanRuntimeBundle& candidate,
-                                        const VulkanNativeRuntimeSnapshot& fresh)
+      const auto resolveOutput = [this, &buildRecipe](VulkanRuntimeBundle& candidate,
+                                                      const VulkanNativeRuntimeSnapshot& fresh)
           -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
         auto output = TEST::PqInternalOutputResolver()(candidate, fresh);
         if (!output || !candidate.OutputPolicy() || !fresh.geometry.drawableGeneration)
           return std::nullopt;
+        if (buildRecipe.videoOutputPreparationIntent)
+        {
+          if (!buildRecipe.videoOutputPreparationIntent->IsValid())
+            return std::nullopt;
+          output->presentationGeneration =
+              buildRecipe.videoOutputPreparationIntent->presentationTargetGeneration.value;
+          output->presentationTargetIdentity =
+              buildRecipe.videoOutputPreparationIntent->presentationTargetIdentity;
+        }
+        else
+        {
+          const auto target = MakeTestPqPresentationIdentity(
+              fresh, buildRecipe.outputEnvironment.range.value_or(
+                         KODI::VIDEO::OutputColorRange::FULL));
+          if (!target)
+            return std::nullopt;
+          output->presentationGeneration = fresh.drawableGeneration.value;
+          output->presentationTargetIdentity = *target;
+        }
 
         const auto& policy = *candidate.OutputPolicy();
         const KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionIdentity identity{
@@ -644,7 +806,19 @@ public:
       const VulkanNativeRuntimeSnapshot& snapshot) noexcept override
   {
     ++activeCandidatePreparationChecks;
-    if (!allowActiveCandidatePreparation || !active.IsActive() || desired.videoRequest ||
+    const bool executionOnlyPqPreparation = desired.videoOutputPreparationIntent &&
+                                            desired.videoRequest &&
+                                            desired.outputPolicy.encoding ==
+                                                KODI::VIDEO::OutputSurfaceEncoding::PQ;
+    const bool guiOnlyPqOutputRequest =
+        desired.runtimeOutputRequest &&
+        desired.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+        desired.runtimeOutputRequest->participants ==
+            KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+        desired.outputPolicy.encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
+    if (!allowActiveCandidatePreparation || !active.IsActive() ||
+        (desired.videoRequest && !executionOnlyPqPreparation) ||
+        (desired.runtimeOutputRequest && !guiOnlyPqOutputRequest) ||
         desired.outputTransitionCorrelation || active.VideoGraph() ||
         active.OutputTransitionProvenance())
       return false;
@@ -992,6 +1166,441 @@ struct VulkanNativeGraphGenerationControllerTest : testing::Test
     return controller.IsActive() && controller.AdmittedGeneration() == generation;
   }
 };
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       ExecutionReadyPqPreparationStaysPresentationHeldUntilExactFrameBinding)
+{
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_TRUE(predecessor->IsActive());
+  const auto initialHostActivationCalls = host.hostActivationPrepareCalls;
+  const auto initialOutputActivationCalls = host.outputActivationCalls;
+  const auto initialCandidatePublicationCalls = host.candidatePublicationPrepareCalls;
+
+  VulkanNativeOutputPolicyAuthority policyAuthority;
+  ASSERT_TRUE(policyAuthority
+                  .RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                        KODI::VIDEO::OutputColorPrimaries::BT2020)
+                  .Succeeded());
+
+  auto recipe = host.recipe;
+  recipe.outputPolicy = policyAuthority.Current();
+  recipe.videoRequest = VideoPreparationVideoRequest();
+  recipe.videoOutputPreparationIntent.emplace();
+  auto& intent = *recipe.videoOutputPreparationIntent;
+  intent.sourceIdentity = {9, 41, 3};
+  intent.intentGeneration = 7;
+  intent.rendererLifecycleGeneration = 11;
+  intent.rendererExecutionGeneration = 12;
+  intent.rendererPolicyGeneration = 13;
+  intent.displayPolicyGeneration = recipe.outputEnvironment.displayGeneration;
+  intent.settingsPolicyGeneration = recipe.outputEnvironment.settingsGeneration;
+  intent.outputPolicyAuthorityIdentity = recipe.outputPolicy.authorityIdentity;
+  intent.outputPolicyGeneration = recipe.outputPolicy.generation;
+  KODI::VIDEO::PresentationTargetOutputProjection pqProjection;
+  pqProjection.surfaceEncoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  pqProjection.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  pqProjection.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  pqProjection.range = predecessor->OutputPresentationTargetIdentity().output.range;
+  pqProjection.targetEncoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  const auto pqFormat = KODI::VIDEO::BuildPresentationTargetFormatAlphaRequirements(pqProjection);
+  ASSERT_TRUE(pqFormat);
+  const auto pqIdentity = KODI::VIDEO::BuildPresentationTargetIdentity(
+      predecessor->OutputPresentationTargetIdentity().surface,
+      predecessor->OutputPresentationTargetIdentity().drawable, pqProjection, *pqFormat);
+  ASSERT_TRUE(pqIdentity);
+  intent.presentationTargetGeneration = {predecessor->OutputPresentationTargetGeneration() + 1};
+  intent.presentationTargetIdentity = *pqIdentity;
+  intent.desiredEncoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  intent.desiredMode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  intent.outputImageDescription = MakePqDescriptionContract(pqProjection.range);
+  ASSERT_TRUE(intent.IsValid());
+  host.recipe = recipe;
+  host.allowActiveCandidatePreparation = true;
+  host.presentationEligibilityOverride = VulkanRuntimePresentationEligibility::ELIGIBLE;
+  ASSERT_TRUE(controller.SetRecipe(recipe));
+
+  VulkanRuntimeBundle* candidate = nullptr;
+  auto lastProgress = VulkanRuntimeGenerationProgress::WAITING;
+  for (unsigned int attempt = 0; attempt < 8; ++attempt)
+  {
+    if (!host.states.empty())
+    {
+      auto& state = *host.states.back();
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    }
+    lastProgress = controller.Progress();
+    candidate = controller.StagedExecutionRuntime();
+    if (candidate && candidate->IsCandidateVideoExecutionReady())
+      break;
+  }
+
+  ASSERT_NE(candidate, nullptr);
+  ASSERT_NE(candidate, predecessor);
+  ASSERT_NE(candidate->VideoGraph(), nullptr);
+  ASSERT_NE(candidate->PqOutputGraph(), nullptr);
+  ASSERT_NE(candidate->PqPresentationGraph(), nullptr);
+  ASSERT_TRUE(candidate->IsCandidateVideoExecutionReady())
+      << "progress=" << static_cast<int>(lastProgress)
+      << " runtimeState=" << static_cast<int>(candidate->State())
+      << " guiFrameState=" << static_cast<int>(candidate->GuiGraph()->Frame().State())
+      << " guiContent=" << candidate->GuiGraph()->Frame().HasCurrentContent()
+      << " signal=" << host.states.back()->lastTimelineSignalValue
+      << " completed=" << host.states.back()->completedValue
+      << " coordinator=" << static_cast<int>(candidate->FrameCoordinator()->State());
+  EXPECT_EQ(candidate->PqOutputGraph()->Targets().HasOutstandingOwnership(), false);
+
+  const auto staged = controller.StagedPreparationObservation();
+  ASSERT_TRUE(staged);
+  EXPECT_EQ(staged->intent, intent);
+  EXPECT_EQ(staged->candidateOwner, candidate->OwnerInstanceIdentity());
+  EXPECT_EQ(staged->candidateRuntimeGeneration, candidate->Generation());
+  ASSERT_TRUE(staged->realizationKey);
+  EXPECT_EQ(staged->armState, VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
+
+  auto executionAuthority =
+      KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+          ExecutionAuthority(controller);
+  ASSERT_NE(executionAuthority, nullptr);
+  const auto execution = executionAuthority->ObserveExecution();
+  ASSERT_TRUE(execution.candidate.published);
+  EXPECT_TRUE(execution.candidate.executable);
+  EXPECT_TRUE(execution.active.published);
+  EXPECT_EQ(execution.active.owner, predecessor->OwnerInstanceIdentity());
+  EXPECT_NE(execution.active.owner, execution.candidate.owner);
+
+  KODI::VIDEO::VideoOutputColorState pqOutput;
+  pqOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  pqOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  pqOutput.renderTarget.mode =
+      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  pqOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  pqOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  ASSERT_TRUE(KODI::VIDEO::IsVideoColorOutputStateValid(pqOutput));
+  auto executionLease = executionAuthority->AcquireExecutableForOutput(pqOutput);
+  ASSERT_TRUE(executionLease);
+  EXPECT_EQ(executionLease.Runtime(), candidate);
+  EXPECT_EQ(executionLease.SelectedRoute(), VulkanRuntimeExecutionAuthority::Route::STAGED_CANDIDATE);
+
+  // Produce a real candidate-local composition and packed-10 PQ output while the candidate is
+  // still held. Completion proves GPU/output readiness, not presentation authorization.
+  auto& candidateState = *host.states.back();
+  ASSERT_EQ(candidate->GuiGraph()->Frame().BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(candidate->GuiGraph()->Frame().EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  candidateState.completedValue =
+      std::max(candidateState.completedValue, candidateState.lastTimelineSignalValue);
+  ASSERT_EQ(candidate->GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+
+  VulkanRuntimeFrameInput candidateFrame;
+  candidateFrame.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
+                             KODI::VIDEO::GuiColorPrimaries::BT709,
+                             KODI::VIDEO::GuiColorTransfer::LINEAR,
+                             KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  candidateFrame.guiReferenceWhiteIsSdr = true;
+  candidateFrame.guiPremultipliedAlpha = true;
+  ASSERT_TRUE(candidate->OutputEnvironment());
+  candidateFrame.guiReferenceWhiteNits =
+      candidate->OutputEnvironment()->guiReferenceWhiteNits;
+  candidateFrame.outputTransform = candidate->OutputTransform();
+  candidateFrame.outputTransformGeneration = candidate->OutputTransformGeneration();
+  candidateFrame.realizationGeneration = candidate->SwapchainGeneration();
+  candidateFrame.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  ASSERT_EQ(candidate->FrameCoordinator()->Advance(candidateFrame),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  candidateState.completedValue =
+      std::max(candidateState.completedValue, candidateState.lastTimelineSignalValue);
+  ASSERT_EQ(candidate->FrameCoordinator()->Reconcile(),
+            VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE);
+  auto completedComposition = candidate->FrameCoordinator()->TakeCompletedComposition();
+  ASSERT_TRUE(completedComposition);
+  ASSERT_EQ(candidate->PqOutputGraph()->ExecuteComposition(
+                std::move(*completedComposition), candidate->OutputTransform(),
+                candidate->OutputTransformGeneration()),
+            VulkanRuntimePqOutputProgressStatus::SUBMITTED);
+  candidateState.completedValue =
+      std::max(candidateState.completedValue, candidateState.lastTimelineSignalValue);
+  ASSERT_EQ(candidate->PqOutputGraph()->Reconcile(),
+            VulkanRuntimePqOutputProgressStatus::COMPLETE);
+  ASSERT_TRUE(candidate->HasCompletedPqOutputForPresentation());
+  ASSERT_TRUE(candidate->PqOutputGraph()->Publication().Current());
+  EXPECT_EQ(candidate->PqOutputGraph()->Publication().Current()->candidate,
+            candidate->OwnerInstanceIdentity());
+  EXPECT_EQ(candidate->PqOutputGraph()->Publication().Current()->runtimeGeneration,
+            candidate->Generation());
+
+  // PQ output completion does not relax the presentation hold.
+  EXPECT_EQ(host.PresentationEligibility(*candidate),
+            VulkanRuntimePresentationEligibility::ELIGIBLE);
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_EQ(controller.StagedExecutionRuntime(), candidate);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
+  EXPECT_EQ(host.hostActivationPrepareCalls, initialHostActivationCalls);
+  EXPECT_EQ(host.outputActivationCalls, initialOutputActivationCalls);
+  EXPECT_EQ(host.candidatePublicationPrepareCalls, initialCandidatePublicationCalls);
+
+  const auto expectHeldWithoutActivation = [&]() {
+    EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+    EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+    EXPECT_EQ(controller.StagedExecutionRuntime(), candidate);
+    EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
+    const auto observation = controller.StagedPreparationObservation();
+    ASSERT_TRUE(observation);
+    EXPECT_EQ(observation->armState, VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
+    EXPECT_EQ(host.hostActivationPrepareCalls, initialHostActivationCalls);
+    EXPECT_EQ(host.outputActivationCalls, initialOutputActivationCalls);
+    EXPECT_EQ(host.candidatePublicationPrepareCalls, initialCandidatePublicationCalls);
+  };
+  // No binding, and each non-exact binding variant, leaves the completed candidate held.
+  expectHeldWithoutActivation();
+
+  KODI::VIDEO::OutputPresentationAuthorization authorization;
+  authorization.owner = KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION;
+  authorization.identity = intent.sourceIdentity;
+  authorization.identity.sequence += 6;
+  authorization.handle = RenderFrameHandle{4, 5};
+  authorization.rendererGeneration = intent.rendererPolicyGeneration;
+  authorization.displayGeneration = intent.displayPolicyGeneration;
+  authorization.settingsGeneration = intent.settingsPolicyGeneration;
+  ASSERT_TRUE(authorization.IsValid());
+  EXPECT_NE(authorization.identity.sequence, intent.sourceIdentity.sequence);
+
+  VulkanVideoOutputPresentationBinding binding;
+  binding.intent = intent;
+  binding.authorization = authorization;
+  binding.coordinatorRequest.code = KODI::VIDEO::OutputCoordinatorResultCode::REQUESTED;
+  binding.coordinatorRequest.transitionGeneration = 28;
+  binding.coordinatorRequest.correlation = KODI::VIDEO::OutputTransitionCorrelation{{0x712}, 28};
+  binding.candidateOwner = candidate->OwnerInstanceIdentity();
+  binding.candidateRuntimeGeneration = candidate->Generation();
+  binding.realizationKey = staged->realizationKey;
+  ASSERT_TRUE(binding.IsValid());
+
+  auto mismatched = binding;
+  ++mismatched.authorization.identity.timelineGeneration;
+  EXPECT_FALSE(mismatched.IsValid());
+  EXPECT_FALSE(controller.ArmStagedCandidateForPresentation(mismatched));
+  expectHeldWithoutActivation();
+
+  auto wrongEpoch = binding;
+  ++wrongEpoch.authorization.identity.epoch;
+  EXPECT_FALSE(wrongEpoch.IsValid());
+  EXPECT_FALSE(controller.ArmStagedCandidateForPresentation(wrongEpoch));
+  expectHeldWithoutActivation();
+
+  auto stalePtaGeneration = binding;
+  ++stalePtaGeneration.intent.presentationTargetGeneration.value;
+  EXPECT_TRUE(stalePtaGeneration.IsValid());
+  EXPECT_FALSE(controller.ArmStagedCandidateForPresentation(stalePtaGeneration));
+  expectHeldWithoutActivation();
+
+  auto wrongPtaIdentity = binding;
+  ++wrongPtaIdentity.intent.presentationTargetIdentity.drawable.value;
+  EXPECT_TRUE(wrongPtaIdentity.IsValid());
+  EXPECT_FALSE(controller.ArmStagedCandidateForPresentation(wrongPtaIdentity));
+  expectHeldWithoutActivation();
+
+  auto wrongCandidate = binding;
+  ++wrongCandidate.candidateRuntimeGeneration;
+  EXPECT_FALSE(controller.ArmStagedCandidateForPresentation(wrongCandidate));
+  expectHeldWithoutActivation();
+
+  auto inconsistentCoordinatorResult = binding;
+  ++inconsistentCoordinatorResult.coordinatorRequest.transitionGeneration;
+  EXPECT_FALSE(inconsistentCoordinatorResult.IsValid());
+  EXPECT_FALSE(controller.ArmStagedCandidateForPresentation(inconsistentCoordinatorResult));
+  expectHeldWithoutActivation();
+
+  auto staleIntent = binding;
+  --staleIntent.intent.intentGeneration;
+  EXPECT_TRUE(staleIntent.IsValid());
+  EXPECT_FALSE(controller.ArmStagedCandidateForPresentation(staleIntent));
+  expectHeldWithoutActivation();
+
+  auto otherCandidate = binding;
+  otherCandidate.candidateOwner.value += 100;
+  EXPECT_TRUE(otherCandidate.IsValid());
+  EXPECT_FALSE(controller.ArmStagedCandidateForPresentation(otherCandidate));
+  expectHeldWithoutActivation();
+
+  ASSERT_TRUE(controller.ArmStagedCandidateForPresentation(binding));
+  EXPECT_EQ(candidate->OutputTransitionProvenance(), binding.Correlation());
+  const auto armed = controller.StagedPreparationObservation();
+  ASSERT_TRUE(armed);
+  EXPECT_EQ(armed->armState, VulkanRuntimePresentationArmState::ARMED);
+  // Arming is only permission for the existing activation machinery to progress later; it does
+  // not itself change physical or execution-current ownership.
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_EQ(controller.StagedExecutionRuntime(), candidate);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
+  EXPECT_EQ(host.hostActivationPrepareCalls, initialHostActivationCalls);
+  EXPECT_EQ(host.outputActivationCalls, initialOutputActivationCalls);
+  EXPECT_EQ(host.candidatePublicationPrepareCalls, initialCandidatePublicationCalls);
+
+  executionLease = {};
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       GuiOnlyRuntimeOutputRequestStagesExactPqCandidateWithoutPromotingIt)
+{
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_TRUE(predecessor->IsActive());
+  ASSERT_EQ(predecessor->OutputPolicy()->encoding, KODI::VIDEO::OutputSurfaceEncoding::SDR);
+
+  VulkanNativeOutputPolicyAuthority policyAuthority;
+  ASSERT_TRUE(policyAuthority
+                  .RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
+                                        KODI::VIDEO::OutputColorPrimaries::BT2020)
+                  .Succeeded());
+
+  auto recipe = host.recipe;
+  recipe.outputPolicy = policyAuthority.Current();
+  recipe.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+      41, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
+  host.recipe = recipe;
+  host.allowActiveCandidatePreparation = true;
+  host.presentationEligibilityOverride = VulkanRuntimePresentationEligibility::ELIGIBLE;
+  ASSERT_TRUE(controller.SetRecipe(recipe));
+
+  for (unsigned int attempt = 0; attempt < 12; ++attempt)
+  {
+    if (!host.states.empty())
+    {
+      auto& state = *host.states.back();
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    }
+    static_cast<void>(controller.Progress());
+    if (controller.StagedOutputRequestObservation())
+      break;
+  }
+
+  const auto staged = controller.StagedOutputRequestObservation();
+  ASSERT_TRUE(staged);
+  EXPECT_EQ(staged->request, *recipe.runtimeOutputRequest);
+  EXPECT_EQ(staged->candidateOwner,
+            controller.StagedExecutionRuntime()->OwnerInstanceIdentity());
+  EXPECT_EQ(staged->candidateRuntimeGeneration,
+            controller.StagedExecutionRuntime()->Generation());
+  EXPECT_EQ(staged->armState, VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
+  ASSERT_TRUE(staged->sigtQualification);
+  EXPECT_TRUE(staged->sigtQualification->IsValidFor(staged->request));
+  EXPECT_TRUE(staged->sigtQualification->surfaceQualified);
+  EXPECT_TRUE(staged->sigtQualification->imageDescriptionQualified);
+  EXPECT_TRUE(staged->sigtQualification->guiQualified);
+  EXPECT_EQ(staged->sigtQualification->videoRenderTarget,
+            VulkanRuntimeStagedOutputRequestObservation::SigtQualification::
+                VideoRenderTargetRequirement::NOT_REQUIRED);
+  EXPECT_EQ(staged->sigtQualification->presentationGeneration.value,
+            controller.StagedExecutionRuntime()->OutputPresentationTargetGeneration());
+  EXPECT_EQ(staged->sigtQualification->presentationIdentity,
+            controller.StagedExecutionRuntime()->OutputPresentationTargetIdentity());
+  auto supersededRequest = staged->request;
+  ++supersededRequest.generation;
+  EXPECT_FALSE(staged->sigtQualification->IsValidFor(supersededRequest));
+  auto sdrRequest = staged->request;
+  sdrRequest.domain = KODI::WINDOWING::RuntimeOutputDomain::SDR;
+  EXPECT_FALSE(staged->sigtQualification->IsValidFor(sdrRequest));
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_TRUE(predecessor->IsActive());
+  EXPECT_EQ(host.outputActivationCalls, 0U);
+  EXPECT_EQ(host.runtimePublishedCalls, 1U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       StopRecipeCancelsHeldPqCandidateAndPreservesActiveSdrPredecessor)
+{
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_TRUE(predecessor->IsActive());
+  const auto idleSdrRecipe = host.recipe;
+  const auto initialHostActivationCalls = host.hostActivationPrepareCalls;
+  const auto initialOutputActivationCalls = host.outputActivationCalls;
+  const auto initialCandidatePublicationCalls = host.candidatePublicationPrepareCalls;
+
+  VulkanNativeOutputPolicyAuthority policyAuthority;
+  const auto pqPolicy = policyAuthority.RequestSystemNeutral(
+      KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_TRUE(pqPolicy.Succeeded());
+  auto pqRecipe = idleSdrRecipe;
+  pqRecipe.outputPolicy = pqPolicy.snapshot;
+  pqRecipe.videoRequest = VideoPreparationVideoRequest();
+  pqRecipe.videoOutputPreparationIntent.emplace();
+  auto& intent = *pqRecipe.videoOutputPreparationIntent;
+  intent.sourceIdentity = {9, 51, 4};
+  intent.intentGeneration = 8;
+  intent.rendererLifecycleGeneration = 12;
+  intent.rendererExecutionGeneration = 13;
+  intent.rendererPolicyGeneration = 14;
+  intent.displayPolicyGeneration = pqRecipe.outputEnvironment.displayGeneration;
+  intent.settingsPolicyGeneration = pqRecipe.outputEnvironment.settingsGeneration;
+  intent.outputPolicyAuthorityIdentity = pqRecipe.outputPolicy.authorityIdentity;
+  intent.outputPolicyGeneration = pqRecipe.outputPolicy.generation;
+  KODI::VIDEO::PresentationTargetOutputProjection pqProjection;
+  pqProjection.surfaceEncoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  pqProjection.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  pqProjection.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  pqProjection.range = predecessor->OutputPresentationTargetIdentity().output.range;
+  pqProjection.targetEncoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  const auto pqFormat = KODI::VIDEO::BuildPresentationTargetFormatAlphaRequirements(pqProjection);
+  ASSERT_TRUE(pqFormat);
+  const auto pqIdentity = KODI::VIDEO::BuildPresentationTargetIdentity(
+      predecessor->OutputPresentationTargetIdentity().surface,
+      predecessor->OutputPresentationTargetIdentity().drawable, pqProjection, *pqFormat);
+  ASSERT_TRUE(pqIdentity);
+  intent.presentationTargetGeneration = {predecessor->OutputPresentationTargetGeneration() + 1};
+  intent.presentationTargetIdentity = *pqIdentity;
+  intent.desiredEncoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  intent.desiredMode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  intent.outputImageDescription = MakePqDescriptionContract(pqProjection.range);
+  ASSERT_TRUE(intent.IsValid());
+  host.recipe = pqRecipe;
+  host.allowActiveCandidatePreparation = true;
+  host.presentationEligibilityOverride = VulkanRuntimePresentationEligibility::ELIGIBLE;
+  ASSERT_TRUE(controller.SetRecipe(pqRecipe));
+
+  VulkanRuntimeBundle* candidate = nullptr;
+  for (unsigned int attempt = 0; attempt < 8; ++attempt)
+  {
+    if (!host.states.empty())
+    {
+      auto& state = *host.states.back();
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    }
+    static_cast<void>(controller.Progress());
+    candidate = controller.StagedExecutionRuntime();
+    if (candidate && candidate->IsCandidateVideoExecutionReady())
+      break;
+  }
+
+  ASSERT_NE(candidate, nullptr);
+  ASSERT_NE(candidate, predecessor);
+  ASSERT_TRUE(candidate->IsCandidateVideoExecutionReady());
+  const auto staged = controller.StagedPreparationObservation();
+  ASSERT_TRUE(staged);
+  EXPECT_EQ(staged->armState, VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
+
+  // Renderer shutdown publishes its canonical idle-SDR recipe, clearing both the video request
+  // and preparation intent. SetRecipe revokes the exact uncommitted candidate immediately; it
+  // does not disturb the physically current SDR execution predecessor.
+  ASSERT_TRUE(controller.SetRecipe(idleSdrRecipe));
+  EXPECT_EQ(controller.StagedExecutionRuntime(), nullptr);
+  EXPECT_FALSE(controller.StagedPreparationObservation());
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
+  EXPECT_EQ(host.hostActivationPrepareCalls, initialHostActivationCalls);
+  EXPECT_EQ(host.outputActivationCalls, initialOutputActivationCalls);
+  EXPECT_EQ(host.candidatePublicationPrepareCalls, initialCandidatePublicationCalls);
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_EQ(controller.StagedExecutionRuntime(), nullptr);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
+}
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
        RetainedRuntimeWithoutCandidateImageDescriptionHasNoExtraRetirementRequirement)
@@ -2636,6 +3245,11 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   EXPECT_EQ(controller.ActivationPhase(),
             VulkanRuntimeGenerationController::ActivationTransactionPhase::COMMITTING);
+  const auto* const committingCandidate = host.preparedCandidate;
+  ASSERT_NE(committingCandidate, nullptr);
+  EXPECT_FALSE(controller.CanCancelPreparingPresentationTarget(
+      {committingCandidate->OutputPresentationTargetGeneration()},
+      committingCandidate->OutputPresentationTargetIdentity()));
   EXPECT_EQ(host.builtDrawableGenerations, (std::vector<uint64_t>{1, 2}));
   EXPECT_EQ(host.outputActivationCalls, 1u);
   EXPECT_TRUE(host.busyReturned);
@@ -2666,6 +3280,9 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(host.retired.front(), predecessor);
   EXPECT_EQ(controller.AdmittedGeneration(), 2u);
   EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::ACTIVE);
+  EXPECT_TRUE(controller.CanCancelPreparingPresentationTarget(
+      {controller.CurrentExecutionRuntime()->OutputPresentationTargetGeneration()},
+      controller.CurrentExecutionRuntime()->OutputPresentationTargetIdentity()));
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,

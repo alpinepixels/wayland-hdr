@@ -47,6 +47,20 @@ public:
     return true;
   }
 
+  static bool SetPresentationOwnerFactsForTesting(
+      VulkanRuntimeBundle& runtime,
+      uint64_t presentationTargetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& identity,
+      const VulkanRuntimeRealizationKey& realizationKey)
+  {
+    if (!identity.IsValid() || !realizationKey.IsValid())
+      return false;
+    runtime.m_pendingPresentationGeneration = presentationTargetGeneration;
+    runtime.m_presentationTargetIdentity = identity;
+    runtime.m_realizationKey = realizationKey;
+    return true;
+  }
+
   //! Installs an already activated fixture bundle as the controller's committed current runtime.
   static bool InstallCommittedRuntime(VulkanRuntimeGenerationController& controller,
                                       std::unique_ptr<VulkanRuntimeBundle> runtime)

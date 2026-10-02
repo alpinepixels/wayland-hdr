@@ -5,6 +5,7 @@
 
 #include "windowing/wayland/ColorManagementCapabilities.h"
 #include "windowing/wayland/ColorManager.h"
+#include "windowing/wayland/ImageDescriptionPreparationWayland.h"
 #include "windowing/Signals.h"
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "ServiceBroker.h"
@@ -351,17 +352,151 @@ TEST(TestWaylandColorManagementCapabilities,
   using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
 
   CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+  ASSERT_TRUE(
+      WaylandVulkanOutputRealizationTestAccess::EstablishActiveSdrPresentationTarget(system));
+  const auto activeBefore = system.GetPresentationTargetAuthority().Snapshot().active;
+  ASSERT_TRUE(activeBefore);
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SelectSystemNeutralPolicyForTesting(
+      system, KODI::VIDEO::OutputSurfaceEncoding::PQ,
+      KODI::VIDEO::OutputColorPrimaries::BT2020));
   WaylandVulkanOutputRealizationTestAccess::SetVideoRuntimeIntent(system);
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::HasVideoRequest(system));
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::HasVideoOutputPreparationIntent(system));
+  ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system).outputPolicy.encoding,
+            KODI::VIDEO::OutputSurfaceEncoding::PQ);
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
                   .outputTransitionCorrelation.has_value());
+  const auto ptaBefore = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(ptaBefore.preparing);
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                  .videoOutputPreparationIntent->IsValid());
+  EXPECT_EQ(ptaBefore.preparing->generation,
+            WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                .videoOutputPreparationIntent->presentationTargetGeneration);
+  EXPECT_EQ(ptaBefore.preparing->identity,
+            WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                .videoOutputPreparationIntent->presentationTargetIdentity);
 
   WaylandVulkanOutputRealizationTestAccess::ClearVideoRuntimeIntentAfterRendererShutdown(system);
 
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasVideoRequest(system));
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasVideoOutputPreparationIntent(system));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system).outputPolicy.encoding,
+            KODI::VIDEO::OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system).outputPolicy.outputPrimaries,
+            KODI::VIDEO::OutputColorPrimaries::BT709);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system).encoding,
+            KODI::VIDEO::OutputSurfaceEncoding::SDR);
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
                    .outputTransitionCorrelation.has_value());
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RecipeUpdatePending(system));
+  const auto ptaAfter = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(ptaAfter.active);
+  EXPECT_EQ(ptaAfter.active->generation, activeBefore->generation);
+  EXPECT_EQ(ptaAfter.active->identity, activeBefore->identity);
+  EXPECT_FALSE(ptaAfter.preparing);
+  ASSERT_TRUE(ptaAfter.terminal);
+  EXPECT_EQ(ptaAfter.terminal->generation, ptaBefore.preparing->generation);
+  EXPECT_EQ(ptaAfter.terminal->lifecycle,
+            KODI::VIDEO::PresentationTargetLifecycle::TERMINAL);
+}
+
+TEST(TestWaylandColorManagementCapabilities,
+     RendererShutdownDoesNotCancelNewerPreparingPresentationTarget)
+{
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishActiveSdrPresentationTarget(system));
+  const auto active = system.GetPresentationTargetAuthority().Snapshot().active;
+  ASSERT_TRUE(active);
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SelectSystemNeutralPolicyForTesting(
+      system, OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020));
+  WaylandVulkanOutputRealizationTestAccess::SetVideoRuntimeIntent(system);
+  const auto abandoned = system.GetPresentationTargetAuthority().Snapshot().preparing;
+  ASSERT_TRUE(abandoned);
+
+  const PresentationTargetOutputProjection output{
+      OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+      OutputColorRange::FULL, OutputEncoding::PQ_BT2020};
+  const auto alpha = BuildPresentationTargetFormatAlphaRequirements(output);
+  ASSERT_TRUE(alpha);
+  const auto newerIdentity = BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{3},
+      KODI::WINDOWING::PresentationDrawableGeneration{3}, output, *alpha);
+  ASSERT_TRUE(newerIdentity);
+  ASSERT_EQ(system.GetPresentationTargetAuthority().ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, newerIdentity}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto newer = system.GetPresentationTargetAuthority().Snapshot().preparing;
+  ASSERT_TRUE(newer);
+  ASSERT_NE(newer->generation, abandoned->generation);
+
+  WaylandVulkanOutputRealizationTestAccess::ClearVideoRuntimeIntentAfterRendererShutdown(system);
+
+  const auto after = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(after.active);
+  EXPECT_EQ(after.active->generation, active->generation);
+  EXPECT_EQ(after.active->identity, active->identity);
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasVideoOutputPreparationIntent(system));
+  ASSERT_TRUE(after.preparing);
+  EXPECT_EQ(after.preparing->generation, newer->generation);
+  EXPECT_EQ(after.preparing->identity, newer->identity);
+  EXPECT_EQ(after.preparing->lifecycle, PresentationTargetLifecycle::PREPARING);
+}
+
+TEST(TestWaylandVideoOutputPreparation, RequestMailboxKeepsOnlyNewestExactIntent)
+{
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  CWinSystemWaylandVulkan system;
+  VideoOutputPreparationRequest first;
+  first.sourceIdentity = {3, 10, 7};
+  first.intentGeneration = 4;
+  first.rendererLifecycleGeneration = 5;
+  first.rendererExecutionGeneration = 6;
+  first.rendererPolicyGeneration = 7;
+  first.displayPolicyGeneration = 8;
+  first.settingsPolicyGeneration = 9;
+  first.desiredEncoding = OutputEncoding::PQ_BT2020;
+  first.desiredMode = VideoOutputMode::HDR_PQ;
+  first.outputImageDescription = OutputImageDescriptionContract{
+      OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+      OutputColorRange::FULL, {}};
+  ASSERT_TRUE(first.IsValid());
+
+  system.OnVideoOutputPreparationRequested(first);
+  system.OnVideoOutputPreparationRequested(first);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
+            first);
+
+  // A later decoded frame on the same qualified stream shares this preparation transaction.
+  // Its exact frame sequence must not replace or revoke the in-flight runtime intent.
+  auto consecutive = first;
+  consecutive.sourceIdentity.sequence = 11;
+  system.OnVideoOutputPreparationRequested(consecutive);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
+            first);
+
+  auto latest = first;
+  latest.intentGeneration = 5;
+  latest.sourceIdentity.sequence = 12;
+  system.OnVideoOutputPreparationRequested(latest);
+  system.OnVideoOutputPreparationRequested(first);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
+            latest);
+
+  auto malformed = latest;
+  malformed.intentGeneration = 6;
+  malformed.desiredMode = VideoOutputMode::SDR;
+  system.OnVideoOutputPreparationRequested(malformed);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
+            latest);
 }
 
 TEST(TestWaylandColorManagementCapabilities, NormalizesNamedTransfersAndPrimaries)
@@ -712,6 +847,51 @@ TEST(TestWaylandColorManagementCapabilities, UnrelatedProtocolFeaturesAuthorizeN
   EXPECT_FALSE(snapshot.supportsMasteringLuminance);
   EXPECT_FALSE(snapshot.supportsMaxCll);
   EXPECT_FALSE(snapshot.supportsMaxFall);
+}
+
+TEST(TestWaylandColorManagementCapabilities,
+     CandidateImageDescriptionRequiresExactStaticMetadataCapabilities)
+{
+  using namespace KODI::VIDEO;
+
+  const auto makePublication = [](bool masteringSupported)
+  {
+    CWaylandColorCapabilityState state;
+    const auto binding = Begin(state);
+    EXPECT_EQ(state.AdvertiseFeature(
+                  binding, WaylandColorCapabilityFeature::PARAMETRIC_IMAGE_DESCRIPTION),
+              WaylandColorCapabilityUpdateStatus::UPDATED);
+    if (masteringSupported)
+    {
+      EXPECT_EQ(state.AdvertiseFeature(
+                    binding, WaylandColorCapabilityFeature::MASTERING_DISPLAY_METADATA),
+                WaylandColorCapabilityUpdateStatus::UPDATED);
+    }
+    EXPECT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+              WaylandColorCapabilityUpdateStatus::UPDATED);
+    EXPECT_EQ(state.AdvertisePrimaries(binding, WaylandColorCapabilityPrimaries::BT2020),
+              WaylandColorCapabilityUpdateStatus::UPDATED);
+    EXPECT_EQ(state.AdvertisePerceptualRenderingIntent(binding),
+              WaylandColorCapabilityUpdateStatus::UPDATED);
+    EXPECT_EQ(state.CompleteDiscovery(binding),
+              WaylandColorCapabilityUpdateStatus::UPDATED);
+    return state.GetPublication();
+  };
+
+  const auto withoutMastering = makePublication(false);
+  ASSERT_TRUE(withoutMastering.SupportsPqImageDescription());
+  OutputImageDescriptionContract contract{
+      OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+      OutputColorRange::FULL, {{}, VideoContentLightMetadata{1000, 400}}};
+  EXPECT_TRUE(SupportsWaylandImageDescriptionContract(withoutMastering, contract));
+
+  VideoMasteringDisplayMetadata mastering;
+  mastering.luminance = VideoMasteringDisplayLuminance{{0, 1}, {1000, 1}};
+  contract.staticMetadata.masteringDisplay = mastering;
+  EXPECT_FALSE(SupportsWaylandImageDescriptionContract(withoutMastering, contract));
+
+  const auto withMastering = makePublication(true);
+  EXPECT_TRUE(SupportsWaylandImageDescriptionContract(withMastering, contract));
 }
 
 TEST(TestWaylandColorManagementCapabilities, ProtocolFeatureNormalizationIsExact)

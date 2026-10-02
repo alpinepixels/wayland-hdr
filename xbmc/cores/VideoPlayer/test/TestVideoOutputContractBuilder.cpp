@@ -383,6 +383,30 @@ TEST(TestVideoOutputContractBuilder, RejectsInvalidPqLuminanceContract)
   expectInvalid(policy);
 }
 
+TEST(TestVideoOutputContractBuilder, OutputImageDescriptionUsesCanonicalStaticMetadata)
+{
+  auto policy = PqPolicy();
+  policy.desiredOutput.outputSignal = {
+      OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE,
+      OutputMetadataEquivalence::PROVEN_SOURCE,
+      {{}, VideoContentLightMetadata{1000, 400}}};
+
+  const auto full = BuildOutputImageDescriptionPreparationContract(
+      policy.desiredOutput, OutputColorRange::FULL);
+  ASSERT_TRUE(full);
+  EXPECT_EQ(full->encoding, OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(full->primaries, OutputColorPrimaries::BT2020);
+  EXPECT_EQ(full->transfer, OutputColorTransfer::PQ);
+  EXPECT_EQ(full->range, OutputColorRange::FULL);
+  EXPECT_TRUE(HasSameStaticHdrMetadata(
+      full->staticMetadata, policy.desiredOutput.outputSignal.staticMetadata));
+
+  const auto limited = BuildOutputImageDescriptionPreparationContract(
+      policy.desiredOutput, OutputColorRange::LIMITED);
+  ASSERT_TRUE(limited);
+  EXPECT_FALSE(HasSameOutputImageDescriptionContract(*full, *limited));
+}
+
 TEST(TestVideoOutputContractBuilder, MissingPersistentTargetFactsAreTyped)
 {
   auto preparation = PqPreparation();

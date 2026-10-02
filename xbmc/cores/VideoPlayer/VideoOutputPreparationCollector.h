@@ -6,6 +6,8 @@
 #pragma once
 
 #include "VideoOutputContractBuilder.h"
+#include "PresentationTargetIdentity.h"
+#include "windowing/RuntimeOutputRequest.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -152,6 +154,93 @@ enum class OutputPreparationComponentMask : uint8_t
   GUI = 1 << 3,
 };
 
+// Exact scope for the single in-flight candidate tuple. This is qualification
+// provenance only: it neither changes the ACTIVE output tuple nor grants
+// presentation authority. OutputTransitionCorrelation is attached only after
+// the complete tuple has produced a coordinator request.
+struct VideoOutputPreparationCandidateScope
+{
+  VideoPictureIdentity sourceIdentity;
+  uint64_t intentGeneration{0};
+  uint64_t rendererGeneration{0};
+  uint64_t displayGeneration{0};
+  uint64_t settingsGeneration{0};
+  PresentationTargetGeneration presentationGeneration;
+  PresentationTargetIdentity presentationIdentity;
+  OutputOwnerInstanceIdentity runtimeCandidateOwner;
+  uint64_t runtimeGeneration{0};
+  OutputPolicyGenerationIdentity outputPolicy;
+  OutputEnvironmentIdentity outputEnvironment;
+  uint64_t executionContextGeneration{0};
+  uint64_t imageDescriptionResourceGeneration{0};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return sourceIdentity.IsPresentationAdmissible() && intentGeneration != 0 &&
+           rendererGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0 &&
+           presentationGeneration.IsValid() && presentationIdentity.IsValid() &&
+           runtimeCandidateOwner.IsValid() && runtimeGeneration != 0 && outputPolicy.IsValid() &&
+           outputEnvironment.IsValid() && executionContextGeneration != 0 &&
+           imageDescriptionResourceGeneration != 0 &&
+           presentationIdentity.output.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+           presentationIdentity.output.primaries == OutputColorPrimaries::BT2020 &&
+           presentationIdentity.output.transfer == OutputColorTransfer::PQ;
+  }
+  friend bool operator==(const VideoOutputPreparationCandidateScope& left,
+                         const VideoOutputPreparationCandidateScope& right)
+  {
+    return left.sourceIdentity.epoch == right.sourceIdentity.epoch &&
+           left.sourceIdentity.sequence == right.sourceIdentity.sequence &&
+           left.sourceIdentity.timelineGeneration == right.sourceIdentity.timelineGeneration &&
+           left.intentGeneration == right.intentGeneration &&
+           left.rendererGeneration == right.rendererGeneration &&
+           left.displayGeneration == right.displayGeneration &&
+           left.settingsGeneration == right.settingsGeneration &&
+           left.presentationGeneration == right.presentationGeneration &&
+           left.presentationIdentity == right.presentationIdentity &&
+           left.runtimeCandidateOwner == right.runtimeCandidateOwner &&
+           left.runtimeGeneration == right.runtimeGeneration &&
+           left.outputPolicy.authorityIdentity == right.outputPolicy.authorityIdentity &&
+           left.outputPolicy.generation == right.outputPolicy.generation &&
+           left.outputEnvironment == right.outputEnvironment &&
+           left.executionContextGeneration == right.executionContextGeneration &&
+           left.imageDescriptionResourceGeneration == right.imageDescriptionResourceGeneration;
+  }
+};
+
+// Exact pre-correlation authority for a non-video runtime output candidate.
+// It binds the generic GUI-only output tuple to the request and staged runtime;
+// it does not grant presentation permission or replace PTA/coordinator state.
+struct RuntimeOutputCandidateScope
+{
+  KODI::WINDOWING::RuntimeOutputRequest request;
+  PresentationTargetGeneration presentationGeneration;
+  PresentationTargetIdentity presentationIdentity;
+  OutputOwnerInstanceIdentity runtimeCandidateOwner;
+  uint64_t runtimeGeneration{};
+  OutputPolicyGenerationIdentity outputPolicy;
+  OutputEnvironmentIdentity outputEnvironment;
+  uint64_t surfaceResourceGeneration{};
+  uint64_t imageDescriptionResourceGeneration{};
+  uint64_t guiResourceGeneration{};
+  uint32_t outputWidth{};
+  uint32_t outputHeight{};
+  uint64_t executionContextGeneration{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return request.IsValid() &&
+           request.participants == KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+           presentationGeneration.IsValid() && presentationIdentity.IsValid() &&
+           runtimeCandidateOwner.IsValid() && runtimeGeneration != 0 && outputPolicy.IsValid() &&
+           outputEnvironment.IsValid() && surfaceResourceGeneration != 0 &&
+           imageDescriptionResourceGeneration != 0 && guiResourceGeneration != 0 &&
+           outputWidth != 0 && outputHeight != 0 && executionContextGeneration != 0;
+  }
+  friend bool operator==(const RuntimeOutputCandidateScope&,
+                         const RuntimeOutputCandidateScope&) = default;
+};
+
 class VideoOutputPreparationCollector
 {
 public:
@@ -261,6 +350,44 @@ public:
   [[nodiscard]] size_t StoredComponentCount() const;
   [[nodiscard]] uint64_t QualificationGeneration() const;
 
+  // A separate, exact PREPARING tuple may coexist with the ordinary ACTIVE
+  // tuple. Its collector is the same generic implementation, scoped by the
+  // immutable candidate identity above. Replacing/cancelling the scope drops
+  // only candidate facts; it never mutates ACTIVE facts.
+  [[nodiscard]] bool BeginCandidate(
+      const VideoOutputPreparationCandidateScope& scope);
+  [[nodiscard]] bool CandidateMatches(
+      const VideoOutputPreparationCandidateScope& scope) const;
+  [[nodiscard]] std::optional<VideoOutputPreparationCandidateScope> CandidateScope() const;
+  [[nodiscard]] OutputPreparationPublicationResult PublishCandidateSurface(
+      const VideoOutputPreparationCandidateScope& scope,
+      const OutputSurfacePreparationPublication& publication);
+  [[nodiscard]] OutputPreparationPublicationResult PublishCandidateImageDescription(
+      const VideoOutputPreparationCandidateScope& scope,
+      const OutputImageDescriptionPreparationPublication& publication);
+  [[nodiscard]] OutputPreparationPublicationResult PublishCandidateRenderTarget(
+      const VideoOutputPreparationCandidateScope& scope,
+      VideoRenderTargetPreparationPublication publication);
+  [[nodiscard]] OutputPreparationPublicationResult PublishCandidateGui(
+      const VideoOutputPreparationCandidateScope& scope,
+      const GuiCompositePreparationPublication& publication);
+  [[nodiscard]] VideoOutputPreparationResult PrepareCandidate(
+      const VideoOutputPreparationCandidateScope& scope,
+      const OutputPresentationAuthorization& authorization,
+      const VideoOutputColorState& desiredOutput,
+      uint64_t executionContextGeneration,
+      std::optional<OutputEnvironmentSnapshot> outputEnvironment = std::nullopt);
+  [[nodiscard]] bool BindCandidateCorrelation(
+      const VideoOutputPreparationCandidateScope& scope,
+      OutputTransitionCorrelation correlation);
+  [[nodiscard]] std::optional<OutputTransitionCorrelation> CandidateCorrelation(
+      const VideoOutputPreparationCandidateScope& scope) const;
+  [[nodiscard]] std::optional<VideoOutputAdapterPreparation> PromoteCandidateToActive(
+      const VideoOutputPreparationCandidateScope& scope,
+      OutputTransitionCorrelation correlation);
+  [[nodiscard]] bool RevokeCandidate(
+      const VideoOutputPreparationCandidateScope& scope) noexcept;
+
   // Clears component state while preserving the authority's monotonic
   // qualification lifetime. This is the existing RenderManager reset
   // operation expressed at the shared owner boundary.
@@ -278,6 +405,14 @@ private:
 
   mutable std::mutex m_mutex;
   VideoOutputPreparationCollector m_collector;
+  struct CandidateRecord
+  {
+    VideoOutputPreparationCandidateScope scope;
+    VideoOutputPreparationCollector collector;
+    std::optional<OutputTransitionCorrelation> correlation;
+    std::optional<VideoOutputAdapterPreparation> prepared;
+  };
+  std::optional<CandidateRecord> m_candidate;
   // Shared high-water mark for every render-target publisher participating in this application-
   // lifetime authority, including RenderManager and native output realization.
   uint64_t m_lastRenderTargetPublicationGeneration{0};

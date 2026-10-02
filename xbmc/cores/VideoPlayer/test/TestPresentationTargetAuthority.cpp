@@ -12,6 +12,12 @@ PresentationTargetOutputProjection SdrProjection()
           OutputColorRange::FULL, OutputEncoding::SDR_BT709};
 }
 
+PresentationTargetOutputProjection PqProjection()
+{
+  return {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+          OutputColorRange::FULL, OutputEncoding::PQ_BT2020};
+}
+
 PresentationTargetFormatAlphaRequirements Requirements()
 {
   return {PresentationTargetComponentModel::RGB,
@@ -24,6 +30,13 @@ PresentationTargetIdentity Identity(uint64_t value)
   return *BuildPresentationTargetIdentity(
       KODI::WINDOWING::PresentationSurfaceIdentity{value},
       KODI::WINDOWING::PresentationDrawableGeneration{value}, SdrProjection(), Requirements());
+}
+
+PresentationTargetIdentity PqIdentity(uint64_t value)
+{
+  return *BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{value},
+      KODI::WINDOWING::PresentationDrawableGeneration{value}, PqProjection(), Requirements());
 }
 
 PresentationTargetCoordinatorResult ActivateReadyTarget(PresentationTargetAuthority& authority,
@@ -183,6 +196,69 @@ TEST(TestPresentationTargetAuthority, ExactActivationTicketFreezesRolesUntilComm
   EXPECT_EQ(committed.active->identity, ticket->identity);
   EXPECT_FALSE(committed.preparing);
   EXPECT_FALSE(authority.IsActivationTicketCurrent(*ticket));
+}
+
+TEST(TestPresentationTargetAuthority, CancelsOnlyExactPreparingTarget)
+{
+  PresentationTargetAuthority authority;
+  ASSERT_EQ(authority.PublishSemanticTarget(Identity(1)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto activeBefore = authority.Snapshot().active;
+  ASSERT_TRUE(activeBefore);
+  EXPECT_EQ(authority.CancelPreparing(activeBefore->generation, activeBefore->identity),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+
+  const auto generation = authority.BeginPreparing(PqIdentity(2));
+  ASSERT_TRUE(generation);
+  ASSERT_EQ(authority.CancelPreparing(*generation, Identity(2)),
+            PresentationTargetCoordinatorResult::IDENTITY_MISMATCH);
+  EXPECT_EQ(authority.Snapshot().preparing->generation, *generation);
+
+  ASSERT_EQ(authority.CancelPreparing({generation->value + 1}, PqIdentity(2)),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  EXPECT_EQ(authority.Snapshot().preparing->generation, *generation);
+
+  ASSERT_EQ(authority.CancelPreparing(*generation, PqIdentity(2)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto after = authority.Snapshot();
+  EXPECT_FALSE(after.preparing);
+  ASSERT_TRUE(after.terminal);
+  EXPECT_EQ(after.terminal->generation, *generation);
+  EXPECT_EQ(after.terminal->identity, PqIdentity(2));
+  ASSERT_TRUE(after.active);
+  EXPECT_EQ(after.active->generation, activeBefore->generation);
+  EXPECT_EQ(after.active->identity, activeBefore->identity);
+
+  ASSERT_EQ(authority.BeginRetirement(activeBefore->generation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto retiring = authority.Snapshot().retiring;
+  ASSERT_TRUE(retiring);
+  EXPECT_EQ(authority.CancelPreparing(retiring->generation, retiring->identity),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  EXPECT_EQ(authority.Snapshot().retiring->generation, retiring->generation);
+}
+
+TEST(TestPresentationTargetAuthority, ExactPreparingCancellationWaitsForActivationTicket)
+{
+  PresentationTargetAuthority authority;
+  ASSERT_EQ(authority.PublishSemanticTarget(Identity(1)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto active = authority.Snapshot().active;
+  ASSERT_TRUE(active);
+  const auto generation = authority.BeginPreparing(PqIdentity(2));
+  ASSERT_TRUE(generation);
+  const auto ticket = authority.PrepareActivation(
+      {*generation, PqIdentity(2), PresentationTargetReadiness::READY,
+       PresentationTargetReadiness::READY, PresentationTargetReadiness::READY},
+      active->generation);
+  ASSERT_TRUE(ticket);
+
+  EXPECT_EQ(authority.CancelPreparing(*generation, PqIdentity(2)),
+            PresentationTargetCoordinatorResult::SLOT_OCCUPIED);
+  ASSERT_TRUE(authority.CancelActivation(*ticket));
+  EXPECT_EQ(authority.CancelPreparing(*generation, PqIdentity(2)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(authority.Snapshot().active->generation, active->generation);
 }
 
 TEST(TestPresentationTargetAuthority, CancelledOrMismatchedTicketCannotPromoteCandidate)

@@ -304,6 +304,12 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
                               : preparation.gui.sdrReferenceWhiteNits,
                           policy.outputEnvironment ? *policy.outputEnvironment->range
                                                     : preparation.gui.range};
+  result.contracts.participants = OutputParticipantComposition::VIDEO_GUI;
+  result.contracts.videoRenderTargetRequired = true;
+  result.contracts.outputWidth = preparation.target.allocationWidth;
+  result.contracts.outputHeight = preparation.target.allocationHeight;
+  result.contracts.executionContextGeneration =
+      preparation.target.executionContextGeneration;
   result.status = VideoOutputContractBuildStatus::VALID;
   return result;
 }

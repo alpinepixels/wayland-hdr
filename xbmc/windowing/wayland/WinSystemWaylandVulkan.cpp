@@ -92,6 +92,7 @@ VulkanNativeRuntimeRecipe MakeRuntimeRecipe(const VulkanNativeRuntimeAdmissionFa
 {
   VulkanNativeRuntimeRecipe recipe;
   recipe.outputTransitionCorrelation = facts.outputTransitionCorrelation;
+  recipe.videoOutputPreparationIntent = facts.videoOutputPreparationIntent;
   recipe.outputPolicy = facts.outputPolicy;
   recipe.outputEnvironment = facts.outputEnvironment;
   recipe.foundation = facts.foundation;
@@ -240,6 +241,160 @@ void CWinSystemWaylandVulkan::OnSettingChanged(const std::shared_ptr<const CSett
     m_outputEnvironmentRefreshRequested.store(true, std::memory_order_release);
 }
 
+bool CWinSystemWaylandVulkan::SupportsHDRGuiOutput()
+{
+  const auto snapshots = GetVideoColorPolicyAuthority().GetPublished();
+  return snapshots && snapshots->hasOutputEnvironment &&
+         snapshots->outputEnvironment.displayQuery.capabilities.SupportsHDR10() &&
+         (static_cast<bool>(GetOutputImageDescriptionPreparationPlatform()) ||
+          m_imageDescriptionPlatformAvailableForTesting.value_or(false));
+}
+
+bool CWinSystemWaylandVulkan::IsRuntimeOutputCandidateCurrent(
+    const KODI::VIDEO::RuntimeOutputCandidateScope& scope)
+{
+  using namespace KODI::VIDEO;
+  if (!CheckRuntimeOwnerThread() || !scope.IsValid() || !m_runtimeController)
+    return false;
+  const auto staged = m_runtimeController->StagedOutputRequestObservation();
+  auto* const candidate = m_runtimeController->StagedExecutionRuntime();
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  const bool heldForCorrelation =
+      staged && staged->armState == VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION;
+  const bool armedForExactScope =
+      staged && staged->armState == VulkanRuntimePresentationArmState::ARMED &&
+      staged->candidateScope && *staged->candidateScope == scope;
+  if (!staged || !candidate || !staged->sigtQualification ||
+      staged->request != scope.request || staged->candidateOwner != scope.runtimeCandidateOwner ||
+      staged->candidateRuntimeGeneration != scope.runtimeGeneration ||
+      (!heldForCorrelation && !armedForExactScope) ||
+      !staged->sigtQualification->IsValidFor(staged->request) || !presentation.preparing ||
+      presentation.preparing->generation != scope.presentationGeneration ||
+      presentation.preparing->identity != scope.presentationIdentity ||
+      candidate->OwnerInstanceIdentity() != scope.runtimeCandidateOwner ||
+      candidate->Generation() != scope.runtimeGeneration || !candidate->OutputPolicy() ||
+      OutputPolicyGenerationIdentity{candidate->OutputPolicy()->authorityIdentity,
+                                     candidate->OutputPolicy()->generation} != scope.outputPolicy ||
+      !candidate->OutputEnvironment() ||
+      candidate->OutputEnvironment()->Identity() != scope.outputEnvironment ||
+      candidate->OutputPresentationTargetGeneration() != scope.presentationGeneration.value ||
+      candidate->OutputPresentationTargetIdentity() != scope.presentationIdentity ||
+      !candidate->WaylandTarget() || !candidate->WaylandTarget()->SurfaceOwner())
+    return false;
+
+  const auto* const wayland = candidate->WaylandTarget();
+  const auto* const surfaceOwner = wayland->SurfaceOwner();
+  if (!surfaceOwner->IsValid() ||
+      surfaceOwner->SurfaceIdentity() != scope.presentationIdentity.surface ||
+      surfaceOwner->SurfaceGeneration() != scope.surfaceResourceGeneration)
+    return false;
+
+  // Before ARM, the candidate owns its exact VkSurfaceKHR and all S/I/G qualification, but it
+  // intentionally has no committed swapchain target yet. Validate staged currentness against
+  // that prepared surface. If a target has already been committed, additionally prove that it
+  // is the same candidate target; readiness itself is not a Slice-1 admission prerequisite.
+  if (wayland->Target().IsReady())
+  {
+    const auto& target = wayland->Target().Identity();
+    if (target.surface != scope.presentationIdentity.surface ||
+        target.drawable != scope.presentationIdentity.drawable ||
+        target.presentationGeneration != scope.presentationGeneration.value ||
+        target.executionContext != surfaceOwner->ExecutionContext())
+      return false;
+  }
+
+  const auto& qualification = *staged->sigtQualification;
+  if (qualification.imageDescriptionResourceGeneration !=
+          scope.imageDescriptionResourceGeneration ||
+      qualification.guiTargetPoolGeneration != scope.guiResourceGeneration ||
+      qualification.executionContextGeneration != scope.executionContextGeneration ||
+      !candidate->CandidateImageDescription())
+    return false;
+
+  const auto description = candidate->CandidateImageDescription()->GetSnapshot();
+  const auto& identity = description.identity;
+  if (description.state != KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionState::READY ||
+      description.preparedResourceGeneration != scope.imageDescriptionResourceGeneration ||
+      identity.runtimeCandidate != scope.runtimeCandidateOwner ||
+      identity.runtimeGeneration != scope.runtimeGeneration ||
+      identity.outputPolicy != scope.outputPolicy ||
+      identity.surface != scope.presentationIdentity.surface ||
+      identity.drawable != scope.presentationIdentity.drawable)
+    return false;
+
+  const auto composition = candidate->CompositionGraph()
+                               ? candidate->CompositionGraph()->ObserveTargetPreparation()
+                               : std::nullopt;
+  return composition && composition->IsValid() &&
+         composition->poolGeneration == scope.guiResourceGeneration &&
+         composition->extent.width == scope.outputWidth &&
+         composition->extent.height == scope.outputHeight &&
+         composition->executionContext.contextGeneration ==
+             scope.executionContextGeneration &&
+         surfaceOwner->ExecutionContext() == composition->executionContext &&
+         candidate->OutputTransform().inputExecutionContext == composition->executionContext &&
+         ((scope.request.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+           candidate->OutputTransform().surfaceEncoding == OutputSurfaceEncoding::PQ &&
+           candidate->OutputTransform().primaries == OutputColorPrimaries::BT2020 &&
+           candidate->OutputTransform().transfer == OutputColorTransfer::PQ) ||
+          (scope.request.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+           candidate->OutputTransform().surfaceEncoding == OutputSurfaceEncoding::SDR &&
+           candidate->OutputTransform().primaries == OutputColorPrimaries::BT709 &&
+           candidate->OutputTransform().transfer == OutputColorTransfer::SDR));
+}
+
+bool CWinSystemWaylandVulkan::IsRuntimeOutputCandidateArmCurrent(
+    const KODI::VIDEO::RuntimeOutputCandidateScope& scope,
+    KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept
+{
+  using namespace KODI::VIDEO;
+  const auto staged = m_runtimeController
+                          ? m_runtimeController->StagedOutputRequestObservation()
+                          : std::nullopt;
+  const bool held = staged &&
+                    staged->armState == VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION &&
+                    !staged->presentationCorrelation && !staged->candidateScope;
+  const bool alreadyArmed = staged &&
+                            staged->armState == VulkanRuntimePresentationArmState::ARMED &&
+                            staged->presentationCorrelation == correlation &&
+                            staged->candidateScope == scope;
+  if (!correlation.IsValid() || !staged || (!held && !alreadyArmed) ||
+      !IsRuntimeOutputCandidateCurrent(scope))
+    return false;
+
+  const auto& observer = GetVideoOutputTransitionService().Observer();
+  const auto& coordinator = observer.Coordinator();
+  const auto& pending = coordinator.GetPending();
+  const auto& command = observer.CurrentCommand();
+  const auto currentCorrelation =
+      pending ? coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
+  return pending && pending->state == PendingOutputState::READY && currentCorrelation == correlation &&
+         pending->authorization.owner == OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST &&
+         pending->authorization.runtimeOutputRequest == scope.request &&
+         pending->authorization.targetUse &&
+         pending->authorization.targetUse->targetGeneration == scope.presentationGeneration &&
+         pending->authorization.targetUse->targetIdentity == scope.presentationIdentity &&
+         pending->contracts.participants == OutputParticipantComposition::GUI_ONLY &&
+         !pending->contracts.videoRenderTargetRequired && command &&
+         command->runtimeOutputCandidateScope &&
+         *command->runtimeOutputCandidateScope == scope &&
+         command->authorization.runtimeOutputRequest == scope.request &&
+         command->authorization.targetUse &&
+         command->authorization.targetUse->targetGeneration == scope.presentationGeneration &&
+         command->authorization.targetUse->targetIdentity == scope.presentationIdentity;
+}
+
+void CWinSystemWaylandVulkan::OnRuntimeOutputRequestChanged(
+    const KODI::WINDOWING::RuntimeOutputRequest& request)
+{
+  if (!request.IsValid())
+    return;
+  std::lock_guard lock(m_runtimeOutputRequestMutex);
+  if (!m_pendingRuntimeOutputRequest ||
+      m_pendingRuntimeOutputRequest->generation < request.generation)
+    m_pendingRuntimeOutputRequest = request;
+}
+
 void CWinSystemWaylandVulkan::OnOutputEnvironmentMayHaveChanged()
 {
   m_outputEnvironmentRefreshRequested.store(true, std::memory_order_release);
@@ -281,8 +436,16 @@ void CWinSystemWaylandVulkan::RefreshOutputEnvironmentOnOwnerThread() noexcept
 
   auto desiredRecipe = m_runtimeRecipe;
   desiredRecipe.outputEnvironment = published->outputEnvironment;
+  if (const auto scope = GetVideoOutputPreparationAuthority().CandidateScope();
+      scope && scope->outputEnvironment != identity)
+  {
+    if (const auto gui = GetGuiCompositeParticipantSnapshot(); gui && gui->ready &&
+        gui->ready->resource.generation == scope->runtimeGeneration)
+      static_cast<void>(RevokeGuiCompositeCandidate(*gui->ready));
+    static_cast<void>(GetVideoOutputPreparationAuthority().RevokeCandidate(*scope));
+  }
   if (m_runtimeController->SetRecipe(desiredRecipe))
-    m_runtimeRecipeUpdatePending = false;
+    m_runtimeRecipeUpdatePending = !CompleteAbandonedVideoPreparationCancellation();
   else
     m_runtimeRecipeUpdatePending = true;
   // Keep the owner-side desired value even when SetRecipe is temporarily rejected by an
@@ -293,21 +456,133 @@ void CWinSystemWaylandVulkan::RefreshOutputEnvironmentOnOwnerThread() noexcept
 
 void CWinSystemWaylandVulkan::ClearVideoRuntimeIntentAfterRendererShutdown() noexcept
 {
-  if (!m_runtimeRecipe.videoRequest && !m_runtimeRecipe.outputTransitionCorrelation)
+  {
+    std::unique_lock lock(m_videoOutputPreparationMutex);
+    m_pendingVideoOutputPreparation.reset();
+  }
+
+  if (const auto candidateScope = GetVideoOutputPreparationAuthority().CandidateScope())
+  {
+    if (const auto gui = GetGuiCompositeParticipantSnapshot(); gui && gui->ready &&
+        gui->ready->resource.generation == candidateScope->runtimeGeneration)
+      static_cast<void>(RevokeGuiCompositeCandidate(*gui->ready));
+    static_cast<void>(GetVideoOutputPreparationAuthority().RevokeCandidate(*candidateScope));
+  }
+
+  if (!m_runtimeRecipe.videoRequest && !m_runtimeRecipe.outputTransitionCorrelation &&
+      !m_runtimeRecipe.videoOutputPreparationIntent &&
+      !m_abandonedVideoPreparationTarget)
     return;
+
+  if (m_runtimeRecipe.videoOutputPreparationIntent)
+  {
+    const auto& intent = *m_runtimeRecipe.videoOutputPreparationIntent;
+    if (intent.IsValid())
+      m_abandonedVideoPreparationTarget = AbandonedVideoPreparationTarget{
+          intent.presentationTargetGeneration, intent.presentationTargetIdentity};
+    else
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGWARNING,
+          "VULKAN-VIDEO-PREPARE-INTENT cancel=SKIPPED reason=INVALID_ABANDONED_INTENT");
+  }
 
   auto idleRecipe = m_runtimeRecipe;
   idleRecipe.videoRequest.reset();
   idleRecipe.outputTransitionCorrelation.reset();
-  const bool recipePublished =
-      !m_runtimeController || m_runtimeController->SetRecipe(idleRecipe);
+  idleRecipe.videoOutputPreparationIntent.reset();
+  const auto idleOutputPolicy = m_outputPolicyAuthority.RequestSystemNeutral(
+      KODI::VIDEO::OutputSurfaceEncoding::SDR,
+      KODI::VIDEO::OutputColorPrimaries::BT709);
+  if (idleOutputPolicy.Succeeded())
+    idleRecipe.outputPolicy = idleOutputPolicy.snapshot;
+  else
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGERROR,
+        "VULKAN-VIDEO-FRAME-BRIDGE RUNTIME_INTENT state=IDLE "
+        "reason=SDR_POLICY_RESTORE_FAILED status={}",
+        static_cast<int>(idleOutputPolicy.status));
+  const bool cancellationSafe =
+      !m_abandonedVideoPreparationTarget || !m_runtimeController ||
+      m_runtimeController->CanCancelPreparingPresentationTarget(
+          m_abandonedVideoPreparationTarget->generation,
+          m_abandonedVideoPreparationTarget->identity);
+  const bool recipePublished = cancellationSafe &&
+                               (!m_runtimeController || m_runtimeController->SetRecipe(idleRecipe));
+  const char* const outputPolicyName =
+      idleRecipe.outputPolicy.encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR ? "SDR"
+                                                                                   : "PQ";
   m_runtimeRecipe = std::move(idleRecipe);
   m_runtimeRecipeUpdatePending = !recipePublished;
+  if (recipePublished && !CompleteAbandonedVideoPreparationCancellation())
+    m_runtimeRecipeUpdatePending = true;
   KODI_VULKAN_DIAGNOSTIC_LOG(
       recipePublished ? LOGINFO : LOGWARNING,
       "VULKAN-VIDEO-FRAME-BRIDGE RUNTIME_INTENT state=IDLE videoRequest=0 correlation=0 "
-      "recipeStatus={}",
+      "preparationIntent=0 outputPolicy={} recipeStatus={}",
+      outputPolicyName,
       recipePublished ? "ACCEPTED" : "RETRY_PENDING");
+}
+
+bool CWinSystemWaylandVulkan::CompleteAbandonedVideoPreparationCancellation() noexcept
+{
+  if (!m_abandonedVideoPreparationTarget)
+    return true;
+
+  const auto target = *m_abandonedVideoPreparationTarget;
+  auto& authority = GetPresentationTargetAuthority();
+  auto snapshot = authority.Snapshot();
+  if (!snapshot.preparing || snapshot.preparing->generation != target.generation ||
+      snapshot.preparing->identity != target.identity)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-PREPARE-INTENT cancel=NOT_NEEDED reason=EXACT_TARGET_NOT_PREPARING "
+        "generation={} activePresent={} preparingGeneration={}",
+        target.generation.value, snapshot.active.has_value(),
+        snapshot.preparing ? snapshot.preparing->generation.value : 0);
+    m_abandonedVideoPreparationTarget.reset();
+    return true;
+  }
+
+  if (m_runtimeController &&
+      !m_runtimeController->CanCancelPreparingPresentationTarget(target.generation,
+                                                                  target.identity))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-PREPARE-INTENT cancel=DEFERRED reason=ACTIVATION_NOT_CANCELABLE "
+        "generation={}",
+        target.generation.value);
+    return false;
+  }
+
+  const auto result = authority.CancelPreparing(target.generation, target.identity);
+  if (result == KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-PREPARE-INTENT cancel=ACCEPTED generation={} activePreserved={}",
+        target.generation.value, authority.Snapshot().active.has_value());
+    m_abandonedVideoPreparationTarget.reset();
+    return true;
+  }
+
+  snapshot = authority.Snapshot();
+  if (!snapshot.preparing || snapshot.preparing->generation != target.generation ||
+      snapshot.preparing->identity != target.identity)
+  {
+    // A concurrent/newer authority update superseded the exact target; never cancel that newer
+    // target on behalf of this abandoned intent.
+    m_abandonedVideoPreparationTarget.reset();
+    return true;
+  }
+
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGWARNING,
+      "VULKAN-VIDEO-PREPARE-INTENT cancel=DEFERRED reason=EXACT_AUTHORITY_REJECTED "
+      "generation={} result={}",
+      target.generation.value, static_cast<int>(result));
+  return false;
 }
 
 bool CWinSystemWaylandVulkan::UpdateRuntimeRecipeForVideoOutputTransition(
@@ -439,7 +714,10 @@ bool CWinSystemWaylandVulkan::BeginRender()
   PublishCurrentVideoFrame();
   CRenderSystemVulkan::SetGuiAdmissionDeferred(true);
   if (m_runtimeController->BeginRender())
+  {
+    AdmitStagedRuntimeOutputCandidate();
     return true;
+  }
   CRenderSystemVulkan::SetGuiAdmissionDeferred(false);
   return false;
 }
@@ -1065,12 +1343,404 @@ void CWinSystemWaylandVulkan::ProgressRuntimeStateBeforeRender() noexcept
     m_loggedRuntimeStateProgression = true;
   }
   ProcessRuntimeWaylandState();
+  ConsumeVideoOutputPreparationRequest();
   RefreshOutputEnvironmentOnOwnerThread();
+  ConsumeRuntimeOutputRequest();
+}
+
+void CWinSystemWaylandVulkan::ConsumeRuntimeOutputRequest() noexcept
+{
+  using namespace KODI::WINDOWING;
+  using namespace KODI::VIDEO;
+  using namespace KODI::RENDERING::VULKAN;
+  if (!CheckRuntimeOwnerThread())
+    return;
+
+  std::optional<RuntimeOutputRequest> request;
+  {
+    std::lock_guard lock(m_runtimeOutputRequestMutex);
+    request = m_pendingRuntimeOutputRequest;
+  }
+  if (!request)
+    return;
+  const auto clearRequest = [&]() {
+    std::lock_guard lock(m_runtimeOutputRequestMutex);
+    if (m_pendingRuntimeOutputRequest == request)
+      m_pendingRuntimeOutputRequest.reset();
+  };
+  if (!request->IsValid())
+  {
+    clearRequest();
+    return;
+  }
+  if (request->participants != RuntimeOutputParticipants::GUI_ONLY)
+  {
+    clearRequest();
+    return;
+  }
+  if (!m_runtimeController)
+    return;
+
+  const auto desiredEncoding = request->domain == RuntimeOutputDomain::HDR
+                                   ? OutputSurfaceEncoding::PQ
+                                   : OutputSurfaceEncoding::SDR;
+  const auto desiredPrimaries = request->domain == RuntimeOutputDomain::HDR
+                                    ? OutputColorPrimaries::BT2020
+                                    : OutputColorPrimaries::BT709;
+  if (request->domain == RuntimeOutputDomain::HDR && !SupportsHDRGuiOutput())
+  {
+    clearRequest();
+    return;
+  }
+
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  auto* const active = presentation.active
+                           ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+                                 presentation.active->generation, presentation.active->identity)
+                           : nullptr;
+  if (!active || !active->OutputPolicy() ||
+      m_runtimeRecipe.outputTransitionCorrelation || m_runtimeRecipe.videoOutputPreparationIntent ||
+      m_runtimeRecipe.videoRequest)
+    return;
+
+  const auto snapshot = GetNativeSurfaceSnapshotForRuntime();
+  if (!snapshot || !snapshot->geometry.drawableGeneration)
+    return;
+
+  const auto policy = m_outputPolicyAuthority.RequestSystemNeutral(desiredEncoding,
+                                                                    desiredPrimaries);
+  if (!policy.Succeeded())
+    return;
+  const auto nominated = PublishGuiPresentationTarget(
+      snapshot->surfaceIdentity, snapshot->geometry.drawableGeneration);
+  const auto updatedPresentation = GetPresentationTargetAuthority().Snapshot();
+  const auto targetMatches = [&](const auto& target) {
+    return target && target->identity.surface == snapshot->surfaceIdentity &&
+           target->identity.drawable == *snapshot->geometry.drawableGeneration &&
+           target->identity.output.surfaceEncoding == desiredEncoding &&
+           target->identity.output.primaries == desiredPrimaries;
+  };
+  if (nominated != PresentationTargetCoordinatorResult::ACCEPTED ||
+      (!targetMatches(updatedPresentation.preparing) &&
+       !targetMatches(updatedPresentation.active)))
+    return;
+
+  auto desiredRecipe = m_runtimeRecipe;
+  desiredRecipe.runtimeOutputRequest = *request;
+  desiredRecipe.outputPolicy = policy.snapshot;
+  desiredRecipe.outputTransitionCorrelation.reset();
+  const bool published = m_runtimeController->SetRecipe(desiredRecipe);
+  m_runtimeRecipe = std::move(desiredRecipe);
+  m_runtimeRecipeUpdatePending = !published;
+  if (published)
+    clearRequest();
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      published ? LOGINFO : LOGWARNING,
+      "RUNTIME-OUTPUT-REQUEST result={} generation={} domain={} participants={} "
+      "ptaActive={} ptaPreparing={} candidate=HELD",
+      published ? "PUBLISHED" : "RETRY_PENDING", request->generation,
+      static_cast<int>(request->domain), static_cast<int>(request->participants),
+      updatedPresentation.active ? updatedPresentation.active->generation.value : 0,
+      updatedPresentation.preparing->generation.value);
+}
+
+void CWinSystemWaylandVulkan::AdmitStagedRuntimeOutputCandidate() noexcept
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+  if (!CheckRuntimeOwnerThread() || !m_runtimeController)
+    return;
+  const auto staged = m_runtimeController->StagedOutputRequestObservation();
+  auto* const candidate = m_runtimeController->StagedExecutionRuntime();
+  if (!staged || !candidate || !staged->sigtQualification ||
+      staged->armState != VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION ||
+      !staged->sigtQualification->IsValidFor(staged->request) ||
+      staged->request.participants != RuntimeOutputParticipants::GUI_ONLY ||
+      staged->request.domain != RuntimeOutputDomain::HDR || !candidate->OutputPolicy() ||
+      !candidate->OutputEnvironment() || !candidate->WaylandTarget() ||
+      !candidate->CandidateImageDescription() || !candidate->CompositionGraph())
+    return;
+
+  const auto description = candidate->CandidateImageDescription()->GetSnapshot();
+  const auto composition = candidate->CompositionGraph()->ObserveTargetPreparation();
+  const auto& transform = candidate->OutputTransform();
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  if (!presentation.preparing || !composition || !composition->IsValid() ||
+      !description.parameters ||
+      description.state != WaylandCandidateImageDescriptionState::READY ||
+      description.preparedResourceGeneration == 0 || transform.surfaceEncoding !=
+          OutputSurfaceEncoding::PQ || transform.primaries != OutputColorPrimaries::BT2020 ||
+      transform.transfer != OutputColorTransfer::PQ ||
+      transform.inputMode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 ||
+      !candidate->OutputEnvironment()->HasAuthoritativeGuiFacts())
+    return;
+
+  RuntimeOutputCandidateScope scope;
+  scope.request = staged->request;
+  scope.presentationGeneration = presentation.preparing->generation;
+  scope.presentationIdentity = presentation.preparing->identity;
+  scope.runtimeCandidateOwner = candidate->OwnerInstanceIdentity();
+  scope.runtimeGeneration = candidate->Generation();
+  scope.outputPolicy = {candidate->OutputPolicy()->authorityIdentity,
+                        candidate->OutputPolicy()->generation};
+  scope.outputEnvironment = candidate->OutputEnvironment()->Identity();
+  const auto* const surfaceOwner = candidate->WaylandTarget()->SurfaceOwner();
+  if (!surfaceOwner)
+    return;
+  scope.surfaceResourceGeneration = surfaceOwner->SurfaceGeneration();
+  scope.imageDescriptionResourceGeneration = description.preparedResourceGeneration;
+  scope.guiResourceGeneration = composition->poolGeneration;
+  scope.outputWidth = composition->extent.width;
+  scope.outputHeight = composition->extent.height;
+  scope.executionContextGeneration = composition->executionContext.contextGeneration;
+  if (!scope.IsValid() || !IsRuntimeOutputCandidateCurrent(scope))
+    return;
+
+  VideoOutputContracts contracts;
+  contracts.surface = {transform.surfaceEncoding, transform.channelDepth, transform.range};
+  contracts.metadata = *description.parameters;
+  contracts.gui = {GuiCompositeEncoding::SDR_IN_PQ,
+                   *candidate->OutputEnvironment()->guiReferenceWhiteNits,
+                   *candidate->OutputEnvironment()->range};
+  contracts.participants = OutputParticipantComposition::GUI_ONLY;
+  contracts.videoRenderTargetRequired = false;
+  contracts.outputWidth = scope.outputWidth;
+  contracts.outputHeight = scope.outputHeight;
+  contracts.executionContextGeneration = scope.executionContextGeneration;
+
+  CurrentOutputAuthorizationCommand command;
+  command.authorization.owner = OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST;
+  command.authorization.targetUse = PresentationTargetUseCorrelation{
+      scope.presentationGeneration, scope.presentationIdentity};
+  command.authorization.runtimeOutputRequest = scope.request;
+  command.runtimeOutputCandidateScope = scope;
+  command.runtimeOutputContracts = contracts;
+
+  auto& transitionService = GetVideoOutputTransitionService();
+  const auto observation = transitionService.AdmitRuntimeOutputCandidate(std::move(command));
+  if (observation.classification == VideoOutputShadowClassification::REJECTED ||
+      !observation.correlation)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "RUNTIME-OUTPUT-CANDIDATE admission=REJECTED reason={} request={} runtimeOwner={} "
+        "runtimeGeneration={} ptaPreparing={}",
+        static_cast<int>(observation.reason), scope.request.generation,
+        scope.runtimeCandidateOwner.value, scope.runtimeGeneration,
+        scope.presentationGeneration.value);
+    return;
+  }
+  const auto& coordinator = transitionService.Observer().Coordinator();
+  const auto& pending = coordinator.GetPending();
+  if (!pending || pending->state != PendingOutputState::READY ||
+      coordinator.Correlate(pending->transitionGeneration) != observation.correlation ||
+      !m_runtimeController->ArmStagedRuntimeOutputCandidate(scope, *observation.correlation))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "RUNTIME-OUTPUT-CANDIDATE arm=REJECTED request={} correlation={}:{} "
+        "pendingReady={} pendingCorrelationMatch={}",
+        scope.request.generation, observation.correlation->coordinatorLifetimeIdentity.value,
+        observation.correlation->transitionGeneration,
+        pending && pending->state == PendingOutputState::READY,
+        pending && coordinator.Correlate(pending->transitionGeneration) == observation.correlation);
+    return;
+  }
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "RUNTIME-OUTPUT-CANDIDATE admission={} arm=ARMED request={} correlation={}:{} "
+      "coordinatorPendingState={} ptaActive={} ptaPreparing={} targetRequirement=NOT_REQUIRED",
+      static_cast<int>(observation.classification), scope.request.generation,
+      observation.correlation->coordinatorLifetimeIdentity.value,
+      observation.correlation->transitionGeneration,
+      static_cast<int>(transitionService.Observer().Coordinator().GetPending()
+                           ? transitionService.Observer().Coordinator().GetPending()->state
+                           : PendingOutputState::ACTIVATION_FAILED_PRESERVED),
+      presentation.active ? presentation.active->generation.value : 0,
+      presentation.preparing->generation.value);
+}
+
+void CWinSystemWaylandVulkan::OnVideoOutputPreparationRequested(
+    const KODI::VIDEO::VideoOutputPreparationRequest& request)
+{
+  if (!request.IsValid())
+    return;
+
+  std::unique_lock lock(m_videoOutputPreparationMutex);
+  if (m_pendingVideoOutputPreparation &&
+      m_pendingVideoOutputPreparation->intentGeneration >= request.intentGeneration)
+  {
+    if (*m_pendingVideoOutputPreparation == request)
+      return;
+    return;
+  }
+  m_pendingVideoOutputPreparation = request;
+}
+
+void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!CheckRuntimeOwnerThread())
+    return;
+
+  std::optional<VideoOutputPreparationRequest> request;
+  {
+    std::unique_lock lock(m_videoOutputPreparationMutex);
+    request = std::exchange(m_pendingVideoOutputPreparation, std::nullopt);
+  }
+  if (!request || !request->IsValid() || !m_runtimeController || !m_renderManager ||
+      !m_runtimeRecipe.videoRequest)
+    return;
+
+  if (!m_renderManager->IsVideoOutputPreparationRequestCurrent(*request))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-PREPARE-INTENT result=STALE reason=RENDERER_OR_TIMELINE_AUTHORITY_CHANGED "
+        "intent={} source={}:{}:{} lifecycle={} execution={}",
+        request->intentGeneration, request->sourceIdentity.epoch,
+        request->sourceIdentity.sequence, request->sourceIdentity.timelineGeneration,
+        request->rendererLifecycleGeneration, request->rendererExecutionGeneration);
+    return;
+  }
+
+  const auto policySnapshots = GetVideoColorPolicyAuthority().GetPublished();
+  if (!policySnapshots || request->rendererPolicyGeneration != policySnapshots->renderer.generation ||
+      request->displayPolicyGeneration != policySnapshots->display.generation ||
+      request->settingsPolicyGeneration != policySnapshots->settings.generation)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-PREPARE-INTENT result=STALE reason=POLICY_GENERATION_MISMATCH "
+        "intent={} policy={}/{}/{} current={}/{}/{}",
+        request->intentGeneration, request->rendererPolicyGeneration,
+        request->displayPolicyGeneration, request->settingsPolicyGeneration,
+        policySnapshots ? policySnapshots->renderer.generation : 0,
+        policySnapshots ? policySnapshots->display.generation : 0,
+        policySnapshots ? policySnapshots->settings.generation : 0);
+    return;
+  }
+
+  const auto presentationBefore = GetPresentationTargetAuthority().Snapshot();
+  auto* const active = presentationBefore.active
+                           ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+                                 presentationBefore.active->generation,
+                                 presentationBefore.active->identity)
+                           : nullptr;
+  if (!active || !active->OutputPolicy() ||
+      active->OutputPolicy()->encoding != OutputSurfaceEncoding::SDR ||
+      m_runtimeRecipe.outputTransitionCorrelation)
+    return;
+
+  const auto policy = m_outputPolicyAuthority.RequestSystemNeutral(
+      OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020);
+  if (!policy.Succeeded() || policy.snapshot.encoding != OutputSurfaceEncoding::PQ ||
+      policy.snapshot.outputPrimaries != OutputColorPrimaries::BT2020)
+    return;
+
+  const auto nativeSnapshot = GetVulkanNativeSurfaceSnapshot();
+  if (!nativeSnapshot || !nativeSnapshot->geometry.drawableGeneration)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "VULKAN-VIDEO-PREPARE-INTENT result=REJECTED reason=PQ_PRESENTATION_SNAPSHOT_UNAVAILABLE");
+    return;
+  }
+  const auto nomination = PublishGuiPresentationTarget(
+      nativeSnapshot->surfaceIdentity, nativeSnapshot->geometry.drawableGeneration);
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  if (nomination != PresentationTargetCoordinatorResult::ACCEPTED ||
+      !presentation.preparing || presentation.preparing->identity.surface !=
+                                     nativeSnapshot->surfaceIdentity ||
+      presentation.preparing->identity.drawable !=
+          *nativeSnapshot->geometry.drawableGeneration ||
+      presentation.preparing->identity.output.surfaceEncoding != OutputSurfaceEncoding::PQ ||
+      presentation.preparing->identity.output.primaries != OutputColorPrimaries::BT2020)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "VULKAN-VIDEO-PREPARE-INTENT result=REJECTED reason=PQ_PTA_NOMINATION_FAILED "
+        "nomination={} activeGeneration={} preparingGeneration={} preparingPresent={}",
+        static_cast<int>(nomination),
+        presentation.active ? presentation.active->generation.value : 0,
+        presentation.preparing ? presentation.preparing->generation.value : 0,
+        presentation.preparing.has_value());
+    return;
+  }
+
+  VulkanVideoOutputPreparationIntent intent;
+  intent.sourceIdentity = request->sourceIdentity;
+  intent.intentGeneration = request->intentGeneration;
+  intent.rendererLifecycleGeneration = request->rendererLifecycleGeneration;
+  intent.rendererExecutionGeneration = request->rendererExecutionGeneration;
+  intent.rendererPolicyGeneration = request->rendererPolicyGeneration;
+  intent.displayPolicyGeneration = request->displayPolicyGeneration;
+  intent.settingsPolicyGeneration = request->settingsPolicyGeneration;
+  intent.outputPolicyAuthorityIdentity = policy.snapshot.authorityIdentity;
+  intent.outputPolicyGeneration = policy.snapshot.generation;
+  intent.presentationTargetGeneration = presentation.preparing->generation;
+  intent.presentationTargetIdentity = presentation.preparing->identity;
+  intent.desiredEncoding = request->desiredEncoding;
+  intent.desiredMode = request->desiredMode;
+  intent.outputImageDescription = request->outputImageDescription;
+  if (!intent.IsValid())
+    return;
+
+  if (m_runtimeRecipe.videoOutputPreparationIntent == intent &&
+      m_runtimeRecipe.outputPolicy == policy.snapshot)
+    return;
+
+  auto desiredRecipe = m_runtimeRecipe;
+  desiredRecipe.outputPolicy = policy.snapshot;
+  desiredRecipe.videoOutputPreparationIntent = intent;
+  desiredRecipe.outputTransitionCorrelation.reset();
+  if (const auto oldScope = GetVideoOutputPreparationAuthority().CandidateScope();
+      oldScope &&
+      (oldScope->sourceIdentity.epoch != intent.sourceIdentity.epoch ||
+       oldScope->sourceIdentity.sequence != intent.sourceIdentity.sequence ||
+       oldScope->sourceIdentity.timelineGeneration != intent.sourceIdentity.timelineGeneration ||
+       oldScope->intentGeneration != intent.intentGeneration ||
+       oldScope->rendererGeneration != intent.rendererPolicyGeneration ||
+       oldScope->displayGeneration != intent.displayPolicyGeneration ||
+       oldScope->settingsGeneration != intent.settingsPolicyGeneration ||
+       oldScope->presentationGeneration != intent.presentationTargetGeneration ||
+       oldScope->presentationIdentity != intent.presentationTargetIdentity ||
+       oldScope->outputPolicy != OutputPolicyGenerationIdentity{
+                                    policy.snapshot.authorityIdentity,
+                                    policy.snapshot.generation} ||
+       oldScope->outputEnvironment != desiredRecipe.outputEnvironment.Identity()))
+  {
+    if (const auto gui = GetGuiCompositeParticipantSnapshot(); gui && gui->ready &&
+        gui->ready->resource.generation == oldScope->runtimeGeneration)
+      static_cast<void>(RevokeGuiCompositeCandidate(*gui->ready));
+    static_cast<void>(GetVideoOutputPreparationAuthority().RevokeCandidate(*oldScope));
+  }
+  const bool published = m_runtimeController->SetRecipe(desiredRecipe);
+  m_runtimeRecipe = std::move(desiredRecipe);
+  m_runtimeRecipeUpdatePending = !published;
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      published ? LOGINFO : LOGWARNING,
+      "VULKAN-VIDEO-PREPARE-INTENT result={} source={}:{}:{} intent={} policy={}/{} "
+      "lifecycle={} execution={} recipeVideoRequest={} presentation=HELD_FOR_CORRELATION "
+      "ptaActive={} ptaPreparing={} ptaSurface={} ptaDrawable={} intentTarget={}/{}",
+      published ? "PUBLISHED" : "RETRY_PENDING", request->sourceIdentity.epoch,
+      request->sourceIdentity.sequence, request->sourceIdentity.timelineGeneration,
+      request->intentGeneration, policy.snapshot.authorityIdentity,
+      policy.snapshot.generation, request->rendererLifecycleGeneration,
+      request->rendererExecutionGeneration, m_runtimeRecipe.videoRequest.has_value(),
+      presentation.active ? presentation.active->generation.value : 0,
+      presentation.preparing->generation.value,
+      presentation.preparing->identity.surface.generation,
+      presentation.preparing->identity.drawable.value,
+      intent.presentationTargetGeneration.value,
+      intent.presentationTargetIdentity.surface.generation);
 }
 
 std::optional<VulkanRuntimeBundle::OutputRealizationInput>
 CWinSystemWaylandVulkan::BuildOutputRealizationInput(
-    VulkanRuntimeBundle& runtime, const WaylandNativeSurfaceSnapshot& snapshot) noexcept
+    VulkanRuntimeBundle& runtime,
+    const WaylandNativeSurfaceSnapshot& snapshot,
+    std::optional<VulkanVideoOutputPreparationIntent> preparationIntent) noexcept
 {
   const auto preparation = runtime.CompositionGraph()
                                ? runtime.CompositionGraph()->ObserveTargetPreparation()
@@ -1118,26 +1788,92 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
   VulkanRuntimeBundle::OutputRealizationInput output;
   output.intent = *intent;
 
-  // PQ internal preparation is derived only from the candidate policy and its
-  // HDR composition target. Do not require or publish Wayland presentation facts.
+  // PQ preparation belongs to an exact future physical target already nominated by
+  // PresentationTargetAuthority. Runtime-local realization generations are not PTA authority.
   if (outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ)
   {
+    if (!snapshots || !snapshots->hasOutputEnvironment ||
+        !snapshots->outputEnvironment.HasAuthoritativeGuiFacts() ||
+        !snapshots->outputEnvironment.range)
+      return fail("pq_output_environment_unavailable");
+
+    if (!presentation.preparing)
+      return fail("pq_preparing_target_missing_or_stale");
+
+    const auto& preparing = *presentation.preparing;
+    if (preparing.identity.surface != snapshot.surfaceIdentity ||
+        preparing.identity.drawable.value != drawableGeneration ||
+        preparing.identity.output.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+        preparing.identity.output.primaries != KODI::VIDEO::OutputColorPrimaries::BT2020 ||
+        preparing.identity.output.transfer != KODI::VIDEO::OutputColorTransfer::PQ ||
+        preparing.identity.output.range != *snapshots->outputEnvironment.range ||
+        preparing.identity.output.targetEncoding != KODI::VIDEO::OutputEncoding::PQ_BT2020)
+      return fail("pq_preparing_target_missing_or_stale");
+
+    // Video PQ preparation must carry the policy-derived exact output contract. GUI-only PQ has
+    // no video source/output signal; its system-neutral policy authorizes a metadata-free contract.
+    KODI::VIDEO::OutputImageDescriptionContract guiOnlyDescription{
+        KODI::VIDEO::OutputSurfaceEncoding::PQ,
+        KODI::VIDEO::OutputColorPrimaries::BT2020,
+        KODI::VIDEO::OutputColorTransfer::PQ,
+        *snapshots->outputEnvironment.range,
+        {}};
+    const KODI::VIDEO::OutputImageDescriptionContract* requestedDescription =
+        &guiOnlyDescription;
+    if (preparationIntent)
+    {
+      if (!preparationIntent->outputImageDescription)
+        return fail("pq_output_image_description_contract_unavailable");
+      requestedDescription = &*preparationIntent->outputImageDescription;
+      const bool preparationIntentMatchesPolicy =
+          preparationIntent->IsValid() &&
+          preparationIntent->outputPolicyAuthorityIdentity == outputPolicy->authorityIdentity &&
+          preparationIntent->outputPolicyGeneration == outputPolicy->generation &&
+          preparationIntent->desiredEncoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+          preparationIntent->desiredMode == KODI::VIDEO::VideoOutputMode::HDR_PQ &&
+          requestedDescription->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+          requestedDescription->primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+          requestedDescription->transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
+          requestedDescription->range == *snapshots->outputEnvironment.range &&
+          requestedDescription->range == preparing.identity.output.range &&
+          requestedDescription->staticMetadata.IsStructurallyValid() &&
+          preparationIntent->presentationTargetGeneration == preparing.generation &&
+          preparationIntent->presentationTargetIdentity == preparing.identity;
+      if (!preparationIntentMatchesPolicy)
+        return fail("pq_video_preparation_contract_mismatch");
+    }
+    else if (runtime.VideoGraph())
+      return fail("pq_video_preparation_contract_unavailable");
+
+    if (!requestedDescription->staticMetadata.IsStructurallyValid())
+      return fail("pq_output_image_description_contract_invalid");
+
+    output.presentationGeneration = preparing.generation.value;
+    output.presentationTargetIdentity = preparing.identity;
     if (drawableGeneration != 0)
     {
-      output.candidateImageDescription = PrepareCandidatePqImageDescription(
-          runtime.OwnerInstanceIdentity(), runtime.Generation(),
-          {outputPolicy->authorityIdentity, outputPolicy->generation}, snapshot.surfaceIdentity,
-          KODI::WINDOWING::PresentationDrawableGeneration{drawableGeneration});
+      output.candidateImageDescription =
+          m_prepareCandidateImageDescriptionForTesting
+              ? m_prepareCandidateImageDescriptionForTesting(
+                    runtime.OwnerInstanceIdentity(), runtime.Generation(),
+                    {outputPolicy->authorityIdentity, outputPolicy->generation},
+                    *requestedDescription, snapshot.surfaceIdentity,
+                    KODI::WINDOWING::PresentationDrawableGeneration{drawableGeneration})
+              : PrepareCandidatePqImageDescription(
+                    runtime.OwnerInstanceIdentity(), runtime.Generation(),
+                    {outputPolicy->authorityIdentity, outputPolicy->generation},
+                    *requestedDescription, snapshot.surfaceIdentity,
+                    KODI::WINDOWING::PresentationDrawableGeneration{drawableGeneration});
     }
     CLog::Log(LOGINFO,
               "VULKAN_OUTPUT_RESOLVE stage=PQ_INTERNAL status=SELECTED transfer=PQ "
               "primaries=BT2020 representation=VK_FORMAT_A2B10G10R10_UNORM_PACK32 "
               "presentation_format_status=NOT_YET_PREPARED attachment=UNREACHED "
-              "authority={} policyGeneration={}",
-              outputPolicy->authorityIdentity, outputPolicy->generation);
-    output.presentationGeneration = runtime.RealizationKey()
-                                       ? runtime.RealizationKey()->presentation.value
-                                       : 0;
+              "authority={} policyGeneration={} runtimeGeneration={} boundPtaGeneration={} "
+              "boundPtaSurface={} boundPtaDrawable={}",
+              outputPolicy->authorityIdentity, outputPolicy->generation, runtime.Generation(),
+              output.presentationGeneration, output.presentationTargetIdentity.surface.generation,
+              output.presentationTargetIdentity.drawable.value);
     return output;
   }
 
@@ -1195,6 +1931,7 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
       snapshots->renderer.generation,
       snapshots->display.generation,
       snapshots->settings.generation,
+      std::nullopt,
       std::nullopt};
   const VideoOutputPolicyContract policy{
       desired,
@@ -1285,8 +2022,9 @@ VulkanRuntimePresentationEligibility CWinSystemWaylandVulkan::PresentationEligib
   const auto& description = candidate.CandidateImageDescription();
   if (description)
   {
-    const auto surface = GetVulkanNativeSurfaceSnapshot();
-    const auto authority = GetCandidateImageDescriptionAuthoritySnapshot();
+    const auto surface = GetNativeSurfaceSnapshotForRuntime();
+    const auto authority = m_candidateImageDescriptionAuthorityForTesting.value_or(
+        GetCandidateImageDescriptionAuthoritySnapshot());
     const auto drawable = surface && surface->geometry.drawableGeneration
                               ? *surface->geometry.drawableGeneration
                               : KODI::WINDOWING::PresentationDrawableGeneration{};
@@ -1563,7 +2301,7 @@ bool CWinSystemWaylandVulkan::ConsumeFinalShutdownAuthorities() noexcept
 
 std::optional<VulkanNativeRuntimeSnapshot> CWinSystemWaylandVulkan::AcquireSnapshot() noexcept
 {
-  const auto snapshot = GetVulkanNativeSurfaceSnapshot();
+  const auto snapshot = GetNativeSurfaceSnapshotForRuntime();
   if (!snapshot || !snapshot->geometry.drawableGeneration)
     return std::nullopt;
   std::optional<KODI::RENDERING::GraphicsPhysicalDeviceIdentity> physicalDevice =
@@ -1577,6 +2315,13 @@ std::optional<VulkanNativeRuntimeSnapshot> CWinSystemWaylandVulkan::AcquireSnaps
   const auto environment = GetVideoColorPolicyAuthority().GetPublished();
   if (!environment || !environment->hasOutputEnvironment)
     return std::nullopt;
+  if (m_nativeRuntimeSnapshotForTesting)
+  {
+    auto testSnapshot = *m_nativeRuntimeSnapshotForTesting;
+    testSnapshot.physicalDeviceIdentity = physicalDevice;
+    testSnapshot.outputEnvironmentIdentity = environment->outputEnvironment.Identity();
+    return testSnapshot;
+  }
   return VulkanNativeRuntimeSnapshot{
       snapshot->display,
       snapshot->surface,
@@ -1587,6 +2332,25 @@ std::optional<VulkanNativeRuntimeSnapshot> CWinSystemWaylandVulkan::AcquireSnaps
        static_cast<uint32_t>(snapshot->geometry.drawableExtent.Height())},
       physicalDevice,
       environment->outputEnvironment.Identity()};
+}
+
+std::optional<WaylandNativeSurfaceSnapshot>
+CWinSystemWaylandVulkan::GetNativeSurfaceSnapshotForRuntime() const
+{
+  if (m_nativeRuntimeSnapshotForTesting)
+  {
+    const auto& snapshot = *m_nativeRuntimeSnapshotForTesting;
+    return WaylandNativeSurfaceSnapshot{snapshot.display, snapshot.surface,
+                                        snapshot.surfaceIdentity, snapshot.geometry,
+                                        std::nullopt, 0};
+  }
+  return GetVulkanNativeSurfaceSnapshot();
+}
+
+KODI::VIDEO::PresentationTargetCoordinatorSnapshot
+CWinSystemWaylandVulkan::ObservePresentationTargets() const
+{
+  return GetPresentationTargetAuthority().Snapshot();
 }
 
 VulkanNativeRuntimeBuilderResult CWinSystemWaylandVulkan::BuildCandidate(
@@ -1611,12 +2375,135 @@ VulkanNativeRuntimeBuilderResult CWinSystemWaylandVulkan::BuildCandidate(
   }
   auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
       recipe, snapshot,
-      [this](VulkanRuntimeBundle& candidate, const VulkanNativeRuntimeSnapshot& fresh)
+      [this, &recipe](VulkanRuntimeBundle& candidate, const VulkanNativeRuntimeSnapshot& fresh)
           -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
         const WaylandNativeSurfaceSnapshot waylandSnapshot{
             fresh.display, fresh.surface, fresh.surfaceIdentity, fresh.geometry, std::nullopt, 0};
-        return BuildOutputRealizationInput(candidate, waylandSnapshot);
-      }, {}, predecessor);
+        auto output = BuildOutputRealizationInput(candidate, waylandSnapshot,
+                                                  recipe.videoOutputPreparationIntent);
+        if (output && m_configureOutputApisForTesting)
+          m_configureOutputApisForTesting(*output);
+        return output;
+      }, m_nativeRuntimeApisForTesting.value_or(VulkanNativeRuntimeApis{}), predecessor);
+
+  // Project the already-created candidate resources into the generic
+  // pre-correlation S/I/G preparation collector. These facts are scoped to
+  // this exact runtime/PTA preparation and never replace the ACTIVE tuple.
+  if (result.Succeeded() && result.bundle && recipe.videoOutputPreparationIntent)
+  {
+    using namespace KODI::VIDEO;
+    const auto& intent = *recipe.videoOutputPreparationIntent;
+    const auto& wayland = result.bundle->WaylandTarget();
+    const auto& pq = result.bundle->PqOutputContract();
+    const auto& descriptionOwner = result.bundle->CandidateImageDescription();
+    const auto* composition = result.bundle->CompositionGraph();
+    const auto compositionPreparation = composition
+                                            ? composition->ObserveTargetPreparation()
+                                            : std::nullopt;
+    const auto& environment = result.bundle->OutputEnvironment();
+
+    bool published{false};
+    if (intent.IsValid() && wayland && pq && pq->IsValid() && descriptionOwner && composition &&
+        compositionPreparation && compositionPreparation->IsValid() && environment &&
+        environment->HasAuthoritativeGuiFacts() && environment->range &&
+        environment->guiReferenceWhiteNits &&
+        wayland->PreparedPqPresentationRepresentation() &&
+        wayland->Realization().surfaceEncoding == OutputSurfaceEncoding::PQ &&
+        wayland->Realization().primaries == OutputColorPrimaries::BT2020 &&
+        wayland->Realization().transfer == OutputColorTransfer::PQ &&
+        wayland->Realization().range == *environment->range &&
+        wayland->Realization().channelDepth == pq->channelDepth &&
+        compositionPreparation->mode ==
+            KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::HDR_LINEAR_BT2020)
+    {
+      const auto description = descriptionOwner->GetSnapshot();
+      const auto policy = result.bundle->OutputPolicy();
+      const bool descriptionMatches =
+          description.state == WaylandCandidateImageDescriptionState::READY &&
+          description.preparedResourceGeneration != 0 && description.parameters &&
+          description.identity.runtimeCandidate == result.bundle->OwnerInstanceIdentity() &&
+          description.identity.runtimeGeneration == result.bundle->Generation() && policy &&
+          description.identity.outputPolicy ==
+              OutputPolicyGenerationIdentity{policy->authorityIdentity, policy->generation} &&
+          description.identity.surface == intent.presentationTargetIdentity.surface &&
+          description.identity.drawable == intent.presentationTargetIdentity.drawable &&
+          HasSameOutputImageDescriptionContract(*description.parameters,
+                                                *intent.outputImageDescription);
+      const bool candidateGeometryMatches =
+          compositionPreparation->poolGeneration != 0 &&
+          composition->WorkingDomain().mode ==
+              KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
+          composition->WorkingDomain().policy ==
+              OutputPolicyGenerationIdentity{policy ? policy->authorityIdentity : 0,
+                                             policy ? policy->generation : 0} &&
+          composition->ExecutionContext() == compositionPreparation->executionContext;
+      if (descriptionMatches && candidateGeometryMatches && policy &&
+          policy->authorityIdentity == intent.outputPolicyAuthorityIdentity &&
+          policy->generation == intent.outputPolicyGeneration)
+      {
+        const VideoOutputPreparationCandidateScope scope{
+            intent.sourceIdentity,
+            intent.intentGeneration,
+            intent.rendererPolicyGeneration,
+            intent.displayPolicyGeneration,
+            intent.settingsPolicyGeneration,
+            intent.presentationTargetGeneration,
+            intent.presentationTargetIdentity,
+            result.bundle->OwnerInstanceIdentity(),
+            result.bundle->Generation(),
+            {policy->authorityIdentity, policy->generation},
+            environment->Identity(),
+            compositionPreparation->executionContext.contextGeneration,
+            description.preparedResourceGeneration};
+        auto& authority = GetVideoOutputPreparationAuthority();
+        const auto previousScope = authority.CandidateScope();
+        if (previousScope && *previousScope != scope)
+        {
+          if (const auto gui = GetGuiCompositeParticipantSnapshot(); gui && gui->ready &&
+              gui->ready->resource.generation == previousScope->runtimeGeneration)
+            static_cast<void>(RevokeGuiCompositeCandidate(*gui->ready));
+          static_cast<void>(authority.RevokeCandidate(*previousScope));
+        }
+        if (scope.IsValid() && authority.BeginCandidate(scope))
+        {
+          const auto metadata = *description.parameters;
+          const OutputPreparationSupport staticMetadata =
+              metadata.staticMetadata.masteringDisplay || metadata.staticMetadata.contentLight
+                  ? OutputPreparationSupport::SUPPORTED
+                  : OutputPreparationSupport::UNSUPPORTED;
+          const OutputSurfacePreparationPublication surface{
+              1, OutputPreparationAvailability::AVAILABLE, wayland->Realization().surfaceEncoding,
+              wayland->Realization().channelDepth, wayland->Realization().range,
+              OutputPreparationSupport::UNSUPPORTED};
+          const OutputImageDescriptionPreparationPublication imageDescription{
+              1, OutputPreparationAvailability::AVAILABLE, metadata.encoding, metadata.primaries,
+              metadata.transfer, metadata.range, staticMetadata,
+              OutputPreparationSupport::UNSUPPORTED, description.preparedResourceGeneration,
+              OutputMetadataPreparationKind::PREPARED_RESOURCE};
+          const GuiCompositePreparationPublication gui{
+              1, OutputPreparationAvailability::AVAILABLE, GuiCompositeEncoding::SDR_IN_PQ,
+              *environment->guiReferenceWhiteNits, *environment->range,
+              OutputPreparationSupport::UNSUPPORTED, result.bundle->Generation()};
+          const auto surfaceResult = authority.PublishCandidateSurface(scope, surface);
+          const auto imageDescriptionResult =
+              authority.PublishCandidateImageDescription(scope, imageDescription);
+          const auto guiResult = authority.PublishCandidateGui(scope, gui);
+          published = surfaceResult.status == OutputPreparationPublicationStatus::PUBLISHED &&
+                      imageDescriptionResult.status ==
+                          OutputPreparationPublicationStatus::PUBLISHED &&
+                      guiResult.status == OutputPreparationPublicationStatus::PUBLISHED;
+          if (!published)
+            static_cast<void>(authority.RevokeCandidate(scope));
+        }
+      }
+    }
+    if (!published)
+      CLog::Log(LOGWARNING,
+                "VULKAN-VIDEO-CANDIDATE-QUALIFICATION state=WAIT reason=PREPARING_S_I_G_"
+                "RESOURCE_UNAVAILABLE owner={} runtimeGeneration={} intent={}",
+                result.bundle->OwnerInstanceIdentity().value, result.bundle->Generation(),
+                intent.intentGeneration);
+  }
   return result;
 }
 
@@ -1625,12 +2512,169 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
     const VulkanNativeRuntimeRecipe& desired,
     const VulkanNativeRuntimeSnapshot& snapshot) noexcept
 {
-  if (!CheckRuntimeOwnerThread() || !active.IsActive() || !active.CanAcceptNewWork() ||
-      !active.Foundation() || !active.FoundationDomain() ||
-      active.Foundation()->Device().Get() == VK_NULL_HANDLE || !active.PresentationGraph() ||
-      !active.WaylandTarget() || !active.WaylandTarget()->Target().IsReady() ||
-      !active.WaylandTarget()->SurfaceDomain() || !active.RealizationKey())
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  const auto reportGate = [&](const char* result, const char* reason, bool routesEvaluated,
+                              bool routePqTransition,
+                              bool routePqPreparation, bool routeSdrEnvironment,
+                              bool routeNonVideo) {
+    std::vector<uint64_t> key;
+    key.reserve(64);
+    const auto appendTarget = [&](const auto& target) {
+      key.push_back(target.has_value());
+      if (!target)
+        return;
+      key.push_back(target->generation.value);
+      key.push_back(target->identity.surface.generation);
+      key.push_back(target->identity.drawable.value);
+      key.push_back(static_cast<uint64_t>(target->identity.output.surfaceEncoding));
+      key.push_back(static_cast<uint64_t>(target->identity.output.primaries));
+      key.push_back(static_cast<uint64_t>(target->identity.output.transfer));
+      key.push_back(static_cast<uint64_t>(target->identity.output.range));
+      key.push_back(static_cast<uint64_t>(target->identity.output.targetEncoding));
+      key.push_back(static_cast<uint64_t>(target->identity.formatAlpha.componentModel));
+      key.push_back(static_cast<uint64_t>(target->identity.formatAlpha.precision));
+      key.push_back(static_cast<uint64_t>(target->identity.formatAlpha.alpha));
+      key.push_back(static_cast<uint64_t>(target->lifecycle));
+    };
+    appendTarget(presentation.active);
+    appendTarget(presentation.preparing);
+    appendTarget(presentation.retiring);
+    key.push_back(active.OwnerInstanceIdentity().value);
+    key.push_back(active.Generation());
+    key.push_back(active.OutputPresentationTargetGeneration());
+    key.push_back(active.OutputPresentationTargetIdentity().surface.generation);
+    key.push_back(active.OutputPresentationTargetIdentity().drawable.value);
+    key.push_back(active.IsActive());
+    key.push_back(active.CanAcceptNewWork());
+    key.push_back(desired.outputPolicy.authorityIdentity);
+    key.push_back(desired.outputPolicy.generation);
+    key.push_back(static_cast<uint64_t>(desired.outputPolicy.encoding));
+    key.push_back(static_cast<uint64_t>(desired.outputPolicy.outputPrimaries));
+    key.push_back(desired.videoRequest.has_value());
+    key.push_back(desired.videoOutputPreparationIntent.has_value());
+    if (desired.videoOutputPreparationIntent)
+    {
+      const auto& intent = *desired.videoOutputPreparationIntent;
+      key.push_back(intent.sourceIdentity.epoch);
+      key.push_back(intent.sourceIdentity.timelineGeneration);
+      key.push_back(intent.rendererLifecycleGeneration);
+      key.push_back(intent.rendererExecutionGeneration);
+      key.push_back(intent.rendererPolicyGeneration);
+      key.push_back(intent.displayPolicyGeneration);
+      key.push_back(intent.settingsPolicyGeneration);
+      key.push_back(intent.presentationTargetGeneration.value);
+      key.push_back(intent.presentationTargetIdentity.surface.generation);
+      key.push_back(intent.presentationTargetIdentity.drawable.value);
+    }
+    key.push_back(routePqTransition);
+    key.push_back(routePqPreparation);
+    key.push_back(routeSdrEnvironment);
+    key.push_back(routeNonVideo);
+    key.push_back(routesEvaluated);
+    for (const char* cursor = result; *cursor != '\0'; ++cursor)
+      key.push_back(static_cast<uint64_t>(*cursor));
+    for (const char* cursor = reason; *cursor != '\0'; ++cursor)
+      key.push_back(static_cast<uint64_t>(*cursor));
+    if (key == m_lastSuccessorGateDiagnostic)
+      return;
+    m_lastSuccessorGateDiagnostic = std::move(key);
+
+    const auto generation = [](const auto& target) {
+      return target ? target->generation.value : uint64_t{0};
+    };
+    const auto surfaceGeneration = [](const auto& target) {
+      return target ? target->identity.surface.generation : uint64_t{0};
+    };
+    const auto drawable = [](const auto& target) {
+      return target ? target->identity.drawable.value : uint64_t{0};
+    };
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-RUNTIME-SUCCESSOR-GATE result={} reason={} runtimeOwner={} runtimeGeneration={} "
+        "runtimePta={}/{}:{} ptaActive={}/{}:{} ptaPreparing={}/{}:{} ptaRetiring={}/{}:{} "
+        "desiredPolicy={}/{}/{} videoRequest={} preparation={} prepSource={}:{} prepTarget={}/{}:{} "
+        "routesEvaluated={} routes={}/{}/{}/{} "
+        "ptaActiveOutput={}/{}/{}/{}/{} ptaPreparingOutput={}/{}/{}/{}/{} "
+        "ptaRetiringOutput={}/{}/{}/{}/{}",
+        result, reason, active.OwnerInstanceIdentity().value, active.Generation(),
+        active.OutputPresentationTargetGeneration(),
+        active.OutputPresentationTargetIdentity().surface.generation,
+        active.OutputPresentationTargetIdentity().drawable.value, generation(presentation.active),
+        surfaceGeneration(presentation.active), drawable(presentation.active),
+        generation(presentation.preparing), surfaceGeneration(presentation.preparing),
+        drawable(presentation.preparing), generation(presentation.retiring),
+        surfaceGeneration(presentation.retiring), drawable(presentation.retiring),
+        static_cast<int>(desired.outputPolicy.encoding),
+        static_cast<int>(desired.outputPolicy.outputPrimaries), desired.outputPolicy.generation,
+        desired.videoRequest.has_value(), desired.videoOutputPreparationIntent.has_value(),
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->sourceIdentity.epoch
+            : 0,
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->sourceIdentity.timelineGeneration
+            : 0,
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->presentationTargetGeneration.value
+            : 0,
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->presentationTargetIdentity.surface.generation
+            : 0,
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->presentationTargetIdentity.drawable.value
+            : 0,
+        routesEvaluated, routePqTransition, routePqPreparation, routeSdrEnvironment,
+        routeNonVideo,
+        presentation.active ? static_cast<int>(presentation.active->identity.output.surfaceEncoding)
+                            : -1,
+        presentation.active ? static_cast<int>(presentation.active->identity.output.primaries) : -1,
+        presentation.active ? static_cast<int>(presentation.active->identity.output.transfer) : -1,
+        presentation.active ? static_cast<int>(presentation.active->identity.output.range) : -1,
+        presentation.active ? static_cast<int>(presentation.active->identity.output.targetEncoding)
+                            : -1,
+        presentation.preparing
+            ? static_cast<int>(presentation.preparing->identity.output.surfaceEncoding)
+            : -1,
+        presentation.preparing ? static_cast<int>(presentation.preparing->identity.output.primaries)
+                               : -1,
+        presentation.preparing ? static_cast<int>(presentation.preparing->identity.output.transfer)
+                               : -1,
+        presentation.preparing ? static_cast<int>(presentation.preparing->identity.output.range) : -1,
+        presentation.preparing
+            ? static_cast<int>(presentation.preparing->identity.output.targetEncoding)
+            : -1,
+        presentation.retiring ? static_cast<int>(presentation.retiring->identity.output.surfaceEncoding)
+                              : -1,
+        presentation.retiring ? static_cast<int>(presentation.retiring->identity.output.primaries)
+                              : -1,
+        presentation.retiring ? static_cast<int>(presentation.retiring->identity.output.transfer)
+                              : -1,
+        presentation.retiring ? static_cast<int>(presentation.retiring->identity.output.range) : -1,
+        presentation.retiring
+            ? static_cast<int>(presentation.retiring->identity.output.targetEncoding)
+            : -1);
+  };
+  const auto reject = [&](const char* reason) {
+    reportGate("BLOCKED", reason, false, false, false, false, false);
     return false;
+  };
+  if (!CheckRuntimeOwnerThread())
+    return reject("WRONG_OWNER_THREAD");
+  if (!active.IsActive())
+    return reject("RUNTIME_NOT_ACTIVE");
+  if (!active.CanAcceptNewWork())
+    return reject("RUNTIME_NOT_ACCEPTING_WORK");
+  if (!active.Foundation() || !active.FoundationDomain())
+    return reject("FOUNDATION_UNAVAILABLE");
+  if (active.Foundation()->Device().Get() == VK_NULL_HANDLE)
+    return reject("DEVICE_UNAVAILABLE");
+  if (!active.PresentationGraph())
+    return reject("PRESENTATION_GRAPH_UNAVAILABLE");
+  if (!active.WaylandTarget() || !active.WaylandTarget()->Target().IsReady())
+    return reject("WAYLAND_TARGET_NOT_READY");
+  if (!active.WaylandTarget()->SurfaceDomain())
+    return reject("SURFACE_DOMAIN_UNAVAILABLE");
+  if (!active.RealizationKey())
+    return reject("REALIZATION_KEY_UNAVAILABLE");
 
   const auto* surface = active.WaylandTarget()->SurfaceOwner();
   const auto& activePolicy = active.OutputPolicy();
@@ -1647,6 +2691,25 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
                                 desired.outputPolicy.outputPrimaries ==
                                     KODI::VIDEO::OutputColorPrimaries::BT2020 &&
                                 !active.OutputTransitionProvenance();
+
+  const bool pqVideoPreparationSuccessor =
+      desired.videoOutputPreparationIntent &&
+      desired.videoOutputPreparationIntent->IsValid() && !desired.outputTransitionCorrelation &&
+      presentation.preparing &&
+      desired.videoOutputPreparationIntent->presentationTargetGeneration ==
+          presentation.preparing->generation &&
+      desired.videoOutputPreparationIntent->presentationTargetIdentity ==
+          presentation.preparing->identity &&
+      desired.videoRequest && activePolicy &&
+      activePolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      desired.outputPolicy.IsValid() &&
+      desired.outputPolicy.encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      desired.outputPolicy.outputPrimaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+      desired.videoOutputPreparationIntent->outputPolicyAuthorityIdentity ==
+          desired.outputPolicy.authorityIdentity &&
+      desired.videoOutputPreparationIntent->outputPolicyGeneration ==
+          desired.outputPolicy.generation &&
+      !active.OutputTransitionProvenance();
 
   // An output-environment refresh does not require the current SDR video
   // generation to stop accepting work before its successor can be prepared.
@@ -1684,13 +2747,36 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
       (!active.VideoGraph() || m_renderManager == nullptr);
   if (!surface || !surface->IsValid() || surface->Display() != snapshot.display ||
       surface->WaylandSurface() != snapshot.surface ||
-      surface->SurfaceIdentity() != snapshot.surfaceIdentity ||
-      desired.foundation.display != snapshot.display || desired.surface != snapshot.surface ||
-      desired.surfaceIdentity != snapshot.surfaceIdentity ||
-      active.OutputTransitionProvenance() ||
-      (!pqVideoSuccessor && !sdrEnvironmentVideoSuccessor &&
-       !existingNonVideoSuccessor))
+      surface->SurfaceIdentity() != snapshot.surfaceIdentity)
+  {
+    reportGate("BLOCKED", "ACTIVE_SURFACE_MISMATCH", true, pqVideoSuccessor,
+               pqVideoPreparationSuccessor, sdrEnvironmentVideoSuccessor,
+               existingNonVideoSuccessor);
     return false;
+  }
+  if (desired.foundation.display != snapshot.display || desired.surface != snapshot.surface ||
+      desired.surfaceIdentity != snapshot.surfaceIdentity)
+  {
+    reportGate("BLOCKED", "DESIRED_SURFACE_MISMATCH", true, pqVideoSuccessor,
+               pqVideoPreparationSuccessor, sdrEnvironmentVideoSuccessor,
+               existingNonVideoSuccessor);
+    return false;
+  }
+  if (active.OutputTransitionProvenance())
+  {
+    reportGate("BLOCKED", "ACTIVE_TRANSITION_PROVENANCE_PRESENT", true, pqVideoSuccessor,
+               pqVideoPreparationSuccessor, sdrEnvironmentVideoSuccessor,
+               existingNonVideoSuccessor);
+    return false;
+  }
+  if (!pqVideoSuccessor && !pqVideoPreparationSuccessor && !sdrEnvironmentVideoSuccessor &&
+      !existingNonVideoSuccessor)
+  {
+    reportGate("BLOCKED", "NO_QUALIFIED_SUCCESSOR_ROUTE", true, pqVideoSuccessor,
+               pqVideoPreparationSuccessor, sdrEnvironmentVideoSuccessor,
+               existingNonVideoSuccessor);
+    return false;
+  }
 
   if (sdrEnvironmentVideoSuccessor)
   {
@@ -1708,17 +2794,30 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
       (desired.foundation.expectedIdentity &&
        *desired.foundation.expectedIdentity != physicalDevice) ||
       (snapshot.physicalDeviceIdentity && *snapshot.physicalDeviceIdentity != physicalDevice))
+  {
+    reportGate("BLOCKED", "PHYSICAL_DEVICE_IDENTITY_MISMATCH", true, pqVideoSuccessor,
+               pqVideoPreparationSuccessor, sdrEnvironmentVideoSuccessor,
+               existingNonVideoSuccessor);
     return false;
+  }
 
   // The active runtime must still be the current surface/drawable/presentation realization.
   // This is freshness needed to keep S1 render-admissible, not a successor-selection key.
   const auto activeSnapshotKey = MakeVulkanRuntimeRealizationKey(snapshot, physicalDevice);
   if (!activeSnapshotKey || *activeSnapshotKey != *active.RealizationKey())
+  {
+    reportGate("BLOCKED", "ACTIVE_REALIZATION_STALE", true, pqVideoSuccessor,
+               pqVideoPreparationSuccessor, sdrEnvironmentVideoSuccessor,
+               existingNonVideoSuccessor);
     return false;
+  }
 
   // CreateFromRecipe shares these exact strong lifetime authorities when the device and
   // surface identities above match. Candidate graphs and image pools are then separately
   // allocated; their preparation path does not submit command-pool work or create a swapchain.
+  reportGate("ALLOWED", "QUALIFIED_COEXISTENCE", true, pqVideoSuccessor,
+             pqVideoPreparationSuccessor, sdrEnvironmentVideoSuccessor,
+             existingNonVideoSuccessor);
   return true;
 }
 
@@ -1862,6 +2961,54 @@ CWinSystemWaylandVulkan::PrepareHostActivation(VulkanRuntimeBundle& runtime) noe
                               m_hostActivationTicketGeneration == std::numeric_limits<uint64_t>::max());
     return std::nullopt;
   }
+  auto& authority = GetPresentationTargetAuthority();
+  const auto presentation = authority.Snapshot();
+  const auto& candidateIdentity = runtime.OutputPresentationTargetIdentity();
+  const auto candidateGeneration =
+      KODI::VIDEO::PresentationTargetGeneration{runtime.OutputPresentationTargetGeneration()};
+  if (!candidateIdentity.IsValid() || !candidateGeneration.IsValid() ||
+      !runtime.RealizationKey() || !runtime.RealizationKey()->IsValid() ||
+      candidateIdentity.drawable != runtime.RealizationKey()->drawable)
+  {
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+                              "PRESENTATION-CONDUCTOR prepare rejected reason=CANDIDATE_IDENTITY_VALIDATION identityValid={} targetGeneration={} realizationKey={} drawableMatch={}",
+                              candidateIdentity.IsValid(), candidateGeneration.value,
+                              runtime.RealizationKey().has_value(),
+                              runtime.RealizationKey() && candidateIdentity.drawable == runtime.RealizationKey()->drawable);
+    return std::nullopt;
+  }
+
+  const auto exactPreparing = presentation.preparing &&
+                                      presentation.preparing->generation == candidateGeneration &&
+                                      presentation.preparing->identity == candidateIdentity
+                                  ? presentation.preparing
+                                  : std::nullopt;
+  const auto exactActive = presentation.active &&
+                                   presentation.active->generation == candidateGeneration &&
+                                   presentation.active->identity == candidateIdentity &&
+                                   !presentation.preparing
+                               ? presentation.active
+                               : std::nullopt;
+  const bool pqCandidate = runtime.OutputPolicy() &&
+                           runtime.OutputPolicy()->encoding ==
+                               KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  const auto target = pqCandidate ? exactPreparing
+                                  : (exactPreparing ? exactPreparing : exactActive);
+  if (!target)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+                              "PRESENTATION-CONDUCTOR prepare rejected reason=NO_EXACT_PTA_TARGET "
+                              "pqCandidate={} candidateGeneration={} preparingGeneration={} "
+                              "preparingIdentityMatch={} activeGeneration={} activeIdentityMatch={}",
+                              pqCandidate, candidateGeneration.value,
+                              presentation.preparing ? presentation.preparing->generation.value : 0,
+                              presentation.preparing &&
+                                  presentation.preparing->identity == candidateIdentity,
+                              presentation.active ? presentation.active->generation.value : 0,
+                              presentation.active && presentation.active->identity == candidateIdentity);
+    return std::nullopt;
+  }
+
   const auto staged = CRenderSystemVulkan::PrepareHostActivation(runtime, m_renderManager);
   if (!staged)
   {
@@ -1872,62 +3019,7 @@ CWinSystemWaylandVulkan::PrepareHostActivation(VulkanRuntimeBundle& runtime) noe
     return std::nullopt;
   }
 
-  auto& authority = GetPresentationTargetAuthority();
-  auto presentation = authority.Snapshot();
-  const auto& candidateIdentity = runtime.OutputPresentationTargetIdentity();
-  if (!candidateIdentity.IsValid() || !runtime.RealizationKey() ||
-      runtime.RealizationKey()->presentation.value == 0 ||
-      candidateIdentity.drawable != runtime.RealizationKey()->drawable)
-  {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                              "PRESENTATION-CONDUCTOR prepare rejected reason=CANDIDATE_IDENTITY_VALIDATION identityValid={} realizationKey={} presentation={} drawableMatch={}",
-                              candidateIdentity.IsValid(), runtime.RealizationKey().has_value(),
-                              runtime.RealizationKey() ? runtime.RealizationKey()->presentation.value : 0,
-                              runtime.RealizationKey() && candidateIdentity.drawable == runtime.RealizationKey()->drawable);
-    CRenderSystemVulkan::CancelHostActivation(*staged);
-    return std::nullopt;
-  }
-
-  const bool alreadyPreparing = presentation.preparing &&
-                                presentation.preparing->identity == candidateIdentity;
-  const bool alreadyActive = presentation.active &&
-                             presentation.active->identity == candidateIdentity &&
-                             !presentation.preparing;
-  if (!alreadyPreparing && !alreadyActive)
-  {
-    const auto reconciled = authority.ReconcileCandidate(
-        {KODI::VIDEO::PresentationTargetCandidateAvailability::AVAILABLE,
-         candidateIdentity});
-    if (reconciled != KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED)
-    {
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                                "PRESENTATION-CONDUCTOR prepare rejected reason=CANDIDATE_RECONCILE result={}",
-                                static_cast<int>(reconciled));
-      CRenderSystemVulkan::CancelHostActivation(*staged);
-      return std::nullopt;
-    }
-    presentation = authority.Snapshot();
-  }
-
-  const bool activeReaffirmed = presentation.active &&
-                                presentation.active->identity == candidateIdentity &&
-                                !presentation.preparing;
-  const auto target = activeReaffirmed
-                          ? presentation.active
-                          : (presentation.preparing &&
-                                     presentation.preparing->identity == candidateIdentity
-                                 ? presentation.preparing
-                                 : std::nullopt);
-  if (!target)
-  {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                              "PRESENTATION-CONDUCTOR prepare rejected reason=NO_EXACT_TARGET preparing={} active={} candidateDrawable={} candidateSurface={}",
-                              presentation.preparing.has_value(), presentation.active.has_value(),
-                              candidateIdentity.drawable.value,
-                              candidateIdentity.surface.generation);
-    CRenderSystemVulkan::CancelHostActivation(*staged);
-    return std::nullopt;
-  }
+  const bool activeReaffirmed = exactActive.has_value();
 
   const KODI::VIDEO::PresentationTargetActivationEvidence evidence{
       target->generation,
@@ -1949,6 +3041,19 @@ CWinSystemWaylandVulkan::PrepareHostActivation(VulkanRuntimeBundle& runtime) noe
     CRenderSystemVulkan::CancelHostActivation(*staged);
     return std::nullopt;
   }
+
+  const auto stagedObservation =
+      m_runtimeController ? m_runtimeController->StagedPreparationObservation() : std::nullopt;
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "PRESENTATION-CONDUCTOR prepare result=ACCEPTED runtimeGeneration={} targetGeneration={} "
+      "targetSurface={} targetDrawable={} pqCandidate={} ptaPreparingMatch={} "
+      "armState={} candidateEligibility={} pqOutputComplete={}",
+      runtime.Generation(), target->generation.value, target->identity.surface.generation,
+      target->identity.drawable.value, pqCandidate, exactPreparing.has_value(),
+      stagedObservation ? static_cast<int>(stagedObservation->armState) : -1,
+      static_cast<int>(runtime.PresentationEligibility()),
+      runtime.PqOutputGraph() && runtime.PqOutputGraph()->Publication().HasCurrent());
 
   ++m_hostActivationTicketGeneration;
   m_stagedHostActivation = *staged;
@@ -2083,14 +3188,14 @@ CWinSystemWaylandVulkan::PrepareOutputActivation(
       if (predecessor)
       {
         auto* oldWayland = predecessor->WaylandTarget();
-        if (!predecessor->IsQuiescent() || !oldWayland ||
+        if (!predecessor->IsLocallyQuiescent() || !oldWayland ||
             !oldWayland->Target().IsReady())
         {
           KODI_VULKAN_DIAGNOSTIC_LOG(
               LOGINFO,
               "R1-OUTPUT-ACT-WAIT stage=PREDECESSOR "
               "quiescent={} waylandPresent={} targetReady={}",
-              predecessor->IsQuiescent(),
+              predecessor->IsLocallyQuiescent(),
               oldWayland != nullptr,
               oldWayland && oldWayland->Target().IsReady());
           return OutputActivationPreparation::WAITING;
@@ -2227,6 +3332,42 @@ void CWinSystemWaylandVulkan::OutputActivationCommitted(
     return;
   }
 
+  const auto candidatePolicy = candidate.OutputPolicy();
+  if (candidatePolicy && candidatePolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ)
+  {
+    const auto scope = GetVideoOutputPreparationAuthority().CandidateScope();
+    const auto presentation = GetPresentationTargetAuthority().Snapshot();
+    if (!reservation.IsValid() || !scope ||
+        scope->runtimeCandidateOwner != candidate.OwnerInstanceIdentity() ||
+        scope->runtimeGeneration != candidate.Generation() ||
+        GetVideoOutputPreparationAuthority().CandidateCorrelation(*scope) !=
+            reservation.correlation ||
+        !presentation.active || presentation.active->generation != scope->presentationGeneration ||
+        presentation.active->identity != scope->presentationIdentity)
+    {
+      CLog::Log(LOGFATAL,
+                "WAYLAND-VULKAN committed PQ target lacks exact candidate S/I/T/G promotion "
+                "authority; requesting fail-closed shutdown");
+      if (m_runtimeController)
+        m_runtimeController->RequestShutdown();
+      return;
+    }
+
+    const auto promoted = GetVideoOutputPreparationAuthority().PromoteCandidateToActive(
+        *scope, reservation.correlation);
+    if (!promoted || !m_renderManager ||
+        !m_renderManager->PromoteVulkanCandidateOutputPreparation(
+            *scope, reservation.correlation, *promoted))
+    {
+      CLog::Log(LOGFATAL,
+                "WAYLAND-VULKAN failed to promote exact PQ candidate preparation after PTA "
+                "activation; requesting fail-closed shutdown");
+      if (m_runtimeController)
+        m_runtimeController->RequestShutdown();
+      return;
+    }
+  }
+
   // The conductor now records the physical target role. Publish corresponding preparation
   // facts only after that exact authority transition has committed.
   if (ownerThread)
@@ -2238,7 +3379,6 @@ void CWinSystemWaylandVulkan::OutputActivationCommitted(
     // successor is authoritative, restore the exact current PresentationFrame
     // target before normal video presentation continues. Do not carry the
     // candidate T forward and do not weaken exact-target validation.
-    const auto& candidatePolicy = candidate.OutputPolicy();
     if (predecessor && m_renderManager &&
         candidate.VideoGraph() &&
         candidatePolicy &&
@@ -2311,11 +3451,18 @@ bool CWinSystemWaylandVulkan::RuntimeRequiredByPresentationAuthority(
       if (exactOwner)
         return exactOwner == &runtime;
     }
-    const auto& realization = runtime.RealizationKey();
-    return realization && realization->presentation.value == target->generation.value &&
-           runtime.OutputPresentationTargetIdentity() == target->identity;
+    return RuntimeMatchesPresentationTarget(runtime, *target);
   };
   return requiredBy(presentation.active) || requiredBy(presentation.retiring);
+}
+
+bool CWinSystemWaylandVulkan::RuntimeMatchesPresentationTarget(
+    const VulkanRuntimeBundle& runtime,
+    const KODI::VIDEO::PresentationTargetInstance& target) noexcept
+{
+  return target.IsStructurallyValid() &&
+         runtime.OutputPresentationTargetGeneration() == target.generation.value &&
+         runtime.OutputPresentationTargetIdentity() == target.identity;
 }
 
 bool CWinSystemWaylandVulkan::ProgressRetiredRuntimeResources(
@@ -2351,7 +3498,7 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
       candidateDescription == VulkanRuntimeCandidateImageDescriptionRetirementStatus::COMPLETE;
 
   const bool terminalAuthority = HasFinalShutdownAuthority(runtime);
-  if (!runtime.IsQuiescent() && !terminalAuthority)
+  if (!runtime.IsLocallyQuiescent() && !terminalAuthority)
     return Progress::PENDING;
 
   const auto activeOwner = runtime.ActiveOutputOwnerIdentity();
@@ -2363,7 +3510,7 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
     if (terminalAuthority && !runtime.IsFinalShutdownTerminal() &&
         !FinalizeRuntimeForFinalShutdown(runtime))
       return Progress::FAILED;
-    return runtime.IsQuiescent() || runtime.IsFinalShutdownTerminal()
+    return runtime.IsLocallyQuiescent() || runtime.IsFinalShutdownTerminal()
                ? Progress::COMPLETE
                : Progress::PENDING;
   }
@@ -2397,7 +3544,8 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
     if (bindings.empty())
       return runtime.HasOutputOwnerBindingsPublished() ? Progress::FAILED : Progress::COMPLETE;
 
-    if (terminalAuthority && !runtime.IsQuiescent() && !runtime.IsFinalShutdownTerminal())
+    if (terminalAuthority && !runtime.IsLocallyQuiescent() &&
+        !runtime.IsFinalShutdownTerminal())
     {
       // External metadata/GUI owners still require their own exact owner-thread retirement.
       // Terminal device authority only substitutes for Vulkan-owned physical retirement.
@@ -2527,6 +3675,84 @@ CWinSystemWaylandVulkan::GetOutputPreparationGuiSnapshot() const
   return m_outputPreparationGuiOwner.GetSnapshot();
 }
 
+bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateCurrent(
+    const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope) const
+{
+  using namespace KODI::VIDEO;
+  if (!scope.IsValid() || !m_runtimeController ||
+      !GetVideoOutputPreparationAuthority().CandidateMatches(scope))
+    return false;
+
+  const auto staged = m_runtimeController->StagedPreparationObservation();
+  const auto* runtime = m_runtimeController->StagedExecutionRuntime();
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  const auto& intent = m_runtimeRecipe.videoOutputPreparationIntent;
+  if (!staged || !runtime || !intent || !intent->IsValid() || staged->intent != *intent ||
+      m_runtimeRecipe.outputEnvironment.Identity() != scope.outputEnvironment ||
+      staged->candidateOwner != scope.runtimeCandidateOwner ||
+      staged->candidateRuntimeGeneration != scope.runtimeGeneration ||
+      intent->sourceIdentity.epoch != scope.sourceIdentity.epoch ||
+      intent->sourceIdentity.sequence != scope.sourceIdentity.sequence ||
+      intent->sourceIdentity.timelineGeneration != scope.sourceIdentity.timelineGeneration ||
+      intent->intentGeneration != scope.intentGeneration ||
+      intent->rendererPolicyGeneration != scope.rendererGeneration ||
+      intent->displayPolicyGeneration != scope.displayGeneration ||
+      intent->settingsPolicyGeneration != scope.settingsGeneration ||
+      intent->presentationTargetGeneration != scope.presentationGeneration ||
+      intent->presentationTargetIdentity != scope.presentationIdentity ||
+      intent->outputPolicyAuthorityIdentity != scope.outputPolicy.authorityIdentity ||
+      intent->outputPolicyGeneration != scope.outputPolicy.generation ||
+      runtime->OwnerInstanceIdentity() != scope.runtimeCandidateOwner ||
+      runtime->Generation() != scope.runtimeGeneration || !runtime->IsPreparedForActivation() ||
+      runtime->OutputPresentationTargetGeneration() != scope.presentationGeneration.value ||
+      runtime->OutputPresentationTargetIdentity() != scope.presentationIdentity ||
+      !presentation.preparing ||
+      presentation.preparing->generation != scope.presentationGeneration ||
+      presentation.preparing->identity != scope.presentationIdentity)
+    return false;
+
+  const auto policy = runtime->OutputPolicy();
+  const auto& environment = runtime->OutputEnvironment();
+  const auto* wayland = runtime->WaylandTarget();
+  const auto& descriptionOwner = runtime->CandidateImageDescription();
+  const auto* composition = runtime->CompositionGraph();
+  const auto compositionPreparation = composition ? composition->ObserveTargetPreparation()
+                                                  : std::nullopt;
+  if (!policy || policy->authorityIdentity != scope.outputPolicy.authorityIdentity ||
+      policy->generation != scope.outputPolicy.generation ||
+      policy->encoding != OutputSurfaceEncoding::PQ || !environment ||
+      environment->Identity() != scope.outputEnvironment ||
+      !environment->IsValidForDisplay(scope.displayGeneration) || !wayland ||
+      wayland->Realization().surfaceEncoding != OutputSurfaceEncoding::PQ ||
+      wayland->Realization().primaries != OutputColorPrimaries::BT2020 ||
+      wayland->Realization().transfer != OutputColorTransfer::PQ ||
+      wayland->Realization().range != scope.presentationIdentity.output.range ||
+      wayland->Realization().channelDepth != 10 || !runtime->PqOutputContract() ||
+      !runtime->PqOutputContract()->IsValid() ||
+      runtime->PqOutputContract()->channelDepth != wayland->Realization().channelDepth ||
+      !wayland->PreparedPqPresentationRepresentation() || !descriptionOwner || !composition ||
+      !compositionPreparation || !compositionPreparation->IsValid() ||
+      compositionPreparation->mode !=
+          KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 ||
+      compositionPreparation->executionContext.contextGeneration !=
+          scope.executionContextGeneration ||
+      composition->ExecutionContext() != compositionPreparation->executionContext ||
+      composition->WorkingDomain().policy != scope.outputPolicy)
+    return false;
+
+  const auto description = descriptionOwner->GetSnapshot();
+  return description.state == WaylandCandidateImageDescriptionState::READY &&
+         description.preparedResourceGeneration == scope.imageDescriptionResourceGeneration &&
+         description.identity.runtimeCandidate == scope.runtimeCandidateOwner &&
+         description.identity.runtimeGeneration == scope.runtimeGeneration &&
+         description.identity.outputPolicy == scope.outputPolicy &&
+         description.identity.surface == scope.presentationIdentity.surface &&
+         description.identity.drawable == scope.presentationIdentity.drawable &&
+         description.parameters && intent->outputImageDescription &&
+         HasSameOutputImageDescriptionContract(*description.parameters,
+                                               *intent->outputImageDescription);
+}
+
 CWinSystemWaylandVulkan::OutputPreparationFactsStatus
 CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
     const VulkanRuntimeBundle& runtime) noexcept
@@ -2639,13 +3865,50 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
     return OutputPreparationFactsStatus::WAITING_FOR_ACTIVE_PRESENTATION_RUNTIME;
   }
 
-  // A ready target is the committed physical realization from which S is derived. PQ remains
-  // candidate-owned and outside the ordinary SDR S/I/T/G producer route.
-  if (!identity.IsValid() || realization.surfaceEncoding != OutputSurfaceEncoding::SDR ||
-      realization.primaries != OutputColorPrimaries::BT709 ||
-      realization.transfer != OutputColorTransfer::SDR || realization.channelDepth == 0 ||
+  const auto policy = baselineRuntime->OutputPolicy();
+  const auto compositionPreparation = baselineRuntime->CompositionGraph()
+                                          ? baselineRuntime->CompositionGraph()
+                                                ->ObserveTargetPreparation()
+                                          : std::nullopt;
+  const bool sdrRoute =
+      realization.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+      realization.primaries == OutputColorPrimaries::BT709 &&
+      realization.transfer == OutputColorTransfer::SDR && policy &&
+      policy->encoding == OutputSurfaceEncoding::SDR;
+  const auto description = baselineRuntime->CandidateImageDescription()
+                               ? std::optional{baselineRuntime->CandidateImageDescription()
+                                                   ->GetSnapshot()}
+                               : std::nullopt;
+  const bool pqRoute =
+      realization.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+      realization.primaries == OutputColorPrimaries::BT2020 &&
+      realization.transfer == OutputColorTransfer::PQ && policy &&
+      policy->encoding == OutputSurfaceEncoding::PQ && baselineRuntime->PqOutputContract() &&
+      baselineRuntime->PqOutputContract()->IsValid() && description &&
+      description->state == WaylandCandidateImageDescriptionState::READY &&
+      description->preparedResourceGeneration != 0 &&
+      description->identity.runtimeCandidate == baselineRuntime->OwnerInstanceIdentity() &&
+      description->identity.runtimeGeneration == baselineRuntime->Generation() &&
+      description->identity.outputPolicy ==
+          OutputPolicyGenerationIdentity{policy->authorityIdentity, policy->generation} &&
+      description->identity.surface == identity.surface &&
+      description->identity.drawable == identity.drawable && compositionPreparation &&
+      compositionPreparation->IsValid() &&
+      compositionPreparation->mode ==
+          KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::HDR_LINEAR_BT2020;
+  const bool supportedRoute = sdrRoute || pqRoute;
+  const auto activeGuiEncoding =
+      sdrRoute ? GuiCompositeEncoding::SDR_DIRECT : GuiCompositeEncoding::SDR_IN_PQ;
+  const uint64_t activeGuiResourceGeneration =
+      sdrRoute ? 0 : baselineRuntime->Generation();
+
+  // Semantic output facts are projected only from the runtime backing the
+  // exact ACTIVE PTA target. SDR retains its legacy direct route; PQ uses the
+  // already-promoted candidate resources and never re-prepares its description.
+  if (!identity.IsValid() || !supportedRoute || realization.channelDepth == 0 ||
       realization.executionContext != identity.executionContext ||
-      realization.range != *environment->range)
+      realization.range != *environment->range ||
+      (pqRoute && (realization.channelDepth != 10 || !activeGuiResourceGeneration)))
   {
     CLog::Log(LOGWARNING,
               "BASELINE-ADOPT stage=REJECT reason=ACTIVE_PRESENTATION_REALIZATION_INVALID");
@@ -2675,16 +3938,16 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
     }
     const auto surfaceBegin =
         m_outputPreparationSurfaceOwner.BeginPhysicalLifetime(
-            OutputSurfaceEncoding::SDR);
+            realization.surfaceEncoding);
     const auto guiBegin =
         m_outputPreparationGuiOwner.BeginPhysicalLifetime(
-            GuiCompositeEncoding::SDR_DIRECT);
+            activeGuiEncoding);
 
     if (!accepted(surfaceBegin) || !accepted(guiBegin))
     {
       CLog::Log(
           LOGERROR,
-          "WAYLAND-VULKAN failed to begin active SDR "
+          "WAYLAND-VULKAN failed to begin active output "
           "output-preparation producer lifetime");
       return OutputPreparationFactsStatus::REJECTED;
     }
@@ -2692,26 +3955,26 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
 
   const auto surface =
       m_outputPreparationSurfaceOwner.PublishAvailable(
-          OutputSurfaceEncoding::SDR,
+          realization.surfaceEncoding,
           realization.channelDepth,
           realization.range,
           OutputPreparationSupport::UNSUPPORTED);
 
-  // SDR_DIRECT has no independently prepared HDR GUI resource. GUI policy
-  // facts come from the authoritative output environment.
+  // The resource generation names the candidate composition target-pool
+  // lifetime already owned by this runtime; it is not a per-frame target.
   const auto gui =
       m_outputPreparationGuiOwner.PublishAvailable(
-          GuiCompositeEncoding::SDR_DIRECT,
+          activeGuiEncoding,
           *environment->guiReferenceWhiteNits,
           *environment->range,
           OutputPreparationSupport::UNSUPPORTED,
-          0);
+          activeGuiResourceGeneration);
 
   if (!accepted(surface) || !accepted(gui))
   {
       CLog::Log(
           LOGERROR,
-          "WAYLAND-VULKAN failed to publish active SDR "
+          "WAYLAND-VULKAN failed to publish active output "
           "output-preparation facts");
     return OutputPreparationFactsStatus::REJECTED;
   }
@@ -2724,26 +3987,69 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
   const auto guiSnapshot =
       m_outputPreparationGuiOwner.GetSnapshot();
 
-  bool baselineAvailable{false};
-  if (m_renderManager && identity.IsValid())
+  bool baselineAvailable{pqRoute};
+  if (sdrRoute && identity.IsValid())
   {
+    const auto geometry = target.Geometry().drawableExtent;
+    if (geometry.Width() <= 0 || geometry.Height() <= 0 ||
+        !guiSnapshot.facts.IsValid() ||
+        guiSnapshot.facts.availability != OutputPreparationAvailability::AVAILABLE ||
+        guiSnapshot.facts.encoding != GuiCompositeEncoding::SDR_DIRECT ||
+        !guiSnapshot.facts.range)
+      return OutputPreparationFactsStatus::REJECTED;
+
+    VideoOutputContracts contracts;
+    contracts.surface = {realization.surfaceEncoding, realization.channelDepth,
+                         realization.range};
+    contracts.metadata.encoding = realization.surfaceEncoding;
+    contracts.metadata.primaries = realization.primaries;
+    contracts.metadata.transfer = realization.transfer;
+    contracts.metadata.range = realization.range;
+    contracts.gui = {GuiCompositeEncoding::SDR_DIRECT,
+                     guiSnapshot.facts.sdrReferenceWhiteNits, *guiSnapshot.facts.range};
+    contracts.participants = OutputParticipantComposition::GUI_ONLY;
+    contracts.videoRenderTargetRequired = false;
+    contracts.outputWidth = static_cast<uint32_t>(geometry.Width());
+    contracts.outputHeight = static_cast<uint32_t>(geometry.Height());
+    contracts.executionContextGeneration = identity.executionContext.contextGeneration;
+
+    const OutputExistingPhysicalBaselineFacts baselineFacts{
+        {presentation.active->generation, presentation.active->identity},
+        baselineRuntime->OwnerInstanceIdentity(), baselineRuntime->Generation(),
+        identity.swapchainGeneration, identity.executionContext.contextGeneration,
+        surfaceSnapshot.facts};
     CLog::Log(LOGINFO,
               "BASELINE-ADOPT stage=PHYSICAL_FACTS runtimePresent={} runtimeState={} "
               "runtimeOwner={} runtimeGeneration={} presentationActivePresent=checked "
               "surfacePresent={} surfaceGeneration={} drawableGeneration={} "
               "presentationGeneration={} runtimeOutputTargetPresent={} runtimeOutputTargetCount={} "
-              "guiPresent={} metadataRequirement=NATIVE_SDR qualification={}",
+              "guiPresent={} metadataRequirement=NATIVE_SDR qualification=APPLICATION_STARTUP",
               baselineRuntime->IsActive(), RuntimeStateName(baselineRuntime->State()),
               baselineRuntime->OwnerInstanceIdentity().value, baselineRuntime->Generation(),
               identity.surface.IsValid(), identity.swapchainGeneration,
               identity.drawable.value, identity.presentationGeneration,
               outputTargets->TargetCount() != 0, outputTargets->TargetCount(),
-              guiSnapshot.IsValid(),
-              m_renderManager->OutputPreparationCollectorQualificationGeneration());
-    baselineAvailable = m_renderManager->StageVulkanExistingOutputBaseline(
-        baselineRuntime->OwnerInstanceIdentity(), baselineRuntime->Generation(), identity.surface,
-        identity.drawable, identity.presentationGeneration, identity.swapchainGeneration,
-        identity.executionContext.contextGeneration, surfaceSnapshot.facts);
+              guiSnapshot.IsValid());
+    const auto adopted = GetVideoOutputTransitionService().AdoptExistingPhysicalBaseline(
+        baselineFacts, contracts);
+    baselineAvailable = adopted.code == OutputCoordinatorResultCode::ADOPTED_BASELINE;
+    if (baselineAvailable)
+    {
+      const auto& active = GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+      CLog::Log(LOGINFO,
+                "OUTPUT-COORDINATOR-MUTATION operation=adopt-baseline activeOwner=0->{} "
+                "physicalTargetGeneration={} runtimeOwner={} runtimeGeneration={} "
+                "coordinatorPending={}",
+                active ? active->ownerIdentity.value : 0, presentation.active->generation.value,
+                baselineRuntime->OwnerInstanceIdentity().value, baselineRuntime->Generation(),
+                GetVideoOutputTransitionService().Observer().Coordinator().GetPending().has_value());
+    }
+    else
+    {
+      CLog::Log(LOGWARNING,
+                "BASELINE-ADOPT stage=REJECT reason=TRANSITION_SERVICE_REJECTED status={}",
+                static_cast<int>(adopted.code));
+    }
   }
 
   CLog::Log(
@@ -2821,10 +4127,19 @@ bool CWinSystemWaylandVulkan::Retire(VulkanRuntimeBundle& runtime) noexcept
 bool CWinSystemWaylandVulkan::RetireSupersededRuntime(VulkanRuntimeBundle& runtime) noexcept
 {
   if (!CheckRuntimeOwnerThread() || CRenderSystemVulkan::RuntimeBundle() == &runtime ||
-      (!runtime.IsQuiescent() &&
+      (!runtime.IsLocallyQuiescent() &&
        !(m_finalShutdownRequested && runtime.IsFinalShutdownTerminal())) ||
       !RetiredRuntimeResourcesTerminal(runtime))
     return false;
+  if (const auto candidateScope = GetVideoOutputPreparationAuthority().CandidateScope();
+      candidateScope && candidateScope->runtimeCandidateOwner == runtime.OwnerInstanceIdentity() &&
+      candidateScope->runtimeGeneration == runtime.Generation())
+  {
+    if (const auto gui = GetGuiCompositeParticipantSnapshot(); gui && gui->ready &&
+        gui->ready->resource.generation == candidateScope->runtimeGeneration)
+      static_cast<void>(RevokeGuiCompositeCandidate(*gui->ready));
+    static_cast<void>(GetVideoOutputPreparationAuthority().RevokeCandidate(*candidateScope));
+  }
   if (!runtime.IsFinalShutdownTerminal() &&
       (!runtime.BeginRetire() || !runtime.FinishRetire()))
     return false;
@@ -2843,6 +4158,8 @@ void CWinSystemWaylandVulkan::Detach(VulkanRuntimeBundle& runtime) noexcept
 
 bool CWinSystemWaylandVulkan::BeginBaseRender() noexcept
 {
+  if (m_beginBaseRenderForTesting)
+    return true;
   return CRenderSystemVulkan::BeginRender();
 }
 
@@ -2871,16 +4188,28 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
     return false;
   }
 
-  auto* runtime = m_runtimeController ? m_runtimeController->CurrentExecutionRuntime() : nullptr;
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  auto* runtime = m_runtimeController && presentation.active
+                      ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+                            presentation.active->generation, presentation.active->identity)
+                      : nullptr;
   if (!runtime)
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=0 controllerPresent={} "
-              "controllerState={} controllerGeneration={} reason=NO_ACTIVE_RUNTIME",
+              "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=0 reason=NO_EXACT_ACTIVE_OWNER "
+              "activePresent={} activeGeneration={} activeSurface={} activeDrawable={} "
+              "controllerPresent={} controllerState={} controllerGeneration={} currentRuntimeGeneration={}",
+              presentation.active.has_value(),
+              presentation.active ? presentation.active->generation.value : 0,
+              presentation.active ? presentation.active->identity.surface.generation : 0,
+              presentation.active ? presentation.active->identity.drawable.value : 0,
               m_runtimeController != nullptr,
               m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
                                   : "NO_CONTROLLER",
-              m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0);
+              m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0,
+              m_runtimeController && m_runtimeController->CurrentExecutionRuntime()
+                  ? m_runtimeController->CurrentExecutionRuntime()->Generation()
+                  : 0);
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=ADMISSION status=REJECTED reason=NO_ACTIVE_RUNTIME");
     return false;
@@ -2894,13 +4223,20 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=1 state={} runtimeGeneration={} "
             "controllerState={} controllerGeneration={} executionGeneration={} "
-            "presentationGeneration={} drawableGeneration={}",
+            "presentationGeneration={} drawableGeneration={} ptaActiveGeneration={} "
+            "ptaSurface={} ptaDrawable={} currentRuntimeGeneration={} exactOwner=1",
             RuntimeStateName(runtime->State()), runtime->Generation(),
             m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
                                 : "NO_CONTROLLER",
             m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0,
             execution.contextGeneration, realization ? realization->presentation.value : 0,
-            realization ? realization->drawable.value : 0);
+            realization ? realization->drawable.value : 0,
+            presentation.active->generation.value,
+            presentation.active->identity.surface.generation,
+            presentation.active->identity.drawable.value,
+            m_runtimeController && m_runtimeController->CurrentExecutionRuntime()
+                ? m_runtimeController->CurrentExecutionRuntime()->Generation()
+                : 0);
 
   // Install the physical output baseline before video-graph attachment can
   // lead to the first output-preparation command. The baseline is owned by
@@ -3048,6 +4384,10 @@ void CWinSystemWaylandVulkan::DetachVideoRenderManager(CRenderManager& renderMan
       "reason=RENDER_MANAGER_TERMINAL_DETACH");
 
   m_renderManager = nullptr;
+  {
+    std::unique_lock lock(m_videoOutputPreparationMutex);
+    m_pendingVideoOutputPreparation.reset();
+  }
 
   // Video presentation is no longer expected after terminal RenderManager
   // teardown. This changes frame composition only; the runtime/video graph
@@ -3102,16 +4442,28 @@ bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager
               "admissionAttempted=0");
     return false;
   }
-  auto* runtime = m_runtimeController ? m_runtimeController->CurrentExecutionRuntime() : nullptr;
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  auto* runtime = m_runtimeController && presentation.active
+                      ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+                            presentation.active->generation, presentation.active->identity)
+                      : nullptr;
   if (!runtime)
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=0 controllerPresent={} "
-              "controllerState={} controllerGeneration={} reason=NO_ACTIVE_RUNTIME",
+              "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=0 reason=NO_EXACT_ACTIVE_OWNER "
+              "activePresent={} activeGeneration={} activeSurface={} activeDrawable={} "
+              "controllerPresent={} controllerState={} controllerGeneration={} currentRuntimeGeneration={}",
+              presentation.active.has_value(),
+              presentation.active ? presentation.active->generation.value : 0,
+              presentation.active ? presentation.active->identity.surface.generation : 0,
+              presentation.active ? presentation.active->identity.drawable.value : 0,
               m_runtimeController != nullptr,
               m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
                                   : "NO_CONTROLLER",
-              m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0);
+              m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0,
+              m_runtimeController && m_runtimeController->CurrentExecutionRuntime()
+                  ? m_runtimeController->CurrentExecutionRuntime()->Generation()
+                  : 0);
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-VIDEO-PREPARE phase=RESULT success=0 reason=NO_ACTIVE_RUNTIME "
               "admissionAttempted=0 attachAttempted=0");
@@ -3126,13 +4478,20 @@ bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=RUNTIME_LOOKUP present=1 state={} runtimeGeneration={} "
             "controllerState={} controllerGeneration={} executionGeneration={} "
-            "presentationGeneration={} drawableGeneration={}",
+            "presentationGeneration={} drawableGeneration={} ptaActiveGeneration={} "
+            "ptaSurface={} ptaDrawable={} currentRuntimeGeneration={} exactOwner=1",
             RuntimeStateName(runtime->State()), runtime->Generation(),
             m_runtimeController ? RuntimeControllerStateName(m_runtimeController->CurrentState())
                                 : "NO_CONTROLLER",
             m_runtimeController ? m_runtimeController->RuntimeInstanceGeneration() : 0,
             execution.contextGeneration, realization ? realization->presentation.value : 0,
-            realization ? realization->drawable.value : 0);
+            realization ? realization->drawable.value : 0,
+            presentation.active->generation.value,
+            presentation.active->identity.surface.generation,
+            presentation.active->identity.drawable.value,
+            m_runtimeController && m_runtimeController->CurrentExecutionRuntime()
+                ? m_runtimeController->CurrentExecutionRuntime()->Generation()
+                : 0);
   if (!runtime->IsActive())
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
@@ -3153,13 +4512,127 @@ bool CWinSystemWaylandVulkan::PrepareVideoRenderer(CRenderManager& renderManager
 }
 
 void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
-    const KODI::VIDEO::OutputTransitionCorrelation& correlation,
+    const KODI::VIDEO::OutputCoordinatorResult& request,
+    const KODI::VIDEO::OutputPresentationAuthorization& authorization,
     const KODI::VIDEO::VideoOutputColorState* desiredOutput,
     CRenderManager& renderManager)
 {
+  const auto correlation = request.correlation.value_or(
+      KODI::VIDEO::OutputTransitionCorrelation{});
   if (!correlation.IsValid() || !CheckRuntimeOwnerThread())
     return;
   m_renderManager = &renderManager;
+
+  if (m_runtimeController && request.code == KODI::VIDEO::OutputCoordinatorResultCode::REQUESTED)
+  {
+    const auto staged = m_runtimeController->StagedPreparationObservation();
+    if (staged && staged->armState == VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION)
+    {
+      VulkanVideoOutputPresentationBinding binding;
+      binding.intent = staged->intent;
+      binding.authorization = authorization;
+      binding.coordinatorRequest = request;
+      binding.candidateOwner = staged->candidateOwner;
+      binding.candidateRuntimeGeneration = staged->candidateRuntimeGeneration;
+      binding.realizationKey = staged->realizationKey;
+      const bool outputMatchesIntent =
+          desiredOutput && KODI::VIDEO::IsVideoColorOutputStateValid(*desiredOutput) &&
+          desiredOutput->encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+          desiredOutput->mode == KODI::VIDEO::VideoOutputMode::HDR_PQ &&
+          m_runtimeRecipe.outputPolicy.authorityIdentity ==
+              staged->intent.outputPolicyAuthorityIdentity &&
+          m_runtimeRecipe.outputPolicy.generation == staged->intent.outputPolicyGeneration;
+      bool candidateGuiReady{false};
+      const auto candidateScope = GetVideoOutputPreparationAuthority().CandidateScope();
+      auto* stagedRuntime = m_runtimeController->StagedExecutionRuntime();
+      if (outputMatchesIntent && candidateScope && stagedRuntime &&
+          candidateScope->intentGeneration == staged->intent.intentGeneration &&
+          candidateScope->sourceIdentity.epoch == staged->intent.sourceIdentity.epoch &&
+          candidateScope->sourceIdentity.sequence == staged->intent.sourceIdentity.sequence &&
+          candidateScope->sourceIdentity.timelineGeneration ==
+              staged->intent.sourceIdentity.timelineGeneration &&
+          candidateScope->presentationGeneration.value ==
+              staged->intent.presentationTargetGeneration.value &&
+          candidateScope->presentationIdentity == staged->intent.presentationTargetIdentity &&
+          candidateScope->runtimeCandidateOwner == staged->candidateOwner &&
+          candidateScope->runtimeGeneration == staged->candidateRuntimeGeneration &&
+          GetVideoOutputPreparationAuthority().CandidateCorrelation(*candidateScope) ==
+              request.correlation &&
+          stagedRuntime->CompositionGraph())
+      {
+        const auto guiTarget = stagedRuntime->CompositionGraph()->ObserveTargetPreparation();
+        const auto& environment = stagedRuntime->OutputEnvironment();
+        const auto guiRequest = environment && desiredOutput
+                                    ? KODI::VIDEO::BuildGuiCompositePreparationRequest(
+                                          authorization,
+                                          KODI::VIDEO::VideoOutputPolicyContract{
+                                              *desiredOutput,
+                                              authorization.rendererGeneration,
+                                              authorization.displayGeneration,
+                                              authorization.settingsGeneration,
+                                              *environment,
+                                              KODI::VIDEO::ColorExecutionDisposition::REJECT,
+                                              KODI::VIDEO::SafeFallbackExecution::NONE})
+                                    : std::nullopt;
+        if (guiTarget && guiTarget->IsValid() &&
+            guiTarget->mode == KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::
+                                   HDR_LINEAR_BT2020 &&
+            guiTarget->poolGeneration != 0 && guiRequest)
+        {
+          const auto requestStatus = SubmitGuiCompositePreparationRequest(*guiRequest);
+          const bool requestAccepted =
+              requestStatus == KODI::VIDEO::GuiCompositeParticipantStatus::ACCEPTED ||
+              requestStatus == KODI::VIDEO::GuiCompositeParticipantStatus::DUPLICATE ||
+              requestStatus == KODI::VIDEO::GuiCompositeParticipantStatus::REQUALIFIED;
+          if (requestAccepted)
+          {
+            const auto reportStatus = ReportGuiCompositePreparation(
+                *guiRequest, KODI::VIDEO::GuiCompositeBackendPreparationResult::READY,
+                KODI::VIDEO::GuiCompositeResourceIdentity{
+                    candidateScope->runtimeGeneration});
+            const auto guiSnapshot = GetGuiCompositeParticipantSnapshot();
+            candidateGuiReady =
+                (reportStatus == KODI::VIDEO::GuiCompositeParticipantStatus::READY ||
+                 reportStatus == KODI::VIDEO::GuiCompositeParticipantStatus::DUPLICATE) &&
+                guiSnapshot && guiSnapshot->ready &&
+                KODI::VIDEO::SameGuiCompositePreparationRequest(
+                    guiSnapshot->ready->request, *guiRequest) &&
+                guiSnapshot->ready->resource.generation ==
+                    candidateScope->runtimeGeneration;
+          }
+        }
+      }
+
+      if (outputMatchesIntent && candidateGuiReady &&
+          m_runtimeController->ArmStagedCandidateForPresentation(binding))
+      {
+        // ArmStagedCandidateForPresentation performs the controller recipe mutation atomically
+        // with exact candidate binding. Mirror only the accepted correlation into the owner-side
+        // recipe value; a second SetRecipe here would invalidate that exact binding.
+        m_runtimeRecipe.outputTransitionCorrelation = correlation;
+        m_runtimeRecipeUpdatePending = false;
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGINFO,
+            "VULKAN-VIDEO-PREPARE-INTENT result=ARMED candidate={} runtimeGeneration={} "
+            "correlation={}:{} source={}:{}:{}",
+            staged->candidateOwner.value, staged->candidateRuntimeGeneration,
+            correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration,
+            authorization.identity.epoch, authorization.identity.sequence,
+            authorization.identity.timelineGeneration);
+        return;
+      }
+
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGWARNING,
+          "VULKAN-VIDEO-PREPARE-INTENT result=ARM_REJECTED candidate={} runtimeGeneration={} "
+          "correlation={}:{} outputMatchesIntent={}",
+          staged->candidateOwner.value, staged->candidateRuntimeGeneration,
+          correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration,
+          outputMatchesIntent);
+      return;
+    }
+  }
+
   if (!UpdateRuntimeRecipeForVideoOutputTransition(correlation, desiredOutput))
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGWARNING,

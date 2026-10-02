@@ -24,6 +24,7 @@
 #include "application/Application.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoPlayer/VideoOutputContractBuilder.h"
 #include "messaging/ApplicationMessenger.h"
 #include "rendering/capture/CaptureBlit.h"
 #include "rendering/capture/CaptureMetadata.h"
@@ -479,6 +480,12 @@ CRenderManager::CRenderManager(CDVDClock& clock, IRenderMsg* player)
     m_ownedOutputPreparationAuthority(
         std::make_unique<KODI::VIDEO::VideoOutputPreparationAuthority>()),
     m_outputPreparationAuthority(*m_ownedOutputPreparationAuthority),
+    m_ownedOutputTransitionService(
+        std::make_unique<KODI::VIDEO::VideoOutputTransitionService>()),
+    m_outputTransitionService(*m_ownedOutputTransitionService),
+    m_outputAuthorizationMailbox(m_outputTransitionService.Mailbox()),
+    m_outputShadowObserver(m_outputTransitionService.Observer()),
+    m_outputShadowMutex(m_outputTransitionService.Mutex()),
     m_runtimeQualificationSessionId([] {
       static std::atomic<uint64_t> nextSession{0};
       uint64_t session = nextSession.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -502,9 +509,44 @@ CRenderManager::CRenderManager(
     m_colorPolicySnapshotOwner(colorPolicyAuthority),
     m_ownedOutputPreparationAuthority(nullptr),
     m_outputPreparationAuthority(outputPreparationAuthority),
+    m_ownedOutputTransitionService(
+        std::make_unique<KODI::VIDEO::VideoOutputTransitionService>()),
+    m_outputTransitionService(*m_ownedOutputTransitionService),
+    m_outputAuthorizationMailbox(m_outputTransitionService.Mailbox()),
+    m_outputShadowObserver(m_outputTransitionService.Observer()),
+    m_outputShadowMutex(m_outputTransitionService.Mutex()),
     m_runtimeQualificationSessionId([] {
       // Diagnostic sequencing only. Never use for ownership, authorization,
       // generation qualification, retry policy or renderer policy.
+      static std::atomic<uint64_t> nextSession{0};
+      uint64_t session = nextSession.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (session == 0)
+        session = nextSession.fetch_add(1, std::memory_order_relaxed) + 1;
+      return session;
+    }())
+{
+}
+
+CRenderManager::CRenderManager(
+    CDVDClock& clock,
+    IRenderMsg* player,
+    KODI::VIDEO::PresentationTargetAuthority& presentationTargetAuthority,
+    KODI::VIDEO::VideoColorPolicyAuthority& colorPolicyAuthority,
+    KODI::VIDEO::VideoOutputPreparationAuthority& outputPreparationAuthority,
+    KODI::VIDEO::VideoOutputTransitionService& outputTransitionService)
+  : m_dvdClock(clock),
+    m_playerPort(player),
+    m_presentationTargetAuthority(presentationTargetAuthority),
+    m_ownedColorPolicySnapshotOwner(nullptr),
+    m_colorPolicySnapshotOwner(colorPolicyAuthority),
+    m_ownedOutputPreparationAuthority(nullptr),
+    m_outputPreparationAuthority(outputPreparationAuthority),
+    m_ownedOutputTransitionService(nullptr),
+    m_outputTransitionService(outputTransitionService),
+    m_outputAuthorizationMailbox(m_outputTransitionService.Mailbox()),
+    m_outputShadowObserver(m_outputTransitionService.Observer()),
+    m_outputShadowMutex(m_outputTransitionService.Mutex()),
+    m_runtimeQualificationSessionId([] {
       static std::atomic<uint64_t> nextSession{0};
       uint64_t session = nextSession.fetch_add(1, std::memory_order_relaxed) + 1;
       if (session == 0)
@@ -1613,6 +1655,30 @@ KODI::VIDEO::OutputPreparationPublicationResult CRenderManager::PublishGuiCompos
   return result;
 }
 
+bool CRenderManager::PromoteVulkanCandidateOutputPreparation(
+    const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope,
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    const KODI::VIDEO::VideoOutputAdapterPreparation& preparation)
+{
+  using namespace KODI::VIDEO;
+  if (!scope.IsValid() || !correlation.IsValid())
+    return false;
+
+  std::unique_lock presentationLock(m_presentlock);
+  std::unique_lock shadowLock(m_outputShadowMutex);
+  const auto& current = m_outputShadowObserver.CurrentCommand();
+  if (!current || !current->candidatePreparationScope ||
+      *current->candidatePreparationScope != scope || !current->preparation ||
+      !HasSameOutputAdapterPreparation(*current->preparation, preparation) ||
+      !current->authorization.targetUse ||
+      current->authorization.targetUse->targetGeneration != scope.presentationGeneration ||
+      current->authorization.targetUse->targetIdentity != scope.presentationIdentity)
+    return false;
+
+  m_outputAdapterPreparation = preparation;
+  return true;
+}
+
 KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::RegisterVulkanRuntimeOutputOwnersCandidate(
     KODI::VIDEO::OutputTransitionCorrelation correlation,
     KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity)
@@ -1711,7 +1777,7 @@ bool CRenderManager::StageVulkanExistingOutputBaseline(
       }) == 1;
     };
     const bool exactActiveBaseline =
-        active->authorization.targetUse == targetUse && active->resources.surface &&
+        active->targetUse == targetUse && active->resources.surface &&
         active->resources.runtimeOutputTarget &&
         active->resources.runtimeOutputTarget->state ==
             KODI::VIDEO::OutputResourceRequirementState::READY &&
@@ -2199,6 +2265,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
   std::optional<OutputImageDescriptionPreparationCommand> preparationCommand;
   std::optional<OutputSurfacePreparationPublication> acceptedSurface;
   std::optional<CurrentOutputAuthorizationCommand> successor;
+  std::optional<CurrentOutputAuthorizationCommand> candidateCommandToPublish;
   bool outputAdapterTupleAdvanced{false};
 
   {
@@ -2475,6 +2542,60 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       }
     }
 
+    // The active collector remains bound to the ACTIVE physical output. A
+    // separately scoped candidate receives only the exact target published
+    // for its preparation intent and PREPARING PTA target.
+    if (targetSnapshot.IsValid())
+    {
+      const auto candidateScope = m_outputPreparationAuthority.CandidateScope();
+      auto* winSystem = CServiceBroker::GetWinSystem();
+      if (candidateScope && winSystem &&
+          winSystem->IsOutputPreparationCandidateCurrent(*candidateScope) &&
+          candidateScope->sourceIdentity.epoch == renderedFrame.identity.epoch &&
+          candidateScope->sourceIdentity.sequence == renderedFrame.identity.sequence &&
+          candidateScope->sourceIdentity.timelineGeneration ==
+              renderedFrame.identity.timelineGeneration &&
+          candidateScope->rendererGeneration == current->authorization.rendererGeneration &&
+          candidateScope->displayGeneration == current->authorization.displayGeneration &&
+          candidateScope->settingsGeneration == current->authorization.settingsGeneration &&
+          current->policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+          current->policy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+          current->policy.outputEnvironment &&
+          current->policy.outputEnvironment->Identity() == candidateScope->outputEnvironment &&
+          targetSnapshot.facts.encoding == OutputEncoding::PQ_BT2020)
+      {
+        const auto& facts = targetSnapshot.facts;
+        const VideoRenderTargetPreparationPublication candidateTarget{
+            0, facts.availability, renderedFrame.identity, renderedFrame.handle,
+            current->authorization.rendererGeneration, facts.executionContextGeneration,
+            facts.encoding, facts.range, facts.allocationWidth, facts.allocationHeight,
+            facts.format, facts.nativeHlg, false};
+        const auto targetPublished = m_outputPreparationAuthority.PublishCandidateRenderTarget(
+            *candidateScope, candidateTarget);
+        if (targetPublished.status == OutputPreparationPublicationStatus::PUBLISHED ||
+            targetPublished.status == OutputPreparationPublicationStatus::UNCHANGED)
+        {
+          auto candidateAuthorization = current->authorization;
+          candidateAuthorization.targetUse = PresentationTargetUseCorrelation{
+              candidateScope->presentationGeneration, candidateScope->presentationIdentity};
+          const auto prepared = m_outputPreparationAuthority.PrepareCandidate(
+              *candidateScope, candidateAuthorization, current->policy.desiredOutput,
+              candidateScope->executionContextGeneration, current->policy.outputEnvironment);
+          if (prepared.IsValid())
+          {
+            CurrentOutputAuthorizationCommand candidateCommand = *current;
+            candidateCommand.authorization = candidateAuthorization;
+            candidateCommand.preparation = prepared.preparation;
+            candidateCommand.candidatePreparationScope = *candidateScope;
+            candidateCommand.guiPreparation = BuildGuiCompositePreparationRequest(
+                candidateAuthorization, candidateCommand.policy, prepared.preparation);
+            if (candidateCommand.guiPreparation)
+              candidateCommandToPublish = std::move(candidateCommand);
+          }
+        }
+      }
+    }
+
     if (anyAccepted)
       revocation = TryPromoteOutputAdapterPreparationLocked();
     const uint64_t updatedGuiPreparedResourceGeneration =
@@ -2535,6 +2656,17 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
           successor = PublishOutputShadowCommandAndCopyLocked(*command);
       }
     }
+  }
+
+  if (candidateCommandToPublish)
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto currentFrame = GetCurrentPresentation();
+    if (currentFrame.handle == renderedFrame.handle &&
+        currentFrame.identity.epoch == renderedFrame.identity.epoch &&
+        currentFrame.identity.sequence == renderedFrame.identity.sequence &&
+        currentFrame.identity.timelineGeneration == renderedFrame.identity.timelineGeneration)
+      successor = PublishOutputShadowCommandAndCopyLocked(*candidateCommandToPublish);
   }
 
   if (successor)
@@ -3799,6 +3931,38 @@ bool CRenderManager::Configure()
             "CRenderManager::Configure - renderer execution bind accepted generation={}",
             bind.generation);
 
+  // Source-lifetime changes are event-driven, but a newly configured renderer
+  // is a new consumer and must inherit the current canonical value even when
+  // that value did not change during renderer replacement. The lifecycle
+  // mutex keeps this snapshot stable; make the backend call with manager locks
+  // released and before publishing configuredRenderer.
+  const auto sourceLifetimeAuthority = m_sourceLifetimeAuthority;
+  lock3.unlock();
+  lock2.unlock();
+  lock.unlock();
+  configuredRenderer->SetCurrentSourceLifetimeAuthority(sourceLifetimeAuthority);
+  lock.lock();
+  lock2.lock();
+  lock3.lock();
+
+  if (!IsConfigurationStillCurrentLocked())
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "STAGE5-STARTUP-CONFIG render-thread-skip "
+        "predicate=CONFIGURATION_STALE_AFTER_SOURCE_LIFETIME_PROPAGATION "
+        "lifecycleGeneration={} renderState={} lifecycle={} acceptingPresentations={} "
+        "rendererPresent={} terminalShutdown={} presentStep={}",
+        m_schedulerLifecycleGeneration, static_cast<int>(m_renderState),
+        static_cast<int>(m_schedulerLifecycle), m_acceptingPresentations, m_pRenderer != nullptr,
+        m_terminalShutdownPending, static_cast<int>(m_presentstep));
+    lock3.unlock();
+    lock2.unlock();
+    lock.unlock();
+    delete configuredRenderer;
+    return false;
+  }
+
   // Capability collection is a lifecycle-owned backend observation. Do not
   // hold any RenderManager lock across these virtual calls; the renderer is
   // unpublished and its lifetime is stable under lifecycleLock.
@@ -4945,6 +5109,41 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   m_picture.Reset();
   m_bRenderGUI = false;
 
+  // The transition shadow now outlives this video participant. Revoke its
+  // exact video authorization explicitly before returning instead of relying
+  // on CRenderManager destruction to erase the mailbox and observer. A
+  // platform-owned drawable remains the canonical active output; legacy
+  // backends retain their existing full coordinator-discard behavior.
+  const auto invalidationMode =
+      winSystem && winSystem->UsesPlatformPresentationActivation()
+          ? KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT
+          : KODI::VIDEO::CurrentOutputInvalidationMode::DISCARD_COORDINATOR;
+  KODI::VIDEO::CurrentOutputMailboxResult invalidationResult;
+  {
+    std::lock_guard shadowLock(m_outputShadowMutex);
+    invalidationResult = m_outputAuthorizationMailbox.Invalidate(invalidationMode);
+  }
+  if (invalidationResult != KODI::VIDEO::CurrentOutputMailboxResult::INVALIDATED)
+  {
+    CLog::LogF(LOGERROR,
+               "output transition service video-participant invalidation failed: status={}",
+               static_cast<int>(invalidationResult));
+    m_initEvent.Set();
+    return false;
+  }
+  DrainOutputShadowMailbox();
+  {
+    std::lock_guard shadowLock(m_outputShadowMutex);
+    if (!m_outputAuthorizationMailbox.Empty() || m_outputShadowObserver.Authorization() ||
+        m_outputShadowObserver.CurrentCommand())
+    {
+      CLog::LogF(LOGERROR,
+                 "output transition service retained video authorization after renderer detach");
+      m_initEvent.Set();
+      return false;
+    }
+  }
+
   m_initEvent.Set();
   return true;
 }
@@ -5998,7 +6197,8 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
                            policy.rendererGeneration,
                            policy.displayGeneration,
                            policy.settingsGeneration,
-                           slot.presentation->targetUse};
+                           slot.presentation->targetUse,
+                           std::nullopt};
   command.policy = {policy.desiredOutput, policy.rendererGeneration, policy.displayGeneration,
                     policy.settingsGeneration, policy.outputEnvironment};
   command.policy.execution = policy.execution;
@@ -6058,6 +6258,7 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
                            snapshots->renderer.generation,
                            snapshots->display.generation,
                            snapshots->settings.generation,
+                           std::nullopt,
                            std::nullopt};
   command.policy = {sdr,
                     snapshots->renderer.generation,
@@ -7352,16 +7553,32 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
       }
     }
 
+    bool candidateCorrelationBound{true};
+    if (committed && observation.correlation && event->command &&
+        event->command->candidatePreparationScope)
+    {
+      auto* winSystem = CServiceBroker::GetWinSystem();
+      candidateCorrelationBound = winSystem &&
+          winSystem->IsOutputPreparationCandidateCurrent(
+              *event->command->candidatePreparationScope) &&
+          m_outputPreparationAuthority.BindCandidateCorrelation(
+              *event->command->candidatePreparationScope, *observation.correlation);
+      if (!candidateCorrelationBound)
+        CLog::Log(LOGERROR,
+                  "OUTPUT-CANDIDATE-QUALIFICATION correlation rejected stale candidate scope");
+    }
+
     // Bind only exact changed metadata/GUI owner evidence to the transition produced by this
     // committed command. The owner generations below remain provenance; the shadow/coordinator
     // allocates their separate opaque resource tokens.
-    if (committed && observation.correlation)
+    if (committed && observation.correlation && candidateCorrelationBound)
     {
       if (auto* winSystem = CServiceBroker::GetWinSystem())
       {
         const auto* desiredOutput = event->command ? &event->command->policy.desiredOutput : nullptr;
-        winSystem->OnVideoOutputTransitionRequested(*observation.correlation, desiredOutput,
-                                                    *this);
+        if (observation.coordinatorRequest && event->command)
+          winSystem->OnVideoOutputTransitionRequested(
+              *observation.coordinatorRequest, event->command->authorization, desiredOutput, *this);
       }
     }
 
@@ -8674,6 +8891,29 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const Vid
   return policy;
 }
 
+bool CRenderManager::IsVideoOutputPreparationRequestCurrent(
+    const KODI::VIDEO::VideoOutputPreparationRequest& request) const
+{
+  if (!request.IsValid())
+    return false;
+
+  // Match the exact three authorities carried by the request while preventing renderer detach or
+  // policy/lifecycle publication from interleaving with the check.
+  std::scoped_lock lock(m_rendererLifecycleMutex, m_statelock, m_presentlock);
+  if (!m_pRenderer || m_pRenderer->GetRendererExecutionGeneration() !=
+                          request.rendererExecutionGeneration ||
+      m_schedulerLifecycleGeneration != request.rendererLifecycleGeneration ||
+      !m_acceptingPresentations ||
+      m_dvdClock.GetTimelineGeneration() != request.sourceIdentity.timelineGeneration)
+    return false;
+
+  const auto snapshots = m_colorPolicySnapshotOwner.GetPublished();
+  return snapshots && snapshots->HasValidGenerations() &&
+         snapshots->renderer.generation == request.rendererPolicyGeneration &&
+         snapshots->display.generation == request.displayPolicyGeneration &&
+         snapshots->settings.generation == request.settingsPolicyGeneration;
+}
+
 KODI::VIDEO::VideoAuthorityTargetResult CRenderManager::RevokePolicyInputSnapshotAuthority(
     const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
     const KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple& expectedCurrent)
@@ -9290,9 +9530,63 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
       wantsDoublePass = renderer->WantsDoublePass();
 
+      std::optional<KODI::VIDEO::OutputImageDescriptionContract> outputImageDescription;
+      if (submittingFrame.colorPolicy.outputEnvironment &&
+          submittingFrame.colorPolicy.outputEnvironment->range)
+      {
+        outputImageDescription = KODI::VIDEO::BuildOutputImageDescriptionPreparationContract(
+            submittingFrame.colorPolicy.desiredOutput,
+            *submittingFrame.colorPolicy.outputEnvironment->range);
+      }
+
+      if (!qualifiedExecutionRejected && qualifiedExecution &&
+          submittingFrame.colorPolicy.desiredOutput.encoding ==
+              KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+          submittingFrame.colorPolicy.desiredOutput.mode ==
+              KODI::VIDEO::VideoOutputMode::HDR_PQ &&
+          qualifiedExecution->Identity() &&
+          qualifiedExecution->Identity()->epoch == submittingFrame.identity.epoch &&
+          qualifiedExecution->Identity()->sequence == submittingFrame.identity.sequence &&
+          qualifiedExecution->Identity()->timelineGeneration ==
+              submittingFrame.identity.timelineGeneration)
+      {
+        KODI::VIDEO::VideoOutputPreparationRequest preparation;
+        preparation.sourceIdentity = submittingFrame.identity;
+        preparation.rendererLifecycleGeneration = submissionLifecycleGeneration;
+        preparation.rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
+        preparation.rendererPolicyGeneration = submittingFrame.colorPolicy.rendererGeneration;
+        preparation.displayPolicyGeneration = submittingFrame.colorPolicy.displayGeneration;
+        preparation.settingsPolicyGeneration = submittingFrame.colorPolicy.settingsGeneration;
+        preparation.desiredEncoding = submittingFrame.colorPolicy.desiredOutput.encoding;
+        preparation.desiredMode = submittingFrame.colorPolicy.desiredOutput.mode;
+        preparation.outputImageDescription = outputImageDescription;
+
+        if (!m_lastVideoOutputPreparationRequest ||
+            !preparation.SameIntent(*m_lastVideoOutputPreparationRequest))
+        {
+          if (m_videoOutputPreparationIntentGeneration !=
+              std::numeric_limits<uint64_t>::max())
+          {
+            ++m_videoOutputPreparationIntentGeneration;
+            if (m_videoOutputPreparationIntentGeneration == 0)
+              ++m_videoOutputPreparationIntentGeneration;
+            preparation.intentGeneration = m_videoOutputPreparationIntentGeneration;
+            m_lastVideoOutputPreparationRequest = preparation;
+          }
+        }
+        else
+          preparation.intentGeneration =
+              m_lastVideoOutputPreparationRequest->intentGeneration;
+
+        auto* const winSystem = CServiceBroker::GetWinSystem();
+        if (preparation.IsValid() && winSystem)
+          winSystem->OnVideoOutputPreparationRequested(preparation);
+      }
+
       signalSubmissionCalled = true;
-      signalSubmission =
-          renderer->SubmitColorOutputSignal(submittingFrame.colorPolicy.desiredOutput);
+      signalSubmission = renderer->SubmitColorOutputSignal(
+          submittingFrame.colorPolicy.desiredOutput,
+          outputImageDescription ? &*outputImageDescription : nullptr);
       const bool signalAccepted =
           signalSubmission == KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED;
       const bool legacyDirectCompatibility =

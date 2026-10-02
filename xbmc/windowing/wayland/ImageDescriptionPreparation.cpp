@@ -506,13 +506,10 @@ bool WaylandImageDescriptionPreparationRequest::IsValid() const
                                          revocationGeneration == 0 &&
                                          qualification.requestGeneration == 0 &&
                                          qualification.qualificationGeneration == 0;
-    const bool guiOnlyPq = parameters.encoding == OutputSurfaceEncoding::PQ &&
-                           parameters.primaries == OutputColorPrimaries::BT2020 &&
-                           parameters.transfer == OutputColorTransfer::PQ &&
-                           parameters.range == OutputColorRange::FULL &&
-                           !parameters.staticMetadata.masteringDisplay &&
-                           !parameters.staticMetadata.contentLight;
-    return candidateIdentity->IsValid() && noActiveOutputAuthority && guiOnlyPq &&
+    const bool candidatePq = parameters.encoding == OutputSurfaceEncoding::PQ &&
+                             parameters.primaries == OutputColorPrimaries::BT2020 &&
+                             parameters.transfer == OutputColorTransfer::PQ;
+    return candidateIdentity->IsValid() && noActiveOutputAuthority && candidatePq &&
            IsValidParameters(parameters);
   }
   return bindingGeneration != 0 && surfaceLifetimeToken != 0 &&
@@ -588,6 +585,7 @@ WaylandCandidateImageDescriptionSnapshot CWaylandCandidateImageDescriptionOwner:
     if (m_preparation)
     {
       const auto prepared = m_preparation->GetSnapshot();
+      result.parameters = prepared.request.parameters;
       result.preparedResourceGeneration = prepared.preparedResourceGeneration;
       result.physicalCompletionCount = prepared.physicalCompletionCount;
       result.attachmentState = m_preparation->CandidateAttachmentState();
@@ -603,6 +601,7 @@ WaylandCandidateImageDescriptionSnapshot CWaylandCandidateImageDescriptionOwner:
   }
 
   const auto prepared = m_preparation->GetSnapshot();
+  result.parameters = prepared.request.parameters;
   result.preparedResourceGeneration = prepared.preparedResourceGeneration;
   result.physicalCompletionCount = prepared.physicalCompletionCount;
   result.attachmentState = m_preparation->CandidateAttachmentState();

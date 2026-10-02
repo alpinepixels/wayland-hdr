@@ -303,6 +303,7 @@ public:
       KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
       uint64_t runtimeGeneration,
       KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
+      KODI::VIDEO::OutputImageDescriptionContract parameters,
       KODI::WINDOWING::PresentationSurfaceIdentity surface,
       KODI::WINDOWING::PresentationDrawableGeneration drawable);
   [[nodiscard]] std::optional<WaylandAuthoritativeActiveOutputSnapshot>

@@ -125,6 +125,7 @@ public:
       KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
       uint64_t runtimeGeneration,
       KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
+      KODI::VIDEO::OutputImageDescriptionContract parameters,
       PresentationSurfaceIdentity surface,
       PresentationDrawableGeneration drawable);
   [[nodiscard]] bool SetCandidatePqAttachmentAuthority(

@@ -9,12 +9,14 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "windowing/RuntimeOutputRequest.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoGuiCompositeParticipant.h"
 #include "cores/VideoPlayer/VideoRealizedOutputObservation.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
+#include "cores/VideoPlayer/VideoOutputPreparationRequest.h"
 
 #include "HDRStatus.h"
 #include "OSScreenSaver.h"
@@ -43,6 +45,7 @@ enum class ColorOutputSignalSubmissionStatus;
 class IVideoAuthorityDeferredTarget;
 class IOutputImageDescriptionPreparationPlatform;
 struct VideoOutputColorState;
+struct OutputCoordinatorResult;
 struct OutputPresentationAuthorization;
 struct CurrentOutputAuthorizationCommand;
 }
@@ -137,6 +140,34 @@ public:
   {
     return *m_videoOutputPreparationAuthority;
   }
+  const KODI::VIDEO::VideoOutputPreparationAuthority& GetVideoOutputPreparationAuthority() const noexcept
+  {
+    return *m_videoOutputPreparationAuthority;
+  }
+
+  //! The single application-presentation output coordinator/shadow service. Video render
+  //! managers participate in this service but do not own its lifetime.
+  KODI::VIDEO::VideoOutputTransitionService& GetVideoOutputTransitionService() noexcept
+  {
+    return m_videoOutputTransitionService;
+  }
+
+  //! Backend validation that a pre-correlation preparation candidate still owns its exact
+  //! preparing resources. Backends without such a candidate lifecycle fail closed by default.
+  [[nodiscard]] virtual bool IsOutputPreparationCandidateCurrent(
+      const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope) const
+  {
+    return false;
+  }
+
+  //! Backend validation for an exact non-video application output candidate.
+  //! The common transition service owns correlation; this hook only proves
+  //! that the candidate resources still match their canonical backend owners.
+  [[nodiscard]] virtual bool IsRuntimeOutputCandidateCurrent(
+      const KODI::VIDEO::RuntimeOutputCandidateScope& scope)
+  {
+    return false;
+  }
 
   //! Publish the conservative GUI-only policy available before VideoPlayer exists.
   KODI::VIDEO::VideoColorPolicySnapshots PublishInitialVideoColorPolicySnapshot();
@@ -205,13 +236,22 @@ public:
   //! output intent from that command when one exists; the correlation remains the coordinator's
   //! exact transition identity and is not an output-policy generation.
   virtual void OnVideoOutputTransitionRequested(
-      const KODI::VIDEO::OutputTransitionCorrelation& correlation,
+      const KODI::VIDEO::OutputCoordinatorResult& request,
+      const KODI::VIDEO::OutputPresentationAuthorization& authorization,
       const KODI::VIDEO::VideoOutputColorState* desiredOutput,
       CRenderManager& renderManager)
   {
-    static_cast<void>(correlation);
+    static_cast<void>(request);
+    static_cast<void>(authorization);
     static_cast<void>(desiredOutput);
     static_cast<void>(renderManager);
+  }
+  //! Queue a backend-neutral, non-blocking request to prepare an execution route for a
+  //! qualified incoming picture. It grants no frame or presentation authority.
+  virtual void OnVideoOutputPreparationRequested(
+      const KODI::VIDEO::VideoOutputPreparationRequest& request)
+  {
+    static_cast<void>(request);
   }
   //! Prepare the platform-native video renderer contract before renderer
   //! creation. Implementations must publish no partial context on failure.
@@ -493,6 +533,13 @@ public:
   virtual KODI::VIDEO::ColorOutputSignalSubmissionStatus SetColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output);
   virtual bool IsHDRDisplay() { return false; }
+  //! True only when this selected backend has a qualified HDR/PQ GUI output route.
+  [[nodiscard]] virtual bool SupportsHDRGuiOutput() { return false; }
+  //! Receive immutable application output intent. Backends may queue it for owner-thread handling.
+  virtual void OnRuntimeOutputRequestChanged(const KODI::WINDOWING::RuntimeOutputRequest& request)
+  {
+    static_cast<void>(request);
+  }
   virtual HDR_STATUS ToggleHDR() { return HDR_STATUS::HDR_UNSUPPORTED; }
   virtual HDR_STATUS GetOSHDRStatus() { return HDR_STATUS::HDR_UNSUPPORTED; }
   // Every concrete window system must explicitly state whether it can provide
@@ -675,5 +722,6 @@ protected:
   std::unique_ptr<KODI::VIDEO::VideoColorPolicyAuthority> m_videoColorPolicyAuthority;
   std::unique_ptr<KODI::VIDEO::VideoOutputPreparationAuthority>
       m_videoOutputPreparationAuthority;
+  KODI::VIDEO::VideoOutputTransitionService m_videoOutputTransitionService;
   std::shared_ptr<CDPMSSupport> m_dpms;
 };

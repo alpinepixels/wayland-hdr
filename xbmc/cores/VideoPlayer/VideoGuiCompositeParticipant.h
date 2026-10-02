@@ -794,7 +794,9 @@ private:
   [[nodiscard]] static bool SameAuthorization(const OutputPresentationAuthorization& left,
                                               const OutputPresentationAuthorization& right)
   {
-    return left.owner == right.owner && left.identity.epoch == right.identity.epoch &&
+    return left.owner == right.owner &&
+           left.runtimeOutputRequest == right.runtimeOutputRequest &&
+           left.identity.epoch == right.identity.epoch &&
            left.identity.sequence == right.identity.sequence &&
            left.identity.timelineGeneration == right.identity.timelineGeneration &&
            left.handle == right.handle &&

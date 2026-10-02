@@ -172,6 +172,7 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
 
   VulkanNativeRuntimeRecipe recipe;
   recipe.outputTransitionCorrelation = facts.outputTransitionCorrelation;
+  recipe.videoOutputPreparationIntent = facts.videoOutputPreparationIntent;
   recipe.outputPolicy = facts.outputPolicy;
   recipe.outputEnvironment = facts.outputEnvironment;
   recipe.foundation = facts.foundation;
@@ -239,6 +240,7 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
             drawableGeneration, drawableWidth, drawableHeight);
   VulkanNativeRuntimeAdmissionFacts facts;
   facts.outputTransitionCorrelation = recipe.outputTransitionCorrelation;
+  facts.videoOutputPreparationIntent = recipe.videoOutputPreparationIntent;
   facts.outputPolicy = recipe.outputPolicy;
   facts.outputEnvironment = recipe.outputEnvironment;
   facts.foundation = recipe.foundation;

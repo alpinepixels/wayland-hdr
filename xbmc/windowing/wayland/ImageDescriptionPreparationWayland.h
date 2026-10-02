@@ -54,6 +54,11 @@ struct WaylandImageDescriptionProtocolParameters
 BuildWaylandImageDescriptionProtocolParameters(
     const KODI::VIDEO::OutputImageDescriptionContract& contract);
 
+//! True only when the immutable publication can represent every requested field exactly.
+[[nodiscard]] bool SupportsWaylandImageDescriptionContract(
+    const WaylandColorCapabilityPublication& publication,
+    const KODI::VIDEO::OutputImageDescriptionContract& contract);
+
 [[nodiscard]] WaylandImageDescriptionOwnerTaskEnqueueResult
 MapWaylandImageDescriptionOwnerTaskEnqueueResult(WaylandOwnerTaskEnqueueResult result);
 

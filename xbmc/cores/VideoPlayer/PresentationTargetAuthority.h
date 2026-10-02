@@ -47,6 +47,10 @@ public:
       PresentationTargetGeneration generation);
   [[nodiscard]] PresentationTargetCoordinatorResult MarkTerminal(
       PresentationTargetGeneration generation);
+  //! Cancels only the exact PREPARING target; ACTIVE/RETIRING and replacement targets are untouched.
+  [[nodiscard]] PresentationTargetCoordinatorResult CancelPreparing(
+      PresentationTargetGeneration generation,
+      const PresentationTargetIdentity& identity);
   [[nodiscard]] PresentationTargetCoordinatorResult CompleteRetirement(
       const PresentationTargetRetirementEvidence& evidence);
   void Reset();

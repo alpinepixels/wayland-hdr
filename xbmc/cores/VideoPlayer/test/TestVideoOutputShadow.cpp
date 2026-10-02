@@ -71,6 +71,13 @@ public:
   {
     observer.m_coordinator.CommitActivation(ticket);
   }
+
+  static OutputCoordinatorResult AdoptBaseline(VideoOutputShadowObserver& observer,
+                                                const OutputExistingPhysicalBaselineFacts& facts,
+                                                const VideoOutputContracts& contracts)
+  {
+    return observer.AdoptExistingPhysicalBaseline(facts, contracts);
+  }
 };
 } // namespace KODI::VIDEO
 
@@ -142,6 +149,86 @@ CurrentOutputAuthorizationCommand NativeSdrCommand(uint64_t sequence = 1)
   command.preparation->metadata.preparedResourceGeneration = 0;
   return command;
 }
+
+PresentationTargetIdentity RuntimeTarget(uint64_t surface, uint64_t drawable, bool pq)
+{
+  const auto projection = PresentationTargetOutputProjection{
+      pq ? OutputSurfaceEncoding::PQ : OutputSurfaceEncoding::SDR,
+      pq ? OutputColorPrimaries::BT2020 : OutputColorPrimaries::BT709,
+      pq ? OutputColorTransfer::PQ : OutputColorTransfer::SDR,
+      OutputColorRange::FULL,
+      pq ? OutputEncoding::PQ_BT2020 : OutputEncoding::SDR_BT709};
+  return *BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{surface},
+      KODI::WINDOWING::PresentationDrawableGeneration{drawable}, projection,
+      {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN});
+}
+
+VideoOutputContracts RuntimeContracts(bool pq, uint32_t width = 1920, uint32_t height = 1080,
+                                      uint64_t executionContext = 4)
+{
+  VideoOutputContracts contracts;
+  contracts.surface = {pq ? OutputSurfaceEncoding::PQ : OutputSurfaceEncoding::SDR,
+                       static_cast<uint8_t>(pq ? 10 : 8), OutputColorRange::FULL};
+  contracts.metadata.encoding = contracts.surface.encoding;
+  contracts.metadata.primaries = pq ? OutputColorPrimaries::BT2020 : OutputColorPrimaries::BT709;
+  contracts.metadata.transfer = pq ? OutputColorTransfer::PQ : OutputColorTransfer::SDR;
+  contracts.gui = {pq ? GuiCompositeEncoding::SDR_IN_PQ : GuiCompositeEncoding::SDR_DIRECT,
+                   203.0F, OutputColorRange::FULL};
+  contracts.participants = OutputParticipantComposition::GUI_ONLY;
+  contracts.videoRenderTargetRequired = false;
+  contracts.outputWidth = width;
+  contracts.outputHeight = height;
+  contracts.executionContextGeneration = executionContext;
+  return contracts;
+}
+
+OutputExistingPhysicalBaselineFacts PhysicalBaseline()
+{
+  OutputExistingPhysicalBaselineFacts facts;
+  facts.targetUse = {{40}, RuntimeTarget(20, 30, false)};
+  facts.runtimeOwner = {100};
+  facts.runtimeGeneration = 7;
+  facts.swapchainGeneration = 11;
+  facts.executionContextGeneration = 4;
+  facts.surface = {OutputPreparationAvailability::AVAILABLE, OutputSurfaceEncoding::SDR, 8,
+                   OutputColorRange::FULL, OutputPreparationSupport::UNSUPPORTED};
+  return facts;
+}
+
+CurrentOutputAuthorizationCommand RuntimeOutputCommand(
+    uint64_t requestGeneration = 10, OutputOwnerInstanceIdentity runtimeOwner = {101},
+    uint64_t runtimeGeneration = 7, uint64_t surface = 20, uint64_t drawable = 30,
+    uint64_t presentationGeneration = 40, uint64_t policyGeneration = 50,
+    uint64_t environmentSettingsGeneration = 60, uint64_t imageGeneration = 70,
+    uint64_t guiGeneration = 80)
+{
+  CurrentOutputAuthorizationCommand command;
+  const auto target = RuntimeTarget(surface, drawable, true);
+  RuntimeOutputCandidateScope scope;
+  scope.request = {requestGeneration, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+                   KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
+  scope.presentationGeneration = {presentationGeneration};
+  scope.presentationIdentity = target;
+  scope.runtimeCandidateOwner = runtimeOwner;
+  scope.runtimeGeneration = runtimeGeneration;
+  scope.outputPolicy = {90, policyGeneration};
+  scope.outputEnvironment = {100, environmentSettingsGeneration};
+  scope.surfaceResourceGeneration = 110;
+  scope.imageDescriptionResourceGeneration = imageGeneration;
+  scope.guiResourceGeneration = guiGeneration;
+  scope.outputWidth = 1920;
+  scope.outputHeight = 1080;
+  scope.executionContextGeneration = 4;
+  command.authorization.owner = OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST;
+  command.authorization.targetUse =
+      PresentationTargetUseCorrelation{scope.presentationGeneration, target};
+  command.authorization.runtimeOutputRequest = scope.request;
+  command.runtimeOutputCandidateScope = scope;
+  command.runtimeOutputContracts = RuntimeContracts(true);
+  return command;
+}
 } // namespace
 
 TEST(TestVideoOutputShadow, MailboxQualifiesCommandsAndInvalidatesUndrainedWork)
@@ -158,6 +245,176 @@ TEST(TestVideoOutputShadow, MailboxQualifiesCommandsAndInvalidatesUndrainedWork)
   EXPECT_EQ(rejected.reason, VideoOutputShadowReason::STALE_MAILBOX_GENERATION);
   EXPECT_FALSE(observer.Coordinator().GetPending());
   EXPECT_FALSE(observer.Coordinator().GetActive());
+}
+
+TEST(TestVideoOutputShadow, RuntimeGuiCandidateUsesCanonicalServiceAndPreservesActivePredecessor)
+{
+  VideoOutputTransitionService service;
+  auto baseline = VideoOutputContracts{};
+  baseline.surface = {OutputSurfaceEncoding::SDR, 8, OutputColorRange::FULL};
+  baseline.metadata = {};
+  baseline.gui = {GuiCompositeEncoding::SDR_DIRECT, 203.0F, OutputColorRange::FULL};
+  baseline.participants = OutputParticipantComposition::GUI_ONLY;
+  baseline.videoRenderTargetRequired = false;
+  baseline.outputWidth = 1920;
+  baseline.outputHeight = 1080;
+  baseline.executionContextGeneration = 4;
+  ASSERT_EQ(VideoOutputShadowTestAccess::AdoptBaseline(service.Observer(),
+                                                       PhysicalBaseline(), baseline).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto activeOwner = service.Observer().Coordinator().GetActive()->ownerIdentity;
+
+  auto command = RuntimeOutputCommand();
+  const auto first = service.AdmitRuntimeOutputCandidate(command);
+  ASSERT_EQ(first.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  ASSERT_TRUE(first.correlation);
+  ASSERT_TRUE(first.coordinatorRequest);
+  ASSERT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, activeOwner);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+  EXPECT_EQ(service.Observer().Coordinator().GetPending()->state, PendingOutputState::READY);
+  EXPECT_EQ(service.Observer().Coordinator().GetPending()->authorization.runtimeOutputRequest,
+            command.authorization.runtimeOutputRequest);
+  EXPECT_EQ(service.Observer().Coordinator().GetPending()->preparedResources.target.state,
+            OutputResourceRequirementState::NOT_REQUIRED);
+  EXPECT_EQ(service.Observer().Coordinator().GetPending()->preparedResources.metadata.state,
+            OutputResourceRequirementState::READY);
+  EXPECT_EQ(service.Observer().Coordinator().GetPending()->preparedResources.gui.state,
+            OutputResourceRequirementState::READY);
+
+  const auto duplicate = service.AdmitRuntimeOutputCandidate(command);
+  EXPECT_EQ(duplicate.classification, VideoOutputShadowClassification::UNCHANGED);
+  EXPECT_EQ(duplicate.correlation, first.correlation);
+  EXPECT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, activeOwner);
+  EXPECT_EQ(service.Observer().Coordinator().GetPending()->transitionGeneration,
+            first.transitionGeneration);
+}
+
+TEST(TestVideoOutputShadow, PhysicalStartupBaselineAdoptionIsIdempotentAndFailClosed)
+{
+  VideoOutputTransitionService service;
+  const auto facts = PhysicalBaseline();
+  const auto contracts = RuntimeContracts(false);
+
+  const auto first = service.AdoptExistingPhysicalBaseline(facts, contracts);
+  ASSERT_EQ(first.code, OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  ASSERT_TRUE(service.Observer().Coordinator().GetActive());
+  const auto activeOwner = service.Observer().Coordinator().GetActive()->ownerIdentity;
+  const auto bindingCount = service.Observer().OwnerBindingsFor(activeOwner).size();
+  ASSERT_EQ(bindingCount, 5U);
+  EXPECT_FALSE(service.Observer().Coordinator().GetPending());
+
+  const auto duplicate = service.AdoptExistingPhysicalBaseline(facts, contracts);
+  EXPECT_EQ(duplicate.code, OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  EXPECT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, activeOwner);
+  EXPECT_EQ(service.Observer().OwnerBindingsFor(activeOwner).size(), bindingCount);
+
+  auto conflictingFacts = facts;
+  conflictingFacts.targetUse.targetIdentity = RuntimeTarget(21, 31, false);
+  const auto conflict = service.AdoptExistingPhysicalBaseline(conflictingFacts, contracts);
+  EXPECT_EQ(conflict.code, OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS);
+  EXPECT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, activeOwner);
+  EXPECT_EQ(service.Observer().Coordinator().GetActive()->targetUse, facts.targetUse);
+}
+
+TEST(TestVideoOutputShadow, PhysicalBaselineAdoptionRejectsWhileSuccessorIsPending)
+{
+  VideoOutputTransitionService service;
+  const auto facts = PhysicalBaseline();
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(facts, RuntimeContracts(false)).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  ASSERT_NE(service.AdmitRuntimeOutputCandidate(RuntimeOutputCommand()).classification,
+            VideoOutputShadowClassification::REJECTED);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+
+  const auto rejected =
+      service.AdoptExistingPhysicalBaseline(facts, RuntimeContracts(false));
+  EXPECT_EQ(rejected.code, OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS);
+  EXPECT_TRUE(service.Observer().Coordinator().GetPending());
+}
+
+TEST(TestVideoOutputShadow, RuntimeGuiCandidateSupersessionKeepsExactActivePredecessor)
+{
+  VideoOutputTransitionService service;
+  auto baseline = RuntimeContracts(false);
+  baseline.surface = {OutputSurfaceEncoding::SDR, 8, OutputColorRange::FULL};
+  baseline.metadata = {};
+  baseline.gui = {GuiCompositeEncoding::SDR_DIRECT, 203.0F, OutputColorRange::FULL};
+  ASSERT_EQ(VideoOutputShadowTestAccess::AdoptBaseline(service.Observer(),
+                                                       PhysicalBaseline(), baseline).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto activeOwner = service.Observer().Coordinator().GetActive()->ownerIdentity;
+
+  const auto first = service.AdmitRuntimeOutputCandidate(RuntimeOutputCommand());
+  ASSERT_TRUE(first.correlation);
+  ASSERT_TRUE(first.transitionGeneration);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+
+  auto replacementCommand = RuntimeOutputCommand(
+      11, {102}, 8, 21, 31, 41, 51, 61, 71, 81);
+  replacementCommand.runtimeOutputCandidateScope->outputWidth = 1280;
+  replacementCommand.runtimeOutputContracts->outputWidth = 1280;
+  const auto replacement =
+      service.AdmitRuntimeOutputCandidate(std::move(replacementCommand));
+  ASSERT_EQ(replacement.classification, VideoOutputShadowClassification::CONTRACT_CHANGED);
+  ASSERT_TRUE(replacement.correlation);
+  EXPECT_NE(replacement.correlation, first.correlation);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+  EXPECT_EQ(service.Observer().Coordinator().GetPending()->transitionGeneration,
+            replacement.transitionGeneration);
+  EXPECT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, activeOwner);
+  const auto supersededBindings = service.Observer().OwnerBindingsFor(*first.correlation);
+  ASSERT_FALSE(supersededBindings.empty());
+  EXPECT_TRUE(std::all_of(supersededBindings.begin(), supersededBindings.end(), [](const auto& b)
+  { return b.lifecycle == OutputOwnerBindingLifecycle::RETIRING; }));
+  EXPECT_EQ(VideoOutputShadowTestAccess::Activate(service.Observer(),
+                                                  *first.transitionGeneration,
+                                                  OutputResourceToken{999}, 1)
+                .code,
+            OutputCoordinatorResultCode::STALE_TRANSITION);
+}
+
+TEST(TestVideoOutputShadow, RuntimeGuiCandidateRequalificationCancelsPendingOnly)
+{
+  VideoOutputTransitionService service;
+  auto baseline = RuntimeContracts(false);
+  baseline.surface = {OutputSurfaceEncoding::SDR, 8, OutputColorRange::FULL};
+  baseline.metadata = {};
+  baseline.gui = {GuiCompositeEncoding::SDR_DIRECT, 203.0F, OutputColorRange::FULL};
+  ASSERT_EQ(VideoOutputShadowTestAccess::AdoptBaseline(service.Observer(),
+                                                       PhysicalBaseline(), baseline).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto activeOwner = service.Observer().Coordinator().GetActive()->ownerIdentity;
+
+  const auto admitted = service.AdmitRuntimeOutputCandidate(RuntimeOutputCommand());
+  ASSERT_TRUE(admitted.correlation);
+  ASSERT_TRUE(admitted.transitionGeneration);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+  ASSERT_EQ(service.Mailbox().Invalidate(
+                CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT),
+            CurrentOutputMailboxResult::INVALIDATED);
+  const auto invalidation = service.Mailbox().Peek();
+  ASSERT_TRUE(invalidation);
+  const auto cancelled = service.Observer().Observe(
+      *invalidation, service.Mailbox().QualificationGeneration());
+  ASSERT_TRUE(service.Mailbox().Consume(*invalidation));
+
+  EXPECT_EQ(cancelled.classification, VideoOutputShadowClassification::STALE_INVALIDATION);
+  EXPECT_FALSE(service.Observer().Coordinator().GetPending());
+  ASSERT_TRUE(service.Observer().Coordinator().GetActive());
+  EXPECT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, activeOwner);
+  EXPECT_FALSE(service.Observer().Coordinator().Correlate(*admitted.transitionGeneration));
+}
+
+TEST(TestVideoOutputShadow, RuntimeGuiCandidateRejectsMixedRequestAndCandidateIdentity)
+{
+  VideoOutputTransitionService service;
+  auto command = RuntimeOutputCommand();
+  command.runtimeOutputCandidateScope->request.generation += 1;
+  EXPECT_FALSE(command.IsTransportValid());
+  const auto rejected = service.AdmitRuntimeOutputCandidate(std::move(command));
+  EXPECT_EQ(rejected.classification, VideoOutputShadowClassification::REJECTED);
+  EXPECT_FALSE(service.Observer().Coordinator().GetPending());
+  EXPECT_TRUE(service.Mailbox().Empty());
 }
 
 TEST(TestVideoOutputShadow, ActivationDeferralPreservesOrderedMailboxEvents)

@@ -1,4 +1,5 @@
-set(SOURCES TestAutoSwitch.cpp
+set(SOURCES TestApplicationPresentationPolicy.cpp
+            TestAutoSwitch.cpp
             TestDisplayPresentationTransition.cpp
             TestBasicEnvironment.cpp
             TestCueDocument.cpp

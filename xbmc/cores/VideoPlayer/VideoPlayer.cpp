@@ -841,7 +841,8 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
     m_renderManager(m_clock, this,
                     CServiceBroker::GetWinSystem()->GetPresentationTargetAuthority(),
                     CServiceBroker::GetWinSystem()->GetVideoColorPolicyAuthority(),
-                    CServiceBroker::GetWinSystem()->GetVideoOutputPreparationAuthority())
+                    CServiceBroker::GetWinSystem()->GetVideoOutputPreparationAuthority(),
+                    CServiceBroker::GetWinSystem()->GetVideoOutputTransitionService())
 {
   m_players_created = false;
 

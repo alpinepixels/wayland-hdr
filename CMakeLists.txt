@@ -153,7 +153,7 @@ endif()
 
 # Internal Depends - supported on UNIX platforms
 if(UNIX)
-  option(FFMPEG_PATH        "Path to external ffmpeg?" "")
+  set(FFMPEG_PATH "" CACHE PATH "Path to external FFmpeg installation prefix")
   option(ENABLE_INTERNAL_FSTRCMP "Enable internal fstrcmp?" OFF)
 endif()
 

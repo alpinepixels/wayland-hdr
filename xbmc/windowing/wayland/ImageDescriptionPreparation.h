@@ -590,6 +590,7 @@ enum class WaylandCandidateImageDescriptionState
 struct WaylandCandidateImageDescriptionSnapshot
 {
   WaylandCandidateImageDescriptionIdentity identity;
+  std::optional<KODI::VIDEO::OutputImageDescriptionContract> parameters;
   WaylandCandidateImageDescriptionState state{
       WaylandCandidateImageDescriptionState::NOT_PREPARED};
   WaylandImageDescriptionPreparationCreateStatus createStatus{

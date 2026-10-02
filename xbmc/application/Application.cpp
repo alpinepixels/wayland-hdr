@@ -44,6 +44,7 @@
 #include "application/ApplicationMessageHandling.h"
 #include "application/ApplicationPlay.h"
 #include "application/ApplicationPlayer.h"
+#include "application/ApplicationPresentationPolicy.h"
 #include "application/ApplicationPowerHandling.h"
 #include "application/ApplicationSkinHandling.h"
 #include "application/ApplicationStackHelper.h"
@@ -239,6 +240,7 @@ CApplication::CApplication(void)
   // register application components
   RegisterComponent(std::make_shared<CApplicationActionListeners>(m_critSection));
   RegisterComponent(std::make_shared<CApplicationPlayer>());
+  RegisterComponent(std::make_shared<CApplicationPresentationPolicy>());
   RegisterComponent(std::make_shared<CApplicationPowerHandling>());
   RegisterComponent(std::make_shared<CApplicationSkinHandling>(this, this, m_bInitializing));
   RegisterComponent(std::make_shared<CApplicationVolumeHandling>());
@@ -254,6 +256,7 @@ CApplication::~CApplication(void)
   DeregisterComponent(typeid(CApplicationSkinHandling));
   DeregisterComponent(typeid(CApplicationPowerHandling));
   DeregisterComponent(typeid(CApplicationPlayer));
+  DeregisterComponent(typeid(CApplicationPresentationPolicy));
   DeregisterComponent(typeid(CApplicationActionListeners));
 }
 
@@ -462,6 +465,8 @@ bool CApplication::CreateGUI()
     CServiceBroker::UnregisterWinSystem();
     return false;
   }
+
+  ApplyGuiOutputModePreference();
 
   m_pWinSystem->SetSystemNeutralOutputCompletionLedger(
       m_systemNeutralOutputCompletionLedger);

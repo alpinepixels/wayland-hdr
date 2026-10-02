@@ -6,6 +6,7 @@
 #pragma once
 
 #include "VideoOutputContractBuilder.h"
+#include "VideoOutputPreparationCollector.h"
 #include "VideoOutputPreparationProducer.h"
 #include "VideoColorRenderExecution.h"
 #include "VideoGuiCompositeParticipant.h"
@@ -42,6 +43,14 @@ struct CurrentOutputAuthorizationCommand
   // preparation authority only; it deliberately has no physical GUI resource
   // generation until a backend reports one.
   std::optional<GuiCompositePreparationRequest> guiPreparation;
+  // Present only for the exact pre-correlation Vulkan candidate tuple. It
+  // carries candidate provenance into the existing coordinator request; it
+  // does not make that candidate physically current.
+  std::optional<VideoOutputPreparationCandidateScope> candidatePreparationScope;
+  // Generic GUI-only runtime candidate facts. This is deliberately separate
+  // from video preparation/mailbox authority and contains no fabricated T.
+  std::optional<RuntimeOutputCandidateScope> runtimeOutputCandidateScope;
+  std::optional<VideoOutputContracts> runtimeOutputContracts;
 
   // A command crosses the RenderManager/window-system boundary only after the
   // output-shadow mailbox has assigned its existing exact generations.  The
@@ -49,11 +58,56 @@ struct CurrentOutputAuthorizationCommand
   // from a separate asynchronous path.
   [[nodiscard]] bool IsTransportValid() const
   {
-    return authorization.IsValid() && IsVideoColorOutputStateValid(policy.desiredOutput) &&
+    if (!authorization.IsValid() || mailboxGeneration == 0 || qualificationGeneration == 0)
+      return false;
+    if (authorization.owner == OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST)
+    {
+      if (!runtimeOutputCandidateScope || !runtimeOutputCandidateScope->IsValid() ||
+          !runtimeOutputContracts || !authorization.runtimeOutputRequest || preparation ||
+          guiPreparation || candidatePreparationScope ||
+          runtimeOutputCandidateScope->request != *authorization.runtimeOutputRequest ||
+          !authorization.targetUse ||
+          authorization.targetUse->targetGeneration !=
+              runtimeOutputCandidateScope->presentationGeneration ||
+          authorization.targetUse->targetIdentity !=
+              runtimeOutputCandidateScope->presentationIdentity)
+        return false;
+      const auto& contracts = *runtimeOutputContracts;
+      const auto requestDomain = authorization.runtimeOutputRequest->domain;
+      const auto expectedSurface = requestDomain == KODI::WINDOWING::RuntimeOutputDomain::HDR
+                                       ? OutputSurfaceEncoding::PQ
+                                       : OutputSurfaceEncoding::SDR;
+      const auto expectedGui = requestDomain == KODI::WINDOWING::RuntimeOutputDomain::HDR
+                                   ? GuiCompositeEncoding::SDR_IN_PQ
+                                   : GuiCompositeEncoding::SDR_DIRECT;
+      return authorization.runtimeOutputRequest->participants ==
+                 KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+             contracts.participants == OutputParticipantComposition::GUI_ONLY &&
+             !contracts.videoRenderTargetRequired &&
+             contracts.surface.encoding == expectedSurface &&
+             contracts.metadata.encoding == expectedSurface &&
+             contracts.gui.encoding == expectedGui &&
+             contracts.outputWidth == runtimeOutputCandidateScope->outputWidth &&
+             contracts.outputHeight == runtimeOutputCandidateScope->outputHeight &&
+             contracts.executionContextGeneration ==
+                 runtimeOutputCandidateScope->executionContextGeneration;
+    }
+    return IsVideoColorOutputStateValid(policy.desiredOutput) &&
            policy.rendererGeneration == authorization.rendererGeneration &&
            policy.displayGeneration == authorization.displayGeneration &&
            policy.settingsGeneration == authorization.settingsGeneration &&
-           mailboxGeneration != 0 && qualificationGeneration != 0;
+           mailboxGeneration != 0 && qualificationGeneration != 0 &&
+           !runtimeOutputCandidateScope && !runtimeOutputContracts &&
+           (!candidatePreparationScope ||
+            (candidatePreparationScope->IsValid() && authorization.targetUse &&
+             authorization.identity.epoch == candidatePreparationScope->sourceIdentity.epoch &&
+             authorization.identity.sequence == candidatePreparationScope->sourceIdentity.sequence &&
+             authorization.identity.timelineGeneration ==
+                 candidatePreparationScope->sourceIdentity.timelineGeneration &&
+             authorization.targetUse->targetGeneration ==
+                 candidatePreparationScope->presentationGeneration &&
+             authorization.targetUse->targetIdentity ==
+                 candidatePreparationScope->presentationIdentity));
   }
 
   // A GUI participant is required only when this immutable command actually
@@ -70,7 +124,8 @@ struct CurrentOutputAuthorizationCommand
     const OutputPresentationAuthorization& left,
     const OutputPresentationAuthorization& right)
 {
-  return left.owner == right.owner && left.identity.epoch == right.identity.epoch &&
+  return left.owner == right.owner && left.runtimeOutputRequest == right.runtimeOutputRequest &&
+         left.identity.epoch == right.identity.epoch &&
          left.identity.sequence == right.identity.sequence &&
          left.identity.timelineGeneration == right.identity.timelineGeneration &&
          left.handle == right.handle && left.rendererGeneration == right.rendererGeneration &&
@@ -104,6 +159,12 @@ struct CurrentOutputAuthorizationCommand
          left.policy.settingsGeneration == right.policy.settingsGeneration &&
          left.policy.execution == right.policy.execution &&
          left.policy.safeFallbackExecution == right.policy.safeFallbackExecution &&
+         left.candidatePreparationScope == right.candidatePreparationScope &&
+         left.runtimeOutputCandidateScope == right.runtimeOutputCandidateScope &&
+         left.runtimeOutputContracts.has_value() == right.runtimeOutputContracts.has_value() &&
+         (!left.runtimeOutputContracts ||
+          HasSameVideoOutputContracts(*left.runtimeOutputContracts,
+                                      *right.runtimeOutputContracts)) &&
          HasSameQualifiedPhysicalOutput(left.policy.desiredOutput, right.policy.desiredOutput);
 }
 
@@ -359,6 +420,7 @@ struct VideoOutputShadowObservation
   uint64_t observationGeneration{0};
   std::optional<uint64_t> transitionGeneration;
   std::optional<OutputTransitionCorrelation> correlation;
+  std::optional<OutputCoordinatorResult> coordinatorRequest;
   bool shouldLog{false};
 };
 
@@ -491,6 +553,9 @@ public:
       OutputCoordinatorActivationTicket& ticket);
   [[nodiscard]] bool StageExistingPhysicalBaseline(
       OutputExistingPhysicalBaselineFacts facts) noexcept;
+  [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
+      const OutputExistingPhysicalBaselineFacts& facts,
+      const VideoOutputContracts& contracts) noexcept;
   [[nodiscard]] OutputCoordinatorResult BeginCoordinatorDestructiveActivation(
       OutputTransitionCorrelation correlation);
   [[nodiscard]] bool AbortCoordinatorDestructiveActivationBeforeDisposition(
@@ -591,6 +656,11 @@ private:
       std::optional<uint64_t> ownerResourceGeneration,
       std::optional<OutputOwnerInstanceIdentity> ownerInstanceIdentity = std::nullopt);
   [[nodiscard]] OutputOwnerBindingStatus TryMarkCoordinatorReady();
+  [[nodiscard]] VideoOutputShadowObservation CommitRuntimeOutputCandidate(
+      VideoOutputShadowObservation observation,
+      const CurrentOutputMailboxEvent& event,
+      uint64_t currentQualificationGeneration,
+      const VideoOutputContracts& contracts);
   [[nodiscard]] const OutputOwnerResourceBinding* FindOwnerBinding(
       OutputResourceKind kind) const noexcept;
   [[nodiscard]] const OutputOwnerResourceBinding* FindOwnerBinding(
@@ -617,6 +687,28 @@ private:
   bool m_baselineAdoptionDecisionLogged{false};
   std::optional<VideoOutputShadowClassification> m_lastLoggedClassification;
   std::optional<VideoOutputShadowReason> m_lastLoggedReason;
+};
+
+// Application-presentation-lifetime owner for the existing output transition
+// transport and shadow. The mutex, mailbox, and observer form one synchronized
+// state unit: mailbox qualification generations must not restart when a video
+// RenderManager is replaced.
+class VideoOutputTransitionService
+{
+public:
+  [[nodiscard]] CurrentOutputAuthorizationMailbox& Mailbox() noexcept { return m_mailbox; }
+  [[nodiscard]] VideoOutputShadowObserver& Observer() noexcept { return m_observer; }
+  [[nodiscard]] std::mutex& Mutex() noexcept { return m_mutex; }
+  [[nodiscard]] VideoOutputShadowObservation AdmitRuntimeOutputCandidate(
+      CurrentOutputAuthorizationCommand command);
+  [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
+      const OutputExistingPhysicalBaselineFacts& facts,
+      const VideoOutputContracts& contracts);
+
+private:
+  CurrentOutputAuthorizationMailbox m_mailbox;
+  VideoOutputShadowObserver m_observer;
+  std::mutex m_mutex;
 };
 
 } // namespace KODI::VIDEO

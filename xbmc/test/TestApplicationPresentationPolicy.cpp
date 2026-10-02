@@ -1,0 +1,77 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "application/ApplicationPresentationPolicy.h"
+
+#include <gtest/gtest.h>
+
+using KODI::WINDOWING::RuntimeContentRequirement;
+using KODI::WINDOWING::RuntimeOutputDomain;
+using KODI::WINDOWING::RuntimeOutputParticipants;
+
+TEST(TestApplicationPresentationPolicy, ResolvesGuiAndContentPreferences)
+{
+  struct Case
+  {
+    GuiOutputMode gui;
+    RuntimeContentRequirement content;
+    RuntimeOutputDomain domain;
+    RuntimeOutputParticipants participants;
+  };
+  const Case cases[]{
+      {GuiOutputMode::SDR, RuntimeContentRequirement::NONE, RuntimeOutputDomain::SDR,
+       RuntimeOutputParticipants::GUI_ONLY},
+      {GuiOutputMode::SDR, RuntimeContentRequirement::SDR, RuntimeOutputDomain::SDR,
+       RuntimeOutputParticipants::VIDEO_GUI},
+      {GuiOutputMode::SDR, RuntimeContentRequirement::HDR, RuntimeOutputDomain::HDR,
+       RuntimeOutputParticipants::VIDEO_GUI},
+      {GuiOutputMode::HDR, RuntimeContentRequirement::NONE, RuntimeOutputDomain::HDR,
+       RuntimeOutputParticipants::GUI_ONLY},
+      {GuiOutputMode::HDR, RuntimeContentRequirement::SDR, RuntimeOutputDomain::HDR,
+       RuntimeOutputParticipants::VIDEO_GUI},
+      {GuiOutputMode::HDR, RuntimeContentRequirement::HDR, RuntimeOutputDomain::HDR,
+       RuntimeOutputParticipants::VIDEO_GUI},
+  };
+
+  for (const auto& test : cases)
+  {
+    const auto request = CApplicationPresentationPolicy::Resolve(test.gui, test.content, 7);
+    EXPECT_TRUE(request.IsValid());
+    EXPECT_EQ(request.generation, 7);
+    EXPECT_EQ(request.domain, test.domain);
+    EXPECT_EQ(request.participants, test.participants);
+  }
+}
+
+TEST(TestApplicationPresentationPolicy, UnsupportedBackendNormalizesHdrPreferenceToSdr)
+{
+  CApplicationPresentationPolicy policy;
+
+  const auto rejected = policy.SetGuiOutputMode(GuiOutputMode::HDR, false);
+  EXPECT_EQ(rejected.normalizedGuiMode, GuiOutputMode::SDR);
+  EXPECT_EQ(rejected.request.domain, RuntimeOutputDomain::SDR);
+  EXPECT_EQ(rejected.request.participants, RuntimeOutputParticipants::GUI_ONLY);
+  EXPECT_TRUE(rejected.changed);
+
+  const auto repeated = policy.SetGuiOutputMode(GuiOutputMode::SDR, false);
+  EXPECT_FALSE(repeated.changed);
+  EXPECT_EQ(repeated.request.generation, rejected.request.generation);
+}
+
+TEST(TestApplicationPresentationPolicy, NewPreferenceAndContentProduceExactNewGenerations)
+{
+  CApplicationPresentationPolicy policy;
+
+  const auto initial = policy.SetGuiOutputMode(GuiOutputMode::SDR, true);
+  const auto guiHdr = policy.SetGuiOutputMode(GuiOutputMode::HDR, true);
+  const auto video = policy.SetContentRequirement(RuntimeContentRequirement::HDR);
+
+  EXPECT_EQ(guiHdr.request.generation, initial.request.generation + 1);
+  EXPECT_EQ(guiHdr.request.domain, RuntimeOutputDomain::HDR);
+  EXPECT_EQ(guiHdr.request.participants, RuntimeOutputParticipants::GUI_ONLY);
+  EXPECT_EQ(video.request.generation, guiHdr.request.generation + 1);
+  EXPECT_EQ(video.request.domain, RuntimeOutputDomain::HDR);
+  EXPECT_EQ(video.request.participants, RuntimeOutputParticipants::VIDEO_GUI);
+}

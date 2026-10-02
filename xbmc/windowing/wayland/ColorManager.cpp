@@ -2515,6 +2515,7 @@ CColorManager::PrepareCandidatePqImageDescription(
     KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
     uint64_t runtimeGeneration,
     KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
+    KODI::VIDEO::OutputImageDescriptionContract parameters,
     KODI::WINDOWING::PresentationSurfaceIdentity surface,
     KODI::WINDOWING::PresentationDrawableGeneration drawable)
 {
@@ -2532,6 +2533,10 @@ CColorManager::PrepareCandidatePqImageDescription(
   if (!authority.publication.SupportsPqImageDescription())
     return CWaylandCandidateImageDescriptionOwner::NotPrepared(std::move(identity));
 
+  if (!SupportsWaylandImageDescriptionContract(authority.publication, parameters))
+    return CWaylandCandidateImageDescriptionOwner::Failed(
+        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::INVALID_REQUEST);
+
   if (!m_colorManager || !m_preparationOwnerExecutor)
   {
     return CWaylandCandidateImageDescriptionOwner::Failed(
@@ -2548,7 +2553,7 @@ CColorManager::PrepareCandidatePqImageDescription(
             *request.candidateIdentity != expectedIdentity)
           return false;
         const auto publication = callbackState->GetPublication();
-        return publication.SupportsPqImageDescription() &&
+        return SupportsWaylandImageDescriptionContract(publication, request.parameters) &&
                publication.activeGlobalName == expectedIdentity.capabilityGlobalName &&
                publication.activeBindingGeneration == expectedIdentity.capabilityBindingGeneration &&
                publication.snapshot.generation == expectedIdentity.capabilityGeneration;
@@ -2563,7 +2568,7 @@ CColorManager::PrepareCandidatePqImageDescription(
             *preparation.request.candidateIdentity != expectedIdentity)
           return Result::REJECTED_BEFORE_MARSHAL;
         const auto publication = callbackState->GetPublication();
-        if (!publication.SupportsPqImageDescription() ||
+        if (!SupportsWaylandImageDescriptionContract(publication, preparation.request.parameters) ||
             publication.activeGlobalName != expectedIdentity.capabilityGlobalName ||
             publication.activeBindingGeneration != expectedIdentity.capabilityBindingGeneration ||
             publication.snapshot.generation != expectedIdentity.capabilityGeneration)
@@ -2576,11 +2581,6 @@ CColorManager::PrepareCandidatePqImageDescription(
 
   CWaylandImageDescriptionPreparationBackend backend{std::move(protocolFactory)};
   CWaylandImageDescriptionPreparationFactory factory{backend, m_preparationOwnerExecutor};
-  KODI::VIDEO::OutputImageDescriptionContract parameters;
-  parameters.encoding = KODI::VIDEO::OutputSurfaceEncoding::PQ;
-  parameters.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
-  parameters.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
-  parameters.range = KODI::VIDEO::OutputColorRange::FULL;
   return CWaylandCandidateImageDescriptionOwner::Prepare(
       std::move(identity), std::move(parameters), factory);
 }
@@ -2747,6 +2747,7 @@ CColorManager::PrepareCandidatePqImageDescription(
     KODI::VIDEO::OutputOwnerInstanceIdentity /*runtimeCandidate*/,
     uint64_t /*runtimeGeneration*/,
     KODI::VIDEO::OutputPolicyGenerationIdentity /*outputPolicy*/,
+    KODI::VIDEO::OutputImageDescriptionContract /*parameters*/,
     KODI::WINDOWING::PresentationSurfaceIdentity /*surface*/,
     KODI::WINDOWING::PresentationDrawableGeneration /*drawable*/)
 {

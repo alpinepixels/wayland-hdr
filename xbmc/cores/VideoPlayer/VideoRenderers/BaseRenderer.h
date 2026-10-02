@@ -33,6 +33,11 @@
 #include <utility>
 #include <vector>
 
+namespace KODI::VIDEO
+{
+struct OutputImageDescriptionContract;
+}
+
 #define MAX_FIELDS 3
 #define NUM_BUFFERS 8
 
@@ -794,6 +799,12 @@ public:
       const KODI::VIDEO::VideoOutputColorState& /*output*/)
   {
     return KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
+  }
+  virtual KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
+      const KODI::VIDEO::VideoOutputColorState& output,
+      const KODI::VIDEO::OutputImageDescriptionContract* /*imageDescription*/)
+  {
+    return SubmitColorOutputSignal(output);
   }
 
   // Bounded ownership query; see the RenderManager ownership-lock contract above.

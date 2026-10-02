@@ -11,8 +11,10 @@
 #include "settings/lib/ISettingCallback.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -46,6 +48,14 @@ public:
 
   bool InitWindowSystem() override;
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+  [[nodiscard]] bool SupportsHDRGuiOutput() override;
+  [[nodiscard]] bool IsRuntimeOutputCandidateCurrent(
+      const KODI::VIDEO::RuntimeOutputCandidateScope& scope) override;
+  [[nodiscard]] bool IsRuntimeOutputCandidateArmCurrent(
+      const KODI::VIDEO::RuntimeOutputCandidateScope& scope,
+      KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept override;
+  void OnRuntimeOutputRequestChanged(
+      const KODI::WINDOWING::RuntimeOutputRequest& request) override;
   bool InitRenderSystem() override;
   bool PrepareVideoRenderer(CRenderManager& renderManager) override;
   void DetachVideoRenderManager(CRenderManager& renderManager) override;
@@ -88,14 +98,19 @@ public:
       KODI::VIDEO::OutputSurfaceEncoding encoding,
       KODI::VIDEO::OutputColorPrimaries outputPrimaries) noexcept;
   void OnVideoOutputTransitionRequested(
-      const KODI::VIDEO::OutputTransitionCorrelation& correlation,
+      const KODI::VIDEO::OutputCoordinatorResult& request,
+      const KODI::VIDEO::OutputPresentationAuthorization& authorization,
       const KODI::VIDEO::VideoOutputColorState* desiredOutput,
       CRenderManager& renderManager) override;
+  void OnVideoOutputPreparationRequested(
+      const KODI::VIDEO::VideoOutputPreparationRequest& request) override;
 
   [[nodiscard]] KODI::VIDEO::OutputSurfacePreparationProducerSnapshot
   GetOutputPreparationSurfaceSnapshot() const override;
   [[nodiscard]] KODI::VIDEO::GuiCompositePreparationProducerSnapshot
   GetOutputPreparationGuiSnapshot() const override;
+  [[nodiscard]] bool IsOutputPreparationCandidateCurrent(
+      const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope) const override;
 
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RuntimeBundle() const noexcept
   {
@@ -109,6 +124,8 @@ public:
 
   [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot>
   AcquireSnapshot() noexcept override;
+  [[nodiscard]] KODI::VIDEO::PresentationTargetCoordinatorSnapshot
+  ObservePresentationTargets() const override;
   void ProgressRuntimeStateBeforeRender() noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanNativeRuntimeBuilderResult BuildCandidate(
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe,
@@ -161,6 +178,9 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept override;
   [[nodiscard]] bool RuntimeRequiredByPresentationAuthority(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] static bool RuntimeMatchesPresentationTarget(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::VIDEO::PresentationTargetInstance& target) noexcept;
   [[nodiscard]] bool ProgressRetiredRuntimeResources(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress
@@ -198,6 +218,10 @@ private:
   [[nodiscard]] bool ConsumeFinalShutdownAuthorities() noexcept;
   void RefreshOutputEnvironmentOnOwnerThread() noexcept;
   void ClearVideoRuntimeIntentAfterRendererShutdown() noexcept;
+  [[nodiscard]] bool CompleteAbandonedVideoPreparationCancellation() noexcept;
+  void ConsumeVideoOutputPreparationRequest() noexcept;
+  void ConsumeRuntimeOutputRequest() noexcept;
+  void AdmitStagedRuntimeOutputCandidate() noexcept;
   //! Retire presentation roles only after terminal native-surface destruction succeeded.
   void RetirePresentationTargetsAfterSurfaceDestruction() noexcept;
   [[nodiscard]] bool UpdateRuntimeRecipeForVideoOutputTransition(
@@ -218,7 +242,11 @@ private:
   [[nodiscard]] std::optional<
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput>
   BuildOutputRealizationInput(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
-                              const WaylandNativeSurfaceSnapshot& snapshot) noexcept;
+                              const WaylandNativeSurfaceSnapshot& snapshot,
+                              std::optional<KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
+                                  preparationIntent = std::nullopt) noexcept;
+  [[nodiscard]] std::optional<WaylandNativeSurfaceSnapshot>
+  GetNativeSurfaceSnapshotForRuntime() const;
   void SetContextSize(CSizeInt size) override { m_contextSize = size; }
 
 protected:
@@ -232,6 +260,7 @@ private:
   uint64_t m_outputPreparationSwapchainGeneration{};
 
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
+  std::vector<uint64_t> m_lastSuccessorGateDiagnostic;
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress>
       m_lastRuntimeShutdownProgress;
   KODI::RENDERING::VULKAN::VulkanPqSurfaceActivation m_pqSurfaceActivation;
@@ -255,11 +284,41 @@ private:
   uint64_t m_hostActivationTicketGeneration{};
   std::thread::id m_runtimeOwnerThread;
   std::atomic<bool> m_outputEnvironmentRefreshRequested{false};
+  mutable std::mutex m_videoOutputPreparationMutex;
+  std::optional<KODI::VIDEO::VideoOutputPreparationRequest> m_pendingVideoOutputPreparation;
+  mutable std::mutex m_runtimeOutputRequestMutex;
+  std::optional<KODI::WINDOWING::RuntimeOutputRequest> m_pendingRuntimeOutputRequest;
   bool m_outputEnvironmentSettingsCallbackRegistered{};
   bool m_runtimeRecipeUpdatePending{};
+  struct AbandonedVideoPreparationTarget
+  {
+    KODI::VIDEO::PresentationTargetGeneration generation;
+    KODI::VIDEO::PresentationTargetIdentity identity;
+  };
+  std::optional<AbandonedVideoPreparationTarget> m_abandonedVideoPreparationTarget;
   bool m_loggedRuntimeStateProgression{};
   // Diagnostic deduplication only; physical presentation authority remains canonical.
   uint64_t m_lastUnresolvedPresentationTargetGeneration{};
+  // Deterministic native-runtime test seams. Production leaves these unset; they replace only
+  // platform/native inputs while the real request, controller, candidate, and admission paths run.
+  std::optional<KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot>
+      m_nativeRuntimeSnapshotForTesting;
+  std::optional<KODI::RENDERING::VULKAN::VulkanNativeRuntimeApis>
+      m_nativeRuntimeApisForTesting;
+  std::function<std::shared_ptr<CWaylandCandidateImageDescriptionOwner>(
+      KODI::VIDEO::OutputOwnerInstanceIdentity,
+      uint64_t,
+      KODI::VIDEO::OutputPolicyGenerationIdentity,
+      KODI::VIDEO::OutputImageDescriptionContract,
+      PresentationSurfaceIdentity,
+      PresentationDrawableGeneration)>
+      m_prepareCandidateImageDescriptionForTesting;
+  std::function<void(KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput&)>
+      m_configureOutputApisForTesting;
+  std::optional<bool> m_imageDescriptionPlatformAvailableForTesting;
+  std::optional<WaylandCandidateImageDescriptionAuthoritySnapshot>
+      m_candidateImageDescriptionAuthorityForTesting;
+  bool m_beginBaseRenderForTesting{};
   CSizeInt m_contextSize;
   bool m_guiCompositeAdmitted{};
   bool m_guiRenderExecuted{};

@@ -3,13 +3,100 @@
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
 
+#include <functional>
 #include <thread>
+#include <utility>
 
 namespace KODI::WINDOWING::WAYLAND::TEST
 {
 class WaylandVulkanOutputRealizationTestAccess
 {
 public:
+  static void ConfigureJoinedOutputRequestTest(
+      CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot,
+      KODI::RENDERING::VULKAN::VulkanNativeRuntimeApis nativeApis,
+      std::function<std::shared_ptr<CWaylandCandidateImageDescriptionOwner>(
+          KODI::VIDEO::OutputOwnerInstanceIdentity,
+          uint64_t,
+          KODI::VIDEO::OutputPolicyGenerationIdentity,
+          KODI::VIDEO::OutputImageDescriptionContract,
+          PresentationSurfaceIdentity,
+          PresentationDrawableGeneration)> prepareDescription,
+      std::function<void(
+          KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput&)> configureOutputApis)
+  {
+    system.m_nativeRuntimeSnapshotForTesting = snapshot;
+    system.m_nativeRuntimeApisForTesting = std::move(nativeApis);
+    system.m_prepareCandidateImageDescriptionForTesting = std::move(prepareDescription);
+    system.m_configureOutputApisForTesting = std::move(configureOutputApis);
+    system.m_imageDescriptionPlatformAvailableForTesting = true;
+    system.m_beginBaseRenderForTesting = true;
+  }
+
+  static bool SetRuntimeRecipe(CWinSystemWaylandVulkan& system,
+                               KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe recipe)
+  {
+    system.m_runtimeRecipe = std::move(recipe);
+    return system.m_runtimeController &&
+           system.m_runtimeController->SetRecipe(system.m_runtimeRecipe);
+  }
+
+  static void SetCandidateImageDescriptionAuthorityForTesting(
+      CWinSystemWaylandVulkan& system,
+      WaylandCandidateImageDescriptionAuthoritySnapshot authority)
+  {
+    system.m_candidateImageDescriptionAuthorityForTesting = std::move(authority);
+  }
+
+  static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedOutputRequestObservation>
+  StagedOutputRequestObservation(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? system.m_runtimeController->StagedOutputRequestObservation()
+               : std::nullopt;
+  }
+
+  static const KODI::RENDERING::VULKAN::VulkanRuntimeBundle* StagedCandidate(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController ? system.m_runtimeController->StagedExecutionRuntime()
+                                     : nullptr;
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* CurrentExecutionRuntime(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController ? system.m_runtimeController->CurrentExecutionRuntime()
+                                     : nullptr;
+  }
+
+  static bool ConsumeRuntimeOutputRequest(CWinSystemWaylandVulkan& system)
+  {
+    const auto before = system.m_pendingRuntimeOutputRequest;
+    system.ConsumeRuntimeOutputRequest();
+    return before && !system.m_pendingRuntimeOutputRequest;
+  }
+
+  static bool AdmitStagedRuntimeOutputCandidate(CWinSystemWaylandVulkan& system)
+  {
+    const auto before = system.m_runtimeController
+                            ? system.m_runtimeController->StagedOutputRequestObservation()
+                            : std::nullopt;
+    system.AdmitStagedRuntimeOutputCandidate();
+    return before && system.m_runtimeController &&
+           system.m_runtimeController->StagedOutputRequestObservation().has_value();
+  }
+
+  static bool ArmStagedRuntimeOutputCandidate(
+      CWinSystemWaylandVulkan& system,
+      const KODI::VIDEO::RuntimeOutputCandidateScope& scope,
+      KODI::VIDEO::OutputTransitionCorrelation correlation)
+  {
+    return system.m_runtimeController &&
+           system.m_runtimeController->ArmStagedRuntimeOutputCandidate(scope, correlation);
+  }
+
   static void SetDisplayCapabilityQueryForTesting(
       CWinSystemWaylandVulkan& system,
       const DisplayCapabilityQuery& query)
@@ -91,12 +178,94 @@ public:
     return system.m_runtimeRecipe.videoRequest.has_value();
   }
 
+  static bool HasVideoOutputPreparationIntent(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeRecipe.videoOutputPreparationIntent.has_value();
+  }
+
+  static std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
+  PendingVideoOutputPreparation(const CWinSystemWaylandVulkan& system)
+  {
+    std::unique_lock lock(system.m_videoOutputPreparationMutex);
+    return system.m_pendingVideoOutputPreparation;
+  }
+
   static void SetVideoRuntimeIntent(CWinSystemWaylandVulkan& system)
   {
+    using namespace KODI::VIDEO;
+    system.m_runtimeRecipe.outputPolicy = system.m_outputPolicyAuthority.Current();
     system.m_runtimeRecipe.videoRequest =
         KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleRequest{};
     system.m_runtimeRecipe.outputTransitionCorrelation =
         KODI::VIDEO::OutputTransitionCorrelation{{7}, 9};
+    system.m_runtimeRecipe.videoOutputPreparationIntent.emplace();
+
+    const PresentationTargetOutputProjection output{
+        OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+        OutputColorRange::FULL, OutputEncoding::PQ_BT2020};
+    const auto alpha = BuildPresentationTargetFormatAlphaRequirements(output);
+    if (!alpha)
+      return;
+    const auto identity = BuildPresentationTargetIdentity(
+        KODI::WINDOWING::PresentationSurfaceIdentity{2},
+        KODI::WINDOWING::PresentationDrawableGeneration{2}, output, *alpha);
+    if (!identity)
+      return;
+    const auto generation = system.GetPresentationTargetAuthority().BeginPreparing(*identity);
+    if (!generation)
+      return;
+
+    auto& intent = *system.m_runtimeRecipe.videoOutputPreparationIntent;
+    intent.sourceIdentity = {7, 9, 1};
+    intent.intentGeneration = 1;
+    intent.rendererLifecycleGeneration = 1;
+    intent.rendererExecutionGeneration = 1;
+    intent.rendererPolicyGeneration = 1;
+    intent.displayPolicyGeneration = 1;
+    intent.settingsPolicyGeneration = 1;
+    intent.outputPolicyAuthorityIdentity = system.m_runtimeRecipe.outputPolicy.authorityIdentity;
+    intent.outputPolicyGeneration = system.m_runtimeRecipe.outputPolicy.generation;
+    intent.presentationTargetGeneration = *generation;
+    intent.presentationTargetIdentity = *identity;
+    intent.desiredEncoding = OutputEncoding::PQ_BT2020;
+    intent.desiredMode = VideoOutputMode::HDR_PQ;
+    intent.outputImageDescription = OutputImageDescriptionContract{
+        OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+        OutputColorRange::FULL, {}};
+  }
+
+  static bool SelectSystemNeutralPolicyForTesting(
+      CWinSystemWaylandVulkan& system,
+      KODI::VIDEO::OutputSurfaceEncoding encoding,
+      KODI::VIDEO::OutputColorPrimaries primaries)
+  {
+    return system.m_outputPolicyAuthority.RequestSystemNeutral(encoding, primaries).Succeeded();
+  }
+
+  static bool EstablishActiveSdrPresentationTarget(CWinSystemWaylandVulkan& system)
+  {
+    using namespace KODI::VIDEO;
+    const PresentationTargetOutputProjection output{
+        OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+        OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+    const auto alpha = BuildPresentationTargetFormatAlphaRequirements(output);
+    if (!alpha)
+      return false;
+    const auto identity = BuildPresentationTargetIdentity(
+        KODI::WINDOWING::PresentationSurfaceIdentity{1},
+        KODI::WINDOWING::PresentationDrawableGeneration{1}, output, *alpha);
+    if (!identity)
+      return false;
+    auto& authority = system.GetPresentationTargetAuthority();
+    const auto generation = authority.BeginPreparing(*identity);
+    if (!generation)
+      return false;
+    const PresentationTargetActivationEvidence evidence{
+        *generation, *identity, PresentationTargetReadiness::READY,
+        PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+    const auto ticket = authority.PrepareActivation(evidence, std::nullopt);
+    return ticket && authority.CommitActivation(*ticket) ==
+                         PresentationTargetCoordinatorResult::ACCEPTED;
   }
 
   static void ClearVideoRuntimeIntentAfterRendererShutdown(CWinSystemWaylandVulkan& system)
@@ -134,9 +303,11 @@ public:
   static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput>
   BuildOutputRealizationInput(CWinSystemWaylandVulkan& system,
                               KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
-                              const WaylandNativeSurfaceSnapshot& snapshot)
+                              const WaylandNativeSurfaceSnapshot& snapshot,
+                              std::optional<KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
+                                  preparationIntent = std::nullopt)
   {
-    return system.BuildOutputRealizationInput(runtime, snapshot);
+    return system.BuildOutputRealizationInput(runtime, snapshot, std::move(preparationIntent));
   }
 
   static bool CanPrepareSuccessorWhileActive(
@@ -146,6 +317,14 @@ public:
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept
   {
     return system.CanPrepareSuccessorWhileActive(active, desired, snapshot);
+  }
+
+  static bool RuntimeMatchesPresentationTarget(
+      const CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::VIDEO::PresentationTargetInstance& target) noexcept
+  {
+    return system.RuntimeMatchesPresentationTarget(runtime, target);
   }
 
 };

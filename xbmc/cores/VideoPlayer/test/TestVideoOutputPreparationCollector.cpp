@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "windowing/WinSystem.h"
 
@@ -55,6 +56,19 @@ VideoOutputColorState HlgOutput()
   output.encoding = OutputEncoding::HLG_BT2020;
   output.mode = VideoOutputMode::HDR_HLG;
   return output;
+}
+
+OutputEnvironmentSnapshot CandidateEnvironment()
+{
+  OutputEnvironmentSnapshot environment;
+  environment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = 203.0F;
+  environment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::SYSTEM_POLICY;
+  environment.displayGeneration = 7;
+  environment.settingsGeneration = 8;
+  return environment;
 }
 
 OutputSurfacePreparationPublication Surface(uint64_t generation = 1)
@@ -147,6 +161,48 @@ GuiCompositePreparationPublication SdrGui(uint64_t generation = 1)
   return value;
 }
 
+VideoOutputPreparationCandidateScope PqCandidateScope(uint64_t intent = 3,
+                                                       uint64_t runtimeOwner = 30,
+                                                       uint64_t runtimeGeneration = 4,
+                                                       uint64_t ptaGeneration = 12)
+{
+  const PresentationTargetOutputProjection projection{
+      OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+      OutputColorRange::FULL, OutputEncoding::PQ_BT2020};
+  const auto identity = BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{8},
+      KODI::WINDOWING::PresentationDrawableGeneration{20}, projection,
+      {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN});
+  EXPECT_TRUE(identity);
+  return {{1, 2, 4}, intent, 6, 7, 8, {ptaGeneration}, *identity, {runtimeOwner},
+          runtimeGeneration, {7, 9}, {7, 8}, 9, 101};
+}
+
+OutputPresentationAuthorization CandidateAuthorization(
+    const VideoOutputPreparationCandidateScope& scope)
+{
+  auto authorization = Authorization();
+  authorization.targetUse =
+      PresentationTargetUseCorrelation{scope.presentationGeneration, scope.presentationIdentity};
+  return authorization;
+}
+
+void PublishCompleteCandidate(VideoOutputPreparationAuthority& authority,
+                              const VideoOutputPreparationCandidateScope& scope)
+{
+  EXPECT_EQ(authority.PublishCandidateSurface(scope, Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(scope, Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(scope, Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto gui = Gui();
+  gui.preparedResourceGeneration = scope.runtimeGeneration;
+  EXPECT_EQ(authority.PublishCandidateGui(scope, gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+}
+
 void PublishCompleteSdr(VideoOutputPreparationCollector& collector,
                         const OutputImageDescriptionPreparationPublication& metadata)
 {
@@ -164,6 +220,198 @@ TEST(TestVideoOutputPreparationCollector, NativeSdrMetadataIsValidWithoutResourc
   VideoOutputPreparationCollector collector;
   PublishCompleteSdr(collector, NativeSdrMetadata());
   EXPECT_TRUE(collector.Prepare(Authorization(), SdrOutput(), 9).IsValid());
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     PreparingPqCandidateTupleDoesNotReplaceActiveSdrTuple)
+{
+  VideoOutputPreparationAuthority authority;
+  EXPECT_EQ(authority.PublishSurface(SdrSurface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishImageDescription(NativeSdrMetadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishRenderTarget(SdrTarget()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishGui(SdrGui()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_TRUE(authority.Prepare(Authorization(), SdrOutput(), 9).IsValid());
+
+  const auto candidate = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(candidate));
+  PublishCompleteCandidate(authority, candidate);
+
+  EXPECT_EQ(authority.StoredSurfacePreparation()->encoding, OutputSurfaceEncoding::SDR);
+  EXPECT_TRUE(authority.Prepare(Authorization(), SdrOutput(), 9).IsValid());
+  EXPECT_TRUE(authority
+                  .PrepareCandidate(candidate, CandidateAuthorization(candidate), PqOutput(), 9,
+                                    CandidateEnvironment())
+                  .IsValid());
+}
+
+TEST(TestVideoOutputPreparationCollector, CandidateTupleRejectsMixedAndSupersededFacts)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto first = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(first));
+  EXPECT_EQ(authority.PublishCandidateSurface(first, SdrSurface()).status,
+            OutputPreparationPublicationStatus::INVALID);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(first, Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(first, Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto firstGui = Gui();
+  firstGui.preparedResourceGeneration = first.runtimeGeneration;
+  EXPECT_EQ(authority.PublishCandidateGui(first, firstGui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_FALSE(authority
+                   .PrepareCandidate(first, CandidateAuthorization(first), PqOutput(), 9,
+                                     CandidateEnvironment())
+                   .IsValid());
+
+  const auto replacement = PqCandidateScope(4, 31, 5, 13);
+  ASSERT_TRUE(authority.BeginCandidate(replacement));
+  EXPECT_FALSE(authority.CandidateMatches(first));
+  auto staleGui = Gui(2);
+  staleGui.preparedResourceGeneration = first.runtimeGeneration;
+  EXPECT_EQ(authority.PublishCandidateGui(first, staleGui).status,
+            OutputPreparationPublicationStatus::STALE);
+  EXPECT_FALSE(authority
+                   .PrepareCandidate(first, CandidateAuthorization(first), PqOutput(), 9,
+                                     CandidateEnvironment())
+                   .IsValid());
+  EXPECT_EQ(authority.PublishCandidateSurface(replacement, Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_FALSE(authority
+                   .PrepareCandidate(replacement, CandidateAuthorization(replacement),
+                                     PqOutput(), 9, CandidateEnvironment())
+                   .IsValid());
+}
+
+TEST(TestVideoOutputPreparationCollector, CandidateCorrelationBindsOnceAndRevocationIsScoped)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto candidate = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(candidate));
+  const OutputTransitionCorrelation correlation{{44}, 7};
+  EXPECT_TRUE(authority.BindCandidateCorrelation(candidate, correlation));
+  EXPECT_TRUE(authority.BindCandidateCorrelation(candidate, correlation));
+  EXPECT_FALSE(authority.BindCandidateCorrelation(candidate, {{44}, 8}));
+  EXPECT_EQ(authority.CandidateCorrelation(candidate), correlation);
+  EXPECT_TRUE(authority.RevokeCandidate(candidate));
+  EXPECT_FALSE(authority.CandidateCorrelation(candidate));
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     CandidateTuplePromotesOnlyAfterExactCorrelationAndBecomesActive)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto activeScope = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(activeScope));
+  PublishCompleteCandidate(authority, activeScope);
+  ASSERT_TRUE(authority
+                  .PrepareCandidate(activeScope, CandidateAuthorization(activeScope), PqOutput(),
+                                    activeScope.executionContextGeneration,
+                                    CandidateEnvironment())
+                  .IsValid());
+
+  const OutputTransitionCorrelation correlation{{44}, 7};
+  ASSERT_TRUE(authority.BindCandidateCorrelation(activeScope, correlation));
+  EXPECT_FALSE(authority.PromoteCandidateToActive(activeScope, {{44}, 8}));
+  ASSERT_TRUE(authority.PromoteCandidateToActive(activeScope, correlation));
+  EXPECT_FALSE(authority.CandidateMatches(activeScope));
+  ASSERT_TRUE(authority.StoredSurfacePreparation());
+  EXPECT_EQ(authority.StoredSurfacePreparation()->encoding, OutputSurfaceEncoding::PQ);
+  EXPECT_TRUE(authority
+                  .Prepare(CandidateAuthorization(activeScope), PqOutput(),
+                           activeScope.executionContextGeneration, CandidateEnvironment())
+                  .IsValid());
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     CandidateComponentsRequireExactPhysicalResourceAndEnvironmentIdentity)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto candidate = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(candidate));
+
+  auto wrongSurface = Surface();
+  wrongSurface.channelDepth = 8;
+  EXPECT_EQ(authority.PublishCandidateSurface(candidate, wrongSurface).status,
+            OutputPreparationPublicationStatus::INVALID);
+
+  EXPECT_EQ(authority.PublishCandidateSurface(candidate, Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto wrongMetadata = Metadata();
+  wrongMetadata.preparedResourceGeneration++;
+  EXPECT_EQ(authority.PublishCandidateImageDescription(candidate, wrongMetadata).status,
+            OutputPreparationPublicationStatus::INVALID);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(candidate, Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  auto wrongTarget = Target();
+  ++wrongTarget.executionContextGeneration;
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(candidate, wrongTarget).status,
+            OutputPreparationPublicationStatus::INVALID);
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(candidate, Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  auto wrongGui = Gui();
+  wrongGui.preparedResourceGeneration = candidate.runtimeGeneration + 1;
+  EXPECT_EQ(authority.PublishCandidateGui(candidate, wrongGui).status,
+            OutputPreparationPublicationStatus::INVALID);
+  auto gui = Gui();
+  gui.preparedResourceGeneration = candidate.runtimeGeneration;
+  EXPECT_EQ(authority.PublishCandidateGui(candidate, gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  auto staleEnvironment = CandidateEnvironment();
+  ++staleEnvironment.settingsGeneration;
+  EXPECT_FALSE(authority
+                   .PrepareCandidate(candidate, CandidateAuthorization(candidate), PqOutput(),
+                                     candidate.executionContextGeneration, staleEnvironment)
+                   .IsValid());
+  EXPECT_TRUE(authority
+                  .PrepareCandidate(candidate, CandidateAuthorization(candidate), PqOutput(),
+                                    candidate.executionContextGeneration,
+                                    CandidateEnvironment())
+                  .IsValid());
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     ExactCandidateTupleCreatesAndBindsOneExistingCoordinatorCorrelation)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto candidate = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(candidate));
+  PublishCompleteCandidate(authority, candidate);
+  const auto candidateAuthorization = CandidateAuthorization(candidate);
+  const auto prepared = authority.PrepareCandidate(
+      candidate, candidateAuthorization, PqOutput(), candidate.executionContextGeneration,
+      CandidateEnvironment());
+  ASSERT_TRUE(prepared.IsValid());
+
+  CurrentOutputAuthorizationCommand command;
+  command.authorization = candidateAuthorization;
+  command.policy.desiredOutput = PqOutput();
+  command.policy.rendererGeneration = candidate.rendererGeneration;
+  command.policy.displayGeneration = candidate.displayGeneration;
+  command.policy.settingsGeneration = candidate.settingsGeneration;
+  command.policy.outputEnvironment = CandidateEnvironment();
+  command.preparation = prepared.preparation;
+  command.candidatePreparationScope = candidate;
+
+  CurrentOutputAuthorizationMailbox mailbox;
+  ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
+  const auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  VideoOutputShadowObserver observer;
+  const auto observation = observer.Observe(*event, mailbox.QualificationGeneration());
+  ASSERT_TRUE(observation.correlation);
+  ASSERT_TRUE(observation.coordinatorRequest);
+  ASSERT_TRUE(authority.BindCandidateCorrelation(candidate, *observation.correlation));
+  EXPECT_EQ(authority.CandidateCorrelation(candidate), observation.correlation);
+  ASSERT_TRUE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Coordinator().GetPending()->state, PendingOutputState::REQUESTED);
 }
 
 TEST(TestVideoOutputPreparationCollector, SystemNeutralSdrTargetCompletesStartupPreparation)

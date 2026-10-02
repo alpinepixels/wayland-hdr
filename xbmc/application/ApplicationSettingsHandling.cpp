@@ -17,6 +17,7 @@
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationPowerHandling.h"
+#include "application/ApplicationPresentationPolicy.h"
 #include "application/ApplicationSkinHandling.h"
 #include "application/ApplicationVolumeHandling.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
@@ -77,6 +78,7 @@ void CApplicationSettingsHandling::RegisterSettings()
                                        CSettings::SETTING_SCREENSAVER_SETTINGS,
                                        CSettings::SETTING_AUDIOCDS_SETTINGS,
                                        CSettings::SETTING_VIDEOSCREEN_GUICALIBRATION,
+                                       CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE,
                                        CSettings::SETTING_VIDEOSCREEN_TESTPATTERN,
                                        CSettings::SETTING_VIDEOPLAYER_USEMEDIACODEC,
                                        CSettings::SETTING_VIDEOPLAYER_USEMEDIACODECSURFACE,
@@ -139,7 +141,9 @@ void CApplicationSettingsHandling::OnSettingChanged(const std::shared_ptr<const 
 
   const std::string& settingId = setting->GetId();
 
-  if (settingId == CSettings::SETTING_VIDEOSCREEN_FAKEFULLSCREEN)
+  if (settingId == CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE)
+    ApplyGuiOutputModePreference();
+  else if (settingId == CSettings::SETTING_VIDEOSCREEN_FAKEFULLSCREEN)
   {
     if (CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenRoot())
       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(
@@ -163,6 +167,26 @@ void CApplicationSettingsHandling::OnSettingChanged(const std::shared_ptr<const 
     CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
     CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
   }
+}
+
+void CApplicationSettingsHandling::ApplyGuiOutputModePreference()
+{
+  const auto winSystem = CServiceBroker::GetWinSystem();
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  auto& components = CServiceBroker::GetAppComponents();
+  const auto policy = components.GetComponent<CApplicationPresentationPolicy>();
+  if (!winSystem || !settings || !policy)
+    return;
+
+  const int stored = settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE);
+  const auto mode = stored == static_cast<int>(GuiOutputMode::HDR) ? GuiOutputMode::HDR
+                                                                  : GuiOutputMode::SDR;
+  const auto update = policy->SetGuiOutputMode(mode, winSystem->SupportsHDRGuiOutput());
+  if (stored != static_cast<int>(update.normalizedGuiMode))
+    settings->SetInt(CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE,
+                     static_cast<int>(update.normalizedGuiMode));
+  if (update.changed)
+    winSystem->OnRuntimeOutputRequestChanged(update.request);
 }
 
 void CApplicationSettingsHandling::OnSettingAction(const std::shared_ptr<const CSetting>& setting)

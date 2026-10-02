@@ -22749,7 +22749,31 @@ msgctxt "#36642"
 msgid "No orphaned add-ons to remove."
 msgstr ""
 
-#empty strings from id 36643 to 36898
+#. Label of the GUI output-domain preference in System > Display
+#: system/settings/settings.xml
+msgctxt "#36643"
+msgid "GUI Output Mode"
+msgstr ""
+
+#. Description of setting #36643
+#: system/settings/settings.xml
+msgctxt "#36644"
+msgid "Choose whether Kodi prefers an SDR or HDR output environment for its GUI. Video content that requires HDR can still request HDR output when SDR is selected."
+msgstr ""
+
+#. SDR option for setting #36643
+#: system/settings/settings.xml
+msgctxt "#36645"
+msgid "SDR"
+msgstr ""
+
+#. HDR option for setting #36643
+#: system/settings/settings.xml
+msgctxt "#36646"
+msgid "HDR"
+msgstr ""
+
+#empty strings from id 36647 to 36898
 
 #. Description of setting with label #729 "Enable SSL"
 #: system/settings/settings.xml

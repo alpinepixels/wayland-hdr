@@ -21,6 +21,7 @@
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
+#include "cores/VideoPlayer/VideoOutputPreparationRequest.h"
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/VideoOutputImageDescriptionPreparation.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
@@ -309,6 +310,12 @@ public:
                  KODI::VIDEO::PresentationTargetAuthority& presentationTargetAuthority,
                  KODI::VIDEO::VideoColorPolicyAuthority& colorPolicyAuthority,
                  KODI::VIDEO::VideoOutputPreparationAuthority& outputPreparationAuthority);
+  CRenderManager(CDVDClock& clock,
+                 IRenderMsg* player,
+                 KODI::VIDEO::PresentationTargetAuthority& presentationTargetAuthority,
+                 KODI::VIDEO::VideoColorPolicyAuthority& colorPolicyAuthority,
+                 KODI::VIDEO::VideoOutputPreparationAuthority& outputPreparationAuthority,
+                 KODI::VIDEO::VideoOutputTransitionService& outputTransitionService);
   virtual ~CRenderManager();
 
   // Functions called from render thread
@@ -399,6 +406,8 @@ public:
                                            const PresentationReservation& reservation,
                                            const KODI::VIDEO::VideoColorPolicyResult& colorPolicy);
   KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(const VideoPicture& picture);
+  [[nodiscard]] bool IsVideoOutputPreparationRequestCurrent(
+      const KODI::VIDEO::VideoOutputPreparationRequest& request) const;
   KODI::VIDEO::VideoAuthorityTargetResult RevokePolicyInputSnapshotAuthority(
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
       const KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple& expectedCurrent);
@@ -422,6 +431,10 @@ public:
   KODI::VIDEO::OutputPreparationPublicationResult PublishGuiCompositePreparation(
       const KODI::VIDEO::GuiCompositePreparationPublication& publication,
       uint64_t expectedCollectorQualificationGeneration);
+  [[nodiscard]] bool PromoteVulkanCandidateOutputPreparation(
+      const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope,
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      const KODI::VIDEO::VideoOutputAdapterPreparation& preparation);
   [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus RegisterVulkanRuntimeOutputOwnersCandidate(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);
@@ -832,6 +845,9 @@ protected:
   KODI::VIDEO::PresentationLifecycleState m_schedulerLifecycle{
       KODI::VIDEO::PresentationLifecycleState::SHUTDOWN}; // m_presentlock
   uint64_t m_schedulerLifecycleGeneration{1}; // m_presentlock
+  uint64_t m_videoOutputPreparationIntentGeneration{}; // m_rendererLifecycleMutex
+  std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
+      m_lastVideoOutputPreparationRequest; // m_rendererLifecycleMutex
   CEvent m_stateEvent;
 
   /// Display latency tweak value from AdvancedSettings for the current refresh rate
@@ -1155,10 +1171,8 @@ protected:
   mutable std::mutex m_outputImageDescriptionPreparationPlatformMutex;
   std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
       m_outputImageDescriptionPreparationPlatform;
-  KODI::VIDEO::CurrentOutputAuthorizationMailbox m_outputAuthorizationMailbox;
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
       m_transferredCanonicalIdleSdrSuccessor;
-  KODI::VIDEO::VideoOutputShadowObserver m_outputShadowObserver;
   mutable KODI::VIDEO::VideoRuntimeQualificationProbe m_runtimeQualificationProbe;
   mutable std::string m_lastDolbyVisionSourceDiagnostic;
   mutable std::string m_lastDolbyVisionBaseDiagnostic;
@@ -1167,7 +1181,6 @@ protected:
   mutable std::string m_lastDolbyVisionEnhancementDiagnostic;
   // Lock order is m_presentlock -> m_outputShadowMutex. The shadow drain takes only
   // m_outputShadowMutex and must never acquire m_presentlock.
-  mutable std::mutex m_outputShadowMutex;
   uint8_t m_outputShadowDeferredDiagnostics{0};
 
   struct PresentationSnapshot
@@ -1496,6 +1509,12 @@ protected:
   std::unique_ptr<KODI::VIDEO::VideoOutputPreparationAuthority>
       m_ownedOutputPreparationAuthority;
   KODI::VIDEO::VideoOutputPreparationAuthority& m_outputPreparationAuthority;
+  std::unique_ptr<KODI::VIDEO::VideoOutputTransitionService>
+      m_ownedOutputTransitionService;
+  KODI::VIDEO::VideoOutputTransitionService& m_outputTransitionService;
+  KODI::VIDEO::CurrentOutputAuthorizationMailbox& m_outputAuthorizationMailbox;
+  KODI::VIDEO::VideoOutputShadowObserver& m_outputShadowObserver;
+  std::mutex& m_outputShadowMutex;
   const uint64_t m_runtimeQualificationSessionId;
 
   CClockSync m_clockSync;

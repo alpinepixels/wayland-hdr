@@ -7,7 +7,9 @@
  */
 
 #include <array>
+#include <string>
 #include <type_traits>
+#include <vector>
 #include "ServiceBroker.h"
 #include "cores/IPlayerCallback.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMEFlush.h"
@@ -99,6 +101,13 @@ public:
   {
     return qualifiedOutputReadiness;
   }
+  void OnVideoOutputPreparationRequested(
+      const KODI::VIDEO::VideoOutputPreparationRequest& request) override
+  {
+    preparationRequests.push_back(request);
+    if (callOrder)
+      callOrder->emplace_back("PREPARE");
+  }
   KODI::CSignalRegistration RegisterOnOutputAuthorityInvalidation(
       const OutputAuthorityInvalidationHandler& handler) override
   {
@@ -132,6 +141,8 @@ public:
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus deliveryStatus{
       KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED};
   std::vector<KODI::VIDEO::CurrentOutputAuthorizationCommand> commands;
+  std::vector<KODI::VIDEO::VideoOutputPreparationRequest> preparationRequests;
+  std::vector<std::string>* callOrder{};
   std::optional<KODI::WINDOWING::PresentationGeometry> presentationGeometry;
   std::optional<KODI::WINDOWING::PresentationSurfaceIdentity> presentationSurfaceIdentity;
   std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)>
@@ -307,8 +318,19 @@ public:
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override
   {
+    if (callOrder)
+      callOrder->emplace_back("ACK");
     submittedColorOutput = output;
     return colorOutputStatus;
+  }
+  KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
+      const KODI::VIDEO::VideoOutputColorState& output,
+      const KODI::VIDEO::OutputImageDescriptionContract* imageDescription) override
+  {
+    submittedOutputImageDescription = imageDescription
+                                          ? std::optional{*imageDescription}
+                                          : std::nullopt;
+    return SubmitColorOutputSignal(output);
   }
   KODI::VIDEO::PresentationTargetRealizationParticipantObservation
   GetPresentationTargetRealizationObservation() const override
@@ -506,6 +528,7 @@ public:
       outputPreparationTargetSnapshot;
   std::optional<KODI::VIDEO::VideoColorRenderRequest> submittedColorRequest;
   std::optional<KODI::VIDEO::VideoOutputColorState> submittedColorOutput;
+  std::optional<KODI::VIDEO::OutputImageDescriptionContract> submittedOutputImageDescription;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus colorOutputStatus{
       KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED};
   KODI::VIDEO::PresentationTargetRealizationParticipantObservation
@@ -529,6 +552,7 @@ public:
   std::deque<RendererReleaseStatus> releaseStatuses;
   std::vector<RenderFrameHandle> releasedHandles;
   std::vector<RetirementNotification> retirementNotifications;
+  std::vector<std::string>* callOrder{};
 
 private:
   const RendererSubmissionStatus m_status;
@@ -645,6 +669,12 @@ public:
            &manager.m_outputPreparationAuthority == &output;
   }
 
+  static const KODI::VIDEO::VideoOutputCoordinator* OutputCoordinator(
+      const CRenderManager& manager)
+  {
+    return &manager.m_outputShadowObserver.Coordinator();
+  }
+
   static OutputRetirementObservation ObserveOutputRetirement(
       CRenderManager& manager,
       const KODI::VIDEO::PresentationTargetUseCorrelation& target)
@@ -655,7 +685,7 @@ public:
     observation.status = coordinator.ObservePresentationTargetOutputRetirement(target);
     if (const auto& active = coordinator.GetActive())
     {
-      observation.activeMatch = active->authorization.targetUse == target;
+      observation.activeMatch = active->targetUse == target;
       observation.activeTargetToken = active->resources.target && active->resources.target->IsValid();
     }
     if (const auto& pending = coordinator.GetPending())
@@ -2494,6 +2524,21 @@ public:
     return manager.m_pRenderer != nullptr;
   }
 
+  static uint64_t SourceLifetimeAuthorityGeneration(const CRenderManager& manager)
+  {
+    std::unique_lock lifecycleLock(manager.m_rendererLifecycleMutex);
+    std::unique_lock stateLock(manager.m_statelock);
+    return manager.m_sourceLifetimeAuthorityGeneration;
+  }
+
+  static bool RenderThreadConfigurePending(CRenderManager& manager)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentationLock(manager.m_presentlock);
+    return manager.m_renderState == CRenderManager::STATE_CONFIGURING &&
+           manager.m_presentstep == CRenderManager::PRESENT_READY;
+  }
+
   static void ConfigureFastPath(CRenderManager& manager,
                                 CBaseRenderer* renderer,
                                 const VideoPicture& picture,
@@ -2993,12 +3038,8 @@ TEST(TestRenderManagerShutdownAdmission,
   CWinSystemWaylandVulkan system;
   CScopedWinSystemRegistration winSystemRegistration{&system};
   auto& presentation = system.GetPresentationTargetAuthority();
-  CTestRenderMsg renderMsg;
-  CDVDClock clock;
-  CRenderManager manager(clock, &renderMsg, presentation,
-                         system.GetVideoColorPolicyAuthority(),
-                         system.GetVideoOutputPreparationAuthority());
-
+  auto& transitionService = system.GetVideoOutputTransitionService();
+  const auto* const canonicalCoordinator = &transitionService.Observer().Coordinator();
   const auto target = CTestRenderManagerFlushAccess::Target();
   const auto generation = presentation.BeginPreparing(target);
   ASSERT_TRUE(generation);
@@ -3009,16 +3050,27 @@ TEST(TestRenderManagerShutdownAdmission,
   ASSERT_TRUE(ticket);
   ASSERT_EQ(presentation.CommitActivation(*ticket), PresentationTargetCoordinatorResult::ACCEPTED);
 
-  bool rendererDestroyed = false;
-  auto* renderer = new CTestSubmissionRenderer(RendererSubmissionStatus::ACCEPTED,
-                                                RendererSubmissionCapacity::AVAILABLE);
-  renderer->destructionObserver = [&] { rendererDestroyed = true; };
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, renderer));
-  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+  {
+    CTestRenderMsg renderMsg;
+    CDVDClock clock;
+    CRenderManager manager(clock, &renderMsg, presentation,
+                           system.GetVideoColorPolicyAuthority(),
+                           system.GetVideoOutputPreparationAuthority(), transitionService);
+    EXPECT_EQ(CTestRenderManagerFlushAccess::OutputCoordinator(manager), canonicalCoordinator);
 
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::UnInit(manager));
-  EXPECT_TRUE(rendererDestroyed);
-  EXPECT_FALSE(manager.IsConfigured());
+    bool rendererDestroyed = false;
+    auto* renderer = new CTestSubmissionRenderer(RendererSubmissionStatus::ACCEPTED,
+                                                  RendererSubmissionCapacity::AVAILABLE);
+    renderer->destructionObserver = [&] { rendererDestroyed = true; };
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, renderer));
+    CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::UnInit(manager));
+    EXPECT_TRUE(rendererDestroyed);
+    EXPECT_FALSE(manager.IsConfigured());
+  }
+
+  EXPECT_EQ(&transitionService.Observer().Coordinator(), canonicalCoordinator);
 
   const auto afterStop = presentation.Snapshot();
   ASSERT_TRUE(afterStop.active);
@@ -3028,6 +3080,18 @@ TEST(TestRenderManagerShutdownAdmission,
   EXPECT_EQ(afterStop.active->useAdmission, PresentationTargetUseAdmission::OPEN);
   EXPECT_FALSE(afterStop.preparing);
   EXPECT_FALSE(afterStop.retiring);
+
+  // A later player borrows the same application-owned coordinator rather than
+  // creating a per-player replacement.
+  {
+    CTestRenderMsg nextRenderMsg;
+    CDVDClock nextClock;
+    CRenderManager nextManager(nextClock, &nextRenderMsg, presentation,
+                              system.GetVideoColorPolicyAuthority(),
+                              system.GetVideoOutputPreparationAuthority(), transitionService);
+    EXPECT_EQ(CTestRenderManagerFlushAccess::OutputCoordinator(nextManager),
+              canonicalCoordinator);
+  }
 }
 
 struct PresentationTargetRetirementTestContext
@@ -6321,6 +6385,64 @@ TEST(TestRenderManagerConfigure, PublishesConfiguredRendererMethodWithExecutionL
   delete g_replacementCandidate;
 }
 
+TEST(TestRenderManagerConfigure,
+     ReplacementRendererInheritsUnchangedCanonicalSourceLifetimeBeforePublication)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(3);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CServiceBroker::GetAppMessenger()->SetProcessThread(std::this_thread::get_id());
+
+  VideoPicture picture;
+  picture.iWidth = 1920;
+  picture.iHeight = 1080;
+  CTestRenderManagerFlushAccess::PrepareRenderThreadConfigurationForTest(
+      manager, picture, 24.0F, 0, 3);
+  manager.UpdateSourceLifetimeEpoch(3, "TEST_INITIAL");
+  const uint64_t lifetimeGeneration =
+      CTestRenderManagerFlushAccess::SourceLifetimeAuthorityGeneration(manager);
+  ASSERT_NE(lifetimeGeneration, 0U);
+
+  CScopedReplacementRendererFactory factory;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RunRenderThreadConfigure(manager));
+  auto* const rendererA = g_replacementCandidate;
+  ASSERT_NE(rendererA, nullptr);
+  ASSERT_EQ(g_replacementFactoryCalls, 1U);
+  ASSERT_EQ(rendererA->sourceLifetimeAuthorities.size(), 1U);
+  EXPECT_EQ(rendererA->sourceLifetimeAuthorities.front(),
+            (VideoSourceLifetimeIdentity{3, 3}));
+
+  // Force a renderer replacement without changing the canonical epoch or
+  // timeline. The caller waits for the render-thread configure transaction,
+  // which this test drives explicitly, just as the real render loop does.
+  auto callerConfigure = std::async(std::launch::async,
+                                    [&manager, &picture]()
+                                    { return manager.Configure(picture, 24.0F, 1, 3); });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (!CTestRenderManagerFlushAccess::RenderThreadConfigurePending(manager) &&
+         callerConfigure.wait_for(0ms) != std::future_status::ready &&
+         std::chrono::steady_clock::now() < deadline)
+  {
+    std::this_thread::yield();
+  }
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RenderThreadConfigurePending(manager));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RunRenderThreadConfigure(manager));
+  ASSERT_TRUE(callerConfigure.get());
+
+  auto* const rendererB = g_replacementCandidate;
+  ASSERT_NE(rendererB, nullptr);
+  EXPECT_EQ(g_replacementFactoryCalls, 2U);
+  ASSERT_EQ(rendererB->sourceLifetimeAuthorities.size(), 1U);
+  EXPECT_EQ(rendererB->sourceLifetimeAuthorities.front(),
+            (VideoSourceLifetimeIdentity{3, 3}));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::SourceLifetimeAuthorityGeneration(manager),
+            lifetimeGeneration);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+  delete rendererB;
+}
+
 TEST(TestRenderManagerConfigure, FastPathObservesLifecycleUnderPresentationLock)
 {
   CDVDClock clock;
@@ -7108,6 +7230,145 @@ TEST(TestRenderManagerColorTransport, QualifiedSignalRejectionStopsBeforeBackend
   EXPECT_EQ(renderer.submissionCalls, 0);
   EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
   EXPECT_TRUE(renderer.submittedColorOutput.has_value());
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport,
+     QualifiedPqPreparationPrecedesAcknowledgementAndRejectsStaleTimeline)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  std::vector<std::string> callOrder;
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.callOrder = &callOrder;
+  CScopedWinSystemRegistration registration(&winSystem);
+
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.callOrder = &callOrder;
+  renderer.colorOutputStatus = KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.identity = {1, 409, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  picture.sourceColorState.staticMetadata.contentLight =
+      KODI::VIDEO::VideoContentLightMetadata{1000, 400};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.safeFallbackExecution = KODI::VIDEO::SafeFallbackExecution::NONE;
+  policy.processing = {};
+  policy.processing.path = KODI::VIDEO::ProcessingPath::DIRECT;
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  policy.desiredOutput.outputSignal = {
+      KODI::VIDEO::OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE,
+      KODI::VIDEO::OutputMetadataEquivalence::PROVEN_SOURCE,
+      picture.sourceColorState.staticMetadata};
+  KODI::VIDEO::OutputEnvironmentSnapshot outputEnvironment;
+  outputEnvironment.rangeStatus = KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  outputEnvironment.range = KODI::VIDEO::OutputColorRange::FULL;
+  outputEnvironment.displayGeneration = policy.displayGeneration;
+  outputEnvironment.settingsGeneration = 1;
+  policy.outputEnvironment = outputEnvironment;
+  ASSERT_EQ(KODI::VIDEO::ValidateColorPolicyTransport(picture.sourceColorState, policy),
+            KODI::VIDEO::ColorPolicyTransportStatus::VALID_DIRECT);
+
+  volatile std::atomic_bool stop{false};
+  auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation);
+  const auto first = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+  EXPECT_FALSE(first.Accepted());
+  ASSERT_EQ(winSystem.preparationRequests.size(), 1U);
+  EXPECT_EQ(callOrder, (std::vector<std::string>{"PREPARE", "ACK"}));
+  const auto request = winSystem.preparationRequests.front();
+  ASSERT_TRUE(request.IsValid());
+  ASSERT_TRUE(request.outputImageDescription);
+  EXPECT_EQ(request.outputImageDescription->encoding,
+            KODI::VIDEO::OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(request.outputImageDescription->range, KODI::VIDEO::OutputColorRange::FULL);
+  EXPECT_TRUE(KODI::VIDEO::HasSameStaticHdrMetadata(
+      request.outputImageDescription->staticMetadata,
+      picture.sourceColorState.staticMetadata));
+  ASSERT_TRUE(renderer.submittedOutputImageDescription);
+  EXPECT_TRUE(KODI::VIDEO::HasSameOutputImageDescriptionContract(
+      *renderer.submittedOutputImageDescription, *request.outputImageDescription));
+  EXPECT_EQ(request.sourceIdentity.epoch, picture.identity.epoch);
+  EXPECT_EQ(request.sourceIdentity.sequence, picture.identity.sequence);
+  EXPECT_EQ(request.sourceIdentity.timelineGeneration, picture.identity.timelineGeneration);
+  EXPECT_NE(request.rendererLifecycleGeneration, 0U);
+  EXPECT_EQ(request.rendererExecutionGeneration, renderer.ExecutionGeneration());
+  EXPECT_EQ(request.rendererPolicyGeneration, policy.rendererGeneration);
+  EXPECT_EQ(request.displayPolicyGeneration, policy.displayGeneration);
+  EXPECT_EQ(request.settingsPolicyGeneration, policy.settingsGeneration);
+  EXPECT_EQ(request.desiredEncoding, KODI::VIDEO::OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(request.desiredMode, KODI::VIDEO::VideoOutputMode::HDR_PQ);
+  EXPECT_TRUE(manager.IsVideoOutputPreparationRequestCurrent(request));
+  auto metadataChangedRequest = request;
+  metadataChangedRequest.outputImageDescription->staticMetadata.contentLight =
+      KODI::VIDEO::VideoContentLightMetadata{900, 300};
+  EXPECT_FALSE(metadataChangedRequest.SameIntent(request));
+
+  // The same retained picture retries after owner-side preparation progresses. The exact intent
+  // remains stable, and backend submission is still gated by the output acknowledgement.
+  renderer.colorOutputStatus = KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED;
+  reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation);
+  const auto retry = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+  EXPECT_TRUE(retry.Accepted());
+  ASSERT_EQ(winSystem.preparationRequests.size(), 2U);
+  EXPECT_EQ(winSystem.preparationRequests.back(), request);
+  EXPECT_EQ(callOrder,
+            (std::vector<std::string>{"PREPARE", "ACK", "PREPARE", "ACK"}));
+
+  // Successive HDR pictures on the same stream/runtime/target continue sharing the first
+  // preparation. Their exact frame identities differ, but that does not create new runtime
+  // preparation generations.
+  renderer.colorOutputStatus = KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
+  const auto preparationSourceSequence = request.sourceIdentity.sequence;
+  const auto requestsBeforeConsecutiveFrames = winSystem.preparationRequests.size();
+  for (uint64_t sequence = picture.identity.sequence + 1;
+       sequence <= preparationSourceSequence + 4; ++sequence)
+  {
+    picture.identity.sequence = sequence;
+    auto nextReservation = manager.ReservePresentation(picture.identity);
+    ASSERT_TRUE(nextReservation);
+    const auto next = manager.AddVideoPicture(
+        picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+        CRenderManager::PresentationRequestType::NORMAL, *nextReservation, policy);
+    EXPECT_FALSE(next.Accepted());
+    ASSERT_EQ(winSystem.preparationRequests.size(),
+              requestsBeforeConsecutiveFrames + sequence - preparationSourceSequence);
+    const auto& nextRequest = winSystem.preparationRequests.back();
+    EXPECT_EQ(nextRequest.intentGeneration, request.intentGeneration);
+    EXPECT_TRUE(nextRequest.SameIntent(request));
+    EXPECT_NE(nextRequest.sourceIdentity.sequence, request.sourceIdentity.sequence);
+  }
+
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.IsVideoOutputPreparationRequestCurrent(request));
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
+  EXPECT_EQ(renderer.submissionCalls, 1);
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 

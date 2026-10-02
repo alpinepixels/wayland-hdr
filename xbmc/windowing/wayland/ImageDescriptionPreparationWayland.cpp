@@ -151,8 +151,11 @@ public:
     const bool candidateScoped = m_preparation.request.candidateIdentity.has_value();
     if (candidateScoped)
     {
-      if (!candidatePublication || !candidatePublication->SupportsPqImageDescription())
-        throw std::runtime_error("Wayland candidate PQ description capabilities are unavailable");
+      if (!candidatePublication ||
+          !SupportsWaylandImageDescriptionContract(*candidatePublication,
+                                                   m_preparation.request.parameters))
+        throw std::runtime_error(
+            "Wayland candidate image-description contract is unsupported");
     }
     else if (!m_callbackState->IsFeatureSupported(
                  static_cast<uint32_t>(wayland::color_manager_v1_feature::parametric)))
@@ -187,8 +190,14 @@ public:
     }
 
     if ((parameters->masteringPrimaries || parameters->masteringLuminance) &&
-        !m_callbackState->IsFeatureSupported(static_cast<uint32_t>(
-            wayland::color_manager_v1_feature::set_mastering_display_primaries)))
+        (candidateScoped
+             ? !candidatePublication ||
+                   (parameters->masteringPrimaries &&
+                    !candidatePublication->snapshot.supportsMasteringDisplayPrimaries) ||
+                   (parameters->masteringLuminance &&
+                    !candidatePublication->snapshot.supportsMasteringLuminance)
+             : !m_callbackState->IsFeatureSupported(static_cast<uint32_t>(
+                   wayland::color_manager_v1_feature::set_mastering_display_primaries))))
     {
       throw std::runtime_error("Wayland mastering-display metadata is unsupported");
     }
@@ -464,6 +473,24 @@ BuildWaylandImageDescriptionProtocolParameters(
   }
 
   return result;
+}
+
+bool SupportsWaylandImageDescriptionContract(
+    const WaylandColorCapabilityPublication& publication,
+    const KODI::VIDEO::OutputImageDescriptionContract& contract)
+{
+  if (!publication.SupportsPqImageDescription())
+    return false;
+
+  const auto protocol = BuildWaylandImageDescriptionProtocolParameters(contract);
+  if (!protocol)
+    return false;
+
+  const auto& capabilities = publication.snapshot;
+  return (!protocol->masteringPrimaries || capabilities.supportsMasteringDisplayPrimaries) &&
+         (!protocol->masteringLuminance || capabilities.supportsMasteringLuminance) &&
+         (!protocol->maxCll || capabilities.supportsMaxCll) &&
+         (!protocol->maxFall || capabilities.supportsMaxFall);
 }
 
 WaylandImageDescriptionOwnerTaskEnqueueResult

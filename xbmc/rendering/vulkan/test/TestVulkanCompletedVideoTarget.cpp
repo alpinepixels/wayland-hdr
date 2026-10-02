@@ -1,4 +1,5 @@
 #include "rendering/vulkan/VulkanCompletedVideoTarget.h"
+#include "rendering/vulkan/VulkanVideoRenderTargetPreparation.h"
 
 #include <gtest/gtest.h>
 
@@ -64,6 +65,74 @@ TEST(VulkanCompletedVideoTargetTest, HdrTargetUsesLinearBt2020AndOpaqueAlpha)
   ASSERT_TRUE(target.IsStructurallyValid());
   EXPECT_EQ(MakeVulkanCompletedVideoTargetView(target).color.primaries,
             GuiColorPrimaries::BT2020);
+}
+
+TEST(VulkanCompletedVideoTargetTest, ExactHdrLinearBt2020TargetQualifiesPqOutputPreparationT)
+{
+  auto target = Target();
+  target.color.primaries = GuiColorPrimaries::BT2020;
+
+  const auto facts = ResolveVulkanVideoRenderTargetPreparationFacts(
+      &target, target.source, target.executionContext, OutputEncoding::PQ_BT2020,
+      OutputColorRange::FULL);
+  ASSERT_TRUE(facts);
+  EXPECT_EQ(facts->availability, OutputPreparationAvailability::AVAILABLE);
+  EXPECT_EQ(facts->encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(facts->range, OutputColorRange::FULL);
+  EXPECT_EQ(facts->allocationWidth, target.extent.width);
+  EXPECT_EQ(facts->allocationHeight, target.extent.height);
+  EXPECT_EQ(facts->format, VideoRenderTargetFormat::RGBA16_FLOAT);
+  EXPECT_EQ(facts->executionContextGeneration, target.executionContext.contextGeneration);
+
+  // SDR remains the existing BT.709-linear FP16 route.
+  target.color.primaries = GuiColorPrimaries::BT709;
+  const auto sdrFacts = ResolveVulkanVideoRenderTargetPreparationFacts(
+      &target, target.source, target.executionContext, OutputEncoding::SDR_BT709,
+      OutputColorRange::FULL);
+  ASSERT_TRUE(sdrFacts);
+  EXPECT_EQ(sdrFacts->encoding, OutputEncoding::SDR_BT709);
+}
+
+TEST(VulkanCompletedVideoTargetTest, PqPreparationTRejectsWrongOrStalePhysicalTargetFacts)
+{
+  auto valid = Target();
+  valid.color.primaries = GuiColorPrimaries::BT2020;
+  const auto resolve = [&](const VulkanCompletedVideoTarget* target,
+                           const VideoPictureIdentity& source,
+                           const GraphicsExecutionContextIdentity& context)
+  {
+    return ResolveVulkanVideoRenderTargetPreparationFacts(
+        target, source, context, OutputEncoding::PQ_BT2020, OutputColorRange::FULL);
+  };
+  ASSERT_TRUE(resolve(&valid, valid.source, valid.executionContext));
+  EXPECT_FALSE(resolve(nullptr, valid.source, valid.executionContext));
+  EXPECT_FALSE(resolve(&valid, VideoPictureIdentity{valid.source.epoch,
+                                                    valid.source.sequence + 1,
+                                                    valid.source.timelineGeneration},
+                      valid.executionContext));
+  EXPECT_FALSE(resolve(&valid, valid.source, Context(valid.executionContext.contextGeneration + 1)));
+
+  auto invalid = valid;
+  invalid.color.primaries = GuiColorPrimaries::BT709;
+  EXPECT_FALSE(resolve(&invalid, invalid.source, invalid.executionContext));
+  invalid = valid;
+  invalid.color.transfer = GuiColorTransfer::PQ;
+  EXPECT_FALSE(resolve(&invalid, invalid.source, invalid.executionContext));
+  invalid = valid;
+  invalid.format = VK_FORMAT_R8G8B8A8_UNORM;
+  EXPECT_FALSE(resolve(&invalid, invalid.source, invalid.executionContext));
+  invalid = valid;
+  invalid.color.qualification = GuiColorDomainQualification::UNKNOWN;
+  EXPECT_FALSE(resolve(&invalid, invalid.source, invalid.executionContext));
+  invalid = valid;
+  invalid.referenceWhiteIsSdr = false;
+  EXPECT_FALSE(resolve(&invalid, invalid.source, invalid.executionContext));
+  invalid = valid;
+  invalid.alphaOpaque = false;
+  EXPECT_FALSE(resolve(&invalid, invalid.source, invalid.executionContext));
+  EXPECT_FALSE(ResolveVulkanVideoRenderTargetPreparationFacts(
+      &valid, valid.source, valid.executionContext, OutputEncoding::HLG_BT2020,
+      OutputColorRange::FULL));
 }
 
 TEST(VulkanCompletedVideoTargetTest, ExactSourceExecutionAndGenerationsAreRequired)

@@ -93,22 +93,35 @@ bool ValidOptionalNonNegative(const std::optional<float>& value)
 
 bool ValidContracts(const VideoOutputContracts& contracts)
 {
-  if (contracts.surface.channelDepth == 0 || contracts.target.width == 0 ||
-      contracts.target.height == 0 || contracts.target.executionContextGeneration == 0 ||
+  if (contracts.surface.channelDepth == 0 || contracts.outputWidth == 0 ||
+      contracts.outputHeight == 0 || contracts.executionContextGeneration == 0 ||
+      (contracts.participants == OutputParticipantComposition::GUI_ONLY &&
+       contracts.videoRenderTargetRequired) ||
+      (contracts.participants == OutputParticipantComposition::VIDEO_GUI &&
+       !contracts.videoRenderTargetRequired) ||
+      (contracts.videoRenderTargetRequired &&
+       (contracts.target.width == 0 || contracts.target.height == 0 ||
+        contracts.target.executionContextGeneration == 0 ||
+        contracts.target.width != contracts.outputWidth ||
+        contracts.target.height != contracts.outputHeight ||
+        contracts.target.executionContextGeneration != contracts.executionContextGeneration)) ||
       !std::isfinite(contracts.gui.sdrReferenceWhiteNits) ||
       contracts.gui.sdrReferenceWhiteNits <= 0.0F ||
-      !ValidOptionalNonNegative(contracts.target.minimumLuminanceNits) ||
-      !ValidOptionalNonNegative(contracts.target.peakLuminanceNits) ||
+      (contracts.videoRenderTargetRequired &&
+       (!ValidOptionalNonNegative(contracts.target.minimumLuminanceNits) ||
+        !ValidOptionalNonNegative(contracts.target.peakLuminanceNits))) ||
       !contracts.metadata.staticMetadata.IsStructurallyValid())
     return false;
 
   const auto orderedLuminance =
       [](const std::optional<float>& minimum, const std::optional<float>& peak)
   { return !minimum || !peak || *minimum <= *peak; };
-  if (!orderedLuminance(contracts.target.minimumLuminanceNits,
-                        contracts.target.peakLuminanceNits) ||
+  if ((contracts.videoRenderTargetRequired &&
+       !orderedLuminance(contracts.target.minimumLuminanceNits,
+                         contracts.target.peakLuminanceNits)) ||
       contracts.surface.range != contracts.metadata.range ||
-      contracts.surface.range != contracts.target.range ||
+      (contracts.videoRenderTargetRequired &&
+       contracts.surface.range != contracts.target.range) ||
       contracts.surface.range != contracts.gui.range)
     return false;
 
@@ -130,28 +143,33 @@ bool ValidContracts(const VideoOutputContracts& contracts)
     switch (contracts.surface.encoding)
     {
       case OutputSurfaceEncoding::SDR:
-        return contracts.target.encoding == OutputEncoding::SDR_BT709 &&
-               contracts.metadata.primaries == OutputColorPrimaries::BT709 &&
-               contracts.target.primaries == OutputColorPrimaries::BT709 &&
-               contracts.target.transfer == OutputColorTransfer::SDR &&
+        return contracts.metadata.primaries == OutputColorPrimaries::BT709 &&
+               (!contracts.videoRenderTargetRequired ||
+                (contracts.target.encoding == OutputEncoding::SDR_BT709 &&
+                 contracts.target.primaries == OutputColorPrimaries::BT709 &&
+                 contracts.target.transfer == OutputColorTransfer::SDR &&
+                 !contracts.target.minimumLuminanceNits &&
+                 !contracts.target.peakLuminanceNits &&
+                 contracts.target.luminanceSource == HdrOutputLuminanceSource::NONE)) &&
                contracts.gui.encoding == GuiCompositeEncoding::SDR_DIRECT &&
                !contracts.metadata.staticMetadata.masteringDisplay &&
-               !contracts.metadata.staticMetadata.contentLight &&
-               !contracts.target.minimumLuminanceNits && !contracts.target.peakLuminanceNits &&
-               contracts.target.luminanceSource == HdrOutputLuminanceSource::NONE;
+               !contracts.metadata.staticMetadata.contentLight;
       case OutputSurfaceEncoding::PQ:
-        return contracts.target.encoding == OutputEncoding::PQ_BT2020 &&
-               contracts.metadata.primaries == OutputColorPrimaries::BT2020 &&
-               contracts.target.primaries == OutputColorPrimaries::BT2020 &&
-               contracts.target.transfer == OutputColorTransfer::PQ &&
-               contracts.gui.encoding == GuiCompositeEncoding::SDR_IN_PQ &&
-               contracts.target.peakLuminanceNits && *contracts.target.peakLuminanceNits > 0.0F &&
-               contracts.target.luminanceSource != HdrOutputLuminanceSource::NONE;
+        return contracts.metadata.primaries == OutputColorPrimaries::BT2020 &&
+               (!contracts.videoRenderTargetRequired ||
+                (contracts.target.encoding == OutputEncoding::PQ_BT2020 &&
+                 contracts.target.primaries == OutputColorPrimaries::BT2020 &&
+                 contracts.target.transfer == OutputColorTransfer::PQ &&
+                 contracts.target.peakLuminanceNits &&
+                 *contracts.target.peakLuminanceNits > 0.0F &&
+                 contracts.target.luminanceSource != HdrOutputLuminanceSource::NONE)) &&
+               contracts.gui.encoding == GuiCompositeEncoding::SDR_IN_PQ;
       case OutputSurfaceEncoding::HLG:
-        return contracts.target.encoding == OutputEncoding::HLG_BT2020 &&
-               contracts.metadata.primaries == OutputColorPrimaries::BT2020 &&
-               contracts.target.primaries == OutputColorPrimaries::BT2020 &&
-               contracts.target.transfer == OutputColorTransfer::HLG &&
+        return contracts.metadata.primaries == OutputColorPrimaries::BT2020 &&
+               (!contracts.videoRenderTargetRequired ||
+                (contracts.target.encoding == OutputEncoding::HLG_BT2020 &&
+                 contracts.target.primaries == OutputColorPrimaries::BT2020 &&
+                 contracts.target.transfer == OutputColorTransfer::HLG)) &&
                contracts.gui.encoding == GuiCompositeEncoding::SDR_IN_HLG;
     }
     return false;
@@ -164,7 +182,8 @@ bool ValidContracts(const VideoOutputContracts& contracts)
 bool SameAuthorization(const OutputPresentationAuthorization& left,
                        const OutputPresentationAuthorization& right)
 {
-  return left.owner == right.owner && left.identity.epoch == right.identity.epoch &&
+  return left.owner == right.owner && left.runtimeOutputRequest == right.runtimeOutputRequest &&
+         left.identity.epoch == right.identity.epoch &&
          left.identity.sequence == right.identity.sequence &&
          left.identity.timelineGeneration == right.identity.timelineGeneration &&
          left.handle == right.handle && left.rendererGeneration == right.rendererGeneration &&
@@ -271,7 +290,13 @@ std::optional<OutputTransitionCorrelation> VideoOutputCoordinator::Correlate(
 
 bool OutputPresentationAuthorization::IsValid() const
 {
+  if (owner == OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST)
+    return runtimeOutputRequest && runtimeOutputRequest->IsValid() && targetUse &&
+           targetUse->IsValid() && !identity.IsValid() && identity.timelineGeneration == 0 &&
+           rendererGeneration == 0 && displayGeneration == 0 && settingsGeneration == 0;
   if (rendererGeneration == 0 || displayGeneration == 0 || settingsGeneration == 0)
+    return false;
+  if (runtimeOutputRequest)
     return false;
   if (owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL)
     return !identity.IsValid() && identity.timelineGeneration == 0 &&
@@ -319,23 +344,38 @@ bool HasSameVideoOutputContracts(const VideoOutputContracts& left,
 {
   return HasSamePhysicalOutputSurfaceContract(left.surface, right.surface) &&
          HasSameOutputImageDescriptionContract(left.metadata, right.metadata) &&
-         HasSameVideoRenderTargetContract(left.target, right.target) &&
+         left.participants == right.participants &&
+         left.videoRenderTargetRequired == right.videoRenderTargetRequired &&
+         left.outputWidth == right.outputWidth && left.outputHeight == right.outputHeight &&
+         left.executionContextGeneration == right.executionContextGeneration &&
+         (!left.videoRenderTargetRequired ||
+          HasSameVideoRenderTargetContract(left.target, right.target)) &&
          HasSameGuiCompositeContract(left.gui, right.gui);
 }
 
 VideoOutputContractChangePlan ClassifyVideoOutputContractChange(
     const VideoOutputContracts& active, const VideoOutputContracts& requested)
 {
+  const bool genericGuiTargetChanged =
+      active.outputWidth != requested.outputWidth || active.outputHeight != requested.outputHeight ||
+      active.executionContextGeneration != requested.executionContextGeneration;
+  const bool guiResourceChanged =
+      requested.participants == OutputParticipantComposition::GUI_ONLY &&
+      genericGuiTargetChanged &&
+                                  requested.gui.encoding != GuiCompositeEncoding::SDR_DIRECT;
   return {HasSamePhysicalOutputSurfaceContract(active.surface, requested.surface)
               ? OutputContractAction::NONE
               : OutputContractAction::TRANSITION_SURFACE,
           HasSameOutputImageDescriptionContract(active.metadata, requested.metadata)
               ? OutputContractAction::NONE
               : OutputContractAction::UPDATE_IMAGE_DESCRIPTION,
-          HasSameVideoRenderTargetContract(active.target, requested.target)
+          (active.videoRenderTargetRequired == requested.videoRenderTargetRequired &&
+           (!active.videoRenderTargetRequired ||
+            HasSameVideoRenderTargetContract(active.target, requested.target)))
               ? OutputContractAction::NONE
               : OutputContractAction::REBUILD_RENDER_TARGET,
-          HasSameGuiCompositeContract(active.gui, requested.gui)
+          (!guiResourceChanged &&
+           HasSameGuiCompositeContract(active.gui, requested.gui))
               ? OutputContractAction::NONE
               : OutputContractAction::UPDATE_GUI_COMPOSITE};
 }
@@ -428,7 +468,7 @@ VideoOutputCoordinator::ObservePresentationTargetOutputRetirement(
   if (!target.IsValid())
     return PresentationTargetRetirementEvidenceState::UNKNOWN;
 
-  if (m_active && m_active->authorization.targetUse == target)
+  if (m_active && m_active->targetUse == target)
   {
     const auto& requirement = m_active->resources.target;
     if (requirement.state == OutputResourceRequirementState::NOT_REQUIRED)
@@ -500,9 +540,34 @@ OutputCoordinatorResult VideoOutputCoordinator::Request(
   if (authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL &&
       (contracts.surface.encoding != OutputSurfaceEncoding::SDR ||
        contracts.metadata.encoding != OutputSurfaceEncoding::SDR ||
-       contracts.target.encoding != OutputEncoding::SDR_BT709 ||
+       (contracts.videoRenderTargetRequired &&
+        contracts.target.encoding != OutputEncoding::SDR_BT709) ||
        contracts.gui.encoding != GuiCompositeEncoding::SDR_DIRECT))
     return {OutputCoordinatorResultCode::INVALID_AUTHORIZATION};
+
+  if (authorization.owner == OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST)
+  {
+    const auto& request = *authorization.runtimeOutputRequest;
+    const bool hdr = request.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR;
+    const auto& target = authorization.targetUse->targetIdentity.output;
+    const auto expectedSurface = hdr ? OutputSurfaceEncoding::PQ : OutputSurfaceEncoding::SDR;
+    const auto expectedPrimaries = hdr ? OutputColorPrimaries::BT2020 : OutputColorPrimaries::BT709;
+    const auto expectedTransfer = hdr ? OutputColorTransfer::PQ : OutputColorTransfer::SDR;
+    const auto expectedEncoding = hdr ? OutputEncoding::PQ_BT2020 : OutputEncoding::SDR_BT709;
+    if (request.participants != KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY ||
+        contracts.participants != OutputParticipantComposition::GUI_ONLY ||
+        contracts.videoRenderTargetRequired ||
+        contracts.surface.encoding != expectedSurface ||
+        contracts.metadata.encoding != expectedSurface ||
+        contracts.metadata.primaries != expectedPrimaries ||
+        contracts.metadata.transfer != expectedTransfer ||
+        target.surfaceEncoding != expectedSurface || target.primaries != expectedPrimaries ||
+        target.transfer != expectedTransfer || target.targetEncoding != expectedEncoding ||
+        target.range != contracts.surface.range ||
+        contracts.gui.encoding != (hdr ? GuiCompositeEncoding::SDR_IN_PQ
+                                       : GuiCompositeEncoding::SDR_DIRECT))
+      return {OutputCoordinatorResultCode::INVALID_AUTHORIZATION};
+  }
 
   if (m_pending && (m_pending->state == PendingOutputState::ACTIVATING ||
                     m_pending->state == PendingOutputState::PREVIOUS_SURFACE_DESTROYED ||
@@ -540,6 +605,7 @@ OutputCoordinatorResult VideoOutputCoordinator::Request(
       CancelPendingForReplacement();
     }
     m_active->authorization = authorization;
+    m_active->targetUse = authorization.targetUse;
     OutputCoordinatorResult result{
         cancelled ? OutputCoordinatorResultCode::CANCELLED_OLDER_PENDING
                   : OutputCoordinatorResultCode::REBOUND_ACTIVE,
@@ -580,15 +646,20 @@ OutputCoordinatorResult VideoOutputCoordinator::Request(
 }
 
 OutputCoordinatorResult VideoOutputCoordinator::AdoptExistingOutputBaseline(
-    const OutputPresentationAuthorization& authorization,
+    PresentationTargetUseCorrelation targetUse,
     const VideoOutputContracts& contracts,
     const OutputResourceTokens& resources)
 {
   if (m_active || m_pending || m_preparedActivation || !m_retiring.empty())
     return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
-  if (!m_coordinatorLifetimeIdentity.IsValid() || !authorization.IsValid())
-    return {OutputCoordinatorResultCode::INVALID_AUTHORIZATION};
+  if (!m_coordinatorLifetimeIdentity.IsValid() || !targetUse.IsValid())
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
   if (!ValidContracts(contracts))
+    return {OutputCoordinatorResultCode::INVALID_CONTRACT};
+  const auto& output = targetUse.targetIdentity.output;
+  if (output.surfaceEncoding != contracts.surface.encoding ||
+      output.primaries != contracts.metadata.primaries ||
+      output.transfer != contracts.metadata.transfer || output.range != contracts.surface.range)
     return {OutputCoordinatorResultCode::INVALID_CONTRACT};
   if (!resources.surface || !resources.surface->IsValid() ||
       !resources.runtimeOutputTarget || !resources.runtimeOutputTarget->IsWellFormed() ||
@@ -622,7 +693,7 @@ OutputCoordinatorResult VideoOutputCoordinator::AdoptExistingOutputBaseline(
   ActiveOutputRecord baseline;
   baseline.outputGeneration = *outputGeneration;
   baseline.transitionGeneration = 0;
-  baseline.authorization = authorization;
+  baseline.targetUse = targetUse;
   baseline.contracts = contracts;
   baseline.resources = resources;
   baseline.physicalAvailability = ActiveOutputRecord::PhysicalAvailability::DRAWABLE;
@@ -1188,7 +1259,7 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
     retiring = RetiringOutputRecord{
         0,
         m_active->outputGeneration,
-        m_active->authorization.targetUse,
+        m_active->targetUse,
         RetiringOutputState::PENDING,
         MakeRetiringResource(replacedResources.surface),
         MakeRetiringResource(replacedResources.metadata.token),
@@ -1206,7 +1277,8 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
   ticket = {*nextTicket, transitionGeneration, *outputGeneration, activationAttemptGeneration,
             surfaceToken, *ownerIdentity};
   m_activationTicketGeneration = *nextTicket;
-  ActiveOutputRecord nextActive{*outputGeneration, transitionGeneration, m_pending->authorization,
+  ActiveOutputRecord nextActive{*outputGeneration, transitionGeneration,
+                                m_pending->authorization.targetUse, m_pending->authorization,
                                 m_pending->contracts, nextResources,
                                 ActiveOutputRecord::PhysicalAvailability::DRAWABLE, *ownerIdentity,
                                 OutputTransitionCorrelation{m_coordinatorLifetimeIdentity,
@@ -1404,7 +1476,7 @@ OutputCoordinatorResult VideoOutputCoordinator::FailRestoration(
   OutputResourceTokens survivingActiveResources = m_active->resources;
   survivingActiveResources.surface.reset();
   RetireResources(m_active->transitionGeneration, survivingActiveResources,
-                  m_active->outputGeneration, m_active->authorization.targetUse,
+                  m_active->outputGeneration, m_active->targetUse,
                   m_active->ownerIdentity);
   RetireResources(m_pending->transitionGeneration, m_pending->preparedResources, std::nullopt);
   m_active.reset();

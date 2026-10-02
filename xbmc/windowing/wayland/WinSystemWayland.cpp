@@ -941,12 +941,14 @@ CWinSystemWayland::PrepareCandidatePqImageDescription(
     KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
     uint64_t runtimeGeneration,
     KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
+    KODI::VIDEO::OutputImageDescriptionContract parameters,
     PresentationSurfaceIdentity surface,
     PresentationDrawableGeneration drawable)
 {
   return m_colorManager
              ? m_colorManager->PrepareCandidatePqImageDescription(
-                   runtimeCandidate, runtimeGeneration, outputPolicy, surface, drawable)
+                   runtimeCandidate, runtimeGeneration, outputPolicy, std::move(parameters), surface,
+                   drawable)
              : nullptr;
 }
 

@@ -3,6 +3,7 @@
 #include "VulkanRuntimeExecutionAuthority.h"
 #include "VulkanRuntimeVideoGraph.h"
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "cores/VideoPlayer/VideoOutputCoordinator.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 
 #include <map>
@@ -47,6 +48,9 @@ public:
       const KODI::VIDEO::VideoColorRenderRequest& request) const override;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override;
+  KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
+      const KODI::VIDEO::VideoOutputColorState& output,
+      const KODI::VIDEO::OutputImageDescriptionContract* imageDescription) override;
   void SetCurrentSourceLifetimeAuthority(
       const ::VideoSourceLifetimeIdentity& lifetime) noexcept override;
   RendererRetirementNotificationStatus RetireFrame(
@@ -86,6 +90,7 @@ private:
   struct OutputSignalAcknowledgement
   {
     KODI::VIDEO::VideoOutputColorState output;
+    std::optional<KODI::VIDEO::OutputImageDescriptionContract> imageDescription;
     VulkanRuntimeVideoGraph* graph{};
     std::shared_ptr<std::atomic_bool> runtimeValidity;
     std::optional<VulkanNativeOutputPolicySnapshot> outputPolicy;
@@ -119,6 +124,7 @@ private:
   {
     ::VideoPictureIdentity source;
     KODI::VIDEO::OutputEncoding encoding{KODI::VIDEO::OutputEncoding::INVALID};
+    std::optional<KODI::VIDEO::OutputColorRange> outputRange;
     VulkanRuntimeVideoGraph* graph{};
   };
 

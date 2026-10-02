@@ -53,6 +53,11 @@ VideoOutputContracts Pq()
   contracts.target.height = 1080;
   contracts.target.executionContextGeneration = 1;
   contracts.gui = {GuiCompositeEncoding::SDR_IN_PQ, 203.0F, OutputColorRange::FULL};
+  contracts.participants = OutputParticipantComposition::VIDEO_GUI;
+  contracts.videoRenderTargetRequired = true;
+  contracts.outputWidth = contracts.target.width;
+  contracts.outputHeight = contracts.target.height;
+  contracts.executionContextGeneration = contracts.target.executionContextGeneration;
   return contracts;
 }
 
@@ -67,6 +72,17 @@ VideoOutputContracts Sdr()
   contracts.target.peakLuminanceNits.reset();
   contracts.target.luminanceSource = HdrOutputLuminanceSource::NONE;
   contracts.gui.encoding = GuiCompositeEncoding::SDR_DIRECT;
+  return contracts;
+}
+
+VideoOutputContracts SdrGuiOnly()
+{
+  auto contracts = Sdr();
+  contracts.participants = OutputParticipantComposition::GUI_ONLY;
+  contracts.videoRenderTargetRequired = false;
+  contracts.outputWidth = 1920;
+  contracts.outputHeight = 1080;
+  contracts.executionContextGeneration = 1;
   return contracts;
 }
 
@@ -110,6 +126,11 @@ PresentationTargetIdentity Target(uint64_t surface, uint64_t drawable)
       KODI::WINDOWING::PresentationDrawableGeneration{drawable}, projection,
       {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
        PresentationTargetAlphaRequirement::UNKNOWN});
+}
+
+PresentationTargetUseCorrelation BaselineTargetUse()
+{
+  return {{42}, Target(1, 1)};
 }
 
 uint64_t AuthorizeSurfaceActivation(VideoOutputCoordinator& coordinator,
@@ -183,7 +204,8 @@ TEST(TestVideoOutputCoordinator, AdoptsExistingOutputWithoutTransitionProvenance
   baseline.runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{42});
   baseline.gui = OutputResourceRequirement::NotRequired();
 
-  const auto adopted = coordinator.AdoptExistingOutputBaseline(Neutral(), Sdr(), baseline);
+  const auto adopted = coordinator.AdoptExistingOutputBaseline(BaselineTargetUse(), SdrGuiOnly(),
+                                                                 baseline);
   ASSERT_EQ(adopted.code, OutputCoordinatorResultCode::ADOPTED_BASELINE);
   ASSERT_TRUE(coordinator.GetActive());
   const auto& active = *coordinator.GetActive();
@@ -205,7 +227,7 @@ TEST(TestVideoOutputCoordinator, FirstSuccessorUsesAdoptedBaselineAndReplacesRun
   baseline.target = OutputResourceRequirement::NotRequired();
   baseline.runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{42});
   baseline.gui = OutputResourceRequirement::NotRequired();
-  ASSERT_EQ(coordinator.AdoptExistingOutputBaseline(Neutral(), Sdr(), baseline).code,
+  ASSERT_EQ(coordinator.AdoptExistingOutputBaseline(BaselineTargetUse(), SdrGuiOnly(), baseline).code,
             OutputCoordinatorResultCode::ADOPTED_BASELINE);
   const auto predecessorOwner = coordinator.GetActive()->ownerIdentity;
 
@@ -413,6 +435,7 @@ TEST(TestVideoOutputCoordinator, NotRequiredResourcesDoNotFabricateRetirementOwn
 
   auto changedTarget = Sdr();
   changedTarget.target.width++;
+  changedTarget.outputWidth = changedTarget.target.width;
   const auto replacement = coordinator.Request(Presentation(2, 2), changedTarget, 200);
   OutputResourceTokens prerequisites;
   prerequisites.target = OutputResourceRequirement::Ready(OutputResourceToken{22});
@@ -664,6 +687,7 @@ TEST(TestVideoOutputCoordinator, PreparedActivationIsInvisibleUntilNoFailCommit)
   const auto initial = Activate(coordinator, Presentation(), Pq(), 10);
   auto changedTarget = Pq();
   changedTarget.target.width += 1;
+  changedTarget.outputWidth = changedTarget.target.width;
   const auto request = coordinator.Request(Presentation(2, 2), changedTarget, 200);
   ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
   OutputResourceTokens prerequisites;
@@ -710,6 +734,7 @@ TEST(TestVideoOutputCoordinator, PreparedActivationRejectsCompetingRequestUntilC
   const auto initial = Activate(coordinator, Presentation(), Pq(), 10);
   auto changedTarget = Pq();
   changedTarget.target.width += 1;
+  changedTarget.outputWidth = changedTarget.target.width;
   const auto request = coordinator.Request(Presentation(2, 2), changedTarget, 200);
   ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
   OutputResourceTokens prerequisites;
@@ -746,6 +771,7 @@ TEST(TestVideoOutputCoordinator, CancelPreparedActivationPreservesReadyTransitio
   static_cast<void>(Activate(coordinator, Presentation(), Pq(), 10));
   auto changedTarget = Pq();
   changedTarget.target.width += 1;
+  changedTarget.outputWidth = changedTarget.target.width;
   const auto request = coordinator.Request(Presentation(), changedTarget, 100);
   ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
   OutputResourceTokens prerequisites;
@@ -1049,6 +1075,17 @@ TEST(TestVideoOutputCoordinator, ContractChangesClassifyIndependently)
   EXPECT_EQ(plan.target, OutputContractAction::REBUILD_RENDER_TARGET);
   EXPECT_EQ(plan.surface, OutputContractAction::NONE);
 
+  auto guiOnlyActive = active;
+  guiOnlyActive.participants = OutputParticipantComposition::GUI_ONLY;
+  guiOnlyActive.videoRenderTargetRequired = false;
+  guiOnlyActive.target = {};
+  changed = guiOnlyActive;
+  changed.outputWidth = 1280;
+  changed.executionContextGeneration += 1;
+  plan = ClassifyVideoOutputContractChange(guiOnlyActive, changed);
+  EXPECT_EQ(plan.target, OutputContractAction::NONE);
+  EXPECT_EQ(plan.gui, OutputContractAction::UPDATE_GUI_COMPOSITE);
+
   changed = Hlg();
   plan = ClassifyVideoOutputContractChange(active, changed);
   EXPECT_EQ(plan.surface, OutputContractAction::TRANSITION_SURFACE);
@@ -1189,6 +1226,66 @@ TEST(TestVideoOutputCoordinator, NeutralSdrIsSystemOwned)
   EXPECT_FALSE(stalePresentation.IsValid());
 
   EXPECT_EQ(coordinator.Request(Neutral(), Pq(), 200).code,
+            OutputCoordinatorResultCode::INVALID_AUTHORIZATION);
+}
+
+TEST(TestVideoOutputCoordinator, RuntimeOutputRequestAdmitsGuiOnlyWithoutVideoTarget)
+{
+  auto target = Target(7, 19);
+  target.output = {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+                   OutputColorTransfer::PQ, OutputColorRange::FULL,
+                   OutputEncoding::PQ_BT2020};
+  OutputPresentationAuthorization authorization;
+  authorization.owner = OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST;
+  authorization.targetUse = PresentationTargetUseCorrelation{{42}, target};
+  authorization.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+      9, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
+  ASSERT_TRUE(authorization.IsValid());
+
+  auto contracts = Pq();
+  contracts.target = {};
+  contracts.participants = OutputParticipantComposition::GUI_ONLY;
+  contracts.videoRenderTargetRequired = false;
+
+  VideoOutputCoordinator coordinator;
+  const auto request = coordinator.Request(authorization, contracts, 0, true);
+  EXPECT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  ASSERT_TRUE(request.correlation);
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::REQUESTED);
+  EXPECT_EQ(coordinator.GetPending()->authorization.owner,
+            OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST);
+  EXPECT_FALSE(coordinator.GetPending()->authorization.identity.IsValid());
+  EXPECT_EQ(coordinator.GetPending()->authorization.handle, RenderFrameHandle{});
+  EXPECT_EQ(coordinator.GetPending()->contracts.participants,
+            OutputParticipantComposition::GUI_ONLY);
+  EXPECT_FALSE(coordinator.GetPending()->contracts.videoRenderTargetRequired);
+}
+
+TEST(TestVideoOutputCoordinator, RuntimeOutputRequestRejectsStaleAndVideoParticipantFacts)
+{
+  OutputPresentationAuthorization authorization;
+  authorization.owner = OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST;
+  auto pqTarget = Target(7, 19);
+  pqTarget.output = {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+                     OutputColorTransfer::PQ, OutputColorRange::FULL,
+                     OutputEncoding::PQ_BT2020};
+  authorization.targetUse = PresentationTargetUseCorrelation{{42}, pqTarget};
+  authorization.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+      0, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
+  EXPECT_FALSE(authorization.IsValid());
+
+  authorization.runtimeOutputRequest->generation = 10;
+  ASSERT_TRUE(authorization.IsValid());
+  auto contracts = Pq();
+  contracts.participants = OutputParticipantComposition::GUI_ONLY;
+  contracts.videoRenderTargetRequired = false;
+  authorization.runtimeOutputRequest->participants =
+      KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI;
+  VideoOutputCoordinator coordinator;
+  EXPECT_EQ(coordinator.Request(authorization, contracts, 0, true).code,
             OutputCoordinatorResultCode::INVALID_AUTHORIZATION);
 }
 

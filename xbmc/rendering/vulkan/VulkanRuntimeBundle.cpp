@@ -183,10 +183,11 @@ VulkanRuntimeBundle::ProgressFailedCandidateRetirement() noexcept
 {
   using Status = VulkanRuntimeCandidateImageDescriptionRetirementStatus;
 
-  // Runtime graph quiescence and Foundation command-pool quiescence remain independent
-  // prerequisites. They are not inferred from image-description completion.
+  // A runtime's latched local quiescence and its Foundation's live command-pool state are
+  // separate authorities. Candidate retirement consumes the former; Foundation destruction
+  // continues to require the latter.
   if (m_state != VulkanRuntimeState::RETIRING && m_state != VulkanRuntimeState::TERMINAL &&
-      !IsQuiescent())
+      !IsLocallyQuiescent())
     return Status::PENDING;
 
   const auto ownerStatus = ProgressCandidateImageDescriptionRetirement();
@@ -351,8 +352,11 @@ bool VulkanRuntimeBundle::BeginQuiesce() noexcept
   // Empty graph ownership is not sufficient to stop quiesce progression: a graph's submitted
   // command slot may still be pending at the shared foundation. Keep the bundle QUIESCING until
   // both authorities report drained; IsQuiescent() remains the full retirement predicate.
-  if (ObserveOutstandingOwnership().Empty() && (!Foundation() || Foundation()->IsQuiescent()))
+  if (ObserveOutstandingOwnership().Empty() && IsSharedFoundationQuiescent())
+  {
+    m_quiescenceReached = true;
     m_state = VulkanRuntimeState::QUIESCENT;
+  }
   return true;
 }
 
@@ -479,7 +483,7 @@ std::vector<uint64_t> VulkanRuntimeBundle::ShutdownProgressSnapshot() const
 bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
 {
   if (m_state == VulkanRuntimeState::QUIESCENT)
-    return IsQuiescent();
+    return IsLocallyQuiescent();
   if (m_state != VulkanRuntimeState::QUIESCING)
     return false;
 
@@ -489,8 +493,9 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
   {
     return false;
   }
-  if (Foundation() && !Foundation()->IsQuiescent())
+  if (!IsSharedFoundationQuiescent())
     return false;
+  m_quiescenceReached = true;
   m_state = VulkanRuntimeState::QUIESCENT;
   return true;
 }
@@ -589,13 +594,40 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
       return result;
     }
 
-    const uint64_t presentationGeneration =
-        m_realizationKey ? m_realizationKey->presentation.value : input.presentationGeneration;
-    if (presentationGeneration == 0)
+    const auto* const surfaceOwner = m_native.wayland ? m_native.wayland->SurfaceOwner() : nullptr;
+    if (input.presentationGeneration == 0 || !input.presentationTargetIdentity.IsValid() ||
+        !m_realizationKey || !m_realizationKey->IsValid() || !surfaceOwner ||
+        surfaceOwner->SurfaceIdentity() != input.presentationTargetIdentity.surface ||
+        m_realizationKey->drawable != input.presentationTargetIdentity.drawable ||
+        input.presentationTargetIdentity.output.surfaceEncoding !=
+            KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+        input.presentationTargetIdentity.output.primaries !=
+            KODI::VIDEO::OutputColorPrimaries::BT2020)
     {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "PRESENTATION-CONDUCTOR pq-realization rejected reason=INVALID_EXACT_TARGET "
+          "inputGeneration={} inputIdentityValid={} nativeTargetReady={} "
+          "surfaceMatch={} drawableMatch={} pqProjection={} bt2020Projection={} "
+          "inputSurface={} nativeSurface={} inputDrawable={} runtimeDrawable={}",
+          input.presentationGeneration, input.presentationTargetIdentity.IsValid(),
+          surfaceOwner != nullptr,
+          surfaceOwner &&
+              surfaceOwner->SurfaceIdentity() == input.presentationTargetIdentity.surface,
+          m_realizationKey &&
+              m_realizationKey->drawable == input.presentationTargetIdentity.drawable,
+          input.presentationTargetIdentity.output.surfaceEncoding ==
+              KODI::VIDEO::OutputSurfaceEncoding::PQ,
+          input.presentationTargetIdentity.output.primaries ==
+              KODI::VIDEO::OutputColorPrimaries::BT2020,
+          input.presentationTargetIdentity.surface.generation,
+          surfaceOwner ? surfaceOwner->SurfaceIdentity().generation : 0,
+          input.presentationTargetIdentity.drawable.value,
+          m_realizationKey ? m_realizationKey->drawable.value : 0);
       result.status = VulkanRuntimeOutputRealizationStatus::INVALID_PRESENTATION_GENERATION;
       return result;
     }
+    const uint64_t presentationGeneration = input.presentationGeneration;
 
     VulkanRuntimePqOutputGraphInput graphInput{
         foundation->Device(), foundation->Commands(), foundation->Completion(),
@@ -748,7 +780,7 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
   {
     auto* oldWayland = predecessor->WaylandTarget();
     auto* candidateSurface = m_native.wayland->SurfaceOwner();
-    if (!predecessor->IsQuiescent() || !oldWayland || !candidateSurface ||
+    if (!predecessor->IsLocallyQuiescent() || !oldWayland || !candidateSurface ||
         !candidateSurface->IsValid() ||
         !predecessor->FoundationDomain() || predecessor->FoundationDomain() != FoundationDomain())
     {
@@ -1140,8 +1172,12 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
           m_ownerInstanceIdentity.value, m_generation);
     }
     else if (!m_candidateGuiBootstrapSubmitted &&
-             m_native.gui->Frame().State() == VulkanGuiFrameExecutorState::READY)
+             (m_native.gui->Frame().State() == VulkanGuiFrameExecutorState::READY ||
+              m_native.gui->Frame().State() == VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE))
     {
+      // A pool-backed runtime GUI bridge starts TARGET_UNAVAILABLE: BeginFrame is the operation
+      // that acquires and installs its exact FREE target. Do not require READY before invoking
+      // the bridge, or a fresh candidate can never submit its initial authoritative clear.
       const auto begin = m_native.gui->Frame().BeginFrame();
       const auto end = begin == VulkanGuiFrameStatus::SUCCESS
                            ? m_native.gui->Frame().EndFrame()
@@ -1653,11 +1689,12 @@ bool VulkanRuntimeBundle::FinalizeForTerminalShutdown(
 
 bool VulkanRuntimeBundle::BeginRetire() noexcept
 {
-  if (m_activationPrepared)
+  if (m_activationPrepared || m_state == VulkanRuntimeState::RETIRING ||
+      m_state == VulkanRuntimeState::TERMINAL)
     return false;
-  // QUIESCENT is the graph-level state. Retirement also requires the shared foundation's
-  // command pool to have released every submitted slot.
-  if (m_nativeReady && !IsQuiescent())
+  // Generation-local resources may retire after this runtime's latched quiesce proof. The
+  // Foundation/device remains separately guarded by its own live command-pool quiescence.
+  if (m_nativeReady && !IsLocallyQuiescent())
     return false;
   if (!m_nativeReady && m_state != VulkanRuntimeState::ACTIVE &&
       m_state != VulkanRuntimeState::READY && m_state != VulkanRuntimeState::QUIESCENT)

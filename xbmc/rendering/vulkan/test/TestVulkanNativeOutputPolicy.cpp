@@ -75,40 +75,77 @@ TEST(VulkanNativeOutputPolicyTest, AuthorityIdentityDistinguishesIndependentLife
 TEST(VulkanNativeOutputPolicyTest,
      PqSelectionPreparesAndCommitsTheQualifiedWaylandTarget)
 {
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
   TEST::NativeGraphState state;
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
   auto recipe = TEST::GuiOnlyRecipe();
-  VulkanNativeOutputPolicyAuthority policyAuthority;
-  const auto pq = policyAuthority.RequestSystemNeutral(KODI::VIDEO::OutputSurfaceEncoding::PQ,
-                                                        KODI::VIDEO::OutputColorPrimaries::BT2020);
-  ASSERT_TRUE(pq.Succeeded());
-  recipe.outputPolicy = pq.snapshot;
+  ASSERT_TRUE(system.RequestSystemNeutralOutputPolicy(OutputSurfaceEncoding::PQ,
+                                                       OutputColorPrimaries::BT2020));
+  recipe.outputPolicy = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+
+  VideoColorPolicySnapshots colorPolicy;
+  colorPolicy.hasOutputEnvironment = true;
+  colorPolicy.outputEnvironment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  colorPolicy.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  colorPolicy.outputEnvironment.range = recipe.outputEnvironment.range;
+  colorPolicy.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  colorPolicy.outputEnvironment.guiReferenceWhiteNits =
+      recipe.outputEnvironment.guiReferenceWhiteNits;
+  colorPolicy.outputEnvironment.guiReferenceWhiteProvenance =
+      recipe.outputEnvironment.guiReferenceWhiteProvenance;
+  ASSERT_TRUE(system.GetVideoColorPolicyAuthority().Publish(std::move(colorPolicy))
+                  .HasValidGenerations());
+  const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
+  ASSERT_EQ(system.PublishGuiPresentationTarget(snapshot.surfaceIdentity,
+                                               snapshot.drawableGeneration),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto preparing = system.GetPresentationTargetAuthority().Snapshot().preparing;
+  ASSERT_TRUE(preparing);
+  ASSERT_EQ(preparing->identity.output.surfaceEncoding, OutputSurfaceEncoding::PQ);
+  ASSERT_EQ(preparing->identity.output.primaries, OutputColorPrimaries::BT2020);
 
   std::optional<VulkanNativeOutputPolicySnapshot> candidatePolicy;
   std::optional<KODI::VIDEO::OutputRealizationIntent> resolvedIntent;
-  auto resolver = [&candidatePolicy, &resolvedIntent](
+  std::optional<VulkanRuntimeBundle::OutputRealizationInput> resolvedOutput;
+  auto nativeApis = TEST::NativeApis();
+  nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
+  auto resolver = [&system, &candidatePolicy, &resolvedIntent, &resolvedOutput, &nativeApis](
                       VulkanRuntimeBundle& candidate,
-                      const VulkanNativeRuntimeSnapshot& snapshot)
+                      const VulkanNativeRuntimeSnapshot& fresh)
                       -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
     candidatePolicy = candidate.OutputPolicy();
     auto intent = candidatePolicy->MakeRealizationIntent();
     if (!intent)
       return std::nullopt;
     resolvedIntent = *intent;
-    auto output = TEST::GuiOnlyOutputResolver()(candidate, snapshot);
-    if (output)
-      output->intent = *intent;
-    return output;
+    const KODI::WINDOWING::WAYLAND::WaylandNativeSurfaceSnapshot native{
+        fresh.display, fresh.surface, fresh.surfaceIdentity, fresh.geometry, std::nullopt, 0};
+    resolvedOutput = WaylandVulkanOutputRealizationTestAccess::BuildOutputRealizationInput(
+        system, candidate, native);
+    if (!resolvedOutput)
+      return std::nullopt;
+    resolvedOutput->outputPipelineApi = TEST::PipelineApi();
+    resolvedOutput->outputImageApi = TEST::ImageApi();
+    resolvedOutput->outputOffscreenApi = TEST::OffscreenApi();
+    resolvedOutput->pqOutputApi = TEST::PqOutputApi();
+    resolvedOutput->descriptorApi = TEST::DescriptorApi();
+    resolvedOutput->presentationApi = nativeApis.presentation;
+    return resolvedOutput;
   };
   TEST::g_nativeGraphState = &state;
   TEST::g_state = &state.draw;
-  const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
-  auto nativeApis = TEST::NativeApis();
-  nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
   const auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
       recipe, snapshot, resolver, nativeApis);
 
   ASSERT_EQ(result.status, VulkanNativeRuntimeBuilderStatus::SUCCESS);
   ASSERT_NE(result.bundle, nullptr);
+  ASSERT_TRUE(resolvedOutput);
+  EXPECT_EQ(resolvedOutput->presentationGeneration, preparing->generation.value);
+  EXPECT_EQ(resolvedOutput->presentationTargetIdentity, preparing->identity);
   EXPECT_TRUE(result.bundle->IsInternallyPrepared());
   EXPECT_TRUE(result.bundle->IsPreparedForActivation());
   EXPECT_TRUE(result.bundle->IsPreparedWithoutPresentation());
@@ -137,15 +174,15 @@ TEST(VulkanNativeOutputPolicyTest,
             VulkanRuntimePresentationEligibility::ELIGIBLE);
   EXPECT_EQ(state.swapchainCreates, 1U);
   ASSERT_TRUE(candidatePolicy);
-  EXPECT_EQ(*candidatePolicy, pq.snapshot);
+  EXPECT_EQ(*candidatePolicy, recipe.outputPolicy);
   EXPECT_EQ(candidatePolicy->outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT2020);
   ASSERT_TRUE(resolvedIntent);
   EXPECT_EQ(resolvedIntent->transfer, KODI::VIDEO::OutputColorTransfer::PQ);
   EXPECT_EQ(resolvedIntent->outputPrimaries, KODI::VIDEO::OutputColorPrimaries::BT2020);
   EXPECT_FALSE(resolvedIntent->referenceWhiteNits);
   EXPECT_EQ(resolvedIntent->policy,
-            (KODI::VIDEO::OutputPolicyGenerationIdentity{pq.snapshot.authorityIdentity,
-                                                         pq.snapshot.generation}));
+            (KODI::VIDEO::OutputPolicyGenerationIdentity{
+                recipe.outputPolicy.authorityIdentity, recipe.outputPolicy.generation}));
   EXPECT_EQ(recipe.outputPolicy.authorityIdentity, candidatePolicy->authorityIdentity);
   EXPECT_EQ(recipe.outputPolicy.generation, candidatePolicy->generation);
   EXPECT_EQ(recipe.outputPolicy.outputPrimaries, candidatePolicy->outputPrimaries);

@@ -318,12 +318,19 @@ public:
   }
   [[nodiscard]] bool BeginQuiesce() noexcept;
   [[nodiscard]] bool ProgressQuiesce() noexcept;
-  // QUIESCENT is the graph-level state; this query also requires the shared command pool to be
-  // quiescent before the runtime is eligible for retirement.
+  // A successful runtime quiesce is a latched proof about this runtime's generation-local work.
+  // Later work by a successor sharing the Foundation cannot revoke that proof.
+  [[nodiscard]] bool IsLocallyQuiescent() const noexcept { return m_quiescenceReached; }
+  //! Current shared-domain state. Required before destroying the Foundation/device, not for
+  //! retiring generation-local resources after this runtime has already quiesced.
+  [[nodiscard]] bool IsSharedFoundationQuiescent() const noexcept
+  {
+    return !Foundation() || Foundation()->IsQuiescent();
+  }
+  // Full current quiescence is intentionally stronger than the latched runtime-local proof.
   [[nodiscard]] bool IsQuiescent() const noexcept
   {
-    return m_state == VulkanRuntimeState::QUIESCENT &&
-           (!Foundation() || Foundation()->IsQuiescent());
+    return IsLocallyQuiescent() && IsSharedFoundationQuiescent();
   }
   [[nodiscard]] VulkanRuntimeOutstandingOwnership ObserveOutstandingOwnership() const noexcept;
   //! Exact observable state used to distinguish immediate drain progress from a wait dependency.
@@ -341,6 +348,10 @@ public:
   OutputPresentationTargetIdentity() const noexcept
   {
     return m_presentationTargetIdentity;
+  }
+  [[nodiscard]] uint64_t OutputPresentationTargetGeneration() const noexcept
+  {
+    return m_pendingPresentationGeneration;
   }
   [[nodiscard]] bool SetRealizationKey(VulkanRuntimeRealizationKey key) noexcept
   {
@@ -640,6 +651,7 @@ private:
       NativeFrameProgressMode mode, uint64_t presentationFeedbackId = 0) noexcept;
   VulkanNativeFrameProgressResult ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
+  bool m_quiescenceReached{};
   VulkanRuntimeCapabilities m_capabilities;
   Callbacks m_callbacks;
   uint64_t m_generation{1};

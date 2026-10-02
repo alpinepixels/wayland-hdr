@@ -658,6 +658,7 @@ inline VulkanNativeRuntimeBuilder::OutputResolver PqInternalOutputResolver()
       return std::nullopt;
     VulkanRuntimeBundle::OutputRealizationInput output;
     output.intent = *intent;
+    output.pqOutputApi = PqOutputApi();
     return output;
   };
 }
