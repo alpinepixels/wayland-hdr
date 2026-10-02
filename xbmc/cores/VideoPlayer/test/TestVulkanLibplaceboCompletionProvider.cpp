@@ -106,7 +106,13 @@ struct VulkanLibplaceboCompletionProviderTest : testing::Test
     queueAuthority = std::make_unique<VulkanQueueAuthority>(
         Context(), std::vector<VulkanQueueAuthority::QueueBinding>{{{3, 0}, Queue}});
   }
-  void TearDown() override { g_observation = nullptr; }
+  void TearDown() override
+  {
+    // The authority destructor invokes the fixture's injected DestroySemaphore callback.
+    // Keep its observation context alive until that owned Vulkan state is shut down.
+    authority.reset();
+    g_observation = nullptr;
+  }
 
   std::unique_ptr<VulkanCompletionAuthority> MakeAuthority()
   {
