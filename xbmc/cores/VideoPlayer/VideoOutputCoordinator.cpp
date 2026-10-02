@@ -1610,6 +1610,79 @@ void VideoOutputCoordinator::CancelActivation(OutputCoordinatorActivationTicket 
     m_preparedActivation.reset();
 }
 
+std::optional<OutputCoordinatorActivationAbandonmentTicket>
+VideoOutputCoordinator::PrepareActivationAbandonment(
+    OutputCoordinatorActivationTicket activation,
+    OutputTransitionCorrelation correlation) const noexcept
+{
+  if (!correlation.IsValid() || !IsActivationTicketCurrent(activation) || !m_pending ||
+      Correlate(m_pending->transitionGeneration) != correlation ||
+      m_pending->state != PendingOutputState::PREVIOUS_SURFACE_DESTROYED ||
+      !m_pending->destructiveActivation ||
+      m_pending->destructiveActivation->generation == 0 ||
+      m_pending->destructiveActivation->previousSurface != PreviousSurfaceDisposition::DESTROYED ||
+      activation.physicalActivationPlanGeneration == 0 ||
+      m_pending->destructiveActivation->physicalActivationPlanGeneration !=
+          activation.physicalActivationPlanGeneration ||
+      !m_pending->destructiveActivation->terminalPreviousSurfaceToken ||
+      (m_active &&
+       (m_active->physicalAvailability !=
+            ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED ||
+        m_active->resources.surface)))
+    return std::nullopt;
+
+  return OutputCoordinatorActivationAbandonmentTicket{
+      correlation, activation, *m_pending->destructiveActivation, m_pending->preparedResources};
+}
+
+bool VideoOutputCoordinator::IsActivationAbandonmentCurrent(
+    const OutputCoordinatorActivationAbandonmentTicket& ticket) const noexcept
+{
+  if (!ticket.IsValid() || !IsActivationTicketCurrent(ticket.activation) || !m_pending ||
+      Correlate(m_pending->transitionGeneration) != ticket.correlation ||
+      m_pending->state != PendingOutputState::PREVIOUS_SURFACE_DESTROYED ||
+      !m_pending->destructiveActivation ||
+      m_pending->destructiveActivation->generation != ticket.destructive.generation ||
+      m_pending->destructiveActivation->previousSurface != ticket.destructive.previousSurface ||
+      m_pending->destructiveActivation->terminalPreviousSurfaceToken !=
+          ticket.destructive.terminalPreviousSurfaceToken ||
+      m_pending->destructiveActivation->physicalActivationPlanGeneration !=
+          ticket.destructive.physicalActivationPlanGeneration ||
+      m_pending->preparedResources.surface != ticket.preparedResources.surface ||
+      m_pending->preparedResources.metadata.state != ticket.preparedResources.metadata.state ||
+      m_pending->preparedResources.metadata.token != ticket.preparedResources.metadata.token ||
+      m_pending->preparedResources.target.state != ticket.preparedResources.target.state ||
+      m_pending->preparedResources.target.token != ticket.preparedResources.target.token ||
+      m_pending->preparedResources.gui.state != ticket.preparedResources.gui.state ||
+      m_pending->preparedResources.gui.token != ticket.preparedResources.gui.token ||
+      m_pending->preparedResources.runtimeOutputTarget.has_value() !=
+          ticket.preparedResources.runtimeOutputTarget.has_value())
+    return false;
+
+  if (ticket.preparedResources.runtimeOutputTarget &&
+      (m_pending->preparedResources.runtimeOutputTarget->state !=
+           ticket.preparedResources.runtimeOutputTarget->state ||
+       m_pending->preparedResources.runtimeOutputTarget->token !=
+           ticket.preparedResources.runtimeOutputTarget->token))
+    return false;
+
+  return !m_active ||
+         (m_active->physicalAvailability ==
+              ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED &&
+          !m_active->resources.surface);
+}
+
+void VideoOutputCoordinator::CommitActivationAbandonmentAfterValidation(
+    const OutputCoordinatorActivationAbandonmentTicket& ticket) noexcept
+{
+  assert(IsActivationAbandonmentCurrent(ticket));
+  // All candidate bindings are withdrawn by the enclosing transition-service transaction. Keep
+  // the pending request and its destructive disposition so replacement must use the explicit
+  // destroyed-predecessor recovery lane rather than pretending the predecessor is reusable.
+  m_preparedActivation.reset();
+  m_pending->preparedResources = {};
+}
+
 OutputCoordinatorResult VideoOutputCoordinator::FailPending(uint64_t transitionGeneration,
                                                             OutputTransitionFailure failure)
 {

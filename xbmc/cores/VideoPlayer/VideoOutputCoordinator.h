@@ -478,6 +478,23 @@ struct OutputCoordinatorActivationTicket
                          const OutputCoordinatorActivationTicket&) = default;
 };
 
+//! Exact prepared coordinator state consumed when a post-execution physical activation is
+//! abandoned. It preserves the recorded previous-surface disposition for replacement recovery.
+struct OutputCoordinatorActivationAbandonmentTicket
+{
+  OutputTransitionCorrelation correlation;
+  OutputCoordinatorActivationTicket activation;
+  DestructiveActivationAttempt destructive;
+  OutputResourceTokens preparedResources;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return correlation.IsValid() && activation.IsValid() &&
+           activation.transitionGeneration == correlation.transitionGeneration &&
+           destructive.generation != 0;
+  }
+};
+
 //! Runtime identities supplied by the runtime owner when the coordinator captures a physical
 //! activation plan. These are provenance only; they do not grant execution or presentation
 //! authority.
@@ -659,6 +676,15 @@ public:
       OutputCoordinatorActivationTicket ticket) const noexcept;
   void CommitActivation(OutputCoordinatorActivationTicket ticket) noexcept;
   void CancelActivation(OutputCoordinatorActivationTicket ticket) noexcept;
+  [[nodiscard]] std::optional<OutputCoordinatorActivationAbandonmentTicket>
+  PrepareActivationAbandonment(OutputCoordinatorActivationTicket activation,
+                               OutputTransitionCorrelation correlation) const noexcept;
+  [[nodiscard]] bool IsActivationAbandonmentCurrent(
+      const OutputCoordinatorActivationAbandonmentTicket& ticket) const noexcept;
+  //! No-fail half of the prepared abandonment transaction. Keeps the pending transition and
+  //! DESTROYED predecessor disposition, but withdraws all candidate resources and its activation.
+  void CommitActivationAbandonmentAfterValidation(
+      const OutputCoordinatorActivationAbandonmentTicket& ticket) noexcept;
   [[nodiscard]] OutputCoordinatorResult FailPending(uint64_t transitionGeneration,
                                                     OutputTransitionFailure failure);
   [[nodiscard]] OutputCoordinatorResult FailDestructiveActivation(

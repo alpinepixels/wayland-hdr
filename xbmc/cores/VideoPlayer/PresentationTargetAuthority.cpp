@@ -174,6 +174,34 @@ bool PresentationTargetAuthority::CancelActivation(
   return true;
 }
 
+PresentationTargetCoordinatorResult PresentationTargetAuthority::AbandonActivation(
+    const PresentationTargetActivationTicket& ticket)
+{
+  std::scoped_lock lock(m_mutex);
+  if (!ticket.IsValid() || !m_activationTicket || *m_activationTicket != ticket)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+
+  const auto snapshot = m_coordinator.Snapshot();
+  if (ticket.reaffirmsActive || !snapshot.preparing ||
+      snapshot.preparing->generation != ticket.generation ||
+      snapshot.preparing->identity != ticket.identity ||
+      snapshot.preparing->lifecycle != PresentationTargetLifecycle::PREPARING ||
+      snapshot.preparing->useAdmission != PresentationTargetUseAdmission::CLOSED ||
+      (ticket.expectedActive &&
+       (!snapshot.active || snapshot.active->generation != *ticket.expectedActive ||
+        snapshot.active->useAdmission != PresentationTargetUseAdmission::CLOSED)) ||
+      (!ticket.expectedActive && snapshot.active) ||
+      (snapshot.active && snapshot.retiring))
+    return PresentationTargetCoordinatorResult::INVALID_STATE;
+
+  // Both mutations are protected by the authority mutex. No reader can observe an abandoned
+  // activation ticket while its exact PREPARING role remains promotable.
+  const auto result = m_coordinator.MarkTerminal(ticket.generation);
+  if (result == PresentationTargetCoordinatorResult::ACCEPTED)
+    m_activationTicket.reset();
+  return result;
+}
+
 PresentationTargetCoordinatorResult PresentationTargetAuthority::InvalidateActive(
     PresentationTargetGeneration generation)
 {

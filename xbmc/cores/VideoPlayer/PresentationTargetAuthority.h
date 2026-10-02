@@ -41,6 +41,10 @@ public:
   [[nodiscard]] PresentationTargetCoordinatorResult CommitActivation(
       const PresentationTargetActivationTicket& ticket);
   [[nodiscard]] bool CancelActivation(const PresentationTargetActivationTicket& ticket);
+  //! Atomically consumes the exact activation ticket and terminalizes its PREPARING candidate
+  //! without changing the still-authoritative ACTIVE predecessor.
+  [[nodiscard]] PresentationTargetCoordinatorResult AbandonActivation(
+      const PresentationTargetActivationTicket& ticket);
   [[nodiscard]] PresentationTargetCoordinatorResult InvalidateActive(
       PresentationTargetGeneration generation);
   [[nodiscard]] PresentationTargetCoordinatorResult BeginRetirement(

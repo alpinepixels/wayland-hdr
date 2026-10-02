@@ -344,6 +344,13 @@ bool CurrentOutputAuthorizationMailbox::EndActivationDeferral(
   return true;
 }
 
+void CurrentOutputAuthorizationMailbox::EndActivationDeferralAfterValidation(
+    OutputTransitionCorrelation correlation) noexcept
+{
+  assert(m_activationDeferral && *m_activationDeferral == correlation);
+  m_activationDeferral.reset();
+}
+
 uint64_t VideoOutputShadowObserver::NextObservationGeneration()
 {
   m_observationGeneration = AdvanceOrInvalidate(m_observationGeneration);
@@ -1470,6 +1477,16 @@ void VideoOutputShadowObserver::CommitOwnerBindingPromotionAfterValidation(
     binding.currentOwner = ticket.activation.successorOwnerIdentity;
     if (binding.kind == OutputResourceKind::SURFACE && ticket.successorOwnerInstanceIdentity)
       binding.ownerInstanceIdentity = ticket.successorOwnerInstanceIdentity;
+  }
+  BumpOwnerBindingRevision();
+}
+
+void VideoOutputShadowObserver::CommitOwnerBindingAbandonmentAfterValidation(
+    const OutputActivationAbandonmentTicket& ticket) noexcept
+{
+  for (const size_t index : ticket.terminalizeCandidateBindings)
+  {
+    m_ownerBindings[index].lifecycle = OutputOwnerBindingLifecycle::TERMINAL;
   }
   BumpOwnerBindingRevision();
 }
@@ -2901,6 +2918,94 @@ OutputActivationCommitGateResult VideoOutputTransitionService::PublishOutputExec
     return OutputActivationCommitGateResult::STALE;
   return publishExecution(publishContext) ? OutputActivationCommitGateResult::COMMITTED
                                             : OutputActivationCommitGateResult::STALE;
+}
+
+std::optional<OutputActivationAbandonmentTicket>
+VideoOutputTransitionService::PrepareOutputActivationAbandonment(
+    const OutputCoordinatorActivationReservation& reservation,
+    OutputOwnerInstanceIdentity candidateRuntimeOwner) noexcept
+{
+  std::lock_guard lock(m_mutex);
+  if (!reservation.IsValid() || !candidateRuntimeOwner.IsValid() ||
+      m_mailbox.ActivationDeferral() != reservation.correlation ||
+      !m_observer.IsCoordinatorActivationCurrent(reservation.coordinator) ||
+      !m_observer.IsOwnerBindingPromotionCurrent(reservation.ownerBindings))
+    return std::nullopt;
+
+  auto coordinator = m_observer.Coordinator().PrepareActivationAbandonment(
+      reservation.coordinator, reservation.correlation);
+  if (!coordinator)
+    return std::nullopt;
+
+  OutputActivationAbandonmentTicket ticket;
+  ticket.correlation = reservation.correlation;
+  ticket.coordinator = std::move(*coordinator);
+  ticket.ownerBindings = reservation.ownerBindings;
+  ticket.candidateRuntimeOwner = candidateRuntimeOwner;
+  try
+  {
+    for (const auto& sealed : ticket.ownerBindings.sealedBindings)
+    {
+      if (sealed.index >= m_observer.m_ownerBindings.size() ||
+          !SameSealedOwnerBinding(m_observer.m_ownerBindings[sealed.index], sealed.binding))
+        return std::nullopt;
+      if (sealed.binding.correlation != ticket.correlation ||
+          sealed.binding.lifecycle != OutputOwnerBindingLifecycle::PREPARED)
+        continue;
+      if (sealed.binding.kind == OutputResourceKind::RUNTIME_OUTPUT_TARGET &&
+          sealed.binding.ownerInstanceIdentity != candidateRuntimeOwner)
+        return std::nullopt;
+      ticket.terminalizeCandidateBindings.push_back(sealed.index);
+    }
+  }
+  catch (...)
+  {
+    return std::nullopt;
+  }
+
+  if (!ticket.IsValid() ||
+      std::none_of(ticket.terminalizeCandidateBindings.begin(),
+                   ticket.terminalizeCandidateBindings.end(), [&](size_t index)
+                   {
+                     return m_observer.m_ownerBindings[index].kind ==
+                            OutputResourceKind::RUNTIME_OUTPUT_TARGET;
+                   }))
+    return std::nullopt;
+  return ticket;
+}
+
+OutputActivationCommitGateResult VideoOutputTransitionService::CommitOutputActivationAbandonment(
+    const OutputActivationAbandonmentTicket& ticket,
+    OutputActivationCommitFunction abandonPresentationTarget,
+    void* commitContext) noexcept
+{
+  std::unique_lock lock(m_mutex, std::try_to_lock);
+  if (!lock.owns_lock())
+    return OutputActivationCommitGateResult::BUSY;
+  if (!ticket.IsValid() || !abandonPresentationTarget ||
+      m_mailbox.ActivationDeferral() != ticket.correlation ||
+      !m_observer.Coordinator().IsActivationAbandonmentCurrent(ticket.coordinator) ||
+      !m_observer.IsOwnerBindingPromotionCurrent(ticket.ownerBindings))
+    return OutputActivationCommitGateResult::STALE;
+  for (const size_t index : ticket.terminalizeCandidateBindings)
+  {
+    if (index >= m_observer.m_ownerBindings.size() ||
+        m_observer.m_ownerBindings[index].correlation != ticket.correlation ||
+        m_observer.m_ownerBindings[index].lifecycle != OutputOwnerBindingLifecycle::PREPARED ||
+        (m_observer.m_ownerBindings[index].kind == OutputResourceKind::RUNTIME_OUTPUT_TARGET &&
+         m_observer.m_ownerBindings[index].ownerInstanceIdentity !=
+             ticket.candidateRuntimeOwner))
+      return OutputActivationCommitGateResult::STALE;
+  }
+  if (!abandonPresentationTarget(commitContext))
+    return OutputActivationCommitGateResult::STALE;
+
+  // The PTA callback is the single abandonment boundary. All remaining operations are prepared,
+  // allocation-free commits protected by this service lock.
+  m_observer.Coordinator().CommitActivationAbandonmentAfterValidation(ticket.coordinator);
+  m_observer.CommitOwnerBindingAbandonmentAfterValidation(ticket);
+  m_mailbox.EndActivationDeferralAfterValidation(ticket.correlation);
+  return OutputActivationCommitGateResult::COMMITTED;
 }
 
 void VideoOutputTransitionService::CancelOutputActivationReservation(

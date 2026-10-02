@@ -198,6 +198,49 @@ TEST(TestPresentationTargetAuthority, ExactActivationTicketFreezesRolesUntilComm
   EXPECT_FALSE(authority.IsActivationTicketCurrent(*ticket));
 }
 
+TEST(TestPresentationTargetAuthority, AbandonsExactPreparingActivationAndPreservesActivePredecessor)
+{
+  PresentationTargetAuthority authority;
+  ASSERT_EQ(authority.PublishSemanticTarget(Identity(10)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto predecessor = authority.Snapshot().active;
+  ASSERT_TRUE(predecessor);
+  ASSERT_EQ(authority.CloseActiveUseAdmission(predecessor->generation, predecessor->identity),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  const auto candidateGeneration = authority.BeginPreparing(PqIdentity(11));
+  ASSERT_TRUE(candidateGeneration);
+  const PresentationTargetActivationEvidence evidence{
+      *candidateGeneration, PqIdentity(11), PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+  const auto ticket = authority.PrepareActivation(evidence, predecessor->generation);
+  ASSERT_TRUE(ticket);
+  const auto before = authority.Snapshot();
+  ASSERT_TRUE(before.active);
+  ASSERT_TRUE(before.preparing);
+
+  auto wrongTicket = *ticket;
+  ++wrongTicket.serial;
+  EXPECT_EQ(authority.AbandonActivation(wrongTicket),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  EXPECT_TRUE(authority.IsActivationTicketCurrent(*ticket));
+  EXPECT_EQ(authority.Snapshot().preparing->generation, *candidateGeneration);
+
+  EXPECT_EQ(authority.AbandonActivation(*ticket),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto after = authority.Snapshot();
+  ASSERT_TRUE(after.active);
+  EXPECT_EQ(after.active->generation, predecessor->generation);
+  EXPECT_EQ(after.active->identity, predecessor->identity);
+  EXPECT_EQ(after.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(after.active->useAdmission, PresentationTargetUseAdmission::CLOSED);
+  EXPECT_FALSE(after.preparing);
+  ASSERT_TRUE(after.terminal);
+  EXPECT_EQ(after.terminal->generation, *candidateGeneration);
+  EXPECT_EQ(after.terminal->identity, PqIdentity(11));
+  EXPECT_FALSE(authority.IsActivationTicketCurrent(*ticket));
+}
+
 TEST(TestPresentationTargetAuthority, CancelsOnlyExactPreparingTarget)
 {
   PresentationTargetAuthority authority;

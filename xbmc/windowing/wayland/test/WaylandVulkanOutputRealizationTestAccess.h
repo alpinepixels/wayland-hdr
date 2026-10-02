@@ -4,6 +4,7 @@
 #include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
 
 #include <functional>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -47,6 +48,13 @@ public:
       WaylandCandidateImageDescriptionAuthoritySnapshot authority)
   {
     system.m_candidateImageDescriptionAuthorityForTesting = std::move(authority);
+  }
+
+  static std::optional<KODI::WINDOWING::RuntimeOutputRequest> PendingRuntimeOutputRequest(
+      CWinSystemWaylandVulkan& system)
+  {
+    std::lock_guard lock(system.m_runtimeOutputRequestMutex);
+    return system.m_pendingRuntimeOutputRequest;
   }
 
   static void SetFirstPresentationPlatformHooksForTesting(
@@ -131,6 +139,15 @@ public:
            system.m_runtimeController->HasFirstPresentationBeenSubmitted();
   }
 
+  static KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::FirstPresentationAttemptState
+  FirstPresentationAttemptStatus(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? system.m_runtimeController->FirstPresentationAttemptStatus()
+               : KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+                     FirstPresentationAttemptState::READY;
+  }
+
   static bool FirstPresentationPromotionConsumed(const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeController &&
@@ -213,6 +230,12 @@ public:
     return system.m_runtimeController ? system.m_runtimeController->Progress()
                                       : KODI::RENDERING::VULKAN::
                                             VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
+
+  static void RequestRuntimeShutdown(CWinSystemWaylandVulkan& system)
+  {
+    if (system.m_runtimeController)
+      system.m_runtimeController->RequestShutdown();
   }
 
   static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* ResolveCommittedPresentationOwner(

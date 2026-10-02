@@ -358,6 +358,7 @@ public:
   [[nodiscard]] std::optional<CurrentOutputMailboxEvent> Take();
   [[nodiscard]] bool BeginActivationDeferral(OutputTransitionCorrelation correlation);
   [[nodiscard]] bool EndActivationDeferral(OutputTransitionCorrelation correlation) noexcept;
+  void EndActivationDeferralAfterValidation(OutputTransitionCorrelation correlation) noexcept;
   [[nodiscard]] bool ActivationDeferred() const noexcept
   {
     return m_activationDeferral.has_value();
@@ -533,6 +534,24 @@ struct OutputCoordinatorActivationReservation
   }
 };
 
+//! Prepared exact abandonment of a post-execution physical activation. This seals existing
+//! coordinator and owner-binding authority; it does not create another output-current authority.
+struct OutputActivationAbandonmentTicket
+{
+  OutputTransitionCorrelation correlation;
+  OutputCoordinatorActivationAbandonmentTicket coordinator;
+  OutputOwnerBindingPromotionTicket ownerBindings;
+  OutputOwnerInstanceIdentity candidateRuntimeOwner;
+  std::vector<size_t> terminalizeCandidateBindings;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return correlation.IsValid() && coordinator.IsValid() &&
+           coordinator.correlation == correlation && ownerBindings.IsValid() &&
+           ownerBindings.correlation == correlation && !terminalizeCandidateBindings.empty();
+  }
+};
+
 enum class OutputActivationCommitGateResult
 {
   COMMITTED,
@@ -568,6 +587,7 @@ public:
                                                      uint64_t currentQualificationGeneration);
   [[nodiscard]] VideoOutputShadowObservation CommitPrepared(
       const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration);
+  [[nodiscard]] VideoOutputCoordinator& Coordinator() { return m_coordinator; }
   [[nodiscard]] const VideoOutputCoordinator& Coordinator() const { return m_coordinator; }
   [[nodiscard]] OutputCoordinatorResult PrepareCoordinatorActivation(
       OutputTransitionCorrelation correlation,
@@ -716,6 +736,8 @@ private:
   void CommitCoordinatorActivationAfterValidation() noexcept;
   void CommitOwnerBindingPromotionAfterValidation(
       const OutputOwnerBindingPromotionTicket& ticket) noexcept;
+  void CommitOwnerBindingAbandonmentAfterValidation(
+      const OutputActivationAbandonmentTicket& ticket) noexcept;
 
   VideoOutputCoordinator m_coordinator;
   std::optional<OutputPresentationAuthorization> m_authorization;
@@ -798,6 +820,14 @@ public:
       const OutputCoordinatorActivationReservation& reservation,
       OutputActivationCommitFunction publishExecution,
       void* publishContext) noexcept;
+  [[nodiscard]] std::optional<OutputActivationAbandonmentTicket>
+  PrepareOutputActivationAbandonment(
+      const OutputCoordinatorActivationReservation& reservation,
+      OutputOwnerInstanceIdentity candidateRuntimeOwner) noexcept;
+  [[nodiscard]] OutputActivationCommitGateResult CommitOutputActivationAbandonment(
+      const OutputActivationAbandonmentTicket& ticket,
+      OutputActivationCommitFunction abandonPresentationTarget,
+      void* commitContext) noexcept;
   void CancelOutputActivationReservation(
       OutputTransitionCorrelation correlation,
       const OutputCoordinatorActivationReservation& reservation) noexcept;

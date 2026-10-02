@@ -372,6 +372,65 @@ TEST(TestVideoOutputCoordinator, PhysicalActivationPlanSealsExactPreEdgeIntent)
   EXPECT_FALSE(duplicate.IsValid());
 }
 
+TEST(TestVideoOutputCoordinator, PostExecutionAbandonmentPreservesDestroyedPredecessorRecoveryFacts)
+{
+  VideoOutputCoordinator coordinator;
+  const auto predecessor = Activate(coordinator, Presentation(), Sdr(), 110);
+  const auto request = coordinator.Request(Presentation(112, 4), Pq(), 500);
+  ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  auto ready = Prerequisites(120);
+  ready.runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{129});
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, ready).code,
+            OutputCoordinatorResultCode::READY);
+
+  PhysicalActivationPlan plan;
+  const PhysicalActivationPlanContext context{
+      PhysicalActivationRuntimeIdentity{OutputOwnerInstanceIdentity{111}, 1},
+      PhysicalActivationRuntimeIdentity{OutputOwnerInstanceIdentity{112}, 2}};
+  ASSERT_EQ(coordinator.PreparePhysicalActivationPlan(*request.correlation, plan, context).code,
+            OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED);
+  const auto attempt = coordinator.BeginDestructiveActivation(plan);
+  ASSERT_EQ(attempt.code, OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED);
+  ASSERT_TRUE(attempt.activationAttemptGeneration);
+  ASSERT_EQ(coordinator.RecordPreviousSurfaceDisposition(
+                plan, *attempt.activationAttemptGeneration, PreviousSurfaceDisposition::DESTROYED)
+                .code,
+            OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED);
+
+  OutputCoordinatorActivationTicket activation;
+  ASSERT_EQ(coordinator.PrepareActivation(plan, OutputResourceToken{130},
+                                          attempt.activationAttemptGeneration, activation)
+                .code,
+            OutputCoordinatorResultCode::ACTIVATION_PREPARED);
+  auto abandonment = coordinator.PrepareActivationAbandonment(activation, *request.correlation);
+  ASSERT_TRUE(abandonment);
+  EXPECT_TRUE(coordinator.IsActivationAbandonmentCurrent(*abandonment));
+
+  auto stale = *abandonment;
+  ++stale.destructive.generation;
+  EXPECT_FALSE(coordinator.IsActivationAbandonmentCurrent(stale));
+  EXPECT_TRUE(coordinator.IsActivationTicketCurrent(activation));
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::PREVIOUS_SURFACE_DESTROYED);
+
+  coordinator.CommitActivationAbandonmentAfterValidation(*abandonment);
+  EXPECT_FALSE(coordinator.IsActivationTicketCurrent(activation));
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, predecessor.ownerIdentity);
+  EXPECT_EQ(coordinator.GetActive()->physicalAvailability,
+            ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED);
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->transitionGeneration, request.transitionGeneration);
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::PREVIOUS_SURFACE_DESTROYED);
+  ASSERT_TRUE(coordinator.GetPending()->destructiveActivation);
+  EXPECT_EQ(coordinator.GetPending()->destructiveActivation->previousSurface,
+            PreviousSurfaceDisposition::DESTROYED);
+  EXPECT_FALSE(coordinator.GetPending()->preparedResources.surface);
+  EXPECT_FALSE(coordinator.GetPending()->preparedResources.metadata.HasToken());
+  EXPECT_FALSE(coordinator.GetPending()->preparedResources.target.HasToken());
+  EXPECT_FALSE(coordinator.GetPending()->preparedResources.gui.HasToken());
+  EXPECT_TRUE(coordinator.GetRetiring().empty());
+}
+
 TEST(TestVideoOutputCoordinator, PreservedSurfaceDispositionFailsPlanWithoutFakingDestruction)
 {
   VideoOutputCoordinator coordinator;

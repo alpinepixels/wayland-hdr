@@ -3646,8 +3646,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(after.retiring);
 }
 
-TEST(VulkanNativeRuntimeBuilderTest,
-     ApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback)
+void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int shutdownRace)
 {
   namespace VTEST = KODI::RENDERING::VULKAN::TEST;
   using namespace KODI::VIDEO;
@@ -4195,8 +4194,10 @@ TEST(VulkanNativeRuntimeBuilderTest,
   uint32_t feedbackRequests{};
   uint64_t associatedFeedbackId{};
   uint64_t associatedAuthority{};
+  uint32_t feedbackAssociations{};
   uint64_t cancelledFeedbackId{};
   uint64_t cancelledAuthority{};
+  bool cancelFeedbackSucceeds{true};
   std::optional<WaylandCandidateImageDescriptionIdentity> attachedDescription;
   std::optional<WaylandCandidateImageDescriptionIdentity> clearedDescription;
   WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
@@ -4204,17 +4205,20 @@ TEST(VulkanNativeRuntimeBuilderTest,
       [&feedbackRequests, firstFeedbackId](bool requestFeedback, bool) {
         return requestFeedback ? firstFeedbackId + feedbackRequests++ : 0;
       },
-      [&associatedFeedbackId, &associatedAuthority, &state](uint64_t id, uint64_t authority) {
-        EXPECT_EQ(state.presents, 0U)
-            << "the exact FPA must be associated before native presentation can race feedback";
+      [&associatedFeedbackId, &associatedAuthority, &feedbackAssociations,
+       &state](uint64_t id, uint64_t authority) {
+        EXPECT_EQ(state.presents, feedbackAssociations == 0 ? 0U : feedbackAssociations - 1)
+            << "each exact attempt must be associated before its native presentation";
+        ++feedbackAssociations;
         associatedFeedbackId = id;
         associatedAuthority = authority;
         return id != 0 && authority != 0;
       },
-      [&cancelledFeedbackId, &cancelledAuthority](uint64_t id, uint64_t authority) {
+      [&cancelledFeedbackId, &cancelledAuthority,
+       &cancelFeedbackSucceeds](uint64_t id, uint64_t authority) {
         cancelledFeedbackId = id;
         cancelledAuthority = authority;
-        return id != 0 && authority != 0;
+        return id != 0 && authority != 0 && cancelFeedbackSucceeds;
       },
       [&attachedDescription](const auto& identity) {
         attachedDescription = identity;
@@ -4331,34 +4335,337 @@ TEST(VulkanNativeRuntimeBuilderTest,
                 system, startupPta.active->generation, startupPta.active->identity),
             nullptr);
 
+  // A newer desired request is kept outside the immutable in-flight activation. It is queued
+  // before both normal resolution and shutdown variants so the test proves it cannot retarget
+  // the sealed PQ candidate or start another transition during shutdown.
+  const auto newerDesired = applicationPolicy.SetGuiOutputMode(GuiOutputMode::SDR, true);
+  ASSERT_TRUE(newerDesired.changed);
+  EXPECT_EQ(newerDesired.request.domain, RuntimeOutputDomain::SDR);
+  system.OnRuntimeOutputRequestChanged(newerDesired.request);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system),
+            std::optional{newerDesired.request});
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
+      system, *firstPresentation));
+
+  uint64_t submittedFeedbackId = firstFeedbackId + 1;
+  if (shutdownRace >= 4)
+  {
+    // Exercise shutdown after two exact retryable attempt failures. The authority, candidate,
+    // reservation and predecessor lineage must remain the same; only feedback identity changes.
+    for (uint64_t discardedAttempt = firstFeedbackId + 1;
+         discardedAttempt <= firstFeedbackId + 2; ++discardedAttempt)
+    {
+      WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+          system, {discardedAttempt, firstPresentation->feedbackProvenanceIdentity,
+                   CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
+      ASSERT_TRUE(system.BeginRender());
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+                KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+                    FirstPresentationAttemptState::DISCARDED);
+      EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
+          system, *firstPresentation));
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system),
+                std::optional{newerDesired.request});
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+      ASSERT_TRUE(ProgressPqUntilPublished(*firstPresentCandidate));
+      ASSERT_TRUE(firstPresentCandidate->PqPresentationGraph()->CanPresent());
+      system.PresentRender(true, false);
+    }
+    submittedFeedbackId = firstFeedbackId + 3;
+    ASSERT_EQ(state.presents, 3U);
+    EXPECT_EQ(associatedFeedbackId, submittedFeedbackId);
+    EXPECT_EQ(associatedAuthority, firstPresentation->feedbackProvenanceIdentity);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), candidate);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system),
+              std::optional{newerDesired.request});
+  }
+
+  if (shutdownRace != 0)
+  {
+    const bool discardWins = shutdownRace == 2 || shutdownRace == 5;
+    const bool presentedWins = shutdownRace == 3 || shutdownRace == 6 || shutdownRace == 7;
+    if ((discardWins || presentedWins) && shutdownRace != 7 && shutdownRace != 8)
+    {
+      const auto outcome = discardWins
+                               ? CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED
+                               : CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED;
+      WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+          system, {submittedFeedbackId, firstPresentation->feedbackProvenanceIdentity, outcome,
+                   {}, 16666667, 1});
+      WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+    }
+    if (shutdownRace == 7 || shutdownRace == 8)
+      cancelFeedbackSucceeds = false;
+    WaylandVulkanOutputRealizationTestAccess::RequestRuntimeShutdown(system);
+    const auto shutdownProgress =
+        WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+
+    if (shutdownRace == 7 || shutdownRace == 8)
+    {
+      // Native terminal ownership has beaten cancellation, but its immutable callback record
+      // has not arrived yet. The controller must remain pending rather than infer an outcome.
+      EXPECT_EQ(shutdownProgress,
+                KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress::WAITING);
+      EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
+          system));
+      EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
+      const auto beforeEvidence = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(beforeEvidence.active);
+      ASSERT_TRUE(beforeEvidence.preparing);
+      EXPECT_EQ(beforeEvidence.active->generation, startupPta.active->generation);
+      EXPECT_EQ(beforeEvidence.preparing->generation,
+                firstPresentation->candidateTarget.generation);
+
+      const auto outcome = shutdownRace == 7
+                               ? CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED
+                               : CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED;
+      WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+          system, {submittedFeedbackId, firstPresentation->feedbackProvenanceIdentity, outcome,
+                   {}, 16666667, 1});
+      WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+      EXPECT_NE(WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system),
+                KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress::UNAVAILABLE);
+    }
+
+    const auto authorityAfterShutdownProgress =
+        system.GetPresentationTargetAuthority().Snapshot();
+    if (presentedWins)
+    {
+      // A terminal PRESENTED callback already owns the exact attempt and outranks cancellation.
+      // First consume the normal Slice-3 promotion, then let a later progression advance shutdown.
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system),
+                (std::optional{KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+                                   FirstPresentationOutcome::PRESENTED}));
+      ASSERT_TRUE(authorityAfterShutdownProgress.active);
+      EXPECT_EQ(authorityAfterShutdownProgress.active->generation,
+                firstPresentation->candidateTarget.generation);
+      EXPECT_FALSE(authorityAfterShutdownProgress.preparing);
+      ASSERT_TRUE(authorityAfterShutdownProgress.retiring);
+      EXPECT_EQ(authorityAfterShutdownProgress.retiring->generation,
+                firstPresentation->predecessorTarget->generation);
+      EXPECT_EQ(authorityAfterShutdownProgress.retiring->identity,
+                firstPresentation->predecessorTarget->identity);
+      EXPECT_EQ(authorityAfterShutdownProgress.active->useAdmission,
+                PresentationTargetUseAdmission::OPEN);
+      EXPECT_EQ(authorityAfterShutdownProgress.retiring->useAdmission,
+                PresentationTargetUseAdmission::CLOSED);
+      EXPECT_FALSE(authorityAfterShutdownProgress.terminal);
+      ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
+      EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+                firstPresentation->reservation.coordinator.successorOwnerIdentity);
+      EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+      EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(
+          system));
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
+          system));
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasClaimedFirstPresentationAuthority(
+          system));
+      auto* const retainedPredecessor =
+          WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+      ASSERT_EQ(retainedPredecessor, activeRuntime);
+      ASSERT_NE(retainedPredecessor->WaylandTarget(), nullptr);
+      EXPECT_FALSE(retainedPredecessor->WaylandTarget()->Target().IsReady());
+      EXPECT_NE(WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system),
+                KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress::UNAVAILABLE);
+    }
+    else
+    {
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
+          system));
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasClaimedFirstPresentationAuthority(
+          system));
+      ASSERT_TRUE(authorityAfterShutdownProgress.active);
+      EXPECT_EQ(authorityAfterShutdownProgress.active->generation, startupPta.active->generation);
+      EXPECT_EQ(authorityAfterShutdownProgress.active->identity, startupPta.active->identity);
+      EXPECT_FALSE(authorityAfterShutdownProgress.preparing);
+      ASSERT_TRUE(authorityAfterShutdownProgress.terminal);
+      EXPECT_EQ(authorityAfterShutdownProgress.terminal->generation,
+                firstPresentation->candidateTarget.generation);
+      EXPECT_EQ(authorityAfterShutdownProgress.terminal->identity,
+                firstPresentation->candidateTarget.identity);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+                KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+                    FirstPresentationAttemptState::ABANDONED);
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system));
+      ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
+      EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+                startupCoordinatorOwner);
+      ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
+      EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+                PendingOutputState::PREVIOUS_SURFACE_DESTROYED)
+          << "abandonment consumes candidate promotion authority but retains exact destroyed-"
+             "predecessor transition history";
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system),
+                std::optional{newerDesired.request})
+          << "shutdown must not consume the queued desire by starting another transition";
+      const auto abandonedBindings =
+          transitionService.Observer().OwnerBindingsFor(*admittedCorrelation);
+      EXPECT_FALSE(std::any_of(abandonedBindings.begin(), abandonedBindings.end(),
+                               [](const auto& binding) {
+                                 return binding.lifecycle == OutputOwnerBindingLifecycle::PREPARED;
+                               }));
+      const auto candidateTargetBinding = std::find_if(
+          abandonedBindings.begin(), abandonedBindings.end(), [&](const auto& binding) {
+            return binding.kind == OutputResourceKind::RUNTIME_OUTPUT_TARGET &&
+                   binding.ownerInstanceIdentity ==
+                       std::optional{candidate->OwnerInstanceIdentity()};
+          });
+      ASSERT_NE(candidateTargetBinding, abandonedBindings.end());
+      EXPECT_EQ(candidateTargetBinding->lifecycle, OutputOwnerBindingLifecycle::TERMINAL);
+      if (shutdownRace == 1 || shutdownRace == 4)
+      {
+        EXPECT_EQ(cancelledFeedbackId, submittedFeedbackId);
+        EXPECT_EQ(cancelledAuthority, firstPresentation->feedbackProvenanceIdentity);
+      }
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system),
+                std::optional{newerDesired.request});
+      EXPECT_FALSE(transitionService.Mailbox().ActivationDeferred());
+      EXPECT_FALSE(transitionService.IsOutputActivationCurrent(firstPresentation->reservation));
+      if (shutdownRace == 1 || shutdownRace == 2 || shutdownRace == 4 || shutdownRace == 5 ||
+          shutdownRace == 8)
+      {
+        // Successful cancellation and exact DISCARDED both close attempt identity. Later
+        // terminal results for that identity must be harmless and cannot reopen the FPA.
+        WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+            system, {submittedFeedbackId, firstPresentation->feedbackProvenanceIdentity,
+                     CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
+                     16666667, 1});
+        WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+            system, {submittedFeedbackId, firstPresentation->feedbackProvenanceIdentity,
+                     CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
+        WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+        EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
+            system));
+        const auto afterLateCancelledFeedback =
+            system.GetPresentationTargetAuthority().Snapshot();
+        ASSERT_TRUE(afterLateCancelledFeedback.active);
+        EXPECT_EQ(afterLateCancelledFeedback.active->generation, startupPta.active->generation);
+        ASSERT_TRUE(afterLateCancelledFeedback.terminal);
+        EXPECT_EQ(afterLateCancelledFeedback.terminal->generation,
+                  firstPresentation->candidateTarget.generation);
+      }
+    }
+    EXPECT_NE(shutdownProgress, KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress::UNAVAILABLE);
+    return;
+  }
+
   // Repeated render/progression while feedback is outstanding must not consume the same
-  // one-shot authority twice or submit another physical first present.
+  // one-shot authority twice or submit another physical first-present attempt.
   system.PresentRender(true, false);
   EXPECT_EQ(state.presents, 1U);
   EXPECT_EQ(feedbackRequests, 2U);
   EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system));
 
-  // Stale/unknown terminal evidence cannot block later exact feedback from being evaluated
-  // during the same owner-thread progression.
+  // A compositor discard terminates only attempt A. It must preserve the exact sealed
+  // activation authority, predecessor physical truth, and candidate PREPARING/PENDING state.
   WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
-      system, {firstFeedbackId + 2, firstPresentation->feedbackProvenanceIdentity + 1,
-               CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {}, 0, 0});
+      system, {firstFeedbackId + 1, firstPresentation->feedbackProvenanceIdentity,
+               CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
+  ASSERT_TRUE(system.BeginRender());
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system));
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+            KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+                FirstPresentationAttemptState::DISCARDED);
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
+      system, *firstPresentation));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system),
+            std::optional{newerDesired.request});
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), candidate);
+  const auto afterDiscardA = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(afterDiscardA.active);
+  ASSERT_TRUE(afterDiscardA.preparing);
+  EXPECT_FALSE(afterDiscardA.retiring);
+  EXPECT_EQ(afterDiscardA.active->identity, startupPta.active->identity);
+  EXPECT_EQ(afterDiscardA.preparing->identity, firstPresentation->candidateTarget.identity);
+  ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
+  ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
+  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+            startupCoordinatorOwner);
+  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->transitionGeneration,
+            pending->transitionGeneration);
+
+  // The already-completed one-time PQ surface protocol transition is not repeated. A fresh
+  // feedback identity is associated with retry B on the steady-state PQ candidate path.
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_TRUE(ProgressPqUntilPublished(*firstPresentCandidate));
+  ASSERT_TRUE(firstPresentCandidate->PqPresentationGraph()->CanPresent());
+  system.PresentRender(true, false);
+  ASSERT_EQ(state.presents, 2U)
+      << "feedbackRequests=" << feedbackRequests << " pqPhase="
+      << (WaylandVulkanOutputRealizationTestAccess::PqActivationPhase(system)
+              ? static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::PqActivationPhase(
+                    system))
+              : -1)
+      << " attempt="
+      << static_cast<int>(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(
+             system))
+      << " fpaCurrent="
+      << WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
+             system, *firstPresentation)
+      << " runtimeActive=" << candidate->IsActive();
+  EXPECT_EQ(feedbackRequests, 3U);
+  EXPECT_EQ(associatedFeedbackId, firstFeedbackId + 2);
+  EXPECT_EQ(associatedAuthority, firstPresentation->feedbackProvenanceIdentity);
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system));
+
+  // Late duplicate evidence for A cannot affect retry B. The exact discard for B is consumed
+  // independently, making a further fresh attempt eligible.
   WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
-      system, {firstFeedbackId + 3, firstPresentation->feedbackProvenanceIdentity,
+      system, {firstFeedbackId + 1, firstPresentation->feedbackProvenanceIdentity,
                CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {}, 0, 0});
   WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
       system, {firstFeedbackId + 1, firstPresentation->feedbackProvenanceIdentity,
+               CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
+  WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+      system, {firstFeedbackId + 2, firstPresentation->feedbackProvenanceIdentity,
+               CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
+  ASSERT_TRUE(system.BeginRender());
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+            KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+                FirstPresentationAttemptState::DISCARDED);
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system));
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
+      system, *firstPresentation));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), candidate);
+
+  // Retry C receives another fresh identity. Stale A/B evidence, a wrong authority, and the exact
+  // success for C may coexist in one owner-thread batch; only the exact current pair promotes.
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_TRUE(ProgressPqUntilPublished(*firstPresentCandidate));
+  ASSERT_TRUE(firstPresentCandidate->PqPresentationGraph()->CanPresent());
+  system.PresentRender(true, false);
+  ASSERT_EQ(state.presents, 3U);
+  EXPECT_EQ(feedbackRequests, 4U);
+  EXPECT_EQ(associatedFeedbackId, firstFeedbackId + 3);
+  EXPECT_EQ(associatedAuthority, firstPresentation->feedbackProvenanceIdentity);
+  WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+      system, {firstFeedbackId + 1, firstPresentation->feedbackProvenanceIdentity,
+               CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {}, 0, 0});
+  WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+      system, {firstFeedbackId + 2, firstPresentation->feedbackProvenanceIdentity,
+               CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
+  WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+      system, {firstFeedbackId + 4, firstPresentation->feedbackProvenanceIdentity + 1,
+               CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {}, 0, 0});
+  WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+      system, {firstFeedbackId + 3, firstPresentation->feedbackProvenanceIdentity,
                CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {}, 16666667,
                1});
-  // Wrong authority, wrong feedback ID, and exact evidence are all queued before one owner-thread
-  // progression. Only the exact pair may reach the existing sealed promotion transaction.
+  // Stale/wrong evidence cannot block exact evidence from reaching Slice 3's existing sealed
+  // promotion transaction.
   ASSERT_TRUE(system.BeginRender());
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system),
             (std::optional{KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
                                FirstPresentationOutcome::PRESENTED}));
   EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(
       system));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system),
+            std::optional{newerDesired.request})
+      << "the superseding SDR desire remains available after the sealed PQ transaction resolves";
 
   const auto promotedPta = system.GetPresentationTargetAuthority().Snapshot();
   ASSERT_TRUE(promotedPta.active);
@@ -4415,12 +4722,12 @@ TEST(VulkanNativeRuntimeBuilderTest,
   // Duplicate and stale terminal callbacks for the consumed attempt are drained without
   // repeating promotion or retiring the predecessor beyond the Slice-3 boundary.
   WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
-      system, {firstFeedbackId + 1, firstPresentation->feedbackProvenanceIdentity,
+      system, {firstFeedbackId + 3, firstPresentation->feedbackProvenanceIdentity,
                CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {}, 16666667,
                1});
   WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
   WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
-      system, {firstFeedbackId + 1, firstPresentation->feedbackProvenanceIdentity,
+      system, {firstFeedbackId + 3, firstPresentation->feedbackProvenanceIdentity,
                CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
   WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
   const auto afterDuplicateFeedback = system.GetPresentationTargetAuthority().Snapshot();
@@ -4431,6 +4738,60 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(afterDuplicateFeedback.terminal);
   EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(
       system));
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ShutdownCancelsExactOutstandingGuiOnlyPqActivation)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(1);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ShutdownConsumesDiscardedFeedbackBeforeAbandoningGuiOnlyPqActivation)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(2);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     PresentedFeedbackWinsShutdownRaceForGuiOnlyPqActivation)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(3);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ShutdownAfterPresentationRetriesCancelsOnlyCurrentAttempt)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(4);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ShutdownAfterPresentationRetriesConsumesCurrentDiscard)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(5);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     PresentedFeedbackWinsShutdownAfterPresentationRetries)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(6);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ShutdownWaitsForWonPresentedEvidenceThatHasNotReachedOwnerQueue)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(7);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ShutdownWaitsForWonDiscardEvidenceThatHasNotReachedOwnerQueue)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(8);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,

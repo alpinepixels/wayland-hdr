@@ -184,6 +184,17 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
       const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
       noexcept override;
+  [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult
+  AbandonPostExecutionPhysicalActivation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
+      const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
+      noexcept override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::
+      FirstPresentationCancellationResult
+      CancelFirstPresentationFeedback(uint64_t feedbackId,
+                                      uint64_t authorityIdentity) noexcept override;
   [[nodiscard]] bool IsPresentationActivationCurrent(
       const KODI::VIDEO::PresentationTargetActivationTicket& ticket) const noexcept override;
   [[nodiscard]] bool IsOutputActivationReservationCurrent(

@@ -1082,6 +1082,29 @@ bool CWinSystemWaylandVulkan::CancelRuntimePresentationFeedback(uint64_t feedbac
   return CancelNativePresentationFeedback(feedbackId, authorityIdentity);
 }
 
+VulkanRuntimeGenerationHost::FirstPresentationCancellationResult
+CWinSystemWaylandVulkan::CancelFirstPresentationFeedback(uint64_t feedbackId,
+                                                        uint64_t authorityIdentity) noexcept
+{
+  if (!CheckRuntimeOwnerThread() || !m_runtimeController || feedbackId == 0 ||
+      authorityIdentity == 0)
+    return FirstPresentationCancellationResult::UNRESOLVED;
+  if (CancelRuntimePresentationFeedback(feedbackId, authorityIdentity))
+    return FirstPresentationCancellationResult::CANCELLED;
+
+  // Cancellation lost the native mutex race. Consume only the already-queued owner-thread event;
+  // if the protocol callback is between terminal ownership and queue insertion, the caller will
+  // remain pending and re-enter on the next ordinary progression event.
+  ConsumeNativePresentationFeedback();
+  const auto authority = m_runtimeController->PendingFirstPresentationAuthority();
+  const auto outcome = m_runtimeController->PendingFirstPresentationOutcome();
+  if (!authority || authority->feedbackProvenanceIdentity != authorityIdentity || !outcome)
+    return FirstPresentationCancellationResult::UNRESOLVED;
+  return *outcome == VulkanRuntimeGenerationController::FirstPresentationOutcome::PRESENTED
+             ? FirstPresentationCancellationResult::PRESENTED_WON
+             : FirstPresentationCancellationResult::DISCARDED_WON;
+}
+
 bool CWinSystemWaylandVulkan::SetRuntimeCandidatePqAttachmentAuthority(
     const WaylandCandidateImageDescriptionIdentity& identity)
 {
@@ -1374,25 +1397,36 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                   presentationFeedbackId, uint64_t{0}, associated ? "ASSOCIATED" : "NOT_FOUND");
       }
 
+      bool firstAttemptRecorded = !firstCandidatePresentation;
+      if (firstCandidatePresentation &&
+          disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
+      {
+        firstAttemptRecorded = m_runtimeController && m_claimedFirstPresentationAuthority &&
+            m_runtimeController->MarkFirstPresentationSubmitted(
+                presentationFeedbackId,
+                m_claimedFirstPresentationAuthority->feedbackProvenanceIdentity);
+        if (!firstAttemptRecorded)
+        {
+          CLog::Log(LOGFATAL,
+                    "VULKAN-NATIVE-PRESENT submitted candidate attempt without current exact "
+                    "first-presentation authority");
+          if (m_runtimeController)
+            m_runtimeController->RequestShutdown();
+        }
+      }
+
       if (pqReadiness == PqFrameReadiness::FIRST_PRESENT_READY)
       {
         const auto transition = m_pqSurfaceActivation.Transition();
         if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
         {
-          const bool authoritySubmitted =
-              !firstCandidatePresentation ||
-               (m_runtimeController && m_claimedFirstPresentationAuthority &&
-               m_runtimeController->MarkFirstPresentationSubmitted(
-                   presentationFeedbackId,
-                   m_claimedFirstPresentationAuthority->feedbackProvenanceIdentity));
           if (transition && m_pqSurfaceActivation.MarkFirstPresentationSubmitted(*transition))
           {
             static_cast<void>(ClearRuntimeCandidatePqAttachmentAuthority(transition->description));
             m_pqSurfaceActivationOwner.reset();
-            if (!authoritySubmitted)
+            if (!firstAttemptRecorded)
               CLog::Log(LOGFATAL,
-                        "VULKAN-NATIVE-PRESENT submitted candidate frame without current exact "
-                        "first-presentation authority");
+                        "VULKAN-NATIVE-PRESENT first PQ submission lacks exact attempt authority");
             KODI_VULKAN_DIAGNOSTIC_LOG(
                 LOGINFO,
                 "VULKAN-PQ-ACTIVATION phase=FIRST_PRESENT_SUBMITTED candidate={} runtimeGeneration={} "
@@ -3854,6 +3888,80 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
   // CommitOutputActivation has crossed the no-fail commit gate. Do not report this as an
   // uncommitted transaction after any authority has published physical promotion.
   return true;
+}
+
+KODI::VIDEO::OutputActivationCommitGateResult
+CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
+    VulkanRuntimeBundle& candidate,
+    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+    const VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
+    const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!CheckRuntimeOwnerThread() || !m_runtimeController || !reservation.IsValid() ||
+      !hostTicket.IsValid() || !hostTicket.presentation || !runtimeOutputScope ||
+      !runtimeOutputScope->IsValid() || hostTicket.candidate != &candidate ||
+      !candidate.IsActive() || m_runtimeController->CurrentExecutionRuntime() != &candidate ||
+      candidate.OwnerInstanceIdentity() != runtimeOutputScope->runtimeCandidateOwner ||
+      candidate.Generation() != runtimeOutputScope->runtimeGeneration ||
+      candidate.OutputPresentationTargetGeneration() !=
+          runtimeOutputScope->presentationGeneration.value ||
+      candidate.OutputPresentationTargetIdentity() != runtimeOutputScope->presentationIdentity ||
+      reservation.physicalPlan.correlation != reservation.correlation ||
+      reservation.physicalPlan.requestGeneration != runtimeOutputScope->request.generation ||
+      reservation.physicalPlan.candidateRuntimeIdentity !=
+          std::optional{PhysicalActivationRuntimeIdentity{candidate.OwnerInstanceIdentity(),
+                                                          candidate.Generation()}})
+    return OutputActivationCommitGateResult::STALE;
+
+  const auto& ptaTicket = *hostTicket.presentation;
+  if (ptaTicket.generation != runtimeOutputScope->presentationGeneration ||
+      ptaTicket.identity != runtimeOutputScope->presentationIdentity ||
+      !GetPresentationTargetAuthority().IsActivationTicketCurrent(ptaTicket))
+    return OutputActivationCommitGateResult::STALE;
+  const auto targets = GetPresentationTargetAuthority().Snapshot();
+  if (!targets.preparing || targets.preparing->generation != ptaTicket.generation ||
+      targets.preparing->identity != ptaTicket.identity ||
+      targets.preparing->lifecycle != PresentationTargetLifecycle::PREPARING ||
+      targets.preparing->useAdmission != PresentationTargetUseAdmission::CLOSED ||
+      targets.active.has_value() != ptaTicket.expectedActive.has_value() ||
+      (targets.active &&
+       (targets.active->generation != *ptaTicket.expectedActive ||
+        targets.active->lifecycle != PresentationTargetLifecycle::ACTIVE ||
+        targets.active->useAdmission != PresentationTargetUseAdmission::CLOSED)))
+    return OutputActivationCommitGateResult::STALE;
+
+  auto& service = GetVideoOutputTransitionService();
+  auto ticket = service.PrepareOutputActivationAbandonment(
+      reservation, runtimeOutputScope->runtimeCandidateOwner);
+  if (!ticket)
+    return OutputActivationCommitGateResult::STALE;
+
+  struct AbandonContext
+  {
+    CWinSystemWaylandVulkan* system{};
+    PresentationTargetActivationTicket ticket;
+  } context{this, ptaTicket};
+  const auto abandonPresentationTarget = [](void* opaque) noexcept {
+    auto* const abandon = static_cast<AbandonContext*>(opaque);
+    if (!abandon || !abandon->system)
+      return false;
+    return abandon->system->GetPresentationTargetAuthority().AbandonActivation(
+               abandon->ticket) == PresentationTargetCoordinatorResult::ACCEPTED;
+  };
+
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "PHYSICAL_ACTIVATION_ABANDON phase=VALIDATE result=EXACT request={} transition={} "
+      "candidateRuntime={} candidatePta={} predecessorPta={}",
+      runtimeOutputScope->request.generation, reservation.correlation.transitionGeneration,
+      candidate.Generation(), ptaTicket.generation.value,
+      ptaTicket.expectedActive ? ptaTicket.expectedActive->value : 0);
+  const auto result =
+      service.CommitOutputActivationAbandonment(*ticket, abandonPresentationTarget, &context);
+  if (result == OutputActivationCommitGateResult::COMMITTED)
+    m_claimedFirstPresentationAuthority.reset();
+  return result;
 }
 
 void CWinSystemWaylandVulkan::CancelOutputActivationTransaction(

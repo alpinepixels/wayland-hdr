@@ -743,6 +743,14 @@ void VulkanRuntimeGenerationController::RequestShutdown() noexcept
     m_state.RequestShutdown();
     return;
   }
+  if (m_pendingFirstPresentationAuthority)
+  {
+    // Do not revoke execution or forget the sealed physical transaction before its exact native
+    // feedback race has been resolved. Progress() consumes PRESENTED first, or commits the
+    // prepared post-execution abandonment transaction.
+    m_state.RequestShutdown();
+    return;
+  }
   RevokeStagedSuccessor();
   m_stagedPreparationFailure.reset();
   ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
@@ -760,6 +768,101 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
   // A shutdown requested from inside the no-fail publication callback takes effect only after
   // that complete host/runtime publication has returned to its caller.
   ConsumeDeferredShutdownRequest();
+
+  // The candidate is already execution-current, but its exact physical activation remains
+  // unresolved until compositor evidence or an exact cancellation wins. This must run before the
+  // ordinary shutdown drain so a won PRESENTED result is never rewritten as cancellation.
+  if (m_pendingFirstPresentationAuthority)
+  {
+    if (m_pendingFirstPresentationOutcome == FirstPresentationOutcome::PRESENTED)
+      return CommitPresentedFirstPresentation();
+
+    if (m_pendingFirstPresentationOutcome == FirstPresentationOutcome::DISCARDED)
+    {
+      const uint64_t discardedFeedbackId = m_firstPresentationFeedbackId;
+      m_firstPresentationFeedbackId = 0;
+      m_pendingFirstPresentationOutcome.reset();
+      m_firstPresentationAttemptState = FirstPresentationAttemptState::DISCARDED;
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "PRESENTATION_ATTEMPT state=DISCARDED_CONSUMED feedbackId={} retry=ELIGIBLE "
+          "activationAuthority=RETAINED",
+          discardedFeedbackId);
+    }
+
+    if (!m_state.ShutdownRequested())
+      return VulkanRuntimeGenerationProgress::CURRENT;
+
+    if (m_firstPresentationAttemptState == FirstPresentationAttemptState::SUBMITTED)
+    {
+      const auto resolution = m_host.CancelFirstPresentationFeedback(
+          m_firstPresentationFeedbackId,
+          m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity);
+      if (resolution == VulkanRuntimeGenerationHost::FirstPresentationCancellationResult::UNRESOLVED)
+        return VulkanRuntimeGenerationProgress::WAITING;
+      if (resolution == VulkanRuntimeGenerationHost::FirstPresentationCancellationResult::PRESENTED_WON)
+      {
+        if (!m_pendingFirstPresentationOutcome &&
+            !RecordFirstPresentationFeedback(
+                m_firstPresentationFeedbackId,
+                m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity,
+                FirstPresentationOutcome::PRESENTED))
+          return VulkanRuntimeGenerationProgress::WAITING;
+        return CommitPresentedFirstPresentation();
+      }
+      if (resolution == VulkanRuntimeGenerationHost::FirstPresentationCancellationResult::DISCARDED_WON)
+      {
+        if (!m_pendingFirstPresentationOutcome &&
+            !RecordFirstPresentationFeedback(
+                m_firstPresentationFeedbackId,
+                m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity,
+                FirstPresentationOutcome::DISCARDED))
+          return VulkanRuntimeGenerationProgress::WAITING;
+        m_pendingFirstPresentationOutcome.reset();
+        m_firstPresentationFeedbackId = 0;
+        m_firstPresentationAttemptState = FirstPresentationAttemptState::DISCARDED;
+      }
+      else
+      {
+        m_firstPresentationFeedbackId = 0;
+        m_firstPresentationAttemptState = FirstPresentationAttemptState::CANCELLED;
+      }
+    }
+
+    if (!m_currentRuntime || !m_pendingFirstPresentationAuthority ||
+        !IsPendingFirstPresentationAuthorityCurrent(*m_pendingFirstPresentationAuthority))
+      return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+
+    const auto abandonment = m_host.AbandonPostExecutionPhysicalActivation(
+        *m_currentRuntime, m_pendingFirstPresentationAuthority->reservation,
+        m_pendingFirstPresentationAuthority->hostTicket,
+        m_pendingFirstPresentationAuthority->runtimeOutputCandidateScope);
+    if (abandonment == KODI::VIDEO::OutputActivationCommitGateResult::BUSY)
+      return VulkanRuntimeGenerationProgress::WAITING;
+    if (abandonment != KODI::VIDEO::OutputActivationCommitGateResult::COMMITTED)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGFATAL,
+          "PHYSICAL_ACTIVATION_ABANDON phase=COMMIT result=REJECTED "
+          "reason=EXACT_AUTHORITY_NO_LONGER_CURRENT");
+      return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+    }
+
+    const auto provenance = m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity;
+    m_firstPresentationAttemptState = FirstPresentationAttemptState::ABANDONED;
+    m_firstPresentationFeedbackId = 0;
+    m_pendingFirstPresentationOutcome.reset();
+    m_pendingFirstPresentationAuthority.reset();
+    ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
+                                       "POST_EXECUTION_ACTIVATION_ABANDONED");
+    RevokeStagedSuccessor();
+    m_stagedPreparationFailure.reset();
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "PHYSICAL_ACTIVATION_ABANDON phase=COMMIT result=COMPLETE "
+        "feedbackProvenance={} candidateExecutionHistory=PRESERVED predecessorPhysicalTruth=PRESERVED",
+        provenance);
+  }
 
   if (m_state.ShutdownRequested())
   {
@@ -828,12 +931,9 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
   }
 
   // The candidate is already execution-current, but its exact physical activation remains
-  // unresolved until the one-shot first-present lane produces compositor evidence. Do not let a
-  // newer desired recipe replace the bundle or its sealed promotion provenance meanwhile.
+  // unresolved until the one-shot first-present lane produces compositor evidence.
   if (m_pendingFirstPresentationAuthority)
   {
-    if (m_pendingFirstPresentationOutcome == FirstPresentationOutcome::PRESENTED)
-      return CommitPresentedFirstPresentation();
     return VulkanRuntimeGenerationProgress::CURRENT;
   }
 
@@ -2513,7 +2613,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     }
     ++m_nextFeedbackProvenanceIdentity;
     m_firstPresentationAuthorityClaimed = false;
-    m_firstPresentationSubmitted = false;
+    m_firstPresentationAttemptState = FirstPresentationAttemptState::READY;
     m_firstPresentationPromotionConsumed = false;
     m_firstPresentationFeedbackId = 0;
     m_pendingFirstPresentationOutcome.reset();
@@ -2549,6 +2649,11 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
 {
   if (!m_pendingFirstPresentationAuthority || !authority.IsValid())
     return false;
+  const auto controllerState = m_state.CurrentState();
+  const bool activationStateCurrent =
+      controllerState == VulkanRuntimeGenerationState::State::ACTIVE ||
+      (controllerState == VulkanRuntimeGenerationState::State::QUIESCING &&
+       m_state.ShutdownRequested());
   const auto& pending = *m_pendingFirstPresentationAuthority;
   const auto sameOwnerBinding = [](const KODI::VIDEO::OutputOwnerResourceBinding& left,
                                    const KODI::VIDEO::OutputOwnerResourceBinding& right) {
@@ -2595,7 +2700,7 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
       pending.predecessorBacking != authority.predecessorBacking ||
       pending.predecessorRetiredTarget != authority.predecessorRetiredTarget ||
       !m_currentRuntime || !m_activeExecutionRecord ||
-      m_state.CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      !activationStateCurrent ||
       m_currentRuntime->OwnerInstanceIdentity() != authority.candidateRuntime.owner ||
       m_currentRuntime->Generation() != authority.candidateRuntime.runtimeGeneration ||
       m_currentRuntime->OutputPresentationTargetGeneration() !=
@@ -2665,7 +2770,7 @@ bool VulkanRuntimeGenerationController::RecordFirstPresentationFeedback(
       m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity !=
           feedbackProvenanceIdentity ||
       !m_firstPresentationAuthorityClaimed ||
-      !m_firstPresentationSubmitted ||
+      m_firstPresentationAttemptState != FirstPresentationAttemptState::SUBMITTED ||
       m_pendingFirstPresentationOutcome ||
       !IsPendingFirstPresentationAuthorityCurrent(*m_pendingFirstPresentationAuthority))
     return false;
@@ -2684,8 +2789,11 @@ VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
   if (!m_pendingFirstPresentationAuthority ||
       m_pendingFirstPresentationOutcome != FirstPresentationOutcome::PRESENTED ||
       m_firstPresentationPromotionConsumed || !m_firstPresentationAuthorityClaimed ||
-      !m_firstPresentationSubmitted || !m_currentRuntime ||
-      m_state.CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      m_firstPresentationAttemptState != FirstPresentationAttemptState::SUBMITTED ||
+      !m_currentRuntime ||
+      (m_state.CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE &&
+       !(m_state.CurrentState() == VulkanRuntimeGenerationState::State::QUIESCING &&
+         m_state.ShutdownRequested())) ||
       !IsPendingFirstPresentationAuthorityCurrent(*m_pendingFirstPresentationAuthority))
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
@@ -2719,6 +2827,7 @@ VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
   }
 
   m_firstPresentationPromotionConsumed = true;
+  m_firstPresentationAttemptState = FirstPresentationAttemptState::PRESENTED;
   const auto identity = authority.feedbackProvenanceIdentity;
   const auto candidateGeneration = authority.candidateRuntime.runtimeGeneration;
   m_pendingFirstPresentationAuthority.reset();
@@ -2745,11 +2854,13 @@ bool VulkanRuntimeGenerationController::MarkFirstPresentationSubmitted(
       feedbackProvenanceIdentity == 0 ||
       m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity !=
           feedbackProvenanceIdentity ||
-      !m_firstPresentationAuthorityClaimed || m_firstPresentationSubmitted ||
+      !m_firstPresentationAuthorityClaimed ||
+      (m_firstPresentationAttemptState != FirstPresentationAttemptState::READY &&
+       m_firstPresentationAttemptState != FirstPresentationAttemptState::DISCARDED) ||
       !IsPendingFirstPresentationAuthorityCurrent(*m_pendingFirstPresentationAuthority))
     return false;
   m_firstPresentationFeedbackId = feedbackId;
-  m_firstPresentationSubmitted = true;
+  m_firstPresentationAttemptState = FirstPresentationAttemptState::SUBMITTED;
   KODI_VULKAN_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-RUNTIME-ACTIVATION phase=PRESENT_PENDING feedbackProvenance={} promotion=DEFERRED",

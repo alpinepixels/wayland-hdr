@@ -159,6 +159,14 @@ public:
     [[nodiscard]] bool IsValid() const noexcept { return correlation.IsValid(); }
   };
 
+  enum class FirstPresentationCancellationResult
+  {
+    CANCELLED,
+    PRESENTED_WON,
+    DISCARDED_WON,
+    UNRESOLVED,
+  };
+
   enum class OutputActivationPreparation
   {
     NOT_REQUIRED,
@@ -312,6 +320,25 @@ public:
       const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>&) noexcept
   {
     return false;
+  }
+  //! Abandon only the pending physical activation after execution publication. Execution-current
+  //! history and the last proven predecessor remain truthful; implementations consume the exact
+  //! sealed coordinator/PTA/owner authorities in one prepared transaction.
+  [[nodiscard]] virtual KODI::VIDEO::OutputActivationCommitGateResult
+  AbandonPostExecutionPhysicalActivation(
+      VulkanRuntimeBundle&,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation&,
+      const HostActivationTicket&,
+      const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>&) noexcept
+  {
+    return KODI::VIDEO::OutputActivationCommitGateResult::STALE;
+  }
+  //! Resolves the race on the exact native feedback association. A terminal callback that won
+  //! remains authoritative; UNRESOLVED means no abandonment mutation is permitted yet.
+  [[nodiscard]] virtual FirstPresentationCancellationResult
+  CancelFirstPresentationFeedback(uint64_t, uint64_t) noexcept
+  {
+    return FirstPresentationCancellationResult::UNRESOLVED;
   }
   [[nodiscard]] virtual bool IsPresentationActivationCurrent(
       const KODI::VIDEO::PresentationTargetActivationTicket&) const noexcept
@@ -493,6 +520,15 @@ public:
     PRESENTED,
     DISCARDED,
   };
+  enum class FirstPresentationAttemptState
+  {
+    READY,
+    SUBMITTED,
+    DISCARDED,
+    PRESENTED,
+    CANCELLED,
+    ABANDONED,
+  };
 
   explicit VulkanRuntimeGenerationController(VulkanRuntimeGenerationHost& host)
     : m_host{host}, m_executionAuthority{std::make_shared<VulkanRuntimeExecutionAuthority>()}
@@ -659,11 +695,16 @@ public:
       uint64_t feedbackProvenanceIdentity) noexcept;
   [[nodiscard]] bool IsFirstPresentationPending() const noexcept
   {
-    return m_firstPresentationSubmitted && !m_pendingFirstPresentationOutcome;
+    return m_firstPresentationAttemptState == FirstPresentationAttemptState::SUBMITTED;
   }
   [[nodiscard]] bool HasFirstPresentationBeenSubmitted() const noexcept
   {
-    return m_firstPresentationSubmitted;
+    return m_firstPresentationAttemptState == FirstPresentationAttemptState::SUBMITTED ||
+           m_firstPresentationAttemptState == FirstPresentationAttemptState::PRESENTED;
+  }
+  [[nodiscard]] FirstPresentationAttemptState FirstPresentationAttemptStatus() const noexcept
+  {
+    return m_firstPresentationAttemptState;
   }
   [[nodiscard]] std::optional<FirstPresentationOutcome> PendingFirstPresentationOutcome() const
       noexcept
@@ -773,8 +814,9 @@ private:
   std::optional<ActivationTransaction> m_activationTransaction;
   std::optional<FirstPresentationAuthority> m_pendingFirstPresentationAuthority;
   std::optional<FirstPresentationOutcome> m_pendingFirstPresentationOutcome;
+  FirstPresentationAttemptState m_firstPresentationAttemptState{
+      FirstPresentationAttemptState::READY};
   bool m_firstPresentationAuthorityClaimed{};
-  bool m_firstPresentationSubmitted{};
   bool m_firstPresentationPromotionConsumed{};
   uint64_t m_firstPresentationFeedbackId{};
   std::optional<StagedSuccessor> m_stagedSuccessor;

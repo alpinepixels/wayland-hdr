@@ -307,6 +307,123 @@ TEST(TestVideoOutputShadow, RuntimeGuiCandidateUsesCanonicalServiceAndPreservesA
             first.transitionGeneration);
 }
 
+TEST(TestVideoOutputShadow, PostExecutionAbandonmentCommitsCoordinatorAndOwnerBindingsTogether)
+{
+  VideoOutputTransitionService service;
+  auto baseline = RuntimeContracts(false);
+  const auto baselineFacts = PhysicalBaseline();
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(baselineFacts, baseline).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto predecessorOwner = service.Observer().Coordinator().GetActive()->ownerIdentity;
+
+  constexpr OutputOwnerInstanceIdentity candidateOwner{101};
+  auto command = RuntimeOutputCommand(10, candidateOwner, 8, 20, 30, 40, 50, 60, 70, 80);
+  const auto admitted = service.AdmitRuntimeOutputCandidate(command);
+  ASSERT_TRUE(admitted.correlation);
+  ASSERT_EQ(admitted.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  const auto registration = service.RegisterRuntimeOutputOwnersCandidate(
+      *admitted.correlation, candidateOwner);
+  EXPECT_TRUE(registration == OutputOwnerBindingStatus::BOUND ||
+              registration == OutputOwnerBindingStatus::DUPLICATE);
+
+  ASSERT_EQ(service.BeginActivationDeferral(*admitted.correlation),
+            OutputActivationDeferralResult::BEGUN);
+  PhysicalActivationPlan plan;
+  const PhysicalActivationPlanContext context{
+      PhysicalActivationRuntimeIdentity{baselineFacts.runtimeOwner,
+                                        baselineFacts.runtimeGeneration},
+      PhysicalActivationRuntimeIdentity{candidateOwner, 8}};
+  ASSERT_EQ(service.PreparePhysicalActivationPlan(*admitted.correlation, plan, context).code,
+            OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED);
+  const auto destructive = service.BeginDestructiveActivation(plan);
+  ASSERT_EQ(destructive.code, OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED);
+  ASSERT_TRUE(destructive.activationAttemptGeneration);
+  ASSERT_EQ(service.RecordPreviousSurfaceDisposition(
+                plan, *destructive.activationAttemptGeneration,
+                PreviousSurfaceDisposition::DESTROYED)
+                .code,
+            OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED);
+
+  OutputCoordinatorActivationReservation reservation;
+  const auto surfaceToken = service.PreparedSurfaceOwnerToken(*admitted.correlation);
+  ASSERT_TRUE(surfaceToken);
+  ASSERT_EQ(service.PrepareOutputActivation(plan, surfaceToken,
+                                            destructive.activationAttemptGeneration,
+                                            reservation),
+            OutputOwnerBindingStatus::BOUND);
+  ASSERT_TRUE(service.IsOutputActivationCurrent(reservation));
+  const auto ticket = service.PrepareOutputActivationAbandonment(reservation, candidateOwner);
+  ASSERT_TRUE(ticket);
+
+  auto stale = *ticket;
+  ++stale.correlation.transitionGeneration;
+  bool ptaAbandonInvoked = false;
+  auto shouldNotAbandon = [](void* opaque) noexcept {
+    *static_cast<bool*>(opaque) = true;
+    return true;
+  };
+  EXPECT_EQ(service.CommitOutputActivationAbandonment(stale, shouldNotAbandon,
+                                                       &ptaAbandonInvoked),
+            OutputActivationCommitGateResult::STALE);
+  EXPECT_TRUE(service.IsOutputActivationCurrent(reservation));
+  EXPECT_TRUE(service.Mailbox().ActivationDeferred());
+  EXPECT_EQ(service.Observer().Coordinator().GetPending()->state,
+            PendingOutputState::PREVIOUS_SURFACE_DESTROYED);
+
+  auto staleOwnerPlan = *ticket;
+  ++staleOwnerPlan.ownerBindings.bindingRevision;
+  EXPECT_EQ(service.CommitOutputActivationAbandonment(staleOwnerPlan, shouldNotAbandon,
+                                                       &ptaAbandonInvoked),
+            OutputActivationCommitGateResult::STALE);
+  auto staleCoordinatorPlan = *ticket;
+  ++staleCoordinatorPlan.coordinator.activation.value;
+  EXPECT_EQ(service.CommitOutputActivationAbandonment(staleCoordinatorPlan, shouldNotAbandon,
+                                                       &ptaAbandonInvoked),
+            OutputActivationCommitGateResult::STALE);
+  auto wrongCandidateOwner = *ticket;
+  ++wrongCandidateOwner.candidateRuntimeOwner.value;
+  EXPECT_EQ(service.CommitOutputActivationAbandonment(wrongCandidateOwner, shouldNotAbandon,
+                                                       &ptaAbandonInvoked),
+            OutputActivationCommitGateResult::STALE);
+  EXPECT_TRUE(service.IsOutputActivationCurrent(reservation));
+  EXPECT_TRUE(service.Mailbox().ActivationDeferred());
+  EXPECT_FALSE(ptaAbandonInvoked);
+
+  auto abandon = [](void* opaque) noexcept {
+    *static_cast<bool*>(opaque) = true;
+    return true;
+  };
+  EXPECT_EQ(service.CommitOutputActivationAbandonment(*ticket, abandon, &ptaAbandonInvoked),
+            OutputActivationCommitGateResult::COMMITTED);
+  EXPECT_TRUE(ptaAbandonInvoked);
+  EXPECT_FALSE(service.Mailbox().ActivationDeferred());
+  EXPECT_FALSE(service.IsOutputActivationCurrent(reservation));
+
+  const auto& coordinator = service.Observer().Coordinator();
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, predecessorOwner);
+  EXPECT_EQ(coordinator.GetActive()->physicalAvailability,
+            ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED);
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::PREVIOUS_SURFACE_DESTROYED);
+  EXPECT_EQ(coordinator.GetPending()->destructiveActivation->previousSurface,
+            PreviousSurfaceDisposition::DESTROYED);
+  const auto candidateBindings = service.Observer().OwnerBindingsFor(*admitted.correlation);
+  ASSERT_FALSE(candidateBindings.empty());
+  const auto runtimeTarget = std::find_if(
+      candidateBindings.begin(), candidateBindings.end(), [candidateOwner](const auto& binding)
+      {
+        return binding.kind == OutputResourceKind::RUNTIME_OUTPUT_TARGET &&
+               binding.ownerInstanceIdentity == std::optional{candidateOwner};
+      });
+  ASSERT_NE(runtimeTarget, candidateBindings.end());
+  EXPECT_EQ(runtimeTarget->lifecycle, OutputOwnerBindingLifecycle::TERMINAL);
+  EXPECT_FALSE(std::any_of(candidateBindings.begin(), candidateBindings.end(), [](const auto& binding)
+                           {
+                             return binding.lifecycle == OutputOwnerBindingLifecycle::PREPARED;
+                           })) << "no candidate resource may retain prepared promotion authority";
+}
+
 TEST(TestVideoOutputShadow, PhysicalStartupBaselineAdoptionIsIdempotentAndFailClosed)
 {
   VideoOutputTransitionService service;
