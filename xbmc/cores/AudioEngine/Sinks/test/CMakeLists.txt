@@ -1,6 +1,7 @@
 set(SOURCES
   TestActiveAESinkPassthrough.cpp
-  TestActiveAEDeviceChange.cpp)
+  TestActiveAEDeviceChange.cpp
+  TestActiveAEErrorRetry.cpp)
 
 if(TARGET ${APP_NAME_LC}::Pipewire)
   list(APPEND SOURCES TestAESinkPipewire.cpp)

@@ -9,7 +9,6 @@
 #pragma once
 
 #include "CacheStrategy.h"
-#include "File.h"
 #include "IFile.h"
 #include "SourceGeneration.h"
 #include "SourceOperation.h"
@@ -26,6 +25,46 @@ using namespace std::chrono_literals;
 
 namespace XFILE
 {
+class CTransportCancellation;
+
+/*! \brief Source interface used by CFileCache for backing file access. */
+class IFileCacheSource
+{
+public:
+  virtual ~IFileCacheSource() = default;
+
+  virtual bool Open(const CURL& url, unsigned int flags) = 0;
+  virtual void Close() = 0;
+  virtual ssize_t Read(void* buffer, size_t size) = 0;
+  virtual int64_t Seek(int64_t position, int whence) = 0;
+  virtual int64_t GetLength() = 0;
+  virtual int GetChunkSize() = 0;
+  virtual int IoControl(IOControl request, void* param) = 0;
+  virtual IFile* GetImplementation() = 0;
+
+  // Transport lifecycle hooks. Sources that do not support cancellation may
+  // keep the defaults; CFile-backed sources delegate to IFile/CFile.
+  virtual void SetTransportCancellation(
+      const std::shared_ptr<CTransportCancellation>& cancellation)
+  {
+  }
+  virtual void RequestCancel() {}
+  virtual void Cancel() {}
+
+  // Operation-aware source contract. The default bridge keeps legacy/test
+  // sources usable while native sources can publish transport classification.
+  virtual bool Open(const CURL& url,
+                    const SourceOperationIdentity& operation,
+                    FileOperationResult& result);
+  virtual ssize_t Read(void* buffer,
+                       size_t size,
+                       const SourceOperationIdentity& operation,
+                       FileOperationResult& result);
+  virtual int64_t Seek(int64_t position,
+                       int whence,
+                       const SourceOperationIdentity& operation,
+                       FileOperationResult& result);
+};
 
   class CFileCache : public IFile, public CThread
   {
@@ -64,6 +103,9 @@ namespace XFILE
     {
       return std::vector<std::string>();
     }
+
+  protected:
+    CFileCache(unsigned int flags, std::unique_ptr<IFileCacheSource> source);
 
   private:
     enum class SourceOperationState
@@ -110,10 +152,12 @@ namespace XFILE
 
     std::unique_ptr<CCacheStrategy> m_pCache;
     int m_seekPossible = 0;
-    CFile m_source;
+    std::unique_ptr<IFileCacheSource> m_source;
     std::string m_sourcePath;
     CEvent m_seekEvent;
     CEvent m_seekEnded;
+    std::atomic<int> m_seekError{0};
+    std::atomic<bool> m_sourcePositionValid{true};
     int64_t m_readPos = 0;
     int64_t m_writePos = 0;
     unsigned m_chunkSize = 0;

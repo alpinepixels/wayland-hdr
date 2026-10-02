@@ -16,12 +16,10 @@
 #include "filesystem/StackDirectory.h"
 #include "guilib/Texture.h"
 #include "network/NetworkFileItemClassify.h"
-#include "pictures/Picture.h"
 #include "playlists/PlayListFileItemClassify.h"
 #include "pvr/utils/PVRStreamUtils.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
-#include "utils/MemUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 #include "video/VideoFileItemClassify.h"
@@ -31,19 +29,16 @@
 #endif
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "DVDCodecs/Video/DVDVideoCodec.h"
-#include "DVDCodecs/Video/DVDVideoCodecFFmpeg.h"
 #include "DVDDemuxers/DVDDemux.h"
 #include "DVDDemuxers/DVDDemuxUtils.h"
 #include "DVDDemuxers/DVDDemuxVobsub.h"
 #include "DVDDemuxers/DVDFactoryDemuxer.h"
 #include "DVDInputStreams/DVDFactoryInputStream.h"
 #include "Process/ProcessInfo.h"
-#include "TextureCache.h"
 #include "Util.h"
-#include "cores/FFmpeg.h"
 #include "filesystem/File.h"
 
-#include <cstdlib>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -56,7 +51,7 @@ extern "C" {
 
 using namespace KODI;
 
-bool CDVDFileInfo::GetFileDuration(const std::string &path, int& duration)
+bool CDVDFileInfo::GetFileDuration(const std::string& path, int& duration)
 {
   std::unique_ptr<CDVDDemux> demux;
 
@@ -65,7 +60,9 @@ bool CDVDFileInfo::GetFileDuration(const std::string &path, int& duration)
   if (!input)
     return false;
 
-  if (!input->Open())
+  // A DVD can only be read through a navigator driven by a player, and the title that would
+  // give a meaningful duration is not known here anyway
+  if (input->IsStreamType(DVDSTREAM_TYPE_DVD) || !input->Open())
     return false;
 
   demux.reset(CDVDFactoryDemuxer::CreateDemuxer(input, true));
@@ -94,27 +91,14 @@ int DegreeToOrientation(int degrees)
   }
 }
 
-namespace
+bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+                                             CDVDVideoCodec& codec,
+                                             int videoStream,
+                                             int64_t seekTo_ms,
+                                             VideoPicture& picture,
+                                             int& packetsTried)
 {
-//! Seek to the thumbnail position (chapter start or one third in) and decode the
-//! first clean picture.
-bool SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
-                               CDVDVideoCodec& codec,
-                               int videoStream,
-                               int chapterNumber,
-                               const std::string& redactPath,
-                               VideoPicture& picture,
-                               int& packetsTried)
-{
-  const int nTotalLen = demuxer.GetStreamLength();
-
-  const bool seekToChapter = chapterNumber > 0 && demuxer.GetChapterCount() > 0;
-  const int64_t nSeekTo =
-      seekToChapter ? demuxer.GetChapterPos(chapterNumber).count() : nTotalLen / 3;
-
-  CLog::LogF(LOGDEBUG, "seeking to pos {}ms (total: {}ms) in {}", nSeekTo, nTotalLen, redactPath);
-
-  if (!demuxer.SeekTime(static_cast<double>(nSeekTo), true))
+  if (!demuxer.SeekTime(static_cast<double>(seekTo_ms), true))
     return false;
 
   CDVDVideoCodec::VCReturn iDecoderState = CDVDVideoCodec::VC_NONE;
@@ -153,6 +137,8 @@ bool SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
   return iDecoderState == CDVDVideoCodec::VC_PICTURE && !(picture.iFlags & DVP_FLAG_DROPPED);
 }
 
+namespace
+{
 //! Convert a decoded picture to a BGRA texture sized for the thumbnail cache.
 std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CDVDStreamInfo& hint)
 {
@@ -337,9 +323,18 @@ std::unique_ptr<CTexture> CDVDFileInfo::ExtractThumbToTexture(const CFileItem& f
 
     if (pVideoCodec)
     {
+      // Thumbnail position: the chapter start, or one third in
+      const int nTotalLen = demuxer->GetStreamLength();
+      const bool seekToChapter = chapterNumber > 0 && demuxer->GetChapterCount() > 0;
+      const int64_t nSeekTo =
+          seekToChapter ? demuxer->GetChapterPos(chapterNumber).count() : nTotalLen / 3;
+
+      CLog::LogF(LOGDEBUG, "seeking to pos {}ms (total: {}ms) in {}", nSeekTo, nTotalLen,
+                 redactPath);
+
       VideoPicture picture = {};
-      if (SeekAndDecodeFirstPicture(*demuxer, *pVideoCodec, nVideoStream, chapterNumber, redactPath,
-                                    picture, packetsTried))
+      if (SeekAndDecodeFirstPicture(*demuxer, *pVideoCodec, nVideoStream, nSeekTo, picture,
+                                    packetsTried))
         result = PictureToTexture(picture, hint);
       else
         CLog::LogF(LOGDEBUG, "decode failed in {} after {} packets.", redactPath, packetsTried);
@@ -425,10 +420,11 @@ bool CDVDFileInfo::GetFileStreamDetails(CFileItem *pItem)
     return false;
   }
 
-  CDVDDemux *pDemuxer = CDVDFactoryDemuxer::CreateDemuxer(pInputStream, true);
+  CDVDDemux* pDemuxer = CDVDFactoryDemuxer::CreateDemuxer(pInputStream, true);
   if (pDemuxer)
   {
-    bool retVal = DemuxerToStreamDetails(pInputStream, pDemuxer, pItem->GetVideoInfoTag()->m_streamDetails, strFileNameAndPath);
+    bool retVal = DemuxerToStreamDetails(
+        pInputStream, pDemuxer, pItem->GetVideoInfoTag()->m_streamDetails, strFileNameAndPath);
 
     if (!pInputStream->IsStreamType(DVDSTREAM_TYPE_PVRMANAGER))
       ProcessExternalSubtitles(pItem);

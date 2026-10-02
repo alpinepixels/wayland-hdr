@@ -7670,6 +7670,17 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   // description preparation/activation.
   if (videoDrawn)
     ServiceVideoCaptures(snapshot.current);
+
+  // HDR overlays are part of the video-only pass. Keep capture servicing
+  // before this point so video capture remains video-only, matching upstream.
+  if (videoDrawn && !gui &&
+      snapshot.current.handle.QueueIndexValid(m_QueueSize))
+  {
+    CRect src, dst, view;
+    m_pRenderer->GetVideoRect(src, dst, view);
+    m_overlays.SetVideoRect(src, dst, view);
+    m_overlays.RenderHDROverlays(snapshot.current.handle.index);
+  }
   if (gui)
   {
     if (!m_pRenderer->IsGuiLayer())
@@ -10983,7 +10994,17 @@ void CRenderManager::PrepareNextRender()
       m_videoDelay -
       static_cast<double>(CServiceBroker::GetWinSystem()->GetFrameLatencyAdjustment()));
 
-  const double effectiveDisplayLatency = clock.paused ? 0.0 : m_displayLatency;
+  // A paused framebuffer renderer must not add display latency because
+  // it can re-pick the shown frame on every refresh. A hardware-plane
+  // renderer cannot take an already released frame back, so retain display
+  // latency during an internal pause for that route.
+  const bool pauseFreezesPresentationTime =
+      clock.paused &&
+      !(m_pRenderer && m_pRenderer->VideoBypassesFramebuffer());
+
+  const double effectiveDisplayLatency =
+      pauseFreezesPresentationTime ? 0.0 : m_displayLatency;
+
   double renderPts = clock.mediaTime + effectiveDisplayLatency;
   CClockSync proposedClockSync = m_clockSync;
   KODI::VIDEO::ClockCorrectionRequest correction;
@@ -11004,7 +11025,7 @@ void CRenderManager::PrepareNextRender()
       proposedClockSync.m_errCount = 0;
       correction = {KODI::VIDEO::ClockCorrectionType::ADJUST, -average};
     }
-    if (!clock.paused)
+    if (!pauseFreezesPresentationTime)
       renderPts += frameDuration / 2.0 - proposedClockSync.m_syncOffset;
   }
   else

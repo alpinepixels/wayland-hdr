@@ -1,7 +1,7 @@
 # from ArchSetup.cmake
 set_source_files_properties(${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-extra-protocols.cpp
                             ${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-extra-protocols.hpp
-                            PROPERTIES GENERATED TRUE)
+                            PROPERTIES GENERATED TRUE SKIP_LINTING ON)
 
 set(SOURCES ColorManagementCapabilities.cpp
             EglSurfaceCapabilities.cpp
@@ -93,7 +93,7 @@ endif()
 if(TARGET_WEBOS)
   set_source_files_properties(${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-webos-protocols.cpp
                               ${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-webos-protocols.hpp
-                              PROPERTIES GENERATED TRUE)
+                              PROPERTIES GENERATED TRUE SKIP_LINTING ON)
 
   list(APPEND SOURCES OSScreenSaverWebOS.cpp
                       SeatWebOS.cpp
@@ -108,6 +108,7 @@ if(TARGET_WEBOS)
 endif()
 
 core_add_library(windowing_WAYLAND)
+add_dependencies(windowing_WAYLAND generate-wayland-extra-protocols)
 
 if(PC_WAYLAND_PROTOCOLS_VERSION VERSION_GREATER_EQUAL 1.41)
   target_compile_definitions(windowing_WAYLAND PRIVATE HAS_WAYLAND_COLOR_MANAGEMENT)

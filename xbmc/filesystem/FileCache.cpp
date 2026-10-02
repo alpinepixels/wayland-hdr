@@ -9,6 +9,7 @@
 #include "FileCache.h"
 
 #include "CircularCache.h"
+#include "File.h"
 #include "ServiceBroker.h"
 #include "TransportCancellation.h"
 #include "URL.h"
@@ -28,6 +29,7 @@
 #include <cassert>
 #include <inttypes.h>
 #include <memory>
+#include <stdexcept>
 
 #ifdef TARGET_POSIX
 #include "platform/posix/ConvUtils.h"
@@ -55,6 +57,143 @@ const char* CFileCache::SourceSeekModeName(SourceSeekMode mode) noexcept
     default:
       return "CACHE_SWAP";
   }
+}
+
+namespace
+{
+class CFileCacheSource final : public IFileCacheSource
+{
+public:
+  CFileCacheSource() : m_file(std::make_unique<CFile>()) {}
+  explicit CFileCacheSource(std::unique_ptr<CFile> file) : m_file(std::move(file))
+  {
+    if (!m_file)
+      throw std::invalid_argument("FileCache source wrapper must not be null");
+  }
+
+  bool Open(const CURL& url, unsigned int flags) override { return m_file->Open(url.Get(), flags); }
+  void Close() override { m_file->Close(); }
+  ssize_t Read(void* buffer, size_t size) override { return m_file->Read(buffer, size); }
+  int64_t Seek(int64_t position, int whence) override { return m_file->Seek(position, whence); }
+  int64_t GetLength() override { return m_file->GetLength(); }
+  int GetChunkSize() override { return m_file->GetChunkSize(); }
+  int IoControl(IOControl request, void* param) override { return m_file->IoControl(request, param); }
+  IFile* GetImplementation() override { return m_file->GetImplementation(); }
+
+  void SetTransportCancellation(
+      const std::shared_ptr<CTransportCancellation>& cancellation) override
+  {
+    m_file->SetTransportCancellation(cancellation);
+  }
+  void RequestCancel() override { m_file->RequestCancel(); }
+  void Cancel() override { m_file->Cancel(); }
+
+  bool Open(const CURL& url,
+            const SourceOperationIdentity& operation,
+            FileOperationResult& result) override
+  {
+    return m_file->Open(url, operation, result);
+  }
+  ssize_t Read(void* buffer,
+               size_t size,
+               const SourceOperationIdentity& operation,
+               FileOperationResult& result) override
+  {
+    return m_file->Read(buffer, size, operation, result);
+  }
+  int64_t Seek(int64_t position,
+               int whence,
+               const SourceOperationIdentity& operation,
+               FileOperationResult& result) override
+  {
+    return m_file->Seek(position, whence, operation, result);
+  }
+
+private:
+  std::unique_ptr<CFile> m_file;
+};
+} // namespace
+
+bool IFileCacheSource::Open(const CURL& url,
+                            const SourceOperationIdentity& operation,
+                            FileOperationResult& result)
+{
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return false;
+  }
+
+  SetLastError(0);
+  const bool opened = Open(url, READ_NO_CACHE | READ_TRUNCATED | READ_NO_BUFFER);
+  const int error = opened ? 0 : (GetLastError() != 0 ? GetLastError() : EIO);
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, error, 0});
+    return false;
+  }
+  SetOperationResult(result, operation,
+                     {opened ? FileOperationStatusCode::SUCCESS
+                             : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                      error, 0});
+  return opened;
+}
+
+ssize_t IFileCacheSource::Read(void* buffer,
+                               size_t size,
+                               const SourceOperationIdentity& operation,
+                               FileOperationResult& result)
+{
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+
+  SetLastError(0);
+  const ssize_t bytes = Read(buffer, size);
+  const int error = bytes < 0 ? (GetLastError() != 0 ? GetLastError() : EIO) : 0;
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, error, 0});
+    return -1;
+  }
+  const auto code = bytes > 0 ? FileOperationStatusCode::SUCCESS
+                              : (bytes == 0 ? FileOperationStatusCode::END_OF_INPUT
+                                            : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE);
+  SetOperationResult(result, operation, {code, error, 0});
+  return bytes;
+}
+
+int64_t IFileCacheSource::Seek(int64_t position,
+                               int whence,
+                               const SourceOperationIdentity& operation,
+                               FileOperationResult& result)
+{
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+
+  SetLastError(0);
+  const int64_t resolved = Seek(position, whence);
+  int error = resolved < 0 ? GetLastError() : 0;
+  if (resolved >= 0 && whence == SEEK_SET && resolved != position)
+    error = EIO;
+  if (resolved < 0 && error == 0)
+    error = EIO;
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, error, 0});
+    return -1;
+  }
+  const bool success = resolved >= 0 && (whence != SEEK_SET || resolved == position);
+  SetOperationResult(result, operation,
+                     {success ? FileOperationStatusCode::SUCCESS
+                              : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                      error, 0});
+  return resolved;
 }
 
 class CWriteRate
@@ -101,12 +240,22 @@ private:
 };
 
 CFileCache::CFileCache(const unsigned int flags, std::unique_ptr<IFile> source)
+  : CFileCache(flags,
+               source ? std::make_unique<CFileCacheSource>(
+                            std::unique_ptr<CFile>(new CFile(std::move(source))))
+                      : std::make_unique<CFileCacheSource>())
+{
+}
+
+CFileCache::CFileCache(unsigned int flags, std::unique_ptr<IFileCacheSource> source)
   : CThread("FileCache"),
     m_source(std::move(source)),
     m_fileSize(0),
     m_transportCancellation(std::make_shared<CTransportCancellation>()),
     m_flags(flags)
 {
+  if (!m_source)
+    throw std::invalid_argument("FileCache source must not be null");
 }
 
 CFileCache::~CFileCache()
@@ -116,7 +265,7 @@ CFileCache::~CFileCache()
 
 IFile *CFileCache::GetFileImp()
 {
-  return m_source.GetImplementation();
+  return m_source->GetImplementation();
 }
 
 void CFileCache::SetTransportCancellation(
@@ -124,14 +273,14 @@ void CFileCache::SetTransportCancellation(
 {
   m_transportCancellation =
       cancellation ? cancellation : std::make_shared<CTransportCancellation>();
-  m_source.SetTransportCancellation(m_transportCancellation);
+  m_source->SetTransportCancellation(m_transportCancellation);
 }
 
 void CFileCache::Cancel()
 {
   if (m_transportCancellation)
     m_transportCancellation->Cancel();
-  m_source.Cancel();
+  m_source->Cancel();
 }
 
 void CFileCache::RequestCancel()
@@ -140,7 +289,7 @@ void CFileCache::RequestCancel()
             m_sourceGeneration.Current().Value(), m_sourcePath);
   if (m_transportCancellation)
     m_transportCancellation->Cancel();
-  m_source.RequestCancel();
+  m_source->RequestCancel();
 }
 
 bool CFileCache::Open(const CURL& url)
@@ -167,14 +316,16 @@ bool CFileCache::Open(const CURL& url)
   // Opening the source file.
   // The READ_NO_CACHE and READ_NO_BUFFER flags are required to avoid create other instances of
   // FileCache or StreamBuffer since CFile::Open is called again in loop
-  m_source.SetTransportCancellation(m_transportCancellation);
+  m_source->SetTransportCancellation(m_transportCancellation);
   FileOperationResult openResult;
-  if (!m_source.Open(CURL(url.Get()), openOperation, openResult))
+  if (!m_source->Open(CURL(url.Get()), openOperation, openResult))
   {
     CLog::Log(LOGERROR, "CFileCache::{} - <{}> failed to open", __FUNCTION__, m_sourcePath);
     Close();
     return false;
   }
+  m_seekError = 0;
+  m_sourcePositionValid = true;
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   if (!settings)
@@ -183,23 +334,25 @@ bool CFileCache::Open(const CURL& url)
   const unsigned int cacheMemSize =
       settings->GetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE) * 1024 * 1024;
 
-  m_source.IoControl(IOControl::SET_CACHE, this);
+  m_source->IoControl(IOControl::SET_CACHE, this);
 
-  // Curl reports classified transport failures to this source owner. Other
-  // backends retain their legacy control until their N7 adoption is complete;
-  // do not disable a backend policy that FileCache cannot yet classify.
+  // FileCache is the retry authority for operation-aware sources. Backends may
+  // still retain reconnect state and error classification, but must not run a
+  // hidden retry loop underneath this generation owner.
+  bool retry = false;
+  m_source->IoControl(IOControl::SET_RETRY, &retry);
 
   // check if source can seek
-  m_seekPossible = m_source.IoControl(IOControl::SEEK_POSSIBLE, NULL);
+  m_seekPossible = m_source->IoControl(IOControl::SEEK_POSSIBLE, NULL);
 
   // Determine the best chunk size we can use
-  m_chunkSize = CFile::DetermineChunkSize(m_source.GetChunkSize(),
+  m_chunkSize = CFile::DetermineChunkSize(m_source->GetChunkSize(),
                                           settings->GetInt(CSettings::SETTING_FILECACHE_CHUNKSIZE));
   CLog::Log(LOGDEBUG,
             "CFileCache::{} - <{}> source chunk size is {}, setting cache chunk size to {}",
-            __FUNCTION__, m_sourcePath, m_source.GetChunkSize(), m_chunkSize);
+            __FUNCTION__, m_sourcePath, m_source->GetChunkSize(), m_chunkSize);
 
-  m_fileSize = m_source.GetLength();
+  m_fileSize = m_source->GetLength();
 
   if (!m_pCache)
   {
@@ -339,7 +492,7 @@ void CFileCache::Process()
   while (!m_bStop)
   {
     // Update filesize
-    m_fileSize = m_source.GetLength();
+    m_fileSize = m_source->GetLength();
 
     // The event only wakes the worker. The pending request is the authoritative
     // state, so a seek remains serviceable even if the wakeup races with EOF.
@@ -372,7 +525,7 @@ void CFileCache::Process()
           // the invalidated operation has returned, so its sticky cancellation
           // authority can be reset for this new generation.
           m_transportCancellation->Reset();
-          m_source.SetTransportCancellation(m_transportCancellation);
+          m_source->SetTransportCancellation(m_transportCancellation);
           m_sourceOperationState = SourceOperationState::SEEKING;
         }
 
@@ -398,15 +551,17 @@ void CFileCache::Process()
         {
           unsigned int sourceSeekAttempt{0};
           SourceOperationIdentity attemptOperation = plan.operation;
+          FileOperationStatus sourceStatus{FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                                           0, 0};
           while (true)
           {
             FileOperationResult sourceResult;
-            sourceSeekResult = m_source.Seek(plan.physicalSourcePosition, SEEK_SET,
+            sourceSeekResult = m_source->Seek(plan.physicalSourcePosition, SEEK_SET,
                                              attemptOperation, sourceResult);
-            const auto sourceStatus = sourceResult.operation.Matches(attemptOperation)
-                                          ? sourceResult.status
-                                          : FileOperationStatus{FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
-                                                                 0, 0};
+            sourceStatus = sourceResult.operation.Matches(attemptOperation)
+                               ? sourceResult.status
+                               : FileOperationStatus{FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                                                     0, 0};
             if (sourceSeekResult == plan.physicalSourcePosition ||
                 sourceStatus.code != FileOperationStatusCode::RETRYABLE_TRANSPORT_FAILURE ||
                 sourceSeekAttempt >= m_sourceReadRetryLimit || !generation.IsCurrent() ||
@@ -460,22 +615,47 @@ void CFileCache::Process()
           }
           if (sourceSeekResult != plan.physicalSourcePosition)
           {
+            int sourceSeekError = sourceStatus.transportCode != 0 ? sourceStatus.transportCode
+                                                                  : GetLastError();
+            if (sourceSeekError == 0)
+              sourceSeekError = EIO;
+            SetLastError(sourceSeekError);
             CLog::Log(LOGERROR, "CFileCache::{} - <{}> error {} seeking. Seek returned {}",
-                      __FUNCTION__, m_sourcePath, GetLastError(), sourceSeekResult);
-            m_seekPossible = m_source.IoControl(IOControl::SEEK_POSSIBLE, NULL);
+                      __FUNCTION__, m_sourcePath, sourceSeekError, sourceSeekResult);
+            m_seekPossible = m_source->IoControl(IOControl::SEEK_POSSIBLE, NULL);
+            m_seekError = sourceSeekError;
+            m_sourcePositionValid = false;
             sourceSeekFailed = true;
           }
         }
 
         if (sourceSeekFailed)
         {
+          // A failed physical seek makes the source cursor uncertain. Restore
+          // the cache cursor to the last reader-visible position, allow already
+          // cached bytes to drain, and prevent any ordinary source read until a
+          // later explicit seek re-establishes the physical position.
+          if (m_pCache->Seek(m_readPos) != m_readPos)
+          {
+            const bool completeReset = m_pCache->Reset(m_readPos);
+            m_writePos = m_pCache->CachedDataEndPos();
+            average.Reset(m_writePos, completeReset);
+            limiter.Reset(m_writePos);
+            if (completeReset)
+            {
+              m_bFilling = true;
+              m_writeRateLowSpeed = 0;
+            }
+          }
+          m_pCache->EndOfInput();
+
           std::lock_guard generationLock(m_generationSync);
           if (generation.IsCurrent() && m_pendingSourceSeek &&
               m_pendingSourceSeek->plan.generation.Value() == generation.Value())
           {
             m_sourceOperationState = SourceOperationState::READY;
             m_pendingSourceSeek.reset();
-            m_seekCompletion = SourceSeekCompletion{generation.Value(), sourceSeekResult};
+            m_seekCompletion = SourceSeekCompletion{generation.Value(), -1};
             m_seekEnded.Set();
           }
           continue;
@@ -500,12 +680,17 @@ void CFileCache::Process()
                     "sourcePosition={} cacheWritePosition={} fileSize={} source=<{}>",
                     generation.Value(), seekOperation, SourceSeekModeName(plan.mode),
                     plan.physicalSourcePosition, m_writePos, m_fileSize, m_sourcePath);
+          m_seekError = EIO;
+          m_sourcePositionValid = false;
+          m_pCache->EndOfInput();
           m_sourceOperationState = SourceOperationState::READY;
           m_pendingSourceSeek.reset();
           m_seekCompletion = SourceSeekCompletion{generation.Value(), -1};
           m_seekEnded.Set();
           continue;
         }
+        m_seekError = 0;
+        m_sourcePositionValid = true;
         m_pendingSourceSeek->sourceSeekComplete = true;
         m_sourceOperationState = SourceOperationState::READY;
         average.Reset(m_writePos, bCompleteReset); // Can only recalculate new average from scratch after a full reset (empty cache)
@@ -551,6 +736,15 @@ void CFileCache::Process()
       }
       if (seekComplete)
         m_seekEnded.Set();
+    }
+
+    if (!m_sourcePositionValid.load())
+    {
+      // Cached data remains readable to clients, but the worker must never
+      // continue from an uncertain physical source cursor. Only an explicit
+      // seek may re-establish source authority.
+      m_seekEvent.Wait(m_processWait);
+      continue;
     }
 
     // variable read factor based on cache level
@@ -622,7 +816,7 @@ void CFileCache::Process()
         CLog::Log(LOGDEBUG, "NETN8 READ diagnostics exhausted source=<{}>", m_sourcePath);
     }
     if (maxSourceRead > 0)
-      iRead = m_source.Read(buffer.get(), maxSourceRead, readOperation, sourceResult);
+      iRead = m_source->Read(buffer.get(), maxSourceRead, readOperation, sourceResult);
     else
       SetOperationResult(sourceResult, readOperation,
                          {FileOperationStatusCode::END_OF_INPUT, 0, 0});
@@ -708,7 +902,7 @@ void CFileCache::Process()
                       recoverySeekOperation.parent,
                       SourceOperationKindName(recoverySeekOperation.kind), m_writePos,
                       m_sourcePath);
-            const int64_t retrySeek = m_source.Seek(m_writePos, SEEK_SET,
+            const int64_t retrySeek = m_source->Seek(m_writePos, SEEK_SET,
                                                     recoverySeekOperation, retryResult);
             if (generation.IsCurrent() &&
                 retryResult.operation.Matches(recoverySeekOperation) &&
@@ -946,10 +1140,22 @@ retry:
 
   if (iRc == CACHE_RC_WOULD_BLOCK)
   {
+    if (!m_sourcePositionValid.load())
+    {
+      SetLastError(m_seekError.load() != 0 ? m_seekError.load() : EIO);
+      return -1;
+    }
+
     // just wait for some data to show up
     iRc = m_pCache->WaitForData(1, 10s);
     if (iRc > 0)
       goto retry;
+
+    if (!m_sourcePositionValid.load())
+    {
+      SetLastError(m_seekError.load() != 0 ? m_seekError.load() : EIO);
+      return -1;
+    }
   }
 
   if (iRc == CACHE_RC_TIMEOUT)
@@ -960,7 +1166,14 @@ retry:
   }
 
   if (iRc == 0)
+  {
+    if (!m_sourcePositionValid.load())
+    {
+      SetLastError(m_seekError.load() != 0 ? m_seekError.load() : EIO);
+      return -1;
+    }
     return 0;
+  }
 
   // unknown error code
   CLog::Log(LOGERROR, "CFileCache::{} - <{}> cache strategy returned unknown error code {}",
@@ -988,14 +1201,20 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
   else if (iWhence != SEEK_SET)
     return -1;
 
-  if (iTarget == m_readPos)
+  const bool sourcePositionInvalid = !m_sourcePositionValid.load();
+  if (iTarget == m_readPos && !sourcePositionInvalid)
     return m_readPos;
 
   const int64_t cacheSeekResult = m_pCache->Seek(iTarget);
-  if (cacheSeekResult != iTarget)
+  if (cacheSeekResult != iTarget || sourcePositionInvalid)
   {
     if (m_seekPossible == 0)
-      return cacheSeekResult;
+    {
+      if (m_pCache->Seek(m_readPos) != m_readPos)
+        m_pCache->Reset(m_readPos);
+      SetLastError(m_seekError.load() != 0 ? m_seekError.load() : EIO);
+      return -1;
+    }
 
     // Never request closer to end than one chunk. Speeds up tag reading
     const int64_t seekPos = std::min(iTarget, std::max((int64_t)0, m_fileSize - m_chunkSize));
@@ -1034,7 +1253,7 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
       m_pendingSourceSeek = PendingSourceSeek{
           SourceSeekPlan{generation, seekOperation, iTarget, cacheEndPosition, seekPos,
                          cacheEndPosition, permittedPreroll, mode,
-                         mode != SourceSeekMode::CACHE_SWAP},
+                         sourcePositionInvalid || mode != SourceSeekMode::CACHE_SWAP},
           false};
       m_seekCompletion.reset();
       m_seekEnded.Reset();
@@ -1085,13 +1304,19 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
       seekResult = m_seekCompletion->result;
     }
     if (seekResult != iTarget)
+    {
+      SetLastError(m_seekError.load() != 0 ? m_seekError.load() : EIO);
       return -1;
+    }
 
     m_readPos = iTarget;
     m_seekEvent.Reset();
   }
   else
+  {
     m_readPos = iTarget;
+    m_seekError = 0;
+  }
 
   return iTarget;
 }
@@ -1128,7 +1353,8 @@ void CFileCache::Close()
     m_pCache->Close();
 
   CLog::Log(LOGDEBUG, "NETN2 source Close begin <{}>", m_sourcePath);
-  m_source.Close();
+  m_source->Close();
+  m_sourcePositionValid = false;
   CLog::Log(LOGDEBUG, "NETN2 source Close end <{}>", m_sourcePath);
   CLog::Log(LOGDEBUG, "NETN2 CFileCache Close end <{}>", m_sourcePath);
 }
@@ -1153,10 +1379,10 @@ void CFileCache::StopThread(bool bWait /*= true*/)
 
 const std::string CFileCache::GetProperty(XFILE::FileProperty type, const std::string &name) const
 {
-  if (!m_source.GetImplementation())
+  if (!m_source->GetImplementation())
     return IFile::GetProperty(type, name);
 
-  return m_source.GetImplementation()->GetProperty(type, name);
+  return m_source->GetImplementation()->GetProperty(type, name);
 }
 
 int CFileCache::IoControl(IOControl request, void* param)
