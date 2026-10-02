@@ -232,11 +232,14 @@ protected:
 
   uint64_t PrepareFramePresentation(bool requestPresentationFeedback = true,
                                    bool waitForFrameCallback = true);
-  //! Mark the prepared wp_presentation_feedback request as belonging to a
-  //! successful native Vulkan queue-present submission.
+  //! Bind the prepared wp_presentation_feedback request to a native presentation attempt.
+  //! First-present authority is bound before native submission; ordinary frames bind after submit.
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId);
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId,
                                                          uint64_t authorityIdentity);
+  //! Cancel a pre-associated first-present feedback authority when no native present was accepted.
+  [[nodiscard]] bool CancelNativePresentationFeedback(uint64_t feedbackId,
+                                                      uint64_t authorityIdentity) noexcept;
   void FinishFramePresentation();
   //! Consume Wayland runtime-state messages at a native backend render boundary.
   void ProcessRuntimeWaylandState();
@@ -422,8 +425,9 @@ private:
   struct SurfaceSubmission
   {
     uint64_t feedbackId{};
-    bool nativePresentationSubmitted{};
+    bool nativePresentationAuthorityBound{};
     uint64_t nativePresentationAuthorityIdentity{};
+    bool nativePresentationFeedbackTerminal{};
     timespec submissionTime;
     float latency;
     wayland::presentation_feedback_t feedback;

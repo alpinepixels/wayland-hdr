@@ -11,6 +11,7 @@
 #include "settings/lib/ISettingCallback.h"
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <cstdint>
@@ -176,6 +177,13 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
       const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
       noexcept override;
+  [[nodiscard]] bool CommitPresentedOutputActivation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
+      const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
+      noexcept override;
   [[nodiscard]] bool IsPresentationActivationCurrent(
       const KODI::VIDEO::PresentationTargetActivationTicket& ticket) const noexcept override;
   [[nodiscard]] bool IsOutputActivationReservationCurrent(
@@ -249,6 +257,9 @@ private:
   void ConsumeRuntimeOutputRequest() noexcept;
   void HandleNativePresentationFeedback(
       const CWinSystemWayland::NativePresentationFeedback& feedback) noexcept;
+  void ConsumeNativePresentationFeedback() noexcept;
+  [[nodiscard]] bool CancelRuntimePresentationFeedback(uint64_t feedbackId,
+                                                       uint64_t authorityIdentity) noexcept;
   void AdmitStagedRuntimeOutputCandidate() noexcept;
   //! Retire presentation roles only after terminal native-surface destruction succeeded.
   void RetirePresentationTargetsAfterSurfaceDestruction() noexcept;
@@ -288,6 +299,8 @@ private:
   uint64_t m_outputPreparationSwapchainGeneration{};
 
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
+  std::mutex m_firstPresentationFeedbackMutex;
+  std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
   KODI::CSignalRegistration m_nativePresentationFeedbackRegistration;
   std::vector<uint64_t> m_lastSuccessorGateDiagnostic;
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress>
@@ -352,6 +365,7 @@ private:
       m_candidateImageDescriptionAuthorityForTesting;
   std::function<uint64_t(bool, bool)> m_prepareFramePresentationForTesting;
   std::function<bool(uint64_t, uint64_t)> m_associatePresentationFeedbackForTesting;
+  std::function<bool(uint64_t, uint64_t)> m_cancelPresentationFeedbackForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
       m_setCandidatePqAttachmentAuthorityForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>

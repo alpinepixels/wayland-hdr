@@ -1366,6 +1366,20 @@ bool VideoOutputShadowObserver::IsOwnerBindingPromotionCurrent(
   if (!ticket.IsValid() || ticket.bindingRevision > m_ownerBindingRevision ||
       !m_coordinator.IsActivationTicketCurrent(ticket.activation))
     return false;
+  const auto mutationIndicesAreSealed = [&](const std::vector<size_t>& indices)
+  {
+    return std::all_of(indices.begin(), indices.end(), [&](size_t index)
+    {
+      return index < m_ownerBindings.size() &&
+             std::any_of(ticket.sealedBindings.begin(), ticket.sealedBindings.end(),
+                         [index](const auto& sealed) { return sealed.index == index; });
+    });
+  };
+  if (!mutationIndicesAreSealed(ticket.activate) ||
+      !mutationIndicesAreSealed(ticket.transfer) ||
+      !mutationIndicesAreSealed(ticket.retire) ||
+      !mutationIndicesAreSealed(ticket.terminalize))
+    return false;
   for (const auto& sealed : ticket.sealedBindings)
   {
     if (sealed.index >= m_ownerBindings.size() ||
@@ -1427,6 +1441,35 @@ void VideoOutputShadowObserver::CommitOwnerBindingPromotion(
           ticket.successorOwnerInstanceIdentity)
         binding.ownerInstanceIdentity = ticket.successorOwnerInstanceIdentity;
     }
+  }
+  BumpOwnerBindingRevision();
+}
+
+void VideoOutputShadowObserver::CommitOwnerBindingPromotionAfterValidation(
+    const OutputOwnerBindingPromotionTicket& ticket) noexcept
+{
+  // The transition-service gate validated the complete sealed ticket before PTA mutation and
+  // holds the service mutex throughout this commit sequence. There are no state-dependent
+  // rejection branches after the physical authority changes.
+  for (const size_t index : ticket.retire)
+  {
+    m_ownerBindings[index].lifecycle = OutputOwnerBindingLifecycle::RETIRING;
+  }
+  for (const size_t index : ticket.terminalize)
+  {
+    m_ownerBindings[index].lifecycle = OutputOwnerBindingLifecycle::TERMINAL;
+  }
+  for (const size_t index : ticket.activate)
+  {
+    m_ownerBindings[index].lifecycle = OutputOwnerBindingLifecycle::ACTIVE;
+    m_ownerBindings[index].currentOwner = ticket.activation.successorOwnerIdentity;
+  }
+  for (const size_t index : ticket.transfer)
+  {
+    auto& binding = m_ownerBindings[index];
+    binding.currentOwner = ticket.activation.successorOwnerIdentity;
+    if (binding.kind == OutputResourceKind::SURFACE && ticket.successorOwnerInstanceIdentity)
+      binding.ownerInstanceIdentity = ticket.successorOwnerInstanceIdentity;
   }
   BumpOwnerBindingRevision();
 }
@@ -1874,6 +1917,11 @@ void VideoOutputShadowObserver::CommitCoordinatorActivation(
     OutputCoordinatorActivationTicket ticket) noexcept
 {
   m_coordinator.CommitActivation(ticket);
+}
+
+void VideoOutputShadowObserver::CommitCoordinatorActivationAfterValidation() noexcept
+{
+  m_coordinator.CommitActivationAfterValidation();
 }
 
 void VideoOutputShadowObserver::CancelCoordinatorActivation(
@@ -2833,8 +2881,8 @@ OutputActivationCommitGateResult VideoOutputTransitionService::CommitOutputActiv
     return OutputActivationCommitGateResult::STALE;
   if (!commitHostAndRuntime(commitContext))
     return OutputActivationCommitGateResult::STALE;
-  m_observer.CommitCoordinatorActivation(reservation.coordinator);
-  m_observer.CommitOwnerBindingPromotion(reservation.ownerBindings);
+  m_observer.CommitCoordinatorActivationAfterValidation();
+  m_observer.CommitOwnerBindingPromotionAfterValidation(reservation.ownerBindings);
   return OutputActivationCommitGateResult::COMMITTED;
 }
 

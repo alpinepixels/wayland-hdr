@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 #include "utils/log.h"
 
@@ -1586,16 +1587,21 @@ void VideoOutputCoordinator::CommitActivation(OutputCoordinatorActivationTicket 
   if (!IsActivationTicketCurrent(ticket))
     return;
 
-  const auto before = SnapshotState(m_active, m_pending);
-  const auto correlation = Correlate(ticket.transitionGeneration);
+  CommitActivationAfterValidation();
+}
+
+void VideoOutputCoordinator::CommitActivationAfterValidation() noexcept
+{
+  static_assert(std::is_nothrow_move_constructible_v<RetiringOutputRecord>);
+  static_assert(std::is_nothrow_move_constructible_v<ActiveOutputRecord>);
+  static_assert(std::is_nothrow_move_assignable_v<std::optional<ActiveOutputRecord>>);
+
   auto prepared = std::move(*m_preparedActivation);
   m_preparedActivation.reset();
   if (prepared.retiring)
     m_retiring.push_back(std::move(*prepared.retiring));
   m_active = std::move(prepared.active);
   m_pending.reset();
-  LogStateMutation("commit-activation", correlation, "ACTIVATED", before,
-                   SnapshotState(m_active, m_pending));
 }
 
 void VideoOutputCoordinator::CancelActivation(OutputCoordinatorActivationTicket ticket) noexcept

@@ -2014,10 +2014,11 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       uint64_t authorityIdentity{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
-        if (iter->nativePresentationSubmitted)
+        if (iter->nativePresentationAuthorityBound)
         {
           correlatedFeedbackId = iter->feedbackId;
           authorityIdentity = iter->nativePresentationAuthorityIdentity;
+          iter->nativePresentationFeedbackTerminal = true;
         }
       }
       if (correlatedFeedbackId != 0)
@@ -2059,10 +2060,11 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       uint64_t authorityIdentity{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
-        if (iter->nativePresentationSubmitted)
+        if (iter->nativePresentationAuthorityBound)
         {
           correlatedFeedbackId = iter->feedbackId;
           authorityIdentity = iter->nativePresentationAuthorityIdentity;
+          iter->nativePresentationFeedbackTerminal = true;
         }
         m_surfaceSubmissions.erase(iter);
       }
@@ -2141,9 +2143,9 @@ bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId)
   const auto submission = std::find_if(
       m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
       [feedbackId](const SurfaceSubmission& candidate) { return candidate.feedbackId == feedbackId; });
-  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationSubmitted)
+  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationAuthorityBound)
     return false;
-  submission->nativePresentationSubmitted = true;
+  submission->nativePresentationAuthorityBound = true;
   return true;
 }
 
@@ -2156,10 +2158,28 @@ bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId,
   const auto submission = std::find_if(
       m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
       [feedbackId](const SurfaceSubmission& candidate) { return candidate.feedbackId == feedbackId; });
-  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationSubmitted)
+  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationAuthorityBound)
     return false;
-  submission->nativePresentationSubmitted = true;
+  submission->nativePresentationAuthorityBound = true;
   submission->nativePresentationAuthorityIdentity = authorityIdentity;
+  return true;
+}
+
+bool CWinSystemWayland::CancelNativePresentationFeedback(uint64_t feedbackId,
+                                                         uint64_t authorityIdentity) noexcept
+{
+  if (feedbackId == 0 || authorityIdentity == 0)
+    return false;
+  std::unique_lock lock(m_surfaceSubmissionsMutex);
+  const auto submission = std::find_if(
+      m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
+      [feedbackId](const SurfaceSubmission& candidate) { return candidate.feedbackId == feedbackId; });
+  if (submission == m_surfaceSubmissions.end() || !submission->nativePresentationAuthorityBound ||
+      submission->nativePresentationAuthorityIdentity != authorityIdentity ||
+      submission->nativePresentationFeedbackTerminal)
+    return false;
+  submission->nativePresentationAuthorityBound = false;
+  submission->nativePresentationAuthorityIdentity = 0;
   return true;
 }
 

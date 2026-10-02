@@ -61,6 +61,12 @@ public:
                                         : std::weak_ptr<VulkanRuntimeBundle>{};
   }
 
+  static VulkanRuntimeBundle* RetainedPredecessorRuntime(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_retainedPredecessor.get();
+  }
+
   static std::optional<VulkanRuntimeOutputRealizationResult> PresentationCommitResult(
       const VulkanRuntimeGenerationController& controller)
   {

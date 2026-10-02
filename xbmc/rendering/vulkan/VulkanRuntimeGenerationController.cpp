@@ -831,7 +831,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
   // unresolved until the one-shot first-present lane produces compositor evidence. Do not let a
   // newer desired recipe replace the bundle or its sealed promotion provenance meanwhile.
   if (m_pendingFirstPresentationAuthority)
+  {
+    if (m_pendingFirstPresentationOutcome == FirstPresentationOutcome::PRESENTED)
+      return CommitPresentedFirstPresentation();
     return VulkanRuntimeGenerationProgress::CURRENT;
+  }
 
   // A pre-commit cancellation can retain an execution candidate until its exact renderer leases
   // drain. Keep that owner progressing even if rejecting the candidate moved the controller to
@@ -2460,6 +2464,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
             candidate->OutputPresentationTargetGeneration()},
         KODI::VIDEO::PresentationTargetLifecycle::PREPARING,
         KODI::VIDEO::PresentationTargetUseAdmission::CLOSED};
+    authority.runtimeOutputCandidateScope = completed.runtimeOutputCandidateScope;
     authority.predecessorTarget = targets.active;
     if (targets.active)
     {
@@ -2507,6 +2512,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
       return VulkanRuntimeGenerationProgress::UNAVAILABLE;
     }
     ++m_nextFeedbackProvenanceIdentity;
+    m_firstPresentationAuthorityClaimed = false;
+    m_firstPresentationSubmitted = false;
+    m_firstPresentationPromotionConsumed = false;
+    m_firstPresentationFeedbackId = 0;
+    m_pendingFirstPresentationOutcome.reset();
     m_pendingFirstPresentationAuthority = std::move(authority);
     m_host.OutputExecutionPublished(predecessor, *candidate, completed.outputReservation,
                                     *completed.hostTicket,
@@ -2540,16 +2550,42 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
   if (!m_pendingFirstPresentationAuthority || !authority.IsValid())
     return false;
   const auto& pending = *m_pendingFirstPresentationAuthority;
+  const auto sameOwnerBinding = [](const KODI::VIDEO::OutputOwnerResourceBinding& left,
+                                   const KODI::VIDEO::OutputOwnerResourceBinding& right) {
+    return left.correlation == right.correlation && left.currentOwner == right.currentOwner &&
+           left.kind == right.kind && left.requirement.state == right.requirement.state &&
+           left.requirement.token == right.requirement.token &&
+           left.ownerResourceGeneration == right.ownerResourceGeneration &&
+           left.ownerInstanceIdentity == right.ownerInstanceIdentity &&
+           left.creationOwnerInstanceIdentity == right.creationOwnerInstanceIdentity &&
+           left.lifecycle == right.lifecycle;
+  };
+  const auto sameOwnerPromotion = [&](const auto& left, const auto& right) {
+    if (left.correlation != right.correlation || left.activation != right.activation ||
+        left.bindingRevision != right.bindingRevision || left.activate != right.activate ||
+        left.transfer != right.transfer || left.retire != right.retire ||
+        left.terminalize != right.terminalize ||
+        left.successorOwnerInstanceIdentity != right.successorOwnerInstanceIdentity ||
+        left.sealedBindings.size() != right.sealedBindings.size())
+      return false;
+    for (size_t index = 0; index < left.sealedBindings.size(); ++index)
+    {
+      if (left.sealedBindings[index].index != right.sealedBindings[index].index ||
+          !sameOwnerBinding(left.sealedBindings[index].binding,
+                            right.sealedBindings[index].binding))
+        return false;
+    }
+    return true;
+  };
   if (pending.feedbackProvenanceIdentity != authority.feedbackProvenanceIdentity ||
       pending.plan != authority.plan || pending.reservation.correlation != authority.reservation.correlation ||
       pending.reservation.coordinator != authority.reservation.coordinator ||
-      pending.reservation.ownerBindings.correlation != authority.reservation.ownerBindings.correlation ||
-      pending.reservation.ownerBindings.activation != authority.reservation.ownerBindings.activation ||
-      pending.reservation.ownerBindings.bindingRevision !=
-          authority.reservation.ownerBindings.bindingRevision ||
+      !sameOwnerPromotion(pending.reservation.ownerBindings,
+                          authority.reservation.ownerBindings) ||
       pending.hostTicket != authority.hostTicket || pending.candidateRuntime != authority.candidateRuntime ||
       pending.candidateTarget.identity != authority.candidateTarget.identity ||
       pending.candidateTarget.generation != authority.candidateTarget.generation ||
+      pending.runtimeOutputCandidateScope != authority.runtimeOutputCandidateScope ||
       pending.predecessorTarget.has_value() != authority.predecessorTarget.has_value() ||
       (pending.predecessorTarget &&
        (pending.predecessorTarget->identity != authority.predecessorTarget->identity ||
@@ -2620,10 +2656,12 @@ bool VulkanRuntimeGenerationController::IsExactRetiredPredecessorProvenanceCurre
 }
 
 bool VulkanRuntimeGenerationController::RecordFirstPresentationFeedback(
+    uint64_t feedbackId,
     uint64_t feedbackProvenanceIdentity,
     FirstPresentationOutcome outcome) noexcept
 {
-  if (!m_pendingFirstPresentationAuthority || feedbackProvenanceIdentity == 0 ||
+  if (!m_pendingFirstPresentationAuthority || feedbackId == 0 ||
+      feedbackId != m_firstPresentationFeedbackId || feedbackProvenanceIdentity == 0 ||
       m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity !=
           feedbackProvenanceIdentity ||
       !m_firstPresentationAuthorityClaimed ||
@@ -2640,15 +2678,77 @@ bool VulkanRuntimeGenerationController::RecordFirstPresentationFeedback(
   return true;
 }
 
+VulkanRuntimeGenerationProgress
+VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
+{
+  if (!m_pendingFirstPresentationAuthority ||
+      m_pendingFirstPresentationOutcome != FirstPresentationOutcome::PRESENTED ||
+      m_firstPresentationPromotionConsumed || !m_firstPresentationAuthorityClaimed ||
+      !m_firstPresentationSubmitted || !m_currentRuntime ||
+      m_state.CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      !IsPendingFirstPresentationAuthorityCurrent(*m_pendingFirstPresentationAuthority))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGERROR,
+        "PHYSICAL_PROMOTION phase=VALIDATE result=REJECTED reason=STALE_PRESENTATION_AUTHORITY");
+    return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
+
+  auto& authority = *m_pendingFirstPresentationAuthority;
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "PHYSICAL_PROMOTION phase=VALIDATE feedbackProvenance={} request={} transition={} "
+      "candidateOwner={} candidateRuntime={} candidatePta={} predecessorPta={} "
+      "result=EXACT",
+      authority.feedbackProvenanceIdentity, authority.plan.requestGeneration,
+      authority.plan.correlation.transitionGeneration, authority.candidateRuntime.owner.value,
+      authority.candidateRuntime.runtimeGeneration, authority.candidateTarget.generation.value,
+      authority.predecessorTarget ? authority.predecessorTarget->generation.value : 0);
+
+  if (!m_host.CommitPresentedOutputActivation(
+          *m_currentRuntime, m_retainedPredecessor.get(), authority.reservation,
+          authority.hostTicket, authority.runtimeOutputCandidateScope))
+  {
+    // PRESENTED is already physical evidence. A failed exact commit is not recoverable by
+    // selecting another candidate or retrying against current/latest state.
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGFATAL,
+        "PHYSICAL_PROMOTION phase=COMMIT result=FAILED reason=SEALED_AUTHORITY_COMMIT_REJECTED");
+    m_state.Fail();
+    return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
+
+  m_firstPresentationPromotionConsumed = true;
+  const auto identity = authority.feedbackProvenanceIdentity;
+  const auto candidateGeneration = authority.candidateRuntime.runtimeGeneration;
+  m_pendingFirstPresentationAuthority.reset();
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "PRESENTATION_ATTEMPT state=PRESENT_PENDING_TO_PRESENTED feedbackProvenance={}",
+      identity);
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "FEEDBACK state=CONSUMED feedbackProvenance={}", identity);
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "PHYSICAL_PROMOTION phase=COMMIT result=COMPLETE feedbackProvenance={} "
+      "candidateRuntime={} feedback=CONSUMED predecessorTerminal=NO",
+      identity, candidateGeneration);
+  return VulkanRuntimeGenerationProgress::CURRENT;
+}
+
 bool VulkanRuntimeGenerationController::MarkFirstPresentationSubmitted(
+    uint64_t feedbackId,
     uint64_t feedbackProvenanceIdentity) noexcept
 {
-  if (!m_pendingFirstPresentationAuthority || feedbackProvenanceIdentity == 0 ||
+  if (!m_pendingFirstPresentationAuthority || feedbackId == 0 ||
+      feedbackProvenanceIdentity == 0 ||
       m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity !=
           feedbackProvenanceIdentity ||
       !m_firstPresentationAuthorityClaimed || m_firstPresentationSubmitted ||
       !IsPendingFirstPresentationAuthorityCurrent(*m_pendingFirstPresentationAuthority))
     return false;
+  m_firstPresentationFeedbackId = feedbackId;
   m_firstPresentationSubmitted = true;
   KODI_VULKAN_DIAGNOSTIC_LOG(
       LOGINFO,

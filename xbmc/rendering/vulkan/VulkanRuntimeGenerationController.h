@@ -302,6 +302,17 @@ public:
   {
     OutputActivationCommitted(predecessor, candidate, reservation, hostTicket);
   }
+  //! Consume the exact, already-sealed activation reservation after its first presentation is
+  //! proven by compositor feedback. The implementation must not discover a newer candidate.
+  [[nodiscard]] virtual bool CommitPresentedOutputActivation(
+      VulkanRuntimeBundle&,
+      VulkanRuntimeBundle*,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation&,
+      const HostActivationTicket&,
+      const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>&) noexcept
+  {
+    return false;
+  }
   [[nodiscard]] virtual bool IsPresentationActivationCurrent(
       const KODI::VIDEO::PresentationTargetActivationTicket&) const noexcept
   {
@@ -423,6 +434,7 @@ public:
     KODI::VIDEO::PhysicalActivationRuntimeIdentity candidateRuntime;
     KODI::VIDEO::PresentationTargetInstance candidateTarget;
     std::optional<KODI::VIDEO::PresentationTargetInstance> predecessorTarget;
+    std::optional<KODI::VIDEO::RuntimeOutputCandidateScope> runtimeOutputCandidateScope;
     PredecessorBackingDisposition predecessorBacking{PredecessorBackingDisposition::NOT_PRESENT};
     std::optional<VulkanWaylandPresentationTargetIdentity> predecessorRetiredTarget;
 
@@ -461,6 +473,14 @@ public:
              candidateTarget.identity == hostTicket.presentation->identity &&
              plan.candidateRuntimeIdentity &&
              candidateRuntime == *plan.candidateRuntimeIdentity &&
+             (!runtimeOutputCandidateScope ||
+              (runtimeOutputCandidateScope->IsValid() &&
+               runtimeOutputCandidateScope->runtimeCandidateOwner == candidateRuntime.owner &&
+               runtimeOutputCandidateScope->runtimeGeneration ==
+                   candidateRuntime.runtimeGeneration &&
+               runtimeOutputCandidateScope->presentationGeneration == candidateTarget.generation &&
+               runtimeOutputCandidateScope->presentationIdentity == candidateTarget.identity &&
+               runtimeOutputCandidateScope->request.generation == plan.requestGeneration)) &&
              (predecessorTarget.has_value() ==
               hostTicket.presentation->expectedActive.has_value()) &&
              predecessorValid &&
@@ -625,14 +645,17 @@ public:
       const FirstPresentationAuthority& authority) const noexcept;
   [[nodiscard]] bool IsExactRetiredPredecessorProvenanceCurrent(
       const FirstPresentationAuthority& authority) const noexcept;
+  [[nodiscard]] VulkanRuntimeGenerationProgress CommitPresentedFirstPresentation() noexcept;
   //! Resolve only the exact candidate-scoped feedback provenance. This records a terminal
   //! observation; it does not promote coordinator, owner, or presentation authority.
   [[nodiscard]] bool RecordFirstPresentationFeedback(
+      uint64_t feedbackId,
       uint64_t feedbackProvenanceIdentity,
       FirstPresentationOutcome outcome) noexcept;
   //! Records the successful native submission edge exactly once. It does not promote any
   //! physical-current authority; compositor feedback remains outstanding afterward.
   [[nodiscard]] bool MarkFirstPresentationSubmitted(
+      uint64_t feedbackId,
       uint64_t feedbackProvenanceIdentity) noexcept;
   [[nodiscard]] bool IsFirstPresentationPending() const noexcept
   {
@@ -646,6 +669,10 @@ public:
       noexcept
   {
     return m_pendingFirstPresentationOutcome;
+  }
+  [[nodiscard]] bool FirstPresentationPromotionConsumed() const noexcept
+  {
+    return m_firstPresentationPromotionConsumed;
   }
 
 private:
@@ -748,6 +775,8 @@ private:
   std::optional<FirstPresentationOutcome> m_pendingFirstPresentationOutcome;
   bool m_firstPresentationAuthorityClaimed{};
   bool m_firstPresentationSubmitted{};
+  bool m_firstPresentationPromotionConsumed{};
+  uint64_t m_firstPresentationFeedbackId{};
   std::optional<StagedSuccessor> m_stagedSuccessor;
   std::optional<StagedPreparationFailureKey> m_stagedPreparationFailure;
   uint64_t m_recipeRevision{};

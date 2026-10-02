@@ -684,6 +684,7 @@ public:
       OutputTransitionCorrelation correlation) const noexcept;
 
 private:
+  friend class VideoOutputTransitionService;
   friend class VideoOutputShadowTestAccess;
   friend class ::CTestRenderManagerFlushAccess;
 
@@ -712,6 +713,9 @@ private:
       const OutputImageDescriptionPreparation& requested) const noexcept;
   void MarkCorrelationBindingsRetiring(OutputTransitionCorrelation correlation) noexcept;
   void BumpOwnerBindingRevision() noexcept;
+  void CommitCoordinatorActivationAfterValidation() noexcept;
+  void CommitOwnerBindingPromotionAfterValidation(
+      const OutputOwnerBindingPromotionTicket& ticket) noexcept;
 
   VideoOutputCoordinator m_coordinator;
   std::optional<OutputPresentationAuthorization> m_authorization;

@@ -53,6 +53,7 @@ public:
       CWinSystemWaylandVulkan& system,
       std::function<uint64_t(bool, bool)> prepareFramePresentation,
       std::function<bool(uint64_t, uint64_t)> associatePresentationFeedback,
+      std::function<bool(uint64_t, uint64_t)> cancelPresentationFeedback,
       std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
           setCandidateAttachmentAuthority,
       std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
@@ -61,6 +62,8 @@ public:
     system.m_prepareFramePresentationForTesting = std::move(prepareFramePresentation);
     system.m_associatePresentationFeedbackForTesting =
         std::move(associatePresentationFeedback);
+    system.m_cancelPresentationFeedbackForTesting =
+        std::move(cancelPresentationFeedback);
     system.m_setCandidatePqAttachmentAuthorityForTesting =
         std::move(setCandidateAttachmentAuthority);
     system.m_clearCandidatePqAttachmentAuthorityForTesting =
@@ -126,6 +129,34 @@ public:
   {
     return system.m_runtimeController &&
            system.m_runtimeController->HasFirstPresentationBeenSubmitted();
+  }
+
+  static bool FirstPresentationPromotionConsumed(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController &&
+           system.m_runtimeController->FirstPresentationPromotionConsumed();
+  }
+
+  static void DeliverNativePresentationFeedback(
+      CWinSystemWaylandVulkan& system,
+      const CWinSystemWayland::NativePresentationFeedback& feedback)
+  {
+    system.HandleNativePresentationFeedback(feedback);
+  }
+
+  static void ConsumeNativePresentationFeedback(CWinSystemWaylandVulkan& system)
+  {
+    system.ConsumeNativePresentationFeedback();
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RetainedPredecessorRuntime(
+      CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::RetainedPredecessorRuntime(
+                         *system.m_runtimeController)
+               : nullptr;
   }
 
   static bool HasClaimedFirstPresentationAuthority(const CWinSystemWaylandVulkan& system)

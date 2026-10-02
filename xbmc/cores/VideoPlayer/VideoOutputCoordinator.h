@@ -683,6 +683,12 @@ public:
   [[nodiscard]] bool HasDuplicateResourceOwnership() const;
 
 private:
+  friend class VideoOutputShadowObserver;
+
+  // Called only after the transition-service commit gate has validated the prepared ticket and
+  // excluded coordinator mutation. The retiring vector capacity is reserved during preparation.
+  void CommitActivationAfterValidation() noexcept;
+
   [[nodiscard]] std::optional<uint64_t> AllocateTransitionGeneration();
   [[nodiscard]] std::optional<uint64_t> AllocateOutputGeneration();
   [[nodiscard]] std::optional<uint64_t> AllocateActivationAttemptGeneration();
