@@ -151,6 +151,10 @@ public:
   {
     return m_videoOutputTransitionService;
   }
+  const KODI::VIDEO::VideoOutputTransitionService& GetVideoOutputTransitionService() const noexcept
+  {
+    return m_videoOutputTransitionService;
+  }
 
   //! Backend validation that a pre-correlation preparation candidate still owns its exact
   //! preparing resources. Backends without such a candidate lifecycle fail closed by default.

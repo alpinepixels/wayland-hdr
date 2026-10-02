@@ -9,6 +9,38 @@ namespace KODI::RENDERING::VULKAN::TEST
 class VulkanRuntimeGenerationControllerTestAccess final
 {
 public:
+  struct StagedOutputProgressionState
+  {
+    bool staged{};
+    bool stale{};
+    bool request{};
+    bool scope{};
+    bool correlation{};
+    bool guiOnly{};
+    bool armed{};
+    bool preparationIntent{};
+    bool executionHandedOff{};
+  };
+
+  static StagedOutputProgressionState OutputProgressionState(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    if (!controller.m_stagedSuccessor)
+      return {};
+    const auto& staged = *controller.m_stagedSuccessor;
+    return {true,
+            staged.stale,
+            staged.outputRequest.has_value(),
+            staged.outputCandidateScope.has_value(),
+            staged.presentationCorrelation.has_value(),
+            staged.outputRequest &&
+                staged.outputRequest->participants ==
+                    KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY,
+            staged.presentationArm == VulkanRuntimePresentationArmState::ARMED,
+            staged.preparationIntent.has_value(),
+            staged.executionHandedOff};
+  }
+
   static std::shared_ptr<VulkanRuntimeExecutionAuthority> ExecutionAuthority(
       VulkanRuntimeGenerationController& controller)
   {

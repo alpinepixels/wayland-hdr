@@ -33,6 +33,18 @@ const RetiringOutputResource* RetiringResource(const RetiringOutputRecord& recor
   }
   return nullptr;
 }
+
+bool SameSealedOwnerBinding(const OutputOwnerResourceBinding& left,
+                            const OutputOwnerResourceBinding& right) noexcept
+{
+  return left.correlation == right.correlation && left.currentOwner == right.currentOwner &&
+         left.kind == right.kind && left.requirement.state == right.requirement.state &&
+         left.requirement.token == right.requirement.token &&
+         left.ownerResourceGeneration == right.ownerResourceGeneration &&
+         left.ownerInstanceIdentity == right.ownerInstanceIdentity &&
+         left.creationOwnerInstanceIdentity == right.creationOwnerInstanceIdentity &&
+         left.lifecycle == right.lifecycle;
+}
 } // namespace
 
 SystemNeutralOutputCompletionLedger::Entry* SystemNeutralOutputCompletionLedger::FindExact(
@@ -1325,6 +1337,25 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
     return OutputOwnerBindingStatus::INVALID;
   }
 
+  // Seal only the registry entries this transaction will mutate. The append-only registry's
+  // unrelated retirement completions may advance its global revision while exact Wayland
+  // presentation feedback is outstanding; that must not revoke this plan. Any change to a
+  // referenced physical binding remains a hard stale result.
+  const auto seal = [&](size_t index)
+  {
+    if (std::none_of(prepared.sealedBindings.begin(), prepared.sealedBindings.end(),
+                     [index](const auto& entry) { return entry.index == index; }))
+      prepared.sealedBindings.push_back({index, m_ownerBindings[index]});
+  };
+  for (const size_t index : prepared.activate)
+    seal(index);
+  for (const size_t index : prepared.transfer)
+    seal(index);
+  for (const size_t index : prepared.retire)
+    seal(index);
+  for (const size_t index : prepared.terminalize)
+    seal(index);
+
   ticket = std::move(prepared);
   return OutputOwnerBindingStatus::BOUND;
 }
@@ -1332,9 +1363,15 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
 bool VideoOutputShadowObserver::IsOwnerBindingPromotionCurrent(
     const OutputOwnerBindingPromotionTicket& ticket) const noexcept
 {
-  if (!ticket.IsValid() || ticket.bindingRevision != m_ownerBindingRevision ||
+  if (!ticket.IsValid() || ticket.bindingRevision > m_ownerBindingRevision ||
       !m_coordinator.IsActivationTicketCurrent(ticket.activation))
     return false;
+  for (const auto& sealed : ticket.sealedBindings)
+  {
+    if (sealed.index >= m_ownerBindings.size() ||
+        !SameSealedOwnerBinding(m_ownerBindings[sealed.index], sealed.binding))
+      return false;
+  }
   const auto& pending = m_coordinator.GetPending();
   return pending && m_coordinator.Correlate(pending->transitionGeneration) == ticket.correlation;
 }
@@ -1342,11 +1379,17 @@ bool VideoOutputShadowObserver::IsOwnerBindingPromotionCurrent(
 void VideoOutputShadowObserver::CommitOwnerBindingPromotion(
     const OutputOwnerBindingPromotionTicket& ticket) noexcept
 {
-  assert(ticket.IsValid() && ticket.bindingRevision == m_ownerBindingRevision);
+  const bool sealedBindingsCurrent = ticket.IsValid() &&
+      std::all_of(ticket.sealedBindings.begin(), ticket.sealedBindings.end(), [&](const auto& sealed)
+      {
+        return sealed.index < m_ownerBindings.size() &&
+               SameSealedOwnerBinding(m_ownerBindings[sealed.index], sealed.binding);
+      });
+  assert(sealedBindingsCurrent);
   assert(m_coordinator.GetActive() &&
          m_coordinator.GetActive()->transitionGeneration == ticket.correlation.transitionGeneration &&
          m_coordinator.GetActive()->outputGeneration == ticket.activation.outputGeneration);
-  if (!ticket.IsValid() || ticket.bindingRevision != m_ownerBindingRevision ||
+  if (!sealedBindingsCurrent ||
       !m_coordinator.GetActive() ||
       m_coordinator.GetActive()->transitionGeneration != ticket.correlation.transitionGeneration ||
       m_coordinator.GetActive()->outputGeneration != ticket.activation.outputGeneration)
@@ -1628,6 +1671,27 @@ OutputCoordinatorResult VideoOutputShadowObserver::PrepareCoordinatorActivation(
                                          activationAttemptGeneration, ticket);
 }
 
+OutputCoordinatorResult VideoOutputShadowObserver::PreparePhysicalActivationPlan(
+    OutputTransitionCorrelation correlation,
+    PhysicalActivationPlan& plan,
+    PhysicalActivationPlanContext context)
+{
+  const auto& pending = m_coordinator.GetPending();
+  if (!correlation.IsValid() || !pending ||
+      m_coordinator.Correlate(pending->transitionGeneration) != correlation)
+    return {OutputCoordinatorResultCode::STALE_TRANSITION, correlation.transitionGeneration};
+  return m_coordinator.PreparePhysicalActivationPlan(correlation, plan, std::move(context));
+}
+
+OutputCoordinatorResult VideoOutputShadowObserver::PrepareCoordinatorActivation(
+    const PhysicalActivationPlan& plan,
+    std::optional<OutputResourceToken> surfaceToken,
+    std::optional<uint64_t> activationAttemptGeneration,
+    OutputCoordinatorActivationTicket& ticket)
+{
+  return m_coordinator.PrepareActivation(plan, surfaceToken, activationAttemptGeneration, ticket);
+}
+
 OutputCoordinatorResult VideoOutputShadowObserver::BeginCoordinatorDestructiveActivation(
     OutputTransitionCorrelation correlation)
 {
@@ -1636,6 +1700,12 @@ OutputCoordinatorResult VideoOutputShadowObserver::BeginCoordinatorDestructiveAc
       m_coordinator.Correlate(pending->transitionGeneration) != correlation)
     return {OutputCoordinatorResultCode::STALE_TRANSITION, correlation.transitionGeneration};
   return m_coordinator.BeginDestructiveActivation(correlation.transitionGeneration);
+}
+
+OutputCoordinatorResult VideoOutputShadowObserver::BeginCoordinatorDestructiveActivation(
+    const PhysicalActivationPlan& plan)
+{
+  return m_coordinator.BeginDestructiveActivation(plan);
 }
 
 bool VideoOutputShadowObserver::AbortCoordinatorDestructiveActivationBeforeDisposition(
@@ -1728,6 +1798,57 @@ OutputCoordinatorResult VideoOutputShadowObserver::RecordCoordinatorSurfaceDispo
 
   const auto result = m_coordinator.RecordPreviousSurfaceDisposition(
       correlation.transitionGeneration, activationAttemptGeneration, disposition);
+  if (result.code == OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED &&
+      terminalSurfaceBinding)
+  {
+    m_ownerBindings[*terminalSurfaceBinding].lifecycle = OutputOwnerBindingLifecycle::TERMINAL;
+    BumpOwnerBindingRevision();
+  }
+  return result;
+}
+
+OutputCoordinatorResult VideoOutputShadowObserver::RecordCoordinatorSurfaceDisposition(
+    const PhysicalActivationPlan& plan,
+    uint64_t activationAttemptGeneration,
+    PreviousSurfaceDisposition disposition)
+{
+  const auto& pending = m_coordinator.GetPending();
+  if (!plan.IsValid() || !pending ||
+      m_coordinator.Correlate(pending->transitionGeneration) != plan.correlation ||
+      (disposition != plan.expectedDisposition &&
+       disposition != PreviousSurfaceDisposition::PRESERVED) ||
+      !m_coordinator.IsPhysicalActivationPlanCurrent(plan))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            plan.correlation.transitionGeneration};
+
+  std::optional<size_t> terminalSurfaceBinding;
+  if (disposition != PreviousSurfaceDisposition::PRESERVED && m_coordinator.GetActive())
+  {
+    const auto& active = *m_coordinator.GetActive();
+    if (!active.resources.surface || !active.resources.surface->IsValid() ||
+        !active.ownerIdentity.IsValid())
+      return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+              plan.correlation.transitionGeneration};
+    size_t matches{};
+    for (size_t i = 0; i < m_ownerBindings.size(); ++i)
+    {
+      const auto& binding = m_ownerBindings[i];
+      if (binding.currentOwner == active.ownerIdentity &&
+          binding.kind == OutputResourceKind::SURFACE && binding.requirement.HasToken() &&
+          binding.requirement.token == active.resources.surface &&
+          binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE)
+      {
+        terminalSurfaceBinding = i;
+        ++matches;
+      }
+    }
+    if (matches != 1)
+      return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+              plan.correlation.transitionGeneration};
+  }
+
+  const auto result = m_coordinator.RecordPreviousSurfaceDisposition(
+      plan, activationAttemptGeneration, disposition);
   if (result.code == OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED &&
       terminalSurfaceBinding)
   {
@@ -2478,6 +2599,271 @@ VideoOutputShadowObservation VideoOutputTransitionService::AdmitRuntimeOutputCan
     observation.shouldLog = true;
   }
   return observation;
+}
+
+OutputOwnerBindingStatus VideoOutputTransitionService::RegisterRuntimeOutputOwnersCandidate(
+    OutputTransitionCorrelation correlation,
+    OutputOwnerInstanceIdentity ownerIdentity)
+{
+  std::lock_guard lock(m_mutex);
+  return m_observer.RegisterRuntimeOutputOwnersCandidate(correlation, ownerIdentity);
+}
+
+OutputOwnerBindingStatus VideoOutputTransitionService::CancelRuntimeOutputOwnersCandidate(
+    OutputTransitionCorrelation correlation,
+    OutputOwnerInstanceIdentity ownerIdentity) noexcept
+{
+  std::lock_guard lock(m_mutex);
+  return m_observer.CancelRuntimeOutputOwnersCandidate(correlation, ownerIdentity);
+}
+
+OutputActivationDeferralResult VideoOutputTransitionService::BeginActivationDeferral(
+    OutputTransitionCorrelation correlation)
+{
+  std::lock_guard lock(m_mutex);
+  const auto& coordinator = m_observer.Coordinator();
+  const auto& pending = coordinator.GetPending();
+  const auto pendingCorrelation =
+      pending ? coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
+  const bool pendingStateEligible = pending &&
+      (pending->state == PendingOutputState::READY ||
+       pending->state == PendingOutputState::PREVIOUS_SURFACE_DESTROYED);
+  if (!correlation.IsValid() || !pending || pendingCorrelation != correlation)
+    return OutputActivationDeferralResult::STALE_CORRELATION;
+  if (!pendingStateEligible)
+    return OutputActivationDeferralResult::WAITING_FOR_PENDING_READY;
+
+  if (m_mailbox.BeginActivationDeferral(correlation) ||
+      m_mailbox.ActivationDeferral() == correlation)
+    return OutputActivationDeferralResult::BEGUN;
+  return OutputActivationDeferralResult::WAITING_FOR_PENDING_READY;
+}
+
+bool VideoOutputTransitionService::EndActivationDeferral(
+    OutputTransitionCorrelation correlation) noexcept
+{
+  std::lock_guard lock(m_mutex);
+  return m_mailbox.EndActivationDeferral(correlation);
+}
+
+OutputCoordinatorResult VideoOutputTransitionService::PreparePhysicalActivationPlan(
+    OutputTransitionCorrelation correlation,
+    PhysicalActivationPlan& plan,
+    PhysicalActivationPlanContext context)
+{
+  std::lock_guard lock(m_mutex);
+  if (m_mailbox.ActivationDeferral() != correlation)
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            correlation.transitionGeneration};
+  return m_observer.PreparePhysicalActivationPlan(correlation, plan, std::move(context));
+}
+
+OutputCoordinatorResult VideoOutputTransitionService::BeginDestructiveActivation(
+    OutputTransitionCorrelation correlation)
+{
+  std::lock_guard lock(m_mutex);
+  if (m_mailbox.ActivationDeferral() != correlation)
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            correlation.transitionGeneration};
+  return m_observer.BeginCoordinatorDestructiveActivation(correlation);
+}
+
+OutputCoordinatorResult VideoOutputTransitionService::BeginDestructiveActivation(
+    const PhysicalActivationPlan& plan)
+{
+  std::lock_guard lock(m_mutex);
+  if (m_mailbox.ActivationDeferral() != plan.correlation)
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            plan.correlation.transitionGeneration};
+  return m_observer.BeginCoordinatorDestructiveActivation(plan);
+}
+
+bool VideoOutputTransitionService::AbortDestructiveActivationBeforeDisposition(
+    OutputTransitionCorrelation correlation,
+    uint64_t activationAttemptGeneration) noexcept
+{
+  std::lock_guard lock(m_mutex);
+  return m_mailbox.ActivationDeferral() == correlation &&
+         m_observer.AbortCoordinatorDestructiveActivationBeforeDisposition(
+             correlation, activationAttemptGeneration);
+}
+
+bool VideoOutputTransitionService::RequiresDestructiveActivation(
+    OutputTransitionCorrelation correlation) const
+{
+  std::lock_guard lock(m_mutex);
+  return m_mailbox.ActivationDeferral() == correlation &&
+         m_observer.RequiresCoordinatorDestructiveSurfaceActivation(correlation);
+}
+
+std::optional<uint64_t> VideoOutputTransitionService::DestructiveActivationAttempt(
+    OutputTransitionCorrelation correlation) const
+{
+  std::lock_guard lock(m_mutex);
+  if (m_mailbox.ActivationDeferral() != correlation)
+    return std::nullopt;
+  return m_observer.CoordinatorDestructiveActivationAttempt(correlation);
+}
+
+bool VideoOutputTransitionService::PreviousSurfaceDestroyed(
+    OutputTransitionCorrelation correlation) const
+{
+  std::lock_guard lock(m_mutex);
+  return m_mailbox.ActivationDeferral() == correlation &&
+         m_observer.CoordinatorPreviousSurfaceDestroyed(correlation);
+}
+
+OutputCoordinatorResult VideoOutputTransitionService::RecordPreviousSurfaceDisposition(
+    OutputTransitionCorrelation correlation,
+    uint64_t activationAttemptGeneration,
+    PreviousSurfaceDisposition disposition)
+{
+  std::lock_guard lock(m_mutex);
+  if (m_mailbox.ActivationDeferral() != correlation)
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            correlation.transitionGeneration};
+  return m_observer.RecordCoordinatorSurfaceDisposition(
+      correlation, activationAttemptGeneration, disposition);
+}
+
+OutputCoordinatorResult VideoOutputTransitionService::RecordPreviousSurfaceDisposition(
+    const PhysicalActivationPlan& plan,
+    uint64_t activationAttemptGeneration,
+    PreviousSurfaceDisposition disposition)
+{
+  std::lock_guard lock(m_mutex);
+  if (m_mailbox.ActivationDeferral() != plan.correlation)
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            plan.correlation.transitionGeneration};
+  return m_observer.RecordCoordinatorSurfaceDisposition(
+      plan, activationAttemptGeneration, disposition);
+}
+
+std::optional<OutputResourceToken> VideoOutputTransitionService::PreparedSurfaceOwnerToken(
+    OutputTransitionCorrelation correlation) const
+{
+  std::lock_guard lock(m_mutex);
+  return m_observer.PreparedSurfaceOwnerToken(correlation);
+}
+
+OutputOwnerBindingStatus VideoOutputTransitionService::PrepareOutputActivation(
+    OutputTransitionCorrelation correlation,
+    std::optional<OutputResourceToken> surfaceToken,
+    std::optional<uint64_t> activationAttemptGeneration,
+    OutputCoordinatorActivationReservation& reservation)
+{
+  reservation = {};
+  std::lock_guard lock(m_mutex);
+  if (m_mailbox.ActivationDeferral() != correlation)
+    return OutputOwnerBindingStatus::STALE_TRANSITION;
+
+  OutputCoordinatorActivationTicket coordinatorTicket;
+  const auto result = m_observer.PrepareCoordinatorActivation(
+      correlation, surfaceToken, activationAttemptGeneration, coordinatorTicket);
+  if (result.code != OutputCoordinatorResultCode::ACTIVATION_PREPARED)
+    return result.code == OutputCoordinatorResultCode::INVALID_PREREQUISITES
+               ? OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE
+               : OutputOwnerBindingStatus::INVALID;
+
+  OutputOwnerBindingPromotionTicket ownerBindings;
+  const auto status = m_observer.PrepareOwnerBindingPromotion(
+      correlation, coordinatorTicket, ownerBindings);
+  if (status != OutputOwnerBindingStatus::BOUND)
+  {
+    m_observer.CancelCoordinatorActivation(coordinatorTicket);
+    return status;
+  }
+  reservation = {correlation, coordinatorTicket, std::move(ownerBindings), {}};
+  return OutputOwnerBindingStatus::BOUND;
+}
+
+OutputOwnerBindingStatus VideoOutputTransitionService::PrepareOutputActivation(
+    const PhysicalActivationPlan& plan,
+    std::optional<OutputResourceToken> surfaceToken,
+    std::optional<uint64_t> activationAttemptGeneration,
+    OutputCoordinatorActivationReservation& reservation)
+{
+  reservation = {};
+  std::lock_guard lock(m_mutex);
+  if (m_mailbox.ActivationDeferral() != plan.correlation)
+    return OutputOwnerBindingStatus::STALE_TRANSITION;
+
+  OutputCoordinatorActivationTicket coordinatorTicket;
+  const auto result = m_observer.PrepareCoordinatorActivation(
+      plan, surfaceToken, activationAttemptGeneration, coordinatorTicket);
+  if (result.code != OutputCoordinatorResultCode::ACTIVATION_PREPARED)
+    return result.code == OutputCoordinatorResultCode::INVALID_PREREQUISITES
+               ? OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE
+               : OutputOwnerBindingStatus::INVALID;
+
+  OutputOwnerBindingPromotionTicket ownerBindings;
+  const auto status = m_observer.PrepareOwnerBindingPromotion(
+      plan.correlation, coordinatorTicket, ownerBindings);
+  if (status != OutputOwnerBindingStatus::BOUND)
+  {
+    m_observer.CancelCoordinatorActivation(coordinatorTicket);
+    return status;
+  }
+  reservation = {plan.correlation, coordinatorTicket, std::move(ownerBindings), plan};
+  return OutputOwnerBindingStatus::BOUND;
+}
+
+bool VideoOutputTransitionService::IsOutputActivationCurrent(
+    const OutputCoordinatorActivationReservation& reservation) const
+{
+  std::lock_guard lock(m_mutex);
+  return reservation.IsValid() &&
+         m_mailbox.ActivationDeferral() == reservation.correlation &&
+         m_observer.IsCoordinatorActivationCurrent(reservation.coordinator) &&
+         m_observer.IsOwnerBindingPromotionCurrent(reservation.ownerBindings);
+}
+
+OutputActivationCommitGateResult VideoOutputTransitionService::CommitOutputActivation(
+    const OutputCoordinatorActivationReservation& reservation,
+    OutputActivationCommitFunction commitHostAndRuntime,
+    void* commitContext) noexcept
+{
+  std::unique_lock lock(m_mutex, std::try_to_lock);
+  if (!lock.owns_lock())
+    return OutputActivationCommitGateResult::BUSY;
+  if (!reservation.IsValid() || !commitHostAndRuntime ||
+      m_mailbox.ActivationDeferral() != reservation.correlation ||
+      !m_observer.IsCoordinatorActivationCurrent(reservation.coordinator) ||
+      !m_observer.IsOwnerBindingPromotionCurrent(reservation.ownerBindings))
+    return OutputActivationCommitGateResult::STALE;
+  if (!commitHostAndRuntime(commitContext))
+    return OutputActivationCommitGateResult::STALE;
+  m_observer.CommitCoordinatorActivation(reservation.coordinator);
+  m_observer.CommitOwnerBindingPromotion(reservation.ownerBindings);
+  return OutputActivationCommitGateResult::COMMITTED;
+}
+
+OutputActivationCommitGateResult VideoOutputTransitionService::PublishOutputExecution(
+    const OutputCoordinatorActivationReservation& reservation,
+    OutputActivationCommitFunction publishExecution,
+    void* publishContext) noexcept
+{
+  std::unique_lock lock(m_mutex, std::try_to_lock);
+  if (!lock.owns_lock())
+    return OutputActivationCommitGateResult::BUSY;
+  if (!reservation.IsValid() || !publishExecution ||
+      m_mailbox.ActivationDeferral() != reservation.correlation ||
+      !m_observer.IsCoordinatorActivationCurrent(reservation.coordinator) ||
+      !m_observer.IsOwnerBindingPromotionCurrent(reservation.ownerBindings))
+    return OutputActivationCommitGateResult::STALE;
+  return publishExecution(publishContext) ? OutputActivationCommitGateResult::COMMITTED
+                                            : OutputActivationCommitGateResult::STALE;
+}
+
+void VideoOutputTransitionService::CancelOutputActivationReservation(
+    OutputTransitionCorrelation correlation,
+    const OutputCoordinatorActivationReservation& reservation) noexcept
+{
+  std::lock_guard lock(m_mutex);
+  if (!correlation.IsValid() || m_mailbox.ActivationDeferral() != correlation)
+    return;
+  if (reservation.IsValid())
+    m_observer.CancelCoordinatorActivation(reservation.coordinator);
 }
 
 OutputCoordinatorResult VideoOutputTransitionService::AdoptExistingPhysicalBaseline(

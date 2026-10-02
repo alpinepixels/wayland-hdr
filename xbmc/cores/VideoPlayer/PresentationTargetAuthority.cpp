@@ -192,6 +192,15 @@ PresentationTargetCoordinatorResult PresentationTargetAuthority::BeginRetirement
   return m_coordinator.BeginRetirement(generation);
 }
 
+PresentationTargetCoordinatorResult PresentationTargetAuthority::CloseActiveUseAdmission(
+    PresentationTargetGeneration generation, const PresentationTargetIdentity& identity)
+{
+  std::scoped_lock lock(m_mutex);
+  if (m_activationTicket)
+    return PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
+  return m_coordinator.CloseActiveUseAdmission(generation, identity);
+}
+
 PresentationTargetCoordinatorResult PresentationTargetAuthority::MarkTerminal(
     PresentationTargetGeneration generation)
 {

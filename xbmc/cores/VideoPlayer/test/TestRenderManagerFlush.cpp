@@ -3622,7 +3622,32 @@ struct IntegratedOutputActivationHost final
       preparation.deferralBegun = true;
     }
 
-    if (manager.RequiresVulkanDestructiveActivation(*correlation))
+    if (!preparation.physicalActivationPlan.IsValid())
+    {
+      PhysicalActivationPlanContext context;
+      context.candidateRuntime = PhysicalActivationRuntimeIdentity{
+          candidate.OwnerInstanceIdentity(), candidate.Generation()};
+      if (predecessor)
+        context.predecessorRuntime = PhysicalActivationRuntimeIdentity{
+            predecessor->OwnerInstanceIdentity(), predecessor->Generation()};
+      const auto planned = manager.PrepareVulkanPhysicalActivationPlan(
+          *correlation, preparation.physicalActivationPlan, context);
+      if (planned.code != OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED)
+        return OutputActivationPreparation::FAILED;
+    }
+    if (preparation.physicalActivationPlan.correlation != *correlation ||
+        preparation.physicalActivationPlan.candidateRuntimeIdentity !=
+            std::optional<PhysicalActivationRuntimeIdentity>{PhysicalActivationRuntimeIdentity{
+                candidate.OwnerInstanceIdentity(), candidate.Generation()}} ||
+        preparation.physicalActivationPlan.predecessorRuntimeIdentity.has_value() !=
+            (predecessor != nullptr) ||
+        (predecessor &&
+         preparation.physicalActivationPlan.predecessorRuntimeIdentity !=
+             std::optional<PhysicalActivationRuntimeIdentity>{PhysicalActivationRuntimeIdentity{
+                 predecessor->OwnerInstanceIdentity(), predecessor->Generation()}}))
+      return OutputActivationPreparation::FAILED;
+
+    if (preparation.physicalActivationPlan.destructiveActivationRequired)
     {
       preparation.destructiveAttemptBegun = true;
       if (!preparation.activationAttemptGeneration)
@@ -3631,7 +3656,8 @@ struct IntegratedOutputActivationHost final
             manager.VulkanDestructiveActivationAttempt(*correlation);
         if (!preparation.activationAttemptGeneration)
         {
-          const auto begun = manager.BeginVulkanDestructiveActivation(*correlation);
+          const auto begun = manager.BeginVulkanDestructiveActivation(
+              preparation.physicalActivationPlan);
           if (begun.code != OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED ||
               !begun.activationAttemptGeneration)
             return OutputActivationPreparation::FAILED;
@@ -3652,7 +3678,8 @@ struct IntegratedOutputActivationHost final
           disposition = PreviousSurfaceDisposition::DESTROYED;
         }
         const auto recorded = manager.RecordVulkanPreviousSurfaceDisposition(
-            *correlation, *preparation.activationAttemptGeneration, disposition);
+            preparation.physicalActivationPlan, *preparation.activationAttemptGeneration,
+            disposition);
         if (recorded.code != OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED)
         {
           return OutputActivationPreparation::FAILED;
@@ -3665,10 +3692,13 @@ struct IntegratedOutputActivationHost final
     }
 
     const auto status = manager.PrepareVulkanOutputActivation(
-        *correlation, preparation.candidateSurfaceToken,
+        preparation.physicalActivationPlan, preparation.candidateSurfaceToken,
         preparation.activationAttemptGeneration, reservation);
     if (status == OutputOwnerBindingStatus::BOUND)
-      return OutputActivationPreparation::READY;
+      return reservation.IsValid() &&
+                     reservation.physicalPlan == preparation.physicalActivationPlan
+                 ? OutputActivationPreparation::READY
+                 : OutputActivationPreparation::FAILED;
     if (status == OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE ||
         status == OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET)
       return OutputActivationPreparation::WAITING;
@@ -3697,7 +3727,7 @@ struct IntegratedOutputActivationHost final
     if (preparation.previousSurfaceDestructionPerformed &&
         !preparation.previousSurfaceDestroyed && preparation.activationAttemptGeneration)
       static_cast<void>(manager.RecordVulkanPreviousSurfaceDisposition(
-          preparation.correlation, *preparation.activationAttemptGeneration,
+          preparation.physicalActivationPlan, *preparation.activationAttemptGeneration,
           KODI::VIDEO::PreviousSurfaceDisposition::DESTROYED));
   }
 

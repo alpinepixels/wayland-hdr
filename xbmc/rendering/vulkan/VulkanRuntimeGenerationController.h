@@ -148,6 +148,7 @@ public:
   struct OutputActivationPreparationTicket
   {
     KODI::VIDEO::OutputTransitionCorrelation correlation;
+    KODI::VIDEO::PhysicalActivationPlan physicalActivationPlan;
     bool deferralBegun{};
     bool destructiveAttemptBegun{};
     bool previousSurfaceDestructionPerformed{};
@@ -280,6 +281,37 @@ public:
       const HostActivationTicket& hostTicket) noexcept
   {
   }
+  //! Some physical-output hosts must publish the candidate as execution-current while retaining
+  //! coordinator/PTA promotion until authoritative first-presentation feedback. The default
+  //! preserves legacy host behavior; Wayland Vulkan opts into the split explicitly.
+  [[nodiscard]] virtual bool DefersPhysicalActivationPromotion() const noexcept { return false; }
+  [[nodiscard]] virtual KODI::VIDEO::OutputActivationCommitGateResult PublishOutputExecution(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      KODI::VIDEO::OutputActivationCommitFunction publishExecution,
+      void* publishContext) noexcept
+  {
+    return CommitOutputActivation(reservation, publishExecution, publishContext);
+  }
+  virtual void OutputExecutionPublished(
+      VulkanRuntimeBundle* predecessor,
+      VulkanRuntimeBundle& candidate,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const HostActivationTicket& hostTicket,
+      const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
+      noexcept
+  {
+    OutputActivationCommitted(predecessor, candidate, reservation, hostTicket);
+  }
+  [[nodiscard]] virtual bool IsPresentationActivationCurrent(
+      const KODI::VIDEO::PresentationTargetActivationTicket&) const noexcept
+  {
+    return false;
+  }
+  [[nodiscard]] virtual bool IsOutputActivationReservationCurrent(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation&) const noexcept
+  {
+    return false;
+  }
   [[nodiscard]] virtual bool RetiredRuntimeResourcesTerminal(
       const VulkanRuntimeBundle& runtime) const noexcept
   {
@@ -373,6 +405,75 @@ public:
     IRREVERSIBLE_FAILED,
   };
 
+  //! Durable exact authority prepared for a later one-shot first presentation. It grants no
+  //! ordinary presentation permission and is not physical-current proof.
+  enum class PredecessorBackingDisposition
+  {
+    NOT_PRESENT,
+    LIVE,
+    DESTRUCTIVELY_RETIRED,
+  };
+
+  struct FirstPresentationAuthority
+  {
+    uint64_t feedbackProvenanceIdentity{};
+    KODI::VIDEO::PhysicalActivationPlan plan;
+    KODI::VIDEO::OutputCoordinatorActivationReservation reservation;
+    VulkanRuntimeGenerationHost::HostActivationTicket hostTicket;
+    KODI::VIDEO::PhysicalActivationRuntimeIdentity candidateRuntime;
+    KODI::VIDEO::PresentationTargetInstance candidateTarget;
+    std::optional<KODI::VIDEO::PresentationTargetInstance> predecessorTarget;
+    PredecessorBackingDisposition predecessorBacking{PredecessorBackingDisposition::NOT_PRESENT};
+    std::optional<VulkanWaylandPresentationTargetIdentity> predecessorRetiredTarget;
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+      const bool predecessorValid = [&] {
+        if (!predecessorTarget)
+          return predecessorBacking == PredecessorBackingDisposition::NOT_PRESENT &&
+                 !predecessorRetiredTarget && !plan.predecessorRuntimeIdentity &&
+                 !plan.predecessorTargetUse;
+
+        return predecessorTarget->IsStructurallyValid() &&
+               predecessorTarget->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
+               predecessorTarget->useAdmission ==
+                   KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
+               predecessorBacking == PredecessorBackingDisposition::DESTRUCTIVELY_RETIRED &&
+               predecessorRetiredTarget && predecessorRetiredTarget->IsValid() &&
+               predecessorRetiredTarget->surface == predecessorTarget->identity.surface &&
+               predecessorRetiredTarget->drawable == predecessorTarget->identity.drawable &&
+               predecessorRetiredTarget->presentationGeneration ==
+                   predecessorTarget->generation.value &&
+               plan.destructiveActivationRequired &&
+               plan.expectedDisposition == KODI::VIDEO::PreviousSurfaceDisposition::DESTROYED &&
+               plan.predecessorTargetUse &&
+               plan.predecessorTargetUse->targetGeneration == predecessorTarget->generation &&
+               plan.predecessorTargetUse->targetIdentity == predecessorTarget->identity &&
+               plan.predecessorRuntimeIdentity && plan.predecessorRuntimeIdentity->IsValid();
+      }();
+
+      return feedbackProvenanceIdentity != 0 && plan.IsValid() && reservation.IsValid() &&
+             reservation.physicalPlan == plan && hostTicket.IsValid() &&
+             hostTicket.presentation && hostTicket.presentation->IsValid() &&
+             candidateRuntime.IsValid() && candidateTarget.IsStructurallyValid() &&
+             candidateTarget.lifecycle == KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
+             candidateTarget.generation == hostTicket.presentation->generation &&
+             candidateTarget.identity == hostTicket.presentation->identity &&
+             plan.candidateRuntimeIdentity &&
+             candidateRuntime == *plan.candidateRuntimeIdentity &&
+             (predecessorTarget.has_value() ==
+              hostTicket.presentation->expectedActive.has_value()) &&
+             predecessorValid &&
+             (!predecessorTarget ||
+              predecessorTarget->generation == *hostTicket.presentation->expectedActive);
+    }
+  };
+  enum class FirstPresentationOutcome
+  {
+    PRESENTED,
+    DISCARDED,
+  };
+
   explicit VulkanRuntimeGenerationController(VulkanRuntimeGenerationHost& host)
     : m_host{host}, m_executionAuthority{std::make_shared<VulkanRuntimeExecutionAuthority>()}
   {
@@ -427,8 +528,17 @@ public:
   {
     // Execution selection is independent from physical presentation ownership. During the
     // Slice-2B handoff this may be the exact staged candidate while m_currentRuntime continues
-    // to back PTA::active. Use FindCommittedRuntimeForPresentationTarget() for physical owners.
-    return IsActive() && m_activeExecutionRecord ? m_activeExecutionRecord->Runtime() : nullptr;
+    // to back PTA::active. The controller may be QUIESCING the physical predecessor while this
+    // exact execution route remains selected for the activation transaction. Use the execution
+    // authority, not the controller's physical-runtime state, to validate this observation.
+    if (!m_activeExecutionRecord || !m_executionAuthority)
+      return nullptr;
+    const auto execution = m_executionAuthority->ObserveExecution();
+    if (!execution.active.published ||
+        execution.active.owner != m_activeExecutionRecord->OwnerIdentity() ||
+        execution.active.runtimeGeneration != m_activeExecutionRecord->RuntimeGeneration())
+      return nullptr;
+    return m_activeExecutionRecord->Runtime();
   }
   //! Finds the committed bundle that owns the exact shared presentation target. The active
   //! runtime and its retained predecessor are the only eligible owners; staged candidates never
@@ -502,6 +612,41 @@ public:
                ? std::optional<ActivationTransactionPhase>{m_activationTransaction->phase}
                : std::nullopt;
   }
+  [[nodiscard]] std::optional<FirstPresentationAuthority> PendingFirstPresentationAuthority()
+      const noexcept
+  {
+    return m_pendingFirstPresentationAuthority;
+  }
+  //! Consume the only authorization for the candidate's first physical submission. Claiming is
+  //! not submission or physical-current proof; it only prevents duplicate use of the exact lane.
+  [[nodiscard]] std::optional<FirstPresentationAuthority> ClaimFirstPresentationAuthority(
+      const FirstPresentationAuthority& authority) noexcept;
+  [[nodiscard]] bool IsPendingFirstPresentationAuthorityCurrent(
+      const FirstPresentationAuthority& authority) const noexcept;
+  [[nodiscard]] bool IsExactRetiredPredecessorProvenanceCurrent(
+      const FirstPresentationAuthority& authority) const noexcept;
+  //! Resolve only the exact candidate-scoped feedback provenance. This records a terminal
+  //! observation; it does not promote coordinator, owner, or presentation authority.
+  [[nodiscard]] bool RecordFirstPresentationFeedback(
+      uint64_t feedbackProvenanceIdentity,
+      FirstPresentationOutcome outcome) noexcept;
+  //! Records the successful native submission edge exactly once. It does not promote any
+  //! physical-current authority; compositor feedback remains outstanding afterward.
+  [[nodiscard]] bool MarkFirstPresentationSubmitted(
+      uint64_t feedbackProvenanceIdentity) noexcept;
+  [[nodiscard]] bool IsFirstPresentationPending() const noexcept
+  {
+    return m_firstPresentationSubmitted && !m_pendingFirstPresentationOutcome;
+  }
+  [[nodiscard]] bool HasFirstPresentationBeenSubmitted() const noexcept
+  {
+    return m_firstPresentationSubmitted;
+  }
+  [[nodiscard]] std::optional<FirstPresentationOutcome> PendingFirstPresentationOutcome() const
+      noexcept
+  {
+    return m_pendingFirstPresentationOutcome;
+  }
 
 private:
   friend class TEST::VulkanRuntimeGenerationControllerTestAccess;
@@ -534,6 +679,10 @@ private:
     ActivationTransactionPhase phase{ActivationTransactionPhase::PREPARING};
     std::shared_ptr<VulkanRuntimeBundle> candidate;
     VulkanRuntimeExecutionAuthority::RecordHandle executionRecord;
+    // During GUI-only 2B handoff the staged candidate is execution-current while the
+    // committed predecessor still owns PTA::active. Preserve that exact route identity through
+    // activation so commit retains the predecessor record, not the already-current candidate.
+    VulkanRuntimeExecutionAuthority::RecordHandle predecessorExecutionRecord;
     bool initial{};
     uint64_t drawableGeneration{};
     std::optional<VulkanRuntimeRealizationKey> realizationKey;
@@ -541,6 +690,8 @@ private:
     bool presentationCommitted{};
     std::optional<VulkanRuntimeOutputRealizationResult> presentationCommitResult;
     std::optional<KODI::VIDEO::OutputTransitionCorrelation> correlation;
+    std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
+    std::optional<KODI::VIDEO::RuntimeOutputCandidateScope> runtimeOutputCandidateScope;
     VulkanRuntimeGenerationHost::OutputActivationPreparationTicket outputPreparation;
     std::optional<VulkanRuntimeGenerationHost::HostActivationTicket> hostTicket;
     std::optional<VulkanRuntimeGenerationState::PublicationTicket> runtimeTicket;
@@ -593,9 +744,14 @@ private:
   std::shared_ptr<VulkanRuntimeBundle> m_retainedPredecessor;
   VulkanRuntimeExecutionAuthority::RecordHandle m_retainedExecutionRecord;
   std::optional<ActivationTransaction> m_activationTransaction;
+  std::optional<FirstPresentationAuthority> m_pendingFirstPresentationAuthority;
+  std::optional<FirstPresentationOutcome> m_pendingFirstPresentationOutcome;
+  bool m_firstPresentationAuthorityClaimed{};
+  bool m_firstPresentationSubmitted{};
   std::optional<StagedSuccessor> m_stagedSuccessor;
   std::optional<StagedPreparationFailureKey> m_stagedPreparationFailure;
   uint64_t m_recipeRevision{};
+  uint64_t m_nextFeedbackProvenanceIdentity{1};
   bool m_hasRecipe{};
   bool m_shutdownAfterCommit{};
   std::vector<uint64_t> m_lastStageGateDiagnostic;

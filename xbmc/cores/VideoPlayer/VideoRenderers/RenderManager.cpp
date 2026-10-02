@@ -1683,8 +1683,8 @@ KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::RegisterVulkanRuntimeOutpu
     KODI::VIDEO::OutputTransitionCorrelation correlation,
     KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity)
 {
-  std::lock_guard lock(m_outputShadowMutex);
-  return m_outputShadowObserver.RegisterRuntimeOutputOwnersCandidate(correlation, ownerIdentity);
+  return m_outputTransitionService.RegisterRuntimeOutputOwnersCandidate(correlation,
+                                                                         ownerIdentity);
 }
 
 bool CRenderManager::StageVulkanExistingOutputBaseline(
@@ -1814,8 +1814,8 @@ KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::CancelVulkanRuntimeOutputO
     KODI::VIDEO::OutputTransitionCorrelation correlation,
     KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity)
 {
-  std::lock_guard lock(m_outputShadowMutex);
-  return m_outputShadowObserver.CancelRuntimeOutputOwnersCandidate(correlation, ownerIdentity);
+  return m_outputTransitionService.CancelRuntimeOutputOwnersCandidate(correlation,
+                                                                       ownerIdentity);
 }
 
 std::vector<KODI::VIDEO::OutputOwnerResourceBinding> CRenderManager::GetVulkanOutputOwnerBindings(
@@ -1972,6 +1972,16 @@ KODI::VIDEO::OutputCoordinatorResult CRenderManager::BeginVulkanDestructiveActiv
   return m_outputShadowObserver.BeginCoordinatorDestructiveActivation(correlation);
 }
 
+KODI::VIDEO::OutputCoordinatorResult CRenderManager::BeginVulkanDestructiveActivation(
+    const KODI::VIDEO::PhysicalActivationPlan& plan)
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  if (m_outputAuthorizationMailbox.ActivationDeferral() != plan.correlation)
+    return {KODI::VIDEO::OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            plan.correlation.transitionGeneration};
+  return m_outputShadowObserver.BeginCoordinatorDestructiveActivation(plan);
+}
+
 bool CRenderManager::AbortVulkanDestructiveActivationBeforeDisposition(
     KODI::VIDEO::OutputTransitionCorrelation correlation,
     uint64_t activationAttemptGeneration) noexcept
@@ -2042,6 +2052,19 @@ KODI::VIDEO::OutputCoordinatorResult CRenderManager::RecordVulkanPreviousSurface
             correlation.transitionGeneration};
   return m_outputShadowObserver.RecordCoordinatorSurfaceDisposition(
       correlation, activationAttemptGeneration, disposition);
+}
+
+KODI::VIDEO::OutputCoordinatorResult CRenderManager::RecordVulkanPreviousSurfaceDisposition(
+    const KODI::VIDEO::PhysicalActivationPlan& plan,
+    uint64_t activationAttemptGeneration,
+    KODI::VIDEO::PreviousSurfaceDisposition disposition)
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  if (m_outputAuthorizationMailbox.ActivationDeferral() != plan.correlation)
+    return {KODI::VIDEO::OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            plan.correlation.transitionGeneration};
+  return m_outputShadowObserver.RecordCoordinatorSurfaceDisposition(
+      plan, activationAttemptGeneration, disposition);
 }
 
 std::optional<KODI::VIDEO::OutputResourceToken> CRenderManager::PreparedVulkanSurfaceOwnerToken(
@@ -2131,7 +2154,55 @@ KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::PrepareVulkanOutputActivat
     return status;
   }
 
-  reservation = {correlation, coordinatorTicket, std::move(ownerBindings)};
+  reservation = {correlation, coordinatorTicket, std::move(ownerBindings), {}};
+  return OutputOwnerBindingStatus::BOUND;
+}
+
+KODI::VIDEO::OutputCoordinatorResult CRenderManager::PrepareVulkanPhysicalActivationPlan(
+    KODI::VIDEO::OutputTransitionCorrelation correlation,
+    KODI::VIDEO::PhysicalActivationPlan& plan,
+    KODI::VIDEO::PhysicalActivationPlanContext context)
+{
+  std::lock_guard lock(m_outputShadowMutex);
+  if (m_outputAuthorizationMailbox.ActivationDeferral() != correlation)
+    return {KODI::VIDEO::OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            correlation.transitionGeneration};
+  return m_outputShadowObserver.PreparePhysicalActivationPlan(correlation, plan,
+                                                              std::move(context));
+}
+
+KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::PrepareVulkanOutputActivation(
+    const KODI::VIDEO::PhysicalActivationPlan& plan,
+    std::optional<KODI::VIDEO::OutputResourceToken> surfaceToken,
+    std::optional<uint64_t> activationAttemptGeneration,
+    KODI::VIDEO::OutputCoordinatorActivationReservation& reservation)
+{
+  using namespace KODI::VIDEO;
+  reservation = {};
+  std::lock_guard lock(m_outputShadowMutex);
+  if (m_outputAuthorizationMailbox.ActivationDeferral() != plan.correlation)
+    return OutputOwnerBindingStatus::STALE_TRANSITION;
+
+  OutputCoordinatorActivationTicket coordinatorTicket;
+  const auto result = m_outputShadowObserver.PrepareCoordinatorActivation(
+      plan, surfaceToken, activationAttemptGeneration, coordinatorTicket);
+  if (result.code != OutputCoordinatorResultCode::ACTIVATION_PREPARED)
+  {
+    if (result.code == OutputCoordinatorResultCode::INVALID_PREREQUISITES)
+      return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
+    return OutputOwnerBindingStatus::INVALID;
+  }
+
+  OutputOwnerBindingPromotionTicket ownerBindings;
+  const auto status = m_outputShadowObserver.PrepareOwnerBindingPromotion(
+      plan.correlation, coordinatorTicket, ownerBindings);
+  if (status != OutputOwnerBindingStatus::BOUND)
+  {
+    m_outputShadowObserver.CancelCoordinatorActivation(coordinatorTicket);
+    return status;
+  }
+
+  reservation = {plan.correlation, coordinatorTicket, std::move(ownerBindings), plan};
   return OutputOwnerBindingStatus::BOUND;
 }
 
@@ -2165,6 +2236,45 @@ KODI::VIDEO::OutputActivationCommitGateResult CRenderManager::CommitVulkanOutput
   // the bounded no-fail publication segment and must not call back into RenderManager.
   if (!commitHostAndRuntime(commitContext))
     return OutputActivationCommitGateResult::STALE;
+  m_outputShadowObserver.CommitCoordinatorActivation(reservation.coordinator);
+  m_outputShadowObserver.CommitOwnerBindingPromotion(reservation.ownerBindings);
+  return OutputActivationCommitGateResult::COMMITTED;
+}
+
+KODI::VIDEO::OutputActivationCommitGateResult CRenderManager::PublishVulkanOutputExecution(
+    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+    KODI::VIDEO::OutputActivationCommitFunction publishExecution,
+    void* publishContext) noexcept
+{
+  using namespace KODI::VIDEO;
+  std::unique_lock lock(m_outputShadowMutex, std::try_to_lock);
+  if (!lock.owns_lock())
+    return OutputActivationCommitGateResult::BUSY;
+  if (!reservation.IsValid() || !publishExecution ||
+      m_outputAuthorizationMailbox.ActivationDeferral() != reservation.correlation ||
+      !m_outputShadowObserver.IsCoordinatorActivationCurrent(reservation.coordinator) ||
+      !m_outputShadowObserver.IsOwnerBindingPromotionCurrent(reservation.ownerBindings))
+    return OutputActivationCommitGateResult::STALE;
+
+  // Execution publication is an earlier lifecycle boundary than physical output promotion.
+  // Keep both exact tickets live; only authoritative presentation feedback may consume them.
+  return publishExecution(publishContext) ? OutputActivationCommitGateResult::COMMITTED
+                                          : OutputActivationCommitGateResult::STALE;
+}
+
+KODI::VIDEO::OutputActivationCommitGateResult CRenderManager::PromoteVulkanOutputActivation(
+    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+{
+  using namespace KODI::VIDEO;
+  std::unique_lock lock(m_outputShadowMutex, std::try_to_lock);
+  if (!lock.owns_lock())
+    return OutputActivationCommitGateResult::BUSY;
+  if (!reservation.IsValid() ||
+      m_outputAuthorizationMailbox.ActivationDeferral() != reservation.correlation ||
+      !m_outputShadowObserver.IsCoordinatorActivationCurrent(reservation.coordinator) ||
+      !m_outputShadowObserver.IsOwnerBindingPromotionCurrent(reservation.ownerBindings))
+    return OutputActivationCommitGateResult::STALE;
+
   m_outputShadowObserver.CommitCoordinatorActivation(reservation.coordinator);
   m_outputShadowObserver.CommitOwnerBindingPromotion(reservation.ownerBindings);
   return OutputActivationCommitGateResult::COMMITTED;

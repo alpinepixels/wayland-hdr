@@ -102,12 +102,8 @@ public:
   static constexpr unsigned int PRESENTATION_PAST_FRAME_CAPACITY = 1;
   static constexpr unsigned int PRESENTATION_FUTURE_FRAME_CAPACITY = 0;
 
-  enum class VulkanOutputActivationDeferralResult
-  {
-    BEGUN,
-    WAITING_FOR_PENDING_READY,
-    STALE_CORRELATION,
-  };
+  using VulkanOutputActivationDeferralResult =
+      KODI::VIDEO::OutputActivationDeferralResult;
 
   enum class BufferWaitResult
   {
@@ -482,8 +478,19 @@ public:
       std::optional<KODI::VIDEO::OutputResourceToken> surfaceToken,
       std::optional<uint64_t> activationAttemptGeneration,
       KODI::VIDEO::OutputCoordinatorActivationReservation& reservation);
+  [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult PrepareVulkanPhysicalActivationPlan(
+      KODI::VIDEO::OutputTransitionCorrelation correlation,
+      KODI::VIDEO::PhysicalActivationPlan& plan,
+      KODI::VIDEO::PhysicalActivationPlanContext context = {});
+  [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus PrepareVulkanOutputActivation(
+      const KODI::VIDEO::PhysicalActivationPlan& plan,
+      std::optional<KODI::VIDEO::OutputResourceToken> surfaceToken,
+      std::optional<uint64_t> activationAttemptGeneration,
+      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation);
   [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult BeginVulkanDestructiveActivation(
       KODI::VIDEO::OutputTransitionCorrelation correlation);
+  [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult BeginVulkanDestructiveActivation(
+      const KODI::VIDEO::PhysicalActivationPlan& plan);
   [[nodiscard]] bool AbortVulkanDestructiveActivationBeforeDisposition(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       uint64_t activationAttemptGeneration) noexcept;
@@ -497,6 +504,10 @@ public:
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       uint64_t activationAttemptGeneration,
       KODI::VIDEO::PreviousSurfaceDisposition disposition);
+  [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult RecordVulkanPreviousSurfaceDisposition(
+      const KODI::VIDEO::PhysicalActivationPlan& plan,
+      uint64_t activationAttemptGeneration,
+      KODI::VIDEO::PreviousSurfaceDisposition disposition);
   [[nodiscard]] std::optional<KODI::VIDEO::OutputResourceToken>
   PreparedVulkanSurfaceOwnerToken(KODI::VIDEO::OutputTransitionCorrelation correlation) const;
   [[nodiscard]] bool IsVulkanOutputActivationCurrent(
@@ -505,6 +516,16 @@ public:
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
       void* commitContext) noexcept;
+  //! Publish the candidate execution runtime while retaining the exact coordinator/owner
+  //! reservation for the later physical-presentation proof. This deliberately does not promote
+  //! either output authority.
+  [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult PublishVulkanOutputExecution(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      KODI::VIDEO::OutputActivationCommitFunction publishExecution,
+      void* publishContext) noexcept;
+  //! Apply the exact held reservation only after its separate physical-presentation proof.
+  [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult PromoteVulkanOutputActivation(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
   void CancelVulkanOutputActivation(
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
   void CancelVulkanOutputActivation(

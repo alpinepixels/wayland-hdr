@@ -156,6 +156,24 @@ public:
 
   using PresentationFeedbackHandler = std::function<void(timespec /* tv */, std::uint32_t /* refresh */, std::uint32_t /* sync output id */, float /* sync output fps */, std::uint64_t /* msc */)>;
   CSignalRegistration RegisterOnPresentationFeedback(const PresentationFeedbackHandler& handler);
+  struct NativePresentationFeedback
+  {
+    enum class Result
+    {
+      PRESENTED,
+      DISCARDED,
+    };
+    uint64_t feedbackId{};
+    uint64_t authorityIdentity{};
+    Result result{Result::DISCARDED};
+    timespec timestamp{};
+    uint32_t refreshInterval{};
+    uint64_t compositorSequence{};
+  };
+  using NativePresentationFeedbackHandler =
+      std::function<void(const NativePresentationFeedback&)>;
+  CSignalRegistration RegisterOnNativePresentationFeedback(
+      const NativePresentationFeedbackHandler& handler);
   CSignalRegistration RegisterOnOutputAuthorityInvalidation(
       const OutputAuthorityInvalidationHandler& handler) override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
@@ -217,6 +235,8 @@ protected:
   //! Mark the prepared wp_presentation_feedback request as belonging to a
   //! successful native Vulkan queue-present submission.
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId);
+  [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId,
+                                                         uint64_t authorityIdentity);
   void FinishFramePresentation();
   //! Consume Wayland runtime-state messages at a native backend render boundary.
   void ProcessRuntimeWaylandState();
@@ -403,6 +423,7 @@ private:
   {
     uint64_t feedbackId{};
     bool nativePresentationSubmitted{};
+    uint64_t nativePresentationAuthorityIdentity{};
     timespec submissionTime;
     float latency;
     wayland::presentation_feedback_t feedback;
@@ -420,6 +441,7 @@ private:
   static constexpr int LATENCY_MOVING_AVERAGE_SIZE{30};
   std::atomic<float> m_latencyMovingAverage;
   CSignalHandlerList<PresentationFeedbackHandler> m_presentationFeedbackHandlers;
+  CSignalHandlerList<NativePresentationFeedbackHandler> m_nativePresentationFeedbackHandlers;
   CSignalHandlerList<OutputAuthorityInvalidationHandler> m_outputAuthorityInvalidationHandlers;
 
   std::chrono::steady_clock::time_point m_frameStartTime{};

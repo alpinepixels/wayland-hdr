@@ -2011,10 +2011,14 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       m_presentationFeedbackHandlers.Invoke(tv, refresh, m_syncOutputID, m_syncOutputRefreshRate, msc);
 
       uint64_t correlatedFeedbackId{};
+      uint64_t authorityIdentity{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
         if (iter->nativePresentationSubmitted)
+        {
           correlatedFeedbackId = iter->feedbackId;
+          authorityIdentity = iter->nativePresentationAuthorityIdentity;
+        }
       }
       if (correlatedFeedbackId != 0)
       {
@@ -2026,6 +2030,12 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
                   "compositorSequence={} syncOutputId={} syncOutputRefreshHz={}",
                   correlatedFeedbackId, timestampNs, refresh, msc, m_syncOutputID,
                   m_syncOutputRefreshRate.load());
+      }
+      if (authorityIdentity != 0)
+      {
+        m_nativePresentationFeedbackHandlers.Invoke(NativePresentationFeedback{
+            correlatedFeedbackId, authorityIdentity,
+            NativePresentationFeedback::Result::PRESENTED, tv, refresh, msc});
       }
 
       iter->latency = latency / 1e9f; // nanoseconds to seconds
@@ -2046,10 +2056,14 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
     feedback.on_discarded() = [this,iter]()
     {
       uint64_t correlatedFeedbackId{};
+      uint64_t authorityIdentity{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
         if (iter->nativePresentationSubmitted)
+        {
           correlatedFeedbackId = iter->feedbackId;
+          authorityIdentity = iter->nativePresentationAuthorityIdentity;
+        }
         m_surfaceSubmissions.erase(iter);
       }
       if (correlatedFeedbackId != 0)
@@ -2058,6 +2072,12 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
                   "VULKAN-NATIVE-PRESENT phase=FEEDBACK presentationFeedbackId={} "
                   "result=DISCARDED",
                   correlatedFeedbackId);
+      }
+      if (authorityIdentity != 0)
+      {
+        m_nativePresentationFeedbackHandlers.Invoke(NativePresentationFeedback{
+            correlatedFeedbackId, authorityIdentity,
+            NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
       }
       CLog::Log(LOGDEBUG, "Presentation: Frame was discarded by compositor");
     };
@@ -2127,6 +2147,22 @@ bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId)
   return true;
 }
 
+bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId,
+                                                            uint64_t authorityIdentity)
+{
+  if (feedbackId == 0 || authorityIdentity == 0)
+    return false;
+  std::unique_lock lock(m_surfaceSubmissionsMutex);
+  const auto submission = std::find_if(
+      m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
+      [feedbackId](const SurfaceSubmission& candidate) { return candidate.feedbackId == feedbackId; });
+  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationSubmitted)
+    return false;
+  submission->nativePresentationSubmitted = true;
+  submission->nativePresentationAuthorityIdentity = authorityIdentity;
+  return true;
+}
+
 void CWinSystemWayland::FinishFramePresentation()
 {
   ProcessMessages();
@@ -2167,6 +2203,12 @@ KODI::CSignalRegistration CWinSystemWayland::RegisterOnPresentationFeedback(
     const PresentationFeedbackHandler& handler)
 {
   return m_presentationFeedbackHandlers.Register(handler);
+}
+
+KODI::CSignalRegistration CWinSystemWayland::RegisterOnNativePresentationFeedback(
+    const NativePresentationFeedbackHandler& handler)
+{
+  return m_nativePresentationFeedbackHandlers.Register(handler);
 }
 
 KODI::CSignalRegistration CWinSystemWayland::RegisterOnOutputAuthorityInvalidation(

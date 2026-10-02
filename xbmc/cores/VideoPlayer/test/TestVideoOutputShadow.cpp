@@ -30,6 +30,24 @@ public:
     observer.m_observationGeneration = generation;
   }
 
+  static void AdvanceOwnerBindingRevision(VideoOutputShadowObserver& observer)
+  {
+    observer.BumpOwnerBindingRevision();
+  }
+
+  static void RestoreSealedBinding(VideoOutputShadowObserver& observer,
+                                  const OutputOwnerBindingPromotionTicket::SealedBinding& sealed)
+  {
+    observer.m_ownerBindings.at(sealed.index) = sealed.binding;
+  }
+
+  static void ChangeSealedBindingLifecycle(VideoOutputShadowObserver& observer,
+                                           const OutputOwnerBindingPromotionTicket::SealedBinding& sealed,
+                                           OutputOwnerBindingLifecycle lifecycle)
+  {
+    observer.m_ownerBindings.at(sealed.index).lifecycle = lifecycle;
+  }
+
   static OutputCoordinatorResult BeginDestructiveActivation(
       VideoOutputShadowObserver& observer, uint64_t transitionGeneration)
   {
@@ -1354,9 +1372,23 @@ TEST(TestVideoOutputShadow,
             OutputCoordinatorResultCode::ACTIVATION_PREPARED);
   OutputOwnerBindingPromotionTicket promotionTicket;
   ASSERT_EQ(observer.PrepareOwnerBindingPromotion(*observed.correlation, activationTicket,
-                                                  promotionTicket),
+                                                   promotionTicket),
             OutputOwnerBindingStatus::BOUND);
   ASSERT_TRUE(observer.IsOwnerBindingPromotionCurrent(promotionTicket));
+  ASSERT_FALSE(promotionTicket.sealedBindings.empty());
+
+  // A global registry revision can change for unrelated retirement work while presentation
+  // feedback is outstanding. Exact referenced bindings, not that unrelated revision, govern
+  // this sealed promotion plan.
+  VideoOutputShadowTestAccess::AdvanceOwnerBindingRevision(observer);
+  EXPECT_TRUE(observer.IsOwnerBindingPromotionCurrent(promotionTicket));
+
+  const auto sealedBinding = promotionTicket.sealedBindings.front();
+  VideoOutputShadowTestAccess::ChangeSealedBindingLifecycle(
+      observer, sealedBinding, OutputOwnerBindingLifecycle::FAILED);
+  EXPECT_FALSE(observer.IsOwnerBindingPromotionCurrent(promotionTicket));
+  VideoOutputShadowTestAccess::RestoreSealedBinding(observer, sealedBinding);
+  EXPECT_TRUE(observer.IsOwnerBindingPromotionCurrent(promotionTicket));
   bindings = observer.OwnerBindings();
   EXPECT_EQ(std::find_if(bindings.begin(), bindings.end(), [](const auto& binding)
                          { return binding.kind == OutputResourceKind::RUNTIME_OUTPUT_TARGET; })

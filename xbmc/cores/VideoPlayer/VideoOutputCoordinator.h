@@ -303,6 +303,8 @@ struct DestructiveActivationAttempt
   uint64_t generation{0};
   std::optional<PreviousSurfaceDisposition> previousSurface;
   std::optional<OutputResourceToken> terminalPreviousSurfaceToken;
+  // Non-zero only when this irreversible attempt was admitted by an exact pre-edge plan.
+  uint64_t physicalActivationPlanGeneration{0};
 };
 
 enum class OutputTransitionFailure
@@ -398,6 +400,7 @@ enum class OutputCoordinatorResultCode
   CANCELLED_OLDER_PENDING,
   ACTIVATION_PREPARED,
   ACTIVATION_RESERVED,
+  ACTIVATION_PLAN_PREPARED,
   FAILED_PRESERVED_ACTIVE,
   RESTORATION_FAILED_INACTIVE,
   RETIREMENT_UPDATED,
@@ -462,6 +465,9 @@ struct OutputCoordinatorActivationTicket
   std::optional<uint64_t> activationAttemptGeneration;
   std::optional<OutputResourceToken> surfaceToken;
   OutputActiveOwnerIdentity successorOwnerIdentity;
+  // Exact pre-irreversible lineage. Zero is retained for legacy/non-physical coordinator
+  // activations which do not cross the platform destructive-activation boundary.
+  uint64_t physicalActivationPlanGeneration{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -470,6 +476,84 @@ struct OutputCoordinatorActivationTicket
   }
   friend bool operator==(const OutputCoordinatorActivationTicket&,
                          const OutputCoordinatorActivationTicket&) = default;
+};
+
+//! Runtime identities supplied by the runtime owner when the coordinator captures a physical
+//! activation plan. These are provenance only; they do not grant execution or presentation
+//! authority.
+struct PhysicalActivationRuntimeIdentity
+{
+  OutputOwnerInstanceIdentity owner;
+  uint64_t runtimeGeneration{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return owner.IsValid() && runtimeGeneration != 0;
+  }
+  friend bool operator==(const PhysicalActivationRuntimeIdentity&,
+                         const PhysicalActivationRuntimeIdentity&) = default;
+};
+
+struct PhysicalActivationPlanContext
+{
+  std::optional<PhysicalActivationRuntimeIdentity> predecessorRuntime;
+  std::optional<PhysicalActivationRuntimeIdentity> candidateRuntime;
+};
+
+//! Exact, revocable coordinator intent prepared before a physical output transition can destroy
+//! its predecessor. This is not a reservation and makes no physical/currentness claim.
+struct PhysicalActivationPlan
+{
+  uint64_t generation{};
+  OutputTransitionCorrelation correlation;
+  uint64_t requestGeneration{};
+  uint64_t predecessorOutputGeneration{};
+  OutputActiveOwnerIdentity predecessorOwnerIdentity;
+  std::optional<OutputResourceToken> predecessorSurfaceToken;
+  std::optional<PresentationTargetUseCorrelation> predecessorTargetUse;
+  std::optional<PresentationTargetUseCorrelation> candidateTargetUse;
+  uint64_t predecessorRuntimeGeneration{};
+  uint64_t candidateRuntimeGeneration{};
+  std::optional<PhysicalActivationRuntimeIdentity> predecessorRuntimeIdentity;
+  std::optional<PhysicalActivationRuntimeIdentity> candidateRuntimeIdentity;
+  std::optional<OutputResourceRequirement> candidateRuntimeOutputTarget;
+  VideoOutputContracts predecessorContracts;
+  VideoOutputContracts candidateContracts;
+  bool destructiveActivationRequired{};
+  PreviousSurfaceDisposition expectedDisposition{PreviousSurfaceDisposition::NOT_PRESENT};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return generation != 0 && correlation.IsValid();
+  }
+
+  friend bool operator==(const PhysicalActivationPlan& left,
+                         const PhysicalActivationPlan& right)
+  {
+    const auto sameRequirement = [](const auto& a, const auto& b)
+    {
+      if (a.has_value() != b.has_value())
+        return false;
+      return !a || (a->state == b->state && a->token == b->token);
+    };
+    return left.generation == right.generation && left.correlation == right.correlation &&
+           left.requestGeneration == right.requestGeneration &&
+           left.predecessorOutputGeneration == right.predecessorOutputGeneration &&
+           left.predecessorOwnerIdentity == right.predecessorOwnerIdentity &&
+           left.predecessorSurfaceToken == right.predecessorSurfaceToken &&
+           left.predecessorTargetUse == right.predecessorTargetUse &&
+           left.candidateTargetUse == right.candidateTargetUse &&
+           left.predecessorRuntimeGeneration == right.predecessorRuntimeGeneration &&
+           left.candidateRuntimeGeneration == right.candidateRuntimeGeneration &&
+           left.predecessorRuntimeIdentity == right.predecessorRuntimeIdentity &&
+           left.candidateRuntimeIdentity == right.candidateRuntimeIdentity &&
+           sameRequirement(left.candidateRuntimeOutputTarget,
+                           right.candidateRuntimeOutputTarget) &&
+           HasSameVideoOutputContracts(left.predecessorContracts, right.predecessorContracts) &&
+           HasSameVideoOutputContracts(left.candidateContracts, right.candidateContracts) &&
+           left.destructiveActivationRequired == right.destructiveActivationRequired &&
+           left.expectedDisposition == right.expectedDisposition;
+  }
 };
 
 class VideoOutputCoordinator
@@ -536,11 +620,25 @@ public:
       uint64_t transitionGeneration,
       std::optional<OutputResourceToken> runtimeOutputTargetToken) noexcept;
   [[nodiscard]] OutputCoordinatorResult BeginDestructiveActivation(uint64_t transitionGeneration);
+  [[nodiscard]] OutputCoordinatorResult PreparePhysicalActivationPlan(
+      OutputTransitionCorrelation correlation,
+      PhysicalActivationPlan& plan,
+      PhysicalActivationPlanContext context = {});
+  [[nodiscard]] bool IsPhysicalActivationPlanCurrent(
+      const PhysicalActivationPlan& plan) const noexcept;
+  [[nodiscard]] bool RevokePhysicalActivationPlan(
+      const PhysicalActivationPlan& plan) noexcept;
+  [[nodiscard]] OutputCoordinatorResult BeginDestructiveActivation(
+      const PhysicalActivationPlan& plan);
   //! Abort only an activation attempt whose predecessor-surface disposition has not been recorded.
   [[nodiscard]] bool AbortDestructiveActivationBeforeDisposition(
       uint64_t transitionGeneration, uint64_t activationAttemptGeneration) noexcept;
   [[nodiscard]] OutputCoordinatorResult RecordPreviousSurfaceDisposition(
       uint64_t transitionGeneration,
+      uint64_t activationAttemptGeneration,
+      PreviousSurfaceDisposition disposition);
+  [[nodiscard]] OutputCoordinatorResult RecordPreviousSurfaceDisposition(
+      const PhysicalActivationPlan& plan,
       uint64_t activationAttemptGeneration,
       PreviousSurfaceDisposition disposition);
   [[nodiscard]] OutputCoordinatorResult Activate(
@@ -549,6 +647,11 @@ public:
       std::optional<uint64_t> activationAttemptGeneration = std::nullopt);
   [[nodiscard]] OutputCoordinatorResult PrepareActivation(
       uint64_t transitionGeneration,
+      std::optional<OutputResourceToken> surfaceToken,
+      std::optional<uint64_t> activationAttemptGeneration,
+      OutputCoordinatorActivationTicket& ticket);
+  [[nodiscard]] OutputCoordinatorResult PrepareActivation(
+      const PhysicalActivationPlan& plan,
       std::optional<OutputResourceToken> surfaceToken,
       std::optional<uint64_t> activationAttemptGeneration,
       OutputCoordinatorActivationTicket& ticket);
@@ -583,6 +686,19 @@ private:
   [[nodiscard]] std::optional<uint64_t> AllocateTransitionGeneration();
   [[nodiscard]] std::optional<uint64_t> AllocateOutputGeneration();
   [[nodiscard]] std::optional<uint64_t> AllocateActivationAttemptGeneration();
+  [[nodiscard]] OutputCoordinatorResult BeginDestructiveActivationInternal(
+      uint64_t transitionGeneration, uint64_t physicalActivationPlanGeneration);
+  [[nodiscard]] OutputCoordinatorResult RecordPreviousSurfaceDispositionInternal(
+      uint64_t transitionGeneration,
+      uint64_t activationAttemptGeneration,
+      PreviousSurfaceDisposition disposition,
+      uint64_t physicalActivationPlanGeneration);
+  [[nodiscard]] OutputCoordinatorResult PrepareActivationInternal(
+      uint64_t transitionGeneration,
+      std::optional<OutputResourceToken> surfaceToken,
+      std::optional<uint64_t> activationAttemptGeneration,
+      uint64_t physicalActivationPlanGeneration,
+      OutputCoordinatorActivationTicket& ticket);
   void RetireResources(uint64_t retirementGeneration,
                        const OutputResourceTokens& resources,
                        std::optional<uint64_t> outputGeneration,
@@ -601,12 +717,14 @@ private:
   std::optional<PendingOutputRecord> m_pending;
   std::vector<RetiringOutputRecord> m_retiring;
   std::optional<PreparedActivation> m_preparedActivation;
+  std::optional<PhysicalActivationPlan> m_physicalActivationPlan;
   uint64_t m_transitionGeneration{0};
   uint64_t m_outputGeneration{0};
   uint64_t m_activationAttemptGeneration{0};
   uint64_t m_resourceTokenGeneration{0};
   uint64_t m_activeOwnerGeneration{0};
   uint64_t m_activationTicketGeneration{0};
+  uint64_t m_physicalActivationPlanGeneration{0};
   OutputCoordinatorLifetimeIdentity m_coordinatorLifetimeIdentity;
 };
 

@@ -49,6 +49,24 @@ public:
     system.m_candidateImageDescriptionAuthorityForTesting = std::move(authority);
   }
 
+  static void SetFirstPresentationPlatformHooksForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::function<uint64_t(bool, bool)> prepareFramePresentation,
+      std::function<bool(uint64_t, uint64_t)> associatePresentationFeedback,
+      std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
+          setCandidateAttachmentAuthority,
+      std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
+          clearCandidateAttachmentAuthority)
+  {
+    system.m_prepareFramePresentationForTesting = std::move(prepareFramePresentation);
+    system.m_associatePresentationFeedbackForTesting =
+        std::move(associatePresentationFeedback);
+    system.m_setCandidatePqAttachmentAuthorityForTesting =
+        std::move(setCandidateAttachmentAuthority);
+    system.m_clearCandidatePqAttachmentAuthorityForTesting =
+        std::move(clearCandidateAttachmentAuthority);
+  }
+
   static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedOutputRequestObservation>
   StagedOutputRequestObservation(const CWinSystemWaylandVulkan& system)
   {
@@ -69,6 +87,101 @@ public:
   {
     return system.m_runtimeController ? system.m_runtimeController->CurrentExecutionRuntime()
                                      : nullptr;
+  }
+
+  static std::optional<
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::FirstPresentationAuthority>
+  PendingFirstPresentationAuthority(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? system.m_runtimeController->PendingFirstPresentationAuthority()
+               : std::nullopt;
+  }
+
+  static bool IsPendingFirstPresentationAuthorityCurrent(
+      const CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::FirstPresentationAuthority&
+          authority)
+  {
+    return system.m_runtimeController &&
+           system.m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(authority);
+  }
+
+  static bool IsExactRetiredPredecessorProvenanceCurrent(
+      const CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::FirstPresentationAuthority&
+          authority)
+  {
+    return system.m_runtimeController &&
+           system.m_runtimeController->IsExactRetiredPredecessorProvenanceCurrent(authority);
+  }
+
+  static bool IsFirstPresentationPending(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController &&
+           system.m_runtimeController->IsFirstPresentationPending();
+  }
+
+  static bool HasFirstPresentationBeenSubmitted(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController &&
+           system.m_runtimeController->HasFirstPresentationBeenSubmitted();
+  }
+
+  static bool HasClaimedFirstPresentationAuthority(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_claimedFirstPresentationAuthority.has_value();
+  }
+
+  static std::optional<KODI::RENDERING::VULKAN::VulkanPqSurfaceActivationPhase>
+  PqActivationPhase(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_pqSurfaceActivation.Phase();
+  }
+
+  static std::optional<
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::FirstPresentationOutcome>
+  FirstPresentationOutcome(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? system.m_runtimeController->PendingFirstPresentationOutcome()
+               : std::nullopt;
+  }
+
+  static std::optional<
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::ActivationTransactionPhase>
+  ActivationPhase(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController ? system.m_runtimeController->ActivationPhase()
+                                      : std::nullopt;
+  }
+
+  static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationState::State>
+  RuntimeControllerState(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? std::optional{system.m_runtimeController->CurrentState()}
+               : std::nullopt;
+  }
+
+  static KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+      StagedOutputProgressionState OutputProgressionState(
+          const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::OutputProgressionState(
+                         *system.m_runtimeController)
+               : KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::StagedOutputProgressionState{};
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress ProgressRuntimeController(
+      CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController ? system.m_runtimeController->Progress()
+                                      : KODI::RENDERING::VULKAN::
+                                            VulkanRuntimeGenerationProgress::UNAVAILABLE;
   }
 
   static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* ResolveCommittedPresentationOwner(
@@ -131,6 +244,19 @@ public:
   static bool EstablishOwnerThread(CWinSystemWaylandVulkan& system)
   {
     return system.CheckRuntimeOwnerThread();
+  }
+
+  static std::optional<WaylandNativeSurfaceSnapshot> NativeSurfaceSnapshotForRuntime(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.GetNativeSurfaceSnapshotForRuntime();
+  }
+
+  static WaylandCandidateImageDescriptionAuthoritySnapshot CandidateImageDescriptionAuthority(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_candidateImageDescriptionAuthorityForTesting.value_or(
+        system.GetCandidateImageDescriptionAuthoritySnapshot());
   }
 
   static bool PrepareAndDestroyWindowForTesting(CWinSystemWaylandVulkan& system)

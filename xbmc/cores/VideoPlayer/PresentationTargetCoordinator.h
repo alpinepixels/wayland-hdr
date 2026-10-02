@@ -185,6 +185,11 @@ public:
       PresentationTargetGeneration generation);
   [[nodiscard]] PresentationTargetCoordinatorResult BeginRetirement(
       PresentationTargetGeneration generation);
+  //! Closes new-use admission without changing the physical ACTIVE role. Used when an
+  //! irreversible backend transition retires this target's live backing before a successor is
+  //! physically proven.
+  [[nodiscard]] PresentationTargetCoordinatorResult CloseActiveUseAdmission(
+      PresentationTargetGeneration generation, const PresentationTargetIdentity& identity);
   [[nodiscard]] PresentationTargetCoordinatorResult MarkTerminal(
       PresentationTargetGeneration generation);
 

@@ -73,7 +73,9 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::ReconcileCand
   if (m_active && m_active->lifecycle == PresentationTargetLifecycle::ACTIVE &&
       m_active->identity == *candidate.identity)
   {
-    m_active->useAdmission = PresentationTargetUseAdmission::OPEN;
+    // Once admission is explicitly closed while the physical target remains ACTIVE, an
+    // observation of the same semantic identity is not evidence that its backing is usable again.
+    // Only a physical successor activation may replace this exact closed target.
     return PresentationTargetCoordinatorResult::ACCEPTED;
   }
 
@@ -167,6 +169,22 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::BeginRetireme
   instance.lifecycle = PresentationTargetLifecycle::RETIRING;
   instance.useAdmission = PresentationTargetUseAdmission::CLOSED;
   m_retiring = std::move(instance);
+  return PresentationTargetCoordinatorResult::ACCEPTED;
+}
+
+PresentationTargetCoordinatorResult PresentationTargetCoordinator::CloseActiveUseAdmission(
+    PresentationTargetGeneration generation, const PresentationTargetIdentity& identity)
+{
+  if (!generation.IsValid() || !identity.IsValid())
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (!m_active || m_active->generation != generation)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (m_active->identity != identity)
+    return PresentationTargetCoordinatorResult::IDENTITY_MISMATCH;
+  if (m_active->lifecycle != PresentationTargetLifecycle::ACTIVE)
+    return PresentationTargetCoordinatorResult::INVALID_STATE;
+
+  m_active->useAdmission = PresentationTargetUseAdmission::CLOSED;
   return PresentationTargetCoordinatorResult::ACCEPTED;
 }
 

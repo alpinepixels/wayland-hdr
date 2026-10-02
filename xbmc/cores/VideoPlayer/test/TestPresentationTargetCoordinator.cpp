@@ -403,6 +403,40 @@ TEST(TestPresentationTargetCoordinator, CandidateUnknownDoesNotInvalidateActiveP
   EXPECT_FALSE(coordinator.Snapshot().retiring);
 }
 
+TEST(TestPresentationTargetCoordinator, CloseUseAdmissionPreservesExactActiveAuthority)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto identity = Identity();
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+
+  EXPECT_EQ(coordinator.CloseActiveUseAdmission(PresentationTargetGeneration{generation.value + 1},
+                                                identity),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  auto otherIdentity = Identity(2);
+  EXPECT_EQ(coordinator.CloseActiveUseAdmission(generation, otherIdentity),
+            PresentationTargetCoordinatorResult::IDENTITY_MISMATCH);
+
+  EXPECT_EQ(coordinator.CloseActiveUseAdmission(generation, identity),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto closed = coordinator.Snapshot();
+  ASSERT_TRUE(closed.active);
+  EXPECT_EQ(closed.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(closed.active->useAdmission, PresentationTargetUseAdmission::CLOSED);
+  EXPECT_EQ(closed.active->identity, identity);
+  EXPECT_FALSE(closed.retiring);
+
+  EXPECT_EQ(coordinator.ReconcileCandidate(Candidate(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto stillClosed = coordinator.Snapshot();
+  ASSERT_TRUE(stillClosed.active);
+  EXPECT_EQ(stillClosed.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(stillClosed.active->useAdmission, PresentationTargetUseAdmission::CLOSED);
+  EXPECT_EQ(stillClosed.active->generation, generation);
+}
+
 TEST(TestPresentationTargetCoordinator, ExplicitActiveInvalidationBeginsPhysicalRetirement)
 {
   PresentationTargetCoordinator coordinator;

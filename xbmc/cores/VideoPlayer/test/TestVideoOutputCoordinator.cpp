@@ -128,6 +128,18 @@ PresentationTargetIdentity Target(uint64_t surface, uint64_t drawable)
        PresentationTargetAlphaRequirement::UNKNOWN});
 }
 
+PresentationTargetIdentity PqTarget(uint64_t surface, uint64_t drawable)
+{
+  const auto projection = PresentationTargetOutputProjection{
+      OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+      OutputColorRange::FULL, OutputEncoding::PQ_BT2020};
+  return *BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{surface},
+      KODI::WINDOWING::PresentationDrawableGeneration{drawable}, projection,
+      {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN});
+}
+
 PresentationTargetUseCorrelation BaselineTargetUse()
 {
   return {{42}, Target(1, 1)};
@@ -192,6 +204,255 @@ TEST(TestVideoOutputCoordinator, OrthogonalOwnershipCoexists)
   EXPECT_TRUE(coordinator.GetActive());
   EXPECT_FALSE(coordinator.GetPending());
   EXPECT_EQ(coordinator.GetRetiring().size(), 1U);
+}
+
+TEST(TestVideoOutputCoordinator, PhysicalActivationPlanSealsExactPreEdgeIntent)
+{
+  PresentationTargetCoordinator presentationAuthority;
+  const auto predecessorTarget = Target(1, 1);
+  ASSERT_EQ(presentationAuthority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, predecessorTarget}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto predecessorPresentationGeneration =
+      presentationAuthority.Snapshot().preparing->generation;
+  ASSERT_EQ(presentationAuthority.Activate(predecessorPresentationGeneration),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto candidateTarget = PqTarget(2, 3);
+  ASSERT_EQ(presentationAuthority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, candidateTarget}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto presentationBefore = presentationAuthority.Snapshot();
+  ASSERT_TRUE(presentationBefore.active);
+  ASSERT_TRUE(presentationBefore.preparing);
+
+  VideoOutputCoordinator coordinator;
+  auto predecessorAuthorization = Presentation();
+  predecessorAuthorization.targetUse = PresentationTargetUseCorrelation{
+      presentationBefore.active->generation, presentationBefore.active->identity};
+  const auto predecessor = Activate(coordinator, predecessorAuthorization, Sdr(), 10);
+
+  auto candidateAuthorization = Presentation(22, 4);
+  candidateAuthorization.targetUse = PresentationTargetUseCorrelation{
+      presentationBefore.preparing->generation, presentationBefore.preparing->identity};
+  const auto request = coordinator.Request(candidateAuthorization, Pq(), 200);
+  ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  auto prerequisites = Prerequisites(30);
+  prerequisites.runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{39});
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, prerequisites).code,
+            OutputCoordinatorResultCode::READY);
+
+  const auto activeBefore = *coordinator.GetActive();
+  const auto pendingBefore = *coordinator.GetPending();
+  const auto generationBefore = coordinator.GenerationState();
+  PhysicalActivationPlan plan;
+  const auto context = PhysicalActivationPlanContext{
+      PhysicalActivationRuntimeIdentity{OutputOwnerInstanceIdentity{101}, 7},
+      PhysicalActivationRuntimeIdentity{OutputOwnerInstanceIdentity{102}, 8}};
+  ASSERT_EQ(coordinator.PreparePhysicalActivationPlan(*request.correlation, plan, context).code,
+            OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED);
+  ASSERT_TRUE(plan.IsValid());
+  EXPECT_TRUE(plan.destructiveActivationRequired);
+  EXPECT_EQ(plan.expectedDisposition, PreviousSurfaceDisposition::DESTROYED);
+  EXPECT_EQ(plan.requestGeneration, 0U);
+  EXPECT_EQ(plan.predecessorOutputGeneration, predecessor.outputGeneration);
+  EXPECT_EQ(plan.predecessorOwnerIdentity, predecessor.ownerIdentity);
+  EXPECT_EQ(plan.predecessorTargetUse, predecessor.targetUse);
+  EXPECT_EQ(plan.candidateTargetUse, candidateAuthorization.targetUse);
+  EXPECT_EQ(plan.predecessorRuntimeIdentity, context.predecessorRuntime);
+  EXPECT_EQ(plan.candidateRuntimeIdentity, context.candidateRuntime);
+  ASSERT_TRUE(plan.candidateRuntimeOutputTarget);
+  EXPECT_EQ(plan.candidateRuntimeOutputTarget->token,
+            std::optional<OutputResourceToken>{OutputResourceToken{39}});
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, activeBefore.ownerIdentity);
+  EXPECT_EQ(coordinator.GetActive()->outputGeneration, activeBefore.outputGeneration);
+  EXPECT_EQ(coordinator.GetPending()->transitionGeneration,
+            pendingBefore.transitionGeneration);
+  EXPECT_EQ(coordinator.GetPending()->state, pendingBefore.state);
+  EXPECT_EQ(coordinator.GenerationState().outputGeneration, generationBefore.outputGeneration);
+  EXPECT_TRUE(coordinator.IsPhysicalActivationPlanCurrent(plan));
+  EXPECT_EQ(presentationAuthority.Snapshot().active->generation,
+            presentationBefore.active->generation);
+  EXPECT_EQ(presentationAuthority.Snapshot().active->identity,
+            presentationBefore.active->identity);
+  EXPECT_EQ(presentationAuthority.Snapshot().preparing->generation,
+            presentationBefore.preparing->generation);
+  EXPECT_EQ(presentationAuthority.Snapshot().preparing->identity,
+            presentationBefore.preparing->identity);
+  EXPECT_FALSE(presentationAuthority.Snapshot().retiring);
+
+  OutputCoordinatorActivationTicket premature;
+  EXPECT_EQ(coordinator.PrepareActivation(plan, OutputResourceToken{40}, 1, premature).code,
+            OutputCoordinatorResultCode::INVALID_PREREQUISITES);
+  EXPECT_FALSE(premature.IsValid());
+
+  auto wrong = plan;
+  ++wrong.requestGeneration;
+  EXPECT_FALSE(coordinator.IsPhysicalActivationPlanCurrent(wrong));
+  EXPECT_EQ(coordinator.BeginDestructiveActivation(wrong).code,
+            OutputCoordinatorResultCode::INVALID_PREREQUISITES);
+  wrong = plan;
+  ++wrong.correlation.transitionGeneration;
+  EXPECT_FALSE(coordinator.IsPhysicalActivationPlanCurrent(wrong));
+  wrong = plan;
+  wrong.predecessorOwnerIdentity.value++;
+  EXPECT_FALSE(coordinator.IsPhysicalActivationPlanCurrent(wrong));
+  wrong = plan;
+  ++wrong.predecessorOutputGeneration;
+  EXPECT_FALSE(coordinator.IsPhysicalActivationPlanCurrent(wrong));
+  wrong = plan;
+  ++wrong.candidateTargetUse->targetGeneration.value;
+  EXPECT_FALSE(coordinator.IsPhysicalActivationPlanCurrent(wrong));
+  wrong = plan;
+  ++wrong.candidateContracts.surface.channelDepth;
+  EXPECT_FALSE(coordinator.IsPhysicalActivationPlanCurrent(wrong));
+  wrong = plan;
+  ++wrong.candidateRuntimeIdentity->owner.value;
+  EXPECT_FALSE(coordinator.IsPhysicalActivationPlanCurrent(wrong));
+
+  const auto attempt = coordinator.BeginDestructiveActivation(plan);
+  ASSERT_EQ(attempt.code, OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED);
+  ASSERT_TRUE(attempt.activationAttemptGeneration);
+  EXPECT_TRUE(coordinator.IsPhysicalActivationPlanCurrent(plan));
+  EXPECT_EQ(coordinator.GetActive()->physicalAvailability,
+            ActiveOutputRecord::PhysicalAvailability::DRAWABLE);
+  EXPECT_EQ(presentationAuthority.Snapshot().active->generation,
+            presentationBefore.active->generation);
+  EXPECT_EQ(presentationAuthority.Snapshot().preparing->generation,
+            presentationBefore.preparing->generation);
+  EXPECT_EQ(coordinator.RecordPreviousSurfaceDisposition(
+                plan, *attempt.activationAttemptGeneration, PreviousSurfaceDisposition::NOT_PRESENT)
+                .code,
+            OutputCoordinatorResultCode::INVALID_PREREQUISITES);
+  EXPECT_EQ(coordinator.RecordPreviousSurfaceDisposition(
+                plan, *attempt.activationAttemptGeneration + 1,
+                PreviousSurfaceDisposition::DESTROYED)
+                .code,
+            OutputCoordinatorResultCode::STALE_TRANSITION);
+
+  EXPECT_EQ(coordinator.RecordPreviousSurfaceDisposition(
+                plan, *attempt.activationAttemptGeneration, PreviousSurfaceDisposition::DESTROYED)
+                .code,
+            OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED);
+  ASSERT_TRUE(coordinator.GetActive());
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, predecessor.ownerIdentity);
+  EXPECT_EQ(coordinator.GetActive()->physicalAvailability,
+            ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED);
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::PREVIOUS_SURFACE_DESTROYED);
+  EXPECT_TRUE(coordinator.IsPhysicalActivationPlanCurrent(plan));
+  EXPECT_EQ(presentationAuthority.Snapshot().active->generation,
+            presentationBefore.active->generation);
+  EXPECT_EQ(presentationAuthority.Snapshot().preparing->generation,
+            presentationBefore.preparing->generation);
+  EXPECT_FALSE(presentationAuthority.Snapshot().retiring);
+
+  OutputCoordinatorActivationTicket reserved;
+  ASSERT_EQ(coordinator.PrepareActivation(plan, OutputResourceToken{40},
+                                          attempt.activationAttemptGeneration, reserved)
+                .code,
+            OutputCoordinatorResultCode::ACTIVATION_PREPARED);
+  EXPECT_EQ(reserved.physicalActivationPlanGeneration, plan.generation);
+  EXPECT_TRUE(coordinator.IsActivationTicketCurrent(reserved));
+  // Preparation creates a post-disposition reservation only. No ownership/currentness promotion
+  // has happened until the separate commit operation.
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, predecessor.ownerIdentity);
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::PREVIOUS_SURFACE_DESTROYED);
+  EXPECT_TRUE(coordinator.GetRetiring().empty());
+  EXPECT_EQ(presentationAuthority.Snapshot().active->lifecycle,
+            PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(presentationAuthority.Snapshot().preparing->lifecycle,
+            PresentationTargetLifecycle::PREPARING);
+  EXPECT_FALSE(presentationAuthority.Snapshot().retiring);
+  coordinator.CancelActivation(reserved);
+  OutputCoordinatorActivationTicket duplicate;
+  EXPECT_EQ(coordinator.PrepareActivation(request.transitionGeneration, OutputResourceToken{40},
+                                          attempt.activationAttemptGeneration, duplicate)
+                .code,
+            OutputCoordinatorResultCode::INVALID_PREREQUISITES);
+  EXPECT_FALSE(duplicate.IsValid());
+}
+
+TEST(TestVideoOutputCoordinator, PreservedSurfaceDispositionFailsPlanWithoutFakingDestruction)
+{
+  VideoOutputCoordinator coordinator;
+  const auto predecessor = Activate(coordinator, Presentation(), Sdr(), 80);
+  const auto request = coordinator.Request(Presentation(53, 7), Pq(), 500);
+  ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, Prerequisites(90)).code,
+            OutputCoordinatorResultCode::READY);
+  PhysicalActivationPlan plan;
+  ASSERT_EQ(coordinator.PreparePhysicalActivationPlan(*request.correlation, plan).code,
+            OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED);
+  const auto attempt = coordinator.BeginDestructiveActivation(plan);
+  ASSERT_EQ(attempt.code, OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED);
+
+  EXPECT_EQ(coordinator.RecordPreviousSurfaceDisposition(
+                plan, *attempt.activationAttemptGeneration,
+                PreviousSurfaceDisposition::PRESERVED)
+                .code,
+            OutputCoordinatorResultCode::PREVIOUS_SURFACE_PRESERVED);
+  EXPECT_FALSE(coordinator.IsPhysicalActivationPlanCurrent(plan));
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, predecessor.ownerIdentity);
+  EXPECT_EQ(coordinator.GetActive()->physicalAvailability,
+            ActiveOutputRecord::PhysicalAvailability::DRAWABLE);
+  ASSERT_TRUE(coordinator.GetActive()->resources.surface);
+  EXPECT_EQ(coordinator.GetActive()->resources.surface->generation,
+            predecessor.resources.surface->generation);
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::ACTIVATION_FAILED_PRESERVED);
+  OutputCoordinatorActivationTicket ticket;
+  EXPECT_EQ(coordinator.PrepareActivation(plan, OutputResourceToken{99},
+                                          attempt.activationAttemptGeneration, ticket)
+                .code,
+            OutputCoordinatorResultCode::INVALID_PREREQUISITES);
+}
+
+TEST(TestVideoOutputCoordinator, SupersessionRevokesPreIrreversibleActivationPlan)
+{
+  VideoOutputCoordinator coordinator;
+  const auto predecessor = Activate(coordinator, Presentation(), Sdr(), 50);
+  auto requestAAuth = Presentation(41, 5);
+  requestAAuth.targetUse = PresentationTargetUseCorrelation{
+      PresentationTargetGeneration{21}, PqTarget(3, 4)};
+  const auto requestA = coordinator.Request(requestAAuth, Pq(), 300);
+  ASSERT_EQ(requestA.code, OutputCoordinatorResultCode::REQUESTED);
+  auto ready = Prerequisites(60);
+  ready.runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{69});
+  ASSERT_EQ(coordinator.MarkReady(requestA.transitionGeneration, ready).code,
+            OutputCoordinatorResultCode::READY);
+
+  PhysicalActivationPlan planA;
+  ASSERT_EQ(coordinator.PreparePhysicalActivationPlan(*requestA.correlation, planA).code,
+            OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED);
+  ASSERT_TRUE(coordinator.IsPhysicalActivationPlanCurrent(planA));
+  EXPECT_TRUE(coordinator.RevokePhysicalActivationPlan(planA));
+  EXPECT_FALSE(coordinator.IsPhysicalActivationPlanCurrent(planA));
+  EXPECT_EQ(coordinator.BeginDestructiveActivation(planA).code,
+            OutputCoordinatorResultCode::INVALID_PREREQUISITES);
+
+  // A fresh exact plan remains supersedable while still before the destructive edge.
+  PhysicalActivationPlan planA2;
+  ASSERT_EQ(coordinator.PreparePhysicalActivationPlan(*requestA.correlation, planA2).code,
+            OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED);
+  const auto requestB = coordinator.Request(Presentation(42, 6), Hlg(), 400);
+  ASSERT_EQ(requestB.code, OutputCoordinatorResultCode::CANCELLED_OLDER_PENDING);
+  EXPECT_EQ(requestB.cancelledTransitionGeneration,
+            std::optional<uint64_t>{requestA.transitionGeneration});
+  EXPECT_FALSE(coordinator.IsPhysicalActivationPlanCurrent(planA2));
+  EXPECT_EQ(coordinator.BeginDestructiveActivation(planA2).code,
+            OutputCoordinatorResultCode::INVALID_PREREQUISITES);
+  OutputCoordinatorActivationTicket staleReservation;
+  EXPECT_EQ(coordinator.PrepareActivation(planA2, OutputResourceToken{70}, 1,
+                                          staleReservation)
+                .code,
+            OutputCoordinatorResultCode::INVALID_PREREQUISITES);
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, predecessor.ownerIdentity);
+  EXPECT_EQ(coordinator.GetActive()->physicalAvailability,
+            ActiveOutputRecord::PhysicalAvailability::DRAWABLE);
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->transitionGeneration, requestB.transitionGeneration);
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::REQUESTED);
 }
 
 TEST(TestVideoOutputCoordinator, AdoptsExistingOutputWithoutTransitionProvenance)

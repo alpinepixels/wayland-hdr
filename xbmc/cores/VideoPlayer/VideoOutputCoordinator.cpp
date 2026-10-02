@@ -197,6 +197,42 @@ bool SameToken(const std::optional<OutputResourceToken>& left,
   return left && right && left->generation == right->generation;
 }
 
+bool SameRequirement(const std::optional<OutputResourceRequirement>& left,
+                     const std::optional<OutputResourceRequirement>& right)
+{
+  if (left.has_value() != right.has_value())
+    return false;
+  if (!left)
+    return true;
+  return left->state == right->state && left->token == right->token;
+}
+
+uint64_t RequestGeneration(const OutputPresentationAuthorization& authorization)
+{
+  return authorization.runtimeOutputRequest ? authorization.runtimeOutputRequest->generation : 0;
+}
+
+bool SamePlanValue(const PhysicalActivationPlan& left, const PhysicalActivationPlan& right)
+{
+  return left.generation == right.generation && left.correlation == right.correlation &&
+         left.requestGeneration == right.requestGeneration &&
+         left.predecessorOutputGeneration == right.predecessorOutputGeneration &&
+         left.predecessorOwnerIdentity == right.predecessorOwnerIdentity &&
+         left.predecessorSurfaceToken == right.predecessorSurfaceToken &&
+         left.predecessorTargetUse == right.predecessorTargetUse &&
+         left.candidateTargetUse == right.candidateTargetUse &&
+         left.predecessorRuntimeGeneration == right.predecessorRuntimeGeneration &&
+         left.candidateRuntimeGeneration == right.candidateRuntimeGeneration &&
+         left.predecessorRuntimeIdentity == right.predecessorRuntimeIdentity &&
+         left.candidateRuntimeIdentity == right.candidateRuntimeIdentity &&
+         SameRequirement(left.candidateRuntimeOutputTarget,
+                         right.candidateRuntimeOutputTarget) &&
+         HasSameVideoOutputContracts(left.predecessorContracts, right.predecessorContracts) &&
+         HasSameVideoOutputContracts(left.candidateContracts, right.candidateContracts) &&
+         left.destructiveActivationRequired == right.destructiveActivationRequired &&
+         left.expectedDisposition == right.expectedDisposition;
+}
+
 const std::optional<OutputResourceToken>& Token(const OutputResourceTokens& resources,
                                                 OutputResourceKind kind)
 {
@@ -514,8 +550,146 @@ void VideoOutputCoordinator::CancelPendingForReplacement()
   const auto correlation = Correlate(m_pending->transitionGeneration);
   RetireResources(m_pending->transitionGeneration, m_pending->preparedResources, std::nullopt);
   m_pending.reset();
+  // The plan is reversible intent for this exact pending tuple. Replacing that tuple revokes
+  // the plan without changing physical truth.
+  m_physicalActivationPlan.reset();
   LogStateMutation("cancel-pending-for-replacement", correlation, "CANCELLED", before,
                    SnapshotState(m_active, m_pending));
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::PreparePhysicalActivationPlan(
+    OutputTransitionCorrelation correlation,
+    PhysicalActivationPlan& plan,
+    PhysicalActivationPlanContext context)
+{
+  plan = {};
+  if (m_preparedActivation || !m_pending || m_pending->state != PendingOutputState::READY ||
+      correlation != Correlate(m_pending->transitionGeneration).value_or(
+                         OutputTransitionCorrelation{}))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            correlation.transitionGeneration};
+
+  if (m_physicalActivationPlan && IsPhysicalActivationPlanCurrent(*m_physicalActivationPlan))
+  {
+    if (m_physicalActivationPlan->predecessorRuntimeIdentity != context.predecessorRuntime ||
+        m_physicalActivationPlan->candidateRuntimeIdentity != context.candidateRuntime)
+      return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+              correlation.transitionGeneration};
+    plan = *m_physicalActivationPlan;
+    return {OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED,
+            correlation.transitionGeneration};
+  }
+
+  const auto generation = NextOutputCoordinatorGeneration(m_physicalActivationPlanGeneration);
+  if (!generation)
+    return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED,
+            correlation.transitionGeneration};
+
+  if ((context.predecessorRuntime && !context.predecessorRuntime->IsValid()) ||
+      (context.candidateRuntime && !context.candidateRuntime->IsValid()) ||
+      ((context.predecessorRuntime || context.candidateRuntime) &&
+       (context.predecessorRuntime.has_value() != static_cast<bool>(m_active) ||
+        !context.candidateRuntime)))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            correlation.transitionGeneration};
+
+  const bool surfaceChanges =
+      !m_active || !HasSamePhysicalOutputSurfaceContract(m_active->contracts.surface,
+                                                         m_pending->contracts.surface);
+  PhysicalActivationPlan prepared;
+  prepared.generation = *generation;
+  prepared.correlation = correlation;
+  prepared.requestGeneration = RequestGeneration(m_pending->authorization);
+  prepared.predecessorOutputGeneration = m_active ? m_active->outputGeneration : 0;
+  prepared.predecessorOwnerIdentity = m_active ? m_active->ownerIdentity
+                                               : OutputActiveOwnerIdentity{};
+  prepared.predecessorSurfaceToken = m_active ? m_active->resources.surface : std::nullopt;
+  prepared.predecessorTargetUse = m_active ? m_active->targetUse : std::nullopt;
+  prepared.candidateTargetUse = m_pending->authorization.targetUse;
+  prepared.predecessorRuntimeGeneration = m_active
+                                              ? m_active->contracts.executionContextGeneration
+                                              : 0;
+  prepared.candidateRuntimeGeneration = m_pending->contracts.executionContextGeneration;
+  prepared.predecessorRuntimeIdentity = context.predecessorRuntime;
+  prepared.candidateRuntimeIdentity = context.candidateRuntime;
+  prepared.candidateRuntimeOutputTarget = m_pending->preparedResources.runtimeOutputTarget;
+  if (m_active)
+    prepared.predecessorContracts = m_active->contracts;
+  prepared.candidateContracts = m_pending->contracts;
+  prepared.destructiveActivationRequired = surfaceChanges;
+  prepared.expectedDisposition = surfaceChanges
+                                    ? (m_active ? PreviousSurfaceDisposition::DESTROYED
+                                                : PreviousSurfaceDisposition::NOT_PRESENT)
+                                    : PreviousSurfaceDisposition::PRESERVED;
+  m_physicalActivationPlanGeneration = *generation;
+  m_physicalActivationPlan = prepared;
+  plan = std::move(prepared);
+  return {OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED,
+          correlation.transitionGeneration};
+}
+
+bool VideoOutputCoordinator::IsPhysicalActivationPlanCurrent(
+    const PhysicalActivationPlan& plan) const noexcept
+{
+  if (!plan.IsValid() || !m_physicalActivationPlan ||
+      !SamePlanValue(plan, *m_physicalActivationPlan) || m_preparedActivation || !m_pending ||
+      plan.correlation != Correlate(m_pending->transitionGeneration).value_or(
+                              OutputTransitionCorrelation{}) ||
+      m_pending->state == PendingOutputState::ACTIVATION_FAILED_PRESERVED)
+    return false;
+
+  const bool surfaceChanges =
+      !m_active || !HasSamePhysicalOutputSurfaceContract(m_active->contracts.surface,
+                                                         m_pending->contracts.surface);
+  if (surfaceChanges != plan.destructiveActivationRequired ||
+      plan.requestGeneration != RequestGeneration(m_pending->authorization) ||
+      plan.candidateTargetUse != m_pending->authorization.targetUse ||
+      plan.candidateRuntimeGeneration != m_pending->contracts.executionContextGeneration ||
+      !SameRequirement(plan.candidateRuntimeOutputTarget,
+                       m_pending->preparedResources.runtimeOutputTarget) ||
+      !HasSameVideoOutputContracts(plan.candidateContracts, m_pending->contracts))
+    return false;
+
+  if (m_active)
+  {
+    const bool surfaceMatches =
+        m_active->resources.surface == plan.predecessorSurfaceToken ||
+        (m_pending->destructiveActivation &&
+         m_pending->destructiveActivation->terminalPreviousSurfaceToken ==
+             plan.predecessorSurfaceToken);
+    if (!surfaceMatches || m_active->outputGeneration != plan.predecessorOutputGeneration ||
+        m_active->ownerIdentity != plan.predecessorOwnerIdentity ||
+        m_active->targetUse != plan.predecessorTargetUse ||
+        m_active->contracts.executionContextGeneration != plan.predecessorRuntimeGeneration ||
+        !HasSameVideoOutputContracts(plan.predecessorContracts, m_active->contracts))
+      return false;
+  }
+  else if (plan.predecessorOutputGeneration != 0 || plan.predecessorOwnerIdentity.IsValid() ||
+           plan.predecessorSurfaceToken || plan.predecessorTargetUse ||
+           plan.predecessorRuntimeGeneration != 0)
+    return false;
+
+  if (m_pending->state == PendingOutputState::READY)
+    return !m_pending->destructiveActivation;
+  if (m_pending->state == PendingOutputState::ACTIVATING)
+    return plan.destructiveActivationRequired && m_pending->destructiveActivation &&
+           m_pending->destructiveActivation->physicalActivationPlanGeneration == plan.generation &&
+           !m_pending->destructiveActivation->previousSurface;
+  if (m_pending->state == PendingOutputState::PREVIOUS_SURFACE_DESTROYED)
+    return plan.destructiveActivationRequired && m_pending->destructiveActivation &&
+           m_pending->destructiveActivation->physicalActivationPlanGeneration == plan.generation &&
+           m_pending->destructiveActivation->previousSurface == plan.expectedDisposition;
+  return false;
+}
+
+bool VideoOutputCoordinator::RevokePhysicalActivationPlan(
+    const PhysicalActivationPlan& plan) noexcept
+{
+  if (!IsPhysicalActivationPlanCurrent(plan) || !m_pending ||
+      m_pending->state != PendingOutputState::READY)
+    return false;
+  m_physicalActivationPlan.reset();
+  return true;
 }
 
 OutputCoordinatorResult VideoOutputCoordinator::Request(
@@ -968,6 +1142,29 @@ bool VideoOutputCoordinator::DiscardPreparedRuntimeCandidate(
 OutputCoordinatorResult VideoOutputCoordinator::BeginDestructiveActivation(
     uint64_t transitionGeneration)
 {
+  return BeginDestructiveActivationInternal(transitionGeneration, 0);
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::BeginDestructiveActivation(
+    const PhysicalActivationPlan& plan)
+{
+  if (!plan.destructiveActivationRequired || !IsPhysicalActivationPlanCurrent(plan))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            plan.correlation.transitionGeneration};
+  return BeginDestructiveActivationInternal(plan.correlation.transitionGeneration,
+                                            plan.generation);
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::BeginDestructiveActivationInternal(
+    uint64_t transitionGeneration, uint64_t physicalActivationPlanGeneration)
+{
+  if ((m_physicalActivationPlan &&
+       (!physicalActivationPlanGeneration ||
+        m_physicalActivationPlan->generation != physicalActivationPlanGeneration)) ||
+      (physicalActivationPlanGeneration &&
+       (!m_physicalActivationPlan ||
+        m_physicalActivationPlan->generation != physicalActivationPlanGeneration)))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
   if (m_preparedActivation)
     return {OutputCoordinatorResultCode::ACTIVATION_RESERVED, transitionGeneration};
   if (!m_pending)
@@ -986,8 +1183,8 @@ OutputCoordinatorResult VideoOutputCoordinator::BeginDestructiveActivation(
     return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED, transitionGeneration};
   const auto before = SnapshotState(m_active, m_pending);
   const auto correlation = Correlate(transitionGeneration);
-  m_pending->destructiveActivation =
-      DestructiveActivationAttempt{*attemptGeneration, std::nullopt, std::nullopt};
+  m_pending->destructiveActivation = DestructiveActivationAttempt{
+      *attemptGeneration, std::nullopt, std::nullopt, physicalActivationPlanGeneration};
   m_pending->state = PendingOutputState::ACTIVATING;
   LogStateMutation("begin-destructive-activation", correlation, "ACTIVATING", before,
                    SnapshotState(m_active, m_pending));
@@ -1024,13 +1221,53 @@ OutputCoordinatorResult VideoOutputCoordinator::RecordPreviousSurfaceDisposition
     uint64_t activationAttemptGeneration,
     PreviousSurfaceDisposition disposition)
 {
+  return RecordPreviousSurfaceDispositionInternal(transitionGeneration,
+                                                  activationAttemptGeneration, disposition, 0);
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::RecordPreviousSurfaceDisposition(
+    const PhysicalActivationPlan& plan,
+    uint64_t activationAttemptGeneration,
+    PreviousSurfaceDisposition disposition)
+{
+  // PRESERVED is a truthful terminal failure of a destructive plan: it records that the
+  // predecessor survived and never permits reservation derivation. Other mismatches are stale.
+  if (!plan.destructiveActivationRequired ||
+      (disposition != plan.expectedDisposition &&
+       disposition != PreviousSurfaceDisposition::PRESERVED) ||
+      !IsPhysicalActivationPlanCurrent(plan))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            plan.correlation.transitionGeneration};
+  const auto result = RecordPreviousSurfaceDispositionInternal(
+      plan.correlation.transitionGeneration, activationAttemptGeneration, disposition,
+      plan.generation);
+  if (result.code == OutputCoordinatorResultCode::PREVIOUS_SURFACE_PRESERVED)
+    m_physicalActivationPlan.reset();
+  return result;
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::RecordPreviousSurfaceDispositionInternal(
+    uint64_t transitionGeneration,
+    uint64_t activationAttemptGeneration,
+    PreviousSurfaceDisposition disposition,
+    uint64_t physicalActivationPlanGeneration)
+{
+  if ((m_physicalActivationPlan &&
+       (!physicalActivationPlanGeneration ||
+        m_physicalActivationPlan->generation != physicalActivationPlanGeneration)) ||
+      (physicalActivationPlanGeneration &&
+       (!m_physicalActivationPlan ||
+        m_physicalActivationPlan->generation != physicalActivationPlanGeneration)))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
   if (m_preparedActivation)
     return {OutputCoordinatorResultCode::ACTIVATION_RESERVED, transitionGeneration};
   if (!m_pending)
     return {OutputCoordinatorResultCode::NO_PENDING_TRANSITION};
   if (m_pending->transitionGeneration != transitionGeneration ||
       !m_pending->destructiveActivation ||
-      m_pending->destructiveActivation->generation != activationAttemptGeneration)
+      m_pending->destructiveActivation->generation != activationAttemptGeneration ||
+      m_pending->destructiveActivation->physicalActivationPlanGeneration !=
+          physicalActivationPlanGeneration)
     return {OutputCoordinatorResultCode::STALE_TRANSITION, transitionGeneration};
   if (m_pending->state != PendingOutputState::ACTIVATING ||
       (m_active && disposition == PreviousSurfaceDisposition::NOT_PRESENT) ||
@@ -1092,13 +1329,57 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
     std::optional<uint64_t> activationAttemptGeneration,
     OutputCoordinatorActivationTicket& ticket)
 {
+  return PrepareActivationInternal(transitionGeneration, surfaceToken,
+                                   activationAttemptGeneration, 0, ticket);
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
+    const PhysicalActivationPlan& plan,
+    std::optional<OutputResourceToken> surfaceToken,
+    std::optional<uint64_t> activationAttemptGeneration,
+    OutputCoordinatorActivationTicket& ticket)
+{
   ticket = {};
+  if (!IsPhysicalActivationPlanCurrent(plan) ||
+      (plan.destructiveActivationRequired &&
+       (!m_pending || m_pending->state != PendingOutputState::PREVIOUS_SURFACE_DESTROYED)) ||
+      (!plan.destructiveActivationRequired &&
+       (!m_pending || m_pending->state != PendingOutputState::READY)))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
+            plan.correlation.transitionGeneration};
+  const auto result = PrepareActivationInternal(plan.correlation.transitionGeneration,
+                                                surfaceToken, activationAttemptGeneration,
+                                                plan.generation, ticket);
+  if (result.code == OutputCoordinatorResultCode::ACTIVATION_PREPARED)
+    m_physicalActivationPlan.reset(); // The exact one-shot plan is now sealed into the ticket.
+  return result;
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::PrepareActivationInternal(
+    uint64_t transitionGeneration,
+    std::optional<OutputResourceToken> surfaceToken,
+    std::optional<uint64_t> activationAttemptGeneration,
+    uint64_t physicalActivationPlanGeneration,
+    OutputCoordinatorActivationTicket& ticket)
+{
+  ticket = {};
+  if ((m_physicalActivationPlan &&
+       (!physicalActivationPlanGeneration ||
+        m_physicalActivationPlan->generation != physicalActivationPlanGeneration)) ||
+      (physicalActivationPlanGeneration &&
+       (!m_physicalActivationPlan ||
+        m_physicalActivationPlan->generation != physicalActivationPlanGeneration)))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
   if (m_preparedActivation)
     return {OutputCoordinatorResultCode::ACTIVATION_RESERVED, transitionGeneration};
   if (!m_pending)
     return {OutputCoordinatorResultCode::NO_PENDING_TRANSITION};
   if (m_pending->transitionGeneration != transitionGeneration)
     return {OutputCoordinatorResultCode::STALE_TRANSITION, transitionGeneration};
+  if (m_pending->destructiveActivation &&
+      m_pending->destructiveActivation->physicalActivationPlanGeneration !=
+          physicalActivationPlanGeneration)
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES, transitionGeneration};
   const VideoOutputContractChangePlan changes =
       m_active ? ClassifyVideoOutputContractChange(m_active->contracts, m_pending->contracts)
                : VideoOutputContractChangePlan{OutputContractAction::TRANSITION_SURFACE,
@@ -1275,7 +1556,7 @@ OutputCoordinatorResult VideoOutputCoordinator::PrepareActivation(
   if (!nextTicket)
     return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED, transitionGeneration};
   ticket = {*nextTicket, transitionGeneration, *outputGeneration, activationAttemptGeneration,
-            surfaceToken, *ownerIdentity};
+            surfaceToken, *ownerIdentity, physicalActivationPlanGeneration};
   m_activationTicketGeneration = *nextTicket;
   ActiveOutputRecord nextActive{*outputGeneration, transitionGeneration,
                                 m_pending->authorization.targetUse, m_pending->authorization,

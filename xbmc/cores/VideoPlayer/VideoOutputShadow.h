@@ -489,9 +489,19 @@ struct OutputOwnerResourceBinding
 // coordinator publication and applied only after the matching coordinator activation commits.
 struct OutputOwnerBindingPromotionTicket
 {
+  struct SealedBinding
+  {
+    size_t index{};
+    OutputOwnerResourceBinding binding;
+  };
+
   OutputTransitionCorrelation correlation;
   OutputCoordinatorActivationTicket activation;
   uint64_t bindingRevision{};
+  // A promotion may be held across asynchronous presentation feedback. Retain the exact
+  // bindings this plan will mutate so unrelated registry revisions do not revoke it, while any
+  // change to one of these physical owners still makes the plan stale.
+  std::vector<SealedBinding> sealedBindings;
   std::vector<size_t> activate;
   std::vector<size_t> transfer;
   std::vector<size_t> retire;
@@ -509,10 +519,16 @@ struct OutputCoordinatorActivationReservation
   OutputTransitionCorrelation correlation;
   OutputCoordinatorActivationTicket coordinator;
   OutputOwnerBindingPromotionTicket ownerBindings;
+  PhysicalActivationPlan physicalPlan;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return correlation.IsValid() && coordinator.IsValid() && ownerBindings.IsValid() &&
+    const bool planLineage = physicalPlan.IsValid()
+                                 ? physicalPlan.correlation == correlation &&
+                                       physicalPlan.generation ==
+                                           coordinator.physicalActivationPlanGeneration
+                                 : coordinator.physicalActivationPlanGeneration == 0;
+    return planLineage && correlation.IsValid() && coordinator.IsValid() && ownerBindings.IsValid() &&
            ownerBindings.correlation == correlation && ownerBindings.activation == coordinator;
   }
 };
@@ -522,6 +538,13 @@ enum class OutputActivationCommitGateResult
   COMMITTED,
   BUSY,
   STALE,
+};
+
+enum class OutputActivationDeferralResult
+{
+  BEGUN,
+  WAITING_FOR_PENDING_READY,
+  STALE_CORRELATION,
 };
 
 // The callback first revalidates host/runtime tickets while the final gate is held. Returning
@@ -551,6 +574,15 @@ public:
       std::optional<OutputResourceToken> surfaceToken,
       std::optional<uint64_t> activationAttemptGeneration,
       OutputCoordinatorActivationTicket& ticket);
+  [[nodiscard]] OutputCoordinatorResult PreparePhysicalActivationPlan(
+      OutputTransitionCorrelation correlation,
+      PhysicalActivationPlan& plan,
+      PhysicalActivationPlanContext context = {});
+  [[nodiscard]] OutputCoordinatorResult PrepareCoordinatorActivation(
+      const PhysicalActivationPlan& plan,
+      std::optional<OutputResourceToken> surfaceToken,
+      std::optional<uint64_t> activationAttemptGeneration,
+      OutputCoordinatorActivationTicket& ticket);
   [[nodiscard]] bool StageExistingPhysicalBaseline(
       OutputExistingPhysicalBaselineFacts facts) noexcept;
   [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
@@ -558,6 +590,8 @@ public:
       const VideoOutputContracts& contracts) noexcept;
   [[nodiscard]] OutputCoordinatorResult BeginCoordinatorDestructiveActivation(
       OutputTransitionCorrelation correlation);
+  [[nodiscard]] OutputCoordinatorResult BeginCoordinatorDestructiveActivation(
+      const PhysicalActivationPlan& plan);
   [[nodiscard]] bool AbortCoordinatorDestructiveActivationBeforeDisposition(
       OutputTransitionCorrelation correlation, uint64_t activationAttemptGeneration) noexcept;
   [[nodiscard]] bool RequiresCoordinatorDestructiveSurfaceActivation(
@@ -568,6 +602,10 @@ public:
       OutputTransitionCorrelation correlation) const noexcept;
   [[nodiscard]] OutputCoordinatorResult RecordCoordinatorSurfaceDisposition(
       OutputTransitionCorrelation correlation,
+      uint64_t activationAttemptGeneration,
+      PreviousSurfaceDisposition disposition);
+  [[nodiscard]] OutputCoordinatorResult RecordCoordinatorSurfaceDisposition(
+      const PhysicalActivationPlan& plan,
       uint64_t activationAttemptGeneration,
       PreviousSurfaceDisposition disposition);
   [[nodiscard]] std::optional<OutputResourceToken> PreparedSurfaceOwnerToken(
@@ -701,6 +739,64 @@ public:
   [[nodiscard]] std::mutex& Mutex() noexcept { return m_mutex; }
   [[nodiscard]] VideoOutputShadowObservation AdmitRuntimeOutputCandidate(
       CurrentOutputAuthorizationCommand command);
+  [[nodiscard]] OutputOwnerBindingStatus RegisterRuntimeOutputOwnersCandidate(
+      OutputTransitionCorrelation correlation,
+      OutputOwnerInstanceIdentity ownerIdentity);
+  [[nodiscard]] OutputOwnerBindingStatus CancelRuntimeOutputOwnersCandidate(
+      OutputTransitionCorrelation correlation,
+      OutputOwnerInstanceIdentity ownerIdentity) noexcept;
+  [[nodiscard]] OutputActivationDeferralResult BeginActivationDeferral(
+      OutputTransitionCorrelation correlation);
+  [[nodiscard]] bool EndActivationDeferral(OutputTransitionCorrelation correlation) noexcept;
+  [[nodiscard]] OutputCoordinatorResult PreparePhysicalActivationPlan(
+      OutputTransitionCorrelation correlation,
+      PhysicalActivationPlan& plan,
+      PhysicalActivationPlanContext context = {});
+  [[nodiscard]] OutputCoordinatorResult BeginDestructiveActivation(
+      OutputTransitionCorrelation correlation);
+  [[nodiscard]] OutputCoordinatorResult BeginDestructiveActivation(
+      const PhysicalActivationPlan& plan);
+  [[nodiscard]] bool AbortDestructiveActivationBeforeDisposition(
+      OutputTransitionCorrelation correlation,
+      uint64_t activationAttemptGeneration) noexcept;
+  [[nodiscard]] bool RequiresDestructiveActivation(
+      OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] std::optional<uint64_t> DestructiveActivationAttempt(
+      OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] bool PreviousSurfaceDestroyed(OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] OutputCoordinatorResult RecordPreviousSurfaceDisposition(
+      OutputTransitionCorrelation correlation,
+      uint64_t activationAttemptGeneration,
+      PreviousSurfaceDisposition disposition);
+  [[nodiscard]] OutputCoordinatorResult RecordPreviousSurfaceDisposition(
+      const PhysicalActivationPlan& plan,
+      uint64_t activationAttemptGeneration,
+      PreviousSurfaceDisposition disposition);
+  [[nodiscard]] std::optional<OutputResourceToken> PreparedSurfaceOwnerToken(
+      OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] OutputOwnerBindingStatus PrepareOutputActivation(
+      OutputTransitionCorrelation correlation,
+      std::optional<OutputResourceToken> surfaceToken,
+      std::optional<uint64_t> activationAttemptGeneration,
+      OutputCoordinatorActivationReservation& reservation);
+  [[nodiscard]] OutputOwnerBindingStatus PrepareOutputActivation(
+      const PhysicalActivationPlan& plan,
+      std::optional<OutputResourceToken> surfaceToken,
+      std::optional<uint64_t> activationAttemptGeneration,
+      OutputCoordinatorActivationReservation& reservation);
+  [[nodiscard]] bool IsOutputActivationCurrent(
+      const OutputCoordinatorActivationReservation& reservation) const;
+  [[nodiscard]] OutputActivationCommitGateResult CommitOutputActivation(
+      const OutputCoordinatorActivationReservation& reservation,
+      OutputActivationCommitFunction commitHostAndRuntime,
+      void* commitContext) noexcept;
+  [[nodiscard]] OutputActivationCommitGateResult PublishOutputExecution(
+      const OutputCoordinatorActivationReservation& reservation,
+      OutputActivationCommitFunction publishExecution,
+      void* publishContext) noexcept;
+  void CancelOutputActivationReservation(
+      OutputTransitionCorrelation correlation,
+      const OutputCoordinatorActivationReservation& reservation) noexcept;
   [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
       const OutputExistingPhysicalBaselineFacts& facts,
       const VideoOutputContracts& contracts);
@@ -708,7 +804,7 @@ public:
 private:
   CurrentOutputAuthorizationMailbox m_mailbox;
   VideoOutputShadowObserver m_observer;
-  std::mutex m_mutex;
+  mutable std::mutex m_mutex;
 };
 
 } // namespace KODI::VIDEO

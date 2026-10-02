@@ -164,6 +164,22 @@ public:
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
       void* commitContext) noexcept override;
+  [[nodiscard]] bool DefersPhysicalActivationPromotion() const noexcept override { return true; }
+  [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult PublishOutputExecution(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      KODI::VIDEO::OutputActivationCommitFunction publishExecution,
+      void* publishContext) noexcept override;
+  void OutputExecutionPublished(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
+      const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
+      noexcept override;
+  [[nodiscard]] bool IsPresentationActivationCurrent(
+      const KODI::VIDEO::PresentationTargetActivationTicket& ticket) const noexcept override;
+  [[nodiscard]] bool IsOutputActivationReservationCurrent(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) const noexcept override;
   void CancelOutputActivationTransaction(
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override;
@@ -208,7 +224,17 @@ private:
 
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
   [[nodiscard]] PqFrameReadiness PreparePqSurfaceActivation(
-      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+          FirstPresentationAuthority* firstPresentation = nullptr) noexcept;
+  [[nodiscard]] uint64_t PrepareRuntimeFramePresentation(bool requestFeedback,
+                                                         bool waitForFrameCallback);
+  [[nodiscard]] bool AssociateRuntimePresentationFeedback(uint64_t feedbackId,
+                                                          uint64_t authorityIdentity);
+  [[nodiscard]] bool SetRuntimeCandidatePqAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& identity);
+  [[nodiscard]] bool ClearRuntimeCandidatePqAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& identity);
   void CancelPqSurfaceActivationBeforeMarshal() noexcept;
   void FailPqSurfaceActivation(
       KODI::WINDOWING::PresentationSurfaceIdentity surface,
@@ -221,6 +247,8 @@ private:
   [[nodiscard]] bool CompleteAbandonedVideoPreparationCancellation() noexcept;
   void ConsumeVideoOutputPreparationRequest() noexcept;
   void ConsumeRuntimeOutputRequest() noexcept;
+  void HandleNativePresentationFeedback(
+      const CWinSystemWayland::NativePresentationFeedback& feedback) noexcept;
   void AdmitStagedRuntimeOutputCandidate() noexcept;
   //! Retire presentation roles only after terminal native-surface destruction succeeded.
   void RetirePresentationTargetsAfterSurfaceDestruction() noexcept;
@@ -260,12 +288,16 @@ private:
   uint64_t m_outputPreparationSwapchainGeneration{};
 
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
+  KODI::CSignalRegistration m_nativePresentationFeedbackRegistration;
   std::vector<uint64_t> m_lastSuccessorGateDiagnostic;
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress>
       m_lastRuntimeShutdownProgress;
   KODI::RENDERING::VULKAN::VulkanPqSurfaceActivation m_pqSurfaceActivation;
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
       m_pqSurfaceActivationOwner;
+  std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+                    FirstPresentationAuthority>
+      m_claimedFirstPresentationAuthority;
   struct FinalShutdownFoundationAuthority
   {
     std::shared_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeFoundation> foundation;
@@ -318,6 +350,12 @@ private:
   std::optional<bool> m_imageDescriptionPlatformAvailableForTesting;
   std::optional<WaylandCandidateImageDescriptionAuthoritySnapshot>
       m_candidateImageDescriptionAuthorityForTesting;
+  std::function<uint64_t(bool, bool)> m_prepareFramePresentationForTesting;
+  std::function<bool(uint64_t, uint64_t)> m_associatePresentationFeedbackForTesting;
+  std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
+      m_setCandidatePqAttachmentAuthorityForTesting;
+  std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
+      m_clearCandidatePqAttachmentAuthorityForTesting;
   bool m_beginBaseRenderForTesting{};
   CSizeInt m_contextSize;
   bool m_guiCompositeAdmitted{};
