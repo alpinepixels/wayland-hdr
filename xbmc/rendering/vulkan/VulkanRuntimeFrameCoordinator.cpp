@@ -75,10 +75,7 @@ bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
   return candidate.source.epoch != accepted.source.epoch ||
          candidate.source.sequence != accepted.source.sequence ||
          candidate.source.timelineGeneration != accepted.source.timelineGeneration ||
-         candidate.placement.x != accepted.placement.x ||
-         candidate.placement.y != accepted.placement.y ||
-         candidate.placement.width != accepted.placement.width ||
-         candidate.placement.height != accepted.placement.height ||
+         candidate.placement != accepted.placement ||
          candidate.rendererExecutionGeneration != accepted.rendererExecutionGeneration ||
          candidate.runtimeGeneration != accepted.runtimeGeneration;
 }
@@ -105,9 +102,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
   {
     const auto& frame = input.videoFrame;
     const bool sourceValid = frame && frame->source.IsPresentationAdmissible();
-    const bool placementValid = frame && frame->placement.width != 0 &&
-                                frame->placement.height != 0 && frame->placement.x >= 0 &&
-                                frame->placement.y >= 0;
+    const bool placementValid = frame && frame->placement.IsStructurallyValid();
     const bool rendererGenerationValid = frame && frame->rendererExecutionGeneration != 0;
     const bool runtimeGenerationValid = frame && frame->runtimeGeneration != 0;
     const char* reason = !input.videoExpected       ? "VIDEO_NOT_EXPECTED"
@@ -121,13 +116,21 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
         KODI::UTILS::VulkanDiagnosticCategory::COMPOSITION, LOGINFO,
         "VULKAN-VIDEO-COMPOSITION VIDEO_UNAVAILABLE predicate=INPUT_VALIDATION "
         "reason={} videoExpected={} hasFrame={} source={}:{}:{} sourceValid={} "
-        "placement={}x{}+{}+{} placementValid={} rendererGeneration={} "
+        "sourceRect=({},{} {}x{}) destination=({},{} {}x{}) orientation={} sampling={} "
+        "placementValid={} rendererGeneration={} "
         "rendererGenerationValid={} runtimeGeneration={} runtimeGenerationValid={} "
         "stableRead=NOT_REACHED",
         reason, input.videoExpected, frame.has_value(), frame ? frame->source.epoch : 0,
         frame ? frame->source.sequence : 0, frame ? frame->source.timelineGeneration : 0,
-        sourceValid, frame ? frame->placement.width : 0, frame ? frame->placement.height : 0,
-        frame ? frame->placement.x : 0, frame ? frame->placement.y : 0, placementValid,
+        sourceValid, frame ? frame->placement.source.x : 0.0F,
+        frame ? frame->placement.source.y : 0.0F, frame ? frame->placement.source.width : 0.0F,
+        frame ? frame->placement.source.height : 0.0F,
+        frame ? frame->placement.destination.x : 0.0F,
+        frame ? frame->placement.destination.y : 0.0F,
+        frame ? frame->placement.destination.width : 0.0F,
+        frame ? frame->placement.destination.height : 0.0F,
+        frame ? frame->placement.orientationDegrees : 0,
+        frame ? static_cast<int>(frame->placement.sampling) : -1, placementValid,
         frame ? frame->rendererExecutionGeneration : 0, rendererGenerationValid,
         frame ? frame->runtimeGeneration : 0, runtimeGenerationValid);
     return VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;

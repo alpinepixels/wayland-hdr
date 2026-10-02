@@ -5,6 +5,7 @@ layout(set = 0, binding = 1) uniform sampler2D guiTexture;
 layout(push_constant) uniform CompositionPushConstants
 {
   vec4 videoRect;
+  vec4 sourceRect;
   vec2 videoExtent;
   vec2 outputExtent;
   float guiToWorking[9];

@@ -57,35 +57,9 @@ const char* RuntimeControllerStateName(VulkanRuntimeGenerationState::State state
   return "UNKNOWN";
 }
 
-std::optional<VulkanCompositionVideoPlacement> MakeVideoPlacement(const CRect& rect) noexcept
+VulkanCompositionVideoPlacement::Rect ToCompositionRect(const CRect& rect) noexcept
 {
-  const auto coordinate = [](float value) -> std::optional<int64_t> {
-    if (!std::isfinite(value))
-      return std::nullopt;
-    const auto rounded = static_cast<int64_t>(std::lround(value));
-    if (std::abs(value - static_cast<float>(rounded)) > 0.0001F)
-      return std::nullopt;
-    return rounded;
-  };
-
-  const auto x = coordinate(rect.x1);
-  const auto y = coordinate(rect.y1);
-  const auto right = coordinate(rect.x2);
-  const auto bottom = coordinate(rect.y2);
-  if (!x || !y || !right || !bottom || *x < 0 || *y < 0 || *right <= *x || *bottom <= *y ||
-      *right > std::numeric_limits<int32_t>::max() ||
-      *bottom > std::numeric_limits<int32_t>::max())
-    return std::nullopt;
-
-  const auto width = *right - *x;
-  const auto height = *bottom - *y;
-  if (width <= 0 || height <= 0 || width > std::numeric_limits<uint32_t>::max() ||
-      height > std::numeric_limits<uint32_t>::max())
-    return std::nullopt;
-
-  return VulkanCompositionVideoPlacement{static_cast<int32_t>(*x), static_cast<int32_t>(*y),
-                                         static_cast<uint32_t>(width),
-                                         static_cast<uint32_t>(height)};
+  return {rect.x1, rect.y1, rect.Width(), rect.Height()};
 }
 
 std::optional<VulkanNativeRuntimeAdmissionFacts> BuildNativeCoreAdmissionFacts(
@@ -1018,19 +992,34 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
   std::optional<VulkanRuntimeFrameInput::VideoFrame> videoFrame;
   const auto presentation = m_renderManager->GetVideoPresentationInfo();
   std::optional<VulkanCompositionVideoPlacement> placement;
-  if (presentation.IsCurrent() && presentation.geometry)
-    placement = MakeVideoPlacement(presentation.geometry->destination);
+  const auto* composition = runtime->CompositionGraph();
+  if (presentation.IsCurrent() && presentation.geometry && composition)
+  {
+    placement = ResolveVulkanCompositionVideoPlacement(
+        ToCompositionRect(presentation.geometry->source),
+        ToCompositionRect(presentation.geometry->destination), presentation.geometry->orientation,
+        composition->Targets().Extent());
+  }
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_ATTEMPT presentationAvailable={} "
-            "source={}:{}:{} handle={} placementValid={} rendererGeneration={} "
-            "runtimeGeneration={} geometry={} rendererGenerationValid={}",
-            presentation.IsCurrent(), presentation.identity.epoch,
-            presentation.identity.sequence, presentation.identity.timelineGeneration,
-            presentation.handle.ToString(), placement.has_value(),
-            presentation.rendererCapabilities.rendererExecutionGeneration, runtime->Generation(),
-            presentation.geometry.has_value(),
-            presentation.rendererCapabilities.rendererExecutionGeneration != 0);
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_ATTEMPT presentationAvailable={} "
+      "source={}:{}:{} handle={} placementValid={} layoutSource=({},{} {}x{}) "
+      "layoutDestination=({},{} {}x{}) orientation={} sampling={} rendererGeneration={} "
+      "runtimeGeneration={} geometry={} rendererGenerationValid={}",
+      presentation.IsCurrent(), presentation.identity.epoch, presentation.identity.sequence,
+      presentation.identity.timelineGeneration, presentation.handle.ToString(),
+      placement.has_value(), placement ? placement->source.x : 0.0F,
+      placement ? placement->source.y : 0.0F, placement ? placement->source.width : 0.0F,
+      placement ? placement->source.height : 0.0F, placement ? placement->destination.x : 0.0F,
+      placement ? placement->destination.y : 0.0F, placement ? placement->destination.width : 0.0F,
+      placement ? placement->destination.height : 0.0F,
+      placement ? placement->orientationDegrees
+                : (presentation.geometry ? presentation.geometry->orientation : UINT32_MAX),
+      placement ? static_cast<int>(placement->sampling) : -1,
+      presentation.rendererCapabilities.rendererExecutionGeneration, runtime->Generation(),
+      presentation.geometry.has_value(),
+      presentation.rendererCapabilities.rendererExecutionGeneration != 0);
 
   const bool haveExactVideoFrame = presentation.IsCurrent() && presentation.geometry && placement &&
                                    presentation.rendererCapabilities

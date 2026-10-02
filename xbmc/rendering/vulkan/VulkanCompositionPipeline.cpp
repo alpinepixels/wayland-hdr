@@ -21,14 +21,21 @@ constexpr std::array<VkDescriptorSetLayoutBinding, 2> DescriptorBindings{
 }
 
 VulkanCompositionDescriptorSet::VulkanCompositionDescriptorSet(
-    VkDevice device, VkDescriptorSetLayout layout, VkDescriptorPool pool, VkDescriptorSet set,
-    VkSampler sampler, GraphicsExecutionContextIdentity identity,
-    VulkanCompositionDescriptorImages images, VulkanDescriptorNativeApi api) noexcept
+    VkDevice device,
+    VkDescriptorSetLayout layout,
+    VkDescriptorPool pool,
+    VkDescriptorSet set,
+    VkSampler videoSampler,
+    VkSampler guiSampler,
+    GraphicsExecutionContextIdentity identity,
+    VulkanCompositionDescriptorImages images,
+    VulkanDescriptorNativeApi api) noexcept
   : m_device(device),
     m_layout(layout),
     m_pool(pool),
     m_set(set),
-    m_sampler(sampler),
+    m_videoSampler(videoSampler),
+    m_guiSampler(guiSampler),
     m_identity(identity),
     m_images(images),
     m_api(api)
@@ -37,16 +44,24 @@ VulkanCompositionDescriptorSet::VulkanCompositionDescriptorSet(
 
 VulkanCompositionDescriptorSet::~VulkanCompositionDescriptorSet()
 {
-  if (m_sampler != VK_NULL_HANDLE)
-    m_api.destroySampler(m_device, m_sampler, nullptr);
+  if (m_videoSampler != VK_NULL_HANDLE)
+    m_api.destroySampler(m_device, m_videoSampler, nullptr);
+  if (m_guiSampler != VK_NULL_HANDLE)
+    m_api.destroySampler(m_device, m_guiSampler, nullptr);
   if (m_pool != VK_NULL_HANDLE)
     m_api.destroyDescriptorPool(m_device, m_pool, nullptr);
 }
 
 VulkanCompositionDescriptorBinding VulkanCompositionDescriptorSet::Binding() const noexcept
 {
-  return {m_set, m_images.videoImageView, m_images.guiImageView, m_images.videoLayout,
-          m_images.guiLayout, m_identity, m_images.mode};
+  return {m_set,
+          m_images.videoImageView,
+          m_images.guiImageView,
+          m_images.videoLayout,
+          m_images.guiLayout,
+          m_identity,
+          m_images.mode,
+          m_images.videoSampling};
 }
 
 VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
@@ -79,23 +94,37 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
     api.destroyDescriptorPool(device.Get(), pool, nullptr);
     return result;
   }
-  VkSamplerCreateInfo samplerInfo{};
-  samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-  samplerInfo.magFilter = VK_FILTER_NEAREST;
-  samplerInfo.minFilter = VK_FILTER_NEAREST;
-  samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-  samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-  samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-  samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-  VkSampler sampler{};
-  if (api.createSampler(device.Get(), &samplerInfo, nullptr, &sampler) != VK_SUCCESS)
+  VkSamplerCreateInfo guiSamplerInfo{};
+  guiSamplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+  guiSamplerInfo.magFilter = VK_FILTER_NEAREST;
+  guiSamplerInfo.minFilter = VK_FILTER_NEAREST;
+  guiSamplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+  guiSamplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  guiSamplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  guiSamplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  VkSampler guiSampler{};
+  if (api.createSampler(device.Get(), &guiSamplerInfo, nullptr, &guiSampler) != VK_SUCCESS)
   {
     api.destroyDescriptorPool(device.Get(), pool, nullptr);
     return result;
   }
+  VkSampler videoSampler{};
+  if (images.mode == VulkanCompositionMode::VIDEO_GUI)
+  {
+    VkSamplerCreateInfo videoSamplerInfo = guiSamplerInfo;
+    videoSamplerInfo.magFilter = VK_FILTER_LINEAR;
+    videoSamplerInfo.minFilter = VK_FILTER_LINEAR;
+    if (images.videoSampling != VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP ||
+        api.createSampler(device.Get(), &videoSamplerInfo, nullptr, &videoSampler) != VK_SUCCESS)
+    {
+      api.destroySampler(device.Get(), guiSampler, nullptr);
+      api.destroyDescriptorPool(device.Get(), pool, nullptr);
+      return result;
+    }
+  }
   std::array<VkDescriptorImageInfo, 2> imagesInfo{
-      VkDescriptorImageInfo{sampler, images.videoImageView, images.videoLayout},
-      VkDescriptorImageInfo{sampler, images.guiImageView, images.guiLayout}};
+      VkDescriptorImageInfo{videoSampler, images.videoImageView, images.videoLayout},
+      VkDescriptorImageInfo{guiSampler, images.guiImageView, images.guiLayout}};
   std::array<VkWriteDescriptorSet, 2> writes{};
   if (images.mode == VulkanCompositionMode::VIDEO_GUI)
   {
@@ -115,7 +144,7 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
     api.updateDescriptorSets(device.Get(), 1, writes.data(), 0, nullptr);
   }
   result.descriptorSet = std::unique_ptr<VulkanCompositionDescriptorSet>(
-      new VulkanCompositionDescriptorSet(device.Get(), layout, pool, set, sampler,
+      new VulkanCompositionDescriptorSet(device.Get(), layout, pool, set, videoSampler, guiSampler,
                                          device.ExecutionContext(), images, api));
   return result;
 }

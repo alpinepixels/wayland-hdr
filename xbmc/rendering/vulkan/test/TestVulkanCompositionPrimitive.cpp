@@ -258,6 +258,112 @@ TEST_F(VulkanCompositionPrimitiveTest, HdrWhiteScaleAndMatrixAreSharedByBothComp
   EXPECT_EQ(recordState.constants.hdrMode, videoConstants.hdrMode);
 }
 
+TEST_F(VulkanCompositionPrimitiveTest, VideoLayoutSupportsOneToOneUpscaleAndDownscale)
+{
+  auto pipeline = MakePipeline();
+  ASSERT_TRUE(pipeline);
+
+  auto request = Request();
+  ASSERT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_FLOAT_EQ(recordState.constants.videoRect[0], 0.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.videoRect[2], 64.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.sourceRect[0], 0.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.sourceRect[2], 64.0F);
+
+  recordState = {};
+  request = Request();
+  request.gui.extent = {128, 64};
+  request.output.extent = {128, 64};
+  request.videoPlacement.destination = {0.0F, 0.0F, 128.0F, 64.0F};
+  ASSERT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_FLOAT_EQ(recordState.constants.videoRect[2], 128.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.videoRect[3], 64.0F);
+  EXPECT_EQ(request.videoPlacement.sampling,
+            VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP);
+
+  recordState = {};
+  request = Request();
+  request.videoPlacement.destination = {0.0F, 0.0F, 32.0F, 16.0F};
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+}
+
+TEST_F(VulkanCompositionPrimitiveTest, SourceCropAndOrientationAreCarriedToComposition)
+{
+  auto pipeline = MakePipeline();
+  ASSERT_TRUE(pipeline);
+  auto request = Request();
+  request.videoPlacement.source = {8.0F, 4.0F, 32.0F, 16.0F};
+  request.videoPlacement.destination = {16.0F, 8.0F, 32.0F, 16.0F};
+  ASSERT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_FLOAT_EQ(recordState.constants.sourceRect[0], 8.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.sourceRect[1], 4.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.sourceRect[2], 32.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.sourceRect[3], 16.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.videoRect[0], 16.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.videoRect[1], 8.0F);
+
+  recordState = {};
+  request.videoPlacement.orientationDegrees = 90;
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::INVALID_GEOMETRY);
+  EXPECT_EQ(recordState.drawCount, 0U);
+}
+
+TEST(VulkanCompositionSpatialLayoutTest, OutputClippingAdjustsTheSourceCropProportionally)
+{
+  const auto layout = ResolveVulkanCompositionVideoPlacement(
+      {0.0F, 0.0F, 100.0F, 50.0F}, {-10.0F, -5.0F, 100.0F, 50.0F}, 0, {64, 32});
+  ASSERT_TRUE(layout);
+  EXPECT_FLOAT_EQ(layout->destination.x, 0.0F);
+  EXPECT_FLOAT_EQ(layout->destination.y, 0.0F);
+  EXPECT_FLOAT_EQ(layout->destination.width, 64.0F);
+  EXPECT_FLOAT_EQ(layout->destination.height, 32.0F);
+  EXPECT_FLOAT_EQ(layout->source.x, 10.0F);
+  EXPECT_FLOAT_EQ(layout->source.y, 5.0F);
+  EXPECT_FLOAT_EQ(layout->source.width, 64.0F);
+  EXPECT_FLOAT_EQ(layout->source.height, 32.0F);
+  EXPECT_FALSE(ResolveVulkanCompositionVideoPlacement({0.0F, 0.0F, 64.0F, 32.0F},
+                                                      {0.0F, 0.0F, 64.0F, 32.0F}, 180, {64, 32}));
+  EXPECT_FALSE(ResolveVulkanCompositionVideoPlacement({0.0F, 0.0F, 64.0F, 32.0F},
+                                                      {100.0F, 0.0F, 64.0F, 32.0F}, 0, {64, 32}));
+}
+
+TEST(VulkanCompositionSpatialLayoutTest, CarriesAuthoritativeSideBySideAndTopBottomCrops)
+{
+  const auto left = ResolveVulkanCompositionVideoPlacement(
+      {0.0F, 0.0F, 960.0F, 1080.0F}, {0.0F, 0.0F, 1920.0F, 1080.0F}, 0, {1920, 1080});
+  const auto right = ResolveVulkanCompositionVideoPlacement(
+      {960.0F, 0.0F, 960.0F, 1080.0F}, {0.0F, 0.0F, 1920.0F, 1080.0F}, 0, {1920, 1080});
+  const auto top = ResolveVulkanCompositionVideoPlacement(
+      {0.0F, 0.0F, 1920.0F, 540.0F}, {0.0F, 0.0F, 1920.0F, 1080.0F}, 0, {1920, 1080});
+  const auto bottom = ResolveVulkanCompositionVideoPlacement(
+      {0.0F, 540.0F, 1920.0F, 540.0F}, {0.0F, 0.0F, 1920.0F, 1080.0F}, 0, {1920, 1080});
+  ASSERT_TRUE(left && right && top && bottom);
+  EXPECT_FLOAT_EQ(left->source.x, 0.0F);
+  EXPECT_FLOAT_EQ(right->source.x, 960.0F);
+  EXPECT_FLOAT_EQ(left->source.width, 960.0F);
+  EXPECT_FLOAT_EQ(right->source.width, 960.0F);
+  EXPECT_FLOAT_EQ(top->source.y, 0.0F);
+  EXPECT_FLOAT_EQ(bottom->source.y, 540.0F);
+  EXPECT_FLOAT_EQ(top->source.height, 540.0F);
+  EXPECT_FLOAT_EQ(bottom->source.height, 540.0F);
+}
+
+TEST_F(VulkanCompositionPrimitiveTest, OutOfBoundsSourceLayoutFailsBeforeRecording)
+{
+  auto pipeline = MakePipeline();
+  ASSERT_TRUE(pipeline);
+  auto request = Request();
+  request.videoPlacement.source = {60.0F, 0.0F, 8.0F, 32.0F};
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::INVALID_GEOMETRY);
+  EXPECT_EQ(recordState.drawCount, 0U);
+}
+
 TEST_F(VulkanCompositionPrimitiveTest, RejectsContractOrGeometryMismatchBeforeRecording)
 {
   auto pipeline = MakePipeline();
@@ -276,11 +382,12 @@ TEST_F(VulkanCompositionPrimitiveTest, RejectsContractOrGeometryMismatchBeforeRe
   EXPECT_EQ(recordState.drawCount, 0U);
 
   request = Request();
-  request.videoPlacement.width = 32;
+  request.videoPlacement.destination.width = 32;
   EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
-            VulkanCompositionRecordStatus::INVALID_GEOMETRY);
-  EXPECT_EQ(recordState.drawCount, 0U);
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_EQ(recordState.drawCount, 1U);
 
+  recordState = {};
   request = Request();
   request.output.identity.executionContext = {GraphicsBackendType::VULKAN,
                                                 GraphicsPhysicalDeviceIdentity{8}, 19};

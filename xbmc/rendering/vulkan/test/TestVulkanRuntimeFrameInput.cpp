@@ -25,10 +25,10 @@ TEST(VulkanRuntimeFrameInputTest, ValidVideoFrameCarriesExactIdentityAndPlacemen
   EXPECT_EQ(frame.source.epoch, 1u);
   EXPECT_EQ(frame.source.sequence, 2u);
   EXPECT_EQ(frame.source.timelineGeneration, 3u);
-  EXPECT_EQ(frame.placement.x, 4);
-  EXPECT_EQ(frame.placement.y, 5);
-  EXPECT_EQ(frame.placement.width, 64u);
-  EXPECT_EQ(frame.placement.height, 36u);
+  EXPECT_EQ(frame.placement.destination.x, 4.0F);
+  EXPECT_EQ(frame.placement.destination.y, 5.0F);
+  EXPECT_EQ(frame.placement.destination.width, 64.0F);
+  EXPECT_EQ(frame.placement.destination.height, 36.0F);
 }
 
 TEST(VulkanRuntimeFrameInputTest, MissingExpectedVideoFrameIsNotGuiOnly)
@@ -59,7 +59,7 @@ TEST(VulkanRuntimeFrameInputTest, InvalidVideoFrameFailsClosed)
   EXPECT_FALSE(frame.IsValid());
 
   frame = ValidVideoFrame();
-  frame.placement.width = 0;
+  frame.placement.destination.width = 0;
   EXPECT_FALSE(frame.IsValid());
 
   frame = ValidVideoFrame();

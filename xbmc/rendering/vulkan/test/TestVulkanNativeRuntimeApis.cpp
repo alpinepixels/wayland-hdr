@@ -1,6 +1,8 @@
-#include "../VulkanNativeRuntimeBuilder.h"
 #include "../VulkanCompositionPipeline.h"
+#include "../VulkanNativeRuntimeBuilder.h"
 #include "../VulkanRuntimeSdrOutputDescriptor.h"
+
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -19,6 +21,8 @@ struct DescriptorState
   int updateCalls{};
   VkImageView lastView{};
   VkImageLayout lastLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+  std::vector<VkFilter> samplerFilters;
+  std::vector<VkSampler> writtenSamplers;
 };
 
 DescriptorState* g_descriptorState{};
@@ -42,11 +46,14 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateSet(VkDevice, const VkDescriptorSetAlloca
   *set = reinterpret_cast<VkDescriptorSet>(0x102);
   return VK_SUCCESS;
 }
-VKAPI_ATTR VkResult VKAPI_CALL CreateSampler(VkDevice, const VkSamplerCreateInfo*,
-                                             const VkAllocationCallbacks*, VkSampler* sampler)
+VKAPI_ATTR VkResult VKAPI_CALL CreateSampler(VkDevice,
+                                             const VkSamplerCreateInfo* info,
+                                             const VkAllocationCallbacks*,
+                                             VkSampler* sampler)
 {
   ++g_descriptorState->samplerCreates;
-  *sampler = reinterpret_cast<VkSampler>(0x103);
+  g_descriptorState->samplerFilters.push_back(info->magFilter);
+  *sampler = reinterpret_cast<VkSampler>(0x103 + g_descriptorState->samplerCreates);
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL DestroySampler(VkDevice, VkSampler,
@@ -62,6 +69,8 @@ VKAPI_ATTR void VKAPI_CALL UpdateSets(VkDevice, uint32_t count, const VkWriteDes
   {
     g_descriptorState->lastView = writes[0].pImageInfo->imageView;
     g_descriptorState->lastLayout = writes[0].pImageInfo->imageLayout;
+    for (uint32_t i = 0; i < count; ++i)
+      g_descriptorState->writtenSamplers.push_back(writes[i].pImageInfo->sampler);
   }
 }
 
@@ -127,11 +136,27 @@ TEST(VulkanNativeRuntimeApisTest, CompositionAndOutputDescriptorsUseInjectedOper
     EXPECT_EQ(descriptor->Set(), reinterpret_cast<VkDescriptorSet>(0x102));
     EXPECT_EQ(state.lastView, view);
   }
-  EXPECT_EQ(state.poolCreates, 2);
-  EXPECT_EQ(state.poolDestroys, 2);
-  EXPECT_EQ(state.setAllocations, 2);
-  EXPECT_EQ(state.samplerCreates, 2);
-  EXPECT_EQ(state.samplerDestroys, 2);
-  EXPECT_EQ(state.updateCalls, 2);
+  {
+    const VulkanCompositionDescriptorImages images{
+        reinterpret_cast<VkImageView>(0x203), view, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VulkanCompositionMode::VIDEO_GUI};
+    auto result = CreateVulkanCompositionDescriptorSet(device, layout, images, api);
+    ASSERT_NE(result.descriptorSet, nullptr);
+    EXPECT_EQ(result.descriptorSet->Binding().videoSampling,
+              VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP);
+    EXPECT_NE(result.descriptorSet->VideoSampler(), result.descriptorSet->GuiSampler());
+    ASSERT_EQ(state.samplerFilters.size(), 4U);
+    EXPECT_EQ(state.samplerFilters[2], VK_FILTER_NEAREST);
+    EXPECT_EQ(state.samplerFilters[3], VK_FILTER_LINEAR);
+    ASSERT_EQ(state.writtenSamplers.size(), 4U);
+    EXPECT_EQ(state.writtenSamplers[2], result.descriptorSet->VideoSampler());
+    EXPECT_EQ(state.writtenSamplers[3], result.descriptorSet->GuiSampler());
+  }
+  EXPECT_EQ(state.poolCreates, 3);
+  EXPECT_EQ(state.poolDestroys, 3);
+  EXPECT_EQ(state.setAllocations, 3);
+  EXPECT_EQ(state.samplerCreates, 4);
+  EXPECT_EQ(state.samplerDestroys, 4);
+  EXPECT_EQ(state.updateCalls, 3);
   g_descriptorState = nullptr;
 }

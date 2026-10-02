@@ -1357,6 +1357,24 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_NE(secondCompositionCompletionValue, firstCompositionCompletionValue);
   EXPECT_EQ(state.outputDrawCalls, 2U);
   EXPECT_EQ(coordinator.State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  auto geometryOnlyInput = GuiOnlyFrameInput(bundle);
+  geometryOnlyInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  geometryOnlyInput.videoExpected = true;
+  geometryOnlyInput.videoFrame =
+      VulkanRuntimeFrameInput::VideoFrame{sourceNext, {0, 0, 64, 36}, 7, bundle.Generation()};
+  EXPECT_FALSE(coordinator.HasUnconsumedAcceptedVideoInput(geometryOnlyInput));
+  const auto acceptedRuntimeGeneration = geometryOnlyInput.videoFrame->runtimeGeneration;
+  geometryOnlyInput.videoFrame->placement.source = {4.0F, 0.0F, 60.0F, 36.0F};
+  EXPECT_TRUE(coordinator.HasUnconsumedAcceptedVideoInput(geometryOnlyInput));
+  EXPECT_EQ(geometryOnlyInput.videoFrame->runtimeGeneration, acceptedRuntimeGeneration);
+  geometryOnlyInput.videoFrame->placement.source = {0.0F, 0.0F, 64.0F, 36.0F};
+  geometryOnlyInput.videoFrame->placement.destination.x = 3.0F;
+  EXPECT_TRUE(coordinator.HasUnconsumedAcceptedVideoInput(geometryOnlyInput));
+  ASSERT_TRUE(videoGraph->Producer().Publication().Current());
+  const auto publishedVideoSource = videoGraph->Producer().Publication().Current()->source;
+  EXPECT_EQ(publishedVideoSource.epoch, sourceNext.epoch);
+  EXPECT_EQ(publishedVideoSource.sequence, sourceNext.sequence);
+  EXPECT_EQ(publishedVideoSource.timelineGeneration, sourceNext.timelineGeneration);
 
   videoGraph.reset();
   g_videoGraphAttachState = nullptr;

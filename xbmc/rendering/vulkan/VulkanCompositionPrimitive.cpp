@@ -3,6 +3,7 @@
 #include "VulkanCompositionColor.h"
 #include "VulkanGuiWorkingTargetContract.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace KODI::RENDERING::VULKAN
@@ -17,13 +18,78 @@ bool ValidColor(const KODI::VIDEO::GuiCompositionColorDomain& color,
          color.qualification == KODI::VIDEO::GuiColorDomainQualification::QUALIFIED;
 }
 
-bool InsideOutput(const VulkanCompositionVideoPlacement& placement, VkExtent2D extent) noexcept
+bool FinitePositive(const VulkanCompositionVideoPlacement::Rect& rect) noexcept
 {
-  return placement.width != 0 && placement.height != 0 && placement.x >= 0 && placement.y >= 0 &&
-         static_cast<uint64_t>(placement.x) + placement.width <= extent.width &&
-         static_cast<uint64_t>(placement.y) + placement.height <= extent.height;
+  return std::isfinite(rect.x) && std::isfinite(rect.y) && std::isfinite(rect.width) &&
+         std::isfinite(rect.height) && rect.width > 0.0F && rect.height > 0.0F;
 }
 } // namespace
+
+bool VulkanCompositionVideoPlacement::IsStructurallyValid() const noexcept
+{
+  return FinitePositive(source) && FinitePositive(destination) && orientationDegrees == 0 &&
+         sampling == SamplingPolicy::LINEAR_CLAMP;
+}
+
+bool VulkanCompositionVideoPlacement::IsValidFor(VkExtent2D sourceExtent,
+                                                 VkExtent2D outputExtent) const noexcept
+{
+  if (!IsStructurallyValid() || sourceExtent.width == 0 || sourceExtent.height == 0 ||
+      outputExtent.width == 0 || outputExtent.height == 0)
+    return false;
+
+  const double sourceRight = static_cast<double>(source.x) + static_cast<double>(source.width);
+  const double sourceBottom = static_cast<double>(source.y) + static_cast<double>(source.height);
+  const double destinationRight =
+      static_cast<double>(destination.x) + static_cast<double>(destination.width);
+  const double destinationBottom =
+      static_cast<double>(destination.y) + static_cast<double>(destination.height);
+  return source.x >= 0.0F && source.y >= 0.0F && source.width > 0.0F && source.height > 0.0F &&
+         sourceRight <= sourceExtent.width && sourceBottom <= sourceExtent.height &&
+         destination.x >= 0.0F && destination.y >= 0.0F && destinationRight <= outputExtent.width &&
+         destinationBottom <= outputExtent.height;
+}
+
+std::optional<VulkanCompositionVideoPlacement> ResolveVulkanCompositionVideoPlacement(
+    VulkanCompositionVideoPlacement::Rect source,
+    VulkanCompositionVideoPlacement::Rect destination,
+    uint32_t orientationDegrees,
+    VkExtent2D outputExtent) noexcept
+{
+  using Placement = VulkanCompositionVideoPlacement;
+  if (!FinitePositive(source) || !FinitePositive(destination) || orientationDegrees != 0 ||
+      outputExtent.width == 0 || outputExtent.height == 0)
+    return std::nullopt;
+
+  const double destinationX = static_cast<double>(destination.x);
+  const double destinationY = static_cast<double>(destination.y);
+  const double destinationWidth = static_cast<double>(destination.width);
+  const double destinationHeight = static_cast<double>(destination.height);
+  const double left = std::max(0.0, destinationX);
+  const double top = std::max(0.0, destinationY);
+  const double right =
+      std::min(static_cast<double>(outputExtent.width), destinationX + destinationWidth);
+  const double bottom =
+      std::min(static_cast<double>(outputExtent.height), destinationY + destinationHeight);
+  if (!(right > left && bottom > top))
+    return std::nullopt;
+
+  const double leftRatio = (left - destinationX) / destinationWidth;
+  const double topRatio = (top - destinationY) / destinationHeight;
+  const double rightRatio = (right - destinationX) / destinationWidth;
+  const double bottomRatio = (bottom - destinationY) / destinationHeight;
+
+  Placement resolved;
+  resolved.destination = {static_cast<float>(left), static_cast<float>(top),
+                          static_cast<float>(right - left), static_cast<float>(bottom - top)};
+  resolved.source = {source.x + static_cast<float>(leftRatio) * source.width,
+                     source.y + static_cast<float>(topRatio) * source.height,
+                     static_cast<float>(rightRatio - leftRatio) * source.width,
+                     static_cast<float>(bottomRatio - topRatio) * source.height};
+  resolved.orientationDegrees = orientationDegrees;
+  resolved.sampling = Placement::SamplingPolicy::LINEAR_CLAMP;
+  return resolved.IsStructurallyValid() ? std::optional<Placement>(resolved) : std::nullopt;
+}
 
 VulkanCompositionRecordStatus RecordVulkanComposition(
     VkCommandBuffer commandBuffer,
@@ -57,7 +123,8 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
     return VulkanCompositionRecordStatus::INVALID_DESCRIPTOR_BINDING;
   if (request.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
       (request.descriptors.videoImageView != request.video.imageView ||
-       request.descriptors.videoLayout != VK_IMAGE_LAYOUT_GENERAL))
+       request.descriptors.videoLayout != VK_IMAGE_LAYOUT_GENERAL ||
+       request.descriptors.videoSampling != request.videoPlacement.sampling))
     return VulkanCompositionRecordStatus::INVALID_DESCRIPTOR_BINDING;
   if (pipeline.ExecutionContext() != request.output.identity.executionContext ||
       (request.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
@@ -68,9 +135,7 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
       request.gui.extent.width != request.output.extent.width ||
       request.gui.extent.height != request.output.extent.height ||
       (request.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
-       (request.video.extent.width != request.videoPlacement.width ||
-        request.video.extent.height != request.videoPlacement.height ||
-        !InsideOutput(request.videoPlacement, request.output.extent))))
+       !request.videoPlacement.IsValidFor(request.video.extent, request.output.extent)))
     return VulkanCompositionRecordStatus::INVALID_GEOMETRY;
 
   KODI::VIDEO::GuiColorPrimaries expectedVideoPrimaries;
@@ -95,10 +160,14 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
     return VulkanCompositionRecordStatus::INVALID_REQUEST;
 
   VulkanCompositionPushConstants constants{};
-  constants.videoRect[0] = static_cast<float>(request.videoPlacement.x);
-  constants.videoRect[1] = static_cast<float>(request.videoPlacement.y);
-  constants.videoRect[2] = static_cast<float>(request.videoPlacement.width);
-  constants.videoRect[3] = static_cast<float>(request.videoPlacement.height);
+  constants.videoRect[0] = request.videoPlacement.destination.x;
+  constants.videoRect[1] = request.videoPlacement.destination.y;
+  constants.videoRect[2] = request.videoPlacement.destination.width;
+  constants.videoRect[3] = request.videoPlacement.destination.height;
+  constants.sourceRect[0] = request.videoPlacement.source.x;
+  constants.sourceRect[1] = request.videoPlacement.source.y;
+  constants.sourceRect[2] = request.videoPlacement.source.width;
+  constants.sourceRect[3] = request.videoPlacement.source.height;
   constants.videoExtent[0] = static_cast<float>(request.video.extent.width);
   constants.videoExtent[1] = static_cast<float>(request.video.extent.height);
   constants.outputExtent[0] = static_cast<float>(request.output.extent.width);
@@ -113,6 +182,8 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
   constants.guiWhiteScale = constants.hdrMode
                                 ? *ResolveGuiHdrWhiteScale(*request.guiReferenceWhiteNits)
                                 : 1.0F;
+  constants.padding[0] = request.videoPlacement.orientationDegrees;
+  constants.padding[1] = static_cast<uint32_t>(request.videoPlacement.sampling);
 
   api.bindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Pipeline());
   const VkViewport viewport{0.0F, static_cast<float>(request.output.extent.height),

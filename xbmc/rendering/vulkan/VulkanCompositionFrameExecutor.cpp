@@ -168,36 +168,37 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   {
     const auto gui = m_guiLease->View();
     const auto videoView = m_videoLease->View();
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-GUI phase=COMPOSITION_INPUT mode=VIDEO_GUI "
-              "guiPoolGeneration={} guiSlot={} guiSlotGeneration={} guiTargetGeneration={} "
-              "guiImageGeneration={} guiExtent={}x{} guiLayout={} guiFormat={} "
-              "guiViewValid={} guiPremultiplied={} guiReferenceWhiteIsSdr={} "
-              "guiDescriptorMatches={} guiEnvelopeKnown={} "
-              "videoSource={}:{}:{} videoTargetGeneration={} videoImageGeneration={} "
-              "videoExtent={}x{} videoLayout={} videoViewValid={} videoDescriptorMatches={} "
-              "videoPlacement=({},{} {}x{}) outputPoolGeneration={} outputSlot={} "
-              "outputSlotGeneration={} outputTargetGeneration={} outputImageGeneration={} "
-              "outputExtent={}x{} executionContextGeneration={}",
-              gui.Identity().poolGeneration, gui.Identity().slot,
-              gui.Identity().slotGeneration, gui.Identity().targetGeneration,
-              gui.ImageGeneration(), gui.Extent().width, gui.Extent().height,
-              static_cast<int>(gui.Layout()), static_cast<int>(gui.Format()), gui.IsValid(),
-              m_input.guiPremultipliedAlpha, m_input.guiReferenceWhiteIsSdr,
-              m_input.descriptors.guiImageView == gui.ImageView(),
-              m_input.guiSignalEnvelope.IsKnown(), videoView.source.epoch,
-              videoView.source.sequence, videoView.source.timelineGeneration,
-              videoView.targetGeneration, videoView.imageGeneration,
-              videoView.extent.width, videoView.extent.height,
-              static_cast<int>(videoView.layout), videoView.IsStructurallyValid(),
-              m_input.descriptors.videoImageView == videoView.imageView,
-              m_input.videoPlacement.x, m_input.videoPlacement.y,
-              m_input.videoPlacement.width, m_input.videoPlacement.height,
-              outputIdentity.poolGeneration, outputIdentity.slot,
-              outputIdentity.slotGeneration, outputIdentity.targetGeneration,
-              outputIdentity.imageGeneration, m_outputLease->View().extent.width,
-              m_outputLease->View().extent.height,
-              m_executionContext.contextGeneration);
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-GUI phase=COMPOSITION_INPUT mode=VIDEO_GUI "
+        "guiPoolGeneration={} guiSlot={} guiSlotGeneration={} guiTargetGeneration={} "
+        "guiImageGeneration={} guiExtent={}x{} guiLayout={} guiFormat={} "
+        "guiViewValid={} guiPremultiplied={} guiReferenceWhiteIsSdr={} "
+        "guiDescriptorMatches={} guiEnvelopeKnown={} "
+        "videoSource={}:{}:{} videoTargetGeneration={} videoImageGeneration={} "
+        "videoExtent={}x{} videoLayout={} videoViewValid={} videoDescriptorMatches={} "
+        "videoSourceRect=({},{} {}x{}) videoDestination=({},{} {}x{}) "
+        "videoOrientation={} videoSampling={} outputPoolGeneration={} outputSlot={} "
+        "outputSlotGeneration={} outputTargetGeneration={} outputImageGeneration={} "
+        "outputExtent={}x{} executionContextGeneration={}",
+        gui.Identity().poolGeneration, gui.Identity().slot, gui.Identity().slotGeneration,
+        gui.Identity().targetGeneration, gui.ImageGeneration(), gui.Extent().width,
+        gui.Extent().height, static_cast<int>(gui.Layout()), static_cast<int>(gui.Format()),
+        gui.IsValid(), m_input.guiPremultipliedAlpha, m_input.guiReferenceWhiteIsSdr,
+        m_input.descriptors.guiImageView == gui.ImageView(), m_input.guiSignalEnvelope.IsKnown(),
+        videoView.source.epoch, videoView.source.sequence, videoView.source.timelineGeneration,
+        videoView.targetGeneration, videoView.imageGeneration, videoView.extent.width,
+        videoView.extent.height, static_cast<int>(videoView.layout),
+        videoView.IsStructurallyValid(), m_input.descriptors.videoImageView == videoView.imageView,
+        m_input.videoPlacement.source.x, m_input.videoPlacement.source.y,
+        m_input.videoPlacement.source.width, m_input.videoPlacement.source.height,
+        m_input.videoPlacement.destination.x, m_input.videoPlacement.destination.y,
+        m_input.videoPlacement.destination.width, m_input.videoPlacement.destination.height,
+        m_input.videoPlacement.orientationDegrees,
+        static_cast<int>(m_input.videoPlacement.sampling), outputIdentity.poolGeneration,
+        outputIdentity.slot, outputIdentity.slotGeneration, outputIdentity.targetGeneration,
+        outputIdentity.imageGeneration, m_outputLease->View().extent.width,
+        m_outputLease->View().extent.height, m_executionContext.contextGeneration);
   }
   auto mappedGuiEnvelope = m_input.guiSignalEnvelope;
   if (m_input.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020)

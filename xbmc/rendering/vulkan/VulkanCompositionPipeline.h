@@ -18,6 +18,8 @@ struct VulkanCompositionDescriptorImages
   VkImageLayout videoLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   VkImageLayout guiLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   VulkanCompositionMode mode{VulkanCompositionMode::VIDEO_GUI};
+  VulkanCompositionVideoPlacement::SamplingPolicy videoSampling{
+      VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP};
 };
 
 struct VulkanCompositionDescriptorSetResult;
@@ -31,7 +33,8 @@ public:
 
   [[nodiscard]] VkDescriptorSet Set() const noexcept { return m_set; }
   [[nodiscard]] VkDescriptorSetLayout Layout() const noexcept { return m_layout; }
-  [[nodiscard]] VkSampler Sampler() const noexcept { return m_sampler; }
+  [[nodiscard]] VkSampler VideoSampler() const noexcept { return m_videoSampler; }
+  [[nodiscard]] VkSampler GuiSampler() const noexcept { return m_guiSampler; }
   [[nodiscard]] VulkanCompositionDescriptorBinding Binding() const noexcept;
 
 private:
@@ -40,8 +43,12 @@ private:
       const VulkanDevice& device, VkDescriptorSetLayout layout,
       const VulkanCompositionDescriptorImages& images,
       const VulkanDescriptorNativeApi& descriptorApi) noexcept;
-  VulkanCompositionDescriptorSet(VkDevice device, VkDescriptorSetLayout layout, VkDescriptorPool pool,
-                                 VkDescriptorSet set, VkSampler sampler,
+  VulkanCompositionDescriptorSet(VkDevice device,
+                                 VkDescriptorSetLayout layout,
+                                 VkDescriptorPool pool,
+                                 VkDescriptorSet set,
+                                 VkSampler videoSampler,
+                                 VkSampler guiSampler,
                                  GraphicsExecutionContextIdentity identity,
                                  VulkanCompositionDescriptorImages images,
                                  VulkanDescriptorNativeApi api) noexcept;
@@ -50,7 +57,8 @@ private:
   VkDescriptorSetLayout m_layout{};
   VkDescriptorPool m_pool{};
   VkDescriptorSet m_set{};
-  VkSampler m_sampler{};
+  VkSampler m_videoSampler{};
+  VkSampler m_guiSampler{};
   GraphicsExecutionContextIdentity m_identity;
   VulkanCompositionDescriptorImages m_images;
   VulkanDescriptorNativeApi m_api;

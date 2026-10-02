@@ -54,9 +54,8 @@ struct VulkanRuntimeFrameInput
 
     [[nodiscard]] bool IsValid() const noexcept
     {
-      return source.IsPresentationAdmissible() && placement.width != 0 && placement.height != 0 &&
-             placement.x >= 0 && placement.y >= 0 && rendererExecutionGeneration != 0 &&
-             runtimeGeneration != 0;
+      return source.IsPresentationAdmissible() && placement.IsStructurallyValid() &&
+             rendererExecutionGeneration != 0 && runtimeGeneration != 0;
     }
   };
 

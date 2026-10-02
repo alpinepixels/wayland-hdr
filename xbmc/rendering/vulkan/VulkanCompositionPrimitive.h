@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -17,6 +18,50 @@ enum class VulkanCompositionMode
   GUI_ONLY,
   VIDEO_GUI,
 };
+
+struct VulkanCompositionVideoPlacement
+{
+  struct Rect
+  {
+    float x{};
+    float y{};
+    float width{};
+    float height{};
+
+    friend bool operator==(const Rect&, const Rect&) = default;
+  };
+
+  enum class SamplingPolicy : uint32_t
+  {
+    LINEAR_CLAMP,
+  };
+
+  VulkanCompositionVideoPlacement() = default;
+  VulkanCompositionVideoPlacement(float x, float y, float width, float height) noexcept
+    : source{0.0F, 0.0F, width, height},
+      destination{x, y, width, height}
+  {
+  }
+
+  Rect source;
+  Rect destination;
+  uint32_t orientationDegrees{};
+  SamplingPolicy sampling{SamplingPolicy::LINEAR_CLAMP};
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept;
+  [[nodiscard]] bool IsValidFor(VkExtent2D sourceExtent, VkExtent2D outputExtent) const noexcept;
+
+  friend bool operator==(const VulkanCompositionVideoPlacement&,
+                         const VulkanCompositionVideoPlacement&) = default;
+};
+
+//! Clips only to the physical composition target. Kodi remains the authority
+//! for aspect, zoom, stereo selection and source/destination geometry.
+[[nodiscard]] std::optional<VulkanCompositionVideoPlacement> ResolveVulkanCompositionVideoPlacement(
+    VulkanCompositionVideoPlacement::Rect source,
+    VulkanCompositionVideoPlacement::Rect destination,
+    uint32_t orientationDegrees,
+    VkExtent2D outputExtent) noexcept;
 
 struct VulkanCompositionDescriptorBinding
 {
@@ -27,21 +72,17 @@ struct VulkanCompositionDescriptorBinding
   VkImageLayout guiLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   GraphicsExecutionContextIdentity executionContext;
   VulkanCompositionMode mode{VulkanCompositionMode::VIDEO_GUI};
+  VulkanCompositionVideoPlacement::SamplingPolicy videoSampling{
+      VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP};
 
   [[nodiscard]] bool IsValid(VulkanCompositionMode expected = VulkanCompositionMode::VIDEO_GUI) const noexcept
   {
     return descriptorSet != VK_NULL_HANDLE && guiImageView != VK_NULL_HANDLE &&
            executionContext.IsValid() && mode == expected &&
-           (expected == VulkanCompositionMode::GUI_ONLY || videoImageView != VK_NULL_HANDLE);
+           (expected == VulkanCompositionMode::GUI_ONLY ||
+            (videoImageView != VK_NULL_HANDLE &&
+             videoSampling == VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP));
   }
-};
-
-struct VulkanCompositionVideoPlacement
-{
-  int32_t x{};
-  int32_t y{};
-  uint32_t width{};
-  uint32_t height{};
 };
 
 struct VulkanCompositionGuiInput
@@ -89,6 +130,7 @@ struct VulkanCompositionRequest
 struct VulkanCompositionPushConstants
 {
   float videoRect[4]{};
+  float sourceRect[4]{};
   float videoExtent[2]{};
   float outputExtent[2]{};
   float guiToWorking[9]{};
@@ -98,13 +140,14 @@ struct VulkanCompositionPushConstants
 };
 
 static_assert(offsetof(VulkanCompositionPushConstants, videoRect) == 0);
-static_assert(offsetof(VulkanCompositionPushConstants, videoExtent) == 16);
-static_assert(offsetof(VulkanCompositionPushConstants, outputExtent) == 24);
-static_assert(offsetof(VulkanCompositionPushConstants, guiToWorking) == 32);
-static_assert(offsetof(VulkanCompositionPushConstants, hdrMode) == 68);
-static_assert(offsetof(VulkanCompositionPushConstants, guiWhiteScale) == 72);
-static_assert(offsetof(VulkanCompositionPushConstants, padding) == 76);
-static_assert(sizeof(VulkanCompositionPushConstants) == 84);
+static_assert(offsetof(VulkanCompositionPushConstants, sourceRect) == 16);
+static_assert(offsetof(VulkanCompositionPushConstants, videoExtent) == 32);
+static_assert(offsetof(VulkanCompositionPushConstants, outputExtent) == 40);
+static_assert(offsetof(VulkanCompositionPushConstants, guiToWorking) == 48);
+static_assert(offsetof(VulkanCompositionPushConstants, hdrMode) == 84);
+static_assert(offsetof(VulkanCompositionPushConstants, guiWhiteScale) == 88);
+static_assert(offsetof(VulkanCompositionPushConstants, padding) == 92);
+static_assert(sizeof(VulkanCompositionPushConstants) == 100);
 
 enum class VulkanCompositionRecordStatus
 {
