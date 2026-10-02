@@ -784,6 +784,7 @@ bool CWinSystemWaylandVulkan::BeginRender()
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
     return false;
   PublishCurrentVideoFrame();
+  ProgressPresentationTargetRetirement();
   CRenderSystemVulkan::SetGuiAdmissionDeferred(true);
   if (m_runtimeController->BeginRender())
   {
@@ -792,6 +793,130 @@ bool CWinSystemWaylandVulkan::BeginRender()
   }
   CRenderSystemVulkan::SetGuiAdmissionDeferred(false);
   return false;
+}
+
+void CWinSystemWaylandVulkan::ProgressPresentationTargetRetirement() noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!CheckRuntimeOwnerThread())
+    return;
+
+  auto& authority = GetPresentationTargetAuthority();
+  const auto before = authority.Snapshot();
+  if (!before.retiring)
+    return;
+  const auto retiring = *before.retiring;
+  const PresentationTargetUseCorrelation target{retiring.generation, retiring.identity};
+  if (!target.IsValid() || retiring.useAdmission != PresentationTargetUseAdmission::CLOSED)
+    return;
+
+  PresentationTargetRetirementEvidence evidence{retiring.generation, retiring.identity};
+  std::string unavailableReason;
+  if (m_renderManager)
+  {
+    const auto request = m_renderManager->RequestPresentationTargetRealizationRetirement(
+        retiring.generation, retiring.identity);
+    if (request != PresentationTargetRealizationRetirementRequestResult::REQUESTED &&
+        request != PresentationTargetRealizationRetirementRequestResult::ALREADY_REQUESTED &&
+        request != PresentationTargetRealizationRetirementRequestResult::NOT_PARTICIPATING)
+    {
+      unavailableReason = "VIDEO_REALIZATION_RETIREMENT_REQUEST_REJECTED";
+    }
+    else if (const auto observed = m_renderManager->ObservePresentationTargetRetirementEvidence(
+                 retiring.generation, retiring.identity, &unavailableReason))
+      evidence = *observed;
+  }
+  else
+  {
+    const auto video = GetVideoOutputTransitionService().ObservePresentationTargetVideoRetirement(
+        retiring.generation, retiring.identity);
+    if (video.frameReferences)
+      evidence.frameReferences = *video.frameReferences;
+    else if (video.realizations.empty())
+      evidence.frameReferences = PresentationTargetRetirementEvidenceState::COMPLETE;
+
+    if (video.realizations.empty())
+      evidence.realization = PresentationTargetRetirementEvidenceState::COMPLETE;
+    else
+    {
+      const bool allTerminal = std::all_of(
+          video.realizations.begin(), video.realizations.end(), [&video](const auto& participant)
+          {
+            return std::find(video.terminalities.begin(), video.terminalities.end(), participant) !=
+                   video.terminalities.end();
+          });
+      evidence.realization = allTerminal
+                                 ? PresentationTargetRetirementEvidenceState::COMPLETE
+                                 : PresentationTargetRetirementEvidenceState::UNKNOWN;
+    }
+
+    const auto observeGui = [this, &target]()
+    {
+      const auto snapshot = GetGuiCompositeParticipantSnapshot();
+      if (!snapshot)
+        return PresentationTargetRetirementEvidenceState::COMPLETE;
+      return snapshot->consumerUse && snapshot->consumerUse->target == target
+                 ? PresentationTargetRetirementEvidenceState::OUTSTANDING
+                 : PresentationTargetRetirementEvidenceState::COMPLETE;
+    };
+    const auto guiFirst = observeGui();
+    const auto guiSecond = observeGui();
+    if (guiFirst == guiSecond)
+      evidence.guiReferences = guiFirst;
+
+    const auto outputFirst = GetVideoOutputTransitionService()
+                                 .ObservePresentationTargetOutputRetirement(target);
+    const auto outputSecond = GetVideoOutputTransitionService()
+                                  .ObservePresentationTargetOutputRetirement(target);
+    if (outputFirst == outputSecond)
+      evidence.output = outputFirst;
+
+    const auto current = authority.Snapshot();
+    if (!current.retiring || current.retiring->generation != retiring.generation ||
+        current.retiring->identity != retiring.identity)
+      return;
+    if (unavailableReason.empty())
+      unavailableReason = "APPLICATION_LIFETIME_EVIDENCE_AVAILABLE";
+  }
+
+  const auto current = authority.Snapshot();
+  const auto qualification = QualifyPresentationTargetRetirement(current, evidence);
+  if (!current.retiring || current.retiring->generation != retiring.generation ||
+      current.retiring->identity != retiring.identity ||
+      current.retiring->useAdmission != PresentationTargetUseAdmission::CLOSED)
+    return;
+
+  const std::string signature =
+      std::to_string(retiring.generation.value) + ":" +
+      std::to_string(static_cast<int>(evidence.frameReferences)) + ":" +
+      std::to_string(static_cast<int>(evidence.guiReferences)) + ":" +
+      std::to_string(static_cast<int>(evidence.realization)) + ":" +
+      std::to_string(static_cast<int>(evidence.output)) + ":" +
+      std::to_string(static_cast<int>(qualification));
+  if (signature != m_lastPresentationRetirementEvidenceDiagnostic)
+  {
+    m_lastPresentationRetirementEvidenceDiagnostic = signature;
+    CLog::Log(LOGINFO,
+              "PRESENTATION-TARGET-RETIREMENT generation={} frameReferences={} "
+              "guiReferences={} realization={} output={} result={} reason={}",
+              retiring.generation.value, static_cast<int>(evidence.frameReferences),
+              static_cast<int>(evidence.guiReferences), static_cast<int>(evidence.realization),
+              static_cast<int>(evidence.output),
+              qualification == PresentationTargetCoordinatorResult::ACCEPTED
+                  ? "READY_TO_TERMINALIZE"
+                  : "WAITING",
+              unavailableReason);
+  }
+  if (qualification != PresentationTargetCoordinatorResult::ACCEPTED)
+    return;
+
+  if (authority.MarkTerminal(retiring.generation) ==
+      PresentationTargetCoordinatorResult::ACCEPTED)
+  {
+    GetVideoOutputTransitionService().ForgetPresentationTargetVideoRetirement(
+        retiring.generation, retiring.identity);
+    m_lastPresentationRetirementEvidenceDiagnostic.clear();
+  }
 }
 
 CWinSystemWaylandVulkan::PqFrameReadiness
@@ -4091,23 +4216,27 @@ bool CWinSystemWaylandVulkan::RetiredRuntimeResourcesTerminal(
 
   const auto activeOwner = runtime.ActiveOutputOwnerIdentity();
   const auto& correlation = runtime.OutputTransitionProvenance();
-  if (!activeOwner.IsValid() && !correlation)
-    return true;
-  if (!m_renderManager || m_runtimeOwnerThread == std::thread::id{} ||
+  if (m_runtimeOwnerThread == std::thread::id{} ||
       m_runtimeOwnerThread != std::this_thread::get_id())
     return false;
   try
   {
     const auto bindings = activeOwner.IsValid()
-                              ? m_renderManager->GetVulkanOutputOwnerBindings(activeOwner)
-                              : m_renderManager->GetVulkanOutputOwnerBindings(*correlation);
+                              ? GetVideoOutputTransitionService().OwnerBindingsFor(activeOwner)
+                              : correlation
+                                    ? GetVideoOutputTransitionService().OwnerBindingsFor(*correlation)
+                                    : GetVideoOutputTransitionService()
+                                          .OwnerBindingsForRuntimeOwner(
+                                              runtime.OwnerInstanceIdentity());
     if (bindings.empty())
       return !runtime.HasOutputOwnerBindingsPublished();
     return std::all_of(bindings.begin(), bindings.end(),
                        [&runtime, &correlation, activeOwner](const auto& binding)
     {
       if (activeOwner.IsValid() ? binding.currentOwner != activeOwner
-                                : binding.correlation != correlation)
+                                : correlation ? binding.correlation != correlation
+                                              : binding.ownerInstanceIdentity !=
+                                                    runtime.OwnerInstanceIdentity())
         return false;
       if ((binding.kind == KODI::VIDEO::OutputResourceKind::SURFACE ||
            binding.kind == KODI::VIDEO::OutputResourceKind::RUNTIME_OUTPUT_TARGET) &&
@@ -4191,46 +4320,53 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
 
   const auto activeOwner = runtime.ActiveOutputOwnerIdentity();
   const auto& correlation = runtime.OutputTransitionProvenance();
-  if (!activeOwner.IsValid() && !correlation)
-  {
-    if (!candidateDescriptionTerminal)
-      return Progress::PENDING;
-    if (terminalAuthority && !runtime.IsFinalShutdownTerminal() &&
-        !FinalizeRuntimeForFinalShutdown(runtime))
-      return Progress::FAILED;
-    return runtime.IsLocallyQuiescent() || runtime.IsFinalShutdownTerminal()
-               ? Progress::COMPLETE
-               : Progress::PENDING;
-  }
-  if (!m_renderManager)
-    return Progress::FAILED;
-
   try
   {
     const auto getBindings = [&]()
     {
       return activeOwner.IsValid()
-                 ? m_renderManager->GetVulkanOutputOwnerBindings(activeOwner)
-                 : m_renderManager->GetVulkanOutputOwnerBindings(*correlation);
+                 ? GetVideoOutputTransitionService().OwnerBindingsFor(activeOwner)
+                 : correlation
+                       ? GetVideoOutputTransitionService().OwnerBindingsFor(*correlation)
+                       : GetVideoOutputTransitionService().OwnerBindingsForRuntimeOwner(
+                             runtime.OwnerInstanceIdentity());
     };
     const auto complete = [&](const KODI::VIDEO::OutputOwnerResourceBinding& binding)
     {
       return activeOwner.IsValid()
-                 ? m_renderManager->CompleteVulkanOutputOwnerResourceRetirement(
+                 ? GetVideoOutputTransitionService().CompleteOwnerResourceRetirement(
                        activeOwner, binding.kind, *binding.requirement.token,
                        KODI::VIDEO::OutputResourceCompletion::TERMINAL_SUCCESS)
-                 : m_renderManager->CompleteVulkanOutputOwnerResourceRetirement(
-                       *correlation, binding.kind, *binding.requirement.token,
-                       KODI::VIDEO::OutputResourceCompletion::TERMINAL_SUCCESS);
+                 : correlation
+                       ? GetVideoOutputTransitionService().CompleteOwnerResourceRetirement(
+                             *correlation, binding.kind, *binding.requirement.token,
+                             KODI::VIDEO::OutputResourceCompletion::TERMINAL_SUCCESS)
+                       : GetVideoOutputTransitionService().CompleteOwnerResourceRetirement(
+                             binding.currentOwner, binding.kind, *binding.requirement.token,
+                             KODI::VIDEO::OutputResourceCompletion::TERMINAL_SUCCESS);
     };
     const auto ownedByRuntime = [&](const auto& binding)
     {
       return activeOwner.IsValid() ? binding.currentOwner == activeOwner
-                                   : binding.correlation == correlation;
+                                   : correlation ? binding.correlation == correlation
+                                                 : binding.ownerInstanceIdentity ==
+                                                       runtime.OwnerInstanceIdentity() &&
+                                                       binding.currentOwner.IsValid();
     };
     auto bindings = getBindings();
     if (bindings.empty())
-      return runtime.HasOutputOwnerBindingsPublished() ? Progress::FAILED : Progress::COMPLETE;
+    {
+      if (runtime.HasOutputOwnerBindingsPublished())
+        return Progress::FAILED;
+      if (!candidateDescriptionTerminal)
+        return Progress::PENDING;
+      if (terminalAuthority && !runtime.IsLocallyQuiescent() &&
+          !runtime.IsFinalShutdownTerminal() && !FinalizeRuntimeForFinalShutdown(runtime))
+        return Progress::FAILED;
+      return runtime.IsLocallyQuiescent() || runtime.IsFinalShutdownTerminal()
+                 ? Progress::COMPLETE
+                 : Progress::PENDING;
+    }
 
     if (terminalAuthority && !runtime.IsLocallyQuiescent() &&
         !runtime.IsFinalShutdownTerminal())

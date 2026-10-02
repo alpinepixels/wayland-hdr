@@ -790,14 +790,6 @@ protected:
   // Owned only under m_rendererLifecycleMutex. Unlike the policy capability
   // generation, this identifies the active renderer instance lifetime.
   uint64_t m_rendererExecutionGeneration{0};
-  // Exact positive terminality published by a displaced renderer before its
-  // object is destroyed. Access is protected by m_presentlock.
-  std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity>
-      m_displacedPresentationTargetTerminalities;
-  // Every exact renderer execution lifetime observed binding a target. These
-  // bounded records let retirement combine displaced and live realizations.
-  std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity>
-      m_presentationTargetRealizationProvenance;
   // Last state-change signature for bounded presentation-retirement diagnostics only.
   std::string m_lastPresentationTargetRetirementDiagnostic;
   std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;

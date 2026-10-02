@@ -4705,6 +4705,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   ASSERT_EQ(retainedPredecessor, activeRuntime);
   ASSERT_NE(retainedPredecessor->WaylandTarget(), nullptr);
   EXPECT_FALSE(retainedPredecessor->WaylandTarget()->Target().IsReady());
+  const auto predecessorRuntimeOwner = retainedPredecessor->OwnerInstanceIdentity();
+  const auto predecessorOutputOwner = retainedPredecessor->ActiveOutputOwnerIdentity();
+  const bool predecessorPublishedBindings = retainedPredecessor->HasOutputOwnerBindingsPublished();
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), candidate);
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
                 system, promotedPta.active->generation, promotedPta.active->identity),
@@ -4738,6 +4741,58 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   EXPECT_FALSE(afterDuplicateFeedback.terminal);
   EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(
       system));
+
+  // Slice 5: the application-lifetime Wayland owner completes the exact predecessor retirement
+  // without a video RenderManager, then the controller consumes PTA terminality and reaps only
+  // after its normal resource/lease checks pass.
+  ASSERT_FALSE(WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system));
+  ASSERT_TRUE(afterDuplicateFeedback.retiring);
+  const auto retiringGeneration = afterDuplicateFeedback.retiring->generation;
+  const auto retiringIdentity = afterDuplicateFeedback.retiring->identity;
+  WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
+
+  const auto afterRetirement = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(afterRetirement.active);
+  EXPECT_EQ(afterRetirement.active->generation, firstPresentation->candidateTarget.generation);
+  EXPECT_EQ(afterRetirement.active->identity, firstPresentation->candidateTarget.identity);
+  EXPECT_EQ(afterRetirement.active->useAdmission, PresentationTargetUseAdmission::OPEN);
+  EXPECT_FALSE(afterRetirement.retiring);
+  ASSERT_TRUE(afterRetirement.terminal);
+  EXPECT_EQ(afterRetirement.terminal->generation, retiringGeneration);
+  EXPECT_EQ(afterRetirement.terminal->identity, retiringIdentity);
+  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+            firstPresentation->reservation.coordinator.successorOwnerIdentity);
+  EXPECT_EQ(candidate->ActiveOutputOwnerIdentity(),
+            firstPresentation->reservation.coordinator.successorOwnerIdentity);
+
+  auto reap = WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
+  for (unsigned int attempt = 0;
+       attempt < 8 && reap !=
+                           KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE;
+       ++attempt)
+    reap = WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
+  EXPECT_EQ(reap, KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system), nullptr);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), candidate);
+  const auto predecessorBindings = transitionService.OwnerBindingsFor(startupCoordinatorOwner);
+  for (const auto& binding : predecessorBindings)
+    EXPECT_EQ(binding.lifecycle, OutputOwnerBindingLifecycle::TERMINAL)
+        << "kind=" << static_cast<int>(binding.kind)
+        << " lifecycle=" << static_cast<int>(binding.lifecycle)
+        << " ownerInstance="
+        << (binding.ownerInstanceIdentity ? binding.ownerInstanceIdentity->value : 0)
+        << " runtimeOwner=" << predecessorRuntimeOwner.value
+        << " outputOwner=" << predecessorOutputOwner.value
+        << " publishedBindings=" << predecessorPublishedBindings
+        << " coordinatorOwner=" << startupCoordinatorOwner.value
+        << " currentOwner=" << binding.currentOwner.value
+        << " hasCorrelation=" << binding.correlation.has_value();
+  const auto afterReap = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(afterReap.active);
+  EXPECT_EQ(afterReap.active->generation, firstPresentation->candidateTarget.generation);
+  EXPECT_FALSE(afterReap.retiring);
+  ASSERT_TRUE(afterReap.terminal);
+  EXPECT_EQ(afterReap.terminal->generation, retiringGeneration);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,

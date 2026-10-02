@@ -67,6 +67,12 @@ public:
     return controller.m_retainedPredecessor.get();
   }
 
+  static VulkanRuntimeRetiredResourcesProgress ReapRetainedPredecessor(
+      VulkanRuntimeGenerationController& controller)
+  {
+    return controller.ReapRetainedPredecessor();
+  }
+
   static std::optional<VulkanRuntimeOutputRealizationResult> PresentationCommitResult(
       const VulkanRuntimeGenerationController& controller)
   {

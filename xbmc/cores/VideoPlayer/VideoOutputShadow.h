@@ -10,6 +10,7 @@
 #include "VideoOutputPreparationProducer.h"
 #include "VideoColorRenderExecution.h"
 #include "VideoGuiCompositeParticipant.h"
+#include "PresentationTargetRealization.h"
 
 #include <cstdint>
 #include <cstddef>
@@ -760,6 +761,15 @@ private:
 class VideoOutputTransitionService
 {
 public:
+  struct PresentationTargetVideoRetirementFacts
+  {
+    PresentationTargetGeneration generation;
+    PresentationTargetIdentity identity;
+    std::optional<PresentationTargetRetirementEvidenceState> frameReferences;
+    std::vector<PresentationTargetRealizationParticipantIdentity> realizations;
+    std::vector<PresentationTargetRealizationParticipantIdentity> terminalities;
+  };
+
   [[nodiscard]] CurrentOutputAuthorizationMailbox& Mailbox() noexcept { return m_mailbox; }
   [[nodiscard]] VideoOutputShadowObserver& Observer() noexcept { return m_observer; }
   [[nodiscard]] std::mutex& Mutex() noexcept { return m_mutex; }
@@ -834,10 +844,53 @@ public:
   [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
       const OutputExistingPhysicalBaselineFacts& facts,
       const VideoOutputContracts& contracts);
+  void RecordPresentationTargetRealization(
+      const PresentationTargetRealizationParticipantIdentity& participant);
+  void RecordPresentationTargetRealizationTerminality(
+      const PresentationTargetRealizationParticipantIdentity& participant);
+  void RecordPresentationTargetFrameReferencesComplete(
+      const PresentationTargetGeneration& generation,
+      const PresentationTargetIdentity& identity);
+  [[nodiscard]] PresentationTargetVideoRetirementFacts
+  ObservePresentationTargetVideoRetirement(
+      const PresentationTargetGeneration& generation,
+      const PresentationTargetIdentity& identity) const;
+  void ForgetPresentationTargetVideoRetirement(
+      const PresentationTargetGeneration& generation,
+      const PresentationTargetIdentity& identity);
+  [[nodiscard]] std::vector<OutputOwnerResourceBinding> OwnerBindingsFor(
+      OutputActiveOwnerIdentity ownerIdentity) const;
+  [[nodiscard]] std::vector<OutputOwnerResourceBinding> OwnerBindingsForRuntimeOwner(
+      OutputOwnerInstanceIdentity ownerIdentity) const;
+  [[nodiscard]] std::vector<OutputOwnerResourceBinding> OwnerBindingsFor(
+      OutputTransitionCorrelation correlation) const;
+  [[nodiscard]] PresentationTargetRetirementEvidenceState
+  ObservePresentationTargetOutputRetirement(
+      const PresentationTargetUseCorrelation& target) const;
+  [[nodiscard]] OutputOwnerRetirementResult CompleteOwnerResourceRetirement(
+      OutputActiveOwnerIdentity ownerIdentity,
+      OutputResourceKind kind,
+      OutputResourceToken token,
+      OutputResourceCompletion completion);
+  [[nodiscard]] OutputOwnerRetirementResult CompleteOwnerResourceRetirement(
+      OutputTransitionCorrelation correlation,
+      OutputResourceKind kind,
+      OutputResourceToken token,
+      OutputResourceCompletion completion);
 
 private:
+  struct PresentationTargetVideoRetirementRecord
+  {
+    PresentationTargetGeneration generation;
+    PresentationTargetIdentity identity;
+    bool frameReferencesComplete{};
+    std::vector<PresentationTargetRealizationParticipantIdentity> realizations;
+    std::vector<PresentationTargetRealizationParticipantIdentity> terminalities;
+  };
+
   CurrentOutputAuthorizationMailbox m_mailbox;
   VideoOutputShadowObserver m_observer;
+  std::vector<PresentationTargetVideoRetirementRecord> m_videoRetirementRecords;
   mutable std::mutex m_mutex;
 };
 

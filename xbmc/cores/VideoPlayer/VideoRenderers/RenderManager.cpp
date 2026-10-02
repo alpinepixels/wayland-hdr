@@ -3849,18 +3849,10 @@ bool CRenderManager::Configure()
         return false;
       }
 
-      {
-        std::unique_lock presentationLock(m_presentlock);
-        const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity provenance{
-            displacedBinding->targetGeneration, displacedBinding->targetIdentity,
-            displacedRendererExecutionGeneration};
-        const auto duplicate = std::find_if(
-            m_presentationTargetRealizationProvenance.begin(),
-            m_presentationTargetRealizationProvenance.end(),
-            [&provenance](const auto& existing) { return existing == provenance; });
-        if (duplicate == m_presentationTargetRealizationProvenance.end())
-          m_presentationTargetRealizationProvenance.push_back(provenance);
-      }
+      const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity provenance{
+          displacedBinding->targetGeneration, displacedBinding->targetIdentity,
+          displacedRendererExecutionGeneration};
+      m_outputTransitionService.RecordPresentationTargetRealization(provenance);
 
       const auto handoff = renderer->RetirePresentationTargetRealizationForReplacement(
           displacedBinding->targetGeneration, displacedBinding->targetIdentity);
@@ -3878,13 +3870,8 @@ bool CRenderManager::Configure()
         return false;
       }
 
-      std::unique_lock presentationLock(m_presentlock);
-      const auto duplicate = std::find_if(
-          m_displacedPresentationTargetTerminalities.begin(),
-          m_displacedPresentationTargetTerminalities.end(),
-          [&handoff](const auto& existing) { return existing == *handoff.terminality; });
-      if (duplicate == m_displacedPresentationTargetTerminalities.end())
-        m_displacedPresentationTargetTerminalities.push_back(*handoff.terminality);
+      m_outputTransitionService.RecordPresentationTargetRealizationTerminality(
+          *handoff.terminality);
     }
 
     lock.lock();
@@ -5078,6 +5065,7 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
 
   constexpr size_t MAX_SHUTDOWN_ATTEMPTS = 101;
   constexpr auto SHUTDOWN_RETRY_INTERVAL = 10ms;
+  std::vector<KODI::VIDEO::PresentationTargetUseCorrelation> videoTargetsToComplete;
 
   // CVideoPlayer closes shared output admission and joins producers before
   // calling UnInit(). Keep the RenderManager gate closed as the final edge.
@@ -5152,6 +5140,53 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
     return false;
   }
 
+  // The application-lifetime transition service owns retirement progression. Before the video
+  // participant detaches, transfer exact B3 terminality for its bound realization; a later
+  // GUI-only successor must not depend on this RenderManager remaining alive.
+  if (winSystem && winSystem->UsesPlatformPresentationActivation())
+  {
+    std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+    CBaseRenderer* renderer{nullptr};
+    {
+      std::unique_lock stateLock(m_statelock);
+      renderer = m_pRenderer;
+    }
+    if (renderer)
+    {
+      const auto binding = renderer->GetPresentationTargetRealizationBinding();
+      if (binding && binding->IsStructurallyValid())
+      {
+        const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity participant{
+            binding->targetGeneration, binding->targetIdentity,
+            renderer->GetRendererExecutionGeneration()};
+        if (!participant.IsStructurallyValid())
+        {
+          CLog::Log(LOGERROR,
+                    "presentation target video realization retirement has invalid participant "
+                    "identity");
+          m_initEvent.Set();
+          return false;
+        }
+        m_outputTransitionService.RecordPresentationTargetRealization(participant);
+        const auto terminality = renderer->RetirePresentationTargetRealizationForReplacement(
+            binding->targetGeneration, binding->targetIdentity);
+        if (!KODI::VIDEO::QualifyDisplacedPresentationTargetRealizationTerminality(
+                terminality, binding->targetGeneration, binding->targetIdentity,
+                participant.rendererExecutionGeneration))
+        {
+          CLog::Log(LOGERROR,
+                    "presentation target video realization retirement is not terminal; "
+                    "RenderManager detach deferred result={}",
+                    static_cast<int>(terminality.status));
+          m_initEvent.Set();
+          return false;
+        }
+        m_outputTransitionService.RecordPresentationTargetRealizationTerminality(
+            *terminality.terminality);
+      }
+    }
+  }
+
   std::unique_lock lock(m_statelock);
   std::unique_lock lock2(m_presentlock);
   std::unique_lock lock3(m_datalock);
@@ -5210,7 +5245,36 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   m_current = RenderFrameHandle::ReservedPresentation();
   m_past = {};
   for (auto& slot : m_slots)
+  {
+    if (slot.presentation && slot.presentation->targetUse &&
+        slot.presentation->targetUse->IsValid())
+    {
+      const auto& target = *slot.presentation->targetUse;
+      if (std::find(videoTargetsToComplete.begin(), videoTargetsToComplete.end(), target) ==
+          videoTargetsToComplete.end())
+        videoTargetsToComplete.push_back(target);
+    }
     slot = {};
+  }
+  {
+    const auto targets = m_presentationTargetAuthority.Snapshot();
+    const auto appendTarget = [&videoTargetsToComplete](const auto& target)
+    {
+      if (!target)
+        return;
+      const KODI::VIDEO::PresentationTargetUseCorrelation correlation{
+          target->generation, target->identity};
+      if (correlation.IsValid() &&
+          std::find(videoTargetsToComplete.begin(), videoTargetsToComplete.end(), correlation) ==
+              videoTargetsToComplete.end())
+        videoTargetsToComplete.push_back(correlation);
+    };
+    appendTarget(targets.active);
+    appendTarget(targets.retiring);
+  }
+  for (const auto& target : videoTargetsToComplete)
+    m_outputTransitionService.RecordPresentationTargetFrameReferencesComplete(
+        target.targetGeneration, target.targetIdentity);
   m_presentstep = PRESENT_IDLE;
   m_presentevent.notifyAll();
 
@@ -11906,23 +11970,10 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
 
   const auto observeB3 = [this, &target, &setReason](ObservedState& state)
   {
-    std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity> provenance;
-    std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity> terminalities;
-    {
-      std::unique_lock lock(m_presentlock);
-      for (const auto& known : m_presentationTargetRealizationProvenance)
-      {
-        if (known.targetGeneration == target.targetGeneration &&
-            known.targetIdentity == target.targetIdentity)
-          provenance.push_back(known);
-      }
-      for (const auto& terminality : m_displacedPresentationTargetTerminalities)
-      {
-        if (terminality.targetGeneration == target.targetGeneration &&
-            terminality.targetIdentity == target.targetIdentity)
-          terminalities.push_back(terminality);
-      }
-    }
+    const auto videoFacts = m_outputTransitionService.ObservePresentationTargetVideoRetirement(
+        target.targetGeneration, target.targetIdentity);
+    auto provenance = videoFacts.realizations;
+    const auto terminalities = videoFacts.terminalities;
 
     const auto observation = GetPresentationTargetRealizationObservation();
 
@@ -12093,6 +12144,10 @@ void CRenderManager::ApplyPresentationTargetRetirementProgress()
 {
   using namespace KODI::VIDEO;
 
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (winSystem && winSystem->UsesPlatformPresentationActivation())
+    return; // The application-lifetime presentation host conducts native target retirement.
+
   std::optional<PresentationTargetInstance> retiring;
   {
     std::unique_lock lock(m_presentlock);
@@ -12176,18 +12231,8 @@ void CRenderManager::ApplyPresentationTargetRetirementProgress()
     if (m_presentationTargetAuthority.MarkTerminal(retiring->generation) ==
         PresentationTargetCoordinatorResult::ACCEPTED)
     {
-      std::erase_if(m_displacedPresentationTargetTerminalities,
-                    [&retiring](const auto& terminality)
-                    {
-                      return terminality.targetGeneration == retiring->generation &&
-                             terminality.targetIdentity == retiring->identity;
-                    });
-      std::erase_if(m_presentationTargetRealizationProvenance,
-                    [&retiring](const auto& provenance)
-                    {
-                      return provenance.targetGeneration == retiring->generation &&
-                             provenance.targetIdentity == retiring->identity;
-                    });
+      m_outputTransitionService.ForgetPresentationTargetVideoRetirement(
+          retiring->generation, retiring->identity);
     }
   }
 }
@@ -12219,12 +12264,7 @@ bool CRenderManager::BindPresentationTargetRealization(
   std::unique_lock presentationLock(m_presentlock);
   const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity provenance{
       binding.targetGeneration, binding.targetIdentity, rendererGeneration};
-  const auto duplicate = std::find_if(
-      m_presentationTargetRealizationProvenance.begin(),
-      m_presentationTargetRealizationProvenance.end(),
-      [&provenance](const auto& existing) { return existing == provenance; });
-  if (duplicate == m_presentationTargetRealizationProvenance.end())
-    m_presentationTargetRealizationProvenance.push_back(provenance);
+  m_outputTransitionService.RecordPresentationTargetRealization(provenance);
   return true;
 }
 

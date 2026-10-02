@@ -176,6 +176,26 @@ public:
                : nullptr;
   }
 
+  static bool RenderManagerAttached(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_renderManager != nullptr;
+  }
+
+  static void ProgressPresentationTargetRetirement(CWinSystemWaylandVulkan& system)
+  {
+    system.ProgressPresentationTargetRetirement();
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress
+  ReapRetainedPredecessor(CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::ReapRetainedPredecessor(
+                         *system.m_runtimeController)
+               : KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::FAILED;
+  }
+
   static bool HasClaimedFirstPresentationAuthority(const CWinSystemWaylandVulkan& system)
   {
     return system.m_claimedFirstPresentationAuthority.has_value();

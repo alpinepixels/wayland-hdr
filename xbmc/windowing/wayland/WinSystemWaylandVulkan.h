@@ -272,6 +272,7 @@ private:
   [[nodiscard]] bool CancelRuntimePresentationFeedback(uint64_t feedbackId,
                                                        uint64_t authorityIdentity) noexcept;
   void AdmitStagedRuntimeOutputCandidate() noexcept;
+  void ProgressPresentationTargetRetirement() noexcept;
   //! Retire presentation roles only after terminal native-surface destruction succeeded.
   void RetirePresentationTargetsAfterSurfaceDestruction() noexcept;
   [[nodiscard]] bool UpdateRuntimeRecipeForVideoOutputTransition(
@@ -388,5 +389,6 @@ private:
   uint64_t m_guiTargetGeneration{1};
   uint64_t m_guiPoolGeneration{1};
   uint64_t m_compositionPoolGeneration{1};
+  std::string m_lastPresentationRetirementEvidenceDiagnostic;
 };
 } // namespace KODI::WINDOWING::WAYLAND

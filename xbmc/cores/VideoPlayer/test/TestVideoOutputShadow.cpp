@@ -2161,3 +2161,54 @@ TEST(TestVideoOutputShadow, DiagnosticsAreTransitionOnlyAcrossChangeInvalidation
   ASSERT_TRUE(event);
   EXPECT_TRUE(observer.Observe(*event, mailbox.QualificationGeneration()).shouldLog);
 }
+
+TEST(TestVideoOutputShadow, PresentationRetirementLedgerRequiresExactTargetIdentity)
+{
+  VideoOutputTransitionService service;
+  const PresentationTargetGeneration generation{31};
+  const auto identity = RuntimeTarget(20, 30, false);
+  const PresentationTargetRealizationParticipantIdentity participant{
+      generation, identity, 41};
+
+  service.RecordPresentationTargetRealization(participant);
+  service.RecordPresentationTargetRealization(participant);
+  service.RecordPresentationTargetRealizationTerminality(
+      {PresentationTargetGeneration{32}, identity, 41});
+  service.RecordPresentationTargetRealizationTerminality(
+      {generation, RuntimeTarget(21, 30, false), 41});
+  service.RecordPresentationTargetFrameReferencesComplete(PresentationTargetGeneration{32},
+                                                           identity);
+
+  auto observed = service.ObservePresentationTargetVideoRetirement(generation, identity);
+  EXPECT_EQ(observed.generation, generation);
+  EXPECT_EQ(observed.identity, identity);
+  EXPECT_FALSE(observed.frameReferences);
+  ASSERT_EQ(observed.realizations.size(), 1U);
+  EXPECT_TRUE(observed.terminalities.empty());
+  EXPECT_TRUE(service.ObservePresentationTargetVideoRetirement(PresentationTargetGeneration{32},
+                                                                identity)
+                  .realizations.empty());
+
+  service.RecordPresentationTargetRealizationTerminality(participant);
+  service.RecordPresentationTargetFrameReferencesComplete(generation, identity);
+  observed = service.ObservePresentationTargetVideoRetirement(generation, identity);
+  ASSERT_TRUE(observed.frameReferences);
+  EXPECT_EQ(*observed.frameReferences, PresentationTargetRetirementEvidenceState::COMPLETE);
+  ASSERT_EQ(observed.terminalities.size(), 1U);
+  EXPECT_EQ(observed.terminalities.front(), participant);
+
+  const PresentationTargetRealizationParticipantIdentity nextRenderer{
+      generation, identity, 42};
+  service.RecordPresentationTargetRealization(nextRenderer);
+  observed = service.ObservePresentationTargetVideoRetirement(generation, identity);
+  EXPECT_FALSE(observed.frameReferences)
+      << "a later renderer's target use invalidates an earlier detach drain snapshot";
+  ASSERT_EQ(observed.realizations.size(), 2U);
+  EXPECT_EQ(observed.terminalities.size(), 1U);
+
+  service.ForgetPresentationTargetVideoRetirement(generation, identity);
+  observed = service.ObservePresentationTargetVideoRetirement(generation, identity);
+  EXPECT_TRUE(observed.realizations.empty());
+  EXPECT_TRUE(observed.terminalities.empty());
+  EXPECT_FALSE(observed.frameReferences);
+}

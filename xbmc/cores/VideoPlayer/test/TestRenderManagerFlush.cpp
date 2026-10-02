@@ -2955,28 +2955,34 @@ public:
       CRenderManager& manager,
       const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity& provenance)
   {
-    std::unique_lock lock(manager.m_presentlock);
-    manager.m_presentationTargetRealizationProvenance.push_back(provenance);
+    manager.m_outputTransitionService.RecordPresentationTargetRealization(provenance);
   }
 
   static void AddDisplacedTargetTerminality(
       CRenderManager& manager,
       const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity& terminality)
   {
-    std::unique_lock lock(manager.m_presentlock);
-    manager.m_displacedPresentationTargetTerminalities.push_back(terminality);
+    manager.m_outputTransitionService.RecordPresentationTargetRealizationTerminality(terminality);
   }
 
-  static size_t TargetRealizationProvenanceCount(const CRenderManager& manager)
+  static size_t TargetRealizationProvenanceCount(
+      const CRenderManager& manager,
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity)
   {
-    std::unique_lock lock(manager.m_presentlock);
-    return manager.m_presentationTargetRealizationProvenance.size();
+    return manager.m_outputTransitionService
+        .ObservePresentationTargetVideoRetirement(generation, identity)
+        .realizations.size();
   }
 
-  static size_t DisplacedTargetTerminalityCount(const CRenderManager& manager)
+  static size_t DisplacedTargetTerminalityCount(
+      const CRenderManager& manager,
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity)
   {
-    std::unique_lock lock(manager.m_presentlock);
-    return manager.m_displacedPresentationTargetTerminalities.size();
+    return manager.m_outputTransitionService
+        .ObservePresentationTargetVideoRetirement(generation, identity)
+        .terminalities.size();
   }
 
   static void ApplyPresentationTargetRetirementProgress(CRenderManager& manager)
@@ -4895,6 +4901,71 @@ TEST(TestRenderManagerPresentationTargetRetirementEvidence,
   EXPECT_FALSE(finalSnapshot.terminal);
 }
 
+TEST(TestRenderManagerPresentationTargetRetirementEvidence,
+     DetachTransfersExactVideoRetirementFactsToApplicationOwner)
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING::WAYLAND;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  CScopedProcessThreadMessenger processThread;
+  CWinSystemWaylandVulkan system;
+  CScopedWinSystemRegistration winSystemRegistration{&system};
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+
+  auto& presentation = system.GetPresentationTargetAuthority();
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto preparing = presentation.BeginPreparing(identity);
+  ASSERT_TRUE(preparing);
+  const PresentationTargetActivationEvidence activation{
+      *preparing, identity, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+  const auto activationTicket = presentation.PrepareActivation(activation, std::nullopt);
+  ASSERT_TRUE(activationTicket);
+  ASSERT_EQ(presentation.CommitActivation(*activationTicket),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(presentation.BeginRetirement(*preparing),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  auto& transitionService = system.GetVideoOutputTransitionService();
+  CTestRenderMsg renderMsg;
+  CDVDClock clock;
+  CRenderManager manager(clock, &renderMsg, presentation,
+                         system.GetVideoColorPolicyAuthority(),
+                         system.GetVideoOutputPreparationAuthority(), transitionService);
+  auto* renderer = new CTestSubmissionRenderer(RendererSubmissionStatus::ACCEPTED,
+                                                RendererSubmissionCapacity::AVAILABLE);
+  renderer->presentationTargetBinding = TargetRealizationBinding(*preparing, identity);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, renderer));
+  const PresentationTargetRealizationParticipantIdentity participant{
+      *preparing, identity, CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager)};
+  renderer->presentationTargetReplacementRetirementResult = {
+      DisplacedPresentationTargetRealizationTerminalityStatus::TERMINAL, participant};
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::UnInit(manager));
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system));
+  const auto detachedFacts = transitionService.ObservePresentationTargetVideoRetirement(
+      *preparing, identity);
+  ASSERT_TRUE(detachedFacts.frameReferences);
+  EXPECT_EQ(*detachedFacts.frameReferences, PresentationTargetRetirementEvidenceState::COMPLETE);
+  ASSERT_EQ(detachedFacts.realizations.size(), 1U);
+  EXPECT_EQ(detachedFacts.realizations.front(), participant);
+  ASSERT_EQ(detachedFacts.terminalities.size(), 1U);
+  EXPECT_EQ(detachedFacts.terminalities.front(), participant);
+
+  auto stillRetiring = presentation.Snapshot();
+  ASSERT_TRUE(stillRetiring.retiring);
+  EXPECT_FALSE(stillRetiring.terminal)
+      << "RenderManager detach contributes evidence but is not itself physical terminality";
+  WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
+  const auto terminal = presentation.Snapshot();
+  EXPECT_FALSE(terminal.retiring);
+  ASSERT_TRUE(terminal.terminal);
+  EXPECT_EQ(terminal.terminal->generation, *preparing);
+  EXPECT_EQ(terminal.terminal->identity, identity);
+}
+
 TEST(TestRenderManagerPresentationTargetRetirementEvidence, WrongTargetIsRejected)
 {
   PresentationTargetRetirementTestContext context;
@@ -5023,8 +5094,12 @@ TEST(TestRenderManagerPresentationTargetRetirementApplication,
       manager, {generation, identity, 71});
   CTestRenderManagerFlushAccess::ApplyPresentationTargetRetirementProgress(manager);
 
-  EXPECT_EQ(CTestRenderManagerFlushAccess::TargetRealizationProvenanceCount(manager), 0U);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::DisplacedTargetTerminalityCount(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::TargetRealizationProvenanceCount(
+                manager, generation, identity),
+            0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::DisplacedTargetTerminalityCount(
+                manager, generation, identity),
+            0U);
 }
 
 TEST(TestRenderManagerConfigure,
@@ -5105,7 +5180,9 @@ TEST(TestRenderManagerConfigure,
   EXPECT_TRUE(CTestRenderManagerFlushAccess::UsesRenderer(manager, old));
   EXPECT_FALSE(oldDestroyed);
   EXPECT_EQ(g_replacementFactoryCalls, 0U);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::DisplacedTargetTerminalityCount(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::DisplacedTargetTerminalityCount(
+                manager, generation, identity),
+            0U);
 
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
   delete old;

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <iterator>
 #include <limits>
 
 #include "utils/log.h"
@@ -3025,6 +3026,195 @@ OutputCoordinatorResult VideoOutputTransitionService::AdoptExistingPhysicalBasel
 {
   std::lock_guard lock(m_mutex);
   return m_observer.AdoptExistingPhysicalBaseline(facts, contracts);
+}
+
+void VideoOutputTransitionService::RecordPresentationTargetRealization(
+    const PresentationTargetRealizationParticipantIdentity& participant)
+{
+  if (!participant.IsStructurallyValid())
+    return;
+  std::lock_guard lock(m_mutex);
+  auto record = std::find_if(m_videoRetirementRecords.begin(), m_videoRetirementRecords.end(),
+                             [&participant](const auto& candidate)
+  {
+    return candidate.generation == participant.targetGeneration &&
+           candidate.identity == participant.targetIdentity;
+  });
+  if (record == m_videoRetirementRecords.end())
+  {
+    m_videoRetirementRecords.push_back(
+        {participant.targetGeneration, participant.targetIdentity, false, {participant}, {}});
+    return;
+  }
+  const auto duplicate = std::find(record->realizations.begin(), record->realizations.end(),
+                                   participant);
+  if (duplicate == record->realizations.end())
+  {
+    record->realizations.push_back(participant);
+    // A new exact renderer execution may begin using a still-active physical target after a
+    // prior RenderManager detached. Its old drain snapshot cannot qualify this later use.
+    record->frameReferencesComplete = false;
+  }
+}
+
+void VideoOutputTransitionService::RecordPresentationTargetRealizationTerminality(
+    const PresentationTargetRealizationParticipantIdentity& participant)
+{
+  if (!participant.IsStructurallyValid())
+    return;
+  std::lock_guard lock(m_mutex);
+  auto record = std::find_if(m_videoRetirementRecords.begin(), m_videoRetirementRecords.end(),
+                             [&participant](const auto& candidate)
+  {
+    return candidate.generation == participant.targetGeneration &&
+           candidate.identity == participant.targetIdentity;
+  });
+  if (record == m_videoRetirementRecords.end() ||
+      std::find(record->realizations.begin(), record->realizations.end(), participant) ==
+          record->realizations.end())
+    return;
+  if (std::find(record->terminalities.begin(), record->terminalities.end(), participant) ==
+      record->terminalities.end())
+    record->terminalities.push_back(participant);
+}
+
+void VideoOutputTransitionService::RecordPresentationTargetFrameReferencesComplete(
+    const PresentationTargetGeneration& generation,
+    const PresentationTargetIdentity& identity)
+{
+  if (!generation.IsValid() || !identity.IsValid())
+    return;
+  std::lock_guard lock(m_mutex);
+  auto record = std::find_if(m_videoRetirementRecords.begin(), m_videoRetirementRecords.end(),
+                             [&generation, &identity](const auto& candidate)
+  {
+    return candidate.generation == generation && candidate.identity == identity;
+  });
+  if (record == m_videoRetirementRecords.end())
+    m_videoRetirementRecords.push_back({generation, identity, true, {}, {}});
+  else
+    record->frameReferencesComplete = true;
+}
+
+VideoOutputTransitionService::PresentationTargetVideoRetirementFacts
+VideoOutputTransitionService::ObservePresentationTargetVideoRetirement(
+    const PresentationTargetGeneration& generation,
+    const PresentationTargetIdentity& identity) const
+{
+  PresentationTargetVideoRetirementFacts result;
+  result.generation = generation;
+  result.identity = identity;
+  if (!generation.IsValid() || !identity.IsValid())
+    return result;
+  std::lock_guard lock(m_mutex);
+  const auto record = std::find_if(m_videoRetirementRecords.begin(), m_videoRetirementRecords.end(),
+                                  [&generation, &identity](const auto& candidate)
+  {
+    return candidate.generation == generation && candidate.identity == identity;
+  });
+  if (record == m_videoRetirementRecords.end())
+    return result;
+  if (record->frameReferencesComplete)
+    result.frameReferences = PresentationTargetRetirementEvidenceState::COMPLETE;
+  result.realizations = record->realizations;
+  result.terminalities = record->terminalities;
+  return result;
+}
+
+void VideoOutputTransitionService::ForgetPresentationTargetVideoRetirement(
+    const PresentationTargetGeneration& generation,
+    const PresentationTargetIdentity& identity)
+{
+  std::lock_guard lock(m_mutex);
+  std::erase_if(m_videoRetirementRecords, [&generation, &identity](const auto& candidate)
+  {
+    return candidate.generation == generation && candidate.identity == identity;
+  });
+}
+
+std::vector<OutputOwnerResourceBinding> VideoOutputTransitionService::OwnerBindingsFor(
+    OutputActiveOwnerIdentity ownerIdentity) const
+{
+  std::lock_guard lock(m_mutex);
+  return m_observer.OwnerBindingsFor(ownerIdentity);
+}
+
+std::vector<OutputOwnerResourceBinding> VideoOutputTransitionService::OwnerBindingsForRuntimeOwner(
+    OutputOwnerInstanceIdentity ownerIdentity) const
+{
+  if (!ownerIdentity.IsValid())
+    return {};
+  std::lock_guard lock(m_mutex);
+  const auto bindings = m_observer.OwnerBindings();
+  std::vector<OutputOwnerResourceBinding> result;
+  std::copy_if(bindings.begin(), bindings.end(), std::back_inserter(result),
+               [&ownerIdentity](const auto& binding)
+  {
+    return binding.ownerInstanceIdentity == ownerIdentity;
+  });
+  return result;
+}
+
+std::vector<OutputOwnerResourceBinding> VideoOutputTransitionService::OwnerBindingsFor(
+    OutputTransitionCorrelation correlation) const
+{
+  std::lock_guard lock(m_mutex);
+  return m_observer.OwnerBindingsFor(correlation);
+}
+
+PresentationTargetRetirementEvidenceState
+VideoOutputTransitionService::ObservePresentationTargetOutputRetirement(
+    const PresentationTargetUseCorrelation& target) const
+{
+  std::lock_guard lock(m_mutex);
+  return m_observer.Coordinator().ObservePresentationTargetOutputRetirement(target);
+}
+
+OutputOwnerRetirementResult VideoOutputTransitionService::CompleteOwnerResourceRetirement(
+    OutputActiveOwnerIdentity ownerIdentity,
+    OutputResourceKind kind,
+    OutputResourceToken token,
+    OutputResourceCompletion completion)
+{
+  if (!ownerIdentity.IsValid() || !token.IsValid())
+    return {OutputOwnerRetirementStatus::STALE,
+            {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION}};
+  std::lock_guard lock(m_mutex);
+  const auto bindings = m_observer.OwnerBindingsFor(ownerIdentity);
+  const auto exact = std::count_if(bindings.begin(), bindings.end(), [kind, token](const auto& binding)
+  {
+    return binding.kind == kind && binding.requirement.HasToken() &&
+           binding.requirement.token == token &&
+           binding.lifecycle == OutputOwnerBindingLifecycle::RETIRING;
+  });
+  if (exact != 1)
+    return {OutputOwnerRetirementStatus::STALE,
+            {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION}};
+  return m_observer.CompleteOwnerResourceRetirement(ownerIdentity, kind, token, completion);
+}
+
+OutputOwnerRetirementResult VideoOutputTransitionService::CompleteOwnerResourceRetirement(
+    OutputTransitionCorrelation correlation,
+    OutputResourceKind kind,
+    OutputResourceToken token,
+    OutputResourceCompletion completion)
+{
+  if (!correlation.IsValid() || !token.IsValid())
+    return {OutputOwnerRetirementStatus::STALE,
+            {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION}};
+  std::lock_guard lock(m_mutex);
+  const auto bindings = m_observer.OwnerBindingsFor(correlation);
+  const auto exact = std::count_if(bindings.begin(), bindings.end(), [kind, token](const auto& binding)
+  {
+    return binding.kind == kind && binding.requirement.HasToken() &&
+           binding.requirement.token == token;
+  });
+  if (exact != 1)
+    return {OutputOwnerRetirementStatus::STALE,
+            {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION,
+             correlation.transitionGeneration}};
+  return m_observer.CompleteOwnerResourceRetirement(
+      correlation.transitionGeneration, kind, token, completion);
 }
 
 } // namespace KODI::VIDEO

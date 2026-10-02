@@ -541,3 +541,78 @@ TEST(TestPresentationTargetCoordinator, RetirementUnknownAndOutstandingFailClose
   EXPECT_EQ(coordinator.CompleteRetirement(evidence),
             PresentationTargetCoordinatorResult::RETIREMENT_EVIDENCE_OUTSTANDING);
 }
+
+TEST(TestPresentationTargetCoordinator, EveryRetirementEvidenceComponentMustBeComplete)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto generation = coordinator.BeginPreparing(Identity());
+  ASSERT_TRUE(generation);
+  ASSERT_EQ(coordinator.Activate(*generation), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(coordinator.BeginRetirement(*generation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  auto evidence = CompleteEvidence(*generation);
+  const auto assertRejectedUntilComplete = [&](auto& component)
+  {
+    component = PresentationTargetRetirementEvidenceState::OUTSTANDING;
+    EXPECT_EQ(coordinator.CompleteRetirement(evidence),
+              PresentationTargetCoordinatorResult::RETIREMENT_EVIDENCE_OUTSTANDING);
+    component = PresentationTargetRetirementEvidenceState::UNKNOWN;
+    EXPECT_EQ(coordinator.CompleteRetirement(evidence),
+              PresentationTargetCoordinatorResult::RETIREMENT_EVIDENCE_UNKNOWN);
+    component = PresentationTargetRetirementEvidenceState::COMPLETE;
+  };
+  assertRejectedUntilComplete(evidence.frameReferences);
+  assertRejectedUntilComplete(evidence.guiReferences);
+  assertRejectedUntilComplete(evidence.realization);
+  assertRejectedUntilComplete(evidence.output);
+
+  EXPECT_EQ(coordinator.CompleteRetirement(evidence),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(coordinator.CompleteRetirement(evidence),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+}
+
+TEST(TestPresentationTargetCoordinator, StaleOrWrongIdentityRetirementCannotTerminalizeSuccessor)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto firstIdentity = Identity(1);
+  const auto firstGeneration = coordinator.BeginPreparing(firstIdentity);
+  ASSERT_TRUE(firstGeneration);
+  ASSERT_EQ(coordinator.Activate(*firstGeneration), PresentationTargetCoordinatorResult::ACCEPTED);
+
+  const auto secondIdentity = Identity(2);
+  const auto secondGeneration = coordinator.BeginPreparing(secondIdentity);
+  ASSERT_TRUE(secondGeneration);
+  ASSERT_EQ(coordinator.ActivateSuccessor(ReadyEvidence(*secondGeneration, secondIdentity),
+                                          firstGeneration),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  auto staleGeneration = CompleteEvidence(PresentationTargetGeneration{
+      firstGeneration->value + 1});
+  staleGeneration.identity = firstIdentity;
+  EXPECT_EQ(coordinator.CompleteRetirement(staleGeneration),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+
+  auto wrongIdentity = CompleteEvidence(*firstGeneration);
+  wrongIdentity.identity = secondIdentity;
+  EXPECT_EQ(coordinator.CompleteRetirement(wrongIdentity),
+            PresentationTargetCoordinatorResult::IDENTITY_MISMATCH);
+
+  const auto beforeExact = coordinator.Snapshot();
+  ASSERT_TRUE(beforeExact.active);
+  ASSERT_TRUE(beforeExact.retiring);
+  EXPECT_EQ(beforeExact.active->generation, *secondGeneration);
+  EXPECT_EQ(beforeExact.active->identity, secondIdentity);
+  EXPECT_EQ(beforeExact.retiring->generation, *firstGeneration);
+
+  auto exact = CompleteEvidence(*firstGeneration);
+  exact.identity = firstIdentity;
+  EXPECT_EQ(coordinator.CompleteRetirement(exact), PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto afterExact = coordinator.Snapshot();
+  ASSERT_TRUE(afterExact.active);
+  EXPECT_EQ(afterExact.active->generation, *secondGeneration);
+  EXPECT_FALSE(afterExact.retiring);
+  ASSERT_TRUE(afterExact.terminal);
+  EXPECT_EQ(afterExact.terminal->identity, firstIdentity);
+}
