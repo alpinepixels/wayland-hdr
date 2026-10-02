@@ -2266,9 +2266,21 @@ TEST(VulkanRuntimeExecutionAuthorityTest,
   EXPECT_TRUE(executionAuthority->IsCurrent(candidateLease, pqOutput));
 
   EXPECT_EQ(executionAuthority->AcquireActive().Runtime(), sdr.get());
-  executionAuthority->PublishActiveAndClearCandidate(pqRecord);
+  EXPECT_FALSE(executionAuthority->HandoffActiveToCandidate(pqRecord, pqRecord));
+  EXPECT_EQ(executionAuthority->AcquireActive().Runtime(), sdr.get());
+  EXPECT_EQ(executionAuthority->AcquireCandidate().Runtime(), pq.get());
+  auto conflictingRecord = executionAuthority->CreateRecord(pq);
+  ASSERT_NE(conflictingRecord, nullptr);
+  executionAuthority->PublishCandidate(conflictingRecord);
+  EXPECT_FALSE(executionAuthority->HandoffActiveToCandidate(sdrRecord, pqRecord));
+  EXPECT_EQ(executionAuthority->AcquireActive().Runtime(), sdr.get());
+  executionAuthority->PublishCandidate(pqRecord);
+  EXPECT_TRUE(executionAuthority->HandoffActiveToCandidate(sdrRecord, pqRecord));
+  EXPECT_FALSE(executionAuthority->HandoffActiveToCandidate(sdrRecord, pqRecord));
   EXPECT_TRUE(executionAuthority->IsCurrent(candidateLease, pqOutput));
   EXPECT_EQ(candidateLease.Runtime(), pq.get());
+  EXPECT_EQ(executionAuthority->AcquireActive().Runtime(), pq.get());
+  EXPECT_FALSE(executionAuthority->AcquireCandidate());
   EXPECT_FALSE(executionAuthority->AcquireForOutput(sdrOutput));
 }
 

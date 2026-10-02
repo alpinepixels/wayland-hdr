@@ -155,6 +155,15 @@ public:
       const std::shared_ptr<VulkanRuntimeBundle>& runtime) noexcept;
   void PublishActive(RecordHandle record) noexcept;
   void PublishActiveAndClearCandidate(RecordHandle record) noexcept;
+  //! Atomically changes execution selection only when the exact expected record is still active.
+  //! This does not imply physical presentation ownership.
+  [[nodiscard]] bool ReplaceActive(RecordHandle expected, RecordHandle replacement) noexcept;
+  //! Atomically selects the controller-validated candidate only while the exact predecessor
+  //! remains active and no different candidate record is published. GUI-only candidates may not
+  //! occupy the execution authority's separate candidate slot. This does not imply physical
+  //! presentation ownership.
+  [[nodiscard]] bool HandoffActiveToCandidate(RecordHandle expectedActive,
+                                              RecordHandle expectedCandidate) noexcept;
   void PublishCandidate(RecordHandle record) noexcept;
   void ClearActive(const RecordHandle& expected) noexcept;
   void ClearCandidate(const RecordHandle& expected) noexcept;

@@ -3911,8 +3911,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ArmStagedRuntimeOutputCandidate(
       system, admittedScope, wrongCorrelation));
 
-  // Slice 2 Phase A ends at exact ARM. It does not commit the candidate swapchain, submit
-  // presentation, or promote either physical/current authority.
+  // Prove the Slice 2A endpoint before allowing the controller's next normal progress call.
   const auto finalPta = system.GetPresentationTargetAuthority().Snapshot();
   ASSERT_TRUE(finalPta.active);
   ASSERT_TRUE(finalPta.preparing);
@@ -3927,8 +3926,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->transitionGeneration,
             pending->transitionGeneration);
 
-  // ARM qualifies only the held GUI-only candidate. It must not hand off execution, enter WSI
-  // activation, submit presentation, promote coordinator ownership, or activate PTA.
+  // Before Slice 2B progression, the predecessor is still the execution route.
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
             activeRuntime);
   EXPECT_EQ(system.RuntimeBundle(), activeRuntime);
@@ -3941,6 +3939,121 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(std::any_of(candidateBindings.begin(), candidateBindings.end(), [](const auto& binding) {
     return binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
   }));
+
+  const auto handoffRejected = [&](
+      RuntimeOutputCandidateScope wrongScope,
+      KODI::RENDERING::VULKAN::VulkanRuntimeExecutionHandoffResult expected =
+          KODI::RENDERING::VULKAN::VulkanRuntimeExecutionHandoffResult::
+              REJECTED_CANDIDATE_SCOPE,
+      OutputTransitionCorrelation wrongCorrelation = {}) {
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::HandoffArmedRuntimeOutputCandidate(
+                  system, wrongScope,
+                  wrongCorrelation.IsValid() ? wrongCorrelation : *admittedCorrelation),
+              expected);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+              activeRuntime);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system), candidate);
+  };
+  auto wrongHandoffScope = admittedScope;
+  ++wrongHandoffScope.request.generation;
+  handoffRejected(wrongHandoffScope,
+                  KODI::RENDERING::VULKAN::VulkanRuntimeExecutionHandoffResult::
+                      REJECTED_CANDIDATE_REQUEST);
+  wrongHandoffScope = admittedScope;
+  ++wrongHandoffScope.runtimeGeneration;
+  handoffRejected(wrongHandoffScope);
+  wrongHandoffScope = admittedScope;
+  ++wrongHandoffScope.presentationGeneration.value;
+  handoffRejected(wrongHandoffScope);
+  wrongHandoffScope = admittedScope;
+  ++wrongHandoffScope.presentationIdentity.surface.generation;
+  handoffRejected(wrongHandoffScope);
+  wrongHandoffScope = admittedScope;
+  ++wrongHandoffScope.surfaceResourceGeneration;
+  handoffRejected(wrongHandoffScope);
+  wrongHandoffScope = admittedScope;
+  ++wrongHandoffScope.outputPolicy.generation;
+  handoffRejected(wrongHandoffScope);
+  wrongHandoffScope = admittedScope;
+  ++wrongHandoffScope.outputEnvironment.settingsGeneration;
+  handoffRejected(wrongHandoffScope);
+  wrongHandoffScope = admittedScope;
+  ++wrongHandoffScope.imageDescriptionResourceGeneration;
+  handoffRejected(wrongHandoffScope);
+  wrongHandoffScope = admittedScope;
+  ++wrongHandoffScope.guiResourceGeneration;
+  handoffRejected(wrongHandoffScope);
+  wrongHandoffScope = admittedScope;
+  ++wrongHandoffScope.executionContextGeneration;
+  handoffRejected(wrongHandoffScope);
+  auto wrongHandoffCorrelation = *admittedCorrelation;
+  ++wrongHandoffCorrelation.transitionGeneration;
+  handoffRejected(admittedScope,
+                  KODI::RENDERING::VULKAN::VulkanRuntimeExecutionHandoffResult::
+                      REJECTED_CANDIDATE_ARM,
+                  wrongHandoffCorrelation);
+
+  // The production Progress() entry point performs the exact reversible execution handoff.
+  // It must not enter the host/WSI activation path or advance either physical authority.
+  ASSERT_TRUE(system.BeginRender());
+  const auto afterProgress =
+      WaylandVulkanOutputRealizationTestAccess::StagedOutputRequestObservation(system);
+  ASSERT_TRUE(afterProgress);
+  EXPECT_EQ(afterProgress->armState, VulkanRuntimePresentationArmState::ARMED);
+  EXPECT_EQ(afterProgress->candidateScope, std::optional{admittedScope});
+  EXPECT_EQ(afterProgress->presentationCorrelation, admittedCorrelation);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system), candidate);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), candidate);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::HandoffArmedRuntimeOutputCandidate(
+                system, admittedScope, *admittedCorrelation),
+            KODI::RENDERING::VULKAN::VulkanRuntimeExecutionHandoffResult::ALREADY_CURRENT);
+  EXPECT_EQ(system.RuntimeBundle(), candidate);
+  EXPECT_FALSE(candidate->IsActive());
+  EXPECT_FALSE(candidate->PresentationCommitEntered());
+  EXPECT_EQ(candidate->WaylandTarget()->Target().IsReady(), false);
+  EXPECT_EQ(state.presents, 0U);
+
+  auto* const exactPhysicalOwner =
+      WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
+          system, startupPta.active->generation, startupPta.active->identity);
+  EXPECT_EQ(exactPhysicalOwner, activeRuntime);
+  const auto postHandoffPta = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(postHandoffPta.active);
+  ASSERT_TRUE(postHandoffPta.preparing);
+  EXPECT_EQ(postHandoffPta.active->generation, startupPta.active->generation);
+  EXPECT_EQ(postHandoffPta.active->identity, startupPta.active->identity);
+  EXPECT_EQ(postHandoffPta.preparing->generation, heldPta.preparing->generation);
+  EXPECT_EQ(postHandoffPta.preparing->identity, heldPta.preparing->identity);
+  ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
+  ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
+  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+            startupCoordinatorOwner);
+  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+            PendingOutputState::READY);
+  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->transitionGeneration,
+            pending->transitionGeneration);
+  const auto afterHandoffBindings =
+      transitionService.Observer().OwnerBindingsFor(*admittedCorrelation);
+  EXPECT_FALSE(std::any_of(afterHandoffBindings.begin(), afterHandoffBindings.end(),
+                           [](const auto& binding) {
+                             return binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+                           }));
+
+  // A newly accepted request supersedes the old exact candidate. It must restore the execution
+  // predecessor before any later progression can select the replacement candidate.
+  auto supersedingRequest = update.request;
+  ++supersedingRequest.generation;
+  system.OnRuntimeOutputRequestChanged(supersedingRequest);
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::ConsumeRuntimeOutputRequest(system));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+            activeRuntime);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::HandoffArmedRuntimeOutputCandidate(
+                system, admittedScope, *admittedCorrelation),
+            KODI::RENDERING::VULKAN::VulkanRuntimeExecutionHandoffResult::
+                REJECTED_CONTROLLER_STATE);
+  const auto supersededPta = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(supersededPta.active);
+  EXPECT_EQ(supersededPta.active->identity, startupPta.active->identity);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,

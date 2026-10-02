@@ -71,6 +71,17 @@ public:
                                      : nullptr;
   }
 
+  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* ResolveCommittedPresentationOwner(
+      const CWinSystemWaylandVulkan& system,
+      KODI::VIDEO::PresentationTargetGeneration generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity)
+  {
+    return system.m_runtimeController
+               ? system.m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+                     generation, identity)
+               : nullptr;
+  }
+
   static bool ConsumeRuntimeOutputRequest(CWinSystemWaylandVulkan& system)
   {
     const auto before = system.m_pendingRuntimeOutputRequest;
@@ -95,6 +106,19 @@ public:
   {
     return system.m_runtimeController &&
            system.m_runtimeController->ArmStagedRuntimeOutputCandidate(scope, correlation);
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeExecutionHandoffResult
+  HandoffArmedRuntimeOutputCandidate(
+      CWinSystemWaylandVulkan& system,
+      const KODI::VIDEO::RuntimeOutputCandidateScope& scope,
+      KODI::VIDEO::OutputTransitionCorrelation correlation)
+  {
+    return system.m_runtimeController
+               ? system.m_runtimeController->HandoffArmedRuntimeOutputCandidate(scope,
+                                                                                 correlation)
+               : KODI::RENDERING::VULKAN::VulkanRuntimeExecutionHandoffResult::
+                     REJECTED_CONTROLLER_STATE;
   }
 
   static void SetDisplayCapabilityQueryForTesting(

@@ -61,6 +61,22 @@ enum class VulkanRuntimePresentationArmState
   ARMED,
 };
 
+enum class VulkanRuntimeExecutionHandoffResult
+{
+  HANDED_OFF,
+  ALREADY_CURRENT,
+  REJECTED_CONTROLLER_STATE,
+  REJECTED_CANDIDATE_REQUEST,
+  REJECTED_CANDIDATE_SCOPE,
+  REJECTED_CANDIDATE_ARM,
+  REJECTED_RECIPE_REVISION,
+  REJECTED_RECIPE_REQUEST,
+  REJECTED_CANDIDATE_RESOURCES,
+  REJECTED_CANDIDATE_PREPARATION,
+  REJECTED_PREDECESSOR_ROUTE,
+  STALE,
+};
+
 struct VulkanRuntimeStagedPreparationObservation
 {
   VulkanVideoOutputPreparationIntent intent;
@@ -409,10 +425,10 @@ public:
   }
   [[nodiscard]] VulkanRuntimeBundle* CurrentExecutionRuntime() const noexcept
   {
-    // This is the controller's published runtime for execution work. It does not identify the
-    // bundle backing PresentationTargetAuthority::active; use the exact-target resolver below
-    // for physical presentation ownership.
-    return IsActive() ? m_currentRuntime.get() : nullptr;
+    // Execution selection is independent from physical presentation ownership. During the
+    // Slice-2B handoff this may be the exact staged candidate while m_currentRuntime continues
+    // to back PTA::active. Use FindCommittedRuntimeForPresentationTarget() for physical owners.
+    return IsActive() && m_activeExecutionRecord ? m_activeExecutionRecord->Runtime() : nullptr;
   }
   //! Finds the committed bundle that owns the exact shared presentation target. The active
   //! runtime and its retained predecessor are the only eligible owners; staged candidates never
@@ -468,6 +484,11 @@ public:
   //! Arms an exact GUI-only RuntimeOutputRequest candidate after the generic coordinator has
   //! accepted its PENDING correlation. No video intent or render-target identity is involved.
   [[nodiscard]] bool ArmStagedRuntimeOutputCandidate(
+      const KODI::VIDEO::RuntimeOutputCandidateScope& scope,
+      KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept;
+  //! Selects the exact ARMED GUI-only output candidate as the execution route. This is
+  //! deliberately separate from host/WSI activation and leaves PTA/coordinator state unchanged.
+  [[nodiscard]] VulkanRuntimeExecutionHandoffResult HandoffArmedRuntimeOutputCandidate(
       const KODI::VIDEO::RuntimeOutputCandidateScope& scope,
       KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept;
   [[nodiscard]] bool IsActive() const noexcept
@@ -544,6 +565,8 @@ private:
     bool stale{};
     bool executionPublished{};
     bool executionClosed{};
+    bool executionHandedOff{};
+    VulkanRuntimeExecutionAuthority::RecordHandle executionPredecessorRecord;
     bool candidatePublicationAttempted{};
     bool candidatePublicationReady{};
     std::optional<VulkanVideoOutputPreparationIntent> preparationIntent;

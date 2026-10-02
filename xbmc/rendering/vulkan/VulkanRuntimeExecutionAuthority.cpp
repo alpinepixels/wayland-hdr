@@ -93,6 +93,31 @@ void VulkanRuntimeExecutionAuthority::PublishActiveAndClearCandidate(RecordHandl
   m_active = std::move(record);
 }
 
+bool VulkanRuntimeExecutionAuthority::ReplaceActive(RecordHandle expected,
+                                                     RecordHandle replacement) noexcept
+{
+  if (!expected || !replacement)
+    return false;
+  std::lock_guard lock(m_mutex);
+  if (m_active != expected)
+    return false;
+  m_active = std::move(replacement);
+  return true;
+}
+
+bool VulkanRuntimeExecutionAuthority::HandoffActiveToCandidate(
+    RecordHandle expectedActive, RecordHandle expectedCandidate) noexcept
+{
+  if (!expectedActive || !expectedCandidate)
+    return false;
+  std::lock_guard lock(m_mutex);
+  if (m_active != expectedActive || (m_candidate && m_candidate != expectedCandidate))
+    return false;
+  m_candidate.reset();
+  m_active = std::move(expectedCandidate);
+  return true;
+}
+
 void VulkanRuntimeExecutionAuthority::PublishCandidate(RecordHandle record) noexcept
 {
   std::lock_guard lock(m_mutex);
