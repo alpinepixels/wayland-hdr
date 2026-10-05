@@ -34,6 +34,8 @@ set(SOURCES VulkanLifetime.cpp
             VulkanLibplaceboRenderTargetProvider.cpp
             VulkanQueueAuthority.cpp
             VulkanPresentationState.cpp)
+list(APPEND SOURCES decode/VulkanDecodeCapability.cpp decode/VulkanDecodeBridge.cpp
+                    decode/VulkanDecodedPicture.cpp)
 list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanRuntimeGenerationState.cpp
                     VulkanRuntimeGenerationController.cpp
                     VulkanRuntimeExecutionAuthority.cpp
@@ -129,6 +131,8 @@ list(APPEND HEADERS VulkanPqOutputExecutor.h VulkanCompletedPqOutput.h VulkanPqO
 list(APPEND HEADERS VulkanRuntimePqOutputDescriptor.h VulkanRuntimePqOutputGraph.h
                     VulkanRuntimePqOutputContract.h VulkanRuntimePqPresentationGraph.h)
 list(APPEND HEADERS VulkanRuntimeSdrOutputDescriptor.h)
+list(APPEND HEADERS decode/VulkanDecodeBackend.h decode/VulkanDecodeCapability.h
+                    decode/VulkanDecodeBridge.h decode/VulkanDecodedPicture.h)
 list(APPEND HEADERS VulkanCompletedSdrOutput.h)
 list(APPEND HEADERS VulkanSdrOutputExecutor.h)
 

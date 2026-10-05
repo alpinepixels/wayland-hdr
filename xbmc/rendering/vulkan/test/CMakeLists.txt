@@ -1,6 +1,7 @@
 set(SOURCES TestVulkanLifetime.cpp
             TestVulkanNativeOutputPolicy.cpp
-            TestVulkanPresentationState.cpp)
+            TestVulkanPresentationState.cpp
+            TestVulkanDecodeCapability.cpp)
 
 if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanDeviceSelection.cpp TestVulkanInstance.cpp
