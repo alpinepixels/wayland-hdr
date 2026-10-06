@@ -103,6 +103,13 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND CORE_SYSTEM_NAME STREQUAL linux)
                       LibPlacebo/VulkanLibplaceboDmaBufImporter.cpp)
   list(APPEND HEADERS LibPlacebo/VulkanLibplaceboCompletionProvider.h
                       LibPlacebo/VulkanLibplaceboDmaBufImporter.h)
+
+  # Native AV_PIX_FMT_VULKAN import depends on Kodi's Vulkan decoded-picture
+  # implementation and must not be compiled into a non-Vulkan renderer build.
+  if(EXISTS "${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/decode/VulkanDecodedPicture.cpp")
+    list(APPEND SOURCES LibPlacebo/VulkanLibplaceboFrameImporter.cpp)
+    list(APPEND HEADERS LibPlacebo/VulkanLibplaceboFrameImporter.h)
+  endif()
 endif()
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)

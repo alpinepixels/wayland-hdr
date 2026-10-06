@@ -1,0 +1,449 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "VulkanLibplaceboFrameImporter.h"
+
+extern "C"
+{
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vulkan.h>
+#include <libavutil/pixfmt.h>
+}
+
+#include <algorithm>
+#include <optional>
+#include <utility>
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+namespace
+{
+
+using VulkanDecodedPicture =
+    KODI::RENDERING::VULKAN::DECODE::VulkanDecodedPicture;
+
+const AVVulkanDeviceContext* GetFrameVulkanDevice(
+    const VulkanDecodedPicture& picture)
+{
+  const AVFrame* frame = picture.Frame();
+
+  if (frame == nullptr ||
+      frame->format != AV_PIX_FMT_VULKAN ||
+      frame->hw_frames_ctx == nullptr ||
+      frame->hw_frames_ctx->data == nullptr)
+  {
+    return nullptr;
+  }
+
+  const auto* frames =
+      reinterpret_cast<const AVHWFramesContext*>(
+          frame->hw_frames_ctx->data);
+
+  if (frames->device_ref == nullptr ||
+      frames->device_ref->data == nullptr)
+  {
+    return nullptr;
+  }
+
+  const auto* device =
+      reinterpret_cast<const AVHWDeviceContext*>(
+          frames->device_ref->data);
+
+  if (device->type != AV_HWDEVICE_TYPE_VULKAN ||
+      device->hwctx == nullptr)
+  {
+    return nullptr;
+  }
+
+  return static_cast<const AVVulkanDeviceContext*>(
+      device->hwctx);
+}
+
+bool SameCanonicalVulkanDevice(
+    const VulkanDecodedPicture& picture,
+    pl_vulkan libplaceboVulkan)
+{
+  if (libplaceboVulkan == nullptr)
+    return false;
+
+  const AVVulkanDeviceContext* frameDevice =
+      GetFrameVulkanDevice(picture);
+
+  if (frameDevice == nullptr)
+    return false;
+
+  return
+      frameDevice->inst ==
+          libplaceboVulkan->instance &&
+      frameDevice->phys_dev ==
+          libplaceboVulkan->phys_device &&
+      frameDevice->act_dev ==
+          libplaceboVulkan->device;
+}
+
+std::optional<LibplaceboImportedResourceLayout>
+DescribeMappedVulkanLayout(
+    const pl_frame& mapped,
+    const VulkanDecodedPicture& picture)
+{
+  if (mapped.num_planes <= 0 ||
+      mapped.num_planes > PL_MAX_PLANES)
+  {
+    return std::nullopt;
+  }
+
+  if (mapped.repr.bits.sample_depth <= 0 ||
+      mapped.repr.bits.color_depth <= 0 ||
+      mapped.repr.bits.color_depth >
+          mapped.repr.bits.sample_depth ||
+      mapped.repr.bits.bit_shift < 0)
+  {
+    return std::nullopt;
+  }
+
+  const AVFrame* frame = picture.Frame();
+
+  if (frame == nullptr ||
+      frame->hw_frames_ctx == nullptr ||
+      frame->hw_frames_ctx->data == nullptr)
+  {
+    return std::nullopt;
+  }
+
+  const auto* frames =
+      reinterpret_cast<const AVHWFramesContext*>(
+          frame->hw_frames_ctx->data);
+
+  if (frames->width <= 0 ||
+      frames->height <= 0)
+  {
+    return std::nullopt;
+  }
+
+  LibplaceboImportedResourceLayout layout;
+
+  layout.sourceLayoutKind =
+      KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES;
+
+  // Match libplacebo's AV_PIX_FMT_VULKAN mapper exactly: these are the
+  // physical storage dimensions used when wrapping the decoded VkImage.
+  layout.decodedWidth =
+      static_cast<uint32_t>(frames->width);
+
+  layout.decodedHeight =
+      static_cast<uint32_t>(frames->height);
+
+  // libplacebo:
+  //   color_depth  = effective source precision
+  //   sample_depth = sampled/storage precision
+  layout.sampleDepth =
+      static_cast<uint8_t>(
+          mapped.repr.bits.color_depth);
+
+  layout.storageDepth =
+      static_cast<uint8_t>(
+          mapped.repr.bits.sample_depth);
+
+  layout.bitShift =
+      static_cast<uint8_t>(
+          mapped.repr.bits.bit_shift);
+
+  layout.planes.reserve(
+      static_cast<std::size_t>(mapped.num_planes));
+
+  for (int index = 0;
+       index < mapped.num_planes;
+       ++index)
+  {
+    const pl_plane& mappedPlane =
+        mapped.planes[index];
+
+    if (mappedPlane.texture == nullptr ||
+        mappedPlane.texture->params.w <= 0 ||
+        mappedPlane.texture->params.h <= 0 ||
+        mappedPlane.components <= 0 ||
+        mappedPlane.components > 4)
+    {
+      return std::nullopt;
+    }
+
+    LibplaceboImportedPlaneLayout plane;
+
+    plane.planeIndex =
+        static_cast<uint32_t>(index);
+
+    plane.width =
+        static_cast<uint32_t>(
+            mappedPlane.texture->params.w);
+
+    plane.height =
+        static_cast<uint32_t>(
+            mappedPlane.texture->params.h);
+
+    plane.componentCount =
+        static_cast<uint8_t>(
+            mappedPlane.components);
+
+    std::copy(
+        std::begin(mappedPlane.component_mapping),
+        std::end(mappedPlane.component_mapping),
+        plane.componentMapping.begin());
+
+    if (!plane.IsStructurallyValid())
+      return std::nullopt;
+
+    layout.planes.push_back(
+        std::move(plane));
+  }
+
+  if (!layout.IsStructurallyValid())
+    return std::nullopt;
+
+  return layout;
+}
+
+void ClearBorrowedPlanes(
+    LibplaceboImportedResourceBundle& imported)
+{
+  for (auto& plane : imported.planes)
+  {
+    plane.plane = {};
+    plane.texture = nullptr;
+  }
+
+  imported.planes.clear();
+}
+
+} // namespace
+
+CVulkanLibplaceboFrameImporter::
+    CVulkanLibplaceboFrameImporter(
+        pl_gpu gpu,
+        GraphicsExecutionContextIdentity executionContext,
+        VulkanLibplaceboFrameImportApi api)
+  : m_gpu(gpu),
+    m_executionContext(executionContext),
+    m_api(api)
+{
+}
+
+LibplaceboOperationStatus
+CVulkanLibplaceboFrameImporter::CanImport(
+    const VulkanLibplaceboFrameImportRequest& request) const
+{
+  if (!request.IsStructurallyValid() ||
+      m_gpu == nullptr ||
+      m_api.mapAvFrame == nullptr ||
+      m_api.unmapAvFrame == nullptr ||
+      m_api.getVulkan == nullptr)
+  {
+    return LibplaceboOperationStatus::INVALID_REQUEST;
+  }
+
+  if (request.backend.gpu != m_gpu ||
+      request.expectedExecutionContext !=
+          m_executionContext ||
+      request.expectedExecutionContext !=
+          request.backend.executionContext ||
+      request.executionLease.executionContext !=
+          request.expectedExecutionContext ||
+      request.executionLease.executionDomain !=
+          request.backend.executionDomain)
+  {
+    return LibplaceboOperationStatus::STALE_CONTEXT;
+  }
+
+  const AVFrame* frame =
+      request.picture->Frame();
+
+  if (frame == nullptr ||
+      frame->format != AV_PIX_FMT_VULKAN)
+  {
+    return LibplaceboOperationStatus::
+        UNSUPPORTED_SOURCE_RESOURCE;
+  }
+
+  const pl_vulkan vk =
+      m_api.getVulkan(m_gpu);
+
+  if (vk == nullptr)
+    return LibplaceboOperationStatus::UNSUPPORTED;
+
+  if (!SameCanonicalVulkanDevice(
+          *request.picture, vk))
+  {
+    return LibplaceboOperationStatus::STALE_CONTEXT;
+  }
+
+  return LibplaceboOperationStatus::SUCCESS;
+}
+
+LibplaceboFrameImportResult
+CVulkanLibplaceboFrameImporter::Import(
+    const VulkanLibplaceboFrameImportRequest& request) const
+{
+  const auto admission =
+      CanImport(request);
+
+  if (admission !=
+      LibplaceboOperationStatus::SUCCESS)
+  {
+    return {admission, std::nullopt};
+  }
+
+  auto mapped =
+      std::make_unique<pl_frame>();
+
+  *mapped = {};
+
+  pl_avframe_params params{};
+  params.frame = request.picture->Frame();
+  params.map_dovi = true;
+
+  if (!m_api.mapAvFrame(
+          m_gpu,
+          mapped.get(),
+          &params))
+  {
+    return {
+        LibplaceboOperationStatus::BACKEND_ERROR,
+        std::nullopt};
+  }
+
+  const auto failMapped =
+      [this, &mapped](
+          LibplaceboOperationStatus status)
+      {
+        if (mapped)
+          m_api.unmapAvFrame(
+              m_gpu,
+              mapped.get());
+
+        mapped.reset();
+
+        return LibplaceboFrameImportResult{
+            status,
+            std::nullopt};
+      };
+
+  const auto layout =
+      DescribeMappedVulkanLayout(
+          *mapped,
+          *request.picture);
+
+  if (!layout)
+  {
+    return failMapped(
+        LibplaceboOperationStatus::BACKEND_ERROR);
+  }
+
+  auto images =
+      DescribeLibplaceboImportedImages(*layout);
+
+  if (images.size() !=
+      static_cast<std::size_t>(
+          mapped->num_planes))
+  {
+    return failMapped(
+        LibplaceboOperationStatus::BACKEND_ERROR);
+  }
+
+  LibplaceboImportedResourceBundle candidate{
+      request.resource,
+      request.expectedExecutionContext,
+      LibplaceboFrameImporterKind::VULKAN_FRAME,
+      std::move(images),
+      LibplaceboImportedResourceRetirementObligation::
+          IMPORTER_RELEASE_REQUIRED,
+      *layout};
+
+  candidate.planes.reserve(
+      static_cast<std::size_t>(
+          mapped->num_planes));
+
+  for (int index = 0;
+       index < mapped->num_planes;
+       ++index)
+  {
+    const auto& mappedPlane =
+        mapped->planes[index];
+
+    candidate.planes.emplace_back(
+        candidate.images[
+            static_cast<std::size_t>(index)],
+        mappedPlane,
+        mappedPlane.texture);
+  }
+
+  if (!candidate.HasValidPlanes())
+  {
+    return failMapped(
+        LibplaceboOperationStatus::BACKEND_ERROR);
+  }
+
+  //
+  // Ownership of the mapped libplacebo AVFrame transfers only after the
+  // complete candidate has been validated.
+  //
+  // candidate.planes[] are borrowed views into this mapping.
+  //
+  candidate.mappedFrame =
+      std::move(mapped);
+
+  return {
+      LibplaceboOperationStatus::SUCCESS,
+      std::move(candidate)};
+}
+
+LibplaceboOperationStatus
+CVulkanLibplaceboFrameImporter::Retire(
+    LibplaceboImportedResourceBundle& imported,
+    const LibplaceboBackendSnapshot& backend) const
+{
+  if (!backend.IsReady() ||
+      backend.gpu != m_gpu ||
+      imported.executionContext !=
+          m_executionContext ||
+      imported.executionContext !=
+          backend.executionContext)
+  {
+    return LibplaceboOperationStatus::STALE_CONTEXT;
+  }
+
+  if (imported.importer !=
+          LibplaceboFrameImporterKind::VULKAN_FRAME ||
+      imported.retirement !=
+          LibplaceboImportedResourceRetirementObligation::
+              IMPORTER_RELEASE_REQUIRED ||
+      imported.mappedFrame == nullptr)
+  {
+    return LibplaceboOperationStatus::INVALID_REQUEST;
+  }
+
+  //
+  // Sole terminal release.
+  //
+  // pl_unmap_avframe() releases libplacebo's Vulkan wrapper state and the
+  // AVFrame reference retained by pl_map_avframe_ex().
+  //
+  // Never pl_tex_destroy() candidate.planes[] individually: they are borrowed
+  // views and may represent subplanes of one multiplanar VkImage.
+  //
+  m_api.unmapAvFrame(
+      m_gpu,
+      imported.mappedFrame.get());
+
+  imported.mappedFrame.reset();
+
+  ClearBorrowedPlanes(imported);
+  imported.images.clear();
+
+  imported.retirement =
+      LibplaceboImportedResourceRetirementObligation::NONE;
+
+  return LibplaceboOperationStatus::SUCCESS;
+}
+
+} // namespace KODI::VIDEO::LIBPLACEBO

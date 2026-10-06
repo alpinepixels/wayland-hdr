@@ -32,6 +32,7 @@ enum class LibplaceboFrameImporterKind
   SOFTWARE,
   VAAPI,
   EXTERNAL_IMAGE,
+  VULKAN_FRAME,
 };
 
 enum class LibplaceboImportedResourceRetirementObligation
@@ -73,8 +74,11 @@ struct LibplaceboImportedImageDescriptor
 };
 
 /*!
- * One owned libplacebo texture and its non-owning plane view. The texture is
- * destroyed only by the importer through an exact live backend snapshot.
+ * One libplacebo-visible texture and its plane view.
+ *
+ * Ownership is importer-specific. SOFTWARE and EXTERNAL_IMAGE importers own
+ * independently retired textures. VULKAN_FRAME planes are borrowed views into
+ * one mapped pl_frame and must never be destroyed individually.
  */
 struct LibplaceboImportedPlane
 {
@@ -458,9 +462,13 @@ public:
 
 /*!\brief Imported representation of one contributing resource lifetime.
  *
- * S03 records the owned libplacebo textures beneath the exact resource lease
- * and execution context. Destruction remains an explicit importer operation;
- * this move-only value type never destroys a texture implicitly.
+ * S03 records libplacebo-visible resources beneath the exact resource lease
+ * and execution context. Ownership is importer-specific: conventional
+ * importers own independent textures, while VULKAN_FRAME retains one mapped
+ * pl_frame whose exposed planes are borrowed views.
+ *
+ * Destruction remains an explicit importer operation. This move-only value
+ * type never destroys a texture or unmaps a mapped AVFrame implicitly.
  */
 class LibplaceboImportedResourceBundle
 {
@@ -499,6 +507,14 @@ public:
   LibplaceboFrameImporterKind importer{LibplaceboFrameImporterKind::UNKNOWN};
   std::vector<LibplaceboImportedImageDescriptor> images;
   std::vector<LibplaceboImportedPlane> planes;
+
+  // Optional owner of one libplacebo AVFrame mapping.
+  //
+  // VULKAN_FRAME uses this to retain the one pl_map_avframe_ex() mapping
+  // beneath all borrowed plane views. The bundle destructor deliberately does
+  // not unmap it: GPU retirement remains an explicit importer operation.
+  std::unique_ptr<pl_frame> mappedFrame;
+
   LibplaceboImportedResourceRetirementObligation retirement{
       LibplaceboImportedResourceRetirementObligation::NONE};
   // Set exactly once by the importer before publication. The builder treats
