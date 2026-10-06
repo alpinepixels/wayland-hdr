@@ -26,6 +26,11 @@ struct NativeGraphState
   VkResult waitResult{VK_SUCCESS};
   VkResult acquireResult{VK_SUCCESS};
   VkResult queuePresentResult{VK_SUCCESS};
+  VkResult presentFenceStatus{VK_SUCCESS};
+  bool enableSwapchainMaintenance1{};
+  unsigned int presentFenceCreates{};
+  unsigned int presentFenceResets{};
+  unsigned int releasedSwapchainImages{};
   VkResult waitDeviceIdleResult{VK_SUCCESS};
   unsigned int waitCalls{};
   unsigned int instanceCreates{};
@@ -66,15 +71,18 @@ inline VKAPI_ATTR VkResult VKAPI_CALL InstanceVersion(uint32_t* version)
 inline VKAPI_ATTR VkResult VKAPI_CALL InstanceExtensions(const char*, uint32_t* count,
                                                   VkExtensionProperties* props)
 {
-  constexpr const char* names[]{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+  constexpr const char* names[]{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
+                                VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+                                VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME};
   if (!props)
   {
-    *count = 2;
+    *count = g_nativeGraphState->enableSwapchainMaintenance1 ? 4 : 2;
     return VK_SUCCESS;
   }
-  for (uint32_t i = 0; i < 2; ++i)
+  const uint32_t extensionCount = g_nativeGraphState->enableSwapchainMaintenance1 ? 4 : 2;
+  for (uint32_t i = 0; i < extensionCount; ++i)
     std::strncpy(props[i].extensionName, names[i], VK_MAX_EXTENSION_NAME_SIZE);
-  *count = 2;
+  *count = extensionCount;
   return VK_SUCCESS;
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo*,
@@ -105,15 +113,17 @@ inline VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensions(VkPhysicalDevice
                                                          VkExtensionProperties* props)
 {
   constexpr const char* names[]{VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
-                                VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+                                VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+                                VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME};
   if (!props)
   {
-    *count = 2;
+    *count = g_nativeGraphState->enableSwapchainMaintenance1 ? 3 : 2;
     return VK_SUCCESS;
   }
-  for (uint32_t i = 0; i < 2; ++i)
+  const uint32_t extensionCount = g_nativeGraphState->enableSwapchainMaintenance1 ? 3 : 2;
+  for (uint32_t i = 0; i < extensionCount; ++i)
     std::strncpy(props[i].extensionName, names[i], VK_MAX_EXTENSION_NAME_SIZE);
-  *count = 2;
+  *count = extensionCount;
   return VK_SUCCESS;
 }
 inline VKAPI_ATTR void VKAPI_CALL PhysicalProperties(VkPhysicalDevice,
@@ -166,7 +176,14 @@ inline VKAPI_ATTR void VKAPI_CALL DeviceFeatures(VkPhysicalDevice, VkPhysicalDev
   auto* v12 = reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(features->pNext);
   v12->hostQueryReset = VK_TRUE;
   v12->timelineSemaphore = VK_TRUE;
-  auto* v13 = reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(v12->pNext);
+  auto* next = static_cast<VkBaseOutStructure*>(v12->pNext);
+  if (next && next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR)
+  {
+    reinterpret_cast<VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR*>(next)
+        ->swapchainMaintenance1 = VK_TRUE;
+    next = static_cast<VkBaseOutStructure*>(next->pNext);
+  }
+  auto* v13 = reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(next);
   v13->dynamicRendering = VK_TRUE;
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo*,
@@ -458,6 +475,33 @@ inline VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue, const VkPresentInfoK
   ++g_nativeGraphState->presents;
   return g_nativeGraphState->queuePresentResult;
 }
+inline VKAPI_ATTR VkResult VKAPI_CALL CreatePresentFence(VkDevice, const VkFenceCreateInfo*,
+                                                         const VkAllocationCallbacks*, VkFence* out)
+{
+  ++g_nativeGraphState->presentFenceCreates;
+  *out = Opaque<VkFence>(NextHandle());
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR void VKAPI_CALL DestroyPresentFence(VkDevice, VkFence,
+                                                       const VkAllocationCallbacks*)
+{
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL ResetPresentFences(VkDevice, uint32_t,
+                                                          const VkFence*)
+{
+  ++g_nativeGraphState->presentFenceResets;
+  return VK_SUCCESS;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL QueryPresentFence(VkDevice, VkFence)
+{
+  return g_nativeGraphState->presentFenceStatus;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL ReleaseSwapchainImages(
+    VkDevice, const VkReleaseSwapchainImagesInfoKHR*)
+{
+  ++g_nativeGraphState->releasedSwapchainImages;
+  return VK_SUCCESS;
+}
 inline VKAPI_ATTR void VKAPI_CALL CopyImage(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout,
                                      uint32_t, const VkImageCopy*);
 inline VKAPI_ATTR void VKAPI_CALL BindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
@@ -494,6 +538,11 @@ inline VulkanNativeRuntimeApis NativeApis()
   apis.swapchain = {CreateSwapchain, DestroySwapchain, SwapchainImages, CreateImageView,
                     DestroyImageView, CreateTestSemaphore, DestroyTestSemaphore,
                     AcquireNextImage, QueuePresent};
+  apis.swapchain.createFence = CreatePresentFence;
+  apis.swapchain.destroyFence = DestroyPresentFence;
+  apis.swapchain.resetFences = ResetPresentFences;
+  apis.swapchain.getFenceStatus = QueryPresentFence;
+  apis.swapchain.releaseSwapchainImages = ReleaseSwapchainImages;
   apis.descriptors = DescriptorApi();
   apis.presentation = {PipelineBarrier, CopyImage};
   apis.output = {BeginRendering, EndRendering, BindPipeline, SetViewport, SetScissor,
