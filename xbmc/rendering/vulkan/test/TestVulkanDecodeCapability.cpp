@@ -1,6 +1,7 @@
 #include "rendering/vulkan/decode/VulkanDecodeBridge.h"
 #include "rendering/vulkan/decode/VulkanDecodeCapability.h"
 #include "rendering/vulkan/decode/VulkanDecodedPicture.h"
+#include "rendering/vulkan/VulkanQueueAuthority.h"
 
 extern "C"
 {
@@ -205,6 +206,67 @@ TEST(VulkanDecodeCapability, QueueDescriptionUsesCreatedCount)
   ASSERT_EQ(described.size(), 1u);
   EXPECT_EQ(described[0].num, 1);
   EXPECT_EQ(described[0].idx, 6);
+}
+
+TEST(VulkanDecodeCapability, FFmpegQueueDescriptionExcludesCapableButUncreatedFamily)
+{
+  auto backend = Backend();
+  backend.queueFamilies = {{2, 8, 0, VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                            VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR, false, true},
+                           {5, 4, 1, VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                            VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR, false, true}};
+  const auto described = VulkanDecodeBridge::DescribeQueueFamilies(backend);
+  ASSERT_EQ(described.size(), 1u);
+  EXPECT_EQ(described[0].idx, 5);
+  EXPECT_EQ(described[0].num, 1);
+  EXPECT_TRUE((described[0].flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0);
+  EXPECT_EQ(described[0].video_caps, VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR);
+}
+
+TEST(VulkanDecodeCapability, SparsePhysicalInventoryUsesCreatedProjectionForQualification)
+{
+  auto backend = Backend();
+  backend.queueFamilies = {
+      {0, 8, 0, VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+       VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR, false, true},
+      {1, 4, 1, VK_QUEUE_GRAPHICS_BIT, 0, true, true},
+      {2, 2, 1, VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+       VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR, false, true}};
+
+  const auto described = VulkanDecodeBridge::DescribeQueueFamilies(backend);
+  ASSERT_EQ(described.size(), 2U);
+  EXPECT_EQ(described[0].idx, 1);
+  EXPECT_EQ(described[1].idx, 2);
+
+  const std::vector<AVVulkanDeviceQueueFamily> ffmpegQueueFamilies{described[0], described[1]};
+  EXPECT_TRUE(VulkanDecodeBridge::QueueFamilyDescriptionsMatch(described, ffmpegQueueFamilies));
+  const std::vector<AVVulkanDeviceQueueFamily> positionalPhysicalPrefix{
+      {0, 0, VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+       VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR},
+      {1, 1, VK_QUEUE_GRAPHICS_BIT,
+       static_cast<VkVideoCodecOperationFlagBitsKHR>(0)}};
+  EXPECT_FALSE(
+      VulkanDecodeBridge::QueueFamilyDescriptionsMatch(described, positionalPhysicalPrefix));
+
+  const auto callbackCoordinate = VulkanDecodeBridge::FirstCreatedQueueCoordinate(described);
+  ASSERT_TRUE(callbackCoordinate);
+  EXPECT_EQ(callbackCoordinate->first, 1U);
+  EXPECT_EQ(callbackCoordinate->second, 0U);
+  const auto selected = std::find_if(backend.queueFamilies.begin(), backend.queueFamilies.end(),
+                                     [&](const auto& family) {
+                                       return family.familyIndex == callbackCoordinate->first;
+                                     });
+  ASSERT_NE(selected, backend.queueFamilies.end());
+  EXPECT_GT(selected->createdQueueCount, callbackCoordinate->second);
+  EXPECT_NE(callbackCoordinate->first, 0U);
+
+  KODI::RENDERING::VULKAN::VulkanQueueAuthority authority(
+      {KODI::RENDERING::GraphicsBackendType::VULKAN,
+       KODI::RENDERING::GraphicsPhysicalDeviceIdentity{9}, 1},
+      {{{callbackCoordinate->first, callbackCoordinate->second},
+        reinterpret_cast<VkQueue>(uintptr_t{1})}});
+  EXPECT_TRUE(authority.Acquire({callbackCoordinate->first, callbackCoordinate->second}));
+  EXPECT_FALSE(authority.Acquire({0, 0}));
 }
 
 TEST(VulkanDecodeCapability, FeatureChainOwnerIsRetainedBySnapshotCopies)

@@ -9,12 +9,12 @@ extern "C"
 #include <libavutil/hwcontext_vulkan.h>
 }
 
+#include "utils/log.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <utility>
-
-#include "utils/log.h"
 
 namespace KODI::RENDERING::VULKAN::DECODE
 {
@@ -32,8 +32,7 @@ VulkanDecodeBackend DescribeBackend(const VulkanBackendLease& lease)
   backend.enabledDeviceExtensions = lease.EnabledDeviceExtensions();
   backend.enabledFeatures.features = lease.EnabledFeatures().features;
   const auto owner = lease.FoundationOwnerToken();
-  backend.enabledFeatures.pNextOwner =
-      std::shared_ptr<const void>(owner, &lease.EnabledFeatures());
+  backend.enabledFeatures.pNextOwner = std::shared_ptr<const void>(owner, &lease.EnabledFeatures());
   backend.lifetimeOwner = owner;
   for (const auto& family : lease.QueueFamilies())
   {
@@ -42,7 +41,7 @@ VulkanDecodeBackend DescribeBackend(const VulkanBackendLease& lease)
     decodeFamily.queueCount = family.physicalQueueCount;
     decodeFamily.createdQueueCount = family.createdQueueCount;
     decodeFamily.queueFlags = family.queueFlags;
-    decodeFamily.videoCodecOperations = family.videoCodecOperations;
+    decodeFamily.videoCodecOperations = family.enabledVideoCodecOperations;
     decodeFamily.presentSupported = family.presentSupported;
     decodeFamily.videoCodecOperationsKnown = family.videoCodecOperationsKnown;
     backend.queueFamilies.emplace_back(decodeFamily);
@@ -242,9 +241,9 @@ VulkanLiveQualificationEvidence VulkanDecodeBridge::QualifyLiveLease(
   {
     evidence.status = error.find("queue callback authority") != std::string::npos
                           ? VulkanLiveQualificationStatus::QUEUE_AUTHORITY_CALLBACK_FAILED
-                          : error.find("allocate") != std::string::npos
-                                ? VulkanLiveQualificationStatus::FFMPEG_CONTEXT_ALLOCATION_FAILED
-                                : VulkanLiveQualificationStatus::FFMPEG_DEVICE_INITIALIZATION_FAILED;
+                      : error.find("allocate") != std::string::npos
+                          ? VulkanLiveQualificationStatus::FFMPEG_CONTEXT_ALLOCATION_FAILED
+                          : VulkanLiveQualificationStatus::FFMPEG_DEVICE_INITIALIZATION_FAILED;
     evidence.ffmpegContextAllocated = error.find("initialize") != std::string::npos;
     evidence.diagnostic = std::move(error);
     return evidence;
@@ -263,53 +262,47 @@ VulkanLiveQualificationEvidence VulkanDecodeBridge::QualifyLiveLease(
   evidence.acquiredDeviceRef = true;
   auto* deviceContext = reinterpret_cast<AVHWDeviceContext*>(deviceRef->data);
   auto* vkContext = static_cast<AVVulkanDeviceContext*>(deviceContext->hwctx);
-  bool queueContractMatches = vkContext->nb_qf == static_cast<int>(backend.queueFamilies.size());
+  const auto describedQueueFamilies = DescribeQueueFamilies(backend);
+  std::vector<AVVulkanDeviceQueueFamily> ffmpegQueueFamilies;
+  const bool queueCountMatches =
+      vkContext->nb_qf >= 0 &&
+      static_cast<std::size_t>(vkContext->nb_qf) == describedQueueFamilies.size();
   for (int i = 0; i < vkContext->nb_qf; ++i)
   {
+    ffmpegQueueFamilies.emplace_back(vkContext->qf[i]);
     VulkanQueueFamilyDescriptor family;
     family.familyIndex = static_cast<uint32_t>(vkContext->qf[i].idx);
     family.createdQueueCount = static_cast<uint32_t>(vkContext->qf[i].num);
     family.queueFlags = static_cast<VkQueueFlags>(vkContext->qf[i].flags);
-    family.videoCodecOperations = static_cast<VkVideoCodecOperationFlagsKHR>(vkContext->qf[i].video_caps);
+    family.videoCodecOperations =
+        static_cast<VkVideoCodecOperationFlagsKHR>(vkContext->qf[i].video_caps);
     family.videoCodecOperationsKnown = false;
     evidence.ffmpegQueueFamilies.emplace_back(family);
   }
-  uint32_t callbackFamily{};
-  uint32_t callbackIndex{};
-  if (queueContractMatches)
-  {
-    for (int i = 0; i < vkContext->nb_qf; ++i)
-    {
-      const auto& candidate = backend.queueFamilies[static_cast<std::size_t>(i)];
-      queueContractMatches = queueContractMatches &&
-                             vkContext->qf[i].idx == static_cast<int>(candidate.familyIndex) &&
-                             vkContext->qf[i].num == static_cast<int>(candidate.createdQueueCount) &&
-                             static_cast<VkQueueFlags>(vkContext->qf[i].flags) ==
-                                 candidate.queueFlags &&
-                             candidate.createdQueueCount != 0;
-    }
-    const auto& candidate = backend.queueFamilies.front();
-    callbackFamily = candidate.familyIndex;
-    callbackIndex = 0;
-  }
+  const bool queueContractMatches =
+      queueCountMatches &&
+      QueueFamilyDescriptionsMatch(describedQueueFamilies, ffmpegQueueFamilies);
+  const auto callbackCoordinate = FirstCreatedQueueCoordinate(describedQueueFamilies);
 #if FF_API_VULKAN_SYNC_QUEUES
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  if (queueContractMatches && vkContext->lock_queue && vkContext->unlock_queue)
+  if (queueContractMatches && callbackCoordinate && vkContext->lock_queue &&
+      vkContext->unlock_queue)
   {
     bridge->ResetQueueCallbackEvidence();
     const bool expectedCallbacks =
         vkContext->lock_queue == LockQueue && vkContext->unlock_queue == UnlockQueue;
-    vkContext->lock_queue(deviceContext, callbackFamily, callbackIndex);
-    vkContext->unlock_queue(deviceContext, callbackFamily, callbackIndex);
+    vkContext->lock_queue(deviceContext, callbackCoordinate->first, callbackCoordinate->second);
+    vkContext->unlock_queue(deviceContext, callbackCoordinate->first, callbackCoordinate->second);
     const auto route = bridge->QueueCallbackEvidence();
     evidence.callbackRoute = route;
     evidence.queueCallbacksRouted =
         expectedCallbacks && route.lockEntered == 1 && route.lockAuthorityCalls == 1 &&
-        route.lockReturned == 1 && route.lockFamily == callbackFamily &&
-        route.lockIndex == callbackIndex && route.unlockEntered == 1 &&
+        route.lockReturned == 1 && route.lockFamily == callbackCoordinate->first &&
+        route.lockIndex == callbackCoordinate->second && route.unlockEntered == 1 &&
         route.unlockAuthorityCalls == 1 && route.unlockReturned == 1 &&
-        route.unlockFamily == callbackFamily && route.unlockIndex == callbackIndex;
+        route.unlockFamily == callbackCoordinate->first &&
+        route.unlockIndex == callbackCoordinate->second;
   }
 #pragma GCC diagnostic pop
 #endif
@@ -320,19 +313,20 @@ VulkanLiveQualificationEvidence VulkanDecodeBridge::QualifyLiveLease(
   evidence.instancePreserved = lease.Instance() == evidence.instance;
   evidence.physicalDevicePreserved = lease.PhysicalDevice() == evidence.physicalDevice;
   evidence.devicePreserved = lease.Device() == evidence.device;
-  evidence.foundationIdentityPreserved =
-      lease.FoundationIdentity() == evidence.foundationIdentity;
+  evidence.foundationIdentityPreserved = lease.FoundationIdentity() == evidence.foundationIdentity;
   evidence.queueAuthorityOpen = !lease.QueueAuthority().IsClosedForTerminalTeardown();
   {
-    auto queueLock = lease.QueueAuthority().Acquire({callbackFamily, callbackIndex});
+    auto queueLock = callbackCoordinate
+                         ? lease.QueueAuthority().Acquire(
+                               {callbackCoordinate->first, callbackCoordinate->second})
+                         : std::nullopt;
     evidence.queueUsable = queueLock.has_value();
   }
   evidence.queueReleased = evidence.queueUsable;
-  evidence.deviceSurvivedTeardown = evidence.instancePreserved &&
-                                     evidence.physicalDevicePreserved && evidence.devicePreserved &&
-                                     evidence.foundationIdentityPreserved &&
-                                     evidence.queueAuthorityOpen && evidence.queueUsable &&
-                                     evidence.queueReleased;
+  evidence.deviceSurvivedTeardown =
+      evidence.instancePreserved && evidence.physicalDevicePreserved && evidence.devicePreserved &&
+      evidence.foundationIdentityPreserved && evidence.queueAuthorityOpen && evidence.queueUsable &&
+      evidence.queueReleased;
   if (!queueContractMatches || !evidence.queueCallbacksRouted)
   {
     evidence.status = VulkanLiveQualificationStatus::QUEUE_AUTHORITY_CALLBACK_FAILED;
@@ -341,7 +335,8 @@ VulkanLiveQualificationEvidence VulkanDecodeBridge::QualifyLiveLease(
   else if (!evidence.deviceSurvivedTeardown)
   {
     evidence.status = VulkanLiveQualificationStatus::CANONICAL_DEVICE_CHANGED;
-    evidence.diagnostic = "canonical Vulkan device or queue authority changed during bridge teardown";
+    evidence.diagnostic =
+        "canonical Vulkan device or queue authority changed during bridge teardown";
   }
   else
   {
@@ -362,17 +357,18 @@ VulkanLiveQualificationEvidence VulkanDecodeBridge::QualifyLiveLease(
             evidence.queueFamilies.size(), evidence.ffmpegContextAllocated,
             evidence.ffmpegInitialized, evidence.acquiredDeviceRef, evidence.releasedDeviceRef,
             evidence.queueCallbacksRouted, evidence.bridgeTeardownComplete,
-            evidence.instancePreserved, evidence.physicalDevicePreserved,
-            evidence.devicePreserved, evidence.foundationIdentityPreserved,
-            evidence.queueAuthorityOpen, evidence.queueUsable, evidence.queueReleased);
-  CLog::Log(LOGINFO,
-            "VulkanDecode qualification lock entered={} authorityCalls={} returned={} "
-            "family={} index={}; unlock entered={} authorityCalls={} returned={} family={} index={}",
-            evidence.callbackRoute.lockEntered, evidence.callbackRoute.lockAuthorityCalls,
-            evidence.callbackRoute.lockReturned, evidence.callbackRoute.lockFamily,
-            evidence.callbackRoute.lockIndex, evidence.callbackRoute.unlockEntered,
-            evidence.callbackRoute.unlockAuthorityCalls, evidence.callbackRoute.unlockReturned,
-            evidence.callbackRoute.unlockFamily, evidence.callbackRoute.unlockIndex);
+            evidence.instancePreserved, evidence.physicalDevicePreserved, evidence.devicePreserved,
+            evidence.foundationIdentityPreserved, evidence.queueAuthorityOpen, evidence.queueUsable,
+            evidence.queueReleased);
+  CLog::Log(
+      LOGINFO,
+      "VulkanDecode qualification lock entered={} authorityCalls={} returned={} "
+      "family={} index={}; unlock entered={} authorityCalls={} returned={} family={} index={}",
+      evidence.callbackRoute.lockEntered, evidence.callbackRoute.lockAuthorityCalls,
+      evidence.callbackRoute.lockReturned, evidence.callbackRoute.lockFamily,
+      evidence.callbackRoute.lockIndex, evidence.callbackRoute.unlockEntered,
+      evidence.callbackRoute.unlockAuthorityCalls, evidence.callbackRoute.unlockReturned,
+      evidence.callbackRoute.unlockFamily, evidence.callbackRoute.unlockIndex);
   for (const auto& family : evidence.queueFamilies)
     CLog::Log(LOGINFO,
               "VulkanDecode qualification Kodi family={} physical={} created={} flags={:#x} "
@@ -395,7 +391,8 @@ VulkanQueueCallbackRouteEvidence VulkanDecodeBridge::QueueCallbackEvidence() con
   const auto* state = static_cast<const DeviceContextState*>(context->user_opaque);
   if (!state)
     return evidence;
-  const auto decodeCoordinate = [](uint64_t packed, uint32_t& family, uint32_t& index) {
+  const auto decodeCoordinate = [](uint64_t packed, uint32_t& family, uint32_t& index)
+  {
     family = static_cast<uint32_t>(packed >> 32);
     index = static_cast<uint32_t>(packed);
   };
@@ -484,6 +481,32 @@ std::vector<AVVulkanDeviceQueueFamily> VulkanDecodeBridge::DescribeQueueFamilies
                       static_cast<VkVideoCodecOperationFlagBitsKHR>(family.videoCodecOperations)});
   }
   return result;
+}
+
+bool VulkanDecodeBridge::QueueFamilyDescriptionsMatch(
+    const std::vector<AVVulkanDeviceQueueFamily>& expected,
+    const std::vector<AVVulkanDeviceQueueFamily>& actual) noexcept
+{
+  if (expected.size() != actual.size())
+    return false;
+  for (std::size_t i = 0; i < expected.size(); ++i)
+  {
+    if (expected[i].idx != actual[i].idx || expected[i].num != actual[i].num ||
+        expected[i].flags != actual[i].flags || expected[i].video_caps != actual[i].video_caps)
+      return false;
+  }
+  return true;
+}
+
+std::optional<std::pair<uint32_t, uint32_t>> VulkanDecodeBridge::FirstCreatedQueueCoordinate(
+    const std::vector<AVVulkanDeviceQueueFamily>& described) noexcept
+{
+  for (const auto& family : described)
+  {
+    if (family.idx >= 0 && family.num > 0)
+      return std::pair{static_cast<uint32_t>(family.idx), 0U};
+  }
+  return std::nullopt;
 }
 
 bool VulkanDecodeBridge::MapCodec(AVCodecID codec, VulkanVideoCodec& mapped) noexcept

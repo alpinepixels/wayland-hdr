@@ -48,28 +48,17 @@ struct VulkanDeviceCapabilitySnapshot
   bool swapchainPresentFence{false};
   bool swapchainImageRelease{false};
 
-  [[nodiscard]] bool DirectDmaBufImportCapable() const noexcept
-  {
-    return directDmaBufImport;
-  }
+  [[nodiscard]] bool DirectDmaBufImportCapable() const noexcept { return directDmaBufImport; }
   [[nodiscard]] bool DynamicRenderingEnabled() const noexcept { return dynamicRendering; }
-  [[nodiscard]] bool SwapchainMaintenance1Enabled() const noexcept
-  {
-    return swapchainMaintenance1;
-  }
-  [[nodiscard]] bool SwapchainPresentFenceEnabled() const noexcept
-  {
-    return swapchainPresentFence;
-  }
-  [[nodiscard]] bool SwapchainImageReleaseEnabled() const noexcept
-  {
-    return swapchainImageRelease;
-  }
+  [[nodiscard]] bool SwapchainMaintenance1Enabled() const noexcept { return swapchainMaintenance1; }
+  [[nodiscard]] bool SwapchainPresentFenceEnabled() const noexcept { return swapchainPresentFence; }
+  [[nodiscard]] bool SwapchainImageReleaseEnabled() const noexcept { return swapchainImageRelease; }
 };
 
 struct VulkanEnabledFeatureChain
 {
-  VulkanEnabledFeatureChain(bool swapchainMaintenance1Enabled = false) noexcept;
+  VulkanEnabledFeatureChain(bool swapchainMaintenance1Enabled = false,
+                            VkVideoCodecOperationFlagsKHR videoCodecOperations = 0) noexcept;
   VulkanEnabledFeatureChain(const VulkanEnabledFeatureChain&) = delete;
   VulkanEnabledFeatureChain& operator=(const VulkanEnabledFeatureChain&) = delete;
   VulkanEnabledFeatureChain(VulkanEnabledFeatureChain&&) = delete;
@@ -78,6 +67,7 @@ struct VulkanEnabledFeatureChain
   VkPhysicalDeviceVulkan12Features vulkan12{};
   VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR swapchainMaintenance1{};
   VkPhysicalDeviceVulkan13Features vulkan13{};
+  VkPhysicalDeviceVideoDecodeVP9FeaturesKHR videoVP9{};
 };
 
 struct VulkanDeviceQueueFamily
@@ -88,6 +78,11 @@ struct VulkanDeviceQueueFamily
   VkQueueFlags queueFlags{};
   bool presentSupported{};
   std::vector<VkQueue> createdQueues;
+  // Exact physical-device report from VkQueueFamilyVideoPropertiesKHR.
+  VkVideoCodecOperationFlagsKHR videoCodecOperations{};
+  // Physical operations with required extensions/features enabled on this VkDevice.
+  VkVideoCodecOperationFlagsKHR enabledVideoCodecOperations{};
+  bool videoCodecOperationsKnown{};
 };
 
 struct VulkanDynamicRenderingCommands
@@ -113,6 +108,8 @@ struct VulkanDeviceNativeApi
   PFN_vkGetDeviceQueue getDeviceQueue{};
   PFN_vkGetDeviceProcAddr getDeviceProcAddr{vkGetDeviceProcAddr};
   PFN_vkDeviceWaitIdle waitIdle{vkDeviceWaitIdle};
+  PFN_vkGetPhysicalDeviceQueueFamilyProperties2 getQueueFamilies2{
+      vkGetPhysicalDeviceQueueFamilyProperties2};
 };
 
 enum class VulkanTerminalDeviceTeardownDisposition
@@ -126,8 +123,8 @@ class VulkanTerminalDeviceTeardownAuthority
 public:
   VulkanTerminalDeviceTeardownAuthority() = default;
   VulkanTerminalDeviceTeardownAuthority(const VulkanTerminalDeviceTeardownAuthority&) = delete;
-  VulkanTerminalDeviceTeardownAuthority& operator=(
-      const VulkanTerminalDeviceTeardownAuthority&) = delete;
+  VulkanTerminalDeviceTeardownAuthority& operator=(const VulkanTerminalDeviceTeardownAuthority&) =
+      delete;
   VulkanTerminalDeviceTeardownAuthority(VulkanTerminalDeviceTeardownAuthority&& other) noexcept;
   VulkanTerminalDeviceTeardownAuthority& operator=(
       VulkanTerminalDeviceTeardownAuthority&& other) noexcept;
@@ -148,11 +145,10 @@ private:
   friend class VulkanDevice;
   friend class VulkanRuntimeFoundation;
 
-  VulkanTerminalDeviceTeardownAuthority(
-      VkDevice device,
-      GraphicsExecutionContextIdentity executionContext,
-      VulkanTerminalDeviceTeardownDisposition disposition,
-      VkResult result) noexcept;
+  VulkanTerminalDeviceTeardownAuthority(VkDevice device,
+                                        GraphicsExecutionContextIdentity executionContext,
+                                        VulkanTerminalDeviceTeardownDisposition disposition,
+                                        VkResult result) noexcept;
   void Consume() noexcept;
 
   VkDevice m_device{VK_NULL_HANDLE};
@@ -190,9 +186,14 @@ class VulkanDevice
 {
 public:
   VulkanDevice() = default;
-  VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device,
-               PFN_vkDestroyDevice destroy, uint32_t graphicsFamily,
-               uint32_t presentFamily, VkQueue graphicsQueue, VkQueue presentQueue,
+  VulkanDevice(VkInstance instance,
+               VkPhysicalDevice physicalDevice,
+               VkDevice device,
+               PFN_vkDestroyDevice destroy,
+               uint32_t graphicsFamily,
+               uint32_t presentFamily,
+               VkQueue graphicsQueue,
+               VkQueue presentQueue,
                GraphicsExecutionContextIdentity identity,
                std::vector<std::string> enabledExtensions = {},
                uint64_t timelineSemaphoreMaxValueDifference = UINT64_MAX,
@@ -224,7 +225,7 @@ public:
   {
     return *m_queueAuthority;
   }
-  [[nodiscard]] const std::vector<VulkanDeviceQueueFamily>& CreatedQueueFamilies() const noexcept
+  [[nodiscard]] const std::vector<VulkanDeviceQueueFamily>& QueueFamilies() const noexcept
   {
     return m_queueFamilies;
   }
@@ -272,13 +273,12 @@ private:
   PFN_vkDeviceWaitIdle m_waitIdle{vkDeviceWaitIdle};
 };
 
-[[nodiscard]] VulkanDeviceResult CreateVulkanDevice(
-    const VulkanDeviceNativeApi& api,
-    const VulkanPhysicalDeviceCandidate& selected,
-    wl_display* display,
-    GraphicsExecutionContextIdentity identity,
-    VkInstance instance,
-    bool surfaceMaintenance1Enabled = false);
+[[nodiscard]] VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
+                                                    const VulkanPhysicalDeviceCandidate& selected,
+                                                    wl_display* display,
+                                                    GraphicsExecutionContextIdentity identity,
+                                                    VkInstance instance,
+                                                    bool surfaceMaintenance1Enabled = false);
 
 [[nodiscard]] VulkanDeviceNativeApi SystemVulkanDeviceNativeApi();
 } // namespace KODI::RENDERING::VULKAN

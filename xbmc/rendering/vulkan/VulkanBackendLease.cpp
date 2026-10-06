@@ -4,13 +4,13 @@
  */
 
 #include "VulkanBackendLease.h"
-#include "VulkanRuntimeBundle.h"
 
+#include "VulkanRuntimeBundle.h"
 
 namespace KODI::RENDERING::VULKAN
 {
-std::optional<VulkanBackendLease> VulkanBackendLease::Acquire(
-    const VulkanRuntimeBundle& runtime, std::string& error)
+std::optional<VulkanBackendLease> VulkanBackendLease::Acquire(const VulkanRuntimeBundle& runtime,
+                                                              std::string& error)
 {
   return Acquire(runtime.FoundationDomain(), error);
 }
@@ -43,7 +43,7 @@ std::optional<VulkanBackendLease> VulkanBackendLease::Acquire(
     error = "canonical Vulkan queue callback authority is closed";
     return std::nullopt;
   }
-  const auto& inventory = device.CreatedQueueFamilies();
+  const auto& inventory = device.QueueFamilies();
   if (inventory.empty())
   {
     error = "canonical Vulkan backend has no retained created-queue inventory";
@@ -51,8 +51,7 @@ std::optional<VulkanBackendLease> VulkanBackendLease::Acquire(
   }
   for (const auto& created : inventory)
   {
-    if (created.createdQueueCount == 0 ||
-        created.createdQueueCount != created.createdQueues.size() ||
+    if (created.createdQueueCount != created.createdQueues.size() ||
         created.physicalQueueCount < created.createdQueueCount)
     {
       error = "invalid created queue-family description in canonical Vulkan device";
@@ -64,8 +63,9 @@ std::optional<VulkanBackendLease> VulkanBackendLease::Acquire(
     family.createdQueueCount = created.createdQueueCount;
     family.queueFlags = created.queueFlags;
     family.presentSupported = created.presentSupported;
-    family.videoCodecOperations = 0;
-    family.videoCodecOperationsKnown = false;
+    family.videoCodecOperations = created.videoCodecOperations;
+    family.enabledVideoCodecOperations = created.enabledVideoCodecOperations;
+    family.videoCodecOperationsKnown = created.videoCodecOperationsKnown;
     family.createdQueues = created.createdQueues;
     for (uint32_t index = 0; index < family.createdQueueCount; ++index)
     {

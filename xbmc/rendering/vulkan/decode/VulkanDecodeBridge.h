@@ -12,7 +12,9 @@ extern "C"
 }
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct AVHWDeviceContext;
@@ -124,6 +126,11 @@ public:
       const VulkanDecodeBackend& backend) noexcept;
   [[nodiscard]] static std::vector<AVVulkanDeviceQueueFamily> DescribeQueueFamilies(
       const VulkanDecodeBackend& backend);
+  [[nodiscard]] static bool QueueFamilyDescriptionsMatch(
+      const std::vector<AVVulkanDeviceQueueFamily>& expected,
+      const std::vector<AVVulkanDeviceQueueFamily>& actual) noexcept;
+  [[nodiscard]] static std::optional<std::pair<uint32_t, uint32_t>> FirstCreatedQueueCoordinate(
+      const std::vector<AVVulkanDeviceQueueFamily>& described) noexcept;
 
 private:
   VulkanDecodeBridge() = default;

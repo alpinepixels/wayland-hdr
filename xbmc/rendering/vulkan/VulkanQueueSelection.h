@@ -13,7 +13,16 @@ struct VulkanQueueFamilyCandidate
   uint32_t queueCount{};
   VkQueueFlags flags{};
   bool waylandPresentSupported{};
+  VkVideoCodecOperationFlagsKHR videoCodecOperations{};
 };
+
+// Returns the lowest-index family supporting the requested decode operation.
+[[nodiscard]] uint32_t SelectVideoDecodeFamily(
+    const std::vector<VulkanQueueFamilyCandidate>& candidates,
+    VkVideoCodecOperationFlagBitsKHR operation,
+    uint32_t graphicsFamily,
+    uint32_t presentFamily,
+    bool preferExistingFamilies = true) noexcept;
 
 enum class VulkanQueueSelectionStatus
 {

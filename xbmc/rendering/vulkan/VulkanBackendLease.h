@@ -23,6 +23,7 @@ struct VulkanBackendQueueFamily
   uint32_t createdQueueCount{};
   VkQueueFlags queueFlags{};
   VkVideoCodecOperationFlagsKHR videoCodecOperations{};
+  VkVideoCodecOperationFlagsKHR enabledVideoCodecOperations{};
   bool presentSupported{};
   bool videoCodecOperationsKnown{};
   std::vector<VkQueue> createdQueues;
@@ -35,8 +36,8 @@ class VulkanBackendLease
 public:
   [[nodiscard]] static std::optional<VulkanBackendLease> Acquire(
       std::shared_ptr<VulkanRuntimeFoundation> foundation, std::string& error);
-  [[nodiscard]] static std::optional<VulkanBackendLease> Acquire(
-      const VulkanRuntimeBundle& runtime, std::string& error);
+  [[nodiscard]] static std::optional<VulkanBackendLease> Acquire(const VulkanRuntimeBundle& runtime,
+                                                                 std::string& error);
 
   [[nodiscard]] VkInstance Instance() const noexcept;
   [[nodiscard]] VkPhysicalDevice PhysicalDevice() const noexcept;
