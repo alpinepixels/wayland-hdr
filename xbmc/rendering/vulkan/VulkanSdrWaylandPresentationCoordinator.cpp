@@ -56,7 +56,7 @@ bool VulkanSdrWaylandPresentationCoordinator::ValidateRequest(
       request.geometry.drawableExtent.Height() !=
           static_cast<int>(m_target->Swapchain()->Extent().height) ||
       request.realization.executionContext != request.executionContext ||
-      request.realization.generations.executionContextGeneration !=
+      request.realization.executionContext.contextGeneration !=
           request.executionContext.contextGeneration ||
       request.publication->Current() == std::nullopt)
     return false;
@@ -82,21 +82,28 @@ VulkanSdrWaylandPresentationCoordinator::MakeReceipt(
 VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Present(
     const VulkanSdrWaylandPresentationRequest& request) noexcept
 {
-  if (m_executor)
-    return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);
   if (!request.publication || !request.publication->Current())
     return MakeReceipt(VulkanSdrWaylandPresentationResult::STALE_SOURCE);
   if (!ValidateRequest(request))
     return MakeReceipt(VulkanSdrWaylandPresentationResult::STALE_PRESENTATION_TARGET);
+  if (m_executor && m_executor->IsPending())
+    return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);
 
   const auto& output = *request.publication->Current();
   m_lastReceipt = {};
   m_lastReceipt.publicationGeneration = output.outputTransformGeneration;
   m_lastReceipt.targetGeneration = request.targetGeneration;
   m_lastReceipt.swapchainGeneration = m_target->Swapchain()->Generation();
-  m_executor = std::make_unique<VulkanWaylandPresentationExecutor>(
-      *request.publication, *m_target->Swapchain(), *m_target->Lifecycle(), *m_commandPool,
-      *m_completion, *m_queueAuthority, m_presentQueue, m_identity, m_api);
+  if (!m_executor)
+  {
+    m_executor = std::make_unique<VulkanWaylandPresentationExecutor>(
+        *request.publication, *m_target->Swapchain(), *m_target->Lifecycle(), *m_commandPool,
+        *m_completion, *m_queueAuthority, m_presentQueue, m_identity, m_api);
+  }
+  else if (!m_executor->IsWaitingForPresentRelease())
+  {
+    return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);
+  }
   const auto status = m_executor->Execute(request.semaphoreIndex);
   m_lastReceipt.executorStatus = status;
   m_lastReceipt.executorInvalidInput = m_executor->InvalidInputReason();
@@ -119,6 +126,15 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
     case VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT:
       m_executor.reset();
       return MakeReceipt(VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE);
+    case VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_PENDING:
+      // Retain the executor and exact acquired image until its present fence is observed.
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE);
+    case VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_READY:
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE);
+    case VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_UNSUPPORTED:
+    case VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_FAILED:
+      m_executor.reset();
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_FAILED);
     case VulkanWaylandPresentationStatus::ACQUIRE_SUBOPTIMAL:
       m_lastReceipt.result = VulkanSdrWaylandPresentationResult::SUBOPTIMAL;
       m_lastReceipt.imageIndex = m_executor->AcquiredImage().index;
@@ -166,6 +182,16 @@ VulkanSdrWaylandPresentationCoordinator::Reconcile() noexcept
 {
   if (!m_executor)
     return MakeReceipt(VulkanSdrWaylandPresentationResult::PRESENTED);
+  if (m_executor->IsWaitingForPresentRelease())
+  {
+    const auto status = m_executor->Reconcile();
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_PENDING)
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE);
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_READY)
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE);
+    m_executor.reset();
+    return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_FAILED);
+  }
   const auto status = m_executor->Reconcile();
   if (status == VulkanWaylandPresentationStatus::PENDING)
     return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);

@@ -100,7 +100,10 @@ public:
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Present(
       const VulkanSdrWaylandPresentationRequest& request) noexcept;
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Reconcile() noexcept;
-  [[nodiscard]] bool IsPending() const noexcept { return m_executor != nullptr; }
+  [[nodiscard]] bool IsPending() const noexcept
+  {
+    return m_executor != nullptr;
+  }
 
 private:
   [[nodiscard]] bool ValidateRequest(const VulkanSdrWaylandPresentationRequest& request) const noexcept;
