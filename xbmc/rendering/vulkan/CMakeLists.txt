@@ -33,9 +33,10 @@ set(SOURCES VulkanLifetime.cpp
             VulkanLibplaceboBackend.cpp
             VulkanLibplaceboRenderTargetProvider.cpp
             VulkanQueueAuthority.cpp
+            VulkanBackendLease.cpp
             VulkanPresentationState.cpp)
 list(APPEND SOURCES decode/VulkanDecodeCapability.cpp decode/VulkanDecodeBridge.cpp
-                    decode/VulkanDecodedPicture.cpp)
+                    decode/VulkanDecodeQualification.cpp decode/VulkanDecodedPicture.cpp)
 list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanRuntimeGenerationState.cpp
                     VulkanRuntimeGenerationController.cpp
                     VulkanRuntimeExecutionAuthority.cpp
@@ -91,6 +92,7 @@ set(HEADERS VulkanDevice.h
             VulkanLibplaceboBackend.h
             VulkanLibplaceboRenderTargetProvider.h
             VulkanQueueAuthority.h
+            VulkanBackendLease.h
             VulkanQueueSelection.h
             VulkanDeviceSelection.h
             VulkanInstance.h
@@ -132,7 +134,8 @@ list(APPEND HEADERS VulkanRuntimePqOutputDescriptor.h VulkanRuntimePqOutputGraph
                     VulkanRuntimePqOutputContract.h VulkanRuntimePqPresentationGraph.h)
 list(APPEND HEADERS VulkanRuntimeSdrOutputDescriptor.h)
 list(APPEND HEADERS decode/VulkanDecodeBackend.h decode/VulkanDecodeCapability.h
-                    decode/VulkanDecodeBridge.h decode/VulkanDecodedPicture.h)
+                    decode/VulkanDecodeBridge.h decode/VulkanDecodeQualification.h
+                    decode/VulkanDecodedPicture.h)
 list(APPEND HEADERS VulkanCompletedSdrOutput.h)
 list(APPEND HEADERS VulkanSdrOutputExecutor.h)
 

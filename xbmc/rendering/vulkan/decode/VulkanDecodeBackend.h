@@ -19,6 +19,7 @@ struct VulkanQueueFamilyDescriptor
   VkQueueFlags queueFlags{};
   VkVideoCodecOperationFlagsKHR videoCodecOperations{};
   bool presentSupported{};
+  bool videoCodecOperationsKnown{};
 };
 
 // Owning feature snapshot. If features.pNext is non-null, pNextOwner must retain
@@ -44,5 +45,7 @@ struct VulkanDecodeBackend
   std::vector<std::string> enabledInstanceExtensions;
   std::vector<std::string> enabledDeviceExtensions;
   std::vector<VulkanQueueFamilyDescriptor> queueFamilies;
+  // Retains the external runtime lease while FFmpeg owns this adopted device context.
+  std::shared_ptr<const void> lifetimeOwner;
 };
 } // namespace KODI::RENDERING::VULKAN::DECODE

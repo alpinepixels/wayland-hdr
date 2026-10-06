@@ -1,4 +1,5 @@
 #include "VulkanNativeRuntimeBuilder.h"
+#include "rendering/vulkan/decode/VulkanDecodeQualification.h"
 
 #include "utils/log.h"
 
@@ -95,6 +96,8 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
     foundationDomain = std::move(foundationResult.second);
   }
   auto* foundation = foundationDomain.get();
+  KODI::RENDERING::VULKAN::DECODE::RunVulkanDecodeQualificationIfRequested(
+      foundationDomain);
 
   VulkanRuntimeWaylandTargetInput waylandInput{
       *foundation, facts.foundation.display, facts.surface, facts.surfaceIdentity,

@@ -45,6 +45,8 @@ struct VulkanRuntimeFoundationInput
   VulkanCommandNativeApi commandApi;
 };
 
+class VulkanBackendLeaseTestAccess;
+
 class VulkanRuntimeFoundation final
 {
 public:
@@ -61,6 +63,7 @@ public:
 
   [[nodiscard]] VulkanInstance& Instance() noexcept { return *m_instance; }
   [[nodiscard]] const VulkanInstance& Instance() const noexcept { return *m_instance; }
+  [[nodiscard]] bool HasInstance() const noexcept { return m_instance != nullptr; }
   [[nodiscard]] bool HasDevice() const noexcept { return m_device != nullptr; }
   [[nodiscard]] VulkanDevice& Device() noexcept { return *m_device; }
   [[nodiscard]] const VulkanDevice& Device() const noexcept { return *m_device; }
@@ -99,6 +102,7 @@ public:
 
 private:
   friend class VulkanRuntimeFoundationTestAccess;
+  friend class VulkanBackendLeaseTestAccess;
 
   std::unique_ptr<VulkanInstance> m_instance;
   std::unique_ptr<VulkanDevice> m_device;

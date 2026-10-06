@@ -1,6 +1,7 @@
 #include "VulkanDecodeBridge.h"
 
 #include "VulkanDecodeCapability.h"
+#include "rendering/vulkan/VulkanBackendLease.h"
 
 extern "C"
 {
@@ -9,12 +10,46 @@ extern "C"
 }
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <utility>
+
+#include "utils/log.h"
 
 namespace KODI::RENDERING::VULKAN::DECODE
 {
 namespace
 {
+VulkanDecodeBackend DescribeBackend(const VulkanBackendLease& lease)
+{
+  VulkanDecodeBackend backend;
+  backend.instance = lease.Instance();
+  backend.physicalDevice = lease.PhysicalDevice();
+  backend.device = lease.Device();
+  backend.getInstanceProcAddr = vkGetInstanceProcAddr;
+  backend.apiVersion = lease.ApiVersion();
+  backend.enabledInstanceExtensions = lease.EnabledInstanceExtensions();
+  backend.enabledDeviceExtensions = lease.EnabledDeviceExtensions();
+  backend.enabledFeatures.features = lease.EnabledFeatures().features;
+  const auto owner = lease.FoundationOwnerToken();
+  backend.enabledFeatures.pNextOwner =
+      std::shared_ptr<const void>(owner, &lease.EnabledFeatures());
+  backend.lifetimeOwner = owner;
+  for (const auto& family : lease.QueueFamilies())
+  {
+    VulkanQueueFamilyDescriptor decodeFamily;
+    decodeFamily.familyIndex = family.familyIndex;
+    decodeFamily.queueCount = family.physicalQueueCount;
+    decodeFamily.createdQueueCount = family.createdQueueCount;
+    decodeFamily.queueFlags = family.queueFlags;
+    decodeFamily.videoCodecOperations = family.videoCodecOperations;
+    decodeFamily.presentSupported = family.presentSupported;
+    decodeFamily.videoCodecOperationsKnown = family.videoCodecOperationsKnown;
+    backend.queueFamilies.emplace_back(decodeFamily);
+  }
+  return backend;
+}
+
 struct DeviceContextState
 {
   std::vector<std::string> instanceExtensions;
@@ -22,13 +57,34 @@ struct DeviceContextState
   std::vector<const char*> instancePointers;
   std::vector<const char*> devicePointers;
   VulkanQueueLockCallbacks callbacks;
+  const VulkanQueueAuthority* canonicalAuthority{};
+  bool collectQueueEvidence{};
+  std::atomic<uint32_t> lockEntered{};
+  std::atomic<uint32_t> lockAuthorityCalls{};
+  std::atomic<uint32_t> lockReturned{};
+  std::atomic<uint64_t> lockCoordinate{};
+  std::atomic<uint32_t> unlockEntered{};
+  std::atomic<uint32_t> unlockAuthorityCalls{};
+  std::atomic<uint32_t> unlockReturned{};
+  std::atomic<uint64_t> unlockCoordinate{};
   VulkanEnabledFeatureSnapshot enabledFeatures;
+  std::shared_ptr<const void> lifetimeOwner;
 };
 } // namespace
 
 std::unique_ptr<VulkanDecodeBridge> VulkanDecodeBridge::Create(const VulkanDecodeBackend& backend,
                                                                VulkanQueueLockCallbacks callbacks,
                                                                std::string& error)
+{
+  return CreateImpl(backend, callbacks, nullptr, false, error);
+}
+
+std::unique_ptr<VulkanDecodeBridge> VulkanDecodeBridge::CreateImpl(
+    const VulkanDecodeBackend& backend,
+    VulkanQueueLockCallbacks callbacks,
+    const VulkanQueueAuthority* canonicalAuthority,
+    bool collectQueueEvidence,
+    std::string& error)
 {
   error.clear();
   if (backend.instance == VK_NULL_HANDLE || backend.physicalDevice == VK_NULL_HANDLE ||
@@ -75,7 +131,10 @@ std::unique_ptr<VulkanDecodeBridge> VulkanDecodeBridge::Create(const VulkanDecod
   auto* deviceContext = reinterpret_cast<AVHWDeviceContext*>(bridge->m_deviceRef->data);
   auto* state = new DeviceContextState();
   state->callbacks = callbacks;
+  state->canonicalAuthority = canonicalAuthority;
+  state->collectQueueEvidence = collectQueueEvidence;
   state->enabledFeatures = backend.enabledFeatures;
+  state->lifetimeOwner = backend.lifetimeOwner;
   state->instanceExtensions = backend.enabledInstanceExtensions;
   state->deviceExtensions = backend.enabledDeviceExtensions;
   for (const auto& ext : state->instanceExtensions)
@@ -124,6 +183,249 @@ std::unique_ptr<VulkanDecodeBridge> VulkanDecodeBridge::Create(const VulkanDecod
     return {};
   }
   return bridge;
+}
+
+std::unique_ptr<VulkanDecodeBridge> VulkanDecodeBridge::Create(const VulkanBackendLease& lease,
+                                                               std::string& error)
+{
+  if (lease.QueueAuthority().IsClosedForTerminalTeardown())
+  {
+    error = "canonical Vulkan queue callback authority is unavailable";
+    return {};
+  }
+  auto backend = DescribeBackend(lease);
+  VulkanQueueLockCallbacks callbacks{lease.QueueAuthority().CallbackContext(),
+                                     VulkanQueueAuthority::LockCallback,
+                                     VulkanQueueAuthority::UnlockCallback};
+  return CreateImpl(backend, callbacks, &lease.QueueAuthority(), false, error);
+}
+
+VulkanLiveQualificationEvidence VulkanDecodeBridge::QualifyLiveLease(
+    const VulkanBackendLease& lease)
+{
+  VulkanLiveQualificationEvidence evidence;
+  if (!lease.IsValid())
+  {
+    evidence.status = VulkanLiveQualificationStatus::LEASE_UNAVAILABLE;
+    evidence.diagnostic = "canonical Vulkan backend lease is unavailable";
+    return evidence;
+  }
+  evidence.instance = lease.Instance();
+  evidence.physicalDevice = lease.PhysicalDevice();
+  evidence.device = lease.Device();
+  evidence.foundationIdentity = lease.FoundationIdentity();
+  evidence.apiVersion = lease.ApiVersion();
+  evidence.enabledInstanceExtensionCount = lease.EnabledInstanceExtensions().size();
+  evidence.enabledDeviceExtensionCount = lease.EnabledDeviceExtensions().size();
+  auto backend = DescribeBackend(lease);
+  evidence.queueFamilies = backend.queueFamilies;
+  if (!evidence.instance || !evidence.physicalDevice || !evidence.device ||
+      backend.enabledFeatures.features.sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 ||
+      !backend.enabledFeatures.pNextOwner)
+  {
+    evidence.status = VulkanLiveQualificationStatus::FEATURE_SNAPSHOT_UNAVAILABLE;
+    evidence.diagnostic = "canonical Vulkan feature snapshot or live handles are unavailable";
+    return evidence;
+  }
+  if (backend.queueFamilies.empty())
+  {
+    evidence.status = VulkanLiveQualificationStatus::INVALID_QUEUE_FAMILY;
+    evidence.diagnostic = "canonical Vulkan device has no created queues for FFmpeg";
+    return evidence;
+  }
+  std::string error;
+  const VulkanQueueLockCallbacks callbacks{lease.QueueAuthority().CallbackContext(),
+                                           VulkanQueueAuthority::LockCallback,
+                                           VulkanQueueAuthority::UnlockCallback};
+  auto bridge = CreateImpl(backend, callbacks, &lease.QueueAuthority(), true, error);
+  if (!bridge)
+  {
+    evidence.status = error.find("queue callback authority") != std::string::npos
+                          ? VulkanLiveQualificationStatus::QUEUE_AUTHORITY_CALLBACK_FAILED
+                          : error.find("allocate") != std::string::npos
+                                ? VulkanLiveQualificationStatus::FFMPEG_CONTEXT_ALLOCATION_FAILED
+                                : VulkanLiveQualificationStatus::FFMPEG_DEVICE_INITIALIZATION_FAILED;
+    evidence.ffmpegContextAllocated = error.find("initialize") != std::string::npos;
+    evidence.diagnostic = std::move(error);
+    return evidence;
+  }
+  evidence.ffmpegContextAllocated = true;
+  evidence.ffmpegInitialized = true;
+  AVBufferRef* deviceRef = bridge->AcquireDeviceRef();
+  if (!deviceRef)
+  {
+    evidence.status = VulkanLiveQualificationStatus::FFMPEG_CONTEXT_ALLOCATION_FAILED;
+    evidence.diagnostic = "FFmpeg Vulkan device reference allocation failed";
+    bridge.reset();
+    evidence.bridgeTeardownComplete = true;
+    return evidence;
+  }
+  evidence.acquiredDeviceRef = true;
+  auto* deviceContext = reinterpret_cast<AVHWDeviceContext*>(deviceRef->data);
+  auto* vkContext = static_cast<AVVulkanDeviceContext*>(deviceContext->hwctx);
+  bool queueContractMatches = vkContext->nb_qf == static_cast<int>(backend.queueFamilies.size());
+  for (int i = 0; i < vkContext->nb_qf; ++i)
+  {
+    VulkanQueueFamilyDescriptor family;
+    family.familyIndex = static_cast<uint32_t>(vkContext->qf[i].idx);
+    family.createdQueueCount = static_cast<uint32_t>(vkContext->qf[i].num);
+    family.queueFlags = static_cast<VkQueueFlags>(vkContext->qf[i].flags);
+    family.videoCodecOperations = static_cast<VkVideoCodecOperationFlagsKHR>(vkContext->qf[i].video_caps);
+    family.videoCodecOperationsKnown = false;
+    evidence.ffmpegQueueFamilies.emplace_back(family);
+  }
+  uint32_t callbackFamily{};
+  uint32_t callbackIndex{};
+  if (queueContractMatches)
+  {
+    for (int i = 0; i < vkContext->nb_qf; ++i)
+    {
+      const auto& candidate = backend.queueFamilies[static_cast<std::size_t>(i)];
+      queueContractMatches = queueContractMatches &&
+                             vkContext->qf[i].idx == static_cast<int>(candidate.familyIndex) &&
+                             vkContext->qf[i].num == static_cast<int>(candidate.createdQueueCount) &&
+                             static_cast<VkQueueFlags>(vkContext->qf[i].flags) ==
+                                 candidate.queueFlags &&
+                             candidate.createdQueueCount != 0;
+    }
+    const auto& candidate = backend.queueFamilies.front();
+    callbackFamily = candidate.familyIndex;
+    callbackIndex = 0;
+  }
+#if FF_API_VULKAN_SYNC_QUEUES
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  if (queueContractMatches && vkContext->lock_queue && vkContext->unlock_queue)
+  {
+    bridge->ResetQueueCallbackEvidence();
+    const bool expectedCallbacks =
+        vkContext->lock_queue == LockQueue && vkContext->unlock_queue == UnlockQueue;
+    vkContext->lock_queue(deviceContext, callbackFamily, callbackIndex);
+    vkContext->unlock_queue(deviceContext, callbackFamily, callbackIndex);
+    const auto route = bridge->QueueCallbackEvidence();
+    evidence.callbackRoute = route;
+    evidence.queueCallbacksRouted =
+        expectedCallbacks && route.lockEntered == 1 && route.lockAuthorityCalls == 1 &&
+        route.lockReturned == 1 && route.lockFamily == callbackFamily &&
+        route.lockIndex == callbackIndex && route.unlockEntered == 1 &&
+        route.unlockAuthorityCalls == 1 && route.unlockReturned == 1 &&
+        route.unlockFamily == callbackFamily && route.unlockIndex == callbackIndex;
+  }
+#pragma GCC diagnostic pop
+#endif
+  av_buffer_unref(&deviceRef);
+  evidence.releasedDeviceRef = deviceRef == nullptr;
+  bridge.reset();
+  evidence.bridgeTeardownComplete = true;
+  evidence.instancePreserved = lease.Instance() == evidence.instance;
+  evidence.physicalDevicePreserved = lease.PhysicalDevice() == evidence.physicalDevice;
+  evidence.devicePreserved = lease.Device() == evidence.device;
+  evidence.foundationIdentityPreserved =
+      lease.FoundationIdentity() == evidence.foundationIdentity;
+  evidence.queueAuthorityOpen = !lease.QueueAuthority().IsClosedForTerminalTeardown();
+  {
+    auto queueLock = lease.QueueAuthority().Acquire({callbackFamily, callbackIndex});
+    evidence.queueUsable = queueLock.has_value();
+  }
+  evidence.queueReleased = evidence.queueUsable;
+  evidence.deviceSurvivedTeardown = evidence.instancePreserved &&
+                                     evidence.physicalDevicePreserved && evidence.devicePreserved &&
+                                     evidence.foundationIdentityPreserved &&
+                                     evidence.queueAuthorityOpen && evidence.queueUsable &&
+                                     evidence.queueReleased;
+  if (!queueContractMatches || !evidence.queueCallbacksRouted)
+  {
+    evidence.status = VulkanLiveQualificationStatus::QUEUE_AUTHORITY_CALLBACK_FAILED;
+    evidence.diagnostic = "FFmpeg queue-family contract or queue-authority callbacks failed";
+  }
+  else if (!evidence.deviceSurvivedTeardown)
+  {
+    evidence.status = VulkanLiveQualificationStatus::CANONICAL_DEVICE_CHANGED;
+    evidence.diagnostic = "canonical Vulkan device or queue authority changed during bridge teardown";
+  }
+  else
+  {
+    evidence.status = VulkanLiveQualificationStatus::SUCCESS;
+    evidence.diagnostic = "external Vulkan device adoption and teardown succeeded";
+  }
+  CLog::Log(evidence.status == VulkanLiveQualificationStatus::SUCCESS ? LOGINFO : LOGERROR,
+            "VulkanDecode qualification status={} instance={:#x} physical={:#x} device={:#x} "
+            "foundationGeneration={} api={} instanceExtensions={} deviceExtensions={} "
+            "queueFamilies={} ffmpegContext={} ffmpegInit={} acquireRef={} releaseRef={} "
+            "callbacks={} bridgeTeardown={} instanceAlive={} physicalAlive={} deviceAlive={} "
+            "identityAlive={} authorityOpen={} queueUsable={} queueReleased={}",
+            static_cast<int>(evidence.status), reinterpret_cast<uintptr_t>(evidence.instance),
+            reinterpret_cast<uintptr_t>(evidence.physicalDevice),
+            reinterpret_cast<uintptr_t>(evidence.device),
+            evidence.foundationIdentity.contextGeneration, evidence.apiVersion,
+            evidence.enabledInstanceExtensionCount, evidence.enabledDeviceExtensionCount,
+            evidence.queueFamilies.size(), evidence.ffmpegContextAllocated,
+            evidence.ffmpegInitialized, evidence.acquiredDeviceRef, evidence.releasedDeviceRef,
+            evidence.queueCallbacksRouted, evidence.bridgeTeardownComplete,
+            evidence.instancePreserved, evidence.physicalDevicePreserved,
+            evidence.devicePreserved, evidence.foundationIdentityPreserved,
+            evidence.queueAuthorityOpen, evidence.queueUsable, evidence.queueReleased);
+  CLog::Log(LOGINFO,
+            "VulkanDecode qualification lock entered={} authorityCalls={} returned={} "
+            "family={} index={}; unlock entered={} authorityCalls={} returned={} family={} index={}",
+            evidence.callbackRoute.lockEntered, evidence.callbackRoute.lockAuthorityCalls,
+            evidence.callbackRoute.lockReturned, evidence.callbackRoute.lockFamily,
+            evidence.callbackRoute.lockIndex, evidence.callbackRoute.unlockEntered,
+            evidence.callbackRoute.unlockAuthorityCalls, evidence.callbackRoute.unlockReturned,
+            evidence.callbackRoute.unlockFamily, evidence.callbackRoute.unlockIndex);
+  for (const auto& family : evidence.queueFamilies)
+    CLog::Log(LOGINFO,
+              "VulkanDecode qualification Kodi family={} physical={} created={} flags={:#x} "
+              "videoOperations=UNKNOWN",
+              family.familyIndex, family.queueCount, family.createdQueueCount,
+              static_cast<uint32_t>(family.queueFlags));
+  for (const auto& family : evidence.ffmpegQueueFamilies)
+    CLog::Log(LOGINFO, "VulkanDecode qualification FFmpeg queue family={} num={} flags={:#x}",
+              family.familyIndex, family.createdQueueCount,
+              static_cast<uint32_t>(family.queueFlags));
+  return evidence;
+}
+
+VulkanQueueCallbackRouteEvidence VulkanDecodeBridge::QueueCallbackEvidence() const noexcept
+{
+  VulkanQueueCallbackRouteEvidence evidence;
+  if (!m_deviceRef)
+    return evidence;
+  const auto* context = reinterpret_cast<const AVHWDeviceContext*>(m_deviceRef->data);
+  const auto* state = static_cast<const DeviceContextState*>(context->user_opaque);
+  if (!state)
+    return evidence;
+  const auto decodeCoordinate = [](uint64_t packed, uint32_t& family, uint32_t& index) {
+    family = static_cast<uint32_t>(packed >> 32);
+    index = static_cast<uint32_t>(packed);
+  };
+  evidence.lockEntered = state->lockEntered.load();
+  evidence.lockAuthorityCalls = state->lockAuthorityCalls.load();
+  evidence.lockReturned = state->lockReturned.load();
+  decodeCoordinate(state->lockCoordinate.load(), evidence.lockFamily, evidence.lockIndex);
+  evidence.unlockEntered = state->unlockEntered.load();
+  evidence.unlockAuthorityCalls = state->unlockAuthorityCalls.load();
+  evidence.unlockReturned = state->unlockReturned.load();
+  decodeCoordinate(state->unlockCoordinate.load(), evidence.unlockFamily, evidence.unlockIndex);
+  return evidence;
+}
+
+void VulkanDecodeBridge::ResetQueueCallbackEvidence() const noexcept
+{
+  if (!m_deviceRef)
+    return;
+  auto* context = reinterpret_cast<AVHWDeviceContext*>(m_deviceRef->data);
+  auto* state = static_cast<DeviceContextState*>(context->user_opaque);
+  if (!state)
+    return;
+  state->lockEntered = 0;
+  state->lockAuthorityCalls = 0;
+  state->lockReturned = 0;
+  state->lockCoordinate = 0;
+  state->unlockEntered = 0;
+  state->unlockAuthorityCalls = 0;
+  state->unlockReturned = 0;
+  state->unlockCoordinate = 0;
 }
 
 VulkanDecodeBridge::~VulkanDecodeBridge()
@@ -209,15 +511,43 @@ bool VulkanDecodeBridge::MapCodec(AVCodecID codec, VulkanVideoCodec& mapped) noe
 void VulkanDecodeBridge::LockQueue(AVHWDeviceContext* context, uint32_t family, uint32_t index)
 {
   auto* state = static_cast<DeviceContextState*>(context->user_opaque);
-  if (state && state->callbacks.lock)
-    state->callbacks.lock(state->callbacks.context, family, index);
+  if (!state || !state->callbacks.lock)
+    return;
+  const bool observe = state->collectQueueEvidence;
+  const bool canonical = state->canonicalAuthority &&
+                         state->callbacks.context == state->canonicalAuthority->CallbackContext() &&
+                         state->callbacks.lock == VulkanQueueAuthority::LockCallback;
+  if (observe)
+  {
+    state->lockEntered.fetch_add(1);
+    state->lockCoordinate.store((static_cast<uint64_t>(family) << 32) | index);
+    if (canonical)
+      state->lockAuthorityCalls.fetch_add(1);
+  }
+  state->callbacks.lock(state->callbacks.context, family, index);
+  if (observe && canonical)
+    state->lockReturned.fetch_add(1);
 }
 
 void VulkanDecodeBridge::UnlockQueue(AVHWDeviceContext* context, uint32_t family, uint32_t index)
 {
   auto* state = static_cast<DeviceContextState*>(context->user_opaque);
-  if (state && state->callbacks.unlock)
-    state->callbacks.unlock(state->callbacks.context, family, index);
+  if (!state || !state->callbacks.unlock)
+    return;
+  const bool observe = state->collectQueueEvidence;
+  const bool canonical = state->canonicalAuthority &&
+                         state->callbacks.context == state->canonicalAuthority->CallbackContext() &&
+                         state->callbacks.unlock == VulkanQueueAuthority::UnlockCallback;
+  if (observe)
+  {
+    state->unlockEntered.fetch_add(1);
+    state->unlockCoordinate.store((static_cast<uint64_t>(family) << 32) | index);
+    if (canonical)
+      state->unlockAuthorityCalls.fetch_add(1);
+  }
+  state->callbacks.unlock(state->callbacks.context, family, index);
+  if (observe && canonical)
+    state->unlockReturned.fetch_add(1);
 }
 
 void VulkanDecodeBridge::FreeDeviceContext(AVHWDeviceContext* context)
