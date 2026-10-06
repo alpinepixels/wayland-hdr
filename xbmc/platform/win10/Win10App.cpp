@@ -84,7 +84,11 @@ void App::Run()
     bool fullscreen = ApplicationView::GetForCurrentView().IsFullScreenMode();
 
     CAppParamParser appParamParser;
-    appParamParser.Parse(m_argv.data(), m_argv.size());
+    if (!appParamParser.Parse(m_argv.data(), m_argv.size()))
+    {
+      OutputDebugStringA(appParamParser.GetParseError().c_str());
+      return;
+    }
 
     const auto params = appParamParser.GetAppParams();
     params->SetStartFullScreen(fullscreen);

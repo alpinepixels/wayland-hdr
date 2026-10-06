@@ -88,6 +88,8 @@ public:
   CRenderSystemGLES();
   ~CRenderSystemGLES() override = default;
 
+  [[nodiscard]] RenderBackend GetRenderBackend() const override { return RenderBackend::OPENGL; }
+
   bool InitRenderSystem() override;
   bool DestroyRenderSystem() override;
   bool ResetRenderSystem(int width, int height) override;

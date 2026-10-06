@@ -52,6 +52,7 @@ public:
   unsigned int GetGUIElementCount() const { return m_GUIElementCount; }
 
   virtual bool InitRenderSystem() = 0;
+  [[nodiscard]] virtual RenderBackend GetRenderBackend() const { return RenderBackend::UNKNOWN; }
   virtual bool DestroyRenderSystem() = 0;
   virtual bool ResetRenderSystem(int width, int height) = 0;
 

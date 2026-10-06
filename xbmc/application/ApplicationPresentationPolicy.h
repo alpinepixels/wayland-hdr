@@ -6,9 +6,11 @@
 #pragma once
 
 #include "application/IApplicationComponent.h"
+#include "application/AppParams.h"
 #include "windowing/RuntimeOutputRequest.h"
 
 #include <cstdint>
+#include <mutex>
 #include <optional>
 
 enum class GuiOutputMode
@@ -33,25 +35,28 @@ public:
       GuiOutputMode guiMode,
       KODI::WINDOWING::RuntimeContentRequirement content,
       uint64_t generation) noexcept;
+  [[nodiscard]] static GuiOutputMode ResolveStartupPreference(
+      StartupGuiOverride overrideMode, GuiOutputMode savedMode) noexcept;
 
-  [[nodiscard]] Update SetGuiOutputMode(GuiOutputMode mode,
-                                        bool hdrGuiOutputSupported) noexcept;
+  [[nodiscard]] Update SetGuiOutputMode(
+      GuiOutputMode mode, KODI::WINDOWING::HDRGuiOutputCapability capability);
+  [[nodiscard]] Update SetGuiOutputMode(GuiOutputMode mode, bool hdrGuiOutputSupported)
+  {
+    return SetGuiOutputMode(
+        mode, hdrGuiOutputSupported ? KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED
+                                    : KODI::WINDOWING::HDRGuiOutputCapability::UNSUPPORTED);
+  }
   [[nodiscard]] Update SetContentRequirement(
-      KODI::WINDOWING::RuntimeContentRequirement content) noexcept;
-  [[nodiscard]] GuiOutputMode GetGuiOutputMode() const noexcept { return m_guiMode; }
-  [[nodiscard]] KODI::WINDOWING::RuntimeContentRequirement GetContentRequirement() const noexcept
-  {
-    return m_content;
-  }
-  [[nodiscard]] std::optional<KODI::WINDOWING::RuntimeOutputRequest> CurrentRequest() const noexcept
-  {
-    return m_currentRequest;
-  }
+      KODI::WINDOWING::RuntimeContentRequirement content);
+  [[nodiscard]] GuiOutputMode GetGuiOutputMode() const;
+  [[nodiscard]] KODI::WINDOWING::RuntimeContentRequirement GetContentRequirement() const;
+  [[nodiscard]] std::optional<KODI::WINDOWING::RuntimeOutputRequest> CurrentRequest() const;
 
 private:
   [[nodiscard]] Update Recompute(GuiOutputMode normalizedMode,
                                  KODI::WINDOWING::RuntimeContentRequirement content) noexcept;
 
+  mutable std::mutex m_mutex;
   GuiOutputMode m_guiMode{GuiOutputMode::SDR};
   KODI::WINDOWING::RuntimeContentRequirement m_content{
       KODI::WINDOWING::RuntimeContentRequirement::NONE};

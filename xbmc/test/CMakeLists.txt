@@ -1,4 +1,5 @@
-set(SOURCES TestApplicationPresentationPolicy.cpp
+set(SOURCES TestAppParamParser.cpp
+            TestApplicationPresentationPolicy.cpp
             TestAutoSwitch.cpp
             TestDisplayPresentationTransition.cpp
             TestBasicEnvironment.cpp

@@ -21,6 +21,8 @@
 
 #import <AppKit/AppKit.h> /* for NSApplicationMain() */
 
+#include <cstdio>
+
 static int gArgc;
 static const char** gArgv;
 static BOOL gCalledAppMainline = FALSE;
@@ -157,7 +159,11 @@ static NSDictionary* _windowMenu = @{
 
   auto xbmcThread = [[NSThread alloc] initWithBlock:^{
     CAppParamParser appParamParser;
-    appParamParser.Parse(gArgv, gArgc);
+    if (!appParamParser.Parse(gArgv, gArgc))
+    {
+      std::fprintf(stderr, "Kodi command-line error: %s\n", appParamParser.GetParseError().c_str());
+      return;
+    }
     CAppEnvironment::SetUp(appParamParser.GetAppParams());
     XBMC_Run(true);
     CAppEnvironment::TearDown();

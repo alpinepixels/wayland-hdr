@@ -64,7 +64,11 @@ int main(int argc, char* argv[])
 #else
   CAppParamParser appParamParser;
 #endif
-  appParamParser.Parse(argv, argc);
+  if (!appParamParser.Parse(argv, argc))
+  {
+    std::fprintf(stderr, "Kodi command-line error: %s\n", appParamParser.GetParseError().c_str());
+    return 2;
+  }
 
   CAppEnvironment::SetUp(appParamParser.GetAppParams());
   int status = XBMC_Run(true);

@@ -15,6 +15,7 @@
 #include "addons/addoninfo/AddonType.h"
 #include "addons/gui/GUIDialogAddonSettings.h"
 #include "application/ApplicationComponents.h"
+#include "application/AppParams.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationPowerHandling.h"
 #include "application/ApplicationPresentationPolicy.h"
@@ -169,24 +170,51 @@ void CApplicationSettingsHandling::OnSettingChanged(const std::shared_ptr<const 
   }
 }
 
-void CApplicationSettingsHandling::ApplyGuiOutputModePreference()
+bool CApplicationSettingsHandling::ApplyGuiOutputModePreference()
 {
   const auto winSystem = CServiceBroker::GetWinSystem();
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   auto& components = CServiceBroker::GetAppComponents();
   const auto policy = components.GetComponent<CApplicationPresentationPolicy>();
   if (!winSystem || !settings || !policy)
-    return;
+    return false;
 
   const int stored = settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE);
-  const auto mode = stored == static_cast<int>(GuiOutputMode::HDR) ? GuiOutputMode::HDR
-                                                                  : GuiOutputMode::SDR;
-  const auto update = policy->SetGuiOutputMode(mode, winSystem->SupportsHDRGuiOutput());
-  if (stored != static_cast<int>(update.normalizedGuiMode))
+  const auto override = CServiceBroker::GetAppParams()->GetGuiOverride();
+  const bool forced = override != StartupGuiOverride::UNSPECIFIED;
+  const auto savedMode = stored == static_cast<int>(GuiOutputMode::HDR) ? GuiOutputMode::HDR
+                                                                        : GuiOutputMode::SDR;
+  const auto mode = CApplicationPresentationPolicy::ResolveStartupPreference(override, savedMode);
+  const auto capability = winSystem->GetHDRGuiOutputCapability();
+  if (forced && mode == GuiOutputMode::HDR &&
+      capability == KODI::WINDOWING::HDRGuiOutputCapability::UNSUPPORTED)
+  {
+    CLog::Log(LOGERROR,
+              "GUI-OUTPUT requested=HDR forced=true result=UNSUPPORTED capabilityAuthoritative=true");
+    return false;
+  }
+  const auto update = policy->SetGuiOutputMode(mode, capability);
+  if (!forced && stored != static_cast<int>(update.normalizedGuiMode))
     settings->SetInt(CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE,
                      static_cast<int>(update.normalizedGuiMode));
   if (update.changed)
     winSystem->OnRuntimeOutputRequestChanged(update.request);
+
+  if (mode == GuiOutputMode::HDR &&
+      capability == KODI::WINDOWING::HDRGuiOutputCapability::UNKNOWN)
+  {
+    CLog::Log(LOGINFO, "GUI-OUTPUT requested=HDR forced={} state=PREFERENCE_PUBLISHED", forced);
+    CLog::Log(LOGINFO, "GUI-OUTPUT requested=HDR forced={} state=PENDING_CAPABILITY", forced);
+    return true;
+  }
+
+  const char* requested = forced ? (mode == GuiOutputMode::HDR ? "HDR" : "SDR") : "SAVED";
+  const char* resolved = update.request.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR
+                             ? "PQ"
+                             : "SDR";
+  CLog::Log(LOGINFO, "GUI-OUTPUT requested={} forced={} resolved={} result=ACCEPTED generation={}",
+            requested, forced, resolved, update.request.generation);
+  return true;
 }
 
 void CApplicationSettingsHandling::OnSettingAction(const std::shared_ptr<const CSetting>& setting)

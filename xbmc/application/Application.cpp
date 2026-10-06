@@ -45,6 +45,7 @@
 #include "application/ApplicationPlay.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationPresentationPolicy.h"
+#include "application/ApplicationRendererSelection.h"
 #include "application/ApplicationPowerHandling.h"
 #include "application/ApplicationSkinHandling.h"
 #include "application/ApplicationStackHelper.h"
@@ -178,6 +179,7 @@
 #include "platform/win32/threads/Win32Exception.h"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <exception>
@@ -185,6 +187,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 #include <tinyxml.h>
 
@@ -424,9 +427,96 @@ bool CApplication::CreateGUI()
   auto windowSystems = KODI::WINDOWING::CWindowSystemFactory::GetWindowSystems();
 
   const std::string& windowing = CServiceBroker::GetAppParams()->GetWindowing();
+  const auto appParams = CServiceBroker::GetAppParams();
+  const auto rendererOverride = appParams->GetRendererOverride();
+  const auto decodeOverride = appParams->GetDecodeOverride();
+  const auto guiOverride = appParams->GetGuiOverride();
+  const auto rendererName = [](StartupRendererOverride value) -> const char* {
+    switch (value)
+    {
+      case StartupRendererOverride::GL:
+        return "GL";
+      case StartupRendererOverride::VULKAN:
+        return "VULKAN";
+      default:
+        return "AUTO";
+    }
+  };
+  const auto decodeName = [](StartupDecodeOverride value) -> const char* {
+    switch (value)
+    {
+      case StartupDecodeOverride::SOFTWARE:
+        return "SOFTWARE";
+      case StartupDecodeOverride::VAAPI:
+        return "VAAPI";
+      case StartupDecodeOverride::VULKAN:
+        return "VULKAN";
+      default:
+        return "AUTO";
+    }
+  };
+  const char* guiName = guiOverride == StartupGuiOverride::SDR ? "SDR" :
+                        guiOverride == StartupGuiOverride::HDR ? "HDR" : "SAVED";
+  CLog::Log(LOGINFO, "STARTUP-OVERRIDE renderer={} decode={} gui={}",
+            rendererName(rendererOverride), decodeName(decodeOverride), guiName);
 
-  if (!windowing.empty())
+  if (rendererOverride != StartupRendererOverride::AUTO)
+  {
+    const std::vector<std::string> available(windowSystems.begin(), windowSystems.end());
+    const auto selection = ResolveRendererWindowSystem(rendererOverride, available, windowing);
+    if (!selection.windowing)
+    {
+      CLog::Log(LOGFATAL,
+                "RENDERER-SELECTION requested={} forced=true result=UNAVAILABLE reason={}",
+                rendererName(rendererOverride), selection.error);
+      return false;
+    }
+    windowSystems = {*selection.windowing};
+  }
+  else if (!windowing.empty())
     windowSystems = {windowing};
+  else if (windowSystems.empty())
+  {
+    CLog::Log(LOGFATAL, "CApplication::{} - no windowing systems are available", __FUNCTION__);
+    return false;
+  }
+
+  const auto actualRenderer = [](CWinSystemBase* winSystem) {
+    auto* renderSystem = winSystem ? winSystem->GetRenderSystem() : nullptr;
+    return renderSystem ? renderSystem->GetRenderBackend() : RenderBackend::UNKNOWN;
+  };
+  const auto backendName = [](RenderBackend backend) {
+    switch (backend)
+    {
+      case RenderBackend::OPENGL:
+        return "GL";
+      case RenderBackend::VULKAN:
+        return "VULKAN";
+      case RenderBackend::UNKNOWN:
+        return "UNKNOWN";
+    }
+    return "UNKNOWN";
+  };
+
+  if (rendererOverride != StartupRendererOverride::AUTO)
+  {
+    const auto preInitValidation =
+        ValidateRendererBackend(rendererOverride, RenderBackend::UNKNOWN,
+                                RendererBackendIdentityPhase::BEFORE_WINDOW_INIT);
+    if (preInitValidation != RendererBackendValidation::VALIDATION_DEFERRED)
+    {
+      CLog::Log(LOGFATAL,
+                "RENDERER-SELECTION requested={} forced=true result=INVALID_PREINIT_STATE",
+                rendererName(rendererOverride));
+      return false;
+    }
+    const auto selection = ResolveRendererWindowSystem(
+        rendererOverride, std::vector<std::string>(windowSystems.begin(), windowSystems.end()),
+        windowing);
+    CLog::Log(LOGINFO,
+                "RENDERER-SELECTION requested={} forced=true state=PENDING_VALIDATION windowing={}",
+              rendererName(rendererOverride), selection.windowing.value_or("unavailable"));
+  }
 
   for (auto& windowSystem : windowSystems)
   {
@@ -435,7 +525,16 @@ bool CApplication::CreateGUI()
     m_pWinSystem = KODI::WINDOWING::CWindowSystemFactory::CreateWindowSystem(windowSystem);
 
     if (!m_pWinSystem)
+    {
+      if (rendererOverride != StartupRendererOverride::AUTO)
+      {
+        CLog::Log(LOGFATAL,
+                  "RENDERER-SELECTION requested={} forced=true result=WINDOW_SYSTEM_UNAVAILABLE windowing={}",
+                  rendererName(rendererOverride), windowSystem);
+        return false;
+      }
       continue;
+    }
 
     if (!windowing.empty() && windowing != windowSystem)
       continue;
@@ -449,14 +548,28 @@ bool CApplication::CreateGUI()
       m_pWinSystem->DestroyWindowSystem();
       m_pWinSystem.reset();
       CServiceBroker::UnregisterWinSystem();
+      if (rendererOverride != StartupRendererOverride::AUTO)
+      {
+        CLog::Log(LOGFATAL,
+                  "RENDERER-SELECTION requested={} forced=true result=INITIALIZATION_FAILED windowing={}",
+                  rendererName(rendererOverride), windowSystem);
+        return false;
+      }
       continue;
     }
-    else
+
+    if (rendererOverride == StartupRendererOverride::AUTO)
     {
       CLog::Log(LOGINFO, "CApplication::{} - using the {} windowing system", __FUNCTION__,
                 windowSystem);
+      CLog::Log(LOGINFO, "RENDERER-SELECTION requested=AUTO forced=false selected={}",
+                backendName(actualRenderer(m_pWinSystem.get())));
       break;
     }
+
+    CLog::Log(LOGINFO, "CApplication::{} - using the {} windowing system", __FUNCTION__,
+              windowSystem);
+    break;
   }
 
   if (!m_pWinSystem)
@@ -466,7 +579,11 @@ bool CApplication::CreateGUI()
     return false;
   }
 
-  ApplyGuiOutputModePreference();
+  if (!ApplyGuiOutputModePreference())
+  {
+    CLog::Log(LOGFATAL, "GUI-OUTPUT startup preference could not be applied");
+    return false;
+  }
 
   m_pWinSystem->SetSystemNeutralOutputCompletionLedger(
       m_systemNeutralOutputCompletionLedger);
@@ -505,6 +622,28 @@ bool CApplication::CreateGUI()
   if (!InitWindow())
   {
     return false;
+  }
+
+  if (rendererOverride != StartupRendererOverride::AUTO)
+  {
+    const RenderBackend actual = actualRenderer(m_pWinSystem.get());
+    const auto validation = ValidateRendererBackend(
+        rendererOverride, actual,
+        RendererBackendIdentityPhase::RENDER_SYSTEM_INITIALIZED);
+    if (validation != RendererBackendValidation::ACCEPTED)
+    {
+      const char* result = validation == RendererBackendValidation::BACKEND_TYPE_MISMATCH
+                               ? "BACKEND_TYPE_MISMATCH"
+                               : "IDENTITY_UNAVAILABLE";
+      CLog::Log(LOGFATAL,
+                "RENDERER-SELECTION requested={} forced=true selected={} result={} source=GetRenderSystem-after-InitRenderSystem windowing={}",
+                rendererName(rendererOverride), backendName(actual), result,
+                m_pWinSystem->GetName());
+      return false;
+    }
+    CLog::Log(LOGINFO,
+              "RENDERER-SELECTION requested={} forced=true selected={} result=ACCEPTED source=GetRenderSystem-after-InitRenderSystem windowing={}",
+              rendererName(rendererOverride), backendName(actual), m_pWinSystem->GetName());
   }
 
   // Set default screen saver mode

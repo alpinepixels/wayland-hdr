@@ -26,6 +26,7 @@
 #include <dbghelp.h>
 #include <mmsystem.h>
 #include <shellapi.h>
+#include <cstdio>
 
 using KODI::PLATFORM::WINDOWS::ToW;
 
@@ -85,7 +86,11 @@ std::shared_ptr<CAppParams> ParseCommandLine()
   }
 
   CAppParamParser appParamParser;
-  appParamParser.Parse(argv, argc);
+  if (!appParamParser.Parse(argv, argc))
+  {
+    std::fprintf(stderr, "Kodi command-line error: %s\n", appParamParser.GetParseError().c_str());
+    return {};
+  }
 
   for (int i = 0; i < argc; ++i)
     delete[] argv[i];
@@ -163,6 +168,8 @@ _Use_decl_annotations_ INT WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, INT)
 {
   // parse command line parameters
   const auto params = ParseCommandLine();
+  if (!params)
+    return 2;
 
   // this fixes crash if OPENSSL_CONF is set to existed openssl.cfg
   // need to set it as soon as possible

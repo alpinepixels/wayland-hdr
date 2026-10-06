@@ -33,7 +33,7 @@ class CApplicationSettingsHandling : public ISettingCallback,
                                      public ISubSettings
 {
 protected:
-  void ApplyGuiOutputModePreference();
+  bool ApplyGuiOutputModePreference();
   void RegisterSettings();
   void UnregisterSettings();
 

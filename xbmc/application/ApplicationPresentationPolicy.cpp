@@ -23,18 +23,56 @@ RuntimeOutputRequest CApplicationPresentationPolicy::Resolve(
           video ? RuntimeOutputParticipants::VIDEO_GUI : RuntimeOutputParticipants::GUI_ONLY};
 }
 
-CApplicationPresentationPolicy::Update CApplicationPresentationPolicy::SetGuiOutputMode(
-    GuiOutputMode mode, bool hdrGuiOutputSupported) noexcept
+GuiOutputMode CApplicationPresentationPolicy::ResolveStartupPreference(
+    StartupGuiOverride overrideMode, GuiOutputMode savedMode) noexcept
 {
+  switch (overrideMode)
+  {
+    case StartupGuiOverride::SDR:
+      return GuiOutputMode::SDR;
+    case StartupGuiOverride::HDR:
+      return GuiOutputMode::HDR;
+    case StartupGuiOverride::UNSPECIFIED:
+    default:
+      return savedMode;
+  }
+}
+
+CApplicationPresentationPolicy::Update CApplicationPresentationPolicy::SetGuiOutputMode(
+    GuiOutputMode mode, KODI::WINDOWING::HDRGuiOutputCapability capability)
+{
+  std::lock_guard lock(m_mutex);
   const auto normalized =
-      mode == GuiOutputMode::HDR && !hdrGuiOutputSupported ? GuiOutputMode::SDR : mode;
+      mode == GuiOutputMode::HDR &&
+              capability == KODI::WINDOWING::HDRGuiOutputCapability::UNSUPPORTED
+          ? GuiOutputMode::SDR
+          : mode;
   return Recompute(normalized, m_content);
 }
 
 CApplicationPresentationPolicy::Update CApplicationPresentationPolicy::SetContentRequirement(
-    RuntimeContentRequirement content) noexcept
+    RuntimeContentRequirement content)
 {
+  std::lock_guard lock(m_mutex);
   return Recompute(m_guiMode, content);
+}
+
+GuiOutputMode CApplicationPresentationPolicy::GetGuiOutputMode() const
+{
+  std::lock_guard lock(m_mutex);
+  return m_guiMode;
+}
+
+RuntimeContentRequirement CApplicationPresentationPolicy::GetContentRequirement() const
+{
+  std::lock_guard lock(m_mutex);
+  return m_content;
+}
+
+std::optional<RuntimeOutputRequest> CApplicationPresentationPolicy::CurrentRequest() const
+{
+  std::lock_guard lock(m_mutex);
+  return m_currentRequest;
 }
 
 CApplicationPresentationPolicy::Update CApplicationPresentationPolicy::Recompute(

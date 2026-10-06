@@ -73,6 +73,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoCodecPictureFormat.cpp
             TestVideoPlayer.cpp
             TestVideoPlayerAudioTimelineAdmission.cpp
+            TestVideoDecodeOverride.cpp
             TestVideoPlayerVideoRecovery.cpp)
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo)

@@ -539,10 +539,23 @@ public:
   virtual bool IsHDRDisplay() { return false; }
   //! True only when this selected backend has a qualified HDR/PQ GUI output route.
   [[nodiscard]] virtual bool SupportsHDRGuiOutput() { return false; }
+  //! Tri-state form used during startup: missing authoritative facts are not unsupported.
+  [[nodiscard]] virtual KODI::WINDOWING::HDRGuiOutputCapability
+  GetHDRGuiOutputCapability()
+  {
+    return KODI::WINDOWING::HDRGuiOutputCapability::UNSUPPORTED;
+  }
   //! Receive immutable application output intent. Backends may queue it for owner-thread handling.
   virtual void OnRuntimeOutputRequestChanged(const KODI::WINDOWING::RuntimeOutputRequest& request)
   {
     static_cast<void>(request);
+  }
+  //! Receive a qualified video-content requirement for owner-thread application-policy
+  //! publication. Backends may queue it; it conveys no output/runtime/presentation authority.
+  virtual void OnRuntimeContentRequirementChanged(
+      const KODI::WINDOWING::RuntimeContentRequirementPublication& publication)
+  {
+    static_cast<void>(publication);
   }
   virtual HDR_STATUS ToggleHDR() { return HDR_STATUS::HDR_UNSUPPORTED; }
   virtual HDR_STATUS GetOSHDRStatus() { return HDR_STATUS::HDR_UNSUPPORTED; }

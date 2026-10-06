@@ -19,7 +19,8 @@ public:
   CAppParamParser();
   virtual ~CAppParamParser() = default;
 
-  void Parse(const char* const* argv, int nArgs);
+  bool Parse(const char* const* argv, int nArgs);
+  const std::string& GetParseError() const { return m_parseError; }
 
   std::shared_ptr<CAppParams> GetAppParams() const { return m_params; }
 
@@ -31,4 +32,5 @@ private:
   void DisplayVersion();
 
   std::shared_ptr<CAppParams> m_params;
+  std::string m_parseError;
 };

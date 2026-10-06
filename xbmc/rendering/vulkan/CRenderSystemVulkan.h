@@ -46,6 +46,7 @@ public:
   CRenderSystemVulkan() = default;
   ~CRenderSystemVulkan() override = default;
 
+  [[nodiscard]] RenderBackend GetRenderBackend() const override { return RenderBackend::VULKAN; }
   bool InitRenderSystem() override;
   bool DestroyRenderSystem() override;
   bool ResetRenderSystem(int width, int height) override;

@@ -8,6 +8,13 @@
 
 #pragma once
 
+enum class RenderBackend
+{
+  UNKNOWN,
+  OPENGL,
+  VULKAN,
+};
+
 enum class RenderStereoView
 {
   OFF,

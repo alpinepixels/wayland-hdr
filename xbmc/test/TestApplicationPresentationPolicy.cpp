@@ -45,6 +45,19 @@ TEST(TestApplicationPresentationPolicy, ResolvesGuiAndContentPreferences)
   }
 }
 
+TEST(TestApplicationPresentationPolicy, ProcessGuiOverrideTakesPrecedenceWithoutChangingSavedInput)
+{
+  EXPECT_EQ(CApplicationPresentationPolicy::ResolveStartupPreference(
+                StartupGuiOverride::HDR, GuiOutputMode::SDR),
+            GuiOutputMode::HDR);
+  EXPECT_EQ(CApplicationPresentationPolicy::ResolveStartupPreference(
+                StartupGuiOverride::SDR, GuiOutputMode::HDR),
+            GuiOutputMode::SDR);
+  EXPECT_EQ(CApplicationPresentationPolicy::ResolveStartupPreference(
+                StartupGuiOverride::UNSPECIFIED, GuiOutputMode::HDR),
+            GuiOutputMode::HDR);
+}
+
 TEST(TestApplicationPresentationPolicy, UnsupportedBackendNormalizesHdrPreferenceToSdr)
 {
   CApplicationPresentationPolicy policy;
@@ -58,6 +71,23 @@ TEST(TestApplicationPresentationPolicy, UnsupportedBackendNormalizesHdrPreferenc
   const auto repeated = policy.SetGuiOutputMode(GuiOutputMode::SDR, false);
   EXPECT_FALSE(repeated.changed);
   EXPECT_EQ(repeated.request.generation, rejected.request.generation);
+}
+
+TEST(TestApplicationPresentationPolicy, UnknownCapabilityPreservesEarlyHdrPreference)
+{
+  CApplicationPresentationPolicy policy;
+
+  const auto pending = policy.SetGuiOutputMode(
+      GuiOutputMode::HDR, KODI::WINDOWING::HDRGuiOutputCapability::UNKNOWN);
+  EXPECT_EQ(pending.normalizedGuiMode, GuiOutputMode::HDR);
+  EXPECT_EQ(pending.request.domain, RuntimeOutputDomain::HDR);
+  EXPECT_EQ(pending.request.participants, RuntimeOutputParticipants::GUI_ONLY);
+
+  const auto unsupported = policy.SetGuiOutputMode(
+      GuiOutputMode::HDR, KODI::WINDOWING::HDRGuiOutputCapability::UNSUPPORTED);
+  EXPECT_EQ(unsupported.normalizedGuiMode, GuiOutputMode::SDR);
+  EXPECT_EQ(unsupported.request.domain, RuntimeOutputDomain::SDR);
+  EXPECT_GT(unsupported.request.generation, pending.request.generation);
 }
 
 TEST(TestApplicationPresentationPolicy, NewPreferenceAndContentProduceExactNewGenerations)

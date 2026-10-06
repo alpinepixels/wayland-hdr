@@ -12,6 +12,7 @@
 #include "platform/xbmc.h"
 
 #include <locale.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 int main(int argc, char* argv[])
@@ -22,7 +23,11 @@ int main(int argc, char* argv[])
   setenv("KODI_HOME", "/kodi", 0);
 
   CAppParamParser appParamParser;
-  appParamParser.Parse(argv, argc);
+  if (!appParamParser.Parse(argv, argc))
+  {
+    fprintf(stderr, "Kodi command-line error: %s\n", appParamParser.GetParseError().c_str());
+    return 2;
+  }
   appParamParser.GetAppParams()->SetLogTarget("console");
 
   CAppEnvironment::SetUp(appParamParser.GetAppParams());

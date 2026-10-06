@@ -22,7 +22,10 @@
 #include "Video/AddonVideoCodec.h"
 #include "Video/DVDVideoCodec.h"
 #include "Video/DVDVideoCodecFFmpeg.h"
+#include "Video/VideoDecodeOverride.h"
 #include "addons/AddonProvider.h"
+#include "ServiceBroker.h"
+#include "application/AppParams.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
@@ -48,10 +51,21 @@ std::unique_ptr<CDVDVideoCodec> CDVDFactoryCodec::CreateVideoCodec(CDVDStreamInf
 
   std::unique_ptr<CDVDVideoCodec> pCodec;
   CDVDCodecOptions options;
+  const auto appParams = CServiceBroker::GetAppParams();
+  const auto decodeOverride = appParams ? appParams->GetDecodeOverride()
+                                        : StartupDecodeOverride::AUTO;
+  const bool forcedDecode = KODI::VIDEO::DECODE::RequiresFfmpegDecodePath(decodeOverride);
+
+  if (forcedDecode)
+  {
+    const char* requested = decodeOverride == StartupDecodeOverride::SOFTWARE ? "SOFTWARE" :
+                            decodeOverride == StartupDecodeOverride::VAAPI ? "VAAPI" : "VULKAN";
+    CLog::Log(LOGINFO, "VIDEO-DECODE requested={} forced=true codec-factory=FFMPEG_ONLY", requested);
+  }
 
   // addon handler for this stream ?
 
-  if (hint.externalInterfaces)
+  if (!forcedDecode && hint.externalInterfaces)
   {
     ADDON::AddonInfoPtr addonInfo;
     KODI_HANDLE parentInstance;
@@ -69,7 +83,7 @@ std::unique_ptr<CDVDVideoCodec> CDVDFactoryCodec::CreateVideoCodec(CDVDStreamInf
   }
 
   // platform specific video decoders
-  if (!(hint.codecOptions & CODEC_FORCE_SOFTWARE))
+  if (!forcedDecode && !(hint.codecOptions & CODEC_FORCE_SOFTWARE))
   {
     for (auto &codec : m_hwVideoCodecs)
     {
@@ -287,4 +301,3 @@ std::unique_ptr<CDVDOverlayCodec> CDVDFactoryCodec::CreateOverlayCodec(CDVDStrea
 
   return nullptr;
 }
-

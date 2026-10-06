@@ -24,6 +24,28 @@ enum class UserDirectoriesLocation
   TEST, //!< test_data directory, next to the application executable
 };
 
+enum class StartupRendererOverride
+{
+  AUTO,
+  GL,
+  VULKAN,
+};
+
+enum class StartupDecodeOverride
+{
+  AUTO,
+  SOFTWARE,
+  VAAPI,
+  VULKAN,
+};
+
+enum class StartupGuiOverride
+{
+  UNSPECIFIED,
+  SDR,
+  HDR,
+};
+
 class CAppParams
 {
 public:
@@ -60,6 +82,13 @@ public:
   const std::string& GetGlInterface() const { return m_glInterface; }
   void SetGlInterface(const std::string& glInterface) { m_glInterface = glInterface; }
 
+  StartupRendererOverride GetRendererOverride() const { return m_rendererOverride; }
+  void SetRendererOverride(StartupRendererOverride value) { m_rendererOverride = value; }
+  StartupDecodeOverride GetDecodeOverride() const { return m_decodeOverride; }
+  void SetDecodeOverride(StartupDecodeOverride value) { m_decodeOverride = value; }
+  StartupGuiOverride GetGuiOverride() const { return m_guiOverride; }
+  void SetGuiOverride(StartupGuiOverride value) { m_guiOverride = value; }
+
   CFileItemList& GetPlaylist() const { return *m_playlist; }
 
   /*!
@@ -93,6 +122,9 @@ private:
   std::string m_logTarget;
   std::string m_audioBackend;
   std::string m_glInterface;
+  StartupRendererOverride m_rendererOverride{StartupRendererOverride::AUTO};
+  StartupDecodeOverride m_decodeOverride{StartupDecodeOverride::AUTO};
+  StartupGuiOverride m_guiOverride{StartupGuiOverride::UNSPECIFIED};
 
   std::unique_ptr<CFileItemList> m_playlist;
   UserDirectoriesLocation m_userDirectoriesLocation{UserDirectoriesLocation::PLATFORM};
