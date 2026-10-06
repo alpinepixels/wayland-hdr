@@ -136,6 +136,9 @@ public:
       VulkanRuntimeVideoGraph& video, uint64_t runtimeGeneration) noexcept;
   [[nodiscard]] bool AttachPqOutputGraph(VulkanRuntimePqOutputGraph& output) noexcept;
   [[nodiscard]] bool CancelPendingVideoGraph(VulkanRuntimeVideoGraph& video) noexcept;
+  //! Removes an exact ACTIVE video participant after its transaction and producer ownership
+  //! have drained. GUI/composition/output authorities remain in this coordinator.
+  [[nodiscard]] bool DetachActiveVideoGraph(VulkanRuntimeVideoGraph& video) noexcept;
   [[nodiscard]] bool HasPendingVideoGraphAttachment() const noexcept
   {
     return m_pendingVideo != nullptr;

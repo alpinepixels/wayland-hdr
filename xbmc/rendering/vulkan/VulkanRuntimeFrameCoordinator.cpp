@@ -495,6 +495,24 @@ bool VulkanRuntimeFrameCoordinator::CancelPendingVideoGraph(VulkanRuntimeVideoGr
   return true;
 }
 
+bool VulkanRuntimeFrameCoordinator::DetachActiveVideoGraph(VulkanRuntimeVideoGraph& video) noexcept
+{
+  if (m_video != &video || m_pendingVideo || video.HasOutstandingOwnership() ||
+      m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || m_compositionTarget ||
+      m_compositionDescriptor || m_outputDescriptor || !m_composition ||
+      m_composition->Executor().State() == VulkanCompositionFrameStatus::PENDING ||
+      m_composition->Executor().State() == VulkanCompositionFrameStatus::COMPLETE ||
+      m_composition->Executor().HasGuiLease() || m_composition->Executor().HasVideoLease() ||
+      m_composition->Executor().HasOutputLease())
+    return false;
+
+  m_video = nullptr;
+  m_input.videoExpected = false;
+  m_input.videoFrame.reset();
+  m_input.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  return true;
+}
+
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComposition() noexcept
 {
   if (!m_compositionTarget)

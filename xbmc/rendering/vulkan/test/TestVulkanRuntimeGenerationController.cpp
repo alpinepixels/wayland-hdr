@@ -7,11 +7,9 @@
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
+#include "windowing/wayland/WaylandRuntimeStateProtocol.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
-#include "windowing/wayland/WaylandRuntimeStateProtocol.h"
-
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +18,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace KODI::RENDERING::VULKAN;
 
@@ -32,6 +32,17 @@ KODI::VIDEO::OutputImageDescriptionContract MakePqDescriptionContract(
 {
   return {KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT2020,
           KODI::VIDEO::OutputColorTransfer::PQ, range, {}};
+}
+
+KODI::VIDEO::VideoOutputColorState MakePqOutputState()
+{
+  KODI::VIDEO::VideoOutputColorState state;
+  state.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  state.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  state.renderTarget.peakLuminanceNits = 1000.0F;
+  state.renderTarget.luminanceSource = KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  state.outputSignal.decision = KODI::VIDEO::OutputStaticMetadataDecision::OMIT;
+  return state;
 }
 
 std::optional<KODI::VIDEO::PresentationTargetIdentity> MakeTestPqPresentationIdentity(
@@ -1213,6 +1224,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   intent.presentationTargetIdentity = *pqIdentity;
   intent.desiredEncoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
   intent.desiredMode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  intent.desiredOutputState = MakePqOutputState();
   intent.outputImageDescription = MakePqDescriptionContract(pqProjection.range);
   ASSERT_TRUE(intent.IsValid());
   host.recipe = recipe;
@@ -1278,6 +1290,9 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   pqOutput.renderTarget.luminanceSource =
       KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   ASSERT_TRUE(KODI::VIDEO::IsVideoColorOutputStateValid(pqOutput));
+  const auto outputRoutes = executionAuthority->ObserveExecutionForOutput(pqOutput);
+  EXPECT_FALSE(outputRoutes.active.matchesRequestedOutput);
+  EXPECT_TRUE(outputRoutes.candidate.matchesRequestedOutput);
   auto executionLease = executionAuthority->AcquireExecutableForOutput(pqOutput);
   ASSERT_TRUE(executionLease);
   EXPECT_EQ(executionLease.Runtime(), candidate);
@@ -1442,6 +1457,28 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
+       VideoGuiPqApplicationRequestReplacesTheStaleStartupSdrRequest)
+{
+  VulkanNativeOutputPolicyAuthority policyAuthority;
+  const auto pqPolicy = policyAuthority.RequestSystemNeutral(
+      KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_TRUE(pqPolicy.Succeeded());
+
+  auto recipe = host.recipe;
+  recipe.outputPolicy = pqPolicy.snapshot;
+  recipe.runtimeOutputRequest =
+      KODI::WINDOWING::RuntimeOutputRequest{51, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+                                            KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  ASSERT_TRUE(controller.SetRecipe(recipe));
+
+  auto contradictory = recipe;
+  contradictory.runtimeOutputRequest =
+      KODI::WINDOWING::RuntimeOutputRequest{50, KODI::WINDOWING::RuntimeOutputDomain::SDR,
+                                            KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
+  EXPECT_FALSE(controller.SetRecipe(contradictory));
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
        GuiOnlyRuntimeOutputRequestStagesExactPqCandidateWithoutPromotingIt)
 {
   auto* const predecessor = controller.CurrentExecutionRuntime();
@@ -1591,6 +1628,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   intent.presentationTargetIdentity = *pqIdentity;
   intent.desiredEncoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
   intent.desiredMode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  intent.desiredOutputState = MakePqOutputState();
   intent.outputImageDescription = MakePqDescriptionContract(pqProjection.range);
   ASSERT_TRUE(intent.IsValid());
   host.recipe = pqRecipe;
@@ -2284,6 +2322,13 @@ TEST(VulkanRuntimeExecutionAuthorityTest,
   pqOutput.renderTarget.luminanceSource =
       KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   ASSERT_TRUE(KODI::VIDEO::IsVideoColorOutputStateValid(pqOutput));
+
+  const auto sdrRoutes = executionAuthority->ObserveExecutionForOutput(sdrOutput);
+  EXPECT_TRUE(sdrRoutes.active.matchesRequestedOutput);
+  EXPECT_FALSE(sdrRoutes.candidate.matchesRequestedOutput);
+  const auto pqRoutes = executionAuthority->ObserveExecutionForOutput(pqOutput);
+  EXPECT_FALSE(pqRoutes.active.matchesRequestedOutput);
+  EXPECT_TRUE(pqRoutes.candidate.matchesRequestedOutput);
 
   auto activeLease = executionAuthority->AcquireForOutput(sdrOutput);
   ASSERT_TRUE(activeLease);

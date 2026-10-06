@@ -130,8 +130,6 @@ const char* OutputSignalSupportFailure(
           policy->encoding != OutputSurfaceEncoding::PQ ||
           policy->outputPrimaries != OutputColorPrimaries::BT2020)
         return "PQ_POLICY_MISMATCH";
-      if (!graph->SupportsHdr10SignalContainment())
-        return "HDR10_CONTAINMENT_UNAVAILABLE";
       if (!imageDescription)
         return "OUTPUT_IMAGE_DESCRIPTION_CONTRACT_UNAVAILABLE";
       if (imageDescription->encoding != OutputSurfaceEncoding::PQ ||
@@ -372,6 +370,23 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorO
   if (m_executionAuthority)
   {
     executionLease = m_executionAuthority->AcquireExecutableForOutput(output);
+    if (!executionLease)
+    {
+      const auto routes = m_executionAuthority->ObserveExecutionForOutput(output);
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGINFO,
+          "VULKAN-VIDEO EXECUTION_ROUTE result=UNAVAILABLE outputEncoding={} outputMode={} "
+          "activePublished={} activeMatches={} activeExecutable={} activeBlock={} activeOwner={} "
+          "activeRuntime={} candidatePublished={} candidateMatches={} candidateExecutable={} "
+          "candidateBlock={} candidateOwner={} candidateRuntime={}",
+          static_cast<int>(output.encoding), static_cast<int>(output.mode),
+          routes.active.published, routes.active.matchesRequestedOutput,
+          routes.active.executable, static_cast<int>(routes.active.blockReason),
+          routes.active.owner.value, routes.active.runtimeGeneration,
+          routes.candidate.published, routes.candidate.matchesRequestedOutput,
+          routes.candidate.executable, static_cast<int>(routes.candidate.blockReason),
+          routes.candidate.owner.value, routes.candidate.runtimeGeneration);
+    }
     runtimeBundle = executionLease ? executionLease.Runtime() : nullptr;
     graph = executionLease && executionLease.Runtime()
                 ? executionLease.Runtime()->VideoGraphForExecution()
@@ -465,16 +480,23 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       request.processing.path != ProcessingPath::COLOR_PROCESSOR)
     return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
                   "QUALIFIED_PROCESSING_UNSUPPORTED");
-  if (request.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
-      request.source.classification != VideoSourceClassification::HDR10 ||
-      request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::NONE ||
-      request.processing.toneMap != ToneMapMode::NONE ||
-      request.processing.dynamicMetadata != DynamicMetadataMode::NONE ||
-      request.processing.colorMap.mode != VideoColorMapMode::DISPLAY_PEAK_ADAPTATION ||
-      request.processing.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED ||
-      !graph->SupportsHdr10SignalContainment())
+  const bool hdr10ToPq =
+      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+      request.source.classification == VideoSourceClassification::HDR10 &&
+      request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+      request.processing.toneMap == ToneMapMode::NONE &&
+      request.processing.dynamicMetadata == DynamicMetadataMode::NONE &&
+      request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
+      request.processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
+      graph->SupportsHdr10SignalContainment();
+  const bool sdrToPqReferenceWhite =
+      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+      IsSdrToPqReferenceWhiteProcessingQualified(request);
+  if (!hdr10ToPq && !sdrToPqReferenceWhite)
     return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
-                  "HDR10_PQ_ROUTE_UNSUPPORTED");
+                  request.source.classification == VideoSourceClassification::SDR
+                      ? "SDR_TO_PQ_REFERENCE_WHITE_ROUTE_UNSUPPORTED"
+                      : "HDR10_PQ_ROUTE_UNSUPPORTED");
 
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,

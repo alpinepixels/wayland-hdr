@@ -366,16 +366,39 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
 {
   auto* wayland = m_native.wayland.get();
   auto* presentation = m_native.presentation.get();
-  if (!generation.IsValid() || !identity.IsValid() || m_state != VulkanRuntimeState::ACTIVE ||
-      !m_presentationTargetIdentity.IsValid() || m_presentationTargetIdentity != identity ||
-      OutputPresentationTargetGeneration() != generation.value || !wayland ||
-      !wayland->Target().IsReady() ||
-      wayland->Target().Identity().presentationGeneration != generation.value ||
-      wayland->Target().Identity().surface != identity.surface ||
-      wayland->Target().Identity().drawable != identity.drawable || !presentation ||
-      presentation->Coordinator().IsPending() || m_lastPresentedOutput ||
-      m_unsubmittedPresentationRevoked)
+  const VulkanWaylandPresentationTargetIdentity* nativeIdentity =
+      wayland && wayland->Target().IsReady() ? &wayland->Target().Identity() : nullptr;
+  const char* rejectReason =
+      !generation.IsValid()                 ? "INVALID_PTA_GENERATION"
+      : !identity.IsValid()                 ? "INVALID_TARGET_IDENTITY"
+      : m_state != VulkanRuntimeState::ACTIVE ? "RUNTIME_NOT_ACTIVE"
+      : !m_presentationTargetIdentity.IsValid() ? "RUNTIME_TARGET_IDENTITY_INVALID"
+      : m_presentationTargetIdentity != identity ? "RUNTIME_TARGET_IDENTITY_MISMATCH"
+      : OutputPresentationTargetGeneration() != generation.value ? "RUNTIME_TARGET_GENERATION_MISMATCH"
+      : !wayland                              ? "WAYLAND_GRAPH_ABSENT"
+      : !nativeIdentity                       ? "NATIVE_TARGET_NOT_READY"
+      : nativeIdentity->presentationGeneration != generation.value
+          ? "NATIVE_TARGET_GENERATION_MISMATCH"
+      : nativeIdentity->surface != identity.surface ? "NATIVE_TARGET_SURFACE_MISMATCH"
+      : nativeIdentity->drawable != identity.drawable ? "NATIVE_TARGET_DRAWABLE_MISMATCH"
+      : !presentation                         ? "PRESENTATION_GRAPH_ABSENT"
+      : presentation->Coordinator().IsPending() ? "NATIVE_PRESENTATION_PENDING"
+      : m_lastPresentedOutput                ? "OUTPUT_ALREADY_PRESENTED"
+      : m_unsubmittedPresentationRevoked      ? "ALREADY_REVOKED"
+                                               : nullptr;
+  if (rejectReason)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-RUNTIME-PRESENTATION phase=INITIAL_SUPERSESSION_CHECK result=REJECTED "
+        "reason={} runtimeOwner={} runtimeGeneration={} ptaGeneration={} runtimeState={} "
+        "nativeTargetReady={} presentationPending={} outputPresented={} alreadyRevoked={}",
+        rejectReason, m_ownerInstanceIdentity.value, m_generation, generation.value,
+        static_cast<int>(m_state), nativeIdentity != nullptr,
+        presentation && presentation->Coordinator().IsPending(),
+        m_lastPresentedOutput.has_value(), m_unsubmittedPresentationRevoked);
     return false;
+  }
 
   m_unsubmittedPresentationRevoked = true;
   KODI_VULKAN_DIAGNOSTIC_LOG(
@@ -1084,16 +1107,15 @@ bool VulkanRuntimeBundle::DetachVideoGraph() noexcept
 {
   if (!m_native.video)
     return false;
+  m_native.video->SetAcceptingNewWork(false);
   if (m_frameCoordinator && m_frameCoordinator->HasPendingVideoGraphAttachment())
   {
     if (!m_frameCoordinator->CancelPendingVideoGraph(*m_native.video) ||
         m_native.video->HasOutstandingOwnership())
       return false;
   }
-  else if (!ObserveOutstandingOwnership().Empty())
+  else if (!m_frameCoordinator || !m_frameCoordinator->DetachActiveVideoGraph(*m_native.video))
     return false;
-  else
-    m_frameCoordinator.reset();
   m_native.video->Invalidate();
   m_videoExecutionGraph.store(nullptr, std::memory_order_release);
   m_native.video.reset();

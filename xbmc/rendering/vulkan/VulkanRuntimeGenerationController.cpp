@@ -1245,6 +1245,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
   transaction.drawableGeneration = snapshot.drawableGeneration.value;
   transaction.realizationKey = transaction.candidate->RealizationKey();
   transaction.correlation = transaction.candidate->OutputTransitionProvenance();
+  transaction.runtimeOutputRequest = m_recipe.runtimeOutputRequest;
   m_activationTransaction.emplace(std::move(transaction));
   return ContinueActivationTransaction();
 }
@@ -2239,6 +2240,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
   transaction.correlation = transaction.candidate->OutputTransitionProvenance();
   transaction.runtimeOutputRequest = staged.outputRequest;
   transaction.runtimeOutputCandidateScope = staged.outputCandidateScope;
+  transaction.videoOutputPreparationIntent = staged.preparationIntent;
   transaction.candidatePublicationAttempted = staged.candidatePublicationAttempted;
   transaction.candidatePublicationReady = staged.candidatePublicationReady;
   m_stagedSuccessor.reset();
@@ -2409,9 +2411,54 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
       IsExactArmedGuiOnlyOutputCandidate(*transaction.runtimeOutputRequest,
                                      *transaction.runtimeOutputCandidateScope,
                                      *transaction.correlation, *transaction.candidate);
+  const auto outputPolicy = transaction.candidate->OutputPolicy();
+  const auto& initialTarget = transaction.candidate->OutputPresentationTargetIdentity();
+  const bool initialGuiOnlyPqHandoff =
+      transaction.initial && !transaction.correlation &&
+      m_host.DefersPhysicalActivationPromotion() && transaction.runtimeOutputRequest &&
+      transaction.runtimeOutputRequest->IsValid() &&
+      transaction.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+      transaction.runtimeOutputRequest->participants ==
+          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+      outputPolicy && outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      outputPolicy->outputPrimaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+      initialTarget.IsValid() &&
+      initialTarget.output.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      initialTarget.output.primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+      initialTarget.output.transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
+      initialTarget.output.targetEncoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+      transaction.candidate->OutputPresentationTargetGeneration() != 0 &&
+      transaction.candidate->HasNativeGraph() &&
+      transaction.candidate->IsPreparedWithoutPresentation();
   if (presentationEligibility != VulkanRuntimePresentationEligibility::ELIGIBLE &&
-      !qualifiedGuiOnlyActivation)
+      !qualifiedGuiOnlyActivation && !initialGuiOnlyPqHandoff)
+  {
+    if (transaction.initial && transaction.runtimeOutputRequest &&
+        transaction.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR)
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGERROR,
+          "R1-INITIAL-PQ-HANDOFF result=BLOCKED reason=INITIAL_CANDIDATE_NOT_EXACT "
+          "eligibility={} requestValid={} guiOnly={} policyPq={} targetPq={} "
+          "preparedWithoutPresentation={} deferredPromotion={}",
+          static_cast<int>(presentationEligibility),
+          transaction.runtimeOutputRequest->IsValid(),
+          transaction.runtimeOutputRequest->participants ==
+              KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY,
+          outputPolicy && outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ,
+          initialTarget.IsValid() &&
+              initialTarget.output.targetEncoding == KODI::VIDEO::OutputEncoding::PQ_BT2020,
+          transaction.candidate->IsPreparedWithoutPresentation(),
+          m_host.DefersPhysicalActivationPromotion());
     return VulkanRuntimeGenerationProgress::WAITING;
+  }
+  if (initialGuiOnlyPqHandoff &&
+      presentationEligibility != VulkanRuntimePresentationEligibility::ELIGIBLE)
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "R1-INITIAL-PQ-HANDOFF result=ALLOW_INTERNAL_PREPARATION eligibility={} "
+        "request={} targetGeneration={} physicalPromotion=DEFERRED",
+        static_cast<int>(presentationEligibility), transaction.runtimeOutputRequest->generation,
+        transaction.candidate->OutputPresentationTargetGeneration());
 
   // Candidate-local owner registration is reversible preparation. Complete it while the
   // predecessor still admits work; a WAITING result must never strand the only runtime capable
@@ -2503,6 +2550,19 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
         transaction.outputReservation.correlation != *transaction.correlation)
     {
       m_lastProgressFailureReason = "ACTIVATION_OUTPUT_RESERVATION_FAILED";
+      CancelActivationTransaction();
+      m_state.Fail();
+      return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+    }
+
+    // A video preparation intent and its candidate-scoped S/I/T/G result are one authority.
+    // Never create a first-presentation transaction with only one half: the PRESENTED callback
+    // must consume the exact source/output preparation sealed before activation, not reconstruct
+    // or rediscover it later.
+    if (transaction.videoOutputPreparationIntent.has_value() !=
+        transaction.outputPreparation.videoOutputPreparation.has_value())
+    {
+      m_lastProgressFailureReason = "ACTIVATION_VIDEO_PREPARATION_AUTHORITY_MISMATCH";
       CancelActivationTransaction();
       m_state.Fail();
       return VulkanRuntimeGenerationProgress::UNAVAILABLE;
@@ -2666,6 +2726,13 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
         KODI::VIDEO::PresentationTargetLifecycle::PREPARING,
         KODI::VIDEO::PresentationTargetUseAdmission::CLOSED};
     authority.runtimeOutputCandidateScope = completed.runtimeOutputCandidateScope;
+    if (completed.videoOutputPreparationIntent &&
+        completed.outputPreparation.videoOutputPreparation)
+    {
+      authority.videoOutputActivationAuthority = VulkanVideoOutputActivationAuthority{
+          *completed.videoOutputPreparationIntent,
+          *completed.outputPreparation.videoOutputPreparation};
+    }
     authority.predecessorTarget = targets.active;
     if (targets.active)
     {
@@ -2799,9 +2866,12 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
           candidate->OutputPresentationTargetIdentity() == targets.preparing->identity &&
           m_currentRuntime.get() == candidate && m_activeExecutionRecord &&
           m_executionAuthority->AcquireActive().Runtime() == candidate;
+      // RealizationKey::presentation is PresentationGeometry::generation, while PTA's
+      // PresentationTargetGeneration is independently allocated. Bind the realization to the
+      // target through their shared native surface/drawable identity; validate the candidate's
+      // PTA generation separately through exactRuntimeIdentity and exactNativeOwner below.
       const bool exactRealization = targets.preparing && realization && realization->IsValid() &&
           realization->surface == targets.preparing->identity.surface &&
-          realization->presentation.value == targets.preparing->generation.value &&
           realization->drawable == targets.preparing->identity.drawable;
       const bool exactNativeOwner = targets.preparing && wayland && surfaceOwner &&
           surfaceOwner->IsValid() && wayland->Target().IsReady() &&
@@ -2866,12 +2936,18 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
             "retiringPresent={} realizationPresent={} nativeReady={} compositionReady={} "
             "noPredecessor={} noConflictingTransition={} exactPreparingTicket={} "
             "exactRuntimeIdentity={} exactRealization={} exactNativeOwner={} "
-            "exactExecutionAndComposition={} executionReady={} feedbackAuthorityAvailable={}",
+            "exactExecutionAndComposition={} executionReady={} feedbackAuthorityAvailable={} "
+            "realizationGeometryGeneration={} ptaTargetGeneration={} candidateTargetGeneration={} "
+            "nativeTargetGeneration={}",
             targets.preparing.has_value(), targets.active.has_value(), targets.retiring.has_value(),
             realization.has_value(), wayland && wayland->Target().IsReady(),
             compositionPreparation.has_value(), noPredecessorState, noConflictingTransition,
             exactPreparingTicket, exactRuntimeIdentity, exactRealization, exactNativeOwner,
-            exactExecutionAndComposition, executionReady, feedbackAuthorityAvailable);
+            exactExecutionAndComposition, executionReady, feedbackAuthorityAvailable,
+            realization ? realization->presentation.value : 0,
+            targets.preparing ? targets.preparing->generation.value : 0,
+            candidate->OutputPresentationTargetGeneration(),
+            wayland ? wayland->Target().Identity().presentationGeneration : 0);
       }
     }
   }
@@ -2977,6 +3053,7 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
       pending.candidateTarget.identity != authority.candidateTarget.identity ||
       pending.candidateTarget.generation != authority.candidateTarget.generation ||
       pending.runtimeOutputCandidateScope != authority.runtimeOutputCandidateScope ||
+      pending.videoOutputActivationAuthority != authority.videoOutputActivationAuthority ||
       pending.predecessorTarget.has_value() != authority.predecessorTarget.has_value() ||
       (pending.predecessorTarget &&
        (pending.predecessorTarget->identity != authority.predecessorTarget->identity ||
@@ -3151,7 +3228,8 @@ VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
                  *authority.initialNativeTarget, *authority.initialCompositionTarget))
           : m_host.CommitPresentedOutputActivation(
                 *m_currentRuntime, m_retainedPredecessor.get(), authority.reservation,
-                authority.hostTicket, authority.runtimeOutputCandidateScope);
+                authority.hostTicket, authority.runtimeOutputCandidateScope,
+                authority.videoOutputActivationAuthority);
   if (!committed)
   {
     // PRESENTED is already physical evidence. A failed exact commit is not recoverable by

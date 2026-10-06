@@ -50,6 +50,10 @@ public:
     bool runtimeValid{};
     bool attachmentActive{};
     bool accepting{};
+    bool hasOutputPolicy{};
+    KODI::VIDEO::OutputSurfaceEncoding outputEncoding{KODI::VIDEO::OutputSurfaceEncoding::SDR};
+    KODI::VIDEO::OutputColorPrimaries outputPrimaries{KODI::VIDEO::OutputColorPrimaries::BT709};
+    bool matchesRequestedOutput{};
   };
 
   struct ExecutionObservation
@@ -183,6 +187,8 @@ public:
   [[nodiscard]] ExecutionObservation ObserveExecution() const noexcept;
   [[nodiscard]] Lease AcquireActive() const noexcept;
   [[nodiscard]] Lease AcquireCandidate() const noexcept;
+  [[nodiscard]] ExecutionObservation ObserveExecutionForOutput(
+      const KODI::VIDEO::VideoOutputColorState& output) const noexcept;
   [[nodiscard]] bool IsCurrent(
       const Lease& lease,
       const KODI::VIDEO::VideoOutputColorState& output) const noexcept;
@@ -191,7 +197,9 @@ private:
   [[nodiscard]] static ExecutionBlockReason ExecutionBlockReasonFor(
       const Record& record) noexcept;
   [[nodiscard]] static RouteExecutionObservation ObserveRecord(
-      const RecordHandle& record, Route route) noexcept;
+      const RecordHandle& record,
+      Route route,
+      const KODI::VIDEO::VideoOutputColorState* requestedOutput = nullptr) noexcept;
   [[nodiscard]] static bool IsExecutable(const Record& record) noexcept;
   [[nodiscard]] static bool MatchesOutput(
       const Record& record,

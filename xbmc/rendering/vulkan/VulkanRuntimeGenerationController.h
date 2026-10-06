@@ -135,6 +135,146 @@ struct VulkanRuntimeStagedOutputRequestObservation
   std::optional<SigtQualification> sigtQualification;
 };
 
+//! Exact VIDEO_GUI output-preparation facts sealed for a later compositor-confirmed activation.
+//! This carries qualification only; it is not an independent presentation or currentness authority.
+struct VulkanVideoOutputCandidatePreparation
+{
+  KODI::VIDEO::VideoOutputPreparationCandidateScope scope;
+  KODI::VIDEO::VideoOutputAdapterPreparation preparation;
+  KODI::VIDEO::OutputTransitionCorrelation correlation;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    using namespace KODI::VIDEO;
+    return scope.IsValid() && correlation.IsValid() &&
+           preparation.surface.generation != 0 &&
+           preparation.surface.encoding == OutputSurfaceEncoding::PQ &&
+           preparation.surface.channelDepth == 10 &&
+           preparation.surface.range == scope.presentationIdentity.output.range &&
+           preparation.metadata.generation != 0 &&
+           preparation.metadata.encoding == OutputSurfaceEncoding::PQ &&
+           preparation.metadata.primaries == OutputColorPrimaries::BT2020 &&
+           preparation.metadata.transfer == OutputColorTransfer::PQ &&
+           preparation.metadata.range == scope.presentationIdentity.output.range &&
+           preparation.metadata.preparedResourceGeneration ==
+               scope.imageDescriptionResourceGeneration &&
+           preparation.metadata.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE &&
+           preparation.target.generation != 0 &&
+           preparation.target.executionContextGeneration == scope.executionContextGeneration &&
+           preparation.target.encoding == OutputEncoding::PQ_BT2020 &&
+           preparation.target.range == scope.presentationIdentity.output.range &&
+           preparation.target.allocationWidth != 0 && preparation.target.allocationHeight != 0 &&
+           (preparation.target.format == VideoRenderTargetFormat::RGBA16_FLOAT ||
+            preparation.target.format == VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER) &&
+           preparation.gui.generation != 0 &&
+           preparation.gui.encoding == GuiCompositeEncoding::SDR_IN_PQ &&
+           preparation.gui.sdrReferenceWhiteNits > 0.0F &&
+           preparation.gui.range == scope.presentationIdentity.output.range &&
+           preparation.gui.preparedResourceGeneration != 0;
+  }
+
+  friend bool operator==(const VulkanVideoOutputCandidatePreparation& left,
+                         const VulkanVideoOutputCandidatePreparation& right) noexcept
+  {
+    const auto& a = left.preparation;
+    const auto& b = right.preparation;
+    return left.scope == right.scope && left.correlation == right.correlation &&
+           a.surface.generation == b.surface.generation &&
+           a.surface.encoding == b.surface.encoding &&
+           a.surface.channelDepth == b.surface.channelDepth &&
+           a.surface.range == b.surface.range && a.surface.nativeHlg == b.surface.nativeHlg &&
+           a.metadata.generation == b.metadata.generation &&
+           a.metadata.encoding == b.metadata.encoding &&
+           a.metadata.primaries == b.metadata.primaries &&
+           a.metadata.transfer == b.metadata.transfer && a.metadata.range == b.metadata.range &&
+           a.metadata.staticMetadata == b.metadata.staticMetadata &&
+           a.metadata.nativeHlg == b.metadata.nativeHlg &&
+           a.metadata.preparedResourceGeneration == b.metadata.preparedResourceGeneration &&
+           a.metadata.kind == b.metadata.kind && a.target.generation == b.target.generation &&
+           a.target.executionContextGeneration == b.target.executionContextGeneration &&
+           a.target.encoding == b.target.encoding && a.target.range == b.target.range &&
+           a.target.allocationWidth == b.target.allocationWidth &&
+           a.target.allocationHeight == b.target.allocationHeight && a.target.format == b.target.format &&
+           a.target.nativeHlg == b.target.nativeHlg && a.gui.generation == b.gui.generation &&
+           a.gui.encoding == b.gui.encoding &&
+           a.gui.sdrReferenceWhiteNits == b.gui.sdrReferenceWhiteNits &&
+           a.gui.range == b.gui.range && a.gui.nativeHlg == b.gui.nativeHlg &&
+           a.gui.preparedResourceGeneration == b.gui.preparedResourceGeneration;
+  }
+};
+
+//! Immutable source/request/output provenance for one VIDEO_GUI physical activation attempt.
+struct VulkanVideoOutputActivationAuthority
+{
+  VulkanVideoOutputPreparationIntent intent;
+  VulkanVideoOutputCandidatePreparation candidatePreparation;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    using namespace KODI::VIDEO;
+    const auto& scope = candidatePreparation.scope;
+    if (!intent.IsValid() || !candidatePreparation.IsValid() ||
+        scope.sourceIdentity.epoch != intent.sourceIdentity.epoch ||
+        scope.sourceIdentity.sequence != intent.sourceIdentity.sequence ||
+        scope.sourceIdentity.timelineGeneration != intent.sourceIdentity.timelineGeneration ||
+        scope.intentGeneration != intent.intentGeneration ||
+        scope.rendererGeneration != intent.rendererPolicyGeneration ||
+        scope.displayGeneration != intent.displayPolicyGeneration ||
+        scope.settingsGeneration != intent.settingsPolicyGeneration ||
+        scope.presentationGeneration != intent.presentationTargetGeneration ||
+        scope.presentationIdentity != intent.presentationTargetIdentity ||
+        scope.outputPolicy.authorityIdentity != intent.outputPolicyAuthorityIdentity ||
+        scope.outputPolicy.generation != intent.outputPolicyGeneration ||
+        scope.desiredOutputState.encoding != intent.desiredOutputState.encoding ||
+        scope.desiredOutputState.mode != intent.desiredOutputState.mode ||
+        scope.desiredOutputState.renderTarget.mode != intent.desiredOutputState.renderTarget.mode ||
+        scope.desiredOutputState.renderTarget.peakLuminanceNits !=
+            intent.desiredOutputState.renderTarget.peakLuminanceNits ||
+        scope.desiredOutputState.renderTarget.luminanceSource !=
+            intent.desiredOutputState.renderTarget.luminanceSource ||
+        !intent.outputImageDescription ||
+        intent.outputImageDescription->encoding != scope.presentationIdentity.output.surfaceEncoding ||
+        intent.outputImageDescription->primaries != scope.presentationIdentity.output.primaries ||
+        intent.outputImageDescription->transfer != scope.presentationIdentity.output.transfer ||
+        intent.outputImageDescription->range != scope.presentationIdentity.output.range ||
+        candidatePreparation.preparation.metadata.encoding !=
+            intent.outputImageDescription->encoding ||
+        candidatePreparation.preparation.metadata.primaries !=
+            intent.outputImageDescription->primaries ||
+        candidatePreparation.preparation.metadata.transfer !=
+            intent.outputImageDescription->transfer ||
+        candidatePreparation.preparation.metadata.range != intent.outputImageDescription->range)
+      return false;
+
+    if (!intent.outputProcessingIntent)
+      return true;
+
+    const auto& processing = *intent.outputProcessingIntent;
+    const auto& requirement = processing.sourceRequirement;
+    return processing.IsValid() && processing.applicationRequest.IsValid() &&
+           processing.applicationRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+           processing.applicationRequest.participants ==
+               KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+           requirement.sourceEpoch == intent.sourceIdentity.epoch &&
+           requirement.sourceSequence == intent.sourceIdentity.sequence &&
+           requirement.timelineGeneration == intent.sourceIdentity.timelineGeneration &&
+           requirement.rendererLifecycleGeneration == intent.rendererLifecycleGeneration &&
+           requirement.rendererExecutionGeneration == intent.rendererExecutionGeneration &&
+           requirement.rendererPolicyGeneration == intent.rendererPolicyGeneration &&
+           requirement.displayPolicyGeneration == intent.displayPolicyGeneration &&
+           requirement.settingsPolicyGeneration == intent.settingsPolicyGeneration &&
+           processing.outputEnvironment == scope.outputEnvironment &&
+           processing.outputRange == scope.presentationIdentity.output.range &&
+           processing.guiReferenceWhiteNits == candidatePreparation.preparation.gui.sdrReferenceWhiteNits;
+  }
+
+  friend bool operator==(const VulkanVideoOutputActivationAuthority& left,
+                         const VulkanVideoOutputActivationAuthority& right) noexcept
+  {
+    return left.intent == right.intent && left.candidatePreparation == right.candidatePreparation;
+  }
+};
+
 //! Platform and render-system effects required by the production generation transaction.
 //! Implementations supply authorities; they do not own or mirror generation policy.
 class VulkanRuntimeGenerationHost
@@ -160,6 +300,7 @@ public:
     bool previousSurfaceDestroyed{};
     std::optional<uint64_t> activationAttemptGeneration;
     std::optional<KODI::VIDEO::OutputResourceToken> candidateSurfaceToken;
+    std::optional<VulkanVideoOutputCandidatePreparation> videoOutputPreparation;
 
     [[nodiscard]] bool IsValid() const noexcept { return correlation.IsValid(); }
   };
@@ -322,7 +463,8 @@ public:
       VulkanRuntimeBundle*,
       const KODI::VIDEO::OutputCoordinatorActivationReservation&,
       const HostActivationTicket&,
-      const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>&) noexcept
+      const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>&,
+      const std::optional<VulkanVideoOutputActivationAuthority>&) noexcept
   {
     return false;
   }
@@ -514,6 +656,7 @@ public:
     KODI::VIDEO::PresentationTargetInstance candidateTarget;
     std::optional<KODI::VIDEO::PresentationTargetInstance> predecessorTarget;
     std::optional<KODI::VIDEO::RuntimeOutputCandidateScope> runtimeOutputCandidateScope;
+    std::optional<VulkanVideoOutputActivationAuthority> videoOutputActivationAuthority;
     std::optional<VulkanRuntimeRealizationKey> initialRealization;
     std::optional<VulkanWaylandPresentationTargetIdentity> initialNativeTarget;
     std::optional<VulkanCompositionTargetIdentity> initialCompositionTarget;
@@ -537,12 +680,15 @@ public:
                candidateTarget.generation == hostTicket.presentation->generation &&
                candidateTarget.identity == hostTicket.presentation->identity &&
                !predecessorTarget && !runtimeOutputCandidateScope &&
+               !videoOutputActivationAuthority &&
                predecessorBacking == PredecessorBackingDisposition::NO_PREDECESSOR &&
                !predecessorRetiredTarget && !preservedPredecessorBacking && !plan.IsValid() &&
                !reservation.IsValid() &&
                initialRealization && initialRealization->IsValid() &&
                initialRealization->surface == candidateTarget.identity.surface &&
-               initialRealization->presentation.value == candidateTarget.generation.value &&
+               // RealizationKey::presentation belongs to PresentationGeometry's allocator;
+               // the candidate/PTA generation is independently validated by the exact native
+               // target identity below. Shared physical surface/drawable identity binds them.
                initialRealization->drawable == candidateTarget.identity.drawable &&
                initialNativeTarget && initialNativeTarget->IsValid() &&
                initialNativeTarget->presentationGeneration == candidateTarget.generation.value &&
@@ -616,6 +762,7 @@ public:
              candidateTarget.identity == hostTicket.presentation->identity &&
              plan.candidateRuntimeIdentity &&
              candidateRuntime == *plan.candidateRuntimeIdentity &&
+             !(runtimeOutputCandidateScope && videoOutputActivationAuthority) &&
              (!runtimeOutputCandidateScope ||
               (runtimeOutputCandidateScope->IsValid() &&
                runtimeOutputCandidateScope->runtimeCandidateOwner == candidateRuntime.owner &&
@@ -624,6 +771,24 @@ public:
                runtimeOutputCandidateScope->presentationGeneration == candidateTarget.generation &&
                runtimeOutputCandidateScope->presentationIdentity == candidateTarget.identity &&
                runtimeOutputCandidateScope->request.generation == plan.requestGeneration)) &&
+             (!videoOutputActivationAuthority ||
+              (videoOutputActivationAuthority->IsValid() &&
+               videoOutputActivationAuthority->candidatePreparation.correlation ==
+                   reservation.correlation &&
+               videoOutputActivationAuthority->candidatePreparation.scope.runtimeCandidateOwner ==
+                   candidateRuntime.owner &&
+               videoOutputActivationAuthority->candidatePreparation.scope.runtimeGeneration ==
+                   candidateRuntime.runtimeGeneration &&
+               videoOutputActivationAuthority->candidatePreparation.scope.presentationGeneration ==
+                   candidateTarget.generation &&
+               videoOutputActivationAuthority->candidatePreparation.scope.presentationIdentity ==
+                   candidateTarget.identity &&
+               videoOutputActivationAuthority->intent.sourceIdentity.epoch ==
+                   videoOutputActivationAuthority->candidatePreparation.scope.sourceIdentity.epoch &&
+               videoOutputActivationAuthority->intent.sourceIdentity.sequence ==
+                   videoOutputActivationAuthority->candidatePreparation.scope.sourceIdentity.sequence &&
+               videoOutputActivationAuthority->intent.sourceIdentity.timelineGeneration ==
+                   videoOutputActivationAuthority->candidatePreparation.scope.sourceIdentity.timelineGeneration)) &&
              (predecessorTarget.has_value() ==
               hostTicket.presentation->expectedActive.has_value()) &&
              predecessorValid &&
@@ -880,6 +1045,7 @@ private:
     std::optional<KODI::VIDEO::OutputTransitionCorrelation> correlation;
     std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
     std::optional<KODI::VIDEO::RuntimeOutputCandidateScope> runtimeOutputCandidateScope;
+    std::optional<VulkanVideoOutputPreparationIntent> videoOutputPreparationIntent;
     VulkanRuntimeGenerationHost::OutputActivationPreparationTicket outputPreparation;
     std::optional<VulkanRuntimeGenerationHost::HostActivationTicket> hostTicket;
     std::optional<VulkanRuntimeGenerationState::PublicationTicket> runtimeTicket;

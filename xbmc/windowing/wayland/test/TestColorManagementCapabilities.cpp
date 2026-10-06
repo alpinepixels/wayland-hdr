@@ -347,7 +347,7 @@ TEST(TestWaylandColorManagementCapabilities, FaultedAuthorityRemainsDistinctFrom
 }
 
 TEST(TestWaylandColorManagementCapabilities,
-     RendererShutdownRemovesVideoOnlyDesiredRuntimeIntent)
+     RendererShutdownRemovesVideoOnlyIntentAndPreservesGuiOutputPolicy)
 {
   using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
 
@@ -383,23 +383,22 @@ TEST(TestWaylandColorManagementCapabilities,
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasVideoRequest(system));
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasVideoOutputPreparationIntent(system));
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system).outputPolicy.encoding,
-            KODI::VIDEO::OutputSurfaceEncoding::SDR);
+            KODI::VIDEO::OutputSurfaceEncoding::PQ);
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system).outputPolicy.outputPrimaries,
-            KODI::VIDEO::OutputColorPrimaries::BT709);
+            KODI::VIDEO::OutputColorPrimaries::BT2020);
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system).encoding,
-            KODI::VIDEO::OutputSurfaceEncoding::SDR);
+            KODI::VIDEO::OutputSurfaceEncoding::PQ);
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
                    .outputTransitionCorrelation.has_value());
-  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RecipeUpdatePending(system));
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::RecipeUpdatePending(system));
   const auto ptaAfter = system.GetPresentationTargetAuthority().Snapshot();
   ASSERT_TRUE(ptaAfter.active);
   EXPECT_EQ(ptaAfter.active->generation, activeBefore->generation);
   EXPECT_EQ(ptaAfter.active->identity, activeBefore->identity);
-  EXPECT_FALSE(ptaAfter.preparing);
-  ASSERT_TRUE(ptaAfter.terminal);
-  EXPECT_EQ(ptaAfter.terminal->generation, ptaBefore.preparing->generation);
-  EXPECT_EQ(ptaAfter.terminal->lifecycle,
-            KODI::VIDEO::PresentationTargetLifecycle::TERMINAL);
+  ASSERT_TRUE(ptaAfter.preparing);
+  EXPECT_EQ(ptaAfter.preparing->generation, ptaBefore.preparing->generation);
+  EXPECT_EQ(ptaAfter.preparing->identity, ptaBefore.preparing->identity);
+  EXPECT_FALSE(ptaAfter.terminal);
 }
 
 TEST(TestWaylandColorManagementCapabilities,
@@ -463,6 +462,12 @@ TEST(TestWaylandVideoOutputPreparation, RequestMailboxKeepsOnlyNewestExactIntent
   first.rendererPolicyGeneration = 7;
   first.displayPolicyGeneration = 8;
   first.settingsPolicyGeneration = 9;
+  first.desiredOutputState.encoding = OutputEncoding::PQ_BT2020;
+  first.desiredOutputState.mode = VideoOutputMode::HDR_PQ;
+  first.desiredOutputState.renderTarget.peakLuminanceNits = 1000.0F;
+  first.desiredOutputState.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  first.desiredOutputState.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
   first.desiredEncoding = OutputEncoding::PQ_BT2020;
   first.desiredMode = VideoOutputMode::HDR_PQ;
   first.outputImageDescription = OutputImageDescriptionContract{
@@ -497,6 +502,36 @@ TEST(TestWaylandVideoOutputPreparation, RequestMailboxKeepsOnlyNewestExactIntent
   system.OnVideoOutputPreparationRequested(malformed);
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
             latest);
+}
+
+TEST(TestWaylandRuntimeContentRequirement, MailboxKeepsNewestQualifiedSourcePublication)
+{
+  using KODI::WINDOWING::RuntimeContentRequirement;
+  using KODI::WINDOWING::RuntimeContentRequirementPublication;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  CWinSystemWaylandVulkan system;
+  RuntimeContentRequirementPublication sdr{
+      RuntimeContentRequirement::SDR, 10, 4, 101, 8, 3, 7, 11, 12, 13};
+  ASSERT_TRUE(sdr.IsValid());
+  system.OnRuntimeContentRequirementChanged(sdr);
+
+  auto hdr = sdr;
+  hdr.requirement = RuntimeContentRequirement::HDR;
+  hdr.publicationGeneration = 11;
+  hdr.sourceSequence = 102;
+  system.OnRuntimeContentRequirementChanged(hdr);
+  system.OnRuntimeContentRequirementChanged(sdr);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeContentRequirement(system),
+            hdr);
+
+  auto malformed = hdr;
+  malformed.timelineGeneration = 0;
+  malformed.publicationGeneration = 12;
+  system.OnRuntimeContentRequirementChanged(malformed);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeContentRequirement(system),
+            hdr);
 }
 
 TEST(TestWaylandColorManagementCapabilities, NormalizesNamedTransfersAndPrimaries)

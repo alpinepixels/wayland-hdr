@@ -73,6 +73,7 @@ TEST(CRenderSystemVulkanTest, InitializesFromOneReadyBundleAndReportsCapabilitie
   CRenderSystemVulkan renderSystem;
   ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
   ASSERT_TRUE(renderSystem.InitRenderSystem());
+  EXPECT_EQ(renderSystem.GetRenderBackend(), RenderBackend::VULKAN);
   EXPECT_TRUE(bundle.IsActive());
   EXPECT_EQ(renderSystem.GetRenderVendor(), "test-vendor");
   EXPECT_EQ(renderSystem.GetRenderRenderer(), "test-renderer");

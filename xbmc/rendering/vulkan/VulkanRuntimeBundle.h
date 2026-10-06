@@ -446,6 +446,12 @@ public:
   {
     return m_presentedVideoFrame.has_value();
   }
+  [[nodiscard]] std::optional<::VideoPictureIdentity> PresentedVideoSourceIdentity() const noexcept
+  {
+    return m_presentedVideoFrame
+               ? std::optional<::VideoPictureIdentity>{m_presentedVideoFrame->source}
+               : std::nullopt;
+  }
   [[nodiscard]] uint64_t SwapchainGeneration() const noexcept
   {
     return m_native.wayland ? m_native.wayland->Target().Identity().swapchainGeneration : 0;

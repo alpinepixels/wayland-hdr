@@ -66,6 +66,14 @@ public:
     return controller.m_currentRuntime.get();
   }
 
+  static uint64_t RetainedExecutionOutstandingLeases(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_retainedExecutionRecord
+               ? controller.m_retainedExecutionRecord->OutstandingLeases()
+               : 0;
+  }
+
   static bool HasActivationTransaction(const VulkanRuntimeGenerationController& controller)
   {
     return controller.m_activationTransaction.has_value();

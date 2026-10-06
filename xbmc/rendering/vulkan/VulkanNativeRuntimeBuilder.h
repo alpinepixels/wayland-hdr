@@ -4,6 +4,7 @@
 #include "VulkanRuntimeWaylandTarget.h"
 #include "VulkanNativeOutputPolicy.h"
 #include "cores/VideoPlayer/VideoOutputCoordinator.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/PresentationTargetIdentity.h"
 #include "windowing/RuntimeOutputRequest.h"
@@ -48,6 +49,8 @@ struct VulkanVideoOutputPreparationIntent
   KODI::VIDEO::OutputEncoding desiredEncoding{KODI::VIDEO::OutputEncoding::INVALID};
   KODI::VIDEO::VideoOutputMode desiredMode{KODI::VIDEO::VideoOutputMode::INVALID};
   std::optional<KODI::VIDEO::OutputImageDescriptionContract> outputImageDescription;
+  std::optional<KODI::VIDEO::VideoOutputProcessingIntent> outputProcessingIntent;
+  KODI::VIDEO::VideoOutputColorState desiredOutputState;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -65,13 +68,47 @@ struct VulkanVideoOutputPreparationIntent
            outputImageDescription->range == presentationTargetIdentity.output.range &&
            (outputImageDescription->range == KODI::VIDEO::OutputColorRange::FULL ||
             outputImageDescription->range == KODI::VIDEO::OutputColorRange::LIMITED) &&
-           outputImageDescription->staticMetadata.IsStructurallyValid();
+           KODI::VIDEO::IsVideoColorOutputStateValid(desiredOutputState) &&
+           desiredOutputState.encoding == desiredEncoding && desiredOutputState.mode == desiredMode &&
+           desiredOutputState.renderTarget.peakLuminanceNits.has_value() &&
+           desiredOutputState.renderTarget.luminanceSource !=
+               KODI::VIDEO::HdrOutputLuminanceSource::NONE &&
+           KODI::VIDEO::HasSameStaticHdrMetadata(
+               desiredOutputState.outputSignal.staticMetadata,
+               outputImageDescription->staticMetadata) &&
+           outputImageDescription->staticMetadata.IsStructurallyValid() &&
+           (!outputProcessingIntent ||
+            (outputProcessingIntent->IsValid() &&
+             outputProcessingIntent->preparationIntentGeneration == intentGeneration &&
+             outputProcessingIntent->sourceRequirement.sourceEpoch == sourceIdentity.epoch &&
+             outputProcessingIntent->sourceRequirement.sourceSequence == sourceIdentity.sequence &&
+             outputProcessingIntent->sourceRequirement.timelineGeneration ==
+                 sourceIdentity.timelineGeneration &&
+             outputProcessingIntent->sourceRequirement.rendererLifecycleGeneration ==
+                 rendererLifecycleGeneration &&
+             outputProcessingIntent->sourceRequirement.rendererExecutionGeneration ==
+                 rendererExecutionGeneration &&
+             outputProcessingIntent->sourceRequirement.rendererPolicyGeneration ==
+                 rendererPolicyGeneration &&
+             outputProcessingIntent->sourceRequirement.displayPolicyGeneration ==
+                 displayPolicyGeneration &&
+             outputProcessingIntent->sourceRequirement.settingsPolicyGeneration ==
+                 settingsPolicyGeneration &&
+             outputProcessingIntent->outputEnvironment.displayGeneration ==
+                 displayPolicyGeneration &&
+             outputProcessingIntent->outputRange == outputImageDescription->range &&
+             desiredOutputState.renderTarget.mode ==
+                 KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT &&
+             desiredOutputState.renderTarget.peakLuminanceNits &&
+             outputProcessingIntent->guiReferenceWhiteNits <=
+                 *desiredOutputState.renderTarget.peakLuminanceNits));
   }
 
   friend bool operator==(const VulkanVideoOutputPreparationIntent& left,
                          const VulkanVideoOutputPreparationIntent& right) noexcept
   {
     return left.sourceIdentity.epoch == right.sourceIdentity.epoch &&
+           left.sourceIdentity.sequence == right.sourceIdentity.sequence &&
            left.sourceIdentity.timelineGeneration == right.sourceIdentity.timelineGeneration &&
            left.intentGeneration == right.intentGeneration &&
            left.rendererLifecycleGeneration == right.rendererLifecycleGeneration &&
@@ -84,10 +121,27 @@ struct VulkanVideoOutputPreparationIntent
            left.presentationTargetGeneration == right.presentationTargetGeneration &&
            left.presentationTargetIdentity == right.presentationTargetIdentity &&
            left.desiredEncoding == right.desiredEncoding && left.desiredMode == right.desiredMode &&
+           left.desiredOutputState.encoding == right.desiredOutputState.encoding &&
+           left.desiredOutputState.mode == right.desiredOutputState.mode &&
+           left.desiredOutputState.renderTarget.mode == right.desiredOutputState.renderTarget.mode &&
+           left.desiredOutputState.renderTarget.minimumLuminanceNits ==
+               right.desiredOutputState.renderTarget.minimumLuminanceNits &&
+           left.desiredOutputState.renderTarget.peakLuminanceNits ==
+               right.desiredOutputState.renderTarget.peakLuminanceNits &&
+           left.desiredOutputState.renderTarget.luminanceSource ==
+               right.desiredOutputState.renderTarget.luminanceSource &&
+           left.desiredOutputState.outputSignal.decision ==
+               right.desiredOutputState.outputSignal.decision &&
+           left.desiredOutputState.outputSignal.equivalence ==
+               right.desiredOutputState.outputSignal.equivalence &&
+           KODI::VIDEO::HasSameStaticHdrMetadata(
+               left.desiredOutputState.outputSignal.staticMetadata,
+               right.desiredOutputState.outputSignal.staticMetadata) &&
            left.outputImageDescription.has_value() == right.outputImageDescription.has_value() &&
            (!left.outputImageDescription ||
             KODI::VIDEO::HasSameOutputImageDescriptionContract(
-                *left.outputImageDescription, *right.outputImageDescription));
+                *left.outputImageDescription, *right.outputImageDescription)) &&
+           left.outputProcessingIntent == right.outputProcessingIntent;
   }
 };
 

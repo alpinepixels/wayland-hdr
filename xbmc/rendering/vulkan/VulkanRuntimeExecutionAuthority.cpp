@@ -203,6 +203,15 @@ VulkanRuntimeExecutionAuthority::ObserveExecution() const noexcept
           ObserveRecord(m_candidate, Route::STAGED_CANDIDATE)};
 }
 
+VulkanRuntimeExecutionAuthority::ExecutionObservation
+VulkanRuntimeExecutionAuthority::ObserveExecutionForOutput(
+    const KODI::VIDEO::VideoOutputColorState& output) const noexcept
+{
+  std::lock_guard lock(m_mutex);
+  return {ObserveRecord(m_active, Route::ACTIVE, &output),
+          ObserveRecord(m_candidate, Route::STAGED_CANDIDATE, &output)};
+}
+
 VulkanRuntimeExecutionAuthority::Lease VulkanRuntimeExecutionAuthority::AcquireActive() const noexcept
 {
   std::lock_guard lock(m_mutex);
@@ -260,7 +269,10 @@ VulkanRuntimeExecutionAuthority::ExecutionBlockReasonFor(const Record& record) n
 }
 
 VulkanRuntimeExecutionAuthority::RouteExecutionObservation
-VulkanRuntimeExecutionAuthority::ObserveRecord(const RecordHandle& record, Route route) noexcept
+VulkanRuntimeExecutionAuthority::ObserveRecord(
+    const RecordHandle& record,
+    Route route,
+    const KODI::VIDEO::VideoOutputColorState* requestedOutput) noexcept
 {
   RouteExecutionObservation observation;
   observation.route = route;
@@ -272,6 +284,11 @@ VulkanRuntimeExecutionAuthority::ObserveRecord(const RecordHandle& record, Route
   observation.owner = record->OwnerIdentity();
   observation.runtimeGeneration = record->RuntimeGeneration();
   observation.authorityGeneration = record->AuthorityGeneration();
+  observation.hasOutputPolicy = record->HasOutputPolicy();
+  observation.outputEncoding = record->OutputEncoding();
+  observation.outputPrimaries = record->OutputPrimaries();
+  observation.matchesRequestedOutput =
+      requestedOutput && MatchesOutput(*record, *requestedOutput);
 
   auto* const runtime = record->Runtime();
   auto* const graph = runtime ? runtime->VideoGraphForExecution() : nullptr;

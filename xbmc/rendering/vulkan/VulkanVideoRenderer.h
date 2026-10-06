@@ -9,6 +9,8 @@
 #include <map>
 #include <optional>
 
+class CTestVulkanNativeTransportAccess;
+
 namespace KODI::RENDERING::VULKAN
 {
 class VulkanVideoRenderer final : public CBaseRenderer
@@ -87,6 +89,8 @@ public:
       uint32_t producerCapacity) noexcept;
 
 private:
+  friend class ::CTestVulkanNativeTransportAccess;
+
   struct OutputSignalAcknowledgement
   {
     KODI::VIDEO::VideoOutputColorState output;

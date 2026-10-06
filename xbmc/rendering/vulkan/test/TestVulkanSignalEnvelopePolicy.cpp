@@ -78,6 +78,45 @@ VideoColorRenderRequest QualifiedSdrRequest(const VideoSourceColorState& source)
   return request;
 }
 
+VideoColorRenderRequest QualifiedSdrToPqRequest(const VideoSourceColorState& source)
+{
+  auto request = QualifiedSdrRequest(source);
+  request.identity = {1, 2, 1};
+  request.execution = ColorExecutionDisposition::QUALIFIED;
+  request.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  request.processing.colorMap.mode = VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE;
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  request.desiredOutput.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  request.outputEnvironment->guiReferenceWhiteNits = 250.0F;
+  request.outputEnvironment->guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+
+  VideoOutputProcessingIntent intent;
+  intent.applicationRequest = {9, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+                               KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  intent.sourceRequirement = {KODI::WINDOWING::RuntimeContentRequirement::SDR,
+                              7,
+                              request.identity.epoch,
+                              1,
+                              request.identity.timelineGeneration,
+                              11,
+                              request.rendererExecutionGeneration,
+                              request.rendererGeneration,
+                              request.displayGeneration,
+                              request.settingsGeneration};
+  intent.outputEnvironment = request.outputEnvironment->Identity();
+  intent.outputRange = *request.outputEnvironment->range;
+  intent.guiReferenceWhiteNits = *request.outputEnvironment->guiReferenceWhiteNits;
+  intent.guiReferenceWhiteProvenance =
+      request.outputEnvironment->guiReferenceWhiteProvenance;
+  intent.preparationIntentGeneration = 13;
+  request.outputProcessingIntent = intent;
+  return request;
+}
+
 VideoColorRenderRequest QualifiedHdr10Request(const VideoSourceColorState& source)
 {
   auto request = QualifiedSdrRequest(source);
@@ -468,6 +507,51 @@ TEST(TestVulkanSignalEnvelopePolicy, QualifiedDirectRgbSdrPublishesUnitEnvelope)
   EXPECT_FLOAT_EQ(decision.envelope.minimumLinearComponent, 0.0F);
   EXPECT_FLOAT_EQ(decision.envelope.maximumLinearComponent, 1.0F);
   EXPECT_FLOAT_EQ(decision.envelope.sdrReferenceWhiteNits, 203.0F);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, QualifiedSdrToPqUsesDistinctReferenceWhiteEnvelope)
+{
+  const auto source = YuvSdrSource();
+  auto request = QualifiedSdrToPqRequest(source);
+  ASSERT_TRUE(IsSdrToPqReferenceWhiteProcessingQualified(request));
+  ASSERT_TRUE(IsVideoColorOutputStateValid(request.desiredOutput));
+
+  const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
+                                                         1080, true, 23);
+  ASSERT_TRUE(decision.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
+  EXPECT_EQ(decision.identity.kind,
+            LinearSignalEnvelopePolicyKind::SDR_TO_PQ_REFERENCE_WHITE);
+  EXPECT_EQ(decision.identity.generation, 9U);
+  EXPECT_EQ(decision.identity.executionQualificationIdentity,
+            CombineEnvelopeExecutionIdentities(
+                GainEvidence.qualificationIdentity,
+                CombineEnvelopeExecutionIdentities(13, 7)));
+  EXPECT_TRUE(decision.diagnostics.routeSdrToPqReferenceWhite);
+  EXPECT_TRUE(decision.diagnostics.referenceWhiteScaleEvaluated);
+  EXPECT_DOUBLE_EQ(decision.diagnostics.referenceWhiteScale,
+                   static_cast<double>(250.0F / HdrLinearWorkingScale::NITS_PER_UNIT));
+  ASSERT_TRUE(request.outputEnvironment);
+  EXPECT_FLOAT_EQ(*request.outputEnvironment->guiReferenceWhiteNits, 250.0F);
+  EXPECT_EQ(decision.envelope.domain.primaries, GuiColorPrimaries::BT2020);
+  EXPECT_EQ(decision.envelope.domain.transfer, GuiColorTransfer::LINEAR);
+  EXPECT_FLOAT_EQ(decision.envelope.sdrReferenceWhiteNits,
+                  HdrLinearWorkingScale::NITS_PER_UNIT);
+  EXPECT_FLOAT_EQ(decision.envelope.minimumLinearComponent, 0.0F);
+  EXPECT_GT(decision.envelope.maximumLinearComponent, 250.0F / 203.0F);
+  EXPECT_TRUE(decision.envelope.IsAssociatedWith(23));
+
+  auto directPq = request;
+  directPq.outputProcessingIntent.reset();
+  directPq.execution = ColorExecutionDisposition::DIRECT;
+  directPq.processing.path = ProcessingPath::DIRECT;
+  directPq.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  const auto rejected = ResolveVideoSignalEnvelopePolicy(source, directPq, GainEvidence, 1920,
+                                                         1080, true, 23);
+  EXPECT_FALSE(rejected.IsQualified());
+  EXPECT_FALSE(rejected.envelope.IsKnown());
+  EXPECT_EQ(rejected.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
 }
 
 TEST(TestVulkanSignalEnvelopePolicy, ScalingFailsClosedToUnknown)

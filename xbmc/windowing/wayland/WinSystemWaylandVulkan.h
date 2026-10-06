@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "cores/VideoPlayer/PresentationTargetUseCorrelation.h"
 
 #include "rendering/vulkan/CRenderSystemVulkan.h"
 #include "rendering/vulkan/VulkanNativeOutputPolicy.h"
@@ -86,6 +87,8 @@ public:
   bool InitWindowSystem() override;
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
   [[nodiscard]] bool SupportsHDRGuiOutput() override;
+  [[nodiscard]] KODI::WINDOWING::HDRGuiOutputCapability GetHDRGuiOutputCapability()
+      override;
   [[nodiscard]] bool IsRuntimeOutputCandidateCurrent(
       const KODI::VIDEO::RuntimeOutputCandidateScope& scope) override;
   [[nodiscard]] bool IsRuntimeOutputCandidateArmCurrent(
@@ -93,6 +96,8 @@ public:
       KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept override;
   void OnRuntimeOutputRequestChanged(
       const KODI::WINDOWING::RuntimeOutputRequest& request) override;
+  void OnRuntimeContentRequirementChanged(
+      const KODI::WINDOWING::RuntimeContentRequirementPublication& publication) override;
   bool InitRenderSystem() override;
   bool PrepareVideoRenderer(CRenderManager& renderManager) override;
   void DetachVideoRenderManager(CRenderManager& renderManager) override;
@@ -141,11 +146,16 @@ public:
       CRenderManager& renderManager) override;
   void OnVideoOutputPreparationRequested(
       const KODI::VIDEO::VideoOutputPreparationRequest& request) override;
+  [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+  SubmitCurrentOutputAuthorizationCommandWithStatus(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
 
   [[nodiscard]] KODI::VIDEO::OutputSurfacePreparationProducerSnapshot
   GetOutputPreparationSurfaceSnapshot() const override;
   [[nodiscard]] KODI::VIDEO::GuiCompositePreparationProducerSnapshot
   GetOutputPreparationGuiSnapshot() const override;
+  [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
+  GetGuiCompositeParticipantSnapshot() const override;
   [[nodiscard]] bool IsOutputPreparationCandidateCurrent(
       const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope) const override;
 
@@ -222,7 +232,9 @@ public:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
-      const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
+      const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope,
+      const std::optional<KODI::RENDERING::VULKAN::VulkanVideoOutputActivationAuthority>&
+          videoOutputActivationAuthority)
       noexcept override;
   [[nodiscard]] bool CommitPresentedInitialOutputActivation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
@@ -313,6 +325,7 @@ private:
   [[nodiscard]] bool CompleteAbandonedVideoPreparationCancellation() noexcept;
   void ConsumeVideoOutputPreparationRequest() noexcept;
   void ConsumeRuntimeOutputRequest() noexcept;
+  void ConsumeRuntimeContentRequirement() noexcept;
   [[nodiscard]] bool PrepareInitialRuntimeOutputRequest(
       const WaylandNativeSurfaceSnapshot& snapshot,
       KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe) noexcept;
@@ -323,6 +336,7 @@ private:
                                                        uint64_t authorityIdentity) noexcept;
   void AdmitStagedRuntimeOutputCandidate() noexcept;
   void ProgressPresentationTargetRetirement() noexcept;
+  void ProgressPendingVideoGraphDetach() noexcept;
   //! Retire presentation roles only after terminal native-surface destruction succeeded.
   void RetirePresentationTargetsAfterSurfaceDestruction() noexcept;
   [[nodiscard]] bool UpdateRuntimeRecipeForVideoOutputTransition(
@@ -372,6 +386,9 @@ private:
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress>
       m_lastRuntimeShutdownProgress;
   OutputActivationDiagnosticSnapshot m_lastOutputActivationDiagnostic;
+  // Static rejection label from the most recent sealed PRESENTED promotion validation. This is
+  // diagnostic state only; the authority decision remains in CommitPresentedOutputActivation().
+  const char* m_lastPhysicalPromotionRejection{};
   KODI::RENDERING::VULKAN::VulkanPqSurfaceActivation m_pqSurfaceActivation;
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
       m_pqSurfaceActivationOwner;
@@ -388,6 +405,7 @@ private:
   bool m_finalShutdownRequested{};
   bool m_finalWindowDestructionPrepared{};
   CRenderManager* m_renderManager{};
+  std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> m_pendingVideoGraphDetach;
   KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe m_runtimeRecipe;
   KODI::RENDERING::VULKAN::VulkanNativeOutputPolicyAuthority m_outputPolicyAuthority;
   std::optional<KODI::RENDERING::VULKAN::CRenderSystemVulkan::HostActivationTicket>
@@ -404,6 +422,9 @@ private:
   std::optional<KODI::VIDEO::VideoOutputPreparationRequest> m_pendingVideoOutputPreparation;
   mutable std::mutex m_runtimeOutputRequestMutex;
   std::optional<KODI::WINDOWING::RuntimeOutputRequest> m_pendingRuntimeOutputRequest;
+  mutable std::mutex m_runtimeContentRequirementMutex;
+  std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
+      m_pendingRuntimeContentRequirement;
   bool m_outputEnvironmentSettingsCallbackRegistered{};
   bool m_runtimeRecipeUpdatePending{};
   struct AbandonedVideoPreparationTarget
@@ -438,6 +459,14 @@ private:
   std::function<bool(uint64_t, uint64_t)> m_associatePresentationFeedbackForTesting;
   std::function<bool(uint64_t, uint64_t)> m_cancelPresentationFeedbackForTesting;
   std::function<void()> m_commitMainSurfaceForTesting;
+  std::function<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand&)>
+      m_submitOutputAuthorizationCommandForTesting;
+  std::function<bool(const KODI::VIDEO::GuiCompositePreparationRequest&,
+                     KODI::VIDEO::GuiCompositeResourceIdentity)>
+      m_prepareGuiCompositeForTesting;
+  std::function<std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>()>
+      m_guiCompositeSnapshotForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
       m_setCandidatePqAttachmentAuthorityForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>

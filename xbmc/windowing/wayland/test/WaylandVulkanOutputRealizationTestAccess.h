@@ -1,7 +1,7 @@
 #pragma once
 
-#include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
+#include "windowing/wayland/WinSystemWaylandVulkan.h"
 
 #include <algorithm>
 #include <functional>
@@ -19,6 +19,11 @@ public:
       const CWinSystemWaylandVulkan& system)
   {
     return system.m_lastOutputActivationDiagnostic;
+  }
+
+  static const char* PhysicalPromotionRejection(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_lastPhysicalPromotionRejection;
   }
 
   static void ConfigureJoinedOutputRequestTest(
@@ -95,6 +100,13 @@ public:
     return system.m_pendingRuntimeOutputRequest;
   }
 
+  static std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
+  PendingRuntimeContentRequirement(CWinSystemWaylandVulkan& system)
+  {
+    std::lock_guard lock(system.m_runtimeContentRequirementMutex);
+    return system.m_pendingRuntimeContentRequirement;
+  }
+
   static void SetFirstPresentationPlatformHooksForTesting(
       CWinSystemWaylandVulkan& system,
       std::function<uint64_t(bool, bool)> prepareFramePresentation,
@@ -122,11 +134,37 @@ public:
     system.m_commitMainSurfaceForTesting = std::move(commit);
   }
 
+  static void SetOutputAuthorizationHandoffForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::function<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus(
+          const KODI::VIDEO::CurrentOutputAuthorizationCommand&)> handoff)
+  {
+    system.m_submitOutputAuthorizationCommandForTesting = std::move(handoff);
+  }
+
+  static void SetGuiCompositePreparationForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::function<bool(const KODI::VIDEO::GuiCompositePreparationRequest&,
+                         KODI::VIDEO::GuiCompositeResourceIdentity)> prepare,
+      std::function<std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>()> snapshot)
+  {
+    system.m_prepareGuiCompositeForTesting = std::move(prepare);
+    system.m_guiCompositeSnapshotForTesting = std::move(snapshot);
+  }
+
   static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedOutputRequestObservation>
   StagedOutputRequestObservation(const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeController
                ? system.m_runtimeController->StagedOutputRequestObservation()
+               : std::nullopt;
+  }
+
+  static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedPreparationObservation>
+  StagedPreparationObservation(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? system.m_runtimeController->StagedPreparationObservation()
                : std::nullopt;
   }
 
@@ -158,6 +196,12 @@ public:
   GuiCompositeParticipant(const CWinSystemWaylandVulkan& system)
   {
     return system.GetGuiCompositeParticipantSnapshot();
+  }
+
+  static std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
+  PlatformGuiCompositeParticipant(const CWinSystemWaylandVulkan& system)
+  {
+    return system.CWinSystemWayland::GetGuiCompositeParticipantSnapshot();
   }
 
   static std::string LastSuccessorGateReason(const CWinSystemWaylandVulkan& system)
@@ -305,6 +349,16 @@ public:
                : KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::FAILED;
   }
 
+  static uint64_t RetainedExecutionOutstandingLeases(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::
+                         RetainedExecutionOutstandingLeases(*system.m_runtimeController)
+               : 0;
+  }
+
   static bool HasClaimedFirstPresentationAuthority(const CWinSystemWaylandVulkan& system)
   {
     return system.m_claimedFirstPresentationAuthority.has_value();
@@ -358,6 +412,16 @@ public:
     return system.m_runtimeController
                ? std::optional{system.m_runtimeController->CurrentState()}
                : std::nullopt;
+  }
+
+  static std::shared_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeExecutionAuthority>
+  RuntimeExecutionAuthority(CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::ExecutionAuthority(
+                         *system.m_runtimeController)
+               : nullptr;
   }
 
   static const char* RuntimeControllerLastProgressFailureReason(
@@ -470,6 +534,12 @@ public:
       const DisplayCapabilityQuery& query)
   {
     system.m_displayCapabilityQueryForTesting = query;
+  }
+
+  static void SetImageDescriptionPlatformAvailableForTesting(
+      CWinSystemWaylandVulkan& system, bool available)
+  {
+    system.m_imageDescriptionPlatformAvailableForTesting = available;
   }
 
   static bool EstablishOwnerThread(CWinSystemWaylandVulkan& system)
@@ -594,6 +664,21 @@ public:
     return system.m_pendingVideoOutputPreparation;
   }
 
+  static void ConsumeRuntimeContentRequirementForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.ConsumeRuntimeContentRequirement();
+  }
+
+  static void ConsumeVideoOutputPreparationForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.ConsumeVideoOutputPreparationRequest();
+  }
+
+  static void RefreshOutputEnvironmentForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.RefreshOutputEnvironmentOnOwnerThread();
+  }
+
   static void SetVideoRuntimeIntent(CWinSystemWaylandVulkan& system)
   {
     using namespace KODI::VIDEO;
@@ -633,6 +718,12 @@ public:
     intent.presentationTargetIdentity = *identity;
     intent.desiredEncoding = OutputEncoding::PQ_BT2020;
     intent.desiredMode = VideoOutputMode::HDR_PQ;
+    intent.desiredOutputState.encoding = OutputEncoding::PQ_BT2020;
+    intent.desiredOutputState.mode = VideoOutputMode::HDR_PQ;
+    intent.desiredOutputState.renderTarget.peakLuminanceNits = 1000.0F;
+    intent.desiredOutputState.renderTarget.luminanceSource =
+        HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+    intent.desiredOutputState.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
     intent.outputImageDescription = OutputImageDescriptionContract{
         OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
         OutputColorRange::FULL, {}};
