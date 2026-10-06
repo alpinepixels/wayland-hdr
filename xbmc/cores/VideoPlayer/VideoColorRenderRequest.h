@@ -52,6 +52,52 @@ struct VideoColorImportedLayout
   }
 };
 
+// This is execution-realization evidence for the one currently qualified
+// hardware HDR10 representation. Keep the qualification expressed in
+// canonical source/import facts, never in an AVPixelFormat or DRM-format table.
+[[nodiscard]] inline bool IsExactHardwareTenInSixteenP010Import(
+    const VideoSourceColorState& source, const VideoColorImportedLayout& imported) noexcept
+{
+  const auto& layout = source.layout;
+  const auto& structure = layout.pixelStructure;
+  if (!source.IsStructurallyValid() || layout.kind != VideoSourceLayoutKind::HARDWARE_PLANES ||
+      source.classification != VideoSourceClassification::HDR10 ||
+      structure.organization != VideoSourcePixelOrganization::YUV ||
+      structure.alpha.presence != VideoSourceAlphaPresence::ABSENT || layout.sampleDepth != 10 ||
+      layout.storageDepth != 16 || layout.packing.sampleDepth != 10 ||
+      layout.packing.storageDepth != 16 || layout.packing.bitShift != 6 ||
+      layout.packing.alignment != VideoSamplePacking::MSB_ALIGNED ||
+      !structure.IsStructurallyValid() || structure.planeCount != 2 ||
+      structure.componentCount != 3 || structure.planes[0].componentCount != 1 ||
+      structure.planes[0].widthShift != 0 || structure.planes[0].heightShift != 0 ||
+      structure.planes[1].componentCount != 2 || structure.planes[1].widthShift != 1 ||
+      structure.planes[1].heightShift != 1 || !imported.IsStructurallyValid() ||
+      imported.importedTextureCount != 2 || imported.libplaceboPlaneCount != 2 ||
+      imported.packing.sampleDepth != 10 || imported.packing.storageDepth != 16 ||
+      imported.packing.bitShift != 6 ||
+      imported.packing.alignment != VideoSamplePacking::MSB_ALIGNED)
+    return false;
+
+  bool luma{};
+  bool chromaBlue{};
+  bool chromaRed{};
+  for (uint8_t index = 0; index < structure.componentCount; ++index)
+  {
+    const auto& component = structure.components[index];
+    if (component.sampleDepth != 10 || component.bitShift != 6)
+      return false;
+    luma |= component.semantic == VideoSourceComponentSemantic::LUMA && component.planeIndex == 0;
+    chromaBlue |= component.semantic == VideoSourceComponentSemantic::CHROMA_BLUE &&
+                  component.planeIndex == 1;
+    chromaRed |=
+        component.semantic == VideoSourceComponentSemantic::CHROMA_RED && component.planeIndex == 1;
+  }
+  return luma && chromaBlue && chromaRed && imported.planes[0].componentCount == 1 &&
+         imported.planes[0].widthShift == 0 && imported.planes[0].heightShift == 0 &&
+         imported.planes[1].componentCount == 2 && imported.planes[1].widthShift == 1 &&
+         imported.planes[1].heightShift == 1;
+}
+
 struct VideoColorRenderRequest
 {
   VideoPictureIdentity identity;

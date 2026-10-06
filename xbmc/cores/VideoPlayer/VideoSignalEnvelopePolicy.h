@@ -148,6 +148,8 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool colorMapQualificationEvaluated{};
   bool sourceComponentIntervalValid{};
   bool sourceComponentGateEvaluated{};
+  bool sourceHardwareImportLayoutEvaluated{};
+  bool sourceHardwareImportLayoutValid{};
   bool matrixRangeIntervalValid{};
   bool matrixRangeIntervalEvaluated{};
   bool transferIntervalValid{};
@@ -457,26 +459,29 @@ struct VideoSignalEnvelopePolicyDecision
   diagnostics.sourcePackingSampleDepthMatches = layout.packing.sampleDepth == layout.sampleDepth;
   diagnostics.sourceStorageMatchesPackingEvaluated = true;
   diagnostics.sourceStorageMatchesPacking = layout.packing.storageDepth == layout.storageDepth;
+  diagnostics.sourceHardwareImportLayoutEvaluated =
+      layout.kind == VideoSourceLayoutKind::HARDWARE_PLANES;
+  const bool exactHardwareP010Layout =
+      IsExactHardwareTenInSixteenP010Import(source, request.importedLayout);
+  diagnostics.sourceHardwareImportLayoutValid = exactHardwareP010Layout;
   diagnostics.sourceBitShiftSupportedEvaluated = true;
-  diagnostics.sourceBitShiftSupported = layout.packing.bitShift == 0;
+  diagnostics.sourceBitShiftSupported = layout.packing.bitShift == 0 || exactHardwareP010Layout;
   diagnostics.sourceAlignmentSupportedEvaluated = true;
   diagnostics.sourceAlignmentSupported =
-      layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED;
+      layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED || exactHardwareP010Layout;
   diagnostics.sourceRangeSupportedEvaluated = true;
   diagnostics.sourceRangeSupported = source.encoding.range == VideoColorRange::LIMITED ||
                                      source.encoding.range == VideoColorRange::FULL;
-  const bool canonicalHdrStorage = layout.kind == VideoSourceLayoutKind::SOFTWARE_PLANES &&
-                                   diagnostics.sourceOrganizationYuv &&
-                                   diagnostics.sourceMatrixBt2020Ncl &&
-                                   diagnostics.sourceAlphaAbsent &&
-                                   diagnostics.sourceSampleDepthSupported &&
-                                   diagnostics.sourceStorageRepresentationSupported &&
-                                   diagnostics.sourcePackingStructurallyValid &&
-                                   diagnostics.sourcePackingSampleDepthMatches &&
-                                   diagnostics.sourceStorageMatchesPacking &&
-                                   diagnostics.sourceBitShiftSupported &&
-                                   diagnostics.sourceAlignmentSupported &&
-                                   diagnostics.sourceRangeSupported;
+  const bool softwareHdrStorage = layout.kind == VideoSourceLayoutKind::SOFTWARE_PLANES &&
+                                  layout.packing.bitShift == 0 &&
+                                  layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED;
+  const bool canonicalHdrStorage =
+      (softwareHdrStorage || exactHardwareP010Layout) && diagnostics.sourceOrganizationYuv &&
+      diagnostics.sourceMatrixBt2020Ncl && diagnostics.sourceAlphaAbsent &&
+      diagnostics.sourceSampleDepthSupported && diagnostics.sourceStorageRepresentationSupported &&
+      diagnostics.sourcePackingStructurallyValid && diagnostics.sourcePackingSampleDepthMatches &&
+      diagnostics.sourceStorageMatchesPacking && diagnostics.sourceBitShiftSupported &&
+      diagnostics.sourceAlignmentSupported && diagnostics.sourceRangeSupported;
   if (!canonicalHdrStorage)
     return unknown(VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
 

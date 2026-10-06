@@ -93,6 +93,33 @@ VideoColorRenderRequest QualifiedHdr10Request(const VideoSourceColorState& sourc
   return request;
 }
 
+VideoColorImportedLayout HardwareP010ImportedLayout(const VideoSourceColorState& source)
+{
+  VideoColorImportedLayout imported;
+  imported.importedTextureCount = 2;
+  imported.libplaceboPlaneCount = 2;
+  imported.planes[0] = {1, 0, 0};
+  imported.planes[1] = {2, 1, 1};
+  imported.packing = source.layout.packing;
+  return imported;
+}
+
+VideoSignalContainmentQualification Hdr10ContainmentEvidence(const VideoColorRenderRequest& request,
+                                                             uint64_t targetGeneration,
+                                                             uint64_t operationGeneration)
+{
+  return {{request.identity, targetGeneration, operationGeneration},
+          true,
+          true,
+          HDR10_PQ_COMPONENT_MIN,
+          HDR10_PQ_COMPONENT_MAX,
+          0.0,
+          static_cast<double>(HdrLinearWorkingScale::NitsToWorkingUnits(
+              static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS))),
+          0x9876,
+          true};
+}
+
 constexpr VideoReconstructionGainQualification GainEvidence{2.3823, 0x1234, true};
 
 VideoSourceColorState HostShapeTenBitYuvSource()
@@ -172,17 +199,7 @@ TEST(TestVulkanSignalEnvelopePolicy, Hdr10SourceAdvancesOnlyWithProducerContainm
   EXPECT_EQ(uncontained.diagnostics.failure,
             VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
 
-  const VideoSignalContainmentQualification containment{
-      {request.identity, 19, 29},
-      true,
-      true,
-      HDR10_PQ_COMPONENT_MIN,
-      HDR10_PQ_COMPONENT_MAX,
-      0.0,
-      static_cast<double>(
-          HdrLinearWorkingScale::NitsToWorkingUnits(static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS))),
-      0x9876,
-      true};
+  const auto containment = Hdr10ContainmentEvidence(request, 19, 29);
   const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 3840, 2160,
                                                          true, 19, containment, 29);
   ASSERT_TRUE(decision.IsQualified());
@@ -239,6 +256,148 @@ TEST(TestVulkanSignalEnvelopePolicy, Hdr10SourceAdvancesOnlyWithProducerContainm
   EXPECT_EQ(mismatched.diagnostics.failure,
             VideoSignalEnvelopeQualificationFailure::SOURCE_MISMATCH);
   EXPECT_FALSE(mismatched.diagnostics.routeEligibilityEvaluated);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, HardwareP010Hdr10RemainsUnqualifiedWithoutImportBound)
+{
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                          AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                          AVCHROMA_LOC_LEFT};
+  auto source =
+      BuildUnknownVideoSourceColorState(1920, 1080, 1920, 1080, AV_PIX_FMT_P010LE, encoding);
+  source.classification = VideoSourceClassification::HDR10;
+  source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  ASSERT_TRUE(source.IsStructurallyValid());
+  ASSERT_EQ(source.layout.sampleDepth, 10);
+  ASSERT_EQ(source.layout.storageDepth, 16);
+  ASSERT_EQ(source.layout.packing.bitShift, 6);
+  ASSERT_EQ(source.layout.packing.alignment, VideoSamplePacking::MSB_ALIGNED);
+
+  const auto decision = ResolveVideoSignalEnvelopePolicy(source, QualifiedHdr10Request(source),
+                                                         GainEvidence, 1920, 1080, true, 19);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.envelope.IsKnown());
+  EXPECT_TRUE(decision.diagnostics.sourceSemanticValid);
+  EXPECT_TRUE(decision.diagnostics.requestGenerationQualified);
+  EXPECT_TRUE(decision.diagnostics.requestIdentityMatch);
+  EXPECT_TRUE(decision.diagnostics.routeEligible);
+  EXPECT_TRUE(decision.diagnostics.sourceComponentGateEvaluated);
+  EXPECT_FALSE(decision.diagnostics.sourceComponentIntervalValid);
+  EXPECT_FALSE(decision.diagnostics.sourceBitShiftSupported);
+  EXPECT_FALSE(decision.diagnostics.sourceAlignmentSupported);
+  EXPECT_TRUE(decision.diagnostics.sourceHardwareImportLayoutEvaluated);
+  EXPECT_FALSE(decision.diagnostics.sourceHardwareImportLayoutValid);
+  EXPECT_EQ(decision.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, ExactImportedHardwareP010Hdr10HasFiniteContainedEnvelope)
+{
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                          AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                          AVCHROMA_LOC_LEFT};
+  auto source =
+      BuildUnknownVideoSourceColorState(1920, 1080, 1920, 1080, AV_PIX_FMT_P010LE, encoding);
+  source.classification = VideoSourceClassification::HDR10;
+  source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  ASSERT_TRUE(source.IsStructurallyValid());
+  auto request = QualifiedHdr10Request(source);
+  request.importedLayout = HardwareP010ImportedLayout(source);
+  ASSERT_TRUE(request.importedLayout.IsStructurallyValid());
+
+  const auto containment = Hdr10ContainmentEvidence(request, 19, 29);
+  const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920, 1080,
+                                                         true, 19, containment, 29);
+  ASSERT_TRUE(decision.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
+  EXPECT_TRUE(decision.diagnostics.sourceHardwareImportLayoutEvaluated);
+  EXPECT_TRUE(decision.diagnostics.sourceHardwareImportLayoutValid);
+  EXPECT_TRUE(decision.diagnostics.sourceBitShiftSupported);
+  EXPECT_TRUE(decision.diagnostics.sourceAlignmentSupported);
+  EXPECT_TRUE(decision.diagnostics.sourceComponentIntervalValid);
+  EXPECT_TRUE(decision.envelope.IsKnown());
+  EXPECT_EQ(decision.identity.kind, LinearSignalEnvelopePolicyKind::HDR10_YUV_PRE_PQ_CONTAINED);
+  EXPECT_FLOAT_EQ(
+      decision.envelope.maximumLinearComponent,
+      HdrLinearWorkingScale::NitsToWorkingUnits(static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS)));
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, HardwareP010Hdr10RejectsMismatchedImportedTopology)
+{
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                          AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                          AVCHROMA_LOC_LEFT};
+  auto source =
+      BuildUnknownVideoSourceColorState(1920, 1080, 1920, 1080, AV_PIX_FMT_P010LE, encoding);
+  source.classification = VideoSourceClassification::HDR10;
+  source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  ASSERT_TRUE(source.IsStructurallyValid());
+  const auto containment = Hdr10ContainmentEvidence(QualifiedHdr10Request(source), 19, 29);
+
+  auto request = QualifiedHdr10Request(source);
+  request.importedLayout = HardwareP010ImportedLayout(source);
+  request.importedLayout.planes[1].componentCount = 1;
+  const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920, 1080,
+                                                         true, 19, containment, 29);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.envelope.IsKnown());
+  EXPECT_FALSE(decision.diagnostics.sourceHardwareImportLayoutValid);
+  EXPECT_EQ(decision.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, HardwareP010Hdr10RejectsPackingAndPlaneIdentityDrift)
+{
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                          AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                          AVCHROMA_LOC_LEFT};
+  auto source =
+      BuildUnknownVideoSourceColorState(1920, 1080, 1920, 1080, AV_PIX_FMT_P010LE, encoding);
+  source.classification = VideoSourceClassification::HDR10;
+  source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  ASSERT_TRUE(source.IsStructurallyValid());
+  const auto request = QualifiedHdr10Request(source);
+  const auto containment = Hdr10ContainmentEvidence(request, 19, 29);
+
+  for (const auto mutation : {0, 1, 2, 3, 4, 5, 6})
+  {
+    auto mismatched = request;
+    mismatched.importedLayout = HardwareP010ImportedLayout(source);
+    switch (mutation)
+    {
+      case 0:
+        mismatched.importedLayout.packing.bitShift = 5;
+        break;
+      case 1:
+        mismatched.importedLayout.packing.sampleDepth = 9;
+        break;
+      case 2:
+        mismatched.importedLayout.packing.storageDepth = 15;
+        break;
+      case 3:
+        mismatched.importedLayout.packing.alignment = VideoSamplePacking::LSB_ALIGNED;
+        mismatched.importedLayout.packing.bitShift = 0;
+        break;
+      case 4:
+        mismatched.importedLayout.importedTextureCount = 1;
+        mismatched.importedLayout.libplaceboPlaneCount = 1;
+        break;
+      case 5:
+        mismatched.importedLayout.planes[1].widthShift = 0;
+        break;
+      case 6:
+        mismatched.importedLayout.planes[1].componentCount = 1;
+        break;
+    }
+    const auto decision = ResolveVideoSignalEnvelopePolicy(source, mismatched, GainEvidence, 1920,
+                                                           1080, true, 19, containment, 29);
+    EXPECT_FALSE(decision.IsQualified()) << mutation;
+    EXPECT_FALSE(decision.envelope.IsKnown()) << mutation;
+    EXPECT_FALSE(decision.diagnostics.sourceHardwareImportLayoutValid) << mutation;
+    EXPECT_EQ(decision.diagnostics.failure,
+              VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID)
+        << mutation;
+  }
 }
 
 TEST(TestVulkanSignalEnvelopePolicy, Hdr10NominalAndOvershootComponentsAreContained)

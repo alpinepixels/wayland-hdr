@@ -100,6 +100,12 @@ bool IsHdr10ContainmentRequestImpl(
     const RendererFieldRealizationIdentity& fieldRealization) noexcept
 {
   using namespace KODI::VIDEO;
+  const bool softwareLsbTenInSixteen =
+      request.source.layout.kind == VideoSourceLayoutKind::SOFTWARE_PLANES &&
+      request.source.layout.packing.bitShift == 0 &&
+      request.source.layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED;
+  const bool exactHardwareP010 =
+      IsExactHardwareTenInSixteenP010Import(request.source, request.importedLayout);
   return request.IsGenerationQualified() && request.source.IsStructurallyValid() &&
          request.source.classification == VideoSourceClassification::HDR10 &&
          !request.source.dolbyVision && !request.source.HasUsableDynamicMetadata() &&
@@ -107,14 +113,12 @@ bool IsHdr10ContainmentRequestImpl(
          request.source.encoding.matrix == AVCOL_SPC_BT2020_NCL &&
          request.source.encoding.primaries == AVCOL_PRI_BT2020 &&
          request.source.encoding.transfer == AVCOL_TRC_SMPTE2084 &&
-         request.source.layout.pixelStructure.alpha.presence ==
-             VideoSourceAlphaPresence::ABSENT &&
+         request.source.layout.pixelStructure.alpha.presence == VideoSourceAlphaPresence::ABSENT &&
          request.source.layout.sampleDepth == 10 && request.source.layout.storageDepth == 16 &&
          request.source.layout.packing.IsStructurallyValid() &&
          request.source.layout.packing.sampleDepth == request.source.layout.sampleDepth &&
          request.source.layout.packing.storageDepth == request.source.layout.storageDepth &&
-         request.source.layout.packing.bitShift == 0 &&
-         request.source.layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED &&
+         (softwareLsbTenInSixteen || exactHardwareP010) &&
          (request.source.encoding.range == VideoColorRange::LIMITED ||
           request.source.encoding.range == VideoColorRange::FULL) &&
          request.execution == ColorExecutionDisposition::QUALIFIED &&

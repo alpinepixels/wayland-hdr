@@ -1204,6 +1204,35 @@ TEST(LibplaceboSourceFrameBuilderTest,
   EXPECT_FLOAT_EQ(frame.planes[2].shift_y, 0.0F);
 }
 
+TEST(LibplaceboSourceFrameBuilderTest,
+     HardwareP010DescriptionPreservesMsbAlignedTenInSixteenRepresentation)
+{
+  auto request = MakeRequest(AV_PIX_FMT_P010LE);
+  request.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  request.source.layout.pixelStructure = *DescribeVideoSourcePixelStructure(AV_PIX_FMT_P010LE);
+  ASSERT_TRUE(request.source.IsStructurallyValid());
+  const auto decoded = DescribeDecodedImage(request.source.layout);
+  ASSERT_TRUE(decoded.has_value());
+  const auto imported = DescribeLibplaceboImportedResourceLayout(*decoded);
+  ASSERT_TRUE(imported.has_value());
+  ASSERT_EQ(imported->planes.size(), 2U);
+
+  pl_frame frame{};
+  ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(request, *imported, frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(frame.repr.bits.sample_depth, 16);
+  EXPECT_EQ(frame.repr.bits.color_depth, 10);
+  EXPECT_EQ(frame.repr.bits.bit_shift, 6);
+  const auto importedDescription = DescribeLibplaceboImportedResourceLayout(*decoded);
+  ASSERT_TRUE(importedDescription);
+  ASSERT_EQ(importedDescription->planes.size(), 2U);
+  EXPECT_EQ(importedDescription->planes[0].componentCount, 1);
+  EXPECT_EQ(importedDescription->planes[0].componentMapping[0], PL_CHANNEL_Y);
+  EXPECT_EQ(importedDescription->planes[1].componentCount, 2);
+  EXPECT_EQ(importedDescription->planes[1].componentMapping[0], PL_CHANNEL_CB);
+  EXPECT_EQ(importedDescription->planes[1].componentMapping[1], PL_CHANNEL_CR);
+}
+
 TEST(LibplaceboSourceFrameBuilderTest, OrdinaryHdr10AndSdrDirectDescriptionsRemainUnchanged)
 {
   for (const auto format : {AV_PIX_FMT_P010LE, AV_PIX_FMT_NV12})

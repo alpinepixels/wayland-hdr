@@ -199,7 +199,8 @@ class SourceImporter final : public ILibplaceboFrameImporter
 {
 public:
   bool admit{true};
-  LibplaceboFrameImporterKind Kind() const override { return LibplaceboFrameImporterKind::SOFTWARE; }
+  LibplaceboFrameImporterKind kind{LibplaceboFrameImporterKind::SOFTWARE};
+  LibplaceboFrameImporterKind Kind() const override { return kind; }
   LibplaceboFrameImportAdmission CanImport(const LibplaceboFrameImportRequest&) const override
   {
     ++g_state->importAdmissionCalls;
@@ -245,15 +246,16 @@ public:
         request.resource, request.expectedExecutionContext, Kind(), std::move(images),
         LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
         std::move(layout), std::nullopt, std::make_unique<SourceLifetime>(releases)};
-    const std::array<int, 3> channels{PL_CHANNEL_Y, PL_CHANNEL_CB, PL_CHANNEL_CR};
     for (std::size_t index = 0; index < imported.images.size(); ++index)
     {
       auto& plane = imported.planes.emplace_back();
       plane.descriptor = imported.images[index];
       plane.texture = reinterpret_cast<pl_tex>(0x104 + index);
       plane.plane.texture = plane.texture;
-      plane.plane.components = 1;
-      plane.plane.component_mapping[0] = channels[index];
+      plane.plane.components = imported.layout.planes[index].componentCount;
+      std::copy(imported.layout.planes[index].componentMapping.begin(),
+                imported.layout.planes[index].componentMapping.end(),
+                std::begin(plane.plane.component_mapping));
     }
     return {LibplaceboOperationStatus::SUCCESS, std::move(imported)};
   }
@@ -614,6 +616,82 @@ TEST(VulkanLibplaceboProducerBundleTest,
   EXPECT_TRUE(envelope.diagnostics.routeEligible);
   EXPECT_TRUE(envelope.diagnostics.containmentExecutionIdentityMatches);
   EXPECT_FALSE(bundle->Publication().Current());
+
+  state.completionCounter = state.submittedMarker;
+  const GuiCompositionColorDomain hdrDomain{GuiColorModel::RGB, GuiColorPrimaries::BT2020,
+                                            GuiColorTransfer::LINEAR,
+                                            GuiColorDomainQualification::QUALIFIED};
+  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, color.identity, hdrDomain).status,
+            RendererCompletionReconcileStatus::SUCCESS);
+  const auto published = bundle->Publication().Current();
+  ASSERT_TRUE(published);
+  EXPECT_TRUE(published->signalEnvelope.IsKnown());
+  EXPECT_TRUE(published->signalEnvelope.IsAssociatedWith(targetGeneration));
+  bundle.reset();
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest, VaapiP010Hdr10ImportProducesKnownContainedSignalEnvelope)
+{
+  State state;
+  state.invokeContainmentHooks = true;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto created = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_TRUE(created.Succeeded());
+  auto bundle = std::move(created.bundle);
+
+  RendererColorCapabilities rendererCapabilities;
+  DisplayColorCapabilities displayCapabilities;
+  VideoColorPolicySettings settings;
+  auto color = Hdr10ContainedPqRequest(rendererCapabilities, displayCapabilities, settings);
+  color.source =
+      BuildUnknownVideoSourceColorState(16, 8, 16, 8, AV_PIX_FMT_P010LE, color.source.encoding);
+  color.source.classification = VideoSourceClassification::HDR10;
+  color.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  ASSERT_TRUE(color.source.IsStructurallyValid());
+  ASSERT_EQ(color.source.layout.sampleDepth, 10);
+  ASSERT_EQ(color.source.layout.storageDepth, 16);
+  ASSERT_EQ(color.source.layout.packing.bitShift, 6);
+  ASSERT_EQ(color.source.layout.packing.alignment, VideoSamplePacking::MSB_ALIGNED);
+  ASSERT_EQ(color.source.layout.pixelStructure.planeCount, 2);
+  ASSERT_EQ(color.source.layout.pixelStructure.planes[0].componentCount, 1);
+  ASSERT_EQ(color.source.layout.pixelStructure.planes[1].componentCount, 2);
+  const auto decoded = DescribeDecodedImage(color.source.layout);
+  ASSERT_TRUE(decoded);
+  const auto importedDescription = DescribeLibplaceboImportedResourceLayout(*decoded);
+  ASSERT_TRUE(importedDescription);
+  const auto qualifiedImport = ToQualifiedImportedLayout(*importedDescription);
+  ASSERT_TRUE(qualifiedImport);
+  ASSERT_TRUE(IsExactHardwareTenInSixteenP010Import(color.source, *qualifiedImport))
+      << "layoutKind=" << static_cast<int>(qualifiedImport->importedTextureCount)
+      << " planes=" << static_cast<int>(qualifiedImport->libplaceboPlaneCount)
+      << " packing=" << static_cast<int>(qualifiedImport->packing.sampleDepth) << ':'
+      << static_cast<int>(qualifiedImport->packing.storageDepth) << ':'
+      << static_cast<int>(qualifiedImport->packing.bitShift) << ':'
+      << static_cast<int>(qualifiedImport->packing.alignment)
+      << " p0=" << static_cast<int>(qualifiedImport->planes[0].componentCount) << ':'
+      << static_cast<int>(qualifiedImport->planes[0].widthShift) << ':'
+      << static_cast<int>(qualifiedImport->planes[0].heightShift)
+      << " p1=" << static_cast<int>(qualifiedImport->planes[1].componentCount) << ':'
+      << static_cast<int>(qualifiedImport->planes[1].widthShift) << ':'
+      << static_cast<int>(qualifiedImport->planes[1].heightShift);
+
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  SourceImporter importer;
+  importer.kind = LibplaceboFrameImporterKind::VAAPI;
+  const auto field =
+      RendererFieldRealizationIdentity{RendererFieldSelection::FULL, RendererFieldPass::FRAME};
+  const auto render = bundle->ExecuteProduction(picture, QualifiedVideoExecution::Process(color),
+                                                field, color, importer, 16, 8);
+  ASSERT_EQ(render.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(render.work.IsValid());
+  ASSERT_TRUE(render.reconstructionGain.IsValid());
+  ASSERT_TRUE(render.hdr10Containment.IsValid());
+  ASSERT_NE(bundle->Target(), nullptr);
+  const auto targetGeneration = bundle->Target()->Descriptor().identity.targetGeneration;
 
   state.completionCounter = state.submittedMarker;
   const GuiCompositionColorDomain hdrDomain{GuiColorModel::RGB, GuiColorPrimaries::BT2020,
