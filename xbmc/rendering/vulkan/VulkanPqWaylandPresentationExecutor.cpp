@@ -77,7 +77,8 @@ void VulkanPqWaylandPresentationExecutor::Contain(bool submitted) noexcept
     return;
   }
   if (m_lifecycle && m_acquired.swapchainGeneration != 0)
-    static_cast<void>(m_lifecycle->AbandonAcquired(m_acquired));
+    if (m_swapchain)
+      static_cast<void>(m_lifecycle->AbandonAcquired(*m_swapchain, m_acquired));
   m_acquired = {};
   m_token = {};
   m_recording = {};
@@ -130,16 +131,18 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
         return VulkanWaylandPresentationStatus::ACQUIRE_SURFACE_LOST;
       case VulkanWaylandFrameStatus::DEVICE_LOST:
         return VulkanWaylandPresentationStatus::ACQUIRE_DEVICE_LOST;
+      case VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING:
+        m_waitingForPresentRelease = true;
+        return VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_PENDING;
+      case VulkanWaylandFrameStatus::PRESENT_RELEASE_UNSUPPORTED:
+        return VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_UNSUPPORTED;
+      case VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED:
+        return VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_FAILED;
       default:
         return VulkanWaylandPresentationStatus::ACQUIRE_FAILED;
     }
   }
-  if (m_lifecycle->State(m_acquired.index) == VulkanWaylandImageState::PRESENTED &&
-      m_lifecycle->RetireOnReacquisition(m_acquired) != VulkanWaylandFrameStatus::SUCCESS)
-  {
-    Contain(false);
-    return VulkanWaylandPresentationStatus::ACQUIRE_FAILED;
-  }
+  m_waitingForPresentRelease = false;
   if (m_swapchain->Image(m_acquired.index) == VK_NULL_HANDLE)
   {
     m_invalidInput = VulkanWaylandPresentationInvalidInput::ACQUIRED_IMAGE;
@@ -271,8 +274,9 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
     Contain(true);
     return VulkanWaylandPresentationStatus::SUBMIT_FAILED;
   }
+  VulkanWaylandPresentOperation presentOperation{};
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
-                                            m_acquired);
+                                            m_acquired, presentOperation);
   if (present != VulkanWaylandFrameStatus::SUCCESS &&
       present != VulkanWaylandFrameStatus::SUBOPTIMAL)
   {
@@ -287,6 +291,20 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
 
 VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile() noexcept
 {
+  if (m_state == VulkanWaylandPresentationStatus::COMPLETE && m_waitingForPresentRelease)
+  {
+    const auto status = m_lifecycle->PollAcquiredPresentRelease(*m_swapchain, m_acquired);
+    if (status == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING)
+      return VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_PENDING;
+    if (status == VulkanWaylandFrameStatus::SUCCESS)
+    {
+      m_waitingForPresentRelease = false;
+      return VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_READY;
+    }
+    return status == VulkanWaylandFrameStatus::PRESENT_RELEASE_UNSUPPORTED
+               ? VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_UNSUPPORTED
+               : VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_FAILED;
+  }
   if (m_state != VulkanWaylandPresentationStatus::PENDING &&
       m_state != VulkanWaylandPresentationStatus::CONTAINED)
     return m_state;
@@ -319,7 +337,7 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile()
   m_output.reset();
   if (m_state == VulkanWaylandPresentationStatus::CONTAINED)
   {
-    static_cast<void>(m_lifecycle->CompleteSubmission(m_acquired));
+    static_cast<void>(m_lifecycle->CompleteSubmission(*m_swapchain, m_acquired));
     m_token = {};
     m_recording = {};
     m_state = VulkanWaylandPresentationStatus::COMPLETION_FAILED;

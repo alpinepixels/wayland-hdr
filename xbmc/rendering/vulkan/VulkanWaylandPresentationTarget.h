@@ -71,6 +71,8 @@ public:
       VulkanWaylandPresentationTargetIdentity identity) noexcept;
   [[nodiscard]] bool IsReady() const noexcept { return m_ready; }
   [[nodiscard]] bool CanDestroy() const noexcept;
+  //! Nonterminal destructive replacement additionally requires exact WSI present-release proof.
+  [[nodiscard]] bool CanDestroyForDestructiveActivation() noexcept;
   [[nodiscard]] bool DestroyForDestructiveActivation() noexcept;
   [[nodiscard]] VulkanWaylandPresentationShutdownStatus InspectFinalShutdown(
       const VulkanTerminalDeviceTeardownAuthority* authority,

@@ -64,7 +64,7 @@ const char* ImageStateName(const VulkanWaylandImageState state)
     case VulkanWaylandImageState::FREE: return "FREE";
     case VulkanWaylandImageState::ACQUIRED: return "ACQUIRED";
     case VulkanWaylandImageState::SUBMITTED: return "SUBMITTED";
-    case VulkanWaylandImageState::PRESENTED: return "PRESENTED";
+    case VulkanWaylandImageState::PRESENT_QUEUED: return "PRESENT_QUEUED";
   }
   return "UNKNOWN";
 }

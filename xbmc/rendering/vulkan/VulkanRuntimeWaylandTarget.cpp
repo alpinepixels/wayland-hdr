@@ -119,6 +119,13 @@ VulkanRuntimeWaylandTarget::CreateCore(const VulkanRuntimeWaylandTargetInput& in
                          input.surfaceFactsApi))
     return {VulkanRuntimeWaylandTargetStatus::SURFACE_FACTS_FAILED, nullptr};
   result->m_surface = std::move(surfaceDomain);
+  if (result->m_foundation->Device().Capabilities().SwapchainImageReleaseEnabled() &&
+      !result->m_swapchainApi.releaseSwapchainImages)
+  {
+    result->m_swapchainApi.releaseSwapchainImages =
+        reinterpret_cast<PFN_vkReleaseSwapchainImagesKHR>(vkGetDeviceProcAddr(
+            result->m_foundation->Device().Get(), "vkReleaseSwapchainImagesKHR"));
+  }
   return {VulkanRuntimeWaylandTargetStatus::SUCCESS, std::move(result)};
 }
 
@@ -257,7 +264,12 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentation(
       m_foundation->Device().PresentFamily(), VK_PRESENT_MODE_FIFO_KHR,
       m_presentationFormatContract.value_or(
           MakeVulkanWaylandPresentationFormatContract(m_realization)),
-      m_pqPresentationRepresentation};
+      m_pqPresentationRepresentation,
+      m_foundation->Device().Capabilities().SwapchainPresentFenceEnabled() &&
+          m_swapchainApi.createFence != nullptr && m_swapchainApi.destroyFence != nullptr &&
+          m_swapchainApi.resetFences != nullptr && m_swapchainApi.getFenceStatus != nullptr,
+      m_foundation->Device().Capabilities().SwapchainImageReleaseEnabled() &&
+          m_swapchainApi.releaseSwapchainImages != nullptr};
   if (swapchain.Create(request, m_swapchainApi) != VulkanWaylandSwapchainStatus::SUCCESS)
     return VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED;
   VulkanWaylandFrameLifecycle lifecycle(swapchain);

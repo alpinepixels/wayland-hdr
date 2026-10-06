@@ -45,9 +45,16 @@ bool VulkanWaylandPresentationTarget::CanDestroy() const noexcept
   return true;
 }
 
+bool VulkanWaylandPresentationTarget::CanDestroyForDestructiveActivation() noexcept
+{
+  if (!m_ready)
+    return true;
+  return m_lifecycle.CanDestroyForDestructiveActivation(m_swapchain);
+}
+
 bool VulkanWaylandPresentationTarget::DestroyForDestructiveActivation() noexcept
 {
-  if (!m_ready || !CanDestroy())
+  if (!m_ready || !CanDestroyForDestructiveActivation())
     return false;
   m_swapchain.Destroy();
   m_surface.reset();

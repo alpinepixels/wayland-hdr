@@ -24,6 +24,10 @@ enum class VulkanWaylandPresentationStatus
   ACQUIRE_OUT_OF_DATE,
   ACQUIRE_SURFACE_LOST,
   ACQUIRE_DEVICE_LOST,
+  ACQUIRE_PRESENT_RELEASE_PENDING,
+  ACQUIRE_PRESENT_RELEASE_READY,
+  ACQUIRE_PRESENT_RELEASE_UNSUPPORTED,
+  ACQUIRE_PRESENT_RELEASE_FAILED,
   CONTAINED,
   COMPLETION_FAILED,
 };
@@ -82,6 +86,10 @@ public:
   {
     return m_state == VulkanWaylandPresentationStatus::PENDING;
   }
+  [[nodiscard]] bool IsWaitingForPresentRelease() const noexcept
+  {
+    return m_waitingForPresentRelease;
+  }
   [[nodiscard]] const VulkanWaylandAcquiredImage& AcquiredImage() const noexcept
   {
     return m_acquired;
@@ -117,6 +125,7 @@ private:
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};
+  bool m_waitingForPresentRelease{};
 };
 
 } // namespace KODI::RENDERING::VULKAN

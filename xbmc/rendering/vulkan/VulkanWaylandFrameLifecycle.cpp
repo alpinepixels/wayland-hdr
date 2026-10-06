@@ -12,7 +12,8 @@ VulkanWaylandFrameLifecycle::VulkanWaylandFrameLifecycle(
   {
     m_records.push_back({i, swapchain.AcquireSemaphore(i), swapchain.RenderFinishedSemaphore(i),
                          swapchain.Generation(), swapchain.ImageGeneration(i),
-                         VulkanWaylandImageState::FREE, {}, VK_IMAGE_LAYOUT_UNDEFINED});
+                         VulkanWaylandImageState::FREE, {}, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VulkanWaylandPresentEnqueueDisposition::UNKNOWN, std::nullopt});
   }
 }
 
@@ -26,11 +27,15 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Acquire(
   if (!swapchain.IsValid() || swapchain.Generation() != m_generation ||
       semaphoreIndex >= m_records.size())
     return VulkanWaylandFrameStatus::INVALID_REQUEST;
-  for (const auto& record : m_records)
+  // A prior call may have acquired an image and then found its exact prior present fence
+  // unsignaled. Resume that acquisition; a second vkAcquireNextImageKHR would leak ownership.
+  for (auto& record : m_records)
   {
-    if (record.acquireSemaphore == swapchain.AcquireSemaphore(semaphoreIndex) &&
-        record.state == VulkanWaylandImageState::ACQUIRED)
-      return VulkanWaylandFrameStatus::IMAGE_BUSY;
+    if (record.state != VulkanWaylandImageState::ACQUIRED)
+      continue;
+    acquired = {record.index, record.acquireSemaphore, record.swapchainGeneration,
+                record.imageGeneration};
+    return PollAcquiredPresentRelease(swapchain, acquired);
   }
   const auto status = swapchain.Acquire(semaphoreIndex, VK_NULL_HANDLE, timeout, acquired);
   switch (status)
@@ -48,11 +53,18 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Acquire(
   if (!record || acquired.swapchainGeneration != m_generation ||
       acquired.imageGeneration != record->imageGeneration ||
       (record->state != VulkanWaylandImageState::FREE &&
-       record->state != VulkanWaylandImageState::PRESENTED))
+       record->state != VulkanWaylandImageState::PRESENT_QUEUED &&
+       record->state != VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN))
     return VulkanWaylandFrameStatus::STALE_GENERATION;
   record->acquireSemaphore = acquired.acquireSemaphore;
-  if (record->state == VulkanWaylandImageState::FREE)
-    record->state = VulkanWaylandImageState::ACQUIRED;
+  const auto priorState = record->state;
+  record->state = VulkanWaylandImageState::ACQUIRED;
+  if (priorState == VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN &&
+      (!record->presentOperation || !record->presentOperation->releaseFenceRequired))
+    return VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED;
+  const auto release = PollAcquiredPresentRelease(swapchain, acquired);
+  if (release != VulkanWaylandFrameStatus::SUCCESS)
+    return release;
   return status == VulkanWaylandAcquireStatus::SUBOPTIMAL ? VulkanWaylandFrameStatus::SUBOPTIMAL
                                                             : VulkanWaylandFrameStatus::SUCCESS;
 }
@@ -77,8 +89,10 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
     VulkanWaylandSwapchain& swapchain,
     VulkanQueueAuthority& queueAuthority,
     VulkanQueueCoordinate presentQueue,
-    const VulkanWaylandAcquiredImage& acquired) noexcept
+    const VulkanWaylandAcquiredImage& acquired,
+    VulkanWaylandPresentOperation& operation) noexcept
 {
+  operation = {};
   auto* record = Find(acquired.index);
   if (!record || acquired.swapchainGeneration != m_generation ||
       acquired.imageGeneration != record->imageGeneration)
@@ -89,22 +103,89 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
   auto lock = queueAuthority.Acquire(presentQueue);
   if (!queue || !lock || !lock->IsHeld())
     return VulkanWaylandFrameStatus::QUEUE_NOT_REGISTERED;
-  const auto status = swapchain.Present(*queue, acquired.index, record->renderFinishedSemaphore);
+  const auto status = swapchain.Present(*queue, acquired.index, record->renderFinishedSemaphore,
+                                        operation);
+  record->presentEnqueue = operation.enqueue;
+  record->presentOperation = operation;
   switch (status)
   {
     case VulkanWaylandPresentStatus::SUCCESS:
-      record->state = VulkanWaylandImageState::PRESENTED;
+      record->state = VulkanWaylandImageState::PRESENT_QUEUED;
       record->layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
       return VulkanWaylandFrameStatus::SUCCESS;
     case VulkanWaylandPresentStatus::SUBOPTIMAL:
-      record->state = VulkanWaylandImageState::PRESENTED;
+      record->state = VulkanWaylandImageState::PRESENT_QUEUED;
       record->layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
       return VulkanWaylandFrameStatus::SUBOPTIMAL;
-    case VulkanWaylandPresentStatus::OUT_OF_DATE: return VulkanWaylandFrameStatus::OUT_OF_DATE;
-    case VulkanWaylandPresentStatus::SURFACE_LOST: return VulkanWaylandFrameStatus::SURFACE_LOST;
-    case VulkanWaylandPresentStatus::DEVICE_LOST: return VulkanWaylandFrameStatus::DEVICE_LOST;
+    case VulkanWaylandPresentStatus::OUT_OF_DATE:
+      record->state = VulkanWaylandImageState::PRESENT_QUEUED;
+      record->layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+      return VulkanWaylandFrameStatus::OUT_OF_DATE;
+    case VulkanWaylandPresentStatus::SURFACE_LOST:
+      record->state = VulkanWaylandImageState::PRESENT_QUEUED;
+      record->layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+      return VulkanWaylandFrameStatus::SURFACE_LOST;
+    case VulkanWaylandPresentStatus::DEVICE_LOST:
+      record->state = VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN;
+      return VulkanWaylandFrameStatus::DEVICE_LOST;
+    case VulkanWaylandPresentStatus::OUT_OF_MEMORY:
+      return VulkanWaylandFrameStatus::PRESENT_FAILED;
     default: return VulkanWaylandFrameStatus::PRESENT_FAILED;
   }
+}
+
+VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::PollPresentRelease(
+    VulkanWaylandSwapchain& swapchain,
+    const VulkanWaylandPresentOperationIdentity& operation) noexcept
+{
+  const auto release = swapchain.PollPresentRelease(operation);
+  switch (release)
+  {
+    case VulkanWaylandPresentReleaseStatus::RELEASED: return VulkanWaylandFrameStatus::SUCCESS;
+    case VulkanWaylandPresentReleaseStatus::PENDING:
+      return VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING;
+    case VulkanWaylandPresentReleaseStatus::UNSUPPORTED:
+      return VulkanWaylandFrameStatus::PRESENT_RELEASE_UNSUPPORTED;
+    default: return VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED;
+  }
+}
+
+VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::PollAcquiredPresentRelease(
+    VulkanWaylandSwapchain& swapchain,
+    const VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  auto* record = Find(acquired.index);
+  if (!swapchain.IsValid() || swapchain.Generation() != m_generation || !record ||
+      record->state != VulkanWaylandImageState::ACQUIRED ||
+      acquired.swapchainGeneration != record->swapchainGeneration ||
+      acquired.imageGeneration != record->imageGeneration ||
+      acquired.acquireSemaphore != record->acquireSemaphore)
+    return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (!record->presentOperation)
+    return VulkanWaylandFrameStatus::SUCCESS;
+  if (!record->presentOperation->releaseFenceRequired)
+  {
+    // A successful native reacquisition of this exact image is itself the reusable-image
+    // boundary when present-fence support was unavailable. It cannot authorize destruction
+    // before reacquisition, and an outcome-unknown present remains fail-closed.
+    if (record->presentEnqueue != VulkanWaylandPresentEnqueueDisposition::ENQUEUED)
+      return VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED;
+    record->presentOperation.reset();
+    return VulkanWaylandFrameStatus::SUCCESS;
+  }
+  const auto identity = record->presentOperation->identity;
+  const auto release = swapchain.PollPresentRelease(identity);
+  if (release == VulkanWaylandPresentReleaseStatus::PENDING)
+    return VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING;
+  if (release != VulkanWaylandPresentReleaseStatus::RELEASED)
+    return release == VulkanWaylandPresentReleaseStatus::UNSUPPORTED
+               ? VulkanWaylandFrameStatus::PRESENT_RELEASE_UNSUPPORTED
+               : VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED;
+  if (swapchain.ResetPresentFenceForReuse(identity) !=
+      VulkanWaylandPresentReleaseStatus::RELEASED)
+    return VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED;
+  record->presentOperation.reset();
+  return VulkanWaylandFrameStatus::SUCCESS;
 }
 
 VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::RetireOnReacquisition(
@@ -114,14 +195,14 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::RetireOnReacquisition(
   if (!record || acquired.swapchainGeneration != m_generation ||
       acquired.imageGeneration != record->imageGeneration)
     return VulkanWaylandFrameStatus::STALE_GENERATION;
-  if (record->state != VulkanWaylandImageState::PRESENTED)
+  if (record->state != VulkanWaylandImageState::ACQUIRED)
     return VulkanWaylandFrameStatus::INVALID_STATE;
   record->completion = {};
-  record->state = VulkanWaylandImageState::ACQUIRED;
   return VulkanWaylandFrameStatus::SUCCESS;
 }
 
 VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::AbandonAcquired(
+    VulkanWaylandSwapchain& swapchain,
     const VulkanWaylandAcquiredImage& acquired) noexcept
 {
   auto* record = Find(acquired.index);
@@ -130,22 +211,65 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::AbandonAcquired(
     return VulkanWaylandFrameStatus::STALE_GENERATION;
   if (record->state != VulkanWaylandImageState::ACQUIRED)
     return VulkanWaylandFrameStatus::INVALID_STATE;
+  const auto released = swapchain.ReleaseAcquiredImage(acquired, false, false);
+  if (released != VulkanWaylandAcquiredReleaseStatus::RELEASED)
+    return released == VulkanWaylandAcquiredReleaseStatus::UNSUPPORTED
+               ? VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED
+               : VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED;
   record->state = VulkanWaylandImageState::FREE;
   return VulkanWaylandFrameStatus::SUCCESS;
 }
 
 VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::CompleteSubmission(
+    VulkanWaylandSwapchain& swapchain,
     const VulkanWaylandAcquiredImage& acquired) noexcept
 {
   auto* record = Find(acquired.index);
   if (!record || acquired.swapchainGeneration != m_generation ||
       acquired.imageGeneration != record->imageGeneration)
     return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (record->state == VulkanWaylandImageState::PRESENT_QUEUED)
+  {
+    record->completion = {};
+    return VulkanWaylandFrameStatus::SUCCESS;
+  }
+  if (record->state == VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN)
+  {
+    record->completion = {};
+    return VulkanWaylandFrameStatus::SUCCESS;
+  }
   if (record->state != VulkanWaylandImageState::SUBMITTED)
     return VulkanWaylandFrameStatus::INVALID_STATE;
+  const auto released = swapchain.ReleaseAcquiredImage(acquired, true, false);
+  if (released != VulkanWaylandAcquiredReleaseStatus::RELEASED)
+    return VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED;
   record->completion = {};
   record->state = VulkanWaylandImageState::FREE;
   return VulkanWaylandFrameStatus::SUCCESS;
+}
+
+bool VulkanWaylandFrameLifecycle::CanDestroyForDestructiveActivation(
+    VulkanWaylandSwapchain& swapchain) noexcept
+{
+  if (!swapchain.IsValid() || swapchain.Generation() != m_generation)
+    return false;
+  for (const auto& record : m_records)
+  {
+    switch (record.state)
+    {
+      case VulkanWaylandImageState::FREE: break;
+      case VulkanWaylandImageState::PRESENT_QUEUED:
+      case VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN:
+        if (!record.presentOperation || !record.presentOperation->releaseFenceRequired ||
+            PollPresentRelease(swapchain, record.presentOperation->identity) !=
+                VulkanWaylandFrameStatus::SUCCESS)
+          return false;
+        break;
+      case VulkanWaylandImageState::ACQUIRED:
+      case VulkanWaylandImageState::SUBMITTED: return false;
+    }
+  }
+  return true;
 }
 
 VulkanWaylandImageState VulkanWaylandFrameLifecycle::State(uint32_t index) const noexcept

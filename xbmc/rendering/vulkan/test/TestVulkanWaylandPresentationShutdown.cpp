@@ -43,8 +43,9 @@ std::optional<VulkanWaylandFrameStatus> PresentOneImage(VulkanRuntimeBundle& bun
   if (lifecycle->MarkSubmitted(acquired, completion) != VulkanWaylandFrameStatus::SUCCESS)
     return std::nullopt;
 
+  VulkanWaylandPresentOperation operation{};
   return lifecycle->Present(*swapchain, foundation->Device().QueueAuthority(), presentQueue,
-                            acquired);
+                            acquired, operation);
 }
 
 TEST(VulkanWaylandPresentationShutdownTest,
@@ -72,7 +73,7 @@ TEST(VulkanWaylandPresentationShutdownTest,
     const auto status = PresentOneImage(bundle, i, i + 1);
     ASSERT_TRUE(status.has_value());
     ASSERT_EQ(*status, VulkanWaylandFrameStatus::SUCCESS);
-    EXPECT_EQ(lifecycle->State(i), VulkanWaylandImageState::PRESENTED);
+    EXPECT_EQ(lifecycle->State(i), VulkanWaylandImageState::PRESENT_QUEUED);
   }
   ASSERT_EQ(state.acquisitions, 2U);
   ASSERT_EQ(state.presents, 2U);
@@ -107,8 +108,8 @@ TEST(VulkanWaylandPresentationShutdownTest,
   EXPECT_EQ(state.shutdownEvents, (std::vector<std::string>{"device_idle"}));
 
   // Device queue idleness does not rewrite the WSI lifecycle or make presented images reusable.
-  EXPECT_EQ(lifecycle->State(0), VulkanWaylandImageState::PRESENTED);
-  EXPECT_EQ(lifecycle->State(1), VulkanWaylandImageState::PRESENTED);
+  EXPECT_EQ(lifecycle->State(0), VulkanWaylandImageState::PRESENT_QUEUED);
+  EXPECT_EQ(lifecycle->State(1), VulkanWaylandImageState::PRESENT_QUEUED);
   ASSERT_NE(lifecycle->Record(0), nullptr);
   ASSERT_NE(lifecycle->Record(1), nullptr);
   EXPECT_TRUE(lifecycle->Record(0)->completion.IsValid());
@@ -157,19 +158,19 @@ TEST(VulkanWaylandPresentationShutdownTest,
   };
   constexpr std::array cases{
       PresentCase{VK_SUCCESS, VulkanWaylandFrameStatus::SUCCESS,
-                  VulkanWaylandImageState::PRESENTED,
+                  VulkanWaylandImageState::PRESENT_QUEUED,
                   VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN},
       PresentCase{VK_SUBOPTIMAL_KHR, VulkanWaylandFrameStatus::SUBOPTIMAL,
-                  VulkanWaylandImageState::PRESENTED,
+                  VulkanWaylandImageState::PRESENT_QUEUED,
                   VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN},
       PresentCase{VK_ERROR_OUT_OF_DATE_KHR, VulkanWaylandFrameStatus::OUT_OF_DATE,
-                  VulkanWaylandImageState::SUBMITTED,
+                  VulkanWaylandImageState::PRESENT_QUEUED,
                   VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN},
       PresentCase{VK_ERROR_SURFACE_LOST_KHR, VulkanWaylandFrameStatus::SURFACE_LOST,
-                  VulkanWaylandImageState::SUBMITTED,
+                  VulkanWaylandImageState::PRESENT_QUEUED,
                   VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN},
       PresentCase{VK_ERROR_DEVICE_LOST, VulkanWaylandFrameStatus::DEVICE_LOST,
-                  VulkanWaylandImageState::SUBMITTED,
+                  VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN,
                   VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN},
       PresentCase{VK_ERROR_OUT_OF_HOST_MEMORY, VulkanWaylandFrameStatus::PRESENT_FAILED,
                   VulkanWaylandImageState::SUBMITTED,

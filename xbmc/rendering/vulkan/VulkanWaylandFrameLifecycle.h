@@ -4,6 +4,7 @@
 #include "VulkanWaylandSwapchain.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace KODI::RENDERING::VULKAN
@@ -14,7 +15,8 @@ enum class VulkanWaylandImageState
   FREE,
   ACQUIRED,
   SUBMITTED,
-  PRESENTED,
+  PRESENT_QUEUED,
+  PRESENT_ENQUEUE_UNKNOWN,
 };
 
 enum class VulkanWaylandFrameStatus
@@ -32,6 +34,10 @@ enum class VulkanWaylandFrameStatus
   INVALID_STATE,
   QUEUE_NOT_REGISTERED,
   PRESENT_FAILED,
+  PRESENT_RELEASE_PENDING,
+  PRESENT_RELEASE_UNSUPPORTED,
+  PRESENT_RELEASE_FAILED,
+  IMAGE_RELEASE_FAILED,
 };
 
 struct VulkanWaylandFrameRecord
@@ -44,6 +50,9 @@ struct VulkanWaylandFrameRecord
   VulkanWaylandImageState state{VulkanWaylandImageState::FREE};
   VulkanCompletionToken completion;
   VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+  VulkanWaylandPresentEnqueueDisposition presentEnqueue{
+      VulkanWaylandPresentEnqueueDisposition::UNKNOWN};
+  std::optional<VulkanWaylandPresentOperation> presentOperation;
 };
 
 //! Owns the nonblocking application/presentation state of one swapchain generation.
@@ -65,13 +74,25 @@ public:
       VulkanWaylandSwapchain& swapchain,
       VulkanQueueAuthority& queueAuthority,
       VulkanQueueCoordinate presentQueue,
+      const VulkanWaylandAcquiredImage& acquired,
+      VulkanWaylandPresentOperation& operation) noexcept;
+  [[nodiscard]] VulkanWaylandFrameStatus PollPresentRelease(
+      VulkanWaylandSwapchain& swapchain,
+      const VulkanWaylandPresentOperationIdentity& operation) noexcept;
+  [[nodiscard]] VulkanWaylandFrameStatus PollAcquiredPresentRelease(
+      VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandAcquiredImage& acquired) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus RetireOnReacquisition(
       const VulkanWaylandAcquiredImage& acquired) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus AbandonAcquired(
+      VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandAcquiredImage& acquired) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus CompleteSubmission(
+      VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandAcquiredImage& acquired) noexcept;
+
+  [[nodiscard]] bool CanDestroyForDestructiveActivation(
+      VulkanWaylandSwapchain& swapchain) noexcept;
 
   [[nodiscard]] VulkanWaylandImageState State(uint32_t index) const noexcept;
   [[nodiscard]] const VulkanWaylandFrameRecord* Record(uint32_t index) const noexcept;

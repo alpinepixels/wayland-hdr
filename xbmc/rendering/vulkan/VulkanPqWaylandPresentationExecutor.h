@@ -45,6 +45,10 @@ public:
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
   [[nodiscard]] const VulkanCommandRecording& Recording() const noexcept { return m_recording; }
   [[nodiscard]] VulkanWaylandPresentationStatus State() const noexcept { return m_state; }
+  [[nodiscard]] bool IsWaitingForPresentRelease() const noexcept
+  {
+    return m_waitingForPresentRelease;
+  }
   [[nodiscard]] VulkanWaylandPresentationInvalidInput InvalidInputReason() const noexcept
   {
     return m_invalidInput;
@@ -77,6 +81,7 @@ private:
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};
+  bool m_waitingForPresentRelease{};
 };
 
 [[nodiscard]] bool IsVulkanPqPresentationCompatible(

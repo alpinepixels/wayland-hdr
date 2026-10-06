@@ -27,6 +27,8 @@ struct VulkanWaylandSwapchainRequest
   VkPresentModeKHR presentMode{VK_PRESENT_MODE_FIFO_KHR};
   VulkanWaylandPresentationFormatContract presentationContract;
   std::optional<VulkanWaylandPresentationRepresentation> presentationRepresentation;
+  bool presentFenceEnabled{};
+  bool acquiredImageReleaseEnabled{};
 };
 
 [[nodiscard]] uint32_t ResolveVulkanWaylandSwapchainImageCount(
@@ -43,6 +45,11 @@ struct VulkanWaylandSwapchainNativeApi
   PFN_vkDestroySemaphore destroySemaphore{vkDestroySemaphore};
   PFN_vkAcquireNextImageKHR acquireNextImage{vkAcquireNextImageKHR};
   PFN_vkQueuePresentKHR queuePresent{vkQueuePresentKHR};
+  PFN_vkCreateFence createFence{vkCreateFence};
+  PFN_vkDestroyFence destroyFence{vkDestroyFence};
+  PFN_vkResetFences resetFences{vkResetFences};
+  PFN_vkGetFenceStatus getFenceStatus{vkGetFenceStatus};
+  PFN_vkReleaseSwapchainImagesKHR releaseSwapchainImages{};
 };
 
 enum class VulkanWaylandSwapchainStatus
@@ -78,7 +85,52 @@ enum class VulkanWaylandPresentStatus
   OUT_OF_DATE,
   SURFACE_LOST,
   DEVICE_LOST,
+  OUT_OF_MEMORY,
   FAILED,
+};
+
+enum class VulkanWaylandPresentEnqueueDisposition
+{
+  NOT_ENQUEUED,
+  ENQUEUED,
+  UNKNOWN,
+};
+
+struct VulkanWaylandPresentOperationIdentity
+{
+  GraphicsExecutionContextIdentity executionContext;
+  uint64_t surfaceGeneration{};
+  uint64_t swapchainGeneration{};
+  uint64_t imageGeneration{};
+  uint64_t serial{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return executionContext.IsValid() && surfaceGeneration != 0 && swapchainGeneration != 0 &&
+           imageGeneration != 0 && serial != 0;
+  }
+  friend bool operator==(const VulkanWaylandPresentOperationIdentity&,
+                         const VulkanWaylandPresentOperationIdentity&) = default;
+};
+
+struct VulkanWaylandPresentOperation
+{
+  VulkanWaylandPresentStatus status{VulkanWaylandPresentStatus::FAILED};
+  VulkanWaylandPresentEnqueueDisposition enqueue{
+      VulkanWaylandPresentEnqueueDisposition::UNKNOWN};
+  VkResult result{VK_NOT_READY};
+  VulkanWaylandPresentOperationIdentity identity;
+  bool releaseFenceRequired{};
+};
+
+enum class VulkanWaylandPresentReleaseStatus
+{
+  RELEASED,
+  PENDING,
+  UNSUPPORTED,
+  STALE_OPERATION,
+  QUERY_FAILED,
+  RESET_FAILED,
 };
 
 struct VulkanWaylandAcquiredImage
@@ -87,6 +139,20 @@ struct VulkanWaylandAcquiredImage
   VkSemaphore acquireSemaphore{};
   uint64_t swapchainGeneration{};
   uint64_t imageGeneration{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return acquireSemaphore != VK_NULL_HANDLE && swapchainGeneration != 0 &&
+           imageGeneration != 0;
+  }
+};
+
+enum class VulkanWaylandAcquiredReleaseStatus
+{
+  RELEASED,
+  UNSUPPORTED,
+  STALE_IMAGE,
+  FAILED,
 };
 
 class VulkanWaylandSwapchain final
@@ -146,7 +212,17 @@ public:
   [[nodiscard]] VulkanWaylandPresentStatus Present(
       VkQueue presentQueue,
       uint32_t imageIndex,
-      VkSemaphore renderFinishedSemaphore) noexcept;
+      VkSemaphore renderFinishedSemaphore,
+      VulkanWaylandPresentOperation& operation) noexcept;
+  [[nodiscard]] VulkanWaylandPresentReleaseStatus PollPresentRelease(
+      const VulkanWaylandPresentOperationIdentity& operation) noexcept;
+  [[nodiscard]] VulkanWaylandPresentReleaseStatus ResetPresentFenceForReuse(
+      const VulkanWaylandPresentOperationIdentity& operation) noexcept;
+  [[nodiscard]] VulkanWaylandAcquiredReleaseStatus ReleaseAcquiredImage(
+      const VulkanWaylandAcquiredImage& acquired,
+      bool acquireSemaphoreConsumed,
+      bool renderFinishedSemaphoreConsumed) noexcept;
+  [[nodiscard]] bool PresentFenceEnabled() const noexcept { return m_presentFenceEnabled; }
 
 private:
   struct ImageRecord
@@ -155,7 +231,11 @@ private:
     VkImageView view{};
     VkSemaphore acquireSemaphore{};
     VkSemaphore renderFinishedSemaphore{};
+    VkFence presentFence{};
     uint64_t generation{};
+    uint64_t presentSerial{};
+    bool presentFenceArmed{};
+    bool presentReleaseObserved{};
   };
 
   VkDevice m_device{};
@@ -172,5 +252,8 @@ private:
   std::optional<VulkanWaylandPresentationRepresentation> m_presentationRepresentation;
   VulkanWaylandSwapchainNativeApi m_api;
   std::vector<ImageRecord> m_images;
+  uint64_t m_nextPresentSerial{1};
+  bool m_presentFenceEnabled{};
+  bool m_acquiredImageReleaseEnabled{};
 };
 } // namespace KODI::RENDERING::VULKAN

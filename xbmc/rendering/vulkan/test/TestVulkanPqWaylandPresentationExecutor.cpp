@@ -280,7 +280,7 @@ TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPqDirectlyToPackedT
   EXPECT_EQ(g_copyRegion.extent.width, 640U);
   EXPECT_EQ(g_copyRegion.extent.height, 360U);
   EXPECT_EQ(swapchain.Format(), PqFormat);
-  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENTED);
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED);
   EXPECT_EQ(g_barriers.size(), 3U);
   EXPECT_EQ(g_barriers[0].images[0].image, TEST::Image);
   EXPECT_EQ(g_barriers[0].images[0].oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -299,7 +299,7 @@ TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPqDirectlyToPackedT
   EXPECT_EQ(executor.Reconcile(), VulkanWaylandPresentationStatus::COMPLETE);
   EXPECT_FALSE(executor.HasCompletedSource());
   EXPECT_EQ(outputPool.State(0), VulkanOutputTargetState::FREE);
-  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENTED);
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED);
 }
 
 TEST(VulkanPqWaylandPresentationExecutorTest, PqPathRejectsSdrSwapchainContract)

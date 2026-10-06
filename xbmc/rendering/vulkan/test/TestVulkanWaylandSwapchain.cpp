@@ -19,6 +19,8 @@ const VkImageView View1 = reinterpret_cast<VkImageView>(0x37);
 const VkSemaphore Sem0 = reinterpret_cast<VkSemaphore>(0x38);
 const VkSemaphore Sem1 = reinterpret_cast<VkSemaphore>(0x39);
 const VkSwapchainKHR OldSwapchain = reinterpret_cast<VkSwapchainKHR>(0x3a);
+const VkFence Fence0 = reinterpret_cast<VkFence>(0x3b);
+const VkFence Fence1 = reinterpret_cast<VkFence>(0x3c);
 GraphicsExecutionContextIdentity Identity{GraphicsBackendType::VULKAN,
                                          GraphicsPhysicalDeviceIdentity{4}, 8};
 int destroySwapchainCalls{};
@@ -33,6 +35,15 @@ VkSharingMode lastSharingMode{VK_SHARING_MODE_EXCLUSIVE};
 std::vector<uint32_t> lastQueueFamilies;
 VkCompositeAlphaFlagBitsKHR lastCompositeAlpha{};
 VkPresentModeKHR lastPresentMode{VK_PRESENT_MODE_MAX_ENUM_KHR};
+VkResult queuePresentResult{VK_SUCCESS};
+VkResult fenceStatusResult{VK_NOT_READY};
+VkResult resetFenceResult{VK_SUCCESS};
+VkResult releaseSwapchainImagesResult{VK_SUCCESS};
+VkFence observedPresentFence{};
+unsigned int fenceCreates{};
+unsigned int fenceDestroys{};
+unsigned int fenceResets{};
+unsigned int releaseCalls{};
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchain(VkDevice, const VkSwapchainCreateInfoKHR* info,
                                                 const VkAllocationCallbacks*, VkSwapchainKHR* out)
@@ -93,7 +104,58 @@ VKAPI_ATTR VkResult VKAPI_CALL Acquire(VkDevice, VkSwapchainKHR, uint64_t, VkSem
   *index = 1;
   return VK_SUCCESS;
 }
-VKAPI_ATTR VkResult VKAPI_CALL Present(VkQueue, const VkPresentInfoKHR*) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL Present(VkQueue, const VkPresentInfoKHR* info)
+{
+  observedPresentFence = VK_NULL_HANDLE;
+  if (info->pNext)
+  {
+    const auto* fenceInfo = static_cast<const VkSwapchainPresentFenceInfoKHR*>(info->pNext);
+    if (fenceInfo->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR &&
+        fenceInfo->swapchainCount == 1)
+      observedPresentFence = fenceInfo->pFences[0];
+  }
+  return queuePresentResult;
+}
+VKAPI_ATTR VkResult VKAPI_CALL CreateFence(VkDevice, const VkFenceCreateInfo*,
+                                            const VkAllocationCallbacks*, VkFence* out)
+{
+  *out = fenceCreates++ % 2 == 0 ? Fence0 : Fence1;
+  return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL DestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*)
+{
+  ++fenceDestroys;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ResetFences(VkDevice, uint32_t, const VkFence*)
+{
+  ++fenceResets;
+  return resetFenceResult;
+}
+VKAPI_ATTR VkResult VKAPI_CALL GetFenceStatus(VkDevice, VkFence)
+{
+  return fenceStatusResult;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ReleaseImages(VkDevice, const VkReleaseSwapchainImagesInfoKHR*)
+{
+  ++releaseCalls;
+  return releaseSwapchainImagesResult;
+}
+
+VulkanWaylandSwapchainNativeApi NativeApi(bool withPresentFence = false)
+{
+  VulkanWaylandSwapchainNativeApi api{CreateSwapchain, DestroySwapchain, GetImages, CreateView,
+                                      DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+                                      Present};
+  if (withPresentFence)
+  {
+    api.createFence = CreateFence;
+    api.destroyFence = DestroyFence;
+    api.resetFences = ResetFences;
+    api.getFenceStatus = GetFenceStatus;
+    api.releaseSwapchainImages = ReleaseImages;
+  }
+  return api;
+}
 
 VulkanWaylandPresentationFormatContract PqContract()
 {
@@ -166,10 +228,119 @@ TEST(TestVulkanWaylandSwapchain, CreatesExactGenerationOwnedImagesAndSemaphores)
             VulkanWaylandAcquireStatus::ACQUIRED);
   EXPECT_EQ(acquired.index, 1U);
   EXPECT_EQ(acquired.swapchainGeneration, 5U);
-  EXPECT_EQ(swapchain.Present(reinterpret_cast<VkQueue>(0x41), acquired.index, Sem1),
+  VulkanWaylandPresentOperation operation{};
+  EXPECT_EQ(swapchain.Present(reinterpret_cast<VkQueue>(0x41), acquired.index, Sem1, operation),
             VulkanWaylandPresentStatus::SUCCESS);
+  EXPECT_EQ(operation.enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+  EXPECT_EQ(operation.identity.executionContext, Identity);
   swapchain.Destroy();
   EXPECT_EQ(destroySwapchainCalls, 1);
+}
+
+TEST(TestVulkanWaylandSwapchain, PresentFenceIsExactReleaseEvidenceAndReusedOnlyAfterSignal)
+{
+  fenceCreates = fenceDestroys = fenceResets = 0;
+  fenceStatusResult = VK_NOT_READY;
+  resetFenceResult = VK_SUCCESS;
+  queuePresentResult = VK_SUCCESS;
+  auto request = Request();
+  request.presentFenceEnabled = true;
+  VulkanWaylandSwapchain swapchain;
+  ASSERT_EQ(swapchain.Create(request, NativeApi(true)), VulkanWaylandSwapchainStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(swapchain.Acquire(0, VK_NULL_HANDLE, 0, acquired),
+            VulkanWaylandAcquireStatus::ACQUIRED);
+  VulkanWaylandPresentOperation operation{};
+  ASSERT_EQ(swapchain.Present(reinterpret_cast<VkQueue>(0x41), acquired.index, Sem1, operation),
+            VulkanWaylandPresentStatus::SUCCESS);
+  EXPECT_EQ(operation.enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+  ASSERT_TRUE(operation.identity.IsValid());
+  EXPECT_EQ(observedPresentFence, Fence1);
+  EXPECT_EQ(swapchain.PollPresentRelease(operation.identity),
+            VulkanWaylandPresentReleaseStatus::PENDING);
+  auto stale = operation.identity;
+  ++stale.serial;
+  EXPECT_EQ(swapchain.PollPresentRelease(stale),
+            VulkanWaylandPresentReleaseStatus::STALE_OPERATION);
+  fenceStatusResult = VK_SUCCESS;
+  EXPECT_EQ(swapchain.PollPresentRelease(operation.identity),
+            VulkanWaylandPresentReleaseStatus::RELEASED);
+  EXPECT_EQ(swapchain.ResetPresentFenceForReuse(operation.identity),
+            VulkanWaylandPresentReleaseStatus::RELEASED);
+  EXPECT_EQ(fenceResets, 1U);
+  EXPECT_EQ(fenceDestroys, 0U);
+}
+
+TEST(TestVulkanWaylandSwapchain, AcquiredImageReleaseDoesNotRequirePresentFenceTracking)
+{
+  auto request = Request();
+  request.acquiredImageReleaseEnabled = true;
+  VulkanWaylandSwapchain swapchain;
+  ASSERT_EQ(swapchain.Create(request, NativeApi(true)), VulkanWaylandSwapchainStatus::SUCCESS);
+  EXPECT_FALSE(swapchain.PresentFenceEnabled());
+
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(swapchain.Acquire(0, VK_NULL_HANDLE, 0, acquired),
+            VulkanWaylandAcquireStatus::ACQUIRED);
+  EXPECT_EQ(swapchain.ReleaseAcquiredImage(acquired, true, true),
+            VulkanWaylandAcquiredReleaseStatus::RELEASED);
+}
+
+TEST(TestVulkanWaylandSwapchain, PresentFenceTrackingDoesNotRequireImageReleaseProcedure)
+{
+  auto request = Request();
+  request.presentFenceEnabled = true;
+  auto api = NativeApi(true);
+  api.releaseSwapchainImages = nullptr;
+  VulkanWaylandSwapchain swapchain;
+  EXPECT_EQ(swapchain.Create(request, api), VulkanWaylandSwapchainStatus::SUCCESS);
+  EXPECT_TRUE(swapchain.PresentFenceEnabled());
+  VulkanWaylandPresentOperation operation;
+  EXPECT_EQ(swapchain.Present(reinterpret_cast<VkQueue>(0x41), 0, Sem1, operation),
+            VulkanWaylandPresentStatus::SUCCESS);
+  EXPECT_TRUE(operation.releaseFenceRequired);
+}
+
+TEST(TestVulkanWaylandSwapchain, PresentResultSeparatesEnqueueFromStatus)
+{
+  struct Case
+  {
+    VkResult result;
+    VulkanWaylandPresentStatus status;
+    VulkanWaylandPresentEnqueueDisposition enqueue;
+    bool releaseFenceRequired;
+  };
+  const Case cases[]{
+      {VK_SUCCESS, VulkanWaylandPresentStatus::SUCCESS,
+       VulkanWaylandPresentEnqueueDisposition::ENQUEUED, true},
+      {VK_SUBOPTIMAL_KHR, VulkanWaylandPresentStatus::SUBOPTIMAL,
+       VulkanWaylandPresentEnqueueDisposition::ENQUEUED, true},
+      {VK_ERROR_OUT_OF_DATE_KHR, VulkanWaylandPresentStatus::OUT_OF_DATE,
+       VulkanWaylandPresentEnqueueDisposition::ENQUEUED, true},
+      {VK_ERROR_SURFACE_LOST_KHR, VulkanWaylandPresentStatus::SURFACE_LOST,
+       VulkanWaylandPresentEnqueueDisposition::ENQUEUED, true},
+      {VK_ERROR_OUT_OF_HOST_MEMORY, VulkanWaylandPresentStatus::OUT_OF_MEMORY,
+       VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED, false},
+      {VK_ERROR_DEVICE_LOST, VulkanWaylandPresentStatus::DEVICE_LOST,
+       VulkanWaylandPresentEnqueueDisposition::UNKNOWN, true},
+  };
+  for (const auto& test : cases)
+  {
+    queuePresentResult = test.result;
+    auto request = Request();
+    request.presentFenceEnabled = true;
+    VulkanWaylandSwapchain swapchain;
+    ASSERT_EQ(swapchain.Create(request, NativeApi(true)), VulkanWaylandSwapchainStatus::SUCCESS);
+    VulkanWaylandPresentOperation operation{};
+    EXPECT_EQ(swapchain.Present(reinterpret_cast<VkQueue>(0x41), 0, Sem1, operation),
+              test.status);
+    EXPECT_EQ(operation.result, test.result);
+    EXPECT_EQ(operation.enqueue, test.enqueue);
+    EXPECT_EQ(operation.releaseFenceRequired, test.releaseFenceRequired);
+    EXPECT_EQ(operation.identity.IsValid(),
+              test.enqueue != VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED);
+  }
+  queuePresentResult = VK_SUCCESS;
 }
 
 TEST(TestVulkanWaylandSwapchain, CreatesExactPackedTenBitPqRepresentation)
