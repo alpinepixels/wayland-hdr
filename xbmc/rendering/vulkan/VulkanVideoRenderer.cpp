@@ -19,11 +19,29 @@
 #include <limits>
 #include <utility>
 
+extern "C"
+{
+#include <libavutil/pixdesc.h>
+}
+
 namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
 constexpr std::string_view RENDERER_ID{"vulkan-native"};
+
+const char* Vd5LayoutName(KODI::VIDEO::VideoSourceLayoutKind kind)
+{
+  using enum KODI::VIDEO::VideoSourceLayoutKind;
+  switch (kind)
+  {
+    case UNKNOWN: return "UNKNOWN";
+    case SOFTWARE_PLANES: return "SOFTWARE_PLANES";
+    case HARDWARE_PLANES: return "HARDWARE_PLANES";
+    case PLATFORM_OPAQUE: return "PLATFORM_OPAQUE";
+  }
+  return "UNKNOWN";
+}
 
 const char* OperationStatusName(
     KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus status) noexcept
@@ -793,6 +811,17 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
 {
   auto acknowledgement = std::exchange(m_outputSignalAcknowledgement, std::nullopt);
   auto* graph = acknowledgement ? acknowledgement->graph : nullptr;
+  const auto& sourceLayout = picture.sourceColorState.layout;
+  const char* sourcePixelFormat = av_get_pix_fmt_name(sourceLayout.pixelFormat);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VD5-RENDERER-SUBMIT carrier={} layout={} pixelFormat={} executionIdentity={}:{} "
+      "frame={}:{}:{} handle={}",
+      picture.vulkanDecodedPicture != nullptr, Vd5LayoutName(sourceLayout.kind),
+      sourcePixelFormat ? sourcePixelFormat : "unknown",
+      graph ? graph->ExecutionContext().physicalDevice.value : 0,
+      graph ? graph->ExecutionContext().contextGeneration : 0, picture.identity.epoch,
+      picture.identity.sequence, picture.identity.timelineGeneration, handle.ToString());
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
       "VULKAN-VIDEO SUBMIT_VIDEO_PICTURE called=true ackPresent={} identity={}:{}:{} "

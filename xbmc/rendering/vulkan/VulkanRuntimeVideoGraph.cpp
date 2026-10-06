@@ -157,6 +157,21 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
       m_foundation->HasDevice() && m_producer && m_vulkanImporter &&
       m_producer->Backend().Snapshot().IsReady() &&
       m_producer->Backend().Snapshot().executionContext == m_identity;
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VD5-GRAPH-ROUTE carrier={} layout={} route={} runtimeActive={} frame={}:{}:{}",
+      hasVulkanCarrier, LayoutKindName(picture.sourceColorState.layout.kind),
+      route ? ImporterKindName(*route) : "UNSUPPORTED", vulkanRuntimeActive,
+      picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration);
+  if (hasVulkanCarrier &&
+      route != KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::VULKAN_FRAME)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VD5-GRAPH-ROUTE-FAIL reason=vulkan_carrier_did_not_select_vulkan_frame "
+        "frame={}:{}:{}",
+        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration);
+  }
   if (!IsImportRouteRuntimeEligible(route, vulkanRuntimeActive))
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(

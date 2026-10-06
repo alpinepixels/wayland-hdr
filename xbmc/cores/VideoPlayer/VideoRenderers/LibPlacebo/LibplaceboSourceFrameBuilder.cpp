@@ -207,11 +207,31 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     return {LibplaceboFrameBuildStatus::INVALID_LAYOUT, std::nullopt};
 
   pl_frame frame{};
-  frame.num_planes = imported.planes.size();
-  for (std::size_t index = 0; index < imported.planes.size(); ++index)
-    frame.planes[index] = imported.planes[index].plane;
-  frame.acquire = nullptr;
-  frame.release = nullptr;
+  if (imported.importer == LibplaceboFrameImporterKind::VULKAN_FRAME)
+  {
+    if (!imported.mappedFrame ||
+        imported.mappedFrame->num_planes != static_cast<int>(imported.planes.size()))
+      return {LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
+
+    // pl_map_avframe_ex stores its opaque mapping state in user_data and uses
+    // acquire/release to coordinate access to the borrowed Vulkan textures.
+    // Keep the complete mapping contract; this transient frame remains
+    // non-owning and the imported bundle borrow retains the sole mapped owner.
+    frame = *imported.mappedFrame;
+    for (std::size_t index = 0; index < imported.planes.size(); ++index)
+    {
+      if (frame.planes[index].texture != imported.planes[index].texture)
+        return {LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
+    }
+  }
+  else
+  {
+    frame.num_planes = imported.planes.size();
+    for (std::size_t index = 0; index < imported.planes.size(); ++index)
+      frame.planes[index] = imported.planes[index].plane;
+    frame.acquire = nullptr;
+    frame.release = nullptr;
+  }
 
   auto backing = std::make_unique<LibplaceboFrameDescriptionBacking>();
   const auto description = color ? PopulateLibplaceboSourceFrameDescription(*color, imported.layout, frame)

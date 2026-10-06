@@ -12,23 +12,69 @@ extern "C"
 
 namespace KODI::RENDERING::VULKAN::DECODE
 {
-std::shared_ptr<VulkanDecodedPicture> VulkanDecodedPicture::Retain(const AVFrame* frame)
+std::shared_ptr<VulkanDecodedPicture> VulkanDecodedPicture::Retain(const AVFrame* frame,
+                                                                  const char** failureReason)
 {
-  if (!frame || frame->format != AV_PIX_FMT_VULKAN || !frame->hw_frames_ctx || !frame->data[0] ||
-      !frame->hw_frames_ctx->data)
+  if (failureReason)
+    *failureReason = nullptr;
+  if (!frame)
+  {
+    if (failureReason)
+      *failureReason = "frame_missing";
     return {};
+  }
+  if (frame->format != AV_PIX_FMT_VULKAN)
+  {
+    if (failureReason)
+      *failureReason = "frame_format_not_vulkan";
+    return {};
+  }
+  if (!frame->hw_frames_ctx)
+  {
+    if (failureReason)
+      *failureReason = "hw_frames_context_missing";
+    return {};
+  }
+  if (!frame->data[0])
+  {
+    if (failureReason)
+      *failureReason = "vulkan_frame_data_missing";
+    return {};
+  }
+  if (!frame->hw_frames_ctx->data)
+  {
+    if (failureReason)
+      *failureReason = "hw_frames_context_data_missing";
+    return {};
+  }
   auto* frames = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
   if (!frames->hwctx)
+  {
+    if (failureReason)
+      *failureReason = "vulkan_frames_context_missing";
     return {};
+  }
   AVFrame* retained = av_frame_clone(frame);
   if (!retained)
+  {
+    if (failureReason)
+      *failureReason = "av_frame_clone_failed";
     return {};
+  }
   auto picture =
       std::shared_ptr<VulkanDecodedPicture>(new (std::nothrow) VulkanDecodedPicture(retained));
   if (!picture)
+  {
     av_frame_free(&retained);
+    if (failureReason)
+      *failureReason = "picture_owner_allocation_failed";
+  }
   else if (picture->m_images.empty())
+  {
     picture.reset();
+    if (failureReason)
+      *failureReason = "vulkan_frame_has_no_images";
+  }
   return picture;
 }
 

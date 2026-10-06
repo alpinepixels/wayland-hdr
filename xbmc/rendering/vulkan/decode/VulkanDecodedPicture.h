@@ -72,7 +72,8 @@ public:
     bool m_locked{};
   };
 
-  static std::shared_ptr<VulkanDecodedPicture> Retain(const AVFrame* frame);
+  static std::shared_ptr<VulkanDecodedPicture> Retain(const AVFrame* frame,
+                                                      const char** failureReason = nullptr);
   ~VulkanDecodedPicture();
   VulkanDecodedPicture(const VulkanDecodedPicture&) = delete;
   VulkanDecodedPicture& operator=(const VulkanDecodedPicture&) = delete;

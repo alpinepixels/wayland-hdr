@@ -432,7 +432,10 @@ TEST(VulkanDecodeCapability, NonVulkanFrameIsRejected)
   AVFrame* frame = av_frame_alloc();
   ASSERT_NE(frame, nullptr);
   frame->format = AV_PIX_FMT_NV12;
-  EXPECT_FALSE(VulkanDecodedPicture::Retain(frame));
+  const char* failureReason = nullptr;
+  EXPECT_FALSE(VulkanDecodedPicture::Retain(frame, &failureReason));
+  ASSERT_NE(failureReason, nullptr);
+  EXPECT_STREQ(failureReason, "frame_format_not_vulkan");
   av_frame_free(&frame);
 }
 

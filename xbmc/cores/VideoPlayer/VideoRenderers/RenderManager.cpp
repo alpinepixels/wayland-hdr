@@ -49,6 +49,31 @@
 
 namespace
 {
+const char* Vd5SubmissionResultName(CRenderManager::PictureSubmissionResult result)
+{
+  using Result = CRenderManager::PictureSubmissionResult;
+  switch (result)
+  {
+    case Result::ACCEPTED: return "ACCEPTED";
+    case Result::ALREADY_SATISFIED: return "ALREADY_SATISFIED";
+    case Result::ADMISSION_CLOSED: return "ADMISSION_CLOSED";
+    case Result::INVALID_IDENTITY: return "INVALID_IDENTITY";
+    case Result::INVALID_SOURCE_COLOR_STATE: return "INVALID_SOURCE_COLOR_STATE";
+    case Result::STALE_COLOR_POLICY: return "STALE_COLOR_POLICY";
+    case Result::COLOR_POLICY_REJECTED: return "COLOR_POLICY_REJECTED";
+    case Result::QUALIFIED_EXECUTION_REJECTED: return "QUALIFIED_EXECUTION_REJECTED";
+    case Result::INCONSISTENT_COLOR_POLICY: return "INCONSISTENT_COLOR_POLICY";
+    case Result::INVALID_COLOR_RENDER_REQUEST: return "INVALID_COLOR_RENDER_REQUEST";
+    case Result::STALE_RESERVATION: return "STALE_RESERVATION";
+    case Result::BACKEND_CAPACITY_BLOCKED: return "BACKEND_CAPACITY_BLOCKED";
+    case Result::BACKEND_REJECTED: return "BACKEND_REJECTED";
+    case Result::ONE_SHOT_ORDER_REJECTED: return "ONE_SHOT_ORDER_REJECTED";
+    case Result::PRESENTATION_AUTHORIZATION_REVOKED: return "PRESENTATION_AUTHORIZATION_REVOKED";
+    case Result::OWNERSHIP_TRANSITION_REJECTED: return "OWNERSHIP_TRANSITION_REJECTED";
+  }
+  return "UNKNOWN";
+}
+
 bool UsesQualifiedPresentationDrawContract(const CBaseRenderer* renderer)
 {
   return dynamic_cast<const CRendererLibplacebo*>(renderer) != nullptr;
@@ -9255,6 +9280,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   auto signalSubmission =
       KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
   bool submitVideoPictureCalled{false};
+  bool vd5AdmissionLogged{false};
   std::optional<KODI::VIDEO::RendererQualifiedExecutionAdmission> qualifiedExecutionAdmission;
   RendererSubmissionResult submission{
       RendererSubmissionStatus::BACKEND_ERROR,
@@ -9263,9 +9289,25 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   bool presentationAuthorized{false};
   bool qualifiedExecutionRejected{false};
 
+  const auto logVd5Admission = [&](const char* result, const char* reason,
+                                   bool outputQualified, bool executionQualified)
+  {
+    if (!picture.vulkanDecodedPicture || vd5AdmissionLogged)
+      return;
+    vd5AdmissionLogged = true;
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VD5-RM-ADMISSION frame={}:{}:{} handle={} carrier=true outputQualified={} "
+        "executionQualified={} result={} reason={}",
+        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+        reservation.handle.ToString(), outputQualified, executionQualified, result, reason);
+  };
+
   const auto rejectSubmission =
       [&](PictureSubmissionResult result) -> PictureSubmissionOutcome
   {
+    logVd5Admission("reject", Vd5SubmissionResultName(result),
+                    KODI::VIDEO::IsVideoColorOutputStateValid(colorPolicy.desiredOutput), false);
     const auto currentSnapshots = m_colorPolicySnapshotOwner.GetPublished();
     const uint64_t currentTimelineGeneration = m_dvdClock.GetTimelineGeneration();
     const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
@@ -9799,11 +9841,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         if (!exactAdmission)
         {
           qualifiedExecutionRejected = true;
+          logVd5Admission("reject", "QUALIFIED_EXECUTION_ADMISSION_REJECTED",
+                          signalAccepted || legacyDirectCompatibility, false);
           submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
                         RendererSubmissionDisposition::CALLER_RETAINED};
         }
         else
         {
+          logVd5Admission("submit", "none", true, true);
           submitVideoPictureCalled = true;
           PublishSourceLifetimeAuthorityLocked(
               renderer,
@@ -9824,9 +9869,19 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       }
       else
       {
+        logVd5Admission("reject",
+                        qualifiedExecutionRejected ? "QUALIFIED_EXECUTION_REJECTED"
+                        : !signalAccepted && !legacyDirectCompatibility
+                            ? "OUTPUT_SIGNAL_REJECTED"
+                            : "QUALIFIED_EXECUTION_UNAVAILABLE",
+                        signalAccepted || legacyDirectCompatibility, false);
         submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
                       RendererSubmissionDisposition::CALLER_RETAINED};
       }
+    }
+    else
+    {
+      logVd5Admission("reject", "RENDERER_MISSING", false, false);
     }
   }
 

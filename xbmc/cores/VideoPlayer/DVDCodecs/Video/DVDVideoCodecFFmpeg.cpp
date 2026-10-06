@@ -100,10 +100,36 @@ struct VulkanDecodeSession
   bool eligible{};
   bool selected{};
   bool selectedFormatLogged{};
+  std::string lastVd5SourceConfiguration;
 };
 
 namespace
 {
+const char* Vd5SourceLayoutName(KODI::VIDEO::VideoSourceLayoutKind kind)
+{
+  using enum KODI::VIDEO::VideoSourceLayoutKind;
+  switch (kind)
+  {
+    case UNKNOWN: return "UNKNOWN";
+    case SOFTWARE_PLANES: return "SOFTWARE_PLANES";
+    case HARDWARE_PLANES: return "HARDWARE_PLANES";
+    case PLATFORM_OPAQUE: return "PLATFORM_OPAQUE";
+  }
+  return "UNKNOWN";
+}
+
+const char* Vd5ScanName(KODI::VIDEO::VideoSourceScanType scan)
+{
+  using enum KODI::VIDEO::VideoSourceScanType;
+  switch (scan)
+  {
+    case UNKNOWN: return "UNKNOWN";
+    case PROGRESSIVE: return "PROGRESSIVE";
+    case INTERLACED: return "INTERLACED";
+  }
+  return "UNKNOWN";
+}
+
 void RetireVulkanDecodeSessionForFallback(AVCodecContext* avctx,
                                           std::unique_ptr<VulkanDecodeSession>& session) noexcept
 {
@@ -465,6 +491,16 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
 
   const bool vulkanEligible = ctx->m_decoderState == STATE_HW_SINGLE &&
                               ctx->m_vulkanDecodeSession && ctx->m_vulkanDecodeSession->eligible;
+  bool vulkanFormatListed = false;
+  for (auto format = fmt; *format != AV_PIX_FMT_NONE; ++format)
+    vulkanFormatListed = vulkanFormatListed || *format == AV_PIX_FMT_VULKAN;
+  if (avctx->codec_id == AV_CODEC_ID_H264)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VD5-FORMAT-OFFER codec=H264 vulkanOffered={} vulkanEligible={}",
+        vulkanFormatListed, vulkanEligible);
+  }
   // A Vulkan session which cannot win this list is retired before Kodi tries
   // any of its existing non-Vulkan candidates.
   const bool vulkanOffered =
@@ -511,6 +547,8 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
         {
           CLog::Log(LOGINFO, "VulkanDecode codec={} selected FFmpeg pixel format=AV_PIX_FMT_VULKAN",
                     avctx->codec_id);
+          if (avctx->codec_id == AV_CODEC_ID_H264)
+            KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VD5-FORMAT-SELECT format=AV_PIX_FMT_VULKAN");
           session.selectedFormatLogged = true;
         }
         ctx->m_processInfo.SetVideoPixelFormat("vulkan");
@@ -733,8 +771,25 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
     VulkanVideoCodec videoCodec = VulkanVideoCodec::UNKNOWN;
     if (VulkanDecodeBridge::MapCodec(hints.codec, videoCodec))
     {
-      if (!HasVulkanDecodeHwConfig(pCodec))
+      const bool ffmpegHwConfig = HasVulkanDecodeHwConfig(pCodec);
+      const auto logEligibility = [&](bool nativeVulkanRuntime, bool backendEligible,
+                                      bool sessionArmed,
+                                      std::optional<uint32_t> queueFamily,
+                                      uint64_t deviceIdentity)
       {
+        if (hints.codec != AV_CODEC_ID_H264)
+          return;
+        const std::string queue = queueFamily ? std::to_string(*queueFamily) : "none";
+        const std::string device = deviceIdentity ? std::to_string(deviceIdentity) : "none";
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
+            LOGINFO,
+            "VD5-DECODE-ELIGIBILITY codec=H264 nativeVulkanRuntime={} ffmpegHwConfig={} "
+            "backendEligible={} queueFamily={} device={} sessionArmed={}",
+            nativeVulkanRuntime, ffmpegHwConfig, backendEligible, queue, device, sessionArmed);
+      };
+      if (!ffmpegHwConfig)
+      {
+        logEligibility(false, false, false, std::nullopt, 0);
         CLog::Log(LOGDEBUG,
                   "VulkanDecode codec={} ineligible: FFmpeg decoder has no Vulkan device-context hwconfig",
                   hints.codec);
@@ -745,14 +800,18 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
         auto lease = AcquireCanonicalVulkanLease(leaseError);
         if (!lease)
         {
+          logEligibility(false, false, false, std::nullopt, 0);
           CLog::Log(LOGDEBUG, "VulkanDecode codec={} ineligible: {}", hints.codec, leaseError);
         }
         else
         {
+          const uint64_t deviceIdentity = lease->FoundationIdentity().physicalDevice.value;
           const auto backend = VulkanDecodeBridge::DescribeBackend(*lease);
           const auto eligibility = ResolveVulkanDecodeEligibility(videoCodec, true, backend);
           if (!eligibility.IsEligible())
           {
+            logEligibility(true, false, false, eligibility.capability.queueFamily,
+                           deviceIdentity);
             const auto& capability = eligibility.capability;
             CLog::Log(LOGDEBUG,
                       "VulkanDecode codec={} ineligible: capability-status={} missing-extension={}",
@@ -767,6 +826,8 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
             AVBufferRef* codecDeviceRef = deviceRef ? av_buffer_ref(deviceRef) : nullptr;
             if (!deviceRef || !codecDeviceRef)
             {
+              logEligibility(true, true, false, eligibility.capability.queueFamily,
+                             deviceIdentity);
               av_buffer_unref(&deviceRef);
               av_buffer_unref(&codecDeviceRef);
               CLog::Log(LOGWARNING,
@@ -783,6 +844,8 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
               m_vulkanDecodeSession->codec = videoCodec;
               m_vulkanDecodeSession->deviceRef = deviceRef;
               m_vulkanDecodeSession->eligible = true;
+              logEligibility(true, true, true, eligibility.capability.queueFamily,
+                             deviceIdentity);
               CLog::Log(LOGINFO,
                         "VulkanDecode codec={} eligible=true queue-family={} canonical-device={:#x}",
                         hints.codec, eligibility.capability.queueFamily.value_or(0),
@@ -1975,14 +2038,61 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
 
   if (m_pFrame->format == AV_PIX_FMT_VULKAN)
   {
+    const char* retainFailure = nullptr;
     pVideoPicture->vulkanDecodedPicture =
-        KODI::RENDERING::VULKAN::DECODE::VulkanDecodedPicture::Retain(m_pFrame);
+        KODI::RENDERING::VULKAN::DECODE::VulkanDecodedPicture::Retain(m_pFrame,
+                                                                      &retainFailure);
+    const AVHWFramesContext* frames =
+        m_pFrame->hw_frames_ctx && m_pFrame->hw_frames_ctx->data
+            ? reinterpret_cast<const AVHWFramesContext*>(m_pFrame->hw_frames_ctx->data)
+            : nullptr;
+    const char* swFormat = frames ? av_get_pix_fmt_name(frames->sw_format) : nullptr;
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VD5-CARRIER retain={} frameFormat=AV_PIX_FMT_VULKAN hwFramesContext={} "
+        "swFormat={} width={} height={} frame={}:{}:{}",
+        pVideoPicture->vulkanDecodedPicture ? "success" : "failure",
+        frames ? "present" : "absent", swFormat ? swFormat : "unknown", m_pFrame->width,
+        m_pFrame->height, pVideoPicture->identity.epoch, pVideoPicture->identity.sequence,
+        pVideoPicture->identity.timelineGeneration);
     if (!pVideoPicture->vulkanDecodedPicture)
     {
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGINFO, "VD5-CARRIER-FAIL frame={}:{}:{} reason={}",
+          pVideoPicture->identity.epoch, pVideoPicture->identity.sequence,
+          pVideoPicture->identity.timelineGeneration,
+          retainFailure ? retainFailure : "unknown_retain_failure");
       CLog::Log(LOGERROR,
                 "VulkanDecode codec={} returned AV_PIX_FMT_VULKAN frame that could not be retained",
                 m_hints.codec);
       return false;
+    }
+
+    if (m_vulkanDecodeSession)
+    {
+      const auto& layout = pVideoPicture->sourceColorState.layout;
+      const char* pixelFormat = av_get_pix_fmt_name(layout.pixelFormat);
+      std::ostringstream key;
+      key << Vd5SourceLayoutName(layout.kind) << ':' << (pixelFormat ? pixelFormat : "unknown")
+          << ':' << static_cast<unsigned int>(layout.planeCount) << ':'
+          << static_cast<unsigned int>(layout.sampleDepth) << ':'
+          << static_cast<unsigned int>(layout.storageDepth) << ':' << layout.codedWidth << 'x'
+          << layout.codedHeight << ':' << Vd5ScanName(pVideoPicture->sourceScanState.scan);
+      if (m_vulkanDecodeSession->lastVd5SourceConfiguration != key.str())
+      {
+        m_vulkanDecodeSession->lastVd5SourceConfiguration = key.str();
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
+            LOGINFO,
+            "VD5-SOURCE layout={} pixelFormat={} planeCount={} sampleDepth={} storageDepth={} "
+            "coded={}x{} scan={} frame={}:{}:{}",
+            Vd5SourceLayoutName(layout.kind), pixelFormat ? pixelFormat : "unknown",
+            static_cast<unsigned int>(layout.planeCount),
+            static_cast<unsigned int>(layout.sampleDepth),
+            static_cast<unsigned int>(layout.storageDepth), layout.codedWidth, layout.codedHeight,
+            Vd5ScanName(pVideoPicture->sourceScanState.scan),
+            pVideoPicture->identity.epoch, pVideoPicture->identity.sequence,
+            pVideoPicture->identity.timelineGeneration);
+      }
     }
   }
 
@@ -2458,7 +2568,23 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   KODI::VIDEO::VideoSourceColorState sourceColorState =
       KODI::VIDEO::BuildVideoSourceColorState(*m_pFrame, *m_pCodecContext, m_hints);
   if (!sourceColorState.IsStructurallyValid())
+  {
+    if (m_pFrame->format == AV_PIX_FMT_VULKAN)
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGINFO,
+          "VD5-SOURCE status=invalid reason=source_color_state_structural_validation "
+          "layoutValid={} pixelFormat={} planeCount={} sampleDepth={} storageDepth={} "
+          "coded={}x{}",
+          sourceColorState.layout.IsStructurallyValid(),
+          av_get_pix_fmt_name(sourceColorState.layout.pixelFormat)
+              ? av_get_pix_fmt_name(sourceColorState.layout.pixelFormat)
+              : "unknown",
+          static_cast<unsigned int>(sourceColorState.layout.planeCount),
+          static_cast<unsigned int>(sourceColorState.layout.sampleDepth),
+          static_cast<unsigned int>(sourceColorState.layout.storageDepth),
+          sourceColorState.layout.codedWidth, sourceColorState.layout.codedHeight);
     return false;
+  }
 
   uint32_t pictureEpoch = m_pictureEpoch;
   SourceContributorIdentity contributor;

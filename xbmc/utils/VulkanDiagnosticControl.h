@@ -242,6 +242,7 @@ private:
       return VulkanDiagnosticCategory::VIDEO;
     if (StartsWith(message, "VULKAN-VIDEO-SUBMIT") || StartsWith(message, "VULKAN-VIDEO-TARGET") ||
         StartsWith(message, "VULKAN-VIDEO-FRAME-BRIDGE") ||
+        StartsWith(message, "VD5-") ||
         StartsWith(message, "STAGE5-CODEC-LOOP") || StartsWith(message, "STAGE5-P7") ||
         StartsWith(message, "STANDALONE-LIBPLACEBO") || StartsWith(message, "SUBMISSION-DIAG"))
       return VulkanDiagnosticCategory::VIDEO;

@@ -223,6 +223,17 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
 
   const pl_render_params* renderParams = request.renderParams;
 
+  if (!authority.importedResources.empty() && request.sourceFrame != nullptr &&
+      authority.importedResources.front()->importer == LibplaceboFrameImporterKind::VULKAN_FRAME)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VD5-SOURCE-FRAME importer=VULKAN_FRAME mappedFrame=true acquire={} release={} "
+        "planeCount={}",
+        request.sourceFrame->acquire ? "present" : "absent",
+        request.sourceFrame->release ? "present" : "absent", request.sourceFrame->num_planes);
+  }
+
   const bool submitted =
       m_rendererApi.render(m_renderer, request.sourceFrame, request.targetFrame, renderParams);
 

@@ -69,6 +69,7 @@ const char* ImporterKindName(LibplaceboFrameImporterKind kind) noexcept
     case SOFTWARE: return "SOFTWARE";
     case VAAPI: return "VAAPI";
     case EXTERNAL_IMAGE: return "EXTERNAL_IMAGE";
+    case VULKAN_FRAME: return "VULKAN_FRAME";
   }
   return "UNKNOWN";
 }
@@ -404,6 +405,13 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   const auto attachStatus = m_slots->AttachImportedResource(
       staged.handle, resources.primary, snapshot.executionContext, *imported.imported, importer,
       snapshot);
+  if (picture.vulkanDecodedPicture)
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VD5-IMPORT-ATTACH status={} importer=VULKAN_FRAME frame={}:{}:{} slot={}/{}",
+        attachStatus == RendererSlotImportStatus::ACCEPTED ? "success" : "failure",
+        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+        staged.handle.index, staged.handle.generation);
   if (attachStatus != RendererSlotImportStatus::ACCEPTED)
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
@@ -512,6 +520,12 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   m_targetReservation = targetReservation;
   m_work = render.work;
   m_source = picture.identity;
+  if (picture.vulkanDecodedPicture)
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VD5-WORK-SUBMIT status=success frame={}:{}:{} slot={}/{} workGeneration={}",
+        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+        staged.handle.index, staged.handle.generation, render.work.workGeneration);
   const auto policy = ResolveVideoSignalEnvelopePolicy(
       picture.sourceColorState, colorWithImportedLayout, render.reconstructionGain, width, height,
       field.field == RendererFieldSelection::FULL && field.pass == RendererFieldPass::FRAME,
@@ -913,6 +927,18 @@ RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
 
     const auto retired =
         m_slots->RetireImportedResource(*slot, resource.lease, backend, *importer);
+    if (resource.importerKind == LibplaceboFrameImporterKind::VULKAN_FRAME)
+    {
+      const bool terminal = retired == RendererSlotTransitionStatus::ACCEPTED ||
+                            retired == RendererSlotTransitionStatus::ALREADY_TERMINAL;
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          terminal ? LOGINFO : LOGDEBUG,
+          "VD5-RETIRE requested={} handle={} activeBorrows={} outstandingWork={} "
+          "unmapCount={} terminal={} status={}",
+          resource.retirementRequested, handle.ToString(), resource.activeBorrows,
+          resource.outstandingWork.size(), terminal ? 1 : 0, terminal,
+          static_cast<int>(retired));
+    }
     if (retired == RendererSlotTransitionStatus::ACCEPTED ||
         retired == RendererSlotTransitionStatus::ALREADY_TERMINAL)
       continue;

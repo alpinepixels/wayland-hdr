@@ -6,16 +6,19 @@
 #include "VulkanLibplaceboFrameImporter.h"
 
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 extern "C"
 {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 }
 
 #include <algorithm>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -83,6 +86,42 @@ bool SameCanonicalVulkanDevice(
           libplaceboVulkan->phys_device &&
       frameDevice->act_dev ==
           libplaceboVulkan->device;
+}
+
+void LogVd5ImportBegin(
+    const VulkanDecodedPicture& picture,
+    const LibplaceboBackendSnapshot& backend,
+    const GraphicsExecutionContextIdentity& expectedContext,
+    pl_vulkan libplaceboVulkan,
+    bool executionLeaseValid,
+    const char* status,
+    const PresentationResourceLease& resource)
+{
+  const AVFrame* frame = picture.Frame();
+  const auto* frames = frame && frame->hw_frames_ctx && frame->hw_frames_ctx->data
+                           ? reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data)
+                           : nullptr;
+  const auto* frameDevice = GetFrameVulkanDevice(picture);
+  const char* swFormat = frames ? av_get_pix_fmt_name(frames->sw_format) : nullptr;
+  const bool instanceMatch = frameDevice && libplaceboVulkan &&
+                             frameDevice->inst == libplaceboVulkan->instance;
+  const bool physicalDeviceMatch = frameDevice && libplaceboVulkan &&
+                                   frameDevice->phys_dev == libplaceboVulkan->phys_device;
+  const bool deviceMatch = frameDevice && libplaceboVulkan &&
+                           frameDevice->act_dev == libplaceboVulkan->device;
+  const bool exactExecutionContext = expectedContext.IsValid() &&
+                                     expectedContext == backend.executionContext;
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VD5-IMPORT-BEGIN status={} frameFormat={} swFormat={} instanceMatch={} "
+      "physicalDeviceMatch={} deviceMatch={} executionLease={} executionContextMatch={} "
+      "handle={}",
+      status ? status : "unknown", frame && frame->format == AV_PIX_FMT_VULKAN
+                                   ? "AV_PIX_FMT_VULKAN"
+                                   : "NOT_AV_PIX_FMT_VULKAN",
+      swFormat ? swFormat : "unknown", instanceMatch, physicalDeviceMatch, deviceMatch,
+      executionLeaseValid ? "valid" : "invalid", exactExecutionContext,
+      resource.primaryHandle ? resource.primaryHandle->ToString() : "none");
 }
 
 std::optional<LibplaceboImportedResourceLayout>
@@ -274,11 +313,27 @@ CVulkanLibplaceboFrameImporter::CanImport(
 {
   if (request.picture == nullptr || request.picture->vulkanDecodedPicture == nullptr)
     return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  if (!request.IsStructurallyValid())
+    return LibplaceboFrameImportAdmission::INVALID_REQUEST;
   const auto vulkanRequest = BuildRequest(request);
   if (!vulkanRequest)
+  {
+    if (KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
+            KODI::UTILS::VulkanDiagnosticCategory::VIDEO))
+      LogVd5ImportBegin(*request.picture->vulkanDecodedPicture, request.backend,
+                        request.expectedExecutionContext, m_api.getVulkan(m_gpu), false,
+                        "rejected_execution_lease", request.resource);
     return LibplaceboFrameImportAdmission::STALE_CONTEXT;
+  }
 
-  switch (CanImport(*vulkanRequest))
+  const auto status = CanImport(*vulkanRequest);
+  if (status != LibplaceboOperationStatus::SUCCESS &&
+      KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO))
+    LogVd5ImportBegin(*vulkanRequest->picture, vulkanRequest->backend,
+                      vulkanRequest->expectedExecutionContext, m_api.getVulkan(m_gpu), true,
+                      "rejected_identity_or_frame", vulkanRequest->resource);
+  switch (status)
   {
     case LibplaceboOperationStatus::SUCCESS:
       return LibplaceboFrameImportAdmission::ACCEPTED;
@@ -382,10 +437,27 @@ CVulkanLibplaceboFrameImporter::Import(
   params.frame = request.picture->Frame();
   params.map_dovi = true;
 
-  if (!m_api.mapAvFrame(
+  if (KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO))
+    LogVd5ImportBegin(
+        *request.picture, request.backend, request.expectedExecutionContext,
+        m_api.getVulkan(m_gpu),
+        request.executionLease.IsAccepted() &&
+            request.executionLease.executionContext == request.expectedExecutionContext &&
+            request.executionLease.executionDomain == request.backend.executionDomain,
+        "success", request.resource);
+
+  const bool mapSucceeded = m_api.mapAvFrame(
           m_gpu,
           mapped.get(),
-          &params))
+          &params);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VD5-IMPORT-MAP map=pl_map_avframe_ex status={} planeCount={} mappedFrame={} handle={}",
+      mapSucceeded ? "success" : "failure", mapSucceeded ? mapped->num_planes : 0,
+      mapSucceeded ? "present" : "absent",
+      request.resource.primaryHandle ? request.resource.primaryHandle->ToString() : "none");
+  if (!mapSucceeded)
   {
     return {
         LibplaceboOperationStatus::BACKEND_ERROR,
@@ -415,6 +487,12 @@ CVulkanLibplaceboFrameImporter::Import(
 
   if (!layout)
   {
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VD5-IMPORT-MAP status=failure reason=invalid_mapped_plane_layout planeCount={} "
+        "mappedFrame=present handle={}",
+        mapped->num_planes,
+        request.resource.primaryHandle ? request.resource.primaryHandle->ToString() : "none");
     return failMapped(
         LibplaceboOperationStatus::BACKEND_ERROR);
   }
@@ -514,6 +592,11 @@ CVulkanLibplaceboFrameImporter::Retire(
   m_api.unmapAvFrame(
       m_gpu,
       imported.mappedFrame.get());
+
+  if (imported.resource.primaryHandle)
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO, "VD5-UNMAP handle={} count=1 terminal=true",
+        imported.resource.primaryHandle->ToString());
 
   imported.mappedFrame.reset();
 

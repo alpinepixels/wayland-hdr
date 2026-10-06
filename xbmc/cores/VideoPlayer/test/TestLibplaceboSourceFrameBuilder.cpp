@@ -37,6 +37,20 @@ VideoPictureIdentity Identity(uint64_t sequence = 3)
   return {2, sequence, 5};
 }
 
+bool AcquireMappedVulkanFrame(pl_gpu, pl_frame*)
+{
+  return true;
+}
+
+void ReleaseMappedVulkanFrame(pl_gpu, pl_frame*)
+{
+}
+
+void* MappedVulkanFrameState()
+{
+  return reinterpret_cast<void*>(uintptr_t{0x1234});
+}
+
 RenderFrameHandle Handle(uint64_t generation = 11)
 {
   return {1, generation};
@@ -208,10 +222,12 @@ LibplaceboImportedResourceBundle MakeBundle(const VideoColorRenderRequest& reque
                                             const PresentationResourceLease& resource,
                                             const GraphicsExecutionContextIdentity& context,
                                             uint32_t decodedWidth = 16,
-                                            uint32_t decodedHeight = 8)
+                                            uint32_t decodedHeight = 8,
+                                            LibplaceboFrameImporterKind importer =
+                                                LibplaceboFrameImporterKind::SOFTWARE)
 {
   LibplaceboImportedResourceLayout layout;
-  layout.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  layout.sourceLayoutKind = request.source.layout.kind;
   layout.decodedWidth = decodedWidth;
   layout.decodedHeight = decodedHeight;
   layout.sampleDepth = request.source.layout.packing.sampleDepth;
@@ -238,7 +254,7 @@ LibplaceboImportedResourceBundle MakeBundle(const VideoColorRenderRequest& reque
   LibplaceboImportedResourceBundle bundle{
       resource,
       context,
-      LibplaceboFrameImporterKind::SOFTWARE,
+      importer,
       std::move(images),
       LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
       std::move(layout)};
@@ -255,6 +271,17 @@ LibplaceboImportedResourceBundle MakeBundle(const VideoColorRenderRequest& reque
     plane.plane.flipped = index == 1;
     bundle.planes.push_back(plane);
   }
+  if (importer == LibplaceboFrameImporterKind::VULKAN_FRAME)
+  {
+    bundle.mappedFrame = std::make_unique<pl_frame>();
+    *bundle.mappedFrame = {};
+    bundle.mappedFrame->num_planes = static_cast<int>(bundle.planes.size());
+    for (std::size_t index = 0; index < bundle.planes.size(); ++index)
+      bundle.mappedFrame->planes[index] = bundle.planes[index].plane;
+    bundle.mappedFrame->acquire = AcquireMappedVulkanFrame;
+    bundle.mappedFrame->release = ReleaseMappedVulkanFrame;
+    bundle.mappedFrame->user_data = MappedVulkanFrameState();
+  }
   return bundle;
 }
 
@@ -263,7 +290,7 @@ class CTrackingImporter final : public ILibplaceboFrameImporter
 public:
   LibplaceboFrameImporterKind Kind() const override
   {
-    return LibplaceboFrameImporterKind::SOFTWARE;
+    return kind;
   }
   LibplaceboFrameImportAdmission CanImport(const LibplaceboFrameImportRequest&) const override
   {
@@ -282,6 +309,7 @@ public:
     return LibplaceboOperationStatus::SUCCESS;
   }
   int retireCalls{};
+  LibplaceboFrameImporterKind kind{LibplaceboFrameImporterKind::SOFTWARE};
 };
 
 struct ImportedSlot
@@ -292,10 +320,15 @@ struct ImportedSlot
   CTrackingImporter importer;
   RendererSlotHandle slot;
 
-  explicit ImportedSlot(AVPixelFormat format = AV_PIX_FMT_P010LE, bool layered = false)
+  explicit ImportedSlot(
+      AVPixelFormat format = AV_PIX_FMT_P010LE, bool layered = false,
+      LibplaceboFrameImporterKind importerKind = LibplaceboFrameImporterKind::SOFTWARE)
     : request(MakeRequest(format)),
       resources(PresentationResourceSet::SinglePrimary(request.identity, request.handle))
   {
+    if (importerKind == LibplaceboFrameImporterKind::VULKAN_FRAME)
+      request.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+    importer.kind = importerKind;
     if (layered)
       resources.auxiliaryResources.push_back(
           {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt, {{71, 5}}});
@@ -303,7 +336,7 @@ struct ImportedSlot
                                   : slots.ReserveCurrentExecution(resources, Context());
     EXPECT_TRUE(reserved.IsAccepted());
     slot = reserved.handle;
-    auto bundle = MakeBundle(request, resources.primary, Context());
+    auto bundle = MakeBundle(request, resources.primary, Context(), 16, 8, importerKind);
     EXPECT_EQ(slots.AttachImportedResource(slot, resources.primary, Context(), bundle, importer,
                                            Backend()),
               RendererSlotImportStatus::ACCEPTED);
@@ -414,6 +447,57 @@ TEST(LibplaceboSourceFrameBuilderTest, PrimaryBorrowBuildsExactTwoPlaneTransient
   EXPECT_EQ(frame.Frame().color.transfer, PL_COLOR_TRC_PQ);
   EXPECT_EQ(frame.Frame().crop.x0, 1.0F);
   EXPECT_EQ(frame.Frame().crop.x1, 15.0F);
+  EXPECT_EQ(fixture.importer.retireCalls, 0);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, VulkanMappedFrameContractSurvivesSourceDescription)
+{
+  ImportedSlot fixture(AV_PIX_FMT_P010LE, false,
+                       LibplaceboFrameImporterKind::VULKAN_FRAME);
+  auto borrowed = fixture.Borrow();
+  ASSERT_TRUE(borrowed.IsAccepted());
+  const auto* mappedFrame = borrowed.borrow->Bundle().mappedFrame.get();
+  ASSERT_NE(mappedFrame, nullptr);
+
+  auto result = CLibplaceboSourceFrameBuilder{}.BuildPrimary(
+      {std::move(*borrowed.borrow), &fixture.request});
+
+  ASSERT_TRUE(result.IsSuccess());
+  const auto& prepared = result.prepared->Frames().front();
+  const auto& source = prepared.Frame();
+  EXPECT_EQ(source.acquire, mappedFrame->acquire);
+  EXPECT_EQ(source.release, mappedFrame->release);
+  EXPECT_EQ(source.user_data, mappedFrame->user_data);
+  ASSERT_EQ(source.num_planes, mappedFrame->num_planes);
+  EXPECT_EQ(source.planes[0].texture, mappedFrame->planes[0].texture);
+  EXPECT_EQ(source.planes[1].texture, mappedFrame->planes[1].texture);
+  EXPECT_EQ(source.planes[1].flipped, mappedFrame->planes[1].flipped);
+
+  // Kodi's normalized semantic description still overrides mapped metadata.
+  EXPECT_EQ(source.repr.sys, PL_COLOR_SYSTEM_BT_2020_NC);
+  EXPECT_EQ(source.repr.levels, PL_COLOR_LEVELS_LIMITED);
+  EXPECT_EQ(source.color.transfer, PL_COLOR_TRC_PQ);
+  EXPECT_EQ(source.crop.x0, 1.0F);
+  EXPECT_EQ(source.crop.x1, 15.0F);
+
+  // The transient source does not retire or take ownership of the mapping.
+  EXPECT_EQ(fixture.importer.retireCalls, 0);
+  EXPECT_EQ(prepared.Imported().mappedFrame.get(), mappedFrame);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, VaapiKeepsCopiedPlaneAndCallbackBehavior)
+{
+  ImportedSlot fixture(AV_PIX_FMT_P010LE, false, LibplaceboFrameImporterKind::VAAPI);
+  auto borrowed = fixture.Borrow();
+  ASSERT_TRUE(borrowed.IsAccepted());
+  auto result = CLibplaceboSourceFrameBuilder{}.BuildPrimary(
+      {std::move(*borrowed.borrow), &fixture.request});
+
+  ASSERT_TRUE(result.IsSuccess());
+  const auto& source = result.prepared->Frames().front().Frame();
+  EXPECT_EQ(source.planes[0].texture, result.prepared->Frames().front().Imported().planes[0].texture);
+  EXPECT_EQ(source.acquire, nullptr);
+  EXPECT_EQ(source.release, nullptr);
   EXPECT_EQ(fixture.importer.retireCalls, 0);
 }
 

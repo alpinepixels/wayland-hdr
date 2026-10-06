@@ -108,6 +108,14 @@ TEST(VulkanDiagnosticControlTest, QualificationMessagesFollowTheirCategory)
       VulkanDiagnosticControl::ShouldLog(enabled, LOGINFO, "VULKAN-VIDEO-SUBMIT phase=SUCCESS"));
 }
 
+TEST(VulkanDiagnosticControlTest, Vd5PlaybackDiagnosticsUseVideoCategory)
+{
+  const auto disabled = VulkanDiagnosticControl::Parse("");
+  const auto enabled = VulkanDiagnosticControl::Parse("video");
+  EXPECT_FALSE(VulkanDiagnosticControl::ShouldLog(disabled, LOGINFO, "VD5-GRAPH-ROUTE route=VULKAN_FRAME"));
+  EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(enabled, LOGINFO, "VD5-GRAPH-ROUTE route=VULKAN_FRAME"));
+}
+
 TEST(VulkanDiagnosticControlTest, VideoGuiCompositionMessagesUseCompositionCategory)
 {
   const auto composition = VulkanDiagnosticControl::Parse("composition");
