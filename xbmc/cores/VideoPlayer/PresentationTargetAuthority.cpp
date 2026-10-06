@@ -202,6 +202,30 @@ PresentationTargetCoordinatorResult PresentationTargetAuthority::AbandonActivati
   return result;
 }
 
+PresentationTargetCoordinatorResult PresentationTargetAuthority::SupersedeUnpresentedActivation(
+    const PresentationTargetActivationTicket& ticket,
+    const PresentationTargetIdentity& successorIdentity)
+{
+  std::scoped_lock lock(m_mutex);
+  if (!ticket.IsValid() || !successorIdentity.IsValid() || ticket.reaffirmsActive ||
+      !m_activationTicket || *m_activationTicket != ticket || ticket.expectedActive)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+
+  const auto snapshot = m_coordinator.Snapshot();
+  if (!snapshot.preparing || snapshot.preparing->generation != ticket.generation ||
+      snapshot.preparing->identity != ticket.identity ||
+      snapshot.preparing->lifecycle != PresentationTargetLifecycle::PREPARING ||
+      snapshot.preparing->useAdmission != PresentationTargetUseAdmission::CLOSED ||
+      snapshot.active || snapshot.retiring)
+    return PresentationTargetCoordinatorResult::INVALID_STATE;
+
+  const auto result = m_coordinator.SupersedePreparingCandidate(
+      ticket.generation, ticket.identity, successorIdentity);
+  if (result == PresentationTargetCoordinatorResult::ACCEPTED)
+    m_activationTicket.reset();
+  return result;
+}
+
 PresentationTargetCoordinatorResult PresentationTargetAuthority::InvalidateActive(
     PresentationTargetGeneration generation)
 {

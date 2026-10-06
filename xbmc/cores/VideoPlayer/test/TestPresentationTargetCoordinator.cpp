@@ -437,6 +437,47 @@ TEST(TestPresentationTargetCoordinator, CloseUseAdmissionPreservesExactActiveAut
   EXPECT_EQ(stillClosed.active->generation, generation);
 }
 
+TEST(TestPresentationTargetCoordinator,
+     ExplicitSuccessorIntentCreatesFreshPreparingGenerationForSameActiveIdentity)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto identity = Identity();
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto activeGeneration = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.Activate(activeGeneration), PresentationTargetCoordinatorResult::ACCEPTED);
+
+  // Ordinary geometry observations remain idempotent for an identical active target.
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_FALSE(coordinator.Snapshot().preparing);
+
+  // A distinct output request may require a new logical target generation even though
+  // surface/geometry/output identity is unchanged. This only nominates PREPARING; it does not
+  // alter physical ACTIVE authority or open candidate use.
+  const PresentationTargetCandidateObservation successor{
+      PresentationTargetCandidateAvailability::AVAILABLE, identity, true};
+  ASSERT_EQ(coordinator.ReconcileCandidate(successor),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto snapshot = coordinator.Snapshot();
+  ASSERT_TRUE(snapshot.active);
+  ASSERT_TRUE(snapshot.preparing);
+  EXPECT_EQ(snapshot.active->generation, activeGeneration);
+  EXPECT_EQ(snapshot.active->identity, identity);
+  EXPECT_EQ(snapshot.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(snapshot.active->useAdmission, PresentationTargetUseAdmission::OPEN);
+  EXPECT_GT(snapshot.preparing->generation.value, activeGeneration.value);
+  EXPECT_EQ(snapshot.preparing->identity, identity);
+  EXPECT_EQ(snapshot.preparing->lifecycle, PresentationTargetLifecycle::PREPARING);
+  EXPECT_EQ(snapshot.preparing->useAdmission, PresentationTargetUseAdmission::CLOSED);
+
+  // Repeated observation of the explicit request is idempotent and does not mint a third
+  // generation.
+  ASSERT_EQ(coordinator.ReconcileCandidate(successor),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(coordinator.Snapshot().preparing->generation, snapshot.preparing->generation);
+}
+
 TEST(TestPresentationTargetCoordinator, ExplicitActiveInvalidationBeginsPhysicalRetirement)
 {
   PresentationTargetCoordinator coordinator;

@@ -115,13 +115,18 @@ struct VulkanRuntimeStagedOutputRequestObservation
     [[nodiscard]] bool IsValidFor(
         const KODI::WINDOWING::RuntimeOutputRequest& outputRequest) const noexcept
     {
+      const bool imageDescriptionRequirementMatches =
+          outputRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR
+              ? imageDescriptionResourceGeneration != 0
+              : outputRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR
+                    ? imageDescriptionResourceGeneration == 0
+                    : false;
       return outputRequest.IsValid() &&
              requestGeneration == outputRequest.generation &&
-             outputRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
              outputRequest.participants ==
                  KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
              presentationGeneration.IsValid() && presentationIdentity.IsValid() &&
-             imageDescriptionResourceGeneration != 0 && guiTargetPoolGeneration != 0 &&
+             imageDescriptionRequirementMatches && guiTargetPoolGeneration != 0 &&
              executionContextGeneration != 0 && surfaceQualified &&
              imageDescriptionQualified && guiQualified &&
              videoRenderTarget == VideoRenderTargetRequirement::NOT_REQUIRED;
@@ -321,6 +326,17 @@ public:
   {
     return false;
   }
+  //! Initial no-predecessor presentation consumes only its exact PTA ticket and immutable
+  //! runtime/native realization proof. It does not fabricate a coordinator transition.
+  [[nodiscard]] virtual bool CommitPresentedInitialOutputActivation(
+      VulkanRuntimeBundle&,
+      const HostActivationTicket&,
+      const VulkanRuntimeRealizationKey&,
+      const VulkanWaylandPresentationTargetIdentity&,
+      const VulkanCompositionTargetIdentity&) noexcept
+  {
+    return false;
+  }
   //! Abandon only the pending physical activation after execution publication. Execution-current
   //! history and the last proven predecessor remain truthful; implementations consume the exact
   //! sealed coordinator/PTA/owner authorities in one prepared transaction.
@@ -447,13 +463,49 @@ public:
   //! ordinary presentation permission and is not physical-current proof.
   enum class PredecessorBackingDisposition
   {
-    NOT_PRESENT,
-    LIVE,
+    NO_PREDECESSOR,
+    PRESERVED,
     DESTRUCTIVELY_RETIRED,
+  };
+
+  //! Exact proof that a successor runtime uses the predecessor's still-live Vulkan surface
+  //! domain while owning a distinct Wayland swapchain/presentation target. The shared native
+  //! backing is not the predecessor swapchain: each full target identity names its own
+  //! swapchain and presentation generation.
+  struct PreservedPredecessorBackingEvidence
+  {
+    KODI::VIDEO::PhysicalActivationRuntimeIdentity predecessorRuntime;
+    KODI::VIDEO::PhysicalActivationRuntimeIdentity successorRuntime;
+    VulkanWaylandPresentationTargetIdentity predecessorNativeTarget;
+    VulkanWaylandPresentationTargetIdentity successorNativeTarget;
+    KODI::WINDOWING::PresentationSurfaceIdentity sharedSurface;
+    bool sharedSurfaceDomain{};
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+      return predecessorRuntime.IsValid() && successorRuntime.IsValid() &&
+             predecessorRuntime != successorRuntime && predecessorNativeTarget.IsValid() &&
+             successorNativeTarget.IsValid() && sharedSurface.IsValid() && sharedSurfaceDomain &&
+             predecessorNativeTarget.surface == sharedSurface &&
+             successorNativeTarget.surface == sharedSurface &&
+             predecessorNativeTarget.executionContext == successorNativeTarget.executionContext &&
+             predecessorNativeTarget.swapchainGeneration !=
+                 successorNativeTarget.swapchainGeneration;
+    }
+
+    friend bool operator==(const PreservedPredecessorBackingEvidence&,
+                           const PreservedPredecessorBackingEvidence&) = default;
+  };
+
+  enum class FirstPresentationProvenance
+  {
+    TRANSITION,
+    INITIAL_NO_PREDECESSOR,
   };
 
   struct FirstPresentationAuthority
   {
+    FirstPresentationProvenance provenance{FirstPresentationProvenance::TRANSITION};
     uint64_t feedbackProvenanceIdentity{};
     KODI::VIDEO::PhysicalActivationPlan plan;
     KODI::VIDEO::OutputCoordinatorActivationReservation reservation;
@@ -462,36 +514,100 @@ public:
     KODI::VIDEO::PresentationTargetInstance candidateTarget;
     std::optional<KODI::VIDEO::PresentationTargetInstance> predecessorTarget;
     std::optional<KODI::VIDEO::RuntimeOutputCandidateScope> runtimeOutputCandidateScope;
-    PredecessorBackingDisposition predecessorBacking{PredecessorBackingDisposition::NOT_PRESENT};
+    std::optional<VulkanRuntimeRealizationKey> initialRealization;
+    std::optional<VulkanWaylandPresentationTargetIdentity> initialNativeTarget;
+    std::optional<VulkanCompositionTargetIdentity> initialCompositionTarget;
+    PredecessorBackingDisposition predecessorBacking{PredecessorBackingDisposition::NO_PREDECESSOR};
     std::optional<VulkanWaylandPresentationTargetIdentity> predecessorRetiredTarget;
+    std::optional<PreservedPredecessorBackingEvidence> preservedPredecessorBacking;
 
     [[nodiscard]] bool IsValid() const noexcept
     {
+      if (provenance == FirstPresentationProvenance::INITIAL_NO_PREDECESSOR)
+      {
+        return feedbackProvenanceIdentity != 0 && hostTicket.IsValid() &&
+               hostTicket.presentation && hostTicket.presentation->IsValid() &&
+               !hostTicket.presentation->reaffirmsActive &&
+               !hostTicket.presentation->expectedActive && candidateRuntime.IsValid() &&
+               candidateTarget.IsStructurallyValid() &&
+               candidateTarget.lifecycle ==
+                   KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
+               candidateTarget.useAdmission ==
+                   KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
+               candidateTarget.generation == hostTicket.presentation->generation &&
+               candidateTarget.identity == hostTicket.presentation->identity &&
+               !predecessorTarget && !runtimeOutputCandidateScope &&
+               predecessorBacking == PredecessorBackingDisposition::NO_PREDECESSOR &&
+               !predecessorRetiredTarget && !preservedPredecessorBacking && !plan.IsValid() &&
+               !reservation.IsValid() &&
+               initialRealization && initialRealization->IsValid() &&
+               initialRealization->surface == candidateTarget.identity.surface &&
+               initialRealization->presentation.value == candidateTarget.generation.value &&
+               initialRealization->drawable == candidateTarget.identity.drawable &&
+               initialNativeTarget && initialNativeTarget->IsValid() &&
+               initialNativeTarget->presentationGeneration == candidateTarget.generation.value &&
+               initialNativeTarget->surface == candidateTarget.identity.surface &&
+               initialNativeTarget->drawable == candidateTarget.identity.drawable &&
+               initialRealization->physicalDevice ==
+                   initialNativeTarget->executionContext.physicalDevice &&
+               initialCompositionTarget && initialCompositionTarget->IsValid() &&
+               initialCompositionTarget->executionContext ==
+                   initialNativeTarget->executionContext;
+      }
+
       const bool predecessorValid = [&] {
         if (!predecessorTarget)
-          return predecessorBacking == PredecessorBackingDisposition::NOT_PRESENT &&
-                 !predecessorRetiredTarget && !plan.predecessorRuntimeIdentity &&
+          return predecessorBacking == PredecessorBackingDisposition::NO_PREDECESSOR &&
+                 !predecessorRetiredTarget && !preservedPredecessorBacking &&
+                 !plan.predecessorRuntimeIdentity &&
                  !plan.predecessorTargetUse;
+        if (!predecessorTarget->IsStructurallyValid() ||
+            predecessorTarget->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
+            predecessorTarget->useAdmission !=
+                KODI::VIDEO::PresentationTargetUseAdmission::CLOSED ||
+            !plan.predecessorTargetUse ||
+            plan.predecessorTargetUse->targetGeneration != predecessorTarget->generation ||
+            plan.predecessorTargetUse->targetIdentity != predecessorTarget->identity ||
+            !plan.predecessorRuntimeIdentity || !plan.predecessorRuntimeIdentity->IsValid())
+          return false;
 
-        return predecessorTarget->IsStructurallyValid() &&
-               predecessorTarget->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
-               predecessorTarget->useAdmission ==
-                   KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
-               predecessorBacking == PredecessorBackingDisposition::DESTRUCTIVELY_RETIRED &&
-               predecessorRetiredTarget && predecessorRetiredTarget->IsValid() &&
-               predecessorRetiredTarget->surface == predecessorTarget->identity.surface &&
-               predecessorRetiredTarget->drawable == predecessorTarget->identity.drawable &&
-               predecessorRetiredTarget->presentationGeneration ==
+        if (predecessorBacking == PredecessorBackingDisposition::DESTRUCTIVELY_RETIRED)
+          return predecessorRetiredTarget && predecessorRetiredTarget->IsValid() &&
+                 !preservedPredecessorBacking &&
+                 predecessorRetiredTarget->surface == predecessorTarget->identity.surface &&
+                 predecessorRetiredTarget->drawable == predecessorTarget->identity.drawable &&
+                 predecessorRetiredTarget->presentationGeneration ==
+                     predecessorTarget->generation.value &&
+                 plan.destructiveActivationRequired &&
+                 plan.expectedDisposition ==
+                     KODI::VIDEO::PreviousSurfaceDisposition::DESTROYED;
+
+        return predecessorBacking == PredecessorBackingDisposition::PRESERVED &&
+               !predecessorRetiredTarget && preservedPredecessorBacking &&
+               preservedPredecessorBacking->IsValid() &&
+               preservedPredecessorBacking->predecessorRuntime ==
+                   *plan.predecessorRuntimeIdentity &&
+               preservedPredecessorBacking->predecessorNativeTarget.surface ==
+                   predecessorTarget->identity.surface &&
+               preservedPredecessorBacking->predecessorNativeTarget.drawable ==
+                   predecessorTarget->identity.drawable &&
+               preservedPredecessorBacking->predecessorNativeTarget.presentationGeneration ==
                    predecessorTarget->generation.value &&
-               plan.destructiveActivationRequired &&
-               plan.expectedDisposition == KODI::VIDEO::PreviousSurfaceDisposition::DESTROYED &&
-               plan.predecessorTargetUse &&
-               plan.predecessorTargetUse->targetGeneration == predecessorTarget->generation &&
-               plan.predecessorTargetUse->targetIdentity == predecessorTarget->identity &&
-               plan.predecessorRuntimeIdentity && plan.predecessorRuntimeIdentity->IsValid();
+               plan.candidateRuntimeIdentity &&
+               preservedPredecessorBacking->successorRuntime ==
+                   *plan.candidateRuntimeIdentity &&
+               preservedPredecessorBacking->successorNativeTarget.surface ==
+                   candidateTarget.identity.surface &&
+               preservedPredecessorBacking->successorNativeTarget.drawable ==
+                   candidateTarget.identity.drawable &&
+               preservedPredecessorBacking->successorNativeTarget.presentationGeneration ==
+                   candidateTarget.generation.value &&
+               plan.expectedDisposition == KODI::VIDEO::PreviousSurfaceDisposition::PRESERVED &&
+               !plan.destructiveActivationRequired;
       }();
 
-      return feedbackProvenanceIdentity != 0 && plan.IsValid() && reservation.IsValid() &&
+      return provenance == FirstPresentationProvenance::TRANSITION &&
+             feedbackProvenanceIdentity != 0 && plan.IsValid() && reservation.IsValid() &&
              reservation.physicalPlan == plan && hostTicket.IsValid() &&
              hostTicket.presentation && hostTicket.presentation->IsValid() &&
              candidateRuntime.IsValid() && candidateTarget.IsStructurallyValid() &&
@@ -677,6 +793,10 @@ public:
   //! not submission or physical-current proof; it only prevents duplicate use of the exact lane.
   [[nodiscard]] std::optional<FirstPresentationAuthority> ClaimFirstPresentationAuthority(
       const FirstPresentationAuthority& authority) noexcept;
+  //! Exact drawable supersession may revoke only an initial authority that has not been claimed
+  //! or submitted. A transition first-present authority remains sealed to its transaction.
+  [[nodiscard]] bool RevokeUnsubmittedInitialFirstPresentation(
+      const KODI::VIDEO::PresentationTargetActivationTicket& ticket) noexcept;
   [[nodiscard]] bool IsPendingFirstPresentationAuthorityCurrent(
       const FirstPresentationAuthority& authority) const noexcept;
   [[nodiscard]] bool IsExactRetiredPredecessorProvenanceCurrent(
@@ -821,6 +941,8 @@ private:
   uint64_t m_firstPresentationFeedbackId{};
   std::optional<StagedSuccessor> m_stagedSuccessor;
   std::optional<StagedPreparationFailureKey> m_stagedPreparationFailure;
+  const char* m_lastProgressFailureReason{};
+  int m_lastProgressFailureCode{-1};
   uint64_t m_recipeRevision{};
   uint64_t m_nextFeedbackProvenanceIdentity{1};
   bool m_hasRecipe{};

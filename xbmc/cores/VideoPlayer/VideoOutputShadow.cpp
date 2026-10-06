@@ -588,8 +588,18 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
       const uint64_t expectedGeneration =
           !scope ? 0 : kind == OutputResourceKind::METADATA
                              ? scope->imageDescriptionResourceGeneration
-                             : scope->guiResourceGeneration;
-      if (!scope || !ownerResourceGeneration || *ownerResourceGeneration != expectedGeneration)
+                             : scope->runtimeGeneration;
+      const bool nativeSdrWithoutImageDescription =
+          scope && kind == OutputResourceKind::METADATA &&
+          scope->request.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+          expectedGeneration == 0 && !ownerResourceGeneration &&
+          scope->presentationIdentity.output.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+          scope->presentationIdentity.output.primaries == OutputColorPrimaries::BT709 &&
+          scope->presentationIdentity.output.transfer == OutputColorTransfer::SDR;
+      const bool exactPreparedResource = scope && expectedGeneration != 0 &&
+                                         ownerResourceGeneration &&
+                                         *ownerResourceGeneration == expectedGeneration;
+      if (!scope || (!nativeSdrWithoutImageDescription && !exactPreparedResource))
         return OutputOwnerBindingStatus::INVALID;
       ownerInstanceIdentity = scope->runtimeCandidateOwner;
     }
@@ -1075,9 +1085,23 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::MarkOwnerBindingsActive(
 OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion(
     OutputTransitionCorrelation correlation,
     OutputCoordinatorActivationTicket activation,
-    OutputOwnerBindingPromotionTicket& ticket) const noexcept
+    OutputOwnerBindingPromotionTicket& ticket,
+    OutputOwnerBindingPromotionDiagnostics* diagnostics) const noexcept
 {
   ticket = {};
+  if (diagnostics)
+    *diagnostics = {};
+  const auto invalid = [&](OutputOwnerBindingPromotionFailure failure,
+                           std::optional<OutputResourceKind> kind = std::nullopt,
+                           size_t matching = 0) {
+    if (diagnostics)
+    {
+      diagnostics->failure = failure;
+      diagnostics->resourceKind = kind;
+      diagnostics->matchingBindings = matching;
+    }
+    return OutputOwnerBindingStatus::INVALID;
+  };
   const auto& pending = m_coordinator.GetPending();
   if (!correlation.IsValid() || m_ownerBindingRevision == 0 || !pending ||
       m_coordinator.Correlate(pending->transitionGeneration) != correlation ||
@@ -1096,7 +1120,8 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
   if ((changes.surface == OutputContractAction::TRANSITION_SURFACE) !=
           activation.surfaceToken.has_value() ||
       (activation.surfaceToken && !activation.surfaceToken->IsValid()))
-    return OutputOwnerBindingStatus::INVALID;
+    return invalid(OutputOwnerBindingPromotionFailure::ACTIVATION_SURFACE_TOKEN,
+                   OutputResourceKind::SURFACE);
 
   OutputOwnerBindingPromotionTicket prepared;
   prepared.correlation = correlation;
@@ -1151,9 +1176,10 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
                    ? OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET
                    : OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
       if (expected->state == OutputResourceRequirementState::READY && !expected->HasToken())
-        return OutputOwnerBindingStatus::INVALID;
+        return invalid(OutputOwnerBindingPromotionFailure::READY_REQUIREMENT_WITHOUT_TOKEN, kind);
       if (expected->state == OutputResourceRequirementState::NOT_REQUIRED && expected->HasToken())
-        return OutputOwnerBindingStatus::INVALID;
+        return invalid(OutputOwnerBindingPromotionFailure::NOT_REQUIRED_REQUIREMENT_WITH_TOKEN,
+                       kind);
       if (kind == OutputResourceKind::RENDER_TARGET &&
           expected->state == OutputResourceRequirementState::NOT_REQUIRED)
       {
@@ -1170,7 +1196,7 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
           continue;
         if (!sameRequirement(binding.requirement, *expected) &&
             binding.lifecycle != OutputOwnerBindingLifecycle::TERMINAL)
-          return OutputOwnerBindingStatus::INVALID;
+          return invalid(OutputOwnerBindingPromotionFailure::CHANGED_BINDING_REQUIREMENT, kind);
         if (!sameRequirement(binding.requirement, *expected))
           continue; // Terminal candidate attempts for this transition are historical only.
         if (expected->state == OutputResourceRequirementState::READY &&
@@ -1185,7 +1211,7 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
           ++matching;
       }
       if (matching != 1)
-        return OutputOwnerBindingStatus::INVALID;
+        return invalid(OutputOwnerBindingPromotionFailure::CHANGED_BINDING_COUNT, kind, matching);
     }
 
     // A runtime candidate owns a new output graph/pool even when its semantic target contract
@@ -1206,7 +1232,8 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
         if (!sameRequirement(binding.requirement, expected))
         {
           if (binding.lifecycle != OutputOwnerBindingLifecycle::TERMINAL)
-            return OutputOwnerBindingStatus::INVALID;
+            return invalid(OutputOwnerBindingPromotionFailure::RUNTIME_BINDING_REQUIREMENT,
+                           OutputResourceKind::RUNTIME_OUTPUT_TARGET);
           continue;
         }
         if (expected.state == OutputResourceRequirementState::READY &&
@@ -1216,7 +1243,9 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
           if (binding.ownerInstanceIdentity)
           {
             if (prepared.successorOwnerInstanceIdentity)
-              return OutputOwnerBindingStatus::INVALID;
+              return invalid(
+                  OutputOwnerBindingPromotionFailure::MULTIPLE_SUCCESSOR_RUNTIME_OWNERS,
+                  OutputResourceKind::RUNTIME_OUTPUT_TARGET);
             prepared.successorOwnerInstanceIdentity = binding.ownerInstanceIdentity;
           }
           ++matching;
@@ -1226,7 +1255,8 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
           ++matching;
       }
       if (matching != 1)
-        return OutputOwnerBindingStatus::INVALID;
+        return invalid(OutputOwnerBindingPromotionFailure::RUNTIME_BINDING_COUNT,
+                       OutputResourceKind::RUNTIME_OUTPUT_TARGET, matching);
     }
 
     if (changes.surface == OutputContractAction::TRANSITION_SURFACE)
@@ -1244,7 +1274,8 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
         ++matching;
       }
       if (matching != 1)
-        return OutputOwnerBindingStatus::INVALID;
+        return invalid(OutputOwnerBindingPromotionFailure::CANDIDATE_SURFACE_BINDING_COUNT,
+                       OutputResourceKind::SURFACE, matching);
     }
 
     // Build the complete transfer/retirement plan before changing any lifecycle. Semantic
@@ -1254,7 +1285,7 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
     if (active)
     {
       if (!active->ownerIdentity.IsValid())
-        return OutputOwnerBindingStatus::INVALID;
+        return invalid(OutputOwnerBindingPromotionFailure::ACTIVE_OWNER_IDENTITY);
       for (const auto kind : {OutputResourceKind::SURFACE, OutputResourceKind::METADATA,
                               OutputResourceKind::RENDER_TARGET,
                               OutputResourceKind::RUNTIME_OUTPUT_TARGET,
@@ -1307,7 +1338,9 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
             }
           }
           if (matching != 1)
-            return OutputOwnerBindingStatus::INVALID;
+            return invalid(
+                OutputOwnerBindingPromotionFailure::TERMINAL_PREDECESSOR_SURFACE_BINDING_COUNT,
+                OutputResourceKind::SURFACE, matching);
           continue;
         }
         if (!activeToken)
@@ -1321,12 +1354,14 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
               !binding.requirement.HasToken() ||
               binding.requirement.token->generation != *activeToken)
             continue;
-          // An unchanged semantic metadata contract may transfer only the exact extant promoted
-          // physical preparation owner. Candidate-local PQ descriptions are bundle-owned and
-          // are never represented by this METADATA binding.
+          // Transfer requires an exact external physical preparation owner. A metadata binding
+          // scoped to a runtime candidate is valid when this transition replaces it: the exact
+          // resource generation is retired with the predecessor. It must never be transferred
+          // across runtime owners merely because semantic metadata compares equal.
           if (kind == OutputResourceKind::METADATA &&
-              (!binding.ownerResourceGeneration || binding.ownerInstanceIdentity))
-            return OutputOwnerBindingStatus::INVALID;
+              (!binding.ownerResourceGeneration ||
+               (!replaced && binding.ownerInstanceIdentity)))
+            return invalid(OutputOwnerBindingPromotionFailure::ACTIVE_METADATA_PROVENANCE, kind);
           if (!replaced)
             prepared.transfer.push_back(i);
           else if (kind == OutputResourceKind::SURFACE)
@@ -1336,13 +1371,13 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
           ++matching;
         }
         if (matching != 1)
-          return OutputOwnerBindingStatus::INVALID;
+          return invalid(OutputOwnerBindingPromotionFailure::ACTIVE_BINDING_COUNT, kind, matching);
       }
     }
   }
   catch (...)
   {
-    return OutputOwnerBindingStatus::INVALID;
+    return invalid(OutputOwnerBindingPromotionFailure::EXCEPTION);
   }
 
   // Seal only the registry entries this transaction will mutate. The append-only registry's
@@ -2610,21 +2645,26 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitRuntimeOutputCandi
   auto status = RegisterRuntimeOutputOwnersCandidate(*requested.correlation,
                                                        scope.runtimeCandidateOwner);
   if (status == OutputOwnerBindingStatus::BOUND || status == OutputOwnerBindingStatus::DUPLICATE ||
+      status == OutputOwnerBindingStatus::NOT_REQUIRED ||
       status == OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE ||
       status == OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET)
   {
     status = ReportMetadataOwnerReady(*requested.correlation,
-                                      scope.imageDescriptionResourceGeneration);
+                                      scope.imageDescriptionResourceGeneration != 0
+                                          ? std::optional{scope.imageDescriptionResourceGeneration}
+                                          : std::nullopt);
   }
   if (status == OutputOwnerBindingStatus::BOUND || status == OutputOwnerBindingStatus::DUPLICATE ||
+      status == OutputOwnerBindingStatus::NOT_REQUIRED ||
       status == OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE ||
       status == OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET)
   {
-    status = ReportGuiOwnerReady(
-        *requested.correlation, GuiCompositeResourceIdentity{scope.guiResourceGeneration});
+    status = ReportGuiOwnerReady(*requested.correlation,
+                                 GuiCompositeResourceIdentity{scope.runtimeGeneration});
   }
   const auto& resultingPending = m_coordinator.GetPending();
-  if (status != OutputOwnerBindingStatus::BOUND || !resultingPending ||
+  if ((status != OutputOwnerBindingStatus::BOUND &&
+       status != OutputOwnerBindingStatus::NOT_REQUIRED) || !resultingPending ||
       m_coordinator.Correlate(resultingPending->transitionGeneration) != requested.correlation ||
       resultingPending->state != PendingOutputState::READY)
   {
@@ -2847,30 +2887,61 @@ OutputOwnerBindingStatus VideoOutputTransitionService::PrepareOutputActivation(
     const PhysicalActivationPlan& plan,
     std::optional<OutputResourceToken> surfaceToken,
     std::optional<uint64_t> activationAttemptGeneration,
-    OutputCoordinatorActivationReservation& reservation)
+    OutputCoordinatorActivationReservation& reservation,
+    OutputActivationReservationPreparationDiagnostics* diagnostics)
 {
   reservation = {};
+  if (diagnostics)
+    *diagnostics = {};
   std::lock_guard lock(m_mutex);
   if (m_mailbox.ActivationDeferral() != plan.correlation)
+  {
+    if (diagnostics)
+    {
+      diagnostics->stage = OutputActivationReservationPreparationStage::MAILBOX_CORRELATION;
+      diagnostics->coordinatorResult = OutputCoordinatorResultCode::STALE_TRANSITION;
+    }
     return OutputOwnerBindingStatus::STALE_TRANSITION;
+  }
 
   OutputCoordinatorActivationTicket coordinatorTicket;
   const auto result = m_observer.PrepareCoordinatorActivation(
       plan, surfaceToken, activationAttemptGeneration, coordinatorTicket);
+  if (diagnostics)
+  {
+    diagnostics->stage = OutputActivationReservationPreparationStage::COORDINATOR_PREPARATION;
+    diagnostics->coordinatorResult = result.code;
+    diagnostics->coordinatorPhysicalActivationPlanGeneration =
+        coordinatorTicket.physicalActivationPlanGeneration;
+  }
   if (result.code != OutputCoordinatorResultCode::ACTIVATION_PREPARED)
     return result.code == OutputCoordinatorResultCode::INVALID_PREREQUISITES
                ? OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE
                : OutputOwnerBindingStatus::INVALID;
 
   OutputOwnerBindingPromotionTicket ownerBindings;
+  OutputOwnerBindingPromotionDiagnostics ownerBindingDiagnostics;
   const auto status = m_observer.PrepareOwnerBindingPromotion(
-      plan.correlation, coordinatorTicket, ownerBindings);
+      plan.correlation, coordinatorTicket, ownerBindings, &ownerBindingDiagnostics);
+  if (diagnostics)
+  {
+    diagnostics->stage = OutputActivationReservationPreparationStage::OWNER_BINDING_PROMOTION;
+    diagnostics->ownerBindingStatus = status;
+    diagnostics->ownerBinding = ownerBindingDiagnostics;
+    diagnostics->coordinatorPhysicalActivationPlanGeneration =
+        coordinatorTicket.physicalActivationPlanGeneration;
+  }
   if (status != OutputOwnerBindingStatus::BOUND)
   {
     m_observer.CancelCoordinatorActivation(coordinatorTicket);
     return status;
   }
   reservation = {plan.correlation, coordinatorTicket, std::move(ownerBindings), plan};
+  if (diagnostics)
+  {
+    diagnostics->stage = OutputActivationReservationPreparationStage::BOUND;
+    diagnostics->ownerBindingStatus = status;
+  }
   return OutputOwnerBindingStatus::BOUND;
 }
 

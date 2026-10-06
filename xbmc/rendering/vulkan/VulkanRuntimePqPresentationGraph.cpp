@@ -68,7 +68,8 @@ const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() c
 {
   if (m_executor)
   {
-    if (m_executor->State() != VulkanWaylandPresentationStatus::COMPLETE)
+    if (m_executor->State() != VulkanWaylandPresentationStatus::COMPLETE ||
+        m_executor->IsWaitingForPresentRelease())
       return nullptr;
     return m_executor->CompletedSource();
   }
@@ -114,6 +115,8 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
   if (result == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
       result == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT)
     return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+  if (result == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_PENDING)
+    return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
   return VulkanRuntimePqPresentationGraphStatus::FAILED;
 }
 
@@ -121,6 +124,15 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
 {
   if (!m_executor)
     return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
+  if (m_executor->IsWaitingForPresentRelease())
+  {
+    const auto status = m_executor->Reconcile();
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_PENDING)
+      return VulkanRuntimePqPresentationGraphStatus::PENDING;
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_READY)
+      return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+    return VulkanRuntimePqPresentationGraphStatus::FAILED;
+  }
   if (m_executor->State() != VulkanWaylandPresentationStatus::PENDING &&
       m_executor->State() != VulkanWaylandPresentationStatus::CONTAINED)
     return VulkanRuntimePqPresentationGraphStatus::FAILED;
@@ -145,6 +157,7 @@ bool VulkanRuntimePqPresentationGraph::HasOutstandingOwnership() const noexcept
 bool VulkanRuntimePqPresentationGraph::IsPending() const noexcept
 {
   return m_executor && (m_executor->State() == VulkanWaylandPresentationStatus::PENDING ||
-                        m_executor->State() == VulkanWaylandPresentationStatus::CONTAINED);
+                        m_executor->State() == VulkanWaylandPresentationStatus::CONTAINED ||
+                        m_executor->IsWaitingForPresentRelease());
 }
 } // namespace KODI::RENDERING::VULKAN

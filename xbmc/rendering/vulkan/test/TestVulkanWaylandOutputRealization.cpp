@@ -48,6 +48,16 @@ VulkanOutputTransformContract Contract(OutputEncoding encoding = OutputEncoding:
   return value;
 }
 
+VulkanOutputTransformContract GuiOnlySdrContract()
+{
+  auto value = Contract();
+  value.videoProvenance.reset();
+  value.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+      17, KODI::WINDOWING::RuntimeOutputDomain::SDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
+  return value;
+}
+
 VulkanWaylandSurfaceSnapshot Surface(std::initializer_list<VkSurfaceFormatKHR> formats)
 {
   VulkanWaylandSurfaceSnapshot value;
@@ -82,6 +92,28 @@ TEST(VulkanWaylandOutputRealizationTest, SdrRequiresVideoOutputProvenance)
   const auto result = ResolveVulkanWaylandOutputRealization(
       contract, Surface({Format(VK_FORMAT_B8G8R8A8_UNORM)}));
   EXPECT_EQ(result.status, VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GuiOnlySdrUsesExactRequestWithoutVideoGenerations)
+{
+  const auto result = ResolveVulkanWaylandOutputRealization(
+      GuiOnlySdrContract(), Surface({Format(VK_FORMAT_R8G8B8A8_UNORM)}));
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_EQ(result.realization->channelDepth, 8);
+  EXPECT_EQ(result.realization->surfaceEncoding, OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(result.realization->generations.policyRendererGeneration, 0U);
+
+  auto wrong = GuiOnlySdrContract();
+  wrong.runtimeOutputRequest->participants = KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI;
+  EXPECT_EQ(ResolveVulkanWaylandOutputRealization(
+                wrong, Surface({Format(VK_FORMAT_R8G8B8A8_UNORM)})).status,
+            VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT);
+
+  wrong = GuiOnlySdrContract();
+  wrong.runtimeOutputRequest->domain = KODI::WINDOWING::RuntimeOutputDomain::HDR;
+  EXPECT_EQ(ResolveVulkanWaylandOutputRealization(
+                wrong, Surface({Format(VK_FORMAT_R8G8B8A8_UNORM)})).status,
+            VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT);
 }
 
 TEST(VulkanWaylandOutputRealizationTest, SdrEightBitUsesExactPreferredBgraFormat)

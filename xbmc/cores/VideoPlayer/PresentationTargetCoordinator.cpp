@@ -75,8 +75,18 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::ReconcileCand
   {
     // Once admission is explicitly closed while the physical target remains ACTIVE, an
     // observation of the same semantic identity is not evidence that its backing is usable again.
-    // Only a physical successor activation may replace this exact closed target.
-    return PresentationTargetCoordinatorResult::ACCEPTED;
+    // An ordinary geometry observation therefore remains idempotent. An explicit output
+    // transition may, however, require a new generation for the same semantic target identity;
+    // that generation is PREPARING only and grants no physical-currentness.
+    if (!candidate.successorRequired)
+      return PresentationTargetCoordinatorResult::ACCEPTED;
+    if (m_preparing)
+      return m_preparing->identity == *candidate.identity
+                 ? PresentationTargetCoordinatorResult::ACCEPTED
+                 : PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
+    return BeginPreparing(*candidate.identity)
+               ? PresentationTargetCoordinatorResult::ACCEPTED
+               : PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
   }
 
   if (m_preparing)
@@ -91,6 +101,39 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::ReconcileCand
   return BeginPreparing(*candidate.identity)
              ? PresentationTargetCoordinatorResult::ACCEPTED
              : PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
+}
+
+PresentationTargetCoordinatorResult PresentationTargetCoordinator::SupersedePreparingCandidate(
+    PresentationTargetGeneration expectedGeneration,
+    const PresentationTargetIdentity& expectedIdentity,
+    const PresentationTargetIdentity& successorIdentity)
+{
+  if (!expectedGeneration.IsValid() || !expectedIdentity.IsValid() ||
+      !successorIdentity.IsValid())
+    return PresentationTargetCoordinatorResult::INVALID_IDENTITY;
+  if (!m_preparing || m_preparing->generation != expectedGeneration ||
+      m_preparing->identity != expectedIdentity ||
+      m_preparing->lifecycle != PresentationTargetLifecycle::PREPARING ||
+      m_preparing->useAdmission != PresentationTargetUseAdmission::CLOSED)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (m_preparing->identity == successorIdentity)
+    return PresentationTargetCoordinatorResult::ACCEPTED;
+  if (m_lastGeneration == std::numeric_limits<std::uint64_t>::max())
+    return PresentationTargetCoordinatorResult::GENERATION_EXHAUSTED;
+
+  // Allocate before changing roles. Under the owning authority lock no observer can see a gap
+  // between retiring the obsolete candidate and publishing its exact successor.
+  const PresentationTargetGeneration successorGeneration{m_lastGeneration + 1};
+  auto obsolete = std::move(*m_preparing);
+  m_preparing.reset();
+  obsolete.lifecycle = PresentationTargetLifecycle::TERMINAL;
+  obsolete.useAdmission = PresentationTargetUseAdmission::CLOSED;
+  m_terminal = std::move(obsolete);
+  m_lastGeneration = successorGeneration.value;
+  m_preparing = PresentationTargetInstance{
+      successorIdentity, successorGeneration, PresentationTargetLifecycle::PREPARING,
+      PresentationTargetUseAdmission::CLOSED};
+  return PresentationTargetCoordinatorResult::ACCEPTED;
 }
 
 PresentationTargetCoordinatorResult PresentationTargetCoordinator::ActivateSuccessor(

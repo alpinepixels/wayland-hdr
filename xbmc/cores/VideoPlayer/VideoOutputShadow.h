@@ -75,9 +75,18 @@ struct CurrentOutputAuthorizationCommand
         return false;
       const auto& contracts = *runtimeOutputContracts;
       const auto requestDomain = authorization.runtimeOutputRequest->domain;
+      if (requestDomain != KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+          requestDomain != KODI::WINDOWING::RuntimeOutputDomain::SDR)
+        return false;
       const auto expectedSurface = requestDomain == KODI::WINDOWING::RuntimeOutputDomain::HDR
                                        ? OutputSurfaceEncoding::PQ
                                        : OutputSurfaceEncoding::SDR;
+      const auto expectedPrimaries = requestDomain == KODI::WINDOWING::RuntimeOutputDomain::HDR
+                                         ? OutputColorPrimaries::BT2020
+                                         : OutputColorPrimaries::BT709;
+      const auto expectedTransfer = requestDomain == KODI::WINDOWING::RuntimeOutputDomain::HDR
+                                        ? OutputColorTransfer::PQ
+                                        : OutputColorTransfer::SDR;
       const auto expectedGui = requestDomain == KODI::WINDOWING::RuntimeOutputDomain::HDR
                                    ? GuiCompositeEncoding::SDR_IN_PQ
                                    : GuiCompositeEncoding::SDR_DIRECT;
@@ -86,8 +95,12 @@ struct CurrentOutputAuthorizationCommand
              contracts.participants == OutputParticipantComposition::GUI_ONLY &&
              !contracts.videoRenderTargetRequired &&
              contracts.surface.encoding == expectedSurface &&
+             contracts.metadata.primaries == expectedPrimaries &&
+             contracts.metadata.transfer == expectedTransfer &&
+             contracts.surface.range == contracts.metadata.range &&
              contracts.metadata.encoding == expectedSurface &&
              contracts.gui.encoding == expectedGui &&
+             contracts.gui.range == contracts.surface.range &&
              contracts.outputWidth == runtimeOutputCandidateScope->outputWidth &&
              contracts.outputHeight == runtimeOutputCandidateScope->outputHeight &&
              contracts.executionContextGeneration ==
@@ -439,6 +452,51 @@ enum class OutputOwnerBindingStatus
   TOKEN_EXHAUSTED,
 };
 
+enum class OutputOwnerBindingPromotionFailure
+{
+  NONE,
+  ACTIVATION_SURFACE_TOKEN,
+  READY_REQUIREMENT_WITHOUT_TOKEN,
+  NOT_REQUIRED_REQUIREMENT_WITH_TOKEN,
+  CHANGED_BINDING_REQUIREMENT,
+  CHANGED_BINDING_COUNT,
+  RUNTIME_BINDING_REQUIREMENT,
+  MULTIPLE_SUCCESSOR_RUNTIME_OWNERS,
+  RUNTIME_BINDING_COUNT,
+  CANDIDATE_SURFACE_BINDING_COUNT,
+  ACTIVE_OWNER_IDENTITY,
+  TERMINAL_PREDECESSOR_SURFACE_BINDING_COUNT,
+  ACTIVE_METADATA_PROVENANCE,
+  ACTIVE_BINDING_COUNT,
+  EXCEPTION,
+};
+
+struct OutputOwnerBindingPromotionDiagnostics
+{
+  OutputOwnerBindingPromotionFailure failure{OutputOwnerBindingPromotionFailure::NONE};
+  std::optional<OutputResourceKind> resourceKind;
+  size_t matchingBindings{};
+};
+
+enum class OutputActivationReservationPreparationStage
+{
+  NONE,
+  MAILBOX_CORRELATION,
+  COORDINATOR_PREPARATION,
+  OWNER_BINDING_PROMOTION,
+  BOUND,
+};
+
+struct OutputActivationReservationPreparationDiagnostics
+{
+  OutputActivationReservationPreparationStage stage{
+      OutputActivationReservationPreparationStage::NONE};
+  OutputCoordinatorResultCode coordinatorResult{OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+  OutputOwnerBindingStatus ownerBindingStatus{OutputOwnerBindingStatus::INVALID};
+  uint64_t coordinatorPhysicalActivationPlanGeneration{};
+  OutputOwnerBindingPromotionDiagnostics ownerBinding;
+};
+
 enum class OutputOwnerBindingLifecycle
 {
   PENDING,
@@ -679,7 +737,8 @@ public:
   [[nodiscard]] OutputOwnerBindingStatus PrepareOwnerBindingPromotion(
       OutputTransitionCorrelation correlation,
       OutputCoordinatorActivationTicket activation,
-      OutputOwnerBindingPromotionTicket& ticket) const noexcept;
+      OutputOwnerBindingPromotionTicket& ticket,
+      OutputOwnerBindingPromotionDiagnostics* diagnostics = nullptr) const noexcept;
   [[nodiscard]] bool IsOwnerBindingPromotionCurrent(
       const OutputOwnerBindingPromotionTicket& ticket) const noexcept;
   void CommitOwnerBindingPromotion(const OutputOwnerBindingPromotionTicket& ticket) noexcept;
@@ -819,7 +878,8 @@ public:
       const PhysicalActivationPlan& plan,
       std::optional<OutputResourceToken> surfaceToken,
       std::optional<uint64_t> activationAttemptGeneration,
-      OutputCoordinatorActivationReservation& reservation);
+      OutputCoordinatorActivationReservation& reservation,
+      OutputActivationReservationPreparationDiagnostics* diagnostics = nullptr);
   [[nodiscard]] bool IsOutputActivationCurrent(
       const OutputCoordinatorActivationReservation& reservation) const;
   [[nodiscard]] OutputActivationCommitGateResult CommitOutputActivation(

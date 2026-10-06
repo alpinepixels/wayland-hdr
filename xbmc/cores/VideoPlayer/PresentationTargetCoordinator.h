@@ -39,6 +39,9 @@ struct PresentationTargetCandidateObservation
   PresentationTargetCandidateAvailability availability{
       PresentationTargetCandidateAvailability::UNKNOWN};
   std::optional<PresentationTargetIdentity> identity;
+  //! Explicit application/output transition intent may require a fresh target generation even
+  //! when the target's semantic identity equals the physically ACTIVE predecessor.
+  bool successorRequired{};
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
@@ -174,6 +177,11 @@ public:
 
   [[nodiscard]] PresentationTargetCoordinatorResult ReconcileCandidate(
       const PresentationTargetCandidateObservation& candidate);
+  //! Atomically terminalizes the exact unpresented PREPARING candidate and creates its successor.
+  [[nodiscard]] PresentationTargetCoordinatorResult SupersedePreparingCandidate(
+      PresentationTargetGeneration expectedGeneration,
+      const PresentationTargetIdentity& expectedIdentity,
+      const PresentationTargetIdentity& successorIdentity);
 
   [[nodiscard]] PresentationTargetCoordinatorResult ActivateSuccessor(
       const PresentationTargetActivationEvidence& evidence,

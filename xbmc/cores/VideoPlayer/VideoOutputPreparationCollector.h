@@ -222,6 +222,9 @@ struct RuntimeOutputCandidateScope
   OutputEnvironmentIdentity outputEnvironment;
   uint64_t surfaceResourceGeneration{};
   uint64_t imageDescriptionResourceGeneration{};
+  // Exact composition target-pool generation used for runtime qualification. The separate
+  // GUI_COMPOSITE owner binding is keyed by runtimeGeneration, which identifies the candidate's
+  // graph owner rather than reusing this pool-local generation as an owner identity.
   uint64_t guiResourceGeneration{};
   uint32_t outputWidth{};
   uint32_t outputHeight{};
@@ -229,12 +232,26 @@ struct RuntimeOutputCandidateScope
 
   [[nodiscard]] bool IsValid() const noexcept
   {
+    const bool imageDescriptionRequirementMatches =
+        request.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR
+            ? imageDescriptionResourceGeneration != 0 &&
+                  presentationIdentity.output.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+                  presentationIdentity.output.primaries == OutputColorPrimaries::BT2020 &&
+                  presentationIdentity.output.transfer == OutputColorTransfer::PQ &&
+                  presentationIdentity.output.targetEncoding == OutputEncoding::PQ_BT2020
+            : request.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR
+                  ? imageDescriptionResourceGeneration == 0 &&
+                        presentationIdentity.output.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+                        presentationIdentity.output.primaries == OutputColorPrimaries::BT709 &&
+                        presentationIdentity.output.transfer == OutputColorTransfer::SDR &&
+                        presentationIdentity.output.targetEncoding == OutputEncoding::SDR_BT709
+                  : false;
     return request.IsValid() &&
            request.participants == KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
            presentationGeneration.IsValid() && presentationIdentity.IsValid() &&
            runtimeCandidateOwner.IsValid() && runtimeGeneration != 0 && outputPolicy.IsValid() &&
            outputEnvironment.IsValid() && surfaceResourceGeneration != 0 &&
-           imageDescriptionResourceGeneration != 0 && guiResourceGeneration != 0 &&
+           imageDescriptionRequirementMatches && guiResourceGeneration != 0 &&
            outputWidth != 0 && outputHeight != 0 && executionContextGeneration != 0;
   }
   friend bool operator==(const RuntimeOutputCandidateScope&,

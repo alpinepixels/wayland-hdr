@@ -3,8 +3,10 @@
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
 
+#include <algorithm>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -13,6 +15,12 @@ namespace KODI::WINDOWING::WAYLAND::TEST
 class WaylandVulkanOutputRealizationTestAccess
 {
 public:
+  static OutputActivationDiagnosticSnapshot OutputActivationDiagnostics(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_lastOutputActivationDiagnostic;
+  }
+
   static void ConfigureJoinedOutputRequestTest(
       CWinSystemWaylandVulkan& system,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot,
@@ -33,6 +41,36 @@ public:
     system.m_configureOutputApisForTesting = std::move(configureOutputApis);
     system.m_imageDescriptionPlatformAvailableForTesting = true;
     system.m_beginBaseRenderForTesting = true;
+  }
+
+  static void SeedPresentationGeometryForTesting(
+      CWinSystemWaylandVulkan& system,
+      PresentationSurfaceIdentity surface,
+      const PresentationGeometry& geometry)
+  {
+    system.m_presentationSurfaceIdentity = surface;
+    system.m_presentationGeometry = geometry;
+    system.m_surfaceSize = geometry.logicalSurfaceExtent;
+    system.m_bufferSize = geometry.drawableExtent;
+    system.m_configuredSize = geometry.configuredExtent;
+    system.m_scale = geometry.scale;
+    system.m_nextPresentationGeneration = geometry.generation ? geometry.generation->value : 0;
+    system.m_nextPresentationDrawableGeneration =
+        geometry.drawableGeneration ? geometry.drawableGeneration->value : 0;
+    system.m_shellSurfaceState.set(IShellSurface::STATE_FULLSCREEN);
+  }
+
+  static void UpdateNativeRuntimeSnapshotForTesting(
+      CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot)
+  {
+    system.m_nativeRuntimeSnapshotForTesting = snapshot;
+  }
+
+  static void SetCompositionPoolGenerationForTesting(CWinSystemWaylandVulkan& system,
+                                                      uint64_t generation)
+  {
+    system.m_compositionPoolGeneration = generation;
   }
 
   static bool SetRuntimeRecipe(CWinSystemWaylandVulkan& system,
@@ -78,6 +116,12 @@ public:
         std::move(clearCandidateAttachmentAuthority);
   }
 
+  static void SetMainSurfaceCommitForTesting(CWinSystemWaylandVulkan& system,
+                                             std::function<void()> commit)
+  {
+    system.m_commitMainSurfaceForTesting = std::move(commit);
+  }
+
   static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedOutputRequestObservation>
   StagedOutputRequestObservation(const CWinSystemWaylandVulkan& system)
   {
@@ -93,11 +137,76 @@ public:
                                      : nullptr;
   }
 
+  static bool CanPrepareDesiredRecipeBesideCurrentRuntime(CWinSystemWaylandVulkan& system)
+  {
+    if (!system.m_runtimeController)
+      return false;
+    auto* const active = system.m_runtimeController->CurrentExecutionRuntime();
+    const auto snapshot = system.AcquireSnapshot();
+    return active && snapshot && system.CanPrepareSuccessorWhileActive(
+                                     *active, system.m_runtimeRecipe, *snapshot);
+  }
+
+  static bool HasRetainedPredecessor(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController &&
+           KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+               RetainedPredecessorRuntime(*system.m_runtimeController) != nullptr;
+  }
+
+  static std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
+  GuiCompositeParticipant(const CWinSystemWaylandVulkan& system)
+  {
+    return system.GetGuiCompositeParticipantSnapshot();
+  }
+
+  static std::string LastSuccessorGateReason(const CWinSystemWaylandVulkan& system)
+  {
+    static constexpr const char* reasons[]{
+        "WRONG_OWNER_THREAD", "RUNTIME_NOT_ACTIVE", "RUNTIME_NOT_ACCEPTING_WORK",
+        "FOUNDATION_UNAVAILABLE", "DEVICE_UNAVAILABLE", "PRESENTATION_GRAPH_UNAVAILABLE",
+        "WAYLAND_TARGET_NOT_READY", "SURFACE_DOMAIN_UNAVAILABLE", "REALIZATION_KEY_UNAVAILABLE",
+        "ACTIVE_SURFACE_MISMATCH", "DESIRED_SURFACE_MISMATCH",
+        "ACTIVE_TRANSITION_PROVENANCE_PRESENT", "NO_QUALIFIED_SUCCESSOR_ROUTE",
+        "PHYSICAL_DEVICE_IDENTITY_MISMATCH", "ACTIVE_REALIZATION_STALE",
+        "QUALIFIED_COEXISTENCE"};
+    const auto& key = system.m_lastSuccessorGateDiagnostic;
+    for (const char* reason : reasons)
+    {
+      const std::size_t length = std::char_traits<char>::length(reason);
+      if (key.size() >= length &&
+          std::equal(key.end() - static_cast<std::ptrdiff_t>(length), key.end(), reason,
+                     [](uint64_t value, char expected) {
+                       return value == static_cast<uint64_t>(expected);
+                     }))
+        return reason;
+    }
+    return {};
+  }
+
   static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* CurrentExecutionRuntime(
       const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeController ? system.m_runtimeController->CurrentExecutionRuntime()
-                                     : nullptr;
+                                      : nullptr;
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* ControllerCurrentRuntime(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::ControllerCurrentRuntime(
+                         *system.m_runtimeController)
+               : nullptr;
+  }
+
+  static bool HasActivationTransaction(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController &&
+           KODI::RENDERING::VULKAN::TEST::
+               VulkanRuntimeGenerationControllerTestAccess::HasActivationTransaction(
+                   *system.m_runtimeController);
   }
 
   static std::optional<
@@ -207,6 +316,12 @@ public:
     return system.m_pqSurfaceActivation.Phase();
   }
 
+  static const KODI::RENDERING::VULKAN::VulkanPqSurfaceActivation& PqSurfaceActivation(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_pqSurfaceActivation;
+  }
+
   static std::optional<
       KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::FirstPresentationOutcome>
   FirstPresentationOutcome(const CWinSystemWaylandVulkan& system)
@@ -224,12 +339,54 @@ public:
                                       : std::nullopt;
   }
 
+  static KODI::RENDERING::VULKAN::TEST::
+      VulkanRuntimeGenerationControllerTestAccess::ActivationTransactionDiagnostics
+      ActivationTransactionState(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::ActivationTransactionState(
+                         *system.m_runtimeController)
+               : KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::
+                         ActivationTransactionDiagnostics{};
+  }
+
   static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationState::State>
   RuntimeControllerState(const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeController
                ? std::optional{system.m_runtimeController->CurrentState()}
                : std::nullopt;
+  }
+
+  static const char* RuntimeControllerLastProgressFailureReason(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::LastProgressFailureReason(
+                         *system.m_runtimeController)
+               : "RUNTIME_CONTROLLER_MISSING";
+  }
+
+  static int RuntimeControllerLastProgressFailureCode(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::LastProgressFailureCode(
+                         *system.m_runtimeController)
+               : -1;
+  }
+
+  static const char* LastOutputResolveFailureReason(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_lastOutputResolveFailureReason;
+  }
+
+  static int LastOutputResolveFailureDetail(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_lastOutputResolveFailureDetail;
   }
 
   static KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
@@ -386,6 +543,29 @@ public:
     return system.m_runtimeController->SetRecipe(system.m_runtimeRecipe);
   }
 
+  static bool InstallRuntimeControllerWithRecipe(
+      CWinSystemWaylandVulkan& system,
+      KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe recipe)
+  {
+    if (system.m_runtimeController)
+      return false;
+    system.m_runtimeRecipe = std::move(recipe);
+    auto controller = std::make_unique<
+        KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController>(system);
+    if (!controller->SetRecipe(system.m_runtimeRecipe))
+      return false;
+    system.m_runtimeController = std::move(controller);
+    return true;
+  }
+
+  static bool PrepareInitialRuntimeOutputRequest(
+      CWinSystemWaylandVulkan& system,
+      const WaylandNativeSurfaceSnapshot& snapshot,
+      KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe)
+  {
+    return system.PrepareInitialRuntimeOutputRequest(snapshot, recipe);
+  }
+
   static const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& DesiredRecipe(
       const CWinSystemWaylandVulkan& system)
   {
@@ -529,9 +709,12 @@ public:
                               KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
                               const WaylandNativeSurfaceSnapshot& snapshot,
                               std::optional<KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
-                                  preparationIntent = std::nullopt)
+                                  preparationIntent = std::nullopt,
+                              std::optional<KODI::WINDOWING::RuntimeOutputRequest>
+                                  runtimeOutputRequest = std::nullopt)
   {
-    return system.BuildOutputRealizationInput(runtime, snapshot, std::move(preparationIntent));
+    return system.BuildOutputRealizationInput(runtime, snapshot, std::move(preparationIntent),
+                                              std::move(runtimeOutputRequest));
   }
 
   static bool CanPrepareSuccessorWhileActive(

@@ -38,6 +38,23 @@ bool HasEightBitFormat(const VulkanWaylandSurfaceSnapshot& surface)
          HasFormat(surface, VK_FORMAT_R8G8B8A8_UNORM);
 }
 
+bool IsGuiOnlySdrContract(const VulkanOutputTransformContract& contract) noexcept
+{
+  return contract.runtimeOutputRequest && contract.runtimeOutputRequest->IsValid() &&
+         contract.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+         contract.runtimeOutputRequest->participants ==
+             KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+         !contract.videoProvenance && contract.IsValid() &&
+         contract.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+         contract.primaries == OutputColorPrimaries::BT709 &&
+         contract.transfer == OutputColorTransfer::SDR &&
+         contract.encoding == OutputEncoding::SDR_BT709 && contract.channelDepth == 8 &&
+         contract.inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+         contract.targetFormat == VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER &&
+         !contract.minimumLuminanceNits && !contract.peakLuminanceNits &&
+         contract.luminanceSource == HdrOutputLuminanceSource::NONE;
+}
+
 std::optional<VkFormat> SelectFormat(const VulkanWaylandSurfaceSnapshot& surface,
                                      std::span<const VkFormat> preferences,
                                      bool& passThroughMissing)
@@ -59,7 +76,8 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
     const VulkanWaylandSurfaceSnapshot& surface) noexcept
 {
   VulkanWaylandOutputRealizationResult result;
-  if (!contract.IsValid())
+  const bool guiOnlySdr = IsGuiOnlySdrContract(contract);
+  if (!contract.IsValid() || (!contract.HasValidVideoProvenance() && !guiOnlySdr))
   {
     result.status = VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT;
     return result;
@@ -89,7 +107,7 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
 
   const bool pq = contract.encoding == OutputEncoding::PQ_BT2020 ||
                   contract.transfer == OutputColorTransfer::PQ;
-  if (!pq && !contract.HasValidVideoProvenance())
+  if (!pq && !contract.HasValidVideoProvenance() && !guiOnlySdr)
   {
     result.status = VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT;
     return result;
@@ -143,7 +161,8 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
   realization.peakLuminanceNits = contract.peakLuminanceNits;
   realization.luminanceSource = contract.luminanceSource;
   realization.executionContext = contract.inputExecutionContext;
-  realization.generations = *contract.videoProvenance;
+  if (contract.videoProvenance)
+    realization.generations = *contract.videoProvenance;
   result.status = VulkanWaylandOutputRealizationStatus::VALID;
   result.realization = std::move(realization);
   return result;

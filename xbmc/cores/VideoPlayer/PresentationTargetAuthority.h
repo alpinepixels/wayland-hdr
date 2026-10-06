@@ -45,6 +45,11 @@ public:
   //! without changing the still-authoritative ACTIVE predecessor.
   [[nodiscard]] PresentationTargetCoordinatorResult AbandonActivation(
       const PresentationTargetActivationTicket& ticket);
+  //! Consumes an exact no-predecessor activation ticket and atomically replaces its
+  //! PREPARING target after the caller proves no first-presentation attempt was created.
+  [[nodiscard]] PresentationTargetCoordinatorResult SupersedeUnpresentedActivation(
+      const PresentationTargetActivationTicket& ticket,
+      const PresentationTargetIdentity& successorIdentity);
   [[nodiscard]] PresentationTargetCoordinatorResult InvalidateActive(
       PresentationTargetGeneration generation);
   [[nodiscard]] PresentationTargetCoordinatorResult BeginRetirement(

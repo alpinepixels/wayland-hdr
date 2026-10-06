@@ -2,6 +2,7 @@
 
 #include "VulkanCompositionTargetPool.h"
 #include "cores/VideoPlayer/VideoOutputContractBuilder.h"
+#include "windowing/RuntimeOutputRequest.h"
 
 #include <optional>
 
@@ -54,6 +55,7 @@ struct VulkanOutputTransformContract
   // Video-output adapter/policy provenance is route-specific. GUI-only output
   // transforms have no VideoOutputContractGenerations and leave this absent.
   std::optional<KODI::VIDEO::VideoOutputContractGenerations> videoProvenance;
+  std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
 
   [[nodiscard]] bool IsValid() const noexcept;
   [[nodiscard]] bool HasValidVideoProvenance() const noexcept;
@@ -97,4 +99,13 @@ struct VulkanOutputTransformResolveResult
 [[nodiscard]] VulkanOutputTransformResolveResult ResolveVulkanGuiOnlyPqOutputTransformContract(
     const VulkanRuntimePqOutputContract& output,
     const KODI::VIDEO::OutputEnvironmentSnapshot& environment) noexcept;
+
+//! Builds a GUI-only SDR transform from exact candidate composition and environment facts.
+//! It deliberately carries no video adapter generations.
+[[nodiscard]] VulkanOutputTransformResolveResult ResolveVulkanGuiOnlySdrOutputTransformContract(
+    const VulkanOutputTransformInput& input,
+    const KODI::VIDEO::OutputRealizationIntent& intent,
+    KODI::VIDEO::OutputColorRange range,
+    const KODI::VIDEO::OutputEnvironmentSnapshot& environment,
+    const KODI::WINDOWING::RuntimeOutputRequest& request) noexcept;
 } // namespace KODI::RENDERING::VULKAN

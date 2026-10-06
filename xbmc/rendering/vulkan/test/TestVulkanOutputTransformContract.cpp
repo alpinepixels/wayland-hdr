@@ -129,6 +129,40 @@ TEST(VulkanOutputTransformContractTest, CrossDomainModesFailClosed)
             VulkanOutputTransformResolveStatus::WORKING_MODE_MISMATCH);
 }
 
+TEST(VulkanOutputTransformContractTest, CandidateGuiOnlySdrHasExactNonVideoAuthority)
+{
+  OutputEnvironmentSnapshot environment;
+  environment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = 250.0F;
+  environment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  environment.displayGeneration = 4;
+  environment.settingsGeneration = 7;
+  const OutputRealizationIntent intent{{9, 3}, OutputColorTransfer::SDR,
+                                       OutputColorPrimaries::BT709, 250.0F};
+  const KODI::WINDOWING::RuntimeOutputRequest request{
+      12, KODI::WINDOWING::RuntimeOutputDomain::SDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
+
+  const auto resolved = ResolveVulkanGuiOnlySdrOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), intent, OutputColorRange::FULL,
+      environment, request);
+  ASSERT_TRUE(resolved.IsValid());
+  EXPECT_FALSE(resolved.contract->videoProvenance);
+  EXPECT_EQ(resolved.contract->runtimeOutputRequest, request);
+  EXPECT_EQ(resolved.contract->channelDepth, 8);
+  EXPECT_EQ(resolved.contract->encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(resolved.contract->sdrReferenceWhiteNits, 250.0F);
+
+  auto wrongRequest = request;
+  wrongRequest.domain = KODI::WINDOWING::RuntimeOutputDomain::HDR;
+  EXPECT_FALSE(ResolveVulkanGuiOnlySdrOutputTransformContract(
+                   Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), intent,
+                   OutputColorRange::FULL, environment, wrongRequest)
+                   .IsValid());
+}
+
 TEST(VulkanOutputTransformContractTest, PreservesOutputFactsAndGenerations)
 {
   const auto result = ResolveVulkanOutputTransformContract(

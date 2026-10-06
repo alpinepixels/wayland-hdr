@@ -25,6 +25,7 @@
 #include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "cores/VideoPlayer/PresentationTargetCoordinator.h"
+#include "windowing/RuntimeOutputRequest.h"
 
 class CRenderManager;
 
@@ -215,6 +216,9 @@ public:
     // Present for the existing video/system output-contract route. GUI-only PQ
     // derives its transform from immutable candidate-owned authorities instead.
     std::optional<VulkanOutputTransformContract> contract;
+    // Present only for a GUI-only application output candidate. Unlike the video
+    // adapter provenance, this request is the exact candidate policy authorization.
+    std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
     uint64_t presentationGeneration{};
     KODI::VIDEO::PresentationTargetIdentity presentationTargetIdentity;
     VulkanGraphicsPipelineNativeApi outputPipelineApi{};
@@ -317,6 +321,11 @@ public:
     return m_state == VulkanRuntimeState::ACTIVE;
   }
   [[nodiscard]] bool BeginQuiesce() noexcept;
+  //! Permanently suppress native output submission for this exact still-unpresented target.
+  //! Used only after its initial PREPARING target has been authoritatively superseded.
+  [[nodiscard]] bool RevokeUnsubmittedPresentationForSupersededTarget(
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity) noexcept;
   [[nodiscard]] bool ProgressQuiesce() noexcept;
   // A successful runtime quiesce is a latched proof about this runtime's generation-local work.
   // Later work by a successor sharing the Foundation cannot revoke that proof.
@@ -690,6 +699,7 @@ private:
   uint64_t m_outputTransformGeneration{};
   uint64_t m_realizationGeneration{};
   std::optional<VulkanOutputTargetHandle> m_lastPresentedOutput;
+  bool m_unsubmittedPresentationRevoked{};
   uint64_t m_nextOutputPoolGeneration{1};
   std::optional<VulkanRuntimePqOutputContract> m_pqOutputContract;
   bool m_presentationCommitEntered{};

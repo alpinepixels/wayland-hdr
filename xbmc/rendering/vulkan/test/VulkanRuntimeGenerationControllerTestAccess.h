@@ -9,6 +9,68 @@ namespace KODI::RENDERING::VULKAN::TEST
 class VulkanRuntimeGenerationControllerTestAccess final
 {
 public:
+  struct ActivationTransactionDiagnostics
+  {
+    bool present{};
+    int phase{-1};
+    bool initial{};
+    bool candidatePublicationAttempted{};
+    bool candidatePublicationReady{};
+    bool outputReservationValid{};
+    bool physicalActivationPlanValid{};
+    bool destructiveActivationRequired{};
+    bool hostTicketPresent{};
+    bool runtimeTicketPresent{};
+    bool presentationCommitted{};
+    bool outputDeferralBegun{};
+    bool predecessorSurfaceDestructionPerformed{};
+    bool predecessorSurfaceDestroyed{};
+  };
+
+  static ActivationTransactionDiagnostics ActivationTransactionState(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    if (!controller.m_activationTransaction)
+      return {};
+    const auto& transaction = *controller.m_activationTransaction;
+    return {true,
+            static_cast<int>(transaction.phase),
+            transaction.initial,
+            transaction.candidatePublicationAttempted,
+            transaction.candidatePublicationReady,
+            transaction.outputReservation.IsValid(),
+            transaction.outputPreparation.physicalActivationPlan.IsValid(),
+            transaction.outputPreparation.physicalActivationPlan.destructiveActivationRequired,
+            transaction.hostTicket.has_value(),
+            transaction.runtimeTicket.has_value(),
+            transaction.presentationCommitted,
+            transaction.outputPreparation.deferralBegun,
+            transaction.outputPreparation.previousSurfaceDestructionPerformed,
+            transaction.outputPreparation.previousSurfaceDestroyed};
+  }
+
+  static const char* LastProgressFailureReason(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_lastProgressFailureReason;
+  }
+
+  static int LastProgressFailureCode(const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_lastProgressFailureCode;
+  }
+
+  static VulkanRuntimeBundle* ControllerCurrentRuntime(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_currentRuntime.get();
+  }
+
+  static bool HasActivationTransaction(const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_activationTransaction.has_value();
+  }
+
   struct StagedOutputProgressionState
   {
     bool staged{};

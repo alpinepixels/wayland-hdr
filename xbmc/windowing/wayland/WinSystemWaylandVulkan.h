@@ -24,6 +24,42 @@ class CRenderManager;
 
 namespace KODI::WINDOWING::WAYLAND
 {
+enum class OutputActivationDiagnosticStage
+{
+  NONE,
+  DEFERRAL,
+  PHYSICAL_ACTIVATION_PLAN,
+  PLAN_LINEAGE,
+  DESTRUCTIVE_BEGIN,
+  PREDECESSOR_USE_VALIDATION,
+  PREDECESSOR_ACTIVE_USE_CLOSE,
+  PREDECESSOR_WSI_RELEASE,
+  PREDECESSOR_DESTROY,
+  PREVIOUS_SURFACE_DISPOSITION,
+  CANDIDATE_SURFACE_TOKEN,
+  COORDINATOR_PREPARE_ACTIVATION,
+  OWNER_BINDING_PROMOTION,
+  RESERVATION_VALIDITY,
+  PLAN_LINEAGE_VALIDATION,
+  READY,
+};
+
+struct OutputActivationDiagnosticSnapshot
+{
+  OutputActivationDiagnosticStage stage{OutputActivationDiagnosticStage::NONE};
+  int coordinatorResult{-1};
+  int ownerBindingStatus{-1};
+  int ownerBindingFailure{-1};
+  int ownerBindingResourceKind{-1};
+  uint64_t ownerBindingMatchCount{};
+  bool reservationValid{};
+  bool reservationCorrelationMatches{};
+  bool reservationPhysicalPlanMatches{};
+  uint64_t coordinatorPhysicalActivationPlanGeneration{};
+  uint64_t candidateSurfaceTokenGeneration{};
+  uint64_t activationAttemptGeneration{};
+};
+
 namespace TEST
 {
 class WaylandVulkanOutputRealizationTestAccess;
@@ -121,6 +157,10 @@ public:
   KODI::VIDEO::PresentationTargetCoordinatorResult PublishGuiPresentationTarget(
       const std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>& surface,
       const std::optional<KODI::WINDOWING::PresentationDrawableGeneration>& drawable) override;
+  KODI::VIDEO::PresentationTargetCoordinatorResult PublishGuiPresentationTarget(
+      const std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>& surface,
+      const std::optional<KODI::WINDOWING::PresentationDrawableGeneration>& drawable,
+      bool successorRequired);
   [[nodiscard]] bool UsesPlatformPresentationActivation() const noexcept override { return true; }
 
   [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot>
@@ -183,6 +223,13 @@ public:
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
       const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
+      noexcept override;
+  [[nodiscard]] bool CommitPresentedInitialOutputActivation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
+      const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& nativeTarget,
+      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
       noexcept override;
   [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult
   AbandonPostExecutionPhysicalActivation(
@@ -266,6 +313,9 @@ private:
   [[nodiscard]] bool CompleteAbandonedVideoPreparationCancellation() noexcept;
   void ConsumeVideoOutputPreparationRequest() noexcept;
   void ConsumeRuntimeOutputRequest() noexcept;
+  [[nodiscard]] bool PrepareInitialRuntimeOutputRequest(
+      const WaylandNativeSurfaceSnapshot& snapshot,
+      KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe) noexcept;
   void HandleNativePresentationFeedback(
       const CWinSystemWayland::NativePresentationFeedback& feedback) noexcept;
   void ConsumeNativePresentationFeedback() noexcept;
@@ -295,7 +345,9 @@ private:
   BuildOutputRealizationInput(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
                               const WaylandNativeSurfaceSnapshot& snapshot,
                               std::optional<KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
-                                  preparationIntent = std::nullopt) noexcept;
+                                  preparationIntent = std::nullopt,
+                              std::optional<KODI::WINDOWING::RuntimeOutputRequest>
+                                  runtimeOutputRequest = std::nullopt) noexcept;
   [[nodiscard]] std::optional<WaylandNativeSurfaceSnapshot>
   GetNativeSurfaceSnapshotForRuntime() const;
   void SetContextSize(CSizeInt size) override { m_contextSize = size; }
@@ -315,8 +367,11 @@ private:
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
   KODI::CSignalRegistration m_nativePresentationFeedbackRegistration;
   std::vector<uint64_t> m_lastSuccessorGateDiagnostic;
+  const char* m_lastOutputResolveFailureReason{};
+  int m_lastOutputResolveFailureDetail{-1};
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress>
       m_lastRuntimeShutdownProgress;
+  OutputActivationDiagnosticSnapshot m_lastOutputActivationDiagnostic;
   KODI::RENDERING::VULKAN::VulkanPqSurfaceActivation m_pqSurfaceActivation;
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
       m_pqSurfaceActivationOwner;
@@ -337,6 +392,10 @@ private:
   KODI::RENDERING::VULKAN::VulkanNativeOutputPolicyAuthority m_outputPolicyAuthority;
   std::optional<KODI::RENDERING::VULKAN::CRenderSystemVulkan::HostActivationTicket>
       m_stagedHostActivation;
+  // Exact no-transition startup ticket retained only so an authoritative drawable advance can
+  // supersede its PREPARING target before any first-present feedback authority exists.
+  std::optional<KODI::VIDEO::PresentationTargetActivationTicket>
+      m_unpresentedInitialActivationTicket;
   KODI::RENDERING::VULKAN::VulkanRuntimeBundle* m_stagedHostBundle{};
   uint64_t m_hostActivationTicketGeneration{};
   std::thread::id m_runtimeOwnerThread;
@@ -378,6 +437,7 @@ private:
   std::function<uint64_t(bool, bool)> m_prepareFramePresentationForTesting;
   std::function<bool(uint64_t, uint64_t)> m_associatePresentationFeedbackForTesting;
   std::function<bool(uint64_t, uint64_t)> m_cancelPresentationFeedbackForTesting;
+  std::function<void()> m_commitMainSurfaceForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
       m_setCandidatePqAttachmentAuthorityForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>

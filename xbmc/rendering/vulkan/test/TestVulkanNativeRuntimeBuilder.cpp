@@ -20,6 +20,7 @@
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 
 #include <algorithm>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -206,6 +207,21 @@ VKAPI_ATTR VkResult VKAPI_CALL PackedTenBitPqSurfaceFormats(
   formats[0] = {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                 VK_COLOR_SPACE_PASS_THROUGH_EXT};
   *count = 1;
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL PqAndSdrPassThroughSurfaceFormats(
+    VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
+{
+  if (!formats)
+  {
+    *count = 2;
+    return VK_SUCCESS;
+  }
+  formats[0] = {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                VK_COLOR_SPACE_PASS_THROUGH_EXT};
+  formats[1] = {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_PASS_THROUGH_EXT};
+  *count = 2;
   return VK_SUCCESS;
 }
 
@@ -917,6 +933,90 @@ TEST(VulkanNativeRuntimeBuilderTest, RejectsMissingSurfaceBeforeFoundation)
   const auto result = VulkanNativeRuntimeBuilder::Create(facts);
   EXPECT_EQ(result.status, VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
   EXPECT_FALSE(result.bundle);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest, PreservedPredecessorBackingEvidenceIsExact)
+{
+  using Controller = VulkanRuntimeGenerationController;
+  const KODI::RENDERING::GraphicsExecutionContextIdentity context{
+      KODI::RENDERING::GraphicsBackendType::VULKAN,
+      KODI::RENDERING::GraphicsPhysicalDeviceIdentity{1}, 4};
+  const KODI::WINDOWING::PresentationSurfaceIdentity surface{7};
+  const auto predecessorTarget = VulkanWaylandPresentationTargetIdentity{
+      surface, KODI::WINDOWING::PresentationDrawableGeneration{3}, 11, 20, context};
+  const auto successorTarget = VulkanWaylandPresentationTargetIdentity{
+      surface, KODI::WINDOWING::PresentationDrawableGeneration{3}, 12, 21, context};
+  Controller::PreservedPredecessorBackingEvidence evidence{
+      {KODI::VIDEO::OutputOwnerInstanceIdentity{31}, 41},
+      {KODI::VIDEO::OutputOwnerInstanceIdentity{32}, 42}, predecessorTarget,
+      successorTarget, surface, true};
+
+  EXPECT_TRUE(evidence.IsValid());
+
+  auto changed = evidence;
+  changed.sharedSurfaceDomain = false;
+  EXPECT_FALSE(changed.IsValid());
+  changed = evidence;
+  ++changed.sharedSurface.generation;
+  EXPECT_FALSE(changed.IsValid());
+  changed = evidence;
+  changed.successorNativeTarget.swapchainGeneration =
+      changed.predecessorNativeTarget.swapchainGeneration;
+  EXPECT_FALSE(changed.IsValid());
+  changed = evidence;
+  changed.successorRuntime = changed.predecessorRuntime;
+  EXPECT_FALSE(changed.IsValid());
+  changed = evidence;
+  ++changed.successorNativeTarget.executionContext.contextGeneration;
+  EXPECT_FALSE(changed.IsValid());
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     PreservedSuccessorSharesExactWaylandSurfaceDomainWithNewSwapchain)
+{
+  TEST::NativeGraphState state;
+  auto predecessor = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(predecessor.Succeeded());
+  ASSERT_TRUE(predecessor.bundle->CommitPresentation(nullptr).Succeeded());
+  const auto predecessorIdentity = predecessor.bundle->WaylandTarget()->Target().Identity();
+  const auto predecessorDomain = predecessor.bundle->WaylandTarget()->SurfaceDomain();
+  ASSERT_TRUE(predecessorIdentity.IsValid());
+  ASSERT_TRUE(predecessorDomain);
+
+  ASSERT_TRUE(predecessor.bundle->BeginQuiesce());
+  ASSERT_TRUE(DrainBundle(*predecessor.bundle, state));
+  ASSERT_TRUE(predecessor.bundle->IsLocallyQuiescent());
+
+  auto successor = TEST::BuildGuiOnlyRuntime(state, 1, std::nullopt, {64, 36},
+                                              predecessor.bundle.get());
+  ASSERT_TRUE(successor.Succeeded());
+  ASSERT_EQ(successor.bundle->WaylandTarget()->SurfaceDomain(), predecessorDomain);
+  ASSERT_TRUE(successor.bundle->CommitPresentation(predecessor.bundle.get()).Succeeded());
+
+  const auto successorIdentity = successor.bundle->WaylandTarget()->Target().Identity();
+  ASSERT_TRUE(successorIdentity.IsValid());
+  EXPECT_EQ(successor.bundle->WaylandTarget()->SurfaceDomain(), predecessorDomain);
+  EXPECT_EQ(successor.bundle->WaylandTarget()->SurfaceOwner()->SurfaceIdentity(),
+            predecessorIdentity.surface);
+  EXPECT_EQ(successorIdentity.surface, predecessorIdentity.surface);
+  EXPECT_EQ(successorIdentity.drawable, predecessorIdentity.drawable);
+  EXPECT_NE(successorIdentity.swapchainGeneration, predecessorIdentity.swapchainGeneration);
+  EXPECT_TRUE(predecessor.bundle->WaylandTarget()->Target().IsReady());
+  EXPECT_TRUE(successor.bundle->WaylandTarget()->Target().IsReady());
+
+  using Controller = VulkanRuntimeGenerationController;
+  const Controller::PreservedPredecessorBackingEvidence evidence{
+      {predecessor.bundle->OwnerInstanceIdentity(), predecessor.bundle->Generation()},
+      {successor.bundle->OwnerInstanceIdentity(), successor.bundle->Generation()},
+      predecessorIdentity, successorIdentity, predecessorIdentity.surface, true};
+  EXPECT_TRUE(evidence.IsValid());
+
+  auto falseShare = evidence;
+  falseShare.sharedSurfaceDomain = false;
+  EXPECT_FALSE(falseShare.IsValid());
+  auto wrongSuccessor = evidence;
+  ++wrongSuccessor.successorNativeTarget.surface.generation;
+  EXPECT_FALSE(wrongSuccessor.IsValid());
 }
 
 TEST(VulkanNativeRuntimeBuilderTest, RecipeTransactionRejectsInvalidSnapshotBeforeResolution)
@@ -3299,12 +3399,24 @@ TEST(VulkanNativeRuntimeBuilderTest,
             *outputEnvironment->range);
 
   // The controller owns the realized runtime before the host reports the physical activation.
-  // Exercise the actual production post-commit callback: it commits PTA ACTIVE first, then
-  // resolves that exact committed runtime and adopts the no-video baseline into the service.
+  // Exercise the actual production post-commit callback: it may adopt this runtime only after
+  // exact physical presentation has independently made the same PTA target ACTIVE.
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::InstallCommittedRuntime(
       system, std::move(runtime2.bundle)));
   auto* runtime2Bundle = system.RuntimeBundle();
   ASSERT_NE(runtime2Bundle, nullptr);
+  // A generic runtime activation callback is not compositor proof. Before seeding this fixture's
+  // already-visible baseline, exercise the callback with the exact target still PREPARING.
+  system.OutputActivationCommitted(nullptr, *runtime2Bundle, {}, *hostActivation);
+  const auto beforePresented = presentationAuthority.Snapshot();
+  EXPECT_FALSE(beforePresented.active);
+  ASSERT_TRUE(beforePresented.preparing);
+  EXPECT_EQ(beforePresented.preparing->identity, identity2);
+
+  // This fixture begins from a target whose first presentation is known to have occurred. Seed
+  // that pre-existing physical truth explicitly; the callback below may only adopt its resources.
+  ASSERT_EQ(presentationAuthority.CommitActivation(*hostActivation->presentation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
   system.OutputActivationCommitted(nullptr, *runtime2Bundle, {}, *hostActivation);
   const auto committedPresentation = presentationAuthority.Snapshot();
   ASSERT_TRUE(committedPresentation.active);
@@ -3655,13 +3767,24 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
 
   VTEST::NativeGraphState state;
+  VTEST::g_nativeGraphState = &state;
+  VTEST::g_state = &state.draw;
+  state.enableSwapchainMaintenance1 = true;
+  state.presentFenceStatus = VK_NOT_READY;
   CWinSystemWaylandVulkan system;
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
 
-  ASSERT_TRUE(system.RequestSystemNeutralOutputPolicy(OutputSurfaceEncoding::SDR,
-                                                       OutputColorPrimaries::BT709));
+  CApplicationPresentationPolicy applicationPolicy;
+  const auto startupRequest = applicationPolicy.SetGuiOutputMode(
+      GuiOutputMode::SDR, system.SupportsHDRGuiOutput()).request;
+  ASSERT_TRUE(startupRequest.IsValid());
+  ASSERT_EQ(startupRequest.domain, RuntimeOutputDomain::SDR);
+  ASSERT_EQ(startupRequest.participants, RuntimeOutputParticipants::GUI_ONLY);
+  system.OnRuntimeOutputRequestChanged(startupRequest);
   auto recipe = VTEST::GuiOnlyRecipe();
-  recipe.outputPolicy = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+  // Keep the runtime-owned composition pool generation distinct from the first runtime
+  // generation so the joined retirement assertions can detect accidental identity-domain reuse.
+  recipe.compositionPoolGeneration = 47;
 
   DisplayCapabilityQuery displayQuery{DisplayCapabilityQueryStatus::AVAILABLE};
   displayQuery.capabilities.SetHDR10();
@@ -3683,7 +3806,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
 
   const auto nativeSnapshot = VTEST::GuiOnlySnapshot(recipe, 1);
   auto nativeApis = VTEST::NativeApis();
-  nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
+  nativeApis.surfaceFacts.getFormats = PqAndSdrPassThroughSurfaceFormats;
   WaylandColorCapabilityPublication descriptionCapability;
   descriptionCapability.snapshot.status = WaylandColorCapabilityStatus::AVAILABLE;
   descriptionCapability.snapshot.supportsParametricImageDescription = true;
@@ -3719,31 +3842,306 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   WaylandVulkanOutputRealizationTestAccess::SetCandidateImageDescriptionAuthorityForTesting(
       system, descriptionAuthority);
 
-  // Install the real committed SDR startup runtime and let the production post-commit callback
-  // establish both ACTIVE authorities before the application output request is sent.
-  ASSERT_EQ(system.PublishGuiPresentationTarget(nativeSnapshot.surfaceIdentity,
-                                                nativeSnapshot.drawableGeneration),
-            PresentationTargetCoordinatorResult::ACCEPTED);
-  auto startup = VTEST::BuildGuiOnlyRuntime(state, 1, recipe);
-  ASSERT_TRUE(startup.Succeeded())
-      << "startup builder status=" << static_cast<int>(startup.status);
-  ASSERT_EQ(startup.bundle->OutputPresentationTargetIdentity(),
-            system.GetPresentationTargetAuthority().Snapshot().preparing->identity);
-  const auto hostTicket = system.PrepareHostActivation(*startup.bundle);
-  ASSERT_TRUE(hostTicket);
-  ASSERT_TRUE(startup.bundle->CommitPresentation(nullptr).Succeeded());
-  system.CommitHostActivation(*hostTicket);
-  ASSERT_TRUE(startup.bundle->IsActive());
-  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::InstallCommittedRuntime(
-      system, std::move(startup.bundle)));
-  auto* const activeRuntime = system.RuntimeBundle();
+  // Enter startup through the production generation controller. The initial no-predecessor
+  // route must acquire a one-shot FPA, but neither runtime commitment nor FPA creation is
+  // physical-current evidence.
+  const WaylandNativeSurfaceSnapshot initialSurface{
+      nativeSnapshot.display, nativeSnapshot.surface, nativeSnapshot.surfaceIdentity,
+      nativeSnapshot.geometry, std::nullopt, 0};
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::PrepareInitialRuntimeOutputRequest(
+      system, initialSurface, recipe));
+  EXPECT_EQ(recipe.runtimeOutputRequest, startupRequest);
+  EXPECT_EQ(recipe.outputPolicy.encoding, OutputSurfaceEncoding::SDR);
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::InstallRuntimeControllerWithRecipe(
+      system, recipe));
+  std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority> startupFpa;
+  VulkanRuntimeGenerationProgress startupProgress = VulkanRuntimeGenerationProgress::WAITING;
+  for (unsigned int attempt = 0; attempt < 96 && !startupFpa; ++attempt)
+  {
+    startupProgress =
+        WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+    startupFpa =
+        WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+    ASSERT_NE(startupProgress, VulkanRuntimeGenerationProgress::UNAVAILABLE)
+        << "initial runtime progression failed before FPA publication: "
+        << (WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+                ? WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+                : "no output-resolver reason")
+        << " detail="
+        << WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureDetail(system);
+  }
+  ASSERT_TRUE(startupFpa) << "initial candidate did not receive exact no-predecessor FPA";
+  ASSERT_TRUE(startupFpa->IsValid());
+  EXPECT_EQ(startupFpa->provenance,
+            VulkanRuntimeGenerationController::FirstPresentationProvenance::
+                INITIAL_NO_PREDECESSOR);
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
+      system, *startupFpa));
+  auto* const activeRuntime =
+      WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
   ASSERT_NE(activeRuntime, nullptr);
-  system.OutputActivationCommitted(nullptr, *activeRuntime, {}, *hostTicket);
+  EXPECT_TRUE(activeRuntime->IsActive());
+  const auto beforePresentedBaseline = system.GetPresentationTargetAuthority().Snapshot();
+  EXPECT_FALSE(beforePresentedBaseline.active);
+  ASSERT_TRUE(beforePresentedBaseline.preparing);
+  EXPECT_EQ(beforePresentedBaseline.preparing->identity,
+            activeRuntime->OutputPresentationTargetIdentity());
+
+  ASSERT_TRUE(SubmitEmptyGuiFrame(*activeRuntime));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(activeRuntime->GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  ASSERT_EQ(activeRuntime->FrameCoordinator()->Advance(GuiOnlyFrameInput(*activeRuntime)),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  for (unsigned int attempt = 0;
+       attempt < 32 && !activeRuntime->OutputGraph()->Publication().Current(); ++attempt)
+  {
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    activeRuntime->ProgressNativeFrameWork();
+    static_cast<void>(activeRuntime->FrameCoordinator()->Reconcile());
+  }
+  ASSERT_TRUE(activeRuntime->OutputGraph()->Publication().Current())
+      << "initial GUI-only candidate must produce an output before first present";
+
+  if (shutdownRace == 9 || shutdownRace == 10)
+  {
+    // PresentRender claims the real no-predecessor FPA before it can allocate a Wayland feedback
+    // ID. A zero ID means no native presentation was submitted, so an authoritative drawable
+    // advance must still be able to revoke this claimed-but-unsubmitted authority.
+    WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
+        system, [](bool, bool) { return uint64_t{0}; },
+        [](uint64_t, uint64_t) { return false; },
+        [](uint64_t, uint64_t) { return true; }, {}, {});
+    system.PresentRender(true, false);
+    EXPECT_EQ(state.presents, 0U);
+    EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::HasClaimedFirstPresentationAuthority(
+        system));
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+              VulkanRuntimeGenerationController::FirstPresentationAttemptState::READY);
+
+    const auto d1 = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(d1.preparing);
+    ASSERT_EQ(d1.preparing->identity, startupFpa->candidateTarget.identity);
+    const PresentationDrawableGeneration drawableD2{
+        d1.preparing->identity.drawable.value + 1};
+    const PresentationGeometry geometryD2{nativeSnapshot.geometry.logicalSurfaceExtent,
+        nativeSnapshot.geometry.logicalSurfaceExtent, nativeSnapshot.geometry.configuredExtent,
+        nativeSnapshot.geometry.scale + 0.25,
+        PresentationGeneration{d1.preparing->generation.value + 1}, drawableD2};
+    WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
+        system, nativeSnapshot.surfaceIdentity, geometryD2);
+    auto nativeSnapshotD2 = nativeSnapshot;
+    nativeSnapshotD2.geometry = geometryD2;
+    nativeSnapshotD2.drawableGeneration = drawableD2;
+    nativeSnapshotD2.guiExtent = {
+        static_cast<uint32_t>(geometryD2.drawableExtent.Width()),
+        static_cast<uint32_t>(geometryD2.drawableExtent.Height())};
+    WaylandVulkanOutputRealizationTestAccess::UpdateNativeRuntimeSnapshotForTesting(
+        system, nativeSnapshotD2);
+    ASSERT_EQ(system.PublishGuiPresentationTarget(nativeSnapshot.surfaceIdentity, drawableD2),
+              PresentationTargetCoordinatorResult::ACCEPTED);
+
+    const auto d2 = system.GetPresentationTargetAuthority().Snapshot();
+    EXPECT_FALSE(d2.active);
+    EXPECT_FALSE(d2.retiring);
+    ASSERT_TRUE(d2.preparing);
+    EXPECT_EQ(d2.preparing->identity.drawable, drawableD2);
+    EXPECT_NE(d2.preparing->generation, startupFpa->candidateTarget.generation);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system),
+              std::nullopt);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+              VulkanRuntimeGenerationController::FirstPresentationAttemptState::ABANDONED);
+    EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasClaimedFirstPresentationAuthority(
+        system));
+    EXPECT_EQ(state.presents, 0U);
+    if (shutdownRace == 9)
+      return;
+
+    // Continue the real controller after the authoritative D1→D2 supersession. The stale D1
+    // authority is gone; only a freshly realized D2 runtime may receive a replacement INITIAL
+    // FPA, and this still must not activate the physical target before PRESENTED.
+    std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority> d2Fpa;
+    VulkanRuntimeGenerationProgress d2Progress = VulkanRuntimeGenerationProgress::WAITING;
+    unsigned int d2ProgressAttempts{};
+    unsigned int presentsAfterD2Progress{};
+    for (unsigned int attempt = 0; attempt < 96 && !d2Fpa; ++attempt)
+    {
+      d2Progress =
+          WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+      ++d2ProgressAttempts;
+      presentsAfterD2Progress = state.presents;
+      d2Fpa = WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+      ASSERT_NE(d2Progress, VulkanRuntimeGenerationProgress::UNAVAILABLE)
+          << "D2 initial authority progression failed: "
+          << (WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+                  ? WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+                  : "no output-resolver reason");
+    }
+    const auto* const d2ExecutionRuntime =
+        WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+    ASSERT_TRUE(d2Fpa)
+        << "the fresh D2 runtime did not receive initial no-predecessor authority; progress="
+        << static_cast<int>(d2Progress) << " currentRuntime="
+        << (d2ExecutionRuntime ? d2ExecutionRuntime->Generation() : 0) << " currentDrawable="
+        << (d2ExecutionRuntime && d2ExecutionRuntime->RealizationKey()
+                ? d2ExecutionRuntime->RealizationKey()->drawable.value
+                : 0)
+        << " lastResolveFailure="
+        << (WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+                ? WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+                : "none");
+    EXPECT_EQ(d2Fpa->provenance,
+              VulkanRuntimeGenerationController::FirstPresentationProvenance::
+                  INITIAL_NO_PREDECESSOR);
+    EXPECT_NE(d2Fpa->candidateTarget.generation, startupFpa->candidateTarget.generation);
+    EXPECT_EQ(d2Fpa->candidateTarget.identity.drawable, drawableD2);
+    EXPECT_NE(d2Fpa->candidateRuntime, startupFpa->candidateRuntime);
+    EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
+        system, *d2Fpa));
+    const auto* const d2Runtime = d2ExecutionRuntime;
+    ASSERT_NE(d2Runtime, nullptr);
+    ASSERT_TRUE(d2Runtime->RealizationKey());
+    EXPECT_EQ(d2Runtime->RealizationKey()->drawable, drawableD2);
+    EXPECT_EQ(d2Runtime->OutputPresentationTargetIdentity(), d2Fpa->candidateTarget.identity);
+    EXPECT_EQ(d2Runtime->OutputPresentationTargetGeneration(),
+              d2Fpa->candidateTarget.generation.value);
+    const auto d2Physical = system.GetPresentationTargetAuthority().Snapshot();
+    EXPECT_FALSE(d2Physical.active);
+    EXPECT_FALSE(d2Physical.retiring);
+    ASSERT_TRUE(d2Physical.preparing);
+    EXPECT_EQ(d2Physical.preparing->identity, d2Fpa->candidateTarget.identity);
+    EXPECT_EQ(d2Physical.preparing->generation, d2Fpa->candidateTarget.generation);
+    EXPECT_EQ(state.presents, 0U)
+        << "fresh D2 authority alone must not trigger native present or physical promotion; "
+        << "controllerProgressCalls=" << d2ProgressAttempts
+        << " controllerProgress=" << static_cast<int>(d2Progress)
+        << " presentsObserved=" << presentsAfterD2Progress;
+
+    // A second authoritative drawable change must revoke D2 just as exactly, without reusing
+    // its runtime or first-present provenance. Only the fresh D3 realization may obtain INITIAL
+    // authority; no older generation may submit while its runtime drains.
+    const auto d2Authority = *d2Fpa;
+    const PresentationDrawableGeneration drawableD3{drawableD2.value + 1};
+    const PresentationGeometry geometryD3{
+        nativeSnapshot.geometry.logicalSurfaceExtent, nativeSnapshot.geometry.logicalSurfaceExtent,
+        nativeSnapshot.geometry.configuredExtent, geometryD2.scale + 0.25,
+        PresentationGeneration{d2Fpa->candidateTarget.generation.value + 1}, drawableD3};
+    WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
+        system, nativeSnapshot.surfaceIdentity, geometryD3);
+    auto nativeSnapshotD3 = nativeSnapshotD2;
+    nativeSnapshotD3.geometry = geometryD3;
+    nativeSnapshotD3.drawableGeneration = drawableD3;
+    nativeSnapshotD3.guiExtent = {
+        static_cast<uint32_t>(geometryD3.drawableExtent.Width()),
+        static_cast<uint32_t>(geometryD3.drawableExtent.Height())};
+    WaylandVulkanOutputRealizationTestAccess::UpdateNativeRuntimeSnapshotForTesting(
+        system, nativeSnapshotD3);
+    ASSERT_EQ(system.PublishGuiPresentationTarget(nativeSnapshot.surfaceIdentity, drawableD3),
+              PresentationTargetCoordinatorResult::ACCEPTED);
+    const auto d3 = system.GetPresentationTargetAuthority().Snapshot();
+    EXPECT_FALSE(d3.active);
+    EXPECT_FALSE(d3.retiring);
+    ASSERT_TRUE(d3.preparing);
+    EXPECT_EQ(d3.preparing->identity.drawable, drawableD3);
+    EXPECT_NE(d3.preparing->generation, d2Authority.candidateTarget.generation);
+    EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
+        system, d2Authority));
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system),
+              std::nullopt);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+              VulkanRuntimeGenerationController::FirstPresentationAttemptState::ABANDONED);
+    EXPECT_EQ(state.presents, 0U);
+
+    std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority> d3Fpa;
+    VulkanRuntimeGenerationProgress d3Progress = VulkanRuntimeGenerationProgress::WAITING;
+    for (unsigned int attempt = 0; attempt < 96 && !d3Fpa; ++attempt)
+    {
+      d3Progress =
+          WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+      d3Fpa = WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+      ASSERT_NE(d3Progress, VulkanRuntimeGenerationProgress::UNAVAILABLE)
+          << "D3 initial authority progression failed: "
+          << (WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+                  ? WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+                  : "no output-resolver reason");
+    }
+    const auto* const d3Runtime =
+        WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+    ASSERT_TRUE(d3Fpa)
+        << "the fresh D3 runtime did not obtain exact initial authority; progress="
+        << static_cast<int>(d3Progress);
+    EXPECT_EQ(d3Fpa->provenance,
+              VulkanRuntimeGenerationController::FirstPresentationProvenance::
+                  INITIAL_NO_PREDECESSOR);
+    EXPECT_NE(d3Fpa->candidateRuntime, d2Authority.candidateRuntime);
+    EXPECT_EQ(d3Fpa->candidateTarget.identity.drawable, drawableD3);
+    EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
+        system, *d3Fpa));
+    ASSERT_NE(d3Runtime, nullptr);
+    ASSERT_TRUE(d3Runtime->RealizationKey());
+    EXPECT_EQ(d3Runtime->RealizationKey()->drawable, drawableD3);
+    EXPECT_EQ(d3Runtime->OutputPresentationTargetIdentity(), d3Fpa->candidateTarget.identity);
+    EXPECT_EQ(d3Runtime->OutputPresentationTargetGeneration(),
+              d3Fpa->candidateTarget.generation.value);
+    EXPECT_EQ(state.presents, 0U)
+        << "only exact feedback-backed PresentRender may submit the fresh initial target";
+    return;
+  }
+
+  constexpr uint64_t startupFeedbackId = 6999;
+  uint64_t startupAssociatedFeedbackId{};
+  uint64_t startupAssociatedAuthority{};
+  WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
+      system,
+      [](bool requestFeedback, bool) { return requestFeedback ? startupFeedbackId : 0; },
+      [&startupAssociatedFeedbackId, &startupAssociatedAuthority](uint64_t id,
+                                                                  uint64_t authority) {
+        startupAssociatedFeedbackId = id;
+        startupAssociatedAuthority = authority;
+        return id == startupFeedbackId && authority != 0;
+      },
+      [](uint64_t id, uint64_t authority) { return id != 0 && authority != 0; }, {}, {});
+  WaylandVulkanOutputRealizationTestAccess::SetMainSurfaceCommitForTesting(system, [] {});
+  system.PresentRender(true, false);
+  EXPECT_EQ(state.presents, 1U);
+  EXPECT_EQ(startupAssociatedFeedbackId, startupFeedbackId);
+  EXPECT_EQ(startupAssociatedAuthority, startupFpa->feedbackProvenanceIdentity);
+  const auto beforeStartupPresented = system.GetPresentationTargetAuthority().Snapshot();
+  EXPECT_FALSE(beforeStartupPresented.active)
+      << "native submission is not physical presentation proof";
+  ASSERT_TRUE(beforeStartupPresented.preparing);
+  EXPECT_EQ(beforeStartupPresented.preparing->identity, startupFpa->candidateTarget.identity);
+
+  WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+      system, {startupFeedbackId, startupFpa->feedbackProvenanceIdentity,
+               CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
+               16666667, 1});
+  ASSERT_TRUE(system.BeginRender())
+      << "owner-thread render progression must consume exact initial PRESENTED feedback";
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+            VulkanRuntimeGenerationController::FirstPresentationAttemptState::PRESENTED)
+      << "outcome="
+      << (WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system)
+              ? static_cast<int>(
+                    *WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(
+                        system))
+              : -1)
+      << " promotionConsumed="
+      << WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system);
 
   const auto startupPta = system.GetPresentationTargetAuthority().Snapshot();
   ASSERT_TRUE(startupPta.active);
   ASSERT_FALSE(startupPta.preparing);
   EXPECT_EQ(activeRuntime->OutputPresentationTargetIdentity(), startupPta.active->identity);
+  EXPECT_EQ(startupPta.active->identity, startupFpa->candidateTarget.identity);
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system));
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasClaimedFirstPresentationAuthority(system))
+      << "successful initial promotion must retire its cached one-shot FPA claim";
+  const uint32_t startupPresentCount = state.presents;
+  ASSERT_EQ(startupPresentCount, 1U);
+  // The startup present's WSI release fence is independent of wp_presentation PRESENTED.
+  // Signal that exact predecessor image release before the later PQ successor attempts
+  // destructive surface activation.
+  state.presentFenceStatus = VK_SUCCESS;
   auto& transitionService = system.GetVideoOutputTransitionService();
   ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
   EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->targetUse->targetIdentity,
@@ -3752,7 +4150,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
       transitionService.Observer().Coordinator().GetActive()->ownerIdentity;
 
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(system, recipe));
-  CApplicationPresentationPolicy applicationPolicy;
   const auto update = applicationPolicy.SetGuiOutputMode(
       GuiOutputMode::HDR, system.SupportsHDRGuiOutput());
   ASSERT_TRUE(update.changed);
@@ -3932,7 +4329,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   EXPECT_FALSE(candidate->IsActive());
   EXPECT_FALSE(candidate->PresentationCommitEntered());
   EXPECT_EQ(candidate->PresentationGraph(), nullptr);
-  EXPECT_EQ(state.presents, 0U);
+  EXPECT_EQ(state.presents, startupPresentCount);
   const auto candidateBindings =
       transitionService.Observer().OwnerBindingsFor(*admittedCorrelation);
   EXPECT_FALSE(std::any_of(candidateBindings.begin(), candidateBindings.end(), [](const auto& binding) {
@@ -4045,6 +4442,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   }
   const auto progressionFacts =
       WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system);
+  const auto activationDiagnostics =
+      WaylandVulkanOutputRealizationTestAccess::ActivationTransactionState(system);
   ASSERT_TRUE(firstPresentation)
       << "the armed GUI-only PQ candidate did not traverse the exact activation transaction; "
       << "controllerState="
@@ -4068,7 +4467,49 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
       << " guiOnly=" << progressionFacts.guiOnly << " armed=" << progressionFacts.armed
       << " preparationIntent=" << progressionFacts.preparationIntent
       << " handedOff=" << progressionFacts.executionHandedOff
-      << " presents=" << state.presents;
+      << " presents=" << state.presents
+      << " failure="
+      << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
+             system)
+      << ":"
+      << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureCode(
+             system)
+      << " presentationEligibility="
+      << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+              ? static_cast<int>(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(
+                                     system)->PresentationEligibility())
+              : -1)
+      << " pendingFpa="
+      << static_cast<bool>(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
+             system))
+      << " ptaActive=" << system.GetPresentationTargetAuthority().Snapshot().active.has_value()
+      << " ptaPreparing="
+      << system.GetPresentationTargetAuthority().Snapshot().preparing.has_value()
+      << " ptaRetiring="
+      << system.GetPresentationTargetAuthority().Snapshot().retiring.has_value()
+      << " controllerCurrentIsCandidate="
+      << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system) == candidate)
+      << " controllerCurrentIsPredecessor="
+      << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system) ==
+          activeRuntime)
+      << " activationTransactionPresent="
+      << WaylandVulkanOutputRealizationTestAccess::HasActivationTransaction(system)
+      << " candidateProvenance="
+      << candidate->OutputTransitionProvenance().has_value()
+      << " candidateTargetReady="
+      << (candidate->WaylandTarget() && candidate->WaylandTarget()->Target().IsReady())
+      << " candidatePresentationCommit=" << candidate->PresentationCommitEntered()
+      << " txPresent=" << activationDiagnostics.present << " txPhase="
+      << activationDiagnostics.phase << " txInitial=" << activationDiagnostics.initial
+      << " txPublicationAttempted=" << activationDiagnostics.candidatePublicationAttempted
+      << " txPublicationReady=" << activationDiagnostics.candidatePublicationReady
+      << " txReservation=" << activationDiagnostics.outputReservationValid
+      << " txHostTicket=" << activationDiagnostics.hostTicketPresent
+      << " txRuntimeTicket=" << activationDiagnostics.runtimeTicketPresent
+      << " txPresentationCommitted=" << activationDiagnostics.presentationCommitted
+      << " txDeferral=" << activationDiagnostics.outputDeferralBegun
+      << " txPredecessorDestroyed="
+      << activationDiagnostics.predecessorSurfaceDestroyed;
   ASSERT_TRUE(firstPresentation->IsValid());
   EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
       system, *firstPresentation));
@@ -4106,7 +4547,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   EXPECT_EQ(system.RuntimeBundle(), candidate);
   EXPECT_TRUE(candidate->IsActive());
   EXPECT_TRUE(candidate->PresentationCommitEntered());
-  EXPECT_EQ(state.presents, 0U);
+  EXPECT_EQ(state.presents, startupPresentCount);
 
   const auto heldFinalPta = system.GetPresentationTargetAuthority().Snapshot();
   ASSERT_TRUE(heldFinalPta.active);
@@ -4169,7 +4610,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   rejectsAlteredAuthority([](auto& authority) {
     authority.predecessorBacking =
         KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
-            PredecessorBackingDisposition::LIVE;
+            PredecessorBackingDisposition::NO_PREDECESSOR;
   });
   rejectsAlteredAuthority([](auto& authority) { authority.predecessorRetiredTarget.reset(); });
   rejectsAlteredAuthority([](auto& authority) {
@@ -4206,8 +4647,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
         return requestFeedback ? firstFeedbackId + feedbackRequests++ : 0;
       },
       [&associatedFeedbackId, &associatedAuthority, &feedbackAssociations,
+       startupPresentCount,
        &state](uint64_t id, uint64_t authority) {
-        EXPECT_EQ(state.presents, feedbackAssociations == 0 ? 0U : feedbackAssociations - 1)
+        EXPECT_EQ(state.presents, startupPresentCount +
+                                      (feedbackAssociations == 0 ? 0U : feedbackAssociations - 1))
             << "each exact attempt must be associated before its native presentation";
         ++feedbackAssociations;
         associatedFeedbackId = id;
@@ -4228,6 +4671,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
         clearedDescription = identity;
         return true;
       });
+  WaylandVulkanOutputRealizationTestAccess::SetMainSurfaceCommitForTesting(
+      system, [] {});
 
   auto* const firstPresentCandidate =
       WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
@@ -4277,6 +4722,113 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
       WaylandVulkanOutputRealizationTestAccess::CandidateImageDescriptionAuthority(system)))
       << "description state=" << static_cast<int>(candidateDescription.state)
       << " attachment=" << static_cast<int>(candidateDescription.attachmentState);
+  const auto pqAuthorityBeforePresent = system.GetPresentationTargetAuthority().Snapshot();
+  const auto pqNativeSurfaceBeforePresent =
+      WaylandVulkanOutputRealizationTestAccess::NativeSurfaceSnapshotForRuntime(system);
+  const auto* const pqReadyOutputBeforePresent =
+      firstPresentCandidate->PqPresentationGraph()->ReadyOutput();
+  ASSERT_TRUE(pqNativeSurfaceBeforePresent);
+  EXPECT_EQ(pqNativeSurfaceBeforePresent->surfaceIdentity,
+            firstPresentCandidate->WaylandTarget()->Target().Identity().surface);
+  EXPECT_EQ(pqNativeSurfaceBeforePresent->geometry.drawableGeneration.value_or(
+                PresentationDrawableGeneration{}),
+            firstPresentCandidate->WaylandTarget()->Target().Identity().drawable);
+  EXPECT_EQ(candidateDescription.state, WaylandCandidateImageDescriptionState::READY);
+  EXPECT_TRUE(firstPresentCandidate->WaylandTarget()->Target().Identity().IsValid());
+  EXPECT_NE(firstPresentCandidate->PqOutputGraph(), nullptr);
+  EXPECT_NE(firstPresentCandidate->PqPresentationGraph(), nullptr);
+  EXPECT_TRUE(firstPresentCandidate->PqPresentationGraph()->CanPresent());
+  EXPECT_NE(pqReadyOutputBeforePresent->view.handle.targetGeneration, 0U);
+  EXPECT_NE(pqReadyOutputBeforePresent->signalEnvelope.targetGeneration, 0U);
+  EXPECT_TRUE(firstPresentCandidate->IsActive()) << "candidate runtime is not execution-active";
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
+      system, *firstPresentation));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+            firstPresentCandidate);
+  EXPECT_EQ(firstPresentation->candidateRuntime,
+            (KODI::VIDEO::PhysicalActivationRuntimeIdentity{
+                firstPresentCandidate->OwnerInstanceIdentity(),
+                firstPresentCandidate->Generation()}));
+  ASSERT_TRUE(firstPresentation->predecessorTarget);
+  ASSERT_TRUE(firstPresentation->plan.predecessorTargetUse);
+  EXPECT_EQ(firstPresentation->predecessorTarget->identity,
+            firstPresentation->plan.predecessorTargetUse->targetIdentity);
+  EXPECT_EQ(firstPresentation->predecessorTarget->generation,
+            firstPresentation->plan.predecessorTargetUse->targetGeneration);
+  EXPECT_EQ(firstPresentation->predecessorTarget.has_value(),
+            firstPresentation->plan.predecessorRuntimeIdentity.has_value());
+  EXPECT_TRUE(pqAuthorityBeforePresent.preparing);
+  EXPECT_EQ(pqAuthorityBeforePresent.preparing->identity, firstPresentation->candidateTarget.identity);
+  EXPECT_EQ(pqAuthorityBeforePresent.preparing->generation,
+            firstPresentation->candidateTarget.generation);
+  EXPECT_EQ(pqAuthorityBeforePresent.preparing->lifecycle, PresentationTargetLifecycle::PREPARING);
+  EXPECT_EQ(pqAuthorityBeforePresent.preparing->useAdmission,
+            PresentationTargetUseAdmission::CLOSED);
+  EXPECT_TRUE(pqAuthorityBeforePresent.active);
+  EXPECT_EQ(pqAuthorityBeforePresent.active->identity, firstPresentation->predecessorTarget->identity);
+  EXPECT_EQ(pqAuthorityBeforePresent.active->generation,
+            firstPresentation->predecessorTarget->generation);
+  EXPECT_EQ(pqAuthorityBeforePresent.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(pqAuthorityBeforePresent.active->useAdmission,
+            PresentationTargetUseAdmission::CLOSED);
+  EXPECT_EQ(pqNativeSurfaceBeforePresent->surfaceIdentity,
+            firstPresentCandidate->WaylandTarget()->Target().Identity().surface);
+  EXPECT_EQ(pqNativeSurfaceBeforePresent->geometry.drawableGeneration.value_or(
+                PresentationDrawableGeneration{}),
+            firstPresentCandidate->WaylandTarget()->Target().Identity().drawable);
+  EXPECT_EQ(firstPresentCandidate->WaylandTarget()->Target().Identity().presentationGeneration,
+            firstPresentation->candidateTarget.generation.value);
+  EXPECT_EQ(firstPresentCandidate->WaylandTarget()->Target().Identity().surface,
+            firstPresentation->candidateTarget.identity.surface);
+  EXPECT_EQ(firstPresentCandidate->WaylandTarget()->Target().Identity().drawable,
+            firstPresentation->candidateTarget.identity.drawable);
+  ASSERT_NE(pqReadyOutputBeforePresent, nullptr);
+  EXPECT_EQ(pqReadyOutputBeforePresent->candidate, firstPresentCandidate->OwnerInstanceIdentity());
+  EXPECT_EQ(pqReadyOutputBeforePresent->runtimeGeneration, firstPresentCandidate->Generation());
+  EXPECT_EQ(pqReadyOutputBeforePresent->executionContext,
+            firstPresentCandidate->PqPresentationGraph()->ExecutionContext());
+  EXPECT_EQ(pqReadyOutputBeforePresent->view.handle.targetGeneration,
+            pqReadyOutputBeforePresent->signalEnvelope.targetGeneration);
+  const KODI::RENDERING::VULKAN::VulkanPqSurfaceActivationIdentity expectedPqActivation{
+      candidateDescription.identity, firstPresentCandidate->WaylandTarget()->Target().Identity()};
+  const bool exactPqDestinationReady =
+      firstPresentCandidate->PqOutputGraph() &&
+      firstPresentCandidate->PqPresentationGraph()->CanPresent() &&
+      pqReadyOutputBeforePresent &&
+      pqReadyOutputBeforePresent->candidate == firstPresentCandidate->OwnerInstanceIdentity() &&
+      pqReadyOutputBeforePresent->runtimeGeneration == firstPresentCandidate->Generation() &&
+      pqReadyOutputBeforePresent->executionContext ==
+          firstPresentCandidate->PqPresentationGraph()->ExecutionContext() &&
+      pqReadyOutputBeforePresent->view.handle.targetGeneration ==
+          pqReadyOutputBeforePresent->signalEnvelope.targetGeneration &&
+      firstPresentCandidate->WaylandTarget()->Target().Identity().IsValid();
+  const auto& pqActivation =
+      WaylandVulkanOutputRealizationTestAccess::PqSurfaceActivation(system);
+  EXPECT_TRUE(expectedPqActivation.IsValid());
+  EXPECT_FALSE(pqActivation.HasTransition());
+  EXPECT_FALSE(pqActivation.IsPoisonedSurface(expectedPqActivation.target.surface));
+  EXPECT_FALSE(pqActivation.HasFirstPresentation(expectedPqActivation));
+  EXPECT_TRUE(pqActivation.CanArm(expectedPqActivation,
+                                  candidateDescription.state ==
+                                      WaylandCandidateImageDescriptionState::READY,
+                                  exactPqDestinationReady));
+  const auto presentIdentityFor = [](const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime)
+      -> std::optional<KODI::RENDERING::VULKAN::VulkanWaylandPresentOperationIdentity> {
+    const auto* const target = runtime.WaylandTarget();
+    if (!target || !target->Target().IsReady())
+      return std::nullopt;
+    const auto* const swapchain = target->Target().Swapchain();
+    const auto* const lifecycle = target->Target().Lifecycle();
+    if (!swapchain || !lifecycle)
+      return std::nullopt;
+    for (uint32_t index = 0; index < swapchain->ImageCount(); ++index)
+    {
+      const auto* const record = lifecycle->Record(index);
+      if (record && record->presentOperation && record->presentOperation->identity.IsValid())
+        return record->presentOperation->identity;
+    }
+    return std::nullopt;
+  };
   system.PresentRender(true, false);
   ASSERT_TRUE(attachedDescription)
       << "claimedFpa="
@@ -4288,7 +4840,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
               : -1)
       << " feedbackRequests=" << feedbackRequests;
   EXPECT_EQ(attachedDescription->runtimeCandidate, candidate->OwnerInstanceIdentity());
-  EXPECT_EQ(state.presents, 0U)
+  EXPECT_EQ(state.presents, startupPresentCount)
       << "candidate presentation waits until the exact description attach is marshalled";
 
   descriptionHarness->executor->Drain();
@@ -4296,15 +4848,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   // identity must be canceled before a later surface commit can associate it with another frame.
   state.acquireResult = VK_NOT_READY;
   system.PresentRender(true, false);
-  EXPECT_EQ(state.presents, 0U);
+  EXPECT_EQ(state.presents, startupPresentCount);
   EXPECT_EQ(cancelledFeedbackId, firstFeedbackId);
   EXPECT_EQ(cancelledAuthority, firstPresentation->feedbackProvenanceIdentity);
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system));
 
   state.acquireResult = VK_SUCCESS;
   system.PresentRender(true, false);
-  ASSERT_EQ(state.presents, 1U)
+  ASSERT_EQ(state.presents, startupPresentCount + 1)
       << "the exact FPA may submit one first candidate presentation";
+  const auto firstPqPresentRelease = presentIdentityFor(*firstPresentCandidate);
+  ASSERT_TRUE(firstPqPresentRelease)
+      << "the first PQ presentation must expose its exact WSI release identity";
+  const auto firstPqFeedbackId = associatedFeedbackId;
+  ASSERT_NE(firstPqFeedbackId, 0U);
   EXPECT_EQ(feedbackRequests, 2U);
   EXPECT_EQ(associatedFeedbackId, firstFeedbackId + 1);
   EXPECT_EQ(associatedAuthority, firstPresentation->feedbackProvenanceIdentity);
@@ -4334,7 +4891,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
                 system, startupPta.active->generation, startupPta.active->identity),
             nullptr);
-
   // A newer desired request is kept outside the immutable in-flight activation. It is queued
   // before both normal resolution and shutdown variants so the test proves it cannot retarget
   // the sealed PQ candidate or start another transition during shutdown.
@@ -4358,6 +4914,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
       WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
           system, {discardedAttempt, firstPresentation->feedbackProvenanceIdentity,
                    CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
+      // Each retry uses a new exact attempt; its earlier WSI image may independently be released
+      // so the test can reach the next attempt without turning compositor feedback into release
+      // evidence.
+      state.presentFenceStatus = VK_SUCCESS;
       ASSERT_TRUE(system.BeginRender());
       EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
                 KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
@@ -4372,7 +4932,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
       system.PresentRender(true, false);
     }
     submittedFeedbackId = firstFeedbackId + 3;
-    ASSERT_EQ(state.presents, 3U);
+    ASSERT_EQ(state.presents, startupPresentCount + 3);
     EXPECT_EQ(associatedFeedbackId, submittedFeedbackId);
     EXPECT_EQ(associatedAuthority, firstPresentation->feedbackProvenanceIdentity);
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), candidate);
@@ -4552,7 +5112,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   // Repeated render/progression while feedback is outstanding must not consume the same
   // one-shot authority twice or submit another physical first-present attempt.
   system.PresentRender(true, false);
-  EXPECT_EQ(state.presents, 1U);
+  EXPECT_EQ(state.presents, startupPresentCount + 1);
   EXPECT_EQ(feedbackRequests, 2U);
   EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system));
@@ -4562,6 +5122,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
       system, {firstFeedbackId + 1, firstPresentation->feedbackProvenanceIdentity,
                CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
+  // This test exercises attempt correlation/retry, not the present-release wait. The exact
+  // WSI fence may signal independently of PRESENTED/DISCARDED feedback; let released images be
+  // reacquired for the subsequent retry attempts.
+  state.presentFenceStatus = VK_SUCCESS;
   ASSERT_TRUE(system.BeginRender());
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system));
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
@@ -4593,7 +5157,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   ASSERT_TRUE(ProgressPqUntilPublished(*firstPresentCandidate));
   ASSERT_TRUE(firstPresentCandidate->PqPresentationGraph()->CanPresent());
   system.PresentRender(true, false);
-  ASSERT_EQ(state.presents, 2U)
+  ASSERT_EQ(state.presents, startupPresentCount + 2)
       << "feedbackRequests=" << feedbackRequests << " pqPhase="
       << (WaylandVulkanOutputRealizationTestAccess::PqActivationPhase(system)
               ? static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::PqActivationPhase(
@@ -4623,6 +5187,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
       system, {firstFeedbackId + 2, firstPresentation->feedbackProvenanceIdentity,
                CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
+  state.presentFenceStatus = VK_SUCCESS;
   ASSERT_TRUE(system.BeginRender());
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
             KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
@@ -4638,7 +5203,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   ASSERT_TRUE(ProgressPqUntilPublished(*firstPresentCandidate));
   ASSERT_TRUE(firstPresentCandidate->PqPresentationGraph()->CanPresent());
   system.PresentRender(true, false);
-  ASSERT_EQ(state.presents, 3U);
+  ASSERT_EQ(state.presents, startupPresentCount + 3);
+  // Keep the final successful candidate image's WSI release pending; the later SDR successor
+  // assertions verify this exact independent retirement evidence remains required.
+  state.presentFenceStatus = VK_NOT_READY;
   EXPECT_EQ(feedbackRequests, 4U);
   EXPECT_EQ(associatedFeedbackId, firstFeedbackId + 3);
   EXPECT_EQ(associatedAuthority, firstPresentation->feedbackProvenanceIdentity);
@@ -4657,7 +5225,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
                1});
   // Stale/wrong evidence cannot block exact evidence from reaching Slice 3's existing sealed
   // promotion transaction.
-  ASSERT_TRUE(system.BeginRender());
+  static_cast<void>(system.BeginRender());
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system),
             (std::optional{KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
                                FirstPresentationOutcome::PRESENTED}));
@@ -4680,6 +5248,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   EXPECT_EQ(promotedPta.retiring->lifecycle, PresentationTargetLifecycle::RETIRING);
   EXPECT_EQ(promotedPta.retiring->useAdmission, PresentationTargetUseAdmission::CLOSED);
   EXPECT_FALSE(promotedPta.terminal);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system),
+            KODI::RENDERING::VULKAN::VulkanRuntimeGenerationState::State::ACTIVE)
+      << "controller must remain active immediately after exact PRESENTED promotion";
 
   const auto& promotedCoordinator = transitionService.Observer().Coordinator();
   ASSERT_TRUE(promotedCoordinator.GetActive());
@@ -4757,6 +5328,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   EXPECT_EQ(afterRetirement.active->identity, firstPresentation->candidateTarget.identity);
   EXPECT_EQ(afterRetirement.active->useAdmission, PresentationTargetUseAdmission::OPEN);
   EXPECT_FALSE(afterRetirement.retiring);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system),
+            KODI::RENDERING::VULKAN::VulkanRuntimeGenerationState::State::ACTIVE)
+      << "controller must remain active after physical predecessor retirement";
   ASSERT_TRUE(afterRetirement.terminal);
   EXPECT_EQ(afterRetirement.terminal->generation, retiringGeneration);
   EXPECT_EQ(afterRetirement.terminal->identity, retiringIdentity);
@@ -4774,6 +5348,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   EXPECT_EQ(reap, KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE);
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system), nullptr);
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), candidate);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system),
+            KODI::RENDERING::VULKAN::VulkanRuntimeGenerationState::State::ACTIVE)
+      << "controller must remain active after retained runtime reaping";
   const auto predecessorBindings = transitionService.OwnerBindingsFor(startupCoordinatorOwner);
   for (const auto& binding : predecessorBindings)
     EXPECT_EQ(binding.lifecycle, OutputOwnerBindingLifecycle::TERMINAL)
@@ -4793,12 +5370,1284 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(int s
   EXPECT_FALSE(afterReap.retiring);
   ASSERT_TRUE(afterReap.terminal);
   EXPECT_EQ(afterReap.terminal->generation, retiringGeneration);
+
+  if (shutdownRace == 0)
+  {
+    // The superseding application preference was deliberately queued while the exact PQ
+    // first-present transaction was unresolved. Once that transaction and predecessor
+    // retirement are complete, drive the same request through the production GUI-only
+    // candidate path in the reverse direction. This qualifies SDR S/I/G admission and ARM;
+    // physical activation of the reverse transition remains outside this test slice.
+    std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedOutputRequestObservation>
+        sdrObservation;
+    std::string reverseProgressTrace;
+    for (unsigned int attempt = 0; attempt < 96 && !sdrObservation; ++attempt)
+    {
+      // A pending runtime replacement makes BeginRender() return false until the controller
+      // reaches its normal CURRENT admission point; each call still advances that production
+      // progression and may expose the staged candidate.
+      const bool began = system.BeginRender();
+      const auto observation =
+          WaylandVulkanOutputRealizationTestAccess::StagedOutputRequestObservation(system);
+      if (observation && observation->request == newerDesired.request)
+        sdrObservation = observation;
+      if (attempt < 4)
+      {
+        const auto progression =
+            WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system);
+        const auto pta = system.GetPresentationTargetAuthority().Snapshot();
+        const auto* const execution =
+            WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+        const bool hostCanStage = WaylandVulkanOutputRealizationTestAccess::
+            CanPrepareDesiredRecipeBesideCurrentRuntime(system);
+        const auto& desiredRecipe =
+            WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+        const auto preparingTarget = pta.preparing;
+        reverseProgressTrace +=
+            " [" + std::to_string(attempt) + ":begin=" + std::to_string(began) +
+            ",hostCanStage=" + std::to_string(hostCanStage) +
+            ",gateReason=" +
+            WaylandVulkanOutputRealizationTestAccess::LastSuccessorGateReason(system) +
+            ",desiredReq=" +
+            std::to_string(desiredRecipe.runtimeOutputRequest.has_value()) +
+            ",desiredDomain=" +
+            std::to_string(desiredRecipe.runtimeOutputRequest
+                               ? static_cast<int>(desiredRecipe.runtimeOutputRequest->domain)
+                               : -1) +
+            ",desiredParticipants=" +
+            std::to_string(desiredRecipe.runtimeOutputRequest
+                               ? static_cast<int>(desiredRecipe.runtimeOutputRequest->participants)
+                               : -1) +
+            ",requestValid=" +
+            std::to_string(desiredRecipe.runtimeOutputRequest &&
+                           desiredRecipe.runtimeOutputRequest->IsValid()) +
+            ",desiredVideo=" + std::to_string(desiredRecipe.videoRequest.has_value()) +
+            ",desiredIntent=" +
+            std::to_string(desiredRecipe.videoOutputPreparationIntent.has_value()) +
+            ",desiredCorrelation=" +
+            std::to_string(desiredRecipe.outputTransitionCorrelation.has_value()) +
+            ",desiredPolicy=" +
+            std::to_string(static_cast<int>(desiredRecipe.outputPolicy.encoding)) + "/" +
+            std::to_string(static_cast<int>(desiredRecipe.outputPolicy.outputPrimaries)) + "/" +
+            std::to_string(desiredRecipe.outputPolicy.IsValid()) + "/" +
+            std::to_string(desiredRecipe.outputPolicy.generation) + "/" +
+            std::to_string(desiredRecipe.runtimeOutputRequest
+                               ? desiredRecipe.runtimeOutputRequest->generation
+                               : 0) +
+            ",preparingOutput=" +
+            std::to_string(preparingTarget
+                               ? static_cast<int>(preparingTarget->identity.output.surfaceEncoding)
+                               : -1) + "/" +
+            std::to_string(preparingTarget
+                               ? static_cast<int>(preparingTarget->identity.output.primaries)
+                               : -1) + "/" +
+            std::to_string(preparingTarget
+                               ? static_cast<int>(preparingTarget->identity.output.transfer)
+                               : -1) + "/" +
+            std::to_string(preparingTarget
+                               ? static_cast<int>(preparingTarget->identity.output.targetEncoding)
+                               : -1) +
+            ",preparingTarget=" +
+            std::to_string(preparingTarget
+                               ? preparingTarget->identity.surface.generation
+                               : uint64_t{0}) + "/" +
+            std::to_string(preparingTarget ? preparingTarget->identity.drawable.value : 0) +
+            ",surfaceExact=" +
+            std::to_string(preparingTarget &&
+                           preparingTarget->identity.surface == nativeSnapshot.surfaceIdentity) +
+            ",drawableExact=" +
+            std::to_string(preparingTarget &&
+                           preparingTarget->identity.drawable == nativeSnapshot.drawableGeneration) +
+            ",desiredSurface=" +
+            std::to_string(desiredRecipe.surfaceIdentity.generation) + "/" +
+            std::to_string(nativeSnapshot.drawableGeneration.value) + ",snapshotSurface=" +
+            std::to_string(nativeSnapshot.surfaceIdentity.generation) + "/" +
+            std::to_string(nativeSnapshot.drawableGeneration.value) +
+            ",staged=" + std::to_string(progression.staged) +
+            ",request=" + std::to_string(progression.request) +
+            ",scope=" + std::to_string(progression.scope) +
+            ",correlation=" + std::to_string(progression.correlation) +
+            ",armed=" + std::to_string(progression.armed) +
+            ",handedOff=" + std::to_string(progression.executionHandedOff) +
+            ",active=" + std::to_string(pta.active ? pta.active->generation.value : 0) +
+            ",preparing=" + std::to_string(pta.preparing ? pta.preparing->generation.value : 0) +
+            ",retained=" + std::to_string(
+                                WaylandVulkanOutputRealizationTestAccess::
+                                    RetainedPredecessorRuntime(system) != nullptr) +
+            ",executionOwner=" +
+            std::to_string(execution ? execution->OwnerInstanceIdentity().value : 0) + "]";
+      }
+      if (auto* const retained =
+              WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system))
+      {
+        ADD_FAILURE() << "reverse SDR progression began retaining a predecessor before the exact "
+                         "SDR request reached candidate admission; iteration="
+                      << attempt << " retainedOwner="
+                      << retained->OwnerInstanceIdentity().value << " retainedGeneration="
+                      << retained->Generation() << " retainedTargetGeneration="
+                      << retained->OutputPresentationTargetGeneration() << " retainedEncoding="
+                      << static_cast<int>(retained->OutputTransform().surfaceEncoding)
+                      << " ptaActive="
+                      << (system.GetPresentationTargetAuthority().Snapshot().active
+                              ? system.GetPresentationTargetAuthority()
+                                    .Snapshot()
+                                    .active->generation.value
+                              : 0)
+                      << " ptaPreparing="
+                      << (system.GetPresentationTargetAuthority().Snapshot().preparing
+                              ? system.GetPresentationTargetAuthority()
+                                    .Snapshot()
+                                    .preparing->generation.value
+                              : 0)
+                      << " currentOwner="
+                      << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                              ? WaylandVulkanOutputRealizationTestAccess::
+                                    CurrentExecutionRuntime(system)
+                                    ->OwnerInstanceIdentity()
+                                    .value
+                              : 0)
+                      << " currentEncoding="
+                      << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                              ? static_cast<int>(WaylandVulkanOutputRealizationTestAccess::
+                                                     CurrentExecutionRuntime(system)
+                                                     ->OutputTransform()
+                                                     .surfaceEncoding)
+                              : -1)
+                      << " staged="
+                      << WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system)
+                      << " progress=" << reverseProgressTrace;
+        break;
+      }
+    }
+    ASSERT_TRUE(sdrObservation)
+        << "the queued GUI-only SDR preference did not reach runtime candidate admission"
+        << " progress=" << reverseProgressTrace
+        << " pendingRequest="
+        << static_cast<bool>(WaylandVulkanOutputRealizationTestAccess::
+                                 PendingRuntimeOutputRequest(system))
+        << " recipeRequest="
+        << static_cast<bool>(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                                 .runtimeOutputRequest)
+        << " recipeCorrelation="
+        << static_cast<bool>(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                                 .outputTransitionCorrelation)
+        << " recipeVideo="
+        << static_cast<bool>(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                                 .videoRequest)
+        << " recipeIntent="
+        << static_cast<bool>(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                                 .videoOutputPreparationIntent)
+        << " runtimeState="
+        << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                ? static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::
+                                       RuntimeControllerState(system))
+                : -1)
+        << " stagedCandidate="
+        << (WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system) != nullptr)
+        << " lastProgressFailure="
+        << WaylandVulkanOutputRealizationTestAccess::
+               RuntimeControllerLastProgressFailureReason(system)
+        << " lastProgressFailureCode="
+        << WaylandVulkanOutputRealizationTestAccess::
+               RuntimeControllerLastProgressFailureCode(system)
+        << " lastOutputResolveFailure="
+        << WaylandVulkanOutputRealizationTestAccess::
+               LastOutputResolveFailureReason(system)
+        << " lastOutputResolveFailureDetail="
+        << WaylandVulkanOutputRealizationTestAccess::
+               LastOutputResolveFailureDetail(system)
+        << " currentOutputPolicy="
+        << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system) &&
+                    WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                        ->OutputPolicy()
+                ? static_cast<int>(WaylandVulkanOutputRealizationTestAccess::
+                                       CurrentExecutionRuntime(system)
+                                           ->OutputPolicy()
+                                           ->encoding)
+                : -1)
+        << " desiredOutputPolicy="
+        << static_cast<int>(WaylandVulkanOutputRealizationTestAccess::
+                                DesiredRecipe(system)
+                                .outputPolicy.encoding)
+        << " currentTransform="
+        << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                ? static_cast<int>(WaylandVulkanOutputRealizationTestAccess::
+                                      CurrentExecutionRuntime(system)
+                                      ->OutputTransform()
+                                      .encoding)
+                : -1)
+        << " fpaPending="
+        << WaylandVulkanOutputRealizationTestAccess::
+               PendingFirstPresentationAuthority(system).has_value()
+        << " ptaActiveEncoding="
+        << (system.GetPresentationTargetAuthority().Snapshot().active
+                ? static_cast<int>(system.GetPresentationTargetAuthority()
+                                      .Snapshot()
+                                      .active->identity.output.surfaceEncoding)
+                : -1)
+        << " ptaPreparingEncoding="
+        << (system.GetPresentationTargetAuthority().Snapshot().preparing
+                ? static_cast<int>(system.GetPresentationTargetAuthority()
+                                      .Snapshot()
+                                      .preparing->identity.output.surfaceEncoding)
+                : -1)
+        << " ptaActiveGeneration="
+        << (system.GetPresentationTargetAuthority().Snapshot().active
+                ? system.GetPresentationTargetAuthority()
+                      .Snapshot()
+                      .active->generation.value
+                : 0)
+        << " ptaActiveDrawableGeneration="
+        << (system.GetPresentationTargetAuthority().Snapshot().active
+                ? system.GetPresentationTargetAuthority()
+                      .Snapshot()
+                      .active->identity.drawable.value
+                : 0)
+        << " ptaActiveSurfaceIdentity="
+        << (system.GetPresentationTargetAuthority().Snapshot().active
+                ? system.GetPresentationTargetAuthority()
+                      .Snapshot()
+                      .active->identity.surface.generation
+                : 0)
+        << " currentRuntimeGeneration="
+        << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                      ->Generation()
+                : 0)
+        << " currentOutputTargetGeneration="
+        << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                      ->OutputPresentationTargetGeneration()
+                : 0)
+        << " currentOutputTargetEncoding="
+        << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                ? static_cast<int>(WaylandVulkanOutputRealizationTestAccess::
+                                       CurrentExecutionRuntime(system)
+                                       ->OutputTransform()
+                                       .surfaceEncoding)
+                : -1)
+        << " currentRuntimeOwner="
+        << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                      ->OwnerInstanceIdentity()
+                      .value
+                : 0)
+        << " coordinatorActiveOwner="
+        << (transitionService.Observer().Coordinator().GetActive()
+                ? transitionService.Observer().Coordinator().GetActive()->ownerIdentity.value
+                : 0)
+        << " coordinatorPending="
+        << static_cast<bool>(transitionService.Observer().Coordinator().GetPending())
+        << " coordinatorActiveTransition="
+        << (transitionService.Observer().Coordinator().GetActive()
+                ? transitionService.Observer().Coordinator().GetActive()->transitionGeneration
+                : 0)
+        << " coordinatorActiveRequest="
+        << (transitionService.Observer().Coordinator().GetActive() &&
+                    transitionService.Observer().Coordinator().GetActive()->authorization
+                        .runtimeOutputRequest
+                ? transitionService.Observer().Coordinator().GetActive()->authorization
+                      .runtimeOutputRequest->generation
+                : 0)
+        << " currentActiveOutputOwner="
+        << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                      ->ActiveOutputOwnerIdentity()
+                      .value
+                : 0)
+        << " hostCanStageBesideActive="
+        << WaylandVulkanOutputRealizationTestAccess::
+               CanPrepareDesiredRecipeBesideCurrentRuntime(system)
+        << " retainedPredecessor="
+        << WaylandVulkanOutputRealizationTestAccess::HasRetainedPredecessor(system)
+        << " presentCalls=" << state.presents
+        << " firstAttemptState="
+        << static_cast<int>(WaylandVulkanOutputRealizationTestAccess::
+                                FirstPresentationAttemptStatus(system))
+        << " firstOutcome="
+        << (WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system)
+                ? static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::
+                                       FirstPresentationOutcome(system))
+                : -1);
+    const auto presentsBeforeSdrFirstPresentation = state.presents;
+    EXPECT_EQ(sdrObservation->request.domain, RuntimeOutputDomain::SDR);
+    EXPECT_EQ(sdrObservation->request.participants, RuntimeOutputParticipants::GUI_ONLY);
+    ASSERT_TRUE(sdrObservation->sigtQualification);
+    EXPECT_EQ(sdrObservation->armState, VulkanRuntimePresentationArmState::ARMED);
+    EXPECT_TRUE(sdrObservation->sigtQualification->surfaceQualified);
+    EXPECT_TRUE(sdrObservation->sigtQualification->imageDescriptionQualified);
+    EXPECT_TRUE(sdrObservation->sigtQualification->guiQualified);
+    EXPECT_EQ(sdrObservation->sigtQualification->imageDescriptionResourceGeneration, 0U);
+    EXPECT_EQ(sdrObservation->sigtQualification->videoRenderTarget,
+              VulkanRuntimeStagedOutputRequestObservation::SigtQualification::
+                  VideoRenderTargetRequirement::NOT_REQUIRED);
+
+    const auto sdrPta = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(sdrPta.active);
+    ASSERT_TRUE(sdrPta.preparing);
+    EXPECT_EQ(sdrPta.active->identity, promotedPta.active->identity);
+    EXPECT_EQ(sdrPta.active->generation, promotedPta.active->generation);
+    EXPECT_EQ(sdrPta.active->identity.output.surfaceEncoding, OutputSurfaceEncoding::PQ);
+    EXPECT_EQ(sdrPta.preparing->identity, sdrObservation->sigtQualification->presentationIdentity);
+    EXPECT_EQ(sdrPta.preparing->generation,
+              sdrObservation->sigtQualification->presentationGeneration);
+
+    const auto* const sdrCandidate =
+        WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+    ASSERT_NE(sdrCandidate, nullptr);
+    EXPECT_NE(sdrCandidate, candidate);
+    EXPECT_EQ(sdrCandidate->OutputPresentationTargetIdentity(), sdrPta.preparing->identity);
+    EXPECT_EQ(sdrCandidate->OutputPresentationTargetGeneration(),
+              sdrPta.preparing->generation.value);
+    EXPECT_EQ(sdrCandidate->OutputTransform().surfaceEncoding, OutputSurfaceEncoding::SDR);
+    EXPECT_EQ(sdrCandidate->OutputTransform().primaries, OutputColorPrimaries::BT709);
+    EXPECT_EQ(sdrCandidate->OutputTransform().transfer, OutputColorTransfer::SDR);
+    EXPECT_EQ(sdrCandidate->OutputTransform().inputMode,
+              VulkanCompositionWorkingMode::SDR_LINEAR_BT709);
+    EXPECT_FALSE(sdrCandidate->CandidateImageDescription());
+    EXPECT_FALSE(sdrCandidate->PqOutputContract());
+
+    const auto& coordinator = transitionService.Observer().Coordinator();
+    ASSERT_TRUE(coordinator.GetActive());
+    ASSERT_TRUE(coordinator.GetPending());
+    EXPECT_EQ(coordinator.GetActive()->ownerIdentity,
+              firstPresentation->reservation.coordinator.successorOwnerIdentity);
+    EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::READY);
+    EXPECT_EQ(coordinator.GetPending()->authorization.runtimeOutputRequest,
+              newerDesired.request);
+    EXPECT_EQ(coordinator.GetPending()->preparedResources.metadata.state,
+              OutputResourceRequirementState::NOT_REQUIRED);
+    EXPECT_EQ(coordinator.GetPending()->preparedResources.target.state,
+              OutputResourceRequirementState::NOT_REQUIRED);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), candidate)
+        << "candidate qualification/ARM must not itself transfer execution authority";
+
+    EXPECT_EQ(sdrCandidate->OutputTransform().runtimeOutputRequest,
+              std::optional{newerDesired.request});
+    EXPECT_EQ(sdrCandidate->OutputPresentationTargetIdentity(), sdrPta.preparing->identity);
+    EXPECT_EQ(sdrCandidate->OutputPresentationTargetGeneration(),
+              sdrPta.preparing->generation.value);
+
+    // Continue the same reverse-SDR production candidate through execution handoff and the
+    // already-qualified activation transaction. Physical currentness remains PQ until this
+    // candidate's own exact Wayland PRESENTED feedback is consumed.
+    std::optional<
+        KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::FirstPresentationAuthority>
+        sdrFirstPresentation;
+    KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress lastSdrProgress{
+        KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress::UNAVAILABLE};
+    for (unsigned int attempt = 0; attempt < 96 && !sdrFirstPresentation; ++attempt)
+    {
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+      lastSdrProgress =
+          WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+      sdrFirstPresentation =
+          WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+    }
+    const auto blockedOnPresentReleaseActivation =
+        WaylandVulkanOutputRealizationTestAccess::ActivationTransactionState(system);
+    if (!sdrFirstPresentation)
+    {
+      // The request/admission bridge is proven through execution handoff. Exact Wayland
+      // PRESENTED promoted the PQ predecessor, but does not release WSI references. Keep the
+      // present fence NOT_READY to prove destructive activation waits for its separate evidence.
+      const auto activePta = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(activePta.active);
+      auto* const pqRuntime =
+          WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
+              system, activePta.active->generation, activePta.active->identity);
+      ASSERT_NE(pqRuntime, nullptr)
+          << "lastProgress=" << static_cast<int>(lastSdrProgress)
+          << " currentRuntime="
+          << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                  ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                        ->Generation()
+                  : 0)
+          << " controllerStatePresent="
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system).has_value();
+      auto* const pqWayland = pqRuntime->WaylandTarget();
+      ASSERT_NE(pqWayland, nullptr);
+      ASSERT_TRUE(pqWayland->Target().IsReady());
+      const auto* const pqLifecycle = pqWayland->Target().Lifecycle();
+      const auto* const pqSwapchain = pqWayland->Target().Swapchain();
+      ASSERT_NE(pqLifecycle, nullptr);
+      ASSERT_NE(pqSwapchain, nullptr);
+      std::size_t presentedPqImages{};
+      for (uint32_t index = 0; index < pqSwapchain->ImageCount(); ++index)
+      {
+        if (pqLifecycle->State(index) ==
+            KODI::RENDERING::VULKAN::VulkanWaylandImageState::PRESENT_QUEUED)
+          ++presentedPqImages;
+      }
+      ASSERT_TRUE(blockedOnPresentReleaseActivation.present);
+      EXPECT_TRUE(blockedOnPresentReleaseActivation.candidatePublicationReady);
+      EXPECT_TRUE(blockedOnPresentReleaseActivation.outputDeferralBegun);
+      EXPECT_TRUE(blockedOnPresentReleaseActivation.physicalActivationPlanValid);
+      EXPECT_TRUE(blockedOnPresentReleaseActivation.destructiveActivationRequired);
+      EXPECT_FALSE(blockedOnPresentReleaseActivation.predecessorSurfaceDestructionPerformed);
+      EXPECT_FALSE(pqWayland->Target().CanDestroy());
+      EXPECT_FALSE(pqWayland->Target().CanDestroyForDestructiveActivation())
+          << "the present fence is not release evidence until its exact fence signals";
+      EXPECT_TRUE(pqRuntime->IsLocallyQuiescent())
+          << "application/runtime quiescence is independently established";
+      EXPECT_GT(presentedPqImages, 0U);
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
+          system));
+      const auto blockedPta = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(blockedPta.active);
+      ASSERT_TRUE(blockedPta.preparing);
+      EXPECT_EQ(blockedPta.active->identity.output.surfaceEncoding, OutputSurfaceEncoding::PQ);
+      EXPECT_EQ(blockedPta.preparing->identity.output.surfaceEncoding, OutputSurfaceEncoding::SDR);
+      ASSERT_TRUE(coordinator.GetActive());
+      ASSERT_TRUE(coordinator.GetPending());
+      EXPECT_EQ(coordinator.GetPending()->authorization.runtimeOutputRequest,
+                newerDesired.request);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                sdrCandidate);
+      state.presentFenceStatus = VK_SUCCESS;
+      EXPECT_TRUE(pqWayland->Target().CanDestroyForDestructiveActivation());
+      std::size_t stillQueuedImages{};
+      for (uint32_t index = 0; index < pqSwapchain->ImageCount(); ++index)
+      {
+        if (pqLifecycle->State(index) ==
+            KODI::RENDERING::VULKAN::VulkanWaylandImageState::PRESENT_QUEUED)
+          ++stillQueuedImages;
+      }
+      EXPECT_GT(stillQueuedImages, 0U);
+      const auto stillPhysicalPq = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(stillPhysicalPq.active);
+      ASSERT_TRUE(stillPhysicalPq.preparing);
+      EXPECT_EQ(stillPhysicalPq.active->identity.output.surfaceEncoding, OutputSurfaceEncoding::PQ)
+          << "WSI release evidence alone must not promote the SDR successor";
+      EXPECT_EQ(stillPhysicalPq.preparing->identity.output.surfaceEncoding,
+                OutputSurfaceEncoding::SDR);
+      for (unsigned int attempt = 0; attempt < 96 && !sdrFirstPresentation; ++attempt)
+      {
+        state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+        static_cast<void>(WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system));
+        sdrFirstPresentation =
+            WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+      }
+    }
+
+    const auto postPresentReleaseActivation =
+        WaylandVulkanOutputRealizationTestAccess::ActivationTransactionState(system);
+    const auto outputActivationDiagnostics =
+        WaylandVulkanOutputRealizationTestAccess::OutputActivationDiagnostics(system);
+    EXPECT_EQ(outputActivationDiagnostics.stage,
+              KODI::WINDOWING::WAYLAND::OutputActivationDiagnosticStage::READY);
+    EXPECT_TRUE(outputActivationDiagnostics.reservationValid);
+    EXPECT_TRUE(outputActivationDiagnostics.reservationCorrelationMatches);
+    EXPECT_TRUE(outputActivationDiagnostics.reservationPhysicalPlanMatches);
+    EXPECT_GT(outputActivationDiagnostics.coordinatorPhysicalActivationPlanGeneration, 0U);
+    EXPECT_GT(outputActivationDiagnostics.candidateSurfaceTokenGeneration, 0U);
+    EXPECT_GT(outputActivationDiagnostics.activationAttemptGeneration, 0U);
+
+    ASSERT_TRUE(sdrFirstPresentation)
+        << "the exact SDR candidate never reached its first-presentation authority"
+        << " controllerState="
+        << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                ? static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::
+                                       RuntimeControllerState(system))
+                : -1)
+        << " activationPhase="
+        << (WaylandVulkanOutputRealizationTestAccess::ActivationPhase(system)
+                ? static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::
+                                       ActivationPhase(system))
+                : -1)
+        << " blockedOnPresentRelease=" << blockedOnPresentReleaseActivation.present << "/"
+        << blockedOnPresentReleaseActivation.predecessorSurfaceDestructionPerformed
+        << " postPresentReleaseActivationTx=" << postPresentReleaseActivation.present << "/"
+        << postPresentReleaseActivation.phase << "/"
+        << postPresentReleaseActivation.candidatePublicationAttempted << "/"
+        << postPresentReleaseActivation.candidatePublicationReady << "/"
+        << postPresentReleaseActivation.outputReservationValid << "/"
+        << postPresentReleaseActivation.physicalActivationPlanValid << "/"
+        << postPresentReleaseActivation.destructiveActivationRequired << "/"
+        << postPresentReleaseActivation.hostTicketPresent << "/"
+        << postPresentReleaseActivation.runtimeTicketPresent << "/"
+        << postPresentReleaseActivation.presentationCommitted << "/"
+        << postPresentReleaseActivation.outputDeferralBegun << "/"
+        << postPresentReleaseActivation.predecessorSurfaceDestructionPerformed << "/"
+        << postPresentReleaseActivation.predecessorSurfaceDestroyed
+        << " outputActivationDiagnosticStage="
+        << static_cast<int>(outputActivationDiagnostics.stage)
+        << " coordinatorResult=" << outputActivationDiagnostics.coordinatorResult
+        << " ownerBindingStatus=" << outputActivationDiagnostics.ownerBindingStatus
+        << " ownerBindingFailure=" << outputActivationDiagnostics.ownerBindingFailure
+        << " ownerBindingKind=" << outputActivationDiagnostics.ownerBindingResourceKind
+        << " ownerBindingMatches=" << outputActivationDiagnostics.ownerBindingMatchCount
+        << " reservation=" << outputActivationDiagnostics.reservationValid << "/"
+        << outputActivationDiagnostics.reservationCorrelationMatches << "/"
+        << outputActivationDiagnostics.reservationPhysicalPlanMatches
+        << " coordinatorPlanGeneration="
+        << outputActivationDiagnostics.coordinatorPhysicalActivationPlanGeneration
+        << " candidateSurfaceToken="
+        << outputActivationDiagnostics.candidateSurfaceTokenGeneration
+        << " activationAttempt=" << outputActivationDiagnostics.activationAttemptGeneration
+        << " candidateActive=" << sdrCandidate->IsActive()
+        << " presentationCommitted=" << sdrCandidate->PresentationCommitEntered()
+        << " executionCurrent="
+        << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system) ==
+            sdrCandidate)
+        << " outputProgression="
+        << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).request << "/"
+        << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).scope << "/"
+        << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).correlation
+        << "/" << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).armed
+        << " lastFailure="
+        << WaylandVulkanOutputRealizationTestAccess::
+               RuntimeControllerLastProgressFailureReason(system)
+        << " retained="
+        << (WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system) != nullptr)
+        << " ptaActive="
+        << (system.GetPresentationTargetAuthority().Snapshot().active
+                ? system.GetPresentationTargetAuthority().Snapshot().active->generation.value
+                : 0)
+        << " ptaPreparing="
+        << (system.GetPresentationTargetAuthority().Snapshot().preparing
+                ? system.GetPresentationTargetAuthority().Snapshot().preparing->generation.value
+                : 0)
+        << " ptaRetiring="
+        << (system.GetPresentationTargetAuthority().Snapshot().retiring
+                ? system.GetPresentationTargetAuthority().Snapshot().retiring->generation.value
+                : 0)
+        << " presents=" << state.presents;
+    ASSERT_TRUE(sdrFirstPresentation->IsValid());
+    EXPECT_EQ(sdrFirstPresentation->candidateRuntime.owner,
+              sdrCandidate->OwnerInstanceIdentity());
+    EXPECT_EQ(sdrFirstPresentation->candidateRuntime.runtimeGeneration,
+              sdrCandidate->Generation());
+    EXPECT_EQ(sdrFirstPresentation->candidateTarget.identity, sdrPta.preparing->identity);
+    EXPECT_EQ(sdrFirstPresentation->candidateTarget.generation, sdrPta.preparing->generation);
+    ASSERT_TRUE(sdrFirstPresentation->predecessorTarget);
+    EXPECT_EQ(sdrFirstPresentation->predecessorTarget->identity, sdrPta.active->identity);
+    EXPECT_EQ(sdrFirstPresentation->predecessorTarget->generation, sdrPta.active->generation);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+              sdrCandidate);
+    const auto sdrHeldPta = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(sdrHeldPta.active);
+    ASSERT_TRUE(sdrHeldPta.preparing);
+    EXPECT_EQ(sdrHeldPta.active->identity, promotedPta.active->identity);
+    EXPECT_EQ(sdrHeldPta.preparing->identity, sdrFirstPresentation->candidateTarget.identity);
+    EXPECT_EQ(sdrHeldPta.preparing->lifecycle, PresentationTargetLifecycle::PREPARING);
+    ASSERT_TRUE(coordinator.GetActive());
+    ASSERT_TRUE(coordinator.GetPending());
+    EXPECT_EQ(coordinator.GetPending()->authorization.runtimeOutputRequest,
+              newerDesired.request);
+    // The joined test must provide the real GUI-only output that production presents. Reaching
+    // FPA proves activation authority only; it does not fabricate a completed output publication.
+    auto* const sdrExecutionRuntime =
+        WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+    ASSERT_EQ(sdrExecutionRuntime, sdrCandidate);
+    ASSERT_TRUE(SubmitEmptyGuiFrame(*sdrExecutionRuntime));
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    ASSERT_EQ(sdrExecutionRuntime->GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+    ASSERT_EQ(sdrExecutionRuntime->FrameCoordinator()->Advance(
+                  GuiOnlyFrameInput(*sdrExecutionRuntime)),
+              VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    for (unsigned int attempt = 0;
+         attempt < 32 && !sdrExecutionRuntime->OutputGraph()->Publication().Current(); ++attempt)
+    {
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+      sdrExecutionRuntime->ProgressNativeFrameWork();
+      static_cast<void>(sdrExecutionRuntime->FrameCoordinator()->Reconcile());
+    }
+    ASSERT_TRUE(sdrExecutionRuntime->OutputGraph()->Publication().Current())
+        << "GUI-only SDR composition completed but its output realization was not published";
+    EXPECT_EQ(state.presents, presentsBeforeSdrFirstPresentation)
+        << "candidate staging/ARM/activation must not be treated as compositor presentation";
+
+    const auto reversePresentationCount = state.presents;
+    const auto reverseFeedbackRequestCount = feedbackRequests;
+    system.PresentRender(true, false);
+    ASSERT_EQ(state.presents, reversePresentationCount + 1);
+    ASSERT_EQ(feedbackRequests, reverseFeedbackRequestCount + 1);
+    const auto sdrFeedbackId = associatedFeedbackId;
+    ASSERT_NE(sdrFeedbackId, 0U);
+    EXPECT_EQ(associatedAuthority, sdrFirstPresentation->feedbackProvenanceIdentity);
+    EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
+    EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system));
+
+    // Submit success is not physical promotion. Only the feedback ID and authority paired with
+    // this exact SDR first-present attempt are delivered as PRESENTED.
+    const auto beforeSdrPresented = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(beforeSdrPresented.active);
+    ASSERT_TRUE(beforeSdrPresented.preparing);
+    EXPECT_EQ(beforeSdrPresented.active->identity, promotedPta.active->identity);
+    EXPECT_EQ(beforeSdrPresented.preparing->identity, sdrFirstPresentation->candidateTarget.identity);
+    WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+        system, {sdrFeedbackId, sdrFirstPresentation->feedbackProvenanceIdentity,
+                 CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
+                 16666667, 1});
+    static_cast<void>(system.BeginRender());
+
+    const auto sdrPromotedPta = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(sdrPromotedPta.active);
+    ASSERT_TRUE(sdrPromotedPta.retiring);
+    EXPECT_FALSE(sdrPromotedPta.preparing);
+    EXPECT_EQ(sdrPromotedPta.active->identity, sdrFirstPresentation->candidateTarget.identity);
+    EXPECT_EQ(sdrPromotedPta.active->generation, sdrFirstPresentation->candidateTarget.generation);
+    EXPECT_EQ(sdrPromotedPta.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+    EXPECT_EQ(sdrPromotedPta.active->useAdmission, PresentationTargetUseAdmission::OPEN);
+    EXPECT_EQ(sdrPromotedPta.retiring->identity, sdrFirstPresentation->predecessorTarget->identity);
+    EXPECT_EQ(sdrPromotedPta.retiring->generation,
+              sdrFirstPresentation->predecessorTarget->generation);
+    EXPECT_EQ(sdrPromotedPta.retiring->lifecycle, PresentationTargetLifecycle::RETIRING);
+    EXPECT_EQ(sdrPromotedPta.retiring->useAdmission, PresentationTargetUseAdmission::CLOSED);
+    EXPECT_FALSE(sdrPromotedPta.terminal &&
+                 sdrPromotedPta.terminal->generation ==
+                     sdrFirstPresentation->predecessorTarget->generation)
+        << "the just-promoted predecessor must remain RETIRING; an older terminal-history entry "
+           "may coexist in the authority snapshot";
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system),
+              (std::optional{KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+                                 FirstPresentationOutcome::PRESENTED}));
+    EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(
+        system));
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+              sdrCandidate);
+    ASSERT_TRUE(coordinator.GetActive());
+    EXPECT_EQ(coordinator.GetActive()->ownerIdentity,
+              sdrFirstPresentation->reservation.coordinator.successorOwnerIdentity);
+    EXPECT_FALSE(coordinator.GetPending());
+
+    auto* const retainedPqPredecessor =
+        WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+    ASSERT_EQ(retainedPqPredecessor, candidate);
+    EXPECT_EQ(retainedPqPredecessor->OutputPresentationTargetIdentity(),
+              sdrFirstPresentation->predecessorTarget->identity);
+    EXPECT_EQ(retainedPqPredecessor->OutputPresentationTargetGeneration(),
+              sdrFirstPresentation->predecessorTarget->generation.value);
+    ASSERT_TRUE(retainedPqPredecessor->IsLocallyQuiescent());
+    ASSERT_TRUE(retainedPqPredecessor->CompositionGraph());
+    EXPECT_FALSE(retainedPqPredecessor->CompositionGraph()->Targets().HasOutstandingOwnership());
+    const auto pqComposition =
+        retainedPqPredecessor->CompositionGraph()->ObserveTargetPreparation();
+    ASSERT_TRUE(pqComposition);
+    EXPECT_EQ(pqComposition->poolGeneration, 47U);
+    EXPECT_NE(pqComposition->poolGeneration, retainedPqPredecessor->Generation())
+        << "the composition pool generation and candidate runtime generation are independent "
+           "identity domains";
+    const auto pqOwnerBindings = transitionService.OwnerBindingsFor(
+        retainedPqPredecessor->ActiveOutputOwnerIdentity());
+    const auto pqGuiBinding =
+        std::find_if(pqOwnerBindings.begin(), pqOwnerBindings.end(), [](const auto& binding)
+                     { return binding.kind == OutputResourceKind::GUI_COMPOSITE; });
+    ASSERT_NE(pqGuiBinding, pqOwnerBindings.end());
+    ASSERT_TRUE(pqGuiBinding->ownerResourceGeneration);
+    EXPECT_EQ(*pqGuiBinding->ownerResourceGeneration, retainedPqPredecessor->Generation())
+        << "the retirement resource identity must name this runtime-owned GUI composition, not "
+           "reuse its pool generation as an owner identity";
+    EXPECT_NE(*pqGuiBinding->ownerResourceGeneration, pqComposition->poolGeneration);
+
+    // Exercise the existing Slice-5 retirement/reap boundary for the reverse transition too.
+    const auto reverseRetiringGeneration = sdrPromotedPta.retiring->generation;
+    const auto reverseRetiringIdentity = sdrPromotedPta.retiring->identity;
+    WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
+    const auto afterSdrRetirement = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(afterSdrRetirement.active);
+    EXPECT_EQ(afterSdrRetirement.active->generation, sdrFirstPresentation->candidateTarget.generation);
+    EXPECT_FALSE(afterSdrRetirement.retiring);
+    ASSERT_TRUE(afterSdrRetirement.terminal);
+    EXPECT_EQ(afterSdrRetirement.terminal->generation, reverseRetiringGeneration);
+    EXPECT_EQ(afterSdrRetirement.terminal->identity, reverseRetiringIdentity);
+    auto reverseReap =
+        KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::PENDING;
+    // Hold an exact acquired composition target with no GPU work submitted. This is the precise
+    // outstanding ownership that must prevent GUI_COMPOSITE terminalization and predecessor reap.
+    VulkanCompositionTargetLease heldCompositionTarget;
+    ASSERT_EQ(retainedPqPredecessor->CompositionGraph()->Targets().Acquire(heldCompositionTarget),
+              VulkanCompositionTargetPoolStatus::ACQUIRED);
+    reverseReap = WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
+    EXPECT_EQ(reverseReap,
+              KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::PENDING);
+    EXPECT_TRUE(retainedPqPredecessor->CompositionGraph()->Targets().HasOutstandingOwnership());
+    const auto guiBindingWhileHeld = transitionService.OwnerBindingsFor(
+        retainedPqPredecessor->ActiveOutputOwnerIdentity());
+    const auto pendingGuiBinding =
+        std::find_if(guiBindingWhileHeld.begin(), guiBindingWhileHeld.end(), [](const auto& binding)
+                     { return binding.kind == OutputResourceKind::GUI_COMPOSITE; });
+    ASSERT_NE(pendingGuiBinding, guiBindingWhileHeld.end());
+    EXPECT_EQ(pendingGuiBinding->lifecycle, OutputOwnerBindingLifecycle::RETIRING);
+    EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::GuiCompositeParticipant(system))
+        << "this joined runtime owns GUI composition directly; absence of an independently "
+           "registered GUI participant is not missing completion evidence";
+    ASSERT_EQ(heldCompositionTarget.ReleaseUnconsumed(),
+              VulkanCompositionTargetPoolStatus::ACQUIRED);
+    reverseReap = WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
+    // Runtime-owned PQ image-description retirement is an accepted owner-thread task. The fake
+    // Wayland executor must run that exact task before the controller can reap its runtime.
+    descriptionHarness->executor->Drain();
+    for (unsigned int attempt = 0;
+         attempt < 8 && reverseReap !=
+                            KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE;
+         ++attempt)
+      reverseReap = WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
+    const auto reverseRetirementBindings = transitionService.OwnerBindingsFor(
+        retainedPqPredecessor->ActiveOutputOwnerIdentity());
+    const auto unresolvedReverseBinding =
+        std::find_if(reverseRetirementBindings.begin(), reverseRetirementBindings.end(),
+                     [](const auto& binding)
+                     { return binding.lifecycle != OutputOwnerBindingLifecycle::TERMINAL; });
+    const auto guiParticipant =
+        WaylandVulkanOutputRealizationTestAccess::GuiCompositeParticipant(system);
+    EXPECT_EQ(reverseReap,
+              KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE)
+        << "candidateDescriptionTerminal="
+        << retainedPqPredecessor->IsCandidateImageDescriptionRetirementTerminal()
+        << " locallyQuiescent=" << retainedPqPredecessor->IsLocallyQuiescent()
+        << " resourcesTerminal=" << system.RetiredRuntimeResourcesTerminal(*retainedPqPredecessor)
+        << " unresolvedBinding=" << (unresolvedReverseBinding != reverseRetirementBindings.end())
+        << " kind=" << (unresolvedReverseBinding != reverseRetirementBindings.end()
+                              ? static_cast<int>(unresolvedReverseBinding->kind)
+                              : -1)
+        << " lifecycle=" << (unresolvedReverseBinding != reverseRetirementBindings.end()
+                                  ? static_cast<int>(unresolvedReverseBinding->lifecycle)
+                                  : -1)
+        << " ownerResourceGeneration="
+        << (unresolvedReverseBinding != reverseRetirementBindings.end() &&
+                    unresolvedReverseBinding->ownerResourceGeneration
+                ? *unresolvedReverseBinding->ownerResourceGeneration
+                : 0)
+        << " ownerInstance="
+        << (unresolvedReverseBinding != reverseRetirementBindings.end() &&
+                    unresolvedReverseBinding->ownerInstanceIdentity
+                ? unresolvedReverseBinding->ownerInstanceIdentity->value
+                : 0)
+        << " runtimeOwner=" << retainedPqPredecessor->OwnerInstanceIdentity().value
+        << " runtimeGeneration=" << retainedPqPredecessor->Generation()
+        << " compositionGraph=" << (retainedPqPredecessor->CompositionGraph() != nullptr)
+        << " compositionTargetsOutstanding="
+        << (retainedPqPredecessor->CompositionGraph()
+                ? retainedPqPredecessor->CompositionGraph()->Targets().HasOutstandingOwnership()
+                : true)
+        << " guiState=" << (guiParticipant ? static_cast<int>(guiParticipant->state) : -1)
+        << " guiActiveGeneration="
+        << (guiParticipant && guiParticipant->active ? guiParticipant->active->resource.generation : 0)
+        << " guiRetiringCount="
+        << (guiParticipant ? guiParticipant->retiring.size() : 0);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system), nullptr);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+              sdrCandidate);
+
+    // Continue the same application-policy/production-controller route once more: SDR -> PQ.
+    // This is not a direct PTA or coordinator mutation; the persistent GUI preference creates
+    // the exact request and the ordinary staged-candidate/ARM/activation path consumes it.
+    const auto previousSdrTarget = sdrPromotedPta.active.value();
+    const auto previousSdrCoordinatorOwner =
+        transitionService.Observer().Coordinator().GetActive()->ownerIdentity;
+    const auto previousSdrDrawable = previousSdrTarget.identity.drawable;
+    const auto previousSdrFeedbackId = sdrFeedbackId;
+    const auto previousSdrFeedbackAuthority = sdrFirstPresentation->feedbackProvenanceIdentity;
+
+    const auto previousSdrPresentRelease = presentIdentityFor(*sdrCandidate);
+    ASSERT_TRUE(previousSdrPresentRelease)
+        << "the SDR predecessor must retain its exact native present-release identity";
+    EXPECT_EQ(previousSdrPresentRelease->swapchainGeneration,
+              sdrCandidate->WaylandTarget()->Target().Swapchain()->Generation());
+
+    const auto repeatedPqRequest = applicationPolicy.SetGuiOutputMode(
+        GuiOutputMode::HDR, system.SupportsHDRGuiOutput());
+    ASSERT_TRUE(repeatedPqRequest.changed);
+    ASSERT_TRUE(repeatedPqRequest.request.IsValid());
+    EXPECT_GT(repeatedPqRequest.request.generation, newerDesired.request.generation);
+    EXPECT_EQ(repeatedPqRequest.request.domain, RuntimeOutputDomain::HDR);
+    EXPECT_EQ(repeatedPqRequest.request.participants, RuntimeOutputParticipants::GUI_ONLY);
+    system.OnRuntimeOutputRequestChanged(repeatedPqRequest.request);
+    ASSERT_TRUE(system.BeginRender());
+
+    const auto repeatedPqObservation =
+        WaylandVulkanOutputRealizationTestAccess::StagedOutputRequestObservation(system);
+    ASSERT_TRUE(repeatedPqObservation);
+    ASSERT_EQ(repeatedPqObservation->request, repeatedPqRequest.request);
+    ASSERT_TRUE(repeatedPqObservation->sigtQualification);
+    EXPECT_TRUE(repeatedPqObservation->sigtQualification->surfaceQualified);
+    EXPECT_TRUE(repeatedPqObservation->sigtQualification->imageDescriptionQualified);
+    EXPECT_TRUE(repeatedPqObservation->sigtQualification->guiQualified);
+    EXPECT_EQ(repeatedPqObservation->sigtQualification->videoRenderTarget,
+              VulkanRuntimeStagedOutputRequestObservation::SigtQualification::
+                  VideoRenderTargetRequirement::NOT_REQUIRED);
+    ASSERT_TRUE(repeatedPqObservation->presentationCorrelation);
+    ASSERT_TRUE(repeatedPqObservation->candidateScope);
+    EXPECT_EQ(repeatedPqObservation->armState, VulkanRuntimePresentationArmState::ARMED);
+
+    auto* const repeatedPqCandidate =
+        WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+    ASSERT_NE(repeatedPqCandidate, nullptr);
+    EXPECT_NE(repeatedPqCandidate->OwnerInstanceIdentity(),
+              sdrCandidate->OwnerInstanceIdentity());
+    EXPECT_NE(repeatedPqCandidate->OwnerInstanceIdentity(),
+              firstPresentation->candidateRuntime.owner);
+    ASSERT_TRUE(repeatedPqCandidate->CandidateImageDescription());
+    EXPECT_EQ(repeatedPqCandidate->CandidateImageDescription()->GetSnapshot().state,
+              WaylandCandidateImageDescriptionState::READY);
+    ASSERT_NE(repeatedPqCandidate->WaylandTarget()->SurfaceOwner(), nullptr);
+    EXPECT_EQ(repeatedPqCandidate->WaylandTarget()->SurfaceOwner()->SurfaceGeneration(),
+              repeatedPqObservation->candidateScope->surfaceResourceGeneration);
+
+    const auto repeatedPqPreparing = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(repeatedPqPreparing.active);
+    ASSERT_TRUE(repeatedPqPreparing.preparing);
+    EXPECT_EQ(repeatedPqPreparing.active->identity, previousSdrTarget.identity);
+    EXPECT_EQ(repeatedPqPreparing.active->generation, previousSdrTarget.generation);
+    EXPECT_NE(repeatedPqPreparing.preparing->generation, previousSdrTarget.generation);
+    EXPECT_NE(repeatedPqPreparing.preparing->generation,
+              firstPresentation->candidateTarget.generation);
+    EXPECT_EQ(repeatedPqPreparing.preparing->identity,
+              repeatedPqObservation->sigtQualification->presentationIdentity);
+    EXPECT_EQ(repeatedPqPreparing.preparing->generation,
+              repeatedPqObservation->sigtQualification->presentationGeneration);
+    EXPECT_EQ(repeatedPqPreparing.preparing->identity.drawable, previousSdrDrawable)
+        << "the unchanged drawable remains an exact current identity component";
+    EXPECT_EQ(repeatedPqCandidate->OutputPresentationTargetIdentity(),
+              repeatedPqPreparing.preparing->identity);
+    EXPECT_EQ(repeatedPqCandidate->OutputPresentationTargetGeneration(),
+              repeatedPqPreparing.preparing->generation.value);
+    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
+    ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+              previousSdrCoordinatorOwner);
+    EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->authorization
+                  .runtimeOutputRequest,
+              repeatedPqRequest.request);
+
+    ASSERT_NE(pqGuiBinding, pqOwnerBindings.end());
+    ASSERT_TRUE(pqGuiBinding->requirement.token);
+    const auto stalePqOwnerCompletion = transitionService.CompleteOwnerResourceRetirement(
+        firstPresentation->reservation.coordinator.successorOwnerIdentity,
+        OutputResourceKind::GUI_COMPOSITE, *pqGuiBinding->requirement.token,
+        OutputResourceCompletion::TERMINAL_SUCCESS);
+    EXPECT_EQ(stalePqOwnerCompletion.status, OutputOwnerRetirementStatus::STALE)
+        << "terminal GUI retirement evidence from the first PQ owner cannot complete resources "
+           "for a later SDR/PQ generation";
+    const auto afterStaleOwnerCompletion = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(afterStaleOwnerCompletion.active);
+    ASSERT_TRUE(afterStaleOwnerCompletion.preparing);
+    EXPECT_EQ(afterStaleOwnerCompletion.active->generation, previousSdrTarget.generation);
+    EXPECT_EQ(afterStaleOwnerCompletion.preparing->generation,
+              repeatedPqObservation->sigtQualification->presentationGeneration);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+              sdrCandidate)
+        << "old owner completion must not alter the new candidate's execution authority";
+
+    std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+                      FirstPresentationAuthority>
+        repeatedPqFirstPresentation;
+    for (unsigned int attempt = 0; attempt < 96 && !repeatedPqFirstPresentation; ++attempt)
+    {
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+      static_cast<void>(WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system));
+      repeatedPqFirstPresentation =
+          WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+    }
+    ASSERT_TRUE(repeatedPqFirstPresentation);
+    EXPECT_TRUE(repeatedPqFirstPresentation->IsValid());
+    EXPECT_NE(repeatedPqFirstPresentation->feedbackProvenanceIdentity,
+              firstPresentation->feedbackProvenanceIdentity);
+    EXPECT_NE(repeatedPqFirstPresentation->feedbackProvenanceIdentity,
+              sdrFirstPresentation->feedbackProvenanceIdentity);
+    EXPECT_EQ(repeatedPqFirstPresentation->candidateRuntime.owner,
+              repeatedPqCandidate->OwnerInstanceIdentity());
+    EXPECT_EQ(repeatedPqFirstPresentation->candidateRuntime.runtimeGeneration,
+              repeatedPqCandidate->Generation());
+    EXPECT_EQ(repeatedPqFirstPresentation->candidateTarget.identity,
+              repeatedPqPreparing.preparing->identity);
+    EXPECT_EQ(repeatedPqFirstPresentation->candidateTarget.generation,
+              repeatedPqPreparing.preparing->generation);
+    ASSERT_TRUE(repeatedPqFirstPresentation->predecessorTarget);
+    EXPECT_EQ(repeatedPqFirstPresentation->predecessorTarget->identity,
+              previousSdrTarget.identity);
+    EXPECT_EQ(repeatedPqFirstPresentation->predecessorTarget->generation,
+              previousSdrTarget.generation);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+              repeatedPqCandidate);
+
+    auto* const repeatedPqExecutionRuntime =
+        WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+    ASSERT_EQ(repeatedPqExecutionRuntime, repeatedPqCandidate);
+    ASSERT_TRUE(SubmitEmptyGuiFrame(*repeatedPqExecutionRuntime));
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    ASSERT_EQ(repeatedPqExecutionRuntime->GuiGraph()->Frame().Poll(),
+              VulkanGuiConsumerStatus::RECORDED);
+    auto repeatedPqGuiInput = GuiOnlyFrameInput(*repeatedPqExecutionRuntime);
+    ASSERT_TRUE(repeatedPqExecutionRuntime->OutputEnvironment());
+    repeatedPqGuiInput.guiReferenceWhiteNits =
+        repeatedPqExecutionRuntime->OutputEnvironment()->guiReferenceWhiteNits;
+    ASSERT_EQ(repeatedPqExecutionRuntime->FrameCoordinator()->Advance(repeatedPqGuiInput),
+              VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    ASSERT_EQ(repeatedPqExecutionRuntime->FrameCoordinator()->Reconcile(),
+              VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE);
+    ASSERT_TRUE(ProgressPqUntilPublished(*repeatedPqExecutionRuntime));
+    ASSERT_TRUE(repeatedPqExecutionRuntime->PqPresentationGraph()->CanPresent());
+    ASSERT_NE(repeatedPqExecutionRuntime->PqPresentationGraph()->ReadyOutput(), nullptr);
+
+    const auto previousPresentCount = state.presents;
+    const auto previousFeedbackRequestCount = feedbackRequests;
+    system.PresentRender(true, false);
+    descriptionHarness->executor->Drain();
+    system.PresentRender(true, false);
+    ASSERT_EQ(state.presents, previousPresentCount + 1);
+    EXPECT_EQ(feedbackRequests, previousFeedbackRequestCount + 1)
+        << "the exact repeated transition associates one fresh native presentation attempt";
+    ASSERT_NE(associatedFeedbackId, 0U);
+    EXPECT_NE(associatedFeedbackId, previousSdrFeedbackId);
+    EXPECT_EQ(associatedAuthority, repeatedPqFirstPresentation->feedbackProvenanceIdentity);
+    const auto repeatedPqFeedbackId = associatedFeedbackId;
+    const auto repeatedPqFeedbackAuthority = associatedAuthority;
+    ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
+
+    const auto repeatedPqPresentRelease = presentIdentityFor(*repeatedPqCandidate);
+    ASSERT_TRUE(repeatedPqPresentRelease)
+        << "the repeated PQ native presentation must expose its exact WSI release identity";
+    EXPECT_NE(*repeatedPqPresentRelease, *previousSdrPresentRelease);
+    EXPECT_EQ(repeatedPqPresentRelease->surfaceGeneration,
+              repeatedPqCandidate->WaylandTarget()->SurfaceOwner()->SurfaceGeneration());
+    EXPECT_EQ(repeatedPqPresentRelease->swapchainGeneration,
+              repeatedPqCandidate->WaylandTarget()->Target().Swapchain()->Generation());
+    EXPECT_EQ(repeatedPqPresentRelease->executionContext,
+              repeatedPqCandidate->WaylandTarget()->Target().Swapchain()->ExecutionContext());
+    EXPECT_NE(*repeatedPqPresentRelease, *firstPqPresentRelease);
+    EXPECT_NE(repeatedPqFirstPresentation->feedbackProvenanceIdentity,
+              firstPresentation->feedbackProvenanceIdentity);
+    EXPECT_NE(repeatedPqFeedbackId, firstPqFeedbackId);
+    EXPECT_EQ(repeatedPqExecutionRuntime->WaylandTarget()->Target().Swapchain()->PollPresentRelease(
+                  *previousSdrPresentRelease),
+              KODI::RENDERING::VULKAN::VulkanWaylandPresentReleaseStatus::STALE_OPERATION)
+        << "a predecessor present-release identity must not release a successor swapchain image";
+
+    // Late PRESENTED evidence from the already-consumed SDR transition must not promote the new
+    // PQ PREPARING target. Only the exact fresh feedback id + FPA provenance may do so.
+    WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+        system, {previousSdrFeedbackId, previousSdrFeedbackAuthority,
+                 CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {}, 0, 0});
+    WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+    const auto afterStaleRepeatEvidence = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(afterStaleRepeatEvidence.active);
+    ASSERT_TRUE(afterStaleRepeatEvidence.preparing);
+    EXPECT_EQ(afterStaleRepeatEvidence.active->generation, previousSdrTarget.generation);
+    EXPECT_EQ(afterStaleRepeatEvidence.preparing->generation,
+              repeatedPqFirstPresentation->candidateTarget.generation);
+    EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
+
+    WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+        system, {repeatedPqFeedbackId, repeatedPqFeedbackAuthority,
+                 CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
+                 16666667, 1});
+    static_cast<void>(system.BeginRender());
+    const auto repeatedPqPromoted = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(repeatedPqPromoted.active);
+    ASSERT_TRUE(repeatedPqPromoted.retiring);
+    EXPECT_FALSE(repeatedPqPromoted.preparing);
+    EXPECT_EQ(repeatedPqPromoted.active->generation,
+              repeatedPqFirstPresentation->candidateTarget.generation);
+    EXPECT_EQ(repeatedPqPromoted.active->identity,
+              repeatedPqFirstPresentation->candidateTarget.identity);
+    EXPECT_EQ(repeatedPqPromoted.active->useAdmission, PresentationTargetUseAdmission::OPEN);
+    EXPECT_EQ(repeatedPqPromoted.retiring->generation, previousSdrTarget.generation);
+    EXPECT_EQ(repeatedPqPromoted.retiring->identity, previousSdrTarget.identity);
+    EXPECT_EQ(repeatedPqPromoted.retiring->useAdmission, PresentationTargetUseAdmission::CLOSED);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+              repeatedPqCandidate);
+    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
+    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+              repeatedPqFirstPresentation->reservation.coordinator.successorOwnerIdentity);
+    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+
+    WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
+    const auto repeatedPqTerminal = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(repeatedPqTerminal.active);
+    ASSERT_TRUE(repeatedPqTerminal.terminal);
+    EXPECT_EQ(repeatedPqTerminal.active->generation,
+              repeatedPqFirstPresentation->candidateTarget.generation);
+    EXPECT_EQ(repeatedPqTerminal.terminal->generation, previousSdrTarget.generation);
+    EXPECT_EQ(repeatedPqTerminal.terminal->identity, previousSdrTarget.identity);
+    EXPECT_FALSE(repeatedPqTerminal.retiring);
+    auto repeatedPqReap =
+        KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::PENDING;
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    for (unsigned int attempt = 0;
+         attempt < 16 && repeatedPqReap !=
+                              KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE;
+         ++attempt)
+      repeatedPqReap = WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
+    EXPECT_EQ(repeatedPqReap,
+              KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system),
+              nullptr);
+    const auto repeatedSdrBindings =
+        transitionService.OwnerBindingsFor(previousSdrCoordinatorOwner);
+    EXPECT_FALSE(repeatedSdrBindings.empty());
+    EXPECT_TRUE(std::all_of(repeatedSdrBindings.begin(), repeatedSdrBindings.end(),
+                            [](const auto& binding) {
+                              return binding.lifecycle == OutputOwnerBindingLifecycle::TERMINAL;
+                            }))
+        << "the SDR predecessor's GUI/resource owner bindings must be terminal before the "
+           "repeated route is considered complete";
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+              repeatedPqCandidate);
+
+    // Produce a fresh, exact GUI_ONLY/PQ request generation without publishing the intermediate
+    // SDR preference. This exercises the non-destructive same-surface activation path rather
+    // than relying on semantic equality or a retained predecessor pointer as preservation proof.
+    ASSERT_EQ(applicationPolicy.GetGuiOutputMode(), GuiOutputMode::HDR);
+    const auto skippedSdrPreference = applicationPolicy.SetGuiOutputMode(
+        GuiOutputMode::SDR, system.SupportsHDRGuiOutput());
+    ASSERT_TRUE(skippedSdrPreference.changed);
+    const auto preservedPqRequest = applicationPolicy.SetGuiOutputMode(
+        GuiOutputMode::HDR, system.SupportsHDRGuiOutput());
+    ASSERT_TRUE(preservedPqRequest.changed);
+    ASSERT_TRUE(preservedPqRequest.request.IsValid());
+    EXPECT_GT(preservedPqRequest.request.generation, repeatedPqRequest.request.generation);
+    EXPECT_EQ(preservedPqRequest.request.domain, RuntimeOutputDomain::HDR);
+    EXPECT_EQ(preservedPqRequest.request.participants, RuntimeOutputParticipants::GUI_ONLY);
+    system.OnRuntimeOutputRequestChanged(preservedPqRequest.request);
+    std::optional<VulkanRuntimeStagedOutputRequestObservation> preservedObservation;
+    for (unsigned int attempt = 0; attempt < 96 && !preservedObservation; ++attempt)
+    {
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+      static_cast<void>(system.BeginRender());
+      preservedObservation =
+          WaylandVulkanOutputRealizationTestAccess::StagedOutputRequestObservation(system);
+    }
+    ASSERT_TRUE(preservedObservation)
+        << "request=" << preservedPqRequest.request.generation << "/"
+        << static_cast<int>(preservedPqRequest.request.domain) << "/"
+        << static_cast<int>(preservedPqRequest.request.participants)
+        << " pendingRequest="
+        << (WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system)
+                ? WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system)
+                      ->generation
+                : 0)
+        << " controllerState="
+        << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                ? static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(
+                      system))
+                : -1)
+        << " currentRuntime="
+        << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                      ->OwnerInstanceIdentity()
+                      .value
+                : 0)
+        << " progressFailure="
+        << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
+               system);
+    ASSERT_EQ(preservedObservation->request, preservedPqRequest.request);
+    ASSERT_TRUE(preservedObservation->sigtQualification);
+    ASSERT_TRUE(preservedObservation->presentationCorrelation);
+    ASSERT_TRUE(preservedObservation->candidateScope);
+    EXPECT_EQ(preservedObservation->armState, VulkanRuntimePresentationArmState::ARMED);
+    auto* const preservedCandidate =
+        WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+    ASSERT_NE(preservedCandidate, nullptr);
+    ASSERT_TRUE(preservedCandidate->WaylandTarget());
+    EXPECT_EQ(preservedCandidate->WaylandTarget()->SurfaceDomain(),
+              repeatedPqCandidate->WaylandTarget()->SurfaceDomain());
+    const auto preservedPredecessorTarget = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(preservedPredecessorTarget.active);
+    ASSERT_TRUE(preservedPredecessorTarget.preparing);
+    EXPECT_EQ(preservedPredecessorTarget.active->identity,
+              repeatedPqCandidate->OutputPresentationTargetIdentity());
+    EXPECT_EQ(preservedPredecessorTarget.active->generation.value,
+              repeatedPqCandidate->OutputPresentationTargetGeneration());
+    EXPECT_EQ(preservedPredecessorTarget.preparing->identity,
+              preservedObservation->sigtQualification->presentationIdentity);
+    EXPECT_EQ(preservedPredecessorTarget.preparing->generation,
+              preservedObservation->sigtQualification->presentationGeneration);
+    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
+    ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+              PendingOutputState::READY);
+    std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+        FirstPresentationAuthority>
+        preservedFirstPresentation;
+    auto preservedProgress = VulkanRuntimeGenerationProgress::WAITING;
+    std::string preservedProgressTrace;
+    for (unsigned int attempt = 0; attempt < 96 && !preservedFirstPresentation; ++attempt)
+    {
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+      preservedProgress =
+          WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+      const auto controllerState =
+          WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system);
+      const auto progression =
+          WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system);
+      preservedProgressTrace +=
+          std::to_string(static_cast<int>(preservedProgress)) + ":" +
+          std::to_string(controllerState ? static_cast<int>(*controllerState) : -1) + ":" +
+          std::to_string(progression.staged) + ",";
+      preservedFirstPresentation =
+          WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+      if (preservedProgress == VulkanRuntimeGenerationProgress::UNAVAILABLE)
+        break;
+    }
+    ASSERT_TRUE(preservedFirstPresentation)
+        << "progress=" << static_cast<int>(preservedProgress)
+        << " progressTrace=" << preservedProgressTrace
+        << " controllerState="
+        << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                ? static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(
+                      system))
+                : -1)
+        << " staged=" << (WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system) !=
+                           nullptr)
+        << " currentOwner="
+        << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                      ->OwnerInstanceIdentity()
+                      .value
+                : 0)
+        << " progressFailure="
+        << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
+               system);
+    ASSERT_TRUE(preservedFirstPresentation->IsValid());
+    ASSERT_TRUE(preservedFirstPresentation->predecessorTarget);
+    ASSERT_TRUE(preservedFirstPresentation->preservedPredecessorBacking);
+    EXPECT_FALSE(preservedFirstPresentation->plan.destructiveActivationRequired);
+    EXPECT_EQ(preservedFirstPresentation->plan.expectedDisposition,
+              PreviousSurfaceDisposition::PRESERVED);
+    EXPECT_EQ(preservedFirstPresentation->predecessorBacking,
+              KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+                  PredecessorBackingDisposition::PRESERVED);
+    EXPECT_EQ(preservedFirstPresentation->preservedPredecessorBacking->predecessorRuntime,
+              preservedFirstPresentation->plan.predecessorRuntimeIdentity);
+    EXPECT_EQ(preservedFirstPresentation->preservedPredecessorBacking->successorRuntime,
+              preservedFirstPresentation->plan.candidateRuntimeIdentity);
+    EXPECT_EQ(preservedFirstPresentation->preservedPredecessorBacking->predecessorNativeTarget,
+              repeatedPqCandidate->WaylandTarget()->Target().Identity());
+    EXPECT_EQ(preservedFirstPresentation->preservedPredecessorBacking->successorNativeTarget,
+              preservedCandidate->WaylandTarget()->Target().Identity());
+    EXPECT_TRUE(preservedFirstPresentation->preservedPredecessorBacking->sharedSurfaceDomain);
+    EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                    IsPendingFirstPresentationAuthorityCurrent(system,
+                                                               *preservedFirstPresentation));
+    auto* const preservedExecutionRuntime =
+        WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+    ASSERT_EQ(preservedExecutionRuntime, preservedCandidate);
+    const auto heldPreservedPta = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(heldPreservedPta.active);
+    ASSERT_TRUE(heldPreservedPta.preparing);
+    EXPECT_EQ(heldPreservedPta.active->identity,
+              preservedFirstPresentation->predecessorTarget->identity);
+    EXPECT_EQ(heldPreservedPta.active->generation,
+              preservedFirstPresentation->predecessorTarget->generation);
+    EXPECT_EQ(heldPreservedPta.preparing->identity,
+              preservedFirstPresentation->candidateTarget.identity);
+    ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+              PendingOutputState::READY);
+
+    ASSERT_TRUE(SubmitEmptyGuiFrame(*preservedExecutionRuntime));
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    ASSERT_EQ(preservedExecutionRuntime->GuiGraph()->Frame().Poll(),
+              VulkanGuiConsumerStatus::RECORDED);
+    auto preservedInput = GuiOnlyFrameInput(*preservedExecutionRuntime);
+    ASSERT_TRUE(preservedExecutionRuntime->OutputEnvironment());
+    preservedInput.guiReferenceWhiteNits =
+        preservedExecutionRuntime->OutputEnvironment()->guiReferenceWhiteNits;
+    ASSERT_EQ(preservedExecutionRuntime->FrameCoordinator()->Advance(preservedInput),
+              VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    ASSERT_EQ(preservedExecutionRuntime->FrameCoordinator()->Reconcile(),
+              VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE);
+    ASSERT_TRUE(ProgressPqUntilPublished(*preservedExecutionRuntime));
+    ASSERT_TRUE(preservedExecutionRuntime->PqPresentationGraph()->CanPresent());
+
+    const auto preservedSubmitCount = state.presents;
+    const auto preservedFeedbackCount = feedbackRequests;
+    system.PresentRender(true, false);
+    descriptionHarness->executor->Drain();
+    system.PresentRender(true, false);
+    ASSERT_EQ(state.presents, preservedSubmitCount + 1);
+    ASSERT_EQ(feedbackRequests, preservedFeedbackCount + 1);
+    const auto preservedFeedbackId = associatedFeedbackId;
+    ASSERT_NE(preservedFeedbackId, 0U);
+    const auto preservedFeedbackAuthority = associatedAuthority;
+    EXPECT_EQ(preservedFeedbackAuthority,
+              preservedFirstPresentation->feedbackProvenanceIdentity);
+    EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
+
+    WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+        system, {preservedFeedbackId, preservedFeedbackAuthority,
+                 CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
+                 16666667, 1});
+    static_cast<void>(system.BeginRender());
+    const auto preservedPromoted = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(preservedPromoted.active);
+    ASSERT_TRUE(preservedPromoted.retiring);
+    EXPECT_FALSE(preservedPromoted.preparing);
+    EXPECT_EQ(preservedPromoted.active->identity,
+              preservedFirstPresentation->candidateTarget.identity);
+    EXPECT_EQ(preservedPromoted.active->generation,
+              preservedFirstPresentation->candidateTarget.generation);
+    EXPECT_EQ(preservedPromoted.retiring->identity,
+              preservedFirstPresentation->predecessorTarget->identity);
+    EXPECT_EQ(preservedPromoted.retiring->generation,
+              preservedFirstPresentation->predecessorTarget->generation);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+              preservedCandidate);
+    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+              preservedFirstPresentation->reservation.coordinator.successorOwnerIdentity);
+    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+
+    WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
+    const auto preservedTerminal = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(preservedTerminal.terminal);
+    EXPECT_EQ(preservedTerminal.terminal->identity,
+              preservedFirstPresentation->predecessorTarget->identity);
+    EXPECT_EQ(preservedTerminal.terminal->generation,
+              preservedFirstPresentation->predecessorTarget->generation);
+    EXPECT_FALSE(preservedTerminal.retiring);
+    const auto sharedDomain = preservedCandidate->WaylandTarget()->SurfaceDomain();
+    ASSERT_TRUE(sharedDomain);
+    const auto nativeSurfaceDestroyCount = state.surfaceDestroys;
+    const auto predecessorSwapchainDestroyCount = std::count(
+        state.shutdownEvents.begin(), state.shutdownEvents.end(), "swapchain");
+    auto preservedReap =
+        KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::PENDING;
+    for (unsigned int attempt = 0;
+         attempt < 16 && preservedReap !=
+                              KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE;
+         ++attempt)
+    {
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+      descriptionHarness->executor->Drain();
+      preservedReap = WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
+    }
+    EXPECT_EQ(preservedReap,
+              KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system), nullptr);
+    EXPECT_EQ(std::count(state.shutdownEvents.begin(), state.shutdownEvents.end(), "swapchain"),
+              predecessorSwapchainDestroyCount + 1)
+        << "predecessor-specific swapchain is retired even though its shared native surface remains";
+    EXPECT_EQ(preservedCandidate->WaylandTarget()->SurfaceDomain(), sharedDomain);
+    EXPECT_TRUE(sharedDomain->IsValid());
+    EXPECT_EQ(sharedDomain->SurfaceIdentity(),
+              preservedFirstPresentation->preservedPredecessorBacking->sharedSurface);
+    EXPECT_EQ(state.surfaceDestroys, nativeSurfaceDestroyCount)
+        << "predecessor-specific swapchain/runtime retirement must not destroy the shared native "
+           "surface still owned by the active successor";
+  }
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
      ApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback)
 {
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     ClaimedInitialFirstPresentationCanBeSupersededBeforeNativeSubmission)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(9);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     DrawableSupersessionRefreshesInitialFirstPresentationAuthority)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(10);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
@@ -4847,6 +6696,178 @@ TEST(VulkanNativeRuntimeBuilderTest,
      ShutdownWaitsForWonDiscardEvidenceThatHasNotReachedOwnerQueue)
 {
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(8);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     WaylandDrawableChangeSupersedesUnpresentedPreparingRuntimeCandidate)
+{
+  namespace VTEST = KODI::RENDERING::VULKAN::TEST;
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::WaylandNativeSurfaceSnapshot;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  VTEST::NativeGraphState state;
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+  ASSERT_TRUE(system.RequestSystemNeutralOutputPolicy(OutputSurfaceEncoding::SDR,
+                                                       OutputColorPrimaries::BT709));
+  auto recipe = TEST::GuiOnlyRecipe();
+  recipe.outputPolicy = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+  ASSERT_TRUE(PublishOutputEnvironment(system, recipe));
+  CApplicationPresentationPolicy applicationPolicy;
+  const auto guiRequest = applicationPolicy.SetGuiOutputMode(GuiOutputMode::SDR, true).request;
+  ASSERT_TRUE(guiRequest.IsValid());
+  recipe.runtimeOutputRequest = guiRequest;
+
+  constexpr PresentationSurfaceIdentity surface{1};
+  PresentationGeometry initialGeometry{{64, 36}, {64, 36}, {64, 36}, 1.0,
+                                       PresentationGeneration{2},
+                                       PresentationDrawableGeneration{2}};
+  WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
+      system, surface, initialGeometry);
+  auto snapshotD1 = VTEST::GuiOnlySnapshot(recipe, 2);
+  snapshotD1.surfaceIdentity = surface;
+  snapshotD1.geometry = initialGeometry;
+  snapshotD1.guiExtent = {64, 36};
+  state.surfaceExtent = {64, 36};
+  state.draw.maxImageExtent = {128, 72, 1};
+  WaylandVulkanOutputRealizationTestAccess::ConfigureJoinedOutputRequestTest(
+      system, snapshotD1, VTEST::NativeApis(), {},
+      [](VulkanRuntimeBundle::OutputRealizationInput& output) {
+        output.outputPipelineApi = VTEST::PipelineApi();
+        output.outputImageApi = VTEST::ImageApi();
+        output.outputOffscreenApi = VTEST::OffscreenApi();
+      });
+
+  ASSERT_EQ(system.PublishGuiPresentationTarget(surface, PresentationDrawableGeneration{2}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto initialPta = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(initialPta.preparing);
+  const auto targetD1 = *initialPta.preparing;
+  EXPECT_EQ(targetD1.identity.drawable, PresentationDrawableGeneration{2});
+
+  VulkanRuntimeGenerationState runtimeState;
+  ASSERT_TRUE(runtimeState.PublishInitial(targetD1.identity.drawable.value));
+  EXPECT_EQ(runtimeState.AdmittedGeneration(), targetD1.identity.drawable.value);
+
+  const auto buildCandidate = [&system, &guiRequest, &recipe, &state](
+                                  const VulkanNativeRuntimeSnapshot& snapshot) {
+    auto nativeApis = VTEST::NativeApis();
+    auto resolver = [&system, &guiRequest, &nativeApis](
+                       VulkanRuntimeBundle& candidate,
+                       const VulkanNativeRuntimeSnapshot& fresh)
+        -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
+      const WaylandNativeSurfaceSnapshot native{fresh.display, fresh.surface,
+                                                fresh.surfaceIdentity, fresh.geometry,
+                                                std::nullopt, 0};
+      auto output = WaylandVulkanOutputRealizationTestAccess::BuildOutputRealizationInput(
+          system, candidate, native, std::nullopt, guiRequest);
+      if (!output)
+        return std::nullopt;
+      output->outputPipelineApi = VTEST::PipelineApi();
+      output->outputImageApi = VTEST::ImageApi();
+      output->outputOffscreenApi = VTEST::OffscreenApi();
+      output->presentationApi = nativeApis.presentation;
+      return output;
+    };
+    VTEST::g_nativeGraphState = &state;
+    VTEST::g_state = &state.draw;
+    return VulkanNativeRuntimeBuilder::CreateFromRecipe(recipe, snapshot, resolver, nativeApis);
+  };
+
+  auto runtimeD1 = buildCandidate(snapshotD1);
+  ASSERT_TRUE(runtimeD1.Succeeded())
+      << "D1 builder=" << static_cast<int>(runtimeD1.status) << " resolver="
+      << WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system);
+  ASSERT_NE(runtimeD1.bundle, nullptr);
+  EXPECT_EQ(runtimeD1.bundle->OutputPresentationTargetIdentity(), targetD1.identity);
+  EXPECT_EQ(runtimeD1.bundle->OutputPresentationTargetGeneration(), targetD1.generation.value);
+
+  // Match production startup: host activation prepares and retains the exact PTA ticket, but
+  // this initial runtime has no transition correlation and therefore no first-presentation
+  // feedback transaction yet. A subsequent authoritative drawable change must not leave that
+  // ticket pinning T1 forever.
+  ASSERT_TRUE(runtimeD1.bundle->CommitPresentation(nullptr).Succeeded());
+  const auto initialHostTicket = system.PrepareHostActivation(*runtimeD1.bundle);
+  ASSERT_TRUE(initialHostTicket);
+  ASSERT_TRUE(initialHostTicket->presentation);
+  system.CommitHostActivation(*initialHostTicket);
+  ASSERT_TRUE(runtimeD1.bundle->IsActive());
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::InstallCommittedRuntime(
+      system, std::move(runtimeD1.bundle)));
+  system.OutputActivationCommitted(
+      nullptr, *WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), {},
+      *initialHostTicket);
+  ASSERT_TRUE(system.GetPresentationTargetAuthority().IsActivationTicketCurrent(
+      *initialHostTicket->presentation));
+
+  const PresentationDrawableGeneration drawableD2{3};
+  EXPECT_NE(targetD1.identity.drawable, drawableD2)
+      << "candidate identity validation must not bind a D2 realization to T1/D1";
+
+  auto snapshotD2 = snapshotD1;
+  snapshotD2.drawableGeneration = drawableD2;
+  snapshotD2.geometry = {{64, 36}, {64, 36}, {128, 72}, 2.0,
+                         PresentationGeneration{3}, drawableD2};
+  snapshotD2.guiExtent = {128, 72};
+  auto rejectedD2 = buildCandidate(snapshotD2);
+  EXPECT_FALSE(rejectedD2.Succeeded());
+  EXPECT_STREQ(WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system),
+               "gui_only_sdr_candidate_facts_invalid");
+  const auto stillD1 = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(stillD1.preparing);
+  EXPECT_EQ(stillD1.preparing->generation, targetD1.generation);
+  EXPECT_EQ(stillD1.preparing->identity, targetD1.identity);
+  EXPECT_EQ(runtimeState.Observe(drawableD2.value),
+            VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED);
+  EXPECT_EQ(runtimeState.CurrentState(), VulkanRuntimeGenerationState::State::QUIESCING);
+
+  // UpdateSizeVariables is the production geometry commit point and calls this virtual publisher
+  // after advancing drawable generation. Model its authoritative D2 output, then exercise the
+  // same production publisher without constructing Wayland's window decorator in a headless test.
+  const PresentationGeometry settledGeometry{{64, 36}, {64, 36}, {128, 72}, 2.0,
+                                             PresentationGeneration{3}, drawableD2};
+  WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
+      system, surface, settledGeometry);
+  ASSERT_EQ(system.PublishGuiPresentationTarget(surface, drawableD2),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_GT(settledGeometry.drawableGeneration->value, targetD1.identity.drawable.value);
+  const auto supersededPta = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(supersededPta.preparing);
+  EXPECT_NE(supersededPta.preparing->generation, targetD1.generation);
+  EXPECT_EQ(supersededPta.preparing->identity.drawable, drawableD2);
+  ASSERT_TRUE(supersededPta.terminal);
+  EXPECT_EQ(supersededPta.terminal->generation, targetD1.generation);
+  EXPECT_EQ(supersededPta.terminal->identity, targetD1.identity);
+
+  auto staleD1 = buildCandidate(snapshotD1);
+  EXPECT_FALSE(staleD1.Succeeded())
+      << "a recipe/runtime snapshot for D1 must not be rebound to the fresh D2 target";
+  EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().preparing->generation,
+            supersededPta.preparing->generation);
+  EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().preparing->identity,
+            supersededPta.preparing->identity);
+
+  snapshotD2.geometry = settledGeometry;
+  auto runtimeD2 = buildCandidate(snapshotD2);
+  ASSERT_TRUE(runtimeD2.Succeeded())
+      << "D2 builder=" << static_cast<int>(runtimeD2.status) << " resolver="
+      << WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system);
+  ASSERT_NE(runtimeD2.bundle, nullptr);
+  ASSERT_TRUE(runtimeD2.bundle->RealizationKey());
+  EXPECT_EQ(runtimeD2.bundle->RealizationKey()->drawable, drawableD2);
+  EXPECT_EQ(runtimeD2.bundle->OutputPresentationTargetIdentity(),
+            supersededPta.preparing->identity);
+  EXPECT_EQ(runtimeD2.bundle->OutputPresentationTargetGeneration(),
+            supersededPta.preparing->generation.value);
+  ASSERT_TRUE(runtimeState.MarkQuiescent());
+  EXPECT_EQ(runtimeState.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
+  ASSERT_TRUE(runtimeState.PublishReplacement(drawableD2.value));
+  EXPECT_TRUE(runtimeState.CanBeginRender(drawableD2.value));
+  EXPECT_EQ(runtimeState.AdmittedGeneration(), drawableD2.value);
+  EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().active);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,

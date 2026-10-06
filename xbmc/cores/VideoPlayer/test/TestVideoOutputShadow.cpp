@@ -220,12 +220,13 @@ CurrentOutputAuthorizationCommand RuntimeOutputCommand(
     uint64_t runtimeGeneration = 7, uint64_t surface = 20, uint64_t drawable = 30,
     uint64_t presentationGeneration = 40, uint64_t policyGeneration = 50,
     uint64_t environmentSettingsGeneration = 60, uint64_t imageGeneration = 70,
-    uint64_t guiGeneration = 80)
+    uint64_t guiGeneration = 80, bool pq = true)
 {
   CurrentOutputAuthorizationCommand command;
-  const auto target = RuntimeTarget(surface, drawable, true);
+  const auto target = RuntimeTarget(surface, drawable, pq);
   RuntimeOutputCandidateScope scope;
-  scope.request = {requestGeneration, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+  scope.request = {requestGeneration, pq ? KODI::WINDOWING::RuntimeOutputDomain::HDR
+                                         : KODI::WINDOWING::RuntimeOutputDomain::SDR,
                    KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
   scope.presentationGeneration = {presentationGeneration};
   scope.presentationIdentity = target;
@@ -244,7 +245,9 @@ CurrentOutputAuthorizationCommand RuntimeOutputCommand(
       PresentationTargetUseCorrelation{scope.presentationGeneration, target};
   command.authorization.runtimeOutputRequest = scope.request;
   command.runtimeOutputCandidateScope = scope;
-  command.runtimeOutputContracts = RuntimeContracts(true);
+  command.runtimeOutputContracts = RuntimeContracts(pq);
+  command.mailboxGeneration = 1;
+  command.qualificationGeneration = 1;
   return command;
 }
 } // namespace
@@ -298,6 +301,14 @@ TEST(TestVideoOutputShadow, RuntimeGuiCandidateUsesCanonicalServiceAndPreservesA
             OutputResourceRequirementState::READY);
   EXPECT_EQ(service.Observer().Coordinator().GetPending()->preparedResources.gui.state,
             OutputResourceRequirementState::READY);
+  const auto& guiOwner = service.Observer().GuiOwnerBinding();
+  ASSERT_TRUE(guiOwner);
+  EXPECT_EQ(guiOwner->ownerResourceGeneration,
+            command.runtimeOutputCandidateScope->runtimeGeneration);
+  EXPECT_NE(guiOwner->ownerResourceGeneration,
+            command.runtimeOutputCandidateScope->guiResourceGeneration)
+      << "the candidate owner binding identifies the runtime-owned composition graph, not its "
+         "pool-local generation";
 
   const auto duplicate = service.AdmitRuntimeOutputCandidate(command);
   EXPECT_EQ(duplicate.classification, VideoOutputShadowClassification::UNCHANGED);
@@ -305,6 +316,54 @@ TEST(TestVideoOutputShadow, RuntimeGuiCandidateUsesCanonicalServiceAndPreservesA
   EXPECT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, activeOwner);
   EXPECT_EQ(service.Observer().Coordinator().GetPending()->transitionGeneration,
             first.transitionGeneration);
+}
+
+TEST(TestVideoOutputShadow, RuntimeGuiOnlySdrCandidateUsesNoImageDescriptionResource)
+{
+  VideoOutputTransitionService service;
+  auto baseline = RuntimeContracts(false);
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(PhysicalBaseline(), baseline).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto activeOwner = service.Observer().Coordinator().GetActive()->ownerIdentity;
+
+  auto command = RuntimeOutputCommand(11, {102}, 8, 20, 30, 41, 51, 61, 0, 81, false);
+  ASSERT_TRUE(command.runtimeOutputCandidateScope);
+  EXPECT_TRUE(command.runtimeOutputCandidateScope->IsValid());
+  EXPECT_EQ(command.runtimeOutputCandidateScope->imageDescriptionResourceGeneration, 0U);
+  EXPECT_TRUE(command.IsTransportValid());
+
+  const auto admitted = service.AdmitRuntimeOutputCandidate(command);
+  ASSERT_EQ(admitted.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  ASSERT_TRUE(admitted.correlation);
+  const auto& coordinator = service.Observer().Coordinator();
+  ASSERT_TRUE(coordinator.GetActive());
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, activeOwner);
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::READY);
+  EXPECT_EQ(coordinator.GetPending()->authorization.runtimeOutputRequest,
+            command.authorization.runtimeOutputRequest);
+  EXPECT_EQ(coordinator.GetPending()->contracts.surface.encoding, OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(coordinator.GetPending()->contracts.gui.encoding, GuiCompositeEncoding::SDR_DIRECT);
+  EXPECT_FALSE(coordinator.GetPending()->contracts.videoRenderTargetRequired);
+  EXPECT_EQ(coordinator.GetPending()->preparedResources.target.state,
+            OutputResourceRequirementState::NOT_REQUIRED);
+  EXPECT_EQ(coordinator.GetPending()->preparedResources.metadata.state,
+            OutputResourceRequirementState::NOT_REQUIRED);
+}
+
+TEST(TestVideoOutputShadow, RuntimeGuiOnlySdrRejectsFabricatedImageDescriptionGeneration)
+{
+  auto command = RuntimeOutputCommand(11, {102}, 8, 20, 30, 41, 51, 61, 70, 81, false);
+  ASSERT_TRUE(command.runtimeOutputCandidateScope);
+  EXPECT_FALSE(command.runtimeOutputCandidateScope->IsValid());
+  EXPECT_FALSE(command.IsTransportValid());
+
+  command = RuntimeOutputCommand(11, {102}, 8, 20, 30, 41, 51, 61, 0, 81, false);
+  ASSERT_TRUE(command.runtimeOutputCandidateScope);
+  command.runtimeOutputCandidateScope->presentationIdentity.output.targetEncoding =
+      OutputEncoding::PQ_BT2020;
+  EXPECT_FALSE(command.runtimeOutputCandidateScope->IsValid());
+  EXPECT_FALSE(command.IsTransportValid());
 }
 
 TEST(TestVideoOutputShadow, PostExecutionAbandonmentCommitsCoordinatorAndOwnerBindingsTogether)

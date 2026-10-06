@@ -75,3 +75,32 @@ TEST(TestApplicationPresentationPolicy, NewPreferenceAndContentProduceExactNewGe
   EXPECT_EQ(video.request.domain, RuntimeOutputDomain::HDR);
   EXPECT_EQ(video.request.participants, RuntimeOutputParticipants::VIDEO_GUI);
 }
+
+TEST(TestApplicationPresentationPolicy, VideoRemovalReResolvesPersistentGuiPreference)
+{
+  CApplicationPresentationPolicy policy;
+
+  const auto guiSdr = policy.SetGuiOutputMode(GuiOutputMode::SDR, true);
+  const auto hdrVideo = policy.SetContentRequirement(RuntimeContentRequirement::HDR);
+  const auto stoppedWithSdrGui = policy.SetContentRequirement(RuntimeContentRequirement::NONE);
+
+  EXPECT_EQ(guiSdr.request.domain, RuntimeOutputDomain::SDR);
+  EXPECT_EQ(guiSdr.request.participants, RuntimeOutputParticipants::GUI_ONLY);
+  EXPECT_EQ(hdrVideo.request.domain, RuntimeOutputDomain::HDR);
+  EXPECT_EQ(hdrVideo.request.participants, RuntimeOutputParticipants::VIDEO_GUI);
+  EXPECT_EQ(stoppedWithSdrGui.request.domain, RuntimeOutputDomain::SDR);
+  EXPECT_EQ(stoppedWithSdrGui.request.participants, RuntimeOutputParticipants::GUI_ONLY);
+  EXPECT_EQ(hdrVideo.request.generation + 1, stoppedWithSdrGui.request.generation);
+
+  const auto guiHdr = policy.SetGuiOutputMode(GuiOutputMode::HDR, true);
+  const auto hdrVideoWithGuiHdr = policy.SetContentRequirement(RuntimeContentRequirement::HDR);
+  const auto stoppedWithHdrGui = policy.SetContentRequirement(RuntimeContentRequirement::NONE);
+
+  EXPECT_EQ(guiHdr.request.domain, RuntimeOutputDomain::HDR);
+  EXPECT_EQ(guiHdr.request.participants, RuntimeOutputParticipants::GUI_ONLY);
+  EXPECT_EQ(hdrVideoWithGuiHdr.request.domain, RuntimeOutputDomain::HDR);
+  EXPECT_EQ(hdrVideoWithGuiHdr.request.participants, RuntimeOutputParticipants::VIDEO_GUI);
+  EXPECT_EQ(stoppedWithHdrGui.request.domain, RuntimeOutputDomain::HDR);
+  EXPECT_EQ(stoppedWithHdrGui.request.participants, RuntimeOutputParticipants::GUI_ONLY);
+  EXPECT_EQ(hdrVideoWithGuiHdr.request.generation + 1, stoppedWithHdrGui.request.generation);
+}

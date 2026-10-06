@@ -360,6 +360,32 @@ bool VulkanRuntimeBundle::BeginQuiesce() noexcept
   return true;
 }
 
+bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
+    const KODI::VIDEO::PresentationTargetGeneration& generation,
+    const KODI::VIDEO::PresentationTargetIdentity& identity) noexcept
+{
+  auto* wayland = m_native.wayland.get();
+  auto* presentation = m_native.presentation.get();
+  if (!generation.IsValid() || !identity.IsValid() || m_state != VulkanRuntimeState::ACTIVE ||
+      !m_presentationTargetIdentity.IsValid() || m_presentationTargetIdentity != identity ||
+      OutputPresentationTargetGeneration() != generation.value || !wayland ||
+      !wayland->Target().IsReady() ||
+      wayland->Target().Identity().presentationGeneration != generation.value ||
+      wayland->Target().Identity().surface != identity.surface ||
+      wayland->Target().Identity().drawable != identity.drawable || !presentation ||
+      presentation->Coordinator().IsPending() || m_lastPresentedOutput ||
+      m_unsubmittedPresentationRevoked)
+    return false;
+
+  m_unsubmittedPresentationRevoked = true;
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-RUNTIME-PRESENTATION state=INITIAL_TARGET_SUPERSEDED owner={} runtime={} "
+      "ptaGeneration={} drawable={} drainSubmission=SUPPRESSED",
+      m_ownerInstanceIdentity.value, m_generation, generation.value, identity.drawable.value);
+  return true;
+}
+
 VulkanRuntimeOutstandingOwnership VulkanRuntimeBundle::ObserveOutstandingOwnership() const noexcept
 {
   VulkanRuntimeOutstandingOwnership ownership;
@@ -684,8 +710,24 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
     result.status = VulkanRuntimeOutputRealizationStatus::SUCCESS;
     return result;
   }
+  const bool guiOnlySdrRequest =
+      input.contract && input.runtimeOutputRequest && input.runtimeOutputRequest->IsValid() &&
+      input.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+      input.runtimeOutputRequest->participants ==
+          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+      input.contract->runtimeOutputRequest == input.runtimeOutputRequest &&
+      !input.contract->videoProvenance && input.contract->IsValid() &&
+      input.contract->surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      input.contract->primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+      input.contract->transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
+      input.contract->encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+      input.contract->channelDepth == 8 &&
+      input.contract->inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+      input.contract->targetFormat == KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER &&
+      !input.contract->minimumLuminanceNits && !input.contract->peakLuminanceNits &&
+      input.contract->luminanceSource == KODI::VIDEO::HdrOutputLuminanceSource::NONE;
   if (!input.contract || !input.contract->IsValid() ||
-      !input.contract->HasValidVideoProvenance())
+      (!input.contract->HasValidVideoProvenance() && !guiOnlySdrRequest))
   {
     result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
     return result;
@@ -704,6 +746,33 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
   {
     result.status = VulkanRuntimeOutputRealizationStatus::INVALID_PRESENTATION_GENERATION;
     return result;
+  }
+  if (guiOnlySdrRequest)
+  {
+    const auto preparation = m_native.composition->ObserveTargetPreparation();
+    const auto* const surfaceOwner = m_native.wayland->SurfaceOwner();
+    const auto& identity = input.presentationTargetIdentity;
+    const bool exactSdrTarget =
+        preparation && preparation->IsValid() &&
+        preparation->mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+        m_outputEnvironment && m_outputEnvironment->HasAuthoritativeGuiFacts() &&
+        m_outputEnvironment->range && transform.range == *m_outputEnvironment->range &&
+        m_outputEnvironment->guiReferenceWhiteNits &&
+        transform.sdrReferenceWhiteNits == *m_outputEnvironment->guiReferenceWhiteNits &&
+        identity.IsValid() && surfaceOwner &&
+        surfaceOwner->SurfaceIdentity() == identity.surface && m_realizationKey &&
+        m_realizationKey->surface == identity.surface &&
+        m_realizationKey->drawable == identity.drawable &&
+        identity.output.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+        identity.output.primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+        identity.output.transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
+        identity.output.targetEncoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+        !m_native.video && !input.candidateImageDescription;
+    if (!exactSdrTarget)
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_PRESENTATION_GENERATION;
+      return result;
+    }
   }
   if (!m_native.composition->ObserveTargetPreparation())
   {
@@ -746,7 +815,9 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
     m_frameCoordinator = std::make_unique<VulkanRuntimeFrameCoordinator>(
         *m_native.gui, *m_native.composition, *m_native.output);
   m_outputTransform = transform;
-  m_outputTransformGeneration = transform.videoProvenance->renderTargetAdapterGeneration;
+  m_outputTransformGeneration = transform.videoProvenance
+                                    ? transform.videoProvenance->renderTargetAdapterGeneration
+                                    : input.runtimeOutputRequest->generation;
   m_presentationTargetIdentity = input.presentationTargetIdentity;
   result.status = VulkanRuntimeOutputRealizationStatus::SUCCESS;
   return result;
@@ -1466,6 +1537,8 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
     NativeFrameProgressMode mode, uint64_t presentationFeedbackId) noexcept
 {
   VulkanNativeFrameProgressResult result;
+  if (m_unsubmittedPresentationRevoked)
+    return result;
   const bool presentationOwnerState =
       m_state == VulkanRuntimeState::ACTIVE || m_state == VulkanRuntimeState::QUIESCING ||
       m_state == VulkanRuntimeState::QUIESCENT;
@@ -1576,7 +1649,16 @@ VulkanRuntimeBundle::VulkanNativeFrameProgressResult VulkanRuntimeBundle::Progre
   if (mode != NativeFrameProgressMode::DRAIN || m_state != VulkanRuntimeState::QUIESCING)
     return {};
   ProgressNativeFrameWork(NativeFrameProgressMode::DRAIN);
-  return PresentCompletedNativeFrame(NativeFrameProgressMode::DRAIN);
+  if (!m_unsubmittedPresentationRevoked)
+    return PresentCompletedNativeFrame(NativeFrameProgressMode::DRAIN);
+
+  // This exact initial target was authoritatively superseded before native submission. Continue
+  // draining its accepted GPU work, but do not let the cleanup path present that stale target.
+  // Retire an unconsumed completed SDR publication directly once no presentation is in flight.
+  if (m_native.output && m_native.output->Publication().Current() &&
+      (!m_native.presentation || !m_native.presentation->Coordinator().IsPending()))
+    static_cast<void>(m_native.output->Publication().Retire());
+  return {};
 }
 
 void VulkanRuntimeBundle::Present(bool rendered, bool videoLayer) noexcept

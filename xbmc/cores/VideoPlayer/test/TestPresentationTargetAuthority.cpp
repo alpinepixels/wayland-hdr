@@ -198,6 +198,58 @@ TEST(TestPresentationTargetAuthority, ExactActivationTicketFreezesRolesUntilComm
   EXPECT_FALSE(authority.IsActivationTicketCurrent(*ticket));
 }
 
+TEST(TestPresentationTargetAuthority,
+     UnpresentedDrawableSupersessionUsesFreshGenerationsAndRejectsStaleTickets)
+{
+  PresentationTargetAuthority authority;
+  const auto d1 = Identity(101);
+  const auto d2 = Identity(102);
+  const auto d3 = Identity(103);
+
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, d1}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto first = authority.Snapshot();
+  ASSERT_TRUE(first.preparing);
+  const PresentationTargetActivationEvidence readyD1{
+      first.preparing->generation, first.preparing->identity, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+  const auto ticketD1 = authority.PrepareActivation(readyD1, std::nullopt);
+  ASSERT_TRUE(ticketD1);
+
+  EXPECT_EQ(authority.SupersedeUnpresentedActivation(*ticketD1, d2),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto second = authority.Snapshot();
+  ASSERT_TRUE(second.preparing);
+  ASSERT_TRUE(second.terminal);
+  EXPECT_GT(second.preparing->generation.value, first.preparing->generation.value);
+  EXPECT_EQ(second.preparing->identity, d2);
+  EXPECT_EQ(second.terminal->generation, first.preparing->generation);
+  EXPECT_EQ(second.terminal->identity, d1);
+  EXPECT_FALSE(authority.IsActivationTicketCurrent(*ticketD1));
+  EXPECT_EQ(authority.SupersedeUnpresentedActivation(*ticketD1, d3),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+
+  const PresentationTargetActivationEvidence readyD2{
+      second.preparing->generation, second.preparing->identity,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY};
+  const auto ticketD2 = authority.PrepareActivation(readyD2, std::nullopt);
+  ASSERT_TRUE(ticketD2);
+  EXPECT_EQ(authority.SupersedeUnpresentedActivation(*ticketD2, d3),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  const auto third = authority.Snapshot();
+  ASSERT_TRUE(third.preparing);
+  ASSERT_TRUE(third.terminal);
+  EXPECT_GT(third.preparing->generation.value, second.preparing->generation.value);
+  EXPECT_EQ(third.preparing->identity, d3);
+  EXPECT_EQ(third.terminal->identity, d2);
+  EXPECT_FALSE(third.active);
+  EXPECT_FALSE(third.retiring);
+  EXPECT_FALSE(authority.IsActivationTicketCurrent(*ticketD2));
+}
+
 TEST(TestPresentationTargetAuthority, AbandonsExactPreparingActivationAndPreservesActivePredecessor)
 {
   PresentationTargetAuthority authority;

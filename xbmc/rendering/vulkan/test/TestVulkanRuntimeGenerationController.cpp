@@ -1510,6 +1510,43 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
+       UnstageableGuiOnlyOutputRequestDoesNotQuiescePhysicalPredecessor)
+{
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_TRUE(predecessor->IsActive());
+  ASSERT_EQ(predecessor->OutputPolicy()->encoding, KODI::VIDEO::OutputSurfaceEncoding::SDR);
+  EXPECT_FALSE(predecessor->OutputTransform().runtimeOutputRequest);
+
+  VulkanNativeOutputPolicyAuthority policyAuthority;
+  const auto pqPolicy = policyAuthority.RequestSystemNeutral(
+      KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT2020);
+  ASSERT_TRUE(pqPolicy.Succeeded());
+
+  auto requestedRecipe = host.recipe;
+  requestedRecipe.outputPolicy = pqPolicy.snapshot;
+  requestedRecipe.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+      42, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
+  host.recipe = requestedRecipe;
+  // Model temporary platform pressure: the exact PQ target/candidate cannot be built beside the
+  // current physical target yet. The output request must remain desired, not fall through to the
+  // legacy generic replacement path that closes the only physical predecessor.
+  host.allowActiveCandidatePreparation = false;
+  ASSERT_TRUE(controller.SetRecipe(requestedRecipe));
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::ACTIVE);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_TRUE(predecessor->IsActive());
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
+  EXPECT_EQ(controller.StagedExecutionRuntime(), nullptr);
+  EXPECT_FALSE(controller.StagedOutputRequestObservation());
+  EXPECT_EQ(host.outputActivationCalls, 0U);
+  EXPECT_EQ(host.runtimePublishedCalls, 1U);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
        StopRecipeCancelsHeldPqCandidateAndPreservesActiveSdrPredecessor)
 {
   auto* const predecessor = controller.CurrentExecutionRuntime();

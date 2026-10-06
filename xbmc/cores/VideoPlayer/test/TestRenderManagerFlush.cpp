@@ -3460,6 +3460,7 @@ struct IntegratedOutputActivationHost final
     using namespace KODI::RENDERING::VULKAN;
     states.emplace_back(std::make_unique<TEST::NativeGraphState>());
     auto& state = *states.back();
+    state.enableSwapchainMaintenance1 = true;
     state.surfaceExtent = snapshot.guiExtent;
     state.draw.maxImageExtent = {snapshot.guiExtent.width, snapshot.guiExtent.height, 1};
     TEST::g_nativeGraphState = &state;
@@ -3831,8 +3832,9 @@ struct IntegratedOutputActivationHost final
 
   bool Retire(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override
   {
-    if (const auto* wayland = runtime.WaylandTarget();
-        wayland && wayland->Target().IsReady() && !wayland->Target().CanDestroy())
+    if (auto* wayland = runtime.WaylandTarget();
+        wayland && wayland->Target().IsReady() &&
+        !wayland->Target().CanDestroyForDestructiveActivation())
       return false;
     const bool retired = runtime.BeginRetire() && runtime.FinishRetire();
     if (retired && hostActive == &runtime)
@@ -3933,14 +3935,34 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   EXPECT_EQ(presentationState.active->identity, target2);
   target3 = presentationState.preparing->identity;
 
-  // Keep target 2's exact WSI image in use while the committed runtime advances to target 3.
-  // This models the live retained-predecessor interval rather than assuming that the newest
-  // runtime's presentation generation is the shared authority's ACTIVE generation.
+  // Keep target 2's exact accepted WSI present operation outstanding while the committed runtime
+  // advances to target 3. This models a real queue-present ownership interval; the present fence
+  // is deliberately unsignaled until after the exact predecessor retirement point below.
   KODI::RENDERING::VULKAN::VulkanWaylandAcquiredImage target2Acquired;
+  ASSERT_EQ(host.states[0]->presentFenceStatus, VK_SUCCESS);
   ASSERT_EQ(runtime2->WaylandTarget()->Target().Lifecycle()->Acquire(
                 *runtime2->WaylandTarget()->Target().Swapchain(), 0, 0, target2Acquired),
             KODI::RENDERING::VULKAN::VulkanWaylandFrameStatus::SUCCESS);
+  KODI::RENDERING::VULKAN::VulkanCompletionToken target2Completion;
+  target2Completion.executionContext = runtime2->Foundation()->Device().ExecutionContext();
+  target2Completion.queue = {runtime2->Foundation()->Device().PresentFamily(), 0};
+  target2Completion.semaphore = runtime2->Foundation()->Completion().Semaphore();
+  target2Completion.timelineValue = 1;
+  target2Completion.presentationGeneration =
+      runtime2->WaylandTarget()->Target().Swapchain()->Generation();
+  ASSERT_EQ(runtime2->WaylandTarget()->Target().Lifecycle()->MarkSubmitted(target2Acquired,
+                                                                           target2Completion),
+            KODI::RENDERING::VULKAN::VulkanWaylandFrameStatus::SUCCESS);
+  KODI::RENDERING::VULKAN::VulkanWaylandPresentOperation target2PresentOperation{};
+  ASSERT_EQ(runtime2->WaylandTarget()->Target().Lifecycle()->Present(
+                *runtime2->WaylandTarget()->Target().Swapchain(),
+                runtime2->Foundation()->Device().QueueAuthority(), target2Completion.queue,
+                target2Acquired, target2PresentOperation),
+            KODI::RENDERING::VULKAN::VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_TRUE(target2PresentOperation.releaseFenceRequired);
+  host.states[0]->presentFenceStatus = VK_NOT_READY;
   EXPECT_FALSE(runtime2->WaylandTarget()->Target().CanDestroy());
+  EXPECT_FALSE(runtime2->WaylandTarget()->Target().CanDestroyForDestructiveActivation());
 
   host.current = IntegratedOutputActivationHost::Snapshot(host.recipe, 3);
   host.current.surfaceIdentity = target3.surface;
@@ -4104,11 +4126,12 @@ TEST(TestRenderManagerIntegratedOutputActivation,
       << "first coordinator ownership mutation must adopt the live baseline";
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
 
-  // Release the modeled target-2 WSI use only after the exact target-2 baseline has been
-  // adopted. The runtime controller may now retire that predecessor on its normal exact
-  // CanDestroy boundary while target 3 remains independently PREPARING.
-  ASSERT_EQ(runtime2->WaylandTarget()->Target().Lifecycle()->AbandonAcquired(target2Acquired),
-            VulkanWaylandFrameStatus::SUCCESS);
+  // Exact WSI release is independent from target 3's physical-presentation proof. Only after the
+  // target-2 present fence signals may its destructively retired target become tear-down ready.
+  host.states[0]->presentFenceStatus = VK_SUCCESS;
+  EXPECT_TRUE(runtime2->WaylandTarget()->Target().CanDestroyForDestructiveActivation());
+  EXPECT_FALSE(runtime2->WaylandTarget()->Target().CanDestroy())
+      << "present-release evidence must not fabricate the ordinary FREE image state";
 
   const auto retiringTarget2 = presentation.Snapshot().retiring;
   ASSERT_TRUE(retiringTarget2);
@@ -4355,7 +4378,7 @@ TEST(TestRenderManagerIntegratedOutputActivation,
 }
 
 TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
-     UncorrelatedRuntimeReplacementsRemainFailClosedForOutputRetirement)
+     UncorrelatedRuntimeReplacementCannotSupersedeOutstandingInitialPresentation)
 {
   using namespace KODI::VIDEO;
   using namespace KODI::RENDERING::VULKAN;
@@ -4592,197 +4615,21 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
   ASSERT_EQ(firstGui.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_TRUE(host.controller.CurrentExecutionRuntime()->ObserveOutstandingOwnership().gui);
 
-  ASSERT_EQ(system.PublishGuiPresentationTarget(KODI::WINDOWING::PresentationSurfaceIdentity{1},
-                                                KODI::WINDOWING::PresentationDrawableGeneration{3}),
-            PresentationTargetCoordinatorResult::ACCEPTED);
+  // The first target has a submitted native present but no exact wp_presentation result. The
+  // host fixture does not deliver compositor feedback, so its activation ticket must continue
+  // to hold PTA admission closed; queue-present success cannot authorize a drawable successor.
+  EXPECT_EQ(system.PublishGuiPresentationTarget(
+                KODI::WINDOWING::PresentationSurfaceIdentity{1},
+                KODI::WINDOWING::PresentationDrawableGeneration{3}),
+            PresentationTargetCoordinatorResult::SLOT_OCCUPIED);
   targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.preparing && targetState.active);
+  ASSERT_TRUE(targetState.preparing);
+  EXPECT_FALSE(targetState.active);
   EXPECT_FALSE(targetState.retiring);
-  EXPECT_EQ(targetState.preparing->generation.value, 3U);
-  EXPECT_EQ(targetState.active->identity, identity2);
-  const auto identity3 = targetState.preparing->identity;
-
-  // This is the host's first replacement: output resolution must prefer the
-  // PREPARING successor even though ACTIVE target 2 and RETIRING target 1
-  // still occupy the other roles.
-  host.current = IntegratedWaylandRuntimeHost::Snapshot(host.recipe, 3, 3840, 2161, 1.7);
-  EXPECT_EQ(host.controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
-  EXPECT_EQ(host.controller.CurrentState(), VulkanRuntimeGenerationState::State::QUIESCING);
-  const auto replacementProgress = host.ProgressUntilSettled();
-  const auto replacementCommit =
-          KODI::RENDERING::VULKAN::TEST::
-          VulkanRuntimeGenerationControllerTestAccess::PresentationCommitResult(
-              host.controller);
-  ASSERT_EQ(replacementProgress, VulkanRuntimeGenerationProgress::CURRENT)
-      << "hostCommit=" << host.hostCommitCalled
-      << " hostCancelled=" << host.hostActivationCancelled
-      << " hostTicketCurrent=" << host.hostTicketCurrentAtCheck
-      << " runtimePublished=" << host.runtimePublishedCalled
-      << " outputActivationCommitted=" << host.outputActivationCommittedCalled
-      << " presentationCommitAttempted=" << replacementCommit.has_value()
-      << " presentationCommitStatus="
-      << (replacementCommit ? static_cast<int>(replacementCommit->status) : -1)
-      << " waylandStatus="
-      << (replacementCommit ? static_cast<int>(replacementCommit->waylandTargetStatus) : -1)
-      << " buildStatus=" << host.lastBuildStatus << " buildCount=" << host.buildCount
-      << " outputResolutions=" << host.outputResolutions.size()
-      << " hostAttempted=" << host.hostActivationAttempted
-      << " hostReturned=" << host.hostActivationReturned
-      << " candidatePrepared=" << host.hostCandidatePrepared
-      << " candidateIdentityValid=" << host.hostCandidateIdentityValid
-      << " matchesPreparing=" << host.hostCandidateMatchesPreparing
-      << " matchesActive=" << host.hostCandidateMatchesActive
-      << " hadRetiring=" << host.hostHadRetiring
-      << " authorityActive=" << presentation.Snapshot().active.has_value()
-      << " authorityPreparing=" << presentation.Snapshot().preparing.has_value()
-      << " authorityRetiring=" << presentation.Snapshot().retiring.has_value()
-      << " renderSystemBundle=" << (system.RuntimeBundle() != nullptr)
-      << " renderSystemBundleState="
-      << (system.RuntimeBundle() ? static_cast<int>(system.RuntimeBundle()->State()) : -1)
-      << " renderSystemBundleQuiescent="
-      << (system.RuntimeBundle() && system.RuntimeBundle()->IsQuiescent())
-      << " renderSystemFrameOpen=" << system.IsFrameOpen()
-      << " state=" << static_cast<int>(host.controller.CurrentState());
-  ASSERT_TRUE(host.controller.IsActive());
-  ASSERT_EQ(host.controller.AdmittedGeneration(), 3U);
-  ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 2U);
-  ASSERT_EQ(host.controller.CurrentExecutionRuntime()->State(), VulkanRuntimeState::ACTIVE);
-  EXPECT_EQ(host.controller.CurrentExecutionRuntime()->WaylandTarget()->Geometry().drawableExtent.Width(),
-            3840);
-  EXPECT_EQ(host.controller.CurrentExecutionRuntime()->WaylandTarget()->Geometry().drawableExtent.Height(),
-            2161);
-  ASSERT_EQ(host.outputResolutions.size(), 2U);
-  EXPECT_TRUE(host.outputResolutions.back().hadPreparing);
-  ASSERT_TRUE(host.outputResolutions.back().preparing);
-  EXPECT_EQ(host.outputResolutions.back().preparing->identity, identity3);
-  EXPECT_EQ(host.outputResolutions.back().active->identity, identity2);
-  EXPECT_FALSE(host.outputResolutions.back().retiring);
-  ASSERT_TRUE(host.outputResolutions.back().resolved);
-  EXPECT_EQ(host.outputResolutions.back().resolved->presentationTargetIdentity, identity3);
-  EXPECT_EQ(host.outputResolutions.back().resolved->presentationGeneration,
-            host.outputResolutions.back().preparing->generation.value);
-  EXPECT_GT(host.outputPublicationGenerations.back(), host.outputPublicationGenerations.front());
-  targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.active && targetState.retiring);
-  EXPECT_FALSE(targetState.preparing);
-  EXPECT_EQ(targetState.active->identity, identity3);
-  EXPECT_EQ(targetState.retiring->identity, identity2);
-  EXPECT_EQ(host.controller.FindCommittedRuntimeForPresentationTarget(
-                targetState.active->generation, targetState.active->identity),
-            host.controller.CurrentExecutionRuntime());
-  ASSERT_NE(host.controller.FindCommittedRuntimeForPresentationTarget(
-                targetState.retiring->generation, targetState.retiring->identity),
-            nullptr);
-  EXPECT_EQ(host.controller.CurrentExecutionRuntime()->WaylandTarget()->Target().Identity().presentationGeneration,
-            targetState.active->generation.value);
-
-  auto* generation3Runtime = host.controller.CurrentExecutionRuntime();
-  host.UseLatestNativeState();
-  auto& generation3Frame = generation3Runtime->GuiGraph()->Frame();
-  ASSERT_EQ(generation3Frame.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
-  ASSERT_EQ(host.states.back()->draw.attachmentLoadOps.back(), VK_ATTACHMENT_LOAD_OP_CLEAR);
-  ASSERT_EQ(generation3Frame.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
-  ASSERT_EQ(generation3Frame.Poll(), VulkanGuiConsumerStatus::RECORDED);
-  auto guiLease = generation3Frame.TakeCompletedLease();
-  ASSERT_TRUE(guiLease);
-  ASSERT_EQ(generation3Runtime->GuiGraph()->Targets().ReleaseUnconsumed(*guiLease),
-            VulkanGuiTargetPoolStatus::ACQUIRED);
-  guiLease.reset();
-  ASSERT_EQ(generation3Frame.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
-  // The new runtime owns a distinct, generation-local GUI target. Its next acquired slot has
-  // never contained this frame's GUI image, so preserving LOAD semantics would expose undefined
-  // contents; only the current slot can be incrementally loaded.
-  ASSERT_EQ(host.states.back()->draw.attachmentLoadOps.back(), VK_ATTACHMENT_LOAD_OP_CLEAR);
-  ASSERT_EQ(generation3Frame.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
-  ASSERT_EQ(generation3Frame.Poll(), VulkanGuiConsumerStatus::RECORDED);
-  guiLease = generation3Frame.TakeCompletedLease();
-  ASSERT_TRUE(guiLease);
-  ASSERT_EQ(generation3Runtime->GuiGraph()->Targets().ReleaseUnconsumed(*guiLease),
-            VulkanGuiTargetPoolStatus::ACQUIRED);
-  guiLease.reset();
-
-  manager.FrameMove();
-  targetState = presentation.Snapshot();
-  EXPECT_FALSE(targetState.retiring);
-  ASSERT_TRUE(targetState.terminal);
-  EXPECT_EQ(targetState.terminal->identity, identity2);
-
-  ASSERT_EQ(system.PublishGuiPresentationTarget(KODI::WINDOWING::PresentationSurfaceIdentity{1},
-                                                KODI::WINDOWING::PresentationDrawableGeneration{4}),
-            PresentationTargetCoordinatorResult::ACCEPTED);
-  targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.preparing && targetState.active);
-  EXPECT_FALSE(targetState.retiring);
-  const auto identity4 = targetState.preparing->identity;
-  EXPECT_EQ(targetState.preparing->identity, identity4);
-  EXPECT_EQ(targetState.active->identity, identity3);
-  host.current = IntegratedWaylandRuntimeHost::Snapshot(host.recipe, 4, 3840, 2160, 1.7);
-  EXPECT_EQ(host.controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
-  const auto generation4Progress = host.ProgressUntilSettled();
-  ASSERT_EQ(generation4Progress, VulkanRuntimeGenerationProgress::CURRENT)
-      << "controllerState=" << static_cast<int>(host.controller.CurrentState())
-      << " activeRuntimeState="
-      << (host.controller.CurrentExecutionRuntime()
-              ? static_cast<int>(host.controller.CurrentExecutionRuntime()->State())
-              : -1)
-      << " activationPhase="
-      << (host.controller.ActivationPhase()
-              ? static_cast<int>(*host.controller.ActivationPhase())
-              : -1)
-      << " lastBuildStatus=" << host.lastBuildStatus;
-  ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 3U);
-  ASSERT_EQ(host.controller.AdmittedGeneration(), 4U);
-  EXPECT_GT(host.outputPublicationGenerations.back(), host.outputPublicationGenerations[1]);
-  EXPECT_EQ(host.outputPublicationGenerations, (std::vector<uint64_t>{1, 2, 3}));
-  ASSERT_EQ(host.outputResolutions.size(), 3U);
-  EXPECT_TRUE(host.outputResolutions.back().hadPreparing);
-  ASSERT_TRUE(host.outputResolutions.back().preparing);
-  EXPECT_EQ(host.outputResolutions.back().preparing->identity, identity4);
-  EXPECT_EQ(host.outputResolutions.back().active->identity, identity3);
-  EXPECT_FALSE(host.outputResolutions.back().retiring);
-  ASSERT_TRUE(host.outputResolutions.back().resolved);
-  EXPECT_EQ(host.outputResolutions.back().resolved->presentationTargetIdentity, identity4);
-  EXPECT_EQ(host.outputResolutions.back().resolved->presentationGeneration,
-            host.outputResolutions.back().preparing->generation.value);
-  targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.active && targetState.retiring);
-  EXPECT_FALSE(targetState.preparing);
-  EXPECT_EQ(targetState.active->identity, identity4);
-  EXPECT_EQ(targetState.retiring->identity, identity3);
-  const auto target2 = *targetState.retiring;
-  const auto target2Evidence =
-      manager.ObservePresentationTargetRetirementEvidence(target2.generation, target2.identity);
-  const auto target2OutputEvidence = CTestRenderManagerFlushAccess::ObserveOutputRetirement(
-      manager, {target2.generation, target2.identity});
-  EXPECT_EQ(target2OutputEvidence.status, PresentationTargetRetirementEvidenceState::COMPLETE);
-  ASSERT_TRUE(target2Evidence);
-  EXPECT_EQ(target2Evidence->output, PresentationTargetRetirementEvidenceState::COMPLETE);
-  EXPECT_FALSE(target2OutputEvidence.pendingMatch);
-  EXPECT_FALSE(target2OutputEvidence.pendingTargetToken);
-  // This exact target has no output-owner binding in the fixture, so there is no
-  // coordinator-owned output resource to retain for its physical retirement.
-  manager.FrameMove();
-  targetState = presentation.Snapshot();
-  ASSERT_TRUE(targetState.active);
-  EXPECT_FALSE(targetState.preparing);
-  EXPECT_EQ(targetState.active->identity, identity4);
-  EXPECT_FALSE(targetState.retiring);
-  ASSERT_TRUE(targetState.terminal);
-  EXPECT_EQ(targetState.terminal->identity, identity3);
-
-  const auto buildCountBeforeShutdown = host.buildCount;
-  host.controller.RequestShutdown();
-  host.UseLatestNativeState();
-  EXPECT_EQ(host.controller.Progress(), VulkanRuntimeGenerationProgress::SHUTDOWN);
-  EXPECT_EQ(host.controller.RuntimeInstanceGeneration(), 3U);
-  EXPECT_EQ(host.buildCount, buildCountBeforeShutdown);
-  EXPECT_EQ(host.controller.CurrentExecutionRuntime(), nullptr);
-  const auto shutdownTargets = presentation.Snapshot();
-  ASSERT_TRUE(shutdownTargets.active);
-  EXPECT_FALSE(shutdownTargets.preparing);
-  EXPECT_EQ(shutdownTargets.active->identity, identity4);
-  EXPECT_FALSE(shutdownTargets.retiring);
-
+  EXPECT_EQ(targetState.preparing->identity, identity2);
+  EXPECT_EQ(targetState.preparing->generation.value, 2U);
+  EXPECT_EQ(host.controller.CurrentExecutionRuntime(), firstRuntime);
+  EXPECT_EQ(firstState.presents, 1U);
 }
 
 TEST(TestRenderManagerPresentationTargetRetirementApplication,
