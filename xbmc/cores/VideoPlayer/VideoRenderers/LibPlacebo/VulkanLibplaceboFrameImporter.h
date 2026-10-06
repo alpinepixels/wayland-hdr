@@ -73,13 +73,27 @@ struct VulkanLibplaceboFrameImportApi
  * This importer must not use VulkanDecodedPicture::SubmissionStateGuard for
  * the same frame access.
  */
-class CVulkanLibplaceboFrameImporter
+class CVulkanLibplaceboFrameImporter final : public ILibplaceboFrameImporter
 {
 public:
   CVulkanLibplaceboFrameImporter(
       pl_gpu gpu,
       GraphicsExecutionContextIdentity executionContext,
       VulkanLibplaceboFrameImportApi api = {});
+  CVulkanLibplaceboFrameImporter(
+      ILibplaceboBackend& backend,
+      pl_gpu gpu,
+      GraphicsExecutionContextIdentity executionContext,
+      VulkanLibplaceboFrameImportApi api = {});
+
+  [[nodiscard]] LibplaceboFrameImporterKind Kind() const override
+  {
+    return LibplaceboFrameImporterKind::VULKAN_FRAME;
+  }
+  [[nodiscard]] LibplaceboFrameImportAdmission CanImport(
+      const LibplaceboFrameImportRequest& request) const override;
+  [[nodiscard]] LibplaceboFrameImportResult Import(
+      const LibplaceboFrameImportRequest& request) override;
 
   [[nodiscard]] LibplaceboOperationStatus CanImport(
       const VulkanLibplaceboFrameImportRequest& request) const;
@@ -89,12 +103,16 @@ public:
 
   [[nodiscard]] LibplaceboOperationStatus Retire(
       LibplaceboImportedResourceBundle& imported,
-      const LibplaceboBackendSnapshot& backend) const;
+      const LibplaceboBackendSnapshot& backend) override;
 
 private:
+  [[nodiscard]] std::optional<VulkanLibplaceboFrameImportRequest> BuildRequest(
+      const LibplaceboFrameImportRequest& request) const;
+
   pl_gpu m_gpu{};
   GraphicsExecutionContextIdentity m_executionContext;
   VulkanLibplaceboFrameImportApi m_api;
+  ILibplaceboBackend* m_backend{};
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

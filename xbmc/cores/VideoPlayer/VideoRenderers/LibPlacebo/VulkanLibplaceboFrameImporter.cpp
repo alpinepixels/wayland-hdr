@@ -5,6 +5,8 @@
 
 #include "VulkanLibplaceboFrameImporter.h"
 
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+
 extern "C"
 {
 #include <libavutil/hwcontext.h>
@@ -229,6 +231,84 @@ CVulkanLibplaceboFrameImporter::
 {
 }
 
+CVulkanLibplaceboFrameImporter::
+    CVulkanLibplaceboFrameImporter(
+        ILibplaceboBackend& backend,
+        pl_gpu gpu,
+        GraphicsExecutionContextIdentity executionContext,
+        VulkanLibplaceboFrameImportApi api)
+  : CVulkanLibplaceboFrameImporter(gpu, executionContext, api)
+{
+  m_backend = &backend;
+}
+
+std::optional<VulkanLibplaceboFrameImportRequest>
+CVulkanLibplaceboFrameImporter::BuildRequest(
+    const LibplaceboFrameImportRequest& request) const
+{
+  if (!m_backend || request.picture == nullptr ||
+      request.picture->vulkanDecodedPicture == nullptr)
+  {
+    return std::nullopt;
+  }
+
+  auto executionLease = m_backend->AcquireExecutionLease(
+      request.expectedExecutionContext, request.backend.executionDomain);
+  if (!executionLease.IsAccepted())
+    return std::nullopt;
+
+  VulkanLibplaceboFrameImportRequest vulkanRequest;
+  vulkanRequest.picture = request.picture->vulkanDecodedPicture;
+  vulkanRequest.resource = request.resource;
+  vulkanRequest.expectedExecutionContext = request.expectedExecutionContext;
+  vulkanRequest.backend = request.backend;
+  vulkanRequest.executionLease = std::move(executionLease);
+  if (!vulkanRequest.IsStructurallyValid())
+    return std::nullopt;
+  return vulkanRequest;
+}
+
+LibplaceboFrameImportAdmission
+CVulkanLibplaceboFrameImporter::CanImport(
+    const LibplaceboFrameImportRequest& request) const
+{
+  if (request.picture == nullptr || request.picture->vulkanDecodedPicture == nullptr)
+    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  const auto vulkanRequest = BuildRequest(request);
+  if (!vulkanRequest)
+    return LibplaceboFrameImportAdmission::STALE_CONTEXT;
+
+  switch (CanImport(*vulkanRequest))
+  {
+    case LibplaceboOperationStatus::SUCCESS:
+      return LibplaceboFrameImportAdmission::ACCEPTED;
+    case LibplaceboOperationStatus::INVALID_REQUEST:
+      return LibplaceboFrameImportAdmission::INVALID_REQUEST;
+    case LibplaceboOperationStatus::STALE_CONTEXT:
+      return LibplaceboFrameImportAdmission::STALE_CONTEXT;
+    case LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE:
+      return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+    default:
+      return LibplaceboFrameImportAdmission::UNSUPPORTED_CONTEXT;
+  }
+}
+
+LibplaceboFrameImportResult
+CVulkanLibplaceboFrameImporter::Import(
+    const LibplaceboFrameImportRequest& request)
+{
+  const auto vulkanRequest = BuildRequest(request);
+  if (!vulkanRequest)
+  {
+    const auto admission = CanImport(request);
+    const auto status = admission == LibplaceboFrameImportAdmission::STALE_CONTEXT
+                            ? LibplaceboOperationStatus::STALE_CONTEXT
+                            : LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
+    return {status, std::nullopt};
+  }
+  return Import(*vulkanRequest);
+}
+
 LibplaceboOperationStatus
 CVulkanLibplaceboFrameImporter::CanImport(
     const VulkanLibplaceboFrameImportRequest& request) const
@@ -400,7 +480,7 @@ CVulkanLibplaceboFrameImporter::Import(
 LibplaceboOperationStatus
 CVulkanLibplaceboFrameImporter::Retire(
     LibplaceboImportedResourceBundle& imported,
-    const LibplaceboBackendSnapshot& backend) const
+    const LibplaceboBackendSnapshot& backend)
 {
   if (!backend.IsReady() ||
       backend.gpu != m_gpu ||

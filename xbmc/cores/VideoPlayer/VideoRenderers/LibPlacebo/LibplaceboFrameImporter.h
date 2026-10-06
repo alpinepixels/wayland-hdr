@@ -30,8 +30,14 @@ enum class LibplaceboFrameImportAdmission
 
 /*! \brief Select the only primary importer permitted by source layout. */
 [[nodiscard]] constexpr std::optional<LibplaceboFrameImporterKind>
-ResolveLibplaceboPrimaryFrameRoute(KODI::VIDEO::VideoSourceLayoutKind layoutKind) noexcept
+ResolveLibplaceboPrimaryFrameRoute(KODI::VIDEO::VideoSourceLayoutKind layoutKind,
+                                   bool hasVulkanDecodedPicture = false) noexcept
 {
+  // Vulkan frames also have a hardware-plane source layout. The typed owner
+  // is the only discriminator and takes priority over the generic layout.
+  if (hasVulkanDecodedPicture)
+    return LibplaceboFrameImporterKind::VULKAN_FRAME;
+
   switch (layoutKind)
   {
     case KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES:

@@ -1,4 +1,5 @@
 #include "VulkanRuntimeVideoGraph.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/SoftwareFrameImporter.h"
@@ -54,6 +55,7 @@ const char* ImporterKindName(
     case SOFTWARE: return "SOFTWARE";
     case VAAPI: return "VAAPI";
     case EXTERNAL_IMAGE: return "EXTERNAL_IMAGE";
+    case VULKAN_FRAME: return "VULKAN_FRAME";
   }
   return "UNKNOWN";
 }
@@ -109,16 +111,22 @@ private:
 namespace KODI::RENDERING::VULKAN
 {
 KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* VulkanRuntimeVideoGraph::ImporterFor(
-    KODI::VIDEO::VideoSourceLayoutKind layout) noexcept
+    const VideoPicture& picture) noexcept
 {
-  switch (layout)
+  const auto route = KODI::VIDEO::LIBPLACEBO::ResolveLibplaceboPrimaryFrameRoute(
+      picture.sourceColorState.layout.kind, picture.vulkanDecodedPicture != nullptr);
+  if (!route)
+    return nullptr;
+  switch (*route)
   {
-    case KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES:
+    case KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::SOFTWARE:
       return m_softwareImporter.get();
-    case KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES:
+    case KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::VAAPI:
       return m_vaapiImporter.get();
-    case KODI::VIDEO::VideoSourceLayoutKind::PLATFORM_OPAQUE:
-    case KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN:
+    case KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::VULKAN_FRAME:
+      return m_vulkanImporter.get();
+    case KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::UNKNOWN:
+    case KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::EXTERNAL_IMAGE:
       return nullptr;
   }
   return nullptr;
@@ -140,6 +148,26 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
     return result;
   }
+
+  const bool hasVulkanCarrier = picture.vulkanDecodedPicture != nullptr;
+  const auto route = KODI::VIDEO::LIBPLACEBO::ResolveLibplaceboPrimaryFrameRoute(
+      picture.sourceColorState.layout.kind, hasVulkanCarrier);
+  const bool vulkanRuntimeActive =
+      m_runtimeValid && m_runtimeValid->load(std::memory_order_acquire) && m_foundation &&
+      m_foundation->HasDevice() && m_producer && m_vulkanImporter &&
+      m_producer->Backend().Snapshot().IsReady() &&
+      m_producer->Backend().Snapshot().executionContext == m_identity;
+  if (!IsImportRouteRuntimeEligible(route, vulkanRuntimeActive))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGWARNING,
+        "VULKAN-VIDEO-SUBMIT stage=IMPORTER_ROUTE status=UNSUPPORTED_SOURCE_RESOURCE "
+        "vulkanCarrier={} nativeVulkanRuntimeActive={} route={}",
+        hasVulkanCarrier, vulkanRuntimeActive, route ? static_cast<int>(*route) : -1);
+    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
+    result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
+    return result;
+  }
   if (AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
@@ -158,7 +186,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
     return result;
   }
-  auto* importer = ImporterFor(picture.sourceColorState.layout.kind);
+  auto* importer = ImporterFor(picture);
   const bool softwareImporterPresent = m_softwareImporter != nullptr;
   const bool hardwareImporterPresent = m_vaapiImporter != nullptr;
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
@@ -261,7 +289,8 @@ RendererReleaseStatus VulkanRuntimeVideoGraph::TryReleaseBuffer(const RenderFram
     return RendererReleaseStatus::SYNC_ERROR;
   if (!m_softwareImporter || !m_vaapiImporter)
     return RendererReleaseStatus::BACKEND_ERROR;
-  return m_producer->ReleaseRendererFrame(handle, *m_softwareImporter, *m_vaapiImporter);
+  return m_producer->ReleaseRendererFrame(handle, *m_softwareImporter, *m_vaapiImporter,
+                                          m_vulkanImporter.get());
 }
 
 std::pair<VulkanRuntimeVideoGraphStatus, std::unique_ptr<VulkanRuntimeVideoGraph>>
@@ -305,11 +334,13 @@ VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
           backend.gpu, identity, result.bundle->Backend().DeviceDomain(),
           backend.capabilities.dmaBufTextureImport),
       *contextObserver);
+  auto vulkanImporter = std::make_unique<KODI::VIDEO::LIBPLACEBO::CVulkanLibplaceboFrameImporter>(
+      result.bundle->Backend(), backend.gpu, identity);
 
   return {VulkanRuntimeVideoGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimeVideoGraph>(new VulkanRuntimeVideoGraph(
               input.foundation, std::move(result.bundle), std::move(contextObserver),
-              std::move(softwareImporter), std::move(vaapiImporter), std::move(vaapiExporter),
-              identity, input.runtimeGeneration, input.outputPolicy))};
+              std::move(softwareImporter), std::move(vaapiImporter), std::move(vulkanImporter),
+              std::move(vaapiExporter), identity, input.runtimeGeneration, input.outputPolicy))};
 }
 } // namespace KODI::RENDERING::VULKAN

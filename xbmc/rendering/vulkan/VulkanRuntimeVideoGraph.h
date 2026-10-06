@@ -142,14 +142,14 @@ public:
       m_runtimeValid->store(false, std::memory_order_release);
   }
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* ImporterFor(
-      KODI::VIDEO::VideoSourceLayoutKind layout) noexcept;
+      const VideoPicture& picture) noexcept;
   [[nodiscard]] bool SupportsSoftwareImport() const noexcept
   {
     return m_softwareImporter != nullptr;
   }
   [[nodiscard]] bool SupportsHardwareImport() const noexcept
   {
-    return m_vaapiImporter != nullptr;
+    return m_vaapiImporter != nullptr || m_vulkanImporter != nullptr;
   }
   [[nodiscard]] bool SupportsFieldAwareExecution() const noexcept
   {
@@ -171,6 +171,14 @@ public:
     if (software || hardware)
       return KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE;
     return KODI::VIDEO::SourceImportCapability::UNSUPPORTED;
+  }
+  [[nodiscard]] static constexpr bool IsImportRouteRuntimeEligible(
+      std::optional<KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind> route,
+      bool nativeVulkanRuntimeActive) noexcept
+  {
+    return route.has_value() &&
+           (*route != KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::VULKAN_FRAME ||
+            nativeVulkanRuntimeActive);
   }
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult Submit(
       const VideoPicture& picture,
@@ -215,6 +223,8 @@ private:
                               softwareImporter,
                           std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter>
                               vaapiImporter,
+                          std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter>
+                              vulkanImporter,
                           std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter>
                               vaapiExporter,
                           GraphicsExecutionContextIdentity identity,
@@ -225,6 +235,7 @@ private:
       m_contextObserver(std::move(contextObserver)),
       m_softwareImporter(std::move(softwareImporter)),
       m_vaapiImporter(std::move(vaapiImporter)),
+      m_vulkanImporter(std::move(vulkanImporter)),
       m_vaapiExporter(std::move(vaapiExporter)),
       m_identity(identity),
       m_runtimeGeneration(runtimeGeneration),
@@ -237,6 +248,7 @@ private:
   std::unique_ptr<KODI::RENDERING::IGraphicsExecutionContextObserver> m_contextObserver;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_softwareImporter;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_vaapiImporter;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_vulkanImporter;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter> m_vaapiExporter;
   GraphicsExecutionContextIdentity m_identity;
   const uint64_t m_runtimeGeneration{};

@@ -993,6 +993,7 @@ static constexpr RendererRealizationRouteKind ClassifyLibplaceboImporterRoute(
 
     case Kind::VAAPI:
     case Kind::EXTERNAL_IMAGE:
+    case Kind::VULKAN_FRAME:
       return RendererRealizationRouteKind::EXTERNAL_RESOURCE;
 
     case Kind::UNKNOWN:

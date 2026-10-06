@@ -156,7 +156,8 @@ public:
   [[nodiscard]] RendererReleaseStatus ReleaseRendererFrame(
       const RenderFrameHandle& handle,
       KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter& softwareImporter,
-      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter& vaapiImporter);
+      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter& vaapiImporter,
+      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* vulkanImporter = nullptr);
 
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult Reconcile(
       const ::VideoPictureIdentity& presentationSource,

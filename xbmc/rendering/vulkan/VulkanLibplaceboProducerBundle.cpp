@@ -337,7 +337,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   const auto snapshot = m_backend->Snapshot();
   const auto resources = PresentationResourceSet::SinglePrimary(picture.identity, *execution.Handle());
   const auto expectedImporterKind = ResolveLibplaceboPrimaryFrameRoute(
-                                        picture.sourceColorState.layout.kind)
+                                        picture.sourceColorState.layout.kind,
+                                        picture.vulkanDecodedPicture != nullptr)
                                       .value_or(LibplaceboFrameImporterKind::UNKNOWN);
   if (!resources.IsSinglePrimary() || importer.Kind() != expectedImporterKind)
   {
@@ -852,7 +853,8 @@ RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRende
 RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
     const RenderFrameHandle& handle,
     ILibplaceboFrameImporter& softwareImporter,
-    ILibplaceboFrameImporter& vaapiImporter)
+    ILibplaceboFrameImporter& vaapiImporter,
+    ILibplaceboFrameImporter* vulkanImporter)
 {
   if (!m_backend || !m_slots)
     return RendererReleaseStatus::BACKEND_ERROR;
@@ -898,6 +900,11 @@ RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
         break;
       case LibplaceboFrameImporterKind::VAAPI:
         importer = &vaapiImporter;
+        break;
+      case LibplaceboFrameImporterKind::VULKAN_FRAME:
+        importer = vulkanImporter;
+        if (importer == nullptr)
+          return RendererReleaseStatus::SYNC_ERROR;
         break;
       case LibplaceboFrameImporterKind::UNKNOWN:
       case LibplaceboFrameImporterKind::EXTERNAL_IMAGE:

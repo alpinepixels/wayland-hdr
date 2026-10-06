@@ -1,5 +1,7 @@
+#define PL_LIBAV_IMPLEMENTATION 0
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 #include "rendering/vulkan/VulkanLibplaceboProducerBundle.h"
 
@@ -32,6 +34,7 @@ struct State
   int destroyCalls{};
   int importAdmissionCalls{};
   int sourceImportCalls{};
+  int vulkanUnmapCalls{};
   int renderCalls{};
   uint64_t completionCounter{};
   uint64_t submittedMarker{};
@@ -269,6 +272,66 @@ public:
   int releases{};
 };
 
+class DispatchCountingImporter final : public ILibplaceboFrameImporter
+{
+public:
+  explicit DispatchCountingImporter(LibplaceboFrameImporterKind kind) : kind(kind) {}
+  LibplaceboFrameImporterKind Kind() const override { return kind; }
+  LibplaceboFrameImportAdmission CanImport(const LibplaceboFrameImportRequest&) const override
+  {
+    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  }
+  LibplaceboFrameImportResult Import(const LibplaceboFrameImportRequest&) override { return {}; }
+  LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
+                                   const LibplaceboBackendSnapshot&) override
+  {
+    ++retireCalls;
+    imported.planes.clear();
+    imported.images.clear();
+    imported.retirement = LibplaceboImportedResourceRetirementObligation::NONE;
+    return LibplaceboOperationStatus::SUCCESS;
+  }
+
+  LibplaceboFrameImporterKind kind;
+  int retireCalls{};
+};
+
+void UnmapVulkanFrame(pl_gpu, pl_frame*)
+{
+  ++g_state->vulkanUnmapCalls;
+}
+
+LibplaceboImportedResourceBundle VulkanImported(const PresentationResourceLease& resource,
+                                                pl_tex texture)
+{
+  LibplaceboImportedResourceLayout layout{
+      VideoSourceLayoutKind::HARDWARE_PLANES,
+      16,
+      16,
+      8,
+      8,
+      0,
+      {{0, 16, 16, 1, {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}}}};
+  LibplaceboImportedResourceBundle imported{
+      resource,
+      Identity,
+      LibplaceboFrameImporterKind::VULKAN_FRAME,
+      {{0, 16, 16}},
+      LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
+      std::move(layout)};
+  imported.mappedFrame = std::make_unique<pl_frame>();
+  *imported.mappedFrame = {};
+  imported.mappedFrame->num_planes = 1;
+  imported.mappedFrame->planes[0].texture = texture;
+  imported.mappedFrame->planes[0].components = 1;
+  pl_plane plane{};
+  plane.texture = texture;
+  plane.components = 1;
+  plane.component_mapping[0] = PL_CHANNEL_Y;
+  imported.planes.push_back({{0, 16, 16}, plane, texture});
+  return imported;
+}
+
 VideoColorRenderRequest Request()
 {
   VideoColorRenderRequest request;
@@ -464,6 +527,88 @@ TEST(VulkanLibplaceboProducerBundleTest, ConstructsWithOneExactExecutionDomainAn
               VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT);
   }
   EXPECT_EQ(state.destroyCalls, 1);
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     ReleaseRendererFrameDispatchesVulkanOnceAfterBorrowAndWorkComplete)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto created = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_EQ(created.status, VulkanLibplaceboProducerBundleStatus::SUCCESS);
+  auto bundle = std::move(created.bundle);
+  const auto backend = bundle->Backend().Snapshot();
+
+  auto color = Request();
+  const auto execution = QualifiedVideoExecution::Process(color);
+  ASSERT_TRUE(execution.Handle());
+  const auto resources =
+      PresentationResourceSet::SinglePrimary(color.identity, *execution.Handle());
+  const auto reservation =
+      bundle->Slots().ReserveCurrentExecution(resources, backend.executionContext);
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  CVulkanLibplaceboFrameImporter vulkanImporter(
+      backend.gpu, backend.executionContext,
+      VulkanLibplaceboFrameImportApi{nullptr, UnmapVulkanFrame, nullptr});
+  DispatchCountingImporter softwareImporter{LibplaceboFrameImporterKind::SOFTWARE};
+  DispatchCountingImporter vaapiImporter{LibplaceboFrameImporterKind::VAAPI};
+  auto imported = VulkanImported(resources.primary, reinterpret_cast<pl_tex>(0x901));
+  ASSERT_EQ(bundle->Slots().AttachImportedResource(reservation.handle, resources.primary,
+                                                   backend.executionContext, imported,
+                                                   vulkanImporter, backend),
+            RendererSlotImportStatus::ACCEPTED);
+
+  const RendererWorkIdentity work{reservation.handle, resources.primary, 1, {}};
+  ASSERT_EQ(bundle->Slots().RegisterWorkForStructuralOwnership(work, backend.executionContext),
+            RendererWorkTransitionStatus::ACCEPTED);
+  auto borrow = bundle->Slots().AcquireImportedResourceBorrow(
+      reservation.handle, resources.presentationIdentity, resources.primary,
+      backend.executionContext);
+  ASSERT_EQ(borrow.status, RendererSlotBorrowStatus::ACCEPTED);
+  ASSERT_TRUE(borrow.borrow);
+
+  ASSERT_EQ(bundle->RetireRendererFrame(*execution.Handle(), RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*execution.Handle(), softwareImporter, vaapiImporter,
+                                         &vulkanImporter),
+            RendererReleaseStatus::PENDING);
+  EXPECT_EQ(state.vulkanUnmapCalls, 0);
+  EXPECT_EQ(softwareImporter.retireCalls, 0);
+  EXPECT_EQ(vaapiImporter.retireCalls, 0);
+
+  borrow.borrow->Reset();
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*execution.Handle(), softwareImporter, vaapiImporter,
+                                         &vulkanImporter),
+            RendererReleaseStatus::PENDING);
+  EXPECT_EQ(state.vulkanUnmapCalls, 0);
+
+  const auto slot =
+      bundle->Slots().FindSlotForPresentation(*execution.Handle(), backend.executionContext);
+  ASSERT_TRUE(slot);
+  const auto snapshot = bundle->Slots().Snapshot(*slot);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(snapshot->resourceStates.size(), 1U);
+  ASSERT_EQ(snapshot->resourceStates[0].outstandingWork.size(), 1U);
+  auto completion = snapshot->resourceStates[0].outstandingWork[0];
+  completion.state = RendererCompletionState::COMPLETE;
+  ASSERT_EQ(bundle->Slots().ReconcileWorkCompletion(completion),
+            RendererWorkTransitionStatus::ACCEPTED);
+
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*execution.Handle(), softwareImporter, vaapiImporter,
+                                         &vulkanImporter),
+            RendererReleaseStatus::RELEASED);
+  EXPECT_EQ(state.vulkanUnmapCalls, 1);
+  EXPECT_EQ(softwareImporter.retireCalls, 0);
+  EXPECT_EQ(vaapiImporter.retireCalls, 0);
+  EXPECT_FALSE(bundle->Slots().Snapshot(*slot));
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*execution.Handle(), softwareImporter, vaapiImporter,
+                                         &vulkanImporter),
+            RendererReleaseStatus::STALE_HANDLE);
+  EXPECT_EQ(state.vulkanUnmapCalls, 1);
+  bundle.reset();
   g_state = nullptr;
 }
 

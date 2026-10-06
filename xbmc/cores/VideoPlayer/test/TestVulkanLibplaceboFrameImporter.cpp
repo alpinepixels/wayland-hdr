@@ -4,6 +4,7 @@
  */
 
 #define PL_LIBAV_IMPLEMENTATION 0
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
 
 extern "C"
@@ -30,6 +31,32 @@ constexpr GraphicsExecutionContextIdentity ExecutionContext{GraphicsBackendType:
                                                             GraphicsPhysicalDeviceIdentity{11}, 23};
 constexpr LibplaceboExecutionDomain ExecutionDomain{
     LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE, 31};
+
+class TestImporterBackend final : public ILibplaceboBackend
+{
+public:
+  explicit TestImporterBackend(LibplaceboBackendSnapshot snapshot) : snapshot(snapshot) {}
+
+  LibplaceboBackendSnapshot Snapshot() const override { return snapshot; }
+  LibplaceboBackendExecutionLease AcquireExecutionLease(
+      const GraphicsExecutionContextIdentity& expectedContext,
+      const LibplaceboExecutionDomain& expectedDomain) const override
+  {
+    ++acquireCalls;
+    if (leaseStatus != LibplaceboExecutionLeaseStatus::ACCEPTED)
+      return {snapshot.executionContext, snapshot.executionDomain, leaseStatus};
+    if (snapshot.executionContext != expectedContext || snapshot.executionDomain != expectedDomain)
+      return {snapshot.executionContext, snapshot.executionDomain,
+              LibplaceboExecutionLeaseStatus::STALE_CONTEXT};
+    return {snapshot.executionContext, snapshot.executionDomain,
+            LibplaceboExecutionLeaseStatus::ACCEPTED};
+  }
+  void Shutdown() override {}
+
+  LibplaceboBackendSnapshot snapshot;
+  mutable int acquireCalls{};
+  LibplaceboExecutionLeaseStatus leaseStatus{LibplaceboExecutionLeaseStatus::ACCEPTED};
+};
 
 VkInstance HandleInstance(uintptr_t value)
 {
@@ -206,6 +233,14 @@ struct VulkanFrameFixture
     request.backend = backend;
     request.executionLease = {ExecutionContext, ExecutionDomain,
                               LibplaceboExecutionLeaseStatus::ACCEPTED};
+    sourcePicture.vulkanDecodedPicture = picture;
+    genericRequest.picture = &sourcePicture;
+    genericRequest.resource = request.resource;
+    genericRequest.expectedExecutionContext = ExecutionContext;
+    genericRequest.backend = backend;
+    genericImporter = std::make_unique<CVulkanLibplaceboFrameImporter>(
+        importerBackend, m_gpu, ExecutionContext,
+        VulkanLibplaceboFrameImportApi{MapAvFrame, UnmapAvFrame, GetVulkan});
     importer = std::make_unique<CVulkanLibplaceboFrameImporter>(
         m_gpu, ExecutionContext,
         VulkanLibplaceboFrameImportApi{MapAvFrame, UnmapAvFrame, GetVulkan});
@@ -229,6 +264,7 @@ struct VulkanFrameFixture
   }
 
   pl_gpu m_gpu{};
+  VideoPicture sourcePicture;
   AVBufferRef* m_deviceRef{};
   AVBufferRef* m_framesRef{};
   AVBufferRef* m_vkFrameRef{};
@@ -238,7 +274,12 @@ struct VulkanFrameFixture
   pl_tex_t m_texture{};
   std::shared_ptr<KODI::RENDERING::VULKAN::DECODE::VulkanDecodedPicture> picture;
   LibplaceboBackendSnapshot backend;
+  TestImporterBackend importerBackend{LibplaceboBackendSnapshot{
+      reinterpret_cast<pl_log>(uintptr_t{0x606}), reinterpret_cast<pl_gpu>(uintptr_t{0x505}),
+      ExecutionContext, LibplaceboBackendCapabilities{}, true, ExecutionDomain}};
+  LibplaceboFrameImportRequest genericRequest;
   VulkanLibplaceboFrameImportRequest request;
+  std::unique_ptr<CVulkanLibplaceboFrameImporter> genericImporter;
   std::unique_ptr<CVulkanLibplaceboFrameImporter> importer;
 };
 
@@ -254,6 +295,53 @@ TEST(VulkanLibplaceboFrameImporter, RejectsUnsupportedFormatBeforeMapping)
   EXPECT_FALSE(result.imported);
   EXPECT_EQ(calls.map, 0);
   EXPECT_EQ(calls.unmap, 0);
+}
+
+TEST(VulkanLibplaceboFrameImporter, GenericAdapterBuildsAndImportsSpecializedVulkanRequest)
+{
+  VulkanFrameFixture fixture;
+  ASSERT_TRUE(fixture.Initialize());
+  ILibplaceboFrameImporter& importer = *fixture.genericImporter;
+
+  EXPECT_EQ(importer.Kind(), LibplaceboFrameImporterKind::VULKAN_FRAME);
+  EXPECT_EQ(importer.CanImport(fixture.genericRequest), LibplaceboFrameImportAdmission::ACCEPTED);
+  EXPECT_EQ(calls.map, 0);
+  auto result = importer.Import(fixture.genericRequest);
+
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.imported);
+  EXPECT_EQ(fixture.importerBackend.acquireCalls, 2);
+  EXPECT_EQ(calls.map, 1);
+  EXPECT_EQ(calls.unmap, 0);
+  EXPECT_EQ(calls.getVulkan, 2);
+  EXPECT_EQ(result.imported->importer, LibplaceboFrameImporterKind::VULKAN_FRAME);
+  ASSERT_NE(result.imported->mappedFrame, nullptr);
+  ASSERT_EQ(result.imported->planes.size(), 1U);
+  ASSERT_EQ(result.imported->images.size(), 1U);
+  EXPECT_EQ(result.imported->planes[0].plane.texture, calls.texture);
+  EXPECT_EQ(result.imported->planes[0].texture, calls.texture);
+  EXPECT_EQ(result.imported->mappedFrame->planes[0].texture, calls.texture);
+
+  EXPECT_EQ(importer.Retire(*result.imported, fixture.backend), LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(calls.unmap, 1);
+}
+
+TEST(VulkanLibplaceboFrameImporter, GenericAdapterRejectsUnavailableExecutionLeaseBeforeMapping)
+{
+  VulkanFrameFixture fixture;
+  ASSERT_TRUE(fixture.Initialize());
+  fixture.importerBackend.leaseStatus = LibplaceboExecutionLeaseStatus::STALE_CONTEXT;
+  ILibplaceboFrameImporter& importer = *fixture.genericImporter;
+
+  EXPECT_EQ(importer.CanImport(fixture.genericRequest),
+            LibplaceboFrameImportAdmission::STALE_CONTEXT);
+  const auto result = importer.Import(fixture.genericRequest);
+
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::STALE_CONTEXT);
+  EXPECT_FALSE(result.imported);
+  EXPECT_EQ(calls.map, 0);
+  EXPECT_EQ(calls.unmap, 0);
+  EXPECT_EQ(fixture.importerBackend.acquireCalls, 3);
 }
 
 TEST(VulkanLibplaceboFrameImporter, RejectsEachCanonicalVulkanIdentityMismatch)
