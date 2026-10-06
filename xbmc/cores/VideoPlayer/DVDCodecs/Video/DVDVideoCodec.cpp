@@ -40,6 +40,7 @@ void VideoPicture::ResetFrameMetadata()
   sourcePacketSequence = 0;
   layeredContribution.reset();
   enhancementContributor.reset();
+  vulkanDecodedPicture.reset();
   sourceColorState.Reset();
   sourceCodedFormat = {};
   sourceScanState = {};

@@ -122,6 +122,9 @@ public:
   [[nodiscard]] static bool MapCodec(AVCodecID codec, VulkanVideoCodec& mapped) noexcept;
   [[nodiscard]] static VulkanQueueLockMode GetQueueLockMode(
       VulkanQueueLockCallbacks callbacks) noexcept;
+  [[nodiscard]] static VulkanDecodeBackend DescribeBackend(const VulkanBackendLease& lease);
+  [[nodiscard]] static VulkanDecodeCapability ResolveCapability(
+      VulkanVideoCodec codec, const VulkanBackendLease& lease);
   [[nodiscard]] static bool HasDriverQueueSynchronization(
       const VulkanDecodeBackend& backend) noexcept;
   [[nodiscard]] static std::vector<AVVulkanDeviceQueueFamily> DescribeQueueFamilies(

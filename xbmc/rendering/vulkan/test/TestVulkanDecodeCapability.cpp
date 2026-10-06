@@ -323,6 +323,110 @@ TEST(VulkanDecodeCapability, FFmpegCodecMappingIsExplicit)
   EXPECT_EQ(mapped, VulkanVideoCodec::UNKNOWN);
 }
 
+TEST(VulkanDecodeCapability, RequiresCompatibleFFmpegVulkanHwConfig)
+{
+  AVCodecHWConfig config{};
+  config.device_type = AV_HWDEVICE_TYPE_VULKAN;
+  config.pix_fmt = AV_PIX_FMT_VULKAN;
+  config.methods = AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX;
+  EXPECT_TRUE(IsVulkanDecodeHwConfig(&config));
+
+  config.device_type = AV_HWDEVICE_TYPE_VAAPI;
+  EXPECT_FALSE(IsVulkanDecodeHwConfig(&config));
+  config.device_type = AV_HWDEVICE_TYPE_VULKAN;
+  config.pix_fmt = AV_PIX_FMT_NV12;
+  EXPECT_FALSE(IsVulkanDecodeHwConfig(&config));
+  config.pix_fmt = AV_PIX_FMT_VULKAN;
+  config.methods = AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX;
+  EXPECT_FALSE(IsVulkanDecodeHwConfig(&config));
+  EXPECT_FALSE(IsVulkanDecodeHwConfig(nullptr));
+}
+
+TEST(VulkanDecodeCapability, EligibilityRequiresHwConfigAndCodecOperation)
+{
+  auto backend = Backend();
+  backend.queueFamilies = {Family(3, VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)};
+  EXPECT_EQ(ResolveVulkanDecodeEligibility(VulkanVideoCodec::H264, false, backend).status,
+            VulkanDecodeEligibilityStatus::FFMPEG_VULKAN_HWCONFIG_MISSING);
+  EXPECT_TRUE(ResolveVulkanDecodeEligibility(VulkanVideoCodec::H264, true, backend).IsEligible());
+  EXPECT_EQ(ResolveVulkanDecodeEligibility(VulkanVideoCodec::HEVC, true, backend).status,
+            VulkanDecodeEligibilityStatus::BACKEND_CAPABILITY_UNAVAILABLE);
+}
+
+TEST(VulkanDecodeCapability, VulkanFormatSelectionIsExplicitAndPreservesFallbackCandidates)
+{
+  const AVPixelFormat formats[]{AV_PIX_FMT_VAAPI, AV_PIX_FMT_VULKAN, AV_PIX_FMT_YUV420P,
+                                AV_PIX_FMT_NONE};
+  EXPECT_TRUE(ShouldSelectVulkanFormat(formats, true));
+  EXPECT_FALSE(ShouldSelectVulkanFormat(formats, false));
+  const AVPixelFormat fallbackFormats[]{AV_PIX_FMT_VAAPI, AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE};
+  EXPECT_FALSE(ShouldSelectVulkanFormat(fallbackFormats, true));
+  EXPECT_FALSE(ShouldSelectVulkanFormat(nullptr, true));
+}
+
+TEST(VulkanDecodeCapability, EarlierHardwareCandidateCanRetireOnlyTheVD3DeviceRef)
+{
+  const AVPixelFormat candidates[]{AV_PIX_FMT_VAAPI, AV_PIX_FMT_VULKAN, AV_PIX_FMT_YUV420P,
+                                   AV_PIX_FMT_NONE};
+  AVBufferRef* vd3OwnedRef = av_buffer_alloc(8);
+  ASSERT_NE(vd3OwnedRef, nullptr);
+  AVBufferRef* codecDeviceRef = av_buffer_ref(vd3OwnedRef);
+  ASSERT_NE(codecDeviceRef, nullptr);
+
+  // Model Kodi successfully opening the earlier VAAPI candidate.
+  const AVPixelFormat selected = candidates[0];
+  ASSERT_EQ(selected, AV_PIX_FMT_VAAPI);
+  EXPECT_TRUE(ReleaseVulkanDeviceRefIfOwned(&codecDeviceRef, vd3OwnedRef));
+  EXPECT_EQ(codecDeviceRef, nullptr);
+  EXPECT_NE(vd3OwnedRef, nullptr);
+  EXPECT_FALSE(ShouldSelectVulkanFormat(candidates, false));
+
+  av_buffer_unref(&vd3OwnedRef);
+}
+
+TEST(VulkanDecodeCapability, ReplacementHardwareDeviceSurvivesVD3Cleanup)
+{
+  AVBufferRef* vd3OwnedRef = av_buffer_alloc(8);
+  AVBufferRef* replacementOwner = av_buffer_alloc(8);
+  ASSERT_NE(vd3OwnedRef, nullptr);
+  ASSERT_NE(replacementOwner, nullptr);
+  AVBufferRef* activeCodecRef = av_buffer_ref(replacementOwner);
+  ASSERT_NE(activeCodecRef, nullptr);
+  AVBuffer* replacementBuffer = activeCodecRef->buffer;
+
+  EXPECT_FALSE(ReleaseVulkanDeviceRefIfOwned(&activeCodecRef, vd3OwnedRef));
+  ASSERT_NE(activeCodecRef, nullptr);
+  EXPECT_EQ(activeCodecRef->buffer, replacementBuffer);
+
+  av_buffer_unref(&activeCodecRef);
+  av_buffer_unref(&replacementOwner);
+  av_buffer_unref(&vd3OwnedRef);
+}
+
+TEST(VulkanDecodeCapability, VulkanContractRejectsNonVulkanReturnedFrame)
+{
+  EXPECT_EQ(ResolveVulkanDecodedFrameAction(true, AV_PIX_FMT_NV12),
+            VulkanDecodedFrameAction::REOPEN_WITH_FALLBACK);
+  EXPECT_EQ(ResolveVulkanDecodedFrameAction(false, AV_PIX_FMT_NV12),
+            VulkanDecodedFrameAction::ACCEPT_NON_VULKAN);
+  EXPECT_EQ(ResolveVulkanDecodedFrameAction(true, AV_PIX_FMT_VULKAN),
+            VulkanDecodedFrameAction::ACCEPT_VULKAN);
+}
+
+TEST(VulkanDecodeCapability, IneligibleVulkanCandidateKeepsSoftwareFallbackAvailable)
+{
+  const AVPixelFormat candidates[]{AV_PIX_FMT_VULKAN, AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE};
+  EXPECT_FALSE(ShouldSelectVulkanFormat(candidates, false));
+  EXPECT_EQ(candidates[1], AV_PIX_FMT_YUV420P);
+  AVBufferRef* vd3OwnedRef = av_buffer_alloc(8);
+  ASSERT_NE(vd3OwnedRef, nullptr);
+  AVBufferRef* activeCodecRef = av_buffer_ref(vd3OwnedRef);
+  ASSERT_NE(activeCodecRef, nullptr);
+  EXPECT_TRUE(ReleaseVulkanDeviceRefIfOwned(&activeCodecRef, vd3OwnedRef));
+  EXPECT_EQ(activeCodecRef, nullptr);
+  av_buffer_unref(&vd3OwnedRef);
+}
+
 TEST(VulkanDecodeCapability, NonVulkanFrameIsRejected)
 {
   AVFrame* frame = av_frame_alloc();

@@ -33,6 +33,7 @@ extern "C"
 }
 
 class CVideoBufferPoolFFmpeg;
+struct VulkanDecodeSession;
 
 class CDVDVideoCodecFFmpeg : public CDVDVideoCodec, public ICallbackHWAccel
 {
@@ -147,6 +148,9 @@ protected:
   KODI::VIDEO::VideoLifecycleTransitionReason m_secondaryContributorTransitionReason{
       KODI::VIDEO::VideoLifecycleTransitionReason::UNKNOWN};
   std::shared_ptr<CVideoBufferPoolFFmpeg> m_videoBufferPool;
+
+  std::unique_ptr<VulkanDecodeSession> m_vulkanDecodeSession;
+  bool m_disableVulkanForOpen{false};
 
   std::string m_filters;
   std::string m_filters_next;

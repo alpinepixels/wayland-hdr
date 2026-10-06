@@ -20,7 +20,7 @@ namespace KODI::RENDERING::VULKAN::DECODE
 {
 namespace
 {
-VulkanDecodeBackend DescribeBackend(const VulkanBackendLease& lease)
+VulkanDecodeBackend DescribeBackendInternal(const VulkanBackendLease& lease)
 {
   VulkanDecodeBackend backend;
   backend.instance = lease.Instance();
@@ -70,6 +70,17 @@ struct DeviceContextState
   std::shared_ptr<const void> lifetimeOwner;
 };
 } // namespace
+
+VulkanDecodeBackend VulkanDecodeBridge::DescribeBackend(const VulkanBackendLease& lease)
+{
+  return DescribeBackendInternal(lease);
+}
+
+VulkanDecodeCapability VulkanDecodeBridge::ResolveCapability(
+    VulkanVideoCodec codec, const VulkanBackendLease& lease)
+{
+  return ResolveVulkanDecodeCapability(codec, DescribeBackendInternal(lease));
+}
 
 std::unique_ptr<VulkanDecodeBridge> VulkanDecodeBridge::Create(const VulkanDecodeBackend& backend,
                                                                VulkanQueueLockCallbacks callbacks,

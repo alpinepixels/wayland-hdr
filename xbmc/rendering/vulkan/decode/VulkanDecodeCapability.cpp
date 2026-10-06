@@ -77,4 +77,66 @@ const char* VulkanVideoCodecName(VulkanVideoCodec codec) noexcept
       return "unknown";
   }
 }
+
+bool IsVulkanDecodeHwConfig(const AVCodecHWConfig* config) noexcept
+{
+  return config && config->device_type == AV_HWDEVICE_TYPE_VULKAN &&
+         config->pix_fmt == AV_PIX_FMT_VULKAN &&
+         (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0;
+}
+
+bool HasVulkanDecodeHwConfig(const AVCodec* codec) noexcept
+{
+  if (!codec)
+    return false;
+  for (int index = 0; const AVCodecHWConfig* config = avcodec_get_hw_config(codec, index); ++index)
+  {
+    if (IsVulkanDecodeHwConfig(config))
+      return true;
+  }
+  return false;
+}
+
+VulkanDecodeEligibility ResolveVulkanDecodeEligibility(VulkanVideoCodec codec,
+                                                       bool hasVulkanHwConfig,
+                                                       const VulkanDecodeBackend& backend) noexcept
+{
+  if (!hasVulkanHwConfig)
+    return {VulkanDecodeEligibilityStatus::FFMPEG_VULKAN_HWCONFIG_MISSING, {}};
+  auto capability = ResolveVulkanDecodeCapability(codec, backend);
+  if (!capability.IsSupported())
+    return {VulkanDecodeEligibilityStatus::BACKEND_CAPABILITY_UNAVAILABLE, capability};
+  return {VulkanDecodeEligibilityStatus::ELIGIBLE, capability};
+}
+
+bool ShouldSelectVulkanFormat(const AVPixelFormat* formats, bool eligible) noexcept
+{
+  if (!eligible || !formats)
+    return false;
+  for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format)
+  {
+    if (*format == AV_PIX_FMT_VULKAN)
+      return true;
+  }
+  return false;
+}
+
+bool ReleaseVulkanDeviceRefIfOwned(AVBufferRef** activeDeviceRef,
+                                   const AVBufferRef* ownedDeviceRef) noexcept
+{
+  if (!activeDeviceRef || !*activeDeviceRef || !ownedDeviceRef ||
+      (*activeDeviceRef)->buffer != ownedDeviceRef->buffer)
+    return false;
+  av_buffer_unref(activeDeviceRef);
+  return true;
+}
+
+VulkanDecodedFrameAction ResolveVulkanDecodedFrameAction(bool vulkanWasSelected,
+                                                         AVPixelFormat returnedFormat) noexcept
+{
+  if (returnedFormat == AV_PIX_FMT_VULKAN)
+    return VulkanDecodedFrameAction::ACCEPT_VULKAN;
+  return vulkanWasSelected ? VulkanDecodedFrameAction::REOPEN_WITH_FALLBACK
+                           : VulkanDecodedFrameAction::ACCEPT_NON_VULKAN;
+}
 } // namespace KODI::RENDERING::VULKAN::DECODE

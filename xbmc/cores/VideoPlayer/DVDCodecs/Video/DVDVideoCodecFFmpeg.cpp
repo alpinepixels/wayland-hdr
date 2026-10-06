@@ -20,6 +20,11 @@
 #endif
 #include "ServiceBroker.h"
 #include "cores/FFmpeg.h"
+#include "rendering/vulkan/CRenderSystemVulkan.h"
+#include "rendering/vulkan/VulkanBackendLease.h"
+#include "rendering/vulkan/decode/VulkanDecodeBridge.h"
+#include "rendering/vulkan/decode/VulkanDecodeCapability.h"
+#include "rendering/vulkan/decode/VulkanDecodedPicture.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoSettings.h"
@@ -49,6 +54,7 @@ extern "C"
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
 #include <libavutil/mastering_display_metadata.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/video_enc_params.h>
@@ -80,8 +86,54 @@ enum EFilterFlags
   FILTER_ROTATE = 0x40, //< rotate image according to the codec hints
 };
 
+struct VulkanDecodeSession
+{
+  ~VulkanDecodeSession() { av_buffer_unref(&deviceRef); }
+
+  std::optional<KODI::RENDERING::VULKAN::VulkanBackendLease> lease;
+  std::unique_ptr<KODI::RENDERING::VULKAN::DECODE::VulkanDecodeBridge> bridge;
+  KODI::RENDERING::VULKAN::DECODE::VulkanVideoCodec codec{
+      KODI::RENDERING::VULKAN::DECODE::VulkanVideoCodec::UNKNOWN};
+  // Retained owner used to identify the VD3 ref even if another hwaccel
+  // replaces AVCodecContext::hw_device_ctx during format negotiation.
+  AVBufferRef* deviceRef{};
+  bool eligible{};
+  bool selected{};
+  bool selectedFormatLogged{};
+};
+
 namespace
 {
+void RetireVulkanDecodeSessionForFallback(AVCodecContext* avctx,
+                                          std::unique_ptr<VulkanDecodeSession>& session) noexcept
+{
+  if (!session)
+    return;
+  if (avctx)
+  {
+    (void)KODI::RENDERING::VULKAN::DECODE::ReleaseVulkanDeviceRefIfOwned(&avctx->hw_device_ctx,
+                                                                         session->deviceRef);
+  }
+  session.reset();
+}
+} // namespace
+
+namespace
+{
+[[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanBackendLease>
+AcquireCanonicalVulkanLease(std::string& error)
+{
+  auto* renderSystem = dynamic_cast<KODI::RENDERING::VULKAN::CRenderSystemVulkan*>(
+      CServiceBroker::GetRenderSystem());
+  if (!renderSystem || !renderSystem->RuntimeBundle())
+  {
+    error = "canonical Vulkan runtime is unavailable";
+    return std::nullopt;
+  }
+  return KODI::RENDERING::VULKAN::VulkanBackendLease::Acquire(*renderSystem->RuntimeBundle(),
+                                                              error);
+}
+
 [[nodiscard]] bool PackedP7PacketDiagnosticsEnabled()
 {
   static const bool enabled = std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_PACKET_NALS") != nullptr;
@@ -376,9 +428,49 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
   ICallbackHWAccel* cb = static_cast<ICallbackHWAccel*>(avctx->opaque);
   CDVDVideoCodecFFmpeg* ctx = dynamic_cast<CDVDVideoCodecFFmpeg*>(cb);
 
+  const auto defaultGetFormatWithoutVulkan = [avctx, fmt]()
+  {
+    if (!fmt)
+      return AV_PIX_FMT_NONE;
+    bool hasVulkan = false;
+    for (auto format = fmt; *format != AV_PIX_FMT_NONE; ++format)
+      hasVulkan = hasVulkan || *format == AV_PIX_FMT_VULKAN;
+    if (!hasVulkan)
+      return avcodec_default_get_format(avctx, fmt);
+    std::vector<AVPixelFormat> fallbackFormats;
+    for (auto format = fmt; *format != AV_PIX_FMT_NONE; ++format)
+    {
+      if (*format != AV_PIX_FMT_VULKAN)
+        fallbackFormats.emplace_back(*format);
+    }
+    fallbackFormats.emplace_back(AV_PIX_FMT_NONE);
+    return avcodec_default_get_format(avctx, fallbackFormats.data());
+  };
+
+  if (!ctx)
+    return defaultGetFormatWithoutVulkan();
+
+  const auto retireVulkanSession = [&]()
+  { RetireVulkanDecodeSessionForFallback(avctx, ctx->m_vulkanDecodeSession); };
+
+  if (!fmt || *fmt == AV_PIX_FMT_NONE)
+  {
+    retireVulkanSession();
+    return AV_PIX_FMT_NONE;
+  }
+
   const char* pixFmtName = av_get_pix_fmt_name(*fmt);
 
   ctx->m_processInfo.SetVideoDimensions(avctx->coded_width, avctx->coded_height);
+
+  const bool vulkanEligible = ctx->m_decoderState == STATE_HW_SINGLE &&
+                              ctx->m_vulkanDecodeSession && ctx->m_vulkanDecodeSession->eligible;
+  // A Vulkan session which cannot win this list is retired before Kodi tries
+  // any of its existing non-Vulkan candidates.
+  const bool vulkanOffered =
+      KODI::RENDERING::VULKAN::DECODE::ShouldSelectVulkanFormat(fmt, vulkanEligible);
+  if (ctx->m_vulkanDecodeSession && !vulkanOffered)
+    retireVulkanSession();
 
   // if frame threading is enabled hw accel is not allowed
   // 2nd condition:
@@ -387,7 +479,8 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
   if (ctx->m_decoderState != STATE_HW_SINGLE ||
       (avctx->codec_id == AV_CODEC_ID_VC1 && avctx->profile == AV_PROFILE_UNKNOWN))
   {
-    AVPixelFormat defaultFmt = avcodec_default_get_format(avctx, fmt);
+    AVPixelFormat defaultFmt = defaultGetFormatWithoutVulkan();
+    retireVulkanSession();
     pixFmtName = av_get_pix_fmt_name(defaultFmt);
     ctx->m_processInfo.SetVideoPixelFormat(pixFmtName ? pixFmtName : "");
     ctx->m_processInfo.SetSwDeinterlacingMethods();
@@ -408,6 +501,26 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
   {
     pixFmtName = av_get_pix_fmt_name(*cur);
 
+    if (*cur == AV_PIX_FMT_VULKAN)
+    {
+      if (vulkanEligible)
+      {
+        auto& session = *ctx->m_vulkanDecodeSession;
+        session.selected = true;
+        if (!session.selectedFormatLogged)
+        {
+          CLog::Log(LOGINFO, "VulkanDecode codec={} selected FFmpeg pixel format=AV_PIX_FMT_VULKAN",
+                    avctx->codec_id);
+          session.selectedFormatLogged = true;
+        }
+        ctx->m_processInfo.SetVideoPixelFormat("vulkan");
+        ctx->m_processInfo.SetSwDeinterlacingMethods();
+        return AV_PIX_FMT_VULKAN;
+      }
+      ++cur;
+      continue;
+    }
+
     auto hwaccels = CDVDFactoryCodec::GetHWAccels();
     for (auto& hwaccel : hwaccels)
     {
@@ -417,6 +530,7 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
       {
         if (pDecoder->Open(avctx, ctx->m_pCodecContext, *cur))
         {
+          retireVulkanSession();
           ctx->m_processInfo.SetVideoPixelFormat(pixFmtName ? pixFmtName : "");
           ctx->SetHardware(pDecoder);
           return *cur;
@@ -429,7 +543,9 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
 
   ctx->m_processInfo.SetVideoPixelFormat(pixFmtName ? pixFmtName : "");
   ctx->m_decoderState = STATE_HW_FAILED;
-  return avcodec_default_get_format(avctx, fmt);
+  const AVPixelFormat defaultFmt = defaultGetFormatWithoutVulkan();
+  retireVulkanSession();
+  return defaultFmt;
 }
 
 CDVDVideoCodecFFmpeg::CDVDVideoCodecFFmpeg(CProcessInfo& processInfo)
@@ -486,6 +602,8 @@ CDVDVideoCodecFFmpeg::ResolvePackedP7SecondaryProductionDecision(
 
 bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options)
 {
+  const bool disableVulkanForThisOpen = std::exchange(m_disableVulkanForOpen, false);
+  m_vulkanDecodeSession.reset();
   if (hints.cryptoSession)
   {
     CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::Open() CryptoSessions unsupported!");
@@ -608,8 +726,86 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
     av_opt_set(m_pCodecContext, it->m_name.c_str(), it->m_value.c_str(), 0);
   }
 
+  if (!forceSoftware && !disableVulkanForThisOpen && m_decoderState == STATE_HW_SINGLE)
+  {
+    using namespace KODI::RENDERING::VULKAN;
+    using namespace KODI::RENDERING::VULKAN::DECODE;
+    VulkanVideoCodec videoCodec = VulkanVideoCodec::UNKNOWN;
+    if (VulkanDecodeBridge::MapCodec(hints.codec, videoCodec))
+    {
+      if (!HasVulkanDecodeHwConfig(pCodec))
+      {
+        CLog::Log(LOGDEBUG,
+                  "VulkanDecode codec={} ineligible: FFmpeg decoder has no Vulkan device-context hwconfig",
+                  hints.codec);
+      }
+      else
+      {
+        std::string leaseError;
+        auto lease = AcquireCanonicalVulkanLease(leaseError);
+        if (!lease)
+        {
+          CLog::Log(LOGDEBUG, "VulkanDecode codec={} ineligible: {}", hints.codec, leaseError);
+        }
+        else
+        {
+          const auto backend = VulkanDecodeBridge::DescribeBackend(*lease);
+          const auto eligibility = ResolveVulkanDecodeEligibility(videoCodec, true, backend);
+          if (!eligibility.IsEligible())
+          {
+            const auto& capability = eligibility.capability;
+            CLog::Log(LOGDEBUG,
+                      "VulkanDecode codec={} ineligible: capability-status={} missing-extension={}",
+                      hints.codec, static_cast<int>(capability.status),
+                      capability.missingExtension ? capability.missingExtension : "none");
+          }
+          else
+          {
+            std::string bridgeError;
+            auto bridge = VulkanDecodeBridge::Create(*lease, bridgeError);
+            AVBufferRef* deviceRef = bridge ? bridge->AcquireDeviceRef() : nullptr;
+            AVBufferRef* codecDeviceRef = deviceRef ? av_buffer_ref(deviceRef) : nullptr;
+            if (!deviceRef || !codecDeviceRef)
+            {
+              av_buffer_unref(&deviceRef);
+              av_buffer_unref(&codecDeviceRef);
+              CLog::Log(LOGWARNING,
+                        "VulkanDecode codec={} external hwdevice initialization failed: {}",
+                        hints.codec, bridgeError.empty() ? "device reference allocation failed"
+                                                         : bridgeError);
+            }
+            else
+            {
+              m_pCodecContext->hw_device_ctx = codecDeviceRef;
+              m_vulkanDecodeSession = std::make_unique<VulkanDecodeSession>();
+              m_vulkanDecodeSession->lease.emplace(std::move(*lease));
+              m_vulkanDecodeSession->bridge = std::move(bridge);
+              m_vulkanDecodeSession->codec = videoCodec;
+              m_vulkanDecodeSession->deviceRef = deviceRef;
+              m_vulkanDecodeSession->eligible = true;
+              CLog::Log(LOGINFO,
+                        "VulkanDecode codec={} eligible=true queue-family={} canonical-device={:#x}",
+                        hints.codec, eligibility.capability.queueFamily.value_or(0),
+                        reinterpret_cast<uintptr_t>(m_vulkanDecodeSession->lease->Device()));
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (avcodec_open2(m_pCodecContext, pCodec, nullptr) < 0)
   {
+    if (m_vulkanDecodeSession)
+    {
+      CLog::Log(LOGWARNING,
+                "VulkanDecode codec={} decoder open failed with Vulkan hwdevice; retrying existing "
+                "fallback path",
+                hints.codec);
+      Dispose();
+      m_disableVulkanForOpen = true;
+      return Open(hints, options);
+    }
     CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg::Open() Unable to open codec");
     avcodec_free_context(&m_pCodecContext);
     return false;
@@ -742,6 +938,8 @@ void CDVDVideoCodecFFmpeg::Dispose()
   av_frame_free(&m_pDecodedFrame);
   av_frame_free(&m_pFilterFrame);
   avcodec_free_context(&m_pCodecContext);
+  // Drop the bridge only after the codec context has released its device ref.
+  m_vulkanDecodeSession.reset();
 
   if (m_pHardware)
   {
@@ -1564,7 +1762,32 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   else if (ret)
   {
     CLog::Log(LOGERROR, "{} - avcodec_receive_frame returned failure", __FUNCTION__);
+    if (m_vulkanDecodeSession && m_vulkanDecodeSession->selected)
+    {
+      CLog::Log(LOGWARNING,
+                "VulkanDecode codec={} receive failed after Vulkan format selection; reopening "
+                "through existing fallback",
+                m_hints.codec);
+      RetireVulkanDecodeSessionForFallback(m_pCodecContext, m_vulkanDecodeSession);
+      m_decoderState = STATE_HW_FAILED;
+      return VC_REOPEN;
+    }
     return VC_ERROR;
+  }
+
+  if (m_vulkanDecodeSession &&
+      KODI::RENDERING::VULKAN::DECODE::ResolveVulkanDecodedFrameAction(
+          m_vulkanDecodeSession->selected, static_cast<AVPixelFormat>(m_pDecodedFrame->format)) ==
+          KODI::RENDERING::VULKAN::DECODE::VulkanDecodedFrameAction::REOPEN_WITH_FALLBACK)
+  {
+    CLog::Log(LOGWARNING,
+              "VulkanDecode codec={} selected Vulkan format but decoder returned format={}; "
+              "reopening through existing fallback",
+              m_hints.codec, m_pDecodedFrame->format);
+    pVideoPicture->vulkanDecodedPicture.reset();
+    RetireVulkanDecodeSessionForFallback(m_pCodecContext, m_vulkanDecodeSession);
+    m_decoderState = STATE_HW_FAILED;
+    return VC_REOPEN;
   }
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
@@ -1684,6 +1907,17 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   // process filters for sw decoding
   else
   {
+    if (m_pDecodedFrame->format == AV_PIX_FMT_VULKAN)
+    {
+      // Vulkan frames are opaque. Do not pass them through CPU filters or
+      // software scaling; retain the FFmpeg frame and leave rendering unwired.
+      av_frame_unref(m_pFrame);
+      av_frame_move_ref(m_pFrame, m_pDecodedFrame);
+      if (!SetPictureParams(pVideoPicture))
+        return VC_ERROR;
+      return FinalizePictureForOutput(pVideoPicture);
+    }
+
     SetFilters();
 
     bool need_scale = std::ranges::find(m_formats, m_pCodecContext->pix_fmt) == m_formats.end();
@@ -1735,8 +1969,22 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
 
 bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
 {
+  pVideoPicture->vulkanDecodedPicture.reset();
   if (!GetPictureCommon(pVideoPicture))
     return false;
+
+  if (m_pFrame->format == AV_PIX_FMT_VULKAN)
+  {
+    pVideoPicture->vulkanDecodedPicture =
+        KODI::RENDERING::VULKAN::DECODE::VulkanDecodedPicture::Retain(m_pFrame);
+    if (!pVideoPicture->vulkanDecodedPicture)
+    {
+      CLog::Log(LOGERROR,
+                "VulkanDecode codec={} returned AV_PIX_FMT_VULKAN frame that could not be retained",
+                m_hints.codec);
+      return false;
+    }
+  }
 
   pVideoPicture->iFlags |= m_pFrame->data[0] ? 0 : DVP_FLAG_DROPPED;
 
@@ -1748,7 +1996,7 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
   buffer->SetRef(m_pFrame);
   pVideoPicture->videoBuffer = buffer;
 
-  if (m_postProc && m_processInfo.GetVideoSettings().m_PostProcess)
+  if (m_pFrame->format != AV_PIX_FMT_VULKAN && m_postProc && m_processInfo.GetVideoSettings().m_PostProcess)
   {
     m_postProc->SetType(
         CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoPPFFmpegPostProc,

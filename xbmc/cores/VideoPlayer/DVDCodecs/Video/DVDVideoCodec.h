@@ -36,6 +36,10 @@ extern "C" {
 #include <vector>
 
 class CSetting;
+namespace KODI::RENDERING::VULKAN::DECODE
+{
+class VulkanDecodedPicture;
+}
 
 // when modifying these structures, make sure you update all codecs accordingly
 #define FRAME_TYPE_UNDEF 0
@@ -59,6 +63,9 @@ public:
   [[nodiscard]] KODI::VIDEO::QualifiedVideoSource GetQualifiedSource() const;
 
   CVideoBuffer *videoBuffer = nullptr;
+  // Opaque, retained FFmpeg Vulkan frame. Renderer consumption is a later slice.
+  std::shared_ptr<KODI::RENDERING::VULKAN::DECODE::VulkanDecodedPicture>
+      vulkanDecodedPicture;
   VideoPictureIdentity identity;
   SourceContributorIdentity sourceContributorIdentity;
   uint64_t sourcePacketSequence{0};
