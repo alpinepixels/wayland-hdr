@@ -928,9 +928,19 @@ OutputCoordinatorResult VideoOutputCoordinator::MarkReady(uint64_t transitionGen
     return requirement.state == OutputResourceRequirementState::READY ||
            requirement.state == OutputResourceRequirementState::NOT_REQUIRED;
   };
+  // Runtime-owned GUI composition graphs are candidate-scoped physical resources. The shadow
+  // observer has already bound this GUI resource and the runtime output target to the same exact
+  // candidate owner; permit that pair to replace an equivalent active GUI contract.
+  const bool runtimeScopedGuiReplacement =
+      changes.gui == OutputContractAction::NONE &&
+      prerequisites.gui.state == OutputResourceRequirementState::READY &&
+      prerequisites.runtimeOutputTarget &&
+      prerequisites.runtimeOutputTarget->state == OutputResourceRequirementState::READY &&
+      prerequisites.runtimeOutputTarget->HasToken();
   if (!validForChange(prerequisites.metadata, changes.metadata, true) ||
       !validForChange(prerequisites.target, changes.target, false) ||
-      !validForChange(prerequisites.gui, changes.gui, false) ||
+      (!validForChange(prerequisites.gui, changes.gui, false) &&
+       !runtimeScopedGuiReplacement) ||
       (prerequisites.runtimeOutputTarget &&
        (!prerequisites.runtimeOutputTarget->IsWellFormed() ||
         prerequisites.runtimeOutputTarget->state ==

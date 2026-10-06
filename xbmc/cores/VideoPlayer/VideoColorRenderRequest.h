@@ -118,6 +118,7 @@ struct VideoColorRenderRequest
   VideoColorImportedLayout importedLayout;
   std::optional<float> displayPeakLuminanceNits;
   std::optional<OutputEnvironmentSnapshot> outputEnvironment;
+  std::optional<VideoOutputProcessingIntent> outputProcessingIntent;
 
   [[nodiscard]] bool IsGenerationQualified() const
   {

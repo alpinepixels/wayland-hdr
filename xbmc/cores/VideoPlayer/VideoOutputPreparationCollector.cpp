@@ -724,7 +724,20 @@ VideoOutputPreparationResult VideoOutputPreparationAuthority::PrepareCandidate(
       authorization.targetUse->targetIdentity != scope.presentationIdentity ||
       !IsVideoColorOutputStateValid(desiredOutput) ||
       desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
-      desiredOutput.mode != VideoOutputMode::HDR_PQ)
+      desiredOutput.mode != VideoOutputMode::HDR_PQ ||
+      desiredOutput.encoding != scope.desiredOutputState.encoding ||
+      desiredOutput.mode != scope.desiredOutputState.mode ||
+      desiredOutput.renderTarget.mode != scope.desiredOutputState.renderTarget.mode ||
+      desiredOutput.renderTarget.minimumLuminanceNits !=
+          scope.desiredOutputState.renderTarget.minimumLuminanceNits ||
+      desiredOutput.renderTarget.peakLuminanceNits !=
+          scope.desiredOutputState.renderTarget.peakLuminanceNits ||
+      desiredOutput.renderTarget.luminanceSource !=
+          scope.desiredOutputState.renderTarget.luminanceSource ||
+      desiredOutput.outputSignal.decision != scope.desiredOutputState.outputSignal.decision ||
+      desiredOutput.outputSignal.equivalence != scope.desiredOutputState.outputSignal.equivalence ||
+      !HasSameStaticHdrMetadata(desiredOutput.outputSignal.staticMetadata,
+                                scope.desiredOutputState.outputSignal.staticMetadata))
     return rejected;
   auto prepared = m_candidate->collector.Prepare(authorization, desiredOutput,
                                                 executionContextGeneration,

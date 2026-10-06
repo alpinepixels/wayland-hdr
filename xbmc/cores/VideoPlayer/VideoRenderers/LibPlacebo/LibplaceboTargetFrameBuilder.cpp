@@ -117,6 +117,9 @@ bool IsS081StaticProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& 
       !IsSupportedSourceScanMode(request.scanMode))
     return false;
 
+  if (IsSdrToPqReferenceWhiteProcessingQualified(request))
+    return true;
+
   const bool sdrToneMapped = request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
                               request.desiredOutput.mode == VideoOutputMode::SDR &&
                               request.processing.toneMap == ToneMapMode::HDR_TO_SDR &&

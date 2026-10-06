@@ -789,6 +789,9 @@ private:
   [[nodiscard]] bool RequiresMetadataOwnerReplacement(
       const VideoOutputContractChangePlan& changes,
       const PendingOutputRecord& pending) const noexcept;
+  [[nodiscard]] bool RequiresGuiCompositeOwnerReplacement(
+      const VideoOutputContractChangePlan& changes,
+      const PendingOutputRecord& pending) const noexcept;
   [[nodiscard]] bool MetadataPhysicalPreparationMatchesActive(
       const OutputImageDescriptionPreparation& requested) const noexcept;
   void MarkCorrelationBindingsRetiring(OutputTransitionCorrelation correlation) noexcept;

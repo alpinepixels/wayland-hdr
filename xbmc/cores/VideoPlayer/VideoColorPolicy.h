@@ -12,7 +12,9 @@
 
 #include "VideoColorState.h"
 #include "utils/HDRCapabilities.h"
+#include "windowing/RuntimeOutputRequest.h"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
@@ -128,6 +130,39 @@ struct OutputEnvironmentSnapshot
            guiReferenceWhiteStatus == OutputEnvironmentFactStatus::AVAILABLE &&
            guiReferenceWhiteNits && *guiReferenceWhiteNits > 0.0F;
   }
+};
+
+//! Exact application/source/preparation binding for an SDR source participating in a
+//! generation-qualified PQ VIDEO_GUI output. This is processing provenance only; it grants no
+//! runtime, output, or presentation authority.
+struct VideoOutputProcessingIntent
+{
+  KODI::WINDOWING::RuntimeOutputRequest applicationRequest;
+  KODI::WINDOWING::RuntimeContentRequirementPublication sourceRequirement;
+  OutputEnvironmentIdentity outputEnvironment;
+  OutputColorRange outputRange{OutputColorRange::LIMITED};
+  float guiReferenceWhiteNits{};
+  GuiReferenceWhiteProvenance guiReferenceWhiteProvenance{GuiReferenceWhiteProvenance::NONE};
+  uint64_t preparationIntentGeneration{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return applicationRequest.IsValid() &&
+           applicationRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+           applicationRequest.participants ==
+               KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+           sourceRequirement.IsValid() &&
+           sourceRequirement.requirement == KODI::WINDOWING::RuntimeContentRequirement::SDR &&
+           outputEnvironment.IsValid() &&
+           outputEnvironment.displayGeneration == sourceRequirement.displayPolicyGeneration &&
+           std::isfinite(guiReferenceWhiteNits) && guiReferenceWhiteNits > 0.0F &&
+           (outputRange == OutputColorRange::LIMITED || outputRange == OutputColorRange::FULL) &&
+           guiReferenceWhiteProvenance != GuiReferenceWhiteProvenance::NONE &&
+           preparationIntentGeneration != 0;
+  }
+
+  friend bool operator==(const VideoOutputProcessingIntent&,
+                         const VideoOutputProcessingIntent&) = default;
 };
 
 enum class Hdr10PlusCapability
@@ -440,6 +475,7 @@ enum class VideoColorMapMode
   LIBPLACEBO_DEFAULTS,
   DISPLAY_PEAK_ADAPTATION,
   EXPLICIT_TONE_MAP,
+  SDR_TO_PQ_REFERENCE_WHITE,
 };
 
 enum class VideoPeakDetectionMode
@@ -530,6 +566,7 @@ struct VideoColorPolicyResult
   uint64_t displayGeneration{0};
   uint64_t settingsGeneration{0};
   std::optional<OutputEnvironmentSnapshot> outputEnvironment;
+  std::optional<VideoOutputProcessingIntent> outputProcessingIntent;
 };
 
 [[nodiscard]] VideoColorPolicyResult ResolveVideoColorPolicy(

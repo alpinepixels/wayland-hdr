@@ -79,6 +79,7 @@ public:
   void Register(IDispResource*) override {}
   void Unregister(IDispResource*) override {}
   DisplayCapabilityQuery QueryDisplayCapabilities() const override { return displayQuery; }
+  HDR_STATUS GetOSHDRStatus() override { return osHdrStatus; }
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override
@@ -107,6 +108,11 @@ public:
     preparationRequests.push_back(request);
     if (callOrder)
       callOrder->emplace_back("PREPARE");
+  }
+  void OnRuntimeContentRequirementChanged(
+      const KODI::WINDOWING::RuntimeContentRequirementPublication& publication) override
+  {
+    contentRequirementPublications.push_back(publication);
   }
   KODI::CSignalRegistration RegisterOnOutputAuthorityInvalidation(
       const OutputAuthorityInvalidationHandler& handler) override
@@ -137,11 +143,14 @@ public:
   }
 
   DisplayCapabilityQuery displayQuery{};
+  HDR_STATUS osHdrStatus{HDR_STATUS::HDR_UNSUPPORTED};
   bool accept{true};
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus deliveryStatus{
       KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED};
   std::vector<KODI::VIDEO::CurrentOutputAuthorizationCommand> commands;
   std::vector<KODI::VIDEO::VideoOutputPreparationRequest> preparationRequests;
+  std::vector<KODI::WINDOWING::RuntimeContentRequirementPublication>
+      contentRequirementPublications;
   std::vector<std::string>* callOrder{};
   std::optional<KODI::WINDOWING::PresentationGeometry> presentationGeometry;
   std::optional<KODI::WINDOWING::PresentationSurfaceIdentity> presentationSurfaceIdentity;
@@ -7244,6 +7253,22 @@ TEST(TestRenderManagerColorTransport,
   ASSERT_EQ(KODI::VIDEO::ValidateColorPolicyTransport(picture.sourceColorState, policy),
             KODI::VIDEO::ColorPolicyTransportStatus::VALID_DIRECT);
 
+  manager.UpdateSourceLifetimeEpoch(picture.identity.epoch, "TEST_CONTENT_PUBLICATION");
+  manager.PublishQualifiedRuntimeContentRequirement(picture, policy);
+  ASSERT_EQ(winSystem.contentRequirementPublications.size(), 1U);
+  const auto contentPublication = winSystem.contentRequirementPublications.front();
+  EXPECT_EQ(contentPublication.requirement, KODI::WINDOWING::RuntimeContentRequirement::HDR);
+  EXPECT_EQ(contentPublication.sourceEpoch, picture.identity.epoch);
+  EXPECT_EQ(contentPublication.sourceSequence, picture.identity.sequence);
+  EXPECT_EQ(contentPublication.timelineGeneration, picture.identity.timelineGeneration);
+  EXPECT_EQ(contentPublication.rendererExecutionGeneration, renderer.ExecutionGeneration());
+  EXPECT_TRUE(contentPublication.IsValid());
+  EXPECT_TRUE(manager.IsRuntimeContentRequirementPublicationCurrent(contentPublication));
+
+  auto staleContentPublication = contentPublication;
+  ++staleContentPublication.rendererExecutionGeneration;
+  EXPECT_FALSE(manager.IsRuntimeContentRequirementPublicationCurrent(staleContentPublication));
+
   volatile std::atomic_bool stop{false};
   auto reservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(reservation);
@@ -7323,6 +7348,131 @@ TEST(TestRenderManagerColorTransport,
   EXPECT_FALSE(manager.IsVideoOutputPreparationRequestCurrent(request));
   EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
   EXPECT_EQ(renderer.submissionCalls, 1);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport,
+     QualifiedSdrContentCanRequestIndependentPqOutputPreparation)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  winSystem.displayQuery.capabilities.SetHDR10();
+  winSystem.displayQuery.peakLuminanceNits = 1000.0F;
+  winSystem.osHdrStatus = HDR_STATUS::HDR_ON;
+  CScopedWinSystemRegistration registration(&winSystem);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.colorCapabilities.renderTargetMode =
+      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  VideoPicture picture;
+  picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.identity = {1, 420, 1};
+  picture.sourceColorState =
+      CTestRenderManagerFlushAccess::SourceState(KODI::VIDEO::VideoSourceClassification::SDR);
+  picture.sourceColorState.encoding.transfer = AVCOL_TRC_BT709;
+  auto sourcePolicy = manager.ResolveColorPolicy(picture);
+  sourcePolicy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  sourcePolicy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  sourcePolicy.processing = {};
+  sourcePolicy.processing.path = KODI::VIDEO::ProcessingPath::DIRECT;
+  sourcePolicy.desiredOutput = {};
+  sourcePolicy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  sourcePolicy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  sourcePolicy.desiredOutput.outputSignal.decision =
+      KODI::VIDEO::OutputStaticMetadataDecision::OMIT;
+  sourcePolicy.outputEnvironment = KODI::VIDEO::OutputEnvironmentSnapshot{};
+  sourcePolicy.outputEnvironment->rangeStatus =
+      KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  sourcePolicy.outputEnvironment->range = KODI::VIDEO::OutputColorRange::FULL;
+  sourcePolicy.outputEnvironment->displayGeneration = sourcePolicy.displayGeneration;
+  sourcePolicy.outputEnvironment->settingsGeneration = 1;
+  ASSERT_EQ(KODI::VIDEO::ValidateColorPolicyTransport(picture.sourceColorState, sourcePolicy),
+            KODI::VIDEO::ColorPolicyTransportStatus::VALID_DIRECT);
+  ASSERT_EQ(sourcePolicy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::SDR_BT709);
+  ASSERT_EQ(picture.sourceColorState.encoding.transfer, AVCOL_TRC_BT709);
+
+  manager.UpdateSourceLifetimeEpoch(picture.identity.epoch, "TEST_SDR_TO_PQ_OUTPUT");
+  manager.PublishQualifiedRuntimeContentRequirement(picture, sourcePolicy);
+  ASSERT_EQ(winSystem.contentRequirementPublications.size(), 1U);
+  const auto publication = winSystem.contentRequirementPublications.front();
+  ASSERT_EQ(publication.requirement, KODI::WINDOWING::RuntimeContentRequirement::SDR);
+  ASSERT_TRUE(manager.IsRuntimeContentRequirementPublicationCurrent(publication));
+
+  const auto publishedSnapshots = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+  ASSERT_TRUE(publishedSnapshots.hasOutputEnvironment);
+  ASSERT_TRUE(publishedSnapshots.outputEnvironment.HasAuthoritativeGuiFacts());
+  const auto& outputEnvironment = publishedSnapshots.outputEnvironment;
+  const KODI::VIDEO::OutputImageDescriptionContract pqOutput{
+      KODI::VIDEO::OutputSurfaceEncoding::PQ,
+      KODI::VIDEO::OutputColorPrimaries::BT2020,
+      KODI::VIDEO::OutputColorTransfer::PQ,
+      *outputEnvironment.range,
+      {}};
+  KODI::VIDEO::VideoOutputColorState pqOutputState;
+  pqOutputState.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  pqOutputState.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  pqOutputState.renderTarget.mode =
+      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  pqOutputState.renderTarget.peakLuminanceNits = 1000.0F;
+  pqOutputState.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  pqOutputState.outputSignal.decision = KODI::VIDEO::OutputStaticMetadataDecision::OMIT;
+  const KODI::WINDOWING::RuntimeOutputRequest applicationRequest{
+      17, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  const auto preparation = manager.CreateVideoOutputPreparationRequestForOutput(
+      publication, applicationRequest, outputEnvironment, pqOutputState, pqOutput);
+  ASSERT_TRUE(preparation);
+  ASSERT_TRUE(preparation->IsValid());
+  EXPECT_EQ(preparation->sourceIdentity.epoch, picture.identity.epoch);
+  EXPECT_EQ(preparation->sourceIdentity.sequence, picture.identity.sequence);
+  EXPECT_EQ(preparation->sourceIdentity.timelineGeneration,
+            picture.identity.timelineGeneration);
+  EXPECT_EQ(preparation->rendererPolicyGeneration, publication.rendererPolicyGeneration);
+  EXPECT_EQ(preparation->desiredEncoding, KODI::VIDEO::OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(preparation->desiredMode, KODI::VIDEO::VideoOutputMode::HDR_PQ);
+  EXPECT_EQ(preparation->desiredOutputState.renderTarget.peakLuminanceNits, 1000.0F);
+  ASSERT_TRUE(preparation->outputProcessingIntent);
+  EXPECT_EQ(preparation->outputProcessingIntent->applicationRequest, applicationRequest);
+  EXPECT_EQ(preparation->outputProcessingIntent->sourceRequirement, publication);
+  EXPECT_EQ(preparation->outputProcessingIntent->outputEnvironment,
+            outputEnvironment.Identity());
+  EXPECT_EQ(preparation->outputProcessingIntent->guiReferenceWhiteNits,
+            outputEnvironment.guiReferenceWhiteNits);
+  EXPECT_EQ(preparation->outputProcessingIntent->guiReferenceWhiteProvenance,
+            outputEnvironment.guiReferenceWhiteProvenance);
+  EXPECT_EQ(preparation->outputProcessingIntent->preparationIntentGeneration,
+            preparation->intentGeneration);
+  ASSERT_TRUE(preparation->outputImageDescription);
+  EXPECT_EQ(preparation->outputImageDescription->encoding,
+            KODI::VIDEO::OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(preparation->outputImageDescription->primaries,
+            KODI::VIDEO::OutputColorPrimaries::BT2020);
+  EXPECT_FALSE(preparation->outputImageDescription->staticMetadata.masteringDisplay);
+  EXPECT_FALSE(preparation->outputImageDescription->staticMetadata.contentLight);
+  EXPECT_EQ(sourcePolicy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::SDR_BT709);
+  EXPECT_EQ(picture.sourceColorState.encoding.transfer, AVCOL_TRC_BT709);
+  EXPECT_TRUE(manager.IsVideoOutputPreparationRequestCurrent(*preparation));
+
+  auto stale = publication;
+  ++stale.settingsPolicyGeneration;
+  EXPECT_FALSE(manager.CreateVideoOutputPreparationRequestForOutput(
+      stale, applicationRequest, outputEnvironment, pqOutputState, pqOutput));
+  auto invalidOutputState = pqOutputState;
+  invalidOutputState.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  invalidOutputState.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  EXPECT_FALSE(manager.CreateVideoOutputPreparationRequestForOutput(
+      publication, applicationRequest, outputEnvironment, invalidOutputState, pqOutput));
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 

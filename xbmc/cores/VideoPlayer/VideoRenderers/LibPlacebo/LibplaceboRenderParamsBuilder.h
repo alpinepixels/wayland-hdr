@@ -12,6 +12,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <string>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -73,6 +74,13 @@ public:
     uint32_t appliedStages{};
     KODI::VIDEO::VideoSignalContainmentQualification::ExecutionIdentity execution;
   };
+  struct ReferenceWhiteState
+  {
+    float scale{};
+    float maximumLinearComponent{};
+    bool applied{};
+    std::string shaderBody;
+  };
 
   LibplaceboPreparedRenderParams(const LibplaceboPreparedRenderParams&) = delete;
   LibplaceboPreparedRenderParams& operator=(const LibplaceboPreparedRenderParams&) = delete;
@@ -83,6 +91,10 @@ public:
   [[nodiscard]] bool Hdr10ContainmentEnabled() const noexcept
   {
     return m_containmentState && m_containmentState->enabled;
+  }
+  [[nodiscard]] bool SdrToPqReferenceWhiteApplied() const noexcept
+  {
+    return m_referenceWhiteState && m_referenceWhiteState->applied;
   }
   [[nodiscard]] bool BindHdr10ContainmentExecution(
       KODI::VIDEO::VideoSignalContainmentQualification::ExecutionIdentity identity) noexcept
@@ -103,6 +115,7 @@ private:
       std::unique_ptr<pl_peak_detect_params> peakDetect,
       std::unique_ptr<pl_deinterlace_params> deinterlace,
       std::unique_ptr<ContainmentState> containmentState,
+      std::unique_ptr<ReferenceWhiteState> referenceWhiteState,
       std::unique_ptr<pl_hook> containmentHook,
       std::unique_ptr<const pl_hook*[]> hookArray,
       pl_render_params params)
@@ -110,6 +123,7 @@ private:
       m_peakDetect(std::move(peakDetect)),
       m_deinterlace(std::move(deinterlace)),
       m_containmentState(std::move(containmentState)),
+      m_referenceWhiteState(std::move(referenceWhiteState)),
       m_containmentHook(std::move(containmentHook)),
       m_hookArray(std::move(hookArray)),
       m_params(params)
@@ -120,6 +134,7 @@ private:
   std::unique_ptr<pl_peak_detect_params> m_peakDetect;
   std::unique_ptr<pl_deinterlace_params> m_deinterlace;
   std::unique_ptr<ContainmentState> m_containmentState;
+  std::unique_ptr<ReferenceWhiteState> m_referenceWhiteState;
   std::unique_ptr<pl_hook> m_containmentHook;
   // Heap-backed because pl_render_params retains this pointer across moves.
   std::unique_ptr<const pl_hook*[]> m_hookArray;

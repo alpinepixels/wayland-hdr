@@ -53,6 +53,17 @@ struct GuiSemanticState
 struct GuiCompositeResourceIdentity
 {
   uint64_t generation{0};
+  // Some backends issue generations from a process/window-system-wide sequence, while native
+  // Vulkan uses a generation local to its runtime bundle. Preserve the exact physical owner when
+  // available so two bundles at generation 1 cannot alias one another's GUI resource.
+  OutputOwnerInstanceIdentity ownerInstanceIdentity;
+
+  GuiCompositeResourceIdentity() = default;
+  GuiCompositeResourceIdentity(uint64_t generation_) : generation{generation_} {}
+  GuiCompositeResourceIdentity(uint64_t generation_, OutputOwnerInstanceIdentity owner)
+    : generation{generation_}, ownerInstanceIdentity{owner}
+  {
+  }
 
   [[nodiscard]] bool IsValid() const { return generation != 0; }
   auto operator<=>(const GuiCompositeResourceIdentity&) const = default;

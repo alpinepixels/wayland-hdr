@@ -7,9 +7,13 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <string>
+#include <system_error>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -20,6 +24,8 @@ constexpr uint32_t HDR10_CONTAINMENT_OUTPUT_STAGE = PL_HOOK_OUTPUT;
 constexpr uint32_t HDR10_CONTAINMENT_REQUIRED_STAGES =
     HDR10_CONTAINMENT_RGB_STAGE | HDR10_CONTAINMENT_OUTPUT_STAGE;
 constexpr uint64_t HDR10_CONTAINMENT_HOOK_SIGNATURE = UINT64_C(0x4b4f444948445031);
+constexpr uint32_t SDR_TO_PQ_REFERENCE_WHITE_REQUIRED_STAGES = PL_HOOK_OUTPUT;
+constexpr uint64_t SDR_TO_PQ_REFERENCE_WHITE_HOOK_SIGNATURE = UINT64_C(0x4b4f444953505131);
 static_assert(KODI::VIDEO::HDR10_PQ_COMPONENT_MIN == 0.0 &&
               KODI::VIDEO::HDR10_PQ_COMPONENT_MAX == 1.0 &&
               KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS == 10000.0 &&
@@ -27,6 +33,7 @@ static_assert(KODI::VIDEO::HDR10_PQ_COMPONENT_MIN == 0.0 &&
               "Update the route-scoped HDR10 containment shader with semantic bounds");
 
 using ContainmentState = LibplaceboPreparedRenderParams::ContainmentState;
+using ReferenceWhiteState = LibplaceboPreparedRenderParams::ReferenceWhiteState;
 
 pl_hook_res FailedHdr10ContainmentHook() noexcept
 {
@@ -84,6 +91,63 @@ pl_hook_res ApplyHdr10Containment(void* priv, const pl_hook_params* params)
   return result;
 }
 
+void ResetSdrToPqReferenceWhite(void* priv)
+{
+  auto* const state = static_cast<ReferenceWhiteState*>(priv);
+  if (state)
+    state->applied = false;
+}
+
+pl_hook_res ApplySdrToPqReferenceWhite(void* priv, const pl_hook_params* params)
+{
+  auto* const state = static_cast<ReferenceWhiteState*>(priv);
+  if (!state || !params || !params->sh || params->stage != PL_HOOK_OUTPUT ||
+      !std::isfinite(state->scale) || state->scale <= 0.0F ||
+      !std::isfinite(state->maximumLinearComponent) || state->maximumLinearComponent <= 0.0F ||
+      state->shaderBody.empty())
+  {
+    pl_hook_res result{};
+    result.failed = true;
+    return result;
+  }
+
+  pl_custom_shader shader{};
+  shader.description = "Kodi qualified SDR reference-white placement in linear PQ output";
+  shader.body = state->shaderBody.c_str();
+  shader.input = PL_SHADER_SIG_COLOR;
+  shader.output = PL_SHADER_SIG_COLOR;
+  if (!pl_shader_custom(params->sh, &shader))
+  {
+    pl_hook_res result{};
+    result.failed = true;
+    return result;
+  }
+
+  state->applied = true;
+  pl_hook_res result{};
+  result.output = PL_HOOK_SIG_COLOR;
+  result.sh = params->sh;
+  result.repr = params->repr;
+  result.color = params->color;
+  result.components = params->components;
+  result.rect = params->rect;
+  return result;
+}
+
+bool GlslFloatLiteral(float value, std::string& literal)
+{
+  std::array<char, 64> buffer{};
+  const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value,
+                                    std::chars_format::general,
+                                    std::numeric_limits<float>::max_digits10);
+  if (result.ec != std::errc{})
+    return false;
+  literal.assign(buffer.data(), result.ptr);
+  if (literal.find_first_of(".eE") == std::string::npos)
+    literal += ".0";
+  return true;
+}
+
 bool IsOnlyHdr10ContainmentHook(const pl_render_params& params)
 {
   if (params.num_hooks != 1 || !params.hooks || !params.hooks[0])
@@ -93,6 +157,17 @@ bool IsOnlyHdr10ContainmentHook(const pl_render_params& params)
          hook->stages == HDR10_CONTAINMENT_REQUIRED_STAGES &&
          hook->input == PL_HOOK_SIG_COLOR && hook->hook == ApplyHdr10Containment &&
          hook->reset == ResetHdr10Containment && hook->priv != nullptr;
+}
+
+bool IsOnlySdrToPqReferenceWhiteHook(const pl_render_params& params)
+{
+  if (params.num_hooks != 1 || !params.hooks || !params.hooks[0])
+    return false;
+  const auto* const hook = params.hooks[0];
+  return hook->signature == SDR_TO_PQ_REFERENCE_WHITE_HOOK_SIGNATURE &&
+         hook->stages == SDR_TO_PQ_REFERENCE_WHITE_REQUIRED_STAGES &&
+         hook->input == PL_HOOK_SIG_COLOR && hook->hook == ApplySdrToPqReferenceWhite &&
+         hook->reset == ResetSdrToPqReferenceWhite && hook->priv != nullptr;
 }
 
 bool IsHdr10ContainmentRequestImpl(
@@ -257,7 +332,7 @@ SamplerFamilyConfigurationFailure(const pl_render_params& params)
   if (params.distort_params != nullptr)
     return Failure::DISTORTION_ENABLED;
   if ((params.num_hooks != 0 || params.hooks != nullptr) &&
-      !IsOnlyHdr10ContainmentHook(params))
+      !IsOnlyHdr10ContainmentHook(params) && !IsOnlySdrToPqReferenceWhiteHook(params))
     return Failure::HOOKS_ENABLED;
   if (params.lut != nullptr)
     return Failure::LUT_ENABLED;
@@ -352,6 +427,11 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
     return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
   if (enableHdr10Containment && !CanUseHdr10Containment(request, fieldRealization))
     return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+  const bool enableSdrToPqReferenceWhite =
+      request.processing.colorMap.mode == VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE;
+  if (enableSdrToPqReferenceWhite &&
+      (enableHdr10Containment || !IsSdrToPqReferenceWhiteProcessingQualified(request)))
+    return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
 
   std::unique_ptr<pl_deinterlace_params> deinterlace;
   if (!PrepareLibplaceboDeinterlaceParams(fieldRealization, deinterlace))
@@ -392,6 +472,10 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
           return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
       }
       break;
+    case VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE:
+      if (!enableSdrToPqReferenceWhite)
+        return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+      break;
   }
 
   switch (request.processing.colorMap.peakDetection)
@@ -413,6 +497,7 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
   params.deinterlace_params = deinterlace.get();
 
   std::unique_ptr<LibplaceboPreparedRenderParams::ContainmentState> containmentState;
+  std::unique_ptr<LibplaceboPreparedRenderParams::ReferenceWhiteState> referenceWhiteState;
   std::unique_ptr<pl_hook> containmentHook;
   std::unique_ptr<const pl_hook*[]> hookArray;
   if (enableHdr10Containment)
@@ -431,12 +516,48 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
     params.hooks = hookArray.get();
     params.num_hooks = 1;
   }
+  else if (enableSdrToPqReferenceWhite)
+  {
+    referenceWhiteState =
+        std::make_unique<LibplaceboPreparedRenderParams::ReferenceWhiteState>();
+    constexpr float nitsPerWorkingUnit = HdrLinearWorkingScale::NITS_PER_UNIT;
+    static_assert(nitsPerWorkingUnit == 203.0F,
+                  "SDR reference-white placement is in Kodi's fixed 203-nit working units");
+    referenceWhiteState->scale =
+        request.outputProcessingIntent->guiReferenceWhiteNits / nitsPerWorkingUnit;
+    referenceWhiteState->maximumLinearComponent =
+        *request.desiredOutput.renderTarget.peakLuminanceNits / nitsPerWorkingUnit;
+    std::string scaleLiteral;
+    std::string maximumLiteral;
+    if (!std::isfinite(referenceWhiteState->scale) || referenceWhiteState->scale <= 0.0F ||
+        !std::isfinite(referenceWhiteState->maximumLinearComponent) ||
+        referenceWhiteState->maximumLinearComponent <= 0.0F ||
+        !GlslFloatLiteral(referenceWhiteState->scale, scaleLiteral) ||
+        !GlslFloatLiteral(referenceWhiteState->maximumLinearComponent, maximumLiteral))
+      return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+    referenceWhiteState->shaderBody =
+        "color.rgb = clamp(color.rgb * " + scaleLiteral + ", vec3(0.0), vec3(" +
+        maximumLiteral + "));";
+
+    containmentHook = std::make_unique<pl_hook>();
+    containmentHook->stages =
+        static_cast<pl_hook_stage>(SDR_TO_PQ_REFERENCE_WHITE_REQUIRED_STAGES);
+    containmentHook->input = PL_HOOK_SIG_COLOR;
+    containmentHook->priv = referenceWhiteState.get();
+    containmentHook->reset = ResetSdrToPqReferenceWhite;
+    containmentHook->hook = ApplySdrToPqReferenceWhite;
+    containmentHook->signature = SDR_TO_PQ_REFERENCE_WHITE_HOOK_SIGNATURE;
+    hookArray = std::make_unique<const pl_hook*[]>(1);
+    hookArray[0] = containmentHook.get();
+    params.hooks = hookArray.get();
+    params.num_hooks = 1;
+  }
 
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
           LibplaceboPreparedRenderParams{
               std::move(colorMap), std::move(peakDetect), std::move(deinterlace),
-              std::move(containmentState), std::move(containmentHook), std::move(hookArray),
-              params}};
+              std::move(containmentState), std::move(referenceWhiteState),
+              std::move(containmentHook), std::move(hookArray), params}};
 }
 
 KODI::VIDEO::VideoSignalContainmentQualification
@@ -480,7 +601,8 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
 
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
           LibplaceboPreparedRenderParams{
-              nullptr, nullptr, std::move(deinterlace), nullptr, nullptr, nullptr, params}};
+              nullptr, nullptr, std::move(deinterlace), nullptr, nullptr, nullptr, nullptr,
+              params}};
 }
 
 KODI::VIDEO::VideoReconstructionGainQualification

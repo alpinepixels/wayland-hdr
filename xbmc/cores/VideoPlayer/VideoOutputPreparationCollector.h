@@ -6,6 +6,7 @@
 #pragma once
 
 #include "VideoOutputContractBuilder.h"
+#include "VideoColorRenderExecution.h"
 #include "PresentationTargetIdentity.h"
 #include "windowing/RuntimeOutputRequest.h"
 
@@ -15,6 +16,7 @@
 #include <optional>
 
 class CTestRenderManagerFlushAccess;
+class CTestVulkanNativeTransportAccess;
 class CRenderManager;
 
 namespace KODI::VIDEO
@@ -173,6 +175,7 @@ struct VideoOutputPreparationCandidateScope
   OutputEnvironmentIdentity outputEnvironment;
   uint64_t executionContextGeneration{0};
   uint64_t imageDescriptionResourceGeneration{0};
+  VideoOutputColorState desiredOutputState;
 
   [[nodiscard]] bool IsValid() const
   {
@@ -184,7 +187,10 @@ struct VideoOutputPreparationCandidateScope
            imageDescriptionResourceGeneration != 0 &&
            presentationIdentity.output.surfaceEncoding == OutputSurfaceEncoding::PQ &&
            presentationIdentity.output.primaries == OutputColorPrimaries::BT2020 &&
-           presentationIdentity.output.transfer == OutputColorTransfer::PQ;
+           presentationIdentity.output.transfer == OutputColorTransfer::PQ &&
+           IsVideoColorOutputStateValid(desiredOutputState) &&
+           desiredOutputState.encoding == OutputEncoding::PQ_BT2020 &&
+           desiredOutputState.mode == VideoOutputMode::HDR_PQ;
   }
   friend bool operator==(const VideoOutputPreparationCandidateScope& left,
                          const VideoOutputPreparationCandidateScope& right)
@@ -204,7 +210,22 @@ struct VideoOutputPreparationCandidateScope
            left.outputPolicy.generation == right.outputPolicy.generation &&
            left.outputEnvironment == right.outputEnvironment &&
            left.executionContextGeneration == right.executionContextGeneration &&
-           left.imageDescriptionResourceGeneration == right.imageDescriptionResourceGeneration;
+           left.imageDescriptionResourceGeneration == right.imageDescriptionResourceGeneration &&
+           left.desiredOutputState.encoding == right.desiredOutputState.encoding &&
+           left.desiredOutputState.mode == right.desiredOutputState.mode &&
+           left.desiredOutputState.renderTarget.mode == right.desiredOutputState.renderTarget.mode &&
+           left.desiredOutputState.renderTarget.minimumLuminanceNits ==
+               right.desiredOutputState.renderTarget.minimumLuminanceNits &&
+           left.desiredOutputState.renderTarget.peakLuminanceNits ==
+               right.desiredOutputState.renderTarget.peakLuminanceNits &&
+           left.desiredOutputState.renderTarget.luminanceSource ==
+               right.desiredOutputState.renderTarget.luminanceSource &&
+           left.desiredOutputState.outputSignal.decision ==
+               right.desiredOutputState.outputSignal.decision &&
+           left.desiredOutputState.outputSignal.equivalence ==
+               right.desiredOutputState.outputSignal.equivalence &&
+           HasSameStaticHdrMetadata(left.desiredOutputState.outputSignal.staticMetadata,
+                                    right.desiredOutputState.outputSignal.staticMetadata);
   }
 };
 
@@ -412,6 +433,7 @@ public:
 
 private:
   friend class ::CTestRenderManagerFlushAccess;
+  friend class ::CTestVulkanNativeTransportAccess;
   friend class ::CRenderManager;
   [[nodiscard]] VideoOutputPreparationCollector& Collector() noexcept { return m_collector; }
 

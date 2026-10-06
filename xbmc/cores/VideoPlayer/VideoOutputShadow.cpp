@@ -373,7 +373,10 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportGuiOwnerReady(
   if (resource && !resource->IsValid())
     return OutputOwnerBindingStatus::INVALID;
   return ReportOwnerReady(correlation, OutputResourceKind::GUI_COMPOSITE,
-                          resource ? std::optional<uint64_t>{resource->generation} : std::nullopt);
+                          resource ? std::optional<uint64_t>{resource->generation} : std::nullopt,
+                          resource && resource->ownerInstanceIdentity.IsValid()
+                              ? std::optional{resource->ownerInstanceIdentity}
+                              : std::nullopt);
 }
 
 OutputOwnerBindingStatus VideoOutputShadowObserver::RegisterRuntimeOutputOwnersCandidate(
@@ -551,7 +554,11 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
     case OutputResourceKind::RENDER_TARGET: action = changes.target; break;
     case OutputResourceKind::RUNTIME_OUTPUT_TARGET:
       return OutputOwnerBindingStatus::INVALID;
-    case OutputResourceKind::GUI_COMPOSITE: action = changes.gui; break;
+    case OutputResourceKind::GUI_COMPOSITE:
+      action = RequiresGuiCompositeOwnerReplacement(changes, *pending)
+                   ? OutputContractAction::UPDATE_GUI_COMPOSITE
+                   : OutputContractAction::NONE;
+      break;
   }
   if (action == OutputContractAction::NONE)
     return OutputOwnerBindingStatus::NOT_REQUIRED;
@@ -601,6 +608,9 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
                                          *ownerResourceGeneration == expectedGeneration;
       if (!scope || (!nativeSdrWithoutImageDescription && !exactPreparedResource))
         return OutputOwnerBindingStatus::INVALID;
+      if (kind == OutputResourceKind::GUI_COMPOSITE &&
+          ownerInstanceIdentity != scope->runtimeCandidateOwner)
+        return OutputOwnerBindingStatus::INVALID;
       ownerInstanceIdentity = scope->runtimeCandidateOwner;
     }
     else
@@ -619,6 +629,19 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
             *ownerResourceGeneration == preparation.metadata.preparedResourceGeneration;
         if (!noResource && !exactResource)
           return OutputOwnerBindingStatus::INVALID;
+        if (m_currentCommand->candidatePreparationScope)
+        {
+          const auto& scope = *m_currentCommand->candidatePreparationScope;
+          if (!scope.IsValid() || !exactResource ||
+              preparation.metadata.preparedResourceGeneration !=
+                  scope.imageDescriptionResourceGeneration ||
+              ownerResourceGeneration != scope.imageDescriptionResourceGeneration)
+            return OutputOwnerBindingStatus::INVALID;
+          // A candidate-scoped image-description publication names the exact physical
+          // preparation resource used by this runtime candidate. Preserve that owner identity;
+          // a matching generation number alone is not enough to transfer/retire it elsewhere.
+          ownerInstanceIdentity = scope.runtimeCandidateOwner;
+        }
       }
       else
       {
@@ -631,6 +654,17 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
                                        preparation.gui.preparedResourceGeneration;
         if (!noResource && !exactResource)
           return OutputOwnerBindingStatus::INVALID;
+        if (kind == OutputResourceKind::GUI_COMPOSITE &&
+            m_currentCommand->candidatePreparationScope)
+        {
+          const auto& scope = *m_currentCommand->candidatePreparationScope;
+          if (!scope.IsValid() || !exactResource ||
+              preparation.gui.preparedResourceGeneration != scope.runtimeGeneration ||
+              ownerResourceGeneration != scope.runtimeGeneration ||
+              ownerInstanceIdentity != scope.runtimeCandidateOwner)
+            return OutputOwnerBindingStatus::INVALID;
+          ownerInstanceIdentity = scope.runtimeCandidateOwner;
+        }
       }
     }
   }
@@ -696,6 +730,9 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::TryMarkCoordinatorReady()
   const auto metadataAction = RequiresMetadataOwnerReplacement(changes, *pending)
                                   ? OutputContractAction::UPDATE_IMAGE_DESCRIPTION
                                   : OutputContractAction::NONE;
+  const auto guiAction = RequiresGuiCompositeOwnerReplacement(changes, *pending)
+                             ? OutputContractAction::UPDATE_GUI_COMPOSITE
+                             : OutputContractAction::NONE;
   OutputResourceTokens resources;
   const auto applyBinding = [&](OutputContractAction action, OutputResourceKind kind,
                                 OutputResourceRequirement& requirement)
@@ -725,7 +762,7 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::TryMarkCoordinatorReady()
     return OutputOwnerBindingStatus::STALE_TRANSITION;
   if (applyBinding(metadataAction, OutputResourceKind::METADATA, resources.metadata) !=
           OutputOwnerBindingStatus::BOUND ||
-      applyBinding(changes.gui, OutputResourceKind::GUI_COMPOSITE, resources.gui) !=
+      applyBinding(guiAction, OutputResourceKind::GUI_COMPOSITE, resources.gui) !=
           OutputOwnerBindingStatus::BOUND)
     return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
   // Exact frame-T qualification is carried by the target contract/preparation authority. It is
@@ -853,6 +890,59 @@ bool VideoOutputShadowObserver::RequiresMetadataOwnerReplacement(
   // preparation generation survives; semantic metadata equality alone is insufficient.
   return !activeHasResource ||
          activeBinding.ownerResourceGeneration != preparation.preparedResourceGeneration;
+}
+
+bool VideoOutputShadowObserver::RequiresGuiCompositeOwnerReplacement(
+    const VideoOutputContractChangePlan& changes,
+    const PendingOutputRecord& pending) const noexcept
+{
+  if (changes.gui != OutputContractAction::NONE)
+    return true;
+  if (!m_coordinator.Correlate(pending.transitionGeneration))
+    return true;
+
+  // Candidate Vulkan runtimes own distinct composition graphs even when the GUI color contract
+  // compares equal. Semantic equality cannot transfer a runtime-scoped physical G binding.
+  // External GUI resources retain the existing semantic/equivalent-owner transfer behavior.
+  if (!m_currentCommand || !m_currentCommand->IsTransportValid() ||
+      m_currentCommand->qualificationGeneration != m_qualificationGeneration)
+    return false;
+
+  std::optional<uint64_t> candidateGeneration;
+  std::optional<OutputOwnerInstanceIdentity> candidateOwner;
+  if (m_currentCommand->runtimeOutputCandidateScope)
+  {
+    const auto& scope = *m_currentCommand->runtimeOutputCandidateScope;
+    candidateGeneration = scope.runtimeGeneration;
+    candidateOwner = scope.runtimeCandidateOwner;
+  }
+  else if (m_currentCommand->candidatePreparationScope)
+  {
+    const auto& scope = *m_currentCommand->candidatePreparationScope;
+    candidateGeneration = scope.runtimeGeneration;
+    candidateOwner = scope.runtimeCandidateOwner;
+  }
+  else
+    return false;
+
+  const auto& active = m_coordinator.GetActive();
+  if (!active || !active->resources.gui.IsWellFormed() ||
+      active->resources.gui.state != OutputResourceRequirementState::READY ||
+      !active->resources.gui.HasToken())
+    return true;
+
+  const auto binding = std::find_if(m_ownerBindings.rbegin(), m_ownerBindings.rend(),
+                                    [&](const auto& candidate)
+  {
+    return candidate.currentOwner == active->ownerIdentity &&
+           candidate.kind == OutputResourceKind::GUI_COMPOSITE &&
+           candidate.lifecycle == OutputOwnerBindingLifecycle::ACTIVE &&
+           candidate.requirement.state == OutputResourceRequirementState::READY &&
+           candidate.requirement.token == active->resources.gui.token;
+  });
+  return binding == m_ownerBindings.rend() ||
+         binding->ownerResourceGeneration != candidateGeneration ||
+         binding->ownerInstanceIdentity != candidateOwner;
 }
 
 bool VideoOutputShadowObserver::MetadataPhysicalPreparationMatchesActive(
@@ -1150,7 +1240,10 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
                    : OutputContractAction::NONE;
       case OutputResourceKind::RENDER_TARGET: return changes.target;
       case OutputResourceKind::RUNTIME_OUTPUT_TARGET: return OutputContractAction::NONE;
-      case OutputResourceKind::GUI_COMPOSITE: return changes.gui;
+      case OutputResourceKind::GUI_COMPOSITE:
+        return RequiresGuiCompositeOwnerReplacement(changes, *pending)
+                   ? OutputContractAction::UPDATE_GUI_COMPOSITE
+                   : OutputContractAction::NONE;
     }
     return OutputContractAction::NONE;
   };
@@ -2660,7 +2753,8 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitRuntimeOutputCandi
       status == OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET)
   {
     status = ReportGuiOwnerReady(*requested.correlation,
-                                 GuiCompositeResourceIdentity{scope.runtimeGeneration});
+                                 GuiCompositeResourceIdentity{scope.runtimeGeneration,
+                                                              scope.runtimeCandidateOwner});
   }
   const auto& resultingPending = m_coordinator.GetPending();
   if ((status != OutputOwnerBindingStatus::BOUND &&

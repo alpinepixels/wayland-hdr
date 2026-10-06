@@ -469,6 +469,52 @@ TEST(TestVideoGuiCompositeParticipant, ActiveRemainsAuthoritativeUntilExactRepla
   EXPECT_EQ(snapshot.retiring.front().candidate.resource.generation, 101U);
 }
 
+TEST(TestVideoGuiCompositeParticipant, RuntimeLocalResourceGenerationsAreOwnerQualified)
+{
+  GuiCompositeParticipant participant;
+  const OutputOwnerInstanceIdentity predecessorOwner{41};
+  const OutputOwnerInstanceIdentity successorOwner{42};
+  const GuiCompositeResourceIdentity predecessorResource{1, predecessorOwner};
+  const GuiCompositeResourceIdentity successorResource{1, successorOwner};
+  ASSERT_NE(predecessorResource, successorResource);
+
+  const auto predecessorRequest = Request(1);
+  ASSERT_EQ(participant.Request(predecessorRequest), GuiCompositeParticipantStatus::ACCEPTED);
+  ASSERT_EQ(participant.ReportPreparation(predecessorRequest,
+                                          GuiCompositeBackendPreparationResult::READY,
+                                          predecessorResource),
+            GuiCompositeParticipantStatus::READY);
+  GuiCompositePromotionLease predecessorLease;
+  ASSERT_EQ(participant.QualifyPromotion(
+                {predecessorRequest, predecessorResource}, predecessorRequest.authorization,
+                predecessorLease),
+            GuiCompositeParticipantStatus::QUALIFIED);
+  ASSERT_EQ(participant.Commit(predecessorLease, predecessorRequest.authorization),
+            GuiCompositeParticipantStatus::COMMITTED);
+
+  const auto successorRequest = Request(2, GuiCompositeEncoding::SDR_DIRECT);
+  ASSERT_EQ(participant.Request(successorRequest), GuiCompositeParticipantStatus::ACCEPTED);
+  ASSERT_EQ(participant.ReportPreparation(successorRequest,
+                                          GuiCompositeBackendPreparationResult::READY,
+                                          successorResource),
+            GuiCompositeParticipantStatus::READY);
+  GuiCompositePromotionLease successorLease;
+  ASSERT_EQ(participant.QualifyPromotion(
+                {successorRequest, successorResource}, successorRequest.authorization,
+                successorLease),
+            GuiCompositeParticipantStatus::QUALIFIED);
+  ASSERT_EQ(participant.Commit(successorLease, successorRequest.authorization),
+            GuiCompositeParticipantStatus::COMMITTED);
+
+  EXPECT_FALSE(participant.IsResourceTerminal(predecessorResource));
+  EXPECT_FALSE(participant.IsResourceTerminal(successorResource));
+  ASSERT_EQ(participant.CompleteRetirement(predecessorResource,
+                                           GuiCompositeRetirementCompletion::COMPLETE),
+            GuiCompositeParticipantStatus::COMPLETE);
+  EXPECT_TRUE(participant.IsResourceTerminal(predecessorResource));
+  EXPECT_FALSE(participant.IsResourceTerminal(successorResource));
+}
+
 TEST(TestVideoGuiCompositeParticipant, FailedOrRevokedRequestCannotRetireActive)
 {
   GuiCompositeParticipant participant;

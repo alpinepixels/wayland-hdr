@@ -40,7 +40,7 @@ struct OutputOwnerInstanceIdentity
 {
   uint64_t value{0};
   [[nodiscard]] bool IsValid() const { return value != 0; }
-  bool operator==(const OutputOwnerInstanceIdentity&) const = default;
+  auto operator<=>(const OutputOwnerInstanceIdentity&) const = default;
 };
 
 // Opaque coordinator-owned identity for one currently authoritative set of physical output

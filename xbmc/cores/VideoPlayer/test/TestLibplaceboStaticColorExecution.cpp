@@ -93,6 +93,48 @@ VideoColorRenderRequest Request()
   return request;
 }
 
+OutputEnvironmentSnapshot LinearEnvironment(float referenceWhite);
+
+VideoColorRenderRequest SdrToPqRequest()
+{
+  auto request = Request();
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                                          VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  request.source = BuildUnknownVideoSourceColorState(16, 8, 16, 8, AV_PIX_FMT_YUV420P, encoding);
+  request.source.classification = VideoSourceClassification::SDR;
+  request.processing.colorMap.mode = VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE;
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  request.desiredOutput.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  request.outputEnvironment = LinearEnvironment(146.0F);
+
+  VideoOutputProcessingIntent intent;
+  intent.applicationRequest = {41, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+                               KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  intent.sourceRequirement = {KODI::WINDOWING::RuntimeContentRequirement::SDR,
+                              42,
+                              request.identity.epoch,
+                              request.identity.sequence,
+                              request.identity.timelineGeneration,
+                              43,
+                              request.rendererExecutionGeneration,
+                              request.rendererGeneration,
+                              request.displayGeneration,
+                              request.settingsGeneration};
+  intent.outputEnvironment = request.outputEnvironment->Identity();
+  intent.outputRange = *request.outputEnvironment->range;
+  intent.guiReferenceWhiteNits = *request.outputEnvironment->guiReferenceWhiteNits;
+  intent.guiReferenceWhiteProvenance =
+      request.outputEnvironment->guiReferenceWhiteProvenance;
+  intent.preparationIntentGeneration = 44;
+  request.outputProcessingIntent = intent;
+  return request;
+}
+
 OutputEnvironmentSnapshot LinearEnvironment(float referenceWhite = 146.0F)
 {
   OutputEnvironmentSnapshot environment;
@@ -559,6 +601,37 @@ TEST_F(LibplaceboStaticColorExecutionTest, QualifiedParamsMapOnlyFaithfulStaticP
   aces.processing.colorMap.toneMapMethod = VideoToneMapMethod::ACES;
   EXPECT_EQ(builder.Build(aces).status,
             LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       SdrToPqUsesExactReferenceWhiteScaleInLinearOutputHook)
+{
+  auto request = SdrToPqRequest();
+  ASSERT_TRUE(request.source.IsStructurallyValid());
+  ASSERT_TRUE(IsSdrToPqReferenceWhiteProcessingQualified(request));
+  ASSERT_TRUE(IsS081StaticProcessingAdmitted(request));
+
+  CLibplaceboRenderParamsBuilder builder;
+  auto prepared = builder.Build(request);
+  ASSERT_TRUE(prepared.IsSuccess());
+  ASSERT_EQ(prepared.prepared->Params().num_hooks, 1U);
+  ASSERT_NE(prepared.prepared->Params().hooks, nullptr);
+  EXPECT_EQ(prepared.prepared->Params().hooks[0]->stages, PL_HOOK_OUTPUT);
+  EXPECT_FALSE(prepared.prepared->Hdr10ContainmentEnabled());
+  EXPECT_FALSE(prepared.prepared->SdrToPqReferenceWhiteApplied());
+  EXPECT_TRUE(builder.QualifyOneToOneSamplerFamily(prepared.prepared->Params()).IsValid());
+
+  auto missingIntent = request;
+  missingIntent.outputProcessingIntent.reset();
+  EXPECT_FALSE(IsS081StaticProcessingAdmitted(missingIntent));
+  EXPECT_EQ(builder.Build(missingIntent).status,
+            LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST);
+
+  auto hdr10MapOnSdr = request;
+  hdr10MapOnSdr.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  hdr10MapOnSdr.outputProcessingIntent.reset();
+  EXPECT_FALSE(IsSdrToPqReferenceWhiteProcessingQualified(hdr10MapOnSdr));
+  EXPECT_FALSE(IsS081StaticProcessingAdmitted(hdr10MapOnSdr));
 }
 
 TEST_F(LibplaceboStaticColorExecutionTest, DefaultSamplerFamilyGainComesFromGeneratedFilterWeights)

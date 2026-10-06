@@ -1418,6 +1418,10 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
 
   const KODI::VIDEO::VideoColorPolicyResult colorPolicy =
       m_renderManager.ResolveColorPolicy(*pPicture);
+  // Application participation is derived from the first qualified source/output contract, not
+  // from player-open callbacks. The RenderManager publishes an immutable identity snapshot to
+  // the window-system owner; only that owner mutates application policy/runtime intent.
+  m_renderManager.PublishQualifiedRuntimeContentRequirement(*pPicture, colorPolicy);
 
   m_renderManager.HandleGUIRenderStarvation();
   const CRenderManager::BufferWaitOutcome waitOutcome = m_renderManager.WaitForBuffer(

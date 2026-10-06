@@ -644,6 +644,46 @@ ColorPolicyTransportStatus ValidateColorPolicyTransport(
     const VideoSourceColorState& source, const VideoColorPolicyResult& policy)
 {
   const auto& signal = policy.desiredOutput.outputSignal;
+  const bool sdrToPq = source.classification == VideoSourceClassification::SDR &&
+                       policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+                       policy.desiredOutput.mode == VideoOutputMode::HDR_PQ;
+  if (sdrToPq != policy.outputProcessingIntent.has_value())
+    return ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE;
+  if (sdrToPq)
+  {
+    const auto& intent = *policy.outputProcessingIntent;
+    const bool matrixValid =
+        (source.layout.pixelStructure.organization == VideoSourcePixelOrganization::YUV &&
+         source.encoding.matrix == AVCOL_SPC_BT709) ||
+        (source.layout.pixelStructure.organization == VideoSourcePixelOrganization::RGB &&
+         source.encoding.matrix == AVCOL_SPC_RGB);
+    if (!intent.IsValid() || source.encoding.primaries != AVCOL_PRI_BT709 ||
+        source.encoding.transfer != AVCOL_TRC_BT709 || !matrixValid ||
+        source.staticMetadata.masteringDisplay || source.staticMetadata.contentLight ||
+        source.HasUsableDynamicMetadata() ||
+        intent.sourceRequirement.rendererPolicyGeneration != policy.rendererGeneration ||
+        intent.sourceRequirement.displayPolicyGeneration != policy.displayGeneration ||
+        intent.sourceRequirement.settingsPolicyGeneration != policy.settingsGeneration ||
+        policy.processing.colorMap.mode != VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE ||
+        policy.processing.path != ProcessingPath::COLOR_PROCESSOR ||
+        policy.processing.dolbyVisionReshape != DolbyVisionReshapeMode::NONE ||
+        policy.processing.toneMap != ToneMapMode::NONE ||
+        policy.processing.dynamicMetadata != DynamicMetadataMode::NONE ||
+        policy.desiredOutput.outputSignal.decision != OutputStaticMetadataDecision::OMIT ||
+        policy.desiredOutput.renderTarget.mode !=
+            VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT ||
+        !policy.desiredOutput.renderTarget.peakLuminanceNits ||
+        intent.guiReferenceWhiteNits >
+            *policy.desiredOutput.renderTarget.peakLuminanceNits ||
+        !policy.outputEnvironment || !policy.outputEnvironment->HasAuthoritativeGuiFacts() ||
+        policy.outputEnvironment->Identity() != intent.outputEnvironment ||
+        policy.outputEnvironment->range != intent.outputRange ||
+        policy.outputEnvironment->guiReferenceWhiteNits != intent.guiReferenceWhiteNits ||
+        policy.outputEnvironment->guiReferenceWhiteProvenance !=
+            intent.guiReferenceWhiteProvenance)
+      return ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE;
+  }
+
   if (signal.decision == OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE &&
       (!HasSameStaticHdrMetadata(signal.staticMetadata, source.staticMetadata) ||
        (signal.equivalence == OutputMetadataEquivalence::PROVEN_SOURCE &&

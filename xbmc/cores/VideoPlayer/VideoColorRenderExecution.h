@@ -93,6 +93,8 @@ enum class VideoColorTargetCacheMismatch
     const VideoProcessingColorState& state);
 [[nodiscard]] bool IsVideoColorOutputStateValid(const VideoOutputColorState& state);
 [[nodiscard]] bool IsVideoColorPeakDetectionQualified(const VideoColorRenderRequest& request);
+[[nodiscard]] bool IsSdrToPqReferenceWhiteProcessingQualified(
+    const VideoColorRenderRequest& request);
 [[nodiscard]] bool ValidateVideoColorRenderRequestTransport(
     const VideoColorRenderRequest& request,
     const RenderFrameHandle& slotHandle,

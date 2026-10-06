@@ -38,6 +38,7 @@
 #include "threads/SystemClock.h"
 #include "utils/Geometry.h"
 #include "windowing/Resolution.h"
+#include "windowing/RuntimeOutputRequest.h"
 
 #include <array>
 #include <atomic>
@@ -402,8 +403,21 @@ public:
                                            const PresentationReservation& reservation,
                                            const KODI::VIDEO::VideoColorPolicyResult& colorPolicy);
   KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(const VideoPicture& picture);
+  //! Publish application-level content participation only for a structurally valid, transportable
+  //! source/output policy. The window system receives an immutable generation-qualified value.
+  void PublishQualifiedRuntimeContentRequirement(
+      const VideoPicture& picture, const KODI::VIDEO::VideoColorPolicyResult& colorPolicy);
+  [[nodiscard]] bool IsRuntimeContentRequirementPublicationCurrent(
+      const KODI::WINDOWING::RuntimeContentRequirementPublication& publication) const;
   [[nodiscard]] bool IsVideoOutputPreparationRequestCurrent(
       const KODI::VIDEO::VideoOutputPreparationRequest& request) const;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
+  CreateVideoOutputPreparationRequestForOutput(
+      const KODI::WINDOWING::RuntimeContentRequirementPublication& publication,
+      const KODI::WINDOWING::RuntimeOutputRequest& applicationRequest,
+      const KODI::VIDEO::OutputEnvironmentSnapshot& outputEnvironment,
+      KODI::VIDEO::VideoOutputColorState desiredOutputState,
+      KODI::VIDEO::OutputImageDescriptionContract outputImageDescription);
   KODI::VIDEO::VideoAuthorityTargetResult RevokePolicyInputSnapshotAuthority(
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
       const KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple& expectedCurrent);
@@ -792,6 +806,9 @@ protected:
   uint64_t m_rendererExecutionGeneration{0};
   // Last state-change signature for bounded presentation-retirement diagnostics only.
   std::string m_lastPresentationTargetRetirementDiagnostic;
+  // Last rejection category for bounded current-output authorization diagnostics; protected by
+  // m_presentlock like BuildCurrentOutputAuthorizationCommandLocked().
+  mutable std::string m_lastCurrentOutputAuthorizationFailureReason;
   std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;
   // Published only after a configured renderer has accepted its execution
   // generation. Virtual capability calls that build it occur while the
@@ -859,6 +876,9 @@ protected:
       KODI::VIDEO::PresentationLifecycleState::SHUTDOWN}; // m_presentlock
   uint64_t m_schedulerLifecycleGeneration{1}; // m_presentlock
   uint64_t m_videoOutputPreparationIntentGeneration{}; // m_rendererLifecycleMutex
+  uint64_t m_runtimeContentRequirementPublicationGeneration{}; // m_rendererLifecycleMutex
+  std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
+      m_lastRuntimeContentRequirementPublication; // m_rendererLifecycleMutex
   std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
       m_lastVideoOutputPreparationRequest; // m_rendererLifecycleMutex
   CEvent m_stateEvent;
@@ -1068,7 +1088,9 @@ protected:
   // established order but performs no fan-out, observer preparation, or diagnostics.
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot> BeginAuthorityRevocationLocked(
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
-      bool preserveOutputPreparationCollector = false);
+      bool preserveOutputPreparationCollector = false,
+      KODI::VIDEO::CurrentOutputInvalidationMode outputShadowInvalidationMode =
+          KODI::VIDEO::CurrentOutputInvalidationMode::DISCARD_COORDINATOR);
   void FinalizeAuthorityRevocationLocked(AuthorityRevocationSnapshot& snapshot);
   // Requires all manager ownership locks to be released on entry.
   AuthorityRevocationExecutionResult ExecuteAuthorityRevocationFanoutUnlocked(
@@ -1083,7 +1105,8 @@ protected:
       AuthorityRevocationSnapshot& snapshot,
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
       std::optional<uint64_t> expectedQualificationGeneration,
-      bool preserveCommittedOutput = false);
+      KODI::VIDEO::CurrentOutputInvalidationMode outputShadowInvalidationMode =
+          KODI::VIDEO::CurrentOutputInvalidationMode::DISCARD_COORDINATOR);
   void LogOutputShadowAuthorizationRevocation(
       const AuthorityRevocationSnapshot& snapshot) const;
   void RevokeOutputPreparationCollectorLocked(

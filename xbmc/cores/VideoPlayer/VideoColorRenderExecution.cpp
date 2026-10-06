@@ -64,7 +64,8 @@ VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
     return VideoColorProcessingInvalidReason::PROCESSING_PATH_UNSPECIFIED;
   if (state.colorMap.mode != VideoColorMapMode::LIBPLACEBO_DEFAULTS &&
       state.colorMap.mode != VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
-      state.colorMap.mode != VideoColorMapMode::EXPLICIT_TONE_MAP)
+      state.colorMap.mode != VideoColorMapMode::EXPLICIT_TONE_MAP &&
+      state.colorMap.mode != VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE)
     return VideoColorProcessingInvalidReason::INVALID_COLOR_MAP_MODE;
   if (state.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED &&
       state.colorMap.peakDetection != VideoPeakDetectionMode::ENABLED)
@@ -146,6 +147,75 @@ bool IsVideoColorPeakDetectionQualified(const VideoColorRenderRequest& request)
          request.desiredOutput.mode == VideoOutputMode::HDR_PQ;
 }
 
+bool IsSdrToPqReferenceWhiteProcessingQualified(const VideoColorRenderRequest& request)
+{
+  const auto& source = request.source;
+  const auto& intent = request.outputProcessingIntent;
+  if (!intent || !intent->IsValid() || !source.IsStructurallyValid() ||
+      source.classification != VideoSourceClassification::SDR ||
+      source.encoding.primaries != AVCOL_PRI_BT709 ||
+      source.encoding.transfer != AVCOL_TRC_BT709 ||
+      source.staticMetadata.masteringDisplay || source.staticMetadata.contentLight ||
+      source.HasUsableDynamicMetadata() ||
+      source.encoding.range == VideoColorRange::UNKNOWN ||
+      request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
+      request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::NONE ||
+      request.processing.toneMap != ToneMapMode::NONE ||
+      request.processing.dynamicMetadata != DynamicMetadataMode::NONE ||
+      request.processing.colorMap.mode != VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE ||
+      request.processing.colorMap.toneMapMethod != VideoToneMapMethod::OFF ||
+      request.processing.colorMap.toneMapParameter != 1.0 ||
+      request.processing.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED ||
+      request.processing.fallback.mode != VideoColorFallbackMode::NONE ||
+      request.processing.fallback.allowedTriggers != VideoColorFallbackTrigger::NONE ||
+      request.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
+      request.desiredOutput.mode != VideoOutputMode::HDR_PQ ||
+      request.desiredOutput.renderTarget.mode !=
+          VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT ||
+      request.desiredOutput.outputSignal.decision != OutputStaticMetadataDecision::OMIT ||
+      !request.desiredOutput.renderTarget.peakLuminanceNits ||
+      intent->guiReferenceWhiteNits > *request.desiredOutput.renderTarget.peakLuminanceNits ||
+      !request.outputEnvironment || !request.outputEnvironment->HasAuthoritativeGuiFacts() ||
+      request.outputEnvironment->Identity() != intent->outputEnvironment ||
+      request.outputEnvironment->range != intent->outputRange ||
+      request.outputEnvironment->guiReferenceWhiteNits != intent->guiReferenceWhiteNits ||
+      request.outputEnvironment->guiReferenceWhiteProvenance !=
+          intent->guiReferenceWhiteProvenance ||
+      request.identity.epoch != intent->sourceRequirement.sourceEpoch ||
+      request.identity.sequence < intent->sourceRequirement.sourceSequence ||
+      request.identity.timelineGeneration != intent->sourceRequirement.timelineGeneration ||
+      request.rendererGeneration != intent->sourceRequirement.rendererPolicyGeneration ||
+      request.rendererExecutionGeneration !=
+          intent->sourceRequirement.rendererExecutionGeneration ||
+      request.displayGeneration != intent->sourceRequirement.displayPolicyGeneration ||
+      request.settingsGeneration != intent->sourceRequirement.settingsPolicyGeneration)
+    return false;
+
+  const auto organization = source.layout.pixelStructure.organization;
+  const bool commonPackingValid =
+      source.layout.sampleDepth >= 8 && source.layout.sampleDepth <= 16 &&
+      source.layout.storageDepth == (source.layout.sampleDepth == 8 ? 8 : 16) &&
+      source.layout.packing.IsStructurallyValid() &&
+      source.layout.packing.sampleDepth == source.layout.sampleDepth &&
+      source.layout.packing.storageDepth == source.layout.storageDepth &&
+      source.layout.packing.bitShift == 0 &&
+      source.layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED &&
+      source.layout.pixelStructure.alpha.presence == VideoSourceAlphaPresence::ABSENT;
+  const bool sourceMatrixValid =
+      commonPackingValid &&
+      ((organization == VideoSourcePixelOrganization::YUV &&
+        source.encoding.matrix == AVCOL_SPC_BT709) ||
+       (organization == VideoSourcePixelOrganization::RGB &&
+        source.encoding.matrix == AVCOL_SPC_RGB &&
+        source.encoding.range == VideoColorRange::FULL));
+  const bool scanModeSupported = request.scanMode == SourceScanMode::PROGRESSIVE ||
+                                 request.scanMode == SourceScanMode::INTERLACED;
+  return sourceMatrixValid && scanModeSupported &&
+         request.disposition == PolicyDisposition::SUPPORTED &&
+         request.execution == ColorExecutionDisposition::QUALIFIED &&
+         request.safeFallbackExecution == SafeFallbackExecution::NONE;
+}
+
 bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
                                      const RenderFrameHandle& slotHandle,
                                      const VideoPictureIdentity& slotIdentity)
@@ -177,6 +247,9 @@ bool ValidateVideoColorRenderRequestTransportFieldAware(
          request.processing.colorMap.mode == VideoColorMapMode::LIBPLACEBO_DEFAULTS) ||
         (request.source.classification != VideoSourceClassification::SDR &&
          request.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP))) ||
+      (request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+       request.processing.colorMap.mode == VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE &&
+       IsSdrToPqReferenceWhiteProcessingQualified(request)) ||
       (request.desiredOutput.encoding != OutputEncoding::PQ_BT2020 &&
        request.desiredOutput.encoding != OutputEncoding::SDR_BT709);
 

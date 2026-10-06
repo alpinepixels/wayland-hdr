@@ -7,6 +7,7 @@
 
 #include "DVDCodecs/Video/VideoFrameIdentity.h"
 #include "VideoColorPolicy.h"
+#include "VideoColorRenderExecution.h"
 #include "VideoOutputCoordinator.h"
 
 #include <cstdint>
@@ -26,9 +27,11 @@ struct VideoOutputPreparationRequest
   uint64_t rendererPolicyGeneration{};
   uint64_t displayPolicyGeneration{};
   uint64_t settingsPolicyGeneration{};
+  VideoOutputColorState desiredOutputState;
   OutputEncoding desiredEncoding{OutputEncoding::INVALID};
   VideoOutputMode desiredMode{VideoOutputMode::INVALID};
   std::optional<OutputImageDescriptionContract> outputImageDescription;
+  std::optional<VideoOutputProcessingIntent> outputProcessingIntent;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -37,12 +40,42 @@ struct VideoOutputPreparationRequest
            rendererPolicyGeneration != 0 && displayPolicyGeneration != 0 &&
            settingsPolicyGeneration != 0 && desiredEncoding == OutputEncoding::PQ_BT2020 &&
            desiredMode == VideoOutputMode::HDR_PQ && outputImageDescription &&
+           IsVideoColorOutputStateValid(desiredOutputState) &&
+           desiredOutputState.encoding == desiredEncoding && desiredOutputState.mode == desiredMode &&
            outputImageDescription->encoding == OutputSurfaceEncoding::PQ &&
            outputImageDescription->primaries == OutputColorPrimaries::BT2020 &&
            outputImageDescription->transfer == OutputColorTransfer::PQ &&
            (outputImageDescription->range == OutputColorRange::FULL ||
             outputImageDescription->range == OutputColorRange::LIMITED) &&
-           outputImageDescription->staticMetadata.IsStructurallyValid();
+           HasSameStaticHdrMetadata(desiredOutputState.outputSignal.staticMetadata,
+                                    outputImageDescription->staticMetadata) &&
+           outputImageDescription->staticMetadata.IsStructurallyValid() &&
+           (!outputProcessingIntent ||
+            (outputProcessingIntent->IsValid() &&
+             outputProcessingIntent->preparationIntentGeneration == intentGeneration &&
+             outputProcessingIntent->sourceRequirement.sourceEpoch == sourceIdentity.epoch &&
+             outputProcessingIntent->sourceRequirement.sourceSequence ==
+                 sourceIdentity.sequence &&
+             outputProcessingIntent->sourceRequirement.timelineGeneration ==
+                 sourceIdentity.timelineGeneration &&
+             outputProcessingIntent->sourceRequirement.rendererLifecycleGeneration ==
+                 rendererLifecycleGeneration &&
+             outputProcessingIntent->sourceRequirement.rendererExecutionGeneration ==
+                 rendererExecutionGeneration &&
+             outputProcessingIntent->sourceRequirement.rendererPolicyGeneration ==
+                 rendererPolicyGeneration &&
+             outputProcessingIntent->sourceRequirement.displayPolicyGeneration ==
+                 displayPolicyGeneration &&
+             outputProcessingIntent->sourceRequirement.settingsPolicyGeneration ==
+                 settingsPolicyGeneration &&
+             outputProcessingIntent->outputEnvironment.displayGeneration ==
+                 displayPolicyGeneration && outputProcessingIntent->outputRange ==
+                 outputImageDescription->range &&
+             desiredOutputState.renderTarget.mode ==
+                 VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT &&
+             desiredOutputState.renderTarget.peakLuminanceNits &&
+             outputProcessingIntent->guiReferenceWhiteNits <=
+                 *desiredOutputState.renderTarget.peakLuminanceNits));
   }
 
   [[nodiscard]] bool SameIntent(const VideoOutputPreparationRequest& other) const
@@ -57,11 +90,27 @@ struct VideoOutputPreparationRequest
            rendererPolicyGeneration == other.rendererPolicyGeneration &&
            displayPolicyGeneration == other.displayPolicyGeneration &&
            settingsPolicyGeneration == other.settingsPolicyGeneration &&
+           desiredOutputState.encoding == other.desiredOutputState.encoding &&
+           desiredOutputState.mode == other.desiredOutputState.mode &&
+           desiredOutputState.renderTarget.mode == other.desiredOutputState.renderTarget.mode &&
+           desiredOutputState.renderTarget.minimumLuminanceNits ==
+               other.desiredOutputState.renderTarget.minimumLuminanceNits &&
+           desiredOutputState.renderTarget.peakLuminanceNits ==
+               other.desiredOutputState.renderTarget.peakLuminanceNits &&
+           desiredOutputState.renderTarget.luminanceSource ==
+               other.desiredOutputState.renderTarget.luminanceSource &&
+           desiredOutputState.outputSignal.decision ==
+               other.desiredOutputState.outputSignal.decision &&
+           desiredOutputState.outputSignal.equivalence ==
+               other.desiredOutputState.outputSignal.equivalence &&
+           HasSameStaticHdrMetadata(desiredOutputState.outputSignal.staticMetadata,
+                                    other.desiredOutputState.outputSignal.staticMetadata) &&
            desiredEncoding == other.desiredEncoding && desiredMode == other.desiredMode &&
            outputImageDescription.has_value() == other.outputImageDescription.has_value() &&
            (!outputImageDescription ||
             HasSameOutputImageDescriptionContract(*outputImageDescription,
-                                                  *other.outputImageDescription));
+                                                  *other.outputImageDescription)) &&
+           outputProcessingIntent == other.outputProcessingIntent;
   }
 
   friend bool operator==(const VideoOutputPreparationRequest& left,

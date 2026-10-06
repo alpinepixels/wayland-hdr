@@ -175,8 +175,11 @@ VideoOutputPreparationCandidateScope PqCandidateScope(uint64_t intent = 3,
       {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
        PresentationTargetAlphaRequirement::UNKNOWN});
   EXPECT_TRUE(identity);
-  return {{1, 2, 4}, intent, 6, 7, 8, {ptaGeneration}, *identity, {runtimeOwner},
-          runtimeGeneration, {7, 9}, {7, 8}, 9, 101};
+  VideoOutputPreparationCandidateScope scope{
+      {1, 2, 4}, intent, 6, 7, 8, {ptaGeneration}, *identity, {runtimeOwner},
+      runtimeGeneration, {7, 9}, {7, 8}, 9, 101, {}};
+  scope.desiredOutputState = PqOutput();
+  return scope;
 }
 
 OutputPresentationAuthorization CandidateAuthorization(

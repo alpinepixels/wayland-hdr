@@ -31,6 +31,7 @@ enum class LinearSignalEnvelopePolicyKind
   UNKNOWN,
   SDR_DIRECT_RGB_ONE_TO_ONE,
   SDR_DIRECT_YUV_ONE_TO_ONE,
+  SDR_TO_PQ_REFERENCE_WHITE,
   HDR10_YUV_PRE_PQ_CONTAINED,
 };
 
@@ -129,6 +130,7 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool requestIdentityMatch{};
   bool routeEligibilityEvaluated{};
   bool routeEligible{};
+  bool routeSdrToPqReferenceWhite{};
   bool routeSourceHdr10{};
   bool routeExecutionQualified{};
   bool routeDispositionSupported{};
@@ -206,6 +208,8 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool sourceRangeSupportedEvaluated{};
   bool finalIntervalValid{};
   bool finalIntervalEvaluated{};
+  bool referenceWhiteScaleEvaluated{};
+  double referenceWhiteScale{};
   bool sourceOrganizationYuv{};
   bool sourceMatrixBt709{};
   bool sourceAlphaAbsent{};
@@ -645,12 +649,23 @@ struct VideoSignalEnvelopePolicyDecision
                                             fullFrame, targetGeneration, std::move(decision));
 
   decision.diagnostics.routeEligibilityEvaluated = true;
-  decision.diagnostics.routeEligible =
+  const bool sdrToPqReferenceWhite =
+      source.classification == VideoSourceClassification::SDR &&
+      IsSdrToPqReferenceWhiteProcessingQualified(request);
+  const bool sdrDirect =
       source.classification == VideoSourceClassification::SDR &&
       request.execution == ColorExecutionDisposition::DIRECT &&
       request.disposition == PolicyDisposition::SUPPORTED &&
       request.safeFallbackExecution == SafeFallbackExecution::NONE &&
       request.processing.path == ProcessingPath::DIRECT &&
+      request.processing.colorMap.mode == VideoColorMapMode::LIBPLACEBO_DEFAULTS &&
+      request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+      request.desiredOutput.mode == VideoOutputMode::SDR;
+  decision.diagnostics.routeSdrToPqReferenceWhite = sdrToPqReferenceWhite;
+  decision.diagnostics.routeEligible =
+      (sdrDirect || sdrToPqReferenceWhite) &&
+      request.disposition == PolicyDisposition::SUPPORTED &&
+      request.safeFallbackExecution == SafeFallbackExecution::NONE &&
       request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
       request.processing.toneMap == ToneMapMode::NONE &&
       request.processing.dynamicMetadata == DynamicMetadataMode::NONE && !source.dolbyVision &&
@@ -684,7 +699,9 @@ struct VideoSignalEnvelopePolicyDecision
 
   decision.diagnostics.colorMapQualificationEvaluated = true;
   decision.diagnostics.colorMapQualified =
-      request.processing.colorMap.mode == VideoColorMapMode::LIBPLACEBO_DEFAULTS &&
+      (sdrToPqReferenceWhite
+           ? request.processing.colorMap.mode == VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE
+           : request.processing.colorMap.mode == VideoColorMapMode::LIBPLACEBO_DEFAULTS) &&
       request.processing.colorMap.toneMapMethod == VideoToneMapMethod::OFF &&
       request.processing.colorMap.toneMapParameter == 1.0 &&
       request.processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
@@ -698,16 +715,23 @@ struct VideoSignalEnvelopePolicyDecision
   diagnostics.targetOutputEncodingEvaluated = true;
   diagnostics.targetOutputEncodingSdrBt709 =
       request.desiredOutput.encoding == OutputEncoding::SDR_BT709;
+  diagnostics.targetOutputEncodingPqBt2020 =
+      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020;
   diagnostics.targetOutputModeEvaluated = true;
   diagnostics.targetOutputModeSdr = request.desiredOutput.mode == VideoOutputMode::SDR;
+  diagnostics.targetOutputModeHdrPq =
+      request.desiredOutput.mode == VideoOutputMode::HDR_PQ;
   diagnostics.targetRenderTargetModeEvaluated = true;
   diagnostics.targetRenderTargetLinearComposition =
       request.desiredOutput.renderTarget.mode ==
       VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
   diagnostics.targetOutputContractEvaluated = true;
-  diagnostics.targetOutputContractValid = diagnostics.targetOutputEncodingSdrBt709 &&
-                                          diagnostics.targetOutputModeSdr &&
-                                          diagnostics.targetRenderTargetLinearComposition;
+  diagnostics.targetOutputContractValid =
+      sdrToPqReferenceWhite
+          ? diagnostics.targetOutputEncodingPqBt2020 && diagnostics.targetOutputModeHdrPq &&
+                diagnostics.targetRenderTargetLinearComposition
+          : diagnostics.targetOutputEncodingSdrBt709 && diagnostics.targetOutputModeSdr &&
+                diagnostics.targetRenderTargetLinearComposition;
   if (!diagnostics.targetOutputContractValid)
     return unknown(VideoSignalEnvelopeQualificationFailure::TARGET_DOMAIN_INVALID);
 
@@ -919,7 +943,16 @@ struct VideoSignalEnvelopePolicyDecision
   // clamps negative RGB before the monotone BT.1886 EOTF. This records that
   // existing execution behavior; it adds no pixel containment operation.
   decision.diagnostics.transferIntervalEvaluated = true;
-  const double linearMaximum = std::pow(std::max(0.0, encodedRgbMaximum), 2.4);
+  double linearMaximum = std::pow(std::max(0.0, encodedRgbMaximum), 2.4);
+  double referenceWhiteScale = 1.0;
+  if (sdrToPqReferenceWhite)
+  {
+    referenceWhiteScale = HdrLinearWorkingScale::NitsToWorkingUnits(
+        request.outputProcessingIntent->guiReferenceWhiteNits);
+    decision.diagnostics.referenceWhiteScaleEvaluated = true;
+    decision.diagnostics.referenceWhiteScale = referenceWhiteScale;
+    linearMaximum *= referenceWhiteScale;
+  }
   if (!std::isfinite(linearMaximum) ||
       linearMaximum > static_cast<double>(std::numeric_limits<float>::max()))
     return unknown(VideoSignalEnvelopeQualificationFailure::TRANSFER_INTERVAL_INVALID);
@@ -937,16 +970,33 @@ struct VideoSignalEnvelopePolicyDecision
     return unknown(VideoSignalEnvelopeQualificationFailure::FINAL_INTERVAL_INVALID);
 
   const auto domain = GuiCompositionColorDomain{
-      GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
-      GuiColorDomainQualification::QUALIFIED};
-  const auto kind = organization == VideoSourcePixelOrganization::YUV
-                        ? LinearSignalEnvelopePolicyKind::SDR_DIRECT_YUV_ONE_TO_ONE
-                        : LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE;
+      GuiColorModel::RGB,
+      sdrToPqReferenceWhite ? GuiColorPrimaries::BT2020 : GuiColorPrimaries::BT709,
+      GuiColorTransfer::LINEAR, GuiColorDomainQualification::QUALIFIED};
+  const auto kind =
+      sdrToPqReferenceWhite
+          ? LinearSignalEnvelopePolicyKind::SDR_TO_PQ_REFERENCE_WHITE
+                : organization == VideoSourcePixelOrganization::YUV
+                      ? LinearSignalEnvelopePolicyKind::SDR_DIRECT_YUV_ONE_TO_ONE
+                      : LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE;
+  // The envelope describes values in the fixed HDR working domain (1.0 = 203 nits).
+  // GUI reference white is a separate environment input and has already been applied
+  // to linearMaximum above; it is not the working-unit scale carried by the envelope.
   decision.envelope = LinearSignalEnvelope::Proven(
       domain, 0.0F, static_cast<float>(linearMaximum),
-      *request.outputEnvironment->guiReferenceWhiteNits,
+      HdrLinearWorkingScale::NITS_PER_UNIT,
       LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT, targetGeneration);
-  decision.identity = {kind, request.settingsGeneration, reconstruction.qualificationIdentity};
+  decision.identity =
+      sdrToPqReferenceWhite
+          ? LinearSignalEnvelopePolicyIdentity{
+                kind, request.outputProcessingIntent->applicationRequest.generation,
+                CombineEnvelopeExecutionIdentities(
+                    reconstruction.qualificationIdentity,
+                    CombineEnvelopeExecutionIdentities(
+                        request.outputProcessingIntent->preparationIntentGeneration,
+                        request.outputProcessingIntent->sourceRequirement.publicationGeneration))}
+          : LinearSignalEnvelopePolicyIdentity{kind, request.settingsGeneration,
+                                               reconstruction.qualificationIdentity};
   decision.diagnostics.failure = VideoSignalEnvelopeQualificationFailure::NONE;
   return decision;
 }

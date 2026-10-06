@@ -351,6 +351,118 @@ TEST(TestVideoOutputShadow, RuntimeGuiOnlySdrCandidateUsesNoImageDescriptionReso
             OutputResourceRequirementState::NOT_REQUIRED);
 }
 
+TEST(TestVideoOutputShadow,
+     RuntimeScopedGuiCompositeIsReplacedWhenSemanticsMatchButCandidateOwnerChanges)
+{
+  VideoOutputTransitionService service;
+  auto baseline = PhysicalBaseline();
+  baseline.targetUse.targetIdentity = RuntimeTarget(20, 30, true);
+  baseline.surface = {OutputPreparationAvailability::AVAILABLE, OutputSurfaceEncoding::PQ, 10,
+                      OutputColorRange::FULL, OutputPreparationSupport::UNSUPPORTED};
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(baseline, RuntimeContracts(true)).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  auto& observer = service.Observer();
+
+  const auto firstCommand = RuntimeOutputCommand(10, {101}, 7, 20, 30, 40, 50, 60, 70, 80);
+  const auto first = service.AdmitRuntimeOutputCandidate(firstCommand);
+  ASSERT_TRUE(first.correlation);
+  ASSERT_EQ(first.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  OutputCoordinatorActivationTicket firstActivation;
+  ASSERT_EQ(observer.PrepareCoordinatorActivation(*first.correlation, std::nullopt,
+                                                  std::nullopt, firstActivation)
+                .code,
+            OutputCoordinatorResultCode::ACTIVATION_PREPARED);
+  OutputOwnerBindingPromotionTicket firstPromotion;
+  ASSERT_EQ(observer.PrepareOwnerBindingPromotion(*first.correlation, firstActivation,
+                                                  firstPromotion),
+            OutputOwnerBindingStatus::BOUND);
+  observer.CommitCoordinatorActivation(firstActivation);
+  observer.CommitOwnerBindingPromotion(std::move(firstPromotion));
+
+  const auto firstActive = observer.Coordinator().GetActive();
+  ASSERT_TRUE(firstActive);
+  const auto firstGuiToken = firstActive->resources.gui.token;
+  ASSERT_TRUE(firstGuiToken);
+  const auto firstActiveGui = observer.OwnerBindingsFor(firstActive->ownerIdentity);
+  const auto firstGui = std::find_if(firstActiveGui.begin(), firstActiveGui.end(),
+                                     [](const auto& binding)
+  {
+    return binding.kind == OutputResourceKind::GUI_COMPOSITE &&
+           binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+  });
+  ASSERT_NE(firstGui, firstActiveGui.end());
+  EXPECT_EQ(firstGui->ownerInstanceIdentity,
+            firstCommand.runtimeOutputCandidateScope->runtimeCandidateOwner);
+  EXPECT_EQ(firstGui->ownerResourceGeneration,
+            firstCommand.runtimeOutputCandidateScope->runtimeGeneration);
+
+  // The GUI color contract remains byte-for-byte equivalent, but this new runtime candidate owns
+  // a different composition graph and therefore a distinct physical GUI_COMPOSITE resource.
+  const auto secondCommand = RuntimeOutputCommand(11, {102}, 8, 20, 30, 41, 50, 60, 71, 81);
+  const auto second = service.AdmitRuntimeOutputCandidate(secondCommand);
+  ASSERT_TRUE(second.correlation);
+  ASSERT_EQ(second.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  ASSERT_TRUE(observer.Coordinator().GetActive());
+  EXPECT_EQ(observer.Coordinator().GetActive()->ownerIdentity, firstActive->ownerIdentity);
+  ASSERT_TRUE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Coordinator().GetPending()->state, PendingOutputState::READY);
+  EXPECT_EQ(ClassifyVideoOutputContractChange(firstActive->contracts,
+                                              observer.Coordinator().GetPending()->contracts)
+                .gui,
+            OutputContractAction::NONE);
+
+  const auto candidateBindings = observer.OwnerBindingsFor(*second.correlation);
+  const auto secondGui = std::find_if(candidateBindings.begin(), candidateBindings.end(),
+                                      [](const auto& binding)
+  {
+    return binding.kind == OutputResourceKind::GUI_COMPOSITE &&
+           binding.lifecycle == OutputOwnerBindingLifecycle::PENDING;
+  });
+  ASSERT_NE(secondGui, candidateBindings.end());
+  EXPECT_EQ(secondGui->ownerInstanceIdentity,
+            secondCommand.runtimeOutputCandidateScope->runtimeCandidateOwner);
+  EXPECT_EQ(secondGui->ownerResourceGeneration,
+            secondCommand.runtimeOutputCandidateScope->runtimeGeneration);
+  ASSERT_TRUE(secondGui->requirement.token);
+  EXPECT_NE(secondGui->requirement.token, firstGuiToken);
+
+  OutputCoordinatorActivationTicket secondActivation;
+  ASSERT_EQ(observer.PrepareCoordinatorActivation(*second.correlation, std::nullopt,
+                                                   std::nullopt, secondActivation)
+                .code,
+            OutputCoordinatorResultCode::ACTIVATION_PREPARED);
+  OutputOwnerBindingPromotionTicket secondPromotion;
+  ASSERT_EQ(observer.PrepareOwnerBindingPromotion(*second.correlation, secondActivation,
+                                                  secondPromotion),
+            OutputOwnerBindingStatus::BOUND);
+  observer.CommitCoordinatorActivation(secondActivation);
+  observer.CommitOwnerBindingPromotion(std::move(secondPromotion));
+
+  const auto promotedBindings = observer.OwnerBindingsFor(
+      observer.Coordinator().GetActive()->ownerIdentity);
+  const auto activeGui = std::find_if(promotedBindings.begin(), promotedBindings.end(),
+                                      [](const auto& binding)
+  {
+    return binding.kind == OutputResourceKind::GUI_COMPOSITE &&
+           binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+  });
+  ASSERT_NE(activeGui, promotedBindings.end());
+  EXPECT_EQ(activeGui->ownerInstanceIdentity,
+            secondCommand.runtimeOutputCandidateScope->runtimeCandidateOwner);
+  EXPECT_EQ(activeGui->ownerResourceGeneration,
+            secondCommand.runtimeOutputCandidateScope->runtimeGeneration);
+  EXPECT_NE(activeGui->requirement.token, firstGuiToken);
+  const auto allBindings = observer.OwnerBindings();
+  const auto retiredFirstGui = std::find_if(allBindings.begin(), allBindings.end(),
+                                            [&firstGuiToken](const auto& binding)
+  {
+    return binding.kind == OutputResourceKind::GUI_COMPOSITE &&
+           binding.requirement.token == firstGuiToken;
+  });
+  ASSERT_NE(retiredFirstGui, allBindings.end());
+  EXPECT_EQ(retiredFirstGui->lifecycle, OutputOwnerBindingLifecycle::RETIRING);
+}
+
 TEST(TestVideoOutputShadow, RuntimeGuiOnlySdrRejectsFabricatedImageDescriptionGeneration)
 {
   auto command = RuntimeOutputCommand(11, {102}, 8, 20, 30, 41, 51, 61, 70, 81, false);
@@ -1063,6 +1175,66 @@ TEST(TestVideoOutputShadow, MetadataReadyBindsExactOwnerToSeparateCoordinatorTok
   EXPECT_EQ(binding->requirement.token->generation, 1U);
   ASSERT_TRUE(observer.Coordinator().GetPending());
   EXPECT_EQ(observer.Coordinator().GetPending()->state, PendingOutputState::REQUESTED);
+}
+
+TEST(TestVideoOutputShadow, CandidateScopedMetadataBindingRetainsExactRuntimeOwner)
+{
+  const auto makeCandidateScopedCommand = [](uint64_t metadataGeneration)
+  {
+    auto command = Command();
+    VideoOutputPreparationCandidateScope scope;
+    scope.sourceIdentity = command.authorization.identity;
+    scope.intentGeneration = 5;
+    scope.rendererGeneration = command.policy.rendererGeneration;
+    scope.displayGeneration = command.policy.displayGeneration;
+    scope.settingsGeneration = command.policy.settingsGeneration;
+    scope.presentationGeneration = {40};
+    scope.presentationIdentity = RuntimeTarget(20, 30, true);
+    scope.runtimeCandidateOwner = {8101};
+    scope.runtimeGeneration = 7;
+    scope.outputPolicy = {90, 1};
+    scope.outputEnvironment = {2, 3};
+    scope.executionContextGeneration = 4;
+    scope.imageDescriptionResourceGeneration = 47;
+    scope.desiredOutputState = command.policy.desiredOutput;
+    command.authorization.targetUse =
+        PresentationTargetUseCorrelation{scope.presentationGeneration,
+                                         scope.presentationIdentity};
+    command.preparation->metadata.preparedResourceGeneration = metadataGeneration;
+    command.candidatePreparationScope = scope;
+    return command;
+  };
+
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  ASSERT_EQ(mailbox.Publish(makeCandidateScopedCommand(47)), CurrentOutputMailboxResult::PUBLISHED);
+  const auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  const auto observed = observer.Observe(*event, mailbox.QualificationGeneration());
+  ASSERT_TRUE(observed.correlation);
+  EXPECT_EQ(observer.ReportMetadataOwnerReady(*observed.correlation, 47),
+            OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE);
+  const auto bindings = observer.OwnerBindingsFor(*observed.correlation);
+  const auto metadata = std::find_if(bindings.begin(), bindings.end(), [](const auto& binding)
+  {
+    return binding.kind == OutputResourceKind::METADATA;
+  });
+  ASSERT_NE(metadata, bindings.end());
+  EXPECT_EQ(metadata->ownerResourceGeneration, 47U);
+  EXPECT_EQ(metadata->ownerInstanceIdentity, OutputOwnerInstanceIdentity{8101});
+
+  CurrentOutputAuthorizationMailbox staleMailbox;
+  VideoOutputShadowObserver staleObserver;
+  ASSERT_EQ(staleMailbox.Publish(makeCandidateScopedCommand(48)),
+            CurrentOutputMailboxResult::PUBLISHED);
+  const auto staleEvent = staleMailbox.Take();
+  ASSERT_TRUE(staleEvent);
+  const auto staleObserved =
+      staleObserver.Observe(*staleEvent, staleMailbox.QualificationGeneration());
+  ASSERT_TRUE(staleObserved.correlation);
+  EXPECT_EQ(staleObserver.ReportMetadataOwnerReady(*staleObserved.correlation, 48),
+            OutputOwnerBindingStatus::INVALID)
+      << "candidate scope generation 47 must not authorize metadata resource generation 48";
 }
 
 TEST(TestVideoOutputShadow,
