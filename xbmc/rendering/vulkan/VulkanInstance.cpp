@@ -15,6 +15,8 @@ namespace
 {
 constexpr uint32_t RequestedApiVersion = VK_API_VERSION_1_3;
 constexpr char WaylandSurfaceExtensionName[] = "VK_KHR_wayland_surface";
+constexpr char SurfaceCapabilities2ExtensionName[] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+constexpr char SurfaceMaintenance1ExtensionName[] = VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
 constexpr std::array<const char*, 2> RequiredInstanceExtensions{
     VK_KHR_SURFACE_EXTENSION_NAME, WaylandSurfaceExtensionName};
 
@@ -53,8 +55,15 @@ bool HasDeviceExtension(PFN_vkEnumerateDeviceExtensionProperties enumerate,
 } // namespace
 
 VulkanInstance::VulkanInstance(VkInstance instance,
-                               PFN_vkDestroyInstance destroyInstance) noexcept
-  : m_instance(instance), m_destroyInstance(destroyInstance)
+                               PFN_vkDestroyInstance destroyInstance,
+                               bool surfaceMaintenance1Enabled,
+                               uint32_t apiVersion,
+                               std::vector<std::string> enabledExtensions) noexcept
+  : m_instance(instance),
+    m_destroyInstance(destroyInstance),
+    m_surfaceMaintenance1Enabled(surfaceMaintenance1Enabled),
+    m_apiVersion(apiVersion),
+    m_enabledExtensions(std::move(enabledExtensions))
 {
 }
 
@@ -64,10 +73,16 @@ VulkanInstance::~VulkanInstance()
 }
 
 VulkanInstance::VulkanInstance(VulkanInstance&& other) noexcept
-  : m_instance(other.m_instance), m_destroyInstance(other.m_destroyInstance)
+  : m_instance(other.m_instance),
+    m_destroyInstance(other.m_destroyInstance),
+    m_surfaceMaintenance1Enabled(other.m_surfaceMaintenance1Enabled),
+    m_apiVersion(other.m_apiVersion),
+    m_enabledExtensions(std::move(other.m_enabledExtensions))
 {
   other.m_instance = VK_NULL_HANDLE;
   other.m_destroyInstance = nullptr;
+  other.m_surfaceMaintenance1Enabled = false;
+  other.m_apiVersion = VK_API_VERSION_1_3;
 }
 
 VulkanInstance& VulkanInstance::operator=(VulkanInstance&& other) noexcept
@@ -77,8 +92,13 @@ VulkanInstance& VulkanInstance::operator=(VulkanInstance&& other) noexcept
     Reset();
     m_instance = other.m_instance;
     m_destroyInstance = other.m_destroyInstance;
+    m_surfaceMaintenance1Enabled = other.m_surfaceMaintenance1Enabled;
+    m_apiVersion = other.m_apiVersion;
+    m_enabledExtensions = std::move(other.m_enabledExtensions);
     other.m_instance = VK_NULL_HANDLE;
     other.m_destroyInstance = nullptr;
+    other.m_surfaceMaintenance1Enabled = false;
+    other.m_apiVersion = VK_API_VERSION_1_3;
   }
   return *this;
 }
@@ -89,6 +109,8 @@ void VulkanInstance::Reset() noexcept
     m_destroyInstance(m_instance, nullptr);
   m_instance = VK_NULL_HANDLE;
   m_destroyInstance = nullptr;
+  m_surfaceMaintenance1Enabled = false;
+  m_enabledExtensions.clear();
 }
 
 VulkanNativeApi SystemVulkanNativeApi()
@@ -138,8 +160,16 @@ VulkanBackendCreationResult CreateVulkanBackendFoundation(
     }
   }
 
-  const std::array<const char*, 2> enabledExtensions{
-      VK_KHR_SURFACE_EXTENSION_NAME, WaylandSurfaceExtensionName};
+  const bool enableSurfaceMaintenance1 =
+      HasExtension(api.enumerateInstanceExtensionProperties, SurfaceCapabilities2ExtensionName) &&
+      HasExtension(api.enumerateInstanceExtensionProperties, SurfaceMaintenance1ExtensionName);
+  std::vector<const char*> enabledExtensions{VK_KHR_SURFACE_EXTENSION_NAME,
+                                             WaylandSurfaceExtensionName};
+  if (enableSurfaceMaintenance1)
+  {
+    enabledExtensions.emplace_back(SurfaceCapabilities2ExtensionName);
+    enabledExtensions.emplace_back(SurfaceMaintenance1ExtensionName);
+  }
   VkApplicationInfo applicationInfo{};
   applicationInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
   applicationInfo.pApplicationName = "Kodi Vulkan foundation";
@@ -161,7 +191,13 @@ VulkanBackendCreationResult CreateVulkanBackendFoundation(
     result.diagnostic = "vkCreateInstance failed";
     return result;
   }
-  result.instance = std::make_unique<VulkanInstance>(instance, api.destroyInstance);
+  std::vector<std::string> enabledInstanceExtensions;
+  enabledInstanceExtensions.reserve(enabledExtensions.size());
+  for (const auto* extension : enabledExtensions)
+    enabledInstanceExtensions.emplace_back(extension);
+  result.instance = std::make_unique<VulkanInstance>(instance, api.destroyInstance,
+                                                      enableSurfaceMaintenance1, RequestedApiVersion,
+                                                      std::move(enabledInstanceExtensions));
 
   uint32_t deviceCount{};
   if (api.enumeratePhysicalDevices(instance, &deviceCount, nullptr) != VK_SUCCESS)

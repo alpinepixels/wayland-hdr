@@ -22,6 +22,8 @@ bool g_swapchain{true};
 bool g_externalMemoryFd{};
 bool g_externalMemoryDmaBuf{};
 bool g_imageDrmModifier{};
+bool g_swapchainMaintenance1{};
+bool g_swapchainMaintenanceFeature{};
 bool g_dynamicRenderingFeature{true};
 bool g_reverseExtensions{};
 uint64_t g_timelineLimit{UINT64_MAX};
@@ -29,6 +31,7 @@ bool g_features{true};
 bool g_split{};
 uint32_t g_selectedApiVersion{VK_API_VERSION_1_3};
 VkPhysicalDeviceVulkan13Features g_enabledDynamic{};
+VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR g_enabledSwapchainMaintenance{};
 VkResult g_waitIdleResult{VK_SUCCESS};
 int g_waitIdleCalls{};
 
@@ -56,7 +59,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice, const char*, uint32_
   {
     *count = (g_swapchain ? 1U : 0U) + (g_externalMemoryFd ? 1U : 0U) +
              (g_externalMemoryDmaBuf ? 1U : 0U) + (g_imageDrmModifier ? 1U : 0U) +
-             0U;
+             (g_swapchainMaintenance1 ? 1U : 0U);
     return VK_SUCCESS;
   }
   uint32_t index = 0;
@@ -70,6 +73,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice, const char*, uint32_
     add(g_externalMemoryFd, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     add(g_externalMemoryDmaBuf, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     add(g_imageDrmModifier, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+    add(g_swapchainMaintenance1, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
   }
   else
   {
@@ -77,6 +81,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice, const char*, uint32_
     add(g_externalMemoryDmaBuf, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     add(g_externalMemoryFd, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     add(g_swapchain, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    add(g_swapchainMaintenance1, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
   }
   *count = index;
   return VK_SUCCESS;
@@ -87,6 +92,13 @@ VKAPI_ATTR void VKAPI_CALL Features(VkPhysicalDevice, VkPhysicalDeviceFeatures2*
   v12->hostQueryReset = g_features;
   v12->timelineSemaphore = g_features;
   auto* dynamic = reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(v12->pNext);
+  if (dynamic->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR)
+  {
+    auto* maintenance = reinterpret_cast<VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR*>(
+        v12->pNext);
+    maintenance->swapchainMaintenance1 = g_swapchainMaintenanceFeature;
+    dynamic = reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(maintenance->pNext);
+  }
   dynamic->dynamicRendering = g_dynamicRenderingFeature;
 }
 VKAPI_ATTR void VKAPI_CALL Properties(VkPhysicalDevice, VkPhysicalDeviceProperties2* properties)
@@ -101,7 +113,14 @@ VKAPI_ATTR VkResult VKAPI_CALL Create(VkPhysicalDevice, const VkDeviceCreateInfo
   g_queueInfoCount = info->queueCreateInfoCount;
   const auto* enabledFeatures = static_cast<const VkPhysicalDeviceFeatures2*>(info->pNext);
   const auto* enabled12 = static_cast<const VkPhysicalDeviceVulkan12Features*>(enabledFeatures->pNext);
-  g_enabledDynamic = *reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(enabled12->pNext);
+  const auto* next = static_cast<const VkBaseOutStructure*>(enabled12->pNext);
+  if (next && next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR)
+  {
+    g_enabledSwapchainMaintenance =
+        *reinterpret_cast<const VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR*>(next);
+    next = static_cast<const VkBaseOutStructure*>(next->pNext);
+  }
+  g_enabledDynamic = *reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(next);
   *device = g_device;
   return VK_SUCCESS;
 }
@@ -151,6 +170,8 @@ protected:
     g_externalMemoryFd = false;
     g_externalMemoryDmaBuf = false;
     g_imageDrmModifier = false;
+    g_swapchainMaintenance1 = false;
+    g_swapchainMaintenanceFeature = false;
     g_dynamicRenderingFeature = true;
     g_reverseExtensions = false;
     g_timelineLimit = UINT64_MAX;
@@ -158,6 +179,7 @@ protected:
     g_split = false;
     g_selectedApiVersion = VK_API_VERSION_1_3;
     g_enabledDynamic = {};
+    g_enabledSwapchainMaintenance = {};
     g_queue = reinterpret_cast<VkQueue>(0x33);
     g_waitIdleResult = VK_SUCCESS;
     g_waitIdleCalls = 0;
@@ -167,7 +189,7 @@ protected:
 TEST_F(VulkanDeviceTest, CombinedCreatesOneQueueInfoAndPublishesIdentity)
 {
   auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
-                                   reinterpret_cast<VkInstance>(0x55));
+                                   reinterpret_cast<VkInstance>(0x55), true);
   ASSERT_TRUE(result.device);
   EXPECT_EQ(result.status, VulkanDeviceStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT);
   EXPECT_EQ(g_queueInfoCount, 1U);
@@ -346,6 +368,48 @@ TEST_F(VulkanDeviceTest, BaselineOnlyDeviceSucceedsWithoutDirectDmaBuf)
   EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
   ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
   EXPECT_EQ(result.device->EnabledDeviceExtensions()[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+}
+
+TEST_F(VulkanDeviceTest, OptionalPresentFenceCapabilityIsEnabledOnlyWhenFullySupported)
+{
+  g_swapchainMaintenance1 = true;
+  g_swapchainMaintenanceFeature = true;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55), true);
+  ASSERT_TRUE(result.device);
+  EXPECT_TRUE(result.device->Capabilities().SwapchainPresentFenceEnabled());
+  EXPECT_TRUE(result.device->Capabilities().SwapchainMaintenance1Enabled());
+  EXPECT_TRUE(result.device->Capabilities().SwapchainImageReleaseEnabled());
+  EXPECT_EQ(g_enabledSwapchainMaintenance.swapchainMaintenance1, VK_TRUE);
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 2U);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[1],
+            VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+}
+
+TEST_F(VulkanDeviceTest, MissingSwapchainMaintenanceDependencyDoesNotRequireFeature)
+{
+  g_swapchainMaintenance1 = true;
+  g_swapchainMaintenanceFeature = true;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55), false);
+  ASSERT_TRUE(result.device);
+  EXPECT_FALSE(result.device->Capabilities().SwapchainPresentFenceEnabled());
+  EXPECT_FALSE(result.device->Capabilities().SwapchainMaintenance1Enabled());
+  EXPECT_FALSE(result.device->Capabilities().SwapchainImageReleaseEnabled());
+  EXPECT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
+}
+
+TEST_F(VulkanDeviceTest, UnsupportedSwapchainMaintenanceFeatureKeepsBackendAvailable)
+{
+  g_swapchainMaintenance1 = true;
+  g_swapchainMaintenanceFeature = false;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55), true);
+  ASSERT_TRUE(result.device);
+  EXPECT_FALSE(result.device->Capabilities().SwapchainPresentFenceEnabled());
+  EXPECT_FALSE(result.device->Capabilities().SwapchainMaintenance1Enabled());
+  EXPECT_FALSE(result.device->Capabilities().SwapchainImageReleaseEnabled());
+  EXPECT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
 }
 
 TEST_F(VulkanDeviceTest, TimelinePropertySnapshotIsRetained)

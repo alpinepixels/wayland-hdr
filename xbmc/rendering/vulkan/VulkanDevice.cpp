@@ -14,6 +14,7 @@ namespace KODI::RENDERING::VULKAN
 namespace
 {
 constexpr char Swapchain[] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+constexpr char SwapchainMaintenance1[] = VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
 constexpr char ExternalMemoryFd[] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
 constexpr char ExternalMemoryDmaBuf[] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
 constexpr char ImageDrmFormatModifier[] = VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME;
@@ -108,6 +109,23 @@ void VulkanTerminalDeviceTeardownAuthority::Consume() noexcept
   m_result = VK_NOT_READY;
 }
 
+VulkanEnabledFeatureChain::VulkanEnabledFeatureChain(bool swapchainMaintenance1Enabled) noexcept
+{
+  features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+  vulkan12.hostQueryReset = VK_TRUE;
+  vulkan12.timelineSemaphore = VK_TRUE;
+  swapchainMaintenance1.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR;
+  swapchainMaintenance1.swapchainMaintenance1 = swapchainMaintenance1Enabled ? VK_TRUE : VK_FALSE;
+  vulkan13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+  vulkan13.dynamicRendering = VK_TRUE;
+  features.pNext = &vulkan12;
+  vulkan12.pNext = swapchainMaintenance1Enabled ? static_cast<void*>(&swapchainMaintenance1)
+                                                : static_cast<void*>(&vulkan13);
+  swapchainMaintenance1.pNext = &vulkan13;
+}
+
 VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device,
                            PFN_vkDestroyDevice destroy, uint32_t graphicsFamily,
                            uint32_t presentFamily, VkQueue graphicsQueue, VkQueue presentQueue,
@@ -116,7 +134,9 @@ VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice,
                            uint64_t timelineSemaphoreMaxValueDifference,
                            VulkanDynamicRenderingCommands dynamicRenderingCommands,
                            uint32_t apiVersion,
-                           PFN_vkDeviceWaitIdle waitIdle) noexcept
+                           PFN_vkDeviceWaitIdle waitIdle,
+                           std::shared_ptr<const VulkanEnabledFeatureChain> enabledFeatures,
+                           std::vector<VulkanDeviceQueueFamily> queueFamilies) noexcept
   : m_instance(instance),
     m_physicalDevice(physicalDevice),
     m_device(device),
@@ -131,6 +151,9 @@ VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice,
         std::vector<VulkanQueueAuthority::QueueBinding>{{{graphicsFamily, 0}, graphicsQueue},
                                                          {{presentFamily, 0}, presentQueue}})),
     m_enabledExtensions(std::move(enabledExtensions)),
+    m_enabledFeatures(enabledFeatures ? std::move(enabledFeatures)
+                                      : std::make_shared<VulkanEnabledFeatureChain>()),
+    m_queueFamilies(std::move(queueFamilies)),
     m_timelineSemaphoreMaxValueDifference(timelineSemaphoreMaxValueDifference),
     m_apiVersion(apiVersion),
     m_dynamicRenderingCommands(dynamicRenderingCommands),
@@ -147,6 +170,15 @@ VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice,
           m_enabledExtensions.end();
   m_capabilities.dynamicRendering = m_dynamicRenderingCommands.IsValid() &&
                                     m_apiVersion >= VK_API_VERSION_1_3;
+  m_capabilities.swapchainMaintenance1 =
+      std::find(m_enabledExtensions.begin(), m_enabledExtensions.end(), SwapchainMaintenance1) !=
+      m_enabledExtensions.end();
+  // The feature is enabled with the extension. Fence entry-point availability is
+  // independently qualified by the target after resolving device procedures.
+  m_capabilities.swapchainPresentFence = m_capabilities.swapchainMaintenance1;
+  // vkReleaseSwapchainImagesKHR has its own entry point and is not a prerequisite for
+  // present-fence tracking; target creation separately checks that procedure.
+  m_capabilities.swapchainImageRelease = m_capabilities.swapchainMaintenance1;
 }
 
 VulkanDevice::~VulkanDevice()
@@ -166,6 +198,8 @@ VulkanDevice::VulkanDevice(VulkanDevice&& other) noexcept
     m_identity(other.m_identity),
     m_queueAuthority(std::move(other.m_queueAuthority)),
     m_enabledExtensions(std::move(other.m_enabledExtensions)),
+    m_enabledFeatures(std::move(other.m_enabledFeatures)),
+    m_queueFamilies(std::move(other.m_queueFamilies)),
     m_capabilities(other.m_capabilities),
     m_timelineSemaphoreMaxValueDifference(other.m_timelineSemaphoreMaxValueDifference),
     m_apiVersion(other.m_apiVersion),
@@ -198,6 +232,8 @@ VulkanDevice& VulkanDevice::operator=(VulkanDevice&& other) noexcept
     m_apiVersion = other.m_apiVersion;
     m_queueAuthority = std::move(other.m_queueAuthority);
     m_enabledExtensions = std::move(other.m_enabledExtensions);
+    m_enabledFeatures = std::move(other.m_enabledFeatures);
+    m_queueFamilies = std::move(other.m_queueFamilies);
     m_capabilities = other.m_capabilities;
     m_timelineSemaphoreMaxValueDifference = other.m_timelineSemaphoreMaxValueDifference;
     m_dynamicRenderingCommands = other.m_dynamicRenderingCommands;
@@ -277,7 +313,8 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
                                       const VulkanPhysicalDeviceCandidate& selected,
                                       wl_display* display,
                                       GraphicsExecutionContextIdentity identity,
-                                      VkInstance instance)
+                                      VkInstance instance,
+                                      bool surfaceMaintenance1Enabled)
 {
   VulkanDeviceResult result;
   if (selected.handle == VK_NULL_HANDLE || !selected.canonicalIdentity.IsValid() ||
@@ -311,6 +348,9 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
                                                     ExternalMemoryDmaBuf);
   const bool hasImageDrmFormatModifier = HasExtension(
       api.enumerateExtensions, selected.handle, ImageDrmFormatModifier);
+  const bool hasSwapchainMaintenance1 =
+      surfaceMaintenance1Enabled &&
+      HasExtension(api.enumerateExtensions, selected.handle, SwapchainMaintenance1);
   std::vector<std::string> enabledExtensions{Swapchain};
   if (hasExternalMemoryFd && hasExternalMemoryDmaBuf && hasImageDrmFormatModifier)
   {
@@ -318,7 +358,6 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
     enabledExtensions.emplace_back(ExternalMemoryDmaBuf);
     enabledExtensions.emplace_back(ImageDrmFormatModifier);
   }
-
   uint32_t count{};
   api.getQueueFamilies(selected.handle, &count, nullptr);
   std::vector<VkQueueFamilyProperties> queueProperties(count);
@@ -339,9 +378,15 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
 
   VkPhysicalDeviceVulkan12Features supported12{};
   supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+  VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR supportedSwapchainMaintenance1{};
+  supportedSwapchainMaintenance1.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR;
   VkPhysicalDeviceVulkan13Features supported13{};
   supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-  supported12.pNext = &supported13;
+  supported12.pNext = hasSwapchainMaintenance1
+                          ? static_cast<void*>(&supportedSwapchainMaintenance1)
+                          : static_cast<void*>(&supported13);
+  supportedSwapchainMaintenance1.pNext = &supported13;
   VkPhysicalDeviceFeatures2 supported{};
   supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   supported.pNext = &supported12;
@@ -356,23 +401,20 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
     result.status = VulkanDeviceStatus::DYNAMIC_RENDERING_FEATURE_MISSING;
     return result;
   }
+  const bool enableSwapchainPresentFence =
+      hasSwapchainMaintenance1 && supportedSwapchainMaintenance1.swapchainMaintenance1;
+  if (enableSwapchainPresentFence)
+  {
+    enabledExtensions.emplace_back(SwapchainMaintenance1);
+  }
   VkPhysicalDeviceTimelineSemaphoreProperties timelineProperties{};
   timelineProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES;
   VkPhysicalDeviceProperties2 deviceProperties{};
   deviceProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
   deviceProperties.pNext = &timelineProperties;
   api.getProperties2(selected.handle, &deviceProperties);
-  VkPhysicalDeviceVulkan12Features enabled12{};
-  enabled12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-  enabled12.hostQueryReset = VK_TRUE;
-  enabled12.timelineSemaphore = VK_TRUE;
-  VkPhysicalDeviceVulkan13Features enabled13{};
-  enabled13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-  enabled13.dynamicRendering = VK_TRUE;
-  enabled12.pNext = &enabled13;
-  VkPhysicalDeviceFeatures2 enabled{};
-  enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-  enabled.pNext = &enabled12;
+  auto enabledFeatureChain =
+      std::make_shared<VulkanEnabledFeatureChain>(enableSwapchainPresentFence);
   const float priority = 1.0F;
   std::array<VkDeviceQueueCreateInfo, 2> queueInfos{};
   uint32_t queueInfoCount = 1;
@@ -386,9 +428,24 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
     queueInfos[1] = queueInfos[0];
     queueInfos[1].queueFamilyIndex = queues.presentFamily;
   }
+  std::vector<VulkanDeviceQueueFamily> createdQueueFamilies;
+  const auto appendCreatedFamily = [&createdQueueFamilies, &queueProperties, &candidates](
+                                      uint32_t family) {
+    if (std::any_of(createdQueueFamilies.begin(), createdQueueFamilies.end(),
+                    [family](const auto& item) { return item.familyIndex == family; }))
+      return;
+    const auto candidate = std::find_if(candidates.begin(), candidates.end(),
+                                        [family](const auto& item) { return item.index == family; });
+    createdQueueFamilies.push_back({family, queueProperties[family].queueCount, 1,
+                                    queueProperties[family].queueFlags,
+                                    candidate != candidates.end() && candidate->waylandPresentSupported, {}});
+  };
+  appendCreatedFamily(queues.graphicsFamily);
+  appendCreatedFamily(queues.presentFamily);
+
   VkDeviceCreateInfo createInfo{};
   createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-  createInfo.pNext = &enabled;
+  createInfo.pNext = &enabledFeatureChain->features;
   createInfo.queueCreateInfoCount = queueInfoCount;
   createInfo.pQueueCreateInfos = queueInfos.data();
   std::vector<const char*> enabledExtensionNames;
@@ -413,6 +470,13 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
     result.status = VulkanDeviceStatus::QUEUE_ACQUISITION_FAILED;
     return result;
   }
+  for (auto& family : createdQueueFamilies)
+  {
+    if (family.familyIndex == queues.graphicsFamily)
+      family.createdQueues.push_back(graphicsQueue);
+    else if (family.familyIndex == queues.presentFamily)
+      family.createdQueues.push_back(presentQueue);
+  }
   VulkanDynamicRenderingCommands dynamicRenderingCommands;
   dynamicRenderingCommands.beginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(
       api.getDeviceProcAddr(device, "vkCmdBeginRendering"));
@@ -431,7 +495,8 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
                                                  identity, std::move(enabledExtensions),
                                                  timelineProperties.maxTimelineSemaphoreValueDifference,
                                                  dynamicRenderingCommands, selected.apiVersion,
-                                                 api.waitIdle);
+                                                 api.waitIdle, std::move(enabledFeatureChain),
+                                                 std::move(createdQueueFamilies));
   result.status = queues.status == VulkanQueueSelectionStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       ? VulkanDeviceStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       : VulkanDeviceStatus::SUCCESS_SPLIT_GRAPHICS_PRESENT;

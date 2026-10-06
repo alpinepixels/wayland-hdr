@@ -44,12 +44,50 @@ struct VulkanDeviceCapabilitySnapshot
 {
   bool directDmaBufImport{false};
   bool dynamicRendering{false};
+  bool swapchainMaintenance1{false};
+  bool swapchainPresentFence{false};
+  bool swapchainImageRelease{false};
 
   [[nodiscard]] bool DirectDmaBufImportCapable() const noexcept
   {
     return directDmaBufImport;
   }
   [[nodiscard]] bool DynamicRenderingEnabled() const noexcept { return dynamicRendering; }
+  [[nodiscard]] bool SwapchainMaintenance1Enabled() const noexcept
+  {
+    return swapchainMaintenance1;
+  }
+  [[nodiscard]] bool SwapchainPresentFenceEnabled() const noexcept
+  {
+    return swapchainPresentFence;
+  }
+  [[nodiscard]] bool SwapchainImageReleaseEnabled() const noexcept
+  {
+    return swapchainImageRelease;
+  }
+};
+
+struct VulkanEnabledFeatureChain
+{
+  VulkanEnabledFeatureChain(bool swapchainMaintenance1Enabled = false) noexcept;
+  VulkanEnabledFeatureChain(const VulkanEnabledFeatureChain&) = delete;
+  VulkanEnabledFeatureChain& operator=(const VulkanEnabledFeatureChain&) = delete;
+  VulkanEnabledFeatureChain(VulkanEnabledFeatureChain&&) = delete;
+  VulkanEnabledFeatureChain& operator=(VulkanEnabledFeatureChain&&) = delete;
+  VkPhysicalDeviceFeatures2 features{};
+  VkPhysicalDeviceVulkan12Features vulkan12{};
+  VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR swapchainMaintenance1{};
+  VkPhysicalDeviceVulkan13Features vulkan13{};
+};
+
+struct VulkanDeviceQueueFamily
+{
+  uint32_t familyIndex{};
+  uint32_t physicalQueueCount{};
+  uint32_t createdQueueCount{};
+  VkQueueFlags queueFlags{};
+  bool presentSupported{};
+  std::vector<VkQueue> createdQueues;
 };
 
 struct VulkanDynamicRenderingCommands
@@ -160,7 +198,9 @@ public:
                uint64_t timelineSemaphoreMaxValueDifference = UINT64_MAX,
                VulkanDynamicRenderingCommands dynamicRenderingCommands = {},
                uint32_t apiVersion = VK_API_VERSION_1_3,
-               PFN_vkDeviceWaitIdle waitIdle = vkDeviceWaitIdle) noexcept;
+               PFN_vkDeviceWaitIdle waitIdle = vkDeviceWaitIdle,
+               std::shared_ptr<const VulkanEnabledFeatureChain> enabledFeatures = {},
+               std::vector<VulkanDeviceQueueFamily> queueFamilies = {}) noexcept;
   ~VulkanDevice();
   VulkanDevice(const VulkanDevice&) = delete;
   VulkanDevice& operator=(const VulkanDevice&) = delete;
@@ -183,6 +223,14 @@ public:
   [[nodiscard]] const VulkanQueueAuthority& QueueAuthority() const noexcept
   {
     return *m_queueAuthority;
+  }
+  [[nodiscard]] const std::vector<VulkanDeviceQueueFamily>& CreatedQueueFamilies() const noexcept
+  {
+    return m_queueFamilies;
+  }
+  [[nodiscard]] const VulkanEnabledFeatureChain& EnabledFeatures() const noexcept
+  {
+    return *m_enabledFeatures;
   }
   [[nodiscard]] const std::vector<std::string>& EnabledDeviceExtensions() const noexcept
   {
@@ -215,6 +263,8 @@ private:
   GraphicsExecutionContextIdentity m_identity{};
   std::unique_ptr<VulkanQueueAuthority> m_queueAuthority;
   std::vector<std::string> m_enabledExtensions;
+  std::shared_ptr<const VulkanEnabledFeatureChain> m_enabledFeatures;
+  std::vector<VulkanDeviceQueueFamily> m_queueFamilies;
   VulkanDeviceCapabilitySnapshot m_capabilities;
   uint64_t m_timelineSemaphoreMaxValueDifference{UINT64_MAX};
   uint32_t m_apiVersion{VK_API_VERSION_1_3};
@@ -227,7 +277,8 @@ private:
     const VulkanPhysicalDeviceCandidate& selected,
     wl_display* display,
     GraphicsExecutionContextIdentity identity,
-    VkInstance instance);
+    VkInstance instance,
+    bool surfaceMaintenance1Enabled = false);
 
 [[nodiscard]] VulkanDeviceNativeApi SystemVulkanDeviceNativeApi();
 } // namespace KODI::RENDERING::VULKAN

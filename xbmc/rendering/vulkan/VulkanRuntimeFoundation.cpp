@@ -43,7 +43,8 @@ VulkanRuntimeFoundation::Create(const VulkanRuntimeFoundationInput& input)
   const auto identity = GraphicsExecutionContextIdentity{
       GraphicsBackendType::VULKAN, backend.deviceSelection.selected->canonicalIdentity, 0};
   auto device = CreateVulkanDevice(input.deviceApi, *backend.deviceSelection.selected,
-                                   input.display, identity, backend.instance->Get());
+                                   input.display, identity, backend.instance->Get(),
+                                   backend.instance->SurfaceMaintenance1Enabled());
   if (!device.device)
   {
     CLog::Log(LOGERROR, "VulkanRuntimeFoundation: device status={} diagnostic={}",
