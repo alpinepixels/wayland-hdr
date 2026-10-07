@@ -833,13 +833,7 @@ public:
   [[nodiscard]] VulkanRuntimeGenerationProgress Progress() noexcept;
   //! Final-only event-driven driver. Ordinary Progress() remains nonblocking.
   [[nodiscard]] VulkanRuntimeGenerationProgress ProgressFinalShutdown() noexcept;
-  [[nodiscard]] bool BeginRender() noexcept
-  {
-    m_host.ProgressRuntimeStateBeforeRender();
-    const auto progress = Progress();
-    return progress == VulkanRuntimeGenerationProgress::CURRENT &&
-           CanBeginRender(AdmittedGeneration()) && m_host.BeginBaseRender();
-  }
+  [[nodiscard]] bool BeginRender() noexcept;
   void RequestShutdown() noexcept;
   [[nodiscard]] bool CanBeginRender(uint64_t currentGeneration) const noexcept
   {
@@ -1115,5 +1109,6 @@ private:
   bool m_shutdownAfterCommit{};
   std::vector<uint64_t> m_lastStageGateDiagnostic;
   std::vector<uint64_t> m_lastRetainedReapDiagnostic;
+  std::vector<uint64_t> m_lastBeginRenderDiagnostic;
 };
 } // namespace KODI::RENDERING::VULKAN

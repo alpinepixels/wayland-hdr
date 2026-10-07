@@ -24,6 +24,9 @@ public:
   VulkanGuiFrameBridge& operator=(const VulkanGuiFrameBridge&) = delete;
 
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
+  //! Submit one defined clear target through the normal GUI pool/completion path.
+  //! Returns NO_WORK when valid current content already exists.
+  [[nodiscard]] VulkanGuiFrameStatus MaterializeInitialContent() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem& item) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelFrame() noexcept;
@@ -37,6 +40,7 @@ public:
     return m_completedLease && m_completedLease->IsValid();
   }
   [[nodiscard]] bool HasCurrentContent() const noexcept;
+  [[nodiscard]] bool HasDefinedContent() const noexcept;
   [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept;
   [[nodiscard]] bool MaterializationComplete() const noexcept

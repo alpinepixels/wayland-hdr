@@ -681,7 +681,17 @@ private:
   bool m_finalShutdownTerminal{};
   bool m_activationPrepared{};
   bool m_outputPrepared{};
-  bool m_candidateGuiBootstrapSubmitted{};
+  bool m_guiInitialContentComplete{};
+  bool m_guiInitialContentRequiredLogged{};
+  int m_guiInitialContentLastWait{-1};
+  bool m_guiOnlyCompositionSubmittedLogged{};
+  bool m_nativePresentationSubmittedLogged{};
+  bool m_obsoleteCompletionDrainedLogged{};
+  bool m_obsoleteCompositionSuppressedLogged{};
+  bool m_obsoleteGuiContentReleased{};
+  std::optional<KODI::VIDEO::PresentationTargetGeneration> m_supersededTargetGeneration;
+  std::optional<KODI::VIDEO::PresentationTargetIdentity> m_supersededTargetIdentity;
+  uint64_t m_supersededGuiPoolGeneration{};
   bool m_candidateVideoExecutionReady{};
   bool m_outputOwnerBindingsPublished{};
   uint64_t m_pendingPresentationGeneration{};

@@ -318,6 +318,18 @@ bool VulkanGuiTargetPool::HasCurrentContent() const noexcept
          VulkanGuiWorkingTargetContract::Matches(*slot.target);
 }
 
+bool VulkanGuiTargetPool::HasDefinedContent() const noexcept
+{
+  if (!m_currentContentSlot || *m_currentContentSlot >= m_slots.size())
+    return false;
+  const auto& slot = m_slots[*m_currentContentSlot];
+  return slot.contentValid && slot.state != VulkanGuiTargetSlotState::CONTAINED && slot.target &&
+         slot.target->State() == VulkanOffscreenTargetState::READY &&
+         slot.target->ExecutionContext() == m_executionContext && slot.target->Image() &&
+         slot.target->Image()->Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+         VulkanGuiWorkingTargetContract::Matches(*slot.target);
+}
+
 bool VulkanGuiTargetPool::ConsumeFullReconstructionRequest() noexcept
 {
   return std::exchange(m_fullReconstructionRequest, false);

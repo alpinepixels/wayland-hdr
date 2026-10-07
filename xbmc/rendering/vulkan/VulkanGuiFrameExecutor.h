@@ -68,6 +68,9 @@ public:
 
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept { return m_state; }
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
+  //! Begins the one zero-draw frame that establishes defined initial target contents.
+  //! Ordinary empty-frame suppression remains unchanged for all other frames.
+  [[nodiscard]] VulkanGuiFrameStatus BeginInitialMaterializationFrame() noexcept;
   [[nodiscard]] bool LoadedExistingContent() const noexcept { return m_loadExisting; }
   [[nodiscard]] uint64_t FrameGeneration() const noexcept { return m_frameGeneration; }
   [[nodiscard]] VkExtent2D TargetExtent() const noexcept
@@ -87,6 +90,7 @@ public:
                                    uint64_t frameGeneration = 0) noexcept;
 
 private:
+  [[nodiscard]] VulkanGuiFrameStatus BeginFrame(bool allowEmpty) noexcept;
   void Contain() noexcept;
   [[nodiscard]] VulkanGuiGeometryArenaStatus ReserveGeometry(
       const VulkanGuiGeometryRequest& request,
@@ -106,6 +110,7 @@ private:
   uint64_t m_frameGeneration{};
   VulkanGuiFrameExecutorState m_state{VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE};
   bool m_abortEmptyFrame{};
+  bool m_allowEmptyFrame{};
   VulkanCommandRecording m_recording;
   VkImageLayout m_initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   std::vector<VulkanGuiTextureBindingLease> m_leases;

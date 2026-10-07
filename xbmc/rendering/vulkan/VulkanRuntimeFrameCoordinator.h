@@ -155,7 +155,7 @@ public:
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus State() const noexcept { return m_state; }
   [[nodiscard]] VulkanCompositionMode LastAcceptedCompositionMode() const noexcept
   {
-    return m_input.compositionMode;
+    return m_lastAcceptedCompositionMode;
   }
 
 private:
@@ -183,3 +183,5 @@ private:
   std::optional<VulkanCompletedCompositionTarget> m_compositionTarget;
 };
 } // namespace KODI::RENDERING::VULKAN
+  VulkanCompositionMode m_lastAcceptedCompositionMode{VulkanCompositionMode::GUI_ONLY};
+  int m_lastCompositionDecision{-1};

@@ -45,6 +45,16 @@ VulkanGuiFrameExecutor::~VulkanGuiFrameExecutor()
 
 VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame() noexcept
 {
+  return BeginFrame(false);
+}
+
+VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginInitialMaterializationFrame() noexcept
+{
+  return BeginFrame(true);
+}
+
+VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcept
+{
   if (!m_target || !m_pipelines || !m_commandPool || !m_completion || !m_target->Image())
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   if (m_state != VulkanGuiFrameExecutorState::READY || m_target->State() != VulkanOffscreenTargetState::READY)
@@ -85,6 +95,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame() noexcept
   m_api.beginRendering(m_recording.commandBuffer, &rendering);
   m_leases.clear();
   m_geometryDrawCount = 0;
+  m_allowEmptyFrame = allowEmpty;
   for (auto& arena : m_geometryArenas)
     arena->CancelUnsubmitted();
   m_state = VulkanGuiFrameExecutorState::RECORDING;
@@ -129,7 +140,9 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
   transaction = {};
   if (m_state != VulkanGuiFrameExecutorState::RECORDING || !m_target)
     return VulkanGuiFrameStatus::INVALID_STATE;
-  if (m_abortEmptyFrame && m_geometryDrawCount == 0)
+  const bool allowEmpty = m_allowEmptyFrame;
+  m_allowEmptyFrame = false;
+  if (m_abortEmptyFrame && !allowEmpty && m_geometryDrawCount == 0)
   {
     if (!CancelFrame())
       return VulkanGuiFrameStatus::COMMAND_END_FAILED;
@@ -173,6 +186,7 @@ bool VulkanGuiFrameExecutor::CancelFrame() noexcept
     return false;
 
   m_recording = {};
+  m_allowEmptyFrame = false;
   m_initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   m_leases.clear();
   for (auto& arena : m_geometryArenas)
@@ -271,6 +285,7 @@ void VulkanGuiFrameExecutor::Contain() noexcept
 {
   if (m_state == VulkanGuiFrameExecutorState::CONTAINED)
     return;
+  m_allowEmptyFrame = false;
 
   if (m_state == VulkanGuiFrameExecutorState::COMPLETED)
   {

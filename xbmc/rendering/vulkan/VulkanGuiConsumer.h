@@ -43,6 +43,8 @@ public:
 
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame(VulkanGuiTargetPool& pool) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus BeginInitialMaterializationFrame(
+      VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem&) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiTargetPool& pool) noexcept;
@@ -73,6 +75,7 @@ public:
   void SetAbortEmptyFrame(bool enabled) noexcept { m_frame.SetAbortEmptyFrame(enabled); }
 
 private:
+  [[nodiscard]] VulkanGuiFrameStatus BeginFrame(bool initialMaterialization) noexcept;
   struct RecordedItem
   {
     std::size_t ordinal{};

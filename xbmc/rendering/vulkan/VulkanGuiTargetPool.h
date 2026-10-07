@@ -145,6 +145,8 @@ public:
   // content while its slot is owned by GUI recording or an in-flight reader.
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentContentLease() noexcept;
   [[nodiscard]] bool HasCurrentContent() const noexcept;
+  //! True while a valid completed image exists, including while leased to a consumer.
+  [[nodiscard]] bool HasDefinedContent() const noexcept;
   [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus MarkGuiPending(const VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus CancelGuiFrame(VulkanGuiFrameExecutor& executor,

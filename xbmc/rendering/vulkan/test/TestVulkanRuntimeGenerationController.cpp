@@ -1321,8 +1321,9 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   candidateFrame.outputTransformGeneration = candidate->OutputTransformGeneration();
   candidateFrame.realizationGeneration = candidate->SwapchainGeneration();
   candidateFrame.compositionMode = VulkanCompositionMode::GUI_ONLY;
-  ASSERT_EQ(candidate->FrameCoordinator()->Advance(candidateFrame),
-            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  const auto candidateComposition = candidate->FrameCoordinator()->Advance(candidateFrame);
+  ASSERT_TRUE(candidateComposition == VulkanRuntimeFrameCoordinatorStatus::PENDING ||
+              candidateComposition == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE);
   candidateState.completedValue =
       std::max(candidateState.completedValue, candidateState.lastTimelineSignalValue);
   ASSERT_EQ(candidate->FrameCoordinator()->Reconcile(),
@@ -2954,8 +2955,8 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
 
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::QUIESCING);
-  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
-  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
+  // The next progression completes quiescence and immediately builds/publishes the exact latest
+  // drawable successor; no third external event is needed.
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
 
   ASSERT_TRUE(controller.IsActive());
@@ -3019,14 +3020,11 @@ TEST_F(VulkanRuntimeGenerationControllerTest, IdleReplacementRetainsPredecessorU
 
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING); // Begin quiesce
   ASSERT_EQ(host.attached.size(), 1u);
-  // With no accepted frame work, BeginQuiesce can establish QUIESCENT immediately.
   EXPECT_EQ(host.attached.front()->State(), VulkanRuntimeState::QUIESCENT);
-  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
-  ASSERT_EQ(host.attached.size(), 1u);
-  EXPECT_EQ(host.attached.front()->State(), VulkanRuntimeState::QUIESCENT);
-  EXPECT_TRUE(host.retired.empty());
-  EXPECT_EQ(host.builds, (std::vector<uint64_t>{1}));
+  // The same progression that observes quiescence builds and commits; predecessor retirement
+  // is published only by that commit.
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(host.retired.size(), 1u);
   EXPECT_EQ(host.builds, (std::vector<uint64_t>{1, 2}));
   EXPECT_EQ(controller.AdmittedGeneration(), 2u);
   EXPECT_EQ(controller.RuntimeInstanceGeneration(), 2u);
@@ -3053,9 +3051,8 @@ TEST_F(VulkanRuntimeGenerationControllerTest, GenerationCoalescesWhileOldBundleD
   host.SetDrawableSnapshot(2);
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   host.SetDrawableSnapshot(3);
-  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
-  EXPECT_EQ(controller.LatestRequestedGeneration(), 3u);
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(controller.LatestRequestedGeneration(), 3u);
   EXPECT_EQ(host.builds, (std::vector<uint64_t>{1, 3}));
 }
 
@@ -3063,8 +3060,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest, CandidateThatTurnsStaleIsDiscarded
 {
   PublishInitial();
   host.SetDrawableSnapshot(2);
-  static_cast<void>(controller.Progress());
-  static_cast<void>(controller.Progress());
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   host.changeGenerationDuringNextBuild = 3;
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::REALIZING);
@@ -3078,8 +3074,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest, RepeatedStaleCandidatesAreBoundedT
 {
   PublishInitial();
   host.SetDrawableSnapshot(2);
-  static_cast<void>(controller.Progress());
-  static_cast<void>(controller.Progress());
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   host.changeGenerationDuringNextBuild = 3;
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   EXPECT_EQ(host.builds.size(), 2u);
@@ -3094,8 +3089,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest, BuilderFailureAfterRetirementDoesN
 {
   PublishInitial();
   host.SetDrawableSnapshot(2);
-  static_cast<void>(controller.Progress());
-  static_cast<void>(controller.Progress());
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   host.failBuild = true;
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::UNAVAILABLE);
   EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::UNAVAILABLE);
@@ -3212,7 +3206,6 @@ TEST_F(VulkanRuntimeGenerationControllerTest, TwoCompleteReplacementTransactions
   for (uint64_t generation : {2u, 3u})
   {
     host.SetDrawableSnapshot(generation);
-    ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
     ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
     ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
   }

@@ -1348,6 +1348,102 @@ GUITextureDrawItem ConsumerItem(CTexture& texture, size_t quadCount = 1)
 }
 } // namespace
 
+TEST_F(VulkanGuiOffscreenDrawTest,
+       InitialMaterializationCompletesNormallyAndIsIdempotent)
+{
+  ScopedVulkanGuiTextureTestServices services;
+
+  // Transfer the consumer's standalone target into a fresh pool. Pool content validity
+  // starts false even though the fake target's storage was used to exercise ownership.
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  auto initialTarget = consumer->TakeCompletedTarget();
+  ASSERT_TRUE(initialTarget);
+  ASSERT_TRUE(initialTarget->target);
+
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::move(initialTarget->target));
+  auto targetPool = std::make_unique<VulkanGuiTargetPool>(
+      std::move(targets), *completion, Identity(), VkExtent2D{64, 32}, 91);
+  ASSERT_EQ(targetPool->SlotCount(), 1U);
+  EXPECT_FALSE(targetPool->HasDefinedContent());
+  VulkanGuiFrameBridge pooledBridge(*consumer, *targetPool);
+
+  consumer->SetAbortEmptyFrame(true);
+  const auto submissionsBefore =
+      std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit");
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(pooledBridge.MaterializeInitialContent(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(state->command.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
+  EXPECT_EQ(consumer->DrawItemCount(), 0U);
+  EXPECT_FALSE(pooledBridge.HasDefinedContent());
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(),
+                       "CommandPool::Submit"),
+            submissionsBefore + 1);
+
+  state->command.counter = UINT64_MAX;
+  auto initialPoll = pooledBridge.Poll();
+  for (unsigned int attempt = 0;
+       attempt < 8 && initialPoll == VulkanGuiConsumerStatus::PENDING; ++attempt)
+  {
+    state->command.counter = UINT64_MAX;
+    initialPoll = pooledBridge.Poll();
+  }
+  EXPECT_EQ(initialPoll, VulkanGuiConsumerStatus::RECORDED);
+  ASSERT_TRUE(pooledBridge.HasDefinedContent());
+  auto firstLease = pooledBridge.AcquireCurrentLease();
+  ASSERT_TRUE(firstLease);
+  ASSERT_TRUE(firstLease->IsValid());
+  ASSERT_EQ(targetPool->ReleaseUnconsumed(*firstLease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_TRUE(pooledBridge.HasCurrentContent());
+
+  const auto submissionsAfterMaterialization =
+      std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit");
+  EXPECT_EQ(pooledBridge.MaterializeInitialContent(), VulkanGuiFrameStatus::NO_WORK);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(),
+                       "CommandPool::Submit"),
+            submissionsAfterMaterialization)
+      << "valid initial content must make materialization idempotent";
+
+  EXPECT_TRUE(pooledBridge.HasDefinedContent());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest,
+       InitialClearMaterializationIsReplacedByNextRealGuiPoolFrame)
+{
+  auto targetPool = MakeTwoSlotPool(92);
+  ASSERT_TRUE(targetPool);
+  EXPECT_FALSE(targetPool->HasDefinedContent());
+
+  ASSERT_EQ(targetPool->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(frame->BeginInitialMaterializationFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(state->command.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
+  VulkanGuiFrameTransaction initialTransaction;
+  ASSERT_EQ(frame->EndFrame(initialTransaction), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkGuiPending(initialTransaction), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(initialTransaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  std::optional<VulkanGuiCompletedTargetLease> initialLease;
+  ASSERT_EQ(targetPool->CompleteGuiFrame(*frame, initialTransaction, true, initialLease),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(initialLease);
+  ASSERT_TRUE(initialLease->IsValid());
+  const auto initialIdentity = initialLease->Identity();
+  ASSERT_EQ(targetPool->ReleaseUnconsumed(*initialLease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_TRUE(targetPool->HasDefinedContent());
+  EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE);
+
+  std::optional<VulkanGuiCompletedTargetLease> nextLease;
+  VulkanGuiFrameTransaction nextTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, nextLease, nextTransaction));
+  ASSERT_TRUE(nextLease);
+  EXPECT_FALSE(nextLease->Identity() == initialIdentity);
+  EXPECT_TRUE(targetPool->HasDefinedContent());
+}
+
 TEST_F(VulkanGuiOffscreenDrawTest, FrameExecutorComposesMultipleDrawsInOneSubmission)
 {
   const int bufferCreatesBefore = state->bufferCreates;

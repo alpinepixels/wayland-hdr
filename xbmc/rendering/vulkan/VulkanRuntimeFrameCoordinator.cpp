@@ -83,7 +83,8 @@ bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
     const VulkanRuntimeFrameInput& input) noexcept
 {
-  const auto compositionMode = input.compositionMode;
+  auto compositionMode = input.compositionMode;
+  auto effectiveInput = input;
   KODI_VULKAN_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_START mode={} videoGraph={} outputGraph={} "
@@ -91,50 +92,108 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
       static_cast<int>(compositionMode), m_video != nullptr, m_output != nullptr,
       m_pqOutput != nullptr,
       m_gui ? static_cast<int>(m_gui->Frame().State()) : -1);
-  if (!m_gui || !m_composition || (compositionMode == VulkanCompositionMode::VIDEO_GUI && !m_video))
+  if (!m_gui || !m_composition)
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
 
-  // A configured video renderer may temporarily have no PRESENT_CURRENT frame or no
-  // coherent geometry. Keep the coordinator retryable and fail closed; never silently
-  // reinterpret that state as GUI_ONLY.
-  if (compositionMode == VulkanCompositionMode::VIDEO_GUI &&
-      (!input.videoExpected || !input.videoFrame || !input.videoFrame->IsValid()))
+  const auto requestedCompositionMode = input.compositionMode;
+  const auto* current = static_cast<const VulkanCompletedVideoTarget*>(nullptr);
+  if (requestedCompositionMode == VulkanCompositionMode::VIDEO_GUI)
   {
     const auto& frame = input.videoFrame;
-    const bool sourceValid = frame && frame->source.IsPresentationAdmissible();
-    const bool placementValid = frame && frame->placement.IsStructurallyValid();
-    const bool rendererGenerationValid = frame && frame->rendererExecutionGeneration != 0;
-    const bool runtimeGenerationValid = frame && frame->runtimeGeneration != 0;
-    const char* reason = !input.videoExpected       ? "VIDEO_NOT_EXPECTED"
-                         : !frame                   ? "NO_VIDEO_FRAME"
-                         : !sourceValid             ? "INVALID_SOURCE_IDENTITY"
-                         : !placementValid          ? "INVALID_PLACEMENT"
-                         : !rendererGenerationValid ? "MISSING_RENDERER_EXECUTION_GENERATION"
-                         : !runtimeGenerationValid  ? "MISSING_RUNTIME_GENERATION"
-                                                    : "VIDEO_FRAME_INVALID";
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::COMPOSITION, LOGINFO,
-        "VULKAN-VIDEO-COMPOSITION VIDEO_UNAVAILABLE predicate=INPUT_VALIDATION "
-        "reason={} videoExpected={} hasFrame={} source={}:{}:{} sourceValid={} "
-        "sourceRect=({},{} {}x{}) destination=({},{} {}x{}) orientation={} sampling={} "
-        "placementValid={} rendererGeneration={} "
-        "rendererGenerationValid={} runtimeGeneration={} runtimeGenerationValid={} "
-        "stableRead=NOT_REACHED",
-        reason, input.videoExpected, frame.has_value(), frame ? frame->source.epoch : 0,
-        frame ? frame->source.sequence : 0, frame ? frame->source.timelineGeneration : 0,
-        sourceValid, frame ? frame->placement.source.x : 0.0F,
-        frame ? frame->placement.source.y : 0.0F, frame ? frame->placement.source.width : 0.0F,
-        frame ? frame->placement.source.height : 0.0F,
-        frame ? frame->placement.destination.x : 0.0F,
-        frame ? frame->placement.destination.y : 0.0F,
-        frame ? frame->placement.destination.width : 0.0F,
-        frame ? frame->placement.destination.height : 0.0F,
-        frame ? frame->placement.orientationDegrees : 0,
-        frame ? static_cast<int>(frame->placement.sampling) : -1, placementValid,
-        frame ? frame->rendererExecutionGeneration : 0, rendererGenerationValid,
-        frame ? frame->runtimeGeneration : 0, runtimeGenerationValid);
-    return VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
+    int decision = 0;
+    const char* reason = "EXACT_VIDEO_PUBLICATION";
+    if (!input.videoExpected)
+    {
+      decision = 1;
+      reason = "VIDEO_NOT_EXPECTED";
+    }
+    else if (!frame)
+    {
+      decision = 2;
+      reason = "NO_VIDEO_FRAME";
+    }
+    else if (!frame->source.IsPresentationAdmissible())
+    {
+      decision = 3;
+      reason = "INVALID_SOURCE_IDENTITY";
+    }
+    else if (!frame->placement.IsStructurallyValid())
+    {
+      decision = 4;
+      reason = "INVALID_PLACEMENT";
+    }
+    else if (frame->rendererExecutionGeneration == 0)
+    {
+      decision = 5;
+      reason = "MISSING_RENDERER_EXECUTION_GENERATION";
+    }
+    else if (frame->runtimeGeneration == 0)
+    {
+      decision = 6;
+      reason = "MISSING_RUNTIME_GENERATION";
+    }
+    else if (!m_video)
+    {
+      decision = 7;
+      reason = "VIDEO_GRAPH_UNAVAILABLE";
+    }
+    else
+    {
+      const auto& publication = m_video->Producer().Publication();
+      const auto* latest = publication.Current() ? &*publication.Current() : nullptr;
+      current = publication.FindExact(frame->source);
+      if (!current)
+      {
+        decision = latest ? 8 : 9;
+        reason = latest ? "PUBLICATION_SOURCE_MISMATCH" : "PUBLICATION_CURRENT_ABSENT";
+      }
+      else if (!current->IsStructurallyValid())
+      {
+        current = nullptr;
+        decision = 10;
+        reason = "PUBLICATION_CURRENT_INVALID";
+      }
+      else if (current->executionContext != m_composition->ExecutionContext())
+      {
+        current = nullptr;
+        decision = 11;
+        reason = "PUBLICATION_CONTEXT_MISMATCH";
+      }
+      else if (!current->IsCurrentFor(m_composition->ExecutionContext(), frame->source,
+                                      current->targetGeneration, current->imageGeneration))
+      {
+        current = nullptr;
+        decision = 12;
+        reason = "PUBLICATION_NOT_CURRENT";
+      }
+    }
+
+    if (decision != m_lastCompositionDecision)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::COMPOSITION, LOGINFO,
+          "VULKAN-VIDEO-COMPOSITION DECISION participantExpected={} requestedMode={} "
+          "effectiveMode={} exactPublicationUsable={} reason={} source={}:{}:{} "
+          "guiPoolState={} guiContentCurrent={} executionGeneration={} next={}",
+          input.videoExpected, static_cast<int>(requestedCompositionMode),
+          decision == 0 ? static_cast<int>(VulkanCompositionMode::VIDEO_GUI)
+                        : static_cast<int>(VulkanCompositionMode::GUI_ONLY),
+          decision == 0, reason, frame ? frame->source.epoch : 0,
+          frame ? frame->source.sequence : 0, frame ? frame->source.timelineGeneration : 0,
+          static_cast<int>(m_gui->Frame().State()), m_gui->Frame().HasCurrentContent(),
+          m_composition->ExecutionContext().contextGeneration,
+          decision == 0 ? "VIDEO_COMPOSITION" : "GUI_COMPOSITION");
+      m_lastCompositionDecision = decision;
+    }
+    if (decision != 0)
+    {
+      compositionMode = VulkanCompositionMode::GUI_ONLY;
+      effectiveInput.videoFrame.reset();
+    }
   }
+  else
+    effectiveInput.videoFrame.reset();
+  effectiveInput.compositionMode = compositionMode;
 
   if (compositionMode == VulkanCompositionMode::VIDEO_GUI &&
       ((!m_output && !m_pqOutput) || !input.outputTransform.IsValid() ||
@@ -157,48 +216,6 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
       (m_pqOutput && !SameContext(context, m_pqOutput->ExecutionContext())))
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
 
-  const auto* current = static_cast<const VulkanCompletedVideoTarget*>(nullptr);
-  const auto* latestPublication = static_cast<const VulkanCompletedVideoTarget*>(nullptr);
-  if (m_video)
-  {
-    const auto& publication = m_video->Producer().Publication();
-    latestPublication = publication.Current() ? &*publication.Current() : nullptr;
-    if (compositionMode == VulkanCompositionMode::VIDEO_GUI && input.videoFrame)
-      current = publication.FindExact(input.videoFrame->source);
-    else
-      current = latestPublication;
-  }
-  if (compositionMode == VulkanCompositionMode::VIDEO_GUI &&
-      (!current || !current->IsCurrentFor(context, input.videoFrame->source,
-                                          current->targetGeneration, current->imageGeneration)))
-  {
-    const bool currentPresent = current != nullptr;
-    const bool currentStructurallyValid = currentPresent && current->IsStructurallyValid();
-    const bool currentContextMatches = currentPresent && current->executionContext == context;
-    const bool currentSourceMatches =
-        currentPresent && current->source.epoch == input.videoFrame->source.epoch &&
-        current->source.sequence == input.videoFrame->source.sequence &&
-        current->source.timelineGeneration == input.videoFrame->source.timelineGeneration;
-    const char* reason = !currentPresent             ? "PUBLICATION_CURRENT_ABSENT"
-                         : !currentStructurallyValid ? "PUBLICATION_CURRENT_INVALID"
-                         : !currentContextMatches    ? "PUBLICATION_CONTEXT_MISMATCH"
-                                                     : "PUBLICATION_SOURCE_MISMATCH";
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
-        "VULKAN-VIDEO-COMPOSITION VIDEO_UNAVAILABLE predicate=PUBLICATION_JOIN "
-        "reason={} requestedSource={}:{}:{} publishedSource={}:{}:{} currentPresent={} "
-        "currentStructurallyValid={} currentContextMatches={} currentSourceMatches={} "
-        "targetGeneration={} imageGeneration={} stableRead=NOT_REACHED",
-        reason, input.videoFrame->source.epoch, input.videoFrame->source.sequence,
-        input.videoFrame->source.timelineGeneration,
-        latestPublication ? latestPublication->source.epoch : 0,
-        latestPublication ? latestPublication->source.sequence : 0,
-        latestPublication ? latestPublication->source.timelineGeneration : 0, currentPresent,
-        currentStructurallyValid, currentContextMatches, currentSourceMatches,
-        current ? current->targetGeneration : 0, current ? current->imageGeneration : 0);
-    return VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
-  }
-
   auto guiLease = m_gui->Frame().AcquireCurrentLease();
   if (!guiLease)
   {
@@ -219,7 +236,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
   const VkImageLayout guiLayout = guiView.Layout();
   const auto guiSignalEnvelope = guiView.SignalEnvelope();
 
-  m_input = input;
+  m_input = effectiveInput;
   m_compositionDescriptor = m_composition->CreateDescriptorSet(
       {compositionMode == VulkanCompositionMode::VIDEO_GUI ? current->consumerImageView
                                                            : VK_NULL_HANDLE,
@@ -247,10 +264,11 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
   }
 
   VulkanCompositionFrameInput compositionInput{
-      input.videoFrame ? input.videoFrame->source : VideoPictureIdentity{},
+      effectiveInput.videoFrame ? effectiveInput.videoFrame->source : VideoPictureIdentity{},
       std::move(*guiLease),
       m_compositionDescriptor->Binding(),
-      input.videoFrame ? input.videoFrame->placement : VulkanCompositionVideoPlacement{},
+      effectiveInput.videoFrame ? effectiveInput.videoFrame->placement
+                                : VulkanCompositionVideoPlacement{},
       workingDomain.mode,
       input.guiColor,
       input.guiReferenceWhiteIsSdr,
@@ -271,6 +289,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
         static_cast<int>(m_state),
         m_composition->Executor().State() == VulkanCompositionFrameStatus::PENDING);
   }
+  else
+    m_lastAcceptedCompositionMode = compositionMode;
   m_state = compositionResult == VulkanCompositionFrameStatus::SUCCESS
                 ? VulkanRuntimeFrameCoordinatorStatus::PENDING
                 : VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;

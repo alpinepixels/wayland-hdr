@@ -129,6 +129,20 @@ VulkanGuiConsumer::VulkanGuiConsumer(VulkanGuiTextureResolver& resolver,
 
 VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame() noexcept
 {
+  return BeginFrame(false);
+}
+
+VulkanGuiFrameStatus VulkanGuiConsumer::BeginInitialMaterializationFrame(
+    VulkanGuiTargetPool& pool) noexcept
+{
+  const auto acquire = pool.AcquireForGui(m_frame);
+  if (acquire != VulkanGuiTargetPoolStatus::ACQUIRED)
+    return VulkanGuiFrameStatus::TARGET_NOT_READY;
+  return BeginFrame(true);
+}
+
+VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame(bool initialMaterialization) noexcept
+{
   m_transaction = {};
   m_frameEnded = false;
   m_materializationComplete = true;
@@ -142,7 +156,8 @@ VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame() noexcept
   m_pixelProbeSelection.reset();
   if (m_diagnosticFrameSequence != std::numeric_limits<std::uint64_t>::max())
     ++m_diagnosticFrameSequence;
-  return m_frame.BeginFrame();
+  return initialMaterialization ? m_frame.BeginInitialMaterializationFrame()
+                               : m_frame.BeginFrame();
 }
 
 VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame(VulkanGuiTargetPool& pool) noexcept

@@ -10,6 +10,23 @@ VulkanGuiFrameStatus VulkanGuiFrameBridge::BeginFrame() noexcept
   return m_pool ? m_consumer->BeginFrame(*m_pool) : m_consumer->BeginFrame();
 }
 
+VulkanGuiFrameStatus VulkanGuiFrameBridge::MaterializeInitialContent() noexcept
+{
+  if (!m_consumer || !m_pool)
+    return VulkanGuiFrameStatus::INVALID_EXECUTOR;
+  if (HasDefinedContent())
+    return VulkanGuiFrameStatus::NO_WORK;
+  const auto state = m_consumer->State();
+  if (state != VulkanGuiFrameExecutorState::READY &&
+      state != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE)
+    return VulkanGuiFrameStatus::TARGET_NOT_READY;
+
+  const auto begin = m_consumer->BeginInitialMaterializationFrame(*m_pool);
+  if (begin != VulkanGuiFrameStatus::SUCCESS)
+    return begin;
+  return m_consumer->EndFrame(*m_pool);
+}
+
 void VulkanGuiFrameBridge::SetAbortEmptyFrame(bool enabled) noexcept
 {
   if (m_consumer)
@@ -76,6 +93,12 @@ bool VulkanGuiFrameBridge::HasCurrentContent() const noexcept
 {
   return (m_completedLease && m_completedLease->IsValid()) ||
          (m_pool && m_pool->HasCurrentContent());
+}
+
+bool VulkanGuiFrameBridge::HasDefinedContent() const noexcept
+{
+  return (m_completedLease && m_completedLease->IsValid()) ||
+         (m_pool && m_pool->HasDefinedContent());
 }
 
 std::optional<VulkanCompletedDrawTarget> VulkanGuiFrameBridge::TakeCompletedTarget() noexcept

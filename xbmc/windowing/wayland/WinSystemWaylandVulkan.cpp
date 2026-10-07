@@ -1682,6 +1682,18 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
           m_claimedFirstPresentationAuthority)
       {
         // Bind the exact Wayland feedback object to the sealed first-presentation authority
+        if (firstFeedbackAssociated)
+        {
+          CLog::Log(LOGINFO,
+                    "VULKAN-GUI-PROGRESS phase=FEEDBACK_BOUND feedbackId={} "
+                    "feedbackProvenance={} candidateRuntime={} presentationGeneration={} "
+                    "drawableGeneration={} next=WAYLAND_PRESENTATION_RESULT",
+                    presentationFeedbackId,
+                    m_claimedFirstPresentationAuthority->feedbackProvenanceIdentity,
+                    m_claimedFirstPresentationAuthority->candidateRuntime.runtimeGeneration,
+                    m_claimedFirstPresentationAuthority->candidateTarget.generation.value,
+                    m_claimedFirstPresentationAuthority->candidateTarget.identity.drawable.value);
+        }
         // before entering the native present path. The Wayland callback runs on a separate
         // event thread and may arrive as soon as the surface commit is processed.
         firstFeedbackAssociated = AssociateRuntimePresentationFeedback(
@@ -5107,6 +5119,14 @@ CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
       reservation, runtimeOutputScope->runtimeCandidateOwner);
   if (!ticket)
     return OutputActivationCommitGateResult::STALE;
+  CLog::Log(LOGINFO,
+            "VULKAN-GUI-PROGRESS phase=PTA_ACTIVE candidateGeneration={} owner={} "
+            "runtimeGeneration={} drawableGeneration={} predecessorRetiring={} "
+            "next=STEADY_STATE_GUI_PRESENTATION",
+            promotedTargets.active->generation.value,
+            promotedCoordinator.GetActive()->ownerIdentity.value, candidate.Generation(),
+            promotedTargets.active->identity.drawable.value,
+            promotedTargets.retiring.has_value());
 
   struct AbandonContext
   {

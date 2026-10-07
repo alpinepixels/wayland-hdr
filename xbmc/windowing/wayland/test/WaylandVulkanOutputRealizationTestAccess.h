@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
+#include "windowing/wayland/ColorManager.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 
 #include <algorithm>
@@ -70,12 +71,29 @@ public:
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot)
   {
     system.m_nativeRuntimeSnapshotForTesting = snapshot;
+    if (system.m_colorManager && snapshot.geometry.drawableGeneration)
+      system.m_colorManager->UpdateSurfacePresentationTarget(
+          snapshot.surfaceIdentity, *snapshot.geometry.drawableGeneration);
   }
 
   static void SetCompositionPoolGenerationForTesting(CWinSystemWaylandVulkan& system,
                                                       uint64_t generation)
   {
     system.m_compositionPoolGeneration = generation;
+  }
+
+  static void UseProductionBaseRenderForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.m_beginBaseRenderForTesting = false;
+  }
+
+  static bool MarkFirstPresentationSubmitted(CWinSystemWaylandVulkan& system,
+                                            uint64_t feedbackId,
+                                            uint64_t feedbackProvenanceIdentity)
+  {
+    return system.m_runtimeController &&
+           system.m_runtimeController->MarkFirstPresentationSubmitted(
+               feedbackId, feedbackProvenanceIdentity);
   }
 
   static bool SetRuntimeRecipe(CWinSystemWaylandVulkan& system,
@@ -414,6 +432,18 @@ public:
                : std::nullopt;
   }
 
+  static uint64_t RuntimeControllerAdmittedGeneration(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController ? system.m_runtimeController->AdmittedGeneration() : 0;
+  }
+
+  static uint64_t RuntimeControllerLatestRequestedGeneration(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController ? system.m_runtimeController->LatestRequestedGeneration() : 0;
+  }
+
   static std::shared_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeExecutionAuthority>
   RuntimeExecutionAuthority(CWinSystemWaylandVulkan& system)
   {
@@ -471,6 +501,46 @@ public:
     return system.m_runtimeController ? system.m_runtimeController->Progress()
                                       : KODI::RENDERING::VULKAN::
                                             VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
+
+  static const char* LastRuntimeProgressFailureReason(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::LastProgressFailureReason(
+                         *system.m_runtimeController)
+               : nullptr;
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RetainedRuntime(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::RetainedPredecessorRuntime(
+                         *system.m_runtimeController)
+               : nullptr;
+  }
+
+  static bool CurrentRuntimeOutputRequestMatchesRecipe(
+      const CWinSystemWaylandVulkan& system)
+  {
+    const auto* runtime = system.m_runtimeController
+                              ? system.m_runtimeController->CurrentExecutionRuntime()
+                              : nullptr;
+    return runtime && runtime->OutputTransform().runtimeOutputRequest ==
+                          system.m_runtimeRecipe.runtimeOutputRequest;
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RuntimeControllerBundle(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::ControllerCurrentRuntime(
+                         *system.m_runtimeController)
+               : nullptr;
   }
 
   static void RequestRuntimeShutdown(CWinSystemWaylandVulkan& system)
