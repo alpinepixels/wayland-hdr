@@ -32,11 +32,12 @@ bool VulkanCompositionVideoPlacement::IsStructurallyValid() const noexcept
        orientationDegrees != 270) || sampling != SamplingPolicy::LINEAR_CLAMP)
     return false;
   if (!canonicalGeometry)
-    return true;
+    return false;
   const auto& geometry = *canonicalGeometry;
   if (!geometry.visible || !geometry.frameIdentity.IsPresentationAdmissible() ||
       !geometry.semanticIdentity.IsValid() || !geometry.targetIdentity.IsValid() ||
-      !geometry.targetGeneration.IsValid() || !geometry.resourceExtent.IsValid() ||
+      !geometry.targetGeneration.IsValid() || !geometry.compositionResourceExtent.IsValid() ||
+      !geometry.compositionResourceIdentity.IsValid() ||
       !geometry.targetExtent.IsValid() ||
       geometry.warp != KODI::VIDEO::VideoSpatialWarp::LINEAR)
     return false;
@@ -84,7 +85,8 @@ std::optional<VulkanCompositionVideoPlacement> MakeVulkanCompositionVideoPlaceme
   placement.sampling = VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP;
   placement.canonicalGeometry = geometry;
   return placement.IsValidFor(
-             {geometry.resourceExtent.width, geometry.resourceExtent.height}, outputExtent)
+             {geometry.compositionResourceExtent.width, geometry.compositionResourceExtent.height},
+             outputExtent)
              ? std::optional<VulkanCompositionVideoPlacement>(std::move(placement))
              : std::nullopt;
 }
@@ -96,7 +98,9 @@ bool VulkanCompositionVideoPlacement::IsValidFor(VkExtent2D sourceExtent,
       outputExtent.width == 0 || outputExtent.height == 0)
     return false;
   if (canonicalGeometry &&
-      (canonicalGeometry->targetExtent.width != outputExtent.width ||
+      (canonicalGeometry->compositionResourceExtent.width != sourceExtent.width ||
+       canonicalGeometry->compositionResourceExtent.height != sourceExtent.height ||
+       canonicalGeometry->targetExtent.width != outputExtent.width ||
        canonicalGeometry->targetExtent.height != outputExtent.height))
     return false;
 
@@ -123,7 +127,17 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
   if (!pipeline.IsValid() || pipeline.Layout() == VK_NULL_HANDLE)
     return VulkanCompositionRecordStatus::INVALID_PIPELINE;
   if (request.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
-      (!request.video.IsStructurallyValid() ||
+      (!request.videoPlacement.canonicalGeometry ||
+       request.videoPlacement.canonicalGeometry->frameIdentity != request.video.source ||
+       request.videoPlacement.canonicalGeometry->compositionResourceIdentity.targetGeneration !=
+           request.video.targetGeneration ||
+       request.videoPlacement.canonicalGeometry->compositionResourceIdentity.imageGeneration !=
+           request.video.imageGeneration ||
+       request.videoPlacement.canonicalGeometry->compositionResourceExtent.width !=
+           request.video.extent.width ||
+       request.videoPlacement.canonicalGeometry->compositionResourceExtent.height !=
+           request.video.extent.height ||
+       !request.video.IsStructurallyValid() ||
        (request.video.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0))
     return VulkanCompositionRecordStatus::INVALID_VIDEO_CONTRACT;
   if (!request.gui.IsValid() || request.gui.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||

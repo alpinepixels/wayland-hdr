@@ -69,10 +69,13 @@ struct VulkanRuntimeFrameInput
 
     [[nodiscard]] bool IsValid() const noexcept
     {
-      return source.IsPresentationAdmissible() && placement.IsStructurallyValid() &&
+      return source.IsPresentationAdmissible() && geometry && placement.IsStructurallyValid() &&
              rendererExecutionGeneration != 0 && runtimeGeneration != 0 &&
-             (!geometry || (geometry->visible && geometry->frameIdentity == source &&
-                            placement.canonicalGeometry == geometry));
+             geometry->visible && geometry->frameIdentity == source &&
+             placement.canonicalGeometry == geometry &&
+             geometry->targetIdentity.IsValid() && geometry->targetGeneration.IsValid() &&
+             geometry->compositionResourceIdentity.IsValid() &&
+             geometry->compositionResourceExtent.IsValid() && geometry->targetExtent.IsValid();
     }
   };
 
@@ -87,6 +90,17 @@ struct VulkanRuntimeFrameInput
   uint64_t realizationGeneration{};
   VulkanCompositionMode compositionMode{VulkanCompositionMode::GUI_ONLY};
 };
+
+//! Resolve one published frame against the exact resources and sealed execution target of a
+//! consuming runtime. This is geometry construction only; it does not consult or mutate PTA/FPA.
+[[nodiscard]] std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFrame(
+    const KODI::VIDEO::VideoPresentationGeometryPublication& publication,
+    uint64_t rendererExecutionGeneration,
+    uint64_t runtimeGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
+    KODI::VIDEO::PresentationTargetGeneration targetGeneration,
+    KODI::VIDEO::PixelExtent outputExtent,
+    const KODI::VIDEO::CompositionResourceGeometry& compositionResource) noexcept;
 
 //! Advances the existing graph owners without duplicating device, queue,
 //! command-pool or completion authority.

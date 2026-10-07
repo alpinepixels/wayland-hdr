@@ -372,6 +372,10 @@ protected:
 private:
   struct VideoGeometryDiagnosticKey
   {
+    uint64_t runtimeOwner{};
+    uint64_t runtimeGeneration{};
+    uint64_t resourceTargetGeneration{};
+    uint64_t resourceImageGeneration{};
     uint64_t semanticIdentity{};
     uint64_t surfaceGeneration{};
     uint64_t drawableGeneration{};

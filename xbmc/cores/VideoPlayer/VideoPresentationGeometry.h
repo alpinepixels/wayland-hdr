@@ -31,10 +31,16 @@ struct VisibleSourceRectF
   bool operator==(const VisibleSourceRectF&) const = default;
 };
 
-struct ResourceSampleRectF
+struct DecodedResourceSampleRectF
 {
   double x1{}, y1{}, x2{}, y2{};
-  bool operator==(const ResourceSampleRectF&) const = default;
+  bool operator==(const DecodedResourceSampleRectF&) const = default;
+};
+
+struct CompositionResourceSampleRectF
+{
+  double x1{}, y1{}, x2{}, y2{};
+  bool operator==(const CompositionResourceSampleRectF&) const = default;
 };
 
 struct ViewRectF
@@ -154,15 +160,37 @@ struct PresentationTargetGeometry
   [[nodiscard]] bool IsStructurallyValid() const noexcept;
 };
 
+struct CompositionResourceGeometry
+{
+  struct Identity
+  {
+    uint64_t targetGeneration{};
+    uint64_t imageGeneration{};
+    [[nodiscard]] constexpr bool IsValid() const noexcept
+    {
+      return targetGeneration != 0 && imageGeneration != 0;
+    }
+    bool operator==(const Identity&) const = default;
+  } identity;
+  PixelExtent extent;
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    return identity.IsValid() && extent.IsValid();
+  }
+};
+
 struct ResolvedPresentationGeometry
 {
   VideoPictureIdentity frameIdentity;
   VideoPresentationGeometryIdentity semanticIdentity;
   PresentationTargetIdentity targetIdentity;
   PresentationTargetGeneration targetGeneration;
-  PixelExtent resourceExtent;
+  CompositionResourceGeometry::Identity compositionResourceIdentity;
+  PixelExtent compositionResourceExtent;
   PixelExtent targetExtent;
-  ResourceSampleRectF sample;
+  DecodedResourceSampleRectF decodedSampleProvenance;
+  CompositionResourceSampleRectF sample;
   TargetRectF destination;
   VideoQuarterTurn rotation{VideoQuarterTurn::DEG_0};
   VideoSpatialWarp warp{VideoSpatialWarp::LINEAR};
@@ -171,14 +199,20 @@ struct ResolvedPresentationGeometry
   bool operator==(const ResolvedPresentationGeometry&) const = default;
 };
 
-[[nodiscard]] std::optional<ResourceSampleRectF> ResolveResourceSampleRect(
+[[nodiscard]] std::optional<DecodedResourceSampleRectF> ResolveDecodedResourceSampleRect(
     const VideoSourceGeometry& source, const VisibleSourceRectF& visible) noexcept;
+[[nodiscard]] std::optional<CompositionResourceSampleRectF>
+ResolveCompositionResourceSampleRect(const VisibleSourceRectF& visible,
+                                     const CompositionResourceGeometry& resource) noexcept;
+[[nodiscard]] PixelExtent ExpectedCompositionResourceExtent(
+    const VideoSourceGeometry& source) noexcept;
 [[nodiscard]] std::optional<TargetRectF> MapViewRectToTarget(const ViewRectF& rect,
                                                              const ViewRectF& view,
                                                              PixelExtent target) noexcept;
 [[nodiscard]] std::optional<ResolvedPresentationGeometry> ResolvePresentationGeometry(
     const VideoSourceGeometry& source,
     const VideoSemanticGeometrySnapshot& semantic,
+    const CompositionResourceGeometry& resource,
     const PresentationTargetGeometry& target) noexcept;
 [[nodiscard]] bool MatchesPresentationTarget(const ResolvedPresentationGeometry& geometry,
                                              const PresentationTargetIdentity& identity,

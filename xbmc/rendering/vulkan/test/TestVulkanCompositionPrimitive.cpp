@@ -3,6 +3,7 @@
 #include "rendering/vulkan/VulkanQualificationShaders.h"
 #include "rendering/vulkan/test/VulkanTestFixtureHelpers.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -138,6 +139,57 @@ VulkanCompletedVideoTargetView Video(VulkanCompositionWorkingMode mode)
   return video;
 }
 
+KODI::VIDEO::ResolvedPresentationGeometry CanonicalGeometry(
+    const VulkanCompletedVideoTargetView& video, VkExtent2D outputExtent,
+    VulkanCompositionVideoPlacement::Rect sample = {0, 0, 64, 32},
+    VulkanCompositionVideoPlacement::Rect destination = {0, 0, 64, 32},
+    uint32_t rotation = 0)
+{
+  using namespace KODI::VIDEO;
+  const VideoQuarterTurn turn = rotation == 0   ? VideoQuarterTurn::DEG_0
+                                : rotation == 90 ? VideoQuarterTurn::DEG_90
+                                : rotation == 180 ? VideoQuarterTurn::DEG_180
+                                                  : VideoQuarterTurn::DEG_270;
+  const PresentationTargetIdentity target{
+      {1}, {1}, {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+               OutputColorTransfer::SDR, OutputColorRange::FULL, OutputEncoding::SDR_BT709},
+      {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN}};
+  return {video.source,
+          {1},
+          target,
+          {1},
+          {video.targetGeneration, video.imageGeneration},
+          {video.extent.width, video.extent.height},
+          {outputExtent.width, outputExtent.height},
+          {0, 0, static_cast<double>(video.extent.width),
+           static_cast<double>(video.extent.height)},
+          {sample.x, sample.y, sample.x + sample.width, sample.y + sample.height},
+          {destination.x, destination.y, destination.x + destination.width,
+           destination.y + destination.height},
+          turn,
+          VideoSpatialWarp::LINEAR,
+          {static_cast<uint32_t>(std::max(0.0F, destination.x)),
+           static_cast<uint32_t>(std::max(0.0F, destination.y)),
+           static_cast<uint32_t>(destination.x + destination.width),
+           static_cast<uint32_t>(destination.y + destination.height)},
+          true};
+}
+
+void SetCanonicalPlacement(VulkanCompositionRequest& request,
+                           VulkanCompositionVideoPlacement::Rect sample,
+                           VulkanCompositionVideoPlacement::Rect destination,
+                           uint32_t rotation = 0)
+{
+  const auto geometry = CanonicalGeometry(request.video, request.output.extent, sample,
+                                          destination, rotation);
+  const auto placement = MakeVulkanCompositionVideoPlacement(geometry, request.output.extent);
+  if (placement)
+    request.videoPlacement = *placement;
+  else
+    request.videoPlacement = {};
+}
+
 VulkanCompositionRequest Request(VulkanCompositionWorkingMode mode =
                                      VulkanCompositionWorkingMode::SDR_LINEAR_BT709)
 {
@@ -169,7 +221,7 @@ VulkanCompositionRequest Request(VulkanCompositionWorkingMode mode =
                     mode};
   request.descriptors = {DescriptorSet, VideoView, GuiView, VK_IMAGE_LAYOUT_GENERAL,
                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Identity()};
-  request.videoPlacement = {0, 0, 64, 32};
+  SetCanonicalPlacement(request, {0, 0, 64, 32}, {0, 0, 64, 32});
   request.mode = mode;
   if (mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020)
     request.guiReferenceWhiteNits = 203.0F;
@@ -275,7 +327,7 @@ TEST_F(VulkanCompositionPrimitiveTest, VideoLayoutSupportsOneToOneUpscaleAndDown
   request = Request();
   request.gui.extent = {128, 64};
   request.output.extent = {128, 64};
-  request.videoPlacement.destination = {0.0F, 0.0F, 128.0F, 64.0F};
+  SetCanonicalPlacement(request, {0, 0, 64, 32}, {0, 0, 128, 64});
   ASSERT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
             VulkanCompositionRecordStatus::SUCCESS);
   EXPECT_FLOAT_EQ(recordState.constants.videoRect[2], 128.0F);
@@ -285,7 +337,7 @@ TEST_F(VulkanCompositionPrimitiveTest, VideoLayoutSupportsOneToOneUpscaleAndDown
 
   recordState = {};
   request = Request();
-  request.videoPlacement.destination = {0.0F, 0.0F, 32.0F, 16.0F};
+  SetCanonicalPlacement(request, {0, 0, 64, 32}, {0, 0, 32, 16});
   EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
             VulkanCompositionRecordStatus::SUCCESS);
 }
@@ -295,8 +347,7 @@ TEST_F(VulkanCompositionPrimitiveTest, SourceCropAndOrientationAreCarriedToCompo
   auto pipeline = MakePipeline();
   ASSERT_TRUE(pipeline);
   auto request = Request();
-  request.videoPlacement.source = {8.0F, 4.0F, 32.0F, 16.0F};
-  request.videoPlacement.destination = {16.0F, 8.0F, 32.0F, 16.0F};
+  SetCanonicalPlacement(request, {8.0F, 4.0F, 32.0F, 16.0F}, {16.0F, 8.0F, 32.0F, 16.0F});
   ASSERT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
             VulkanCompositionRecordStatus::SUCCESS);
   EXPECT_FLOAT_EQ(recordState.constants.sourceRect[0], 8.0F);
@@ -307,7 +358,7 @@ TEST_F(VulkanCompositionPrimitiveTest, SourceCropAndOrientationAreCarriedToCompo
   EXPECT_FLOAT_EQ(recordState.constants.videoRect[1], 8.0F);
 
   recordState = {};
-  request.videoPlacement.orientationDegrees = 90;
+  SetCanonicalPlacement(request, {8.0F, 4.0F, 32.0F, 16.0F}, {16.0F, 8.0F, 32.0F, 16.0F}, 90);
   EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
             VulkanCompositionRecordStatus::SUCCESS);
   EXPECT_EQ(recordState.drawCount, 1U);
@@ -319,7 +370,42 @@ TEST_F(VulkanCompositionPrimitiveTest, OutOfBoundsSourceLayoutFailsBeforeRecordi
   auto pipeline = MakePipeline();
   ASSERT_TRUE(pipeline);
   auto request = Request();
+  ASSERT_TRUE(request.videoPlacement.canonicalGeometry);
   request.videoPlacement.source = {60.0F, 0.0F, 8.0F, 32.0F};
+  request.videoPlacement.canonicalGeometry->sample = {60.0, 0.0, 68.0, 32.0};
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::INVALID_GEOMETRY);
+  EXPECT_EQ(recordState.drawCount, 0U);
+}
+
+TEST_F(VulkanCompositionPrimitiveTest, VideoGuiRequiresCanonicalFrameResourceAndTargetGeometry)
+{
+  auto pipeline = MakePipeline();
+  ASSERT_TRUE(pipeline);
+
+  auto request = Request();
+  request.videoPlacement.canonicalGeometry.reset();
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::INVALID_VIDEO_CONTRACT);
+
+  request = Request();
+  request.video.source.sequence++;
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::INVALID_VIDEO_CONTRACT);
+
+  request = Request();
+  request.video.extent.width++;
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::INVALID_VIDEO_CONTRACT);
+
+  request = Request();
+  request.output.extent.width++;
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::INVALID_GEOMETRY);
+
+  request = Request();
+  request.videoPlacement.canonicalGeometry->warp =
+      KODI::VIDEO::VideoSpatialWarp::KODI_NONLINEAR_HORIZONTAL;
   EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
             VulkanCompositionRecordStatus::INVALID_GEOMETRY);
   EXPECT_EQ(recordState.drawCount, 0U);
@@ -345,8 +431,8 @@ TEST_F(VulkanCompositionPrimitiveTest, RejectsContractOrGeometryMismatchBeforeRe
   request = Request();
   request.videoPlacement.destination.width = 32;
   EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
-            VulkanCompositionRecordStatus::SUCCESS);
-  EXPECT_EQ(recordState.drawCount, 1U);
+            VulkanCompositionRecordStatus::INVALID_GEOMETRY);
+  EXPECT_EQ(recordState.drawCount, 0U);
 
   recordState = {};
   request = Request();

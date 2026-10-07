@@ -991,6 +991,8 @@ public:
                                                 int& current);
 
   void SetVideoSettings(const CVideoSettings& settings);
+  //! Refresh semantic geometry inputs without forcing backend resource reconfiguration.
+  void RefreshPresentationGeometry(const VideoPicture& picture, unsigned int orientation);
 
   // Gets debug info from render buffer
   virtual DEBUG_INFO_VIDEO GetDebugInfo(int idx) { return {}; }

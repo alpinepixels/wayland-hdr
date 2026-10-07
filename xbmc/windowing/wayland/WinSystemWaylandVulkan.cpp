@@ -1888,27 +1888,44 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
 
   std::optional<VulkanRuntimeFrameInput::VideoFrame> videoFrame;
   const auto presentation = m_renderManager->GetVideoPresentationInfo();
+  const auto resolveForRuntime = [&](VulkanRuntimeBundle& owner)
+      -> std::optional<VulkanRuntimeFrameInput::VideoFrame> {
+    if (!presentation.IsCurrent() || !presentation.geometryPublication ||
+        !presentation.geometryPublication->IsStructurallyValid() ||
+        presentation.geometryPublication->frame != presentation.identity ||
+        presentation.rendererCapabilities.rendererExecutionGeneration == 0)
+      return std::nullopt;
+
+    const auto* ownerComposition = owner.CompositionGraph();
+    auto* ownerVideo = owner.VideoGraph();
+    const auto& targetIdentity = owner.OutputPresentationTargetIdentity();
+    const auto targetGeneration = owner.OutputPresentationTargetGeneration();
+    const auto* completedVideo = ownerVideo
+                                     ? ownerVideo->Producer().Publication().FindExact(
+                                           presentation.identity)
+                                     : nullptr;
+    if (!ownerComposition || !completedVideo || !completedVideo->IsStructurallyValid() ||
+        !targetIdentity.IsValid() || targetGeneration == 0)
+      return std::nullopt;
+
+    const auto outputExtent = ownerComposition->Targets().Extent();
+    const KODI::VIDEO::PixelExtent processedExtent{completedVideo->extent.width,
+                                                   completedVideo->extent.height};
+    const KODI::VIDEO::CompositionResourceGeometry resource{
+        {completedVideo->targetGeneration, completedVideo->imageGeneration}, processedExtent};
+    return ResolveVulkanRuntimeVideoFrame(
+        *presentation.geometryPublication,
+        presentation.rendererCapabilities.rendererExecutionGeneration, owner.Generation(),
+        targetIdentity, {targetGeneration}, {outputExtent.width, outputExtent.height}, resource);
+  };
+
+  const auto currentFrame = resolveForRuntime(*runtime);
   std::optional<VulkanCompositionVideoPlacement> placement;
   std::optional<KODI::VIDEO::ResolvedPresentationGeometry> resolvedGeometry;
-  const auto* composition = runtime->CompositionGraph();
-  if (presentation.IsCurrent() && presentation.geometryPublication && presentation.targetUse &&
-      composition && presentation.geometryPublication->IsStructurallyValid() &&
-      presentation.geometryPublication->frame == presentation.identity &&
-      presentation.targetUse->targetIdentity == runtime->OutputPresentationTargetIdentity() &&
-      presentation.targetUse->targetGeneration.value ==
-          runtime->OutputPresentationTargetGeneration())
+  if (currentFrame)
   {
-    const auto extent = composition->Targets().Extent();
-    KODI::VIDEO::PresentationTargetGeometry targetGeometry{presentation.targetUse->targetIdentity,
-                                                           presentation.targetUse->targetGeneration,
-                                                           {extent.width, extent.height},
-                                                           std::nullopt,
-                                                           std::nullopt};
-    resolvedGeometry = KODI::VIDEO::ResolvePresentationGeometry(
-        presentation.geometryPublication->source, presentation.geometryPublication->semantic,
-        targetGeometry);
-    if (resolvedGeometry)
-      placement = MakeVulkanCompositionVideoPlacement(*resolvedGeometry, extent);
+    placement = currentFrame->placement;
+    resolvedGeometry = currentFrame->geometry;
   }
 
   if (resolvedGeometry && presentation.geometryPublication)
@@ -1916,7 +1933,11 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
     const auto& source = presentation.geometryPublication->source;
     const auto& layout = source.layout;
     const auto& semantic = presentation.geometryPublication->semantic;
-    const VideoGeometryDiagnosticKey key{semantic.identity.value,
+    const VideoGeometryDiagnosticKey key{runtime->OwnerInstanceIdentity().value,
+                                         runtime->Generation(),
+                                         resolvedGeometry->compositionResourceIdentity.targetGeneration,
+                                         resolvedGeometry->compositionResourceIdentity.imageGeneration,
+                                         semantic.identity.value,
                                          resolvedGeometry->targetIdentity.surface.generation,
                                          resolvedGeometry->targetIdentity.drawable.value,
                                          resolvedGeometry->targetGeneration.value,
@@ -1959,6 +1980,23 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
                 "physical={}x{} logical=UNAVAILABLE platformScale=UNUSED",
                 key.surfaceGeneration, key.drawableGeneration, key.targetGeneration,
                 key.targetWidth, key.targetHeight);
+      CLog::Log(LOGINFO,
+                "VIDEO-GEOMETRY-RESOURCE runtimeOwner={} runtimeGeneration={} frame={}:{}:{} "
+                "resourceTargetGeneration={} resourceImageGeneration={} expectedExtent={}x{} "
+                "actualExtent={}x{} decodedSample=({},{},{},{}) compositionSample=({},{},{},{})",
+                key.runtimeOwner, key.runtimeGeneration, presentation.identity.epoch,
+                presentation.identity.sequence, presentation.identity.timelineGeneration,
+                key.resourceTargetGeneration, key.resourceImageGeneration,
+                KODI::VIDEO::ExpectedCompositionResourceExtent(source).width,
+                KODI::VIDEO::ExpectedCompositionResourceExtent(source).height,
+                resolvedGeometry->compositionResourceExtent.width,
+                resolvedGeometry->compositionResourceExtent.height,
+                resolvedGeometry->decodedSampleProvenance.x1,
+                resolvedGeometry->decodedSampleProvenance.y1,
+                resolvedGeometry->decodedSampleProvenance.x2,
+                resolvedGeometry->decodedSampleProvenance.y2, resolvedGeometry->sample.x1,
+                resolvedGeometry->sample.y1, resolvedGeometry->sample.x2,
+                resolvedGeometry->sample.y2);
       CLog::Log(
           LOGINFO,
           "VIDEO-GEOMETRY-RESOLVE frame={}:{}:{} semantic={} surface={} drawable={} "
@@ -1988,21 +2026,19 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
     const int reason =
         !presentation.IsCurrent()                                                               ? 0
         : !presentation.geometryPublication                                                     ? 1
-        : !presentation.targetUse                                                               ? 2
-        : !composition                                                                          ? 3
-        : !presentation.geometryPublication->IsStructurallyValid()                              ? 4
-        : presentation.geometryPublication->frame != presentation.identity                      ? 5
-        : presentation.targetUse->targetIdentity != runtime->OutputPresentationTargetIdentity() ? 6
-        : presentation.targetUse->targetGeneration.value !=
-                runtime->OutputPresentationTargetGeneration()
-            ? 7
-            : 8;
+        : !runtime->CompositionGraph()                                                          ? 2
+        : !presentation.geometryPublication->IsStructurallyValid()                              ? 3
+        : presentation.geometryPublication->frame != presentation.identity                      ? 4
+        : !runtime->OutputPresentationTargetIdentity().IsValid() ||
+                  runtime->OutputPresentationTargetGeneration() == 0
+            ? 5
+            : 6;
     if (reason != m_lastVideoGeometryRejectReason)
     {
       static constexpr const char* reasons[]{
-          "PRESENTATION_NOT_CURRENT",  "PUBLICATION_ABSENT",         "TARGET_USE_ABSENT",
-          "COMPOSITION_TARGET_ABSENT", "PUBLICATION_INVALID",        "FRAME_IDENTITY_MISMATCH",
-          "TARGET_IDENTITY_MISMATCH",  "TARGET_GENERATION_MISMATCH", "RESOLUTION_REJECTED"};
+          "PRESENTATION_NOT_CURRENT", "PUBLICATION_ABSENT", "COMPOSITION_TARGET_ABSENT",
+          "PUBLICATION_INVALID", "FRAME_IDENTITY_MISMATCH", "EXECUTION_TARGET_ABSENT",
+          "RESOLUTION_REJECTED"};
       CLog::Log(LOGWARNING,
                 "VIDEO-GEOMETRY-REJECT reason={} frame={}:{}:{} semantic={} targetGeneration={}",
                 reasons[reason], presentation.identity.epoch, presentation.identity.sequence,
@@ -2010,7 +2046,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
                 presentation.geometryPublication
                     ? presentation.geometryPublication->semantic.identity.value
                     : 0,
-                presentation.targetUse ? presentation.targetUse->targetGeneration.value : 0);
+                runtime->OutputPresentationTargetGeneration());
       m_lastVideoGeometryRejectReason = reason;
     }
   }
@@ -2039,16 +2075,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
       resolvedGeometry ? resolvedGeometry->targetGeneration.value : 0,
       presentation.rendererCapabilities.rendererExecutionGeneration != 0);
 
-  const bool haveExactVideoFrame = presentation.IsCurrent() && resolvedGeometry && placement &&
-                                   presentation.rendererCapabilities
-                                           .rendererExecutionGeneration != 0;
-  if (haveExactVideoFrame)
-  {
-    videoFrame = VulkanRuntimeFrameInput::VideoFrame{
-        presentation.identity, *placement,
-        presentation.rendererCapabilities.rendererExecutionGeneration, runtime->Generation(),
-        resolvedGeometry};
-  }
+  videoFrame = currentFrame;
 
   const bool frameAccepted = runtime->SetPresentedVideoFrame(videoExpected, std::move(videoFrame));
   if (resolvedGeometry)
@@ -2085,13 +2112,8 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame() noexcept
       staged && staged != runtime && staged->HasNativeGraph())
   {
     std::optional<VulkanRuntimeFrameInput::VideoFrame> stagedFrame;
-    if (haveExactVideoFrame && staged->VideoGraph())
-    {
-      stagedFrame = VulkanRuntimeFrameInput::VideoFrame{
-          presentation.identity, *placement,
-          presentation.rendererCapabilities.rendererExecutionGeneration, staged->Generation(),
-          resolvedGeometry};
-    }
+    if (staged->VideoGraph())
+      stagedFrame = resolveForRuntime(*staged);
     if (!staged->SetPresentedVideoFrame(true, std::move(stagedFrame)))
     {
       KODI_VULKAN_DIAGNOSTIC_LOG(

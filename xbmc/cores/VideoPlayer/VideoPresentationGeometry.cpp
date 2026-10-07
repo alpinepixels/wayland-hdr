@@ -109,7 +109,7 @@ bool PresentationTargetGeometry::IsStructurallyValid() const noexcept
          (!platformScale || (std::isfinite(*platformScale) && *platformScale > 0.0));
 }
 
-std::optional<ResourceSampleRectF> ResolveResourceSampleRect(
+std::optional<DecodedResourceSampleRectF> ResolveDecodedResourceSampleRect(
     const VideoSourceGeometry& source, const VisibleSourceRectF& visible) noexcept
 {
   if (!source.IsStructurallyValid() ||
@@ -123,13 +123,36 @@ std::optional<ResourceSampleRectF> ResolveResourceSampleRect(
       visible.y2 > layout.visibleHeight)
     return std::nullopt;
 
-  ResourceSampleRectF sample{layout.cropLeft + visible.x1, layout.cropTop + visible.y1,
-                             layout.cropLeft + visible.x2, layout.cropTop + visible.y2};
+  DecodedResourceSampleRectF sample{layout.cropLeft + visible.x1, layout.cropTop + visible.y1,
+                                    layout.cropLeft + visible.x2, layout.cropTop + visible.y2};
   if (sample.x1 < layout.cropLeft || sample.y1 < layout.cropTop || sample.x2 > visibleRight ||
       sample.y2 > visibleBottom || sample.x2 > layout.decodedWidth ||
       sample.y2 > layout.decodedHeight)
     return std::nullopt;
   return sample;
+}
+
+std::optional<CompositionResourceSampleRectF> ResolveCompositionResourceSampleRect(
+    const VisibleSourceRectF& visible, const CompositionResourceGeometry& resource) noexcept
+{
+  if (!resource.IsStructurallyValid() ||
+      !PositiveRect(visible.x1, visible.y1, visible.x2, visible.y2) || visible.x1 < 0.0 ||
+      visible.y1 < 0.0 || visible.x2 > resource.extent.width ||
+      visible.y2 > resource.extent.height)
+    return std::nullopt;
+
+  // The source processor has already consumed decoded crop. The visible picture
+  // starts at the composition resource origin; never add decoded crop a second time.
+  return CompositionResourceSampleRectF{visible.x1, visible.y1, visible.x2, visible.y2};
+}
+
+PixelExtent ExpectedCompositionResourceExtent(const VideoSourceGeometry& source) noexcept
+{
+  if (!source.IsStructurallyValid())
+    return {};
+  const auto& layout = source.layout;
+  return {layout.visibleWidth != 0 ? layout.visibleWidth : layout.decodedWidth,
+          layout.visibleHeight != 0 ? layout.visibleHeight : layout.decodedHeight};
 }
 
 std::optional<TargetRectF> MapViewRectToTarget(const ViewRectF& rect,
@@ -151,15 +174,17 @@ std::optional<TargetRectF> MapViewRectToTarget(const ViewRectF& rect,
 std::optional<ResolvedPresentationGeometry> ResolvePresentationGeometry(
     const VideoSourceGeometry& source,
     const VideoSemanticGeometrySnapshot& semantic,
+    const CompositionResourceGeometry& resource,
     const PresentationTargetGeometry& target) noexcept
 {
   if (!source.IsStructurallyValid() || !semantic.IsStructurallyValid() ||
-      !target.IsStructurallyValid())
+      !resource.IsStructurallyValid() || !target.IsStructurallyValid())
     return std::nullopt;
-  auto sample = ResolveResourceSampleRect(source, semantic.source);
+  auto decodedSample = ResolveDecodedResourceSampleRect(source, semantic.source);
+  auto sample = ResolveCompositionResourceSampleRect(semantic.source, resource);
   auto destination =
       MapViewRectToTarget(semantic.destination, semantic.view, target.physicalExtent);
-  if (!sample || !destination)
+  if (!decodedSample || !sample || !destination)
     return std::nullopt;
 
   const auto original = *destination;
@@ -177,8 +202,10 @@ std::optional<ResolvedPresentationGeometry> ResolvePresentationGeometry(
                                         semantic.identity,
                                         target.identity,
                                         target.generation,
-                                        {source.layout.decodedWidth, source.layout.decodedHeight},
+                                        resource.identity,
+                                        resource.extent,
                                         target.physicalExtent,
+                                        *decodedSample,
                                         *sample,
                                         {left, top, right, bottom},
                                         semantic.rotation,
@@ -193,11 +220,42 @@ std::optional<ResolvedPresentationGeometry> ResolvePresentationGeometry(
   const double destinationHeight = original.y2 - original.y1;
   if (!(destinationWidth > 0.0 && destinationHeight > 0.0))
     return std::nullopt;
-  ResourceSampleRectF clippedSample{
-      sample->x1 + (left - original.x1) * sourceWidth / destinationWidth,
-      sample->y1 + (top - original.y1) * sourceHeight / destinationHeight,
-      sample->x2 - (original.x2 - right) * sourceWidth / destinationWidth,
-      sample->y2 - (original.y2 - bottom) * sourceHeight / destinationHeight};
+  const double u0 = std::clamp((left - original.x1) / destinationWidth, 0.0, 1.0);
+  const double u1 = std::clamp((right - original.x1) / destinationWidth, 0.0, 1.0);
+  const double v0 = std::clamp((top - original.y1) / destinationHeight, 0.0, 1.0);
+  const double v1 = std::clamp((bottom - original.y1) / destinationHeight, 0.0, 1.0);
+
+  double sampleU0{}, sampleU1{}, sampleV0{}, sampleV1{};
+  switch (semantic.rotation)
+  {
+    case VideoQuarterTurn::DEG_0:
+      sampleU0 = u0;
+      sampleU1 = u1;
+      sampleV0 = v0;
+      sampleV1 = v1;
+      break;
+    case VideoQuarterTurn::DEG_90:
+      sampleU0 = v0;
+      sampleU1 = v1;
+      sampleV0 = 1.0 - u1;
+      sampleV1 = 1.0 - u0;
+      break;
+    case VideoQuarterTurn::DEG_180:
+      sampleU0 = 1.0 - u1;
+      sampleU1 = 1.0 - u0;
+      sampleV0 = 1.0 - v1;
+      sampleV1 = 1.0 - v0;
+      break;
+    case VideoQuarterTurn::DEG_270:
+      sampleU0 = 1.0 - v1;
+      sampleU1 = 1.0 - v0;
+      sampleV0 = u0;
+      sampleV1 = u1;
+      break;
+  }
+  CompositionResourceSampleRectF clippedSample{
+      sample->x1 + sampleU0 * sourceWidth, sample->y1 + sampleV0 * sourceHeight,
+      sample->x1 + sampleU1 * sourceWidth, sample->y1 + sampleV1 * sourceHeight};
   TargetRectF clippedDestination{left, top, right, bottom};
 
   const auto safeFloor = [](double value) -> uint32_t
@@ -218,8 +276,10 @@ std::optional<ResolvedPresentationGeometry> ResolvePresentationGeometry(
                                       semantic.identity,
                                       target.identity,
                                       target.generation,
-                                      {source.layout.decodedWidth, source.layout.decodedHeight},
+                                      resource.identity,
+                                      resource.extent,
                                       target.physicalExtent,
+                                      *decodedSample,
                                       clippedSample,
                                       clippedDestination,
                                       semantic.rotation,

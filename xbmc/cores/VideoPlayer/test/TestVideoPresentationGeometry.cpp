@@ -78,6 +78,19 @@ VideoSourceGeometry Source(uint32_t cropLeft = 0,
                           cropLeft, cropTop, cropRight, cropBottom);
 }
 
+CompositionResourceGeometry Resource(const VideoSourceGeometry& source)
+{
+  return {{1, 1}, ExpectedCompositionResourceExtent(source)};
+}
+
+std::optional<ResolvedPresentationGeometry> ResolvePresentationGeometry(
+    const VideoSourceGeometry& source,
+    const VideoSemanticGeometrySnapshot& semantic,
+    const PresentationTargetGeometry& target)
+{
+  return KODI::VIDEO::ResolvePresentationGeometry(source, semantic, Resource(source), target);
+}
+
 PresentationTargetIdentity TargetIdentity(uint64_t drawable = 1)
 {
   return {{1},
@@ -105,11 +118,11 @@ TEST(TestVideoPresentationGeometry, VisiblePictureMapsToDecodedResourceCropExact
 {
   const auto source = Source(13, 7, 19, 8);
   ASSERT_TRUE(source.IsStructurallyValid());
-  const auto sample = ResolveResourceSampleRect(source, {2, 3, 102, 203});
+  const auto sample = ResolveDecodedResourceSampleRect(source, {2, 3, 102, 203});
   ASSERT_TRUE(sample);
-  EXPECT_EQ(*sample, (ResourceSampleRectF{15, 10, 115, 210}));
-  EXPECT_FALSE(ResolveResourceSampleRect(source, {-1, 0, 10, 10}));
-  EXPECT_FALSE(ResolveResourceSampleRect(source, {0, 0, 1889, 1}));
+  EXPECT_EQ(*sample, (DecodedResourceSampleRectF{15, 10, 115, 210}));
+  EXPECT_FALSE(ResolveDecodedResourceSampleRect(source, {-1, 0, 10, 10}));
+  EXPECT_FALSE(ResolveDecodedResourceSampleRect(source, {0, 0, 1889, 1}));
 }
 
 TEST(TestVideoPresentationGeometry, MapsAgainstExactPhysicalTargetWithoutPlatformScale)
@@ -133,7 +146,7 @@ TEST(TestVideoPresentationGeometry, ClipsDestinationAndSampleProportionally)
   ASSERT_TRUE(resolved);
   ASSERT_TRUE(resolved->visible);
   EXPECT_EQ(resolved->destination, (TargetRectF{0, 10, 80, 100}));
-  EXPECT_EQ(resolved->sample, (ResourceSampleRectF{20, 0, 100, 90}));
+  EXPECT_EQ(resolved->sample, (CompositionResourceSampleRectF{20, 0, 100, 90}));
   EXPECT_EQ(resolved->coverage, (TargetPixelBounds{0, 10, 80, 100}));
 }
 
@@ -238,8 +251,9 @@ TEST(TestVideoPresentationGeometry, SourceAspectFamiliesRemainSourceFactsNotTarg
     const auto resolved = ResolvePresentationGeometry(
         source, Semantic({0, 0, view.x2, view.y2}, view, view), Target({3440, 1440}));
     ASSERT_TRUE(resolved);
-    EXPECT_EQ(resolved->sample, (ResourceSampleRectF{0, 0, static_cast<double>(item.width),
-                                                     static_cast<double>(item.height)}));
+    EXPECT_EQ(resolved->sample, (CompositionResourceSampleRectF{0, 0,
+                                                                 static_cast<double>(item.width),
+                                                                 static_cast<double>(item.height)}));
   }
 }
 
@@ -247,15 +261,46 @@ TEST(TestVideoPresentationGeometry, CropOnEveryEdgeAndBottomPaddingMapOnce)
 {
   const auto cropped = SourceDimensions(1920, 1088, 1880, 1060, 7, 5, 33, 23);
   ASSERT_TRUE(cropped.IsStructurallyValid());
-  const auto sample = ResolveResourceSampleRect(cropped, {0, 0, 1880, 1060});
+  const auto decodedSample = ResolveDecodedResourceSampleRect(cropped, {0, 0, 1880, 1060});
+  const auto sample = ResolveCompositionResourceSampleRect(
+      {0, 0, 1880, 1060}, Resource(cropped));
+  ASSERT_TRUE(decodedSample);
+  EXPECT_EQ(*decodedSample, (DecodedResourceSampleRectF{7, 5, 1887, 1065}));
   ASSERT_TRUE(sample);
-  EXPECT_EQ(*sample, (ResourceSampleRectF{7, 5, 1887, 1065}));
+  EXPECT_EQ(*sample, (CompositionResourceSampleRectF{0, 0, 1880, 1060}));
 
   const auto padded = SourceDimensions(1920, 1088, 1920, 1080, 0, 0, 0, 8);
-  const auto paddedSample = ResolveResourceSampleRect(padded, {0, 0, 1920, 1080});
+  const auto paddedSample = ResolveCompositionResourceSampleRect(
+      {0, 0, 1920, 1080}, Resource(padded));
   ASSERT_TRUE(paddedSample);
-  EXPECT_EQ(*paddedSample, (ResourceSampleRectF{0, 0, 1920, 1080}));
-  EXPECT_FALSE(ResolveResourceSampleRect(padded, {0, 0, 1920, 1081}));
+  EXPECT_EQ(*paddedSample, (CompositionResourceSampleRectF{0, 0, 1920, 1080}));
+  EXPECT_FALSE(ResolveCompositionResourceSampleRect(
+      {0, 0, 1920, 1081}, Resource(padded)));
+}
+
+TEST(TestVideoPresentationGeometry, DecodedAndCompositionSamplesRemainDistinctDomains)
+{
+  const auto source = SourceDimensions(1920, 1088, 1880, 1060, 7, 5, 33, 23);
+  const CompositionResourceGeometry resource{{41, 9}, {1880, 1060}};
+
+  const auto decoded = ResolveDecodedResourceSampleRect(source, {20, 10, 120, 210});
+  const auto composition = ResolveCompositionResourceSampleRect({20, 10, 120, 210}, resource);
+  ASSERT_TRUE(decoded);
+  ASSERT_TRUE(composition);
+  EXPECT_EQ(*decoded, (DecodedResourceSampleRectF{27, 15, 127, 215}));
+  EXPECT_EQ(*composition, (CompositionResourceSampleRectF{20, 10, 120, 210}));
+  EXPECT_NE(*decoded, (DecodedResourceSampleRectF{composition->x1, composition->y1,
+                                                  composition->x2, composition->y2}));
+
+  const VisibleSourceRectF stereoEye{940, 0, 1880, 1060};
+  const auto eyeDecoded = ResolveDecodedResourceSampleRect(source, stereoEye);
+  const auto eyeComposition = ResolveCompositionResourceSampleRect(stereoEye, resource);
+  ASSERT_TRUE(eyeDecoded);
+  ASSERT_TRUE(eyeComposition);
+  EXPECT_EQ(*eyeDecoded, (DecodedResourceSampleRectF{947, 5, 1887, 1065}));
+  EXPECT_EQ(*eyeComposition, (CompositionResourceSampleRectF{940, 0, 1880, 1060}));
+
+  EXPECT_NE(resource.extent, (PixelExtent{1920, 1080}));
 }
 
 TEST(TestVideoPresentationGeometry, EveryPhysicalClipEdgeAndCornerAdjustsSamplesProportionally)
@@ -263,7 +308,7 @@ TEST(TestVideoPresentationGeometry, EveryPhysicalClipEdgeAndCornerAdjustsSamples
   struct ClipCase
   {
     ViewRectF destination;
-    ResourceSampleRectF sample;
+    CompositionResourceSampleRectF sample;
   };
   const std::array<ClipCase, 8> cases{{
       {{-20, 0, 80, 100}, {20, 0, 100, 100}},
@@ -288,6 +333,67 @@ TEST(TestVideoPresentationGeometry, EveryPhysicalClipEdgeAndCornerAdjustsSamples
                                                   std::min(100.0, cases[i].destination.x2),
                                                   std::min(100.0, cases[i].destination.y2)}));
     EXPECT_EQ(resolved->sample, cases[i].sample);
+  }
+}
+
+TEST(TestVideoPresentationGeometry, ClippingMapsThroughEveryQuarterTurn)
+{
+  struct ClipCase
+  {
+    TargetRectF destination;
+  };
+  const std::array<ClipCase, 10> clips{{
+      {{0, 0, 100, 100}}, {{-20, 0, 80, 100}}, {{20, 0, 120, 100}},
+      {{0, -20, 100, 80}}, {{0, 20, 100, 120}}, {{-20, -20, 80, 80}},
+      {{20, -20, 120, 80}}, {{-20, 20, 80, 120}}, {{20, 20, 120, 120}},
+      {{110, 0, 210, 100}},
+  }};
+  constexpr std::array turns{VideoQuarterTurn::DEG_0, VideoQuarterTurn::DEG_90,
+                             VideoQuarterTurn::DEG_180, VideoQuarterTurn::DEG_270};
+  const auto source = SourceDimensions(112, 88, 100, 80, 7, 3, 5, 5);
+  for (const auto turn : turns)
+  {
+    for (size_t i = 0; i < clips.size(); ++i)
+    {
+      SCOPED_TRACE(static_cast<int>(turn));
+      SCOPED_TRACE(i);
+      auto semantic = Semantic({0, 0, 100, 80},
+                               {clips[i].destination.x1, clips[i].destination.y1,
+                                clips[i].destination.x2, clips[i].destination.y2},
+                               {0, 0, 100, 100});
+      semantic.rotation = turn;
+      const auto resolved = ResolvePresentationGeometry(source, semantic,
+                                                        Target({100, 100}));
+      ASSERT_TRUE(resolved);
+      if (i == clips.size() - 1)
+      {
+        EXPECT_FALSE(resolved->visible);
+        continue;
+      }
+
+      const auto& d = clips[i].destination;
+      const double dw = d.x2 - d.x1;
+      const double dh = d.y2 - d.y1;
+      const double u0 = std::clamp((std::max(0.0, d.x1) - d.x1) / dw, 0.0, 1.0);
+      const double u1 = std::clamp((std::min(100.0, d.x2) - d.x1) / dw, 0.0, 1.0);
+      const double v0 = std::clamp((std::max(0.0, d.y1) - d.y1) / dh, 0.0, 1.0);
+      const double v1 = std::clamp((std::min(100.0, d.y2) - d.y1) / dh, 0.0, 1.0);
+      double sx0{}, sx1{}, sy0{}, sy1{};
+      switch (turn)
+      {
+        case VideoQuarterTurn::DEG_0:
+          sx0 = u0; sx1 = u1; sy0 = v0; sy1 = v1; break;
+        case VideoQuarterTurn::DEG_90:
+          sx0 = v0; sx1 = v1; sy0 = 1.0 - u1; sy1 = 1.0 - u0; break;
+        case VideoQuarterTurn::DEG_180:
+          sx0 = 1.0 - u1; sx1 = 1.0 - u0; sy0 = 1.0 - v1; sy1 = 1.0 - v0; break;
+        case VideoQuarterTurn::DEG_270:
+          sx0 = 1.0 - v1; sx1 = 1.0 - v0; sy0 = u0; sy1 = u1; break;
+      }
+      EXPECT_EQ(resolved->sample,
+                (CompositionResourceSampleRectF{100.0 * sx0, 80.0 * sy0,
+                                                100.0 * sx1, 80.0 * sy1}));
+    }
   }
 }
 
@@ -319,10 +425,11 @@ TEST(TestVideoPresentationGeometry, ExplicitStereoSourceRegionsAreNotSelectedAga
   for (size_t i = 0; i < selected.size(); ++i)
   {
     SCOPED_TRACE(i);
-    const auto sample = ResolveResourceSampleRect(source, selected[i]);
+    const auto sample = ResolveCompositionResourceSampleRect(
+        selected[i], Resource(source));
     ASSERT_TRUE(sample);
-    EXPECT_EQ(*sample, (ResourceSampleRectF{selected[i].x1, selected[i].y1, selected[i].x2,
-                                            selected[i].y2}));
+    EXPECT_EQ(*sample, (CompositionResourceSampleRectF{selected[i].x1, selected[i].y1,
+                                                        selected[i].x2, selected[i].y2}));
   }
 }
 
@@ -439,4 +546,13 @@ TEST(TestVideoPresentationGeometry, RendererReconstructionDoesNotOwnOrRestartIde
     ASSERT_TRUE(reconstructed);
     EXPECT_EQ(reconstructed->identity, first->identity);
   }
+
+  SemanticSnapshotRenderer changedRenderer;
+  changedRenderer.SetGeometry(CRect{0, 0, 1920, 1080}, CRect{20, 0, 1900, 1080},
+                              CRect{0, 0, 1920, 1080}, 0, false);
+  const auto changedFacts = changedRenderer.GetSemanticGeometryFacts();
+  ASSERT_TRUE(changedFacts);
+  const auto changed = authority.Observe(changedFacts);
+  ASSERT_TRUE(changed);
+  EXPECT_NE(changed->identity, first->identity);
 }

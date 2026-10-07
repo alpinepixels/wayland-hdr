@@ -572,7 +572,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture, SdrTransactionPendingThenCompletes
   input.guiLease = std::move(*guiLease);
   input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd1), video->consumerImageView,
                        guiImageView, video->consumerLayout, guiLayout, Context()};
-  input.videoPlacement = {0, 0, 4, 4};
+  input.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                video->targetGeneration, video->imageGeneration);
   input.mode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
   input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
                     KODI::VIDEO::GuiColorTransfer::LINEAR,
@@ -642,7 +643,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
     input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd8), video->consumerImageView,
                          guiImageView, video->consumerLayout, guiLayout, Context(),
                          VulkanCompositionMode::VIDEO_GUI};
-    input.videoPlacement = {0, 0, 4, 4};
+    input.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                  video->targetGeneration, video->imageGeneration);
     input.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
                       KODI::VIDEO::GuiColorPrimaries::BT709,
                       KODI::VIDEO::GuiColorTransfer::LINEAR,
@@ -847,7 +849,9 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
                             video->consumerImageView, nextGuiImageView, video->consumerLayout,
                             nextGuiLayout, Context(),
                             VulkanCompositionMode::VIDEO_GUI};
-  videoInput.videoPlacement = {0, 0, 4, 4};
+  videoInput.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                      video->targetGeneration,
+                                                      video->imageGeneration);
   videoInput.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
                          KODI::VIDEO::GuiColorPrimaries::BT709,
                          KODI::VIDEO::GuiColorTransfer::LINEAR,
@@ -902,7 +906,9 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
       reinterpret_cast<VkDescriptorSet>(0xe1), video->consumerImageView,
       guiImageView, video->consumerLayout, guiLayout, Context(),
       VulkanCompositionMode::VIDEO_GUI};
-  compositionInput.videoPlacement = {0, 0, 4, 4};
+  compositionInput.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                            video->targetGeneration,
+                                                            video->imageGeneration);
   compositionInput.mode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
   compositionInput.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
                                KODI::VIDEO::GuiColorPrimaries::BT709,
@@ -1022,7 +1028,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd8), video->consumerImageView,
                        guiImageView, video->consumerLayout, guiLayout, Context()};
   input.descriptors.mode = VulkanCompositionMode::VIDEO_GUI;
-  input.videoPlacement = {0, 0, 4, 4};
+  input.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                video->targetGeneration, video->imageGeneration);
   input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
                     KODI::VIDEO::GuiColorTransfer::LINEAR,
                     KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
@@ -1076,7 +1083,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture, HdrTransactionUsesTheRealExecutorP
   input.guiLease = std::move(*guiLease);
   input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd2), video->consumerImageView,
                        guiImageView, video->consumerLayout, guiLayout, Context()};
-  input.videoPlacement = {0, 0, 4, 4};
+  input.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                video->targetGeneration, video->imageGeneration);
   input.mode = VulkanCompositionWorkingMode::HDR_LINEAR_BT2020;
   input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
                     KODI::VIDEO::GuiColorTransfer::LINEAR,
@@ -1190,7 +1198,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture, RepeatedStaticInputsUseIndependent
     input.guiLease = std::move(*guiLease);
     input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd3), video->consumerImageView,
                          guiImageView, video->consumerLayout, guiLayout, Context()};
-    input.videoPlacement = {0, 0, 4, 4};
+    input.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                  video->targetGeneration, video->imageGeneration);
     input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
                       KODI::VIDEO::GuiColorTransfer::LINEAR,
                       KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
@@ -1246,7 +1255,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   input.guiLease = std::move(*guiLease);
   input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd6), video->consumerImageView,
                        firstGuiImageView, video->consumerLayout, firstGuiLayout, Context()};
-  input.videoPlacement = {0, 0, 4, 4};
+  input.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                video->targetGeneration, video->imageGeneration);
   input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
                     KODI::VIDEO::GuiColorTransfer::LINEAR,
                     KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
@@ -1289,7 +1299,9 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   retry.guiLease = std::move(*guiLease);
   retry.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd7), retryVideo->consumerImageView,
                        retryGuiImageView, retryVideo->consumerLayout, retryGuiLayout, Context()};
-  retry.videoPlacement = {0, 0, 4, 4};
+  retry.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                retryVideo->targetGeneration,
+                                                retryVideo->imageGeneration);
   retry.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
                     KODI::VIDEO::GuiColorTransfer::LINEAR,
                     KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
@@ -1338,7 +1350,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture, OutputAcquisitionFailureReleasesPr
   input.guiLease = std::move(*guiLease);
   input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd4), video->consumerImageView,
                        guiImageView, video->consumerLayout, guiLayout, Context()};
-  input.videoPlacement = {0, 0, 4, 4};
+  input.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                video->targetGeneration, video->imageGeneration);
   input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
                     KODI::VIDEO::GuiColorTransfer::LINEAR,
                     KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
@@ -1371,7 +1384,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture, CompletionFailureContainsIssuedTra
   input.guiLease = std::move(*guiLease);
   input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd5), video->consumerImageView,
                        guiImageView, video->consumerLayout, guiLayout, Context()};
-  input.videoPlacement = {0, 0, 4, 4};
+  input.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                video->targetGeneration, video->imageGeneration);
   input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
                     KODI::VIDEO::GuiColorTransfer::LINEAR,
                     KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};

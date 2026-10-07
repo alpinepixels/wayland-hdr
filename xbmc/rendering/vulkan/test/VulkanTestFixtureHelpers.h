@@ -1,8 +1,10 @@
 #pragma once
 
 #include "rendering/vulkan/VulkanGraphicsPipeline.h"
+#include "rendering/vulkan/VulkanCompositionPrimitive.h"
 #include "rendering/vulkan/VulkanOffscreenDraw.h"
 #include "rendering/vulkan/VulkanOffscreenTarget.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 
 #include <memory>
 #include <string>
@@ -58,6 +60,41 @@ inline const VkPipeline Pipeline = reinterpret_cast<VkPipeline>(0xc1);
 inline GraphicsExecutionContextIdentity Identity()
 {
   return {GraphicsBackendType::VULKAN, {7}, 19};
+}
+
+inline VulkanCompositionVideoPlacement CanonicalVideoPlacement(
+    const VideoPictureIdentity& frame,
+    VkExtent2D resourceExtent,
+    VkExtent2D targetExtent,
+    uint64_t resourceTargetGeneration = 1,
+    uint64_t resourceImageGeneration = 1)
+{
+  using namespace KODI::VIDEO;
+  const PresentationTargetIdentity target{
+      {1}, {1}, {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+               OutputColorTransfer::SDR, OutputColorRange::FULL, OutputEncoding::SDR_BT709},
+      {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN}};
+  const ResolvedPresentationGeometry geometry{
+      frame,
+      {1},
+      target,
+      {1},
+      {resourceTargetGeneration, resourceImageGeneration},
+      {resourceExtent.width, resourceExtent.height},
+      {targetExtent.width, targetExtent.height},
+      {0, 0, static_cast<double>(resourceExtent.width),
+       static_cast<double>(resourceExtent.height)},
+      {0, 0, static_cast<double>(resourceExtent.width),
+       static_cast<double>(resourceExtent.height)},
+      {0, 0, static_cast<double>(targetExtent.width),
+       static_cast<double>(targetExtent.height)},
+      VideoQuarterTurn::DEG_0,
+      VideoSpatialWarp::LINEAR,
+      {0, 0, targetExtent.width, targetExtent.height},
+      true};
+  const auto placement = MakeVulkanCompositionVideoPlacement(geometry, targetExtent);
+  return placement.value_or(VulkanCompositionVideoPlacement{});
 }
 inline VkResult VKAPI_PTR Format(VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling,
                                  VkImageUsageFlags, VkImageCreateFlags, VkImageFormatProperties* p)

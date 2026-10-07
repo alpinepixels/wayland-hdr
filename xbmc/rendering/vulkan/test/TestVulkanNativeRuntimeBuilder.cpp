@@ -34,6 +34,56 @@
 
 using namespace KODI::RENDERING::VULKAN;
 
+namespace
+{
+VulkanRuntimeFrameInput::VideoFrame MakeCanonicalVideoFrame(
+    VulkanRuntimeBundle& bundle,
+    const VideoPictureIdentity& source,
+    VulkanRuntimeVideoGraph* exactVideoGraph = nullptr)
+{
+  VulkanRuntimeFrameInput::VideoFrame frame;
+  auto* videoGraph = exactVideoGraph ? exactVideoGraph : bundle.VideoGraph();
+  const auto* published = videoGraph ? videoGraph->Producer().Publication().FindExact(source)
+                                     : nullptr;
+  const auto* composition = bundle.CompositionGraph();
+  if (!published || !composition || !published->IsStructurallyValid())
+    return frame;
+
+  const auto outputExtent = composition->Targets().Extent();
+  const auto& resourceExtent = published->extent;
+  const auto& targetIdentity = bundle.OutputPresentationTargetIdentity();
+  const auto targetGeneration = bundle.OutputPresentationTargetGeneration();
+  if (!targetIdentity.IsValid() || targetGeneration == 0)
+    return frame;
+
+  frame.source = source;
+  frame.rendererExecutionGeneration = 7;
+  frame.runtimeGeneration = bundle.Generation();
+  frame.geometry = KODI::VIDEO::ResolvedPresentationGeometry{
+      source,
+      {1},
+      targetIdentity,
+      {targetGeneration},
+      {published->targetGeneration, published->imageGeneration},
+      {resourceExtent.width, resourceExtent.height},
+      {outputExtent.width, outputExtent.height},
+      {0, 0, static_cast<double>(resourceExtent.width),
+       static_cast<double>(resourceExtent.height)},
+      {0, 0, static_cast<double>(resourceExtent.width),
+       static_cast<double>(resourceExtent.height)},
+      {0, 0, static_cast<double>(outputExtent.width),
+       static_cast<double>(outputExtent.height)},
+      KODI::VIDEO::VideoQuarterTurn::DEG_0,
+      KODI::VIDEO::VideoSpatialWarp::LINEAR,
+      {0, 0, outputExtent.width, outputExtent.height},
+      true};
+  const auto placement = MakeVulkanCompositionVideoPlacement(*frame.geometry, outputExtent);
+  if (placement)
+    frame.placement = *placement;
+  return frame;
+}
+} // namespace
+
 class CScopedVulkanTestProcessThread final
 {
 public:
@@ -290,7 +340,16 @@ public:
 
   static bool BindRenderer(CRenderManager& manager, CBaseRenderer* renderer)
   {
-    return manager.SetRendererForLifecycleTest(renderer, true);
+    if (!manager.SetRendererForLifecycleTest(renderer, true))
+      return false;
+    if (renderer)
+    {
+      renderer->SetSemanticGeometryChangedCallback(
+          [&manager](std::optional<KODI::VIDEO::VideoSemanticGeometryFacts> facts)
+          { manager.ObserveSemanticGeometryFacts(facts); });
+      manager.ObserveSemanticGeometryFacts(renderer->GetSemanticGeometryFacts());
+    }
+    return true;
   }
 
   static void ConfigurePresentationPool(CRenderManager& manager, int size)
@@ -1592,8 +1651,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
   state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
   ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
-  videoInput.videoFrame = VulkanRuntimeFrameInput::VideoFrame{
-      source, {0, 0, 64, 36}, 7, bundle.Generation()};
+  videoInput.videoFrame = MakeCanonicalVideoFrame(bundle, source);
   EXPECT_EQ(coordinator->Advance(videoInput), VulkanRuntimeFrameCoordinatorStatus::PENDING);
   EXPECT_EQ(coordinator->LastAcceptedCompositionMode(), VulkanCompositionMode::VIDEO_GUI);
   EXPECT_EQ(executor->State(), VulkanCompositionFrameStatus::PENDING);
@@ -1673,8 +1731,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   auto videoInput = GuiOnlyFrameInput(bundle);
   videoInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
   videoInput.videoExpected = true;
-  videoInput.videoFrame = VulkanRuntimeFrameInput::VideoFrame{
-      source, {0, 0, 64, 36}, 7, bundle.Generation()};
+  videoInput.videoFrame = MakeCanonicalVideoFrame(bundle, source);
   EXPECT_EQ(coordinator->Advance(videoInput), VulkanRuntimeFrameCoordinatorStatus::PENDING);
   EXPECT_EQ(coordinator->LastAcceptedCompositionMode(), VulkanCompositionMode::VIDEO_GUI);
   EXPECT_EQ(compositionExecutor->State(), VulkanCompositionFrameStatus::PENDING);
@@ -1932,8 +1989,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
     auto input = GuiOnlyFrameInput(bundle);
     input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
     input.videoExpected = true;
-    input.videoFrame = VulkanRuntimeFrameInput::VideoFrame{
-        source, {0, 0, 64, 36}, 7, bundle.Generation()};
+    input.videoFrame = MakeCanonicalVideoFrame(bundle, source, videoGraph.get());
     ASSERT_EQ(coordinator.Advance(input),
               VulkanRuntimeFrameCoordinatorStatus::PENDING);
     EXPECT_FALSE(bundle.GuiGraph()->Frame().HasUnconsumedCompletedLease());
@@ -1982,8 +2038,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   auto nextInput = GuiOnlyFrameInput(bundle);
   nextInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
   nextInput.videoExpected = true;
-  nextInput.videoFrame = VulkanRuntimeFrameInput::VideoFrame{
-      sourceNext, {0, 0, 64, 36}, 7, bundle.Generation()};
+  nextInput.videoFrame = MakeCanonicalVideoFrame(bundle, sourceNext, videoGraph.get());
   EXPECT_TRUE(coordinator.HasUnconsumedAcceptedVideoInput(nextInput));
   VulkanOutputTargetHandle secondOutputHandle;
   VulkanCompositionTargetIdentity secondCompositionIdentity;
@@ -2007,14 +2062,19 @@ TEST(VulkanNativeRuntimeBuilderTest,
   geometryOnlyInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
   geometryOnlyInput.videoExpected = true;
   geometryOnlyInput.videoFrame =
-      VulkanRuntimeFrameInput::VideoFrame{sourceNext, {0, 0, 64, 36}, 7, bundle.Generation()};
+      MakeCanonicalVideoFrame(bundle, sourceNext, videoGraph.get());
   EXPECT_FALSE(coordinator.HasUnconsumedAcceptedVideoInput(geometryOnlyInput));
   const auto acceptedRuntimeGeneration = geometryOnlyInput.videoFrame->runtimeGeneration;
-  geometryOnlyInput.videoFrame->placement.source = {4.0F, 0.0F, 60.0F, 36.0F};
+  geometryOnlyInput.videoFrame->geometry->destination.x1 = 3.0;
+  geometryOnlyInput.videoFrame->geometry->destination.x2 = 60.0;
+  geometryOnlyInput.videoFrame->placement = *MakeVulkanCompositionVideoPlacement(
+      *geometryOnlyInput.videoFrame->geometry, bundle.CompositionGraph()->Targets().Extent());
   EXPECT_TRUE(coordinator.HasUnconsumedAcceptedVideoInput(geometryOnlyInput));
   EXPECT_EQ(geometryOnlyInput.videoFrame->runtimeGeneration, acceptedRuntimeGeneration);
-  geometryOnlyInput.videoFrame->placement.source = {0.0F, 0.0F, 64.0F, 36.0F};
-  geometryOnlyInput.videoFrame->placement.destination.x = 3.0F;
+  geometryOnlyInput.videoFrame->geometry->destination.x1 = 4.0;
+  geometryOnlyInput.videoFrame->geometry->destination.x2 = 61.0;
+  geometryOnlyInput.videoFrame->placement = *MakeVulkanCompositionVideoPlacement(
+      *geometryOnlyInput.videoFrame->geometry, bundle.CompositionGraph()->Targets().Extent());
   EXPECT_TRUE(coordinator.HasUnconsumedAcceptedVideoInput(geometryOnlyInput));
   ASSERT_TRUE(videoGraph->Producer().Publication().Current());
   const auto publishedVideoSource = videoGraph->Producer().Publication().Current()->source;
@@ -2996,8 +3056,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
       KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
           static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS)));
 
-  const VulkanRuntimeFrameInput::VideoFrame videoFrame{
-      source, {0, 0, 64, 36}, 7, bundle.Generation()};
+  const VulkanRuntimeFrameInput::VideoFrame videoFrame = MakeCanonicalVideoFrame(bundle, source);
   ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, videoFrame));
 
   ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
@@ -3011,8 +3070,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   auto input = GuiOnlyFrameInput(bundle);
   input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
   input.videoExpected = true;
-  input.videoFrame = VulkanRuntimeFrameInput::VideoFrame{
-      source, {0, 0, 64, 36}, 7, bundle.Generation()};
+  input.videoFrame = MakeCanonicalVideoFrame(bundle, source);
   input.outputTransform = bundle.OutputTransform();
   input.outputTransformGeneration = bundle.OutputTransformGeneration();
   input.realizationGeneration = bundle.SwapchainGeneration();
@@ -3539,10 +3597,21 @@ TEST(VulkanNativeRuntimeBuilderTest,
     EXPECT_TRUE(bundle.VideoGraph()->Producer().HasActiveTransaction());
     EXPECT_EQ(attachState.renderCalls, expectedPresentCount + 1);
 
-    const VulkanRuntimeFrameInput::VideoFrame videoFrame{
-        source, {0, 0, 64, 36},
-        CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager),
-        bundle.Generation()};
+    // The producer publishes the exact post-libplacebo resource before the
+    // composition frame is admitted. Build canonical geometry from that
+    // completed publication rather than inventing a placement-only frame.
+    const uint64_t producerCompletionValue = state.lastTimelineSignalValue;
+    ASSERT_NE(producerCompletionValue, 0U);
+    state.completedValue = std::max(state.completedValue, producerCompletionValue);
+    const auto producerCompletion = bundle.VideoGraph()->ReconcilePendingSubmission();
+    ASSERT_EQ(producerCompletion.status,
+              KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS);
+    ASSERT_EQ(producerCompletion.completed, 1U);
+    ASSERT_FALSE(bundle.VideoGraph()->Producer().HasActiveTransaction());
+    ASSERT_NE(bundle.VideoGraph()->Producer().Publication().FindExact(source), nullptr);
+    const VulkanRuntimeFrameInput::VideoFrame videoFrame =
+        MakeCanonicalVideoFrame(bundle, source);
+    ASSERT_TRUE(videoFrame.geometry);
     ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, videoFrame));
     ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
 

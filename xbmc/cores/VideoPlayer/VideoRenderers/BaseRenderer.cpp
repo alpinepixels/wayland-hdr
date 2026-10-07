@@ -600,6 +600,28 @@ void CBaseRenderer::EnableAlwaysClip()
 void CBaseRenderer::SetVideoSettings(const CVideoSettings &settings)
 {
   m_videoSettings = settings;
+  if (CServiceBroker::GetWinSystem())
+  {
+    SetViewMode(m_videoSettings.m_ViewMode);
+    ManageRenderArea();
+  }
+}
+
+void CBaseRenderer::RefreshPresentationGeometry(const VideoPicture& picture,
+                                               unsigned int orientation)
+{
+  if (!CServiceBroker::GetWinSystem())
+    return;
+
+  m_sourceWidth = picture.iWidth;
+  m_sourceHeight = picture.iHeight;
+  m_renderOrientation = orientation;
+  // A picture refresh supplies stereo layout, but cadence remains renderer state.
+  m_iFlags = (m_iFlags & ~CONF_FLAGS_STEREO_MODE_MASK(~0u)) |
+             (GetFlagsStereoMode(picture.stereoMode) & CONF_FLAGS_STEREO_MODE_MASK(~0u));
+  CalculateFrameAspectRatio(picture.iDisplayWidth, picture.iDisplayHeight);
+  SetViewMode(m_videoSettings.m_ViewMode);
+  ManageRenderArea();
   if (m_semanticGeometryChangedCallback)
     m_semanticGeometryChangedCallback(GetSemanticGeometryFacts());
 }

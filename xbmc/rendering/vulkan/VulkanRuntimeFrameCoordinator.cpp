@@ -43,6 +43,40 @@ void LogOutputFinalizeFailure(const char* predicate,
 
 } // namespace
 
+std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFrame(
+    const KODI::VIDEO::VideoPresentationGeometryPublication& publication,
+    uint64_t rendererExecutionGeneration,
+    uint64_t runtimeGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
+    KODI::VIDEO::PresentationTargetGeneration targetGeneration,
+    KODI::VIDEO::PixelExtent outputExtent,
+    const KODI::VIDEO::CompositionResourceGeometry& compositionResource) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!publication.IsStructurallyValid() || rendererExecutionGeneration == 0 ||
+      runtimeGeneration == 0 || !targetIdentity.IsValid() || !targetGeneration.IsValid() ||
+      !outputExtent.IsValid() || !compositionResource.IsStructurallyValid() ||
+      compositionResource.extent != ExpectedCompositionResourceExtent(publication.source))
+    return std::nullopt;
+
+  const PresentationTargetGeometry target{targetIdentity, targetGeneration, outputExtent,
+                                           std::nullopt, std::nullopt};
+  const auto geometry = ResolvePresentationGeometry(publication.source, publication.semantic,
+                                                    compositionResource, target);
+  if (!geometry || geometry->frameIdentity != publication.frame)
+    return std::nullopt;
+  auto placement = MakeVulkanCompositionVideoPlacement(
+      *geometry, {outputExtent.width, outputExtent.height});
+  if (!placement)
+    return std::nullopt;
+
+  VulkanRuntimeFrameInput::VideoFrame frame{publication.frame, std::move(*placement),
+                                            rendererExecutionGeneration, runtimeGeneration,
+                                            *geometry};
+  return frame.IsValid() ? std::optional<VulkanRuntimeFrameInput::VideoFrame>(std::move(frame))
+                         : std::nullopt;
+}
+
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Advance(
     const VulkanRuntimeFrameInput& input) noexcept
 {
@@ -117,24 +151,29 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
       decision = 3;
       reason = "INVALID_SOURCE_IDENTITY";
     }
-    else if (!frame->placement.IsStructurallyValid())
+    else if (!frame->IsValid())
     {
       decision = 4;
+      reason = "CANONICAL_GEOMETRY_CONTRACT_INVALID";
+    }
+    else if (!frame->placement.IsStructurallyValid())
+    {
+      decision = 5;
       reason = "INVALID_PLACEMENT";
     }
     else if (frame->rendererExecutionGeneration == 0)
     {
-      decision = 5;
+      decision = 6;
       reason = "MISSING_RENDERER_EXECUTION_GENERATION";
     }
     else if (frame->runtimeGeneration == 0)
     {
-      decision = 6;
+      decision = 7;
       reason = "MISSING_RUNTIME_GENERATION";
     }
     else if (!m_video)
     {
-      decision = 7;
+      decision = 8;
       reason = "VIDEO_GRAPH_UNAVAILABLE";
     }
     else
@@ -144,26 +183,49 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
       current = publication.FindExact(frame->source);
       if (!current)
       {
-        decision = latest ? 8 : 9;
+        decision = latest ? 9 : 10;
         reason = latest ? "PUBLICATION_SOURCE_MISMATCH" : "PUBLICATION_CURRENT_ABSENT";
       }
       else if (!current->IsStructurallyValid())
       {
         current = nullptr;
-        decision = 10;
+        decision = 11;
         reason = "PUBLICATION_CURRENT_INVALID";
       }
       else if (current->executionContext != m_composition->ExecutionContext())
       {
         current = nullptr;
-        decision = 11;
+        decision = 12;
         reason = "PUBLICATION_CONTEXT_MISMATCH";
+      }
+      else if (current->extent.width != frame->geometry->compositionResourceExtent.width ||
+               current->extent.height != frame->geometry->compositionResourceExtent.height)
+      {
+        current = nullptr;
+        decision = 13;
+        reason = "COMPOSITION_RESOURCE_EXTENT_MISMATCH";
+      }
+      else if (current->targetGeneration !=
+                   frame->geometry->compositionResourceIdentity.targetGeneration ||
+               current->imageGeneration !=
+                   frame->geometry->compositionResourceIdentity.imageGeneration)
+      {
+        current = nullptr;
+        decision = 14;
+        reason = "COMPOSITION_RESOURCE_IDENTITY_MISMATCH";
+      }
+      else if (m_composition->Targets().Extent().width != frame->geometry->targetExtent.width ||
+               m_composition->Targets().Extent().height != frame->geometry->targetExtent.height)
+      {
+        current = nullptr;
+        decision = 15;
+        reason = "EXECUTION_TARGET_EXTENT_MISMATCH";
       }
       else if (!current->IsCurrentFor(m_composition->ExecutionContext(), frame->source,
                                       current->targetGeneration, current->imageGeneration))
       {
         current = nullptr;
-        decision = 12;
+        decision = 16;
         reason = "PUBLICATION_NOT_CURRENT";
       }
     }

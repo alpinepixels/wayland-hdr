@@ -3701,6 +3701,10 @@ bool CRenderManager::Configure(const VideoPicture& picture,
         m_orientation == orientation && m_NumberBuffers == buffers &&
         !m_pRenderer->ConfigChanged(picture))
     {
+      // Storage compatibility permits backend resource reuse, but display geometry and stereo
+      // semantics can still change for the same decoded layout. Recompute/publish those facts at
+      // the authoritative configuration boundary without rebuilding the renderer resources.
+      m_pRenderer->RefreshPresentationGeometry(picture, orientation);
       if (m_fps != fps)
       {
         CLog::Log(LOGDEBUG, "CRenderManager::Configure - framerate changed from {:4.2f} to {:4.2f}",

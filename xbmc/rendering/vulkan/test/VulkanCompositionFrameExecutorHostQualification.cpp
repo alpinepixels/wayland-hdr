@@ -15,6 +15,7 @@
 #include "rendering/vulkan/VulkanGuiWorkingTargetContract.h"
 #include "rendering/vulkan/VulkanInstance.h"
 #include "rendering/vulkan/VulkanLibplaceboProducerBundle.h"
+#include "rendering/vulkan/test/VulkanTestFixtureHelpers.h"
 #include "threads/CriticalSection.h"
 
 #include <cstdint>
@@ -463,11 +464,19 @@ int main()
   const auto markerBefore = completion->LastAllocatedValue();
   VulkanCompositionFrameExecutor executor(producer->Publication(), guiPool, outputPool, commands,
                                           *completion, *pipeline, identity);
+  const auto* completedVideo = producer->Publication().FindExact(picture.identity);
+  if (!completedVideo)
+  {
+    wl_display_disconnect(display);
+    return Blocked("video_publication", "exact_target");
+  }
   VulkanCompositionFrameInput input;
   input.source = picture.identity;
   input.guiLease = std::move(*guiLease);
   input.descriptors = descriptorBinding;
-  input.videoPlacement = {0, 0, Width, Height};
+  input.videoPlacement = KODI::RENDERING::VULKAN::TEST::CanonicalVideoPlacement(
+      picture.identity, {Width, Height}, {Width, Height}, completedVideo->targetGeneration,
+      completedVideo->imageGeneration);
   input.mode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
   input.guiColor = {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
                     GuiColorDomainQualification::QUALIFIED};

@@ -17,6 +17,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RendererFallbackPolicy.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
@@ -24,9 +25,11 @@
 #include "messaging/ApplicationMessenger.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushTransaction.h"
 #include "windowing/WinSystem.h"
+#include "windowing/GraphicContext.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 #include "jobs/JobManager.h"
+#include "settings/DisplaySettings.h"
 
 #include <future>
 #include <limits>
@@ -73,6 +76,7 @@ protected:
 class CRecordingOutputCommandWinSystem final : public CWinSystemBase
 {
 public:
+  CRenderSystemBase* GetRenderSystem() override { return renderSystem; }
   bool CreateNewWindow(const std::string&, bool, RESOLUTION_INFO&) override { return true; }
   bool ResizeWindow(int, int, int, int) override { return true; }
   bool SetFullScreen(bool, RESOLUTION_INFO&, bool) override { return true; }
@@ -145,6 +149,7 @@ public:
   DisplayCapabilityQuery displayQuery{};
   HDR_STATUS osHdrStatus{HDR_STATUS::HDR_UNSUPPORTED};
   bool accept{true};
+  CRenderSystemBase* renderSystem{nullptr};
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus deliveryStatus{
       KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED};
   std::vector<KODI::VIDEO::CurrentOutputAuthorizationCommand> commands;
@@ -507,6 +512,9 @@ public:
     m_viewRect = view;
     m_renderOrientation = orientation;
   }
+
+  void SetRenderFlagsForTest(unsigned int flags) { m_iFlags = flags; }
+  unsigned int RenderFlagsForTest() const { return m_iFlags; }
 
   std::mutex operationMutex;
   std::condition_variable operationCondition;
@@ -2555,6 +2563,12 @@ public:
                                 int buffers)
   {
     ASSERT_TRUE(SetRenderer(manager, renderer));
+    renderer->SetSemanticGeometryChangedCallback(
+        [&manager](std::optional<KODI::VIDEO::VideoSemanticGeometryFacts> facts)
+        { manager.ObserveSemanticGeometryFacts(facts); });
+    const auto initialFacts = renderer->GetSemanticGeometryFacts();
+    if (initialFacts)
+      manager.ObserveSemanticGeometryFacts(initialFacts);
 
     std::unique_lock stateLock(manager.m_statelock);
     std::unique_lock presentationLock(manager.m_presentlock);
@@ -2565,6 +2579,12 @@ public:
     manager.m_bRenderGUI = true;
     manager.m_acceptingPresentations = true;
     manager.SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RUNNING);
+  }
+
+  static std::optional<KODI::VIDEO::VideoSemanticGeometrySnapshot> SemanticGeometry(
+      const CRenderManager& manager)
+  {
+    return manager.GetAuthoritativeSemanticGeometry();
   }
 
   static void SetPresentationLifecycleLocked(
@@ -6281,6 +6301,191 @@ TEST(TestRenderManagerReconfigure,
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+class CSemanticGeometryTestRenderSystem final : public CRenderSystemBase
+{
+public:
+  bool InitRenderSystem() override { return true; }
+  bool DestroyRenderSystem() override { return true; }
+  bool ResetRenderSystem(int, int) override { return true; }
+  bool BeginRender() override { return true; }
+  bool EndRender() override { return true; }
+  void PresentRender(bool, bool) override {}
+  bool ClearBuffers(KODI::UTILS::COLOR::Color) override { return true; }
+  bool IsExtSupported(const char*) const override { return false; }
+  void SetViewPort(const CRect&) override {}
+  void GetViewPort(CRect&) override {}
+  void SetScissors(const CRect&) override {}
+  void ResetScissors() override {}
+  void CaptureStateBlock() override {}
+  void ApplyStateBlock() override {}
+  void SetCameraPosition(const CPoint&, int, int, float) override {}
+};
+
+class SemanticGeometryFastPathTestContext final
+{
+public:
+  CSemanticGeometryTestRenderSystem renderSystem;
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration winSystemRegistration{&winSystem};
+  CDVDClock clock;
+  CTestSubmissionRenderer renderer{RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE};
+  CRenderManager manager{clock, nullptr};
+  VideoPicture picture;
+
+  explicit SemanticGeometryFastPathTestContext(
+      const std::string& stereoMode = "mono",
+      unsigned int initialFlags = CONF_FLAGS_FULLSCREEN)
+    : previousPixelRatio(CDisplaySettings::GetInstance().GetPixelRatio()),
+      previousZoom(CDisplaySettings::GetInstance().GetZoomAmount()),
+      previousVerticalShift(CDisplaySettings::GetInstance().GetVerticalShift()),
+      previousNonlinear(CDisplaySettings::GetInstance().IsNonLinearStretched())
+  {
+    winSystem.renderSystem = &renderSystem;
+    auto& graphics = winSystem.GetGfxContext();
+    graphics.SetViewWindow(0.0F, 0.0F, 1920.0F, 1080.0F);
+    picture.iWidth = 1920;
+    picture.iHeight = 1080;
+    picture.iDisplayWidth = 1920;
+    picture.iDisplayHeight = 1080;
+    picture.stereoMode = stereoMode;
+    picture.identity = {4, 10, 2};
+    renderer.SetRenderFlagsForTest(initialFlags);
+    renderer.RefreshPresentationGeometry(picture, 0);
+    CTestRenderManagerFlushAccess::ConfigureFastPath(manager, &renderer, picture, 0, 4);
+  }
+
+  ~SemanticGeometryFastPathTestContext()
+  {
+    CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+    CDisplaySettings::GetInstance().SetPixelRatio(previousPixelRatio);
+    CDisplaySettings::GetInstance().SetZoomAmount(previousZoom);
+    CDisplaySettings::GetInstance().SetVerticalShift(previousVerticalShift);
+    CDisplaySettings::GetInstance().SetNonLinearStretched(previousNonlinear);
+  }
+
+  bool Configure(const VideoPicture& next)
+  {
+    return manager.Configure(next, 24.0F, 0, 4);
+  }
+
+  std::optional<KODI::VIDEO::VideoSemanticGeometrySnapshot> Semantic() const
+  {
+    return CTestRenderManagerFlushAccess::SemanticGeometry(manager);
+  }
+
+  CRect SourceRect() const
+  {
+    CRect source;
+    CRect destination;
+    CRect view;
+    renderer.GetVideoRect(source, destination, view);
+    return source;
+  }
+
+private:
+  const float previousPixelRatio;
+  const float previousZoom;
+  const float previousVerticalShift;
+  const bool previousNonlinear;
+};
+
+TEST(TestRenderManagerConfigure, SemanticFastPathReusesSameResourceAndIdentity)
+{
+  SemanticGeometryFastPathTestContext context;
+  const auto before = context.Semantic();
+  ASSERT_TRUE(before);
+
+  ASSERT_TRUE(context.Configure(context.picture));
+
+  const auto after = context.Semantic();
+  ASSERT_TRUE(after);
+  EXPECT_EQ(after->identity, before->identity);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::UsesRenderer(context.manager, &context.renderer));
+  EXPECT_EQ(context.renderer.configureCalls, 0);
+  EXPECT_EQ(context.renderer.flushCalls, 0);
+}
+
+TEST(TestRenderManagerConfigure, SemanticFastPathRecomputesDisplayAspectWithoutResourceRebuild)
+{
+  SemanticGeometryFastPathTestContext context;
+  const auto before = context.Semantic();
+  ASSERT_TRUE(before);
+
+  VideoPicture changedDisplay;
+  changedDisplay.SetParams(context.picture);
+  changedDisplay.identity = context.picture.identity;
+  changedDisplay.iDisplayWidth = 1600;
+  changedDisplay.iDisplayHeight = 1000;
+  ASSERT_TRUE(context.Configure(changedDisplay));
+
+  const auto after = context.Semantic();
+  ASSERT_TRUE(after);
+  EXPECT_NE(after->identity, before->identity);
+  EXPECT_NE(after->destination, before->destination);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::UsesRenderer(context.manager, &context.renderer));
+  EXPECT_EQ(context.renderer.configureCalls, 0);
+  EXPECT_EQ(context.renderer.flushCalls, 0);
+}
+
+TEST(TestRenderManagerConfigure, SemanticFastPathChangesStereoModeAndPreservesCadence)
+{
+  SemanticGeometryFastPathTestContext context(
+      "right_left", CONF_FLAGS_FULLSCREEN | GetFlagsStereoMode("right_left"));
+  auto& graphics = context.winSystem.GetGfxContext();
+  graphics.SetStereoView(RenderStereoView::LEFT);
+  context.renderer.RefreshPresentationGeometry(context.picture, 0);
+  const auto before = context.Semantic();
+  ASSERT_TRUE(before);
+  EXPECT_EQ(CONF_FLAGS_STEREO_CADENCE(context.renderer.RenderFlagsForTest()),
+            CONF_FLAGS_STEREO_CADANCE_RIGHT_LEFT);
+  EXPECT_EQ(context.SourceRect(), CRect(960, 0, 1920, 1080));
+  const unsigned int unrelatedFlags =
+      context.renderer.RenderFlagsForTest() &
+      ~(CONF_FLAGS_STEREO_MODE_MASK(~0u) | CONF_FLAGS_STEREO_CADENCE(~0u));
+
+  VideoPicture changedMode;
+  changedMode.SetParams(context.picture);
+  changedMode.identity = context.picture.identity;
+  changedMode.stereoMode = "top_bottom";
+  ASSERT_TRUE(context.Configure(changedMode));
+
+  const auto after = context.Semantic();
+  ASSERT_TRUE(after);
+  EXPECT_NE(after->identity, before->identity);
+  EXPECT_EQ(CONF_FLAGS_STEREO_MODE_MASK(context.renderer.RenderFlagsForTest()),
+            CONF_FLAGS_STEREO_MODE_TAB);
+  EXPECT_EQ(CONF_FLAGS_STEREO_CADENCE(context.renderer.RenderFlagsForTest()),
+            CONF_FLAGS_STEREO_CADANCE_RIGHT_LEFT);
+  EXPECT_NE(context.SourceRect(), CRect(960, 0, 1920, 1080));
+  EXPECT_EQ(context.SourceRect(), CRect(0, 540, 1920, 1080));
+  EXPECT_EQ(context.renderer.RenderFlagsForTest() &
+                ~(CONF_FLAGS_STEREO_MODE_MASK(~0u) | CONF_FLAGS_STEREO_CADENCE(~0u)),
+            unrelatedFlags);
+  EXPECT_EQ(context.renderer.configureCalls, 0);
+  EXPECT_EQ(context.renderer.flushCalls, 0);
+}
+
+TEST(TestRenderManagerConfigure, SemanticFastPathFrameSequenceChangeRetainsIdentity)
+{
+  SemanticGeometryFastPathTestContext context;
+  const auto before = context.Semantic();
+  ASSERT_TRUE(before);
+
+  VideoPicture nextFrame;
+  nextFrame.SetParams(context.picture);
+  nextFrame.identity = context.picture.identity;
+  ++nextFrame.identity.sequence;
+  ASSERT_TRUE(context.Configure(nextFrame));
+
+  const auto after = context.Semantic();
+  ASSERT_TRUE(after);
+  EXPECT_EQ(after->identity, before->identity);
+  EXPECT_EQ(after->source, before->source);
+  EXPECT_EQ(context.renderer.configureCalls, 0);
+  EXPECT_EQ(context.renderer.flushCalls, 0);
 }
 
 TEST(TestRenderManagerConfigure, MetadataOnlyDifferenceUsesExistingRenderer)
