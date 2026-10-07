@@ -798,6 +798,10 @@ protected:
   bool SetRendererForLifecycleTest(CBaseRenderer* renderer, bool isProcessThread);
   RendererExecutionBindResult PublishRendererExecutionLifetimeLocked(CBaseRenderer& renderer);
   [[nodiscard]] bool IsConfigurationStillCurrentLocked() const;
+  void ObserveSemanticGeometryFacts(
+      const std::optional<KODI::VIDEO::VideoSemanticGeometryFacts>& facts) noexcept;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoSemanticGeometrySnapshot>
+  GetAuthoritativeSemanticGeometry() const noexcept;
 
   CBaseRenderer* m_pRenderer = nullptr;
   VIDEOPLAYER::RendererCreationContext m_rendererCreationContext{};
@@ -832,6 +836,11 @@ protected:
   mutable CCriticalSection m_presentlock;
   CCriticalSection m_datalock;
   mutable std::mutex m_rendererLifecycleMutex;
+  // Semantic geometry identity outlives individual renderer instances. The renderer reports
+  // facts when its final semantic geometry becomes authoritative; this manager-owned authority
+  // assigns transition identities and preserves the current identity across reconstruction.
+  mutable std::mutex m_semanticGeometryMutex;
+  KODI::VIDEO::VideoSemanticGeometryAuthority m_semanticGeometryAuthority;
   // Canonical decoded-source lifetime; protected by m_rendererLifecycleMutex
   // and synchronously transported to the active backend before source
   // timeline/decoder-generation owners advance.

@@ -154,6 +154,9 @@ struct VideoPresentationInfo
   // configured observation exists. It is deliberately not persisted in the
   // PresentationFrame.
   std::optional<VideoPresentationGeometry> geometry;
+  // Exact frame/source/semantic geometry association captured in one
+  // RenderManager state-lock observation.
+  std::optional<VideoPresentationGeometryPublication> geometryPublication;
   VideoScaleState scale;
 
   RendererPresentationCapabilities rendererCapabilities;

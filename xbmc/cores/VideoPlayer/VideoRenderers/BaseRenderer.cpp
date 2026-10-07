@@ -81,6 +81,43 @@ void CBaseRenderer::GetVideoRect(CRect& source, CRect& dest, CRect& view) const
   view = m_viewRect;
 }
 
+std::optional<KODI::VIDEO::VideoSemanticGeometryFacts> CBaseRenderer::GetSemanticGeometryFacts()
+    const
+{
+  using namespace KODI::VIDEO;
+  const auto quarterTurn = [](unsigned int degrees) -> std::optional<VideoQuarterTurn>
+  {
+    switch (degrees)
+    {
+      case 0:
+        return VideoQuarterTurn::DEG_0;
+      case 90:
+        return VideoQuarterTurn::DEG_90;
+      case 180:
+        return VideoQuarterTurn::DEG_180;
+      case 270:
+        return VideoQuarterTurn::DEG_270;
+      default:
+        return std::nullopt;
+    }
+  };
+  const auto rotation = quarterTurn(m_renderOrientation);
+  if (!rotation)
+    return std::nullopt;
+
+  VideoSemanticGeometryFacts facts{
+      {m_sourceRect.x1, m_sourceRect.y1, m_sourceRect.x2, m_sourceRect.y2},
+      {m_destRect.x1, m_destRect.y1, m_destRect.x2, m_destRect.y2},
+      {m_viewRect.x1, m_viewRect.y1, m_viewRect.x2, m_viewRect.y2},
+      *rotation,
+      m_videoSettings.m_CustomNonLinStretch ? VideoSpatialWarp::KODI_NONLINEAR_HORIZONTAL
+                                            : VideoSpatialWarp::LINEAR,
+  };
+  if (!facts.IsStructurallyValid())
+    return std::nullopt;
+  return facts;
+}
+
 inline void CBaseRenderer::ReorderDrawPoints()
 {
   // 0 - top left, 1 - top right, 2 - bottom right, 3 - bottom left
@@ -381,6 +418,9 @@ void CBaseRenderer::ManageRenderArea()
                        GetAspectRatio() * CDisplaySettings::GetInstance().GetPixelRatio(),
                        CDisplaySettings::GetInstance().GetZoomAmount(),
                        CDisplaySettings::GetInstance().GetVerticalShift());
+
+  if (m_semanticGeometryChangedCallback)
+    m_semanticGeometryChangedCallback(GetSemanticGeometryFacts());
 }
 
 EShaderFormat CBaseRenderer::GetShaderFormat()
@@ -560,6 +600,8 @@ void CBaseRenderer::EnableAlwaysClip()
 void CBaseRenderer::SetVideoSettings(const CVideoSettings &settings)
 {
   m_videoSettings = settings;
+  if (m_semanticGeometryChangedCallback)
+    m_semanticGeometryChangedCallback(GetSemanticGeometryFacts());
 }
 
 void CBaseRenderer::SettingOptionsRenderMethodsFiller(

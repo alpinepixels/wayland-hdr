@@ -16,6 +16,8 @@ struct VideoPictureIdentity
   uint64_t sequence{0};
   uint64_t timelineGeneration{0};
 
+  constexpr bool operator==(const VideoPictureIdentity&) const = default;
+
   [[nodiscard]] constexpr bool HasDecodedIdentity() const noexcept
   {
     return epoch != 0 && sequence != 0;

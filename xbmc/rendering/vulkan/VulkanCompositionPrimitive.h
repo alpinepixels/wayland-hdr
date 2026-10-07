@@ -5,6 +5,7 @@
 #include "VulkanGraphicsPipeline.h"
 #include "VulkanGuiTargetPool.h"
 #include "VulkanGuiWorkingTargetContract.h"
+#include "cores/VideoPlayer/VideoPresentationGeometry.h"
 
 #include <array>
 #include <cstddef>
@@ -47,6 +48,7 @@ struct VulkanCompositionVideoPlacement
   Rect destination;
   uint32_t orientationDegrees{};
   SamplingPolicy sampling{SamplingPolicy::LINEAR_CLAMP};
+  std::optional<KODI::VIDEO::ResolvedPresentationGeometry> canonicalGeometry;
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept;
   [[nodiscard]] bool IsValidFor(VkExtent2D sourceExtent, VkExtent2D outputExtent) const noexcept;
@@ -55,12 +57,8 @@ struct VulkanCompositionVideoPlacement
                          const VulkanCompositionVideoPlacement&) = default;
 };
 
-//! Clips only to the physical composition target. Kodi remains the authority
-//! for aspect, zoom, stereo selection and source/destination geometry.
-[[nodiscard]] std::optional<VulkanCompositionVideoPlacement> ResolveVulkanCompositionVideoPlacement(
-    VulkanCompositionVideoPlacement::Rect source,
-    VulkanCompositionVideoPlacement::Rect destination,
-    uint32_t orientationDegrees,
+[[nodiscard]] std::optional<VulkanCompositionVideoPlacement> MakeVulkanCompositionVideoPlacement(
+    const KODI::VIDEO::ResolvedPresentationGeometry& geometry,
     VkExtent2D outputExtent) noexcept;
 
 struct VulkanCompositionDescriptorBinding

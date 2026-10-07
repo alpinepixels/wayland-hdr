@@ -13,6 +13,7 @@
 #include "cores/VideoPlayer/PresentationTargetRealization.h"
 
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoPresentationGeometry.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include "DebugInfo.h"
@@ -975,6 +976,13 @@ public:
   \param view is the entire target rendering area for the video (including black bars)
   */
   void GetVideoRect(CRect& source, CRect& dest, CRect& view) const;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoSemanticGeometryFacts> GetSemanticGeometryFacts()
+      const;
+  void SetSemanticGeometryChangedCallback(
+      std::function<void(std::optional<KODI::VIDEO::VideoSemanticGeometryFacts>)> callback)
+  {
+    m_semanticGeometryChangedCallback = std::move(callback);
+  }
   float GetAspectRatio() const;
   unsigned int GetOrientation() const { return m_renderOrientation; }
 
@@ -982,7 +990,7 @@ public:
                                                 std::vector<IntegerSettingOption>& list,
                                                 int& current);
 
-  void SetVideoSettings(const CVideoSettings &settings);
+  void SetVideoSettings(const CVideoSettings& settings);
 
   // Gets debug info from render buffer
   virtual DEBUG_INFO_VIDEO GetDebugInfo(int idx) { return {}; }
@@ -1021,11 +1029,13 @@ protected:
   // with correct orientation based on m_renderOrientation
   // 0 - top left, 1 - top right, 2 - bottom right, 3 - bottom left
   CPoint m_rotatedDestCoords[4];
-  CPoint m_savedRotatedDestCoords[4];//saved points from saveRotatedCoords call
+  CPoint m_savedRotatedDestCoords[4]; //saved points from saveRotatedCoords call
 
   CRect m_destRect;
   CRect m_sourceRect;
   CRect m_viewRect;
+  std::function<void(std::optional<KODI::VIDEO::VideoSemanticGeometryFacts>)>
+      m_semanticGeometryChangedCallback;
 
   // rendering flags
   unsigned m_iFlags = 0;

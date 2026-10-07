@@ -47,15 +47,32 @@ struct VulkanRuntimeFrameInput
 {
   struct VideoFrame
   {
+    VideoFrame() = default;
+    VideoFrame(VideoPictureIdentity sourceIn,
+               VulkanCompositionVideoPlacement placementIn,
+               uint64_t rendererExecutionGenerationIn,
+               uint64_t runtimeGenerationIn,
+               std::optional<KODI::VIDEO::ResolvedPresentationGeometry> geometryIn = std::nullopt)
+      : source(sourceIn),
+        placement(placementIn),
+        rendererExecutionGeneration(rendererExecutionGenerationIn),
+        runtimeGeneration(runtimeGenerationIn),
+        geometry(geometryIn)
+    {
+    }
+
     VideoPictureIdentity source;
     VulkanCompositionVideoPlacement placement;
     uint64_t rendererExecutionGeneration{};
     uint64_t runtimeGeneration{};
+    std::optional<KODI::VIDEO::ResolvedPresentationGeometry> geometry;
 
     [[nodiscard]] bool IsValid() const noexcept
     {
       return source.IsPresentationAdmissible() && placement.IsStructurallyValid() &&
-             rendererExecutionGeneration != 0 && runtimeGeneration != 0;
+             rendererExecutionGeneration != 0 && runtimeGeneration != 0 &&
+             (!geometry || (geometry->visible && geometry->frameIdentity == source &&
+                            placement.canonicalGeometry == geometry));
     }
   };
 
@@ -178,10 +195,10 @@ private:
   VulkanRuntimeFrameCoordinatorStatus m_state{
       VulkanRuntimeFrameCoordinatorStatus::COMPLETE};
   VulkanRuntimeFrameInput m_input;
+  VulkanCompositionMode m_lastAcceptedCompositionMode{VulkanCompositionMode::GUI_ONLY};
   std::unique_ptr<VulkanCompositionDescriptorSet> m_compositionDescriptor;
   std::unique_ptr<VulkanRuntimeSdrOutputDescriptor> m_outputDescriptor;
   std::optional<VulkanCompletedCompositionTarget> m_compositionTarget;
+  int m_lastCompositionDecision{-1};
 };
 } // namespace KODI::RENDERING::VULKAN
-  VulkanCompositionMode m_lastAcceptedCompositionMode{VulkanCompositionMode::GUI_ONLY};
-  int m_lastCompositionDecision{-1};

@@ -362,14 +362,51 @@ private:
                                   preparationIntent = std::nullopt,
                               std::optional<KODI::WINDOWING::RuntimeOutputRequest>
                                   runtimeOutputRequest = std::nullopt) noexcept;
-  [[nodiscard]] std::optional<WaylandNativeSurfaceSnapshot>
-  GetNativeSurfaceSnapshotForRuntime() const;
+  [[nodiscard]] std::optional<WaylandNativeSurfaceSnapshot> GetNativeSurfaceSnapshotForRuntime()
+      const;
   void SetContextSize(CSizeInt size) override { m_contextSize = size; }
 
 protected:
   void OnOutputEnvironmentMayHaveChanged() override;
 
 private:
+  struct VideoGeometryDiagnosticKey
+  {
+    uint64_t semanticIdentity{};
+    uint64_t surfaceGeneration{};
+    uint64_t drawableGeneration{};
+    uint64_t targetGeneration{};
+    uint32_t targetWidth{};
+    uint32_t targetHeight{};
+    uint8_t rotation{};
+    uint8_t warp{};
+    uint32_t decodedWidth{};
+    uint32_t decodedHeight{};
+    uint32_t visibleWidth{};
+    uint32_t visibleHeight{};
+    uint32_t cropLeft{};
+    uint32_t cropTop{};
+    uint32_t cropRight{};
+    uint32_t cropBottom{};
+    int32_t sampleAspectNumerator{};
+    int32_t sampleAspectDenominator{};
+    int orientationDegrees{};
+    bool operator==(const VideoGeometryDiagnosticKey&) const = default;
+  };
+  std::optional<VideoGeometryDiagnosticKey> m_lastVideoGeometryDiagnosticKey;
+  int m_lastVideoGeometryRejectReason{-1};
+  struct VideoGeometryConsumeDiagnosticKey
+  {
+    uint64_t frameEpoch{};
+    uint64_t frameSequence{};
+    uint64_t frameTimelineGeneration{};
+    uint64_t semanticIdentity{};
+    KODI::VIDEO::PresentationTargetIdentity target;
+    KODI::VIDEO::PresentationTargetGeneration targetGeneration;
+    uint8_t disposition{};
+    bool operator==(const VideoGeometryConsumeDiagnosticKey&) const = default;
+  };
+  std::optional<VideoGeometryConsumeDiagnosticKey> m_lastVideoGeometryConsumeDiagnosticKey;
 
   KODI::VIDEO::OutputSurfacePreparationProducerOwner m_outputPreparationSurfaceOwner;
   KODI::VIDEO::GuiCompositePreparationProducerOwner m_outputPreparationGuiOwner;

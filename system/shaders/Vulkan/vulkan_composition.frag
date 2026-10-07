@@ -38,6 +38,12 @@ void main()
       outputCenter.y < pc.videoRect.y + pc.videoRect.w)
   {
     vec2 destinationUv = (outputCenter - pc.videoRect.xy) / pc.videoRect.zw;
+    if (pc.padding[0] == 90u)
+      destinationUv = vec2(destinationUv.y, 1.0 - destinationUv.x);
+    else if (pc.padding[0] == 180u)
+      destinationUv = vec2(1.0 - destinationUv.x, 1.0 - destinationUv.y);
+    else if (pc.padding[0] == 270u)
+      destinationUv = vec2(1.0 - destinationUv.y, destinationUv.x);
     vec2 sourcePixel = pc.sourceRect.xy + destinationUv * pc.sourceRect.zw;
     vec2 firstTexelCenter = ceil(pc.sourceRect.xy - vec2(0.5)) + vec2(0.5);
     vec2 lastTexelCenter = ceil(pc.sourceRect.xy + pc.sourceRect.zw - vec2(0.5)) - vec2(0.5);

@@ -27,8 +27,66 @@ bool FinitePositive(const VulkanCompositionVideoPlacement::Rect& rect) noexcept
 
 bool VulkanCompositionVideoPlacement::IsStructurallyValid() const noexcept
 {
-  return FinitePositive(source) && FinitePositive(destination) && orientationDegrees == 0 &&
-         sampling == SamplingPolicy::LINEAR_CLAMP;
+  if (!FinitePositive(source) || !FinitePositive(destination) ||
+      (orientationDegrees != 0 && orientationDegrees != 90 && orientationDegrees != 180 &&
+       orientationDegrees != 270) || sampling != SamplingPolicy::LINEAR_CLAMP)
+    return false;
+  if (!canonicalGeometry)
+    return true;
+  const auto& geometry = *canonicalGeometry;
+  if (!geometry.visible || !geometry.frameIdentity.IsPresentationAdmissible() ||
+      !geometry.semanticIdentity.IsValid() || !geometry.targetIdentity.IsValid() ||
+      !geometry.targetGeneration.IsValid() || !geometry.resourceExtent.IsValid() ||
+      !geometry.targetExtent.IsValid() ||
+      geometry.warp != KODI::VIDEO::VideoSpatialWarp::LINEAR)
+    return false;
+  const double expectedDegrees = geometry.rotation == KODI::VIDEO::VideoQuarterTurn::DEG_0 ? 0
+                                 : geometry.rotation == KODI::VIDEO::VideoQuarterTurn::DEG_90 ? 90
+                                 : geometry.rotation == KODI::VIDEO::VideoQuarterTurn::DEG_180 ? 180
+                                                                                             : 270;
+  return orientationDegrees == expectedDegrees &&
+         source == Rect{static_cast<float>(geometry.sample.x1),
+                        static_cast<float>(geometry.sample.y1),
+                        static_cast<float>(geometry.sample.x2 - geometry.sample.x1),
+                        static_cast<float>(geometry.sample.y2 - geometry.sample.y1)} &&
+         destination == Rect{static_cast<float>(geometry.destination.x1),
+                             static_cast<float>(geometry.destination.y1),
+                             static_cast<float>(geometry.destination.x2 - geometry.destination.x1),
+                             static_cast<float>(geometry.destination.y2 - geometry.destination.y1)};
+}
+
+std::optional<VulkanCompositionVideoPlacement> MakeVulkanCompositionVideoPlacement(
+    const KODI::VIDEO::ResolvedPresentationGeometry& geometry,
+    VkExtent2D outputExtent) noexcept
+{
+  using KODI::VIDEO::VideoQuarterTurn;
+  if (!geometry.visible || geometry.warp != KODI::VIDEO::VideoSpatialWarp::LINEAR ||
+      !geometry.targetExtent.IsValid() || outputExtent.width != geometry.targetExtent.width ||
+      outputExtent.height != geometry.targetExtent.height)
+    return std::nullopt;
+  const uint32_t degrees = geometry.rotation == VideoQuarterTurn::DEG_0   ? 0
+                           : geometry.rotation == VideoQuarterTurn::DEG_90 ? 90
+                           : geometry.rotation == VideoQuarterTurn::DEG_180 ? 180
+                           : geometry.rotation == VideoQuarterTurn::DEG_270 ? 270
+                                                                            : UINT32_MAX;
+  if (degrees == UINT32_MAX)
+    return std::nullopt;
+  VulkanCompositionVideoPlacement placement;
+  placement.source = {static_cast<float>(geometry.sample.x1),
+                      static_cast<float>(geometry.sample.y1),
+                      static_cast<float>(geometry.sample.x2 - geometry.sample.x1),
+                      static_cast<float>(geometry.sample.y2 - geometry.sample.y1)};
+  placement.destination = {static_cast<float>(geometry.destination.x1),
+                           static_cast<float>(geometry.destination.y1),
+                           static_cast<float>(geometry.destination.x2 - geometry.destination.x1),
+                           static_cast<float>(geometry.destination.y2 - geometry.destination.y1)};
+  placement.orientationDegrees = degrees;
+  placement.sampling = VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP;
+  placement.canonicalGeometry = geometry;
+  return placement.IsValidFor(
+             {geometry.resourceExtent.width, geometry.resourceExtent.height}, outputExtent)
+             ? std::optional<VulkanCompositionVideoPlacement>(std::move(placement))
+             : std::nullopt;
 }
 
 bool VulkanCompositionVideoPlacement::IsValidFor(VkExtent2D sourceExtent,
@@ -36,6 +94,10 @@ bool VulkanCompositionVideoPlacement::IsValidFor(VkExtent2D sourceExtent,
 {
   if (!IsStructurallyValid() || sourceExtent.width == 0 || sourceExtent.height == 0 ||
       outputExtent.width == 0 || outputExtent.height == 0)
+    return false;
+  if (canonicalGeometry &&
+      (canonicalGeometry->targetExtent.width != outputExtent.width ||
+       canonicalGeometry->targetExtent.height != outputExtent.height))
     return false;
 
   const double sourceRight = static_cast<double>(source.x) + static_cast<double>(source.width);
@@ -48,47 +110,6 @@ bool VulkanCompositionVideoPlacement::IsValidFor(VkExtent2D sourceExtent,
          sourceRight <= sourceExtent.width && sourceBottom <= sourceExtent.height &&
          destination.x >= 0.0F && destination.y >= 0.0F && destinationRight <= outputExtent.width &&
          destinationBottom <= outputExtent.height;
-}
-
-std::optional<VulkanCompositionVideoPlacement> ResolveVulkanCompositionVideoPlacement(
-    VulkanCompositionVideoPlacement::Rect source,
-    VulkanCompositionVideoPlacement::Rect destination,
-    uint32_t orientationDegrees,
-    VkExtent2D outputExtent) noexcept
-{
-  using Placement = VulkanCompositionVideoPlacement;
-  if (!FinitePositive(source) || !FinitePositive(destination) || orientationDegrees != 0 ||
-      outputExtent.width == 0 || outputExtent.height == 0)
-    return std::nullopt;
-
-  const double destinationX = static_cast<double>(destination.x);
-  const double destinationY = static_cast<double>(destination.y);
-  const double destinationWidth = static_cast<double>(destination.width);
-  const double destinationHeight = static_cast<double>(destination.height);
-  const double left = std::max(0.0, destinationX);
-  const double top = std::max(0.0, destinationY);
-  const double right =
-      std::min(static_cast<double>(outputExtent.width), destinationX + destinationWidth);
-  const double bottom =
-      std::min(static_cast<double>(outputExtent.height), destinationY + destinationHeight);
-  if (!(right > left && bottom > top))
-    return std::nullopt;
-
-  const double leftRatio = (left - destinationX) / destinationWidth;
-  const double topRatio = (top - destinationY) / destinationHeight;
-  const double rightRatio = (right - destinationX) / destinationWidth;
-  const double bottomRatio = (bottom - destinationY) / destinationHeight;
-
-  Placement resolved;
-  resolved.destination = {static_cast<float>(left), static_cast<float>(top),
-                          static_cast<float>(right - left), static_cast<float>(bottom - top)};
-  resolved.source = {source.x + static_cast<float>(leftRatio) * source.width,
-                     source.y + static_cast<float>(topRatio) * source.height,
-                     static_cast<float>(rightRatio - leftRatio) * source.width,
-                     static_cast<float>(bottomRatio - topRatio) * source.height};
-  resolved.orientationDegrees = orientationDegrees;
-  resolved.sampling = Placement::SamplingPolicy::LINEAR_CLAMP;
-  return resolved.IsStructurallyValid() ? std::optional<Placement>(resolved) : std::nullopt;
 }
 
 VulkanCompositionRecordStatus RecordVulkanComposition(

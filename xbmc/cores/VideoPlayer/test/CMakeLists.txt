@@ -30,6 +30,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPlayerInfoDialogBinding.cpp
             TestPlayerInfoVideoViewModel.cpp
             TestVideoPresentationInfo.cpp
+            TestVideoPresentationGeometry.cpp
             TestRendererCapabilitySnapshot.cpp
             TestGraphicsExecutionContext.cpp
             TestGraphicsRenderTargetIdentity.cpp

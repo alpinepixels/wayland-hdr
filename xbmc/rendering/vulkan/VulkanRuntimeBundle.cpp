@@ -1181,6 +1181,19 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
                 videoExpected, videoFrame.has_value(), oldExpected, oldFramePresent);
       return false;
     }
+    if (videoFrame && videoFrame->geometry &&
+        !KODI::VIDEO::MatchesPresentationTarget(*videoFrame->geometry,
+                                               m_presentationTargetIdentity,
+                                               {m_pendingPresentationGeneration}))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=0 reason=STALE_GEOMETRY_TARGET "
+          "runtimeOwner={} runtimeGeneration={} frameTargetGeneration={} runtimeTargetGeneration={}",
+          m_ownerInstanceIdentity.value, m_generation,
+          videoFrame->geometry->targetGeneration.value, m_pendingPresentationGeneration);
+      return false;
+    }
   }
   else if (videoFrame)
   {
@@ -1551,19 +1564,6 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
         "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} readiness=READY "
         "reason=GUI_TARGET_CONTENT_COMPLETE presentation=UNCHANGED",
         m_ownerInstanceIdentity.value, m_generation);
-  input.realizationGeneration = m_realizationGeneration;
-  input.videoExpected = m_videoFrameExpected;
-  input.videoFrame = m_presentedVideoFrame;
-  input.compositionMode = m_videoFrameExpected ? VulkanCompositionMode::VIDEO_GUI
-                                                : VulkanCompositionMode::GUI_ONLY;
-
-  // Producer completion is a runtime-graph authority, not renderer-instance
-  // bookkeeping. Drive it before composition so a completed video target can
-  // become the exact input for the next composition transaction.
-  if (m_native.video)
-  {
-    const auto producerBeforePending = m_native.video->HasPendingSubmission();
-    const auto producerBeforeActive = m_native.video->Producer().HasActiveTransaction();
   }
 
   VulkanRuntimeFrameInput input;
@@ -1577,6 +1577,19 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
     input.guiReferenceWhiteNits = m_outputEnvironment->guiReferenceWhiteNits;
   input.outputTransform = m_outputTransform;
   input.outputTransformGeneration = m_outputTransformGeneration;
+  input.realizationGeneration = m_realizationGeneration;
+  input.videoExpected = m_videoFrameExpected;
+  input.videoFrame = m_presentedVideoFrame;
+  input.compositionMode = m_videoFrameExpected ? VulkanCompositionMode::VIDEO_GUI
+                                                : VulkanCompositionMode::GUI_ONLY;
+
+  // Producer completion is a runtime-graph authority, not renderer-instance
+  // bookkeeping. Drive it before composition so a completed video target can
+  // become the exact input for the next composition transaction.
+  if (m_native.video)
+  {
+    const auto producerBeforePending = m_native.video->HasPendingSubmission();
+    const auto producerBeforeActive = m_native.video->Producer().HasActiveTransaction();
     const auto producerResult = m_native.video->ReconcilePendingSubmission();
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_PRODUCER beforePending={} beforeActive={} "
@@ -1742,19 +1755,6 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
                   static_cast<int>(m_native.composition->Executor().State()));
         m_guiOnlyCompositionSubmittedLogged = true;
       }
-              m_presentedVideoFrame.has_value());
-  }
-  else
-  {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=NONE state={}",
-              static_cast<int>(m_frameCoordinator->State()));
-  }
-
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_END runtimeState={} coordinatorState={} "
-            "videoPending={} videoActive={} presentationPending={}",
-            static_cast<int>(m_state), static_cast<int>(m_frameCoordinator->State()),
       KODI_VULKAN_DIAGNOSTIC_LOG(
           LOGINFO, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_PROGRESS status={}",
           static_cast<int>(status));
@@ -1768,6 +1768,19 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
               "startAllowed=0 reconcileAllowed=0 reason=STATUS6_STICKY_STATE "
               "videoGraph={} outputGraph={} videoExpected={} hasVideoFrame={}",
               m_native.video != nullptr, m_native.output != nullptr, m_videoFrameExpected,
+              m_presentedVideoFrame.has_value());
+  }
+  else
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=NONE state={}",
+              static_cast<int>(m_frameCoordinator->State()));
+  }
+
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+            "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_END runtimeState={} coordinatorState={} "
+            "videoPending={} videoActive={} presentationPending={}",
+            static_cast<int>(m_state), static_cast<int>(m_frameCoordinator->State()),
             m_native.video && m_native.video->HasPendingSubmission(),
             m_native.video && m_native.video->Producer().HasActiveTransaction(),
             m_native.presentation && m_native.presentation->Coordinator().IsPending());
@@ -1862,19 +1875,6 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
                 target.swapchainGeneration);
       m_nativePresentationSubmittedLogged = true;
     }
-  auto* presentation = m_native.presentation ? &m_native.presentation->Coordinator() : nullptr;
-
-  if (!m_native.presentation || !m_native.output || !m_native.wayland ||
-      !m_native.output->Publication().Current())
-    return result;
-
-  if (!presentation || presentation->IsPending())
-    return result;
-
-  const auto& output = *m_native.output->Publication().Current();
-  if (m_lastPresentedOutput && *m_lastPresentedOutput == output.view.handle)
-    return result;
-
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-FRAME-DISPATCH PQ_PRESENTATION_SUBMIT status={} outputPublished={} "
@@ -1887,6 +1887,19 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
       result.presentation = VulkanNativePresentationDisposition::FAILED;
     return result;
   }
+
+  auto* presentation = m_native.presentation ? &m_native.presentation->Coordinator() : nullptr;
+
+  if (!m_native.presentation || !m_native.output || !m_native.wayland ||
+      !m_native.output->Publication().Current())
+    return result;
+
+  if (!presentation || presentation->IsPending())
+    return result;
+
+  const auto& output = *m_native.output->Publication().Current();
+  if (m_lastPresentedOutput && *m_lastPresentedOutput == output.view.handle)
+    return result;
 
   const auto& targetIdentity = m_native.wayland->Target().Identity();
   VulkanSdrWaylandPresentationRequest request;

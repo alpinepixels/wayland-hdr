@@ -593,8 +593,21 @@ bool CRenderManager::ValidateRendererLifecycleThread() const
       CServiceBroker::GetAppMessenger()->IsProcessThread());
 }
 
-bool CRenderManager::SetRendererForLifecycleTest(CBaseRenderer* renderer,
-                                                 bool isProcessThread)
+void CRenderManager::ObserveSemanticGeometryFacts(
+    const std::optional<KODI::VIDEO::VideoSemanticGeometryFacts>& facts) noexcept
+{
+  std::lock_guard lock(m_semanticGeometryMutex);
+  static_cast<void>(m_semanticGeometryAuthority.Observe(facts));
+}
+
+std::optional<KODI::VIDEO::VideoSemanticGeometrySnapshot>
+CRenderManager::GetAuthoritativeSemanticGeometry() const noexcept
+{
+  std::lock_guard lock(m_semanticGeometryMutex);
+  return m_semanticGeometryAuthority.Current();
+}
+
+bool CRenderManager::SetRendererForLifecycleTest(CBaseRenderer* renderer, bool isProcessThread)
 {
   if (!RendererLifecycleMutationAllowed(isProcessThread))
     return false;
@@ -611,7 +624,8 @@ bool CRenderManager::SetRendererForLifecycleTest(CBaseRenderer* renderer,
   return true;
 }
 
-RendererExecutionBindResult CRenderManager::PublishRendererExecutionLifetimeLocked(CBaseRenderer& renderer)
+RendererExecutionBindResult CRenderManager::PublishRendererExecutionLifetimeLocked(
+    CBaseRenderer& renderer)
 {
   if (m_rendererExecutionGeneration == std::numeric_limits<uint64_t>::max())
     throw std::overflow_error("renderer execution generation exhausted");
@@ -679,6 +693,8 @@ CRenderManager::~CRenderManager()
   if (m_pRenderer && !ValidateRendererLifecycleThread())
     std::abort();
 
+  if (m_pRenderer)
+    m_pRenderer->SetSemanticGeometryChangedCallback({});
   delete m_pRenderer;
 }
 
@@ -973,6 +989,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   // pointer, then acquire presentation lock second. This method performs no
   // backend capability query and no renderer Snapshot() call.
   std::optional<VideoPresentationGeometry> geometry;
+  std::optional<VideoSemanticGeometrySnapshot> semanticGeometry;
   std::optional<RendererPresentationCapabilities> rendererCapabilities;
   std::optional<KODI::VIDEO::VideoRealizedOutputObservation> realizedOutput;
   std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot> guiComposite;
@@ -984,17 +1001,37 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
     std::unique_lock stateLock(m_statelock);
     if (m_pRenderer && m_renderState == STATE_CONFIGURED)
     {
-      VideoPresentationGeometry observedGeometry;
-      m_pRenderer->GetVideoRect(observedGeometry.source, observedGeometry.destination,
-                                observedGeometry.view);
-      observedGeometry.orientation = m_pRenderer->GetOrientation();
-
-      if (observedGeometry.source.Width() > 0.0F &&
-          observedGeometry.source.Height() > 0.0F &&
-          observedGeometry.destination.Width() > 0.0F &&
-          observedGeometry.destination.Height() > 0.0F &&
-          observedGeometry.view.Width() > 0.0F && observedGeometry.view.Height() > 0.0F)
+      semanticGeometry = GetAuthoritativeSemanticGeometry();
+      if (semanticGeometry)
       {
+        VideoPresentationGeometry observedGeometry;
+        observedGeometry.source = {static_cast<float>(semanticGeometry->source.x1),
+                                   static_cast<float>(semanticGeometry->source.y1),
+                                   static_cast<float>(semanticGeometry->source.x2),
+                                   static_cast<float>(semanticGeometry->source.y2)};
+        observedGeometry.destination = {static_cast<float>(semanticGeometry->destination.x1),
+                                        static_cast<float>(semanticGeometry->destination.y1),
+                                        static_cast<float>(semanticGeometry->destination.x2),
+                                        static_cast<float>(semanticGeometry->destination.y2)};
+        observedGeometry.view = {static_cast<float>(semanticGeometry->view.x1),
+                                 static_cast<float>(semanticGeometry->view.y1),
+                                 static_cast<float>(semanticGeometry->view.x2),
+                                 static_cast<float>(semanticGeometry->view.y2)};
+        switch (semanticGeometry->rotation)
+        {
+          case VideoQuarterTurn::DEG_0:
+            observedGeometry.orientation = 0;
+            break;
+          case VideoQuarterTurn::DEG_90:
+            observedGeometry.orientation = 90;
+            break;
+          case VideoQuarterTurn::DEG_180:
+            observedGeometry.orientation = 180;
+            break;
+          case VideoQuarterTurn::DEG_270:
+            observedGeometry.orientation = 270;
+            break;
+        }
         geometry = observedGeometry;
       }
     }
@@ -1023,6 +1060,17 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.source = MakeQualifiedVideoSource(
       current.identity, current.sourceColorState, current.sourceCodedFormat, current.sourceScanState,
       current.sourceTemporalState, current.sourceDisplayGeometry);
+  if (semanticGeometry)
+  {
+    VideoSourceGeometry sourceGeometry{current.identity, info.source.Layout(),
+                                       info.source.displayGeometry.sampleAspectRatio,
+                                       info.source.displayGeometry.orientationOrigin,
+                                       info.source.displayGeometry.orientationDegrees};
+    VideoPresentationGeometryPublication publication{current.identity, std::move(sourceGeometry),
+                                                     *semanticGeometry};
+    if (publication.IsStructurallyValid())
+      info.geometryPublication = std::move(publication);
+  }
   info.executionScanState = current.executionScanState;
   info.stereoMode = current.stereoMode;
   info.colorPolicy = current.colorPolicy;
@@ -4168,6 +4216,13 @@ bool CRenderManager::Configure()
 
   // Preserve the previous behavior of retaining a renderer object even
   // when its Configure() call reports failure for the current request.
+  if (result)
+  {
+    configuredRenderer->SetSemanticGeometryChangedCallback(
+        [this](std::optional<KODI::VIDEO::VideoSemanticGeometryFacts> facts)
+        { ObserveSemanticGeometryFacts(facts); });
+    ObserveSemanticGeometryFacts(configuredRenderer->GetSemanticGeometryFacts());
+  }
   m_pRenderer = configuredRenderer;
   m_publishedRendererCapabilities = std::move(rendererCapabilities);
   configuredRenderer = nullptr;
@@ -4180,12 +4235,11 @@ bool CRenderManager::Configure()
 
   if (result && !historySupported)
   {
-    CLog::LogF(
-        LOGERROR,
-        "renderer requires unsupported presentation history "
-        "requestedPast={} requestedFuture={} supportedPast={} supportedFuture={}",
-        info.max_past_frames, info.max_future_frames,
-        PRESENTATION_PAST_FRAME_CAPACITY, PRESENTATION_FUTURE_FRAME_CAPACITY);
+    CLog::LogF(LOGERROR,
+               "renderer requires unsupported presentation history "
+               "requestedPast={} requestedFuture={} supportedPast={} supportedFuture={}",
+               info.max_past_frames, info.max_future_frames, PRESENTATION_PAST_FRAME_CAPACITY,
+               PRESENTATION_FUTURE_FRAME_CAPACITY);
     SetConfigurationResult(false);
     return false;
   }
@@ -5242,6 +5296,8 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   }
 
   CBaseRenderer* rendererToDelete = m_pRenderer;
+  if (rendererToDelete)
+    rendererToDelete->SetSemanticGeometryChangedCallback({});
   m_pRenderer = nullptr;
   m_activeRenderMethod = RENDER_METHOD_AUTO;
   m_publishedRendererCapabilities.reset();
@@ -6150,6 +6206,8 @@ bool CRenderManager::DeleteRendererWithLifecycleAuthority(bool isProcessThread)
   {
     std::unique_lock lock(m_statelock);
     rendererToDelete = m_pRenderer;
+    if (rendererToDelete)
+      rendererToDelete->SetSemanticGeometryChangedCallback({});
     m_pRenderer = nullptr;
     m_publishedRendererCapabilities.reset();
     m_activeRenderMethod = RENDER_METHOD_AUTO;

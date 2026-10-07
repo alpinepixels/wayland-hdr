@@ -309,48 +309,9 @@ TEST_F(VulkanCompositionPrimitiveTest, SourceCropAndOrientationAreCarriedToCompo
   recordState = {};
   request.videoPlacement.orientationDegrees = 90;
   EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
-            VulkanCompositionRecordStatus::INVALID_GEOMETRY);
-  EXPECT_EQ(recordState.drawCount, 0U);
-}
-
-TEST(VulkanCompositionSpatialLayoutTest, OutputClippingAdjustsTheSourceCropProportionally)
-{
-  const auto layout = ResolveVulkanCompositionVideoPlacement(
-      {0.0F, 0.0F, 100.0F, 50.0F}, {-10.0F, -5.0F, 100.0F, 50.0F}, 0, {64, 32});
-  ASSERT_TRUE(layout);
-  EXPECT_FLOAT_EQ(layout->destination.x, 0.0F);
-  EXPECT_FLOAT_EQ(layout->destination.y, 0.0F);
-  EXPECT_FLOAT_EQ(layout->destination.width, 64.0F);
-  EXPECT_FLOAT_EQ(layout->destination.height, 32.0F);
-  EXPECT_FLOAT_EQ(layout->source.x, 10.0F);
-  EXPECT_FLOAT_EQ(layout->source.y, 5.0F);
-  EXPECT_FLOAT_EQ(layout->source.width, 64.0F);
-  EXPECT_FLOAT_EQ(layout->source.height, 32.0F);
-  EXPECT_FALSE(ResolveVulkanCompositionVideoPlacement({0.0F, 0.0F, 64.0F, 32.0F},
-                                                      {0.0F, 0.0F, 64.0F, 32.0F}, 180, {64, 32}));
-  EXPECT_FALSE(ResolveVulkanCompositionVideoPlacement({0.0F, 0.0F, 64.0F, 32.0F},
-                                                      {100.0F, 0.0F, 64.0F, 32.0F}, 0, {64, 32}));
-}
-
-TEST(VulkanCompositionSpatialLayoutTest, CarriesAuthoritativeSideBySideAndTopBottomCrops)
-{
-  const auto left = ResolveVulkanCompositionVideoPlacement(
-      {0.0F, 0.0F, 960.0F, 1080.0F}, {0.0F, 0.0F, 1920.0F, 1080.0F}, 0, {1920, 1080});
-  const auto right = ResolveVulkanCompositionVideoPlacement(
-      {960.0F, 0.0F, 960.0F, 1080.0F}, {0.0F, 0.0F, 1920.0F, 1080.0F}, 0, {1920, 1080});
-  const auto top = ResolveVulkanCompositionVideoPlacement(
-      {0.0F, 0.0F, 1920.0F, 540.0F}, {0.0F, 0.0F, 1920.0F, 1080.0F}, 0, {1920, 1080});
-  const auto bottom = ResolveVulkanCompositionVideoPlacement(
-      {0.0F, 540.0F, 1920.0F, 540.0F}, {0.0F, 0.0F, 1920.0F, 1080.0F}, 0, {1920, 1080});
-  ASSERT_TRUE(left && right && top && bottom);
-  EXPECT_FLOAT_EQ(left->source.x, 0.0F);
-  EXPECT_FLOAT_EQ(right->source.x, 960.0F);
-  EXPECT_FLOAT_EQ(left->source.width, 960.0F);
-  EXPECT_FLOAT_EQ(right->source.width, 960.0F);
-  EXPECT_FLOAT_EQ(top->source.y, 0.0F);
-  EXPECT_FLOAT_EQ(bottom->source.y, 540.0F);
-  EXPECT_FLOAT_EQ(top->source.height, 540.0F);
-  EXPECT_FLOAT_EQ(bottom->source.height, 540.0F);
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_EQ(recordState.drawCount, 1U);
+  EXPECT_EQ(recordState.constants.padding[0], 90U);
 }
 
 TEST_F(VulkanCompositionPrimitiveTest, OutOfBoundsSourceLayoutFailsBeforeRecording)
