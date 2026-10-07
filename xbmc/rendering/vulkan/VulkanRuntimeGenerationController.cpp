@@ -24,6 +24,30 @@ const char* GenerationStateName(VulkanRuntimeGenerationState::State state) noexc
   return "UNKNOWN";
 }
 
+const char* RuntimeBundleStateName(VulkanRuntimeState state) noexcept
+{
+  switch (state)
+  {
+    case VulkanRuntimeState::UNINITIALIZED:
+      return "UNINITIALIZED";
+    case VulkanRuntimeState::PREPARING:
+      return "PREPARING";
+    case VulkanRuntimeState::READY:
+      return "READY";
+    case VulkanRuntimeState::ACTIVE:
+      return "ACTIVE";
+    case VulkanRuntimeState::QUIESCING:
+      return "QUIESCING";
+    case VulkanRuntimeState::QUIESCENT:
+      return "QUIESCENT";
+    case VulkanRuntimeState::RETIRING:
+      return "RETIRING";
+    case VulkanRuntimeState::TERMINAL:
+      return "TERMINAL";
+  }
+  return "UNKNOWN";
+}
+
 GraphicsPhysicalDeviceIdentity RuntimePhysicalDevice(
     const VulkanRuntimeBundle& runtime) noexcept
 {
@@ -398,10 +422,109 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   // A committed output transition may supersede the correlation while an earlier runtime
   // generation is draining. Keep the newest exact recipe; activation transactions themselves
   // are immutable and cannot be retargeted.
+  bool retainVideoExecutionCandidate{false};
+  if (m_stagedSuccessor && !m_stagedSuccessor->stale && m_stagedSuccessor->candidate &&
+      m_stagedSuccessor->preparationIntent && recipe.videoOutputPreparationIntent &&
+      m_stagedSuccessor->presentationArm ==
+          VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION &&
+      m_stagedSuccessor->candidate->RequiresCandidateVideoExecution() &&
+      m_stagedSuccessor->candidate->State() == VulkanRuntimeState::PREPARING &&
+      m_stagedSuccessor->recipeRevision == m_recipeRevision && m_recipe.videoRequest &&
+      recipe.videoRequest && m_recipe.runtimeOutputRequest == recipe.runtimeOutputRequest &&
+      !m_recipe.outputTransitionCorrelation && !recipe.outputTransitionCorrelation &&
+      m_recipe.outputPolicy == recipe.outputPolicy &&
+      m_recipe.outputEnvironment.Identity() == recipe.outputEnvironment.Identity())
+  {
+    const auto& previous = *m_stagedSuccessor->preparationIntent;
+    const auto& next = *recipe.videoOutputPreparationIntent;
+    const auto sameOutputDescription = [&]()
+    {
+      if (!previous.outputImageDescription || !next.outputImageDescription)
+        return false;
+      const auto& left = *previous.outputImageDescription;
+      const auto& right = *next.outputImageDescription;
+      return left.encoding == right.encoding && left.primaries == right.primaries &&
+             left.transfer == right.transfer && left.range == right.range &&
+             KODI::VIDEO::HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata);
+    };
+    const auto sameTargetContract = [&]()
+    {
+      const auto& left = previous.desiredOutputState;
+      const auto& right = next.desiredOutputState;
+      const auto& leftTarget = left.renderTarget;
+      const auto& rightTarget = right.renderTarget;
+      return left.encoding == right.encoding && left.mode == right.mode &&
+             leftTarget.mode == rightTarget.mode &&
+             leftTarget.minimumLuminanceNits == rightTarget.minimumLuminanceNits &&
+             leftTarget.peakLuminanceNits == rightTarget.peakLuminanceNits &&
+             leftTarget.luminanceSource == rightTarget.luminanceSource &&
+             left.outputSignal.decision == right.outputSignal.decision &&
+             left.outputSignal.equivalence == right.outputSignal.equivalence &&
+             KODI::VIDEO::HasSameStaticHdrMetadata(left.outputSignal.staticMetadata,
+                                                   right.outputSignal.staticMetadata);
+    };
+    const bool sameProcessingEnvironment =
+        previous.outputProcessingIntent.has_value() == next.outputProcessingIntent.has_value() &&
+        (!previous.outputProcessingIntent ||
+         (previous.outputProcessingIntent->applicationRequest ==
+              next.outputProcessingIntent->applicationRequest &&
+          previous.outputProcessingIntent->outputEnvironment ==
+              next.outputProcessingIntent->outputEnvironment &&
+          previous.outputProcessingIntent->outputRange ==
+              next.outputProcessingIntent->outputRange &&
+          previous.outputProcessingIntent->guiReferenceWhiteNits ==
+              next.outputProcessingIntent->guiReferenceWhiteNits &&
+          previous.outputProcessingIntent->guiReferenceWhiteProvenance ==
+              next.outputProcessingIntent->guiReferenceWhiteProvenance));
+    const auto& candidate = *m_stagedSuccessor->candidate;
+    const auto latest = m_host.AcquireSnapshot();
+    retainVideoExecutionCandidate =
+        previous.IsValid() && next.IsValid() && next.intentGeneration > previous.intentGeneration &&
+        next.sourceIdentity.epoch == previous.sourceIdentity.epoch &&
+        next.sourceIdentity.timelineGeneration == previous.sourceIdentity.timelineGeneration &&
+        next.sourceIdentity.sequence >= previous.sourceIdentity.sequence &&
+        next.rendererLifecycleGeneration == previous.rendererLifecycleGeneration &&
+        next.rendererExecutionGeneration == previous.rendererExecutionGeneration &&
+        next.rendererPolicyGeneration == previous.rendererPolicyGeneration &&
+        next.displayPolicyGeneration == previous.displayPolicyGeneration &&
+        next.settingsPolicyGeneration == previous.settingsPolicyGeneration &&
+        next.outputPolicyAuthorityIdentity == previous.outputPolicyAuthorityIdentity &&
+        next.outputPolicyGeneration == previous.outputPolicyGeneration &&
+        next.presentationTargetGeneration == previous.presentationTargetGeneration &&
+        next.presentationTargetIdentity == previous.presentationTargetIdentity &&
+        sameOutputDescription() && sameTargetContract() && sameProcessingEnvironment &&
+        candidate.OutputPolicy() && *candidate.OutputPolicy() == recipe.outputPolicy &&
+        candidate.OutputPresentationTargetGeneration() == next.presentationTargetGeneration.value &&
+        candidate.OutputPresentationTargetIdentity() == next.presentationTargetIdentity &&
+        candidate.RealizationKey() && latest && SnapshotMatchesRuntime(*latest, candidate) &&
+        RuntimeMatchesDesiredRecipe(candidate, recipe);
+  }
+
   ++m_recipeRevision;
   m_recipe = std::move(recipe);
   m_hasRecipe = true;
-  RevokeStagedSuccessor();
+  if (retainVideoExecutionCandidate)
+  {
+    m_stagedSuccessor->recipeRevision = m_recipeRevision;
+    m_stagedSuccessor->preparationIntent = m_recipe.videoOutputPreparationIntent;
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-CANDIDATE state=RETAINED reason=FRAME_INTENT_REFRESH "
+        "candidateOwner={} runtimeGeneration={} sourceEpoch={} sourceSequence={} "
+        "timelineGeneration={} intentGeneration={} targetGeneration={} drawableGeneration={} "
+        "recipeRevision={} executionPublished={} presentationArm=HELD_FOR_CORRELATION",
+        m_stagedSuccessor->candidate->OwnerInstanceIdentity().value,
+        m_stagedSuccessor->candidate->Generation(),
+        m_stagedSuccessor->preparationIntent->sourceIdentity.epoch,
+        m_stagedSuccessor->preparationIntent->sourceIdentity.sequence,
+        m_stagedSuccessor->preparationIntent->sourceIdentity.timelineGeneration,
+        m_stagedSuccessor->preparationIntent->intentGeneration,
+        m_stagedSuccessor->preparationIntent->presentationTargetGeneration.value,
+        m_stagedSuccessor->preparationIntent->presentationTargetIdentity.drawable.value,
+        m_recipeRevision, m_stagedSuccessor->executionPublished);
+  }
+  else
+    RevokeStagedSuccessor("RECIPE_REPLACEMENT_NOT_EXECUTION_COMPATIBLE");
   m_stagedPreparationFailure.reset();
   return true;
 }
@@ -1401,7 +1524,7 @@ bool VulkanRuntimeGenerationController::HostCanStageBesideActive(
          m_host.CanPrepareSuccessorWhileActive(*m_currentRuntime, desired, snapshot);
 }
 
-void VulkanRuntimeGenerationController::RevokeStagedSuccessor() noexcept
+void VulkanRuntimeGenerationController::RevokeStagedSuccessor(const char* reason) noexcept
 {
   if (!m_stagedSuccessor || m_stagedSuccessor->stale)
     return;
@@ -1443,7 +1566,29 @@ void VulkanRuntimeGenerationController::RevokeStagedSuccessor() noexcept
   staged.stale = true;
   if (staged.candidate && staged.candidate->State() != VulkanRuntimeState::QUIESCING &&
       staged.candidate->State() != VulkanRuntimeState::QUIESCENT)
-    static_cast<void>(staged.candidate->BeginQuiesce());
+  {
+    const auto priorState = staged.candidate->State();
+    const bool quiesceStarted = staged.candidate->BeginQuiesce();
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        quiesceStarted ? LOGWARNING : LOGERROR,
+        "VULKAN-CANDIDATE-EXECUTION transition={}->{} reason={} authority=RUNTIME_RECIPE "
+        "candidateOwner={} "
+        "runtimeGeneration={} sourceEpoch={} sourceSequence={} timelineGeneration={} "
+        "targetGeneration={} drawableGeneration={} recipeRevision={}/{} arm={} "
+        "executionPublished={} outstandingLeases={} quiesceStarted={}",
+        RuntimeBundleStateName(priorState), RuntimeBundleStateName(staged.candidate->State()),
+        reason, staged.candidate->OwnerInstanceIdentity().value, staged.candidate->Generation(),
+        staged.preparationIntent ? staged.preparationIntent->sourceIdentity.epoch : 0,
+        staged.preparationIntent ? staged.preparationIntent->sourceIdentity.sequence : 0,
+        staged.preparationIntent ? staged.preparationIntent->sourceIdentity.timelineGeneration : 0,
+        staged.preparationIntent ? staged.preparationIntent->presentationTargetGeneration.value : 0,
+        staged.preparationIntent
+            ? staged.preparationIntent->presentationTargetIdentity.drawable.value
+            : 0,
+        staged.recipeRevision, m_recipeRevision, static_cast<int>(staged.presentationArm),
+        staged.executionPublished,
+        staged.executionRecord ? staged.executionRecord->OutstandingLeases() : 0, quiesceStarted);
+  }
 }
 
 bool VulkanRuntimeGenerationController::ProgressStagedSuccessorRetirement() noexcept

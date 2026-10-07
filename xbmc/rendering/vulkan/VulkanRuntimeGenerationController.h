@@ -1011,7 +1011,7 @@ private:
       const VulkanNativeRuntimeRecipe& desired,
       const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
   [[nodiscard]] bool RetireActive() noexcept;
-  void RevokeStagedSuccessor() noexcept;
+  void RevokeStagedSuccessor(const char* reason = "CONTROLLER_INVALIDATION") noexcept;
   [[nodiscard]] bool ProgressStagedSuccessorRetirement() noexcept;
   [[nodiscard]] VulkanRuntimeGenerationProgress ContinueActivationTransaction() noexcept;
   void ConsumeDeferredShutdownRequest() noexcept;

@@ -89,6 +89,31 @@ private:
 class CTestVulkanNativeTransportAccess final
 {
 public:
+  static bool ReplaceCurrentPreparationRequestForTesting(
+      CRenderManager& manager,
+      const KODI::VIDEO::VideoOutputPreparationRequest& request)
+  {
+    if (!request.IsValid())
+      return false;
+    std::lock_guard lock(manager.m_rendererLifecycleMutex);
+    if (!manager.m_lastVideoOutputPreparationRequest)
+      return false;
+    manager.m_lastVideoOutputPreparationRequest = request;
+    return true;
+  }
+
+  static void PublishPictureBoundContentRequirementForTesting(
+      CRenderManager& manager,
+      const KODI::WINDOWING::RuntimeContentRequirementPublication& publication)
+  {
+    std::scoped_lock lock(manager.m_rendererLifecycleMutex, manager.m_statelock,
+                          manager.m_presentlock);
+    manager.m_lastRuntimeContentRequirementPublication = publication;
+    manager.m_runtimeContentRequirementPublicationGeneration =
+        std::max(manager.m_runtimeContentRequirementPublicationGeneration,
+                 publication.publicationGeneration);
+  }
+
   struct VideoOutputPreparationTrace
   {
     bool frameRecord{};
@@ -4414,7 +4439,9 @@ TEST(VulkanNativeRuntimeBuilderTest, InitialForcedHdrRequestFailsWhenCapabilityR
 
 void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     int shutdownRace, bool qualifyNativeVideoAdmission = false, bool initialPqStartup = false,
-    bool initialTargetGenerationAhead = false)
+    bool initialTargetGenerationAhead = false,
+    bool refreshVideoIntentBeforeFirstCurrent = false,
+    bool omitProcessingIntentForLivenessTest = false)
 {
   namespace VTEST = KODI::RENDERING::VULKAN::TEST;
   using namespace KODI::VIDEO;
@@ -8133,7 +8160,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     ASSERT_TRUE(ownerAfterContentPublication)
         << "content-requirement publication must not replace the committed physical output owner";
     EXPECT_EQ(ownerAfterContentPublication->ownerIdentity, expectedPhysicalOutputOwner);
-    const auto publication =
+    auto publication =
         WaylandVulkanOutputRealizationTestAccess::PendingRuntimeContentRequirement(system);
     ASSERT_TRUE(publication);
     ASSERT_EQ(publication->requirement, KODI::WINDOWING::RuntimeContentRequirement::SDR);
@@ -8168,13 +8195,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_TRUE(systemPolicySnapshots->outputEnvironment.HasAuthoritativeGuiFacts());
     EXPECT_TRUE(systemPolicySnapshots->outputEnvironment.range);
 
-    const auto applicationRequest = applicationPolicy.CurrentRequest();
+    auto applicationRequest = applicationPolicy.CurrentRequest();
     ASSERT_TRUE(applicationRequest);
     EXPECT_EQ(applicationRequest->domain, RuntimeOutputDomain::HDR);
     EXPECT_EQ(applicationRequest->participants, RuntimeOutputParticipants::VIDEO_GUI);
     EXPECT_EQ(applicationPolicy.GetContentRequirement(),
               KODI::WINDOWING::RuntimeContentRequirement::SDR);
-    const auto preparationRequest =
+    auto preparationRequest =
         WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
     ASSERT_TRUE(preparationRequest)
         << "qualified SDR content plus persistent HDR GUI policy must publish the exact PQ video "
@@ -8212,6 +8239,18 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(exactActiveOwner->OutputPolicy()->encoding, OutputSurfaceEncoding::PQ);
     EXPECT_EQ(exactActiveOwner->OutputPolicy()->outputPrimaries, OutputColorPrimaries::BT2020);
     WaylandVulkanOutputRealizationTestAccess::ConsumeVideoOutputPreparationForTesting(system);
+    if (omitProcessingIntentForLivenessTest)
+    {
+      // Model the valid native-HDR/PQ preparation shape: this stable source/output route has no
+      // SDR-to-PQ processing intent. Keep RenderManager's exact current request synchronized so
+      // the normal owner-thread admission path validates the same optional-absent request.
+      preparationRequest->outputProcessingIntent.reset();
+      ASSERT_TRUE(preparationRequest->IsValid());
+      ASSERT_TRUE(CTestVulkanNativeTransportAccess::ReplaceCurrentPreparationRequestForTesting(
+          renderManager, *preparationRequest));
+      system.OnVideoOutputPreparationRequested(*preparationRequest);
+      WaylandVulkanOutputRealizationTestAccess::ConsumeVideoOutputPreparationForTesting(system);
+    }
     // Finish the remaining production owner-thread phases after the preparation mailbox is
     // consumed: environment reconciliation and exact application-request acknowledgement.
     system.ProgressRuntimeStateBeforeRender();
@@ -8221,7 +8260,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         completedOwnerSnapshots->outputEnvironment.Identity();
     WaylandVulkanOutputRealizationTestAccess::UpdateNativeRuntimeSnapshotForTesting(
         system, contentSnapshot);
-    const auto recipeAfterContent =
+    auto recipeAfterContent =
         WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
     EXPECT_EQ(recipeAfterContent.outputPolicy,
               WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system));
@@ -8381,6 +8420,108 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 *WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
                      ->OutputPolicy())
         << " progressTrace=" << videoProgressTrace;
+
+    if (refreshVideoIntentBeforeFirstCurrent)
+    {
+      // Exercise the black-run ordering: the exact candidate has staged, but the first frame
+      // has not yet become PRESENT_CURRENT. A newer preparation-intent generation for the exact
+      // source must refresh presentation qualification without revoking the runtime execution
+      // route that will produce that first current frame.
+      auto* const candidateBeforeIntentRefresh =
+          WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+      ASSERT_NE(candidateBeforeIntentRefresh, nullptr);
+      VideoPicture nextPicture;
+      nextPicture.SetParams(picture);
+      ++nextPicture.identity.sequence;
+      nextPicture.sourcePacketSequence = nextPicture.identity.sequence;
+      nextPicture.sourceContributorIdentity = {nextPicture.identity.sequence,
+                                               nextPicture.identity.timelineGeneration};
+      auto nextPublication = *publication;
+      ++nextPublication.publicationGeneration;
+      nextPublication.sourceSequence = nextPicture.identity.sequence;
+      ASSERT_TRUE(nextPublication.IsValid());
+      CTestVulkanNativeTransportAccess::PublishPictureBoundContentRequirementForTesting(
+          renderManager, nextPublication);
+      publication = nextPublication;
+      system.OnRuntimeContentRequirementChanged(nextPublication);
+      WaylandVulkanOutputRealizationTestAccess::ConsumeRuntimeContentRequirementForTesting(system);
+      applicationRequest = applicationPolicy.CurrentRequest();
+      ASSERT_TRUE(applicationRequest);
+      const auto refreshedSnapshots = system.GetVideoColorPolicyAuthority().GetPublished();
+      ASSERT_TRUE(refreshedSnapshots);
+      auto nextPreparationRequest =
+          renderManager.CreateVideoOutputPreparationRequestForOutput(
+              nextPublication, *applicationRequest, refreshedSnapshots->outputEnvironment,
+              preparationRequest->desiredOutputState, *preparationRequest->outputImageDescription);
+      ASSERT_TRUE(nextPreparationRequest);
+      if (omitProcessingIntentForLivenessTest)
+        nextPreparationRequest->outputProcessingIntent.reset();
+      ASSERT_TRUE(nextPreparationRequest->IsValid());
+      if (omitProcessingIntentForLivenessTest)
+      {
+        ASSERT_TRUE(CTestVulkanNativeTransportAccess::ReplaceCurrentPreparationRequestForTesting(
+            renderManager, *nextPreparationRequest));
+      }
+      EXPECT_NE(nextPreparationRequest->sourceIdentity.sequence,
+                preparationRequest->sourceIdentity.sequence);
+      system.OnVideoOutputPreparationRequested(*nextPreparationRequest);
+      const auto pendingRefresh =
+          WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
+      if (pendingRefresh && *pendingRefresh != *nextPreparationRequest)
+      {
+        WaylandVulkanOutputRealizationTestAccess::ConsumeVideoOutputPreparationForTesting(system);
+        system.OnVideoOutputPreparationRequested(*nextPreparationRequest);
+      }
+      WaylandVulkanOutputRealizationTestAccess::ConsumeVideoOutputPreparationForTesting(system);
+      ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                      .videoOutputPreparationIntent);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                    .videoOutputPreparationIntent->sourceIdentity.sequence,
+                nextPreparationRequest->sourceIdentity.sequence)
+          << "the owner-thread preparation path must publish the refreshed source intent";
+      picture.SetParams(nextPicture);
+      preparationRequest = nextPreparationRequest;
+      recipeAfterContent = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+      stagedVideoCandidate =
+          WaylandVulkanOutputRealizationTestAccess::StagedOutputRequestObservation(system);
+      ASSERT_TRUE(stagedVideoCandidate);
+      EXPECT_EQ(stagedVideoCandidate->armState,
+                VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
+      const auto refreshedStagedPreparation =
+          WaylandVulkanOutputRealizationTestAccess::StagedPreparationObservation(system);
+      ASSERT_TRUE(refreshedStagedPreparation);
+      EXPECT_EQ(refreshedStagedPreparation->intent,
+                *recipeAfterContent.videoOutputPreparationIntent);
+      EXPECT_EQ(refreshedStagedPreparation->intent.sourceIdentity.sequence,
+                picture.identity.sequence);
+      auto* const retainedCandidate =
+          WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+      ASSERT_NE(retainedCandidate, nullptr);
+      EXPECT_EQ(retainedCandidate, candidateBeforeIntentRefresh)
+          << "per-picture intent refresh must retain the exact staged execution candidate";
+      EXPECT_EQ(retainedCandidate->State(), VulkanRuntimeState::PREPARING);
+      EXPECT_FALSE(retainedCandidate->HasCompletedPqOutputForPresentation());
+      const auto ptaDuringIntentRefresh = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(ptaDuringIntentRefresh.active);
+      ASSERT_TRUE(ptaDuringIntentRefresh.preparing);
+      EXPECT_EQ(ptaDuringIntentRefresh.active->identity, activeBeforeContent.active->identity);
+      EXPECT_EQ(ptaDuringIntentRefresh.preparing->identity,
+                recipeAfterContent.videoOutputPreparationIntent->presentationTargetIdentity);
+      EXPECT_FALSE(
+          WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system));
+
+      // This regression ends at execution liveness. The next downstream boundary is collection
+      // of the new frame's exact output-target facts; it is intentionally not allowed to alter
+      // targetUse or canonical geometry semantics here.
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                exactActiveOwner);
+      EXPECT_EQ(retainedCandidate->VideoGraph() != nullptr, true);
+      system.DetachVideoRenderManager(renderManager);
+      ASSERT_TRUE(CTestVulkanNativeTransportAccess::ClearCompletedFrameAndDetach(renderManager));
+      videoRenderer->UnInit();
+      videoRenderer.reset();
+      return;
+    }
     EXPECT_EQ(stagedVideoCandidate->request, *applicationRequest);
     EXPECT_EQ(stagedVideoCandidate->armState,
               VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
@@ -9924,6 +10065,21 @@ TEST(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionUsesQualifiedFakeProduc
 {
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true);
 }
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     StagedVideoExecutionSurvivesNewPictureIntentBeforeFirstCurrentFrame)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true, false, false,
+                                                                        true);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     StagedNativeHdrVideoExecutionSurvivesIntentRefreshWithoutProcessingIntent)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true, false, false,
+                                                                        true, true);
+}
+
 
 TEST(VulkanNativeRuntimeBuilderTest,
      ClaimedInitialFirstPresentationCanBeSupersededBeforeNativeSubmission)
