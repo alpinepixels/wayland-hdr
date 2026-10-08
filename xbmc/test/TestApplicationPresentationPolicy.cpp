@@ -111,8 +111,11 @@ TEST(TestApplicationPresentationPolicy, VideoRemovalReResolvesPersistentGuiPrefe
   CApplicationPresentationPolicy policy;
 
   const auto guiSdr = policy.SetGuiOutputMode(GuiOutputMode::SDR, true);
+  EXPECT_TRUE(policy.HasCurrentGuiOnlyRequest());
   const auto hdrVideo = policy.SetContentRequirement(RuntimeContentRequirement::HDR);
+  EXPECT_FALSE(policy.HasCurrentGuiOnlyRequest());
   const auto stoppedWithSdrGui = policy.SetContentRequirement(RuntimeContentRequirement::NONE);
+  EXPECT_TRUE(policy.HasCurrentGuiOnlyRequest());
 
   EXPECT_EQ(guiSdr.request.domain, RuntimeOutputDomain::SDR);
   EXPECT_EQ(guiSdr.request.participants, RuntimeOutputParticipants::GUI_ONLY);
@@ -124,7 +127,9 @@ TEST(TestApplicationPresentationPolicy, VideoRemovalReResolvesPersistentGuiPrefe
 
   const auto guiHdr = policy.SetGuiOutputMode(GuiOutputMode::HDR, true);
   const auto hdrVideoWithGuiHdr = policy.SetContentRequirement(RuntimeContentRequirement::HDR);
+  EXPECT_FALSE(policy.HasCurrentGuiOnlyRequest());
   const auto stoppedWithHdrGui = policy.SetContentRequirement(RuntimeContentRequirement::NONE);
+  EXPECT_TRUE(policy.HasCurrentGuiOnlyRequest());
 
   EXPECT_EQ(guiHdr.request.domain, RuntimeOutputDomain::HDR);
   EXPECT_EQ(guiHdr.request.participants, RuntimeOutputParticipants::GUI_ONLY);

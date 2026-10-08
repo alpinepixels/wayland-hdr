@@ -9,6 +9,8 @@
 #include "VideoPlayer.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "VideoOutputImageDescriptionPreparation.h"
+#include "application/ApplicationComponents.h"
+#include "application/ApplicationPresentationPolicy.h"
 
 #include "DVDCodecs/DVDCodecUtils.h"
 #include "DVDDemuxers/DVDDemux.h"
@@ -70,6 +72,43 @@
 
 namespace
 {
+bool RequestIdleOutputTransition(CRenderManager& renderManager)
+{
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  const auto applicationPolicy = CServiceBroker::GetAppComponents()
+                                     .GetComponent<CApplicationPresentationPolicy>();
+  const auto guiMode = applicationPolicy ? applicationPolicy->GetGuiOutputMode()
+                                         : GuiOutputMode::SDR;
+  const auto capability = winSystem ? winSystem->GetHDRGuiOutputCapability()
+                                    : KODI::WINDOWING::HDRGuiOutputCapability::UNSUPPORTED;
+
+  if (capability == KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED)
+  {
+    const auto request = applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
+    const bool accepted = applicationPolicy && applicationPolicy->HasCurrentGuiOnlyRequest() &&
+                          request.has_value();
+    CLog::Log(accepted ? LOGINFO : LOGWARNING,
+              "OUTPUT-IDLE-TRANSITION state={} authority=APPLICATION_POLICY guiMode={} "
+              "requestGeneration={} domain={} participants={}",
+              accepted ? "RETAINED" : "FAILED", static_cast<int>(guiMode),
+              request ? request->generation : 0,
+              request ? static_cast<int>(request->domain) : -1,
+              request ? static_cast<int>(request->participants) : -1);
+    return accepted;
+  }
+
+  // Unknown capability is not permission to overwrite an HDR GUI preference with SDR.
+  if (guiMode == GuiOutputMode::HDR)
+  {
+    CLog::Log(LOGWARNING,
+              "OUTPUT-IDLE-TRANSITION state=FAILED authority=APPLICATION_POLICY "
+              "reason=HDR_GUI_CAPABILITY_UNAVAILABLE");
+    return false;
+  }
+
+  return renderManager.RequestCanonicalIdleSdrSuccessor();
+}
+
 class CRenderManagerOutputImageDescriptionPreparationCommitter final
   : public KODI::VIDEO::IOutputImageDescriptionPreparationCommitter
 {
@@ -1212,9 +1251,8 @@ bool CVideoPlayer::CloseFile(bool reopen)
   if (m_closeFinalized)
   {
     // Do not repeat UnInit(): it invalidates output-shadow state. Re-observing
-    // the exact idle command is harmless while pending/committed, and allows a
-    // causally newer request if the platform explicitly failed the prior one.
-    return m_renderManager.RequestCanonicalIdleSdrSuccessor();
+    // the exact policy request (or legacy idle-SDR command) is harmless while pending/committed.
+    return RequestIdleOutputTransition(m_renderManager);
   }
 
   CLog::Log(LOGINFO, "CVideoPlayer::CloseFile()");
@@ -1263,12 +1301,11 @@ bool CVideoPlayer::CloseFile(bool reopen)
     rendererShutdownComplete = m_renderManager.UnInit(CRenderManager::ProducersQuiesced{});
   }
 
-  // Presentation admission is closed and renderer-owned resources have been
-  // reconciled. Restore canonical idle SDR with the existing exact output
-  // command transport: this is system-neutral output authority, not a fake
-  // VideoPicture or a compatibility SetHDR(false) policy decision.
+  // Renderer detach has already published the persistent application GUI_ONLY request for
+  // runtime-policy backends. Keep that exact request (HDR or SDR); only legacy backends without
+  // that qualified path use the canonical system-neutral idle-SDR command.
   const bool idleSdrAccepted =
-      rendererShutdownComplete && m_renderManager.RequestCanonicalIdleSdrSuccessor();
+      rendererShutdownComplete && RequestIdleOutputTransition(m_renderManager);
   if (rendererShutdownComplete && !idleSdrAccepted)
   {
     CLog::Log(LOGWARNING,

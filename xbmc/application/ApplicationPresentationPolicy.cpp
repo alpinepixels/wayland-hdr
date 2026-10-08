@@ -75,6 +75,17 @@ std::optional<RuntimeOutputRequest> CApplicationPresentationPolicy::CurrentReque
   return m_currentRequest;
 }
 
+bool CApplicationPresentationPolicy::HasCurrentGuiOnlyRequest() const
+{
+  std::lock_guard lock(m_mutex);
+  if (!m_currentRequest || !m_currentRequest->IsValid() ||
+      m_currentRequest->participants != RuntimeOutputParticipants::GUI_ONLY)
+    return false;
+  const auto expectedDomain = m_guiMode == GuiOutputMode::HDR ? RuntimeOutputDomain::HDR
+                                                               : RuntimeOutputDomain::SDR;
+  return m_currentRequest->domain == expectedDomain;
+}
+
 CApplicationPresentationPolicy::Update CApplicationPresentationPolicy::Recompute(
     GuiOutputMode normalizedMode, RuntimeContentRequirement content) noexcept
 {

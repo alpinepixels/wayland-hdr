@@ -51,6 +51,7 @@ public:
   [[nodiscard]] GuiOutputMode GetGuiOutputMode() const;
   [[nodiscard]] KODI::WINDOWING::RuntimeContentRequirement GetContentRequirement() const;
   [[nodiscard]] std::optional<KODI::WINDOWING::RuntimeOutputRequest> CurrentRequest() const;
+  [[nodiscard]] bool HasCurrentGuiOnlyRequest() const;
 
 private:
   [[nodiscard]] Update Recompute(GuiOutputMode normalizedMode,
