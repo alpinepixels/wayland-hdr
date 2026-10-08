@@ -6,6 +6,7 @@
  */
 
 #include "cores/VideoPlayer/DVDCodecs/Video/FFmpegVideoPacket.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoDecodeOverride.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h"
 
 #include <array>
@@ -123,6 +124,24 @@ TEST(TestFFmpegVideoPacket, NoRegressionForMelOrNoResidualProfile7)
   source.classification = KODI::VIDEO::VideoSourceClassification::HDR10;
   EXPECT_EQ(CDVDVideoCodecFFmpeg::ResolvePackedP7SecondaryProductionDecision(source),
             CDVDVideoCodecFFmpeg::PackedP7SecondaryProductionDecision::UNKNOWN);
+}
+
+TEST(TestFFmpegVideoPacket, ForcedHardwareNegotiationFailureIsTerminalWithoutReopen)
+{
+  using KODI::VIDEO::DECODE::HardwareNegotiationFailureAction;
+
+  EXPECT_EQ(KODI::VIDEO::DECODE::ResolveHardwareNegotiationFailure(
+                StartupDecodeOverride::VAAPI),
+            HardwareNegotiationFailureAction::TERMINAL);
+  EXPECT_EQ(KODI::VIDEO::DECODE::ResolveHardwareNegotiationFailure(
+                StartupDecodeOverride::VULKAN),
+            HardwareNegotiationFailureAction::TERMINAL);
+  EXPECT_EQ(KODI::VIDEO::DECODE::ResolveHardwareNegotiationFailure(
+                StartupDecodeOverride::AUTO),
+            HardwareNegotiationFailureAction::REOPEN);
+  EXPECT_EQ(KODI::VIDEO::DECODE::ResolveHardwareNegotiationFailure(
+                StartupDecodeOverride::SOFTWARE),
+            HardwareNegotiationFailureAction::REOPEN);
 }
 
 TEST(TestFFmpegVideoPacket, OwnsPayloadSideDataAndContributorProvenance)

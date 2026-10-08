@@ -1868,7 +1868,21 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   int ret = avcodec_receive_frame(m_pCodecContext, m_pDecodedFrame);
 
   if (m_decoderState == STATE_HW_FAILED && !m_pHardware)
+  {
+    const auto appParams = CServiceBroker::GetAppParams();
+    const auto decodeOverride = appParams ? appParams->GetDecodeOverride()
+                                          : StartupDecodeOverride::AUTO;
+    if (KODI::VIDEO::DECODE::ResolveHardwareNegotiationFailure(decodeOverride) ==
+        KODI::VIDEO::DECODE::HardwareNegotiationFailureAction::TERMINAL)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGERROR,
+          "VIDEO-DECODE failure=FORCED_HARDWARE_UNAVAILABLE action=TERMINAL codec={}",
+          m_pCodecContext ? m_pCodecContext->codec_id : AV_CODEC_ID_NONE);
+      return VC_FATAL;
+    }
     return VC_REOPEN;
+  }
 
   if (m_iLastKeyframe < m_pCodecContext->has_b_frames + 2)
     m_iLastKeyframe = m_pCodecContext->has_b_frames + 2;

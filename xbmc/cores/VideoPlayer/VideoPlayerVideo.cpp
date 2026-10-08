@@ -1042,6 +1042,14 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
     return false;
   }
 
+  if (decoderState == CDVDVideoCodec::VC_FATAL)
+  {
+    CLog::Log(LOGERROR, "CVideoPlayerVideo - video decoder reported a terminal failure");
+    m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_ABORT));
+    StopThread();
+    return false;
+  }
+
   if (decoderState == CDVDVideoCodec::VC_EOF)
   {
     if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)

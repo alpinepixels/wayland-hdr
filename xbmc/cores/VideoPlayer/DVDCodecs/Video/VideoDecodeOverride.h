@@ -11,6 +11,12 @@
 
 namespace KODI::VIDEO::DECODE
 {
+enum class HardwareNegotiationFailureAction
+{
+  REOPEN,
+  TERMINAL,
+};
+
 constexpr bool AllowsVulkanCandidate(StartupDecodeOverride mode) noexcept
 {
   return mode == StartupDecodeOverride::AUTO || mode == StartupDecodeOverride::VULKAN;
@@ -26,6 +32,13 @@ constexpr bool AllowsHardwareCandidate(StartupDecodeOverride mode,
 constexpr bool RequiresExactHardwareCandidate(StartupDecodeOverride mode) noexcept
 {
   return mode == StartupDecodeOverride::VAAPI || mode == StartupDecodeOverride::VULKAN;
+}
+
+constexpr HardwareNegotiationFailureAction ResolveHardwareNegotiationFailure(
+    StartupDecodeOverride mode) noexcept
+{
+  return RequiresExactHardwareCandidate(mode) ? HardwareNegotiationFailureAction::TERMINAL
+                                               : HardwareNegotiationFailureAction::REOPEN;
 }
 
 constexpr bool RequiresSoftwareOnly(StartupDecodeOverride mode) noexcept
