@@ -7584,7 +7584,13 @@ TEST(TestRenderManagerColorTransport,
   picture.identity = {1, 420, 1};
   picture.sourceColorState =
       CTestRenderManagerFlushAccess::SourceState(KODI::VIDEO::VideoSourceClassification::SDR);
+  picture.sourceColorState.encoding.primaries = AVCOL_PRI_BT709;
   picture.sourceColorState.encoding.transfer = AVCOL_TRC_BT709;
+  picture.sourceColorState.encoding.matrix = AVCOL_SPC_BT709;
+  picture.sourceColorState.encoding.range = KODI::VIDEO::VideoColorRange::LIMITED;
+  picture.sourceColorState.encoding.chromaLocation = AVCHROMA_LOC_LEFT;
+  picture.sourceColorState.layout.pixelStructure.organization =
+      KODI::VIDEO::VideoSourcePixelOrganization::YUV;
   auto sourcePolicy = manager.ResolveColorPolicy(picture);
   sourcePolicy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
   sourcePolicy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
@@ -7668,6 +7674,36 @@ TEST(TestRenderManagerColorTransport,
   EXPECT_EQ(sourcePolicy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::SDR_BT709);
   EXPECT_EQ(picture.sourceColorState.encoding.transfer, AVCOL_TRC_BT709);
   EXPECT_TRUE(manager.IsVideoOutputPreparationRequestCurrent(*preparation));
+
+  // The content publication remains a statement about the SDR source even
+  // after the exact application request selects qualified SDR-to-PQ output.
+  auto processedPolicy = sourcePolicy;
+  processedPolicy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  processedPolicy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+  processedPolicy.safeFallbackExecution = KODI::VIDEO::SafeFallbackExecution::NONE;
+  processedPolicy.reason = KODI::VIDEO::PolicyReason::NONE;
+  processedPolicy.processing = {};
+  processedPolicy.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
+  processedPolicy.processing.colorMap.mode =
+      KODI::VIDEO::VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE;
+  processedPolicy.desiredOutput = pqOutputState;
+  processedPolicy.outputEnvironment = outputEnvironment;
+  processedPolicy.outputProcessingIntent = preparation->outputProcessingIntent;
+  ASSERT_EQ(KODI::VIDEO::ValidateColorPolicyTransport(picture.sourceColorState, processedPolicy),
+            KODI::VIDEO::ColorPolicyTransportStatus::VALID_QUALIFIED);
+
+  manager.PublishQualifiedRuntimeContentRequirement(picture, processedPolicy);
+  EXPECT_EQ(winSystem.contentRequirementPublications.size(), 1U)
+      << "choosing PQ for an SDR source must not republish the content requirement as HDR";
+  EXPECT_EQ(winSystem.contentRequirementPublications.back().requirement,
+            KODI::WINDOWING::RuntimeContentRequirement::SDR);
+
+  ++picture.identity.sequence;
+  manager.PublishQualifiedRuntimeContentRequirement(picture, processedPolicy);
+  EXPECT_EQ(winSystem.contentRequirementPublications.size(), 1U)
+      << "consecutive SDR frames under the same PQ output intent keep stable source semantics";
+  EXPECT_EQ(winSystem.contentRequirementPublications.back().requirement,
+            KODI::WINDOWING::RuntimeContentRequirement::SDR);
 
   auto stale = publication;
   ++stale.settingsPolicyGeneration;

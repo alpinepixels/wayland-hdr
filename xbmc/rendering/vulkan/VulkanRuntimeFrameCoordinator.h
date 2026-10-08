@@ -21,6 +21,7 @@ enum class VulkanRuntimeFrameCoordinatorStatus
   VIDEO_UNAVAILABLE,
   COMPOSITION_FAILED,
   OUTPUT_FAILED,
+  WAITING_FOR_REALIZATION,
 };
 
 enum class VulkanRuntimeVideoGraphAttachDisposition

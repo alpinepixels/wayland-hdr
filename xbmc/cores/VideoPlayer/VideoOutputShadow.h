@@ -48,6 +48,9 @@ struct CurrentOutputAuthorizationCommand
   // carries candidate provenance into the existing coordinator request; it
   // does not make that candidate physically current.
   std::optional<VideoOutputPreparationCandidateScope> candidatePreparationScope;
+  // Exact frame admission that produced this candidate's T. The candidate scope carries stable
+  // output facts; this authorization carries the independent source-frame identity.
+  std::optional<CandidateFrameExecutionAuthorization> candidateFrameAuthorization;
   // Generic GUI-only runtime candidate facts. This is deliberately separate
   // from video preparation/mailbox authority and contains no fabricated T.
   std::optional<RuntimeOutputCandidateScope> runtimeOutputCandidateScope;
@@ -114,14 +117,32 @@ struct CurrentOutputAuthorizationCommand
            !runtimeOutputCandidateScope && !runtimeOutputContracts &&
            (!candidatePreparationScope ||
             (candidatePreparationScope->IsValid() && authorization.targetUse &&
-             authorization.identity.epoch == candidatePreparationScope->sourceIdentity.epoch &&
-             authorization.identity.sequence == candidatePreparationScope->sourceIdentity.sequence &&
-             authorization.identity.timelineGeneration ==
-                 candidatePreparationScope->sourceIdentity.timelineGeneration &&
              authorization.targetUse->targetGeneration ==
                  candidatePreparationScope->presentationGeneration &&
              authorization.targetUse->targetIdentity ==
-                 candidatePreparationScope->presentationIdentity));
+                 candidatePreparationScope->presentationIdentity &&
+             (candidateFrameAuthorization
+                  ? (HasSameCandidateOutputEnvironment(
+                         candidateFrameAuthorization->candidateScope,
+                         *candidatePreparationScope) &&
+                     candidatePreparationScope->sourceIdentity.epoch ==
+                         candidateFrameAuthorization->frameIdentity.epoch &&
+                     candidatePreparationScope->sourceIdentity.timelineGeneration ==
+                         candidateFrameAuthorization->frameIdentity.timelineGeneration &&
+                     candidateFrameAuthorization->frameIdentity.sequence <=
+                         candidatePreparationScope->sourceIdentity.sequence &&
+                     candidateFrameAuthorization->candidateScope.intentGeneration <=
+                         candidatePreparationScope->intentGeneration)
+                  : (authorization.identity.epoch ==
+                         candidatePreparationScope->sourceIdentity.epoch &&
+                     authorization.identity.sequence ==
+                         candidatePreparationScope->sourceIdentity.sequence &&
+                     authorization.identity.timelineGeneration ==
+                         candidatePreparationScope->sourceIdentity.timelineGeneration)))) &&
+           (!candidateFrameAuthorization ||
+            (candidateFrameAuthorization->IsValid() && candidatePreparationScope &&
+             candidateFrameAuthorization->frameIdentity == authorization.identity &&
+             candidateFrameAuthorization->frameHandle == authorization.handle));
   }
 
   // A GUI participant is required only when this immutable command actually

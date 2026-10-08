@@ -53,13 +53,15 @@ struct VulkanCompletedCompositionTarget
   bool referenceWhiteIsSdr{false};
   bool alphaPremultiplied{false};
   KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
+  std::optional<VideoPictureIdentity> videoSourceIdentity;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
     return lease.IsValid() && view.IsValid() && executionContext.IsValid() &&
            view.identity.executionContext == executionContext && view.mode == mode &&
            referenceWhiteIsSdr && alphaPremultiplied &&
-           signalEnvelope.IsAssociatedWith(view.identity.targetGeneration);
+           signalEnvelope.IsAssociatedWith(view.identity.targetGeneration) &&
+           (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible());
   }
 };
 

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -48,6 +49,7 @@ enum class OutputActivationDiagnosticStage
 struct OutputActivationDiagnosticSnapshot
 {
   OutputActivationDiagnosticStage stage{OutputActivationDiagnosticStage::NONE};
+  const char* failureReason{};
   int coordinatorResult{-1};
   int ownerBindingStatus{-1};
   int ownerBindingFailure{-1};
@@ -158,6 +160,8 @@ public:
   GetGuiCompositeParticipantSnapshot() const override;
   [[nodiscard]] bool IsOutputPreparationCandidateCurrent(
       const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope) const override;
+  [[nodiscard]] bool IsOutputPreparationCandidateFrameCurrent(
+      const KODI::VIDEO::CandidateFrameExecutionAuthorization& authorization) const override;
 
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RuntimeBundle() const noexcept
   {
@@ -324,6 +328,15 @@ private:
   void ClearVideoRuntimeIntentAfterRendererShutdown() noexcept;
   [[nodiscard]] bool CompleteAbandonedVideoPreparationCancellation() noexcept;
   void ConsumeVideoOutputPreparationRequest() noexcept;
+  void ReportCandidateImageDescriptionPreparationState(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent,
+      const WaylandCandidateImageDescriptionSnapshot& description,
+      const char* stage,
+      const char* reason) noexcept;
+  [[nodiscard]] bool PublishVideoCandidatePreparationFacts(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent) noexcept;
   void ConsumeRuntimeOutputRequest() noexcept;
   void ConsumeRuntimeContentRequirement() noexcept;
   [[nodiscard]] bool PrepareInitialRuntimeOutputRequest(
@@ -520,5 +533,7 @@ private:
   uint64_t m_guiPoolGeneration{1};
   uint64_t m_compositionPoolGeneration{1};
   std::string m_lastPresentationRetirementEvidenceDiagnostic;
+  std::string m_lastCandidateImageDescriptionDiagnostic;
+  std::string m_lastCandidateImageDescriptionRetryDiagnostic;
 };
 } // namespace KODI::WINDOWING::WAYLAND

@@ -164,6 +164,14 @@ public:
     return false;
   }
 
+  //! Backend validation for a frame that was admitted on an output candidate before the latest
+  //! frame intent advanced. The exact admission value must remain attached to its frame owner.
+  [[nodiscard]] virtual bool IsOutputPreparationCandidateFrameCurrent(
+      const KODI::VIDEO::CandidateFrameExecutionAuthorization& authorization) const
+  {
+    return false;
+  }
+
   //! Backend validation for an exact non-video application output candidate.
   //! The common transition service owns correlation; this hook only proves
   //! that the candidate resources still match their canonical backend owners.

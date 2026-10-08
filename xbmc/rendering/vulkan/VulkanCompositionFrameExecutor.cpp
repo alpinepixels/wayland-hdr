@@ -457,7 +457,11 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
   const auto view = m_outputLease->View();
   m_completed.emplace(VulkanCompletedCompositionTarget{std::move(*m_outputLease), view,
                                                        m_executionContext, m_input.mode, true,
-                                                       true, m_compositionSignalEnvelope});
+                                                       true, m_compositionSignalEnvelope,
+                                                       m_input.compositionMode ==
+                                                               VulkanCompositionMode::VIDEO_GUI
+                                                           ? std::optional{m_input.source}
+                                                           : std::nullopt});
   m_outputLease.reset();
   m_guiLease.reset();
   m_videoLease.reset();

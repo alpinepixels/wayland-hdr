@@ -147,6 +147,42 @@ TEST(TestVideoOutputContractBuilder, BuildsPqContractsFromIndependentAuthorities
   EXPECT_EQ(result.generations.guiPreparedResourceGeneration, 0U);
 }
 
+TEST(TestVideoOutputContractBuilder, PerFrameTargetQualificationDoesNotChangeOutputEnvironment)
+{
+  auto firstFrame = PqPreparation();
+  auto nextFrame = firstFrame;
+  ++nextFrame.target.generation;
+
+  EXPECT_TRUE(HasSameOutputAdapterEnvironment(firstFrame, nextFrame));
+  const auto firstContracts = BuildVideoOutputContracts(PqPolicy(), firstFrame);
+  const auto nextContracts = BuildVideoOutputContracts(PqPolicy(), nextFrame);
+  ASSERT_TRUE(firstContracts.IsValid());
+  ASSERT_TRUE(nextContracts.IsValid());
+  EXPECT_TRUE(HasSameVideoOutputContracts(firstContracts.contracts, nextContracts.contracts));
+
+  // A later frame advances T again but remains in the same platform-owned output environment.
+  auto thirdFrame = nextFrame;
+  ++thirdFrame.target.generation;
+  EXPECT_TRUE(HasSameOutputAdapterEnvironment(nextFrame, thirdFrame));
+
+  // A semantic GUI/output-environment change requires the successor path exactly at that
+  // boundary; frame-local target publication changes alone do not.
+  auto changedEnvironment = thirdFrame;
+  changedEnvironment.gui.sdrReferenceWhiteNits += 1.0F;
+  EXPECT_FALSE(HasSameOutputAdapterEnvironment(thirdFrame, changedEnvironment));
+
+  // A real target realization change remains incompatible even when its frame-publication
+  // generation is ignored for persistent output-environment identity.
+  ++nextFrame.target.executionContextGeneration;
+  EXPECT_FALSE(HasSameOutputAdapterEnvironment(firstFrame, nextFrame));
+  nextFrame = firstFrame;
+  ++nextFrame.target.allocationWidth;
+  EXPECT_FALSE(HasSameOutputAdapterEnvironment(firstFrame, nextFrame));
+  nextFrame = firstFrame;
+  ++nextFrame.metadata.preparedResourceGeneration;
+  EXPECT_FALSE(HasSameOutputAdapterEnvironment(firstFrame, nextFrame));
+}
+
 TEST(TestVideoOutputContractBuilder, TargetOutputProjectionDistinguishesQualifiedEncodingClasses)
 {
   const auto sdr = BuildPresentationTargetOutputProjection(

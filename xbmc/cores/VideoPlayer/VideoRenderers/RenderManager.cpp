@@ -2737,19 +2737,21 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
     if (targetSnapshot.IsValid())
     {
       const auto candidateScope = m_outputPreparationAuthority.CandidateScope();
+      const auto& frameAuthorization =
+          renderedFrame.candidateFrameExecutionAuthorization;
       auto* winSystem = CServiceBroker::GetWinSystem();
       if (candidateScope && winSystem &&
           winSystem->IsOutputPreparationCandidateCurrent(*candidateScope) &&
+          frameAuthorization && frameAuthorization->IsValid() &&
+          frameAuthorization->frameIdentity == renderedFrame.identity &&
+          frameAuthorization->frameHandle == renderedFrame.handle &&
+          winSystem->IsOutputPreparationCandidateFrameCurrent(*frameAuthorization) &&
           latestVideoPreparationRequest &&
           latestVideoPreparationRequest->intentGeneration == candidateScope->intentGeneration &&
-          latestVideoPreparationRequest->sourceIdentity.epoch == renderedFrame.identity.epoch &&
-          latestVideoPreparationRequest->sourceIdentity.sequence == renderedFrame.identity.sequence &&
+          latestVideoPreparationRequest->sourceIdentity.epoch == candidateScope->sourceIdentity.epoch &&
+          latestVideoPreparationRequest->sourceIdentity.sequence == candidateScope->sourceIdentity.sequence &&
           latestVideoPreparationRequest->sourceIdentity.timelineGeneration ==
-              renderedFrame.identity.timelineGeneration &&
-          candidateScope->sourceIdentity.epoch == renderedFrame.identity.epoch &&
-          candidateScope->sourceIdentity.sequence == renderedFrame.identity.sequence &&
-          candidateScope->sourceIdentity.timelineGeneration ==
-              renderedFrame.identity.timelineGeneration &&
+              candidateScope->sourceIdentity.timelineGeneration &&
           candidateScope->rendererGeneration == current->authorization.rendererGeneration &&
           candidateScope->displayGeneration == current->authorization.displayGeneration &&
           candidateScope->settingsGeneration == current->authorization.settingsGeneration &&
@@ -2767,23 +2769,29 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
             facts.encoding, facts.range, facts.allocationWidth, facts.allocationHeight,
             facts.format, facts.nativeHlg, false};
         const auto targetPublished = m_outputPreparationAuthority.PublishCandidateRenderTarget(
-            *candidateScope, candidateTarget);
+            *frameAuthorization, candidateTarget);
         if (targetPublished.status == OutputPreparationPublicationStatus::PUBLISHED ||
             targetPublished.status == OutputPreparationPublicationStatus::UNCHANGED)
         {
           auto candidateAuthorization = current->authorization;
           candidateAuthorization.targetUse = PresentationTargetUseCorrelation{
-              candidateScope->presentationGeneration, candidateScope->presentationIdentity};
+              frameAuthorization->candidateScope.presentationGeneration,
+              frameAuthorization->candidateScope.presentationIdentity};
           const auto prepared = m_outputPreparationAuthority.PrepareCandidate(
-              *candidateScope, candidateAuthorization, candidateScope->desiredOutputState,
-              candidateScope->executionContextGeneration, current->policy.outputEnvironment);
+              *frameAuthorization, candidateAuthorization,
+              frameAuthorization->candidateScope.desiredOutputState,
+              frameAuthorization->candidateScope.executionContextGeneration,
+              current->policy.outputEnvironment);
           if (prepared.IsValid())
           {
             CurrentOutputAuthorizationCommand candidateCommand = *current;
             candidateCommand.authorization = candidateAuthorization;
-            candidateCommand.policy.desiredOutput = candidateScope->desiredOutputState;
+            candidateCommand.policy.desiredOutput =
+                frameAuthorization->candidateScope.desiredOutputState;
             candidateCommand.preparation = prepared.preparation;
-            candidateCommand.candidatePreparationScope = *candidateScope;
+            candidateCommand.candidatePreparationScope =
+                *candidateScope;
+            candidateCommand.candidateFrameAuthorization = *frameAuthorization;
             candidateCommand.guiPreparation = BuildGuiCompositePreparationRequest(
                 candidateAuthorization, candidateCommand.policy, prepared.preparation);
             if (candidateCommand.guiPreparation)
@@ -2811,8 +2819,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
     outputAdapterTupleAdvanced =
         m_outputAdapterPreparation &&
         (!previousOutputAdapterPreparation ||
-         !HasSameOutputAdapterPreparation(*previousOutputAdapterPreparation,
-                                           *m_outputAdapterPreparation));
+         !HasSameOutputAdapterEnvironment(*previousOutputAdapterPreparation,
+                                          *m_outputAdapterPreparation));
 
     const auto storedSurface = m_outputPreparationAuthority.StoredSurfacePreparation();
     if (m_outputAdapterPreparation && storedSurface &&
@@ -7564,10 +7572,23 @@ CRenderManager::TryPromoteOutputAdapterPreparationLocked()
       command->authorization, command->policy.desiredOutput, *executionContextGeneration,
       command->policy.outputEnvironment);
   LogOutputPreparationTransitionLocked(*command, prepared.status, false);
-  if (!prepared.IsValid() ||
-      (m_outputAdapterPreparation &&
-       HasSameOutputAdapterPreparation(*m_outputAdapterPreparation, prepared.preparation)))
+  if (!prepared.IsValid())
   {
+    return std::nullopt;
+  }
+
+  if (m_outputAdapterPreparation &&
+      HasSameOutputAdapterPreparation(*m_outputAdapterPreparation, prepared.preparation))
+    return std::nullopt;
+
+  if (m_outputAdapterPreparation &&
+      KODI::VIDEO::HasSameOutputAdapterEnvironment(*m_outputAdapterPreparation,
+                                                   prepared.preparation))
+  {
+    // The exact per-frame T publication advanced, but the persistent output environment and
+    // target realization contract did not. Keep the newest qualification facts without
+    // invalidating the output coordinator or creating a new transition correlation.
+    m_outputAdapterPreparation = prepared.preparation;
     return std::nullopt;
   }
 
@@ -7867,11 +7888,22 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
         event->command->candidatePreparationScope)
     {
       auto* winSystem = CServiceBroker::GetWinSystem();
-      candidateCorrelationBound = winSystem &&
-          winSystem->IsOutputPreparationCandidateCurrent(
-              *event->command->candidatePreparationScope) &&
-          m_outputPreparationAuthority.BindCandidateCorrelation(
-              *event->command->candidatePreparationScope, *observation.correlation);
+      if (event->command->candidateFrameAuthorization)
+      {
+        const auto& frameAuthorization = *event->command->candidateFrameAuthorization;
+        candidateCorrelationBound = winSystem &&
+            winSystem->IsOutputPreparationCandidateFrameCurrent(frameAuthorization) &&
+            m_outputPreparationAuthority.BindCandidateCorrelation(frameAuthorization,
+                                                                  *observation.correlation);
+      }
+      else
+      {
+        candidateCorrelationBound = winSystem &&
+            winSystem->IsOutputPreparationCandidateCurrent(
+                *event->command->candidatePreparationScope) &&
+            m_outputPreparationAuthority.BindCandidateCorrelation(
+                *event->command->candidatePreparationScope, *observation.correlation);
+      }
       if (!candidateCorrelationBound)
         CLog::Log(LOGERROR,
                   "OUTPUT-CANDIDATE-QUALIFICATION correlation rejected stale candidate scope");
@@ -9330,15 +9362,31 @@ void CRenderManager::PublishQualifiedRuntimeContentRequirement(
   if (!picture.identity.IsPresentationAdmissible())
     return;
 
-  RuntimeContentRequirement requirement;
-  switch (colorPolicy.desiredOutput.encoding)
+  // This publication describes what the source requires, not the output domain
+  // selected to render it. In particular, an SDR source may be processed into
+  // PQ because the application GUI policy requests HDR; publishing that chosen
+  // PQ output as an HDR source would invalidate the SDR-to-PQ processing intent
+  // on the next frame and make the policy oscillate.
+  RuntimeContentRequirement requirement{RuntimeContentRequirement::NONE};
+  switch (picture.sourceColorState.classification)
   {
-    case OutputEncoding::SDR_BT709:
+    case VideoSourceClassification::SDR:
       requirement = RuntimeContentRequirement::SDR;
       break;
-    case OutputEncoding::PQ_BT2020:
+    case VideoSourceClassification::HDR10:
+    case VideoSourceClassification::HLG:
+    case VideoSourceClassification::HDR10_PLUS:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       requirement = RuntimeContentRequirement::HDR;
       break;
+    case VideoSourceClassification::UNKNOWN:
+    case VideoSourceClassification::CONTRADICTORY:
+      return;
     default:
       return;
   }
@@ -9708,6 +9756,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   bool submitVideoPictureCalled{false};
   bool vd5AdmissionLogged{false};
   std::optional<KODI::VIDEO::RendererQualifiedExecutionAdmission> qualifiedExecutionAdmission;
+  std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization>
+      candidateFrameExecutionAuthorization;
   RendererSubmissionResult submission{
       RendererSubmissionStatus::BACKEND_ERROR,
       RendererSubmissionDisposition::CALLER_RETAINED};
@@ -10277,6 +10327,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
               KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
       if (!qualifiedExecutionRejected && (signalAccepted || legacyDirectCompatibility))
       {
+        const bool pqVideoCandidateOutput =
+            submittingFrame.colorPolicy.desiredOutput.encoding ==
+                KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+            submittingFrame.colorPolicy.desiredOutput.mode ==
+                KODI::VIDEO::VideoOutputMode::HDR_PQ;
+        const auto candidateScopeAtAdmission =
+            pqVideoCandidateOutput ? m_outputPreparationAuthority.CandidateScope()
+                                   : std::nullopt;
         qualifiedExecutionAdmission = renderer->AdmitQualifiedExecution(*qualifiedExecution);
         const auto& admission = *qualifiedExecutionAdmission;
         const auto* executionIdentity = qualifiedExecution->Identity();
@@ -10303,6 +10361,21 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         }
         else
         {
+          if (pqVideoCandidateOutput && candidateScopeAtAdmission && admission.outputBinding &&
+              candidateScopeAtAdmission->sourceIdentity == submittingFrame.identity)
+          {
+            KODI::VIDEO::CandidateFrameExecutionAuthorization authorization{
+                *candidateScopeAtAdmission,
+                *admission.outputBinding,
+                submittingFrame.identity,
+                submittingFrame.handle,
+                submissionLifecycleGeneration,
+                admission.rendererGeneration,
+                admission.rendererExecutionGeneration,
+                submittingFrame.colorPolicy.outputProcessingIntent};
+            if (authorization.IsValid())
+              candidateFrameExecutionAuthorization = std::move(authorization);
+          }
           logVd5Admission("submit", "none", true, true);
           submitVideoPictureCalled = true;
           PublishSourceLifetimeAuthorityLocked(
@@ -10644,7 +10717,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
               static_cast<double>(DVD_TIME_TO_MSEC(picture.pts - clock)), m_queued.size());
   }
 
-  const PresentationFrame queuedFrame = PresentationFrame::Create(
+  PresentationFrame queuedFrame = PresentationFrame::Create(
       submittingFrame.identity, submittingFrame.sourcePacketSequence, submittingFrame.handle,
       submittingFrame.sourceColorState, submittingFrame.sourceScanState,
       submittingFrame.executionScanState, submittingFrame.sourceTemporalState,
@@ -10652,6 +10725,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       displayField, presentmethod, request, submittingFrame.colorPolicy, submissionDisposition,
       submittingFrame.qualifiedResources, submittingFrame.captureSourceMetadata,
       submittingFrame.sourceCodedFormat);
+  queuedFrame.candidateFrameExecutionAuthorization = candidateFrameExecutionAuthorization;
 
   if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::QUEUED,
                      RenderSlotTransitionReason::SUBMISSION_ACCEPTED) !=

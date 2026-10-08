@@ -48,6 +48,8 @@ public:
   KODI::VIDEO::RendererQualifiedExecutionClass GetQualifiedExecutionClass() const override;
   KODI::VIDEO::RendererQualifiedExecutionAdmission AdmitQualifiedExecution(
       const KODI::VIDEO::VideoColorRenderRequest& request) const override;
+  KODI::VIDEO::RendererQualifiedExecutionAdmission AdmitQualifiedExecution(
+      const KODI::VIDEO::QualifiedVideoExecution& execution) const override;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(

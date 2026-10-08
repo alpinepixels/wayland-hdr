@@ -610,7 +610,8 @@ bool VideoOutputPreparationAuthority::BeginCandidate(
   std::scoped_lock lock(m_mutex);
   if (m_candidate && m_candidate->scope == scope)
     return true;
-  m_candidate.emplace(CandidateRecord{scope, {}, std::nullopt, std::nullopt});
+  m_candidate.emplace(
+      CandidateRecord{scope, {}, std::nullopt, std::nullopt, std::nullopt});
   return true;
 }
 
@@ -626,6 +627,40 @@ VideoOutputPreparationAuthority::CandidateScope() const
 {
   std::scoped_lock lock(m_mutex);
   return m_candidate ? std::optional{m_candidate->scope} : std::nullopt;
+}
+
+bool VideoOutputPreparationAuthority::RefreshCandidateFrameScope(
+    const VideoOutputPreparationCandidateScope& current,
+    const VideoOutputPreparationCandidateScope& next)
+{
+  if (!current.IsValid() || !next.IsValid() ||
+      current.sourceIdentity.epoch != next.sourceIdentity.epoch ||
+      current.sourceIdentity.timelineGeneration != next.sourceIdentity.timelineGeneration ||
+      next.sourceIdentity.sequence < current.sourceIdentity.sequence ||
+      next.intentGeneration < current.intentGeneration)
+    return false;
+
+  auto normalizedNext = next;
+  normalizedNext.sourceIdentity = current.sourceIdentity;
+  normalizedNext.intentGeneration = current.intentGeneration;
+  if (normalizedNext != current)
+    return false;
+
+  std::scoped_lock lock(m_mutex);
+  if (!m_candidate || m_candidate->scope != current || m_candidate->correlation ||
+      m_candidate->prepared)
+    return false;
+
+  if (next == current)
+    return true;
+
+  // S/I/G and their immutable native resource generations remain bound to
+  // this runtime candidate. Only the exact per-picture render-target fact is
+  // retired; a fresh T publication must qualify the next frame before use.
+  m_candidate->collector.ClearRenderTarget();
+  m_candidate->targetFrameAuthorization.reset();
+  m_candidate->scope = next;
+  return true;
 }
 
 OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandidateSurface(
@@ -665,23 +700,53 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandi
     const VideoOutputPreparationCandidateScope& scope,
     VideoRenderTargetPreparationPublication publication)
 {
+  // A candidate scope is stable output-environment authority, not proof that a
+  // particular decoded frame was admitted on that candidate. Candidate T must
+  // enter only through the overload carrying the frame-owned admission proof.
+  static_cast<void>(scope);
+  return {OutputPreparationPublicationStatus::INVALID, 0, publication.publicationGeneration};
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandidateRenderTarget(
+    const CandidateFrameExecutionAuthorization& authorization,
+    VideoRenderTargetPreparationPublication publication)
+{
   std::scoped_lock lock(m_mutex);
-  if (!scope.IsValid() || !m_candidate || m_candidate->scope != scope)
+  if (!authorization.IsValid() || !m_candidate ||
+      !HasSameCandidateOutputEnvironment(authorization.candidateScope, m_candidate->scope) ||
+      authorization.frameIdentity.epoch != m_candidate->scope.sourceIdentity.epoch ||
+      authorization.frameIdentity.timelineGeneration !=
+          m_candidate->scope.sourceIdentity.timelineGeneration ||
+      authorization.frameIdentity.sequence > m_candidate->scope.sourceIdentity.sequence ||
+      authorization.candidateScope.intentGeneration > m_candidate->scope.intentGeneration ||
+      m_candidate->correlation || m_candidate->prepared)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
+
   if (publication.availability == OutputPreparationAvailability::AVAILABLE &&
       (publication.encoding != OutputEncoding::PQ_BT2020 ||
-       publication.identity.epoch != scope.sourceIdentity.epoch ||
-       publication.identity.sequence != scope.sourceIdentity.sequence ||
-       publication.identity.timelineGeneration != scope.sourceIdentity.timelineGeneration ||
-       publication.rendererGeneration != scope.rendererGeneration ||
-       publication.executionContextGeneration != scope.executionContextGeneration ||
-       publication.systemNeutral))
+       publication.identity != authorization.frameIdentity ||
+       publication.handle != authorization.frameHandle ||
+       publication.rendererGeneration != authorization.rendererGeneration ||
+       publication.executionContextGeneration !=
+           authorization.executionBinding.executionContextGeneration ||
+       publication.systemNeutral ||
+       authorization.executionBinding.owner != authorization.candidateScope.runtimeCandidateOwner ||
+       authorization.executionBinding.runtimeGeneration !=
+           authorization.candidateScope.runtimeGeneration))
     return {OutputPreparationPublicationStatus::INVALID, 0, publication.publicationGeneration};
+  if (m_candidate->targetFrameAuthorization &&
+      m_candidate->targetFrameAuthorization->frameIdentity.sequence >
+          authorization.frameIdentity.sequence)
+    return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
   if (m_lastRenderTargetPublicationGeneration == std::numeric_limits<uint64_t>::max())
     return {OutputPreparationPublicationStatus::GENERATION_EXHAUSTED, 0,
             m_lastRenderTargetPublicationGeneration};
   publication.publicationGeneration = ++m_lastRenderTargetPublicationGeneration;
-  return m_candidate->collector.PublishRenderTarget(publication);
+  const auto result = m_candidate->collector.PublishRenderTarget(publication);
+  if (result.status == OutputPreparationPublicationStatus::PUBLISHED ||
+      result.status == OutputPreparationPublicationStatus::UNCHANGED)
+    m_candidate->targetFrameAuthorization = authorization;
+  return result;
 }
 
 OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandidateGui(
@@ -722,6 +787,9 @@ VideoOutputPreparationResult VideoOutputPreparationAuthority::PrepareCandidate(
       !authorization.targetUse ||
       authorization.targetUse->targetGeneration != scope.presentationGeneration ||
       authorization.targetUse->targetIdentity != scope.presentationIdentity ||
+      !m_candidate->targetFrameAuthorization ||
+      m_candidate->targetFrameAuthorization->frameIdentity != authorization.identity ||
+      m_candidate->targetFrameAuthorization->frameHandle != authorization.handle ||
       !IsVideoColorOutputStateValid(desiredOutput) ||
       desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
       desiredOutput.mode != VideoOutputMode::HDR_PQ ||
@@ -747,6 +815,69 @@ VideoOutputPreparationResult VideoOutputPreparationAuthority::PrepareCandidate(
   return prepared;
 }
 
+VideoOutputPreparationResult VideoOutputPreparationAuthority::PrepareCandidate(
+    const CandidateFrameExecutionAuthorization& authorization,
+    const OutputPresentationAuthorization& presentationAuthorization,
+    const VideoOutputColorState& desiredOutput,
+    uint64_t executionContextGeneration,
+    std::optional<OutputEnvironmentSnapshot> outputEnvironment)
+{
+  std::scoped_lock lock(m_mutex);
+  VideoOutputPreparationResult rejected;
+  rejected.status = VideoOutputPreparationStatus::INVALID_AUTHORIZATION;
+  if (!authorization.IsValid() || !m_candidate ||
+      !HasSameCandidateOutputEnvironment(authorization.candidateScope, m_candidate->scope) ||
+      authorization.frameIdentity.epoch != m_candidate->scope.sourceIdentity.epoch ||
+      authorization.frameIdentity.timelineGeneration !=
+          m_candidate->scope.sourceIdentity.timelineGeneration ||
+      authorization.frameIdentity.sequence > m_candidate->scope.sourceIdentity.sequence ||
+      authorization.candidateScope.intentGeneration > m_candidate->scope.intentGeneration ||
+      !m_candidate->targetFrameAuthorization ||
+      *m_candidate->targetFrameAuthorization != authorization || m_candidate->correlation ||
+      !presentationAuthorization.IsValid() ||
+      presentationAuthorization.identity != authorization.frameIdentity ||
+      presentationAuthorization.handle != authorization.frameHandle ||
+      presentationAuthorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+      presentationAuthorization.rendererGeneration != authorization.rendererGeneration ||
+      presentationAuthorization.displayGeneration != authorization.candidateScope.displayGeneration ||
+      presentationAuthorization.settingsGeneration != authorization.candidateScope.settingsGeneration ||
+      !presentationAuthorization.targetUse ||
+      presentationAuthorization.targetUse->targetGeneration !=
+          authorization.candidateScope.presentationGeneration ||
+      presentationAuthorization.targetUse->targetIdentity !=
+          authorization.candidateScope.presentationIdentity ||
+      executionContextGeneration != authorization.candidateScope.executionContextGeneration ||
+      !outputEnvironment ||
+      !outputEnvironment->IsValidForDisplay(authorization.candidateScope.displayGeneration) ||
+      outputEnvironment->Identity() != authorization.candidateScope.outputEnvironment ||
+      !IsVideoColorOutputStateValid(desiredOutput) ||
+      desiredOutput.encoding != authorization.candidateScope.desiredOutputState.encoding ||
+      desiredOutput.mode != authorization.candidateScope.desiredOutputState.mode ||
+      desiredOutput.renderTarget.mode !=
+          authorization.candidateScope.desiredOutputState.renderTarget.mode ||
+      desiredOutput.renderTarget.minimumLuminanceNits !=
+          authorization.candidateScope.desiredOutputState.renderTarget.minimumLuminanceNits ||
+      desiredOutput.renderTarget.peakLuminanceNits !=
+          authorization.candidateScope.desiredOutputState.renderTarget.peakLuminanceNits ||
+      desiredOutput.renderTarget.luminanceSource !=
+          authorization.candidateScope.desiredOutputState.renderTarget.luminanceSource ||
+      desiredOutput.outputSignal.decision !=
+          authorization.candidateScope.desiredOutputState.outputSignal.decision ||
+      desiredOutput.outputSignal.equivalence !=
+          authorization.candidateScope.desiredOutputState.outputSignal.equivalence ||
+      !HasSameStaticHdrMetadata(
+          desiredOutput.outputSignal.staticMetadata,
+          authorization.candidateScope.desiredOutputState.outputSignal.staticMetadata))
+    return rejected;
+
+  auto prepared = m_candidate->collector.Prepare(presentationAuthorization, desiredOutput,
+                                                  executionContextGeneration,
+                                                  std::move(outputEnvironment));
+  if (prepared.IsValid())
+    m_candidate->prepared = prepared.preparation;
+  return prepared;
+}
+
 bool VideoOutputPreparationAuthority::BindCandidateCorrelation(
     const VideoOutputPreparationCandidateScope& scope,
     OutputTransitionCorrelation correlation)
@@ -762,6 +893,22 @@ bool VideoOutputPreparationAuthority::BindCandidateCorrelation(
   return true;
 }
 
+bool VideoOutputPreparationAuthority::BindCandidateCorrelation(
+    const CandidateFrameExecutionAuthorization& authorization,
+    OutputTransitionCorrelation correlation)
+{
+  if (!authorization.IsValid() || !correlation.IsValid())
+    return false;
+  std::scoped_lock lock(m_mutex);
+  if (!m_candidate || !m_candidate->prepared || !m_candidate->targetFrameAuthorization ||
+      *m_candidate->targetFrameAuthorization != authorization || m_candidate->correlation)
+    return m_candidate && m_candidate->prepared && m_candidate->targetFrameAuthorization &&
+           *m_candidate->targetFrameAuthorization == authorization && m_candidate->correlation &&
+           *m_candidate->correlation == correlation;
+  m_candidate->correlation = correlation;
+  return true;
+}
+
 std::optional<OutputTransitionCorrelation> VideoOutputPreparationAuthority::CandidateCorrelation(
     const VideoOutputPreparationCandidateScope& scope) const
 {
@@ -769,6 +916,25 @@ std::optional<OutputTransitionCorrelation> VideoOutputPreparationAuthority::Cand
   if (!scope.IsValid() || !m_candidate || m_candidate->scope != scope)
     return std::nullopt;
   return m_candidate->correlation;
+}
+
+std::optional<OutputTransitionCorrelation> VideoOutputPreparationAuthority::CandidateCorrelation(
+    const CandidateFrameExecutionAuthorization& authorization) const
+{
+  std::scoped_lock lock(m_mutex);
+  if (!authorization.IsValid() || !m_candidate || !m_candidate->prepared ||
+      !m_candidate->targetFrameAuthorization ||
+      *m_candidate->targetFrameAuthorization != authorization)
+    return std::nullopt;
+  return m_candidate->correlation;
+}
+
+std::optional<CandidateFrameExecutionAuthorization>
+VideoOutputPreparationAuthority::PreparedCandidateFrameAuthorization() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_candidate && m_candidate->prepared ? m_candidate->targetFrameAuthorization
+                                               : std::nullopt;
 }
 
 std::optional<VideoOutputAdapterPreparation>
@@ -779,6 +945,23 @@ VideoOutputPreparationAuthority::PromoteCandidateToActive(
   std::scoped_lock lock(m_mutex);
   if (!scope.IsValid() || !correlation.IsValid() || !m_candidate ||
       m_candidate->scope != scope || !m_candidate->correlation ||
+      *m_candidate->correlation != correlation || !m_candidate->prepared)
+    return std::nullopt;
+  const auto preparation = m_candidate->prepared;
+  m_collector = std::move(m_candidate->collector);
+  m_candidate.reset();
+  return preparation;
+}
+
+std::optional<VideoOutputAdapterPreparation>
+VideoOutputPreparationAuthority::PromoteCandidateToActive(
+    const CandidateFrameExecutionAuthorization& authorization,
+    OutputTransitionCorrelation correlation)
+{
+  std::scoped_lock lock(m_mutex);
+  if (!authorization.IsValid() || !correlation.IsValid() || !m_candidate ||
+      !m_candidate->prepared || !m_candidate->targetFrameAuthorization ||
+      *m_candidate->targetFrameAuthorization != authorization || !m_candidate->correlation ||
       *m_candidate->correlation != correlation || !m_candidate->prepared)
     return std::nullopt;
   const auto preparation = m_candidate->prepared;

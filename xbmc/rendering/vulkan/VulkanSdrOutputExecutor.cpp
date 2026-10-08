@@ -288,6 +288,7 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Reconcile() noexcept
   VulkanCompletedSdrOutput output{std::move(m_outputLease),
                                   publishedView,
                                   m_request.sourceView.identity,
+                                  std::nullopt,
                                   m_executionContext,
                                   m_request.outputTransformGeneration,
                                   m_request.realizationGeneration,

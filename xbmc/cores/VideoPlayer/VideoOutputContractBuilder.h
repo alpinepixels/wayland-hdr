@@ -52,6 +52,8 @@ struct OutputImageDescriptionPreparation
 
 struct VideoRenderTargetPreparation
 {
+  // Collector generation includes exact per-frame qualification ordering. It is
+  // not, by itself, an output-environment identity.
   uint64_t generation{0};
   uint64_t executionContextGeneration{0};
   OutputEncoding encoding{OutputEncoding::INVALID};
@@ -79,6 +81,13 @@ struct VideoOutputAdapterPreparation
   VideoRenderTargetPreparation target;
   GuiCompositePreparation gui;
 };
+
+// True when two complete adapter snapshots describe the same persistent output
+// environment. A new exact frame-target qualification may advance target.generation
+// while leaving its stable target contract and every physical adapter resource unchanged.
+[[nodiscard]] bool HasSameOutputAdapterEnvironment(
+    const VideoOutputAdapterPreparation& left,
+    const VideoOutputAdapterPreparation& right);
 
 struct VideoOutputPolicyContract
 {

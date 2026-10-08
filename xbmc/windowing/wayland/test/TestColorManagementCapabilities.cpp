@@ -480,13 +480,16 @@ TEST(TestWaylandVideoOutputPreparation, RequestMailboxKeepsOnlyNewestExactIntent
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
             first);
 
-  // A later decoded frame on the same qualified stream shares this preparation transaction.
-  // Its exact frame sequence must not replace or revoke the in-flight runtime intent.
+  // A later decoded frame on the same qualified stream shares the intent generation, but its
+  // exact source identity must advance through the owner-thread mailbox.
   auto consecutive = first;
   consecutive.sourceIdentity.sequence = 11;
   system.OnVideoOutputPreparationRequested(consecutive);
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
-            first);
+            consecutive);
+  system.OnVideoOutputPreparationRequested(first);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
+            consecutive);
 
   auto latest = first;
   latest.intentGeneration = 5;

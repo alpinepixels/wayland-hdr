@@ -121,6 +121,35 @@ bool HasValidAdapterEnums(const VideoOutputAdapterPreparation& preparation)
 }
 } // namespace
 
+bool HasSameOutputAdapterEnvironment(const VideoOutputAdapterPreparation& left,
+                                     const VideoOutputAdapterPreparation& right)
+{
+  return left.surface.generation == right.surface.generation &&
+         left.surface.encoding == right.surface.encoding &&
+         left.surface.channelDepth == right.surface.channelDepth &&
+         left.surface.range == right.surface.range &&
+         left.surface.nativeHlg == right.surface.nativeHlg &&
+         left.metadata.generation == right.metadata.generation &&
+         left.metadata.encoding == right.metadata.encoding &&
+         left.metadata.primaries == right.metadata.primaries &&
+         left.metadata.transfer == right.metadata.transfer &&
+         left.metadata.range == right.metadata.range &&
+         left.metadata.staticMetadata == right.metadata.staticMetadata &&
+         left.metadata.nativeHlg == right.metadata.nativeHlg &&
+         left.metadata.preparedResourceGeneration == right.metadata.preparedResourceGeneration &&
+         left.metadata.kind == right.metadata.kind &&
+         left.target.executionContextGeneration == right.target.executionContextGeneration &&
+         left.target.encoding == right.target.encoding && left.target.range == right.target.range &&
+         left.target.allocationWidth == right.target.allocationWidth &&
+         left.target.allocationHeight == right.target.allocationHeight &&
+         left.target.format == right.target.format &&
+         left.target.nativeHlg == right.target.nativeHlg &&
+         left.gui.generation == right.gui.generation && left.gui.encoding == right.gui.encoding &&
+         left.gui.sdrReferenceWhiteNits == right.gui.sdrReferenceWhiteNits &&
+         left.gui.range == right.gui.range && left.gui.nativeHlg == right.gui.nativeHlg &&
+         left.gui.preparedResourceGeneration == right.gui.preparedResourceGeneration;
+}
+
 std::optional<OutputImageDescriptionContract> BuildOutputImageDescriptionPreparationContract(
     const VideoOutputColorState& output, OutputColorRange range)
 {

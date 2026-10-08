@@ -185,10 +185,30 @@ VideoOutputPreparationCandidateScope PqCandidateScope(uint64_t intent = 3,
 OutputPresentationAuthorization CandidateAuthorization(
     const VideoOutputPreparationCandidateScope& scope)
 {
-  auto authorization = Authorization();
+  auto authorization = OutputPresentationAuthorization{
+      OutputAuthorizationOwner::PRESENTATION, scope.sourceIdentity,
+      {5, static_cast<uint64_t>(scope.sourceIdentity.sequence + 1)},
+      scope.rendererGeneration, scope.displayGeneration, scope.settingsGeneration, std::nullopt};
   authorization.targetUse =
       PresentationTargetUseCorrelation{scope.presentationGeneration, scope.presentationIdentity};
   return authorization;
+}
+
+CandidateFrameExecutionAuthorization FrameAuthorization(
+    const VideoOutputPreparationCandidateScope& scope)
+{
+  RendererOutputExecutionBinding binding;
+  binding.owner = scope.runtimeCandidateOwner;
+  binding.runtimeGeneration = scope.runtimeGeneration;
+  binding.outputPolicy = scope.outputPolicy;
+  binding.outputEnvironment = scope.outputEnvironment;
+  binding.executionContextGeneration = scope.executionContextGeneration;
+  binding.presentationGeneration = scope.presentationGeneration;
+  binding.presentationIdentity = scope.presentationIdentity;
+  binding.imageDescriptionResourceGeneration = scope.imageDescriptionResourceGeneration;
+  return {scope, binding, scope.sourceIdentity,
+          {5, static_cast<uint64_t>(scope.sourceIdentity.sequence + 1)}, 2,
+          scope.rendererGeneration, 19, std::nullopt};
 }
 
 void PublishCompleteCandidate(VideoOutputPreparationAuthority& authority,
@@ -198,7 +218,7 @@ void PublishCompleteCandidate(VideoOutputPreparationAuthority& authority,
             OutputPreparationPublicationStatus::PUBLISHED);
   EXPECT_EQ(authority.PublishCandidateImageDescription(scope, Metadata()).status,
             OutputPreparationPublicationStatus::PUBLISHED);
-  EXPECT_EQ(authority.PublishCandidateRenderTarget(scope, Target()).status,
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(scope), Target()).status,
             OutputPreparationPublicationStatus::PUBLISHED);
   auto gui = Gui();
   gui.preparedResourceGeneration = scope.runtimeGeneration;
@@ -260,7 +280,7 @@ TEST(TestVideoOutputPreparationCollector, CandidateTupleRejectsMixedAndSupersede
             OutputPreparationPublicationStatus::INVALID);
   EXPECT_EQ(authority.PublishCandidateImageDescription(first, Metadata()).status,
             OutputPreparationPublicationStatus::PUBLISHED);
-  EXPECT_EQ(authority.PublishCandidateRenderTarget(first, Target()).status,
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(first), Target()).status,
             OutputPreparationPublicationStatus::PUBLISHED);
   auto firstGui = Gui();
   firstGui.preparedResourceGeneration = first.runtimeGeneration;
@@ -288,6 +308,205 @@ TEST(TestVideoOutputPreparationCollector, CandidateTupleRejectsMixedAndSupersede
                    .PrepareCandidate(replacement, CandidateAuthorization(replacement),
                                      PqOutput(), 9, CandidateEnvironment())
                    .IsValid());
+}
+
+TEST(TestVideoOutputPreparationCollector, CandidateFrameRefreshRetainsEnvironmentAndRequiresFreshTarget)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto first = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(first));
+  EXPECT_EQ(authority.PublishCandidateSurface(first, Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(first, Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto gui = Gui();
+  gui.preparedResourceGeneration = first.runtimeGeneration;
+  EXPECT_EQ(authority.PublishCandidateGui(first, gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(first), Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  auto next = first;
+  next.sourceIdentity.sequence++;
+  next.intentGeneration++;
+  ASSERT_TRUE(authority.RefreshCandidateFrameScope(first, next));
+  EXPECT_FALSE(authority.CandidateMatches(first));
+  EXPECT_TRUE(authority.CandidateMatches(next));
+  // Candidate components live in the candidate-local collector; the refresh retains the
+  // immutable S/I/G facts and drops only the exact frame-local T publication.
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(next), Target(2, 3, 4)).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_TRUE(authority
+                  .PrepareCandidate(next, CandidateAuthorization(next), PqOutput(), 9,
+                                    CandidateEnvironment())
+                  .IsValid());
+  EXPECT_FALSE(authority.RefreshCandidateFrameScope(next, first));
+
+  auto wrongTarget = next;
+  ++wrongTarget.presentationGeneration.value;
+  ++wrongTarget.intentGeneration;
+  EXPECT_FALSE(authority.RefreshCandidateFrameScope(next, wrongTarget));
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     CandidateFrameRefreshAcceptsSameIntentGenerationAndRejectsRegression)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto first = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(first));
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(first), Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  auto next = first;
+  ++next.sourceIdentity.sequence;
+  ASSERT_TRUE(authority.RefreshCandidateFrameScope(first, next));
+  EXPECT_TRUE(authority.CandidateMatches(next));
+  EXPECT_EQ(authority.CandidateScope()->intentGeneration, first.intentGeneration);
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(next), Target(2, 3, 4)).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  auto stale = next;
+  --stale.sourceIdentity.sequence;
+  EXPECT_FALSE(authority.RefreshCandidateFrameScope(next, stale));
+
+  auto staleGeneration = next;
+  --staleGeneration.intentGeneration;
+  ++staleGeneration.sourceIdentity.sequence;
+  EXPECT_FALSE(authority.RefreshCandidateFrameScope(next, staleGeneration));
+
+  auto changedTarget = next;
+  ++changedTarget.presentationGeneration.value;
+  EXPECT_FALSE(authority.RefreshCandidateFrameScope(next, changedTarget));
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     AdmittedOlderFrameCompletesCandidateTargetAfterNewerIntent)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto frame18Scope = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(frame18Scope));
+  EXPECT_EQ(authority.PublishCandidateSurface(frame18Scope, Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(frame18Scope, Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto gui = Gui();
+  gui.preparedResourceGeneration = frame18Scope.runtimeGeneration;
+  EXPECT_EQ(authority.PublishCandidateGui(frame18Scope, gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  // The exact authorization is minted at frame-18 admission and remains owned by that frame.
+  const auto frame18 = FrameAuthorization(frame18Scope);
+  ASSERT_TRUE(frame18.IsValid());
+
+  // A newer source intent advances only candidate scope. S/I/G remain valid, while no frame T
+  // is present until an admitted frame completes.
+  auto frame19Scope = frame18Scope;
+  ++frame19Scope.sourceIdentity.sequence;
+  ++frame19Scope.intentGeneration;
+  ASSERT_TRUE(authority.RefreshCandidateFrameScope(frame18Scope, frame19Scope));
+  ASSERT_EQ(authority.CandidateScope(), frame19Scope);
+
+  // Frame 18 completes after frame 19 is the latest intent. Its own authority, not the latest
+  // scope, joins its exact target and presentation authorization.
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(frame18, Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto frame18Presentation = CandidateAuthorization(frame18Scope);
+  EXPECT_TRUE(authority
+                  .PrepareCandidate(frame18, frame18Presentation, PqOutput(),
+                                    frame18Scope.executionContextGeneration,
+                                    CandidateEnvironment())
+                  .IsValid());
+
+  const OutputTransitionCorrelation exactCorrelation{{44}, 7};
+  EXPECT_TRUE(authority.BindCandidateCorrelation(frame18, exactCorrelation));
+  EXPECT_EQ(authority.CandidateCorrelation(frame18), exactCorrelation);
+  EXPECT_EQ(authority.CandidateCorrelation(frame19Scope), exactCorrelation);
+  EXPECT_FALSE(authority.CandidateCorrelation(frame18Scope));
+  EXPECT_FALSE(authority.PromoteCandidateToActive(frame18, {{44}, 8}));
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     CandidateFrameTargetRejectsWrongBindingAndOlderOutOfOrderCompletion)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto frame18Scope = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(frame18Scope));
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(frame18Scope, Target()).status,
+            OutputPreparationPublicationStatus::INVALID)
+      << "candidate S/I/G scope alone cannot authorize a frame-local T";
+  auto frame18 = FrameAuthorization(frame18Scope);
+  auto frame19Scope = frame18Scope;
+  ++frame19Scope.sourceIdentity.sequence;
+  ++frame19Scope.intentGeneration;
+  auto frame19 = FrameAuthorization(frame19Scope);
+
+  ASSERT_TRUE(authority.RefreshCandidateFrameScope(frame18Scope, frame19Scope));
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(frame19, Target(2, 3, 4)).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(frame18, Target()).status,
+            OutputPreparationPublicationStatus::STALE)
+      << "a late older T cannot replace the already accepted frame-19 target";
+
+  VideoOutputPreparationAuthority wrongBindingAuthority;
+  ASSERT_TRUE(wrongBindingAuthority.BeginCandidate(frame18Scope));
+  auto wrongBinding = frame18;
+  ++wrongBinding.executionBinding.runtimeGeneration;
+  EXPECT_EQ(wrongBindingAuthority.PublishCandidateRenderTarget(wrongBinding, Target()).status,
+            OutputPreparationPublicationStatus::STALE);
+  EXPECT_EQ(wrongBindingAuthority
+                .PublishCandidateRenderTarget(frame18, Target(2, 3, 4))
+                .status,
+            OutputPreparationPublicationStatus::INVALID)
+      << "the publication handle must be the exact admitted frame handle";
+  auto reusedFrameHandle = frame18;
+  ++reusedFrameHandle.frameHandle.generation;
+  EXPECT_EQ(wrongBindingAuthority
+                .PublishCandidateRenderTarget(reusedFrameHandle, Target())
+                .status,
+            OutputPreparationPublicationStatus::INVALID)
+      << "a retired/reused slot generation cannot complete the prior frame's T";
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     CandidateFrameAuthorizationRejectsStaleIdentityAndSupersededCandidate)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto frame18Scope = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(frame18Scope));
+  auto frame18 = FrameAuthorization(frame18Scope);
+  ASSERT_TRUE(frame18.IsValid());
+
+  auto wrongEpoch = frame18;
+  ++wrongEpoch.frameIdentity.epoch;
+  EXPECT_FALSE(wrongEpoch.IsValid());
+  auto wrongTimeline = frame18;
+  ++wrongTimeline.frameIdentity.timelineGeneration;
+  EXPECT_FALSE(wrongTimeline.IsValid());
+  auto wrongTarget = frame18;
+  ++wrongTarget.executionBinding.presentationGeneration.value;
+  EXPECT_FALSE(wrongTarget.IsValid());
+  auto wrongEnvironment = frame18;
+  ++wrongEnvironment.executionBinding.outputEnvironment.settingsGeneration;
+  EXPECT_FALSE(wrongEnvironment.IsValid());
+
+  auto newerScope = frame18Scope;
+  ++newerScope.sourceIdentity.sequence;
+  ++newerScope.intentGeneration;
+  ASSERT_TRUE(authority.RefreshCandidateFrameScope(frame18Scope, newerScope));
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(newerScope, Target()).status,
+            OutputPreparationPublicationStatus::INVALID)
+      << "the scope-only publisher cannot adopt a frame-18 target after scope advances";
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(frame18, Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(frame18, Target(2)).status,
+            OutputPreparationPublicationStatus::UNCHANGED)
+      << "duplicate completion of the same exact target is idempotent";
+
+  const auto replacement = PqCandidateScope(6, 90, 11, 14);
+  ASSERT_TRUE(authority.BeginCandidate(replacement));
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(frame18, Target()).status,
+            OutputPreparationPublicationStatus::STALE)
+      << "candidate replacement terminalizes the old frame authorization";
 }
 
 TEST(TestVideoOutputPreparationCollector, CandidateCorrelationBindsOnceAndRevocationIsScoped)
@@ -355,7 +574,7 @@ TEST(TestVideoOutputPreparationCollector,
   ++wrongTarget.executionContextGeneration;
   EXPECT_EQ(authority.PublishCandidateRenderTarget(candidate, wrongTarget).status,
             OutputPreparationPublicationStatus::INVALID);
-  EXPECT_EQ(authority.PublishCandidateRenderTarget(candidate, Target()).status,
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(candidate), Target()).status,
             OutputPreparationPublicationStatus::PUBLISHED);
 
   auto wrongGui = Gui();

@@ -355,6 +355,31 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
        recipe.videoOutputPreparationIntent->outputPolicyGeneration !=
            recipe.outputPolicy.generation))
     return false;
+  if (m_hasRecipe && m_recipe.videoOutputPreparationIntent &&
+      recipe.videoOutputPreparationIntent)
+  {
+    const auto& previous = *m_recipe.videoOutputPreparationIntent;
+    const auto& next = *recipe.videoOutputPreparationIntent;
+    const bool sameStream = next.sourceIdentity.epoch == previous.sourceIdentity.epoch &&
+                            next.sourceIdentity.timelineGeneration ==
+                                previous.sourceIdentity.timelineGeneration;
+    if (next.intentGeneration < previous.intentGeneration ||
+        (next.intentGeneration == previous.intentGeneration &&
+         (!sameStream || next.sourceIdentity.sequence < previous.sourceIdentity.sequence)) ||
+        (sameStream && next.sourceIdentity.sequence < previous.sourceIdentity.sequence))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
+          "reason=STALE_PREPARATION_INTENT previousIntent={} previousSource={}:{}:{} "
+          "nextIntent={} nextSource={}:{}:{}",
+          previous.intentGeneration, previous.sourceIdentity.epoch,
+          previous.sourceIdentity.sequence, previous.sourceIdentity.timelineGeneration,
+          next.intentGeneration, next.sourceIdentity.epoch, next.sourceIdentity.sequence,
+          next.sourceIdentity.timelineGeneration);
+      return false;
+    }
+  }
   const auto state = m_state.CurrentState();
   if (m_state.ShutdownRequested())
   {
@@ -478,26 +503,89 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
               next.outputProcessingIntent->guiReferenceWhiteProvenance));
     const auto& candidate = *m_stagedSuccessor->candidate;
     const auto latest = m_host.AcquireSnapshot();
-    retainVideoExecutionCandidate =
-        previous.IsValid() && next.IsValid() && next.intentGeneration > previous.intentGeneration &&
+    const bool previousAndNextValid = previous.IsValid() && next.IsValid();
+    const bool intentGenerationNondecreasing = next.intentGeneration >= previous.intentGeneration;
+    const char* const intentProgression =
+        next.intentGeneration > previous.intentGeneration
+            ? "NEWER_INTENT"
+            : (next.sourceIdentity == previous.sourceIdentity ? "SAME_STILL_VALID_INTENT"
+                                                               : "SAME_GENERATION_FRAME_REFRESH");
+    const bool sameEpochAndTimeline =
         next.sourceIdentity.epoch == previous.sourceIdentity.epoch &&
-        next.sourceIdentity.timelineGeneration == previous.sourceIdentity.timelineGeneration &&
-        next.sourceIdentity.sequence >= previous.sourceIdentity.sequence &&
+        next.sourceIdentity.timelineGeneration == previous.sourceIdentity.timelineGeneration;
+    const bool sourceSequenceNondecreasing = next.sourceIdentity.sequence >= previous.sourceIdentity.sequence;
+    const bool sameRendererGenerations =
         next.rendererLifecycleGeneration == previous.rendererLifecycleGeneration &&
         next.rendererExecutionGeneration == previous.rendererExecutionGeneration &&
-        next.rendererPolicyGeneration == previous.rendererPolicyGeneration &&
+        next.rendererPolicyGeneration == previous.rendererPolicyGeneration;
+    const bool sameDisplaySettingsGenerations =
         next.displayPolicyGeneration == previous.displayPolicyGeneration &&
-        next.settingsPolicyGeneration == previous.settingsPolicyGeneration &&
+        next.settingsPolicyGeneration == previous.settingsPolicyGeneration;
+    const bool sameOutputPolicyIdentity =
         next.outputPolicyAuthorityIdentity == previous.outputPolicyAuthorityIdentity &&
-        next.outputPolicyGeneration == previous.outputPolicyGeneration &&
+        next.outputPolicyGeneration == previous.outputPolicyGeneration;
+    const bool samePresentationTarget =
         next.presentationTargetGeneration == previous.presentationTargetGeneration &&
-        next.presentationTargetIdentity == previous.presentationTargetIdentity &&
-        sameOutputDescription() && sameTargetContract() && sameProcessingEnvironment &&
-        candidate.OutputPolicy() && *candidate.OutputPolicy() == recipe.outputPolicy &&
+        next.presentationTargetIdentity == previous.presentationTargetIdentity;
+    const bool outputDescriptionMatches = sameOutputDescription();
+    const bool targetContractMatches = sameTargetContract();
+    const bool candidatePolicyMatches = candidate.OutputPolicy() &&
+                                        *candidate.OutputPolicy() == recipe.outputPolicy;
+    const bool candidateTargetMatches =
         candidate.OutputPresentationTargetGeneration() == next.presentationTargetGeneration.value &&
-        candidate.OutputPresentationTargetIdentity() == next.presentationTargetIdentity &&
-        candidate.RealizationKey() && latest && SnapshotMatchesRuntime(*latest, candidate) &&
-        RuntimeMatchesDesiredRecipe(candidate, recipe);
+        candidate.OutputPresentationTargetIdentity() == next.presentationTargetIdentity;
+    const bool candidateHasRealization = candidate.RealizationKey().has_value();
+    const bool snapshotMatches = latest && SnapshotMatchesRuntime(*latest, candidate);
+    const bool desiredRecipeMatches = RuntimeMatchesDesiredRecipe(candidate, recipe);
+    const bool noTransitionCorrelation =
+        !m_recipe.outputTransitionCorrelation && !recipe.outputTransitionCorrelation;
+    const bool sameRuntimeOutputRequest = m_recipe.runtimeOutputRequest == recipe.runtimeOutputRequest;
+    const bool sameRecipePolicyAndEnvironment = m_recipe.outputPolicy == recipe.outputPolicy &&
+                                               m_recipe.outputEnvironment.Identity() ==
+                                                   recipe.outputEnvironment.Identity();
+    const bool candidateEligibleForRetention =
+        m_stagedSuccessor->presentationArm ==
+            VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION &&
+        candidate.RequiresCandidateVideoExecution() &&
+        candidate.State() == VulkanRuntimeState::PREPARING &&
+        m_stagedSuccessor->recipeRevision == m_recipeRevision;
+    retainVideoExecutionCandidate =
+        candidateEligibleForRetention && m_recipe.videoRequest && recipe.videoRequest &&
+        noTransitionCorrelation && sameRuntimeOutputRequest && sameRecipePolicyAndEnvironment &&
+        previousAndNextValid && intentGenerationNondecreasing && sameEpochAndTimeline &&
+        sourceSequenceNondecreasing && sameRendererGenerations && sameDisplaySettingsGenerations &&
+        sameOutputPolicyIdentity && samePresentationTarget && outputDescriptionMatches &&
+        targetContractMatches && sameProcessingEnvironment && candidatePolicyMatches &&
+        candidateTargetMatches && candidateHasRealization && snapshotMatches &&
+        desiredRecipeMatches;
+    if (!retainVideoExecutionCandidate)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-CANDIDATE-RECIPE-COMPATIBILITY result=REVOKE candidateOwner={} "
+          "runtimeGeneration={} candidateState={} presentationArm={} candidateEligible={} "
+          "recipeRevisionCurrent={} videoRequestPresent={} noTransitionCorrelation={} "
+          "sameRuntimeOutputRequest={} sameRecipePolicyAndEnvironment={} intentsValid={} "
+          "intentProgression={} intentGenerationNondecreasing={} sameEpochAndTimeline={} "
+          "sourceSequenceNondecreasing={} "
+          "sameRendererGenerations={} sameDisplaySettingsGenerations={} "
+          "sameOutputPolicyIdentity={} samePresentationTarget={} outputDescriptionMatches={} "
+          "targetContractMatches={} sameProcessingEnvironment={} candidatePolicyMatches={} "
+          "candidateTargetMatches={} candidateHasRealization={} snapshotMatches={} "
+          "desiredRecipeMatches={}",
+          candidate.OwnerInstanceIdentity().value, candidate.Generation(),
+          RuntimeBundleStateName(candidate.State()),
+          static_cast<int>(m_stagedSuccessor->presentationArm), candidateEligibleForRetention,
+          m_stagedSuccessor->recipeRevision == m_recipeRevision,
+          m_recipe.videoRequest.has_value() && recipe.videoRequest.has_value(),
+          noTransitionCorrelation, sameRuntimeOutputRequest, sameRecipePolicyAndEnvironment,
+          previousAndNextValid, intentProgression, intentGenerationNondecreasing,
+          sameEpochAndTimeline,
+          sourceSequenceNondecreasing, sameRendererGenerations, sameDisplaySettingsGenerations,
+          sameOutputPolicyIdentity, samePresentationTarget, outputDescriptionMatches,
+          targetContractMatches, sameProcessingEnvironment, candidatePolicyMatches,
+          candidateTargetMatches, candidateHasRealization, snapshotMatches, desiredRecipeMatches);
+    }
   }
 
   ++m_recipeRevision;
@@ -2014,7 +2102,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       // physical boundary. GUI-only output candidates instead use domain-specific qualification
       // and exact presentation authority below.
       if (staged.preparationIntent &&
-          !staged.candidate->HasCompletedPqOutputForPresentation())
+          !staged.candidate->HasCompletedVideoPqOutputForPresentation())
         return VulkanRuntimeGenerationProgress::CURRENT;
 
       const auto eligibility = m_host.PresentationEligibility(*staged.candidate);
@@ -2110,19 +2198,28 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
   // candidate that owns the matching presentation target. Generic non-stageable replacement
   // would quiesce the physical predecessor before that candidate exists, losing the request's
   // exact admission/ARM path. Keep the request unresolved until staging becomes possible.
-  // The output-transform contract carries the exact request only for system-neutral SDR GUI
-  // output. PQ GUI-only output is qualified by its candidate PQ contract and exact PTA target;
-  // its HDR RuntimeOutputRequest is intentionally not encoded in the SDR-only transform field.
-  // Do not mistake that representation difference for a request change when rebuilding a cold
-  // PQ runtime after drawable supersession.
-  const bool exactOutputRequestNeedsCandidate =
+  // An output request is not allowed to take the generic replacement path when its exact
+  // candidate cannot be staged: that path would close the only physical predecessor before a
+  // successor owns the requested target. SDR requests are represented in the SDR transform;
+  // HDR requests instead carry their authority in the candidate PQ contract and exact PTA
+  // target, so test the requested domain against the active runtime's physical target.
+  const bool guiOnlyOutputRequestNeedsCandidate =
       m_recipe.runtimeOutputRequest && m_recipe.runtimeOutputRequest->IsValid() &&
       m_recipe.runtimeOutputRequest->participants ==
           KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
-      m_recipe.runtimeOutputRequest->domain ==
-          KODI::WINDOWING::RuntimeOutputDomain::SDR &&
-      m_currentRuntime->OutputTransform().runtimeOutputRequest != m_recipe.runtimeOutputRequest;
-  if (exactOutputRequestNeedsCandidate && !canStage())
+      ((m_recipe.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+        m_currentRuntime->OutputTransform().runtimeOutputRequest !=
+            m_recipe.runtimeOutputRequest) ||
+       (m_recipe.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+        (m_currentRuntime->OutputPresentationTargetIdentity().output.surfaceEncoding !=
+             KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+         m_currentRuntime->OutputPresentationTargetIdentity().output.primaries !=
+             KODI::VIDEO::OutputColorPrimaries::BT2020 ||
+         !m_currentRuntime->OutputPolicy() ||
+         m_currentRuntime->OutputPolicy()->encoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+         m_currentRuntime->OutputPolicy()->outputPrimaries !=
+             KODI::VIDEO::OutputColorPrimaries::BT2020)));
+  if (guiOnlyOutputRequestNeedsCandidate && !canStage())
   {
     reportStageGate("HELD", "EXACT_OUTPUT_REQUEST_REQUIRES_CANDIDATE", false,
                     CandidateBuildReadiness::WAITING,
@@ -2376,8 +2473,9 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
       staged.candidate->RequiresCandidateVideoExecution();
   const bool candidateExecutionReady =
       staged.candidate->IsCandidateVideoExecutionReady();
-  const bool pqOutputReady =
-      staged.candidate->HasCompletedPqOutputForPresentation();
+  const bool pqOutputReady = staged.preparationIntent
+                                 ? staged.candidate->HasCompletedVideoPqOutputForPresentation()
+                                 : staged.candidate->HasCompletedPqOutputForPresentation();
   const bool candidateExecutionSatisfied =
       !requiresCandidateExecution ||
       (candidateExecutionReady && pqOutputReady);
@@ -2753,6 +2851,14 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
 
   if (transaction.correlation && !transaction.outputReservation.IsValid())
   {
+    // The candidate may have entered this activation transaction with a completed GUI-only PQ
+    // output while the exact VIDEO_GUI frame is still being produced. Keep advancing that same
+    // candidate while output activation is pending; otherwise the stale GUI-only publication can
+    // block the candidate output slot and the activation transaction would wait on work it has
+    // stopped scheduling.
+    if (transaction.candidate->RequiresCandidateVideoExecution())
+      transaction.candidate->ProgressCandidateVideoExecution();
+
     const auto preparation = m_host.PrepareOutputActivation(
         *transaction.candidate, m_currentRuntime.get(), transaction.outputPreparation,
         transaction.outputReservation);

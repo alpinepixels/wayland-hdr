@@ -573,6 +573,7 @@ public:
   }
   void ProgressCandidateVideoExecution() noexcept;
   [[nodiscard]] bool HasCompletedPqOutputForPresentation() const noexcept;
+  [[nodiscard]] bool HasCompletedVideoPqOutputForPresentation() const noexcept;
 
   void SetCallbacks(Callbacks callbacks) noexcept { m_callbacks = callbacks; }
   [[nodiscard]] bool MarkReady(VulkanRuntimeCapabilities capabilities) noexcept;

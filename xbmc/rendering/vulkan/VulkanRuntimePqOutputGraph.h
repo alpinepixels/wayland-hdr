@@ -86,6 +86,9 @@ public:
       const VulkanOutputTransformContract& transform,
       uint64_t outputTransformGeneration) noexcept;
   [[nodiscard]] VulkanRuntimePqOutputProgressStatus Reconcile() noexcept;
+  //! Retire only an exact, completed GUI-only PQ output that is blocking a retained VIDEO_GUI
+  //! composition. The caller proves the retained frame identity before invoking this method.
+  [[nodiscard]] bool RetireCompletedGuiOnlyOutputForVideoComposition() noexcept;
   [[nodiscard]] std::unique_ptr<VulkanRuntimePqOutputDescriptor> CreateDescriptor(
       const VulkanCompositionTargetView& source) const noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept

@@ -13,6 +13,7 @@ struct VulkanCompletedSdrOutput
   VulkanOutputTargetLease lease;
   VulkanOutputTargetView view;
   VulkanCompositionTargetIdentity source;
+  std::optional<::VideoPictureIdentity> videoSourceIdentity;
   GraphicsExecutionContextIdentity executionContext;
   uint64_t outputTransformGeneration{};
   uint64_t realizationGeneration{};
@@ -23,6 +24,7 @@ struct VulkanCompletedSdrOutput
     return lease.IsValid() && view.IsValid() && IsVulkanSdrOutputTargetFormat(view.format) &&
            executionContext.IsValid() &&
            view.handle.executionContext == executionContext && source.IsValid() &&
+           (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
            source.executionContext == executionContext && outputTransformGeneration != 0 &&
            realizationGeneration != 0 && completion.IsValid() &&
            completion.executionContext == executionContext &&

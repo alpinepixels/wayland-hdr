@@ -7,6 +7,7 @@
 
 #include "VideoOutputContractBuilder.h"
 #include "VideoColorRenderExecution.h"
+#include "VideoRenderers/RendererQualifiedExecution.h"
 #include "PresentationTargetIdentity.h"
 #include "windowing/RuntimeOutputRequest.h"
 
@@ -229,6 +230,67 @@ struct VideoOutputPreparationCandidateScope
   }
 };
 
+// Immutable proof that one exact frame was admitted on this candidate route. The frame handle
+// owns its lifetime; this value is copied with that frame, not registered in an independent map.
+struct CandidateFrameExecutionAuthorization
+{
+  VideoOutputPreparationCandidateScope candidateScope;
+  RendererOutputExecutionBinding executionBinding;
+  VideoPictureIdentity frameIdentity;
+  RenderFrameHandle frameHandle;
+  uint64_t rendererLifecycleGeneration{0};
+  uint64_t rendererGeneration{0};
+  uint64_t rendererExecutionGeneration{0};
+  std::optional<VideoOutputProcessingIntent> processingIntent;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return candidateScope.IsValid() && executionBinding.IsValid() &&
+           frameIdentity.IsPresentationAdmissible() && frameHandle.HasGeneration() &&
+           candidateScope.sourceIdentity == frameIdentity && rendererLifecycleGeneration != 0 &&
+           rendererGeneration == candidateScope.rendererGeneration &&
+           rendererExecutionGeneration != 0 &&
+           executionBinding.owner == candidateScope.runtimeCandidateOwner &&
+           executionBinding.runtimeGeneration == candidateScope.runtimeGeneration &&
+           executionBinding.outputPolicy == candidateScope.outputPolicy &&
+           executionBinding.outputEnvironment == candidateScope.outputEnvironment &&
+           executionBinding.executionContextGeneration ==
+               candidateScope.executionContextGeneration &&
+           executionBinding.presentationGeneration == candidateScope.presentationGeneration &&
+           executionBinding.presentationIdentity == candidateScope.presentationIdentity &&
+           executionBinding.imageDescriptionResourceGeneration ==
+               candidateScope.imageDescriptionResourceGeneration &&
+           (!processingIntent ||
+            (processingIntent->IsValid() &&
+            processingIntent->sourceRequirement.sourceEpoch == frameIdentity.epoch &&
+            processingIntent->sourceRequirement.sourceSequence == frameIdentity.sequence &&
+            processingIntent->sourceRequirement.timelineGeneration ==
+                 frameIdentity.timelineGeneration &&
+             processingIntent->sourceRequirement.rendererLifecycleGeneration ==
+                 rendererLifecycleGeneration &&
+             processingIntent->sourceRequirement.rendererExecutionGeneration ==
+                 rendererExecutionGeneration &&
+             processingIntent->sourceRequirement.rendererPolicyGeneration == rendererGeneration &&
+             processingIntent->sourceRequirement.displayPolicyGeneration ==
+                 candidateScope.displayGeneration &&
+             processingIntent->sourceRequirement.settingsPolicyGeneration ==
+                 candidateScope.settingsGeneration &&
+             processingIntent->outputEnvironment == candidateScope.outputEnvironment));
+  }
+  friend bool operator==(const CandidateFrameExecutionAuthorization&,
+                         const CandidateFrameExecutionAuthorization&) = default;
+};
+
+[[nodiscard]] inline bool HasSameCandidateOutputEnvironment(
+    const VideoOutputPreparationCandidateScope& left,
+    const VideoOutputPreparationCandidateScope& right) noexcept
+{
+  auto normalizedRight = right;
+  normalizedRight.sourceIdentity = left.sourceIdentity;
+  normalizedRight.intentGeneration = left.intentGeneration;
+  return left.IsValid() && right.IsValid() && normalizedRight == left;
+}
+
 // Exact pre-correlation authority for a non-video runtime output candidate.
 // It binds the generic GUI-only output tuple to the request and staged runtime;
 // it does not grant presentation permission or replace PTA/coordinator state.
@@ -307,6 +369,11 @@ public:
   [[nodiscard]] bool HasExactRenderTargetQualification(
       const OutputPresentationAuthorization& authorization,
       uint64_t executionContextGeneration) const;
+
+  // A candidate's S/I/G preparation is output-environment scoped, while its
+  // render target is exact to one picture. Retarget only that frame-local T
+  // fact when a compatible newer picture joins the same candidate.
+  void ClearRenderTarget() noexcept { m_target.reset(); }
 
   [[nodiscard]] std::optional<OutputSurfacePreparationPublication>
   StoredSurfacePreparation() const;
@@ -397,6 +464,9 @@ public:
   [[nodiscard]] bool CandidateMatches(
       const VideoOutputPreparationCandidateScope& scope) const;
   [[nodiscard]] std::optional<VideoOutputPreparationCandidateScope> CandidateScope() const;
+  [[nodiscard]] bool RefreshCandidateFrameScope(
+      const VideoOutputPreparationCandidateScope& current,
+      const VideoOutputPreparationCandidateScope& next);
   [[nodiscard]] OutputPreparationPublicationResult PublishCandidateSurface(
       const VideoOutputPreparationCandidateScope& scope,
       const OutputSurfacePreparationPublication& publication);
@@ -405,6 +475,9 @@ public:
       const OutputImageDescriptionPreparationPublication& publication);
   [[nodiscard]] OutputPreparationPublicationResult PublishCandidateRenderTarget(
       const VideoOutputPreparationCandidateScope& scope,
+      VideoRenderTargetPreparationPublication publication);
+  [[nodiscard]] OutputPreparationPublicationResult PublishCandidateRenderTarget(
+      const CandidateFrameExecutionAuthorization& authorization,
       VideoRenderTargetPreparationPublication publication);
   [[nodiscard]] OutputPreparationPublicationResult PublishCandidateGui(
       const VideoOutputPreparationCandidateScope& scope,
@@ -415,13 +488,29 @@ public:
       const VideoOutputColorState& desiredOutput,
       uint64_t executionContextGeneration,
       std::optional<OutputEnvironmentSnapshot> outputEnvironment = std::nullopt);
+  [[nodiscard]] VideoOutputPreparationResult PrepareCandidate(
+      const CandidateFrameExecutionAuthorization& authorization,
+      const OutputPresentationAuthorization& presentationAuthorization,
+      const VideoOutputColorState& desiredOutput,
+      uint64_t executionContextGeneration,
+      std::optional<OutputEnvironmentSnapshot> outputEnvironment = std::nullopt);
   [[nodiscard]] bool BindCandidateCorrelation(
       const VideoOutputPreparationCandidateScope& scope,
       OutputTransitionCorrelation correlation);
+  [[nodiscard]] bool BindCandidateCorrelation(
+      const CandidateFrameExecutionAuthorization& authorization,
+      OutputTransitionCorrelation correlation);
   [[nodiscard]] std::optional<OutputTransitionCorrelation> CandidateCorrelation(
       const VideoOutputPreparationCandidateScope& scope) const;
+  [[nodiscard]] std::optional<OutputTransitionCorrelation> CandidateCorrelation(
+      const CandidateFrameExecutionAuthorization& authorization) const;
+  [[nodiscard]] std::optional<CandidateFrameExecutionAuthorization>
+  PreparedCandidateFrameAuthorization() const;
   [[nodiscard]] std::optional<VideoOutputAdapterPreparation> PromoteCandidateToActive(
       const VideoOutputPreparationCandidateScope& scope,
+      OutputTransitionCorrelation correlation);
+  [[nodiscard]] std::optional<VideoOutputAdapterPreparation> PromoteCandidateToActive(
+      const CandidateFrameExecutionAuthorization& authorization,
       OutputTransitionCorrelation correlation);
   [[nodiscard]] bool RevokeCandidate(
       const VideoOutputPreparationCandidateScope& scope) noexcept;
@@ -450,6 +539,7 @@ private:
     VideoOutputPreparationCollector collector;
     std::optional<OutputTransitionCorrelation> correlation;
     std::optional<VideoOutputAdapterPreparation> prepared;
+    std::optional<CandidateFrameExecutionAuthorization> targetFrameAuthorization;
   };
   std::optional<CandidateRecord> m_candidate;
   // Shared high-water mark for every render-target publisher participating in this application-

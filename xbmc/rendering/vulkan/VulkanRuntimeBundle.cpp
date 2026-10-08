@@ -1303,7 +1303,37 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
 
   const auto guiPoll = m_native.gui->Frame().Poll();
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH GUI_PROGRESS status={}",
-            static_cast<int>(guiPoll));
+                             static_cast<int>(guiPoll));
+
+  // A canceled, never-presented GUI-only candidate can own a completed GUI lease even after
+  // every GPU command has completed. There is no presentation consumer for that exact content:
+  // its Wayland target was never made ready. Retire the unconsumed lease instead of feeding it
+  // into a fresh composition while draining, which would create new work and prevent quiescence.
+  const bool noPresentationInFlight =
+      (!m_native.presentation || !m_native.presentation->Coordinator().IsPending()) &&
+      (!m_native.pqPresentation || !m_native.pqPresentation->HasOutstandingOwnership());
+  if (mode == NativeFrameProgressMode::DRAIN && !m_unsubmittedPresentationRevoked &&
+      !m_videoFrameExpected && m_frameCoordinator->State() ==
+                                   VulkanRuntimeFrameCoordinatorStatus::COMPLETE &&
+      m_native.wayland && !m_native.wayland->Target().IsReady() && noPresentationInFlight &&
+      m_native.gui->Frame().HasUnconsumedCompletedLease())
+  {
+    auto lease = m_native.gui->Frame().TakeCompletedLease();
+    const auto identity = lease ? lease->Identity() : VulkanGuiTargetSlotIdentity{};
+    const auto status = lease ? m_native.gui->Targets().ReleaseUnconsumed(*lease)
+                              : VulkanGuiTargetPoolStatus::INVALID_LEASE;
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        status == VulkanGuiTargetPoolStatus::ACQUIRED ? LOGINFO : LOGWARNING,
+        "VULKAN-GUI-PROGRESS phase=UNPRESENTABLE_CANDIDATE_LEASE_RETIRE result={} "
+        "owner={} runtimeGeneration={} targetGeneration={} drawableGeneration={} "
+        "poolGeneration={} slot={} slotGeneration={} executionGeneration={} poolStatus={}",
+        status == VulkanGuiTargetPoolStatus::ACQUIRED ? "RELEASED" : "PENDING",
+        m_ownerInstanceIdentity.value, m_generation, identity.targetGeneration,
+        m_presentationTargetIdentity.drawable.value, identity.poolGeneration, identity.slot,
+        identity.slotGeneration, identity.executionContext.contextGeneration,
+        static_cast<int>(status));
+    return;
+  }
 
   if (m_unsubmittedPresentationRevoked)
   {
@@ -1618,12 +1648,31 @@ void VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode) 
                                m_native.pqOutput->Publication().HasCurrent());
   }
 
+  // A staged VIDEO_GUI candidate must not turn an absent exact candidate frame into a
+  // GUI_ONLY PQ composition. Keep the candidate's output slot available for the frame whose
+  // completed target will be published by the next owner-thread frame bridge update. If an
+  // earlier GUI_ONLY result already occupies that slot, retire only that exact candidate-local
+  // result after an exact, newly available VIDEO_GUI input has been resolved.
+  if (candidateExecution && input.videoExpected && input.videoFrame && m_native.pqOutput &&
+      m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE &&
+      m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input))
+  {
+    const auto& currentOutput = m_native.pqOutput->Publication().Current();
+    if (currentOutput && !currentOutput->videoSourceIdentity)
+      static_cast<void>(m_native.pqOutput->RetireCompletedGuiOnlyOutputForVideoComposition());
+  }
+
   // The candidate's first completed PQ publication is the execution-readiness boundary.
   // Stop candidate-side frame admission here; presentation remains owned by the predecessor
   // until the generation controller enters its existing presentation activation transaction.
+  const auto* const completedPqOutput =
+      m_native.pqOutput && m_native.pqOutput->Publication().Current()
+          ? &*m_native.pqOutput->Publication().Current()
+          : nullptr;
   const bool candidateVideoOutputComplete =
       !m_native.video ||
-      m_frameCoordinator->LastAcceptedCompositionMode() == VulkanCompositionMode::VIDEO_GUI;
+      (m_frameCoordinator->LastAcceptedCompositionMode() == VulkanCompositionMode::VIDEO_GUI &&
+       completedPqOutput && completedPqOutput->videoSourceIdentity.has_value());
   if (candidateExecution && candidateVideoOutputComplete &&
       HasCompletedPqOutputForPresentation())
   {
@@ -1812,6 +1861,17 @@ bool VulkanRuntimeBundle::HasCompletedPqOutputForPresentation() const noexcept
          current->outputTransformGeneration == m_outputTransformGeneration &&
          current->transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
          current->primaries == KODI::VIDEO::OutputColorPrimaries::BT2020;
+}
+
+bool VulkanRuntimeBundle::HasCompletedVideoPqOutputForPresentation() const noexcept
+{
+  if (!HasCompletedPqOutputForPresentation() || !m_frameCoordinator || !m_native.video ||
+      m_frameCoordinator->LastAcceptedCompositionMode() != VulkanCompositionMode::VIDEO_GUI)
+    return false;
+
+  const auto& current = m_native.pqOutput->Publication().Current();
+  return current && current->videoSourceIdentity &&
+         current->videoSourceIdentity->IsPresentationAdmissible();
 }
 
 VulkanRuntimeBundle::VulkanNativeFrameProgressResult

@@ -142,11 +142,29 @@ struct VulkanVideoOutputCandidatePreparation
   KODI::VIDEO::VideoOutputPreparationCandidateScope scope;
   KODI::VIDEO::VideoOutputAdapterPreparation preparation;
   KODI::VIDEO::OutputTransitionCorrelation correlation;
+  std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization> frameAuthorization;
+  ::VideoPictureIdentity composedVideoSourceIdentity;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
     using namespace KODI::VIDEO;
-    return scope.IsValid() && correlation.IsValid() &&
+    const bool exactFrameAuthorization =
+        frameAuthorization && frameAuthorization->IsValid() &&
+        HasSameCandidateOutputEnvironment(frameAuthorization->candidateScope, scope) &&
+        frameAuthorization->frameIdentity.epoch == scope.sourceIdentity.epoch &&
+        frameAuthorization->frameIdentity.timelineGeneration ==
+            scope.sourceIdentity.timelineGeneration &&
+        frameAuthorization->frameIdentity.sequence <= scope.sourceIdentity.sequence &&
+        frameAuthorization->candidateScope.intentGeneration <= scope.intentGeneration;
+    const bool exactComposedSource = frameAuthorization &&
+        composedVideoSourceIdentity.IsPresentationAdmissible() &&
+        composedVideoSourceIdentity == frameAuthorization->frameIdentity &&
+        composedVideoSourceIdentity.epoch == scope.sourceIdentity.epoch &&
+        composedVideoSourceIdentity.timelineGeneration ==
+            scope.sourceIdentity.timelineGeneration &&
+        composedVideoSourceIdentity.sequence <= scope.sourceIdentity.sequence;
+    return scope.IsValid() && correlation.IsValid() && exactFrameAuthorization &&
+           exactComposedSource &&
            preparation.surface.generation != 0 &&
            preparation.surface.encoding == OutputSurfaceEncoding::PQ &&
            preparation.surface.channelDepth == 10 &&
@@ -179,6 +197,8 @@ struct VulkanVideoOutputCandidatePreparation
     const auto& a = left.preparation;
     const auto& b = right.preparation;
     return left.scope == right.scope && left.correlation == right.correlation &&
+           left.frameAuthorization == right.frameAuthorization &&
+           left.composedVideoSourceIdentity == right.composedVideoSourceIdentity &&
            a.surface.generation == b.surface.generation &&
            a.surface.encoding == b.surface.encoding &&
            a.surface.channelDepth == b.surface.channelDepth &&

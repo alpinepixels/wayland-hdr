@@ -9,6 +9,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Video/SourceContributorIdentity.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoPlayer/PresentationTargetIdentity.h"
 
 #include <cstdint>
 #include <optional>
@@ -312,6 +313,29 @@ enum class RendererQualifiedExecutionRejection
   EXECUTION_TARGET_UNAVAILABLE,
 };
 
+// Exact backend route observed while admitting one immutable video request. This is execution
+// provenance only: it grants neither output-transition nor physical-presentation authority.
+struct RendererOutputExecutionBinding
+{
+  OutputOwnerInstanceIdentity owner;
+  uint64_t runtimeGeneration{0};
+  OutputPolicyGenerationIdentity outputPolicy;
+  OutputEnvironmentIdentity outputEnvironment;
+  uint64_t executionContextGeneration{0};
+  PresentationTargetGeneration presentationGeneration;
+  PresentationTargetIdentity presentationIdentity;
+  uint64_t imageDescriptionResourceGeneration{0};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return owner.IsValid() && runtimeGeneration != 0 && outputPolicy.IsValid() &&
+           outputEnvironment.IsValid() && executionContextGeneration != 0 &&
+           presentationGeneration.IsValid() && presentationIdentity.IsValid();
+  }
+  friend bool operator==(const RendererOutputExecutionBinding&,
+                         const RendererOutputExecutionBinding&) = default;
+};
+
 // Renderer admission evidence for one immutable request. It intentionally
 // carries neither backend/caller resource ownership nor presentation rights.
 struct RendererQualifiedExecutionAdmission
@@ -324,6 +348,7 @@ struct RendererQualifiedExecutionAdmission
   RenderFrameHandle handle;
   uint64_t rendererGeneration{0};
   uint64_t rendererExecutionGeneration{0};
+  std::optional<RendererOutputExecutionBinding> outputBinding;
 
   [[nodiscard]] bool IsAccepted() const noexcept
   {
@@ -345,7 +370,7 @@ struct RendererQualifiedExecutionAdmission
                                                 : 0;
   return {RendererQualifiedExecutionDisposition::REJECTED, rejection, identity ? *identity : VideoPictureIdentity{},
           handle ? *handle : RenderFrameHandle{}, rendererGeneration,
-          execution.RendererExecutionGeneration()};
+          execution.RendererExecutionGeneration(), std::nullopt};
 }
 
 [[nodiscard]] inline RendererQualifiedExecutionAdmission AdmitDirectVideoExecution(
@@ -357,7 +382,7 @@ struct RendererQualifiedExecutionAdmission
                                          RendererQualifiedExecutionRejection::INVALID_REQUEST);
   return {RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
           RendererQualifiedExecutionRejection::NONE, direct->identity, direct->handle,
-          direct->rendererGeneration, direct->rendererExecutionGeneration};
+          direct->rendererGeneration, direct->rendererExecutionGeneration, std::nullopt};
 }
 
 [[nodiscard]] inline bool IsRendererQualifiedFallbackAuthorized(
@@ -372,7 +397,8 @@ struct RendererQualifiedExecutionAdmission
     RendererQualifiedExecutionRejection rejection) noexcept
 {
   return {RendererQualifiedExecutionDisposition::REJECTED, rejection, request.identity,
-          request.handle, request.rendererGeneration, request.rendererExecutionGeneration};
+          request.handle, request.rendererGeneration, request.rendererExecutionGeneration,
+          std::nullopt};
 }
 
 [[nodiscard]] inline RendererQualifiedExecutionAdmission AdmitRendererQualifiedExecution(
@@ -393,14 +419,14 @@ struct RendererQualifiedExecutionAdmission
   {
     return {RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
             RendererQualifiedExecutionRejection::NONE, request.identity, request.handle,
-            request.rendererGeneration, request.rendererExecutionGeneration};
+            request.rendererGeneration, request.rendererExecutionGeneration, std::nullopt};
   }
 
   if (IsRendererQualifiedFallbackAuthorized(request) && capability.authorizedSafeFallback)
   {
     return {RendererQualifiedExecutionDisposition::AUTHORIZED_SAFE_FALLBACK,
             RendererQualifiedExecutionRejection::NONE, request.identity, request.handle,
-            request.rendererGeneration, request.rendererExecutionGeneration};
+            request.rendererGeneration, request.rendererExecutionGeneration, std::nullopt};
   }
 
   return RejectRendererQualifiedExecution(

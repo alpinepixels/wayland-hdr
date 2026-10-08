@@ -5,6 +5,8 @@
 
 #include "ImageDescriptionPreparation.h"
 
+#include "utils/log.h"
+
 #include <chrono>
 #include <limits>
 
@@ -955,8 +957,34 @@ WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparationCallbac
 {
   const auto owner = m_owner.lock();
   if (!owner)
+  {
+    if (m_request.candidateIdentity)
+      CLog::Log(LOGWARNING,
+                "WAYLAND-CANDIDATE-IMAGE-DESCRIPTION readiness=READY_CALLBACK result=OWNER_EXPIRED "
+                "resourceGeneration={} runtimeOwner={} runtimeGeneration={} surfaceGeneration={} "
+                "drawable={} policy={}/{}",
+                m_preparedResourceGeneration,
+                m_request.candidateIdentity->runtimeCandidate.value,
+                m_request.candidateIdentity->runtimeGeneration,
+                m_request.candidateIdentity->surface.generation,
+                m_request.candidateIdentity->drawable.value,
+                m_request.candidateIdentity->outputPolicy.authorityIdentity,
+                m_request.candidateIdentity->outputPolicy.generation);
     return WaylandImageDescriptionCallbackResult::OWNER_EXPIRED;
+  }
   const auto result = owner->HandleReady(m_preparedResourceGeneration);
+  if (m_request.candidateIdentity)
+    CLog::Log(result == WaylandImageDescriptionCallbackResult::ACCEPTED ? LOGINFO : LOGWARNING,
+              "WAYLAND-CANDIDATE-IMAGE-DESCRIPTION readiness=READY_CALLBACK result={} "
+              "resourceGeneration={} runtimeOwner={} runtimeGeneration={} surfaceGeneration={} "
+              "drawable={} policy={}/{}",
+              static_cast<int>(result), m_preparedResourceGeneration,
+              m_request.candidateIdentity->runtimeCandidate.value,
+              m_request.candidateIdentity->runtimeGeneration,
+              m_request.candidateIdentity->surface.generation,
+              m_request.candidateIdentity->drawable.value,
+              m_request.candidateIdentity->outputPolicy.authorityIdentity,
+              m_request.candidateIdentity->outputPolicy.generation);
   if (result == WaylandImageDescriptionCallbackResult::ACCEPTED && m_eventDispatcher)
   {
     m_eventDispatcher->Post({WaylandImageDescriptionPreparationEventKind::READY,
@@ -971,8 +999,36 @@ WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparationCallbac
 {
   const auto owner = m_owner.lock();
   if (!owner)
+  {
+    if (m_request.candidateIdentity)
+      CLog::Log(LOGWARNING,
+                "WAYLAND-CANDIDATE-IMAGE-DESCRIPTION readiness=FAILED_CALLBACK result=OWNER_EXPIRED "
+                "resourceGeneration={} runtimeOwner={} runtimeGeneration={} surfaceGeneration={} "
+                "drawable={} policy={}/{} disposition={}",
+                m_preparedResourceGeneration,
+                m_request.candidateIdentity->runtimeCandidate.value,
+                m_request.candidateIdentity->runtimeGeneration,
+                m_request.candidateIdentity->surface.generation,
+                m_request.candidateIdentity->drawable.value,
+                m_request.candidateIdentity->outputPolicy.authorityIdentity,
+                m_request.candidateIdentity->outputPolicy.generation,
+                static_cast<int>(disposition));
     return WaylandImageDescriptionCallbackResult::OWNER_EXPIRED;
+  }
   const auto result = owner->HandleFailed(m_preparedResourceGeneration);
+  if (m_request.candidateIdentity)
+    CLog::Log(LOGWARNING,
+              "WAYLAND-CANDIDATE-IMAGE-DESCRIPTION readiness=FAILED_CALLBACK result={} "
+              "resourceGeneration={} runtimeOwner={} runtimeGeneration={} surfaceGeneration={} "
+              "drawable={} policy={}/{} disposition={}",
+              static_cast<int>(result), m_preparedResourceGeneration,
+              m_request.candidateIdentity->runtimeCandidate.value,
+              m_request.candidateIdentity->runtimeGeneration,
+              m_request.candidateIdentity->surface.generation,
+              m_request.candidateIdentity->drawable.value,
+              m_request.candidateIdentity->outputPolicy.authorityIdentity,
+              m_request.candidateIdentity->outputPolicy.generation,
+              static_cast<int>(disposition));
   if (result == WaylandImageDescriptionCallbackResult::ACCEPTED &&
       disposition == WaylandImageDescriptionFailureDisposition::TERMINAL_PHYSICAL_COMPLETE)
   {

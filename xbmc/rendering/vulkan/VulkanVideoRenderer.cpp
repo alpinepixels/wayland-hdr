@@ -509,7 +509,56 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       acknowledgement.outputPolicy ? acknowledgement.outputPolicy->generation : 0);
   return {RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
           RendererQualifiedExecutionRejection::NONE, request.identity, request.handle,
-          request.rendererGeneration, request.rendererExecutionGeneration};
+          request.rendererGeneration, request.rendererExecutionGeneration, std::nullopt};
+}
+
+KODI::VIDEO::RendererQualifiedExecutionAdmission
+VulkanVideoRenderer::AdmitQualifiedExecution(
+    const KODI::VIDEO::QualifiedVideoExecution& execution) const
+{
+  using namespace KODI::VIDEO;
+  auto admission = CBaseRenderer::AdmitQualifiedExecution(execution);
+  const auto* const request = execution.ProcessRequest();
+  if (!admission.IsAccepted() || !request || !m_outputSignalAcknowledgement)
+    return admission;
+
+  const auto& acknowledgement = *m_outputSignalAcknowledgement;
+  if (!acknowledgement.executionLease || !acknowledgement.graph ||
+      request->identity != admission.identity || request->handle != admission.handle ||
+      request->rendererExecutionGeneration != acknowledgement.rendererExecutionGeneration ||
+      acknowledgement.rendererExecutionGeneration != admission.rendererExecutionGeneration ||
+      acknowledgement.graph->RuntimeGeneration() != acknowledgement.runtimeGeneration ||
+      acknowledgement.graph->OutputPolicy() != acknowledgement.outputPolicy ||
+      (m_executionAuthority &&
+       !m_executionAuthority->IsCurrent(acknowledgement.executionLease,
+                                        acknowledgement.output)))
+    return RejectQualifiedVideoExecution(
+        execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+
+  auto* const runtime = acknowledgement.executionLease.Runtime();
+  if (!runtime || !acknowledgement.outputPolicy || !runtime->OutputEnvironment())
+    return RejectQualifiedVideoExecution(
+        execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+
+  RendererOutputExecutionBinding binding;
+  binding.owner = runtime->OwnerInstanceIdentity();
+  binding.runtimeGeneration = runtime->Generation();
+  binding.outputPolicy = {acknowledgement.outputPolicy->authorityIdentity,
+                          acknowledgement.outputPolicy->generation};
+  binding.outputEnvironment = runtime->OutputEnvironment()->Identity();
+  binding.executionContextGeneration = acknowledgement.graph
+                                           ? acknowledgement.graph->ExecutionContext()
+                                                 .contextGeneration
+                                           : 0;
+  binding.presentationGeneration =
+      PresentationTargetGeneration{runtime->OutputPresentationTargetGeneration()};
+  binding.presentationIdentity = runtime->OutputPresentationTargetIdentity();
+  if (const auto& description = runtime->CandidateImageDescription(); description)
+    binding.imageDescriptionResourceGeneration =
+        description->GetSnapshot().preparedResourceGeneration;
+  if (binding.IsValid())
+    admission.outputBinding = std::move(binding);
+  return admission;
 }
 
 RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const

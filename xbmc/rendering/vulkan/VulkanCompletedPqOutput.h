@@ -20,6 +20,7 @@ struct VulkanCompletedPqOutput
   VulkanOutputTargetLease lease;
   VulkanOutputTargetView view;
   VulkanCompositionTargetIdentity source;
+  std::optional<::VideoPictureIdentity> videoSourceIdentity;
   GraphicsExecutionContextIdentity executionContext;
   KODI::VIDEO::OutputOwnerInstanceIdentity candidate;
   uint64_t runtimeGeneration{};
@@ -43,6 +44,7 @@ struct VulkanCompletedPqOutput
            primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
            (range == KODI::VIDEO::OutputColorRange::FULL ||
             range == KODI::VIDEO::OutputColorRange::LIMITED) &&
+           (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
            signalEnvelope.IsValid() &&
            alpha == VulkanPqOutputAlphaContract::OPAQUE &&
            signalEnvelope.targetGeneration == view.handle.targetGeneration &&

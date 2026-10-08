@@ -927,6 +927,8 @@ protected:
     std::optional<KODI::VIDEO::VideoImportedRepresentationObservation> importedRepresentation;
     std::optional<RendererFrameRealizationResult> rendererExecution;
     std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> targetUse;
+    std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization>
+        candidateFrameExecutionAuthorization;
     PresentationCaptureSourceMetadata captureSourceMetadata;
     RendererSubmissionDisposition submissionDisposition{
         RendererSubmissionDisposition::BACKEND_RETAINED};

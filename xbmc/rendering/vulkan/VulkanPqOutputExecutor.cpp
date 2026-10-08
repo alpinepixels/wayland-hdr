@@ -254,7 +254,8 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Reconcile() noexcept
   auto view = m_outputLease.View();
   view.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   VulkanCompletedPqOutput output{std::move(m_outputLease), view,
-                                 m_request.sourceView.identity, m_executionContext,
+                                 m_request.sourceView.identity, m_request.videoSourceIdentity,
+                                 m_executionContext,
                                  m_candidate, m_runtimeGeneration,
                                  m_request.transform.transfer, m_request.transform.primaries,
                                  m_request.transform.range,

@@ -142,7 +142,8 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecuteCompositi
     return VulkanRuntimePqOutputProgressStatus::INVALID_INPUT;
 
   VulkanPqOutputRequest request{std::move(source.lease), source.view, source.signalEnvelope,
-                               transform, outputTransformGeneration, descriptor->Binding()};
+                               transform, outputTransformGeneration, descriptor->Binding(),
+                               source.videoSourceIdentity};
   const auto status = m_executor->Execute(std::move(request));
   if (status != VulkanPqOutputExecutorStatus::SUCCESS)
   {
@@ -178,5 +179,25 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::Reconcile() noex
     return VulkanRuntimePqOutputProgressStatus::EXECUTION_FAILED;
   m_sourceDescriptor.reset();
   return VulkanRuntimePqOutputProgressStatus::COMPLETE;
+}
+
+bool VulkanRuntimePqOutputGraph::RetireCompletedGuiOnlyOutputForVideoComposition() noexcept
+{
+  const auto* const current = m_publication.Current()
+                                  ? &*m_publication.Current()
+                                  : nullptr;
+  if (!current || !current->IsValid() || current->videoSourceIdentity ||
+      current->candidate != m_candidate || current->runtimeGeneration != m_runtimeGeneration ||
+      current->executionContext != m_identity)
+    return false;
+
+  auto obsolete = m_publication.Take();
+  if (!obsolete || obsolete->lease.RetireComplete() != VulkanOutputTargetPoolStatus::RETIRED)
+  {
+    if (obsolete)
+      static_cast<void>(m_publication.Publish(std::move(*obsolete)));
+    return false;
+  }
+  return true;
 }
 } // namespace KODI::RENDERING::VULKAN

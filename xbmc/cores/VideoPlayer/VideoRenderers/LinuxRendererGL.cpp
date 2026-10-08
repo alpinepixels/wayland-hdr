@@ -594,7 +594,8 @@ CLinuxRendererGL::EvaluateQualifiedExecutionAdmission(
               ? RendererQualifiedExecutionDisposition::AUTHORIZED_SAFE_FALLBACK
               : RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
           RendererQualifiedExecutionRejection::NONE, colorRequest.identity, colorRequest.handle,
-          colorRequest.rendererGeneration, colorRequest.rendererExecutionGeneration};
+          colorRequest.rendererGeneration, colorRequest.rendererExecutionGeneration,
+          std::nullopt};
 #endif
 }
 

@@ -181,6 +181,15 @@ KODI::VIDEO::VideoSignalEnvelopePolicyDecision QualifyTestYuvEnvelope(uint64_t t
   request.identity = {1, 2, 3};
   request.handle = {0, 4};
   request.source = source;
+  request.importedLayout.importedTextureCount = source.layout.pixelStructure.planeCount;
+  request.importedLayout.libplaceboPlaneCount = source.layout.pixelStructure.planeCount;
+  request.importedLayout.packing = source.layout.packing;
+  for (uint8_t index = 0; index < source.layout.pixelStructure.planeCount; ++index)
+  {
+    const auto& plane = source.layout.pixelStructure.planes[index];
+    request.importedLayout.planes[index] = {plane.componentCount, plane.widthShift,
+                                            plane.heightShift};
+  }
   request.disposition = PolicyDisposition::SUPPORTED;
   request.execution = ColorExecutionDisposition::DIRECT;
   request.rendererGeneration = 1;

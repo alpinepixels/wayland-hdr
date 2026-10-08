@@ -33,6 +33,7 @@ struct VulkanPqOutputRequest
   VulkanOutputTransformContract transform;
   uint64_t outputTransformGeneration{};
   VulkanPqOutputSourceBinding sourceBinding;
+  std::optional<::VideoPictureIdentity> videoSourceIdentity;
 };
 
 struct VulkanPqOutputNativeApi

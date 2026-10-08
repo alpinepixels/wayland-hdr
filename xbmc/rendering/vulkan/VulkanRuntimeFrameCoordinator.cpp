@@ -259,9 +259,22 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
 
   if (compositionMode == VulkanCompositionMode::VIDEO_GUI &&
       ((!m_output && !m_pqOutput) || !input.outputTransform.IsValid() ||
-       input.outputTransformGeneration == 0 ||
-       (m_output && input.realizationGeneration == 0)))
+       input.outputTransformGeneration == 0))
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+
+  // Output realization is committed by the exact runtime presentation transaction. Do not
+  // start a composition/output attempt against a prepared-but-uncommitted Wayland target. The
+  // runtime can call Advance again with the same exact input once that authority publishes; no
+  // executor or target lease has been acquired and the coordinator remains COMPLETE.
+  if (m_output && input.realizationGeneration == 0)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-FRAME-DISPATCH SDR_OUTPUT_WAIT reason=REALIZATION_NOT_COMMITTED "
+        "coordinatorState={} compositionMode={} sourceEnvelope=NOT_YET_COMPOSED",
+        static_cast<int>(m_state), static_cast<int>(compositionMode));
+    return VulkanRuntimeFrameCoordinatorStatus::WAITING_FOR_REALIZATION;
+  }
 
   const auto workingDomain = m_composition->WorkingDomain();
   if (!workingDomain.IsValid() ||
@@ -615,6 +628,16 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComp
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
   }
 
+  const auto expectedVideoSource =
+      m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI && m_input.videoFrame
+          ? std::optional{m_input.videoFrame->source}
+          : std::nullopt;
+  if (m_compositionTarget->videoSourceIdentity != expectedVideoSource)
+  {
+    ResetTransient();
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  }
+
   const bool videoGui = m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI;
   const bool hasFreeOutputTarget = m_output && m_output->Targets().HasFreeTarget();
   const char* outputAction = !m_output              ? "RETURN_COMPOSITION_COMPLETE"
@@ -748,7 +771,15 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
     return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
   }
   auto completed = m_output->Executor().TakeCompleted();
-  const bool completedValid = completed && completed->IsValid();
+  const auto expectedVideoSource =
+      m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI && m_input.videoFrame
+          ? std::optional{m_input.videoFrame->source}
+          : std::nullopt;
+  const bool compositionSourceMatches =
+      m_compositionTarget && m_compositionTarget->videoSourceIdentity == expectedVideoSource;
+  if (completed && compositionSourceMatches)
+    completed->videoSourceIdentity = m_compositionTarget->videoSourceIdentity;
+  const bool completedValid = completed && completed->IsValid() && compositionSourceMatches;
   const auto completedTargetGeneration = completed ? completed->view.handle.targetGeneration : 0;
   const auto compositionSourceTargetGeneration = completed ? completed->source.targetGeneration : 0;
   const bool published = completedValid && m_output->Publication().Publish(std::move(*completed));
