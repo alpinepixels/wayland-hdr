@@ -48,12 +48,29 @@ VideoSourceColorState YuvSdrSource()
   return CanonicalYuvSdrSource(AV_PIX_FMT_YUV420P);
 }
 
+VideoColorImportedLayout ImportedLayoutForSource(const VideoSourceColorState& source)
+{
+  VideoColorImportedLayout imported;
+  const auto& structure = source.layout.pixelStructure;
+  imported.importedTextureCount = structure.planeCount;
+  imported.libplaceboPlaneCount = structure.planeCount;
+  imported.packing = source.layout.packing;
+  for (uint8_t index = 0; index < structure.planeCount && index < imported.planes.size(); ++index)
+  {
+    const auto& plane = structure.planes[index];
+    imported.planes[index] = {plane.componentCount, plane.widthShift, plane.heightShift};
+  }
+  return imported;
+}
+
 VideoColorRenderRequest QualifiedSdrRequest(const VideoSourceColorState& source)
 {
   VideoColorRenderRequest request;
   request.identity = {1, 1, 1};
   request.handle = {0, 1};
   request.source = source;
+  if (source.layout.pixelStructure.IsStructurallyValid())
+    request.importedLayout = ImportedLayoutForSource(source);
   request.disposition = PolicyDisposition::SUPPORTED;
   request.execution = ColorExecutionDisposition::DIRECT;
   request.rendererGeneration = 1;
@@ -134,13 +151,18 @@ VideoColorRenderRequest QualifiedHdr10Request(const VideoSourceColorState& sourc
 
 VideoColorImportedLayout HardwareP010ImportedLayout(const VideoSourceColorState& source)
 {
-  VideoColorImportedLayout imported;
-  imported.importedTextureCount = 2;
-  imported.libplaceboPlaneCount = 2;
-  imported.planes[0] = {1, 0, 0};
-  imported.planes[1] = {2, 1, 1};
-  imported.packing = source.layout.packing;
-  return imported;
+  return ImportedLayoutForSource(source);
+}
+
+VideoSourceColorState HardwareP010SdrSource(VideoColorRange range)
+{
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                                          range, AVCHROMA_LOC_LEFT};
+  auto source = BuildUnknownVideoSourceColorState(1920, 1080, 1920, 1080, AV_PIX_FMT_P010LE,
+                                                   encoding);
+  source.classification = VideoSourceClassification::SDR;
+  source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  return source;
 }
 
 VideoSignalContainmentQualification Hdr10ContainmentEvidence(const VideoColorRenderRequest& request,
@@ -312,8 +334,10 @@ TEST(TestVulkanSignalEnvelopePolicy, HardwareP010Hdr10RemainsUnqualifiedWithoutI
   ASSERT_EQ(source.layout.packing.bitShift, 6);
   ASSERT_EQ(source.layout.packing.alignment, VideoSamplePacking::MSB_ALIGNED);
 
-  const auto decision = ResolveVideoSignalEnvelopePolicy(source, QualifiedHdr10Request(source),
-                                                         GainEvidence, 1920, 1080, true, 19);
+  auto request = QualifiedHdr10Request(source);
+  request.importedLayout = {};
+  const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
+                                                         1080, true, 19);
   EXPECT_FALSE(decision.IsQualified());
   EXPECT_FALSE(decision.envelope.IsKnown());
   EXPECT_TRUE(decision.diagnostics.sourceSemanticValid);
@@ -597,7 +621,8 @@ TEST(TestVulkanSignalEnvelopePolicy, LimitedRangeYuvProducesFiniteLinearEnvelope
   auto request = QualifiedSdrRequest(source);
   const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
                                                          1080, true, 18);
-  ASSERT_TRUE(decision.IsQualified());
+  ASSERT_TRUE(decision.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
   EXPECT_EQ(decision.identity.kind, LinearSignalEnvelopePolicyKind::SDR_DIRECT_YUV_ONE_TO_ONE);
   EXPECT_EQ(decision.identity.executionQualificationIdentity,
             GainEvidence.qualificationIdentity);
@@ -611,7 +636,7 @@ TEST(TestVulkanSignalEnvelopePolicy, HostShapeTenBitLsbInSixteenBitSourceQualifi
 {
   const auto source = HostShapeTenBitYuvSource();
   EXPECT_STREQ(VIDEO_SIGNAL_ENVELOPE_PACKING_POLICY_VERSION,
-               "YUV_LSB_STORAGE_8_OR_16_V1");
+               "YUV_IMPORTED_PACKING_EXACT_SOFTWARE_LSB_HARDWARE_P010_V2");
   ASSERT_TRUE(source.IsStructurallyValid());
   ASSERT_TRUE(source.layout.packing.IsStructurallyValid());
 
@@ -814,19 +839,95 @@ TEST(TestVulkanSignalEnvelopePolicy, UnsupportedCanonicalPackingAndSourceFactsFa
   }
 }
 
-TEST(TestVulkanSignalEnvelopePolicy, MsbAlignedCanonicalYuvRemainsUnqualified)
+TEST(TestVulkanSignalEnvelopePolicy, ExactHardwareP010SdrPackingQualifies)
 {
-  const auto encoding = VideoSourceColorEncoding{AVCOL_PRI_BT709, AVCOL_TRC_BT709,
-                                                  AVCOL_SPC_BT709, VideoColorRange::LIMITED,
-                                                  AVCHROMA_LOC_LEFT};
-  auto source = BuildUnknownVideoSourceColorState(1920, 1080, 1920, 1080,
-                                                   AV_PIX_FMT_P010LE, encoding);
-  source.classification = VideoSourceClassification::SDR;
+  const auto source = HardwareP010SdrSource(VideoColorRange::LIMITED);
   ASSERT_TRUE(source.IsStructurallyValid());
+  ASSERT_EQ(source.layout.sampleDepth, 10);
+  ASSERT_EQ(source.layout.storageDepth, 16);
+  ASSERT_EQ(source.layout.packing.bitShift, 6);
   ASSERT_EQ(source.layout.packing.alignment, VideoSamplePacking::MSB_ALIGNED);
-  EXPECT_FALSE(ResolveVideoSignalEnvelopePolicy(source, QualifiedSdrRequest(source), GainEvidence,
-                                                1920, 1080, true, 18)
-                   .envelope.IsKnown());
+  const auto request = QualifiedSdrRequest(source);
+  ASSERT_TRUE(IsExactHardwareTenInSixteenP010Representation(source, request.importedLayout));
+  const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
+                                                         1080, true, 18);
+  ASSERT_TRUE(decision.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure)
+      << " yuv=" << decision.diagnostics.sourceOrganizationYuv
+      << " matrix=" << decision.diagnostics.sourceMatrixBt709
+      << " alphaAbsent=" << decision.diagnostics.sourceAlphaAbsent
+      << " sample=" << decision.diagnostics.sourceSampleDepthSupported
+      << " storage=" << decision.diagnostics.sourceStorageRepresentationSupported
+      << " packing=" << decision.diagnostics.sourcePackingStructurallyValid
+      << " packingDepth=" << decision.diagnostics.sourcePackingSampleDepthMatches
+      << " storagePacking=" << decision.diagnostics.sourceStorageMatchesPacking
+      << " shift=" << decision.diagnostics.sourceBitShiftSupported
+      << " alignment=" << decision.diagnostics.sourceAlignmentSupported
+      << " range=" << decision.diagnostics.sourceRangeSupported;
+  EXPECT_TRUE(decision.diagnostics.sourceComponentIntervalValid);
+  EXPECT_TRUE(decision.diagnostics.sourceBitShiftSupported);
+  EXPECT_TRUE(decision.diagnostics.sourceAlignmentSupported);
+  EXPECT_TRUE(decision.envelope.IsKnown());
+  EXPECT_EQ(decision.diagnostics.lumaCodeInterval.minimum, 64.0);
+  EXPECT_EQ(decision.diagnostics.lumaCodeInterval.maximum, 940.0);
+  EXPECT_EQ(decision.diagnostics.chromaCodeInterval.minimum, 64.0);
+  EXPECT_EQ(decision.diagnostics.chromaCodeInterval.maximum, 960.0);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, HardwareP010SdrRejectsMismatchedImporterPacking)
+{
+  const auto source = HardwareP010SdrSource(VideoColorRange::LIMITED);
+  auto request = QualifiedSdrRequest(source);
+  ASSERT_TRUE(request.importedLayout.IsStructurallyValid());
+
+  request.importedLayout.packing.bitShift = 5;
+  auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920, 1080, true,
+                                                  18);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.envelope.IsKnown());
+  EXPECT_FALSE(decision.diagnostics.sourceComponentIntervalValid);
+  EXPECT_FALSE(decision.diagnostics.sourceBitShiftSupported);
+  EXPECT_FALSE(decision.diagnostics.sourceAlignmentSupported);
+  EXPECT_EQ(decision.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
+
+  request = QualifiedSdrRequest(source);
+  request.importedLayout.packing.alignment = VideoSamplePacking::LSB_ALIGNED;
+  decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920, 1080, true, 18);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.envelope.IsKnown());
+  EXPECT_FALSE(decision.diagnostics.sourceComponentIntervalValid);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, HardwareP010SdrRejectsMalformedSourcePacking)
+{
+  auto source = HardwareP010SdrSource(VideoColorRange::LIMITED);
+  source.layout.packing.bitShift = 5;
+  auto decision = ResolveVideoSignalEnvelopePolicy(source, QualifiedSdrRequest(source), GainEvidence,
+                                                   1920, 1080, true, 18);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.envelope.IsKnown());
+
+  source = HardwareP010SdrSource(VideoColorRange::LIMITED);
+  source.layout.packing.alignment = VideoSamplePacking::LSB_ALIGNED;
+  decision = ResolveVideoSignalEnvelopePolicy(source, QualifiedSdrRequest(source), GainEvidence,
+                                              1920, 1080, true, 18);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.envelope.IsKnown());
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, HardwareP010SdrFullRangeUsesTenBitCodeDomain)
+{
+  const auto source = HardwareP010SdrSource(VideoColorRange::FULL);
+  const auto decision = ResolveVideoSignalEnvelopePolicy(
+      source, QualifiedSdrRequest(source), GainEvidence, 1920, 1080, true, 18);
+  ASSERT_TRUE(decision.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
+  EXPECT_EQ(decision.diagnostics.lumaCodeInterval.minimum, 0.0);
+  EXPECT_EQ(decision.diagnostics.lumaCodeInterval.maximum, 1023.0);
+  EXPECT_EQ(decision.diagnostics.chromaCodeInterval.minimum, 0.0);
+  EXPECT_EQ(decision.diagnostics.chromaCodeInterval.maximum, 1023.0);
+  EXPECT_TRUE(decision.envelope.IsKnown());
 }
 
 TEST(TestVulkanSignalEnvelopePolicy, MissingOrInvalidExecutionEvidenceFailsClosed)

@@ -24,7 +24,7 @@ namespace KODI::VIDEO
 // gate's supported storage/shift/alignment contract changes so a host capture
 // can identify the exact resolver contract that produced it.
 inline constexpr char VIDEO_SIGNAL_ENVELOPE_PACKING_POLICY_VERSION[] =
-    "YUV_LSB_STORAGE_8_OR_16_V1";
+    "YUV_IMPORTED_PACKING_EXACT_SOFTWARE_LSB_HARDWARE_P010_V2";
 
 enum class LinearSignalEnvelopePolicyKind
 {
@@ -817,15 +817,27 @@ struct VideoSignalEnvelopePolicyDecision
     diagnostics.sourceStorageMatchesPackingEvaluated = true;
     diagnostics.sourceStorageMatchesPacking =
         source.layout.packing.storageDepth == source.layout.storageDepth;
+    diagnostics.sourceHardwareImportLayoutEvaluated =
+        source.layout.kind == VideoSourceLayoutKind::HARDWARE_PLANES;
+    const bool importedPackingMatches = HasExactImportedPacking(source, request.importedLayout);
+    const bool exactHardwareP010Layout =
+        IsExactHardwareTenInSixteenP010Representation(source, request.importedLayout);
+    diagnostics.sourceHardwareImportLayoutValid =
+        source.layout.kind != VideoSourceLayoutKind::HARDWARE_PLANES || exactHardwareP010Layout;
     diagnostics.sourceBitShiftSupportedEvaluated = true;
-    diagnostics.sourceBitShiftSupported = source.layout.packing.bitShift == 0;
-    diagnostics.sourceAlignmentSupportedEvaluated = true;
-    diagnostics.sourceAlignmentSupported =
+    const bool softwareLsbPacking =
+        source.layout.kind == VideoSourceLayoutKind::SOFTWARE_PLANES &&
+        source.layout.packing.bitShift == 0 &&
         source.layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED;
+    const bool supportedImportedPacking = importedPackingMatches &&
+                                          (softwareLsbPacking || exactHardwareP010Layout);
+    diagnostics.sourceBitShiftSupported = supportedImportedPacking;
+    diagnostics.sourceAlignmentSupportedEvaluated = true;
+    diagnostics.sourceAlignmentSupported = supportedImportedPacking;
     diagnostics.sourceRangeSupportedEvaluated = true;
     diagnostics.sourceRangeSupported = source.encoding.range == VideoColorRange::FULL ||
                                        source.encoding.range == VideoColorRange::LIMITED;
-    const bool supportedLsbPacking = diagnostics.sourceSampleDepthSupported &&
+    const bool supportedPacking = diagnostics.sourceSampleDepthSupported &&
                                      diagnostics.sourceStorageRepresentationSupported &&
                                      diagnostics.sourcePackingStructurallyValid &&
                                      diagnostics.sourcePackingSampleDepthMatches &&
@@ -833,7 +845,7 @@ struct VideoSignalEnvelopePolicyDecision
                                      diagnostics.sourceBitShiftSupported &&
                                      diagnostics.sourceAlignmentSupported;
     if (!diagnostics.sourceMatrixBt709 || !diagnostics.sourceAlphaAbsent ||
-        !supportedLsbPacking || !diagnostics.sourceRangeSupported)
+        !supportedPacking || !diagnostics.sourceRangeSupported)
       return unknown(VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
 
     decision.diagnostics.sourceComponentIntervalValid = true;

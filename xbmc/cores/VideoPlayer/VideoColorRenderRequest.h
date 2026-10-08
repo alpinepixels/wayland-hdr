@@ -52,16 +52,30 @@ struct VideoColorImportedLayout
   }
 };
 
+// The importer and libplacebo frame description must use the exact same
+// packing facts as source qualification. bitShift locates meaningful bits in
+// storage; it does not change the logical sample code range.
+[[nodiscard]] inline bool HasExactImportedPacking(const VideoSourceColorState& source,
+                                                  const VideoColorImportedLayout& imported) noexcept
+{
+  const auto& packing = source.layout.packing;
+  return source.IsStructurallyValid() && imported.IsStructurallyValid() &&
+         packing.IsStructurallyValid() && imported.packing.IsStructurallyValid() &&
+         imported.packing.sampleDepth == packing.sampleDepth &&
+         imported.packing.storageDepth == packing.storageDepth &&
+         imported.packing.bitShift == packing.bitShift &&
+         imported.packing.alignment == packing.alignment;
+}
+
 // This is execution-realization evidence for the one currently qualified
-// hardware HDR10 representation. Keep the qualification expressed in
-// canonical source/import facts, never in an AVPixelFormat or DRM-format table.
-[[nodiscard]] inline bool IsExactHardwareTenInSixteenP010Import(
+// hardware P010 representation. Keep qualification expressed in canonical
+// source/import facts, never in an AVPixelFormat or DRM-format table.
+[[nodiscard]] inline bool IsExactHardwareTenInSixteenP010Representation(
     const VideoSourceColorState& source, const VideoColorImportedLayout& imported) noexcept
 {
   const auto& layout = source.layout;
   const auto& structure = layout.pixelStructure;
   if (!source.IsStructurallyValid() || layout.kind != VideoSourceLayoutKind::HARDWARE_PLANES ||
-      source.classification != VideoSourceClassification::HDR10 ||
       structure.organization != VideoSourcePixelOrganization::YUV ||
       structure.alpha.presence != VideoSourceAlphaPresence::ABSENT || layout.sampleDepth != 10 ||
       layout.storageDepth != 16 || layout.packing.sampleDepth != 10 ||
@@ -71,11 +85,11 @@ struct VideoColorImportedLayout
       structure.componentCount != 3 || structure.planes[0].componentCount != 1 ||
       structure.planes[0].widthShift != 0 || structure.planes[0].heightShift != 0 ||
       structure.planes[1].componentCount != 2 || structure.planes[1].widthShift != 1 ||
-      structure.planes[1].heightShift != 1 || !imported.IsStructurallyValid() ||
+      structure.planes[1].heightShift != 1 || !HasExactImportedPacking(source, imported) ||
       imported.importedTextureCount != 2 || imported.libplaceboPlaneCount != 2 ||
-      imported.packing.sampleDepth != 10 || imported.packing.storageDepth != 16 ||
-      imported.packing.bitShift != 6 ||
-      imported.packing.alignment != VideoSamplePacking::MSB_ALIGNED)
+      imported.planes[0].componentCount != 1 || imported.planes[0].widthShift != 0 ||
+      imported.planes[0].heightShift != 0 || imported.planes[1].componentCount != 2 ||
+      imported.planes[1].widthShift != 1 || imported.planes[1].heightShift != 1)
     return false;
 
   bool luma{};
@@ -92,10 +106,14 @@ struct VideoColorImportedLayout
     chromaRed |=
         component.semantic == VideoSourceComponentSemantic::CHROMA_RED && component.planeIndex == 1;
   }
-  return luma && chromaBlue && chromaRed && imported.planes[0].componentCount == 1 &&
-         imported.planes[0].widthShift == 0 && imported.planes[0].heightShift == 0 &&
-         imported.planes[1].componentCount == 2 && imported.planes[1].widthShift == 1 &&
-         imported.planes[1].heightShift == 1;
+  return luma && chromaBlue && chromaRed;
+}
+
+[[nodiscard]] inline bool IsExactHardwareTenInSixteenP010Import(
+    const VideoSourceColorState& source, const VideoColorImportedLayout& imported) noexcept
+{
+  return source.classification == VideoSourceClassification::HDR10 &&
+         IsExactHardwareTenInSixteenP010Representation(source, imported);
 }
 
 struct VideoColorRenderRequest
