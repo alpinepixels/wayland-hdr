@@ -150,6 +150,11 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
       break;
     }
 
+    case TMSG_OUTPUT_PREPARATION_READY:
+      if (auto* const winSystem = CServiceBroker::GetWinSystem())
+        winSystem->OnOutputPreparationReady();
+      break;
+
     case TMSG_HIBERNATE:
       CServiceBroker::GetPowerManager().Hibernate();
       break;

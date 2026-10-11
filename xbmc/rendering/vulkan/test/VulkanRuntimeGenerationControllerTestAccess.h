@@ -18,6 +18,8 @@ public:
     bool candidatePublicationReady{};
     bool outputReservationValid{};
     bool physicalActivationPlanValid{};
+    int physicalPlanPreflightResult{-1};
+    int physicalPlanPreflightRejection{-1};
     bool destructiveActivationRequired{};
     bool hostTicketPresent{};
     bool runtimeTicketPresent{};
@@ -40,6 +42,8 @@ public:
             transaction.candidatePublicationReady,
             transaction.outputReservation.IsValid(),
             transaction.outputPreparation.physicalActivationPlan.IsValid(),
+            transaction.outputPreparation.physicalPlanPreflightResult,
+            transaction.outputPreparation.physicalPlanPreflightRejection,
             transaction.outputPreparation.physicalActivationPlan.destructiveActivationRequired,
             transaction.hostTicket.has_value(),
             transaction.runtimeTicket.has_value(),
@@ -79,6 +83,12 @@ public:
     return controller.m_activationTransaction.has_value();
   }
 
+  static VulkanRuntimeBundle* StagedSuccessorCandidateIncludingStale(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_stagedSuccessor ? controller.m_stagedSuccessor->candidate.get() : nullptr;
+  }
+
   struct StagedOutputProgressionState
   {
     bool staged{};
@@ -90,6 +100,7 @@ public:
     bool armed{};
     bool preparationIntent{};
     bool executionHandedOff{};
+    bool blockedOutputPlan{};
   };
 
   static StagedOutputProgressionState OutputProgressionState(
@@ -108,7 +119,8 @@ public:
                     KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY,
             staged.presentationArm == VulkanRuntimePresentationArmState::ARMED,
             staged.preparationIntent.has_value(),
-            staged.executionHandedOff};
+            staged.executionHandedOff,
+            staged.blockedOutputPlanState.has_value()};
   }
 
   static std::shared_ptr<VulkanRuntimeExecutionAuthority> ExecutionAuthority(

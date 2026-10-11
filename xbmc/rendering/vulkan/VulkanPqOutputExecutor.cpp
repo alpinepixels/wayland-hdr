@@ -1,4 +1,5 @@
 #include "VulkanPqOutputExecutor.h"
+#include "utils/FlightRecorder.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
 
@@ -49,6 +50,8 @@ void VulkanPqOutputExecutor::ReleasePreIssue() noexcept
     static_cast<void>(m_outputLease.ReleaseAcquired());
   if (m_request.sourceLease.IsValid())
     static_cast<void>(m_request.sourceLease.ReleaseCompleted());
+  if (m_request.pendingSourceRead.IsValid())
+    static_cast<void>(m_request.pendingSourceRead.ReleaseUnsubmitted());
   m_outputLease = {};
   m_request.sourceLease = {};
 }
@@ -57,6 +60,8 @@ void VulkanPqOutputExecutor::ContainIssued() noexcept
 {
   if (m_outputLease.IsValid())
     static_cast<void>(m_outputLease.RetireComplete());
+  if (m_request.pendingSourceRead.IsValid())
+    m_request.pendingSourceRead.ContainAfterUncertainUse();
   m_outputLease = {};
   m_request.sourceLease = {};
   m_state = VulkanPqOutputExecutorStatus::CONTAINED;
@@ -65,6 +70,21 @@ void VulkanPqOutputExecutor::ContainIssued() noexcept
 VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
     VulkanPqOutputRequest request) noexcept
 {
+  const auto* const ticket = request.workTicket ? &*request.workTicket : nullptr;
+  const auto* const videoSource = request.videoSourceIdentity ? &*request.videoSourceIdentity : nullptr;
+  KODI::UTILS::FlightVideoWorkIdentity traceIdentity{
+      videoSource ? videoSource->epoch : 0,
+      videoSource ? videoSource->sequence : 0,
+      videoSource ? videoSource->timelineGeneration : 0,
+      ticket ? ticket->identity.authorityGeneration : 0,
+      ticket ? ticket->identity.value : 0,
+      ticket ? static_cast<uint64_t>(ticket->handle.index) : 0,
+      ticket ? ticket->handle.generation : 0,
+      ticket ? ticket->rendererExecutionGeneration : 0,
+      m_runtimeGeneration,
+      m_executionContext.contextGeneration,
+      request.sourceView.identity.targetGeneration,
+      0};
   const bool stateReady = m_state == VulkanPqOutputExecutorStatus::COMPLETE;
   const bool runtimeIdentityValid = m_candidate.IsValid() && m_runtimeGeneration != 0;
   const bool authoritiesPresent = m_sourcePool && m_outputPool && m_commandPool && m_completion &&
@@ -72,14 +92,20 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
   const bool sourceViewValid = request.sourceView.IsValid();
   const auto leasedSourceView = request.sourceLease.IsValid() ? request.sourceLease.View()
                                                                : VulkanCompositionTargetView{};
-  const bool sourceLeaseViewMatch = sourceViewValid && leasedSourceView.IsValid() &&
-                                    leasedSourceView.identity == request.sourceView.identity &&
-                                    leasedSourceView.image == request.sourceView.image &&
-                                    leasedSourceView.imageView == request.sourceView.imageView &&
-                                    leasedSourceView.format == request.sourceView.format &&
-                                    leasedSourceView.extent.width == request.sourceView.extent.width &&
-                                    leasedSourceView.extent.height == request.sourceView.extent.height &&
-                                    leasedSourceView.layout == request.sourceView.layout;
+  const bool hasCompletedLease = request.sourceLease.IsValid();
+  const bool hasPendingRead = request.pendingSourceRead.IsValid();
+  const bool sourceLeaseViewMatch =
+      sourceViewValid && (hasCompletedLease != hasPendingRead) &&
+      (hasCompletedLease
+           ? leasedSourceView.IsValid() && leasedSourceView.identity == request.sourceView.identity &&
+                 leasedSourceView.image == request.sourceView.image &&
+                 leasedSourceView.imageView == request.sourceView.imageView &&
+                 leasedSourceView.format == request.sourceView.format &&
+                 leasedSourceView.extent.width == request.sourceView.extent.width &&
+                 leasedSourceView.extent.height == request.sourceView.extent.height &&
+                 leasedSourceView.layout == request.sourceView.layout
+           : request.pendingSourceRead.Identity() == request.sourceView.identity &&
+                 request.pendingSourceRead.Dependency().IsValid());
   const bool sourceIdentityMatch = sourceViewValid && request.sourceView.identity.executionContext ==
                                                          m_executionContext &&
                                    request.transform.inputTarget == request.sourceView.identity;
@@ -110,6 +136,12 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
                               request.transform.inputLayout == request.sourceView.layout;
   const bool descriptorValid = request.sourceBinding.IsValidFor(request.sourceView);
   const bool generationsValid = request.outputTransformGeneration != 0;
+  const bool workTicketValid =
+      !request.workTicket ||
+      (request.videoSourceIdentity && request.workTicket->IsValid() &&
+       request.workTicket->source == *request.videoSourceIdentity &&
+       request.workTicket->runtimeGeneration == m_runtimeGeneration &&
+       request.workTicket->executionContextGeneration == m_executionContext.contextGeneration);
   const bool sourceAuthorityMatch = authoritiesPresent &&
                                     m_sourcePool->ExecutionContext() == m_executionContext &&
                                     m_sourcePool->CompletionAuthority() == m_completion;
@@ -120,21 +152,67 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
                              m_pipeline->ExecutionContext() == m_executionContext &&
                              m_pipeline->ColorFormat() == m_outputPool->Format();
   if (!stateReady || !runtimeIdentityValid || !authoritiesPresent || !m_executionContext.IsValid() ||
-      !request.sourceLease.IsValid() || !sourceViewValid || !sourceLeaseViewMatch ||
+      (!hasCompletedLease && !hasPendingRead) || !sourceViewValid || !sourceLeaseViewMatch ||
       !sourceIdentityMatch ||
       !sourceLayoutValid || !sourceFormatValid || !modeValid || !outputContractValid ||
       !extentMatch || !targetFormatValid || !transformValid || !descriptorValid ||
-      !generationsValid || !sourceAuthorityMatch || !outputAuthorityMatch || !pipelineMatch ||
+      !generationsValid || !workTicketValid || !sourceAuthorityMatch || !outputAuthorityMatch || !pipelineMatch ||
       m_outputLease.IsValid() || m_completed)
+  {
+    const uint16_t reason =
+        !stateReady ? 1 : !runtimeIdentityValid ? 2 : !authoritiesPresent ? 3
+        : !m_executionContext.IsValid() ? 4 : !request.sourceLease.IsValid() ? 5
+        : !sourceViewValid ? 6 : !sourceLeaseViewMatch ? 7 : !sourceIdentityMatch ? 8
+        : !sourceLayoutValid ? 9 : !sourceFormatValid ? 10 : !modeValid ? 11
+        : !outputContractValid ? 12 : !extentMatch ? 13 : !targetFormatValid ? 14
+        : !transformValid ? 15 : !descriptorValid ? 16 : !generationsValid ? 17
+        : !workTicketValid ? 23 : !sourceAuthorityMatch ? 18 : !outputAuthorityMatch ? 19 : !pipelineMatch ? 20
+        : m_outputLease.IsValid() ? 21 : 22;
+    const auto& source = request.sourceView.identity;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::OUTPUT_SLOT,
+        KODI::UTILS::FlightEvent::REJECT,
+        static_cast<uint16_t>(VulkanPqOutputExecutorStatus::INVALID_INPUT), 200,
+        {request.videoSourceIdentity ? request.videoSourceIdentity->epoch : 0,
+         request.videoSourceIdentity ? request.videoSourceIdentity->sequence : 0,
+         request.videoSourceIdentity ? request.videoSourceIdentity->timelineGeneration : 0,
+         source.targetGeneration, source.slot, m_candidate.value, m_runtimeGeneration,
+         m_executionContext.contextGeneration, m_state == VulkanPqOutputExecutorStatus::COMPLETE,
+         m_outputLease.IsValid(), m_completed.has_value(), reason});
     return VulkanPqOutputExecutorStatus::INVALID_INPUT;
+  }
 
   m_request = std::move(request);
+  m_token = {};
+  m_completionDependency = {};
   const auto acquired = m_outputPool->Acquire(m_outputLease);
   if (acquired != VulkanOutputTargetPoolStatus::ACQUIRED)
   {
+    const auto& source = m_request.sourceView.identity;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::OUTPUT_SLOT,
+        KODI::UTILS::FlightEvent::DEFER, static_cast<uint16_t>(acquired), 201,
+        {m_request.videoSourceIdentity ? m_request.videoSourceIdentity->epoch : 0,
+         m_request.videoSourceIdentity ? m_request.videoSourceIdentity->sequence : 0,
+         m_request.videoSourceIdentity ? m_request.videoSourceIdentity->timelineGeneration : 0,
+         source.targetGeneration, source.slot, m_candidate.value, m_runtimeGeneration,
+         m_executionContext.contextGeneration, 0, 0, 0,
+         static_cast<uint64_t>(acquired)});
     ReleasePreIssue();
     return VulkanPqOutputExecutorStatus::OUTPUT_NOT_AVAILABLE;
   }
+  const auto acquiredHandle = m_outputLease.Handle();
+  const auto& source = m_request.sourceView.identity;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::OUTPUT_SLOT,
+      KODI::UTILS::FlightEvent::ADMIT,
+      static_cast<uint16_t>(VulkanOutputTargetPoolStatus::ACQUIRED), 10,
+      {m_request.videoSourceIdentity ? m_request.videoSourceIdentity->epoch : 0,
+       m_request.videoSourceIdentity ? m_request.videoSourceIdentity->sequence : 0,
+       m_request.videoSourceIdentity ? m_request.videoSourceIdentity->timelineGeneration : 0,
+       source.targetGeneration, source.slot, acquiredHandle.poolGeneration,
+       acquiredHandle.slot, acquiredHandle.slotGeneration, acquiredHandle.targetGeneration,
+       m_candidate.value, m_runtimeGeneration, m_executionContext.contextGeneration});
   const auto qualification = QualifyVulkanPqInputEnvelope(
       m_request.transform, m_request.sourceEnvelope,
       m_request.sourceView.identity.targetGeneration,
@@ -151,15 +229,23 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
   }
   m_outputEnvelope = qualification.outputEnvelope;
 
-  if (m_commandPool->Begin(m_recording, m_executionContext) != VulkanCommandBeginStatus::SUCCESS)
+  KODI::UTILS::FlightVideoSpan commandRecordSpan{
+      KODI::UTILS::FlightVideoStage::PQ_COMMAND_RECORD, traceIdentity};
+  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
   {
     ReleasePreIssue();
     return VulkanPqOutputExecutorStatus::COMMAND_BEGIN_FAILED;
   }
   const auto output = m_outputLease.View();
-  if (!m_sourcePool->RecordLayoutBarrier(m_request.sourceLease, m_recording.commandBuffer,
-                                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
+  const bool sourceReadBarrier = m_request.pendingSourceRead.IsValid()
+      ? m_request.pendingSourceRead.RecordLayoutBarrier(
+            m_recording.commandBuffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+      : m_sourcePool->RecordLayoutBarrier(m_request.sourceLease, m_recording.commandBuffer,
+                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  if (!sourceReadBarrier ||
       !m_outputPool->RecordLayoutBarrier(m_outputLease, m_recording.commandBuffer, output.layout,
                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
   {
@@ -207,9 +293,14 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
   m_api.draw(m_recording.commandBuffer, 3, 1, 0, 0);
   m_api.endRendering(m_recording.commandBuffer);
 
-  if (!m_sourcePool->RecordLayoutBarrier(m_request.sourceLease, m_recording.commandBuffer,
-                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
+  const bool sourceRestoreBarrier = m_request.pendingSourceRead.IsValid()
+      ? m_request.pendingSourceRead.RecordLayoutBarrier(
+            m_recording.commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+      : m_sourcePool->RecordLayoutBarrier(m_request.sourceLease, m_recording.commandBuffer,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  if (!sourceRestoreBarrier ||
       !m_outputPool->RecordLayoutBarrier(m_outputLease, m_recording.commandBuffer,
                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
@@ -218,11 +309,34 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
     ReleasePreIssue();
     return VulkanPqOutputExecutorStatus::COMMAND_END_FAILED;
   }
-  if (m_commandPool->Submit(m_recording, m_executionContext, *m_completion, m_token) !=
-      VulkanCommandSubmitStatus::SUCCESS)
+  commandRecordSpan.SetResult(1);
+  commandRecordSpan.Finish();
+  KODI::UTILS::FlightVideoSpan submitSpan{
+      KODI::UTILS::FlightVideoStage::PQ_VULKAN_QUEUE_SUBMIT, traceIdentity};
+  VulkanTimelineSemaphoreWait timelineWait;
+  VulkanCommandSubmitSynchronization synchronization;
+  if (m_request.pendingSourceRead.IsValid())
+  {
+    timelineWait = {&m_request.pendingSourceRead.Dependency(), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT};
+    synchronization.timelineWaits = &timelineWait;
+    synchronization.timelineWaitCount = 1;
+  }
+  const auto submitStatus = m_commandPool->Submit(m_recording, m_executionContext, *m_completion,
+                                                  synchronization, m_token,
+                                                  m_completionDependency);
+  submitSpan.SetResult(static_cast<uint16_t>(submitStatus));
+  submitSpan.Finish();
+  if (submitStatus != VulkanCommandSubmitStatus::SUCCESS)
   {
     ContainIssued();
     return VulkanPqOutputExecutorStatus::SUBMIT_FAILED;
+  }
+  if (m_request.pendingSourceRead.IsValid() &&
+      m_request.pendingSourceRead.MarkSubmitted(m_completionDependency) !=
+          VulkanCompositionTargetPoolStatus::PENDING)
+  {
+    ContainIssued();
+    return VulkanPqOutputExecutorStatus::MARKER_FAILED;
   }
   if (m_outputLease.MarkSubmitted(m_token) != VulkanOutputTargetPoolStatus::PENDING)
   {
@@ -240,11 +354,19 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Reconcile() noexcept
   const auto command = m_commandPool->Poll(m_recording, m_executionContext);
   if (command == VulkanCommandPollStatus::PENDING)
     return m_state;
+  const auto pendingSourceStatus = m_request.pendingSourceRead.IsValid()
+      ? m_sourcePool->Poll()
+      : VulkanCompositionTargetPoolStatus::COMPLETE;
+  const bool sourceComplete = m_request.pendingSourceRead.IsValid()
+      ? pendingSourceStatus != VulkanCompositionTargetPoolStatus::CONTAINED &&
+            m_sourcePool->State(m_request.pendingSourceRead.Identity().slot) ==
+                VulkanCompositionTargetSlotState::COMPLETE
+      : m_sourcePool->CommitLayout(m_request.sourceLease,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
   if (command != VulkanCommandPollStatus::COMPLETE ||
       m_outputPool->Poll(m_outputLease.Handle()) != VulkanOutputTargetPoolStatus::COMPLETE ||
-      !m_sourcePool->CommitLayout(m_request.sourceLease,
-                                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
+      !sourceComplete ||
       !m_outputPool->CommitLayout(m_outputLease, m_outputLease.View().layout,
                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
   {
@@ -260,9 +382,21 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Reconcile() noexcept
                                  m_request.transform.transfer, m_request.transform.primaries,
                                  m_request.transform.range,
                                  VulkanPqOutputAlphaContract::OPAQUE, m_outputEnvelope,
-                                 m_request.outputTransformGeneration, m_token};
-  static_cast<void>(m_request.sourceLease.ReleaseCompleted());
-  m_request.sourceLease = {};
+                                 m_request.outputTransformGeneration, m_token,
+                                 m_request.workTicket};
+  if (m_request.pendingSourceRead.IsValid())
+  {
+    if (!m_request.pendingSourceRead.ReleaseCompleted())
+    {
+      ContainIssued();
+      return m_state;
+    }
+  }
+  else
+  {
+    static_cast<void>(m_request.sourceLease.ReleaseCompleted());
+    m_request.sourceLease = {};
+  }
   m_completed.emplace(std::move(output));
   m_state = VulkanPqOutputExecutorStatus::COMPLETE;
   return m_state;

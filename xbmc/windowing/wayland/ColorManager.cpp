@@ -17,6 +17,7 @@
 #include "ServiceBroker.h"
 #include "WinEventsWayland.h"
 #include "commons/ilog.h"
+#include "messaging/ApplicationMessenger.h"
 #include "utils/Map.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
@@ -1086,6 +1087,12 @@ CColorManager::CColorManager(CConnection& connection,
       std::make_shared<CWaylandColorManagementSurfaceRestorationTarget>();
   m_preparationPlatform =
       CWaylandImageDescriptionPreparationPlatform::Create(m_preparationOwner);
+  m_preparationPlatform->SetReadyProgressionWake(
+      []
+      {
+        if (const auto messenger = CServiceBroker::GetAppMessenger())
+          messenger->PostMsg(TMSG_OUTPUT_PREPARATION_READY);
+      });
   m_preparationPlatform->SetPhysicalCandidateAdmission(
       [coordinator = m_activeOutputTransactionCoordinator](
           const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command)
@@ -1203,6 +1210,8 @@ void CColorManager::OnColorManagerRemoved(uint32_t name)
 
 CColorManager::~CColorManager()
 {
+  if (m_preparationPlatform)
+    m_preparationPlatform->SetReadyProgressionWake({});
   if (!PrepareForOwnerAdmissionClose())
   {
     // Destruction would invalidate the last owner able to reconcile accepted

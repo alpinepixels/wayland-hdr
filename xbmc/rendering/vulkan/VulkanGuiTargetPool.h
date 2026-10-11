@@ -169,6 +169,8 @@ public:
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
 
   [[nodiscard]] std::size_t SlotCount() const noexcept { return m_slots.size(); }
+  [[nodiscard]] std::optional<VulkanGuiTargetSlotIdentity> SlotIdentity(
+      std::size_t slot) const noexcept;
   [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
   [[nodiscard]] VulkanGuiTargetSlotState State(std::size_t slot) const noexcept;
   [[nodiscard]] uint64_t PoolGeneration() const noexcept { return m_poolGeneration; }
@@ -179,6 +181,14 @@ public:
   [[nodiscard]] VulkanCompletionAuthority* CompletionAuthority() const noexcept
   {
     return m_completion;
+  }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    for (auto& slot : m_slots)
+    {
+      if (slot.target)
+        slot.target->SetCommandOrigin(origin);
+    }
   }
 
 private:

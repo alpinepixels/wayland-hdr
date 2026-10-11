@@ -16,15 +16,49 @@ namespace KODI::WINDOWING::WAYLAND::TEST
 class WaylandVulkanOutputRealizationTestAccess
 {
 public:
+  static bool RuntimeRecipeHasOutputTransitionCorrelation(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeRecipe.outputTransitionCorrelation.has_value();
+  }
+
+  static std::optional<KODI::VIDEO::OutputTransitionCorrelation>
+  RuntimeRecipeOutputTransitionCorrelation(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeRecipe.outputTransitionCorrelation;
+  }
+
+  static bool RuntimeRecipeHasVideoRequest(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeRecipe.videoRequest.has_value();
+  }
+
+  static const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& CurrentRuntimeRecipe(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeRecipe;
+  }
+
   static OutputActivationDiagnosticSnapshot OutputActivationDiagnostics(
       const CWinSystemWaylandVulkan& system)
   {
     return system.m_lastOutputActivationDiagnostic;
   }
 
+  static const std::string& LastVideoGeometryResolutionDiagnostic(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_lastVideoGeometryResolutionDiagnostic;
+  }
+
   static const char* PhysicalPromotionRejection(const CWinSystemWaylandVulkan& system)
   {
     return system.m_lastPhysicalPromotionRejection;
+  }
+
+  static void MarkPhysicalPromotionNotEnteredForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.m_lastPhysicalPromotionRejection = "NOT_ENTERED";
   }
 
   static void ConfigureJoinedOutputRequestTest(
@@ -175,6 +209,14 @@ public:
   {
     return system.m_runtimeController
                ? system.m_runtimeController->StagedOutputRequestObservation()
+               : std::nullopt;
+  }
+
+  static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedOutputRequestObservation>
+  CandidateOutputRequestObservation(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? system.m_runtimeController->CandidateOutputRequestObservation()
                : std::nullopt;
   }
 
@@ -330,6 +372,13 @@ public:
       const CWinSystemWayland::NativePresentationFeedback& feedback)
   {
     system.HandleNativePresentationFeedback(feedback);
+  }
+
+  static size_t PendingNativePresentationFeedbackCount(
+      CWinSystemWaylandVulkan& system)
+  {
+    std::lock_guard lock(system.m_firstPresentationFeedbackMutex);
+    return system.m_pendingNativePresentationFeedback.size();
   }
 
   static void ConsumeNativePresentationFeedback(CWinSystemWaylandVulkan& system)
@@ -503,6 +552,12 @@ public:
                                             VulkanRuntimeGenerationProgress::UNAVAILABLE;
   }
 
+  static KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationProgressIdentity
+  OutputActivationProgressState(const CWinSystemWaylandVulkan& system)
+  {
+    return system.OutputActivationProgressState();
+  }
+
   static const char* LastRuntimeProgressFailureReason(
       const CWinSystemWaylandVulkan& system)
   {
@@ -540,6 +595,16 @@ public:
                ? KODI::RENDERING::VULKAN::TEST::
                      VulkanRuntimeGenerationControllerTestAccess::ControllerCurrentRuntime(
                          *system.m_runtimeController)
+               : nullptr;
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* StagedSuccessorCandidateIncludingStale(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::
+                         StagedSuccessorCandidateIncludingStale(*system.m_runtimeController)
                : nullptr;
   }
 
@@ -667,6 +732,13 @@ public:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime)
   {
     static_cast<void>(system.PublishActiveOutputPreparationFacts(runtime));
+  }
+
+  static int RevalidateActiveOutputPreparationFacts(
+      CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime)
+  {
+    return static_cast<int>(system.PublishActiveOutputPreparationFacts(runtime));
   }
 
   static bool RefreshRequested(const CWinSystemWaylandVulkan& system)

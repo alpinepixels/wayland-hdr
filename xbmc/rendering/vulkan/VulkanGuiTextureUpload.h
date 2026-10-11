@@ -85,6 +85,7 @@ public:
 
   [[nodiscard]] VulkanGuiTextureUploadStatus Initialize() noexcept;
   [[nodiscard]] VulkanGuiTextureUploadStatus Begin() noexcept;
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
   [[nodiscard]] VulkanGuiTextureUploadStatus Poll() noexcept;
   [[nodiscard]] VulkanGuiTextureUploadState State() const noexcept { return m_state; }
   [[nodiscard]] const VulkanGuiTextureResource* PublishedResource() const noexcept
@@ -120,6 +121,7 @@ private:
   VulkanCommandPool* m_commandPool{};
   VulkanCompletionAuthority* m_completion{};
   VulkanGuiTextureUploadNativeApi m_api;
+  VulkanCommandOrigin m_commandOrigin;
   std::unique_ptr<VulkanOwnedImage> m_image;
   VkBuffer m_buffer{};
   VkDeviceMemory m_memory{};

@@ -41,6 +41,7 @@ VulkanOffscreenTarget::VulkanOffscreenTarget(VulkanOffscreenTarget&& other) noex
     m_commandPool(std::exchange(other.m_commandPool, nullptr)),
     m_completion(std::exchange(other.m_completion, nullptr)),
     m_executionContext(other.m_executionContext),
+    m_commandOrigin(other.m_commandOrigin),
     m_api(other.m_api),
     m_state(std::exchange(other.m_state, VulkanOffscreenTargetState::READY)),
     m_sequence(std::exchange(other.m_sequence, 0)),
@@ -60,6 +61,7 @@ VulkanOffscreenTarget& VulkanOffscreenTarget::operator=(VulkanOffscreenTarget&& 
     m_commandPool = std::exchange(other.m_commandPool, nullptr);
     m_completion = std::exchange(other.m_completion, nullptr);
     m_executionContext = other.m_executionContext;
+    m_commandOrigin = other.m_commandOrigin;
     m_api = other.m_api;
     m_state = std::exchange(other.m_state, VulkanOffscreenTargetState::READY);
     m_sequence = std::exchange(other.m_sequence, 0);
@@ -123,6 +125,35 @@ bool VulkanOffscreenTarget::RecordLayoutBarrier(VkCommandBuffer commandBuffer,
   return true;
 }
 
+bool VulkanOffscreenTarget::RecordQueuedLayoutBarrier(VkCommandBuffer commandBuffer,
+                                                       VkImageLayout oldLayout,
+                                                       VkImageLayout newLayout) noexcept
+{
+  if (!m_image || !m_image->IsValid() || m_state != VulkanOffscreenTargetState::READY ||
+      commandBuffer == VK_NULL_HANDLE || m_api.cmdPipelineBarrier == nullptr)
+    return false;
+  VulkanImageLayoutBarrierIntent intent{};
+  if (!GetVulkanImageLayoutBarrierIntent(oldLayout, newLayout, intent))
+    return false;
+  VkImageMemoryBarrier barrier{};
+  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  barrier.srcAccessMask = intent.srcAccess;
+  barrier.dstAccessMask = intent.dstAccess;
+  barrier.oldLayout = oldLayout;
+  barrier.newLayout = newLayout;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = m_image->Image();
+  barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  barrier.subresourceRange.baseMipLevel = 0;
+  barrier.subresourceRange.levelCount = 1;
+  barrier.subresourceRange.baseArrayLayer = 0;
+  barrier.subresourceRange.layerCount = 1;
+  m_api.cmdPipelineBarrier(commandBuffer, intent.srcStage, intent.dstStage, 0, 0, nullptr, 0,
+                           nullptr, 1, &barrier);
+  return true;
+}
+
 bool VulkanOffscreenTarget::CommitRecordedLayout(VkImageLayout expectedOld,
                                                  VkImageLayout newLayout) noexcept
 {
@@ -151,7 +182,8 @@ VulkanOffscreenTransitionStatus VulkanOffscreenTarget::BeginTransition(
     return VulkanOffscreenTransitionStatus::TRANSITION_NOT_SUPPORTED;
 
   VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_executionContext) != VulkanCommandBeginStatus::SUCCESS)
+  if (m_commandPool->Begin(recording, m_executionContext, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
     return VulkanOffscreenTransitionStatus::COMMAND_BEGIN_FAILED;
 
   VkImageMemoryBarrier barrier{};

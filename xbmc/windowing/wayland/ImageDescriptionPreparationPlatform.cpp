@@ -183,6 +183,18 @@ CWaylandImageDescriptionPreparationPlatform::GetEventDispatcher() const
   return m_handoff;
 }
 
+void CWaylandImageDescriptionPreparationPlatform::SetReadyProgressionWake(
+    std::function<void()> wake)
+{
+  std::shared_ptr<CWaylandImageDescriptionPreparationHandoff> handoff;
+  {
+    std::unique_lock lock(m_mutex);
+    handoff = m_handoff;
+  }
+  if (handoff)
+    handoff->SetReadyProgressionWake(std::move(wake));
+}
+
 void CWaylandImageDescriptionPreparationPlatform::SetCommitter(
     std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter> committer)
 {

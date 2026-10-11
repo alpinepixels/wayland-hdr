@@ -24,7 +24,9 @@ public:
                                       GraphicsExecutionContextIdentity identity,
                                       KODI::VIDEO::OutputOwnerInstanceIdentity candidate,
                                       uint64_t runtimeGeneration,
-                                      VulkanWaylandPresentationNativeApi api = {}) noexcept;
+                                      VulkanWaylandPresentationNativeApi api = {},
+                                      std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
+                                      KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {}) noexcept;
   ~VulkanPqWaylandPresentationExecutor();
 
   VulkanPqWaylandPresentationExecutor(const VulkanPqWaylandPresentationExecutor&) = delete;
@@ -43,7 +45,12 @@ public:
     return m_acquired;
   }
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
+  [[nodiscard]] const std::optional<KODI::VIDEO::VideoPresentationPermit>& Permit() const noexcept
+  {
+    return m_permit;
+  }
   [[nodiscard]] const VulkanCommandRecording& Recording() const noexcept { return m_recording; }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
   [[nodiscard]] VulkanWaylandPresentationStatus State() const noexcept { return m_state; }
   [[nodiscard]] bool IsWaitingForPresentRelease() const noexcept
   {
@@ -75,9 +82,12 @@ private:
   KODI::VIDEO::OutputOwnerInstanceIdentity m_candidate;
   uint64_t m_runtimeGeneration{};
   VulkanWaylandPresentationNativeApi m_api;
+  std::optional<KODI::VIDEO::VideoPresentationPermit> m_permit;
+  KODI::VIDEO::VideoPresentationPermitCallbacks m_permitCallbacks;
   VulkanWaylandAcquiredImage m_acquired;
   VulkanCompletionToken m_token;
   VulkanCommandRecording m_recording;
+  VulkanCommandOrigin m_commandOrigin;
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};

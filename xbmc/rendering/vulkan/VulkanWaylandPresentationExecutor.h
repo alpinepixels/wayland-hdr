@@ -18,6 +18,7 @@ enum class VulkanWaylandPresentationStatus
   COMMAND_END_FAILED,
   SUBMIT_FAILED,
   PRESENT_FAILED,
+  AUTHORIZATION_REJECTED,
   ACQUIRE_NOT_READY,
   ACQUIRE_TIMEOUT,
   ACQUIRE_SUBOPTIMAL,
@@ -95,6 +96,7 @@ public:
     return m_acquired;
   }
   [[nodiscard]] const VulkanCommandRecording& Recording() const noexcept { return m_recording; }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
   [[nodiscard]] VulkanWaylandPresentationInvalidInput InvalidInputReason() const noexcept
   {
@@ -122,6 +124,7 @@ private:
   VulkanWaylandAcquiredImage m_acquired;
   VulkanCompletionToken m_token;
   VulkanCommandRecording m_recording;
+  VulkanCommandOrigin m_commandOrigin;
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};

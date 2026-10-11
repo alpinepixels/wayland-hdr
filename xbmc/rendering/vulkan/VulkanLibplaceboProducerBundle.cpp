@@ -2,6 +2,7 @@
 #include "VulkanLibplaceboProducerBundle.h"
 #include "utils/VulkanDiagnosticControl.h"
 
+#include "utils/FlightRecorder.h"
 #include "utils/log.h"
 
 #include <atomic>
@@ -245,9 +246,16 @@ bool VulkanLibplaceboProducerBundle::PrepareTarget(const RendererSlotHandle& slo
                                                    uint32_t height)
 {
   if (!m_backend || !m_targetRealizer || !m_targetPool || !m_completionProvider || !m_slots ||
-      !m_executor || m_core || m_execution || m_work || !work.IsValid())
+      !m_executor || m_execution || m_work || !work.IsValid())
     return false;
   const auto snapshot = m_backend->Snapshot();
+  if (m_core && m_coreRuntimeGeneration != m_runtimeGeneration)
+  {
+    m_core.reset();
+    m_coreRuntimeGeneration = 0;
+  }
+  if (m_core && !m_core->IsExactFor(snapshot))
+    return false;
   const auto reservation = m_targetPool->Reserve(
       slot, source, field, [&]()
       { return m_targetRealizer->Create(snapshot, {snapshot.executionContext, width, height}).target; });
@@ -264,9 +272,15 @@ bool VulkanLibplaceboProducerBundle::PrepareTarget(const RendererSlotHandle& slo
       target->Descriptor().identity.targetGeneration, m_request.executionApi);
   if (!m_execution->Initialize())
     return false;
-  m_core = std::make_unique<CLibplaceboRenderCore>(m_request.rendererApi, m_execution->Api());
+  const bool createRenderer = !m_core;
+  if (createRenderer)
+    m_core = std::make_unique<CLibplaceboRenderCore>(m_request.rendererApi, m_execution->Api());
+  else
+    m_core->SetExecutionApi(m_execution->Api());
   if (!m_core->Initialize(snapshot))
     return false;
+  if (createRenderer)
+    m_coreRuntimeGeneration = m_runtimeGeneration;
   m_work = work;
   return true;
 }
@@ -278,8 +292,25 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     const VideoColorRenderRequest& color,
     ILibplaceboFrameImporter& importer,
     uint32_t width,
-    uint32_t height)
+    uint32_t height,
+    uint64_t runtimeGeneration)
 {
+  const auto* const ticket = execution.contributors.presentationWorkTicket
+                                 ? &*execution.contributors.presentationWorkTicket
+                                 : nullptr;
+  KODI::UTILS::FlightVideoWorkIdentity traceIdentity{
+      picture.identity.epoch,
+      picture.identity.sequence,
+      picture.identity.timelineGeneration,
+      ticket ? ticket->identity.authorityGeneration : 0,
+      ticket ? ticket->identity.value : 0,
+      execution.Handle() ? static_cast<uint64_t>(execution.Handle()->index) : 0,
+      execution.Handle() ? execution.Handle()->generation : 0,
+      execution.RendererExecutionGeneration(),
+      runtimeGeneration,
+      m_backend ? m_backend->ExecutionContext().contextGeneration : 0,
+      0,
+      0};
   const auto invalid = [](LibplaceboOperationStatus status)
   { return LibplaceboRenderResult{{}, status, std::nullopt}; };
   const char* guardFailure = nullptr;
@@ -295,8 +326,6 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     guardFailure = "SLOTS_MISSING";
   else if (!m_executor)
     guardFailure = "EXECUTOR_MISSING";
-  else if (m_core)
-    guardFailure = "CORE_ALREADY_ACTIVE";
   else if (m_execution)
     guardFailure = "EXECUTION_ALREADY_ACTIVE";
   else if (m_work)
@@ -315,6 +344,13 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
            picture.identity.sequence != execution.Identity()->sequence ||
            picture.identity.timelineGeneration != execution.Identity()->timelineGeneration)
     guardFailure = "IDENTITY_MISMATCH";
+  else if (execution.contributors.presentationWorkTicket &&
+           (!execution.contributors.presentationWorkTicket->IsValid() ||
+            execution.contributors.presentationWorkTicket->source != picture.identity ||
+            execution.contributors.presentationWorkTicket->handle != *execution.Handle() ||
+            execution.contributors.presentationWorkTicket->rendererExecutionGeneration !=
+                execution.RendererExecutionGeneration()))
+    guardFailure = "WORK_TICKET_MISMATCH";
   else if (!field.IsValid())
     guardFailure = "FIELD_REALIZATION_INVALID";
   else if (width == 0)
@@ -335,7 +371,20 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     return invalid(LibplaceboOperationStatus::INVALID_REQUEST);
   }
 
+  m_runtimeGeneration = runtimeGeneration;
+
   const auto snapshot = m_backend->Snapshot();
+  if (m_core && m_coreRuntimeGeneration != runtimeGeneration)
+  {
+    // The admission guards prove the preceding transaction was reconciled.
+    // Do not carry renderer-owned caches across runtime owners, even when
+    // those owners happen to borrow the same Vulkan device.
+    m_core.reset();
+    m_coreRuntimeGeneration = 0;
+  }
+  if (m_core && !m_core->IsExactFor(snapshot))
+    return invalid(LibplaceboOperationStatus::STALE_CONTEXT);
+
   const auto resources = PresentationResourceSet::SinglePrimary(picture.identity, *execution.Handle());
   const auto expectedImporterKind = ResolveLibplaceboPrimaryFrameRoute(
                                         picture.sourceColorState.layout.kind,
@@ -353,6 +402,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     return invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
   }
 
+  KODI::UTILS::FlightVideoSpan slotStageSpan{
+      KODI::UTILS::FlightVideoStage::PRODUCER_SLOT_STAGE, traceIdentity};
   const auto staged = m_slots->ReserveCurrentExecution(resources, snapshot.executionContext);
   if (!staged.IsAccepted())
   {
@@ -362,8 +413,11 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
                AcquireStatusName(staged.status), static_cast<int>(staged.status));
     return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
   }
+  slotStageSpan.SetRendererSlot(staged.handle.index, staged.handle.generation);
   const auto stageStatus = m_slots->StageSubmission(
       staged.handle, resources.primary, snapshot.executionContext, picture, execution);
+  slotStageSpan.SetResult(static_cast<uint16_t>(stageStatus));
+  slotStageSpan.Finish();
   if (stageStatus != RendererSlotStageStatus::ACCEPTED)
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
@@ -373,13 +427,19 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
     return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
   }
+  traceIdentity.slotIndex = staged.handle.index;
+  traceIdentity.slotGeneration = staged.handle.generation;
 
   LibplaceboFrameImportRequest importRequest{&picture, resources.primary, snapshot.executionContext,
                                              snapshot, {}};
   if (importer.Kind() == LibplaceboFrameImporterKind::SOFTWARE)
     importRequest.readiness = ProducerReadinessEvidence::ContextOrdered(
         resources.primary, snapshot.executionContext);
+  KODI::UTILS::FlightVideoSpan importAdmissionSpan{
+      KODI::UTILS::FlightVideoStage::IMPORT_ADMISSION, traceIdentity};
   const auto admission = importer.CanImport(importRequest);
+  importAdmissionSpan.SetResult(static_cast<uint16_t>(admission));
+  importAdmissionSpan.Finish();
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=IMPORT_ADMISSION admission={}({}) importerKind={}({})",
              ImportAdmissionName(admission), static_cast<int>(admission),
@@ -389,7 +449,11 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
     return invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
   }
+  KODI::UTILS::FlightVideoSpan importSpan{
+      KODI::UTILS::FlightVideoStage::DECODED_FRAME_IMPORT, traceIdentity};
   auto imported = importer.Import(importRequest);
+  importSpan.SetResult(static_cast<uint16_t>(imported.status));
+  importSpan.Finish();
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=IMPORT_RESULT status={}({}) importedPresent={}",
              OperationStatusName(imported.status), static_cast<int>(imported.status),
@@ -402,9 +466,13 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
 
   const auto qualifiedImportedLayout =
       KODI::VIDEO::LIBPLACEBO::ToQualifiedImportedLayout(imported.imported->layout);
+  KODI::UTILS::FlightVideoSpan attachSpan{
+      KODI::UTILS::FlightVideoStage::IMPORTED_RESOURCE_ATTACH, traceIdentity};
   const auto attachStatus = m_slots->AttachImportedResource(
       staged.handle, resources.primary, snapshot.executionContext, *imported.imported, importer,
       snapshot);
+  attachSpan.SetResult(static_cast<uint16_t>(attachStatus));
+  attachSpan.Finish();
   if (picture.vulkanDecodedPicture)
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGINFO,
@@ -441,11 +509,32 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   // Reclaim displaced stable targets only after observing the exact
   // publication/read authority. This is nonblocking and leaves any target
   // with outstanding producer or presentation use owned by the pool.
+  KODI::UTILS::FlightVideoSpan reclaimSpan{
+      KODI::UTILS::FlightVideoStage::PRODUCER_TARGET_RECLAIM, traceIdentity};
   ReclaimTargets();
+  reclaimSpan.SetResult(1);
+  reclaimSpan.Finish();
+  KODI::UTILS::FlightVideoSpan targetReserveSpan{
+      KODI::UTILS::FlightVideoStage::TARGET_RECLAIM_AND_RESERVE, traceIdentity};
   auto targetReservation = m_targetPool->Reserve(
       staged.handle, picture.identity, field,
       [&]()
-      { return m_targetRealizer->Create(snapshot, {snapshot.executionContext, width, height}).target; });
+      {
+        KODI::UTILS::FlightVideoSpan realizeSpan{
+            KODI::UTILS::FlightVideoStage::TARGET_REALIZE, traceIdentity};
+        auto realized = m_targetRealizer->Create(
+            snapshot, {snapshot.executionContext, width, height});
+        if (realized.target)
+          realizeSpan.SetTargetGeneration(
+              realized.target->Descriptor().identity.targetGeneration);
+        realizeSpan.SetResult(static_cast<uint16_t>(realized.status));
+        return std::move(realized.target);
+      });
+  if (targetReservation.target)
+    targetReserveSpan.SetTargetGeneration(
+        targetReservation.target->Descriptor().identity.targetGeneration);
+  targetReserveSpan.SetResult(static_cast<uint16_t>(targetReservation.status));
+  targetReserveSpan.Finish();
   if (!targetReservation.IsAccepted())
   {
     const bool rolledBack = RollbackImportedResource(
@@ -468,12 +557,18 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         staged.handle, resources.primary, snapshot, importer));
     return invalid(LibplaceboOperationStatus::STALE_TARGET);
   }
+  traceIdentity.targetGeneration = targetReservation.target->Descriptor().identity.targetGeneration;
   m_execution = std::make_unique<CVulkanLibplaceboRenderExecution>(
       snapshot.gpu, *physical, *authority, m_request.device->QueueAuthority(),
       VulkanQueueCoordinate{m_request.device->GraphicsFamily(), 0}, snapshot.executionContext,
       targetReservation.target->Descriptor().identity.targetGeneration, m_request.executionApi);
+  m_execution->SetFlightVideoIdentity(traceIdentity);
+  KODI::UTILS::FlightVideoSpan semaphoreCreateSpan{
+      KODI::UTILS::FlightVideoStage::TIMELINE_SEMAPHORE_CREATE, traceIdentity};
   if (!m_execution->Initialize())
   {
+    semaphoreCreateSpan.SetResult(0);
+    semaphoreCreateSpan.Finish();
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=EXECUTION_INITIALIZE success=false");
     m_execution.reset();
     m_targetPool->Cancel(targetReservation);
@@ -481,23 +576,57 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         staged.handle, resources.primary, snapshot, importer));
     return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
+  semaphoreCreateSpan.SetResult(1);
+  semaphoreCreateSpan.Finish();
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=EXECUTION_INITIALIZE success=true");
-  m_core = std::make_unique<CLibplaceboRenderCore>(m_request.rendererApi, m_execution->Api());
+  const bool createRenderer = !m_core;
+  KODI::UTILS::FlightVideoSpan rendererCreateSpan{
+      KODI::UTILS::FlightVideoStage::LIBPLACEBO_RENDERER_CREATE,
+      createRenderer ? std::optional{traceIdentity} : std::nullopt};
+  KODI::UTILS::FlightVideoSpan rendererReuseSpan{
+      KODI::UTILS::FlightVideoStage::LIBPLACEBO_RENDERER_REUSE,
+      createRenderer ? std::nullopt : std::optional{traceIdentity}};
+  if (createRenderer)
+    m_core = std::make_unique<CLibplaceboRenderCore>(m_request.rendererApi, m_execution->Api());
+  else
+    m_core->SetExecutionApi(m_execution->Api());
+  m_core->SetFlightVideoIdentity(traceIdentity);
   if (!m_core->Initialize(snapshot))
   {
+    if (createRenderer)
+    {
+      rendererCreateSpan.SetResult(0);
+      rendererCreateSpan.Finish();
+    }
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=CORE_INITIALIZE success=false");
     m_core.reset();
+    m_coreRuntimeGeneration = 0;
     m_execution.reset();
     m_targetPool->Cancel(targetReservation);
     static_cast<void>(RollbackImportedResource(
         staged.handle, resources.primary, snapshot, importer));
     return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
+  if (createRenderer)
+  {
+    rendererCreateSpan.SetResult(1);
+    rendererCreateSpan.Finish();
+    m_coreRuntimeGeneration = runtimeGeneration;
+  }
+  else
+  {
+    rendererReuseSpan.SetResult(1);
+    rendererReuseSpan.Finish();
+  }
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=CORE_INITIALIZE success=true");
 
+  KODI::UTILS::FlightVideoSpan executePrimarySpan{
+      KODI::UTILS::FlightVideoStage::EXECUTOR_PRIMARY, traceIdentity};
   const auto render = m_executor->ExecutePrimary(
       *m_backend, *m_core, *m_completionProvider, *m_slots, *targetReservation.target, staged.handle,
       picture.identity, resources.primary, executionWithImportedLayout, field);
+  executePrimarySpan.SetResult(static_cast<uint16_t>(render.status));
+  executePrimarySpan.Finish();
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=EXECUTE_PRIMARY status={}({}) workValid={} "
              "completionPresent={}",
@@ -507,6 +636,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   if (!render.work.IsValid())
   {
     m_core.reset();
+    m_coreRuntimeGeneration = 0;
     m_execution.reset();
     m_targetPool->Cancel(targetReservation);
     return render;
@@ -520,6 +650,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   m_targetReservation = targetReservation;
   m_work = render.work;
   m_source = picture.identity;
+  m_workTicket = execution.contributors.presentationWorkTicket;
   if (picture.vulkanDecodedPicture)
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGINFO,
@@ -785,6 +916,25 @@ LibplaceboRenderTargetResource* VulkanLibplaceboProducerBundle::Target() const n
   return m_work && m_targetPool ? m_targetPool->Find(*m_work) : nullptr;
 }
 
+KODI::UTILS::FlightVideoWorkIdentity
+VulkanLibplaceboProducerBundle::CurrentFlightIdentity() const noexcept
+{
+  const auto* const target = m_work && m_targetPool ? m_targetPool->Find(*m_work) : nullptr;
+  const auto* const ticket = m_workTicket ? &*m_workTicket : nullptr;
+  return {m_source ? m_source->epoch : 0,
+          m_source ? m_source->sequence : 0,
+          m_source ? m_source->timelineGeneration : 0,
+          ticket ? ticket->identity.authorityGeneration : 0,
+          ticket ? ticket->identity.value : 0,
+          ticket ? static_cast<uint64_t>(ticket->handle.index) : 0,
+          ticket ? ticket->handle.generation : 0,
+          ticket ? ticket->rendererExecutionGeneration : 0,
+          m_runtimeGeneration,
+          m_backend ? m_backend->ExecutionContext().contextGeneration : 0,
+          target ? target->Descriptor().identity.targetGeneration : 0,
+          m_work ? m_work->workGeneration : 0};
+}
+
 void VulkanLibplaceboProducerBundle::ReclaimTargets() noexcept
 {
   if (!m_backend || !m_targetPool)
@@ -802,15 +952,40 @@ void VulkanLibplaceboProducerBundle::ReclaimTargets() noexcept
 
 void VulkanLibplaceboProducerBundle::ClearCompletedTransaction() noexcept
 {
+  const auto* const target = m_work && m_targetPool ? m_targetPool->Find(*m_work) : nullptr;
+  const auto* const ticket = m_workTicket ? &*m_workTicket : nullptr;
+  KODI::UTILS::FlightVideoWorkIdentity traceIdentity{
+      m_source ? m_source->epoch : 0,
+      m_source ? m_source->sequence : 0,
+      m_source ? m_source->timelineGeneration : 0,
+      ticket ? ticket->identity.authorityGeneration : 0,
+      ticket ? ticket->identity.value : 0,
+      ticket ? static_cast<uint64_t>(ticket->handle.index) : 0,
+      ticket ? ticket->handle.generation : 0,
+      ticket ? ticket->rendererExecutionGeneration : 0,
+      m_runtimeGeneration,
+      m_backend ? m_backend->ExecutionContext().contextGeneration : 0,
+      target ? target->Descriptor().identity.targetGeneration : 0,
+      m_work ? m_work->workGeneration : 0};
+  KODI::UTILS::FlightVideoSpan clearSpan{
+      KODI::UTILS::FlightVideoStage::TARGET_RECONCILE_AND_RECLAIM, traceIdentity};
   m_work.reset();
   m_source.reset();
+  m_workTicket.reset();
   m_targetReservation.reset();
   m_revokedCompletedWork.reset();
   m_pendingReconcileDiagnosticPolls = 0;
   m_signalEnvelopePolicy = {};
   m_signalEnvelope = {};
-  m_core.reset();
+  if (m_core)
+  {
+    // The adapter is transaction-local and points at m_execution. Clear it
+    // before destroying that adapter; the exact-domain renderer stays alive.
+    m_core->SetExecutionApi({});
+  }
   m_execution.reset();
+  clearSpan.SetResult(1);
+  clearSpan.Finish();
 }
 
 bool VulkanLibplaceboProducerBundle::RollbackImportedResource(
@@ -989,7 +1164,22 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
   bool published = false;
   VulkanCompletedVideoTargetPublicationStatus publicationStatus{
       VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE};
-  const auto observer = [this, &presentationSource, &currentLifetime, &color,
+  const auto workTicket = m_workTicket;
+  const auto* const currentTarget = m_work ? m_targetPool->Find(*m_work) : nullptr;
+  KODI::UTILS::FlightVideoWorkIdentity traceIdentity{
+      m_source ? m_source->epoch : 0,
+      m_source ? m_source->sequence : 0,
+      m_source ? m_source->timelineGeneration : 0,
+      workTicket ? workTicket->identity.authorityGeneration : 0,
+      workTicket ? workTicket->identity.value : 0,
+      workTicket ? static_cast<uint64_t>(workTicket->handle.index) : 0,
+      workTicket ? workTicket->handle.generation : 0,
+      workTicket ? workTicket->rendererExecutionGeneration : 0,
+      m_runtimeGeneration,
+      m_backend->ExecutionContext().contextGeneration,
+      currentTarget ? currentTarget->Descriptor().identity.targetGeneration : 0,
+      m_work ? m_work->workGeneration : 0};
+  const auto observer = [this, &presentationSource, &currentLifetime, &color, workTicket,
                         referenceWhiteIsSdr, alphaOpaque,
                         sourceLifetimeCurrent, renderedSource, &published, &publicationStatus](
                             const RendererCompletionReservation& reservation,
@@ -1023,7 +1213,8 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
             ? m_signalEnvelope
             : KODI::VIDEO::LinearSignalEnvelope::Unknown(
                   color, target.Descriptor().identity.targetGeneration),
-        m_signalEnvelopePolicy};
+        m_signalEnvelopePolicy,
+        workTicket};
     static_cast<void>(completion);
     publicationStatus = m_publication.Publish(*m_targetPool, target, candidate, currentLifetime);
     published = publicationStatus == VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
@@ -1051,9 +1242,13 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
           candidate.signalEnvelope.maximumLinearComponent, static_cast<int>(publicationStatus));
     }
   };
+  KODI::UTILS::FlightVideoSpan completionPollSpan{
+      KODI::UTILS::FlightVideoStage::PRODUCER_COMPLETION_POLL, traceIdentity};
   const auto result = m_executor->MaintainCompletions(
       *m_backend, *m_completionProvider, *m_slots,
       [this](const RendererWorkIdentity& work) { return m_targetPool->Find(work); }, observer);
+  completionPollSpan.SetResult(static_cast<uint16_t>(result.status));
+  completionPollSpan.Finish();
   if (result.status == RendererCompletionReconcileStatus::PENDING && m_work && m_source)
   {
     ++m_pendingReconcileDiagnosticPolls;

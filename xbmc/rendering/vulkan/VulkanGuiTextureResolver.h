@@ -68,6 +68,7 @@ public:
   [[nodiscard]] GraphicsExecutionContextIdentity ExecutionContext() const noexcept { return m_identity; }
   [[nodiscard]] std::size_t EntryCount() const noexcept { return m_entries.size(); }
   [[nodiscard]] bool HasOutstandingWork() const noexcept;
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
   [[nodiscard]] VulkanGuiTextureResolverEntryState State(uint64_t sourceIdentity) const noexcept;
 
 private:
@@ -101,6 +102,7 @@ private:
   VulkanGuiSamplerBank* m_samplers{};
   VulkanGuiDescriptorPool* m_descriptors{};
   VulkanGuiTextureUploadNativeApi m_uploadApi;
+  VulkanCommandOrigin m_commandOrigin;
   std::unordered_map<uint64_t, Entry> m_entries;
   std::unordered_map<uint64_t, bool> m_retiredSources;
   uint64_t m_accessOrdinal{};

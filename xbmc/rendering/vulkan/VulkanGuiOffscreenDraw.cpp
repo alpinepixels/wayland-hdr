@@ -86,7 +86,8 @@ VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
   }
 
   VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_identity) != VulkanCommandBeginStatus::SUCCESS)
+  if (m_commandPool->Begin(recording, m_identity, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
     return VulkanGuiOffscreenDrawStatus::COMMAND_BEGIN_FAILED;
   const auto initialLayout = m_target->Image()->Layout();
   if (initialLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&

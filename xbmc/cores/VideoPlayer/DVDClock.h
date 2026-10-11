@@ -11,6 +11,7 @@
 #include "threads/CriticalSection.h"
 
 #include <memory>
+#include <functional>
 #include <stdint.h>
 
 class CVideoReferenceClock;
@@ -32,6 +33,9 @@ class CDVDClock
 public:
 
   CDVDClock();
+  // Narrow deterministic-time input for clock/scheduler tests. Production callers
+  // use the default constructor and Kodi's normal monotonic/vblank reference clock.
+  explicit CDVDClock(std::function<int64_t()> testTimeSource);
   ~CDVDClock();
 
   double GetClock(bool interpolated = true);

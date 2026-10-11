@@ -50,13 +50,19 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFram
     const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
     KODI::VIDEO::PresentationTargetGeneration targetGeneration,
     KODI::VIDEO::PixelExtent outputExtent,
-    const KODI::VIDEO::CompositionResourceGeometry& compositionResource) noexcept
+    const KODI::VIDEO::CompositionResourceGeometry& compositionResource,
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket) noexcept
 {
   using namespace KODI::VIDEO;
   if (!publication.IsStructurallyValid() || rendererExecutionGeneration == 0 ||
       runtimeGeneration == 0 || !targetIdentity.IsValid() || !targetGeneration.IsValid() ||
       !outputExtent.IsValid() || !compositionResource.IsStructurallyValid() ||
-      compositionResource.extent != ExpectedCompositionResourceExtent(publication.source))
+      compositionResource.extent != ExpectedCompositionResourceExtent(publication.source) ||
+      (workTicket && (!workTicket->IsValid() || workTicket->source != publication.frame ||
+                      workTicket->rendererExecutionGeneration != rendererExecutionGeneration ||
+                      workTicket->runtimeGeneration != runtimeGeneration ||
+                      workTicket->presentationTargetIdentity != targetIdentity ||
+                      workTicket->presentationTargetGeneration != targetGeneration.value)))
     return std::nullopt;
 
   const PresentationTargetGeometry target{targetIdentity, targetGeneration, outputExtent,
@@ -72,7 +78,7 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFram
 
   VulkanRuntimeFrameInput::VideoFrame frame{publication.frame, std::move(*placement),
                                             rendererExecutionGeneration, runtimeGeneration,
-                                            *geometry};
+                                            *geometry, std::move(workTicket)};
   return frame.IsValid() ? std::optional<VulkanRuntimeFrameInput::VideoFrame>(std::move(frame))
                          : std::nullopt;
 }
@@ -111,7 +117,8 @@ bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
          candidate.source.timelineGeneration != accepted.source.timelineGeneration ||
          candidate.placement != accepted.placement ||
          candidate.rendererExecutionGeneration != accepted.rendererExecutionGeneration ||
-         candidate.runtimeGeneration != accepted.runtimeGeneration;
+         candidate.runtimeGeneration != accepted.runtimeGeneration ||
+         candidate.workTicket != accepted.workTicket;
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
@@ -228,6 +235,12 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
         decision = 16;
         reason = "PUBLICATION_NOT_CURRENT";
       }
+      else if (current->workTicket != frame->workTicket)
+      {
+        current = nullptr;
+        decision = 17;
+        reason = "WORK_TICKET_MISMATCH";
+      }
     }
 
     if (decision != m_lastCompositionDecision)
@@ -261,6 +274,29 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
       ((!m_output && !m_pqOutput) || !input.outputTransform.IsValid() ||
        input.outputTransformGeneration == 0))
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+
+  // The chained VIDEO_GUI path transfers its still-pending composition target directly to the
+  // PQ executor. That transfer requires the immutable RenderManager work ticket; reject an
+  // incomplete synthetic/legacy frame before issuing composition GPU work rather than leaving
+  // an unchainable command pending in the composition executor.
+  if (compositionMode == VulkanCompositionMode::VIDEO_GUI && m_pqOutput &&
+      (!effectiveInput.videoFrame->workTicket ||
+       !effectiveInput.videoFrame->workTicket->IsValid() ||
+       effectiveInput.videoFrame->workTicket->source != effectiveInput.videoFrame->source))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "VULKAN-FRAME-COORDINATOR VIDEO_GUI_ADMISSION result=DEFERRED "
+        "reason=EXACT_WORK_TICKET_UNAVAILABLE source={}:{}:{} ticketPresent={} ticketValid={} "
+        "ticketSourceMatches={}",
+        effectiveInput.videoFrame->source.epoch, effectiveInput.videoFrame->source.sequence,
+        effectiveInput.videoFrame->source.timelineGeneration,
+        effectiveInput.videoFrame->workTicket.has_value(),
+        effectiveInput.videoFrame->workTicket && effectiveInput.videoFrame->workTicket->IsValid(),
+        effectiveInput.videoFrame->workTicket &&
+            effectiveInput.videoFrame->workTicket->source == effectiveInput.videoFrame->source);
+    return VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+  }
 
   // Output realization is committed by the exact runtime presentation transaction. Do not
   // start a composition/output attempt against a prepared-but-uncommitted Wayland target. The
@@ -350,7 +386,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
       input.guiPremultipliedAlpha,
       input.guiReferenceWhiteNits,
       guiSignalEnvelope,
-      compositionMode};
+      compositionMode,
+      effectiveInput.videoFrame ? effectiveInput.videoFrame->workTicket : std::nullopt};
   const auto compositionResult = m_composition->Executor().Execute(std::move(compositionInput));
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH COMPOSITION_EXECUTE status={}",
                              static_cast<int>(compositionResult));
@@ -371,6 +408,59 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
                 : VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
   if (compositionResult != VulkanCompositionFrameStatus::SUCCESS)
     return m_state;
+  if (compositionMode == VulkanCompositionMode::VIDEO_GUI && m_pqOutput)
+  {
+    auto pending = m_composition->Executor().TakePendingVideoGui();
+    if (!pending || !pending->IsValid())
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGERROR,
+          "VULKAN-FRAME-COORDINATOR VIDEO_GUI_CHAIN result=FAILED reason={} "
+          "source={}:{}:{} ticket={} coordinatorState={} compositionState={} "
+          "pqGraph={} pqCanAccept={} pendingTargetValid={} producerSignal={}",
+          pending ? "PENDING_TARGET_INVALID" : "PENDING_TARGET_UNAVAILABLE",
+          input.videoFrame ? input.videoFrame->source.epoch : 0,
+          input.videoFrame ? input.videoFrame->source.sequence : 0,
+          input.videoFrame ? input.videoFrame->source.timelineGeneration : 0,
+          input.videoFrame && input.videoFrame->workTicket
+              ? input.videoFrame->workTicket->identity.value
+              : 0,
+          static_cast<int>(m_state), static_cast<int>(m_composition->Executor().State()),
+          m_pqOutput != nullptr,
+          m_pqOutput && m_pqOutput->CanAcceptComposition(), pending && pending->IsValid(),
+          pending ? pending->producerDependency.Token().timelineValue : 0);
+      m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+      return m_state;
+    }
+    m_pendingCompositionTarget.emplace(std::move(*pending));
+    if (m_pqOutput->CanAcceptComposition())
+    {
+      const auto pqStatus = m_pqOutput->ExecutePendingComposition(
+          *m_pendingCompositionTarget, input.outputTransform, input.outputTransformGeneration);
+      if (pqStatus != VulkanRuntimePqOutputProgressStatus::SUBMITTED)
+      {
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGERROR,
+            "VULKAN-FRAME-COORDINATOR VIDEO_GUI_CHAIN result=FAILED "
+            "reason=PQ_PENDING_COMPOSITION_NOT_SUBMITTED pqStatus={} "
+            "source={}:{}:{} ticket={} coordinatorState={} compositionState={} "
+            "pqState={} pqHasLease={} publicationCurrent={} pendingTargetValid={} "
+            "producerSignal={} outputTransformGeneration={}",
+            static_cast<int>(pqStatus), input.videoFrame->source.epoch,
+            input.videoFrame->source.sequence, input.videoFrame->source.timelineGeneration,
+            input.videoFrame->workTicket->identity.value, static_cast<int>(m_state),
+            static_cast<int>(m_composition->Executor().State()),
+            static_cast<int>(m_pqOutput->Executor().State()),
+            m_pqOutput->Executor().HasOutputLease(),
+            m_pqOutput->Publication().HasCurrent(), m_pendingCompositionTarget->IsValid(),
+            m_pendingCompositionTarget->producerDependency.Token().timelineValue,
+            input.outputTransformGeneration);
+        m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+        return m_state;
+      }
+      m_pendingPqSubmitted = true;
+    }
+  }
   return m_state;
 }
 
@@ -421,9 +511,63 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Reconcile() n
     }
     return m_state;
   }
+  if (m_pendingCompositionTarget)
+    return ReconcilePendingVideoGui();
   if (m_compositionTarget && m_outputDescriptor)
     return ReconcileOutput();
   return ReconcileComposition();
+}
+
+VulkanRuntimeFrameCoordinatorStatus
+VulkanRuntimeFrameCoordinator::ReconcilePendingVideoGui() noexcept
+{
+  if (!m_pendingCompositionTarget || !m_pendingCompositionTarget->IsValid() || !m_pqOutput ||
+      !m_composition || !m_input.videoFrame || !m_input.videoFrame->workTicket)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+
+  const auto compositionStatus = m_composition->Executor().Reconcile();
+  if (compositionStatus != VulkanCompositionFrameStatus::PENDING &&
+      compositionStatus != VulkanCompositionFrameStatus::COMPLETE)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+
+  if (!m_pendingPqSubmitted && m_pqOutput->CanAcceptComposition())
+  {
+    const auto pqStatus = m_pqOutput->ExecutePendingComposition(
+        *m_pendingCompositionTarget, m_input.outputTransform,
+        m_input.outputTransformGeneration);
+    if (pqStatus != VulkanRuntimePqOutputProgressStatus::SUBMITTED)
+      return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+    m_pendingPqSubmitted = true;
+  }
+  if (!m_pendingPqSubmitted)
+    return m_state;
+
+  const auto* const output = m_pqOutput->Publication().Current()
+                                 ? &*m_pqOutput->Publication().Current()
+                                 : nullptr;
+  auto& pending = *m_pendingCompositionTarget;
+  if (!output || output->candidate != m_pqOutput->CandidateIdentity() ||
+      output->runtimeGeneration != m_pqOutput->RuntimeGeneration() ||
+      output->executionContext != pending.executionContext ||
+      output->source != pending.view.identity ||
+      output->videoSourceIdentity != pending.videoSourceIdentity ||
+      output->workTicket != pending.workTicket)
+    return m_state;
+
+  if (pending.lease.ReleaseCompleted() != VulkanCompositionTargetPoolStatus::ACQUIRED ||
+      !m_composition->Executor().RearmForNextFrame())
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+
+  m_pendingCompositionTarget.reset();
+  // The exact composition completion and dependent PQ publication are now terminal. Release the
+  // descriptor owned by this transaction so later video-participant detachment is not blocked by
+  // stale metadata after all GPU and consumer leases have already been discharged.
+  m_compositionDescriptor.reset();
+  m_pendingPqSubmitted = false;
+  m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+  if (!ActivatePendingVideoGraph())
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  return m_state;
 }
 
 bool VulkanRuntimeFrameCoordinator::HasValidPendingTransaction() const noexcept
@@ -440,11 +584,14 @@ bool VulkanRuntimeFrameCoordinator::HasValidPendingTransaction() const noexcept
       (executorState == VulkanCompositionFrameStatus::COMPLETE &&
        (m_composition->Executor().HasCompletedResult() || m_compositionTarget.has_value()));
   const bool coordinatorOwnsTransaction = m_compositionTarget && m_compositionTarget->IsValid();
+  const bool pendingCompositionOwned =
+      m_pendingCompositionTarget && m_pendingCompositionTarget->IsValid();
   const bool outputOwnsTransaction =
       m_output &&
       (m_output->Executor().State() == VulkanSdrOutputExecutorStatus::PENDING ||
        m_output->Executor().HasCompletedResult() || m_output->Executor().HasOutputLease());
-  return executorOwnsTransaction || coordinatorOwnsTransaction || outputOwnsTransaction;
+  return executorOwnsTransaction || coordinatorOwnsTransaction || pendingCompositionOwned ||
+         outputOwnsTransaction;
 }
 
 VulkanRuntimeVideoGraphAttachResult VulkanRuntimeFrameCoordinator::AttachVideoGraph(
@@ -470,6 +617,7 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeFrameCoordinator::AttachVideoGr
       m_composition->Executor().State() != VulkanCompositionFrameStatus::PENDING &&
       m_composition->Executor().State() != VulkanCompositionFrameStatus::COMPLETE &&
       !m_compositionTarget &&
+      !m_pendingCompositionTarget &&
       (!m_output ||
        (m_output->Executor().State() != VulkanSdrOutputExecutorStatus::PENDING &&
         !m_output->Executor().HasCompletedResult() && !m_output->Executor().HasOutputLease()));
@@ -590,18 +738,57 @@ bool VulkanRuntimeFrameCoordinator::CancelPendingVideoGraph(VulkanRuntimeVideoGr
   return true;
 }
 
+int VulkanRuntimeFrameCoordinator::VideoGraphDetachBlockerForDiagnostics(
+    const VulkanRuntimeVideoGraph& video) const noexcept
+{
+  return
+      m_video != &video                              ? 0
+      : m_pendingVideo                              ? 1
+      : video.HasOutstandingOwnership()             ? 2
+      : m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ? 3
+      : m_compositionTarget                         ? 4
+      : m_pendingCompositionTarget                  ? 5
+      : m_compositionDescriptor                     ? 6
+      : m_outputDescriptor                          ? 7
+      : !m_composition                              ? 8
+      : m_composition->Executor().State() == VulkanCompositionFrameStatus::PENDING
+          ? 9
+      : m_composition->Executor().State() == VulkanCompositionFrameStatus::COMPLETE
+          ? 10
+      : m_composition->Executor().HasGuiLease()    ? 11
+      : m_composition->Executor().HasVideoLease()  ? 12
+      : m_composition->Executor().HasOutputLease() ? 13
+                                                   : -1;
+}
+
 bool VulkanRuntimeFrameCoordinator::DetachActiveVideoGraph(VulkanRuntimeVideoGraph& video) noexcept
 {
-  if (m_video != &video || m_pendingVideo || video.HasOutstandingOwnership() ||
-      m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || m_compositionTarget ||
-      m_compositionDescriptor || m_outputDescriptor || !m_composition ||
-      m_composition->Executor().State() == VulkanCompositionFrameStatus::PENDING ||
-      m_composition->Executor().State() == VulkanCompositionFrameStatus::COMPLETE ||
-      m_composition->Executor().HasGuiLease() || m_composition->Executor().HasVideoLease() ||
-      m_composition->Executor().HasOutputLease())
+  const auto blocker = VideoGraphDetachBlockerForDiagnostics(video);
+  if (blocker >= 0)
+  {
+    if (m_lastVideoDetachBlocker != blocker)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-VIDEO-DETACH state=WAITING blocker={} coordinatorState={} videoOwned={} "
+          "pendingVideo={} compositionTarget={} pendingCompositionTarget={} "
+          "compositionDescriptor={} outputDescriptor={} executorState={} guiLease={} "
+          "videoLease={} outputLease={}",
+          blocker, static_cast<int>(m_state), video.HasOutstandingOwnership(),
+          m_pendingVideo != nullptr, m_compositionTarget.has_value(),
+          m_pendingCompositionTarget.has_value(), m_compositionDescriptor != nullptr,
+          m_outputDescriptor != nullptr,
+          m_composition ? static_cast<int>(m_composition->Executor().State()) : -1,
+          m_composition && m_composition->Executor().HasGuiLease(),
+          m_composition && m_composition->Executor().HasVideoLease(),
+          m_composition && m_composition->Executor().HasOutputLease());
+      m_lastVideoDetachBlocker = blocker;
+    }
     return false;
+  }
 
   m_video = nullptr;
+  m_lastVideoDetachBlocker = -1;
   m_input.videoExpected = false;
   m_input.videoFrame.reset();
   m_input.compositionMode = VulkanCompositionMode::GUI_ONLY;
@@ -891,4 +1078,5 @@ std::optional<VulkanCompletedCompositionTarget> VulkanRuntimeFrameCoordinator::
   }
   return result;
 }
+
 } // namespace KODI::RENDERING::VULKAN

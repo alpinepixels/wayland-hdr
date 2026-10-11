@@ -4,6 +4,7 @@
 #include "VulkanRuntimePqOutputGraph.h"
 #include "VulkanRuntimeSdrOutputGraph.h"
 #include "VulkanRuntimeVideoGraph.h"
+#include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 
 #include <memory>
 #include <optional>
@@ -53,12 +54,14 @@ struct VulkanRuntimeFrameInput
                VulkanCompositionVideoPlacement placementIn,
                uint64_t rendererExecutionGenerationIn,
                uint64_t runtimeGenerationIn,
-               std::optional<KODI::VIDEO::ResolvedPresentationGeometry> geometryIn = std::nullopt)
+               std::optional<KODI::VIDEO::ResolvedPresentationGeometry> geometryIn = std::nullopt,
+               std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicketIn = std::nullopt)
       : source(sourceIn),
         placement(placementIn),
         rendererExecutionGeneration(rendererExecutionGenerationIn),
         runtimeGeneration(runtimeGenerationIn),
-        geometry(geometryIn)
+        geometry(geometryIn),
+        workTicket(std::move(workTicketIn))
     {
     }
 
@@ -67,6 +70,7 @@ struct VulkanRuntimeFrameInput
     uint64_t rendererExecutionGeneration{};
     uint64_t runtimeGeneration{};
     std::optional<KODI::VIDEO::ResolvedPresentationGeometry> geometry;
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
 
     [[nodiscard]] bool IsValid() const noexcept
     {
@@ -76,7 +80,14 @@ struct VulkanRuntimeFrameInput
              placement.canonicalGeometry == geometry &&
              geometry->targetIdentity.IsValid() && geometry->targetGeneration.IsValid() &&
              geometry->compositionResourceIdentity.IsValid() &&
-             geometry->compositionResourceExtent.IsValid() && geometry->targetExtent.IsValid();
+             geometry->compositionResourceExtent.IsValid() && geometry->targetExtent.IsValid() &&
+             (!workTicket ||
+              (workTicket->IsValid() && workTicket->source == source &&
+               workTicket->handle.HasGeneration() &&
+               workTicket->runtimeGeneration == runtimeGeneration &&
+               geometry->targetIdentity == workTicket->presentationTargetIdentity &&
+               geometry->targetGeneration.value == workTicket->presentationTargetGeneration &&
+               workTicket->rendererExecutionGeneration == rendererExecutionGeneration));
     }
   };
 
@@ -101,7 +112,8 @@ struct VulkanRuntimeFrameInput
     const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
     KODI::VIDEO::PresentationTargetGeneration targetGeneration,
     KODI::VIDEO::PixelExtent outputExtent,
-    const KODI::VIDEO::CompositionResourceGeometry& compositionResource) noexcept;
+    const KODI::VIDEO::CompositionResourceGeometry& compositionResource,
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket = std::nullopt) noexcept;
 
 //! Advances the existing graph owners without duplicating device, queue,
 //! command-pool or completion authority.
@@ -171,6 +183,9 @@ public:
   //! Removes an exact ACTIVE video participant after its transaction and producer ownership
   //! have drained. GUI/composition/output authorities remain in this coordinator.
   [[nodiscard]] bool DetachActiveVideoGraph(VulkanRuntimeVideoGraph& video) noexcept;
+  //! Exact first detach guard, exposed for lifecycle diagnostics and regression assertions.
+  [[nodiscard]] int VideoGraphDetachBlockerForDiagnostics(
+      const VulkanRuntimeVideoGraph& video) const noexcept;
   [[nodiscard]] bool HasPendingVideoGraphAttachment() const noexcept
   {
     return m_pendingVideo != nullptr;
@@ -180,6 +195,8 @@ public:
     return m_pendingVideoRuntimeGeneration;
   }
   [[nodiscard]] std::optional<VulkanCompletedCompositionTarget> TakeCompletedComposition() noexcept;
+  //! Read-only source identity for the exact completed VIDEO_GUI composition retained by this
+  //! coordinator. It does not transfer the composition target or its lease.
   [[nodiscard]] bool HasRetainedComposition() const noexcept
   {
     return m_compositionTarget.has_value();
@@ -189,12 +206,31 @@ public:
   {
     return m_lastAcceptedCompositionMode;
   }
+  //! Diagnostic-only view of the exact input currently owned by this coordinator transaction.
+  [[nodiscard]] VulkanCompositionMode InputCompositionModeForDiagnostics() const noexcept
+  {
+    return m_input.compositionMode;
+  }
+  [[nodiscard]] std::optional<VideoPictureIdentity> InputVideoSourceForDiagnostics() const noexcept
+  {
+    return m_input.videoFrame ? std::optional{m_input.videoFrame->source} : std::nullopt;
+  }
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  InputVideoWorkTicketForDiagnostics() const noexcept
+  {
+    return m_input.videoFrame ? m_input.videoFrame->workTicket : std::nullopt;
+  }
+  [[nodiscard]] int LastCompositionDecisionForDiagnostics() const noexcept
+  {
+    return m_lastCompositionDecision;
+  }
 
 private:
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Start(
       const VulkanRuntimeFrameInput& input) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileComposition() noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileOutput() noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingVideoGui() noexcept;
   [[nodiscard]] bool ActivatePendingVideoGraph() noexcept;
   [[nodiscard]] bool HasValidPendingTransaction() const noexcept;
   void ResetTransient() noexcept;
@@ -204,6 +240,7 @@ private:
   VulkanRuntimeVideoGraph* m_pendingVideo{};
   GraphicsExecutionContextIdentity m_pendingVideoExecutionContext{};
   uint64_t m_pendingVideoRuntimeGeneration{};
+  int m_lastVideoDetachBlocker{-1};
   VulkanRuntimeCompositionGraph* m_composition{};
   VulkanRuntimeSdrOutputGraph* m_output{};
   VulkanRuntimePqOutputGraph* m_pqOutput{};
@@ -214,6 +251,8 @@ private:
   std::unique_ptr<VulkanCompositionDescriptorSet> m_compositionDescriptor;
   std::unique_ptr<VulkanRuntimeSdrOutputDescriptor> m_outputDescriptor;
   std::optional<VulkanCompletedCompositionTarget> m_compositionTarget;
+  std::optional<VulkanPendingCompositionTarget> m_pendingCompositionTarget;
+  bool m_pendingPqSubmitted{};
   int m_lastCompositionDecision{-1};
 };
 } // namespace KODI::RENDERING::VULKAN

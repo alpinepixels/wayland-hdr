@@ -47,7 +47,9 @@ VulkanPqWaylandPresentationExecutor::VulkanPqWaylandPresentationExecutor(
     GraphicsExecutionContextIdentity identity,
     KODI::VIDEO::OutputOwnerInstanceIdentity candidate,
     uint64_t runtimeGeneration,
-    VulkanWaylandPresentationNativeApi api) noexcept
+    VulkanWaylandPresentationNativeApi api,
+    std::optional<KODI::VIDEO::VideoPresentationPermit> permit,
+    KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks) noexcept
   : m_output(std::move(output)),
     m_realization(std::move(realization)),
     m_swapchain(&swapchain),
@@ -59,7 +61,9 @@ VulkanPqWaylandPresentationExecutor::VulkanPqWaylandPresentationExecutor(
     m_identity(identity),
     m_candidate(candidate),
     m_runtimeGeneration(runtimeGeneration),
-    m_api(api)
+    m_api(api),
+    m_permit(std::move(permit)),
+    m_permitCallbacks(permitCallbacks)
 {
 }
 
@@ -110,6 +114,31 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
       m_output->runtimeGeneration != m_runtimeGeneration ||
       !IsVulkanPqPresentationCompatible(*m_output, m_realization, *m_swapchain))
     return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_FORMAT);
+  if (m_output->videoSourceIdentity)
+  {
+    const auto& handle = m_output->view.handle;
+    const bool exactPermit = m_permit && m_permit->IsValid() && m_output->workTicket &&
+        *m_output->workTicket == m_permit->workTicket &&
+        m_output->workTicket->identity == m_permit->workTicketIdentity &&
+        m_output->workTicket->source == *m_output->videoSourceIdentity &&
+        m_permit->source == *m_output->videoSourceIdentity &&
+        m_permit->output.publicationGeneration == m_output->publicationGeneration &&
+        m_permit->output.poolGeneration == handle.poolGeneration &&
+        m_permit->output.slot == handle.slot &&
+        m_permit->output.slotGeneration == handle.slotGeneration &&
+        m_permit->output.targetGeneration == handle.targetGeneration &&
+        m_permit->output.imageGeneration == handle.imageGeneration &&
+        m_permit->output.executionContextGeneration == m_identity.contextGeneration &&
+        m_permit->output.runtimeOwnerIdentity == m_candidate.value &&
+        m_permit->output.runtimeGeneration == m_runtimeGeneration &&
+        m_permit->presentationTargetIdentity.IsValid() && m_permit->feedbackId != 0 &&
+        m_permitCallbacks.context && m_permitCallbacks.beginIssue &&
+        m_permitCallbacks.finishIssue;
+    if (!exactPermit)
+      return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_EXECUTION_IDENTITY);
+  }
+  else if (m_permit)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_EXECUTION_IDENTITY);
   if (m_api.cmdPipelineBarrier == nullptr)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::API_PIPELINE_BARRIER);
   if (m_api.cmdCopyImage == nullptr)
@@ -157,7 +186,8 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
-  if (m_commandPool->Begin(m_recording, m_identity) != VulkanCommandBeginStatus::SUCCESS)
+  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
   {
     Contain(false);
     return VulkanWaylandPresentationStatus::COMMAND_BEGIN_FAILED;
@@ -275,8 +305,33 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
     return VulkanWaylandPresentationStatus::SUBMIT_FAILED;
   }
   VulkanWaylandPresentOperation presentOperation{};
+  if (m_permit &&
+      !m_permitCallbacks.beginIssue(m_permitCallbacks.context, *m_permit))
+  {
+    Contain(true);
+    return VulkanWaylandPresentationStatus::AUTHORIZATION_REJECTED;
+  }
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
                                             m_acquired, presentOperation);
+  if (m_permit)
+  {
+    const auto& identity = presentOperation.identity;
+    const KODI::VIDEO::VideoPresentationNativeAttemptIdentity attempt{
+        identity.executionContext.contextGeneration, identity.surfaceGeneration,
+        identity.swapchainGeneration, identity.imageGeneration, identity.serial};
+    const bool presentAccepted = present == VulkanWaylandFrameStatus::SUCCESS ||
+                                 present == VulkanWaylandFrameStatus::SUBOPTIMAL;
+    const auto issueResult =
+        presentAccepted && attempt.IsValid()
+            ? KODI::VIDEO::VideoPresentationIssueResult::ACCEPTED
+            : presentAccepted
+                  ? KODI::VIDEO::VideoPresentationIssueResult::UNCERTAIN
+            : !attempt.IsValid() ||
+                      presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED
+                  ? KODI::VIDEO::VideoPresentationIssueResult::DEFINITIVELY_NOT_SUBMITTED
+                  : KODI::VIDEO::VideoPresentationIssueResult::UNCERTAIN;
+    m_permitCallbacks.finishIssue(m_permitCallbacks.context, *m_permit, issueResult, attempt);
+  }
   if (present != VulkanWaylandFrameStatus::SUCCESS &&
       present != VulkanWaylandFrameStatus::SUBOPTIMAL)
   {

@@ -27,6 +27,7 @@ set(SOURCES ActorProtocol.cpp
             Fanart.cpp
             FileOperationJob.cpp
             FileUtils.cpp
+            FlightRecorder.cpp
             FontUtils.cpp
             GpuInfo.cpp
             GroupUtils.cpp
@@ -114,6 +115,7 @@ set(HEADERS ActorProtocol.h
             Fanart.h
             FileOperationJob.h
             FileUtils.h
+            FlightRecorder.h
             FontUtils.h
             Geometry.h
             GlobalsHandling.h

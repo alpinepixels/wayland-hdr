@@ -90,6 +90,7 @@ struct VulkanCompletedVideoTargetCandidate
   bool alphaOpaque{};
   KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity signalEnvelopePolicy;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
 };
 
 /*! Producer-side semantic CURRENT publication over an isolated-pool target. */

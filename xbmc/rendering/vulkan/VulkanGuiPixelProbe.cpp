@@ -146,7 +146,8 @@ VulkanGuiPixelProbeResult VulkanGuiPixelProbe::Read(
     return result;
 
   VulkanCommandRecording recording;
-  if (commands.Begin(recording, identity) != VulkanCommandBeginStatus::SUCCESS)
+  if (commands.Begin(recording, identity, target.CommandOrigin()) !=
+      VulkanCommandBeginStatus::SUCCESS)
     return result;
   if (!target.RecordLayoutBarrier(recording.commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))

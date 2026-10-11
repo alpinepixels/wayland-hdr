@@ -469,7 +469,7 @@ protected:
     VulkanCompletedVideoTargetCandidate candidate{source, work, content, Context(),
       videoTarget->Descriptor().identity.targetGeneration, physical->ImageGeneration(),
       {Context(), {2, 0}, Semaphore, 1},
-      colorDomain, true, true, envelopePolicy.envelope, envelopePolicy.identity};
+      colorDomain, true, true, envelopePolicy.envelope, envelopePolicy.identity, std::nullopt};
     const auto publicationStatus =
         videoPublication.Publish(*videoPool, *videoTarget, candidate,
                                  VideoSourceLifetimeIdentity::FromPicture(source));
@@ -560,6 +560,43 @@ TEST(VulkanCompositionFrameExecutorTest, EmptyOutputPoolFailsWithoutSubmission)
   EXPECT_EQ(executor.SubmissionCount(), 0U);
   pipeline.reset();
   g_state = nullptr;
+}
+
+TEST_F(VulkanCompositionFrameExecutorFixture,
+       RejectsCrossRuntimeGuiReadLeaseEvenInTheSameExecutionContext)
+{
+  std::optional<VulkanGuiCompletedTargetLease> guiLease;
+  ASSERT_TRUE(ProduceGuiLease(guiLease));
+  const auto video = videoPublication.Current();
+  ASSERT_TRUE(video);
+  const auto guiView = guiLease->View();
+  ASSERT_TRUE(guiView.IsValid());
+
+  // A shared device/context does not make a predecessor runtime's GUI slot a valid read
+  // dependency for this composition graph. The exact pool generation identifies its owner.
+  VulkanGuiTargetPool otherRuntimeGuiPool({}, *completion, Context(), {4, 4},
+                                           guiPool->PoolGeneration() + 1);
+  VulkanCompositionFrameExecutor executor(
+      videoPublication, otherRuntimeGuiPool, *outputPool, *commands, *completion, *pipeline,
+      Context(), CompositionApi());
+  VulkanCompositionFrameInput input;
+  input.source = source;
+  input.guiLease = std::move(*guiLease);
+  input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd1), video->consumerImageView,
+                       guiView.ImageView(), video->consumerLayout, guiView.Layout(), Context()};
+  input.videoPlacement = CanonicalVideoPlacement(source, {4, 4}, {4, 4},
+                                                video->targetGeneration, video->imageGeneration);
+  input.mode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  input.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
+                    KODI::VIDEO::GuiColorPrimaries::BT709,
+                    KODI::VIDEO::GuiColorTransfer::LINEAR,
+                    KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  input.guiReferenceWhiteIsSdr = true;
+  input.guiPremultipliedAlpha = true;
+
+  EXPECT_EQ(executor.Execute(std::move(input)), VulkanCompositionFrameStatus::INVALID_INPUT);
+  EXPECT_EQ(executor.SubmissionCount(), 0U);
+  EXPECT_EQ(outputPool->State(0), VulkanCompositionTargetSlotState::FREE);
 }
 
 TEST_F(VulkanCompositionFrameExecutorFixture, SdrTransactionPendingThenCompletesExactlyOnce)

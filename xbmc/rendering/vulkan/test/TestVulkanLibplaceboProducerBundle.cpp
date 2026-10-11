@@ -36,6 +36,9 @@ struct State
   int sourceImportCalls{};
   int vulkanUnmapCalls{};
   int renderCalls{};
+  int rendererCreateCalls{};
+  int rendererDestroyCalls{};
+  int rendererFlushCalls{};
   uint64_t completionCounter{};
   uint64_t submittedMarker{};
   bool invokeContainmentHooks{};
@@ -64,8 +67,13 @@ pl_vulkan Import(pl_log, const pl_vulkan_import_params* params)
   return &g_state->vulkan;
 }
 void DestroyVulkan(pl_vulkan*) { ++g_state->destroyCalls; }
-pl_renderer CreateRenderer(pl_log, pl_gpu) { return reinterpret_cast<pl_renderer>(0x77); }
-void DestroyRenderer(pl_renderer*) {}
+pl_renderer CreateRenderer(pl_log, pl_gpu)
+{
+  ++g_state->rendererCreateCalls;
+  return reinterpret_cast<pl_renderer>(0x77);
+}
+void DestroyRenderer(pl_renderer*) { ++g_state->rendererDestroyCalls; }
+void FlushRendererCache(pl_renderer) { ++g_state->rendererFlushCalls; }
 bool Render(pl_renderer, const pl_frame*, const pl_frame*, const pl_render_params* params)
 {
   ++g_state->renderCalls;
@@ -483,7 +491,7 @@ VulkanLibplaceboProducerBundleRequest MakeRequest(VulkanDevice& device)
                            GetCounter};
   request.targetApi = {ImageApi(), Wrap, DestroyTexture, Release, Hold};
   request.executionApi = {Flush, CreateSemaphore, DestroySemaphore};
-  request.rendererApi = {CreateRenderer, DestroyRenderer, Render};
+  request.rendererApi = {CreateRenderer, DestroyRenderer, Render, FlushRendererCache};
   return request;
 }
 
@@ -635,6 +643,8 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   const auto render = bundle->ExecuteProduction(picture, execution, field, color, importer, 320, 180);
   ASSERT_EQ(render.status, LibplaceboOperationStatus::SUCCESS);
   ASSERT_TRUE(render.work.IsValid());
+  EXPECT_EQ(state.rendererCreateCalls, 1);
+  EXPECT_EQ(state.rendererDestroyCalls, 0);
   ASSERT_NE(bundle->Target(), nullptr);
   const auto targetGeneration = bundle->Target()->Descriptor().identity.targetGeneration;
   const auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(*bundle->Target());
@@ -666,6 +676,9 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
                                   GuiColorDomainQualification::QUALIFIED});
   EXPECT_EQ(complete.status, RendererCompletionReconcileStatus::SUCCESS);
   EXPECT_FALSE(bundle->HasActiveTransaction());
+  EXPECT_EQ(state.rendererCreateCalls, 1);
+  EXPECT_EQ(state.rendererDestroyCalls, 0)
+      << "completed work may release its transaction adapter but retain the exact-domain renderer";
   ASSERT_TRUE(bundle->Publication().Current());
   EXPECT_EQ(bundle->Publication().Current()->source.epoch, picture.identity.epoch);
   EXPECT_EQ(bundle->Publication().Current()->source.sequence, picture.identity.sequence);
@@ -695,6 +708,11 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   const auto renderB = bundle->ExecuteProduction(
       pictureB, executionB, field, colorB, importer, 320, 180);
   ASSERT_EQ(renderB.status, LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(state.rendererCreateCalls, 1)
+      << "the second operation in the same runtime/device lifetime must reuse the renderer";
+  EXPECT_EQ(state.rendererDestroyCalls, 0);
+  EXPECT_EQ(state.rendererFlushCalls, 1)
+      << "the renderer's temporal cache must reset on the source timeline change";
   ASSERT_NE(bundle->Target(), nullptr);
   const auto targetGenerationB = bundle->Target()->Descriptor().identity.targetGeneration;
   EXPECT_NE(targetGenerationB, targetGeneration);
@@ -709,6 +727,8 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   EXPECT_EQ(bundle->Publication().Current()->source.sequence, pictureB.identity.sequence);
   EXPECT_EQ(bundle->Publication().Current()->targetGeneration, targetGenerationB);
   bundle.reset();
+  EXPECT_EQ(state.rendererDestroyCalls, 1)
+      << "the renderer is destroyed once when its owning producer bundle ends";
   EXPECT_EQ(importer.releases, 2);
   g_state = nullptr;
 }

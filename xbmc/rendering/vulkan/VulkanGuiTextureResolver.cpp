@@ -118,6 +118,7 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::Resolve(
                                           static_cast<size_t>(source.Extent().width) * 4, 256};
     entry.upload = std::make_unique<VulkanGuiTextureUpload>(request, *m_commandPool, *m_completion,
                                                             m_uploadApi);
+    entry.upload->SetCommandOrigin(m_commandOrigin);
     const auto initializeStatus = entry.upload->Initialize();
     if (initializeStatus != VulkanGuiTextureUploadStatus::SUCCESS)
       return finish(VulkanGuiTextureResolveStatus::FAILED_PRE_ISSUE);

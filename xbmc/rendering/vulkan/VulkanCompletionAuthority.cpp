@@ -218,6 +218,16 @@ bool VulkanCompletionAuthority::ValidateToken(
   return true;
 }
 
+std::optional<VulkanGpuCompletionDependency>
+VulkanCompletionAuthority::AcceptedSubmissionDependency(
+    const VulkanCompletionToken& token) const noexcept
+{
+  VulkanCompletionPollStatus failure{};
+  if (!ValidateToken(token, failure) || token.timelineValue > m_lastValue)
+    return std::nullopt;
+  return VulkanGpuCompletionDependency{token};
+}
+
 void VulkanCompletionAuthority::Shutdown() noexcept
 {
   if (m_semaphore != VK_NULL_HANDLE && m_api.destroySemaphore != nullptr &&

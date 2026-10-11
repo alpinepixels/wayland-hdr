@@ -2,8 +2,10 @@
 
 #include "VulkanCompletedSdrOutput.h"
 #include "VulkanOutputNumericalPolicy.h"
+#include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 
 #include <optional>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -31,6 +33,8 @@ struct VulkanCompletedPqOutput
   VulkanPqOutputSignalEnvelope signalEnvelope;
   uint64_t outputTransformGeneration{};
   VulkanCompletionToken completion;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
+  uint64_t publicationGeneration{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -45,6 +49,8 @@ struct VulkanCompletedPqOutput
            (range == KODI::VIDEO::OutputColorRange::FULL ||
             range == KODI::VIDEO::OutputColorRange::LIMITED) &&
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
+           (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
+                            workTicket->source == *videoSourceIdentity)) &&
            signalEnvelope.IsValid() &&
            alpha == VulkanPqOutputAlphaContract::OPAQUE &&
            signalEnvelope.targetGeneration == view.handle.targetGeneration &&
@@ -66,8 +72,10 @@ class VulkanCompletedPqOutputPublication final
 public:
   [[nodiscard]] bool Publish(VulkanCompletedPqOutput output) noexcept
   {
-    if (m_current || !output.IsValid())
+    if (m_current || !output.IsValid() ||
+        m_nextPublicationGeneration == std::numeric_limits<uint64_t>::max())
       return false;
+    output.publicationGeneration = ++m_nextPublicationGeneration;
     m_current.emplace(std::move(output));
     return true;
   }
@@ -89,6 +97,7 @@ public:
 
 private:
   std::optional<VulkanCompletedPqOutput> m_current;
+  uint64_t m_nextPublicationGeneration{};
 };
 
 static_assert(!std::is_convertible_v<VulkanCompletedPqOutput, VulkanCompletedSdrOutput>);

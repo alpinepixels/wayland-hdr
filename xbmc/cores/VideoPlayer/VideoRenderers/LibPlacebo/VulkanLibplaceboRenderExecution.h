@@ -51,6 +51,10 @@ public:
   [[nodiscard]] VkImageLayout Layout() const noexcept { return m_target.Layout(); }
   [[nodiscard]] bool PollCompletion() noexcept;
   [[nodiscard]] bool IsInitialized() const noexcept { return m_semaphore != VK_NULL_HANDLE; }
+  void SetFlightVideoIdentity(KODI::UTILS::FlightVideoWorkIdentity identity) noexcept
+  {
+    m_flightVideoIdentity = identity;
+  }
 
 private:
   static bool Prepare(void* context, void** transaction) noexcept;
@@ -81,6 +85,7 @@ private:
   uint64_t m_semaphoreValue{};
   bool m_releaseIssued{};
   std::optional<RendererWorkIdentity> m_receiptWork;
+  std::optional<KODI::UTILS::FlightVideoWorkIdentity> m_flightVideoIdentity;
   bool m_receiptValid{};
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

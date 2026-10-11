@@ -1,5 +1,8 @@
 #include "VulkanRuntimePqPresentationGraph.h"
 
+#include "utils/log.h"
+#include "utils/FlightRecorder.h"
+
 namespace KODI::RENDERING::VULKAN
 {
 VulkanRuntimePqPresentationGraph::VulkanRuntimePqPresentationGraph(
@@ -66,21 +69,95 @@ bool VulkanRuntimePqPresentationGraph::CanPresent() const noexcept
 
 const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() const noexcept
 {
+  const VulkanCompletedPqOutput* output{};
+  int reason{};
+  bool available{};
   if (m_executor)
   {
     if (m_executor->State() != VulkanWaylandPresentationStatus::COMPLETE ||
         m_executor->IsWaitingForPresentRelease())
-      return nullptr;
-    return m_executor->CompletedSource();
+      reason = m_executor->State() != VulkanWaylandPresentationStatus::COMPLETE ? 1 : 2;
+    else
+    {
+      output = m_executor->CompletedSource();
+      available = output != nullptr;
+    }
   }
-  return m_output && m_output->Publication().Current()
-             ? &*m_output->Publication().Current()
-             : nullptr;
+  else if (m_output && m_output->Publication().Current())
+  {
+    output = &*m_output->Publication().Current();
+    available = true;
+  }
+  else
+    reason = 3;
+
+  if (reason == 0 && !available)
+    reason = 4;
+  if (reason == 0 && !output->IsValid())
+    reason = 5;
+  if (reason == 0 && (!m_output || output->candidate != m_output->CandidateIdentity()))
+    reason = 6;
+  if (reason == 0 && (!m_output || output->runtimeGeneration != m_output->RuntimeGeneration()))
+    reason = 7;
+  if (reason == 0 && output->executionContext != m_identity)
+    reason = 8;
+  if (reason == 0 && (!m_wayland || !m_wayland->Target().IsReady()))
+    reason = 9;
+  if (reason == 0)
+  {
+    const auto* swapchain = m_wayland->Target().Swapchain();
+    if (!swapchain)
+      reason = 10;
+    else if (!IsVulkanPqPresentationCompatible(*output, m_wayland->Realization(), *swapchain))
+      reason = 11;
+  }
+
+  ReadyOutputDiagnosticState state;
+  state.reason = reason;
+  state.owner = output ? output->candidate.value : (m_output ? m_output->CandidateIdentity().value : 0);
+  state.runtimeGeneration = output ? output->runtimeGeneration : (m_output ? m_output->RuntimeGeneration() : 0);
+  if (output && output->videoSourceIdentity)
+  {
+    state.frameEpoch = output->videoSourceIdentity->epoch;
+    state.frameSequence = output->videoSourceIdentity->sequence;
+    state.frameTimeline = output->videoSourceIdentity->timelineGeneration;
+  }
+  state.targetGeneration = output ? output->view.handle.targetGeneration : 0;
+  if (state != m_lastReadyOutputDiagnostic)
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::OUTPUT_SLOT,
+        reason == 0 ? KODI::UTILS::FlightEvent::SELECT : KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(reason == 0), 207,
+        {state.frameEpoch, state.frameSequence, state.frameTimeline,
+         output ? output->view.handle.poolGeneration : 0,
+         output ? output->view.handle.slot : 0,
+         output ? output->view.handle.slotGeneration : 0, state.targetGeneration,
+         state.owner, state.runtimeGeneration, m_identity.contextGeneration,
+         static_cast<uint64_t>(reason), m_executor ? static_cast<uint64_t>(m_executor->State()) : 0});
+    static constexpr const char* reasons[]{"READY", "PRESENTATION_EXECUTOR_INCOMPLETE",
+                                            "PRESENT_RELEASE_PENDING", "OUTPUT_NOT_PUBLISHED",
+                                            "COMPLETED_SOURCE_ABSENT", "OUTPUT_INVALID",
+                                            "CANDIDATE_OWNER_MISMATCH", "RUNTIME_GENERATION_MISMATCH",
+                                            "EXECUTION_CONTEXT_MISMATCH", "WAYLAND_TARGET_NOT_READY",
+                                            "SWAPCHAIN_ABSENT", "PRESENTATION_CONTRACT_MISMATCH"};
+    CLog::Log(LOGINFO,
+      "PQ_READY_OUTPUT result={} qualification={} candidate={} runtimeGeneration={} "
+              "frame={}:{}:{} targetGeneration={} executorState={} releasePending={}",
+              available ? "AVAILABLE" : "BLOCKED", reasons[reason], state.owner,
+              state.runtimeGeneration, state.frameEpoch, state.frameSequence, state.frameTimeline,
+              state.targetGeneration, m_executor ? static_cast<int>(m_executor->State()) : -1,
+              m_executor && m_executor->IsWaitingForPresentRelease());
+    m_lastReadyOutputDiagnostic = state;
+  }
+  return available ? output : nullptr;
 }
 
 VulkanRuntimePqPresentationGraphStatus
 VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex,
-                                                          uint64_t timeoutNanoseconds) noexcept
+                                                          uint64_t timeoutNanoseconds,
+                                                          std::optional<KODI::VIDEO::VideoPresentationPermit> permit,
+                                                          KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks) noexcept
 {
   if (!m_foundation || !m_wayland || !m_output || m_identity !=
           m_foundation->Device().ExecutionContext())
@@ -90,9 +167,22 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
 
   if (!m_executor)
   {
+    const auto& published = m_output->Publication().Current();
+    if (published && published->videoSourceIdentity && !permit)
+      return VulkanRuntimePqPresentationGraphStatus::INVALID_INPUT;
     auto output = m_output->Publication().Take();
     if (!output)
       return VulkanRuntimePqPresentationGraphStatus::NO_COMPLETED_OUTPUT;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::OUTPUT_SLOT, KODI::UTILS::FlightEvent::SELECT, 1, 206,
+        {output->videoSourceIdentity ? output->videoSourceIdentity->epoch : 0,
+         output->videoSourceIdentity ? output->videoSourceIdentity->sequence : 0,
+         output->videoSourceIdentity ? output->videoSourceIdentity->timelineGeneration : 0,
+         output->view.handle.poolGeneration, output->view.handle.slot,
+         output->view.handle.slotGeneration, output->view.handle.targetGeneration,
+         output->candidate.value, output->runtimeGeneration,
+         output->executionContext.contextGeneration, output->completion.timelineValue,
+         output->outputTransformGeneration});
     auto* swapchain = m_wayland->Target().Swapchain();
     auto* lifecycle = m_wayland->Target().Lifecycle();
     if (!swapchain || !lifecycle)
@@ -102,7 +192,9 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
         m_foundation->Commands(), m_foundation->Completion(),
         m_foundation->Device().QueueAuthority(),
         VulkanQueueCoordinate{m_foundation->Device().PresentFamily(), 0}, m_identity,
-        m_output->CandidateIdentity(), m_output->RuntimeGeneration(), m_api);
+        m_output->CandidateIdentity(), m_output->RuntimeGeneration(), m_api,
+        std::move(permit), permitCallbacks);
+    m_executor->SetCommandOrigin(m_commandOrigin);
   }
 
   if (m_executor->State() == VulkanWaylandPresentationStatus::PENDING)

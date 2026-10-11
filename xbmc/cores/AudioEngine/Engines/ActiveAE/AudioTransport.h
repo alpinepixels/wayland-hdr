@@ -15,6 +15,7 @@
 
 #include "cores/AudioEngine/Interfaces/AudioSourceDescriptor.h"
 #include "cores/AudioEngine/Engines/ActiveAE/PhysicalOutputRealization.h"
+#include "utils/FlightRecorder.h"
 
 namespace ActiveAE
 {
@@ -1465,19 +1466,48 @@ struct PendingAudioTransport
         acceptedFrames > RemainingPhysicalFrames())
       return false;
 
+    const auto previousAccepted = acceptedPhysicalFrames;
     acceptedPhysicalFrames += acceptedFrames;
     if (acceptedPhysicalFrames == totalPhysicalFrames)
       state = PendingAudioTransportState::ACCEPTED;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+        state == PendingAudioTransportState::ACCEPTED ? KODI::UTILS::FlightEvent::COMPLETE
+                                                       : KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(state), 10,
+        {streamId, generation, sequence, submissionClass, totalPhysicalFrames,
+         previousAccepted, acceptedFrames, acceptedPhysicalFrames,
+         RemainingPhysicalFrames(), topologyRecoveryRequested, 0, 0});
     return true;
   }
 
   void Terminate(PendingAudioTransportState terminalState)
   {
     if (terminalState != PendingAudioTransportState::PENDING)
+    {
       state = terminalState;
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+          terminalState == PendingAudioTransportState::ACCEPTED
+              ? KODI::UTILS::FlightEvent::COMPLETE
+              : KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(terminalState), 11,
+          {streamId, generation, sequence, submissionClass, totalPhysicalFrames,
+           acceptedPhysicalFrames, RemainingPhysicalFrames(), topologyRecoveryRequested,
+           0, 0, 0, 0});
+    }
   }
 
-  void RequestTopologyRecovery() { topologyRecoveryRequested = true; }
+  void RequestTopologyRecovery()
+  {
+    topologyRecoveryRequested = true;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+        KODI::UTILS::FlightEvent::REVOKE,
+        static_cast<uint16_t>(state), 12,
+        {streamId, generation, sequence, submissionClass, totalPhysicalFrames,
+         acceptedPhysicalFrames, RemainingPhysicalFrames(), 1, 0, 0, 0, 0});
+  }
 };
 
 } // namespace ActiveAE

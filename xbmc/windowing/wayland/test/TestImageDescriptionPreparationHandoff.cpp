@@ -249,6 +249,25 @@ TEST(TestWaylandImageDescriptionPreparationHandoff, ExactReadyPublishesThroughEx
   EXPECT_EQ(fixture.authority->ValidationCount(), 2U);
 }
 
+TEST(TestWaylandImageDescriptionPreparationHandoff, ReadyQueueingWakesOwnerWithoutCommittingInline)
+{
+  Fixture fixture;
+  const auto request = Request();
+  fixture.authority->SetCurrent(request, 41);
+  size_t wakeCount{0};
+  fixture.handoff.SetReadyProgressionWake([&wakeCount] { ++wakeCount; });
+
+  fixture.handoff.Post(Ready(request, 41));
+  EXPECT_EQ(wakeCount, 1U);
+  EXPECT_EQ(fixture.handoff.PendingCount(), 1U);
+  EXPECT_TRUE(fixture.sink->publications.empty())
+      << "READY callback only queues and wakes; owner-thread drain performs publication";
+
+  EXPECT_EQ(fixture.handoff.DrainOne(), WaylandImageDescriptionHandoffResult::ACCEPTED);
+  EXPECT_EQ(fixture.sink->publications.size(), 1U);
+  EXPECT_EQ(wakeCount, 1U) << "draining an accepted event must not schedule another wake";
+}
+
 TEST(TestWaylandImageDescriptionPreparationHandoff,
      LateCallbackAfterAuthorityAndCommitterDestructionIsRevokedWithoutPublication)
 {

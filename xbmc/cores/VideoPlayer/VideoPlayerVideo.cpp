@@ -20,12 +20,14 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/MathUtils.h"
+#include "utils/FlightRecorder.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
 #include <chrono>
+#include <bit>
 #include <iomanip>
 #include <iterator>
 #include <memory>
@@ -915,6 +917,15 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
     decoderState = m_pVideoCodec->GetPicture(&m_decodePicture);
   }
 
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::DECODER, KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>(decoderState), rendererFallbackRequestsDecoderReopen ? 1 : 0,
+      {m_decodePicture.sourcePacketSequence, std::bit_cast<uint64_t>(m_decodePicture.pts),
+       m_decodePicture.sourceColorState.layout.decodedWidth,
+       m_decodePicture.sourceColorState.layout.decodedHeight,
+       static_cast<uint64_t>(m_decodePicture.sourceColorState.layout.pixelFormat),
+       m_decodePicture.vulkanDecodedPicture ? 1ULL : 0ULL, 0, 0, 0, 0, 0, 0});
+
   if (decoderState == CDVDVideoCodec::VC_BUFFER)
   {
     return false;
@@ -1077,6 +1088,11 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
     if (!AssignDecodedPictureIdentity(m_picture.identity, m_pictureEpoch,
                                       m_pClock->GetTimelineGeneration(), m_pictureSequence))
     {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::DECODER, KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(decoderState), 1,
+          {m_picture.sourcePacketSequence, m_pictureEpoch,
+           m_pClock->GetTimelineGeneration(), 0, 0, 0, 0, 0, 0, 0, 0, 0});
       CLog::Log(LOGWARNING,
                 "CVideoPlayerVideo - dropping stale decoder picture epoch={} "
                 "sequence={} timeline={} currentEpoch={}",
@@ -1091,6 +1107,16 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
 
       return true;
     }
+
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::DECODER, KODI::UTILS::FlightEvent::ADMIT, 1, 0,
+        {m_picture.identity.epoch, m_picture.identity.sequence,
+         m_picture.identity.timelineGeneration, m_picture.sourcePacketSequence,
+         std::bit_cast<uint64_t>(m_picture.pts),
+         m_picture.sourceColorState.layout.decodedWidth,
+         m_picture.sourceColorState.layout.decodedHeight,
+         static_cast<uint64_t>(m_picture.sourceColorState.layout.pixelFormat),
+         m_picture.vulkanDecodedPicture ? 1ULL : 0ULL, 0, 0, 0});
 
     CLog::Log(LOGDEBUG,
               "VIDEOPACKET player-picture packetSequence={} decodedSequence={} "

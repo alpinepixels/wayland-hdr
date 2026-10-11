@@ -93,6 +93,38 @@ struct VulkanRuntimeOutstandingOwnership
                          const VulkanRuntimeOutstandingOwnership&) = default;
 };
 
+//! Snapshot certificate for retiring one runtime while the shared Foundation remains live.
+//! Foreign runtime commands are tolerated only when their immutable origins and local resource
+//! dependency contracts are exact; this runtime's work and all unknown work must be absent.
+struct VulkanRuntimeLocalQuiescenceCertificate
+{
+  bool nativeTrackingRequired{};
+  VulkanCommandOrigin runtime;
+  VulkanRuntimeOutstandingOwnership graphOwnership;
+  VulkanCommandShutdownObservation foundationCommands;
+
+  [[nodiscard]] bool IsComplete() const noexcept
+  {
+    if (!graphOwnership.Empty())
+      return false;
+    if (!nativeTrackingRequired)
+      return foundationCommands.obligations.empty();
+    if (!runtime.IsValid() || !foundationCommands.commandPoolAvailable ||
+        foundationCommands.status == VulkanCommandShutdownObservationStatus::TERMINAL_FAILURE ||
+        runtime.executionContext.backendType != GraphicsBackendType::VULKAN)
+      return false;
+    for (const auto& command : foundationCommands.obligations)
+    {
+      const auto& origin = command.origin;
+      if (!origin.IsValid() || !origin.runtimeLocalDependenciesQualified ||
+          origin.executionContext != runtime.executionContext ||
+          origin.ownerIdentity == runtime.ownerIdentity)
+        return false;
+    }
+    return true;
+  }
+};
+
 enum class VulkanRuntimeOutputRealizationStatus
 {
   SUCCESS,
@@ -321,6 +353,9 @@ public:
     return m_state == VulkanRuntimeState::ACTIVE;
   }
   [[nodiscard]] bool BeginQuiesce() noexcept;
+  //! Controller-authorized disposal for a staged candidate that never acquired first-present
+  //! authority. This permits draining/discarding its unconsumed GUI materialization only.
+  [[nodiscard]] bool AuthorizeUnpresentedCandidateRetirement() noexcept;
   //! Permanently suppress native output submission for this exact still-unpresented target.
   //! Used only after its initial PREPARING target has been authoritatively superseded.
   [[nodiscard]] bool RevokeUnsubmittedPresentationForSupersededTarget(
@@ -330,6 +365,11 @@ public:
   // A successful runtime quiesce is a latched proof about this runtime's generation-local work.
   // Later work by a successor sharing the Foundation cannot revoke that proof.
   [[nodiscard]] bool IsLocallyQuiescent() const noexcept { return m_quiescenceReached; }
+  [[nodiscard]] const std::optional<VulkanRuntimeLocalQuiescenceCertificate>&
+  LocalQuiescenceCertificate() const noexcept
+  {
+    return m_localQuiescenceCertificate;
+  }
   //! Current shared-domain state. Required before destroying the Foundation/device, not for
   //! retiring generation-local resources after this runtime has already quiesced.
   [[nodiscard]] bool IsSharedFoundationQuiescent() const noexcept
@@ -349,6 +389,25 @@ public:
     return m_capabilities;
   }
   [[nodiscard]] uint64_t Generation() const noexcept { return m_generation; }
+  [[nodiscard]] VulkanCommandOrigin CommandOrigin() const noexcept
+  {
+    const auto* foundation = Foundation();
+    return {m_ownerInstanceIdentity.value, m_generation,
+            foundation ? foundation->Device().ExecutionContext()
+                       : GraphicsExecutionContextIdentity{}, true};
+  }
+  [[nodiscard]] VulkanRuntimeCommandObservation ObserveRuntimeCommands() const noexcept
+  {
+    const auto* foundation = Foundation();
+    return foundation ? foundation->Commands().ObserveRuntime(CommandOrigin())
+                      : VulkanRuntimeCommandObservation{0, 0, 0, 1};
+  }
+  [[nodiscard]] bool HasOutstandingRuntimeCommandObligations() const noexcept
+  {
+    return !ObserveRuntimeCommands().IsLocallyComplete();
+  }
+  [[nodiscard]] std::optional<VulkanRuntimeLocalQuiescenceCertificate>
+  ObserveLocalQuiescenceCertificate() const noexcept;
   [[nodiscard]] const std::optional<VulkanRuntimeRealizationKey>& RealizationKey() const noexcept
   {
     return m_realizationKey;
@@ -506,6 +565,10 @@ public:
   {
     return m_presentationCommitEntered;
   }
+  [[nodiscard]] bool UnpresentedCandidateRetirementAuthorized() const noexcept
+  {
+    return m_unpresentedCandidateRetirementAuthorized;
+  }
   [[nodiscard]] const std::optional<VulkanRuntimePqOutputContract>& PqOutputContract() const noexcept
   {
     return m_pqOutputContract;
@@ -592,9 +655,16 @@ public:
   [[nodiscard]] bool SetPresentedVideoFrame(
       bool videoExpected,
       std::optional<VulkanRuntimeFrameInput::VideoFrame> videoFrame) noexcept;
+  void SetVideoPresentationOutputDisposition(
+      std::optional<KODI::VIDEO::VideoPresentationOutputDisposition> disposition) noexcept
+  {
+    m_videoPresentationOutputDisposition = std::move(disposition);
+  }
   [[nodiscard]] bool BeginFrame() noexcept;
   [[nodiscard]] bool EndFrame() noexcept;
   void ProgressNativeFrameWork() noexcept;
+  //! Drain only already-accepted owner work while an ACTIVE runtime's video participant detaches.
+  void ProgressNativeVideoGraphDetach() noexcept;
   [[nodiscard]] VulkanNativeFrameProgressResult PresentCompletedNativeFrame(
       uint64_t presentationFeedbackId = 0) noexcept;
   //! Present only as the exact owner resolved for the shared ACTIVE presentation target. This
@@ -602,7 +672,9 @@ public:
   [[nodiscard]] VulkanNativeFrameProgressResult PresentCompletedOutputForPresentationTarget(
       const KODI::VIDEO::PresentationTargetGeneration& generation,
       const KODI::VIDEO::PresentationTargetIdentity& identity,
-      uint64_t presentationFeedbackId = 0) noexcept;
+      uint64_t presentationFeedbackId = 0,
+      std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
+      KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {}) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
@@ -659,15 +731,45 @@ private:
   {
     NORMAL,
     DRAIN,
+    VIDEO_GRAPH_DETACH_DRAIN,
     CANDIDATE_EXECUTION,
     PRESENTATION_OWNER,
   };
+  struct VideoGuiCompositionDiagnosticState
+  {
+    uint8_t phase{0xff};
+    int coordinatorState{-1};
+    int compositionExecutorState{-1};
+    int outputExecutorState{-1};
+    int operationResult{-1};
+    uint64_t frameEpoch{};
+    uint64_t frameSequence{};
+    uint64_t frameTimeline{};
+    uint64_t compositionEpoch{};
+    uint64_t compositionSequence{};
+    uint64_t compositionTimeline{};
+    uint64_t frameHandleGeneration{};
+    uint64_t frameTargetGeneration{};
+    uint64_t outputTargetGeneration{};
+    uint64_t outputSlotGeneration{};
+    uint64_t outputImageIndex{};
+    uint64_t completionValue{};
+
+    bool operator==(const VideoGuiCompositionDiagnosticState&) const = default;
+  };
   void ProgressNativeFrameWork(NativeFrameProgressMode mode) noexcept;
+  void LogVideoGuiCompositionState(uint8_t phase,
+                                   int operationResult = -1,
+                                   const VideoPictureIdentity* compositionSource = nullptr) noexcept;
   VulkanNativeFrameProgressResult PresentCompletedNativeFrame(
-      NativeFrameProgressMode mode, uint64_t presentationFeedbackId = 0) noexcept;
+      NativeFrameProgressMode mode,
+      uint64_t presentationFeedbackId = 0,
+      std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
+      KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {}) noexcept;
   VulkanNativeFrameProgressResult ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
   bool m_quiescenceReached{};
+  std::optional<VulkanRuntimeLocalQuiescenceCertificate> m_localQuiescenceCertificate;
   VulkanRuntimeCapabilities m_capabilities;
   Callbacks m_callbacks;
   uint64_t m_generation{1};
@@ -690,6 +792,8 @@ private:
   bool m_obsoleteCompletionDrainedLogged{};
   bool m_obsoleteCompositionSuppressedLogged{};
   bool m_obsoleteGuiContentReleased{};
+  bool m_unpresentedCandidateRetirementAuthorized{};
+  bool m_unpresentedCandidateGuiContentReleased{};
   std::optional<KODI::VIDEO::PresentationTargetGeneration> m_supersededTargetGeneration;
   std::optional<KODI::VIDEO::PresentationTargetIdentity> m_supersededTargetIdentity;
   uint64_t m_supersededGuiPoolGeneration{};
@@ -711,6 +815,8 @@ private:
   std::unique_ptr<VulkanRuntimeFrameCoordinator> m_frameCoordinator;
   bool m_videoFrameExpected{};
   std::optional<VulkanRuntimeFrameInput::VideoFrame> m_presentedVideoFrame;
+  std::optional<KODI::VIDEO::VideoPresentationOutputDisposition>
+      m_videoPresentationOutputDisposition;
   VulkanOutputTransformContract m_outputTransform;
   KODI::VIDEO::PresentationTargetIdentity m_presentationTargetIdentity;
   uint64_t m_outputTransformGeneration{};
@@ -720,6 +826,7 @@ private:
   uint64_t m_nextOutputPoolGeneration{1};
   std::optional<VulkanRuntimePqOutputContract> m_pqOutputContract;
   bool m_presentationCommitEntered{};
+  VideoGuiCompositionDiagnosticState m_lastVideoGuiCompositionDiagnostic;
 };
 
 } // namespace KODI::RENDERING::VULKAN

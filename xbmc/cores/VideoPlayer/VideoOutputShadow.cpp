@@ -14,6 +14,64 @@
 
 namespace KODI::VIDEO
 {
+CurrentOutputInvalidationProvenance CurrentOutputInvalidationProvenance::Capture(
+    const VideoOutputCoordinator& coordinator)
+{
+  CurrentOutputInvalidationProvenance result;
+  result.coordinator = coordinator.GenerationState();
+  if (const auto& active = coordinator.GetActive())
+  {
+    result.active = ActiveRecord{active->ownerIdentity,
+                                 active->outputGeneration,
+                                 active->authorization.owner,
+                                 active->authorization.identity,
+                                 active->authorization.rendererGeneration,
+                                 active->authorization.displayGeneration,
+                                 active->authorization.settingsGeneration,
+                                 active->authorization.runtimeOutputRequest,
+                                 active->targetUse,
+                                 active->transitionProvenance,
+                                 active->physicalAvailability,
+                                 active->resources};
+  }
+  if (const auto& pending = coordinator.GetPending())
+  {
+    const auto correlation = coordinator.Correlate(pending->transitionGeneration);
+    if (correlation)
+      result.pending = PendingRecord{*correlation, pending->authorization.targetUse};
+  }
+  result.retiring.reserve(coordinator.GetRetiring().size());
+  for (const auto& retiring : coordinator.GetRetiring())
+  {
+    result.retiring.push_back({retiring.retirementGeneration,
+                               retiring.outputGeneration,
+                               retiring.targetUse,
+                               retiring.ownerIdentity,
+                               retiring.state,
+                               retiring.surface,
+                               retiring.metadata,
+                               retiring.target,
+                               retiring.runtimeOutputTarget,
+                               retiring.gui});
+  }
+  return result;
+}
+
+bool CurrentOutputInvalidationProvenance::Matches(
+    const VideoOutputCoordinator& coordinator) const
+{
+  const auto current = Capture(coordinator);
+  return this->coordinator.coordinatorLifetimeIdentity ==
+             current.coordinator.coordinatorLifetimeIdentity &&
+         this->coordinator.transitionGeneration == current.coordinator.transitionGeneration &&
+         this->coordinator.outputGeneration == current.coordinator.outputGeneration &&
+         this->coordinator.activationAttemptGeneration ==
+             current.coordinator.activationAttemptGeneration &&
+         this->coordinator.resourceTokenGeneration == current.coordinator.resourceTokenGeneration &&
+         this->coordinator.activeOwnerGeneration == current.coordinator.activeOwnerGeneration &&
+         active == current.active && pending == current.pending && retiring == current.retiring;
+}
+
 namespace
 {
 uint64_t AdvanceOrInvalidate(uint64_t value)
@@ -176,7 +234,8 @@ CurrentOutputMailboxResult CurrentOutputAuthorizationMailbox::Publish(
     try
     {
       m_activationDeferredEvents.push_back(
-          {CurrentOutputMailboxEventType::COMMAND, command.qualificationGeneration, command, true});
+          {CurrentOutputMailboxEventType::COMMAND, command.qualificationGeneration, command, true,
+           CurrentOutputInvalidationMode::DISCARD_COORDINATOR, std::nullopt});
     }
     catch (...)
     {
@@ -198,7 +257,8 @@ CurrentOutputMailboxResult CurrentOutputAuthorizationMailbox::Publish(
 }
 
 CurrentOutputMailboxResult CurrentOutputAuthorizationMailbox::Invalidate(
-    CurrentOutputInvalidationMode mode)
+    CurrentOutputInvalidationMode mode,
+    std::optional<CurrentOutputInvalidationProvenance> provenance)
 {
   const uint64_t generation = AdvanceOrInvalidate(m_qualificationGeneration);
   if (generation == 0)
@@ -209,7 +269,8 @@ CurrentOutputMailboxResult CurrentOutputAuthorizationMailbox::Invalidate(
     try
     {
       m_activationDeferredEvents.push_back(
-          {CurrentOutputMailboxEventType::INVALIDATION, generation, std::nullopt, false, mode});
+          {CurrentOutputMailboxEventType::INVALIDATION, generation, std::nullopt, false, mode,
+           provenance});
     }
     catch (...)
     {
@@ -222,6 +283,7 @@ CurrentOutputMailboxResult CurrentOutputAuthorizationMailbox::Invalidate(
   {
     m_pendingInvalidation = generation;
     m_pendingInvalidationMode = mode;
+    m_pendingInvalidationProvenance = std::move(provenance);
   }
   return m_activationDeferral ? CurrentOutputMailboxResult::DEFERRED
                               : CurrentOutputMailboxResult::INVALIDATED;
@@ -241,13 +303,15 @@ std::optional<CurrentOutputMailboxEvent> CurrentOutputAuthorizationMailbox::Peek
   {
     return CurrentOutputMailboxEvent{CurrentOutputMailboxEventType::INVALIDATION,
                                      *m_pendingInvalidation, std::nullopt, false,
-                                     m_pendingInvalidationMode};
+                                     m_pendingInvalidationMode,
+                                     m_pendingInvalidationProvenance};
   }
   if (!m_latestCommand)
     return std::nullopt;
 
   return CurrentOutputMailboxEvent{CurrentOutputMailboxEventType::COMMAND,
-                                   m_latestCommand->qualificationGeneration, m_latestCommand};
+                                   m_latestCommand->qualificationGeneration, m_latestCommand, false,
+                                   CurrentOutputInvalidationMode::DISCARD_COORDINATOR, std::nullopt};
 }
 
 bool CurrentOutputAuthorizationMailbox::Consume(const CurrentOutputMailboxEvent& event)
@@ -270,6 +334,7 @@ bool CurrentOutputAuthorizationMailbox::Consume(const CurrentOutputMailboxEvent&
   {
     m_pendingInvalidation.reset();
     m_pendingInvalidationMode = CurrentOutputInvalidationMode::DISCARD_COORDINATOR;
+    m_pendingInvalidationProvenance.reset();
     return true;
   }
 
@@ -1710,8 +1775,17 @@ OutputOwnerRetirementResult VideoOutputShadowObserver::CompleteOwnerResourceReti
                                    m_coordinator.GetRetiring().end(),
                                    [retirementGeneration](const auto& candidate)
                                    { return candidate.retirementGeneration == retirementGeneration; });
-  if (record == m_coordinator.GetRetiring().end())
+  const auto* coordinatedResource =
+      record == m_coordinator.GetRetiring().end() ? nullptr : RetiringResource(*record, kind);
+  if (record == m_coordinator.GetRetiring().end() || !coordinatedResource ||
+      coordinatedResource->token != token)
   {
+    // Candidate registration may qualify a runtime-owned surface without binding that surface
+    // into the coordinator's prepared retirement set (for example, an unpresented successor
+    // whose physical backing remains owned by the ACTIVE predecessor). The exact correlated
+    // binding is still RETIRING, and the host calls this only after proving that resource's own
+    // terminal condition. Do not submit its token to an unrelated resource slot in the same
+    // coordinator retirement record.
     if (binding->lifecycle != OutputOwnerBindingLifecycle::RETIRING)
       return {OutputOwnerRetirementStatus::STALE,
               {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION}};
@@ -1804,6 +1878,24 @@ OutputOwnerRetirementResult VideoOutputShadowObserver::CompleteOwnerResourceReti
   if (binding == m_ownerBindings.end())
     return {OutputOwnerRetirementStatus::STALE,
             {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION}};
+  const auto retiring = std::find_if(
+      m_coordinator.GetRetiring().begin(), m_coordinator.GetRetiring().end(),
+      [ownerIdentity](const auto& candidate) { return candidate.ownerIdentity == ownerIdentity; });
+  if (retiring == m_coordinator.GetRetiring().end())
+  {
+    // Generic shadow invalidation can discard the coordinator record while preserving exact
+    // RETIRING owner bindings for native owners to finish. The host reaches this path only after
+    // proving this resource's own terminal condition; consume that exact owner/token once instead
+    // of submitting it to a coordinator record that no longer exists.
+    binding->lifecycle = completion == OutputResourceCompletion::TERMINAL_SUCCESS
+                             ? OutputOwnerBindingLifecycle::TERMINAL
+                             : OutputOwnerBindingLifecycle::FAILED;
+    BumpOwnerBindingRevision();
+    return {completion == OutputResourceCompletion::TERMINAL_SUCCESS
+                ? OutputOwnerRetirementStatus::TERMINAL_AFTER_COORDINATOR_INVALIDATION
+                : OutputOwnerRetirementStatus::FAILED,
+            {OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION}};
+  }
   const auto result = m_coordinator.CompleteRetiringResource(
       ownerIdentity, kind, token.generation, completion);
   if (result.code != OutputCoordinatorResultCode::RETIREMENT_UPDATED &&
@@ -2077,9 +2169,11 @@ void VideoOutputShadowObserver::CancelCoordinatorActivation(
 }
 
 VideoOutputShadowObservation VideoOutputShadowObserver::Observe(
-    const CurrentOutputMailboxEvent& event, uint64_t currentQualificationGeneration)
+    const CurrentOutputMailboxEvent& event, uint64_t currentQualificationGeneration,
+    std::optional<PresentationTargetUseCorrelation> exactActiveTarget)
 {
-  return CommitPrepared(PrepareVideoOutputShadowEvent(event), currentQualificationGeneration);
+  return CommitPrepared(PrepareVideoOutputShadowEvent(event), currentQualificationGeneration,
+                        std::move(exactActiveTarget));
 }
 
 PreparedVideoOutputShadowEvent PrepareVideoOutputShadowEvent(const CurrentOutputMailboxEvent& event)
@@ -2126,21 +2220,38 @@ OutputCoordinatorResult VideoOutputShadowObserver::AdoptExistingPhysicalBaseline
     const OutputExistingPhysicalBaselineFacts& facts,
     const VideoOutputContracts& contracts) noexcept
 {
-  if (!facts.IsValid() || contracts.participants != OutputParticipantComposition::GUI_ONLY ||
-      contracts.videoRenderTargetRequired ||
-      contracts.surface.encoding != facts.surface.encoding ||
+  const bool guiOnlyBaseline =
+      contracts.participants == OutputParticipantComposition::GUI_ONLY &&
+      !contracts.videoRenderTargetRequired;
+  if (!facts.IsValid() || contracts.surface.encoding != facts.surface.encoding ||
       contracts.surface.channelDepth != facts.surface.channelDepth ||
       contracts.surface.range != facts.surface.range)
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
 
   if (const auto& active = m_coordinator.GetActive())
   {
-    if (m_coordinator.GetPending())
-      return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
-    if (active->targetUse != facts.targetUse ||
-        !HasSameVideoOutputContracts(active->contracts, contracts))
-      return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
-
+    // Re-validating the already adopted physical baseline is not a new coordinator
+    // mutation. A separately pending successor may coexist with that still-drawable
+    // ACTIVE baseline, so it must not make exact baseline lookup fail closed.
+    const bool activeDrawable = active->IsDrawable();
+    const bool activeTargetMatches = active->targetUse == facts.targetUse;
+    const bool activeContractsMatch = HasSameVideoOutputContracts(active->contracts, contracts);
+    const auto& activeContracts = active->contracts;
+    const bool surfaceContractMatches =
+        HasSamePhysicalOutputSurfaceContract(activeContracts.surface, contracts.surface);
+    const bool metadataContractMatches =
+        HasSameOutputImageDescriptionContract(activeContracts.metadata, contracts.metadata);
+    const bool participantContractMatches = activeContracts.participants == contracts.participants;
+    const bool renderTargetRequirementMatches =
+        activeContracts.videoRenderTargetRequired == contracts.videoRenderTargetRequired;
+    const bool targetContractMatches =
+        !activeContracts.videoRenderTargetRequired ||
+        HasSameVideoRenderTargetContract(activeContracts.target, contracts.target);
+    const bool geometryMatches = activeContracts.outputWidth == contracts.outputWidth &&
+                                 activeContracts.outputHeight == contracts.outputHeight &&
+                                 activeContracts.executionContextGeneration ==
+                                     contracts.executionContextGeneration;
+    const bool guiContractMatches = HasSameGuiCompositeContract(activeContracts.gui, contracts.gui);
     const auto bindings = OwnerBindingsFor(active->ownerIdentity);
     const auto exactActiveBinding = [&](OutputResourceKind kind,
                                         const std::optional<OutputResourceToken>& token,
@@ -2148,26 +2259,69 @@ OutputCoordinatorResult VideoOutputShadowObserver::AdoptExistingPhysicalBaseline
     {
       return token && std::count_if(bindings.begin(), bindings.end(), [&](const auto& binding)
       {
+        // Candidate registration intentionally leaves ownerResourceGeneration absent for both
+        // physical bindings. When a producer supplies it, it must match; otherwise the exact
+        // coordinator token, active owner, and the already-resolved PTA/runtime tuple provide the
+        // generation qualification. A SURFACE may additionally retain an earlier creation owner
+        // after the activation transaction transferred its current ownership.
+        const bool resourceGenerationMatches =
+            !binding.ownerResourceGeneration ||
+            binding.ownerResourceGeneration == ownerResourceGeneration;
+        const bool creationLineageMatches =
+            kind == OutputResourceKind::SURFACE
+                ? binding.creationOwnerInstanceIdentity &&
+                      binding.creationOwnerInstanceIdentity->IsValid()
+                : binding.creationOwnerInstanceIdentity == facts.runtimeOwner;
         return binding.kind == kind && binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE &&
                binding.requirement.HasToken() && binding.requirement.token == token &&
-               binding.ownerResourceGeneration == ownerResourceGeneration &&
+               resourceGenerationMatches && binding.currentOwner == active->ownerIdentity &&
                binding.ownerInstanceIdentity == facts.runtimeOwner &&
-               binding.creationOwnerInstanceIdentity == facts.runtimeOwner;
+               creationLineageMatches;
       }) == 1;
     };
-    if (!active->resources.surface || !active->resources.runtimeOutputTarget ||
-        active->resources.runtimeOutputTarget->state != OutputResourceRequirementState::READY ||
-        !exactActiveBinding(OutputResourceKind::SURFACE, active->resources.surface,
-                            facts.swapchainGeneration) ||
-        !exactActiveBinding(OutputResourceKind::RUNTIME_OUTPUT_TARGET,
-                            active->resources.runtimeOutputTarget->token,
-                            facts.runtimeGeneration))
+    const bool surfaceBindingMatches =
+        active->resources.surface &&
+        exactActiveBinding(OutputResourceKind::SURFACE, active->resources.surface,
+                           facts.swapchainGeneration);
+    const bool runtimeTargetBindingMatches =
+        active->resources.runtimeOutputTarget &&
+        active->resources.runtimeOutputTarget->state == OutputResourceRequirementState::READY &&
+        exactActiveBinding(OutputResourceKind::RUNTIME_OUTPUT_TARGET,
+                           active->resources.runtimeOutputTarget->token,
+                           facts.runtimeGeneration);
+    if (!activeDrawable || !activeTargetMatches || !activeContractsMatch ||
+        !surfaceBindingMatches || !runtimeTargetBindingMatches)
+    {
+      CLog::Log(LOGWARNING,
+                "BASELINE-ADOPT stage=ACTIVE_REVALIDATION result=REJECTED "
+                "activeOwner={} activeTargetGeneration={} factsTargetGeneration={} "
+                "activeDrawable={} targetMatches={} contractsMatch={} surfaceBindingMatches={} "
+                "runtimeTargetBindingMatches={} bindingCount={} runtimeOwner={} "
+                "contractSurface={} contractMetadata={} contractParticipants={} "
+                "contractRenderTargetRequired={} contractTarget={} contractGeometry={} "
+                "contractGui={} "
+                "runtimeGeneration={} swapchainGeneration={}",
+                active->ownerIdentity.value,
+                active->targetUse ? active->targetUse->targetGeneration.value : 0,
+                facts.targetUse.targetGeneration.value, activeDrawable, activeTargetMatches,
+                activeContractsMatch, surfaceBindingMatches, runtimeTargetBindingMatches,
+                bindings.size(), facts.runtimeOwner.value, surfaceContractMatches,
+                metadataContractMatches, participantContractMatches,
+                renderTargetRequirementMatches, targetContractMatches, geometryMatches,
+                guiContractMatches, facts.runtimeGeneration,
+                facts.swapchainGeneration);
       return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
+    }
 
     return {OutputCoordinatorResultCode::ADOPTED_BASELINE, 0, active->outputGeneration};
   }
 
-  if (m_coordinator.GetPending() || !m_coordinator.GetRetiring().empty())
+  // A first physical baseline is GUI_ONLY. A VIDEO_GUI contract is admissible here only as an
+  // exact revalidation of an already-active coordinator record; it must never seed a new baseline.
+  if (!guiOnlyBaseline)
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+
+  if (!m_coordinator.GetRetiring().empty())
     return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
 
   const auto surfaceToken = m_coordinator.AllocateResourceToken();
@@ -2217,7 +2371,8 @@ OutputCoordinatorResult VideoOutputShadowObserver::AdoptExistingPhysicalBaseline
 }
 
 VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
-    const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration)
+    const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration,
+    std::optional<PresentationTargetUseCorrelation> exactActiveTarget)
 {
   const CurrentOutputMailboxEvent& event = prepared.event;
   VideoOutputShadowObservation observation;
@@ -2244,10 +2399,66 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
     else
     {
       m_qualificationGeneration = event.qualificationGeneration;
+      if (event.invalidationProvenance &&
+          event.invalidationProvenance->coordinator.coordinatorLifetimeIdentity !=
+              m_coordinator.LifetimeIdentity())
+      {
+        // The coordinator has since been reconstructed. The queued event owns
+        // only its enqueue-time lifetime and cannot invalidate this new one.
+        const auto actual = m_coordinator.GenerationState();
+        const auto& expected = event.invalidationProvenance->coordinator;
+        CLog::LogF(LOGINFO,
+                   "AUTH_INVALIDATION state=STALE_COORDINATOR_LIFETIME "
+                   "qualification={} expectedLifetime={} actualLifetime={} "
+                   "expectedTransition={} actualTransition={} expectedOutput={} actualOutput={}",
+                   event.qualificationGeneration,
+                   expected.coordinatorLifetimeIdentity.value,
+                   actual.coordinatorLifetimeIdentity.value, expected.transitionGeneration,
+                   actual.transitionGeneration, expected.outputGeneration, actual.outputGeneration);
+        m_authorization.reset();
+        m_currentCommand.reset();
+        observation.classification = VideoOutputShadowClassification::STALE_INVALIDATION;
+        observation.reason = VideoOutputShadowReason::NONE;
+        observation.shouldLog = m_lastLoggedClassification != observation.classification;
+        return observation;
+      }
+      if (event.invalidationProvenance)
+      {
+        const auto& expected = *event.invalidationProvenance;
+        const auto actual = m_coordinator.GenerationState();
+        const bool exactCoordinatorState = expected.Matches(m_coordinator);
+        if (!exactCoordinatorState)
+        {
+          // A later request/promotion owns the changed coordinator state. Keep
+          // its physical/output records and bindings; only retire the old
+          // mailbox authorization carried by this invalidation.
+          CLog::LogF(LOGINFO,
+                     "AUTH_INVALIDATION state=STALE_COORDINATOR_RECORD "
+                     "qualification={} expectedTransition={} actualTransition={} "
+                     "expectedOutput={} actualOutput={} expectedActiveRole={} expectedPending={} "
+                     "actualActiveRole={} actualPending={}",
+                     event.qualificationGeneration, expected.coordinator.transitionGeneration,
+                     actual.transitionGeneration, expected.coordinator.outputGeneration,
+                     actual.outputGeneration, expected.active.has_value(),
+                     expected.pending ? expected.pending->correlation.transitionGeneration : 0,
+                     m_coordinator.GetActive().has_value(),
+                     m_coordinator.GetPending()
+                         ? m_coordinator.GetPending()->transitionGeneration
+                         : 0);
+          m_authorization.reset();
+          m_currentCommand.reset();
+          observation.classification = VideoOutputShadowClassification::STALE_INVALIDATION;
+          observation.reason = VideoOutputShadowReason::NONE;
+          observation.shouldLog = m_lastLoggedClassification != observation.classification;
+          return observation;
+        }
+      }
+      const auto activeBefore = m_coordinator.GetActive();
       const bool requalification =
           event.invalidationMode ==
               CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT &&
-          m_coordinator.GetDrawableActive() != nullptr;
+          activeBefore && activeBefore->IsDrawable() && activeBefore->targetUse &&
+          exactActiveTarget && *activeBefore->targetUse == *exactActiveTarget;
       bool requalified{false};
       if (requalification)
       {
@@ -2281,8 +2492,20 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
         if (bindingsChanged)
           BumpOwnerBindingRevision();
 
-        const auto activeBefore = m_coordinator.GetActive();
         const auto pendingBefore = m_coordinator.GetPending();
+        CLog::LogF(LOGINFO,
+                   "AUTH_INVALIDATION state=APPLIED mode={} qualification={} "
+                   "coordinatorLifetime={} transition={} output={} activation={} "
+                   "resourceToken={} activeOwner={}",
+                   static_cast<int>(event.invalidationMode), event.qualificationGeneration,
+                   event.invalidationProvenance
+                       ? event.invalidationProvenance->coordinator.coordinatorLifetimeIdentity.value
+                       : m_coordinator.LifetimeIdentity().value,
+                   m_coordinator.GenerationState().transitionGeneration,
+                   m_coordinator.GenerationState().outputGeneration,
+                   m_coordinator.GenerationState().activationAttemptGeneration,
+                   m_coordinator.GenerationState().resourceTokenGeneration,
+                   m_coordinator.GenerationState().activeOwnerGeneration);
         const auto activeCorrelation =
             activeBefore ? activeBefore->transitionProvenance : std::nullopt;
         const auto pendingCorrelation =
@@ -2557,9 +2780,49 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
         }
         if (observation.classification != VideoOutputShadowClassification::REJECTED)
         {
+          const auto pendingBeforeRequest = m_coordinator.GetPending();
+          const auto pendingCorrelationBeforeRequest =
+              pendingBeforeRequest
+                  ? m_coordinator.Correlate(pendingBeforeRequest->transitionGeneration)
+                  : std::nullopt;
           const auto requested = m_coordinator.Request(
               event.command->authorization, built.contracts, 0, m_requiresRequalification);
           const auto active = m_coordinator.GetActive();
+          const auto pendingAfterRequest = m_coordinator.GetPending();
+          CLog::LogF(LOGINFO,
+                     "OUTPUT-COORDINATOR-MUTATION operation=request-pending origin=BASELINE_REBIND "
+                     "reason={} caller=VideoOutputShadowObserver::CommitPrepared source={}:{}:{} "
+                     "handle={} mailbox={} qualification={} activeOwner={} activeCorrelation={}:{} "
+                     "pendingBefore={}:{} roleBefore={} pendingAfter={}:{} roleAfter={} "
+                     "result={} transition={} outputGeneration={} requestCorrelation={}:{}",
+                     m_requiresRequalification ? "EXPLICIT_REQUALIFICATION" : "BASELINE_COMMAND",
+                     event.command->authorization.identity.epoch,
+                     event.command->authorization.identity.sequence,
+                     event.command->authorization.identity.timelineGeneration,
+                     event.command->authorization.handle.ToString(), event.command->mailboxGeneration,
+                     event.qualificationGeneration, active ? active->ownerIdentity.value : 0,
+                     active && active->transitionProvenance
+                         ? active->transitionProvenance->coordinatorLifetimeIdentity.value
+                         : 0,
+                     active && active->transitionProvenance
+                         ? active->transitionProvenance->transitionGeneration
+                         : 0,
+                     pendingCorrelationBeforeRequest
+                         ? pendingCorrelationBeforeRequest->coordinatorLifetimeIdentity.value
+                         : 0,
+                     pendingCorrelationBeforeRequest
+                         ? pendingCorrelationBeforeRequest->transitionGeneration
+                         : 0,
+                     pendingBeforeRequest ? static_cast<int>(pendingBeforeRequest->state) : -1,
+                     requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value
+                                           : 0,
+                     requested.correlation ? requested.correlation->transitionGeneration : 0,
+                     pendingAfterRequest ? static_cast<int>(pendingAfterRequest->state) : -1,
+                     static_cast<int>(requested.code), requested.transitionGeneration,
+                     requested.outputGeneration.value_or(0),
+                     requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value
+                                           : 0,
+                     requested.correlation ? requested.correlation->transitionGeneration : 0);
           const bool reboundActive = active && !m_coordinator.GetPending() &&
                                      requested.code == OutputCoordinatorResultCode::REBOUND_ACTIVE;
           if (requested.code != OutputCoordinatorResultCode::REQUESTED && !reboundActive)
@@ -2627,8 +2890,125 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
             sameSemanticContracts &&
             !MetadataPhysicalPreparationMatchesActive(event.command->preparation->metadata);
         const bool forceSuccessor = m_requiresRequalification || metadataPhysicalReplacement;
+        const auto pendingRoleBefore = previousPending ? static_cast<int>(previousPending->state) : -1;
         const auto requested =
             m_coordinator.Request(event.command->authorization, built.contracts, 0, forceSuccessor);
+        const auto pendingAfterRequest = m_coordinator.GetPending();
+        const auto activeAfterRequest = m_coordinator.GetActive();
+        CLog::LogF(LOGINFO,
+                   "OUTPUT-COORDINATOR-MUTATION operation=request-pending "
+                   "origin=ADAPTER_PREPARATION_COMMIT reason={} caller=VideoOutputShadowObserver::CommitPrepared "
+                   "source={}:{}:{} handle={} mailbox={} qualification={} activeOwner={} "
+                   "activeCorrelation={}:{} pendingBefore={}:{} roleBefore={} pendingAfter={}:{} "
+                   "roleAfter={} result={} transition={} outputGeneration={} requestCorrelation={}:{}",
+                   m_requiresRequalification ? "EXPLICIT_REQUALIFICATION" :
+                   metadataPhysicalReplacement ? "METADATA_PHYSICAL_REPLACEMENT" :
+                                                  "ADAPTER_PREPARATION_OR_CONTRACT_CHANGE",
+                   event.command->authorization.identity.epoch,
+                   event.command->authorization.identity.sequence,
+                   event.command->authorization.identity.timelineGeneration,
+                   event.command->authorization.handle.ToString(), event.command->mailboxGeneration,
+                   event.qualificationGeneration,
+                   activeAfterRequest ? activeAfterRequest->ownerIdentity.value : 0,
+                   activeAfterRequest && activeAfterRequest->transitionProvenance
+                       ? activeAfterRequest->transitionProvenance->coordinatorLifetimeIdentity.value
+                       : 0,
+                   activeAfterRequest && activeAfterRequest->transitionProvenance
+                       ? activeAfterRequest->transitionProvenance->transitionGeneration
+                       : 0,
+                   previousCorrelation ? previousCorrelation->coordinatorLifetimeIdentity.value : 0,
+                   previousCorrelation ? previousCorrelation->transitionGeneration : 0,
+                   pendingRoleBefore,
+                   requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value
+                                         : 0,
+                   requested.correlation ? requested.correlation->transitionGeneration : 0,
+                   pendingAfterRequest ? static_cast<int>(pendingAfterRequest->state) : -1,
+                   static_cast<int>(requested.code), requested.transitionGeneration,
+                   requested.outputGeneration.value_or(0),
+                   requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value
+                                         : 0,
+                   requested.correlation ? requested.correlation->transitionGeneration : 0);
+        if (requested.code == OutputCoordinatorResultCode::REQUESTED && activeBeforeRequest)
+        {
+          const auto& activeContracts = activeBeforeRequest->contracts;
+          const bool sameSurface =
+              HasSamePhysicalOutputSurfaceContract(activeContracts.surface, built.contracts.surface);
+          const bool sameMetadata =
+              HasSameOutputImageDescriptionContract(activeContracts.metadata, built.contracts.metadata);
+          const bool sameParticipants = activeContracts.participants == built.contracts.participants;
+          const bool sameTargetRequirement =
+              activeContracts.videoRenderTargetRequired == built.contracts.videoRenderTargetRequired;
+          const bool sameOutputExtent = activeContracts.outputWidth == built.contracts.outputWidth &&
+                                        activeContracts.outputHeight == built.contracts.outputHeight;
+          const bool sameExecutionContext =
+              activeContracts.executionContextGeneration == built.contracts.executionContextGeneration;
+          const bool sameTarget = !built.contracts.videoRenderTargetRequired ||
+                                  HasSameVideoRenderTargetContract(activeContracts.target,
+                                                                  built.contracts.target);
+          const bool sameGui =
+              HasSameGuiCompositeContract(activeContracts.gui, built.contracts.gui);
+          const char* firstDifference =
+              !sameSurface ? "SURFACE" :
+              !sameMetadata ? "METADATA" :
+              !sameParticipants ? "PARTICIPANTS" :
+              !sameTargetRequirement ? "VIDEO_TARGET_REQUIREMENT" :
+              !sameOutputExtent ? "OUTPUT_EXTENT" :
+              !sameExecutionContext ? "EXECUTION_CONTEXT" :
+              !sameTarget ? "VIDEO_TARGET" :
+              !sameGui ? "GUI_COMPOSITE" :
+              m_requiresRequalification ? "EXPLICIT_REQUALIFICATION" :
+              metadataPhysicalReplacement ? "METADATA_PHYSICAL_BINDING" : "NONE";
+
+          const auto& activeMetadata = activeBeforeRequest->resources.metadata;
+          const auto activeMetadataBinding = std::find_if(
+              m_ownerBindings.rbegin(), m_ownerBindings.rend(), [&](const auto& binding)
+              {
+                return binding.currentOwner == activeBeforeRequest->ownerIdentity &&
+                       binding.kind == OutputResourceKind::METADATA &&
+                       binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+              });
+          CLog::LogF(
+              LOGWARNING,
+              "OUTPUT-SHADOW-SUCCESSOR reason={} firstDifference={} forced={} "
+              "requiresRequalification={} metadataPhysicalReplacement={} "
+              "activeOwner={} activeTransition={} activeCorrelation={}:{} "
+              "requestedCorrelation={}:{} metadataRequestKind={} metadataRequestGeneration={} "
+              "activeMetadataState={} activeMetadataToken={} bindingPresent={} bindingToken={} "
+              "bindingResourceGeneration={} bindingOwnerInstance={} contracts={}/{}/{}/{}/{}/{}/{}/{}",
+              !sameSurface || !sameMetadata || !sameParticipants || !sameTargetRequirement ||
+                      !sameOutputExtent || !sameExecutionContext || !sameTarget || !sameGui
+                  ? "CONTRACT_CHANGED"
+                  : firstDifference,
+              firstDifference, forceSuccessor, m_requiresRequalification,
+              metadataPhysicalReplacement, activeBeforeRequest->ownerIdentity.value,
+              activeBeforeRequest->transitionGeneration,
+              activeBeforeRequest->transitionProvenance
+                  ? activeBeforeRequest->transitionProvenance->coordinatorLifetimeIdentity.value
+                  : 0,
+              activeBeforeRequest->transitionProvenance
+                  ? activeBeforeRequest->transitionProvenance->transitionGeneration
+                  : 0,
+              requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value : 0,
+              requested.correlation ? requested.correlation->transitionGeneration : 0,
+              static_cast<int>(event.command->preparation->metadata.kind),
+              event.command->preparation->metadata.preparedResourceGeneration,
+              static_cast<int>(activeMetadata.state),
+              activeMetadata.token ? activeMetadata.token->generation : 0,
+              activeMetadataBinding != m_ownerBindings.rend(),
+              activeMetadataBinding != m_ownerBindings.rend() &&
+                      activeMetadataBinding->requirement.token
+                  ? activeMetadataBinding->requirement.token->generation
+                  : 0,
+              activeMetadataBinding != m_ownerBindings.rend()
+                  ? activeMetadataBinding->ownerResourceGeneration.value_or(0)
+                  : 0,
+              activeMetadataBinding != m_ownerBindings.rend() &&
+                      activeMetadataBinding->ownerInstanceIdentity
+                  ? activeMetadataBinding->ownerInstanceIdentity->value
+                  : 0,
+              sameSurface, sameMetadata, sameParticipants, sameTargetRequirement, sameOutputExtent,
+              sameExecutionContext, sameTarget, sameGui);
+        }
         const auto active = m_coordinator.GetActive();
         const bool reboundActive =
             !forceSuccessor && active && !m_coordinator.GetPending() &&
@@ -2712,6 +3092,29 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitRuntimeOutputCandi
       previousPending ? m_coordinator.Correlate(previousPending->transitionGeneration)
                       : std::nullopt;
   const auto requested = m_coordinator.Request(command.authorization, contracts, 0, true);
+  const auto pendingAfterRequest = m_coordinator.GetPending();
+  const auto activeAfterRequest = m_coordinator.GetActive();
+  CLog::LogF(LOGINFO,
+             "OUTPUT-COORDINATOR-MUTATION operation=request-pending "
+             "origin=RUNTIME_OUTPUT_CANDIDATE reason=RUNTIME_CANDIDATE_REPLACEMENT "
+             "caller=VideoOutputShadowObserver::CommitRuntimeOutputCandidate source={}:{}:{} "
+             "handle={} mailbox={} qualification={} activeOwner={} pendingBefore={}:{} "
+             "pendingAfter={}:{} roleAfter={} result={} transition={} outputGeneration={} "
+             "requestCorrelation={}:{}",
+             command.authorization.identity.epoch, command.authorization.identity.sequence,
+             command.authorization.identity.timelineGeneration,
+             command.authorization.handle.ToString(), command.mailboxGeneration,
+             event.qualificationGeneration,
+             activeAfterRequest ? activeAfterRequest->ownerIdentity.value : 0,
+             previousCorrelation ? previousCorrelation->coordinatorLifetimeIdentity.value : 0,
+             previousCorrelation ? previousCorrelation->transitionGeneration : 0,
+             requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value : 0,
+             requested.correlation ? requested.correlation->transitionGeneration : 0,
+             pendingAfterRequest ? static_cast<int>(pendingAfterRequest->state) : -1,
+             static_cast<int>(requested.code), requested.transitionGeneration,
+             requested.outputGeneration.value_or(0),
+             requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value : 0,
+             requested.correlation ? requested.correlation->transitionGeneration : 0);
   if ((requested.code != OutputCoordinatorResultCode::REQUESTED &&
        requested.code != OutputCoordinatorResultCode::CANCELLED_OLDER_PENDING) ||
       !requested.correlation)

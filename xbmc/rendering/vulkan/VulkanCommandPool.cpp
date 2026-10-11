@@ -1,6 +1,7 @@
 #include "VulkanCommandPool.h"
 
 #include "utils/log.h"
+#include "utils/FlightRecorder.h"
 
 #include <algorithm>
 #include <atomic>
@@ -151,8 +152,16 @@ VulkanCommandPoolCreateStatus VulkanCommandPool::Initialize() noexcept
 VulkanCommandBeginStatus VulkanCommandPool::Begin(
     VulkanCommandRecording& recording, const GraphicsExecutionContextIdentity& identity) noexcept
 {
+  return Begin(recording, identity, {});
+}
+
+VulkanCommandBeginStatus VulkanCommandPool::Begin(
+    VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity,
+    const VulkanCommandOrigin& origin) noexcept
+{
   recording = {};
-  if (identity != m_identity)
+  if (identity != m_identity || (origin.IsValid() && origin.executionContext != identity))
     return VulkanCommandBeginStatus::INVALID_EXECUTION_DOMAIN;
   if (m_pool == VK_NULL_HANDLE)
     return VulkanCommandBeginStatus::NOT_INITIALIZED;
@@ -174,9 +183,15 @@ VulkanCommandBeginStatus VulkanCommandPool::Begin(
     return VulkanCommandBeginStatus::BEGIN_FAILED;
   it->state = VulkanCommandSlotState::RECORDING;
   it->instance = *instance;
+  it->origin = origin;
   it->failure = {};
   it->completion = {};
-  recording = {slotIndex, it->commandBuffer, m_identity, *instance};
+  recording = {slotIndex, it->commandBuffer, m_identity, *instance, origin};
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VULKAN_COMMAND,
+      KODI::UTILS::FlightEvent::STATE, 1, origin.runtimeLocalDependenciesQualified ? 1 : 0,
+      {instance->value, origin.ownerIdentity, origin.runtimeGeneration,
+       identity.contextGeneration, slotIndex, m_queue.family, 0, 0});
   return VulkanCommandBeginStatus::SUCCESS;
 }
 
@@ -226,7 +241,19 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
     VulkanCompletionAuthority& completion,
     VulkanCompletionToken& token) noexcept
 {
+  VulkanGpuCompletionDependency ignored;
+  return Submit(recording, identity, completion, token, ignored);
+}
+
+VulkanCommandSubmitStatus VulkanCommandPool::Submit(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity,
+    VulkanCompletionAuthority& completion,
+    VulkanCompletionToken& token,
+    VulkanGpuCompletionDependency& acceptedSubmission) noexcept
+{
   token = {};
+  acceptedSubmission = {};
   if (identity != m_identity || completion.ExecutionContext() != m_identity)
     return VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN;
   auto* slot = Find(recording);
@@ -245,6 +272,13 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   m_lastSubmitAttempted = true;
   const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
   m_lastSubmitResult = result;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VULKAN_COMMAND,
+      result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
+                           : KODI::UTILS::FlightEvent::REJECT,
+      static_cast<uint16_t>(result), 0,
+      {recording.instance.value, slot->origin.ownerIdentity, slot->origin.runtimeGeneration,
+       identity.contextGeneration, recording.slot, m_queue.family, 0, 0});
   if (result != VK_SUCCESS)
   {
     slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
@@ -269,6 +303,15 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   }
   slot->completion = token;
   slot->state = VulkanCommandSlotState::SUBMITTED_PENDING;
+  const auto dependency = completion.AcceptedSubmissionDependency(token);
+  if (!dependency)
+  {
+    slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
+    slot->failure = {VulkanCommandShutdownFailurePhase::POST_SUBMISSION_MARKER,
+                     VulkanCommandSubmissionDisposition::SUBMITTED, VK_SUCCESS};
+    return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
+  }
+  acceptedSubmission = *dependency;
   return VulkanCommandSubmitStatus::SUCCESS;
 }
 
@@ -279,7 +322,20 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
     const VulkanCommandSubmitSynchronization& synchronization,
     VulkanCompletionToken& token) noexcept
 {
+  VulkanGpuCompletionDependency ignored;
+  return Submit(recording, identity, completion, synchronization, token, ignored);
+}
+
+VulkanCommandSubmitStatus VulkanCommandPool::Submit(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity,
+    VulkanCompletionAuthority& completion,
+    const VulkanCommandSubmitSynchronization& synchronization,
+    VulkanCompletionToken& token,
+    VulkanGpuCompletionDependency& acceptedSubmission) noexcept
+{
   token = {};
+  acceptedSubmission = {};
   if (identity != m_identity || completion.ExecutionContext() != m_identity)
     return VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN;
   if (!synchronization.IsValid())
@@ -303,6 +359,15 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
     if (!synchronization.signals[i].IsValid())
       return VulkanCommandSubmitStatus::INVALID_COMMAND;
   }
+  for (uint32_t i = 0; i < synchronization.timelineWaitCount; ++i)
+  {
+    const auto& wait = synchronization.timelineWaits[i];
+    if (!wait.IsValid() || wait.dependency->Token().executionContext != identity ||
+        wait.dependency->Token().queue != m_queue ||
+        wait.dependency->Token().semaphore != completion.Semaphore() ||
+        wait.dependency->Token().timelineValue > completion.LastAllocatedValue())
+      return VulkanCommandSubmitStatus::INVALID_COMMAND;
+  }
 
   VulkanCompletionToken reservedToken;
   const auto reserveStatus = completion.ReserveMarker(reservedToken);
@@ -315,18 +380,26 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
         VK_SUCCESS, reserveStatus};
     return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
   }
-
   std::vector<VkSemaphore> waitSemaphores;
   std::vector<VkPipelineStageFlags> waitStages;
-  waitSemaphores.reserve(synchronization.waitCount);
-  waitStages.reserve(synchronization.waitCount);
+  waitSemaphores.reserve(synchronization.waitCount + synchronization.timelineWaitCount);
+  waitStages.reserve(synchronization.waitCount + synchronization.timelineWaitCount);
+  std::vector<uint64_t> waitSemaphoreValues;
+  waitSemaphoreValues.reserve(synchronization.waitCount + synchronization.timelineWaitCount);
   for (uint32_t i = 0; i < synchronization.waitCount; ++i)
   {
     waitSemaphores.push_back(synchronization.waits[i].semaphore);
     waitStages.push_back(synchronization.waits[i].stageMask);
+    waitSemaphoreValues.push_back(0);
+  }
+  for (uint32_t i = 0; i < synchronization.timelineWaitCount; ++i)
+  {
+    const auto& wait = synchronization.timelineWaits[i];
+    waitSemaphores.push_back(wait.dependency->Token().semaphore);
+    waitStages.push_back(wait.stageMask);
+    waitSemaphoreValues.push_back(wait.dependency->Token().timelineValue);
   }
   std::vector<VkSemaphore> signalSemaphores;
-  std::vector<uint64_t> waitSemaphoreValues(synchronization.waitCount, 0);
   std::vector<uint64_t> signalSemaphoreValues;
   signalSemaphores.reserve(synchronization.signalCount + 1);
   signalSemaphoreValues.reserve(synchronization.signalCount + 1);
@@ -356,6 +429,13 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   m_lastSubmitAttempted = true;
   const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
   m_lastSubmitResult = result;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VULKAN_COMMAND,
+      result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
+                           : KODI::UTILS::FlightEvent::REJECT,
+      static_cast<uint16_t>(result), 1,
+      {recording.instance.value, slot->origin.ownerIdentity, slot->origin.runtimeGeneration,
+       identity.contextGeneration, recording.slot, m_queue.family, 0, 0});
   if (result != VK_SUCCESS)
   {
     slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
@@ -373,6 +453,15 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   token = reservedToken;
   slot->completion = token;
   slot->state = VulkanCommandSlotState::SUBMITTED_PENDING;
+  const auto dependency = completion.AcceptedSubmissionDependency(token);
+  if (!dependency)
+  {
+    slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
+    slot->failure = {VulkanCommandShutdownFailurePhase::POST_SUBMISSION_MARKER,
+                     VulkanCommandSubmissionDisposition::SUBMITTED, VK_SUCCESS};
+    return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
+  }
+  acceptedSubmission = *dependency;
   return VulkanCommandSubmitStatus::SUCCESS;
 }
 
@@ -391,8 +480,17 @@ VulkanCommandPollStatus VulkanCommandPool::Poll(
     return VulkanCommandPollStatus::INVALID_COMMAND;
   if (m_completionAuthority == nullptr)
     return VulkanCommandPollStatus::COMPLETION_EVIDENCE_UNAVAILABLE;
-  return ApplyCompletion(*slot, m_completionAuthority->Poll(slot->completion),
-                          VulkanCommandShutdownFailurePhase::COMPLETION_POLL);
+  const auto completion = m_completionAuthority->Poll(slot->completion);
+  if (completion == VulkanCompletionPollStatus::PENDING)
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_COMMAND, KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(completion), 2,
+        {slot->instance.value, slot->origin.ownerIdentity, slot->origin.runtimeGeneration,
+         slot->completion.timelineValue, slot->completion.presentationGeneration,
+         slot->origin.executionContext.contextGeneration, recording.slot, m_queue.family});
+  }
+  return ApplyCompletion(*slot, completion, VulkanCommandShutdownFailurePhase::COMPLETION_POLL);
 }
 
 VulkanCommandPollStatus VulkanCommandPool::Wait(
@@ -429,6 +527,7 @@ VulkanCommandShutdownObservation VulkanCommandPool::ObserveShutdown() const
     VulkanCommandShutdownObligation obligation;
     obligation.slot = index;
     obligation.instance = slot.instance;
+    obligation.origin = slot.origin;
     obligation.state = slot.state;
     obligation.action = ShutdownAction(slot);
     obligation.completion = slot.completion;
@@ -443,6 +542,39 @@ VulkanCommandShutdownObservation VulkanCommandPool::ObserveShutdown() const
   if (observation.status != VulkanCommandShutdownObservationStatus::TERMINAL_FAILURE &&
       hasProgressable)
     observation.status = VulkanCommandShutdownObservationStatus::PROGRESSABLE;
+  return observation;
+}
+
+VulkanRuntimeCommandObservation VulkanCommandPool::ObserveRuntime(
+    const VulkanCommandOrigin& origin) const noexcept
+{
+  VulkanRuntimeCommandObservation observation;
+  if (!origin.IsValid() || origin.executionContext != m_identity)
+  {
+    observation.unknownOutstanding = 1;
+    return observation;
+  }
+  for (const auto& slot : m_slots)
+  {
+    if (slot.state == VulkanCommandSlotState::FREE)
+      continue;
+    if (!slot.origin.IsValid())
+      ++observation.unknownOutstanding;
+    else if (slot.origin.ownerIdentity == origin.ownerIdentity &&
+             slot.origin.executionContext == origin.executionContext)
+    {
+      if (!slot.origin.runtimeLocalDependenciesQualified)
+        ++observation.unknownOutstanding;
+      else if (slot.origin.runtimeGeneration == origin.runtimeGeneration)
+        ++observation.runtimeOutstanding;
+      else
+        ++observation.sameOwnerOtherGenerationOutstanding;
+    }
+    else if (!slot.origin.runtimeLocalDependenciesQualified)
+      ++observation.unknownOutstanding;
+    else
+      ++observation.otherRuntimeOutstanding;
+  }
   return observation;
 }
 
@@ -504,6 +636,13 @@ VulkanCommandPollStatus VulkanCommandPool::ApplyCompletion(
     return VulkanCommandPollStatus::PENDING;
   if (status == VulkanCompletionPollStatus::COMPLETE)
   {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_COMMAND,
+        KODI::UTILS::FlightEvent::COMPLETE, static_cast<uint16_t>(status),
+        static_cast<uint16_t>(phase),
+        {slot.instance.value, slot.origin.ownerIdentity, slot.origin.runtimeGeneration,
+         slot.completion.timelineValue, slot.completion.presentationGeneration,
+         slot.origin.executionContext.contextGeneration, 0, 0});
     ReleaseSlot(slot);
     return VulkanCommandPollStatus::COMPLETE;
   }
@@ -547,7 +686,8 @@ VulkanCommandPool::Slot* VulkanCommandPool::Find(const VulkanCommandRecording& r
   if (m_abandonedForDeviceTeardown || !recording.IsValid() ||
       recording.executionContext != m_identity ||
       recording.slot >= m_slots.size() || m_slots[recording.slot].commandBuffer != recording.commandBuffer ||
-      m_slots[recording.slot].instance != recording.instance)
+      m_slots[recording.slot].instance != recording.instance ||
+      m_slots[recording.slot].origin != recording.origin)
     return nullptr;
   return &m_slots[recording.slot];
 }
@@ -558,7 +698,8 @@ const VulkanCommandPool::Slot* VulkanCommandPool::Find(
   if (m_abandonedForDeviceTeardown || !recording.IsValid() ||
       recording.executionContext != m_identity ||
       recording.slot >= m_slots.size() || m_slots[recording.slot].commandBuffer != recording.commandBuffer ||
-      m_slots[recording.slot].instance != recording.instance)
+      m_slots[recording.slot].instance != recording.instance ||
+      m_slots[recording.slot].origin != recording.origin)
     return nullptr;
   return &m_slots[recording.slot];
 }
@@ -594,7 +735,8 @@ VulkanCommandShutdownAction VulkanCommandPool::ShutdownAction(const Slot& slot) 
 bool VulkanCommandPool::MatchesObligation(
     const Slot& slot, const VulkanCommandShutdownObligation& obligation) const noexcept
 {
-  return slot.instance == obligation.instance && slot.state == obligation.state &&
+  return slot.instance == obligation.instance && slot.origin == obligation.origin &&
+         slot.state == obligation.state &&
          ShutdownAction(slot) == obligation.action && SameToken(slot.completion, obligation.completion) &&
          slot.failure == obligation.failure;
 }
@@ -603,6 +745,7 @@ void VulkanCommandPool::ReleaseSlot(Slot& slot) noexcept
 {
   slot.state = VulkanCommandSlotState::FREE;
   slot.instance = {};
+  slot.origin = {};
   slot.completion = {};
   slot.failure = {};
 }

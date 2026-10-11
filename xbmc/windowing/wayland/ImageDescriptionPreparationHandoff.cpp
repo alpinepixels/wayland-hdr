@@ -87,8 +87,23 @@ private:
 
 void CWaylandImageDescriptionPreparationHandoff::Post(WaylandImageDescriptionPreparationEvent event)
 {
+  std::function<void()> wake;
+  {
+    std::unique_lock lock(m_mutex);
+    const bool ready = event.kind == WaylandImageDescriptionPreparationEventKind::READY;
+    m_pending.emplace_back(std::move(event));
+    if (ready)
+      wake = m_readyProgressionWake;
+  }
+  if (wake)
+    wake();
+}
+
+void CWaylandImageDescriptionPreparationHandoff::SetReadyProgressionWake(
+    std::function<void()> wake)
+{
   std::unique_lock lock(m_mutex);
-  m_pending.emplace_back(std::move(event));
+  m_readyProgressionWake = std::move(wake);
 }
 
 WaylandImageDescriptionHandoffResult CWaylandImageDescriptionPreparationHandoff::MapValidation(

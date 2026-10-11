@@ -77,6 +77,29 @@ std::optional<VulkanGuiCompletedTargetLease> VulkanGuiFrameBridge::TakeCompleted
   return result;
 }
 
+VulkanGuiTargetPoolStatus VulkanGuiFrameBridge::ReleaseUnpresentedContentLease(
+    VulkanGuiTargetSlotIdentity& releasedIdentity) noexcept
+{
+  releasedIdentity = {};
+  if (!m_pool)
+    return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+  if (m_completedLease && m_completedLease->IsValid())
+  {
+    releasedIdentity = m_completedLease->Identity();
+    const auto status = m_pool->ReleaseUnconsumed(*m_completedLease);
+    if (status == VulkanGuiTargetPoolStatus::ACQUIRED)
+      m_completedLease.reset();
+    return status;
+  }
+  m_completedLease.reset();
+
+  auto currentContent = m_pool->AcquireCurrentContentLease();
+  if (!currentContent)
+    return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+  releasedIdentity = currentContent->Identity();
+  return m_pool->ReleaseUnconsumed(*currentContent);
+}
+
 std::optional<VulkanGuiCompletedTargetLease> VulkanGuiFrameBridge::AcquireCurrentLease() noexcept
 {
   if (m_completedLease)

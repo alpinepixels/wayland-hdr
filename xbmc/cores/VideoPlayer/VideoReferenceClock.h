@@ -12,6 +12,7 @@
 #include "threads/Event.h"
 #include "threads/Thread.h"
 
+#include <functional>
 #include <memory>
 
 class CVideoSync;
@@ -19,7 +20,10 @@ class CVideoSync;
 class CVideoReferenceClock : CThread
 {
   public:
+    using TestTimeSource = std::function<int64_t()>;
+
     CVideoReferenceClock();
+    explicit CVideoReferenceClock(TestTimeSource testTimeSource);
     ~CVideoReferenceClock() override;
 
     int64_t GetTime(bool interpolated = true);
@@ -55,4 +59,5 @@ class CVideoReferenceClock : CThread
     mutable CCriticalSection m_CritSection;
 
     std::unique_ptr<CVideoSync> m_pVideoSync;
+    TestTimeSource m_testTimeSource;
 };

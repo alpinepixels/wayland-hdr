@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
 
+#include "utils/FlightRecorder.h"
 #include "VulkanLibplaceboBackend.h"
 #include "VulkanLibplaceboRenderTargetProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.h"
@@ -9,6 +10,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboCompletionProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboRenderExecution.h"
+#include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
@@ -98,6 +100,7 @@ public:
     return m_publication;
   }
   [[nodiscard]] bool HasActiveTransaction() const noexcept { return m_work.has_value(); }
+  [[nodiscard]] KODI::UTILS::FlightVideoWorkIdentity CurrentFlightIdentity() const noexcept;
   [[nodiscard]] const KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain& ExecutionDomain() const
       noexcept
   {
@@ -143,7 +146,8 @@ public:
       const KODI::VIDEO::VideoColorRenderRequest& color,
       KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter& importer,
       uint32_t width,
-      uint32_t height);
+      uint32_t height,
+      uint64_t runtimeGeneration = 0);
 
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* Target() const noexcept;
 
@@ -186,14 +190,17 @@ private:
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRendererSlots> m_slots;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CVulkanLibplaceboRenderExecution> m_execution;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore> m_core;
+  uint64_t m_coreRuntimeGeneration{};
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderExecutor> m_executor;
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_work;
   std::optional<::VideoPictureIdentity> m_source;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_workTicket{};
   std::optional<KODI::VIDEO::LIBPLACEBO::IsolatedTargetReservation> m_targetReservation;
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_revokedCompletedWork;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity m_signalEnvelopePolicy;
   KODI::VIDEO::LinearSignalEnvelope m_signalEnvelope;
   KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain m_executionDomain;
+  uint64_t m_runtimeGeneration{};
   uint64_t m_pendingReconcileDiagnosticPolls{};
   VulkanCompletedVideoTargetPublication m_publication;
   VulkanLibplaceboProducerBundleRequest m_request;

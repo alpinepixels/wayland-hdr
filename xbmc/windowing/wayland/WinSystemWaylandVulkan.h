@@ -182,6 +182,7 @@ public:
   [[nodiscard]] KODI::VIDEO::PresentationTargetCoordinatorSnapshot
   ObservePresentationTargets() const override;
   void ProgressRuntimeStateBeforeRender() noexcept override;
+  void OnOutputPreparationReady() noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanNativeRuntimeBuilderResult BuildCandidate(
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot,
@@ -215,6 +216,13 @@ public:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
       KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
       KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override;
+  [[nodiscard]] bool PreparePhysicalActivationPlan(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation)
+      noexcept override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationProgressIdentity
+  OutputActivationProgressState() const noexcept override;
   [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult CommitOutputActivation(
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
@@ -305,6 +313,9 @@ private:
   };
 
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
+  [[nodiscard]] bool IsExactTransferredSurfaceBindingForActiveSuccessor(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& predecessor,
+      const KODI::VIDEO::OutputOwnerResourceBinding& binding) const noexcept;
   [[nodiscard]] PqFrameReadiness PreparePqSurfaceActivation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
@@ -328,6 +339,7 @@ private:
   void ClearVideoRuntimeIntentAfterRendererShutdown() noexcept;
   [[nodiscard]] bool CompleteAbandonedVideoPreparationCancellation() noexcept;
   void ConsumeVideoOutputPreparationRequest() noexcept;
+  void ReconcileReadyStagedVideoCandidatePreparation() noexcept;
   void ReportCandidateImageDescriptionPreparationState(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent,
@@ -347,6 +359,13 @@ private:
   void ConsumeNativePresentationFeedback() noexcept;
   [[nodiscard]] bool CancelRuntimePresentationFeedback(uint64_t feedbackId,
                                                        uint64_t authorityIdentity) noexcept;
+  [[nodiscard]] static bool BeginVideoPresentationIssue(
+      void* context, const KODI::VIDEO::VideoPresentationPermit& permit) noexcept;
+  static void FinishVideoPresentationIssue(
+      void* context,
+      const KODI::VIDEO::VideoPresentationPermit& permit,
+      KODI::VIDEO::VideoPresentationIssueResult result,
+      const KODI::VIDEO::VideoPresentationNativeAttemptIdentity& attempt) noexcept;
   void AdmitStagedRuntimeOutputCandidate() noexcept;
   void ProgressPresentationTargetRetirement() noexcept;
   void ProgressPendingVideoGraphDetach() noexcept;
@@ -411,6 +430,7 @@ private:
     bool operator==(const VideoGeometryDiagnosticKey&) const = default;
   };
   std::optional<VideoGeometryDiagnosticKey> m_lastVideoGeometryDiagnosticKey;
+  std::string m_lastVideoGeometryResolutionDiagnostic;
   int m_lastVideoGeometryRejectReason{-1};
   struct VideoGeometryConsumeDiagnosticKey
   {
@@ -444,6 +464,10 @@ private:
   // diagnostic state only; the authority decision remains in CommitPresentedOutputActivation().
   const char* m_lastPhysicalPromotionRejection{};
   KODI::RENDERING::VULKAN::VulkanPqSurfaceActivation m_pqSurfaceActivation;
+  std::string m_lastPqSteadyStateReadinessDiagnostic;
+  std::string m_lastPresentRenderDiagnostic;
+  std::optional<KODI::VIDEO::OutputEnvironmentIdentity>
+      m_lastOutputEnvironmentDiagnosticIdentity;
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
       m_pqSurfaceActivationOwner;
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::

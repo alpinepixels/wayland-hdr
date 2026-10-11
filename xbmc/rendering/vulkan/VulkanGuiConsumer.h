@@ -55,6 +55,10 @@ public:
       VulkanGuiTargetPool& pool, std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept { return m_frame.State(); }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    m_frame.SetCommandOrigin(origin);
+  }
   [[nodiscard]] bool MaterializationComplete() const noexcept { return m_materializationComplete; }
   [[nodiscard]] std::size_t DrawItemCount() const noexcept { return m_drawItemCount; }
   [[nodiscard]] std::size_t QuadCount() const noexcept { return m_quadCount; }

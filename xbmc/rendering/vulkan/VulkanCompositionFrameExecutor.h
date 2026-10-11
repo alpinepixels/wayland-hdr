@@ -42,6 +42,7 @@ struct VulkanCompositionFrameInput
   std::optional<float> guiReferenceWhiteNits;
   KODI::VIDEO::LinearSignalEnvelope guiSignalEnvelope;
   VulkanCompositionMode compositionMode{VulkanCompositionMode::VIDEO_GUI};
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
 };
 
 struct VulkanCompletedCompositionTarget
@@ -54,6 +55,7 @@ struct VulkanCompletedCompositionTarget
   bool alphaPremultiplied{false};
   KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
   std::optional<VideoPictureIdentity> videoSourceIdentity;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -61,7 +63,38 @@ struct VulkanCompletedCompositionTarget
            view.identity.executionContext == executionContext && view.mode == mode &&
            referenceWhiteIsSdr && alphaPremultiplied &&
            signalEnvelope.IsAssociatedWith(view.identity.targetGeneration) &&
-           (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible());
+           (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
+           (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
+                            workTicket->source == *videoSourceIdentity));
+  }
+};
+
+//! Submitted VIDEO_GUI target whose producer write is still pending. Its move-only producer
+//! lease remains owned by the coordinator while one exact downstream PQ read may be reserved.
+struct VulkanPendingCompositionTarget
+{
+  VulkanCompositionTargetLease lease;
+  VulkanCompositionTargetView view;
+  GraphicsExecutionContextIdentity executionContext;
+  VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
+  bool referenceWhiteIsSdr{false};
+  bool alphaPremultiplied{false};
+  KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
+  std::optional<VideoPictureIdentity> videoSourceIdentity;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
+  VulkanCompletionToken producerCompletion;
+  VulkanGpuCompletionDependency producerDependency;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return lease.IsValid() && view.IsValid() && executionContext.IsValid() &&
+           view.identity.executionContext == executionContext && view.mode == mode &&
+           referenceWhiteIsSdr && alphaPremultiplied && producerCompletion.IsValid() &&
+           producerDependency.IsValid() && producerDependency.Token() == producerCompletion &&
+           producerCompletion.executionContext == executionContext &&
+           signalEnvelope.IsAssociatedWith(view.identity.targetGeneration) &&
+           videoSourceIdentity && videoSourceIdentity->IsPresentationAdmissible() &&
+           workTicket && workTicket->IsValid() && workTicket->source == *videoSourceIdentity;
   }
 };
 
@@ -93,6 +126,7 @@ public:
   VulkanCompositionFrameExecutor& operator=(const VulkanCompositionFrameExecutor&) = delete;
 
   [[nodiscard]] VulkanCompositionFrameStatus Execute(VulkanCompositionFrameInput input) noexcept;
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
   [[nodiscard]] VulkanCompositionFrameStatus Reconcile() noexcept;
   [[nodiscard]] bool HasPendingCompletionToken() const noexcept
   {
@@ -107,6 +141,7 @@ public:
   [[nodiscard]] bool BindVideoPublication(
       VulkanCompletedVideoTargetPublication& videoPublication) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedCompositionTarget> TakeCompleted() noexcept;
+  [[nodiscard]] std::optional<VulkanPendingCompositionTarget> TakePendingVideoGui() noexcept;
   [[nodiscard]] bool RearmForNextFrame() noexcept;
 
   [[nodiscard]] VulkanCompositionFrameStatus State() const noexcept { return m_state; }
@@ -143,9 +178,13 @@ private:
   std::optional<VulkanGuiCompletedTargetLease> m_guiLease;
   std::optional<VulkanCompositionTargetLease> m_outputLease;
   std::optional<VulkanCompletedCompositionTarget> m_completed;
+  bool m_outputTransferred{};
   VulkanCompositionFrameInput m_input;
   VulkanCommandRecording m_recording;
+  VulkanCommandOrigin m_commandOrigin;
   VulkanCompletionToken m_token;
+  VulkanGpuCompletionDependency m_completionDependency;
+  VulkanCompositionTargetIdentity m_outputIdentity;
   KODI::VIDEO::LinearSignalEnvelope m_compositionSignalEnvelope;
   VulkanGuiTargetSlotIdentity m_guiIdentity;
   uint32_t m_recordCount{};

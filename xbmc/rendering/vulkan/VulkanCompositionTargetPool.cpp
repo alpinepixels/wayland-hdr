@@ -97,6 +97,14 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetLease::MarkPending(
                 : VulkanCompositionTargetPoolStatus::INVALID_LEASE;
 }
 
+VulkanCompositionTargetPoolStatus VulkanCompositionTargetLease::MarkPending(
+    const VulkanCompletionToken& token,
+    const VulkanGpuCompletionDependency& acceptedSubmission) noexcept
+{
+  return m_pool ? m_pool->MarkPending(*this, token, acceptedSubmission)
+                : VulkanCompositionTargetPoolStatus::INVALID_LEASE;
+}
+
 VulkanCompositionTargetPoolStatus VulkanCompositionTargetLease::ReleaseUnconsumed() noexcept
 {
   return m_pool ? m_pool->ReleaseUnconsumed(*this)
@@ -115,6 +123,82 @@ bool VulkanCompositionTargetLease::RecordAcquiredLayoutBarrier(
     VkImageLayout newLayout) noexcept
 {
   return m_pool && m_pool->RecordAcquiredLayoutBarrier(*this, commandBuffer, oldLayout, newLayout);
+}
+
+bool VulkanCompositionTargetLease::ReserveDependentRead(
+    const VulkanGpuCompletionDependency& dependency,
+    VulkanCompositionTargetReadLease& readLease) noexcept
+{
+  return m_pool && m_pool->ReserveDependentRead(*this, dependency, readLease);
+}
+
+VulkanCompositionTargetReadLease::VulkanCompositionTargetReadLease(
+    VulkanCompositionTargetPool* pool,
+    VulkanCompositionTargetIdentity identity,
+    VulkanGpuCompletionDependency dependency) noexcept
+  : m_pool(pool), m_identity(identity), m_dependency(std::move(dependency)), m_active(true)
+{
+}
+
+VulkanCompositionTargetReadLease::~VulkanCompositionTargetReadLease()
+{
+  if (m_pool && m_active)
+    static_cast<void>(m_pool->ReleaseUnsubmittedDependentRead(*this));
+}
+
+VulkanCompositionTargetReadLease::VulkanCompositionTargetReadLease(
+    VulkanCompositionTargetReadLease&& other) noexcept
+  : m_pool(std::exchange(other.m_pool, nullptr)),
+    m_identity(other.m_identity),
+    m_dependency(std::move(other.m_dependency)),
+    m_active(std::exchange(other.m_active, false))
+{
+}
+
+VulkanCompositionTargetReadLease& VulkanCompositionTargetReadLease::operator=(
+    VulkanCompositionTargetReadLease&& other) noexcept
+{
+  if (this != &other)
+  {
+    if (m_pool && m_active)
+      static_cast<void>(m_pool->ReleaseUnsubmittedDependentRead(*this));
+    m_pool = std::exchange(other.m_pool, nullptr);
+    m_identity = other.m_identity;
+    m_dependency = std::move(other.m_dependency);
+    m_active = std::exchange(other.m_active, false);
+  }
+  return *this;
+}
+
+VulkanCompositionTargetPoolStatus VulkanCompositionTargetReadLease::MarkSubmitted(
+    const VulkanGpuCompletionDependency& consumer) noexcept
+{
+  return m_pool ? m_pool->MarkDependentReadSubmitted(*this, consumer)
+                : VulkanCompositionTargetPoolStatus::INVALID_LEASE;
+}
+
+bool VulkanCompositionTargetReadLease::RecordLayoutBarrier(VkCommandBuffer commandBuffer,
+                                                            VkImageLayout oldLayout,
+                                                            VkImageLayout newLayout) noexcept
+{
+  return m_pool && m_pool->RecordDependentReadLayoutBarrier(*this, commandBuffer, oldLayout,
+                                                             newLayout);
+}
+
+bool VulkanCompositionTargetReadLease::ReleaseUnsubmitted() noexcept
+{
+  return m_pool && m_pool->ReleaseUnsubmittedDependentRead(*this);
+}
+
+bool VulkanCompositionTargetReadLease::ReleaseCompleted() noexcept
+{
+  return m_pool && m_pool->ReleaseCompletedDependentRead(*this);
+}
+
+void VulkanCompositionTargetReadLease::ContainAfterUncertainUse() noexcept
+{
+  if (m_pool && m_active)
+    m_pool->ContainDependentRead(*this);
 }
 
 VulkanCompositionTargetPool::VulkanCompositionTargetPool(
@@ -182,12 +266,22 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::Acquire(
 VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::MarkPending(
     VulkanCompositionTargetLease& lease, const VulkanCompletionToken& token) noexcept
 {
+  return MarkPending(lease, token, {});
+}
+
+VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::MarkPending(
+    VulkanCompositionTargetLease& lease,
+    const VulkanCompletionToken& token,
+    const VulkanGpuCompletionDependency& acceptedSubmission) noexcept
+{
   auto* slot = Find(lease.m_identity);
   if (!slot || !lease.m_active || slot->state != VulkanCompositionTargetSlotState::ACQUIRED ||
       !token.IsValid() || token.executionContext != m_executionContext ||
       token.executionContext != m_completion->ExecutionContext() ||
       token.queue != m_completion->QueueCoordinate() || token.semaphore != m_completion->Semaphore() ||
-      token.timelineValue == 0 || !slot->target || !slot->target->Image() ||
+      token.timelineValue == 0 ||
+      (acceptedSubmission.IsValid() && acceptedSubmission.Token() != token) ||
+      !slot->target || !slot->target->Image() ||
       slot->target->Image()->Layout() != slot->view.layout ||
       (slot->hasRecordedLayoutTransition
            ? (slot->recordedOldLayout != slot->view.layout ||
@@ -196,6 +290,18 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::MarkPending(
            : lease.m_view.layout != slot->view.layout))
     return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
   slot->token = token;
+  slot->acceptedSubmission = acceptedSubmission;
+  slot->producerComplete = false;
+  slot->dependentToken = {};
+  slot->dependentReadReserved = false;
+  slot->dependentReadSubmitted = false;
+  slot->dependentComplete = false;
+  slot->dependentLayoutRecorded = false;
+  slot->dependentLayoutOld = VK_IMAGE_LAYOUT_UNDEFINED;
+  slot->dependentLayoutNew = VK_IMAGE_LAYOUT_UNDEFINED;
+  slot->dependentQueuedLayout = slot->hasRecordedLayoutTransition
+                                    ? slot->recordedNewLayout
+                                    : slot->view.layout;
   slot->state = VulkanCompositionTargetSlotState::PENDING;
   return VulkanCompositionTargetPoolStatus::PENDING;
 }
@@ -208,6 +314,13 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::ReleaseUnconsumed
     return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
   slot->state = VulkanCompositionTargetSlotState::FREE;
   slot->token = {};
+  slot->acceptedSubmission = {};
+  slot->producerComplete = false;
+  slot->dependentToken = {};
+  slot->dependentReadReserved = false;
+  slot->dependentReadSubmitted = false;
+  slot->dependentComplete = false;
+  slot->dependentLayoutRecorded = false;
   slot->hasRecordedLayoutTransition = false;
   slot->recordedOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   slot->recordedNewLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -223,8 +336,15 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::Poll() noexcept
   {
     if (slot.state != VulkanCompositionTargetSlotState::PENDING)
       continue;
-    const auto status = m_completion->Poll(slot.token);
-    if (status == VulkanCompletionPollStatus::COMPLETE)
+    const auto producerStatus = !slot.producerComplete && slot.token.IsValid()
+                                    ? m_completion->Poll(slot.token)
+                                    : VulkanCompletionPollStatus::COMPLETE;
+    const auto consumerStatus = slot.dependentReadSubmitted
+                                    ? m_completion->Poll(slot.dependentToken)
+                                    : slot.dependentReadReserved && !slot.dependentComplete
+                                          ? VulkanCompletionPollStatus::PENDING
+                                          : VulkanCompletionPollStatus::COMPLETE;
+    if (!slot.producerComplete && producerStatus == VulkanCompletionPollStatus::COMPLETE)
     {
       if (slot.hasRecordedLayoutTransition)
       {
@@ -239,13 +359,43 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::Poll() noexcept
         slot.recordedOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         slot.recordedNewLayout = VK_IMAGE_LAYOUT_UNDEFINED;
       }
-      slot.token = {};
-      slot.state = VulkanCompositionTargetSlotState::COMPLETE;
+      slot.producerComplete = true;
     }
-    else if (status == VulkanCompletionPollStatus::PENDING)
+    else if (!slot.producerComplete && producerStatus == VulkanCompletionPollStatus::PENDING)
       pending = true;
-    else
+    else if (!slot.producerComplete)
       Contain(slot);
+
+    if (slot.state == VulkanCompositionTargetSlotState::CONTAINED)
+      continue;
+    if (consumerStatus == VulkanCompletionPollStatus::COMPLETE && slot.dependentReadSubmitted)
+    {
+      if (slot.dependentLayoutRecorded)
+      {
+        if (!slot.target || !slot.target->CommitRecordedLayout(slot.dependentLayoutOld,
+                                                                 slot.dependentLayoutNew))
+        {
+          Contain(slot);
+          continue;
+        }
+        slot.view.layout = slot.dependentLayoutNew;
+        slot.dependentLayoutRecorded = false;
+      }
+      slot.dependentToken = {};
+      slot.dependentReadSubmitted = false;
+      slot.dependentComplete = true;
+    }
+    else if (consumerStatus == VulkanCompletionPollStatus::PENDING)
+      pending = true;
+    else if (consumerStatus != VulkanCompletionPollStatus::COMPLETE)
+      Contain(slot);
+
+    if (slot.producerComplete &&
+        (!slot.dependentReadReserved || slot.dependentComplete) &&
+        !slot.dependentReadSubmitted)
+      slot.state = VulkanCompositionTargetSlotState::COMPLETE;
+    else
+      pending = true;
   }
   return std::any_of(m_slots.cbegin(), m_slots.cend(),
                      [](const Slot& slot)
@@ -272,14 +422,123 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::ReleaseCompleted(
   auto* slot = Find(lease.m_identity);
   if (!slot || !lease.m_active || slot->state != VulkanCompositionTargetSlotState::COMPLETE)
     return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
+  if (slot->dependentReadReserved || slot->dependentReadSubmitted)
+    return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
   slot->state = VulkanCompositionTargetSlotState::FREE;
   slot->token = {};
+  slot->acceptedSubmission = {};
+  slot->producerComplete = false;
+  slot->dependentToken = {};
+  slot->dependentComplete = false;
   slot->hasRecordedLayoutTransition = false;
   slot->recordedOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   slot->recordedNewLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   lease.m_active = false;
   lease.m_pool = nullptr;
   return VulkanCompositionTargetPoolStatus::ACQUIRED;
+}
+
+bool VulkanCompositionTargetPool::ReserveDependentRead(
+    VulkanCompositionTargetLease& lease,
+    const VulkanGpuCompletionDependency& dependency,
+    VulkanCompositionTargetReadLease& readLease) noexcept
+{
+  readLease = {};
+  auto* slot = Find(lease.m_identity);
+  if (!slot || !lease.m_active ||
+      (slot->state != VulkanCompositionTargetSlotState::PENDING &&
+       slot->state != VulkanCompositionTargetSlotState::COMPLETE) ||
+      !dependency.IsValid() || slot->token != dependency.Token() ||
+      slot->acceptedSubmission != dependency || slot->dependentReadReserved ||
+      slot->dependentReadSubmitted)
+    return false;
+  slot->dependentReadReserved = true;
+  slot->dependentComplete = false;
+  slot->dependentQueuedLayout = slot->state == VulkanCompositionTargetSlotState::COMPLETE
+                                    ? slot->view.layout
+                                    : slot->dependentQueuedLayout;
+  slot->state = VulkanCompositionTargetSlotState::PENDING;
+  readLease = VulkanCompositionTargetReadLease{this, lease.m_identity, dependency};
+  return true;
+}
+
+VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::MarkDependentReadSubmitted(
+    VulkanCompositionTargetReadLease& lease,
+    const VulkanGpuCompletionDependency& consumer) noexcept
+{
+  auto* slot = Find(lease.m_identity);
+  if (!slot || !lease.m_active || !slot->dependentReadReserved ||
+      slot->dependentReadSubmitted || !slot->token.IsValid() || !consumer.IsValid() ||
+      consumer.Token().executionContext != m_executionContext ||
+      consumer.Token().queue != m_completion->QueueCoordinate() ||
+      consumer.Token().semaphore != m_completion->Semaphore() ||
+      consumer.Token().timelineValue <= slot->token.timelineValue ||
+      (slot->dependentLayoutRecorded && slot->dependentLayoutOld != slot->dependentQueuedLayout))
+    return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
+  slot->dependentToken = consumer.Token();
+  slot->dependentReadSubmitted = true;
+  slot->dependentComplete = false;
+  return VulkanCompositionTargetPoolStatus::PENDING;
+}
+
+bool VulkanCompositionTargetPool::RecordDependentReadLayoutBarrier(
+    VulkanCompositionTargetReadLease& lease,
+    VkCommandBuffer commandBuffer,
+    VkImageLayout oldLayout,
+    VkImageLayout newLayout) noexcept
+{
+  auto* slot = Find(lease.m_identity);
+  if (!slot || !lease.m_active || !slot->dependentReadReserved ||
+      slot->dependentReadSubmitted || commandBuffer == VK_NULL_HANDLE ||
+      oldLayout != slot->dependentQueuedLayout || !slot->target ||
+      !slot->target->RecordQueuedLayoutBarrier(commandBuffer, oldLayout, newLayout))
+    return false;
+  if (!slot->dependentLayoutRecorded)
+    slot->dependentLayoutOld = oldLayout;
+  slot->dependentLayoutNew = newLayout;
+  slot->dependentLayoutRecorded = true;
+  slot->dependentQueuedLayout = newLayout;
+  return true;
+}
+
+bool VulkanCompositionTargetPool::ReleaseUnsubmittedDependentRead(
+    VulkanCompositionTargetReadLease& lease) noexcept
+{
+  auto* slot = Find(lease.m_identity);
+  if (!slot || !lease.m_active || !slot->dependentReadReserved || slot->dependentReadSubmitted)
+    return false;
+  slot->dependentReadReserved = false;
+  slot->dependentComplete = false;
+  slot->dependentLayoutRecorded = false;
+  slot->dependentLayoutOld = VK_IMAGE_LAYOUT_UNDEFINED;
+  slot->dependentLayoutNew = VK_IMAGE_LAYOUT_UNDEFINED;
+  slot->dependentQueuedLayout = slot->hasRecordedLayoutTransition ? slot->recordedNewLayout
+                                                                  : slot->view.layout;
+  lease.m_active = false;
+  lease.m_pool = nullptr;
+  return true;
+}
+
+bool VulkanCompositionTargetPool::ReleaseCompletedDependentRead(
+    VulkanCompositionTargetReadLease& lease) noexcept
+{
+  auto* slot = Find(lease.m_identity);
+  if (!slot || !lease.m_active || !slot->dependentReadReserved ||
+      slot->dependentReadSubmitted || slot->state != VulkanCompositionTargetSlotState::COMPLETE)
+    return false;
+  slot->dependentReadReserved = false;
+  lease.m_active = false;
+  lease.m_pool = nullptr;
+  return true;
+}
+
+void VulkanCompositionTargetPool::ContainDependentRead(
+    VulkanCompositionTargetReadLease& lease) noexcept
+{
+  if (auto* slot = Find(lease.m_identity))
+    Contain(*slot);
+  lease.m_active = false;
+  lease.m_pool = nullptr;
 }
 
 bool VulkanCompositionTargetPool::RecordLayoutBarrier(

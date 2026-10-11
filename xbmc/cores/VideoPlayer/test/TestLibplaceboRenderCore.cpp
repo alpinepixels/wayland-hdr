@@ -493,6 +493,28 @@ TEST_F(LibplaceboRenderCoreTest,
   EXPECT_EQ(g_observation.flushCalls, 4U);
 }
 
+TEST_F(LibplaceboRenderCoreTest,
+       PersistentRendererFlushesFrameHistoryAcrossTimelineEvenWithoutPeakDetection)
+{
+  CLibplaceboRenderCore core{RendererApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+  pl_render_params disabled = pl_render_default_params;
+  disabled.peak_detect_params = nullptr;
+
+  VideoColorRenderRequest first;
+  EXPECT_EQ(core.ExecuteRenderRequest(PeakExecutionRequest(first, disabled, 3, 7)).status,
+            LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.flushCalls, 0U);
+
+  VideoColorRenderRequest afterTimelineChange;
+  EXPECT_EQ(core.ExecuteRenderRequest(
+                PeakExecutionRequest(afterTimelineChange, disabled, 4, 7)).status,
+            LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.flushCalls, 1U);
+  EXPECT_EQ(g_observation.createCalls, 1U);
+  EXPECT_EQ(g_observation.destroyCalls, 0U);
+}
+
 TEST_F(LibplaceboRenderCoreTest, PeakDetectionCapabilityRequiresActualGpuPrerequisites)
 {
   pl_gpu_t gpu{};

@@ -4,10 +4,12 @@
 #include "cores/VideoPlayer/GuiCompositionColorDomain.h"
 #include "cores/VideoPlayer/VideoSignalEnvelope.h"
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
+#include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 #include "rendering/GraphicsExecutionContext.h"
 #include "rendering/vulkan/VulkanCompletionAuthority.h"
 
 #include <cstdint>
+#include <optional>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -30,6 +32,7 @@ struct VulkanCompletedVideoTarget
   KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
   VulkanCompletionToken producerCompletion;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity signalEnvelopePolicy;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
@@ -47,7 +50,10 @@ struct VulkanCompletedVideoTarget
            referenceWhiteIsSdr && alphaOpaque && signalEnvelope.IsAssociatedWith(targetGeneration) &&
            (signalEnvelopePolicy.kind ==
                 KODI::VIDEO::LinearSignalEnvelopePolicyKind::UNKNOWN ||
-            (signalEnvelopePolicy.IsQualified() && signalEnvelope.IsKnown()));
+            (signalEnvelopePolicy.IsQualified() && signalEnvelope.IsKnown())) &&
+           (!workTicket || (workTicket->IsValid() && workTicket->source == source &&
+                            workTicket->executionContextGeneration ==
+                                executionContext.contextGeneration));
   }
 
   [[nodiscard]] bool IsCurrentFor(const GraphicsExecutionContextIdentity& context,
@@ -80,6 +86,7 @@ struct VulkanCompletedVideoTargetView
   bool alphaOpaque{false};
   KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity signalEnvelopePolicy;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
@@ -96,7 +103,10 @@ struct VulkanCompletedVideoTargetView
            referenceWhiteIsSdr && alphaOpaque && signalEnvelope.IsAssociatedWith(targetGeneration) &&
            (signalEnvelopePolicy.kind ==
                 KODI::VIDEO::LinearSignalEnvelopePolicyKind::UNKNOWN ||
-            (signalEnvelopePolicy.IsQualified() && signalEnvelope.IsKnown()));
+            (signalEnvelopePolicy.IsQualified() && signalEnvelope.IsKnown())) &&
+           (!workTicket || (workTicket->IsValid() && workTicket->source == source &&
+                            workTicket->executionContextGeneration ==
+                                executionContext.contextGeneration));
   }
 };
 
@@ -106,6 +116,7 @@ struct VulkanCompletedVideoTargetView
   return {target.image, target.consumerImageView, target.format, target.extent,
           target.consumerLayout, target.executionContext, target.source, target.targetGeneration,
           target.imageGeneration, target.usage, target.color, target.referenceWhiteIsSdr,
-          target.alphaOpaque, target.signalEnvelope, target.signalEnvelopePolicy};
+          target.alphaOpaque, target.signalEnvelope, target.signalEnvelopePolicy,
+          target.workTicket};
 }
 } // namespace KODI::RENDERING::VULKAN

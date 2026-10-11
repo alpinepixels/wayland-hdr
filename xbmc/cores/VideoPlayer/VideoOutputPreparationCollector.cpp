@@ -629,6 +629,16 @@ VideoOutputPreparationAuthority::CandidateScope() const
   return m_candidate ? std::optional{m_candidate->scope} : std::nullopt;
 }
 
+std::optional<OutputPreparationComponentMask>
+VideoOutputPreparationAuthority::CandidateStoredComponentMask(
+    const VideoOutputPreparationCandidateScope& scope) const
+{
+  std::scoped_lock lock(m_mutex);
+  if (!scope.IsValid() || !m_candidate || m_candidate->scope != scope)
+    return std::nullopt;
+  return m_candidate->collector.StoredComponentMask();
+}
+
 bool VideoOutputPreparationAuthority::RefreshCandidateFrameScope(
     const VideoOutputPreparationCandidateScope& current,
     const VideoOutputPreparationCandidateScope& next)
@@ -717,7 +727,6 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandi
       authorization.frameIdentity.epoch != m_candidate->scope.sourceIdentity.epoch ||
       authorization.frameIdentity.timelineGeneration !=
           m_candidate->scope.sourceIdentity.timelineGeneration ||
-      authorization.frameIdentity.sequence > m_candidate->scope.sourceIdentity.sequence ||
       authorization.candidateScope.intentGeneration > m_candidate->scope.intentGeneration ||
       m_candidate->correlation || m_candidate->prepared)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
@@ -830,7 +839,6 @@ VideoOutputPreparationResult VideoOutputPreparationAuthority::PrepareCandidate(
       authorization.frameIdentity.epoch != m_candidate->scope.sourceIdentity.epoch ||
       authorization.frameIdentity.timelineGeneration !=
           m_candidate->scope.sourceIdentity.timelineGeneration ||
-      authorization.frameIdentity.sequence > m_candidate->scope.sourceIdentity.sequence ||
       authorization.candidateScope.intentGeneration > m_candidate->scope.intentGeneration ||
       !m_candidate->targetFrameAuthorization ||
       *m_candidate->targetFrameAuthorization != authorization || m_candidate->correlation ||

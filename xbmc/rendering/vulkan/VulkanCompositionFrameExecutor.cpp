@@ -1,6 +1,7 @@
 #include "VulkanCompositionFrameExecutor.h"
 #include "VulkanCompositionColor.h"
 #include "utils/VulkanDiagnosticControl.h"
+#include "utils/FlightRecorder.h"
 
 #include "utils/log.h"
 
@@ -122,19 +123,53 @@ void VulkanCompositionFrameExecutor::ContainIssued() noexcept
 VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
     VulkanCompositionFrameInput input) noexcept
 {
-  if (m_state != VulkanCompositionFrameStatus::SUCCESS || m_recording.IsValid() ||
-      m_completed || !m_videoPublication || !m_guiPool || !m_outputPool || !m_commandPool ||
-      !m_completion || !m_pipeline ||
-      (input.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
-       (!input.guiReferenceWhiteNits ||
-        !ResolveGuiHdrWhiteScale(*input.guiReferenceWhiteNits))) ||
-      (input.compositionMode == VulkanCompositionMode::GUI_ONLY && !m_guiOnlyPipeline) ||
-      !m_executionContext.IsValid() || !SameAuthority() ||
-      (input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
-       !input.source.IsPresentationAdmissible()) || !input.guiLease.IsValid() ||
-      !input.descriptors.IsValid(input.compositionMode) || !m_compositionApi.beginRendering ||
-      !m_compositionApi.endRendering)
+  uint16_t failedGate{};
+  if (m_state != VulkanCompositionFrameStatus::SUCCESS)
+    failedGate = 1;
+  else if (m_recording.IsValid())
+    failedGate = 2;
+  else if (m_completed)
+    failedGate = 3;
+  else if (!m_videoPublication || !m_guiPool || !m_outputPool || !m_commandPool ||
+           !m_completion || !m_pipeline)
+    failedGate = 4;
+  else if (input.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
+           (!input.guiReferenceWhiteNits ||
+            !ResolveGuiHdrWhiteScale(*input.guiReferenceWhiteNits)))
+    failedGate = 5;
+  else if (input.compositionMode == VulkanCompositionMode::GUI_ONLY && !m_guiOnlyPipeline)
+    failedGate = 6;
+  else if (!m_executionContext.IsValid())
+    failedGate = 7;
+  else if (!SameAuthority())
+    failedGate = 8;
+  else if (input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+           !input.source.IsPresentationAdmissible())
+    failedGate = 9;
+  else if (input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+           input.workTicket &&
+           (!input.workTicket->IsValid() || input.workTicket->source != input.source))
+    failedGate = 15;
+  else if (!input.guiLease.IsValid())
+    failedGate = 10;
+  else if (input.guiLease.Identity().poolGeneration != m_guiPool->PoolGeneration())
+    failedGate = 11;
+  else if (!input.descriptors.IsValid(input.compositionMode))
+    failedGate = 12;
+  else if (!m_compositionApi.beginRendering)
+    failedGate = 13;
+  else if (!m_compositionApi.endRendering)
+    failedGate = 14;
+  if (failedGate != 0)
   {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::REJECT,
+        failedGate, 0,
+        {input.source.epoch, input.source.sequence, input.source.timelineGeneration,
+         static_cast<uint64_t>(input.compositionMode), input.guiLease.Identity().poolGeneration,
+         input.guiLease.Identity().slot, input.guiLease.Identity().slotGeneration,
+         input.guiLease.Identity().targetGeneration, m_executionContext.contextGeneration,
+         static_cast<uint64_t>(m_state)});
     return VulkanCompositionFrameStatus::INVALID_INPUT;
   }
 
@@ -143,20 +178,44 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   m_guiLease.emplace(std::move(m_input.guiLease));
 
   VulkanCompletedVideoTargetReadLease video;
-  if (m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
-      m_videoPublication->AcquireStableRead(m_executionContext, m_input.source, *m_completion,
-                                            video) != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+  const auto videoAcquire = m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI
+                                ? m_videoPublication->AcquireStableRead(
+                                      m_executionContext, m_input.source, *m_completion, video)
+                                : VulkanCompletedVideoTargetReadStatus::ACQUIRED;
+  if (videoAcquire != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
   {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(videoAcquire), 20,
+        {m_input.source.epoch, m_input.source.sequence, m_input.source.timelineGeneration,
+         static_cast<uint64_t>(m_input.compositionMode), m_guiIdentity.poolGeneration,
+         m_guiIdentity.slot, m_guiIdentity.slotGeneration, m_guiIdentity.targetGeneration,
+         m_executionContext.contextGeneration});
     ReleasePreIssue();
     m_state = VulkanCompositionFrameStatus::VIDEO_ACQUIRE_FAILED;
     return m_state;
   }
   if (m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI)
     m_videoLease.emplace(std::move(video));
+  if (m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+      m_videoLease->View().workTicket != m_input.workTicket)
+  {
+    ReleasePreIssue();
+    m_state = VulkanCompositionFrameStatus::INVALID_INPUT;
+    return m_state;
+  }
 
   VulkanCompositionTargetLease output;
-  if (m_outputPool->Acquire(output) != VulkanCompositionTargetPoolStatus::ACQUIRED)
+  const auto outputAcquire = m_outputPool->Acquire(output);
+  if (outputAcquire != VulkanCompositionTargetPoolStatus::ACQUIRED)
   {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(outputAcquire), 21,
+        {m_input.source.epoch, m_input.source.sequence, m_input.source.timelineGeneration,
+         static_cast<uint64_t>(m_input.compositionMode), m_guiIdentity.poolGeneration,
+         m_guiIdentity.slot, m_guiIdentity.slotGeneration, m_guiIdentity.targetGeneration,
+         m_executionContext.contextGeneration});
     ReleasePreIssue();
     m_state = VulkanCompositionFrameStatus::OUTPUT_ACQUIRE_FAILED;
     return m_state;
@@ -164,6 +223,7 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   m_outputLease.emplace(std::move(output));
 
   const auto outputIdentity = m_outputLease->Identity();
+  m_outputIdentity = outputIdentity;
   if (m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI)
   {
     const auto gui = m_guiLease->View();
@@ -208,6 +268,15 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
         outputIdentity.targetGeneration);
     if (!mapped)
     {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::REJECT, 0, 15,
+          {m_input.source.epoch, m_input.source.sequence, m_input.source.timelineGeneration,
+           static_cast<uint64_t>(m_input.compositionMode), m_guiIdentity.poolGeneration,
+           m_guiIdentity.slot, m_guiIdentity.slotGeneration, m_guiIdentity.targetGeneration,
+           outputIdentity.targetGeneration,
+           m_input.guiSignalEnvelope.IsKnown(),
+           m_input.guiSignalEnvelope.compositionGeneration,
+           m_executionContext.contextGeneration});
       ReleasePreIssue();
       m_state = VulkanCompositionFrameStatus::INVALID_INPUT;
       return m_state;
@@ -268,13 +337,32 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
             envelope.envelope.compositionGeneration);
   if (envelope.status == KODI::VIDEO::LinearSignalEnvelopeStatus::INVALID_CONTRACT)
   {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::REJECT, 0, 16,
+        {m_input.source.epoch, m_input.source.sequence, m_input.source.timelineGeneration,
+         static_cast<uint64_t>(m_input.compositionMode), m_guiIdentity.poolGeneration,
+         m_guiIdentity.slot, m_guiIdentity.slotGeneration, m_guiIdentity.targetGeneration,
+         outputIdentity.targetGeneration, videoEnvelope.IsKnown(),
+         m_input.guiSignalEnvelope.IsKnown(),
+         m_executionContext.contextGeneration});
     ReleasePreIssue();
     m_state = VulkanCompositionFrameStatus::INVALID_INPUT;
     return m_state;
   }
   m_compositionSignalEnvelope = envelope.envelope;
 
-  if (m_commandPool->Begin(m_recording, m_executionContext) != VulkanCommandBeginStatus::SUCCESS)
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::ADMIT,
+      static_cast<uint16_t>(envelope.status),
+      static_cast<uint16_t>(m_input.compositionMode) + 1,
+      {m_input.source.epoch, m_input.source.sequence, m_input.source.timelineGeneration,
+       m_guiIdentity.poolGeneration, m_guiIdentity.slot, m_guiIdentity.slotGeneration,
+       m_guiIdentity.targetGeneration, outputIdentity.poolGeneration, outputIdentity.slot,
+       outputIdentity.slotGeneration, outputIdentity.targetGeneration,
+       m_executionContext.contextGeneration});
+
+  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
   {
     ReleasePreIssue();
     m_state = VulkanCompositionFrameStatus::COMMAND_BEGIN_FAILED;
@@ -339,7 +427,8 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
     return m_state;
   }
 
-  const auto submit = m_commandPool->Submit(m_recording, m_executionContext, *m_completion, m_token);
+  const auto submit = m_commandPool->Submit(m_recording, m_executionContext, *m_completion,
+                                            m_token, m_completionDependency);
   if (submit != VulkanCommandSubmitStatus::SUCCESS)
   {
     if (submit == VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED)
@@ -352,6 +441,28 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
     return m_state;
   }
   ++m_submissionCount;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::SUBMIT,
+      static_cast<uint16_t>(submit), static_cast<uint16_t>(m_input.compositionMode) + 1,
+      {m_input.source.epoch, m_input.source.sequence, m_input.source.timelineGeneration,
+       outputIdentity.poolGeneration, outputIdentity.slot, outputIdentity.slotGeneration,
+       outputIdentity.targetGeneration, m_commandOrigin.ownerIdentity,
+       m_commandOrigin.runtimeGeneration, m_executionContext.contextGeneration,
+       m_token.timelineValue});
+  if (m_input.workTicket && m_input.workTicket->IsValid())
+  {
+    // Joins the source/ticket transaction to the exact command instance and
+    // completion token without changing the publication or permit contract.
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(submit), 3,
+        {m_input.source.epoch, m_input.source.sequence, m_input.source.timelineGeneration,
+         m_input.workTicket->identity.authorityGeneration,
+         m_input.workTicket->identity.value, m_token.timelineValue,
+         m_recording.instance.value, outputIdentity.poolGeneration, outputIdentity.slot,
+         outputIdentity.slotGeneration, outputIdentity.targetGeneration,
+         m_executionContext.contextGeneration});
+  }
 
   if (m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
       m_videoLease->MarkReadPending(m_token) != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
@@ -368,7 +479,8 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
     return VulkanCompositionFrameStatus::MARKER_ATTACHMENT_FAILED;
   }
   ++m_markerAttachmentCount;
-  if (m_outputLease->MarkPending(m_token) != VulkanCompositionTargetPoolStatus::PENDING)
+  if (m_outputLease->MarkPending(m_token, m_completionDependency) !=
+      VulkanCompositionTargetPoolStatus::PENDING)
   {
     ContainIssued();
     return VulkanCompositionFrameStatus::MARKER_ATTACHMENT_FAILED;
@@ -416,7 +528,8 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
             m_guiLease.has_value());
   if (m_state == VulkanCompositionFrameStatus::COMPLETE)
     return m_state;
-  if (m_state != VulkanCompositionFrameStatus::PENDING || !m_outputLease || !m_token.IsValid())
+  if (m_state != VulkanCompositionFrameStatus::PENDING ||
+      (!m_outputLease && !m_outputTransferred) || !m_token.IsValid())
     return m_state == VulkanCompositionFrameStatus::CONTAINED
                ? m_state
                : VulkanCompositionFrameStatus::INVALID_STATE;
@@ -434,9 +547,10 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
     return m_state;
   }
 
+  const auto outputPoll = m_outputPool->Poll();
   if ((m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
        m_videoPublication->PollReadCompletions() == VulkanCompletedVideoTargetReadStatus::CONTAINED) ||
-      m_outputPool->Poll() == VulkanCompositionTargetPoolStatus::CONTAINED)
+      outputPoll == VulkanCompositionTargetPoolStatus::CONTAINED)
   {
     ContainIssued();
     return m_state;
@@ -447,25 +561,38 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
     ContainIssued();
     return m_state;
   }
-  if (m_outputPool->State(m_outputLease->Identity().slot) !=
-      VulkanCompositionTargetSlotState::COMPLETE)
+  if (!m_outputTransferred &&
+      m_outputPool->State(m_outputLease->Identity().slot) !=
+          VulkanCompositionTargetSlotState::COMPLETE)
   {
     ContainIssued();
     return m_state;
   }
 
-  const auto view = m_outputLease->View();
-  m_completed.emplace(VulkanCompletedCompositionTarget{std::move(*m_outputLease), view,
-                                                       m_executionContext, m_input.mode, true,
-                                                       true, m_compositionSignalEnvelope,
-                                                       m_input.compositionMode ==
-                                                               VulkanCompositionMode::VIDEO_GUI
-                                                           ? std::optional{m_input.source}
-                                                           : std::nullopt});
-  m_outputLease.reset();
+  if (!m_outputTransferred)
+  {
+    const auto view = m_outputLease->View();
+    m_completed.emplace(VulkanCompletedCompositionTarget{std::move(*m_outputLease), view,
+                                                         m_executionContext, m_input.mode, true,
+                                                         true, m_compositionSignalEnvelope,
+                                                         m_input.compositionMode ==
+                                                                 VulkanCompositionMode::VIDEO_GUI
+                                                             ? std::optional{m_input.source}
+                                                             : std::nullopt,
+                                                         m_input.workTicket});
+    m_outputLease.reset();
+  }
   m_guiLease.reset();
   m_videoLease.reset();
   m_state = VulkanCompositionFrameStatus::COMPLETE;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::COMPLETE,
+      static_cast<uint16_t>(m_state), static_cast<uint16_t>(m_input.compositionMode) + 1,
+      {m_input.source.epoch, m_input.source.sequence, m_input.source.timelineGeneration,
+       m_outputIdentity.poolGeneration, m_outputIdentity.slot,
+       m_outputIdentity.slotGeneration, m_outputIdentity.targetGeneration,
+       m_commandOrigin.ownerIdentity, m_commandOrigin.runtimeGeneration,
+       m_executionContext.contextGeneration, m_token.timelineValue});
   return m_state;
 }
 
@@ -478,14 +605,41 @@ std::optional<VulkanCompletedCompositionTarget> VulkanCompositionFrameExecutor::
   return result;
 }
 
+std::optional<VulkanPendingCompositionTarget>
+VulkanCompositionFrameExecutor::TakePendingVideoGui() noexcept
+{
+  if (m_state != VulkanCompositionFrameStatus::PENDING || m_outputTransferred ||
+      m_input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !m_outputLease ||
+      !m_token.IsValid() || !m_input.workTicket || !m_input.workTicket->IsValid() ||
+      m_input.workTicket->source != m_input.source)
+    return std::nullopt;
+  const auto view = m_outputLease->View();
+  VulkanPendingCompositionTarget pending{std::move(*m_outputLease), view, m_executionContext,
+                                         m_input.mode, true, true,
+                                         m_compositionSignalEnvelope, m_input.source,
+                                         m_input.workTicket, m_token, m_completionDependency};
+  m_outputLease.reset();
+  if (!pending.IsValid())
+  {
+    static_cast<void>(pending.lease.ReleaseUnconsumed());
+    ContainIssued();
+    return std::nullopt;
+  }
+  m_outputTransferred = true;
+  return pending;
+}
+
 bool VulkanCompositionFrameExecutor::RearmForNextFrame() noexcept
 {
   if (m_state != VulkanCompositionFrameStatus::COMPLETE || m_completed || m_guiLease ||
       m_outputLease || m_videoLease)
     return false;
   m_recording = {};
+  m_completionDependency = {};
   m_input = {};
   m_guiIdentity = {};
+  m_outputIdentity = {};
+  m_outputTransferred = false;
   m_compositionSignalEnvelope = {};
   m_state = VulkanCompositionFrameStatus::SUCCESS;
   return true;

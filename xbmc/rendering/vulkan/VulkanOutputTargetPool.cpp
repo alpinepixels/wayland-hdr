@@ -1,5 +1,7 @@
 #include "VulkanOutputTargetPool.h"
 
+#include "utils/FlightRecorder.h"
+
 #include <algorithm>
 #include <atomic>
 #include <utility>
@@ -191,9 +193,21 @@ bool VulkanOutputTargetPool::HasFreeTarget() const noexcept
 {
   if (!m_valid)
     return false;
-  return std::any_of(m_targets.begin(), m_targets.end(), [](const Target& target) {
-    return target.state == VulkanOutputTargetState::FREE;
-  });
+  if (std::any_of(m_targets.begin(), m_targets.end(), [](const Target& target) {
+        return target.state == VulkanOutputTargetState::FREE;
+      }))
+  {
+    m_noFreeTargetsReported = false;
+    return true;
+  }
+  if (!m_noFreeTargetsReported)
+  {
+    for (const auto& target : m_targets)
+      RecordSlotTransition(target, target.state, target.state,
+                           VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE, 2);
+    m_noFreeTargetsReported = true;
+  }
+  return false;
 }
 
 VulkanOutputTargetPoolStatus VulkanOutputTargetPool::Acquire(
@@ -206,11 +220,16 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::Acquire(
   {
     if (target.state != VulkanOutputTargetState::FREE)
       continue;
+    const auto before = target.state;
     target.state = VulkanOutputTargetState::ACQUIRED;
     target.view.layout = target.target->Resource()->Image()->Layout();
     lease = VulkanOutputTargetLease{this, target.handle, target.view};
+    RecordSlotTransition(target, before, target.state,
+                         VulkanOutputTargetPoolStatus::ACQUIRED, 1);
+    m_noFreeTargetsReported = false;
     return VulkanOutputTargetPoolStatus::ACQUIRED;
   }
+  static_cast<void>(HasFreeTarget());
   return VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE;
 }
 
@@ -223,7 +242,10 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkSubmitted(
   if (!ValidToken(token, *m_completion, m_executionContext))
     return VulkanOutputTargetPoolStatus::INVALID_MARKER;
   target->token = token;
+  const auto before = target->state;
   target->state = VulkanOutputTargetState::PENDING;
+  RecordSlotTransition(*target, before, target->state,
+                       VulkanOutputTargetPoolStatus::PENDING, 3);
   return VulkanOutputTargetPoolStatus::PENDING;
 }
 
@@ -233,8 +255,11 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::ReleaseAcquired(
   auto* target = Find(lease.m_handle);
   if (!target || !lease.m_active || target->state != VulkanOutputTargetState::ACQUIRED)
     return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  const auto before = target->state;
   target->state = VulkanOutputTargetState::FREE;
   target->token = {};
+  RecordSlotTransition(*target, before, target->state,
+                       VulkanOutputTargetPoolStatus::RETIRED, 4);
   AdvanceGeneration(*target);
   InvalidateLease(lease);
   return VulkanOutputTargetPoolStatus::RETIRED;
@@ -288,10 +313,18 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::PollTarget(Target& target) 
     return VulkanOutputTargetPoolStatus::PENDING;
   if (status == VulkanCompletionPollStatus::COMPLETE)
   {
+    const auto before = target.state;
+    const auto completion = target.token;
     target.token = {};
     target.state = VulkanOutputTargetState::COMPLETE;
+    RecordSlotTransition(target, before, target.state,
+                         VulkanOutputTargetPoolStatus::COMPLETE, 5, &completion);
     return VulkanOutputTargetPoolStatus::COMPLETE;
   }
+  if (status != VulkanCompletionPollStatus::PENDING)
+    RecordSlotTransition(target, target.state, VulkanOutputTargetState::RETIRING,
+                         VulkanOutputTargetPoolStatus::CONTAINED,
+                         static_cast<uint16_t>(status), &target.token);
   Contain(target);
   return VulkanOutputTargetPoolStatus::CONTAINED;
 }
@@ -302,8 +335,11 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::RetireComplete(
   auto* target = Find(lease.m_handle);
   if (!target || !lease.m_active || target->state != VulkanOutputTargetState::COMPLETE)
     return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  const auto before = target->state;
   target->state = VulkanOutputTargetState::FREE;
   target->token = {};
+  RecordSlotTransition(*target, before, target->state,
+                       VulkanOutputTargetPoolStatus::RETIRED, 6);
   AdvanceGeneration(*target);
   InvalidateLease(lease);
   return VulkanOutputTargetPoolStatus::RETIRED;
@@ -325,7 +361,10 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkCompletedReadSubmitted(
     return VulkanOutputTargetPoolStatus::CONTAINED;
   }
   target->token = token;
+  const auto before = target->state;
   target->state = VulkanOutputTargetState::PENDING;
+  RecordSlotTransition(*target, before, target->state,
+                       VulkanOutputTargetPoolStatus::PENDING, 7);
   return VulkanOutputTargetPoolStatus::PENDING;
 }
 
@@ -411,10 +450,42 @@ void VulkanOutputTargetPool::InvalidateLease(VulkanOutputTargetLease& lease) noe
 
 void VulkanOutputTargetPool::Contain(Target& target) noexcept
 {
+  const auto before = target.state;
+  const auto completion = target.token;
   if (target.target)
     target.target->Contain();
   target.state = VulkanOutputTargetState::RETIRING;
   target.token = {};
+  RecordSlotTransition(target, before, target.state,
+                       VulkanOutputTargetPoolStatus::CONTAINED, 8, &completion);
+}
+
+void VulkanOutputTargetPool::RecordSlotTransition(
+    const Target& target,
+    VulkanOutputTargetState before,
+    VulkanOutputTargetState after,
+    VulkanOutputTargetPoolStatus status,
+    uint16_t reason,
+    const VulkanCompletionToken* completion) const noexcept
+{
+  const auto& token = completion ? *completion : target.token;
+  const auto event = after == VulkanOutputTargetState::FREE
+                         ? KODI::UTILS::FlightEvent::FREE
+                     : after == VulkanOutputTargetState::RETIRING
+                         ? KODI::UTILS::FlightEvent::RETIRE
+                     : reason == 1 ? KODI::UTILS::FlightEvent::ADMIT
+                     : reason == 5 ? KODI::UTILS::FlightEvent::COMPLETE
+                                   : KODI::UTILS::FlightEvent::STATE;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::OUTPUT_SLOT,
+      event,
+      static_cast<uint16_t>(status), reason,
+      {target.handle.poolGeneration, target.handle.slot, target.handle.slotGeneration,
+       target.handle.targetGeneration, m_commandOrigin.ownerIdentity,
+       m_commandOrigin.runtimeGeneration, m_executionContext.contextGeneration,
+       static_cast<uint64_t>(before), static_cast<uint64_t>(after),
+       token.timelineValue, token.presentationGeneration,
+       (static_cast<uint64_t>(token.queue.family) << 32) | token.queue.index});
 }
 
 void VulkanOutputTargetPool::AdvanceGeneration(Target& target) noexcept
@@ -431,7 +502,10 @@ void VulkanOutputTargetPool::AbandonLease(VulkanOutputTargetLease& lease) noexce
   {
     if (target->state == VulkanOutputTargetState::ACQUIRED)
     {
+      const auto before = target->state;
       target->state = VulkanOutputTargetState::FREE;
+      RecordSlotTransition(*target, before, target->state,
+                           VulkanOutputTargetPoolStatus::RETIRED, 9);
       AdvanceGeneration(*target);
     }
     else if (target->state == VulkanOutputTargetState::PENDING)

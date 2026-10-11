@@ -1,0 +1,283 @@
+# Kodi Engineering Agent Contract
+
+These instructions govern Codex work in this repository.
+Preserve existing architecture and authoritative contracts.
+Prefer evidence, exact identities, and bounded corrections
+over speculative changes or extensive code generation.
+
+## 1. Establish authority first
+
+Before changing stateful behaviour, determine:
+- Which component owns the decision.
+- Which identity and generation authorize the action.
+- Which event permits the transition.
+- Which thread or execution context may perform it.
+- Which conditions revoke that authority.
+
+Do not introduce competing authorities or infer authority
+from cached values, pointer presence, timing, or success.
+
+## 2. Preserve coherent transactions
+
+Independently captured GUI, video, candidate, colour-policy,
+output, runtime, and presentation identities are not
+automatically compatible.
+
+Whenever these identities are combined:
+- Identify their authoritative producers.
+- Establish the admitted transaction linking them.
+- Validate required generations and identities.
+- Reject stale or mixed-generation combinations.
+
+Never silently substitute a newer available identity
+to repair an invalid transaction.
+
+## 3. Trace ownership across boundaries
+
+Before modifying a stateful interface, inspect relevant:
+- Producers and consumers.
+- Ownership and lifetime transfers.
+- Admission and invalidation rules.
+- Submission, completion, and retirement paths.
+
+Inspect beyond the failing function when evidence indicates
+a cross-subsystem dependency.
+
+Do not duplicate authoritative state or create parallel
+ownership mechanisms without explicit justification.
+
+## 4. Preserve state-machine integrity
+
+Every changed transition must have:
+- A legal predecessor.
+- An authoritative triggering event.
+- A permitted successor.
+- Defined rejection and invalidation behaviour.
+- Defined lifetime and cleanup consequences.
+
+Keep validation fail-closed.
+Never promote state based on approximate evidence.
+
+## 5. Preserve first-class GUI behaviour
+
+SDR and HDR/PQ GUI are equal, independent, first-class
+operating modes. Neither depends on the other for
+startup, rendering, presentation, or recovery.
+
+GUI production, composition, colour processing, and
+output presentation have distinct authoritative contracts
+and independently validated lifetimes.
+
+Distinguish GUI source representation and selected GUI
+policy from the composition working domain, physical
+output encoding, and presentation authority.
+
+SDR GUI content may be presented through SDR or PQ
+physical output, subject to the exact admitted
+presentation transaction. Presenting SDR GUI content
+through PQ output does not redefine its SDR source
+semantics or change the selected GUI policy.
+
+HDR/PQ GUI remains independently selectable and must
+retain its own qualified colour and presentation contracts.
+A PQ physical output does not, by itself, establish
+that the GUI source or selected GUI policy is HDR/PQ.
+
+Preserve GUI-only presentation without video current,
+decoder readiness, or video renderer readiness.
+
+A failed video candidate, missing video publication,
+or video-output transition must not withdraw an otherwise
+valid GUI execution route. Preserve exact physical
+ownership and require lawful replacement or recovery
+when existing execution can no longer continue.
+
+Do not allow queued GUI or video colour-policy desires
+to mutate an already admitted presentation transaction.
+Video startup, failure, and stop must not silently change
+the independently selected GUI policy.
+
+Preserve SDR output correctness when modifying PQ output,
+and preserve PQ correctness when modifying shared GUI
+infrastructure.
+
+Shared ownership, lifecycle, composition, colour, and
+presentation changes must retain regression coverage for
+both cold GUI_ONLY modes and their failure-continuity paths.
+Distinguish contract-test success from live qualification.
+
+Do not duplicate GUI rendering infrastructure merely
+because output encodings differ.
+
+## 6. Prefer minimal coherent corrections
+
+Correct the earliest demonstrated contract violation,
+not merely the latest visible symptom.
+
+Make the smallest coherent change that restores the
+contract across all relevant ownership boundaries.
+
+Avoid opportunistic refactoring, speculative fallback
+paths, and redesigns unrelated to the demonstrated fault.
+
+Do not replace exact identities with counters, timing,
+or inferred equivalence.
+
+### Evidence-first failure investigation
+
+Before modifying production behaviour, identify the first
+failing operation and exact rejected predicate.
+
+Record the expected and observed authoritative identities,
+state, generations, and ownership at that boundary.
+
+Distinguish confirmed source defects from hypotheses,
+downstream consequences, and incomplete test fixtures.
+Do not promote a plausible explanation into an accepted
+root cause without evidence.
+
+When a joined test fails at a boundary that previously
+succeeded in production, compare the actual starting
+states, call sequences, installed implementations, and
+authority prerequisites before changing production code.
+
+A mocked callback, seeded state, or injected completion
+qualifies only the contract it actually exercises.
+Do not report it as qualification of an unexercised
+production implementation or physical presentation.
+
+Prefer the smallest investigation capable of distinguishing
+competing causes. Expand scope only when the demonstrated
+failure requires it.
+
+Correct the first proven defect using existing authoritative
+contracts. Preserve negative rejection cases and establish
+the complete affected production-path regression.
+
+Report separately what is observed, what is proven,
+what remains hypothetical, and the first unresolved boundary.
+
+Do not advance a stage merely because its local tests pass.
+
+## 7. Prevent unproductive investigation loops
+
+Before patching, identify the hypothesis and the
+evidence that would confirm or falsify it.
+
+After two materially unsuccessful attempts:
+- Reassess the original hypothesis.
+- Compare expected and observed state transitions.
+- Inspect whether the fault belongs to another owner.
+- Avoid repeating equivalent changes or tests.
+
+Do not interpret activity, runtime, or volume of edits
+as evidence of progress.
+
+Continue when a new, evidence-supported approach exists.
+Otherwise report the blocker and remaining uncertainty.
+
+## 8. Require deterministic progression
+
+Production correctness must be event-driven or
+state-driven.
+
+Do not introduce intentional sleeps, polling delays,
+arbitrary timeouts, or debounce workarounds unless
+the active task explicitly authorizes them.
+
+Never conceal missing events or missing prerequisites
+by waiting and hoping that state becomes valid.
+
+## 9. Enforce diagnostic severity
+
+Expected playback events are not warnings or errors.
+
+Normal frame progression, pause, seek, flush,
+temporary lack of video current, valid transitions,
+and normal recovery must not pollute the base log.
+
+Use DEBUG, trace, or transition-keyed diagnostics for
+ordinary events.
+
+Reserve WARNING and ERROR for genuinely unexpected,
+actionable faults. Preserve fail-closed validation.
+
+## 10. Qualify results honestly
+
+Distinguish these outcomes:
+
+IMPLEMENTED:
+  The intended source changes exist.
+
+STRUCTURALLY QUALIFIED:
+  Required contracts and focused tests pass.
+
+RUNTIME QUALIFIED:
+  Required behaviour was observed in a live run.
+
+COMPLETE:
+  All specified acceptance criteria are satisfied.
+
+Do not infer runtime success from synthetic tests.
+Do not report untested recovery paths as qualified.
+
+A passing test proves only what that test covers.
+
+## 11. Keep investigations efficient
+
+Read sufficient source to establish actual authority
+and lifetime relationships before making changes.
+
+Expand the investigation only when concrete evidence
+requires broader inspection.
+
+Prefer focused builds and tests over repeated broad runs.
+
+Do not repeat an unchanged failing test unless there
+is a new hypothesis or new evidence to collect.
+
+Do not weaken tests to make a failed contract pass.
+
+## 12. Protect the working tree
+
+Assume uncommitted work is valuable.
+
+Never reset, revert, overwrite, or discard unrelated
+changes. Do not silently commit, amend, rebase, or
+rewrite history.
+
+Respect changes made by other concurrent workers.
+
+Do not modify unrelated files without task justification.
+
+Terminal scripts must return to the normal shell
+prompt when complete. Never append exec bash.
+
+## 13. Report evidence, not confidence
+
+For substantial work, report:
+- Root cause and supporting evidence.
+- Authoritative contract affected.
+- Relevant files and changes.
+- Tests executed and their results.
+- Remaining failures or unqualified paths.
+- Exact qualification status.
+
+Separate observations from assumptions.
+Do not claim success based solely on compilation.
+
+## 14. Instruction hierarchy
+
+These rules apply repository-wide.
+
+More specific instructions may refine implementation
+details but must not silently weaken ownership,
+transaction coherence, fail-closed validation,
+or evidence requirements.
+
+Existing source contracts and tests provide
+implementation evidence; they are not automatically
+proof that a behaviour is architecturally correct.
+
+When requirements conflict, identify the conflict
+rather than silently selecting a convenient rule.

@@ -4,11 +4,14 @@
 #include "rendering/vulkan/VulkanQueueAuthority.h"
 
 #include <cstdint>
+#include <optional>
 
 #include <vulkan/vulkan.h>
 
 namespace KODI::RENDERING::VULKAN
 {
+
+class VulkanCompositionTargetPool;
 
 enum class VulkanCompletionCreateStatus
 {
@@ -53,6 +56,26 @@ struct VulkanCompletionToken
   {
     return executionContext.IsValid() && semaphore != VK_NULL_HANDLE && timelineValue != 0;
   }
+  bool operator==(const VulkanCompletionToken&) const = default;
+};
+
+//! Immutable proof that a completion token was minted for an accepted submission.
+//! Only the completion authority and the exact producer-owner pool can create one.
+class VulkanGpuCompletionDependency final
+{
+public:
+  VulkanGpuCompletionDependency() = default;
+  [[nodiscard]] bool IsValid() const noexcept { return m_token.IsValid(); }
+  [[nodiscard]] const VulkanCompletionToken& Token() const noexcept { return m_token; }
+  bool operator==(const VulkanGpuCompletionDependency&) const = default;
+
+private:
+  friend class VulkanCompletionAuthority;
+  explicit VulkanGpuCompletionDependency(VulkanCompletionToken token) noexcept
+    : m_token(token)
+  {
+  }
+  VulkanCompletionToken m_token;
 };
 
 struct VulkanCompletionApi
@@ -114,6 +137,9 @@ public:
   void Shutdown() noexcept;
 
 private:
+  friend class VulkanCommandPool;
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency> AcceptedSubmissionDependency(
+      const VulkanCompletionToken& token) const noexcept;
   [[nodiscard]] bool ValidateToken(const VulkanCompletionToken& token,
                                    VulkanCompletionPollStatus& failure) const noexcept;
 

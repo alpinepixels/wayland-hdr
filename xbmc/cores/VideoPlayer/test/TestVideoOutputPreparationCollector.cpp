@@ -426,6 +426,57 @@ TEST(TestVideoOutputPreparationCollector,
 }
 
 TEST(TestVideoOutputPreparationCollector,
+     CandidateIntentMayPrecedeExactAdmittedFrameWithoutLosingFrameCorrelation)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto intentScope = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(intentScope));
+  EXPECT_EQ(authority.PublishCandidateSurface(intentScope, Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(intentScope, Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto gui = Gui();
+  gui.preparedResourceGeneration = intentScope.runtimeGeneration;
+  EXPECT_EQ(authority.PublishCandidateGui(intentScope, gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  // Candidate S/I/G describes the stable PQ output environment. Its source sequence is the
+  // preparation-intent watermark; the frame-owned authorization and T remain exact to the
+  // subsequently admitted picture.
+  auto frameAuthorization = FrameAuthorization(intentScope);
+  ++frameAuthorization.frameIdentity.sequence;
+  ASSERT_TRUE(frameAuthorization.IsValid());
+  EXPECT_EQ(frameAuthorization.candidateScope.sourceIdentity.sequence,
+            intentScope.sourceIdentity.sequence);
+  EXPECT_EQ(frameAuthorization.frameIdentity.sequence,
+            intentScope.sourceIdentity.sequence + 1);
+
+  auto exactTarget = Target(2, frameAuthorization.frameIdentity.sequence,
+                            frameAuthorization.frameHandle.generation);
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(frameAuthorization, exactTarget).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  auto presentationAuthorization = CandidateAuthorization(intentScope);
+  presentationAuthorization.identity = frameAuthorization.frameIdentity;
+  presentationAuthorization.handle = frameAuthorization.frameHandle;
+  const auto prepared = authority.PrepareCandidate(
+      frameAuthorization, presentationAuthorization, PqOutput(),
+      intentScope.executionContextGeneration, CandidateEnvironment());
+  ASSERT_TRUE(prepared.IsValid());
+  EXPECT_EQ(prepared.preparation.target.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(authority.PreparedCandidateFrameAuthorization(), frameAuthorization);
+
+  auto wrongTimeline = frameAuthorization;
+  ++wrongTimeline.frameIdentity.timelineGeneration;
+  EXPECT_FALSE(wrongTimeline.IsValid());
+
+  auto wrongOwner = frameAuthorization;
+  ++wrongOwner.executionBinding.owner.value;
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(wrongOwner, exactTarget).status,
+            OutputPreparationPublicationStatus::STALE);
+}
+
+TEST(TestVideoOutputPreparationCollector,
      CandidateFrameTargetRejectsWrongBindingAndOlderOutOfOrderCompletion)
 {
   VideoOutputPreparationAuthority authority;

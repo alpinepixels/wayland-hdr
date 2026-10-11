@@ -20,6 +20,7 @@
 #include "settings/lib/Setting.h"
 #include "settings/lib/SettingsManager.h"
 #include "utils/Map.h"
+#include "utils/FlightRecorder.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 
@@ -316,9 +317,18 @@ void CLog::FormatAndLogInternal(spdlog::level::level_enum level,
   if (level < m_defaultLogger->level())
     return;
 
+  const bool measureVideoTrace = KODI::UTILS::HasFlightVideoTraceScope();
+  const uint64_t logStartNs = measureVideoTrace
+                                  ? KODI::UTILS::FlightRecorderMonotonicNowNs()
+                                  : 0;
   auto message = fmt::vformat(format, args);
   FormatLineBreaks(message);
   GetLoggerById(component)->log(level, message);
+  if (measureVideoTrace)
+  {
+    const uint64_t logEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    KODI::UTILS::RecordFlightVideoLogDuration(logEndNs - logStartNs);
+  }
 }
 
 void CLog::FormatAndLogInternal(const std::string& loggerName,
@@ -329,9 +339,18 @@ void CLog::FormatAndLogInternal(const std::string& loggerName,
   if (level < m_defaultLogger->level())
     return;
 
+  const bool measureVideoTrace = KODI::UTILS::HasFlightVideoTraceScope();
+  const uint64_t logStartNs = measureVideoTrace
+                                  ? KODI::UTILS::FlightRecorderMonotonicNowNs()
+                                  : 0;
   auto message = fmt::vformat(format, args);
   FormatLineBreaks(message);
   GetLogger(loggerName)->log(level, message);
+  if (measureVideoTrace)
+  {
+    const uint64_t logEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    KODI::UTILS::RecordFlightVideoLogDuration(logEndNs - logStartNs);
+  }
 }
 
 Logger CLog::CreateLogger(const std::string& loggerName)

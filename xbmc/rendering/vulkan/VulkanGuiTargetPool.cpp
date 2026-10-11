@@ -256,6 +256,17 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::AcquireForGui(
   return VulkanGuiTargetPoolStatus::NO_SLOT_AVAILABLE;
 }
 
+std::optional<VulkanGuiTargetSlotIdentity> VulkanGuiTargetPool::SlotIdentity(
+    std::size_t slot) const noexcept
+{
+  if (slot >= m_slots.size() || !m_slots[slot].target ||
+      m_slots[slot].identity.poolGeneration == 0 ||
+      !m_slots[slot].identity.executionContext.IsValid() ||
+      m_slots[slot].identity.targetGeneration == 0)
+    return std::nullopt;
+  return m_slots[slot].identity;
+}
+
 std::optional<VulkanGuiCompletedTargetLease> VulkanGuiTargetPool::
     AcquireCurrentContentLease() noexcept
 {

@@ -8,16 +8,36 @@
 
 #include "cores/VideoPlayer/DVDClock.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationTimingSnapshot.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationScheduler.h"
 
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <atomic>
 #include <limits>
 #include <type_traits>
 
 using namespace KODI::VIDEO;
+
+namespace
+{
+int64_t RationalFrameTicks(uint64_t frameIndex)
+{
+  constexpr int64_t numerator = static_cast<int64_t>(DVD_TIME_BASE) * 1001;
+  constexpr int64_t denominator = 60000;
+  return static_cast<int64_t>((frameIndex * numerator + denominator / 2) / denominator);
+}
+
+int64_t RationalHostTicks(uint64_t frameIndex, int64_t hostFrequency)
+{
+  constexpr long double numerator = 1001.0L;
+  constexpr long double denominator = 60000.0L;
+  return static_cast<int64_t>(std::llround(
+      static_cast<long double>(frameIndex) * numerator * hostFrequency / denominator));
+}
+} // namespace
 
 class CTestDVDClockPlaybackGenerationAccess
 {
@@ -285,6 +305,68 @@ TEST(TestPresentationTimingSnapshot, AcceptsKodiPausedSpeedSemantics)
   zeroSpeed.direction = PresentationDirection::FORWARD;
   EXPECT_EQ(CreatePresentationTimingSnapshot(zeroSpeed).validity,
             PresentationTimingSampleValidity::VALID);
+}
+
+TEST(TestPresentationTimingSnapshot, InjectedRunningClockTracksRational5994Cadence)
+{
+  constexpr int64_t hostOrigin = 10'000'000'000LL;
+  std::atomic<int64_t> hostTicks{hostOrigin};
+  CDVDClock clock([&hostTicks] { return hostTicks.load(); });
+  clock.Discontinuity(0.0);
+  clock.SetTimelineGeneration(23);
+
+  const int64_t hostFrequency = static_cast<int64_t>(clock.GetFrequency());
+  ASSERT_GT(hostFrequency, 0);
+  double previousMediaTime = -1.0;
+  for (uint64_t frameIndex = 0; frameIndex <= 1200; ++frameIndex)
+  {
+    // Derive each counter value from the absolute frame index. This avoids accumulating
+    // per-frame integer rounding in either the media PTS or host-counter domain.
+    hostTicks.store(hostOrigin + RationalHostTicks(frameIndex, hostFrequency));
+    const auto timing = clock.GetTimingSnapshot(false);
+    const auto expectedPts = RationalFrameTicks(frameIndex);
+
+    EXPECT_FALSE(timing.paused);
+    EXPECT_DOUBLE_EQ(timing.playbackSpeed, 1.0);
+    EXPECT_EQ(timing.timelineGeneration, 23U);
+    EXPECT_NEAR(timing.mediaTime, static_cast<double>(expectedPts), 1.0)
+        << "frameIndex=" << frameIndex << " exactRationalPts=" << expectedPts;
+    EXPECT_GE(timing.mediaTime, previousMediaTime);
+    previousMediaTime = timing.mediaTime;
+  }
+}
+
+TEST(TestPresentationTimingSnapshot, InjectedRunningClockPreservesPauseResumeAndTimeline)
+{
+  constexpr int64_t hostOrigin = 20'000'000'000LL;
+  std::atomic<int64_t> hostTicks{hostOrigin};
+  CDVDClock clock([&hostTicks] { return hostTicks.load(); });
+  clock.Discontinuity(0.0);
+  clock.SetTimelineGeneration(4);
+  const int64_t hostFrequency = static_cast<int64_t>(clock.GetFrequency());
+
+  hostTicks.store(hostOrigin + RationalHostTicks(12, hostFrequency));
+  const auto beforePause = clock.GetTimingSnapshot(false);
+  ASSERT_FALSE(beforePause.paused);
+  ASSERT_DOUBLE_EQ(beforePause.playbackSpeed, 1.0);
+
+  clock.SetSpeed(DVD_PLAYSPEED_PAUSE);
+  const auto paused = clock.GetTimingSnapshot(false);
+  ASSERT_TRUE(paused.paused);
+  hostTicks.store(hostOrigin + RationalHostTicks(40, hostFrequency));
+  EXPECT_DOUBLE_EQ(clock.GetTimingSnapshot(false).mediaTime, paused.mediaTime);
+
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL);
+  const auto resumed = clock.GetTimingSnapshot(false);
+  EXPECT_FALSE(resumed.paused);
+  EXPECT_DOUBLE_EQ(resumed.playbackSpeed, 1.0);
+  EXPECT_NEAR(resumed.mediaTime, paused.mediaTime, 1.0);
+  clock.SetTimelineGeneration(5);
+  hostTicks.store(hostOrigin + RationalHostTicks(41, hostFrequency));
+  const auto afterResume = clock.GetTimingSnapshot(false);
+  EXPECT_FALSE(afterResume.paused);
+  EXPECT_EQ(afterResume.timelineGeneration, 5U);
+  EXPECT_GT(afterResume.mediaTime, resumed.mediaTime);
 }
 
 TEST(TestDVDClockPlaybackGeneration, IdempotentSpeedRequestsDoNotAdvance)

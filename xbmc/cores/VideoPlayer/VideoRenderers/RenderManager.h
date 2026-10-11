@@ -51,6 +51,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "PlatformDefs.h"
@@ -383,6 +384,41 @@ public:
   [[nodiscard]] KODI::VIDEO::VideoSettingsPlaybackState
   GetVideoSettingsPlaybackState() const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
+  // Read the exact retained PRESENT_PAST frame only while RenderManager still
+  // records an eligible presentation opportunity and its source semantics.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>
+  GetRetainedVideoPresentationInfo() const;
+  [[nodiscard]] KODI::VIDEO::VideoPresentationWorkTicketState
+  GetVideoPresentationWorkTicketState(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
+  [[nodiscard]] bool ValidateVideoPresentationWorkTicket(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
+  [[nodiscard]] KODI::VIDEO::VideoPresentationOutputDisposition
+  GetVideoPresentationOutputDisposition(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const KODI::VIDEO::VideoPresentationOutputIdentity& output) const;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationPermit>
+  ReserveVideoPresentationPermit(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+      uint64_t feedbackId);
+  [[nodiscard]] bool BeginVideoPresentationIssue(
+      const KODI::VIDEO::VideoPresentationPermit& permit);
+  [[nodiscard]] bool CancelVideoPresentationPermit(
+      const KODI::VIDEO::VideoPresentationPermit& permit) noexcept;
+  void FinishVideoPresentationIssue(
+      const KODI::VIDEO::VideoPresentationPermit& permit,
+      KODI::VIDEO::VideoPresentationIssueResult result,
+      const KODI::VIDEO::VideoPresentationNativeAttemptIdentity& attempt) noexcept;
+  [[nodiscard]] bool ObserveVideoPresentationFeedback(
+      uint64_t feedbackId,
+      KODI::VIDEO::VideoPresentationFeedbackOutcome outcome) noexcept;
+  [[nodiscard]] KODI::VIDEO::VideoPresentationPermitState
+  GetVideoPresentationPermitState(
+      const KODI::VIDEO::VideoPresentationPermit& permit) const;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationNativeAttemptIdentity>
+  GetVideoPresentationPermitNativeAttempt(
+      const KODI::VIDEO::VideoPresentationPermit& permit) const;
   void PublishVideoRuntimeQualification(
       const KODI::VIDEO::VideoRuntimeQualificationEvidence& evidence);
   void ObserveQualifiedNativePresentationSubmission(
@@ -884,6 +920,21 @@ protected:
   KODI::VIDEO::PresentationLifecycleState m_schedulerLifecycle{
       KODI::VIDEO::PresentationLifecycleState::SHUTDOWN}; // m_presentlock
   uint64_t m_schedulerLifecycleGeneration{1}; // m_presentlock
+  uint64_t m_videoWorkTicketAuthorityGeneration{1}; // m_presentlock
+  uint64_t m_nextVideoWorkTicketIdentity{}; // m_presentlock
+  uint64_t m_videoPresentationPermitAuthorityGeneration{1}; // m_presentlock
+  uint64_t m_nextVideoPresentationPermitIdentity{}; // m_presentlock
+  struct VideoPresentationPermitRecord
+  {
+    KODI::VIDEO::VideoPresentationPermit permit;
+    KODI::VIDEO::VideoPresentationPermitState state{
+        KODI::VIDEO::VideoPresentationPermitState::RESERVED};
+    KODI::VIDEO::VideoPresentationNativeAttemptIdentity nativeAttempt;
+  };
+  std::unordered_map<uint64_t, VideoPresentationPermitRecord> m_videoPresentationPermits;
+  // Last exact work ticket whose native issue crossed the accepted boundary. This is distinct
+  // from scheduler-current and from the asynchronous Wayland feedback lifetime.
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_videoNativeSubmissionFrontier;
   uint64_t m_videoOutputPreparationIntentGeneration{}; // m_rendererLifecycleMutex
   uint64_t m_runtimeContentRequirementPublicationGeneration{}; // m_rendererLifecycleMutex
   std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
@@ -915,6 +966,18 @@ protected:
     VideoPictureIdentity identity;
     uint64_t sourcePacketSequence{0};
     RenderFrameHandle handle;
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+    // Captured after rendering this exact slot. Retaining it with the slot lets
+    // asynchronous producer completion consume the original source semantics
+    // after scheduler-current advances, without reconstructing them from the
+    // newer frame.
+    mutable std::optional<KODI::VIDEO::VideoSemanticGeometrySnapshot> semanticGeometry;
+    bool workTicketRevoked{false};
+    KODI::VIDEO::VideoPresentationEligibilityState presentationEligibility{
+        KODI::VIDEO::VideoPresentationEligibilityState::PENDING_SCHEDULER_DECISION};
+    KODI::VIDEO::VideoPresentationEligibilityReason presentationEligibilityReason{
+        KODI::VIDEO::VideoPresentationEligibilityReason::AWAITING_SELECTION};
+    std::optional<KODI::VIDEO::VideoPresentationPermit> presentationPermit;
     KODI::VIDEO::VideoSourceColorState sourceColorState;
     KODI::VIDEO::VideoSourceCodedFormat sourceCodedFormat;
     KODI::VIDEO::VideoSourceScanState sourceScanState;
@@ -1211,6 +1274,8 @@ protected:
     bool imageDescriptionRequested{false};
   };
   std::optional<OutputPreparationDiagnosticState> m_outputPreparationDiagnosticState;
+  std::optional<std::array<uint64_t, 7>> m_lastTransientOutputPreparationWait;
+  std::string m_lastCandidateOutputJoinDiagnostic;
 
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
       m_lastOutputImageDescriptionPreparationCommand; // m_presentlock
@@ -1374,6 +1439,11 @@ protected:
   std::chrono::steady_clock::time_point m_lastExactRetirementCompletion{};
   RendererReleaseStatus m_lastExactRetirementCompletionStatus{RendererReleaseStatus::PENDING};
   bool m_hasExactRetirementCompletion{false};
+  std::optional<PresentationFrame> m_lastExactRetirementCompletionFrame;
+  std::optional<RendererRetirementNotification> m_lastRetirementNotificationAcknowledgement;
+  RendererRetirementNotificationStatus m_lastRetirementNotificationStatus{
+      RendererRetirementNotificationStatus::BACKEND_ERROR};
+  uint64_t m_retirementNotificationAcknowledgementSequence{0};
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
   RenderFrameHandle m_current{RenderFrameHandle::ReservedPresentation()};
@@ -1387,6 +1457,10 @@ protected:
   [[nodiscard]] ShutdownPhysicalOwnershipScan ScanShutdownPhysicalOwnershipLocked() const;
 
   PresentationFrame GetCurrentPresentation() const;
+  [[nodiscard]] KODI::VIDEO::VideoPresentationOutputDisposition
+  GetVideoPresentationOutputDispositionLocked(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const KODI::VIDEO::VideoPresentationOutputIdentity& output) const;
   PresentationFrame GetPastPresentation() const;
   PresentationSnapshot GetPresentationSnapshot() const;
   bool IsFlushSlotComplete(const RendererFlushResult& result,

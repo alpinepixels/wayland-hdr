@@ -19,7 +19,11 @@
 #include <memory>
 #include <mutex>
 
-CDVDClock::CDVDClock()
+CDVDClock::CDVDClock() : CDVDClock(std::function<int64_t()>{})
+{
+}
+
+CDVDClock::CDVDClock(std::function<int64_t()> testTimeSource)
 {
   std::unique_lock lock(m_systemsection);
 
@@ -35,7 +39,9 @@ CDVDClock::CDVDClock()
   m_vSyncAdjust = 0;
   m_frameTime = DVD_TIME_BASE / 60.0;
 
-  m_videoRefClock = std::make_unique<CVideoReferenceClock>();
+  m_videoRefClock =
+      testTimeSource ? std::make_unique<CVideoReferenceClock>(std::move(testTimeSource))
+                     : std::make_unique<CVideoReferenceClock>();
   m_lastSystemTime = m_videoRefClock->GetTime();
   m_systemOffset = m_videoRefClock->GetTime();
   m_systemFrequency = CurrentHostFrequency();

@@ -2032,7 +2032,7 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
                   correlatedFeedbackId, timestampNs, refresh, msc, m_syncOutputID,
                   m_syncOutputRefreshRate.load());
       }
-      if (authorityIdentity != 0)
+      if (correlatedFeedbackId != 0)
       {
         m_nativePresentationFeedbackHandlers.Invoke(NativePresentationFeedback{
             correlatedFeedbackId, authorityIdentity,
@@ -2075,7 +2075,7 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
                   "result=DISCARDED",
                   correlatedFeedbackId);
       }
-      if (authorityIdentity != 0)
+      if (correlatedFeedbackId != 0)
       {
         m_nativePresentationFeedbackHandlers.Invoke(NativePresentationFeedback{
             correlatedFeedbackId, authorityIdentity,

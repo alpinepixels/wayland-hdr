@@ -153,6 +153,7 @@
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
+#include "utils/FlightRecorder.h"
 #include "video/PlayerController.h"
 #include "video/VideoLibraryQueue.h"
 #include "video/dialogs/GUIDialogVideoBookmarks.h"
@@ -269,6 +270,7 @@ extern "C" void __stdcall cleanup_emu_environ();
 
 bool CApplication::Create()
 {
+  KODI::UTILS::InitializeFlightRecorder();
   m_bStop = false;
 
   RegisterSettings();
@@ -1517,6 +1519,21 @@ bool CApplication::OnAction(const CAction &action)
 
   if (appPlayer->IsPlaying())
   {
+    const auto recordUserPause = [&](KODI::UTILS::FlightEvent event, bool wasPaused,
+                                     float speedBefore, bool desiredPaused) {
+      std::array<uint64_t, 12> facts{};
+      facts[0] = static_cast<uint64_t>(action.GetID());
+      facts[1] = wasPaused;
+      facts[2] = static_cast<int64_t>(speedBefore * 1000000.0f);
+      facts[3] = event == KODI::UTILS::FlightEvent::ADMIT
+                     ? desiredPaused
+                     : appPlayer->IsPaused();
+      if (event == KODI::UTILS::FlightEvent::STATE)
+        facts[4] = static_cast<int64_t>(appPlayer->GetPlaySpeed() * 1000000.0f);
+      KODI::UTILS::RecordFlightEvent(KODI::UTILS::FlightComponent::PLAYBACK_CONTROL,
+                                     event, facts[3], action.GetID(), facts);
+    };
+
     // forward channel switches to the player - he knows what to do
     if (action.GetID() == ACTION_CHANNEL_UP || action.GetID() == ACTION_CHANNEL_DOWN)
     {
@@ -1527,6 +1544,9 @@ bool CApplication::OnAction(const CAction &action)
     // pause : toggle pause action
     if (action.GetID() == ACTION_PAUSE)
     {
+      const bool wasPaused = appPlayer->IsPaused();
+      const float speedBefore = appPlayer->GetPlaySpeed();
+      recordUserPause(KODI::UTILS::FlightEvent::ADMIT, wasPaused, speedBefore, !wasPaused);
       appPlayer->Pause();
       // go back to normal play speed on unpause
       if (!appPlayer->IsPaused() && appPlayer->GetPlaySpeed() != 1)
@@ -1535,6 +1555,7 @@ bool CApplication::OnAction(const CAction &action)
       CGUIComponent *gui = CServiceBroker::GetGUI();
       if (gui)
         gui->GetAudioManager().Enable(appPlayer->IsPaused());
+      recordUserPause(KODI::UTILS::FlightEvent::STATE, wasPaused, speedBefore, !wasPaused);
       return true;
     }
     // play: unpause or set playspeed back to normal
@@ -1604,6 +1625,9 @@ bool CApplication::OnAction(const CAction &action)
       if (action.GetID() == ACTION_PLAYER_PLAY)
       {
         // unpause, and set the playspeed back to normal
+        const bool wasPaused = appPlayer->IsPaused();
+        const float speedBefore = appPlayer->GetPlaySpeed();
+        recordUserPause(KODI::UTILS::FlightEvent::ADMIT, wasPaused, speedBefore, false);
         appPlayer->Pause();
 
         CGUIComponent *gui = CServiceBroker::GetGUI();
@@ -1611,6 +1635,7 @@ bool CApplication::OnAction(const CAction &action)
           gui->GetAudioManager().Enable(appPlayer->IsPaused());
 
         appPlayer->SetPlaySpeed(1);
+        recordUserPause(KODI::UTILS::FlightEvent::STATE, wasPaused, speedBefore, false);
         return true;
       }
     }

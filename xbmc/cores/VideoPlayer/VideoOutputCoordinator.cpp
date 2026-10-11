@@ -10,9 +10,11 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <string_view>
 #include <type_traits>
 
 #include "utils/log.h"
+#include "utils/FlightRecorder.h"
 
 namespace KODI::VIDEO
 {
@@ -26,7 +28,70 @@ struct CoordinatorStateSnapshot
   uint64_t activeCorrelationTransition{};
   uint64_t pendingTransition{};
   int pendingState{-1};
+  uint64_t activeOutputGeneration{};
+  uint64_t activeTargetGeneration{};
+  uint64_t activeSurfaceGeneration{};
+  uint64_t activeDrawable{};
+  uint64_t activeRequestGeneration{};
+  uint64_t activeRequestSemantics{};
+  uint64_t pendingRequestGeneration{};
+  uint64_t pendingRequestSemantics{};
+  uint64_t activeMetadataSemantics{};
+  uint64_t activeSurfaceSemantics{};
 };
+
+uint64_t PackOutputRequest(const std::optional<KODI::WINDOWING::RuntimeOutputRequest>& request)
+{
+  return request ? (static_cast<uint64_t>(request->domain) << 32) |
+                       static_cast<uint64_t>(request->participants)
+                 : 0;
+}
+
+uint64_t PackMetadata(const OutputImageDescriptionContract& metadata)
+{
+  return (static_cast<uint64_t>(metadata.encoding) << 24) |
+         (static_cast<uint64_t>(metadata.primaries) << 16) |
+         (static_cast<uint64_t>(metadata.transfer) << 8) |
+         static_cast<uint64_t>(metadata.range);
+}
+
+uint64_t PackSurface(const PhysicalOutputSurfaceContract& surface)
+{
+  return (static_cast<uint64_t>(surface.encoding) << 16) |
+         (static_cast<uint64_t>(surface.channelDepth) << 8) |
+         static_cast<uint64_t>(surface.range);
+}
+
+uint16_t CoordinatorOperationCode(std::string_view operation) noexcept
+{
+  constexpr std::string_view operations[]{
+      "cancel-pending-for-replacement", "request-rebound-active", "request-pending",
+      "adopt-existing-baseline", "mark-ready", "bind-runtime-output-target",
+      "replace-cancelled-runtime-candidate", "discard-prepared-runtime-candidate",
+      "begin-destructive-activation", "abort-destructive-activation", "record-previous-surface",
+      "fail-pending", "fail-destructive-activation", "restore-active", "fail-restoration"};
+  for (std::size_t i = 0; i < std::size(operations); ++i)
+  {
+    if (operations[i] == operation)
+      return static_cast<uint16_t>(i + 1);
+  }
+  return 0;
+}
+
+uint16_t CoordinatorResultCode(std::string_view result) noexcept
+{
+  constexpr std::string_view results[]{
+      "CANCELLED", "CANCELLED_OLDER_PENDING", "REBOUND_ACTIVE", "REQUESTED",
+      "ADOPTED_BASELINE", "READY", "DISCARDED", "ACTIVATING", "PRESERVED", "DESTROYED",
+      "FAILED_PRESERVED_ACTIVE", "ACTIVATION_FAILED_INACTIVE", "RESTORED_ACTIVE",
+      "RESTORATION_FAILED_INACTIVE"};
+  for (std::size_t i = 0; i < std::size(results); ++i)
+  {
+    if (results[i] == result)
+      return static_cast<uint16_t>(i + 1);
+  }
+  return 0;
+}
 
 CoordinatorStateSnapshot SnapshotState(const std::optional<ActiveOutputRecord>& active,
                                        const std::optional<PendingOutputRecord>& pending)
@@ -42,11 +107,30 @@ CoordinatorStateSnapshot SnapshotState(const std::optional<ActiveOutputRecord>& 
     if (active->transitionProvenance)
       snapshot.activeCorrelationTransition =
           active->transitionProvenance->transitionGeneration;
+    snapshot.activeOutputGeneration = active->outputGeneration;
+    if (active->targetUse)
+    {
+      snapshot.activeTargetGeneration = active->targetUse->targetGeneration.value;
+      snapshot.activeSurfaceGeneration = active->targetUse->targetIdentity.surface.generation;
+      snapshot.activeDrawable = active->targetUse->targetIdentity.drawable.value;
+    }
+    if (active->authorization.runtimeOutputRequest)
+    {
+      snapshot.activeRequestGeneration = active->authorization.runtimeOutputRequest->generation;
+      snapshot.activeRequestSemantics = PackOutputRequest(active->authorization.runtimeOutputRequest);
+    }
+    snapshot.activeMetadataSemantics = PackMetadata(active->contracts.metadata);
+    snapshot.activeSurfaceSemantics = PackSurface(active->contracts.surface);
   }
   if (pending)
   {
     snapshot.pendingTransition = pending->transitionGeneration;
     snapshot.pendingState = static_cast<int>(pending->state);
+    if (pending->authorization.runtimeOutputRequest)
+    {
+      snapshot.pendingRequestGeneration = pending->authorization.runtimeOutputRequest->generation;
+      snapshot.pendingRequestSemantics = PackOutputRequest(pending->authorization.runtimeOutputRequest);
+    }
   }
   return snapshot;
 }
@@ -56,6 +140,37 @@ void LogStateMutation(const char* operation,
                       const char* result, const CoordinatorStateSnapshot& before,
                       const CoordinatorStateSnapshot& after)
 {
+  const uint16_t resultCode = CoordinatorResultCode(result);
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VIDEO_OUTPUT_AUTHORITY,
+      KODI::UTILS::FlightEvent::STATE, resultCode, CoordinatorOperationCode(operation),
+      {incoming ? incoming->coordinatorLifetimeIdentity.value : 0,
+       incoming ? incoming->transitionGeneration : 0,
+       before.activeOwner, after.activeOwner, before.activeTransition,
+       after.activeTransition, before.pendingTransition, after.pendingTransition,
+       before.activeCorrelationLifetime, before.activeCorrelationTransition,
+       after.activeCorrelationLifetime, after.activeCorrelationTransition});
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VIDEO_OUTPUT_AUTHORITY,
+      KODI::UTILS::FlightEvent::STATE, resultCode,
+      static_cast<uint16_t>(100 + CoordinatorOperationCode(operation)),
+      {before.activeOutputGeneration, after.activeOutputGeneration,
+       before.activeTargetGeneration, after.activeTargetGeneration,
+       before.activeSurfaceGeneration, after.activeSurfaceGeneration,
+       before.activeDrawable, after.activeDrawable,
+       static_cast<uint64_t>(before.pendingState + 1),
+       static_cast<uint64_t>(after.pendingState + 1),
+       before.pendingRequestGeneration, after.pendingRequestGeneration});
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VIDEO_OUTPUT_AUTHORITY,
+      KODI::UTILS::FlightEvent::STATE, resultCode,
+      static_cast<uint16_t>(200 + CoordinatorOperationCode(operation)),
+      {before.activeRequestGeneration, after.activeRequestGeneration,
+       before.activeRequestSemantics, after.activeRequestSemantics,
+       before.pendingRequestGeneration, after.pendingRequestGeneration,
+       before.pendingRequestSemantics, after.pendingRequestSemantics,
+       before.activeMetadataSemantics, after.activeMetadataSemantics,
+       before.activeSurfaceSemantics, after.activeSurfaceSemantics});
   CLog::Log(LOGINFO,
             "OUTPUT-COORDINATOR-MUTATION operation={} incoming={}:{} result={} "
             "activeOwner={}->{} activeTransition={}->{} activeCorrelation={}:{}->{}:{} "
@@ -567,15 +682,23 @@ OutputCoordinatorResult VideoOutputCoordinator::PreparePhysicalActivationPlan(
   if (m_preparedActivation || !m_pending || m_pending->state != PendingOutputState::READY ||
       correlation != Correlate(m_pending->transitionGeneration).value_or(
                          OutputTransitionCorrelation{}))
+  {
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
-            correlation.transitionGeneration};
+            correlation.transitionGeneration, std::nullopt, std::nullopt,
+            OutputTransitionFailure::NONE, std::nullopt,
+            PhysicalActivationPlanRejection::COORDINATOR_STATE};
+  }
 
   if (m_physicalActivationPlan && IsPhysicalActivationPlanCurrent(*m_physicalActivationPlan))
   {
     if (m_physicalActivationPlan->predecessorRuntimeIdentity != context.predecessorRuntime ||
         m_physicalActivationPlan->candidateRuntimeIdentity != context.candidateRuntime)
+    {
       return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
-              correlation.transitionGeneration};
+              correlation.transitionGeneration, std::nullopt, std::nullopt,
+              OutputTransitionFailure::NONE, std::nullopt,
+              PhysicalActivationPlanRejection::RUNTIME_LINEAGE_MISMATCH};
+    }
     plan = *m_physicalActivationPlan;
     return {OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED,
             correlation.transitionGeneration};
@@ -591,8 +714,12 @@ OutputCoordinatorResult VideoOutputCoordinator::PreparePhysicalActivationPlan(
       ((context.predecessorRuntime || context.candidateRuntime) &&
        (context.predecessorRuntime.has_value() != static_cast<bool>(m_active) ||
         !context.candidateRuntime)))
+  {
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES,
-            correlation.transitionGeneration};
+            correlation.transitionGeneration, std::nullopt, std::nullopt,
+            OutputTransitionFailure::NONE, std::nullopt,
+            PhysicalActivationPlanRejection::INVALID_RUNTIME_CONTEXT};
+  }
 
   const bool surfaceChanges =
       !m_active || !HasSamePhysicalOutputSurfaceContract(m_active->contracts.surface,
@@ -825,7 +952,10 @@ OutputCoordinatorResult VideoOutputCoordinator::AdoptExistingOutputBaseline(
     const VideoOutputContracts& contracts,
     const OutputResourceTokens& resources)
 {
-  if (m_active || m_pending || m_preparedActivation || !m_retiring.empty())
+  // The exact physically active baseline may be discovered after a successor has already been
+  // requested. Adopting that predecessor must preserve, not promote or cancel, the pending
+  // transaction.
+  if (m_active || m_preparedActivation || !m_retiring.empty())
     return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
   if (!m_coordinatorLifetimeIdentity.IsValid() || !targetUse.IsValid())
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
@@ -874,10 +1004,10 @@ OutputCoordinatorResult VideoOutputCoordinator::AdoptExistingOutputBaseline(
   baseline.physicalAvailability = ActiveOutputRecord::PhysicalAvailability::DRAWABLE;
   baseline.ownerIdentity = *ownerIdentity;
   baseline.transitionProvenance.reset();
+  const auto before = SnapshotState(m_active, m_pending);
   m_active = std::move(baseline);
   LogStateMutation("adopt-existing-baseline", std::nullopt, "ADOPTED_BASELINE",
-                   SnapshotState(std::nullopt, std::nullopt),
-                   SnapshotState(m_active, m_pending));
+                   before, SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::ADOPTED_BASELINE, 0, *outputGeneration};
 }
 

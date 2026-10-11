@@ -239,6 +239,7 @@ struct OutputResourceRequirement
   {
     return token ? &*token : nullptr;
   }
+  bool operator==(const OutputResourceRequirement&) const = default;
 };
 
 struct OutputResourceTokens
@@ -252,6 +253,7 @@ struct OutputResourceTokens
   // target contract itself remains unchanged. Absence means this transition does not replace
   // that physical owner; NOT_REQUIRED explicitly means the successor has no such owner.
   std::optional<OutputResourceRequirement> runtimeOutputTarget;
+  bool operator==(const OutputResourceTokens&) const = default;
 };
 
 struct ActiveOutputRecord
@@ -359,6 +361,7 @@ struct RetiringOutputResource
 {
   std::optional<OutputResourceToken> token;
   OutputResourceRetirementState state{OutputResourceRetirementState::NOT_REQUIRED};
+  bool operator==(const RetiringOutputResource&) const = default;
 };
 
 enum class RetiringOutputState
@@ -416,6 +419,14 @@ enum class OutputCoordinatorResultCode
   TRANSITION_IN_PROGRESS,
 };
 
+enum class PhysicalActivationPlanRejection
+{
+  NONE,
+  COORDINATOR_STATE,
+  RUNTIME_LINEAGE_MISMATCH,
+  INVALID_RUNTIME_CONTEXT,
+};
+
 struct OutputCoordinatorGenerationState
 {
   uint64_t transitionGeneration{0};
@@ -438,13 +449,15 @@ struct OutputCoordinatorResult
       std::optional<uint64_t> resultOutputGeneration = std::nullopt,
       std::optional<uint64_t> resultCancelledTransitionGeneration = std::nullopt,
       OutputTransitionFailure resultFailure = OutputTransitionFailure::NONE,
-      std::optional<uint64_t> resultActivationAttemptGeneration = std::nullopt)
+      std::optional<uint64_t> resultActivationAttemptGeneration = std::nullopt,
+      PhysicalActivationPlanRejection planRejection = PhysicalActivationPlanRejection::NONE)
     : code(resultCode),
       transitionGeneration(resultTransitionGeneration),
       outputGeneration(resultOutputGeneration),
       cancelledTransitionGeneration(resultCancelledTransitionGeneration),
       failure(resultFailure),
-      activationAttemptGeneration(resultActivationAttemptGeneration)
+      activationAttemptGeneration(resultActivationAttemptGeneration),
+      physicalActivationPlanRejection(planRejection)
   {
   }
 
@@ -455,6 +468,8 @@ struct OutputCoordinatorResult
   OutputTransitionFailure failure{OutputTransitionFailure::NONE};
   std::optional<uint64_t> activationAttemptGeneration;
   std::optional<OutputTransitionCorrelation> correlation;
+  PhysicalActivationPlanRejection physicalActivationPlanRejection{
+      PhysicalActivationPlanRejection::NONE};
 };
 
 struct OutputCoordinatorActivationTicket
@@ -579,6 +594,10 @@ public:
   explicit VideoOutputCoordinator(OutputCoordinatorGenerationState generations = {});
 
   [[nodiscard]] const std::optional<ActiveOutputRecord>& GetActive() const { return m_active; }
+  [[nodiscard]] const std::optional<PhysicalActivationPlan>& GetPhysicalActivationPlan() const
+  {
+    return m_physicalActivationPlan;
+  }
   // Raw coordinator inspection. Live video, GUI, and output consumers must use
   // GetDrawableActive() so destroyed physical surfaces cannot be selected.
   [[nodiscard]] const ActiveOutputRecord* GetDrawableActive() const
@@ -603,6 +622,10 @@ public:
   }
   [[nodiscard]] std::optional<OutputTransitionCorrelation> Correlate(
       uint64_t transitionGeneration) const;
+  [[nodiscard]] bool HasPreparedActivation() const noexcept
+  {
+    return m_preparedActivation.has_value();
+  }
   [[nodiscard]] PresentationTargetRetirementEvidenceState
   ObservePresentationTargetOutputRetirement(
       const PresentationTargetUseCorrelation& target) const;

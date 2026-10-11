@@ -7,6 +7,7 @@
 
 #include "LibplaceboBackend.h"
 #include "LibplaceboRenderOperation.h"
+#include "utils/FlightRecorder.h"
 
 #include <mutex>
 #include <optional>
@@ -58,6 +59,9 @@ public:
   [[nodiscard]] bool Initialize(const LibplaceboBackendSnapshot& snapshot);
   [[nodiscard]] bool IsExactFor(const LibplaceboBackendSnapshot& snapshot) const;
   [[nodiscard]] bool IsInitialized() const { return m_renderer != nullptr; }
+  // Rebind a transaction-local execution adapter between fully reconciled
+  // operations while retaining renderer-owned reusable GPU state.
+  void SetExecutionApi(LibplaceboRenderExecutionApi executionApi);
 
   /*! \brief Reset libplacebo renderer temporal state on an authoritative source discontinuity.
    *
@@ -77,6 +81,11 @@ public:
 
   /*!\brief Borrowed renderer handle, valid only while this core is initialized. */
   [[nodiscard]] pl_renderer Renderer() const { return m_renderer; }
+  // Diagnostic correlation only; this carries no rendering authority.
+  void SetFlightVideoIdentity(KODI::UTILS::FlightVideoWorkIdentity identity) noexcept
+  {
+    m_flightVideoIdentity = identity;
+  }
 
   /*!\brief Destroys only the core-owned renderer; safe to call repeatedly. */
   void Shutdown();
@@ -92,7 +101,9 @@ private:
   std::mutex m_renderMutex;
   std::optional<bool> m_peakDetectionEnabled;
   std::optional<VideoPictureIdentity> m_peakDetectionSource;
+  std::optional<VideoPictureIdentity> m_lastPresentationSource;
   uint64_t m_peakDetectionSettingsGeneration{};
+  std::optional<KODI::UTILS::FlightVideoWorkIdentity> m_flightVideoIdentity;
 
   void ResetTemporalStateLocked();
   void PreparePeakDetectionStateLocked(const LibplaceboRenderExecutionRequest& request);

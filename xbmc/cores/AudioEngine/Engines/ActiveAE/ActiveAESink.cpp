@@ -16,10 +16,12 @@
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
 #include "utils/EndianSwap.h"
+#include "utils/FlightRecorder.h"
 #include "utils/MemUtils.h"
 #include "utils/log.h"
 
 #include <algorithm>
+#include <bit>
 #include <new> // for std::bad_alloc
 #include <optional>
 #include <sstream>
@@ -2653,6 +2655,16 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     pending->sequence = samples->audioSubmissionSequence;
     pending->submissionClass = samples->audioSubmissionClass;
     pending->totalPhysicalFrames = totalFrames;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+        KODI::UTILS::FlightEvent::ADMIT, 0, 23,
+        {pending->streamId, pending->generation, pending->sequence,
+         pending->submissionClass, pending->totalPhysicalFrames, 0, frames,
+         static_cast<uint64_t>(m_requestedFormat.m_dataFormat),
+         static_cast<uint64_t>(m_sinkFormat.m_sampleRate),
+         static_cast<uint64_t>(m_sinkFormat.m_frameSize),
+         samples->audioSourceOrdinal,
+         std::bit_cast<uint64_t>(static_cast<double>(samples->timestamp))});
 
     if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack)
     {
@@ -2784,6 +2796,19 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
             buffer,
             maxFrames,
             pending->acceptedPhysicalFrames);
+
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+        transportResult.acceptedFrames != 0 ? KODI::UTILS::FlightEvent::SUBMIT
+                                            : KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(transportResult.status), 22,
+        {pending->streamId, pending->generation, pending->sequence,
+         pending->submissionClass, pending->totalPhysicalFrames,
+         pending->acceptedPhysicalFrames, maxFrames, transportResult.acceptedFrames,
+         static_cast<uint64_t>(transportResult.preparedRange.epoch),
+         static_cast<uint64_t>(transportResult.preparedRange.beginFrame),
+         static_cast<uint64_t>(transportResult.preparedRange.endFrame),
+         static_cast<uint64_t>(m_requestedFormat.m_dataFormat)});
 
     written =
         transportResult.acceptedFrames;

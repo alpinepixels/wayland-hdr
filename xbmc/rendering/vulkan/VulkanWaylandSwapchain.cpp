@@ -1,6 +1,7 @@
 #include "VulkanWaylandSwapchain.h"
 
 #include "utils/log.h"
+#include "utils/FlightRecorder.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -375,6 +376,17 @@ VulkanWaylandAcquireStatus VulkanWaylandSwapchain::Acquire(
   const VkResult result = m_api.acquireNextImage(m_device, m_swapchain, timeout,
                                                   m_images[semaphoreIndex].acquireSemaphore,
                                                   fence, &imageIndex);
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+      result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR
+          ? KODI::UTILS::FlightEvent::ADMIT
+          : KODI::UTILS::FlightEvent::DEFER,
+      static_cast<uint16_t>(result), 101,
+      {m_surfaceGeneration, m_swapchainGeneration, imageIndex,
+       imageIndex < m_images.size() ? m_images[imageIndex].generation : 0,
+       semaphoreIndex, m_executionContext.contextGeneration,
+       static_cast<uint64_t>(m_colorSpace), static_cast<uint64_t>(m_format), timeout,
+       m_images.size(), 0, 0});
   switch (result)
   {
     case VK_SUCCESS:
@@ -435,6 +447,16 @@ VulkanWaylandPresentStatus VulkanWaylandSwapchain::Present(
   presentInfo.pSwapchains = &m_swapchain;
   presentInfo.pImageIndices = &imageIndex;
   const VkResult result = m_api.queuePresent(presentQueue, &presentInfo);
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+      result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR
+          ? KODI::UTILS::FlightEvent::SUBMIT
+          : KODI::UTILS::FlightEvent::REJECT,
+      static_cast<uint16_t>(result), 100,
+      {attemptedIdentity.surfaceGeneration, attemptedIdentity.swapchainGeneration,
+       attemptedIdentity.imageGeneration, imageIndex, attemptedIdentity.serial,
+       m_executionContext.contextGeneration, static_cast<uint64_t>(m_colorSpace),
+       static_cast<uint64_t>(m_format)});
   operation.result = result;
   operation.identity = attemptedIdentity;
   operation.releaseFenceRequired = m_presentFenceEnabled;
@@ -518,10 +540,35 @@ VulkanWaylandPresentReleaseStatus VulkanWaylandSwapchain::PollPresentRelease(
     return VulkanWaylandPresentReleaseStatus::RELEASED;
   const VkResult status = m_api.getFenceStatus(m_device, it->presentFence);
   if (status == VK_NOT_READY)
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+        KODI::UTILS::FlightEvent::DEFER, static_cast<uint16_t>(status), 102,
+        {operation.surfaceGeneration, operation.swapchainGeneration,
+         operation.imageGeneration, operation.serial,
+         operation.executionContext.contextGeneration, it->presentSerial,
+         it->presentFenceArmed, it->presentReleaseObserved, 0, 0, 0, 0});
     return VulkanWaylandPresentReleaseStatus::PENDING;
+  }
   if (status != VK_SUCCESS)
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+        KODI::UTILS::FlightEvent::REJECT, static_cast<uint16_t>(status), 103,
+        {operation.surfaceGeneration, operation.swapchainGeneration,
+         operation.imageGeneration, operation.serial,
+         operation.executionContext.contextGeneration, it->presentSerial,
+         it->presentFenceArmed, it->presentReleaseObserved, 0, 0, 0, 0});
     return VulkanWaylandPresentReleaseStatus::QUERY_FAILED;
+  }
   it->presentReleaseObserved = true;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+      KODI::UTILS::FlightEvent::COMPLETE, static_cast<uint16_t>(status), 104,
+      {operation.surfaceGeneration, operation.swapchainGeneration,
+       operation.imageGeneration, operation.serial,
+       operation.executionContext.contextGeneration, it->presentSerial,
+       it->presentFenceArmed, it->presentReleaseObserved, 0, 0, 0, 0});
   return VulkanWaylandPresentReleaseStatus::RELEASED;
 }
 
@@ -538,6 +585,13 @@ VulkanWaylandPresentReleaseStatus VulkanWaylandSwapchain::ResetPresentFenceForRe
   it->presentFenceArmed = false;
   it->presentReleaseObserved = false;
   it->presentSerial = 0;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+      KODI::UTILS::FlightEvent::RETIRE, static_cast<uint16_t>(VK_SUCCESS), 105,
+      {operation.surfaceGeneration, operation.swapchainGeneration,
+       operation.imageGeneration, operation.serial,
+       operation.executionContext.contextGeneration, it->presentSerial,
+       it->presentFenceArmed, it->presentReleaseObserved, 0, 0, 0, 0});
   return VulkanWaylandPresentReleaseStatus::RELEASED;
 }
 
@@ -590,6 +644,13 @@ VulkanWaylandAcquiredReleaseStatus VulkanWaylandSwapchain::ReleaseAcquiredImage(
     m_api.destroySemaphore(m_device, image.renderFinishedSemaphore, nullptr);
     image.renderFinishedSemaphore = newRenderFinishedSemaphore;
   }
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+      KODI::UTILS::FlightEvent::RETIRE, static_cast<uint16_t>(VK_SUCCESS), 106,
+      {acquired.swapchainGeneration, acquired.imageGeneration, acquired.index,
+       m_surfaceGeneration, m_executionContext.contextGeneration,
+       acquireSemaphoreConsumed, renderFinishedSemaphoreConsumed,
+       replaceRenderFinished, 0, 0, 0, 0});
   return VulkanWaylandAcquiredReleaseStatus::RELEASED;
 }
 } // namespace KODI::RENDERING::VULKAN

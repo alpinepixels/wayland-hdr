@@ -32,6 +32,13 @@ public:
                                  std::unique_ptr<VulkanRuntimeSdrOutputGraph>>
   Create(const VulkanRuntimeSdrOutputGraphInput& input);
   [[nodiscard]] VulkanSdrOutputExecutor& Executor() noexcept { return *m_executor; }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    if (m_executor)
+      m_executor->SetCommandOrigin(origin);
+    if (m_targets)
+      m_targets->SetCommandOrigin(origin);
+  }
   [[nodiscard]] VulkanOutputTargetPool& Targets() noexcept { return *m_targets; }
   [[nodiscard]] const VulkanOutputTargetPool& Targets() const noexcept { return *m_targets; }
   [[nodiscard]] VulkanCompletedSdrOutputPublication& Publication() noexcept { return m_publication; }

@@ -1,4 +1,5 @@
 #include "VulkanQueueAuthority.h"
+#include "utils/FlightRecorder.h"
 
 #include <cassert>
 #include <exception>
@@ -67,7 +68,23 @@ std::optional<VulkanQueueLock> VulkanQueueAuthority::Acquire(
       return std::nullopt;
   }
 
+  const bool traceQueueWait = KODI::UTILS::FlightRecorderIsEnabled();
+  const auto queueFacts = [this, coordinate]()
+  {
+    return std::array<uint64_t, 12>{m_identity.contextGeneration, coordinate.family,
+                                    coordinate.index};
+  };
+  if (traceQueueWait)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE, 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoStage::VULKAN_QUEUE_MUTEX_WAIT_BEGIN),
+        queueFacts());
   VulkanQueueLock lock{record->mutex};
+  if (traceQueueWait)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoStage::VULKAN_QUEUE_MUTEX_WAIT_END),
+        queueFacts());
   {
     std::lock_guard admissionLock(m_admissionMutex);
     if (m_closedForTerminalTeardown)
@@ -109,10 +126,23 @@ void VulkanQueueAuthority::LockCallback(void* context, uint32_t family, uint32_t
 {
   auto* authority = static_cast<VulkanQueueAuthority*>(context);
   assert(authority);
+  const bool traceQueue = KODI::UTILS::FlightRecorderIsEnabled();
+  const auto queueFacts = [authority, family, index]()
+  { return std::array<uint64_t, 12>{authority->m_identity.contextGeneration, family, index}; };
+  if (traceQueue)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE, 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoStage::VULKAN_QUEUE_LOCK_ATTEMPT),
+        queueFacts());
   auto lock = authority->Acquire({family, index});
   assert(lock && "libplacebo requested an unregistered Vulkan queue");
   if (!lock)
     std::terminate();
+  if (traceQueue)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoStage::VULKAN_QUEUE_LOCK_ACQUIRED),
+        queueFacts());
   lock->m_lock.release();
 }
 
@@ -123,7 +153,14 @@ void VulkanQueueAuthority::UnlockCallback(void* context, uint32_t family, uint32
   auto* record = authority ? authority->Find({family, index}) : nullptr;
   assert(record && "libplacebo unlocked an unregistered Vulkan queue");
   if (record)
+  {
     record->mutex.unlock();
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightVideoStage::VULKAN_QUEUE_LOCK_RELEASED),
+          {authority->m_identity.contextGeneration, family, index});
+  }
 }
 
 } // namespace KODI::RENDERING::VULKAN

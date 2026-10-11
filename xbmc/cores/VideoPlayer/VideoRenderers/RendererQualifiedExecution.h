@@ -10,6 +10,7 @@
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/PresentationTargetIdentity.h"
+#include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 
 #include <cstdint>
 #include <optional>
@@ -68,6 +69,7 @@ struct QualifiedVideoExecutionContributors
   SourceContributorIdentity primary;
   std::optional<EnhancedVideoContributorExecutionFacts> enhancement;
   std::optional<LayeredContributionAssociation> association;
+  std::optional<VideoPresentationWorkTicket> presentationWorkTicket{};
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
@@ -265,9 +267,21 @@ struct QualifiedVideoExecution
     if (!contributors.IsStructurallyValid())
       return false;
     if (const auto* direct = DirectAuthorization())
-      return direct->IsGenerationQualified();
+      return direct->IsGenerationQualified() &&
+             (!contributors.presentationWorkTicket ||
+              (contributors.presentationWorkTicket->IsValid() &&
+               contributors.presentationWorkTicket->source == direct->identity &&
+               contributors.presentationWorkTicket->handle == direct->handle &&
+               contributors.presentationWorkTicket->rendererExecutionGeneration ==
+                   direct->rendererExecutionGeneration));
     if (const auto* process = ProcessRequest())
-      return process->IsGenerationQualified();
+      return process->IsGenerationQualified() &&
+             (!contributors.presentationWorkTicket ||
+              (contributors.presentationWorkTicket->IsValid() &&
+               contributors.presentationWorkTicket->source == process->identity &&
+               contributors.presentationWorkTicket->handle == process->handle &&
+               contributors.presentationWorkTicket->rendererExecutionGeneration ==
+                   process->rendererExecutionGeneration));
     return false;
   }
   [[nodiscard]] const VideoPictureIdentity* Identity() const noexcept

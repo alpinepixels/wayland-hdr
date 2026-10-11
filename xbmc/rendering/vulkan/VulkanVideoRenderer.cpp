@@ -12,6 +12,7 @@
 #include "VulkanRuntimeBundle.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "utils/log.h"
+#include "utils/FlightRecorder.h"
 
 #include <algorithm>
 #include <atomic>
@@ -841,6 +842,14 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
       target->targetGeneration,
       target->imageGeneration,
       prepared.publicationGeneration);
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VIDEO_RENDERER,
+      KODI::UTILS::FlightEvent::COMPLETE, 1, 0,
+      {target->source.epoch, target->source.sequence, target->source.timelineGeneration,
+       static_cast<uint64_t>(handle.index), handle.generation, facts->executionContextGeneration,
+       target->targetGeneration, prepared.publicationGeneration,
+       target->workTicket ? target->workTicket->identity.authorityGeneration : 0,
+       target->workTicket ? target->workTicket->identity.value : 0});
 }
 
 void VulkanVideoRenderer::PrepareQualifiedOutputRenderTarget(
@@ -884,6 +893,23 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   auto* graph = acknowledgement ? acknowledgement->graph : nullptr;
   const auto& sourceLayout = picture.sourceColorState.layout;
   const char* sourcePixelFormat = av_get_pix_fmt_name(sourceLayout.pixelFormat);
+  const auto* const workTicket = execution.contributors.presentationWorkTicket
+                                     ? &*execution.contributors.presentationWorkTicket
+                                     : nullptr;
+  KODI::UTILS::FlightVideoWorkIdentity flightIdentity{
+      picture.identity.epoch,
+      picture.identity.sequence,
+      picture.identity.timelineGeneration,
+      workTicket ? workTicket->identity.authorityGeneration : 0,
+      workTicket ? workTicket->identity.value : 0,
+      static_cast<uint64_t>(handle.index),
+      handle.generation,
+      execution.RendererExecutionGeneration(),
+      acknowledgement ? acknowledgement->runtimeGeneration : 0,
+      graph ? graph->ExecutionContext().contextGeneration : 0,
+      0,
+      0};
+  KODI::UTILS::FlightVideoTraceScope synchronousLogTrace{flightIdentity};
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
       "VD5-RENDERER-SUBMIT carrier={} layout={} pixelFormat={} executionIdentity={}:{} "
@@ -966,7 +992,12 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
 
   if (graph->HasPendingSubmission() || graph->Producer().HasActiveTransaction())
   {
+    KODI::UTILS::FlightVideoSpan reconcileSpan{
+        KODI::UTILS::FlightVideoStage::RENDERER_PENDING_RECONCILE,
+        graph->Producer().CurrentFlightIdentity()};
     const auto completion = graph->ReconcilePendingSubmission();
+    reconcileSpan.SetResult(static_cast<uint16_t>(completion.status));
+    reconcileSpan.Finish();
     const bool terminal =
         completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS ||
         completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED;
@@ -1000,7 +1031,27 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   const auto& layout = picture.sourceColorState.layout;
   const uint32_t width = layout.visibleWidth != 0 ? layout.visibleWidth : layout.decodedWidth;
   const uint32_t height = layout.visibleHeight != 0 ? layout.visibleHeight : layout.decodedHeight;
+  KODI::UTILS::FlightVideoSpan graphSubmitSpan{
+      KODI::UTILS::FlightVideoStage::RENDERER_GRAPH_SUBMIT, flightIdentity};
   const auto render = graph->Submit(picture, execution, {}, color, width, height);
+  graphSubmitSpan.SetResult(static_cast<uint16_t>(render.status));
+  graphSubmitSpan.Finish();
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VIDEO_RENDERER,
+      render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS
+          ? KODI::UTILS::FlightEvent::SUBMIT
+          : render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER
+                ? KODI::UTILS::FlightEvent::DEFER
+                : KODI::UTILS::FlightEvent::REJECT,
+      static_cast<uint16_t>(render.status), 0,
+      {picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+       static_cast<uint64_t>(handle.index), handle.generation,
+       execution.RendererExecutionGeneration(),
+       acknowledgement->runtimeGeneration, graph->ExecutionContext().contextGeneration,
+       execution.contributors.presentationWorkTicket
+           ? execution.contributors.presentationWorkTicket->identity.authorityGeneration : 0,
+       execution.contributors.presentationWorkTicket
+           ? execution.contributors.presentationWorkTicket->identity.value : 0});
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=GRAPH_RESULT status={}({}) sourceLayout={} "
              "pixelFormat={} width={} height={} rendererExecutionGeneration={} "

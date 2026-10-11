@@ -59,6 +59,15 @@ public:
   {
     return m_targets->HasOutstandingOwnership() || m_resolver->HasOutstandingWork();
   }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    if (m_resolver)
+      m_resolver->SetCommandOrigin(origin);
+    if (m_consumer)
+      m_consumer->SetCommandOrigin(origin);
+    if (m_targets)
+      m_targets->SetCommandOrigin(origin);
+  }
 
 private:
   VulkanRuntimeGuiGraph(VulkanRuntimeFoundation& foundation,

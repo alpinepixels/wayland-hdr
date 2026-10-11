@@ -105,6 +105,7 @@ enum class VulkanCompositionTargetSlotState
 };
 
 class VulkanCompositionTargetPool;
+class VulkanCompositionTargetReadLease;
 
 class VulkanCompositionTargetLease final
 {
@@ -122,11 +123,17 @@ public:
 
   [[nodiscard]] VulkanCompositionTargetPoolStatus MarkPending(
       const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanCompositionTargetPoolStatus MarkPending(
+      const VulkanCompletionToken& token,
+      const VulkanGpuCompletionDependency& acceptedSubmission) noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseUnconsumed() noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseCompleted() noexcept;
   [[nodiscard]] bool RecordAcquiredLayoutBarrier(VkCommandBuffer commandBuffer,
                                                  VkImageLayout oldLayout,
                                                  VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool ReserveDependentRead(
+      const VulkanGpuCompletionDependency& dependency,
+      VulkanCompositionTargetReadLease& readLease) noexcept;
 
 private:
   friend class VulkanCompositionTargetPool;
@@ -136,6 +143,47 @@ private:
   VulkanCompositionTargetPool* m_pool{};
   VulkanCompositionTargetIdentity m_identity;
   VulkanCompositionTargetView m_view;
+  bool m_active{};
+};
+
+//! One downstream GPU read reserved against one exact pending producer write.
+//! It does not make the target generally complete or reusable.
+class VulkanCompositionTargetReadLease final
+{
+public:
+  VulkanCompositionTargetReadLease() = default;
+  ~VulkanCompositionTargetReadLease();
+  VulkanCompositionTargetReadLease(const VulkanCompositionTargetReadLease&) = delete;
+  VulkanCompositionTargetReadLease& operator=(const VulkanCompositionTargetReadLease&) = delete;
+  VulkanCompositionTargetReadLease(VulkanCompositionTargetReadLease&&) noexcept;
+  VulkanCompositionTargetReadLease& operator=(VulkanCompositionTargetReadLease&&) noexcept;
+
+  [[nodiscard]] bool IsValid() const noexcept { return m_pool != nullptr && m_active; }
+  [[nodiscard]] const VulkanCompositionTargetIdentity& Identity() const noexcept
+  {
+    return m_identity;
+  }
+  [[nodiscard]] const VulkanGpuCompletionDependency& Dependency() const noexcept
+  {
+    return m_dependency;
+  }
+  [[nodiscard]] VulkanCompositionTargetPoolStatus MarkSubmitted(
+      const VulkanGpuCompletionDependency& consumer) noexcept;
+  [[nodiscard]] bool RecordLayoutBarrier(VkCommandBuffer commandBuffer,
+                                         VkImageLayout oldLayout,
+                                         VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool ReleaseUnsubmitted() noexcept;
+  [[nodiscard]] bool ReleaseCompleted() noexcept;
+  void ContainAfterUncertainUse() noexcept;
+
+private:
+  friend class VulkanCompositionTargetPool;
+  VulkanCompositionTargetReadLease(VulkanCompositionTargetPool* pool,
+                                   VulkanCompositionTargetIdentity identity,
+                                   VulkanGpuCompletionDependency dependency) noexcept;
+  VulkanCompositionTargetPool* m_pool{};
+  VulkanCompositionTargetIdentity m_identity;
+  VulkanGpuCompletionDependency m_dependency;
   bool m_active{};
 };
 
@@ -160,10 +208,30 @@ public:
       VulkanCompositionTargetLease& lease) noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus MarkPending(
       VulkanCompositionTargetLease& lease, const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanCompositionTargetPoolStatus MarkPending(
+      VulkanCompositionTargetLease& lease,
+      const VulkanCompletionToken& token,
+      const VulkanGpuCompletionDependency& acceptedSubmission) noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus Poll() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseCompleted(
       VulkanCompositionTargetLease& lease) noexcept;
+  [[nodiscard]] bool ReserveDependentRead(VulkanCompositionTargetLease& lease,
+                                          const VulkanGpuCompletionDependency& dependency,
+                                          VulkanCompositionTargetReadLease& readLease) noexcept;
+  [[nodiscard]] VulkanCompositionTargetPoolStatus MarkDependentReadSubmitted(
+      VulkanCompositionTargetReadLease& lease,
+      const VulkanGpuCompletionDependency& consumer) noexcept;
+  [[nodiscard]] bool RecordDependentReadLayoutBarrier(
+      VulkanCompositionTargetReadLease& lease,
+      VkCommandBuffer commandBuffer,
+      VkImageLayout oldLayout,
+      VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool ReleaseUnsubmittedDependentRead(
+      VulkanCompositionTargetReadLease& lease) noexcept;
+  [[nodiscard]] bool ReleaseCompletedDependentRead(
+      VulkanCompositionTargetReadLease& lease) noexcept;
+  void ContainDependentRead(VulkanCompositionTargetReadLease& lease) noexcept;
   [[nodiscard]] bool RecordAcquiredLayoutBarrier(VulkanCompositionTargetLease& lease,
                                                  VkCommandBuffer commandBuffer,
                                                  VkImageLayout oldLayout,
@@ -191,6 +259,14 @@ public:
   //! Observe the immutable physical pool contract without acquiring a slot.
   [[nodiscard]] std::optional<VulkanCompositionTargetPreparation>
   ObservePreparation() const noexcept;
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    for (auto& slot : m_slots)
+    {
+      if (slot.target)
+        slot.target->SetCommandOrigin(origin);
+    }
+  }
 
 private:
   struct Slot
@@ -200,6 +276,16 @@ private:
     VulkanCompositionTargetIdentity identity;
     VulkanCompositionTargetView view;
     VulkanCompletionToken token;
+    VulkanGpuCompletionDependency acceptedSubmission;
+    bool producerComplete{};
+    VulkanCompletionToken dependentToken;
+    bool dependentReadReserved{};
+    bool dependentReadSubmitted{};
+    bool dependentComplete{};
+    bool dependentLayoutRecorded{};
+    VkImageLayout dependentLayoutOld{VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageLayout dependentLayoutNew{VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageLayout dependentQueuedLayout{VK_IMAGE_LAYOUT_UNDEFINED};
     bool hasRecordedLayoutTransition{};
     VkImageLayout recordedOldLayout{VK_IMAGE_LAYOUT_UNDEFINED};
     VkImageLayout recordedNewLayout{VK_IMAGE_LAYOUT_UNDEFINED};

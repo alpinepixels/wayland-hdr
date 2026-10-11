@@ -88,6 +88,12 @@ bool CLibplaceboRenderCore::IsExactFor(const LibplaceboBackendSnapshot& snapshot
          snapshot.executionDomain == m_executionDomain;
 }
 
+void CLibplaceboRenderCore::SetExecutionApi(LibplaceboRenderExecutionApi executionApi)
+{
+  std::lock_guard<std::mutex> lock(m_renderMutex);
+  m_executionApi = executionApi;
+}
+
 void CLibplaceboRenderCore::ResetTemporalStateLocked()
 {
   if (m_renderer != nullptr && m_rendererApi.flushCache != nullptr)
@@ -102,6 +108,7 @@ void CLibplaceboRenderCore::ResetTemporalState()
 {
   std::lock_guard<std::mutex> lock(m_renderMutex);
   ResetTemporalStateLocked();
+  m_lastPresentationSource.reset();
 }
 
 void CLibplaceboRenderCore::PreparePeakDetectionStateLocked(
@@ -110,6 +117,13 @@ void CLibplaceboRenderCore::PreparePeakDetectionStateLocked(
   const bool peakDetectionEnabled = request.renderParams->peak_detect_params != nullptr;
   const auto* color = QualifiedColorRequest(request);
   const uint64_t settingsGeneration = color ? color->settingsGeneration : 0;
+
+  // A persistent renderer may retain libplacebo frame-mixing history. Never
+  // carry that history across an authoritative epoch/timeline boundary.
+  if (m_lastPresentationSource &&
+      !SamePeakSource(*m_lastPresentationSource, request.authority.presentationIdentity))
+    ResetTemporalStateLocked();
+  m_lastPresentationSource = request.authority.presentationIdentity;
 
   bool resetRequired = false;
   if (m_peakDetectionEnabled)
@@ -200,14 +214,27 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
       request.executionLease.executionDomain != m_executionDomain)
     return {authority.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt, std::nullopt};
 
-  // libplacebo declares pl_renderer unsafe for concurrent use. The qualified
-  // params and both descriptions are call-scoped and may disappear on return.
-  std::lock_guard<std::mutex> lock(m_renderMutex);
+  auto flightIdentity = m_flightVideoIdentity;
+  if (flightIdentity)
+    flightIdentity->workGeneration = authority.work.workGeneration;
+
+  // libplacebo declares pl_renderer unsafe for concurrent use. Measure the
+  // exact mutex wait separately from the serialized render work.
+  KODI::UTILS::FlightVideoSpan renderMutexWaitSpan{
+      KODI::UTILS::FlightVideoStage::RENDER_MUTEX_WAIT, flightIdentity};
+  std::unique_lock<std::mutex> lock(m_renderMutex, std::defer_lock);
+  lock.lock();
+  renderMutexWaitSpan.SetResult(1);
+  renderMutexWaitSpan.Finish();
 
   // pl_renderer owns the temporal peak-detection shader state. The policy
   // request remains the sole authority for enabling it; this core only resets
   // already-authorized state when exact source/settings lifetime changes.
+  KODI::UTILS::FlightVideoSpan peakStateSpan{
+      KODI::UTILS::FlightVideoStage::RENDER_PEAK_STATE_PREPARE, flightIdentity};
   PreparePeakDetectionStateLocked(request);
+  peakStateSpan.SetResult(1);
+  peakStateSpan.Finish();
 
 
   void* executionTransaction{};
@@ -215,9 +242,13 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   bool executionPrepared{false};
   if (m_executionApi.prepare != nullptr || m_executionApi.finalize != nullptr)
   {
+    KODI::UTILS::FlightVideoSpan executionPrepareSpan{
+        KODI::UTILS::FlightVideoStage::LIBPLACEBO_EXECUTION_PREPARE, flightIdentity};
     if (m_executionApi.prepare == nullptr || m_executionApi.finalize == nullptr ||
         !m_executionApi.prepare(m_executionApi.context, &executionTransaction))
       return {authority.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt, std::nullopt};
+    executionPrepareSpan.SetResult(1);
+    executionPrepareSpan.Finish();
     executionPrepared = true;
   }
 
@@ -234,14 +265,22 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
         request.sourceFrame->release ? "present" : "absent", request.sourceFrame->num_planes);
   }
 
+  KODI::UTILS::FlightVideoSpan renderImageSpan{
+      KODI::UTILS::FlightVideoStage::PL_RENDER_IMAGE, flightIdentity};
   const bool submitted =
       m_rendererApi.render(m_renderer, request.sourceFrame, request.targetFrame, renderParams);
+  renderImageSpan.SetResult(submitted ? 1 : 0);
+  renderImageSpan.Finish();
 
   auto executionRequest = request;
   executionRequest.postRenderReceipt = &postRenderReceipt;
+  KODI::UTILS::FlightVideoSpan executionFinalizeSpan{
+      KODI::UTILS::FlightVideoStage::LIBPLACEBO_EXECUTION_FINALIZE, flightIdentity};
   const bool executionFinalized =
       !executionPrepared || m_executionApi.finalize(m_executionApi.context, executionTransaction,
                                                     submitted, executionRequest);
+  executionFinalizeSpan.SetResult(executionFinalized ? 1 : 0);
+  executionFinalizeSpan.Finish();
 
 
   const RendererCompletionToken pending{m_executionContext, authority.work,
@@ -267,8 +306,13 @@ void CLibplaceboRenderCore::Shutdown()
   m_executionDomain = {};
   m_peakDetectionEnabled.reset();
   m_peakDetectionSource.reset();
+  m_lastPresentationSource.reset();
   m_peakDetectionSettingsGeneration = 0;
+  KODI::UTILS::FlightVideoSpan destroySpan{
+      KODI::UTILS::FlightVideoStage::LIBPLACEBO_RENDERER_DESTROY, m_flightVideoIdentity};
   m_rendererApi.destroy(&renderer);
+  destroySpan.SetResult(1);
+  destroySpan.Finish();
 }
 
 } // namespace KODI::VIDEO::LIBPLACEBO

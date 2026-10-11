@@ -5,6 +5,7 @@
 #include "VulkanRuntimeGenerationState.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -154,7 +155,8 @@ struct VulkanVideoOutputCandidatePreparation
         frameAuthorization->frameIdentity.epoch == scope.sourceIdentity.epoch &&
         frameAuthorization->frameIdentity.timelineGeneration ==
             scope.sourceIdentity.timelineGeneration &&
-        frameAuthorization->frameIdentity.sequence <= scope.sourceIdentity.sequence &&
+        frameAuthorization->candidateScope.sourceIdentity.sequence <=
+            scope.sourceIdentity.sequence &&
         frameAuthorization->candidateScope.intentGeneration <= scope.intentGeneration;
     const bool exactComposedSource = frameAuthorization &&
         composedVideoSourceIdentity.IsPresentationAdmissible() &&
@@ -162,7 +164,8 @@ struct VulkanVideoOutputCandidatePreparation
         composedVideoSourceIdentity.epoch == scope.sourceIdentity.epoch &&
         composedVideoSourceIdentity.timelineGeneration ==
             scope.sourceIdentity.timelineGeneration &&
-        composedVideoSourceIdentity.sequence <= scope.sourceIdentity.sequence;
+        frameAuthorization->candidateScope.sourceIdentity.sequence <=
+            scope.sourceIdentity.sequence;
     return scope.IsValid() && correlation.IsValid() && exactFrameAuthorization &&
            exactComposedSource &&
            preparation.surface.generation != 0 &&
@@ -300,6 +303,9 @@ struct VulkanVideoOutputActivationAuthority
 class VulkanRuntimeGenerationHost
 {
 public:
+  //! Exact owner-thread state that can make a coordinator activation plan newly admissible.
+  //! It is a retry key over existing authorities, not a second generation/authority.
+  using OutputActivationProgressIdentity = std::array<uint64_t, 14>;
   struct HostActivationTicket
   {
     uint64_t value{};
@@ -314,6 +320,8 @@ public:
   {
     KODI::VIDEO::OutputTransitionCorrelation correlation;
     KODI::VIDEO::PhysicalActivationPlan physicalActivationPlan;
+    int physicalPlanPreflightResult{-1};
+    int physicalPlanPreflightRejection{-1};
     bool deferralBegun{};
     bool destructiveAttemptBegun{};
     bool previousSurfaceDestructionPerformed{};
@@ -420,6 +428,20 @@ public:
     return candidate.OutputTransitionProvenance()
                ? OutputActivationPreparation::FAILED
                : OutputActivationPreparation::NOT_REQUIRED;
+  }
+  //! Reversible coordinator-plan preflight. It must not close predecessor use admission, alter
+  //! PTA, or begin WSI work. The controller runs this before withdrawing predecessor execution.
+  [[nodiscard]] virtual bool PreparePhysicalActivationPlan(
+      VulkanRuntimeBundle&,
+      VulkanRuntimeBundle*,
+      OutputActivationPreparationTicket&) noexcept
+  {
+    return true;
+  }
+  [[nodiscard]] virtual OutputActivationProgressIdentity OutputActivationProgressState() const
+      noexcept
+  {
+    return {};
   }
   [[nodiscard]] virtual KODI::VIDEO::OutputActivationCommitGateResult CommitOutputActivation(
       const KODI::VIDEO::OutputCoordinatorActivationReservation&,
@@ -825,6 +847,7 @@ public:
   {
     READY,
     SUBMITTED,
+    SUBMISSION_UNCERTAIN,
     DISCARDED,
     PRESENTED,
     CANCELLED,
@@ -929,14 +952,21 @@ public:
   }
   [[nodiscard]] VulkanRuntimeBundle* StagedExecutionRuntime() const noexcept
   {
-    return m_stagedSuccessor && !m_stagedSuccessor->stale
-               ? m_stagedSuccessor->candidate.get()
+    if (m_stagedSuccessor && !m_stagedSuccessor->stale)
+      return m_stagedSuccessor->candidate.get();
+    return m_activationTransaction &&
+                   m_activationTransaction->phase != ActivationTransactionPhase::CANCELLED &&
+                   m_activationTransaction->phase !=
+                       ActivationTransactionPhase::IRREVERSIBLE_FAILED
+               ? m_activationTransaction->candidate.get()
                : nullptr;
   }
   [[nodiscard]] std::optional<VulkanRuntimeStagedPreparationObservation>
   StagedPreparationObservation() const noexcept;
   [[nodiscard]] std::optional<VulkanRuntimeStagedOutputRequestObservation>
   StagedOutputRequestObservation() const noexcept;
+  [[nodiscard]] std::optional<VulkanRuntimeStagedOutputRequestObservation>
+  CandidateOutputRequestObservation() const noexcept;
   //! Arms only the exact staged candidate/intent named by a post-submission binding. The caller
   //! must construct that binding from the exact current-frame authorization which yielded the
   //! supplied coordinator correlation.
@@ -992,13 +1022,20 @@ public:
   [[nodiscard]] bool MarkFirstPresentationSubmitted(
       uint64_t feedbackId,
       uint64_t feedbackProvenanceIdentity) noexcept;
+  //! Records an entered native call whose queue outcome is ambiguous. Exact compositor feedback
+  //! may still resolve it; shutdown must retain the feedback cancellation race meanwhile.
+  [[nodiscard]] bool MarkFirstPresentationSubmissionUncertain(
+      uint64_t feedbackId,
+      uint64_t feedbackProvenanceIdentity) noexcept;
   [[nodiscard]] bool IsFirstPresentationPending() const noexcept
   {
-    return m_firstPresentationAttemptState == FirstPresentationAttemptState::SUBMITTED;
+    return m_firstPresentationAttemptState == FirstPresentationAttemptState::SUBMITTED ||
+           m_firstPresentationAttemptState == FirstPresentationAttemptState::SUBMISSION_UNCERTAIN;
   }
   [[nodiscard]] bool HasFirstPresentationBeenSubmitted() const noexcept
   {
     return m_firstPresentationAttemptState == FirstPresentationAttemptState::SUBMITTED ||
+           m_firstPresentationAttemptState == FirstPresentationAttemptState::SUBMISSION_UNCERTAIN ||
            m_firstPresentationAttemptState == FirstPresentationAttemptState::PRESENTED;
   }
   [[nodiscard]] FirstPresentationAttemptState FirstPresentationAttemptStatus() const noexcept
@@ -1019,6 +1056,7 @@ private:
   friend class TEST::VulkanRuntimeGenerationControllerTestAccess;
 
   struct ActivationTransaction;
+  struct StagedSuccessor;
 
   [[nodiscard]] VulkanRuntimeGenerationProgress BuildAndPublishInitial(
       const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
@@ -1033,6 +1071,13 @@ private:
   [[nodiscard]] bool RetireActive() noexcept;
   void RevokeStagedSuccessor(const char* reason = "CONTROLLER_INVALIDATION") noexcept;
   [[nodiscard]] bool ProgressStagedSuccessorRetirement() noexcept;
+  void ReportStagedSuccessorRetirement(
+      const StagedSuccessor& staged,
+      const char* reason,
+      VulkanRuntimeRetiredResourcesProgress hostProgress =
+          VulkanRuntimeRetiredResourcesProgress::PENDING,
+      bool hostResourcesTerminal = false,
+      bool runtimeRetired = false) noexcept;
   [[nodiscard]] VulkanRuntimeGenerationProgress ContinueActivationTransaction() noexcept;
   void ConsumeDeferredShutdownRequest() noexcept;
   void CancelActivationTransaction() noexcept;
@@ -1064,6 +1109,11 @@ private:
     std::optional<VulkanRuntimeGenerationHost::HostActivationTicket> hostTicket;
     std::optional<VulkanRuntimeGenerationState::PublicationTicket> runtimeTicket;
     KODI::VIDEO::OutputCoordinatorActivationReservation outputReservation;
+    std::optional<VulkanRuntimeGenerationHost::OutputActivationProgressIdentity>
+        blockedOutputPlanState;
+    bool outputPlanPreflightComplete{};
+    std::optional<std::array<uint64_t, 7>> lastActivationDiagnosticState;
+    std::optional<std::array<uint64_t, 5>> lastOutputPreparationDiagnosticState;
     bool candidatePublicationAttempted{};
     bool candidatePublicationReady{};
     bool cancelledCandidateRetirementRequired{};
@@ -1093,6 +1143,10 @@ private:
     std::optional<KODI::VIDEO::OutputTransitionCorrelation> presentationCorrelation;
     std::optional<KODI::VIDEO::RuntimeOutputCandidateScope> outputCandidateScope;
     VulkanRuntimePresentationArmState presentationArm{VulkanRuntimePresentationArmState::NOT_REQUIRED};
+    VulkanRuntimeGenerationHost::OutputActivationPreparationTicket outputPreparation;
+    std::optional<VulkanRuntimeGenerationHost::OutputActivationProgressIdentity>
+        blockedOutputPlanState;
+    bool outputPlanPreflightComplete{};
   };
 
   struct StagedPreparationFailureKey
@@ -1101,6 +1155,13 @@ private:
     uint64_t recipeRevision{};
     friend bool operator==(const StagedPreparationFailureKey&,
                            const StagedPreparationFailureKey&) = default;
+  };
+
+  struct RecipeWaitDiagnostic
+  {
+    uint16_t reason{};
+    std::array<uint64_t, 12> facts{};
+    uint64_t repetitions{};
   };
 
   VulkanRuntimeGenerationHost& m_host;
@@ -1121,6 +1182,7 @@ private:
   uint64_t m_firstPresentationFeedbackId{};
   std::optional<StagedSuccessor> m_stagedSuccessor;
   std::optional<StagedPreparationFailureKey> m_stagedPreparationFailure;
+  std::optional<RecipeWaitDiagnostic> m_recipeWaitDiagnostic;
   const char* m_lastProgressFailureReason{};
   int m_lastProgressFailureCode{-1};
   uint64_t m_recipeRevision{};
@@ -1130,5 +1192,6 @@ private:
   std::vector<uint64_t> m_lastStageGateDiagnostic;
   std::vector<uint64_t> m_lastRetainedReapDiagnostic;
   std::vector<uint64_t> m_lastBeginRenderDiagnostic;
+  std::vector<uint64_t> m_lastStagedSuccessorRetirementDiagnostic;
 };
 } // namespace KODI::RENDERING::VULKAN

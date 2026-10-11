@@ -157,21 +157,27 @@ public:
 
   [[nodiscard]] RecordHandle CreateRecord(
       const std::shared_ptr<VulkanRuntimeBundle>& runtime) noexcept;
-  void PublishActive(RecordHandle record) noexcept;
-  void PublishActiveAndClearCandidate(RecordHandle record) noexcept;
+  void PublishActive(RecordHandle record, const char* reason = "UNSPECIFIED_CALLER") noexcept;
+  void PublishActiveAndClearCandidate(RecordHandle record,
+                                     const char* reason = "UNSPECIFIED_CALLER") noexcept;
   //! Atomically changes execution selection only when the exact expected record is still active.
   //! This does not imply physical presentation ownership.
-  [[nodiscard]] bool ReplaceActive(RecordHandle expected, RecordHandle replacement) noexcept;
+  [[nodiscard]] bool ReplaceActive(RecordHandle expected,
+                                   RecordHandle replacement,
+                                   const char* reason = "UNSPECIFIED_CALLER") noexcept;
   //! Atomically selects the controller-validated candidate only while the exact predecessor
   //! remains active and no different candidate record is published. GUI-only candidates may not
   //! occupy the execution authority's separate candidate slot. This does not imply physical
   //! presentation ownership.
   [[nodiscard]] bool HandoffActiveToCandidate(RecordHandle expectedActive,
-                                              RecordHandle expectedCandidate) noexcept;
-  void PublishCandidate(RecordHandle record) noexcept;
-  void ClearActive(const RecordHandle& expected) noexcept;
-  void ClearCandidate(const RecordHandle& expected) noexcept;
-  void ClearAll() noexcept;
+                                              RecordHandle expectedCandidate,
+                                              const char* reason = "UNSPECIFIED_CALLER") noexcept;
+  void PublishCandidate(RecordHandle record, const char* reason = "UNSPECIFIED_CALLER") noexcept;
+  void ClearActive(const RecordHandle& expected,
+                   const char* reason = "UNSPECIFIED_CALLER") noexcept;
+  void ClearCandidate(const RecordHandle& expected,
+                      const char* reason = "UNSPECIFIED_CALLER") noexcept;
+  void ClearAll(const char* reason = "UNSPECIFIED_CALLER") noexcept;
 
   [[nodiscard]] Lease AcquireForOutput(
       const KODI::VIDEO::VideoOutputColorState& output) const noexcept;

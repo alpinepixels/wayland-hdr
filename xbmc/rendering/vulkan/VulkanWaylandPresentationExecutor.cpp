@@ -151,7 +151,8 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
 
-  if (m_commandPool->Begin(m_recording, m_identity) != VulkanCommandBeginStatus::SUCCESS)
+  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
   {
     Contain(false);
     return VulkanWaylandPresentationStatus::COMMAND_BEGIN_FAILED;

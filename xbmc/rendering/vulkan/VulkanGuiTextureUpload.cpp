@@ -179,7 +179,8 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::BeginTransition(VkImageLayo
   if (!GetVulkanImageLayoutBarrierIntent(m_image->Layout(), newLayout, intent))
     return VulkanGuiTextureUploadStatus::INVALID_REQUEST;
   VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_request.executionContext) != VulkanCommandBeginStatus::SUCCESS)
+  if (m_commandPool->Begin(recording, m_request.executionContext, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
     return VulkanGuiTextureUploadStatus::COMMAND_BEGIN_FAILED;
   VkImageMemoryBarrier barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -210,7 +211,8 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::BeginTransition(VkImageLayo
 VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::BeginCopy() noexcept
 {
   VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_request.executionContext) != VulkanCommandBeginStatus::SUCCESS)
+  if (m_commandPool->Begin(recording, m_request.executionContext, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
     return VulkanGuiTextureUploadStatus::COMMAND_BEGIN_FAILED;
   VkBufferImageCopy region{};
   region.bufferOffset = 0;

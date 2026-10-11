@@ -6,6 +6,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboDmaBufImporter.h"
+#include "utils/FlightRecorder.h"
 #include "utils/log.h"
 
 namespace
@@ -140,6 +141,24 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
     uint32_t width,
     uint32_t height) noexcept
 {
+  const auto* const ticket = execution.contributors.presentationWorkTicket
+                                 ? &*execution.contributors.presentationWorkTicket
+                                 : nullptr;
+  KODI::UTILS::FlightVideoWorkIdentity traceIdentity{
+      picture.identity.epoch,
+      picture.identity.sequence,
+      picture.identity.timelineGeneration,
+      ticket ? ticket->identity.authorityGeneration : 0,
+      ticket ? ticket->identity.value : 0,
+      execution.Handle() ? static_cast<uint64_t>(execution.Handle()->index) : 0,
+      execution.Handle() ? execution.Handle()->generation : 0,
+      execution.RendererExecutionGeneration(),
+      m_runtimeGeneration,
+      m_identity.contextGeneration,
+      0,
+      0};
+  KODI::UTILS::FlightVideoSpan admissionSpan{
+      KODI::UTILS::FlightVideoStage::GRAPH_ADMISSION, traceIdentity};
   if (!m_acceptingNewWork.load(std::memory_order_acquire))
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=false "
@@ -224,8 +243,14 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
     return result;
   }
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=ENTER_EXECUTE_PRODUCTION");
+  admissionSpan.SetResult(1);
+  admissionSpan.Finish();
+  KODI::UTILS::FlightVideoSpan producerSpan{
+      KODI::UTILS::FlightVideoStage::PRODUCER_EXECUTE_PRODUCTION, traceIdentity};
   auto result = m_producer->ExecuteProduction(picture, execution, field, color, *importer, width,
-                                              height);
+                                              height, m_runtimeGeneration);
+  producerSpan.SetResult(static_cast<uint16_t>(result.status));
+  producerSpan.Finish();
   if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
   {
     SetPublicationSourceAuthority(picture.identity);
@@ -267,7 +292,12 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
              pending.handle.ToString());
   const auto currentSource = m_publicationSourceAuthority.value_or(::VideoPictureIdentity{});
   const auto currentLifetime = canonicalLifetime.value_or(::VideoSourceLifetimeIdentity{});
+  KODI::UTILS::FlightVideoSpan reconcileSpan{
+      KODI::UTILS::FlightVideoStage::GRAPH_COMPLETION_RECONCILE,
+      m_producer->CurrentFlightIdentity()};
   const auto result = m_producer->Reconcile(currentSource, currentLifetime, pending.color);
+  reconcileSpan.SetResult(static_cast<uint16_t>(result.status));
+  reconcileSpan.Finish();
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-COMPLETION RECONCILE_RESULT source={}:{}:{} "
              "canonicalLifetime={}:{} canonicalAuthorityGeneration={} status={} pending={} "

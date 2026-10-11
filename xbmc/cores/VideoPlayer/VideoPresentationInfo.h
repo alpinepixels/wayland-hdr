@@ -19,6 +19,7 @@
 #include "cores/IPlayer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
+#include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoSettings.h"
 
@@ -118,8 +119,17 @@ struct VideoPresentationInfo
 {
   bool valid{false};
   bool current{false};
+  // RenderManager's exact scheduler decision for this frame. A valid retained
+  // PRESENT_PAST snapshot may be used to finish already-admitted work, but it
+  // is not interchangeable with the current frame or physical presentation.
+  VideoPresentationEligibilityState presentationEligibility{
+      VideoPresentationEligibilityState::PENDING_SCHEDULER_DECISION};
+  VideoPresentationEligibilityReason presentationEligibilityReason{
+      VideoPresentationEligibilityReason::AWAITING_SELECTION};
   VideoPictureIdentity identity;
   RenderFrameHandle handle;
+  std::optional<VideoPresentationWorkTicket> workTicket{};
+  std::optional<VideoPresentationPermit> presentationPermit{};
   uint64_t sourcePacketSequence{0};
   // Player-owned exact snapshot of the streams which can be selected.
   std::optional<unsigned int> selectableVideoStreamCount;
@@ -163,7 +173,12 @@ struct VideoPresentationInfo
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return valid && identity.IsPresentationAdmissible() && handle.HasGeneration();
+    return valid && identity.IsPresentationAdmissible() && handle.HasGeneration() &&
+           (!workTicket || (workTicket->IsValid() && workTicket->source == identity &&
+                            workTicket->handle == handle)) &&
+           (!presentationPermit || (presentationPermit->IsValid() &&
+                                    presentationPermit->source == identity &&
+                                    presentationPermit->handle == handle));
   }
 
   [[nodiscard]] bool IsCurrent() const noexcept { return current && IsValid(); }

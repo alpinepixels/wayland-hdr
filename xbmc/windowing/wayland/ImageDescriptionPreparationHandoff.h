@@ -110,6 +110,10 @@ public:
 
   void Post(WaylandImageDescriptionPreparationEvent event) override;
 
+  // READY callbacks may arrive on the Wayland dispatch thread. Notify the application owner
+  // after queueing, without performing publication or runtime mutation on that thread.
+  void SetReadyProgressionWake(std::function<void()> wake);
+
   [[nodiscard]] WaylandImageDescriptionHandoffResult DrainOne();
   [[nodiscard]] size_t PendingCount() const;
   [[nodiscard]] std::vector<WaylandImageDescriptionAcceptedPublication> GetAcceptedHistory() const;
@@ -153,6 +157,7 @@ private:
   std::vector<TerminalRecord> m_terminalHistory;
   std::vector<WaylandImageDescriptionAcceptedPublication> m_acceptedHistory;
   std::function<void()> m_beforeCommitHook;
+  std::function<void()> m_readyProgressionWake;
   std::atomic<bool> m_draining{false};
   // Only the successful single-consumer drain claim may read or advance this counter.
   uint64_t m_publicationGeneration{0};

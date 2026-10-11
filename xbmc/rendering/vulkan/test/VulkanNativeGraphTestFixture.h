@@ -5,15 +5,26 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 namespace KODI::RENDERING::VULKAN::TEST
 {
+struct NativeGraphSubmission
+{
+  uint32_t commandBufferCount{};
+  std::vector<uint64_t> waitValues;
+  std::vector<VkPipelineStageFlags> waitStages;
+  std::vector<uint64_t> signalValues;
+};
+
 struct NativeGraphState
 {
   DrawFixtureState draw;
   uint64_t completedValue{};
   uint64_t lastTimelineSignalValue{};
+  std::vector<uint64_t> timelineSignals;
+  std::vector<NativeGraphSubmission> submissions;
   VkSemaphore waitedSemaphore{};
   uint64_t waitedValue{};
   uint64_t waitTimeout{};
@@ -40,9 +51,11 @@ struct NativeGraphState
   unsigned int swapchainCreates{};
   unsigned int acquisitions{};
   unsigned int presents{};
+  std::vector<VkSwapchainKHR> presentedSwapchains;
   unsigned int descriptorWrites{};
   unsigned int outputDrawCalls{};
   unsigned int pqOutputDrawCalls{};
+  std::function<void()> beforeCompositionDraw;
   unsigned int copyImageCalls{};
   unsigned int deviceWaitIdleCalls{};
   VkExtent2D surfaceExtent{64, 36};
@@ -239,19 +252,34 @@ inline VKAPI_ATTR VkResult VKAPI_CALL NativeGraphQueueSubmit(VkQueue, uint32_t,
 {
   if (submits)
   {
+    NativeGraphSubmission submission;
+    submission.commandBufferCount = submits->commandBufferCount;
+    const auto* timeline = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(submits->pNext);
+    for (uint32_t i = 0; i < submits->waitSemaphoreCount; ++i)
+    {
+      submission.waitStages.emplace_back(submits->pWaitDstStageMask[i]);
+      submission.waitValues.emplace_back(
+          timeline && i < timeline->waitSemaphoreValueCount
+              ? timeline->pWaitSemaphoreValues[i]
+              : 0);
+    }
     for (uint32_t s = 0; s < submits->signalSemaphoreCount; ++s)
     {
-      auto* timeline = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(submits->pNext);
       if (timeline && s < timeline->signalSemaphoreValueCount)
       {
         const auto value = timeline->pSignalSemaphoreValues[s];
+        submission.signalValues.emplace_back(value);
+        g_nativeGraphState->timelineSignals.push_back(value);
         g_nativeGraphState->lastTimelineSignalValue =
             std::max(g_nativeGraphState->lastTimelineSignalValue, value);
         if (g_nativeGraphState->autoComplete)
           g_nativeGraphState->completedValue =
               std::max(g_nativeGraphState->completedValue, value);
       }
+      else
+        submission.signalValues.emplace_back(0);
     }
+    g_nativeGraphState->submissions.emplace_back(std::move(submission));
   }
   return VK_SUCCESS;
 }
@@ -470,9 +498,11 @@ inline VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImage(VkDevice, VkSwapchainKHR,
   *index = (g_nativeGraphState->acquisitions - 1) % 2;
   return g_nativeGraphState->acquireResult;
 }
-inline VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue, const VkPresentInfoKHR*)
+inline VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue, const VkPresentInfoKHR* presentInfo)
 {
   ++g_nativeGraphState->presents;
+  if (presentInfo && presentInfo->swapchainCount == 1 && presentInfo->pSwapchains)
+    g_nativeGraphState->presentedSwapchains.emplace_back(presentInfo->pSwapchains[0]);
   return g_nativeGraphState->queuePresentResult;
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL CreatePresentFence(VkDevice, const VkFenceCreateInfo*,
@@ -564,7 +594,13 @@ inline VKAPI_ATTR void VKAPI_CALL PushConstants(VkCommandBuffer, VkPipelineLayou
 inline VulkanCompositionNativeApi CompositionApi()
 {
   return {BeginRendering, EndRendering, BindPipeline, SetViewport, SetScissor,
-          BindDescriptorSets, PushConstants, Draw};
+          BindDescriptorSets, PushConstants,
+          [](VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
+             uint32_t firstVertex, uint32_t firstInstance) {
+            if (g_nativeGraphState->beforeCompositionDraw)
+              g_nativeGraphState->beforeCompositionDraw();
+            Draw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
+          }};
 }
 
 inline KODI::VIDEO::VideoOutputContractGenerations OutputGenerations(uint64_t executionGeneration)

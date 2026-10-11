@@ -34,7 +34,12 @@ CVulkanLibplaceboRenderExecution::~CVulkanLibplaceboRenderExecution()
           KODI::RENDERING::VULKAN::VulkanLibplaceboPhysicalOwnership::NATIVE_HELD_PENDING_COMPLETION &&
       m_target.Ownership() != KODI::RENDERING::VULKAN::VulkanLibplaceboPhysicalOwnership::CONTAINED &&
       m_api.destroySemaphore != nullptr)
+  {
+    KODI::UTILS::FlightVideoSpan destroySpan{
+        KODI::UTILS::FlightVideoStage::TIMELINE_SEMAPHORE_DESTROY, m_flightVideoIdentity};
     m_api.destroySemaphore(m_gpu, &m_semaphore);
+    destroySpan.SetResult(1);
+  }
 }
 
 bool CVulkanLibplaceboRenderExecution::Initialize() noexcept
@@ -99,7 +104,14 @@ bool CVulkanLibplaceboRenderExecution::FinalizeTransaction(
     return false;
   }
 
+  auto flightIdentity = m_flightVideoIdentity;
+  if (flightIdentity)
+    flightIdentity->workGeneration = request.authority.work.workGeneration;
+  KODI::UTILS::FlightVideoSpan flushSpan{
+      KODI::UTILS::FlightVideoStage::PL_GPU_FLUSH, flightIdentity};
   m_api.flush(m_gpu);
+  flushSpan.SetResult(1);
+  flushSpan.Finish();
   if (m_semaphoreValue == UINT64_MAX)
   {
     Contain();
@@ -107,11 +119,33 @@ bool CVulkanLibplaceboRenderExecution::FinalizeTransaction(
   }
   const uint64_t value = ++m_semaphoreValue;
   VkImageLayout layout{};
+  KODI::UTILS::FlightVideoSpan targetHoldSpan{
+      KODI::UTILS::FlightVideoStage::TARGET_HOLD_AFTER_FLUSH, flightIdentity};
   if (!m_target.HoldFromLibplacebo(m_identity, m_targetGeneration,
                                    m_target.ImageGeneration(), m_semaphore, value, layout))
   {
+    targetHoldSpan.SetResult(0);
+    targetHoldSpan.Finish();
     Contain();
     return false;
+  }
+  targetHoldSpan.SetResult(1);
+  targetHoldSpan.Finish();
+  if (flightIdentity)
+  {
+    auto facts = flightIdentity->Facts();
+    // For LIBPLACEBO_SIGNAL_BOUND only, fact 11 is the exact timeline semaphore value.
+    facts[11] = value;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER,
+        KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoStage::LIBPLACEBO_SIGNAL_BOUND), facts);
+    // Keep the renderer work generation in its canonical fact position too;
+    // the companion token event above uses fact 11 for the semaphore value.
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoStage::LIBPLACEBO_WORK_SIGNAL_BINDING),
+        flightIdentity->Facts());
   }
 
   if (request.postRenderReceipt == nullptr || !request.authority.work.IsValid())

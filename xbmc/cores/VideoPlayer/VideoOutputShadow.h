@@ -129,7 +129,7 @@ struct CurrentOutputAuthorizationCommand
                          candidateFrameAuthorization->frameIdentity.epoch &&
                      candidatePreparationScope->sourceIdentity.timelineGeneration ==
                          candidateFrameAuthorization->frameIdentity.timelineGeneration &&
-                     candidateFrameAuthorization->frameIdentity.sequence <=
+                     candidateFrameAuthorization->candidateScope.sourceIdentity.sequence <=
                          candidatePreparationScope->sourceIdentity.sequence &&
                      candidateFrameAuthorization->candidateScope.intentGeneration <=
                          candidatePreparationScope->intentGeneration)
@@ -284,6 +284,67 @@ enum class CurrentOutputInvalidationMode
   REQUALIFY_COMMITTED_OUTPUT,
 };
 
+// An invalidation revokes the shadow/coordinator state observed when it was
+// requested. Coordinator-wide counters are not a record identity: one pending
+// transaction can become ACTIVE without changing those counters. Keep the
+// enqueue-time active/pending/retiring roles and their exact owner/PTA lineage
+// so a delayed invalidation cannot discard a promoted successor.
+struct CurrentOutputInvalidationProvenance
+{
+  OutputCoordinatorGenerationState coordinator;
+
+  struct ActiveRecord
+  {
+    OutputActiveOwnerIdentity ownerIdentity;
+    uint64_t outputGeneration{0};
+    OutputAuthorizationOwner authorizationOwner{OutputAuthorizationOwner::PRESENTATION};
+    VideoPictureIdentity authorizationIdentity;
+    uint64_t rendererGeneration{0};
+    uint64_t displayGeneration{0};
+    uint64_t settingsGeneration{0};
+    std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
+    std::optional<PresentationTargetUseCorrelation> targetUse;
+    std::optional<OutputTransitionCorrelation> transitionProvenance;
+    ActiveOutputRecord::PhysicalAvailability physicalAvailability{
+        ActiveOutputRecord::PhysicalAvailability::DRAWABLE};
+    OutputResourceTokens resources;
+    bool operator==(const ActiveRecord&) const = default;
+  };
+
+  struct PendingRecord
+  {
+    OutputTransitionCorrelation correlation;
+    std::optional<PresentationTargetUseCorrelation> targetUse;
+    bool operator==(const PendingRecord&) const = default;
+  };
+
+  struct RetiringRecord
+  {
+    uint64_t retirementGeneration{0};
+    std::optional<uint64_t> outputGeneration;
+    std::optional<PresentationTargetUseCorrelation> targetUse;
+    OutputActiveOwnerIdentity ownerIdentity;
+    RetiringOutputState state{RetiringOutputState::PENDING};
+    RetiringOutputResource surface;
+    RetiringOutputResource metadata;
+    RetiringOutputResource target;
+    RetiringOutputResource runtimeOutputTarget;
+    RetiringOutputResource gui;
+    bool operator==(const RetiringRecord&) const = default;
+  };
+
+  // These are record identities, not another generation clock. In particular, promotion
+  // changes a transition from PENDING to ACTIVE while coordinator-wide counters may remain
+  // unchanged. The role and exact PTA target must therefore be part of invalidation scope.
+  std::optional<ActiveRecord> active;
+  std::optional<PendingRecord> pending;
+  std::vector<RetiringRecord> retiring;
+
+  [[nodiscard]] static CurrentOutputInvalidationProvenance Capture(
+      const VideoOutputCoordinator& coordinator);
+  [[nodiscard]] bool Matches(const VideoOutputCoordinator& coordinator) const;
+};
+
 struct CurrentOutputMailboxEvent
 {
   CurrentOutputMailboxEventType type{CurrentOutputMailboxEventType::INVALIDATION};
@@ -294,6 +355,7 @@ struct CurrentOutputMailboxEvent
   bool requiresPlatformHandoff{false};
   CurrentOutputInvalidationMode invalidationMode{
       CurrentOutputInvalidationMode::DISCARD_COORDINATOR};
+  std::optional<CurrentOutputInvalidationProvenance> invalidationProvenance;
 };
 
 // Exact physical facts for an already-live Vulkan output. The window system stages these only
@@ -380,7 +442,8 @@ public:
   [[nodiscard]] CurrentOutputMailboxResult Publish(CurrentOutputAuthorizationCommand command);
   [[nodiscard]] CurrentOutputMailboxResult Invalidate(
       CurrentOutputInvalidationMode mode =
-          CurrentOutputInvalidationMode::DISCARD_COORDINATOR);
+          CurrentOutputInvalidationMode::DISCARD_COORDINATOR,
+      std::optional<CurrentOutputInvalidationProvenance> provenance = std::nullopt);
   // Unlike Peek(), this exposes the exact latest command even while a prior invalidation is still
   // pending for the shadow observer. It is used only by the publisher to copy its just-assigned
   // transport command before releasing the mailbox lock.
@@ -422,6 +485,7 @@ private:
   std::optional<uint64_t> m_pendingInvalidation;
   CurrentOutputInvalidationMode m_pendingInvalidationMode{
       CurrentOutputInvalidationMode::DISCARD_COORDINATOR};
+  std::optional<CurrentOutputInvalidationProvenance> m_pendingInvalidationProvenance;
   std::optional<CurrentOutputAuthorizationCommand> m_latestCommand;
   std::optional<OutputTransitionCorrelation> m_activationDeferral;
   std::deque<CurrentOutputMailboxEvent> m_activationDeferredEvents;
@@ -664,11 +728,15 @@ class VideoOutputShadowObserver
 {
 public:
   [[nodiscard]] VideoOutputShadowObservation Observe(const CurrentOutputMailboxEvent& event,
-                                                     uint64_t currentQualificationGeneration);
+                                                     uint64_t currentQualificationGeneration,
+                                                     std::optional<PresentationTargetUseCorrelation>
+                                                         exactActiveTarget = std::nullopt);
   [[nodiscard]] VideoOutputShadowObservation CommitPrepared(
-      const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration);
+      const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration,
+      std::optional<PresentationTargetUseCorrelation> exactActiveTarget = std::nullopt);
   [[nodiscard]] VideoOutputCoordinator& Coordinator() { return m_coordinator; }
   [[nodiscard]] const VideoOutputCoordinator& Coordinator() const { return m_coordinator; }
+  [[nodiscard]] uint64_t OwnerBindingRevision() const noexcept { return m_ownerBindingRevision; }
   [[nodiscard]] OutputCoordinatorResult PrepareCoordinatorActivation(
       OutputTransitionCorrelation correlation,
       std::optional<OutputResourceToken> surfaceToken,
@@ -854,8 +922,14 @@ public:
   };
 
   [[nodiscard]] CurrentOutputAuthorizationMailbox& Mailbox() noexcept { return m_mailbox; }
+  [[nodiscard]] const CurrentOutputAuthorizationMailbox& Mailbox() const noexcept
+  {
+    return m_mailbox;
+  }
   [[nodiscard]] VideoOutputShadowObserver& Observer() noexcept { return m_observer; }
+  [[nodiscard]] const VideoOutputShadowObserver& Observer() const noexcept { return m_observer; }
   [[nodiscard]] std::mutex& Mutex() noexcept { return m_mutex; }
+  [[nodiscard]] std::mutex& Mutex() const noexcept { return m_mutex; }
   [[nodiscard]] VideoOutputShadowObservation AdmitRuntimeOutputCandidate(
       CurrentOutputAuthorizationCommand command);
   [[nodiscard]] OutputOwnerBindingStatus RegisterRuntimeOutputOwnersCandidate(

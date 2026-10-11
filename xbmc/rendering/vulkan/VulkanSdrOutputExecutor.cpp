@@ -151,7 +151,8 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
     return VulkanSdrOutputExecutorStatus::OUTPUT_NOT_AVAILABLE;
   }
 
-  if (m_commandPool->Begin(m_recording, m_executionContext) != VulkanCommandBeginStatus::SUCCESS)
+  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
   {
     ReleasePreIssue();
     return VulkanSdrOutputExecutorStatus::COMMAND_BEGIN_FAILED;

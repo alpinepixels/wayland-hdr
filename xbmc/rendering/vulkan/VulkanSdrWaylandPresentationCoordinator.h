@@ -104,6 +104,12 @@ public:
   {
     return m_executor != nullptr;
   }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    m_commandOrigin = origin;
+    if (m_executor)
+      m_executor->SetCommandOrigin(origin);
+  }
 
 private:
   [[nodiscard]] bool ValidateRequest(const VulkanSdrWaylandPresentationRequest& request) const noexcept;
@@ -116,6 +122,7 @@ private:
   VulkanQueueCoordinate m_presentQueue;
   GraphicsExecutionContextIdentity m_identity;
   VulkanWaylandPresentationNativeApi m_api;
+  VulkanCommandOrigin m_commandOrigin;
   std::unique_ptr<VulkanWaylandPresentationExecutor> m_executor;
   VulkanSdrWaylandPresentationReceipt m_lastReceipt;
 };

@@ -99,6 +99,7 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
     m_executor = std::make_unique<VulkanWaylandPresentationExecutor>(
         *request.publication, *m_target->Swapchain(), *m_target->Lifecycle(), *m_commandPool,
         *m_completion, *m_queueAuthority, m_presentQueue, m_identity, m_api);
+    m_executor->SetCommandOrigin(m_commandOrigin);
   }
   else if (!m_executor->IsWaitingForPresentRelease())
   {
@@ -147,6 +148,7 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
       m_executor.reset();
       return MakeReceipt(VulkanSdrWaylandPresentationResult::PRESENTED);
     case VulkanWaylandPresentationStatus::INVALID_INPUT:
+    case VulkanWaylandPresentationStatus::AUTHORIZATION_REJECTED:
       m_executor.reset();
       return MakeReceipt(VulkanSdrWaylandPresentationResult::INVALID_REQUEST);
     case VulkanWaylandPresentationStatus::ACQUIRE_OUT_OF_DATE:

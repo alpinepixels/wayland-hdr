@@ -100,12 +100,31 @@ struct VulkanCommandRecordingIdentity
   bool operator==(const VulkanCommandRecordingIdentity&) const = default;
 };
 
+//! Immutable runtime provenance captured when a command buffer begins recording.
+//! An invalid origin is deliberately UNKNOWN and remains a shared-domain blocker.
+struct VulkanCommandOrigin
+{
+  uint64_t ownerIdentity{};
+  uint64_t runtimeGeneration{};
+  GraphicsExecutionContextIdentity executionContext;
+  //! True only when the producer's exact resource leases/graph ownership cover every
+  //! resource touched by this recording. Origin alone is not a dependency proof.
+  bool runtimeLocalDependenciesQualified{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return ownerIdentity != 0 && runtimeGeneration != 0 && executionContext.IsValid();
+  }
+  bool operator==(const VulkanCommandOrigin&) const = default;
+};
+
 struct VulkanCommandRecording
 {
   std::size_t slot{static_cast<std::size_t>(-1)};
   VkCommandBuffer commandBuffer{};
   GraphicsExecutionContextIdentity executionContext;
   VulkanCommandRecordingIdentity instance;
+  VulkanCommandOrigin origin;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -156,6 +175,7 @@ struct VulkanCommandShutdownObligation
 {
   std::size_t slot{static_cast<std::size_t>(-1)};
   VulkanCommandRecordingIdentity instance;
+  VulkanCommandOrigin origin;
   VulkanCommandSlotState state{VulkanCommandSlotState::FREE};
   VulkanCommandShutdownAction action{VulkanCommandShutdownAction::TERMINAL_FAILURE};
   VulkanCompletionToken completion;
@@ -174,6 +194,22 @@ struct VulkanCommandShutdownObservation
   VulkanCommandShutdownObservationStatus status{VulkanCommandShutdownObservationStatus::QUIESCENT};
   bool commandPoolAvailable{true};
   std::vector<VulkanCommandShutdownObligation> obligations;
+};
+
+struct VulkanRuntimeCommandObservation
+{
+  std::size_t runtimeOutstanding{};
+  std::size_t sameOwnerOtherGenerationOutstanding{};
+  std::size_t unknownOutstanding{};
+  std::size_t otherRuntimeOutstanding{};
+
+  //! Safe only when this runtime has no command and no unowned command can still
+  //! reference its resources. Other exact runtime origins are reported separately.
+  [[nodiscard]] bool IsLocallyComplete() const noexcept
+  {
+    return runtimeOutstanding == 0 && sameOwnerOtherGenerationOutstanding == 0 &&
+           unknownOutstanding == 0;
+  }
 };
 
 enum class VulkanCommandShutdownResolveStatus
@@ -206,16 +242,30 @@ struct VulkanBinarySemaphoreSignal
   [[nodiscard]] bool IsValid() const noexcept { return semaphore != VK_NULL_HANDLE; }
 };
 
+struct VulkanTimelineSemaphoreWait
+{
+  const VulkanGpuCompletionDependency* dependency{};
+  VkPipelineStageFlags stageMask{VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return dependency != nullptr && dependency->IsValid() && stageMask != 0;
+  }
+};
+
 struct VulkanCommandSubmitSynchronization
 {
   const VulkanBinarySemaphoreWait* waits{};
   uint32_t waitCount{};
   const VulkanBinarySemaphoreSignal* signals{};
   uint32_t signalCount{};
+  const VulkanTimelineSemaphoreWait* timelineWaits{};
+  uint32_t timelineWaitCount{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return (waitCount == 0 || waits != nullptr) && (signalCount == 0 || signals != nullptr);
+    return (waitCount == 0 || waits != nullptr) && (signalCount == 0 || signals != nullptr) &&
+           (timelineWaitCount == 0 || timelineWaits != nullptr);
   }
 };
 
@@ -240,6 +290,10 @@ public:
   [[nodiscard]] VulkanCommandBeginStatus Begin(
       VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity) noexcept;
+  [[nodiscard]] VulkanCommandBeginStatus Begin(
+      VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity,
+      const VulkanCommandOrigin& origin) noexcept;
   [[nodiscard]] VulkanCommandEndStatus End(
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity) noexcept;
@@ -259,8 +313,21 @@ public:
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity,
       VulkanCompletionAuthority& completion,
+      VulkanCompletionToken& token,
+      VulkanGpuCompletionDependency& acceptedSubmission) noexcept;
+  [[nodiscard]] VulkanCommandSubmitStatus Submit(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity,
+      VulkanCompletionAuthority& completion,
       const VulkanCommandSubmitSynchronization& synchronization,
       VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanCommandSubmitStatus Submit(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity,
+      VulkanCompletionAuthority& completion,
+      const VulkanCommandSubmitSynchronization& synchronization,
+      VulkanCompletionToken& token,
+      VulkanGpuCompletionDependency& acceptedSubmission) noexcept;
   [[nodiscard]] VulkanCommandPollStatus Poll(
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity) noexcept;
@@ -269,6 +336,8 @@ public:
       const GraphicsExecutionContextIdentity& identity,
       uint64_t timeoutNanoseconds) noexcept;
   [[nodiscard]] VulkanCommandShutdownObservation ObserveShutdown() const;
+  [[nodiscard]] VulkanRuntimeCommandObservation ObserveRuntime(
+      const VulkanCommandOrigin& origin) const noexcept;
   [[nodiscard]] VulkanCommandShutdownResolveStatus ResolveShutdownObligation(
       const VulkanCommandShutdownObligation& obligation,
       uint64_t timeoutNanoseconds) noexcept;
@@ -292,6 +361,7 @@ private:
     VkCommandBuffer commandBuffer{};
     VulkanCommandSlotState state{VulkanCommandSlotState::FREE};
     VulkanCommandRecordingIdentity instance;
+    VulkanCommandOrigin origin;
     VulkanCompletionToken completion;
     VulkanCommandShutdownFailureProvenance failure;
   };

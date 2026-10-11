@@ -76,6 +76,17 @@ public:
                                  std::unique_ptr<VulkanRuntimeCompositionGraph>>
   Create(const VulkanRuntimeCompositionGraphInput& input);
   [[nodiscard]] VulkanCompositionFrameExecutor& Executor() noexcept { return *m_executor; }
+  [[nodiscard]] const VulkanCompositionFrameExecutor& Executor() const noexcept
+  {
+    return *m_executor;
+  }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    if (m_executor)
+      m_executor->SetCommandOrigin(origin);
+    if (m_targets)
+      m_targets->SetCommandOrigin(origin);
+  }
   [[nodiscard]] VulkanCompositionTargetPool& Targets() noexcept { return *m_targets; }
   [[nodiscard]] const VulkanCompositionTargetPool& Targets() const noexcept { return *m_targets; }
   [[nodiscard]] std::optional<VulkanCompositionTargetPreparation>

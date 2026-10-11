@@ -7,6 +7,7 @@
 #include "system_gl.h"
 #include "utils/log.h"
 #include "rendering/vulkan/VulkanLibplaceboBackend.h"
+#include "utils/FlightRecorder.h"
 
 #include <cstdlib>
 #include <atomic>
@@ -267,6 +268,24 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   if (target.Descriptor().identity.executionContext != snapshot.executionContext)
     return {{}, LibplaceboOperationStatus::STALE_TARGET, std::nullopt};
 
+  const auto* const workTicket = execution.contributors.presentationWorkTicket
+                                     ? &*execution.contributors.presentationWorkTicket
+                                     : nullptr;
+  KODI::UTILS::FlightVideoWorkIdentity flightIdentity{
+      presentation.epoch,
+      presentation.sequence,
+      presentation.timelineGeneration,
+      workTicket ? workTicket->identity.authorityGeneration : 0,
+      workTicket ? workTicket->identity.value : 0,
+      static_cast<uint64_t>(slot.index),
+      slot.generation,
+      execution.RendererExecutionGeneration(),
+      workTicket ? workTicket->runtimeGeneration : 0,
+      snapshot.executionContext.contextGeneration,
+      target.Descriptor().identity.targetGeneration,
+      0};
+  KODI::UTILS::FlightVideoSpan sourceTargetParamsSpan{
+      KODI::UTILS::FlightVideoStage::EXECUTOR_SOURCE_TARGET_PARAMS, flightIdentity};
   auto sourceBorrow =
       slots.AcquireImportedResourceBorrow(slot, presentation, primary, snapshot.executionContext);
   if (!sourceBorrow.IsAccepted())
@@ -452,6 +471,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                 : LibplaceboOperationStatus::INVALID_REQUEST,
             std::nullopt};
   }
+  sourceTargetParamsSpan.SetResult(1);
+  sourceTargetParamsSpan.Finish();
 
   if (color && color->source.classification == KODI::VIDEO::VideoSourceClassification::HDR10)
   {
@@ -503,8 +524,12 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       (direct && !direct->IsGenerationQualified()))
     return {{}, LibplaceboOperationStatus::STALE_RESOURCE, std::nullopt};
 
+  KODI::UTILS::FlightVideoSpan backendLeaseSpan{
+      KODI::UTILS::FlightVideoStage::EXECUTOR_BACKEND_LEASE, flightIdentity};
   const auto lease =
       backend.AcquireExecutionLease(snapshot.executionContext, snapshot.executionDomain);
+  backendLeaseSpan.SetResult(static_cast<uint16_t>(lease.status));
+  backendLeaseSpan.Finish();
 
 
   if (!lease.IsAccepted())
@@ -519,10 +544,14 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   RendererWorkContributors contributors = RendererWorkContributors::SinglePrimary(primary);
   if (enhancementLease)
     contributors.auxiliary.emplace_back(*enhancementLease);
+  KODI::UTILS::FlightVideoSpan workReservationSpan{
+      KODI::UTILS::FlightVideoStage::EXECUTOR_WORK_COMPLETION_RESERVATION, flightIdentity};
   const auto reservation = m_workCoordinator.Reserve(slots, target, slot, presentation, contributors,
                                                       snapshot.executionContext, fieldRealization);
   if (!reservation.IsAccepted())
     return {{}, ToStatus(reservation.status), std::nullopt};
+  flightIdentity.workGeneration = reservation.work.workGeneration;
+  core.SetFlightVideoIdentity(flightIdentity);
   if (requestHdr10Containment && !params.prepared->BindHdr10ContainmentExecution(
                                      {presentation, target.Descriptor().identity.targetGeneration,
                                       reservation.work.workGeneration}))
@@ -534,6 +563,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   const auto completionReservation =
       completionProvider.Reserve(RendererCompletionKey::Render(reservation.work),
                                  snapshot.executionContext, snapshot.executionDomain);
+  workReservationSpan.SetResult(static_cast<uint16_t>(completionReservation.status));
+  workReservationSpan.Finish();
 
 
   if (!completionReservation.IsAccepted())

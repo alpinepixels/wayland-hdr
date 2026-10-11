@@ -247,7 +247,10 @@ struct CandidateFrameExecutionAuthorization
   {
     return candidateScope.IsValid() && executionBinding.IsValid() &&
            frameIdentity.IsPresentationAdmissible() && frameHandle.HasGeneration() &&
-           candidateScope.sourceIdentity == frameIdentity && rendererLifecycleGeneration != 0 &&
+           candidateScope.sourceIdentity.epoch == frameIdentity.epoch &&
+           candidateScope.sourceIdentity.timelineGeneration == frameIdentity.timelineGeneration &&
+           candidateScope.sourceIdentity.sequence <= frameIdentity.sequence &&
+           rendererLifecycleGeneration != 0 &&
            rendererGeneration == candidateScope.rendererGeneration &&
            rendererExecutionGeneration != 0 &&
            executionBinding.owner == candidateScope.runtimeCandidateOwner &&
@@ -263,7 +266,7 @@ struct CandidateFrameExecutionAuthorization
            (!processingIntent ||
             (processingIntent->IsValid() &&
             processingIntent->sourceRequirement.sourceEpoch == frameIdentity.epoch &&
-            processingIntent->sourceRequirement.sourceSequence == frameIdentity.sequence &&
+            processingIntent->sourceRequirement.sourceSequence <= frameIdentity.sequence &&
             processingIntent->sourceRequirement.timelineGeneration ==
                  frameIdentity.timelineGeneration &&
              processingIntent->sourceRequirement.rendererLifecycleGeneration ==
@@ -464,6 +467,8 @@ public:
   [[nodiscard]] bool CandidateMatches(
       const VideoOutputPreparationCandidateScope& scope) const;
   [[nodiscard]] std::optional<VideoOutputPreparationCandidateScope> CandidateScope() const;
+  [[nodiscard]] std::optional<OutputPreparationComponentMask> CandidateStoredComponentMask(
+      const VideoOutputPreparationCandidateScope& scope) const;
   [[nodiscard]] bool RefreshCandidateFrameScope(
       const VideoOutputPreparationCandidateScope& current,
       const VideoOutputPreparationCandidateScope& next);

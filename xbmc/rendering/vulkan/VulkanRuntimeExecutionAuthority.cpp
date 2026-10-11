@@ -2,12 +2,59 @@
 
 #include "VulkanRuntimeBundle.h"
 
+#include "utils/log.h"
+
 #include <cassert>
 #include <limits>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace
+{
+void LogExecutionAuthorityMutation(
+    const char* operation,
+    const char* reason,
+    const VulkanRuntimeExecutionAuthority::RecordHandle& activeBefore,
+    const VulkanRuntimeExecutionAuthority::RecordHandle& candidateBefore,
+    const VulkanRuntimeExecutionAuthority::RecordHandle& activeAfter,
+    const VulkanRuntimeExecutionAuthority::RecordHandle& candidateAfter)
+{
+  const auto logRecord = [](const char* role,
+                            const VulkanRuntimeExecutionAuthority::RecordHandle& record)
+  {
+    auto* runtime = record ? record->Runtime() : nullptr;
+    const auto policy = runtime ? runtime->OutputPolicy() : std::nullopt;
+    const auto environment = runtime ? runtime->OutputEnvironment() : std::nullopt;
+    const auto& target = runtime ? runtime->OutputPresentationTargetIdentity()
+                                 : KODI::VIDEO::PresentationTargetIdentity{};
+    CLog::Log(LOGINFO,
+              "VULKAN-RUNTIME-EXECUTION-AUTHORITY-RECORD role={} published={} owner={} "
+              "runtimeGeneration={} authorityGeneration={} executionContextGeneration={} "
+              "outputPolicy={} outputEncoding={} outputEnvironmentDisplay={} "
+              "outputEnvironmentSettings={} ptaSurface={} ptaDrawable={} ptaGeneration={} "
+              "graphComposition={} graphGui={} graphVideo={} outstandingLeases={}",
+              role, static_cast<bool>(record), record ? record->OwnerIdentity().value : 0,
+              record ? record->RuntimeGeneration() : 0,
+              record ? record->AuthorityGeneration() : 0,
+              record ? record->ExecutionContext().contextGeneration : 0,
+              policy.has_value(), policy ? static_cast<int>(policy->encoding) : -1,
+              environment ? environment->Identity().displayGeneration : 0,
+              environment ? environment->Identity().settingsGeneration : 0,
+              target.surface.generation, target.drawable.value,
+              runtime ? runtime->OutputPresentationTargetGeneration() : 0,
+              runtime && runtime->CompositionGraph(), runtime && runtime->GuiGraph(),
+              runtime && runtime->VideoGraph(), record ? record->OutstandingLeases() : 0);
+  };
+  CLog::Log(LOGINFO, "VULKAN-RUNTIME-EXECUTION-AUTHORITY operation={} reason={}", operation,
+            reason ? reason : "UNSPECIFIED_CALLER");
+  logRecord("ACTIVE_BEFORE", activeBefore);
+  logRecord("CANDIDATE_BEFORE", candidateBefore);
+  logRecord("ACTIVE_AFTER", activeAfter);
+  logRecord("CANDIDATE_AFTER", candidateAfter);
+}
+} // namespace
+
 VulkanRuntimeExecutionAuthority::Record::Record(
     std::shared_ptr<VulkanRuntimeBundle> runtime, uint64_t authorityGeneration) noexcept
   : m_runtime(std::move(runtime)),
@@ -80,69 +127,169 @@ VulkanRuntimeExecutionAuthority::RecordHandle VulkanRuntimeExecutionAuthority::C
   }
 }
 
-void VulkanRuntimeExecutionAuthority::PublishActive(RecordHandle record) noexcept
+void VulkanRuntimeExecutionAuthority::PublishActive(RecordHandle record, const char* reason) noexcept
 {
-  std::lock_guard lock(m_mutex);
-  m_active = std::move(record);
+  RecordHandle activeBefore;
+  RecordHandle candidateBefore;
+  RecordHandle activeAfter;
+  RecordHandle candidateAfter;
+  {
+    std::lock_guard lock(m_mutex);
+    activeBefore = m_active;
+    candidateBefore = m_candidate;
+    m_active = std::move(record);
+    activeAfter = m_active;
+    candidateAfter = m_candidate;
+  }
+  LogExecutionAuthorityMutation("PUBLISH_ACTIVE", reason, activeBefore, candidateBefore,
+                                activeAfter, candidateAfter);
 }
 
-void VulkanRuntimeExecutionAuthority::PublishActiveAndClearCandidate(RecordHandle record) noexcept
+void VulkanRuntimeExecutionAuthority::PublishActiveAndClearCandidate(RecordHandle record,
+                                                                     const char* reason) noexcept
 {
-  std::lock_guard lock(m_mutex);
-  m_candidate.reset();
-  m_active = std::move(record);
+  RecordHandle activeBefore;
+  RecordHandle candidateBefore;
+  RecordHandle activeAfter;
+  RecordHandle candidateAfter;
+  {
+    std::lock_guard lock(m_mutex);
+    activeBefore = m_active;
+    candidateBefore = m_candidate;
+    m_candidate.reset();
+    m_active = std::move(record);
+    activeAfter = m_active;
+    candidateAfter = m_candidate;
+  }
+  LogExecutionAuthorityMutation("PUBLISH_ACTIVE_CLEAR_CANDIDATE", reason, activeBefore,
+                                candidateBefore, activeAfter, candidateAfter);
 }
 
 bool VulkanRuntimeExecutionAuthority::ReplaceActive(RecordHandle expected,
-                                                     RecordHandle replacement) noexcept
+                                                     RecordHandle replacement,
+                                                     const char* reason) noexcept
 {
   if (!expected || !replacement)
     return false;
-  std::lock_guard lock(m_mutex);
-  if (m_active != expected)
-    return false;
-  m_active = std::move(replacement);
+  RecordHandle activeBefore;
+  RecordHandle candidateBefore;
+  RecordHandle activeAfter;
+  RecordHandle candidateAfter;
+  {
+    std::lock_guard lock(m_mutex);
+    if (m_active != expected)
+      return false;
+    activeBefore = m_active;
+    candidateBefore = m_candidate;
+    m_active = std::move(replacement);
+    activeAfter = m_active;
+    candidateAfter = m_candidate;
+  }
+  LogExecutionAuthorityMutation("REPLACE_ACTIVE", reason, activeBefore, candidateBefore,
+                                activeAfter, candidateAfter);
   return true;
 }
 
 bool VulkanRuntimeExecutionAuthority::HandoffActiveToCandidate(
-    RecordHandle expectedActive, RecordHandle expectedCandidate) noexcept
+    RecordHandle expectedActive, RecordHandle expectedCandidate, const char* reason) noexcept
 {
   if (!expectedActive || !expectedCandidate)
     return false;
-  std::lock_guard lock(m_mutex);
-  if (m_active != expectedActive || (m_candidate && m_candidate != expectedCandidate))
-    return false;
-  m_candidate.reset();
-  m_active = std::move(expectedCandidate);
+  RecordHandle activeBefore;
+  RecordHandle candidateBefore;
+  RecordHandle activeAfter;
+  RecordHandle candidateAfter;
+  {
+    std::lock_guard lock(m_mutex);
+    if (m_active != expectedActive || (m_candidate && m_candidate != expectedCandidate))
+      return false;
+    activeBefore = m_active;
+    candidateBefore = m_candidate;
+    m_candidate.reset();
+    m_active = std::move(expectedCandidate);
+    activeAfter = m_active;
+    candidateAfter = m_candidate;
+  }
+  LogExecutionAuthorityMutation("HANDOFF_ACTIVE_TO_CANDIDATE", reason, activeBefore,
+                                candidateBefore, activeAfter, candidateAfter);
   return true;
 }
 
-void VulkanRuntimeExecutionAuthority::PublishCandidate(RecordHandle record) noexcept
+void VulkanRuntimeExecutionAuthority::PublishCandidate(RecordHandle record, const char* reason) noexcept
 {
-  std::lock_guard lock(m_mutex);
-  m_candidate = std::move(record);
+  RecordHandle activeBefore;
+  RecordHandle candidateBefore;
+  RecordHandle activeAfter;
+  RecordHandle candidateAfter;
+  {
+    std::lock_guard lock(m_mutex);
+    activeBefore = m_active;
+    candidateBefore = m_candidate;
+    m_candidate = std::move(record);
+    activeAfter = m_active;
+    candidateAfter = m_candidate;
+  }
+  LogExecutionAuthorityMutation("PUBLISH_CANDIDATE", reason, activeBefore, candidateBefore,
+                                activeAfter, candidateAfter);
 }
 
-void VulkanRuntimeExecutionAuthority::ClearActive(const RecordHandle& expected) noexcept
+void VulkanRuntimeExecutionAuthority::ClearActive(const RecordHandle& expected,
+                                                  const char* reason) noexcept
 {
-  std::lock_guard lock(m_mutex);
-  if (!expected || m_active == expected)
+  RecordHandle activeBefore;
+  RecordHandle candidateBefore;
+  RecordHandle activeAfter;
+  RecordHandle candidateAfter;
+  {
+    std::lock_guard lock(m_mutex);
+    if (expected && m_active != expected)
+      return;
+    activeBefore = m_active;
+    candidateBefore = m_candidate;
     m_active.reset();
+    activeAfter = m_active;
+    candidateAfter = m_candidate;
+  }
+  if (activeBefore != activeAfter)
+    LogExecutionAuthorityMutation("CLEAR_ACTIVE", reason, activeBefore, candidateBefore,
+                                  activeAfter, candidateAfter);
 }
 
-void VulkanRuntimeExecutionAuthority::ClearCandidate(const RecordHandle& expected) noexcept
+void VulkanRuntimeExecutionAuthority::ClearCandidate(const RecordHandle& expected,
+                                                     const char* reason) noexcept
 {
-  std::lock_guard lock(m_mutex);
-  if (!expected || m_candidate == expected)
+  RecordHandle activeBefore;
+  RecordHandle candidateBefore;
+  RecordHandle activeAfter;
+  RecordHandle candidateAfter;
+  {
+    std::lock_guard lock(m_mutex);
+    if (expected && m_candidate != expected)
+      return;
+    activeBefore = m_active;
+    candidateBefore = m_candidate;
     m_candidate.reset();
+    activeAfter = m_active;
+    candidateAfter = m_candidate;
+  }
+  if (candidateBefore != candidateAfter)
+    LogExecutionAuthorityMutation("CLEAR_CANDIDATE", reason, activeBefore, candidateBefore,
+                                  activeAfter, candidateAfter);
 }
 
-void VulkanRuntimeExecutionAuthority::ClearAll() noexcept
+void VulkanRuntimeExecutionAuthority::ClearAll(const char* reason) noexcept
 {
-  std::lock_guard lock(m_mutex);
-  m_candidate.reset();
-  m_active.reset();
+  RecordHandle activeBefore;
+  RecordHandle candidateBefore;
+  {
+    std::lock_guard lock(m_mutex);
+    activeBefore = m_active;
+    candidateBefore = m_candidate;
+    m_candidate.reset();
+    m_active.reset();
+  }
+  if (activeBefore || candidateBefore)
+    LogExecutionAuthorityMutation("CLEAR_ALL", reason, activeBefore, candidateBefore, {}, {});
 }
 
 VulkanRuntimeExecutionAuthority::Lease VulkanRuntimeExecutionAuthority::Pin(

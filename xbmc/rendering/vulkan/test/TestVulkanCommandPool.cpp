@@ -17,6 +17,7 @@ const VkCommandPool Pool = reinterpret_cast<VkCommandPool>(0x51);
 const VkCommandBuffer Buffer0 = reinterpret_cast<VkCommandBuffer>(0x61);
 const VkCommandBuffer Buffer1 = reinterpret_cast<VkCommandBuffer>(0x62);
 const VkCommandBuffer Buffer2 = reinterpret_cast<VkCommandBuffer>(0x63);
+const VkCommandBuffer Buffer3 = reinterpret_cast<VkCommandBuffer>(0x64);
 const VkSemaphore Semaphore = reinterpret_cast<VkSemaphore>(0x71);
 const VkSemaphore AcquireSemaphore = reinterpret_cast<VkSemaphore>(0x72);
 const VkSemaphore RenderFinishedSemaphore = reinterpret_cast<VkSemaphore>(0x73);
@@ -35,6 +36,7 @@ struct CommandState
   uint32_t signalCount{};
   uint32_t waitValueCount{};
   uint32_t signalValueCount{};
+  std::vector<VkPipelineStageFlags> waitStages;
   std::vector<uint64_t> waitValues;
   std::vector<uint64_t> signalValues;
   std::vector<VkSemaphore> signalSemaphores;
@@ -87,6 +89,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice, const VkCommandBufferAllocateI
   buffers[0] = Buffer0;
   if (info->commandBufferCount > 1) buffers[1] = Buffer1;
   if (info->commandBufferCount > 2) buffers[2] = Buffer2;
+  if (info->commandBufferCount > 3) buffers[3] = Buffer3;
   return g_command->allocateResult;
 }
 VKAPI_ATTR VkResult VKAPI_CALL ResetBuffer(VkCommandBuffer, VkCommandBufferResetFlags)
@@ -106,6 +109,10 @@ VKAPI_ATTR VkResult VKAPI_CALL SubmitCommand(VkQueue, uint32_t, const VkSubmitIn
   ++g_command->submitCalls;
   g_command->submitted = *info->pCommandBuffers;
   g_command->waitCount = info->waitSemaphoreCount;
+  g_command->waitStages.clear();
+  if (info->waitSemaphoreCount != 0)
+    g_command->waitStages.assign(info->pWaitDstStageMask,
+                                 info->pWaitDstStageMask + info->waitSemaphoreCount);
   g_command->signalCount = info->signalSemaphoreCount;
   g_command->signalSemaphores.assign(info->pSignalSemaphores,
                                      info->pSignalSemaphores + info->signalSemaphoreCount);
@@ -214,6 +221,61 @@ TEST_F(VulkanCommandPoolTest, BeginEndStateMachineAndNoQueueOperation)
   EXPECT_EQ(pool->State(0), VulkanCommandSlotState::EXECUTABLE);
 }
 
+TEST_F(VulkanCommandPoolTest, RuntimeOriginIsImmutableAndUnknownCommandsRemainVisible)
+{
+  auto pool = Make(4);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  const VulkanCommandOrigin predecessor{11, 4, Identity(), true};
+  const VulkanCommandOrigin candidate{12, 1, Identity(), true};
+  VulkanCommandRecording predecessorCommand;
+  VulkanCommandRecording candidateCommand;
+  VulkanCommandRecording unknownCommand;
+  VulkanCommandRecording unqualifiedForeignCommand;
+  ASSERT_EQ(pool->Begin(predecessorCommand, Identity(), predecessor),
+            VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(candidateCommand, Identity(), candidate),
+            VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(unknownCommand, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(unqualifiedForeignCommand, Identity(),
+                        VulkanCommandOrigin{13, 9, Identity(), false}),
+            VulkanCommandBeginStatus::SUCCESS);
+
+  EXPECT_EQ(predecessorCommand.origin, predecessor);
+  EXPECT_EQ(candidateCommand.origin, candidate);
+  EXPECT_FALSE(unknownCommand.origin.IsValid());
+  const auto candidateObservation = pool->ObserveRuntime(candidate);
+  EXPECT_EQ(candidateObservation.runtimeOutstanding, 1U);
+  EXPECT_EQ(candidateObservation.otherRuntimeOutstanding, 1U);
+  EXPECT_EQ(candidateObservation.unknownOutstanding, 2U);
+  EXPECT_FALSE(candidateObservation.IsLocallyComplete());
+
+  auto tamperedCandidate = candidateCommand;
+  ++tamperedCandidate.origin.runtimeGeneration;
+  EXPECT_EQ(pool->End(tamperedCandidate, Identity()), VulkanCommandEndStatus::INVALID_RECORDING);
+
+  ASSERT_EQ(pool->Abort(unknownCommand, Identity()), VulkanCommandAbortStatus::SUCCESS);
+  ASSERT_EQ(pool->Abort(unqualifiedForeignCommand, Identity()),
+            VulkanCommandAbortStatus::SUCCESS);
+  ASSERT_EQ(pool->Abort(candidateCommand, Identity()), VulkanCommandAbortStatus::SUCCESS);
+  const auto afterExactCandidateAbort = pool->ObserveRuntime(candidate);
+  EXPECT_EQ(afterExactCandidateAbort.runtimeOutstanding, 0U);
+  EXPECT_EQ(afterExactCandidateAbort.unknownOutstanding, 0U);
+  EXPECT_EQ(afterExactCandidateAbort.otherRuntimeOutstanding, 1U);
+  EXPECT_TRUE(afterExactCandidateAbort.IsLocallyComplete());
+  EXPECT_EQ(pool->Abort(predecessorCommand, Identity()), VulkanCommandAbortStatus::SUCCESS);
+}
+
+TEST_F(VulkanCommandPoolTest, RuntimeOriginMustMatchExecutionContext)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  const VulkanCommandOrigin wrongContext{11, 4, Identity(20), true};
+  EXPECT_EQ(pool->Begin(recording, Identity(), wrongContext),
+            VulkanCommandBeginStatus::INVALID_EXECUTION_DOMAIN);
+  EXPECT_FALSE(recording.IsValid());
+}
+
 TEST_F(VulkanCommandPoolTest, CapacityExhaustionHasNoNativeSideEffect)
 {
   auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
@@ -298,6 +360,62 @@ TEST_F(VulkanCommandPoolTest, OneSubmitCarriesBinaryWaitAndRenderFinishedSignal)
   EXPECT_EQ(command.signalValues[0], 0U);
   EXPECT_EQ(command.signalValues[1], 1U);
   EXPECT_EQ(completionState.submitCalls, 0);
+}
+
+TEST_F(VulkanCommandPoolTest, DependentSubmissionCarriesExactTimelineWait)
+{
+  auto pool = Make(2);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+
+  VulkanCommandRecording producer;
+  ASSERT_EQ(pool->Begin(producer, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(producer, Identity()), VulkanCommandEndStatus::SUCCESS);
+  VulkanCompletionToken producerToken;
+  VulkanGpuCompletionDependency producerDependency;
+  ASSERT_EQ(pool->Submit(producer, Identity(), *completion, producerToken, producerDependency),
+            VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_TRUE(producerDependency.IsValid());
+  EXPECT_EQ(producerDependency.Token(), producerToken);
+
+  VulkanCommandRecording consumer;
+  ASSERT_EQ(pool->Begin(consumer, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(consumer, Identity()), VulkanCommandEndStatus::SUCCESS);
+  const VulkanTimelineSemaphoreWait wait{&producerDependency,
+                                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT};
+  VulkanCommandSubmitSynchronization synchronization;
+  synchronization.timelineWaits = &wait;
+  synchronization.timelineWaitCount = 1;
+  VulkanCompletionToken consumerToken;
+  VulkanGpuCompletionDependency consumerDependency;
+  ASSERT_EQ(pool->Submit(consumer, Identity(), *completion, synchronization, consumerToken,
+                         consumerDependency),
+            VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_TRUE(consumerDependency.IsValid());
+  EXPECT_EQ(command.waitCount, 1U);
+  ASSERT_EQ(command.waitValueCount, 1U);
+  ASSERT_EQ(command.waitValues.size(), 1U);
+  EXPECT_EQ(command.waitValues[0], producerToken.timelineValue);
+  ASSERT_EQ(command.waitStages.size(), 1U);
+  EXPECT_EQ(command.waitStages[0], VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+  EXPECT_EQ(consumerToken.timelineValue, producerToken.timelineValue + 1);
+}
+
+TEST_F(VulkanCommandPoolTest, InvalidTimelineDependencyIsRejectedBeforeQueueSubmit)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  const VulkanTimelineSemaphoreWait invalidWait{nullptr,
+                                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT};
+  VulkanCommandSubmitSynchronization synchronization;
+  synchronization.timelineWaits = &invalidWait;
+  synchronization.timelineWaitCount = 1;
+  VulkanCompletionToken token;
+  EXPECT_EQ(pool->Submit(recording, Identity(), *completion, synchronization, token),
+            VulkanCommandSubmitStatus::INVALID_COMMAND);
+  EXPECT_EQ(command.submitCalls, 0);
 }
 
 TEST_F(VulkanCommandPoolTest, PendingDoesNotReclaimAndCompleteDoes)

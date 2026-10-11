@@ -67,7 +67,8 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcep
     return VulkanGuiFrameStatus::INVALID_EXECUTION_DOMAIN;
   if (!m_api.beginRendering || !m_api.endRendering)
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
-  if (m_commandPool->Begin(m_recording, m_identity) != VulkanCommandBeginStatus::SUCCESS)
+  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
     return VulkanGuiFrameStatus::COMMAND_BEGIN_FAILED;
   m_initialLayout = m_target->Image()->Layout();
   if (m_initialLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
@@ -275,6 +276,7 @@ bool VulkanGuiFrameExecutor::InstallTarget(std::unique_ptr<VulkanOffscreenTarget
       target->Image()->Format() != m_pipelines->Opaque().ColorFormat())
     return false;
   m_target = std::move(target);
+  m_target->SetCommandOrigin(m_commandOrigin);
   m_contentValid = contentValid;
   m_frameGeneration = frameGeneration;
   m_state = VulkanGuiFrameExecutorState::READY;

@@ -25,6 +25,11 @@ public:
   Create(const VulkanRuntimePresentationGraphInput& input);
   [[nodiscard]] VulkanSdrWaylandPresentationCoordinator& Coordinator() noexcept { return *m_coordinator; }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    if (m_coordinator)
+      m_coordinator->SetCommandOrigin(origin);
+  }
 private:
   VulkanRuntimePresentationGraph(VulkanRuntimeFoundation& foundation,
                                  VulkanRuntimeWaylandTarget& wayland,

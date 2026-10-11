@@ -40,6 +40,7 @@ public:
   void UnbindFactory(CWaylandImageDescriptionPreparationFactory* factory);
   [[nodiscard]] std::shared_ptr<IWaylandImageDescriptionPreparationEventDispatcher>
   GetEventDispatcher() const;
+  void SetReadyProgressionWake(std::function<void()> wake);
 
   void SetCommitter(
       std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter> committer) override;

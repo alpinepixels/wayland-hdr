@@ -52,7 +52,8 @@ VulkanOffscreenDrawStatus VulkanOffscreenDraw::Draw(
     return VulkanOffscreenDrawStatus::INVALID_DRAWER;
 
   VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_executionContext) != VulkanCommandBeginStatus::SUCCESS)
+  if (m_commandPool->Begin(recording, m_executionContext, m_commandOrigin) !=
+      VulkanCommandBeginStatus::SUCCESS)
     return VulkanOffscreenDrawStatus::COMMAND_BEGIN_FAILED;
 
   const auto extent = m_target->Image()->Extent();

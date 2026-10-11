@@ -64,6 +64,7 @@ public:
 
   [[nodiscard]] VulkanSdrOutputExecutorStatus Execute(
       VulkanSdrOutputRequest request) noexcept;
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
   [[nodiscard]] VulkanSdrOutputExecutorStatus Reconcile() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedSdrOutput> TakeCompleted() noexcept;
   [[nodiscard]] VulkanSdrOutputExecutorStatus State() const noexcept { return m_state; }
@@ -96,6 +97,7 @@ private:
   VulkanSdrOutputRequest m_request;
   VulkanOutputTargetLease m_outputLease;
   VulkanCommandRecording m_recording;
+  VulkanCommandOrigin m_commandOrigin;
   VulkanCompletionToken m_token;
   std::optional<VulkanCompletedSdrOutput> m_completed;
 };

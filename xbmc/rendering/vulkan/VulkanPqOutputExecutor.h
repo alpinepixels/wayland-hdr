@@ -34,6 +34,8 @@ struct VulkanPqOutputRequest
   uint64_t outputTransformGeneration{};
   VulkanPqOutputSourceBinding sourceBinding;
   std::optional<::VideoPictureIdentity> videoSourceIdentity;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
+  VulkanCompositionTargetReadLease pendingSourceRead;
 };
 
 struct VulkanPqOutputNativeApi
@@ -66,11 +68,25 @@ public:
   VulkanPqOutputExecutor& operator=(const VulkanPqOutputExecutor&) = delete;
 
   [[nodiscard]] VulkanPqOutputExecutorStatus Execute(VulkanPqOutputRequest request) noexcept;
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
   [[nodiscard]] VulkanPqOutputExecutorStatus Reconcile() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedPqOutput> TakeCompleted() noexcept;
   [[nodiscard]] VulkanPqOutputExecutorStatus State() const noexcept { return m_state; }
   [[nodiscard]] bool HasOutputLease() const noexcept { return m_outputLease.IsValid(); }
   [[nodiscard]] bool HasCompletedResult() const noexcept { return m_completed.has_value(); }
+  [[nodiscard]] const std::optional<::VideoPictureIdentity>& CurrentSourceIdentity() const noexcept
+  {
+    return m_request.videoSourceIdentity;
+  }
+  [[nodiscard]] VulkanOutputTargetHandle OutputHandle() const noexcept
+  {
+    return m_outputLease.Handle();
+  }
+  [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
+  [[nodiscard]] uint64_t CommandRecordingInstance() const noexcept
+  {
+    return m_recording.instance.value;
+  }
 
 private:
   void ReleasePreIssue() noexcept;
@@ -88,7 +104,9 @@ private:
   VulkanPqOutputRequest m_request;
   VulkanOutputTargetLease m_outputLease;
   VulkanCommandRecording m_recording;
+  VulkanCommandOrigin m_commandOrigin;
   VulkanCompletionToken m_token;
+  VulkanGpuCompletionDependency m_completionDependency;
   VulkanPqOutputSignalEnvelope m_outputEnvelope;
   std::optional<VulkanCompletedPqOutput> m_completed;
 };

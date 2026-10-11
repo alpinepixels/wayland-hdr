@@ -119,6 +119,10 @@ public:
   // Access render system interface
   virtual CRenderSystemBase *GetRenderSystem() { return nullptr; }
 
+  //! Called on the application owner thread after asynchronous output preparation becomes READY.
+  //! Backends without owner-thread output progression intentionally do nothing.
+  virtual void OnOutputPreparationReady() noexcept {}
+
   //! Shared logical presentation-target authority for the application lifetime.
   KODI::VIDEO::PresentationTargetAuthority& GetPresentationTargetAuthority() noexcept
   {

@@ -114,6 +114,7 @@ public:
   [[nodiscard]] VulkanGuiOffscreenDrawStatus Draw(
       const VulkanGuiDrawRequest&, VulkanGuiTextureBindingLease,
       VulkanGuiOffscreenDrawTransaction&) noexcept;
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
   [[nodiscard]] VulkanGuiOffscreenPollStatus Poll(
       const VulkanGuiOffscreenDrawTransaction&) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
@@ -128,6 +129,7 @@ private:
   VulkanCommandPool* m_commandPool{};
   VulkanCompletionAuthority* m_completion{};
   GraphicsExecutionContextIdentity m_identity;
+  VulkanCommandOrigin m_commandOrigin;
   VulkanGuiGeometryNativeApi m_geometryApi;
   VulkanGuiOffscreenDrawNativeApi m_api;
   VulkanGuiOffscreenDrawState m_state{VulkanGuiOffscreenDrawState::CONTAINED};

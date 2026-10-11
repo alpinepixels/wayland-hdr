@@ -74,6 +74,11 @@ public:
            m_target->Image() && m_target->Image()->IsValid();
   }
   [[nodiscard]] VulkanOffscreenTarget* Resource() noexcept { return m_target.get(); }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    if (m_target)
+      m_target->SetCommandOrigin(origin);
+  }
   [[nodiscard]] const VulkanOffscreenTarget* Resource() const noexcept { return m_target.get(); }
 
 private:
@@ -207,6 +212,15 @@ public:
 
   [[nodiscard]] VulkanOutputTargetState State(std::size_t slot) const noexcept;
   [[nodiscard]] std::size_t TargetCount() const noexcept { return m_targets.size(); }
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    m_commandOrigin = origin;
+    for (auto& target : m_targets)
+    {
+      if (target.target)
+        target.target->SetCommandOrigin(origin);
+    }
+  }
   [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
   [[nodiscard]] VkFormat Format() const noexcept { return m_format; }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
@@ -235,12 +249,20 @@ private:
   void Contain(Target& target) noexcept;
   void AdvanceGeneration(Target& target) noexcept;
   void AbandonLease(VulkanOutputTargetLease& lease) noexcept;
+  void RecordSlotTransition(const Target& target,
+                            VulkanOutputTargetState before,
+                            VulkanOutputTargetState after,
+                            VulkanOutputTargetPoolStatus status,
+                            uint16_t reason,
+                            const VulkanCompletionToken* completion = nullptr) const noexcept;
 
   VulkanCompletionAuthority* m_completion{};
   GraphicsExecutionContextIdentity m_executionContext;
   VkExtent2D m_extent{};
   VkFormat m_format{VK_FORMAT_UNDEFINED};
   uint64_t m_poolGeneration{};
+  VulkanCommandOrigin m_commandOrigin;
+  mutable bool m_noFreeTargetsReported{};
   bool m_valid{};
   std::vector<Target> m_targets;
 };

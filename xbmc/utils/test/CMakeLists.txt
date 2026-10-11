@@ -17,6 +17,7 @@ set(SOURCES TestAlarmClock.cpp
             TestFileExtensionProvider.cpp
             TestFileOperationJob.cpp
             TestFileUtils.cpp
+            TestFlightRecorder.cpp
             TestGlobalsHandling.cpp
             TestGPUInfo.cpp
             TestHTMLUtil.cpp

@@ -254,7 +254,17 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
   facts.geometry = snapshot.geometry;
   if (!snapshot.outputEnvironmentIdentity.IsValid() ||
       snapshot.outputEnvironmentIdentity != recipe.outputEnvironment.Identity())
+  {
+    CLog::Log(LOGERROR,
+              "VULKAN_RUNTIME_BUILD stage=ADMISSION_REJECT reason=OUTPUT_ENVIRONMENT_IDENTITY "
+              "snapshotValid={} snapshot={}:{} recipe={}:{} drawable={}",
+              snapshot.outputEnvironmentIdentity.IsValid(),
+              snapshot.outputEnvironmentIdentity.displayGeneration,
+              snapshot.outputEnvironmentIdentity.settingsGeneration,
+              recipe.outputEnvironment.Identity().displayGeneration,
+              recipe.outputEnvironment.Identity().settingsGeneration, drawableGeneration);
     return Failure(VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
+  }
   facts.guiExtent = snapshot.guiExtent;
   facts.guiTargetGeneration = recipe.guiTargetGeneration;
   facts.guiPoolGeneration = recipe.guiPoolGeneration;
@@ -276,10 +286,19 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
   facts.outputOffscreenApi = recipe.outputOffscreenApi;
   if (!ValidCoreAdmissionFacts(facts) || !resolveOutput)
   {
-    CLog::Log(LOGINFO,
-              "VULKAN_RUNTIME_BUILD drawable_generation={} drawable_extent={}x{} "
-              "stage=RECIPE_START status=INVALID_ADMISSION_FACTS",
-              drawableGeneration, drawableWidth, drawableHeight);
+    CLog::Log(LOGERROR,
+              "VULKAN_RUNTIME_BUILD stage=ADMISSION_REJECT reason={} "
+              "outputPolicyValid={} outputEnvironmentValid={} guiFactsValid={} "
+              "displayPresent={} surfacePresent={} geometryValid={} surfaceIdentityValid={} "
+              "drawableValid={} guiExtent={}x{} guiTargetGeneration={} guiPoolGeneration={} "
+              "compositionPoolGeneration={} resolverPresent={} drawable={}",
+              !ValidCoreAdmissionFacts(facts) ? "CORE_FACTS" : "OUTPUT_RESOLVER_MISSING",
+              facts.outputPolicy.IsValid(), facts.outputEnvironment.Identity().IsValid(),
+              facts.outputEnvironment.HasAuthoritativeGuiFacts(), facts.foundation.display != nullptr,
+              facts.surface != nullptr, facts.geometry.IsValid(), facts.surfaceIdentity.IsValid(),
+              facts.drawableGeneration.IsValid(), facts.guiExtent.width, facts.guiExtent.height,
+              facts.guiTargetGeneration, facts.guiPoolGeneration, facts.compositionPoolGeneration,
+              static_cast<bool>(resolveOutput), drawableGeneration);
     return Failure(VulkanNativeRuntimeBuilderStatus::INVALID_ADMISSION_FACTS);
   }
 

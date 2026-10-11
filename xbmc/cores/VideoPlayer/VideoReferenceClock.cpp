@@ -19,7 +19,12 @@
 
 #include <mutex>
 
-CVideoReferenceClock::CVideoReferenceClock() : CThread("RefClock")
+CVideoReferenceClock::CVideoReferenceClock() : CVideoReferenceClock(TestTimeSource{})
+{
+}
+
+CVideoReferenceClock::CVideoReferenceClock(TestTimeSource testTimeSource)
+  : CThread("RefClock"), m_testTimeSource(std::move(testTimeSource))
 {
   m_SystemFrequency = CurrentHostFrequency();
   m_ClockSpeed = 1.0;
@@ -46,6 +51,11 @@ CVideoReferenceClock::~CVideoReferenceClock()
 
 void CVideoReferenceClock::Start()
 {
+  // A supplied test counter is already the authoritative monotonic source. Do not
+  // start Kodi's display-vblank thread in that configuration.
+  if (m_testTimeSource)
+    return;
+
   if(CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK) && !IsRunning())
     Create();
 }
@@ -199,7 +209,7 @@ int64_t CVideoReferenceClock::GetTime(bool interpolated /* = true*/)
   }
   else
   {
-    return CurrentHostCounter();
+    return m_testTimeSource ? m_testTimeSource() : CurrentHostCounter();
   }
 }
 

@@ -87,6 +87,11 @@ public:
   [[nodiscard]] VulkanOwnedImage* Image() noexcept { return m_image.get(); }
   [[nodiscard]] const VulkanOwnedImage* Image() const noexcept { return m_image.get(); }
   [[nodiscard]] uint64_t ImageGeneration() const noexcept;
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
+  [[nodiscard]] const VulkanCommandOrigin& CommandOrigin() const noexcept
+  {
+    return m_commandOrigin;
+  }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_executionContext;
@@ -112,6 +117,9 @@ private:
   [[nodiscard]] bool RecordLayoutBarrier(VkCommandBuffer commandBuffer,
                                           VkImageLayout oldLayout,
                                           VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool RecordQueuedLayoutBarrier(VkCommandBuffer commandBuffer,
+                                                VkImageLayout oldLayout,
+                                                VkImageLayout newLayout) noexcept;
   [[nodiscard]] bool CommitRecordedLayout(VkImageLayout expectedOld,
                                            VkImageLayout newLayout) noexcept;
   [[nodiscard]] bool IsSupportedTransition(VkImageLayout oldLayout,
@@ -127,6 +135,7 @@ private:
   VulkanCommandPool* m_commandPool{};
   VulkanCompletionAuthority* m_completion{};
   GraphicsExecutionContextIdentity m_executionContext;
+  VulkanCommandOrigin m_commandOrigin;
   VulkanOffscreenNativeApi m_api;
   VulkanOffscreenTargetState m_state{VulkanOffscreenTargetState::CONTAINED};
   uint64_t m_sequence{};

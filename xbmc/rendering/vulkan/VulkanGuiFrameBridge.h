@@ -33,6 +33,8 @@ public:
   [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> TakeCompletedLease() noexcept;
+  [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseUnpresentedContentLease(
+      VulkanGuiTargetSlotIdentity& releasedIdentity) noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentLease() noexcept;
   //! True only while a newly completed GUI target lease is waiting to be consumed by composition.
   [[nodiscard]] bool HasUnconsumedCompletedLease() const noexcept
@@ -43,6 +45,11 @@ public:
   [[nodiscard]] bool HasDefinedContent() const noexcept;
   [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept;
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  {
+    if (m_consumer)
+      m_consumer->SetCommandOrigin(origin);
+  }
   [[nodiscard]] bool MaterializationComplete() const noexcept
   {
     return m_consumer && m_consumer->MaterializationComplete();

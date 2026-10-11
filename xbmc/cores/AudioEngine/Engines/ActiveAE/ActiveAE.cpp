@@ -26,11 +26,13 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/StringUtils.h"
+#include "utils/FlightRecorder.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -4363,6 +4365,19 @@ bool CActiveAE::RunStages()
         double error =
             playingPts - clockPts;
 
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+            KODI::UTILS::FlightEvent::STATE,
+            static_cast<uint16_t>((*it)->m_syncState), 0,
+            {buf->audioSubmissionStreamId, buf->audioSubmissionGeneration,
+             buf->audioSubmissionSequence, std::bit_cast<uint64_t>(pts),
+             std::bit_cast<uint64_t>(delay), std::bit_cast<uint64_t>(clockPts),
+             std::bit_cast<uint64_t>(error),
+             std::bit_cast<uint64_t>(static_cast<double>(m_stats.GetWaterLevel())),
+             static_cast<uint64_t>((*it)->m_processingBuffers->m_outputSamples.size()),
+             static_cast<uint64_t>(m_sinkBuffers->m_inputSamples.size()),
+             static_cast<uint64_t>(m_mode), static_cast<uint64_t>((*it)->m_syncState)});
+
         // A6_C2C_TRUEHD_WORKAROUND_RETIRED
         //
         // TrueHD synchronization authority:
@@ -4938,6 +4953,18 @@ bool CActiveAE::RunStages()
       {
         int samples = (m_mode == MODE_TRANSCODE) ? 1 : out->pkt->nb_samples;
         m_stats.AddSamples(samples, m_streams);
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+            KODI::UTILS::FlightEvent::ADMIT, static_cast<uint16_t>(m_mode), 19,
+            {out->audioSubmissionStreamId, out->audioSubmissionGeneration,
+             out->audioSubmissionSequence,
+             static_cast<uint64_t>(out->audioSubmissionClass), out->audioSourceOrdinal,
+             std::bit_cast<uint64_t>(static_cast<double>(out->timestamp)),
+             out->pkt ? static_cast<uint64_t>(out->pkt->nb_samples) : 0,
+             out->pkt ? static_cast<uint64_t>(out->pkt->config.sample_rate) : 0,
+             out->audioPresentationHasPts,
+             std::bit_cast<uint64_t>(out->audioPresentationStartPtsMs),
+             std::bit_cast<uint64_t>(out->audioPresentationDurationMs), 0});
         m_sinkBuffers->m_inputSamples.push_back(out);
       }
     }
@@ -5055,6 +5082,20 @@ bool CActiveAE::RunStages()
           static_cast<bool>(out->audioSubmissionAuthority));
     }
 
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+        KODI::UTILS::FlightEvent::SUBMIT, static_cast<uint16_t>(m_mode), 20,
+        {out ? out->audioSubmissionStreamId : 0,
+         out ? out->audioSubmissionGeneration : 0,
+         out ? out->audioSubmissionSequence : 0,
+         out ? static_cast<uint64_t>(out->audioSubmissionClass) : 0,
+         out ? out->audioSourceOrdinal : 0,
+         out && out->pkt ? static_cast<uint64_t>(out->pkt->nb_samples) : 0,
+         out && out->pkt ? static_cast<uint64_t>(out->pkt->config.sample_rate) : 0,
+         out && out->audioSubmissionAuthority ? 1u : 0u,
+         out ? std::bit_cast<uint64_t>(static_cast<double>(out->timestamp)) : 0,
+         static_cast<uint64_t>(m_sinkBuffers->m_outputSamples.size()),
+         static_cast<uint64_t>(m_sinkBuffers->m_inputSamples.size()), 0});
     m_sink.m_dataPort.SendOutMessage(CSinkDataProtocol::SAMPLE,
         &out, sizeof(CSampleBuffer*));
     busy = true;
@@ -6639,6 +6680,15 @@ bool CActiveAE::FreeStream(IAEStream *stream, bool finish)
 
 void CActiveAE::FlushStream(CActiveAEStream *stream)
 {
+  if (stream)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+        KODI::UTILS::FlightEvent::REVOKE, 0, 21,
+        {stream->m_id, static_cast<uint64_t>(m_mode),
+         static_cast<uint64_t>(m_state), static_cast<uint64_t>(m_streams.size()),
+         static_cast<uint64_t>(m_sinkBuffers ? m_sinkBuffers->m_inputSamples.size() : 0),
+         static_cast<uint64_t>(m_sinkBuffers ? m_sinkBuffers->m_outputSamples.size() : 0),
+         0, 0, 0, 0, 0, 0});
   Message *reply;
   if (m_controlPort.SendOutMessageSync(CActiveAEControlProtocol::FLUSHSTREAM, &reply, 1s, &stream,
                                        sizeof(CActiveAEStream*)))
