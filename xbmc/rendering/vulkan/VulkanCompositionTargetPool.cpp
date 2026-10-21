@@ -595,6 +595,25 @@ VulkanCompositionTargetSlotState VulkanCompositionTargetPool::State(std::size_t 
   return slot < m_slots.size() ? m_slots[slot].state : VulkanCompositionTargetSlotState::CONTAINED;
 }
 
+bool VulkanCompositionTargetPool::HasFreeTarget() const noexcept
+{
+  return std::any_of(m_slots.begin(), m_slots.end(), [](const Slot& slot)
+  {
+    return slot.target && slot.state == VulkanCompositionTargetSlotState::FREE;
+  });
+}
+
+std::optional<uint8_t> VulkanCompositionTargetPool::DependentReadCount(
+    const VulkanCompositionTargetIdentity& identity) const noexcept
+{
+  if (identity.slot >= m_slots.size())
+    return std::nullopt;
+  const auto& slot = m_slots[identity.slot];
+  if (slot.identity != identity)
+    return std::nullopt;
+  return static_cast<uint8_t>(slot.dependentReadReserved || slot.dependentReadSubmitted);
+}
+
 VulkanCompositionTargetPool::Slot* VulkanCompositionTargetPool::Find(
     const VulkanCompositionTargetIdentity& identity) noexcept
 {

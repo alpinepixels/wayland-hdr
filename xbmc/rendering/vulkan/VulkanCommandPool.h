@@ -364,6 +364,15 @@ private:
     VulkanCommandOrigin origin;
     VulkanCompletionToken completion;
     VulkanCommandShutdownFailureProvenance failure;
+    bool firstCompletionPollRecorded{};
+    bool firstPendingCompletionRecorded{};
+    uint64_t completionPollAttempts{};
+    uint64_t completionPollPendingResults{};
+    uint64_t firstCompletionPollNs{};
+    uint64_t firstPendingCompletionPollNs{};
+    uint64_t lastPendingCompletionPollNs{};
+    uint64_t lastCompletionPollStartNs{};
+    uint64_t maximumCompletionPollIntervalNs{};
   };
 
   void Reset() noexcept;
@@ -388,6 +397,10 @@ private:
   VulkanQueueCoordinate m_queue;
   VulkanCommandNativeApi m_api;
   VkCommandPool m_pool{};
+  VkQueryPool m_timestampQueryPool{};
+  uint32_t m_timestampValidBits{};
+  float m_timestampPeriod{};
+  bool m_gpuTimestampCapture{};
   std::vector<Slot> m_slots;
   bool m_abandonedForDeviceTeardown{};
   bool m_lastSubmitAttempted{};

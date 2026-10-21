@@ -5,6 +5,7 @@
 #include "cores/VideoPlayer/PresentationTargetRealization.h"
 
 #include <cstdint>
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -70,7 +71,7 @@ public:
   using TargetRetirer =
       std::function<LibplaceboRenderTargetStatus(LibplaceboRenderTargetResource&)>;
 
-  explicit CLibplaceboIsolatedTargetPool(uint32_t capacity) : m_capacity(capacity) {}
+  explicit CLibplaceboIsolatedTargetPool(uint32_t capacity);
 
   [[nodiscard]] IsolatedTargetReservation Reserve(const RendererSlotHandle& slot,
                                                    const VideoPictureIdentity& presentation,
@@ -101,6 +102,9 @@ public:
   [[nodiscard]] std::vector<PresentationTargetRealizationObservation>
   ObserveRealizations(const PresentationTargetRealizationBinding& binding) const;
   [[nodiscard]] uint32_t Capacity() const { return m_capacity; }
+  //! Read-only bounded census used only when a reservation exhausts the pool.
+  void RecordCapacitySnapshot(const std::array<uint64_t, 12>& attemptIdentity) const noexcept;
+  [[nodiscard]] uint64_t DiagnosticIdentity() const noexcept { return m_diagnosticIdentity; }
 
 private:
   enum class State { FREE, RESERVED, CANDIDATE, STABLE, RELEASE_REQUESTED };
@@ -122,5 +126,6 @@ private:
   [[nodiscard]] Entry* FindReservation(const IsolatedTargetReservation& reservation);
   std::vector<Entry> m_entries;
   uint32_t m_capacity{};
+  uint64_t m_diagnosticIdentity{};
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

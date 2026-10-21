@@ -9,11 +9,1655 @@ from analyze import (analyze, build_frame_pipeline, build_invariants, build_play
                      build_gpu_command_timing, build_playback_segments,
                      build_video_producer_hot_path,
                      build_video_producer_submission_reconciliation,
+                     build_current_t_reconciliation,
+                     build_application_render_waits,
                      build_render_manager_submission_timing,
-                     build_scheduler_timing, read_trace)
+                     build_producer_target_ownership,
+                     build_scheduler_timing, build_physical_presentation,
+                     build_native_present_attempts,
+                     build_render_manager_owner_iterations,
+                     build_wayland_frame_callback_timeline,
+                     build_wayland_callback_gate,
+                     build_wayland_render_callback_gate,
+                     build_wayland_callback_commit_liveness,
+                     build_first_presentation_liveness, read_trace)
+from analyze import build_queue_gap_analysis, build_shutdown_presentation_ownership
+from analyze import build_sdr_output_to_present_reports
+from analyze import build_gui_only_pq_readyoutput_reports
+from analyze import build_cadence_timing_breakdown
+from analyze import (build_first_present_causal_chain, build_source_presentation_authority,
+                     build_output_lifetimes, build_wsi_present_eligibility,
+                     build_first_present_recovery, build_gui_progression_reports,
+                     build_generic_sdr_present_decisions,
+                     build_generic_sdr_progression_chain,
+                     build_generic_sdr_gui_returns,
+                     build_generic_sdr_gui_internal_returns,
+                     build_gui_resolver_pending_binding,
+                     build_generic_sdr_publication_lifecycle,
+                     build_gui_semantic_presentation,
+                     build_owner_opportunities, build_gui_composition_chain,
+                     build_wsi_image_lifecycle, build_gui_progression_reports)
 
 
 class FlightAnalyzerTest(unittest.TestCase):
+    def test_gui_resolver_pending_binding_preserves_exact_dependency_and_pressure(self):
+        event = {"seq": 18, "mono_ns": 900, "component": 9, "event": 4,
+                 "reason": 263, "result": 112,
+                 "facts": [2, 7, 11, 991, (1 << 16) | 1, 88, 123, 456, 789, 55,
+                           (3 << 32) | 1,
+                           (int(0x10000000) << 32) | (8 << 16) | 8]}
+        row = build_gui_resolver_pending_binding([event])[0]
+        self.assertEqual(row["source_identity"], 991)
+        self.assertEqual(row["admission_result"], "CREATE_DESCRIPTOR_POOL_EXHAUSTED")
+        self.assertEqual(row["recording_identity"], 88)
+        self.assertEqual(row["dependency_semaphore"], 789)
+        self.assertEqual(row["dependency_timeline_value"], 55)
+        self.assertEqual((row["queue_family"], row["queue_index"]), (3, 1))
+        self.assertEqual((row["descriptor_capacity"], row["descriptor_outstanding"],
+                          row["descriptor_available"]), (8, 8, 0))
+        self.assertEqual(row["native_allocation_result"], 0x10000000)
+
+    def test_nested_key_release_stages_preserve_input_and_handler_identity(self):
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 21, "event": 13, "result": 0,
+             "reason": 37, "facts": [10, 4, 900, 1, 0, 0x1234, 13, 0, 0, 0, 0, 0]},
+            {"seq": 2, "mono_ns": 160, "component": 21, "event": 14, "result": 1,
+             "reason": 37, "facts": [10, 4, 900, 1, 0, 0x1234, 13, 0, 0, 0, 0, 60]},
+            {"seq": 3, "mono_ns": 170, "component": 21, "event": 13, "result": 0,
+             "reason": 37, "facts": [11, 4, 900, 3, 7, 10000, 13, 0, 0, 0, 0, 0]},
+            {"seq": 4, "mono_ns": 400, "component": 21, "event": 14, "result": 1,
+             "reason": 37, "facts": [11, 4, 900, 3, 7, 10000, 13, 0, 0, 0, 0, 230]},
+        ]
+        rows = build_gui_progression_reports(events, [])
+        stages = rows["input_key_release_stages"]
+        self.assertEqual(len(stages), 2)
+        self.assertEqual(stages[0]["input_identity"], 900)
+        self.assertEqual(stages[0]["phase"], "KEY_RELEASE_HANDLER")
+        self.assertEqual(stages[0]["handler_or_window"], 0x1234)
+        self.assertEqual(stages[0]["duration_ns"], 60)
+        self.assertEqual(stages[1]["phase"], "ACTION_EXECUTION")
+        self.assertEqual(stages[1]["ordinal_or_action_id"], 7)
+        self.assertEqual(stages[1]["duration_ns"], 230)
+
+    def test_application_render_waits_join_owner_iteration_and_existing_timer(self):
+        events = [
+            {"seq": 1, "mono_ns": 200, "component": 21, "event": 9, "result": 1,
+             "reason": 34, "facts": [77, 4, 5, 501_000_000, 42_000_000, 1, 0] + [0] * 5},
+            {"seq": 2, "mono_ns": 700, "component": 21, "event": 6, "result": 0,
+             "reason": 34, "facts": [78, 5, 5, 500_000_000, 500_000_000, 0, 0] + [0] * 5},
+        ]
+        rows = build_application_render_waits(events)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["application_iteration"], 77)
+        self.assertTrue(rows[0]["wake_generation_changed"])
+        self.assertEqual(rows[0]["wait_result"], "WORK_NOTIFIED")
+        self.assertEqual(rows[0]["wake_source_join"], "JOIN_INPUT_MESSAGE_OR_CALLBACK_EVENTS")
+        self.assertFalse(rows[1]["wake_generation_changed"])
+        self.assertEqual(rows[1]["wait_result"], "PROCESS_SLOW_DEADLINE")
+
+    def test_wayland_nonblocking_callback_gate_preserves_opportunity_and_exact_callback(self):
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 6, "event": 6, "result": 0,
+             "reason": 348, "facts": [77, 12, 900, 1, 0] + [0] * 7},
+            {"seq": 2, "mono_ns": 200, "component": 6, "event": 4, "result": 1,
+             "reason": 348, "facts": [78, 12, 901, 1, 1] + [0] * 7},
+        ]
+        rows = build_wayland_callback_gate(events)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["present_opportunity_identity"], 77)
+        self.assertEqual(rows[0]["completed_callback_generation"], 12)
+        self.assertEqual(rows[0]["gate_result"], "PENDING")
+        self.assertFalse(rows[0]["presentation_permitted"])
+        self.assertEqual(rows[1]["present_opportunity_identity"], 78)
+        self.assertEqual(rows[1]["gate_result"], "READY")
+        self.assertTrue(rows[1]["presentation_permitted"])
+
+    def test_wayland_render_callback_gate_is_separate_from_present_gate(self):
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 6, "event": 6, "result": 0,
+             "reason": 349, "facts": [901, 12, 13, 7, 1, 0] + [0] * 6},
+            {"seq": 2, "mono_ns": 200, "component": 6, "event": 4, "result": 1,
+             "reason": 349, "facts": [902, 13, 13, 7, 0, 1] + [0] * 6},
+        ]
+        rows = build_wayland_render_callback_gate(events)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["application_iteration"], 901)
+        self.assertEqual(rows[0]["gate_result"], "PENDING")
+        self.assertTrue(rows[0]["callback_request_pending"])
+        self.assertFalse(rows[0]["render_permitted"])
+        self.assertEqual(rows[1]["completed_callback_generation"], 13)
+        self.assertEqual(rows[1]["gate_result"], "READY")
+        self.assertTrue(rows[1]["render_permitted"])
+
+    def test_nested_input_handler_spans_have_stable_analyzer_names(self):
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 21, "event": 13, "result": 0,
+             "reason": 30, "facts": [501, 7, 88, 1, 0] + [0] * 7},
+            {"seq": 2, "mono_ns": 150, "component": 21, "event": 14, "result": 2,
+             "reason": 30, "facts": [501, 7, 88, 1, 0] + [0] * 6 + [50]},
+            {"seq": 3, "mono_ns": 160, "component": 21, "event": 13, "result": 0,
+             "reason": 32, "facts": [502, 7, 88, 1, 100] + [0] * 7},
+            {"seq": 4, "mono_ns": 190, "component": 21, "event": 14, "result": 1,
+             "reason": 32, "facts": [502, 7, 88, 1, 100] + [0] * 6 + [30]},
+        ]
+        rows = build_gui_progression_reports(events, [])["owner_pacing"]
+        self.assertEqual({row["operation"] for row in rows},
+                         {"INPUT_MANAGER_MOUSE_HANDLER", "INPUT_MANAGER_PROCESS_MOUSE"})
+        self.assertEqual({row["operation_id"] for row in rows}, {501, 502})
+
+    def test_producer_capacity_snapshot_joins_exact_entries_and_readers(self):
+        events = [
+            {"seq": 10, "mono_ns": 100, "component": 15, "event": 12,
+             "result": 1, "reason": 40,
+             "facts": [700, 55, 1, 1, 9, 21, 1, 2, 44, 3, 7, 0]},
+            {"seq": 11, "mono_ns": 101, "component": 15, "event": 12,
+             "result": 1, "reason": 41,
+             "facts": [700, 55, 0, 2, 17, 4, 9, 20, 1, 2, 6, 88]},
+            {"seq": 12, "mono_ns": 101, "component": 15, "event": 12,
+             "result": 1, "reason": 42,
+             "facts": [700, 55, 0, 1, 9, 20, 1, 88, 5, 0, 0, 0]},
+            {"seq": 13, "mono_ns": 102, "component": 15, "event": 12,
+             "result": 1, "reason": 48,
+             "facts": [9, 21, 1, 2, 44, 3, 7, 6, 3, 4, 0, 0]},
+        ]
+        lifecycle, capacity = build_producer_target_ownership(events)
+        self.assertEqual([row["record_type"] for row in lifecycle],
+                         ["capacity_snapshot", "capacity_entry", "capacity_reader",
+                          "reservation_result"])
+        self.assertEqual(len(capacity), 1)
+        row = capacity[0]
+        self.assertEqual(row["snapshot_identity"], 700)
+        self.assertEqual(row["attempt_source"], "9:21:1")
+        self.assertEqual(row["attempt_ticket"], 44)
+        self.assertEqual(row["held_source"], "9:20:1")
+        self.assertEqual(row["pool_state"], "CANDIDATE")
+        self.assertEqual(row["reader_type"], "PRODUCER_RENDER_USE")
+        self.assertEqual(row["reader_generation"], 0)
+        self.assertEqual(row["join_quality"], "EXACT_SNAPSHOT_ENTRY_READER")
+        self.assertNotIn("completion_token", row)
+
+    def test_producer_capacity_snapshot_never_temporally_joins_foreign_reader(self):
+        events = [
+            {"seq": 20, "mono_ns": 200, "component": 15, "event": 12,
+             "result": 1, "reason": 40,
+             "facts": [701, 56, 1, 1, 9, 22, 1, 2, 45, 4, 8, 0]},
+            {"seq": 21, "mono_ns": 201, "component": 15, "event": 12,
+             "result": 0, "reason": 41,
+             "facts": [701, 56, 0, 2, 18, 4, 9, 21, 1, 2, 6, 89]},
+            {"seq": 22, "mono_ns": 201, "component": 15, "event": 12,
+             "result": 1, "reason": 42,
+             "facts": [702, 56, 0, 1, 9, 21, 1, 89, 5, 0, 0, 0]},
+        ]
+        _, capacity = build_producer_target_ownership(events)
+        self.assertEqual(len(capacity), 1)
+        self.assertEqual(capacity[0]["snapshot_identity"], 701)
+        self.assertEqual(capacity[0]["reader_type"], "NO_READER_RECORD")
+        self.assertEqual(capacity[0]["join_quality"], "EXACT_SNAPSHOT_ENTRY_NO_READER")
+
+    def test_gui_semantic_chain_uses_exact_content_output_and_feedback_keys(self):
+        target_identity = "7:0:3:11"
+        mutation = {"seq": 1, "mono_ns": 100, "mutation_identity": 41,
+                    "input_identity": 31, "application_iteration": 5,
+                    "selection_changed": True, "selected_before": 2, "selected_after": 3}
+        target = {"mutation_identity": 41, "content_generation": 9,
+                  "target_identity": target_identity,
+                  "completion_join": "EXACT_SUBMISSION_AND_COMPLETION",
+                  "composition_join": "EXACT_GUI_TARGET_CONTENT",
+                  "submission_seq": 3, "completion_seq": 4, "composition_seq": 5}
+        input_row = {"navigation_mutation_ids": "41", "input_arrival_ns": 80,
+                     "wayland_delivery_ns": 90}
+        native_attempt = {"feedback_id": 501, "feedback_outcome": "PRESENTED",
+                          "feedback_event_seq": 9, "feedback_callback_arrival_ns": 180}
+        events = [
+            {"seq": 2, "mono_ns": 110, "component": 21, "reason": 25,
+             "facts": [0, 5, 31, 7, 0, 11, 8, 9, 4, 41, 3, 0]},
+            {"seq": 3, "mono_ns": 120, "component": 0, "reason": 0, "facts": []},
+            {"seq": 4, "mono_ns": 130, "component": 0, "reason": 0, "facts": []},
+            {"seq": 5, "mono_ns": 140, "component": 0, "reason": 0, "facts": []},
+            {"seq": 6, "mono_ns": 150, "component": 22, "reason": 101,
+             "facts": [70, 1, 0, 2, 4, 6, 7, 0, 3, 11, 9, 41]},
+            {"seq": 7, "mono_ns": 160, "component": 22, "reason": 103,
+             "facts": [70, 1, 0, 2, 4, 6, 501, 7, 0, 3, 11, 9]},
+        ]
+        rows = build_gui_semantic_presentation(
+            events, [mutation], [target], [native_attempt], [input_row])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["classification"], "EXACT_PRESENTED")
+        self.assertEqual((rows[0]["feedback_id"], rows[0]["feedback_outcome"]),
+                         (501, "PRESENTED"))
+        self.assertEqual(rows[0]["publication_to_native_ms"], "0.000010")
+        self.assertEqual(rows[0]["arrival_to_feedback_ms"], "0.000100")
+
+    def test_gui_semantic_chain_does_not_infer_mutation_from_zero_content_link(self):
+        mutation = {"seq": 1, "mono_ns": 100, "mutation_identity": 41,
+                    "input_identity": 31, "application_iteration": 5,
+                    "selection_changed": True, "selected_before": 2, "selected_after": 3}
+        events = [{"seq": 2, "mono_ns": 110, "component": 21, "reason": 25,
+                   "facts": [0, 5, 0, 7, 0, 11, 8, 9, 4, 0, 3, 0]}]
+        rows = build_gui_semantic_presentation(events, [mutation], [], [], [])
+        self.assertEqual(rows[0]["classification"], "MISSING_IDENTITY_FIELDS")
+        self.assertEqual(rows[0]["semantic_join_quality"],
+                         "MUTATION_NOT_LINKED_TO_CONTENT_SNAPSHOT")
+
+    def test_gui_semantic_chain_does_not_infer_coalescing_from_container_and_time(self):
+        mutations = [
+            {"seq": 1, "mono_ns": 100, "mutation_identity": 41, "input_identity": 31,
+             "application_iteration": 5, "container_identity": 8, "selection_changed": True,
+             "selected_before": 2, "selected_after": 3},
+            {"seq": 2, "mono_ns": 110, "mutation_identity": 42, "input_identity": 32,
+             "application_iteration": 6, "container_identity": 8, "selection_changed": True,
+             "selected_before": 3, "selected_after": 4},
+        ]
+        events = [{"seq": 3, "mono_ns": 120, "component": 21, "reason": 25,
+                   "facts": [0, 6, 32, 7, 0, 11, 8, 9, 4, 42, 3, 0]}]
+        rows = build_gui_semantic_presentation(events, mutations, [], [], [])
+        first = next(row for row in rows if row["mutation_identity"] == 41)
+        self.assertEqual(first["classification"], "MISSING_IDENTITY_FIELDS")
+        self.assertEqual(first["coalesced_into_mutation_identity"], "")
+        self.assertEqual(first["semantic_join_quality"],
+                         "MUTATION_NOT_LINKED_TO_CONTENT_SNAPSHOT")
+
+    def test_gui_semantic_chain_accepts_downstream_proof_without_target_completion_row(self):
+        mutation = {"seq": 1, "mono_ns": 100, "mutation_identity": 41,
+                    "input_identity": 31, "application_iteration": 5,
+                    "selection_changed": True, "selected_before": 2, "selected_after": 3}
+        target = {"mutation_identity": 41, "content_generation": 9,
+                  "target_identity": "7:0:3:11", "completion_join": "NO_MATCHING_TARGET_EVENT_RECORDED",
+                  "composition_join": "EXACT_GUI_TARGET_CONTENT", "submission_seq": "",
+                  "completion_seq": "", "composition_seq": 5}
+        events = [
+            {"seq": 2, "mono_ns": 110, "component": 21, "reason": 25,
+             "facts": [90, 5, 31, 7, 0, 11, 8, 9, 4, 41, 3, 0]},
+            {"seq": 6, "mono_ns": 150, "component": 22, "reason": 101,
+             "facts": [70, 1, 0, 2, 4, 6, 7, 0, 3, 11, 9, 41]},
+            {"seq": 7, "mono_ns": 155, "component": 22, "reason": 103,
+             "facts": [70, 1, 0, 2, 4, 6, 0, 7, 0, 3, 11, 9]},
+        ]
+        row = build_gui_semantic_presentation(events, [mutation], [target], [], [])[0]
+        self.assertEqual(row["classification"], "EXACT_NATIVE_SUBMITTED_FEEDBACK_ID_UNAVAILABLE")
+        self.assertEqual(row["gui_target_completion_join"], "NO_MATCHING_TARGET_EVENT_RECORDED")
+        self.assertEqual(row["native_attempt_seq"], 7)
+        self.assertEqual(row["feedback_id"], "")
+
+    def test_gui_semantic_chain_treats_repeated_exact_output_frames_as_reuse(self):
+        mutation = {"seq": 1, "mono_ns": 100, "mutation_identity": 41,
+                    "input_identity": 31, "application_iteration": 5,
+                    "selection_changed": True, "selected_before": 2, "selected_after": 3}
+        target = {"mutation_identity": 41, "content_generation": 9,
+                  "target_identity": "7:0:3:11",
+                  "completion_join": "NO_MATCHING_TARGET_EVENT_RECORDED",
+                  "composition_join": "EXACT_GUI_TARGET_CONTENT", "submission_seq": "",
+                  "completion_seq": "", "composition_seq": 5}
+        events = [
+            {"seq": 2, "mono_ns": 110, "component": 21, "reason": 25,
+             "facts": [90, 5, 31, 7, 0, 11, 8, 9, 4, 41, 3, 0]},
+            {"seq": 6, "mono_ns": 150, "component": 22, "reason": 101,
+             "facts": [70, 1, 0, 2, 4, 6, 7, 0, 3, 11, 9, 41]},
+            {"seq": 7, "mono_ns": 155, "component": 22, "reason": 103,
+             "facts": [70, 1, 0, 2, 4, 6, 0, 7, 0, 3, 11, 9]},
+            {"seq": 8, "mono_ns": 160, "component": 22, "reason": 101,
+             "facts": [71, 1, 0, 2, 5, 6, 7, 0, 3, 11, 9, 41]},
+            {"seq": 9, "mono_ns": 165, "component": 22, "reason": 103,
+             "facts": [71, 1, 0, 2, 5, 6, 0, 7, 0, 3, 11, 9]},
+        ]
+        row = build_gui_semantic_presentation(events, [mutation], [target], [], [])[0]
+        self.assertEqual(row["classification"], "EXACT_NATIVE_SUBMITTED_FEEDBACK_ID_UNAVAILABLE")
+        self.assertEqual(row["output_publication_count"], 2)
+        self.assertEqual(row["native_attempt_count"], 2)
+        self.assertEqual(row["output_publication_seqs"], "6;8")
+        self.assertEqual(row["native_attempt_seqs"], "7;9")
+
+    def test_gui_composition_join_uses_executor_transaction_and_counts_reuse(self):
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 21, "event": 12, "result": 1,
+             "reason": 26,
+             "facts": [41, 31, 5, 0, 8, 4, 0, 2, 3, 0, 0, 0]},
+            {"seq": 2, "mono_ns": 110, "component": 21, "event": 12, "result": 1,
+             "reason": 25,
+             "facts": [50, 5, 31, 7, 0, 11, 8, 9, 4, 41, 3, 0]},
+            # Executor-owned transaction identity facts: app iteration, mode, source/ticket,
+            # GUI content generation, then exact GUI target dimensions.
+            {"seq": 3, "mono_ns": 120, "component": 13, "event": 12, "result": 0,
+             "reason": 313,
+             "facts": [5, 0, 0, 0, 0, 0, 0, 9, 7, 0, 3, 11]},
+            {"seq": 4, "mono_ns": 130, "component": 13, "event": 12, "result": 0,
+             "reason": 313,
+             "facts": [6, 0, 0, 0, 0, 0, 0, 9, 7, 0, 3, 11]},
+        ]
+        report = build_gui_progression_reports(events, [])
+        row = report["gui_navigation_target_chain"][0]
+        self.assertEqual(row["composition_join"], "EXACT_GUI_TARGET_CONTENT")
+        self.assertEqual(row["composition_transaction_count"], 2)
+        self.assertEqual(row["composition_transaction_seqs"], "3;4")
+
+    def test_gui_semantic_chain_preserves_discarded_feedback_outcome(self):
+        mutation = {"seq": 1, "mono_ns": 100, "mutation_identity": 41,
+                    "input_identity": 31, "application_iteration": 5,
+                    "selection_changed": True, "selected_before": 2, "selected_after": 3}
+        events = [
+            {"seq": 2, "mono_ns": 110, "component": 21, "reason": 25,
+             "facts": [0, 5, 31, 7, 0, 11, 8, 9, 4, 41, 3, 0]},
+            {"seq": 6, "mono_ns": 150, "component": 22, "reason": 101,
+             "facts": [70, 1, 0, 2, 4, 6, 7, 0, 3, 11, 9, 41]},
+            {"seq": 7, "mono_ns": 160, "component": 22, "reason": 103,
+             "facts": [70, 1, 0, 2, 4, 6, 501, 7, 0, 3, 11, 9]},
+        ]
+        target = {"mutation_identity": 41, "content_generation": 9,
+                  "target_identity": "7:0:3:11",
+                  "completion_join": "EXACT_SUBMISSION_AND_COMPLETION",
+                  "composition_join": "EXACT_GUI_TARGET_CONTENT",
+                  "submission_seq": "", "completion_seq": "", "composition_seq": ""}
+        attempt = {"feedback_id": 501, "feedback_outcome": "DISCARDED",
+                   "feedback_event_seq": 8, "feedback_callback_arrival_ns": 180}
+        row = build_gui_semantic_presentation(
+            events, [mutation], [target], [attempt], [])[0]
+        self.assertEqual(row["classification"], "EXACT_DISCARDED")
+        self.assertEqual(row["feedback_outcome"], "DISCARDED")
+
+    def test_gui_semantic_chain_does_not_temporally_match_wrong_feedback_id(self):
+        mutation = {"seq": 1, "mono_ns": 100, "mutation_identity": 41,
+                    "input_identity": 31, "application_iteration": 5,
+                    "selection_changed": True, "selected_before": 2, "selected_after": 3}
+        target = {"mutation_identity": 41, "content_generation": 9,
+                  "target_identity": "7:0:3:11",
+                  "completion_join": "EXACT_SUBMISSION_AND_COMPLETION",
+                  "composition_join": "EXACT_GUI_TARGET_CONTENT",
+                  "submission_seq": 3, "completion_seq": 4, "composition_seq": 5}
+        events = [
+            {"seq": 2, "mono_ns": 110, "component": 21, "reason": 25,
+             "facts": [90, 5, 31, 7, 0, 11, 8, 9, 4, 41, 3, 0]},
+            {"seq": 6, "mono_ns": 150, "component": 22, "reason": 101,
+             "facts": [70, 1, 0, 2, 4, 6, 7, 0, 3, 11, 9, 41]},
+            {"seq": 7, "mono_ns": 160, "component": 22, "reason": 103,
+             "facts": [70, 1, 0, 2, 4, 6, 501, 7, 0, 3, 11, 9]},
+        ]
+        wrong_feedback = [{"feedback_id": 502, "feedback_outcome": "PRESENTED",
+                           "feedback_event_seq": 8, "feedback_callback_arrival_ns": 180}]
+        row = build_gui_semantic_presentation(
+            events, [mutation], [target], wrong_feedback, [])[0]
+        self.assertEqual(row["classification"], "EXACT_NATIVE_SUBMITTED_FEEDBACK_PENDING")
+        self.assertEqual(row["feedback_id"], 501)
+        self.assertEqual(row["feedback_outcome"], "")
+
+    def test_gui_only_readyoutput_join_uses_publication_and_presenter_authorities(self):
+        handle = [4, 1, 9, 22, 31]
+        records = [
+            {"seq": 1, "mono_ns": 100, "component": 25, "event": 3, "reason": 11,
+             "result": 1, "facts": [0, 2, 7, 44, 8, 15, *handle, 73]},
+            {"seq": 2, "mono_ns": 120, "component": 25, "event": 2, "reason": 13,
+             "result": 1, "facts": [8, 44, 7, *handle, 2, 0, 1, 1]},
+            {"seq": 3, "mono_ns": 120, "component": 25, "event": 12, "reason": 14,
+             "result": 0, "facts": [8, 90, 1, 0, 1, 66, 7, 22, 0, 1, 1]},
+            {"seq": 4, "mono_ns": 120, "component": 25, "event": 12, "reason": 15,
+             "result": 0, "facts": [8, 44, 7, 3, 2, 1, 0, 0, 0, 1, 1, 501]},
+            {"seq": 5, "mono_ns": 121, "component": 25, "event": 6, "reason": 12,
+             "result": 0, "facts": [8, 44, 7, *handle, 501, 2, 0]},
+            {"seq": 6, "mono_ns": 130, "component": 25, "event": 2, "reason": 13,
+             "result": 2, "facts": [9, 44, 7, *handle, 3, 0, 0, 0]},
+            {"seq": 7, "mono_ns": 130, "component": 25, "event": 12, "reason": 14,
+             "result": 0, "facts": [9, 91, 1, 0, 1, 66, 7, 22, 0, 1, 1]},
+            {"seq": 8, "mono_ns": 130, "component": 25, "event": 12, "reason": 15,
+             "result": 0, "facts": [9, 44, 7, 1, 2, 0, 0, 0, 1, 1, 1, 502]},
+            {"seq": 9, "mono_ns": 130, "component": 25, "event": 12, "reason": 12,
+             "result": 1, "facts": [9, 44, 7, *handle, 502, 3, 0]},
+            {"seq": 10, "mono_ns": 131, "component": 6, "event": 3, "reason": 273,
+             "result": 1, "facts": [44, 7, 0, 0, 0, 0, 22, 0, 502, 3, 0, 1]},
+            {"seq": 11, "mono_ns": 140, "component": 6, "event": 4, "reason": 0,
+             "result": 0, "facts": [502, 0, 140, 150, 16_666_667]},
+        ]
+        summary, attempts = build_gui_only_pq_readyoutput_reports(records)
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(summary[0]["publication_opportunity_id"], 0)
+        self.assertEqual(summary[0]["first_opportunity_id"], 8)
+        self.assertEqual(summary[0]["native_submission_ns"], 131)
+        self.assertEqual(summary[0]["feedback_ns"], 140)
+        self.assertEqual(attempts[0]["classification"], "DELAYED_BY_COORDINATOR_PENDING")
+        self.assertTrue(attempts[0]["callback_outstanding"])
+        self.assertEqual(attempts[0]["callback_blocked_native_issue"], "UNPROVEN")
+        self.assertEqual(attempts[1]["classification"], "PRESENTED")
+        self.assertTrue(attempts[1]["callback_outstanding"])
+        self.assertEqual(attempts[1]["callback_blocked_native_issue"], "NO")
+
+    def test_sdr_output_publication_and_native_feedback_join_exact_target(self):
+        records = [
+            {"seq": 1, "mono_ns": 100, "component": 24, "event": 3,
+             "reason": 11, "result": 0,
+             "facts": [10, 10, 77, 1, 1, 5, 0, 2, 44, 90, 33, 1]},
+            {"seq": 2, "mono_ns": 110, "component": 24, "event": 4,
+             "reason": 6, "result": 2,
+             "facts": [10, 11, 77, 1, 1, 2, 2, 90, 5, 0, 2, 44]},
+            {"seq": 3, "mono_ns": 112, "component": 24, "event": 9,
+             "reason": 8, "result": 1,
+             "facts": [11, 90, 5, 0, 2, 44, 0, 1, 1, 3, 1, (1 << 32)]},
+            {"seq": 4, "mono_ns": 115, "component": 24, "event": 12,
+             "reason": 9, "result": 9,
+             "facts": [11, 9, 2, 3, 5, 0, 2, 44, 3, 3, 0, 0]},
+            {"seq": 5, "mono_ns": 120, "component": 24, "event": 3,
+             "reason": 10, "result": 0,
+             "facts": [11, 2, 3, 5, 0, 2, 44, 3, 3, 1, 0, 500]},
+            {"seq": 6, "mono_ns": 200, "component": 6, "event": 4,
+             "reason": 0, "result": 0,
+             "facts": [500, 0, 190, 250, 16_666_667, 4, 0, 1, 1, 1, 1, 1]},
+        ]
+        chain, summary, _ = build_sdr_output_to_present_reports(records)
+        self.assertEqual(len(chain), 5)
+        self.assertEqual([row["ordinal"] for row in chain], [1, 2, 3, 4, 5])
+        self.assertEqual(len(summary), 1)
+        output = summary[0]
+        self.assertEqual(output["output_identity"], "5:0:2:44")
+        self.assertEqual(output["output_host_complete_ns"], 110)
+        self.assertEqual(output["publication_ns"], 112)
+        self.assertEqual(output["presentation_admission_ns"], 115)
+        self.assertEqual(output["native_submission_ns"], 120)
+        self.assertEqual(output["feedback_id"], 500)
+        self.assertEqual(output["feedback_ns"], 200)
+        self.assertEqual([row["ordinal"] for row in chain], [1, 2, 3, 4, 5])
+        self.assertEqual(chain[0]["async_dependency_identity"], "completionToken=90")
+        self.assertEqual(chain[2]["blocker"], "NONE")
+        self.assertEqual(chain[2]["next_legal_edge"], "PRESENTATION_ADMISSION")
+
+    def test_video_source_binding_joins_exact_sdr_output_handle_to_feedback(self):
+        target = [31, 0, 4, 55]
+        records = [
+            {"seq": 1, "mono_ns": 100, "component": 24, "event": 3,
+             "reason": 11, "result": 0,
+             "facts": [8, 8, 91, 1, 1, *target, 7, 100, 12, 0]},
+            {"seq": 2, "mono_ns": 110, "component": 24, "event": 9,
+             "reason": 8, "result": 1,
+             "facts": [9, 100, *target, 0, 1, 1, 3, 1, (1 << 32)]},
+            {"seq": 3, "mono_ns": 111, "component": 24, "event": 3,
+             "reason": 16, "result": 1,
+             "facts": [*target, 55, 66, 7, 22, 4, 91, 2, 31]},
+            {"seq": 4, "mono_ns": 120, "component": 24, "event": 3,
+             "reason": 10, "result": 0,
+             "facts": [9, 2, 3, 31, 0, 4, 55, 7, 0, 1, 0, 501]},
+            {"seq": 5, "mono_ns": 130, "component": 6, "event": 4,
+             "reason": 0, "result": 0,
+             "facts": [501, 0, 120, 130, 16_666_667]},
+        ]
+        _, summary, _ = build_sdr_output_to_present_reports(records)
+        self.assertEqual(len(summary), 1)
+        row = summary[0]
+        self.assertEqual(row["source_binding_status"], "EXACT_OUTPUT_HANDLE_JOIN")
+        self.assertEqual((row["video_source_epoch"], row["video_source_sequence"],
+                          row["video_source_timeline"]), (66, 7, 22))
+        self.assertEqual((row["work_ticket_authority_generation"], row["work_ticket_value"]),
+                         (4, 91))
+        self.assertEqual(row["source_binding_image_generation"], 55)
+        self.assertEqual((row["native_submission_ns"], row["feedback_ns"],
+                          row["feedback_result"]), (120, 130, "complete"))
+        with tempfile.TemporaryDirectory() as directory:
+            build_sdr_output_to_present_reports(records, Path(directory))
+            with (Path(directory) / "video_source_to_presentation.csv").open(
+                    encoding="utf-8", newline="") as stream:
+                source_rows = list(csv.DictReader(stream))
+        self.assertEqual(len(source_rows), 1)
+        self.assertEqual(source_rows[0]["video_source_sequence"], "7")
+        self.assertEqual(source_rows[0]["ticket_binding_status"], "EXACT_TICKET")
+        self.assertEqual(source_rows[0]["feedback_result"], "complete")
+
+    def test_video_source_binding_refuses_ambiguous_target_handle_join(self):
+        target = [31, 0, 4, 55]
+        records = [
+            {"seq": 1, "mono_ns": 100, "component": 24, "event": 3,
+             "reason": 11, "result": 0,
+             "facts": [8, 8, 91, 1, 1, *target, 7, 100, 12, 0]},
+            {"seq": 2, "mono_ns": 110, "component": 24, "event": 9,
+             "reason": 8, "result": 1,
+             "facts": [9, 100, *target, 0, 1, 1, 3, 1, (1 << 32)]},
+            {"seq": 3, "mono_ns": 111, "component": 24, "event": 3,
+             "reason": 16, "result": 1,
+             "facts": [*target, 55, 66, 7, 22, 4, 91, 2, 31]},
+            {"seq": 4, "mono_ns": 112, "component": 24, "event": 3,
+             "reason": 16, "result": 1,
+             "facts": [*target, 56, 67, 8, 22, 4, 92, 2, 31]},
+        ]
+        _, summary, _ = build_sdr_output_to_present_reports(records)
+        self.assertEqual(summary[0]["source_binding_status"],
+                         "AMBIGUOUS_OUTPUT_HANDLE_BINDING")
+        self.assertEqual(summary[0]["video_source_sequence"], "")
+
+    def test_sdr_publication_records_explicit_gui_only_provenance(self):
+        target = [31, 0, 4, 55]
+        records = [
+            {"seq": 1, "mono_ns": 100, "component": 24, "event": 3,
+             "reason": 11, "result": 0,
+             "facts": [8, 8, 91, 1, 1, *target, 7, 100, 12, 0]},
+            {"seq": 2, "mono_ns": 110, "component": 24, "event": 9,
+             "reason": 8, "result": 1,
+             "facts": [9, 100, *target, 0, 1, 1, 3, 1, (1 << 32)]},
+            {"seq": 3, "mono_ns": 111, "component": 24, "event": 3,
+             "reason": 16, "result": 2,
+             "facts": [*target, 55, 0, 0, 0, 0, 0, 0, 0, 31]},
+        ]
+        _, summary, _ = build_sdr_output_to_present_reports(records)
+        self.assertEqual(summary[0]["source_binding_status"], "SOURCELESS_GUI_ONLY")
+        self.assertEqual(summary[0]["video_source_sequence"], "")
+        self.assertEqual(summary[0]["ticket_binding_status"], "NO_EXACT_TICKET")
+
+    def test_sdr_publication_joins_video_expected_gui_only_fallback_context(self):
+        target = [31, 0, 4, 55]
+        records = [
+            {"seq": 1, "mono_ns": 100, "component": 24, "event": 3,
+             "reason": 11, "result": 0,
+             "facts": [8, 8, 91, 1, 1, *target, 7, 100, 12, 0]},
+            {"seq": 2, "mono_ns": 110, "component": 24, "event": 9,
+             "reason": 8, "result": 1,
+             "facts": [9, 100, *target, 0, 1, 1, 3, 1, (1 << 32)]},
+            {"seq": 3, "mono_ns": 111, "component": 24, "event": 3,
+             "reason": 16, "result": 3,
+             "facts": [*target, 55, 0, 0, 0, 0, 0, 0, 0, 31]},
+            {"seq": 4, "mono_ns": 112, "component": 24, "event": 12,
+             "reason": 17, "result": 3,
+             "facts": [700, 9, *target, 55, 1, 2, 0, 100, 77]},
+            {"seq": 5, "mono_ns": 90, "component": 16, "event": 12,
+             "reason": 245, "result": 2,
+             "facts": [700, 9, 0, 0, 0, 0, 0, 1, 2, 1, 1, 0]},
+        ]
+        _, summary, _ = build_sdr_output_to_present_reports(records)
+        self.assertEqual(summary[0]["source_binding_status"], "SOURCELESS_VIDEO_MODE")
+        with tempfile.TemporaryDirectory() as directory:
+            build_sdr_output_to_present_reports(records, Path(directory))
+            with (Path(directory) / "video_output_provenance.csv").open(
+                    encoding="utf-8", newline="") as stream:
+                output_rows = list(csv.DictReader(stream))
+            with (Path(directory) / "video_composition_decisions.csv").open(
+                    encoding="utf-8", newline="") as stream:
+                decision_rows = list(csv.DictReader(stream))
+        self.assertEqual(len(output_rows), 1)
+        self.assertEqual(output_rows[0]["video_expected_at_start"], "True")
+        self.assertEqual(output_rows[0]["composition_decision"], "NO_VIDEO_FRAME")
+        self.assertEqual(output_rows[0]["context_join"], "EXACT_OUTPUT_HANDLE")
+        self.assertEqual(decision_rows[0]["transaction_identity"], "700")
+        self.assertEqual(decision_rows[0]["decision"], "NO_VIDEO_FRAME")
+
+    def test_video_expected_fallback_joins_exact_current_t_resolution_and_transfer(self):
+        target = [31, 0, 4, 55]
+        opportunity = 900
+        transaction = 701
+        records = [
+            {"seq": 1, "mono_ns": 100, "component": 16, "event": 12,
+             "reason": 246, "result": 8,
+             "facts": [opportunity, 2, 7, 5, 42, 3, 4, 55, 0, 0, 3, 6]},
+            {"seq": 2, "mono_ns": 101, "component": 16, "event": 12,
+             "reason": 247, "result": 1,
+             "facts": [opportunity, 2, 7, 1, 1, 5, 41, 3, 0, 0, 0, 0]},
+            {"seq": 3, "mono_ns": 102, "component": 16, "event": 12,
+             "reason": 248, "result": 8,
+             "facts": [opportunity, 1, 1, 1, 0, 0, 0, 1, 1, 1, 3, 7]},
+            {"seq": 4, "mono_ns": 103, "component": 16, "event": 12,
+             "reason": 245, "result": 2,
+             "facts": [transaction, opportunity, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0]},
+            {"seq": 5, "mono_ns": 104, "component": 24, "event": 12,
+             "reason": 17, "result": 2,
+             "facts": [transaction, opportunity, *target, 60, 1, 1, 2, 0, 61, 8]},
+            {"seq": 6, "mono_ns": 105, "component": 24, "event": 3,
+             "reason": 11, "result": 1,
+             "facts": [8, 8, 91, 1, 1, *target, 7, 100, 12, 0]},
+            {"seq": 7, "mono_ns": 106, "component": 24, "event": 3,
+             "reason": 8, "result": 1,
+             "facts": [99, 100, *target, 1, 1, 1, 0, 61, 0, 0, 0, 0]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            _, summary, _ = build_sdr_output_to_present_reports(records, Path(directory))
+            with (Path(directory) / "video_output_provenance.csv").open(
+                    encoding="utf-8", newline="") as stream:
+                outputs = list(csv.DictReader(stream))
+            with (Path(directory) / "video_composition_decisions.csv").open(
+                    encoding="utf-8", newline="") as stream:
+                decisions = list(csv.DictReader(stream))
+            with (Path(directory) / "video_frame_input_resolution.csv").open(
+                    encoding="utf-8", newline="") as stream:
+                inputs = list(csv.DictReader(stream))
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(outputs[0]["input_current_source"], "5:42:3")
+        self.assertEqual(outputs[0]["input_resolution_reason"],
+                         "EXACT_COMPLETED_VIDEO_TARGET_ABSENT")
+        self.assertEqual(outputs[0]["input_ticket_value"], "55")
+        self.assertEqual(outputs[0]["input_exact_completed_t"], "False")
+        self.assertEqual(decisions[0]["owner_opportunity_identity"], str(opportunity))
+        self.assertEqual(decisions[0]["input_old_source"], "5:41:3")
+        self.assertEqual(inputs[0]["owner_opportunity_identity"], str(opportunity))
+        self.assertEqual(inputs[0]["transfer_new_frame_accepted"], "True")
+
+    def test_gui_only_pq_report_distinguishes_pending_handoff_and_release(self):
+        records = [
+            {"seq": 1, "mono_ns": 10, "component": 25, "event": 3, "reason": 3,
+             "result": 1,
+             "facts": [77, 4, 2, 9, 31, 38, 38, 42, 91, 1, 1, 0]},
+            {"seq": 2, "mono_ns": 11, "component": 25, "event": 12, "reason": 4,
+             "result": 1,
+             "facts": [78, 4, 2, 9, 31, 38, 38, 42, 2, 0, 0, 0]},
+            {"seq": 3, "mono_ns": 12, "component": 25, "event": 11, "reason": 6,
+             "result": 1,
+             "facts": [79, 4, 2, 9, 31, 38, 42, 42, 2, 1, 0, 0]},
+            {"seq": 4, "mono_ns": 20, "component": 25, "event": 12, "reason": 9,
+             "result": 1,
+             "facts": [81, 7, 12, 4, 2, 9, 31, 44, 0, 0, 5, 6]},
+            {"seq": 5, "mono_ns": 21, "component": 25, "event": 12, "reason": 10,
+             "result": 3,
+             "facts": [81, 7, 12, 4, 2, 9, 31, 44, 501, 3, 0, 0]},
+        ]
+        _, _, rows = build_sdr_output_to_present_reports(records)
+        self.assertEqual([row["transition"] for row in rows],
+                         ["OUTPUT_SUBMITTED", "HOST_COMPOSITION_COMPLETE",
+                          "DEPENDENT_READ_RELEASED", "SAME_OWNER_PRESENT_REEVALUATION",
+                          "SAME_OWNER_PRESENT_RESULT"])
+        self.assertEqual(rows[0]["producer_token"], 38)
+        self.assertEqual(rows[3]["opportunity_id"], 81)
+        self.assertEqual(rows[3]["output_identity"], "4:2:9:31:44")
+        self.assertEqual(rows[4]["output_identity"], "4:2:9:31:44")
+        self.assertEqual(rows[4]["presentation_feedback_id"], 501)
+        self.assertEqual(rows[0]["dependency_token"], 38)
+        self.assertEqual(rows[2]["output_token"], "")
+
+    def test_sdr_same_owner_publication_recheck_joins_native_receipt(self):
+        target = [31, 0, 4, 55]
+        records = [
+            {"seq": 1, "mono_ns": 100, "component": 24, "event": 3,
+             "reason": 11, "result": 0,
+             "facts": [8, 8, 91, 1, 1, *target, 7, 100, 12, 0]},
+            {"seq": 2, "mono_ns": 110, "component": 24, "event": 4,
+             "reason": 6, "result": 2,
+             "facts": [8, 9, 91, 1, 1, 2, 2, 100, 31, 0, 4, 55]},
+            {"seq": 3, "mono_ns": 112, "component": 24, "event": 9,
+             "reason": 8, "result": 1,
+             "facts": [9, 100, *target, 0, 1, 1, 3, 1, (1 << 32)]},
+            {"seq": 4, "mono_ns": 115, "component": 24, "event": 3,
+             "reason": 10, "result": 0,
+             "facts": [9, 2, 3, 31, 0, 4, 55, 7, 0, 1, 0, 501]},
+            {"seq": 5, "mono_ns": 116, "component": 24, "event": 12,
+             "reason": 14, "result": 1,
+             "facts": [9, 1, 2, 31, *target, 7, 0, 55, (1 << 3) | (1 << 4)]},
+        ]
+        chain, summary, _ = build_sdr_output_to_present_reports(records)
+        continuation = chain[-1]
+        self.assertEqual(continuation["component_function"],
+                         "SAME_OWNER_PRESENT_CONTINUATION")
+        self.assertEqual(continuation["blocker"], "NONE")
+        self.assertEqual(continuation["next_legal_edge"], "WAYLAND_FEEDBACK_OR_RELEASE")
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary[0]["same_owner_recheck_ns"], 116)
+        self.assertEqual(summary[0]["same_owner_recheck_opportunity"], 9)
+        self.assertEqual(summary[0]["same_owner_native_attempted"], 1)
+        self.assertEqual(summary[0]["same_owner_native_result"], 0)
+        self.assertEqual(summary[0]["same_owner_last_presented_after_generation"], 55)
+
+    def test_generic_sdr_gui_internal_return_preserves_executor_dependency(self):
+        event = {"seq": 1, "mono_ns": 12, "component": 22, "event": 12,
+                 "reason": 344, "result": 5,
+                 "facts": [77, 401, 2, 3, 3, 9, 4, 88, 401, 1, 2, 11]}
+        row = build_generic_sdr_gui_internal_returns([event])[0]
+        self.assertEqual(row["diagnostic_opportunity_identity"], 77)
+        self.assertEqual(row["source_component"], "VulkanGuiFrameExecutor")
+        self.assertEqual(row["function"], "POLL_GPU_PENDING")
+        self.assertEqual(row["state_before"], row["state_after"])
+        self.assertEqual(row["next_legal_edge_available_now"], "NO")
+        self.assertTrue(row["requires_async_completion"])
+        self.assertIn("completionToken=88", row["async_dependency"])
+
+    def test_generic_sdr_gui_pool_unknown_opportunity_and_exact_slot(self):
+        event = {"seq": 2, "mono_ns": 13, "component": 22, "event": 12,
+                 "reason": 347, "result": 0,
+                 "facts": [0, 102, 1, 0, 0, 3, (1 << 64) - 1, 0, 0, 0, 0,
+                           (102 << 48) | (1 << 32) | (2 << 16) | 3]}
+        row = build_generic_sdr_gui_internal_returns([event])[0]
+        self.assertTrue(row["origin_opportunity_unavailable"])
+        self.assertEqual(row["source_component"], "VulkanGuiTargetPool")
+        self.assertEqual(row["next_legal_edge_available_now"], "UNKNOWN")
+        self.assertTrue(row["next_edge_availability_unknown"])
+        self.assertIn("slotStateCountsPacked=0", row["identity"])
+
+    def test_generic_sdr_gui_consumer_draw_return_keeps_source_and_reason(self):
+        event = {"seq": 3, "mono_ns": 14, "component": 22, "event": 12,
+                 "reason": 345, "result": 1,
+                 "facts": [901, 9, 2, 1, 1, 44, 7, 55, 12, 3, 88, (4 << 16) | 2]}
+        row = build_generic_sdr_gui_internal_returns([event])[0]
+        self.assertEqual(row["function"], "RESOLVER_PENDING")
+        self.assertEqual(row["diagnostic_opportunity_identity"], 901)
+        self.assertTrue(row["requires_async_completion"])
+        self.assertEqual(row["next_legal_edge_available_now"], "NO")
+        self.assertIn("source=12:3", row["identity"])
+        self.assertIn("RESOLVER", row["next_legal_edge"])
+
+    def test_generic_sdr_gui_bridge_return_exposes_exact_state_and_async_dependency(self):
+        event = {"seq": 5, "mono_ns": 700, "component": 22, "event": 12,
+                 "reason": 343, "result": 1,
+                 "facts": [901, 6, 2, 3, 3, 13, 0, 1, 44, 17, 4, 1]}
+        row = build_generic_sdr_gui_returns([event])[0]
+        self.assertEqual(row["diagnostic_opportunity_identity"], 901)
+        self.assertFalse(row["origin_opportunity_unavailable"])
+        self.assertEqual(row["function"], "POLL")
+        self.assertEqual(row["result_name"], "PENDING")
+        self.assertEqual((row["state_before"], row["state_after"]), (3, 3))
+        self.assertEqual(row["dependency_identity"], "completionToken=44;targetGeneration=17")
+        self.assertTrue(row["current_content_available"])
+        self.assertTrue(row["defined_content_available"])
+        self.assertTrue(row["requires_asynchronous_dependency"])
+        self.assertEqual(row["next_legal_edge_available_now"], "NO")
+        self.assertTrue(row["pool_present"])
+        self.assertIn("per-slot rows", row["pool_slot_availability_source"])
+
+    def test_generic_sdr_gui_bridge_classifies_synchronous_return_edge(self):
+        event = {"seq": 6, "mono_ns": 701, "component": 22, "event": 12,
+                 "reason": 343, "result": 2,
+                 "facts": [902, 1, 0, 0, 1, 1, 0, 0, (1 << 64) - 1,
+                           (1 << 64) - 1, 1, 0]}
+        row = build_generic_sdr_gui_returns([event])[0]
+        self.assertEqual(row["next_legal_edge_available_now"], "YES")
+        self.assertFalse(row["next_edge_availability_unknown"])
+        self.assertEqual(row["next_legal_edge"], "CONSUME_DRAW_ITEMS")
+
+    def test_generic_sdr_gui_pool_retained_content_rejection_names_predicate(self):
+        packed = (440 << 48) | (1 << 32) | (0 << 16) | 440
+        event = {"seq": 7, "mono_ns": 702, "component": 22, "event": 12,
+                 "reason": 347, "result": 1,
+                 "facts": [903, 440, 3, 4, 4, 8, 1, 9, 12, 9, 6, packed]}
+        row = build_generic_sdr_gui_internal_returns([event])[0]
+        self.assertEqual(row["function"], "RETAINABLE_CONTENT_REJECTED")
+        self.assertEqual(row["predicate_name"], "SLOT_OR_CONSUMER_ABSENT")
+        self.assertEqual(row["next_legal_edge_available_now"], "NO")
+        self.assertEqual(row["lease_identity"], "9")
+
+    def test_generic_sdr_gui_pool_read_rejection_identifies_authority_predicate(self):
+        packed = (417 << 48) | (1 << 32) | (0 << 16) | 1
+        event = {"seq": 8, "mono_ns": 703, "component": 22, "event": 12,
+                 "reason": 347, "result": 1,
+                 "facts": [904, 410, 3, 4, 4, 8, 1, 9, 12, 15, 6, packed]}
+        row = build_generic_sdr_gui_internal_returns([event])[0]
+        self.assertEqual(row["function"], "RECORD_CONSUMER_USE_INVALID_TOKEN_OR_LEASE")
+        self.assertEqual(row["predicate_name"], "SEMAPHORE_AUTHORITY_MISMATCH")
+        self.assertEqual(row["lease_identity"], "15")
+
+    def test_generic_sdr_present_decision_joins_exact_opportunity_and_handles(self):
+        def ev(seq, reason, result, facts, event=3):
+            return {"seq": seq, "mono_ns": seq * 100, "component": 6,
+                    "event": event, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        opportunity = 901
+        events = [
+            ev(1, 297, 2, [opportunity, 90, 44, 7, 8, 3, 4, 9, 22, 13, 1, 1]),
+            ev(2, 300, 9, [opportunity, 2, 0, 22, 31, 5, 1, 6, 7, 4, 0, 0]),
+            ev(3, 299, 0, [opportunity, 31, 5, 1, 6, 7, 4, 9, 3, 4, 101, 102]),
+            ev(4, 301, 1, [opportunity, 31, 5, 1, 6, 9, 4, 8]),
+            ev(5, 301, 2, [opportunity, 29, 5, 0, 2, 8, 3, 8]),
+            ev(6, 303, 0, [opportunity, 0, 9, 9, 3, 3, 4, 4, 8, 8, 31, 1]),
+            ev(7, 304, 1, [opportunity, 0, 1, 0, 0, 2, 4, 55, 101, 102, 0, 1]),
+            ev(8, 308, 0, [opportunity, 0, 0, 9]),
+            ev(9, 309, 0, [opportunity, 0, 9, 2, 4, 101, 102]),
+            ev(10, 307, 0, [opportunity, 9, 2, 4]),
+            ev(11, 306, 0, [opportunity, 0, 1, 9, 2, 4, 0, 0, 77, 1, 0, 0]),
+            ev(12, 302, 6, [opportunity, 1, 1, 2, 1, 0, 0, 0, 2, 4, 55, 44]),
+            ev(13, 318, 0, [opportunity, 44, 1200, 1300, 16683000, 72, 3, 1, 1, 0, 1, 1], event=4),
+            ev(14, 320, 6, [opportunity, 44, 7, 8, 1, 1, 0, 1, 1, 1, 0, 0]),
+            ev(15, 317, 1, [opportunity, 44, 1, 0], event=12),
+            ev(16, 118, 1, [123, 8, 13, 1, 44, opportunity]),
+            {"seq": 17, "mono_ns": 1700, "component": 13, "event": 12,
+             "reason": 338, "result": 0,
+             "facts": [opportunity, 2, 2, 88, 3, 6, 70, 220, 3, 4, 8, 9]},
+        ]
+        rows = build_generic_sdr_present_decisions(events)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["opportunity_identity"], opportunity)
+        self.assertEqual(row["runtime_gate"], "DISPATCHED_TO_SDR_COORDINATOR")
+        self.assertEqual(row["publication_generation"], 31)
+        self.assertIn("slot=1", row["output_handle"])
+        self.assertIn("slot=0", row["last_presented_handle"])
+        self.assertTrue(row["native_wsi_call_entered"])
+        self.assertEqual(row["native_wsi_call_return"], 0)
+        self.assertEqual(row["reconcile_result"], 6)
+        self.assertEqual(row["feedback_outcome"], "PRESENTED")
+        self.assertEqual(row["present_render_route"], "SDR_OUTPUT_PUBLICATION_CURRENT")
+        self.assertEqual(row["feedback_association"], "ASSOCIATED")
+        self.assertEqual(row["surface_commit_identity"], 123)
+        chain = build_generic_sdr_progression_chain(events)
+        self.assertEqual(len(chain), 14)
+        self.assertEqual(chain[0]["opportunity_identity"], opportunity)
+        self.assertIn("WAYLAND_NATIVE_PRESENT_ENTER", {r["attempted_edge"] for r in chain})
+        gui_chain = build_gui_composition_chain(events)
+        self.assertEqual(gui_chain[0]["join_quality"],
+                         "EXACT_PRESENT_OPPORTUNITY_AND_COMPOSITION_TRANSACTION")
+        self.assertIn("EXACT_OPPORTUNITY_SOURCE=2:88:3", gui_chain[0]["composition_submission"])
+
+    def test_generic_sdr_owner_and_lifecycle_outputs_preserve_opportunity_identity(self):
+        def ev(seq, component, reason, result, facts, event=12):
+            return {"seq": seq, "mono_ns": seq * 100, "component": component,
+                    "event": event, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+        opportunity = 945
+        events = [
+            ev(1, 6, 322, 1, [opportunity, 100, 7, 1, 1, 10, 0, 4, 12, 3, 8, 0]),
+            ev(2, 6, 323, 1, [opportunity, (1 << 0) | (1 << 1) | (1 << 7), 4, 12, 3, 12, 3, 12, 3, 8, 5, 0]),
+            ev(3, 6, 324, 1, [opportunity, 0, 1, 12, 3, 4, 1, 2, 2, 1, 1, 0]),
+            ev(4, 6, 325, 1, [opportunity, 0, 1, 12, 3, 1, 1, 2, 2, 2, 2, 0]),
+            ev(5, 6, 297, 2, [opportunity, 100, 7, 12, 3, 4, 5, 8, 0, 10, 0, 0]),
+            ev(6, 6, 326, 3, [opportunity, 7, 1, 0, 0, 12, 3, 1, 2, 2, 1, 0]),
+            ev(7, 6, 101, 0, [99, 0, 4, 5, 7, 0, 0, 0, 0, 0, 0, opportunity]),
+        ]
+        owner = build_owner_opportunities(events)
+        self.assertEqual(len(owner), 1)
+        self.assertEqual(owner[0]["opportunity_identity"], opportunity)
+        self.assertEqual(owner[0]["progress_calls"], 1)
+        self.assertEqual(owner[0]["native_disposition"], 2)
+        chain = build_generic_sdr_progression_chain(events)
+        self.assertEqual(len(chain), 6)
+        self.assertEqual([row["ordinal"] for row in chain], list(range(6)))
+        wsi = build_wsi_image_lifecycle(events)
+        self.assertEqual(wsi[0]["opportunity_identity"], opportunity)
+        gui_chain = build_gui_composition_chain(events)
+        self.assertEqual(len(gui_chain), 1)
+        self.assertEqual(gui_chain[0]["opportunity_identity"], opportunity)
+        self.assertIn("NOT_EXACTLY_JOINED", gui_chain[0]["composition_submission"])
+
+    def test_generic_sdr_publication_and_gui_content_join_by_exact_output_handle(self):
+        def event(seq, component, operation, reason, result, facts):
+            return {"seq": seq, "mono_ns": seq * 100, "component": component,
+                    "event": operation, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+        opportunity = 902
+        output_handle = (5, 1, 8, 12)
+        events = [
+            event(1, 6, 3, 297, 2, [opportunity, 90, 44, 7, 8, 3, 4, 9, 22, 13, 1, 1]),
+            event(2, 6, 12, 299, 0, [opportunity, 31, *output_handle, 4, 9, 3, 4, 101, 102]),
+            event(3, 6, 2, 301, 1, [opportunity, 31, *output_handle, 6]),
+            event(4, 5, 12, 312, 1, [44, 1, 0, 0, *output_handle, 22, 31, 71]),
+            event(5, 13, 12, 311, 0, [44, 2, 77, 88, 3, 4, 9, 12, *output_handle]),
+            event(6, 13, 12, 313, 0, [44, 2, 2, 99, 3, 6, 71, 222, 3, 4, 9, 12]),
+        ]
+        row = build_generic_sdr_present_decisions(events)[0]
+        self.assertEqual(row["publication_available_seq"], 4)
+        self.assertEqual(row["gui_content_generation"], 222)
+        self.assertEqual(row["gui_transaction_identity"], "mode=2;source=2:99:3;ticket=6:71")
+        publication = build_generic_sdr_publication_lifecycle(events)[0]
+        self.assertEqual(publication["owner_fact"], "SUCCESSFUL_PUBLICATION")
+        self.assertEqual(publication["output_handle"],
+                         "pool=5,slot=1,slotGeneration=8,targetGeneration=12,imageGeneration=22")
+
+    def test_wsi_eligibility_joins_activation_output_and_exact_native_call(self):
+        def ev(seq, operation, reason, result, facts):
+            return {"seq": seq, "mono_ns": seq * 100, "component": 6,
+                    "event": operation, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+        events = [
+            ev(1, 1, 290, 0, [700, 31, 2, 9, 4, 88, 3, 1, 6, 12, 55, 91]),
+            ev(2, 12, 291, 0, [700, 0, 18, 3, 7, 41, 0, 18, 3, 7, 41, 5]),
+            ev(3, 12, 295, 1, [700, 31, 55, 91, 283, 2, 8, 4, 1, 1, 0, 15]),
+            ev(4, 12, 296, 1, [700, 0, 99, 4, 12, 8, 14, 2, 8, 2, 8, 1]),
+            ev(4, 12, 297, 1, [700, 610, 55, 91, 2, 9, 0, 18, 3, 41, 88, 6]),
+            ev(5, 12, 294, 1, [700, 55, 91, 0, 18, 3, 7, 41, 88, 1, 6, 10]),
+            ev(6, 12, 294, 2, [700, 1, 1, 6, 10, 9, 2, 3, 0, 1, 0, 1]),
+            ev(6, 1, 252, 1, [500, 55, 7, 0, 18, 3, 1, 6, 0, 0, 0, 0]),
+            ev(6, 2, 271, 0, [1, 1023, 0, 2, 9, 0, 18, 3, 41, 6, 10, 9]),
+            ev(9, 12, 286, 5, [610, 2, 9, 18, 3, 41, 55, 6, 10, 3, 0, 1]),
+            ev(10, 3, 112, 0, [0, 18, 3, 7, 41, 91, 555, 6, 10, 1, 0, 0]),
+            ev(11, 13, 274, 0, [555, 6, 10, 3, 1, 9, 8, 7, 5, 1, 0, 0]),
+            ev(12, 14, 275, 0, [555, 6, 10, 3, 1, 9, 0, 8, 7, 5, 1, 0]),
+        ]
+        rows = build_wsi_present_eligibility(events)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["activation_fpa_identity"], 31)
+        self.assertEqual(row["output_source_sequence"], 18)
+        self.assertEqual(row["output_ticket"], 41)
+        self.assertEqual(row["permit_request_id"], 500)
+        self.assertEqual(row["pq_graph_invocation_id"], 610)
+        self.assertEqual(
+            row["can_present_at_issue"],
+            "PASS_REACHED_BEGIN_ISSUE_AFTER_EXACT_GRAPH_VALIDATION")
+        self.assertEqual(row["pq_graph_result"], "SUBMITTED")
+        self.assertEqual(row["first_failed_predicate"], "ACCEPTED")
+        self.assertEqual(
+            row["expected_vs_observed"],
+            "expected=all issue gates pass; observed=BeginIssue accepted")
+        self.assertEqual(row["callback_request_generation"], 283)
+        self.assertEqual(row["recipe_matches_activation"], "MATCH")
+        self.assertEqual(row["image_index"], 1)
+        self.assertEqual(row["native_present_serials"], "555")
+        self.assertEqual(row["native_call_enter_count"], 1)
+        self.assertEqual(row["native_call_return_count"], 1)
+
+    def test_first_present_recovery_reports_sealed_no_retarget_edge(self):
+        def ev(reason, result, facts):
+            return {"seq": reason, "mono_ns": reason * 100, "component": 6,
+                    "event": 5, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+        events = [
+            ev(292, 1, [31, 3, 9, 4, 12, 0, 18, 3, 2, 8, 4, 0]),
+            ev(293, 0, [31, 0, 19, 3, 7, 42, 0, 19, 3, 7, 42, 14]),
+        ]
+        rows = build_first_present_recovery(events)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["result"], "NO_RECOVERY_EDGE_AVAILABLE")
+        self.assertEqual(rows[0]["first_failed_predicate"], "SEALED_FPA_AUTHORITY_NOT_CURRENT")
+        self.assertEqual(rows[0]["replacement_ticket"], 42)
+        self.assertEqual(rows[0]["rebind_legal"], 0)
+        self.assertEqual(rows[0]["binding_sealed"], 1)
+
+    def test_output_lifetime_joins_exact_target_generation_through_wsi(self):
+        def ev(seq, component, operation, reason, result, facts):
+            return {"seq": seq, "mono_ns": seq * 100, "component": component,
+                    "event": operation, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+        events = [
+            ev(1, 5, 1, 278, 1, [2, 18, 3, 7, 41, 5, 1, 9, 189, 3, 4, 6]),
+            ev(2, 5, 4, 279, 1, [2, 18, 3, 7, 41, 5, 1, 9, 189, 77, 3, 4]),
+            ev(3, 5, 9, 280, 1, [2, 18, 3, 7, 41, 51, 5, 1, 9, 189, 77, 3]),
+            ev(4, 6, 2, 258, 1, [3, 4, 8, 2, 18, 3, 41, 51, 1, 9, 189, 99]),
+            ev(5, 6, 2, 260, 1, [3, 4, 2, 18, 3, 41, 51, 5, 1, 9, 189, 99]),
+            ev(6, 6, 2, 249, 0, [88, 41, 2, 18, 3, 1, 2, 51, 9, 189, 99, 1]),
+            ev(7, 6, 1, 252, 1, [88, 90, 41, 2, 18, 3, 3, 4, 6, 51, 99, 0]),
+            ev(8, 6, 3, 112, 0, [2, 18, 3, 7, 41, 99, 555, 8, 9, 1, 90, 0]),
+            ev(9, 11, 11, 5, 0, [5, 1, 9, 189, 3, 4, 6, 2, 0, 77, 0, 0]),
+        ]
+        rows = build_output_lifetimes(events)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["diagnostic_lifetime_key"], "2:18:3:7:41:51:5:1:9:189:3:4")
+        self.assertEqual(row["completed_seq"], 2)
+        self.assertEqual(row["published_seq"], 3)
+        self.assertEqual(row["permit_request_ids"], "88")
+        self.assertEqual(row["native_attempt_seqs"], "8")
+        self.assertEqual(row["terminal_classification"], "NATIVE_ATTEMPT")
+
+    def test_first_present_causal_chain_joins_exact_permit_and_graph_rejection(self):
+        def ev(seq, component, operation, reason, result, facts):
+            return {"seq": seq, "mono_ns": seq * 100, "component": component,
+                    "event": operation, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        events = [
+            ev(1, 5, 9, 262, 1, [2, 18, 3, 7, 41, 5, 1, 0, 9, 189, 3, 1]),
+            ev(2, 6, 2, 122, 2, [3, 1, 4, 1, 3, 3, 1, 2, 1, 4, 1, 3]),
+            ev(3, 6, 6, 117, 6, [2, 19, 3, 1, 8, 3, 1, 4, 3, 289, 283, 0]),
+            ev(4, 6, 2, 258, 1, [3, 1, 4, 2, 18, 3, 41, 5, 0, 9, 189, 289]),
+            ev(5, 6, 2, 260, 1, [3, 1, 2, 18, 3, 41, 5, 1, 0, 9, 189, 289]),
+            ev(6, 6, 5, 251, 8, [77, 41, 2, 18, 3, 5, 8, 3, 1, 4, 189, 289]),
+            ev(7, 6, 2, 254, 0, [10, 3, 1, 2, 18, 3, 41, 5, 0, 9, 189, 0]),
+            ev(8, 6, 5, 255, 5, [10, 5, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ev(9, 6, 3, 118, 2, [88, 4, 3, 9, 289]),
+            ev(10, 6, 3, 112, 0, [2, 18, 3, 1, 2, 289, 555, 4, 9, 1, 77, 0]),
+            ev(10, 6, 2, 249, 0, [77, 41, 2, 18, 3, 0, 9, 5, 9, 189, 289, 1]),
+            ev(10, 6, 5, 250, 13, [77, 41, 2, 18, 3, 1, 2, 3, 5, 9, 189, 289]),
+            ev(11, 6, 5, 270, 13, [77, 13, 0, 1, 0, 2, 18, 3, 41, 7, 41, 189]),
+            ev(12, 6, 5, 283, 1, [55, 3, 1, 1, 1, 1, 1, 9, 189, 2, 18, 41]),
+            ev(13, 6, 5, 283, 0, [55, 3, 1, 2, 0, 1, 0, 9, 189, 2, 18, 41]),
+            ev(14, 6, 5, 271, 0, [55, 0x1, 2, 3, 1, 2, 18, 3, 41, 189, 9, 1]),
+            ev(15, 6, 2, 272, 0, [3, 1, 3, 9, 2, 18, 3, 41, 88, 289, 4, 1]),
+            ev(16, 6, 5, 273, 4, [3, 1, 2, 18, 3, 41, 189, 88, 289, 4, 1, 1]),
+            ev(17, 6, 13, 274, 0, [555, 4, 9, 1, 2, 77, 88, 99, 100, 1, 0, 0]),
+            ev(18, 6, 14, 275, 0, [555, 4, 9, 1, 2, 77, 0, 88, 99, 100, 1, 0]),
+        ]
+        rows = build_first_present_causal_chain(events)
+        first = next(row for row in rows if row["runtime_owner"] == 3)
+        self.assertEqual(first["source_sequence"], 18)
+        self.assertEqual(first["ticket"], 41)
+        self.assertEqual(first["permit_first_failure"], 8)
+        self.assertEqual(first["pq_invalid_reason"], "VIDEO_OUTPUT_WITHOUT_PERMIT")
+        self.assertEqual(first["callback_request_ids"], "283")
+        self.assertEqual(first["terminal_classification"], "WSI_ISSUED")
+        self.assertIn("13:1->0", first["permit_predicate_expected_observed"])
+        self.assertIn("call=55,result=0,mask=1,first_failed=2", first["can_present_decisions"])
+        self.assertIn("1:1:1->1,2:0:1->0", first["can_present_decisions"])
+        self.assertIn("272:0", first["wsi_eligibility_and_owner_result"])
+        self.assertIn("555", first["wsi_call_serials"])
+
+    def test_pq_presentation_outcome_joins_exact_graph_invocation(self):
+        def ev(seq, operation, reason, result, facts):
+            return {"seq": seq, "mono_ns": seq * 100, "component": 6,
+                    "event": operation, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        events = [
+            ev(1, 2, 258, 1, [3, 4, 8, 2, 18, 3, 41, 51, 1, 9, 189, 99]),
+            ev(2, 3, 254, 0, [88, 3, 4, 2, 18, 3, 41, 51, 1, 9, 189, 77]),
+            ev(3, 6, 286, 4, [88, 3, 9, 2, 18, 3, 41, 77, 189, 4, 11, 1]),
+        ]
+        rows = build_first_present_causal_chain(events)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("invocation=88,status=4,executor=11",
+                      rows[0]["pq_presentation_outcomes"])
+
+    def test_source_authority_rows_retain_output_and_attempt_identity(self):
+        def ev(seq, component, reason, facts, result=1):
+            return {"seq": seq, "mono_ns": seq * 100, "component": component,
+                    "event": 2, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+        events = [
+            ev(8, 1, 269, [2, 17, 3, 3, 40, 2, 18, 3, 7, 41, 1, 5]),
+            ev(9, 1, 269, [2, 18, 3, 7, 41, 2, 19, 3, 8, 42, 1, 5]),
+            ev(10, 5, 262, [2, 18, 3, 7, 41, 5, 1, 0, 9, 189, 3, 1]),
+            ev(11, 6, 260, [3, 1, 2, 18, 3, 41, 5, 1, 0, 9, 189, 289]),
+            ev(12, 6, 261, [3, 1, 2, 18, 3, 41, 5, 189, 289, 88, 1, 1]),
+            ev(13, 6, 263, [289, 2, 18, 3, 41, 2, 19, 3, 41, 3, 1, 4]),
+            ev(14, 6, 112, [2, 18, 3, 1, 2, 289, 555, 4, 9, 1, 77, 0]),
+            ev(15, 6, 249, [77, 41, 2, 18, 3, 0, 9, 5, 9, 189, 289, 1]),
+            ev(16, 6, 250, [77, 41, 2, 18, 3, 1, 2, 3, 5, 9, 189, 289], result=13),
+            ev(17, 6, 265, [77, 0x1ff, 0x1e7, 13, 2, 6, 41, 7, 1, 3, 189, 289]),
+            ev(18, 1, 276, [2, 18, 3, 2, 19, 3, 88, 1, 2, 6, 189, 289]),
+        ]
+        rows = build_source_presentation_authority(events)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source_sequence"], 18)
+        self.assertEqual(rows[0]["ticket"], 41)
+        self.assertEqual(rows[0]["publication_generation"], 5)
+        self.assertEqual(rows[0]["output_published_seq"], 10)
+        self.assertEqual(rows[0]["became_current_seq"], 8)
+        self.assertEqual(rows[0]["ceased_current_seq"], 9)
+        self.assertEqual(rows[0]["permit_request_seq"], 11)
+        self.assertEqual(rows[0]["permit_result_seq"], 12)
+        self.assertEqual(rows[0]["current_sequence"], 19)
+        self.assertEqual(rows[0]["native_attempt_seq"], 14)
+        self.assertEqual(rows[0]["permit_diagnostic_request_ids"], "77")
+        self.assertEqual(rows[0]["permit_diagnostic_first_failure"], 13)
+        self.assertEqual(rows[0]["output_disposition_state"], 2)
+        self.assertEqual(rows[0]["output_disposition_reason"], 6)
+        self.assertIn("permit=88", rows[0]["current_binding_revalidation"])
+
+    def test_wayland_liveness_join_covers_callback_commit_recipe_and_first_present_cases(self):
+        def ev(seq, ns, component, operation, reason, result, facts):
+            return {"seq": seq, "mono_ns": ns, "component": component,
+                    "event": operation, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        events = [
+            # Request 10: timeout returns to the same caller, deferred commit, recipe wait,
+            # later accepted WSI attempt, then callback completion.
+            ev(1, 100, 6, 1, 115, 0, [10, 4, 55]),
+            ev(2, 110, 6, 1, 121, 2, [700, 8, 21, 3, 9, 77, 2, 6, (4 << 32) | 3, 10, 1, 4]),
+            ev(3, 120, 6, 6, 113, 0, [10, 1, 0, 1, 50_000_000, 50_000_000, 4]),
+            ev(4, 120 + 50_000_000, 6, 4, 121, 0,
+               [700, 0, 10, 4, 8, 21, 3, 9, (4 << 32) | 3, 10, 4]),
+            ev(5, 50_000_130, 6, 6, 117, 6,
+               [2, 33, 5, 7, 19, 8, 21, 3, 9, 44, 10, (2 | (3 << 8) | (1 << 16))]),
+            ev(6, 50_000_140, 12, 6, 5, 6, [2, 1, 1, 1, 3]),
+            ev(7, 50_000_150, 6, 3, 118, 2, [88, 4, 3, 9, 44]),
+            ev(8, 50_000_160, 6, 3, 112, 0,
+               [2, 33, 5, 7, 19, 44, 555, 4, 9, 1, 77, 0]),
+            ev(9, 50_000_180, 6, 4, 114, 0, [10, 4, 1000, 1]),
+            # Candidate observation/readiness, exact target preflight, and feedback outcome.
+            ev(10, 100, 6, 12, 122, 2, [8, 21, 3, 4, 77, 9, 1, 2, 1, 4, 1, 3]),
+            ev(11, 50_000_130, 6, 6, 120, 3, [8, 21, 3, 4, 77, 2, 33, 5, 44, 9, 3, 0]),
+            ev(12, 50_000_170, 6, 4, 0, 0,
+               [44, 7, 50_000_160, 0, 0, 0, 0, 0, 0, 1, 1, 1]),
+            ev(22, 50_000_165, 6, 3, 110, 0,
+               [2, 33, 5, 8, 21, 3, 77, 3, 9, 0, 44, 2]),
+            # Request 11: signalled callback, marked stale, plus a second candidate generation.
+            ev(13, 60_000_000, 6, 1, 115, 0, [11, 4, 55]),
+            ev(14, 60_000_001, 6, 6, 113, 1, [11, 1, 1, 1, 10, 50_000_000, 4]),
+            ev(15, 60_000_002, 6, 5, 114, 1, [11, 4, 1001, 0]),
+            ev(16, 60_000_003, 6, 10, 116, 1, [11, 4, 1]),
+            ev(17, 60_000_004, 6, 12, 122, 2, [8, 21, 4, 4, 78, 9, 1, 2, 1, 4, 1, 3]),
+            ev(18, 60_000_005, 6, 6, 117, 2,
+               [2, 34, 5, 7, 20, 8, 21, 4, 9, 45, 11, (2 | (3 << 8) | (1 << 16))]),
+            # Request 12: same callback receives repeated deferrals and no WSI attempt.
+            ev(19, 70_000_000, 6, 1, 115, 0, [12, 4, 56]),
+            ev(20, 70_000_001, 6, 6, 117, 6,
+               [2, 35, 5, 7, 21, 8, 21, 5, 9, 46, 12, (2 | (3 << 8) | (1 << 16))]),
+            ev(21, 70_000_002, 6, 6, 117, 6,
+               [2, 35, 5, 7, 21, 8, 21, 5, 9, 46, 12, (2 | (3 << 8) | (1 << 16))]),
+        ]
+        callback_rows = build_wayland_callback_commit_liveness(events)
+        self.assertEqual([row["callback_request_id"] for row in callback_rows], [10, 11, 12])
+        first = callback_rows[0]
+        self.assertEqual(first["timeout_count"], 1)
+        self.assertEqual(first["completion_outcome"], "COMPLETED")
+        self.assertEqual(first["candidate_defer_count"], 1)
+        self.assertEqual(first["native_wsi_attempt_count"], 1)
+        self.assertEqual(first["recipe_wait_codes_temporal_only"], "6")
+        self.assertTrue(first["owner_returned_after_timeout_then_candidate_progress"])
+        self.assertEqual(first["cycle_classification"], "TIMEOUT_ONLY_PROGRESS")
+        self.assertEqual(callback_rows[1]["completion_outcome"], "STALE")
+        self.assertEqual(callback_rows[1]["signalled_wait_count"], 1)
+        self.assertEqual(callback_rows[2]["candidate_defer_count"], 2)
+        self.assertEqual(callback_rows[2]["cycle_classification"], "INSUFFICIENT_EVIDENCE")
+
+        candidate_rows = build_first_presentation_liveness(events)
+        self.assertEqual(len(candidate_rows), 3)
+        self.assertEqual(candidate_rows[0]["candidate_target_generation"], 3)
+        self.assertEqual(candidate_rows[0]["terminal_outcome"], "PRESENTED")
+        self.assertEqual(candidate_rows[0]["exact_target_gate_results"], "3")
+        self.assertEqual(candidate_rows[1]["candidate_target_generation"], 4)
+        self.assertEqual(candidate_rows[1]["terminal_outcome"], "NO_MATCHED_NATIVE_WSI_ISSUE")
+        self.assertEqual(candidate_rows[1]["cycle_classification"], "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(candidate_rows[2]["candidate_target_generation"], 5)
+        self.assertEqual(candidate_rows[2]["defer_count"], 2)
+
+    def test_wayland_frame_callback_wait_joins_request_wakeup_and_present_progress(self):
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 6, "event": 1, "reason": 115,
+             "result": 0, "facts": [9] + [0] * 11},
+            {"seq": 2, "mono_ns": 200, "component": 6, "event": 6, "reason": 113,
+             "result": 0, "facts": [9, 1, 0, 1, 50_000_000, 50_000_000] + [0] * 6},
+            {"seq": 3, "mono_ns": 210, "component": 6, "event": 3, "reason": 100,
+             "result": 0, "facts": [0] * 12},
+            {"seq": 4, "mono_ns": 220, "component": 6, "event": 4, "reason": 114,
+             "result": 0, "facts": [9] + [0] * 11},
+        ]
+        rows = build_wayland_frame_callback_timeline(events)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["wait_outcome"], "TIMEOUT")
+        self.assertEqual(rows[0]["callback_request_event_seq"], 1)
+        self.assertEqual(rows[0]["callback_done_event_seq"], 4)
+        self.assertEqual(rows[0]["request_to_done_ns"], 120)
+        self.assertEqual(rows[0]["native_present_calls_between_request_and_done"], 1)
+        self.assertEqual(rows[0]["commit_identity"], "NOT_EXPOSED_BY_WAYLAND_VULKAN_WSI")
+
+    def test_native_present_attempts_join_exact_image_feedback_and_overlap(self):
+        def event(seq, ns, component, operation, reason, result, facts):
+            return {"seq": seq, "mono_ns": ns, "component": component, "event": operation,
+                    "reason": reason, "result": result, "facts": facts}
+
+        def attempt(sequence, feedback_id, serial, ns):
+            facts = [2, sequence, 3, 7, sequence + 100, feedback_id, serial,
+                     11, 13, sequence % 4, 17 + sequence,
+                     0x100000000 | 0x1000000000 | (0x00000000 & 0xffffffff)]
+            return event(serial, ns, 6, 3, 112, 0, facts)
+
+        events = [
+            event(90, 950, 16, 14, 243, 0,
+                  [2, 10, 3, 7, 110, 4, 1, 500, 1, 0, 0, 0]),
+            attempt(10, 51, 100, 1000),
+            attempt(11, 52, 101, 1100),
+            event(102, 1200, 6, 4, 0, 0,
+                  [51, 900, 1190, 1_100_000_000, 8_333_000, 0, 7, 4, 3, 1, 1, 1]),
+            event(103, 1300, 6, 4, 0, 1,
+                  [52, 901, 1290, 0, 0, 0, 0, 7, 0, 1, 1, 1]),
+        ]
+        rows = build_native_present_attempts(events)
+        self.assertEqual(len(rows), 2)
+        first, second = rows
+        self.assertEqual((first["source_epoch"], first["source_sequence"],
+                          first["timeline_generation"], first["feedback_id"],
+                          first["vulkan_present_serial"], first["image_index"],
+                          first["image_generation"]), (2, 10, 3, 51, 100, 2, 27))
+        self.assertTrue(first["later_attempt_before_feedback"])
+        self.assertEqual(first["feedback_outcome"], "PRESENTED")
+        self.assertEqual(first["frame_callback_wait_event_seq"], 90)
+        self.assertEqual(first["surface_commit_identity"], "NOT_EXPOSED_BY_VULKAN_WSI")
+        self.assertFalse(second["later_attempt_before_feedback"])
+        self.assertEqual(second["feedback_outcome"], "DISCARDED")
+
+    def test_render_manager_owner_iteration_joins_scheduler_clock_and_queue_snapshot(self):
+        def event(seq, ns, operation, reason, result, facts):
+            return {"seq": seq, "mono_ns": ns, "component": 1, "event": operation,
+                    "reason": reason, "result": result, "facts": facts}
+
+        pts = struct.unpack("<Q", struct.pack("<d", 4_200_000.0))[0]
+        media = struct.unpack("<Q", struct.pack("<d", 4_180_000.0))[0]
+        speed = struct.unpack("<Q", struct.pack("<d", 1.0))[0]
+        decision = event(10, 1000, 2, 10, 1,
+                         [2, 22, 4, 3, 8, pts, media, speed, 16683, 0, 9, 1])
+        owner = event(11, 1_100_000, 14, 11, 4,
+                      [44, 850_000, 2, 22, 4, 2, 2, 23, 4, pts, 3, 0x0000000200000001])
+        rows = build_render_manager_owner_iterations([decision, owner])
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["duration_ns"], 850_000)
+        self.assertEqual(row["current_source"], "2:22:4")
+        self.assertEqual(row["queued_front_source"], "2:23:4")
+        self.assertAlmostEqual(row["queued_front_pts"], 4_200_000.0)
+        self.assertEqual(row["last_current_decision_type"], "PRESENT")
+        self.assertEqual(row["last_current_decision_reason"], "DUE")
+        self.assertAlmostEqual(row["decision_media_time"], 4_180_000.0)
+        self.assertEqual((row["free_slot_count"], row["retiring_slot_count"]), (1, 2))
+
+    def test_cadence_breakdown_keeps_gpu_and_host_clocks_separate(self):
+        frames = [
+            {"source_epoch": 1, "source_sequence": 10, "timeline_generation": 2,
+             "scheduler_current_ns": 100, "video_t_ready_ns": 110,
+             "composition_submit_ns": 120, "pq_output_submit_ns": 130},
+            {"source_epoch": 1, "source_sequence": 11, "timeline_generation": 2,
+             "scheduler_current_ns": 200},
+        ]
+        commands = [{"stage": "VIDEO_GUI_COMPOSITION", "source_epoch": 1,
+                     "source_sequence": 10, "timeline_generation": 2,
+                     "ticket_authority_generation": 7, "ticket_identity": 88,
+                     "command_instance": 501, "first_host_poll_ns": 150,
+                     "first_pending_poll_ns": 151, "observed_complete_ns": 160}]
+        gpu = [{"command_instance": 501, "query_result": 0, "timestamp_start": 900,
+                "timestamp_end": 930, "gpu_command_duration_ns": 30,
+                "queue_handle": 4, "queue_family": 2, "queue_index": 0}]
+        gaps = [{"source_epoch": 1, "source_sequence": 10, "timeline": 2,
+                 "eligibility_known_ns": 140, "owner_action_ns": 160,
+                 "owner_action_result": "ELIGIBLE"}]
+        rows = build_cadence_timing_breakdown(frames, commands, gpu, gaps)
+        first = rows[0]
+        self.assertEqual(first["next_current_ns"], 200)
+        self.assertEqual(first["margin_after_composition_submit_ns"], 80)
+        self.assertEqual(first["ticket_authority"], 7)
+        self.assertEqual(first["ticket"], 88)
+        self.assertEqual(first["composition_gpu_start_ticks"], 900)
+        self.assertEqual(first["composition_gpu_first_pending_poll_ns"], 151)
+        self.assertEqual(first["eligibility_to_owner_action_ns"], 20)
+        self.assertEqual(first["margin_after_owner_action_ns"], 40)
+        self.assertEqual(first["gpu_clock_calibration"], "UNAVAILABLE_IN_CAPTURE")
+        self.assertEqual(first["composition_gpu_timestamp_status"], "RAW_QUEUE_DOMAIN_ONLY")
+
+    def test_cadence_deadline_is_next_current_in_same_epoch_and_timeline(self):
+        frames = [
+            {"source_epoch": 1, "source_sequence": 10, "timeline_generation": 2,
+             "scheduler_current_ns": 100, "composition_complete_ns": 200},
+            {"source_epoch": 1, "source_sequence": 11, "timeline_generation": 2,
+             "scheduler_current_ns": 200},
+            # A seek/timeline replacement is not the previous source's deadline.
+            {"source_epoch": 1, "source_sequence": 12, "timeline_generation": 3,
+             "scheduler_current_ns": 300},
+            # Nor may a new recorder source epoch supply a deadline.
+            {"source_epoch": 2, "source_sequence": 1, "timeline_generation": 3,
+             "scheduler_current_ns": 400},
+        ]
+        rows = build_cadence_timing_breakdown(frames, [], [], [])
+        by_source = {(row["source_epoch"], row["source_sequence"],
+                      row["timeline_generation"]): row for row in rows}
+
+        first = by_source[(1, 10, 2)]
+        self.assertEqual(first["next_current_ns"], 200)
+        self.assertEqual(first["first_deadline_crossing_stage"],
+                         "composition_complete_ns")  # equality is already late
+        self.assertEqual(first["first_causal_boundary"],
+                         "FIRST_OBSERVED_DEADLINE_CROSSING")
+        self.assertEqual(by_source[(1, 11, 2)]["next_current_ns"], "")
+        self.assertEqual(by_source[(1, 12, 3)]["next_current_ns"], "")
+        self.assertEqual(by_source[(2, 1, 3)]["next_current_ns"], "")
+
+    def test_shutdown_owner_admission_csv_retains_each_exact_snapshot_event(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            trace = root / "events.jsonl"
+            events = [{"seq": 1, "mono_ns": 10, "thread": 4, "component": 20,
+                       "event": 5, "result": 20, "reason": 1,
+                       "facts": [1, 1, 1, 0, 1, 2, 0, 0, 1, 1, 0, 0]},
+                      {"seq": 2, "mono_ns": 11, "thread": 4, "component": 20,
+                       "event": 12, "result": 1, "reason": 7,
+                       "facts": [123, 0, 55, 0, 1, 1, 3] + [0] * 5},
+                      {"seq": 3, "mono_ns": 12, "thread": 4, "component": 20,
+                       "event": 12, "result": 0, "reason": 6,
+                       "facts": [77, 9, 0, 1, 2, 3, 1, 9901] + [0] * 4},
+                      {"seq": 4, "mono_ns": 13, "thread": 4, "component": 20,
+                       "event": 5, "result": 8, "reason": 8,
+                       "facts": [77, 4, 9, 9901, 8801, 5, 1, 1, 0, 1, 3, 11]}]
+            trace.write_text(json.dumps({"schema": 1, "session": 1, "capacity": 4,
+                                         "recorded": 4, "attempted": 4, "dropped": 0}) + "\n" +
+                             "\n".join(json.dumps(event) for event in events) + "\n",
+                             encoding="utf-8")
+            analyze(trace, root / "out")
+            with (root / "out" / "shutdown_owner_admission.csv").open(
+                    encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(rows[0]["blocker_mask"], "20")
+            self.assertEqual(rows[1]["request_id"], "55")
+            self.assertEqual(rows[1]["owner_id"], "123")
+            self.assertEqual(rows[1]["state"], "RUNNING")
+            self.assertEqual(rows[1]["request_purpose"], "IMAGE_DESCRIPTION_RETIREMENT")
+            self.assertEqual(rows[1]["progression_route_exists"], "1")
+            self.assertEqual(rows[2]["owner_instance_id"], "9901")
+            self.assertEqual(rows[2]["resource_id"], "9")
+            self.assertEqual(rows[2]["retirement_reject_reason"],
+                             "GUI_BACKEND_COMPLETION_PENDING")
+            self.assertEqual(rows[2]["related_retirement_event_seqs"], "4")
+            self.assertEqual(rows[3]["owner_instance_id"], "9901")
+            self.assertEqual(rows[3]["retirement_completion_attempted"], "1")
+            self.assertEqual(rows[3]["retirement_completion_result"], "STALE")
+            self.assertEqual(rows[3]["retirement_reject_reason"],
+                             "COMPLETION_STATUS_REJECTED")
+            self.assertEqual(rows[3]["related_retirement_event_seqs"], "3")
+            self.assertEqual((rows[3]["source_epoch"], rows[3]["source_sequence"],
+                              rows[3]["timeline_generation"]), ("1", "2", "3"))
+
+    def test_completion_poll_transition_is_exact_command_bound_and_not_proximity_joined(self):
+        source = [1, 10, 2]
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 13, "event": 12, "reason": 3,
+             "result": 0, "facts": source + [7, 88, 99, 501, 4, 5, 6, 7, 8]},
+            {"seq": 2, "mono_ns": 110, "component": 4, "event": 3, "reason": 0,
+             "result": 0, "facts": [501, 9, 3, 8, 1, 2] + [0] * 6},
+            {"seq": 3, "mono_ns": 120, "component": 17, "event": 6, "reason": 11,
+             "result": 1, "facts": [501, 99, 0, 9, 3, 6, 1, 2, 0]},
+            {"seq": 4, "mono_ns": 121, "component": 17, "event": 6, "reason": 12,
+             "result": 1, "facts": [501, 99, 0, 9, 3, 6, 1, 2, 0]},
+            # This is the one first-pending transition marker, not a count of all Poll calls.
+            {"seq": 5, "mono_ns": 130, "component": 4, "event": 6, "reason": 2,
+             "result": 1, "facts": [501, 9, 3, 99, 0, 8, 1, 2] + [0] * 4},
+            {"seq": 6, "mono_ns": 140, "component": 4, "event": 4, "reason": 1,
+             "result": 0, "facts": [501, 9, 3, 99, 4, 8] + [0] * 6},
+            {"seq": 7, "mono_ns": 140, "component": 17, "event": 4, "reason": 13,
+             "result": 1, "facts": [501, 99, 0, 0, 8, 3, 2, 115, 121, 130, 10,
+                                     (2 << 32)]},
+        ]
+        rows, _ = build_gpu_command_timing(events)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["first_host_poll_ns"], 115)
+        self.assertEqual(rows[0]["first_pending_poll_ns"], 121)
+        self.assertEqual(rows[0]["observed_complete_ns"], 140)
+        self.assertTrue(rows[0]["token_matches_completion"])
+        self.assertEqual(rows[0]["poll_attempt_count"], 3)
+        self.assertEqual(rows[0]["pending_poll_result_count"], 2)
+        self.assertEqual(rows[0]["maximum_poll_interval_ns"], 10)
+        self.assertEqual(rows[0]["last_pending_poll_ns"], 130)
+
+    def test_completed_on_first_poll_allows_absent_pending_timestamp(self):
+        # Mirrors the latest flight's first-poll-COMPLETE commands: the bounded summary
+        # represents the never-observed PENDING timestamp as zero, which the join converts
+        # to the CSV empty sentinel. It must not be subtracted from a host timestamp.
+        source = [2, 1170, 3]
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 13, "event": 12, "reason": 3,
+             "result": 0, "facts": source + [8, 91, 44, 700, 4, 5, 6, 7, 8]},
+            {"seq": 2, "mono_ns": 110, "component": 4, "event": 3, "reason": 0,
+             "result": 0, "facts": [700, 9, 3, 8, 1, 2] + [0] * 6},
+            {"seq": 3, "mono_ns": 120, "component": 4, "event": 4, "reason": 1,
+             "result": 0, "facts": [700, 44, 1, 44, 5, 8] + [0] * 6},
+            {"seq": 4, "mono_ns": 120, "component": 17, "event": 4, "reason": 13,
+             "result": 0, "facts": [700, 44, 0, 0, 8, 1, 0, 105, 0, 0, 0,
+                                     (2 << 32)]},
+        ]
+        rows, _ = build_gpu_command_timing(events)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["first_host_poll_ns"], 105)
+        self.assertEqual(rows[0]["pending_poll_result_count"], 0)
+        self.assertEqual(rows[0]["last_pending_poll_ns"], "")
+        self.assertEqual(rows[0]["submit_to_observed_completion_ns"], 10)
+        self.assertEqual(rows[0]["last_pending_to_observed_completion_ns"], "")
+
+    def test_gpu_command_timing_rejects_text_in_timestamp_field(self):
+        source = [2, 1170, 3]
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 13, "event": 12, "reason": 3,
+             "result": 0, "facts": source + [8, 91, 44, 700, 4, 5, 6, 7, 8]},
+            {"seq": 2, "mono_ns": "not-a-timestamp", "component": 4, "event": 3,
+             "reason": 0, "result": 0, "facts": [700, 9, 3, 8, 1, 2] + [0] * 6},
+        ]
+        with self.assertRaisesRegex(ValueError, "invalid submit_ns timestamp"):
+            build_gpu_command_timing(events)
+
+    def test_libplacebo_submit_dependencies_join_explicit_execution_binding(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            trace = root / "events.jsonl"
+            events = [
+                {"seq": 1, "mono_ns": 10, "thread": 8, "component": 18, "event": 3,
+                 "result": 0, "reason": 5,
+                 "facts": [77, 1, 4, 1752, 3, 19, 71, 2, 8, 6, 12, 9]},
+                {"seq": 2, "mono_ns": 11, "thread": 8, "component": 18, "event": 3,
+                 "result": 0, "reason": 6, "facts": [77, 1, 22, 33]},
+                {"seq": 3, "mono_ns": 12, "thread": 8, "component": 18, "event": 3,
+                 "result": 65532, "reason": 1,
+                 "facts": [77, 9, 0xAA, 3, 0, 1, 2, 1, 1, 1, 1, 11]},
+                {"seq": 4, "mono_ns": 13, "thread": 8, "component": 18, "event": 3,
+                 "result": 0, "reason": 8, "facts": [77, 1, 0xCC]},
+                {"seq": 5, "mono_ns": 14, "thread": 8, "component": 18, "event": 3,
+                 "result": 0, "reason": 4, "facts": [77, 1, 0, 0, 0xDD]},
+                {"seq": 6, "mono_ns": 15, "thread": 8, "component": 18, "event": 3,
+                 "result": 0, "reason": 2,
+                 "facts": [77, 1, 0, 0, 0xBB, 41, 0x100, 0, 1]},
+                {"seq": 7, "mono_ns": 16, "thread": 8, "component": 18, "event": 3,
+                 "result": 0, "reason": 3,
+                 "facts": [77, 1, 0, 0, 0xBC, 43, 0x200, 0, 1]},
+                {"seq": 8, "mono_ns": 17, "thread": 8, "component": 18, "event": 3,
+                 "result": 0, "reason": 10, "facts": [77, 1, 0xFFFFFFFC]},
+            ]
+            trace.write_text(json.dumps({"schema": 1, "session": 9, "capacity": 7,
+                                         "recorded": len(events), "attempted": len(events),
+                                         "dropped": 0}) + "\n" +
+                             "\n".join(json.dumps(event) for event in events) + "\n",
+                             encoding="utf-8")
+            analyze(trace, root / "out")
+            with (root / "out" / "vulkan_submission_dependencies.csv").open(
+                    encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            submission = next(row for row in rows if row["record_type"] == "libplacebo_submission")
+            self.assertEqual((submission["execution_id"], submission["queue_sequence"],
+                              submission["queue_family"], submission["queue_index"],
+                              submission["submit_api"], submission["host_submit_begin_ns"]),
+                             ("77", "1", "3", "0", "2", "11"))
+            self.assertEqual((submission["source_epoch"], submission["source_sequence"],
+                              submission["timeline"], submission["ticket_authority"],
+                              submission["ticket"]), ("4", "1752", "3", "19", "71"))
+            self.assertEqual((submission["source_slot"], submission["slot_generation"],
+                              submission["target_generation"], submission["work_generation"]),
+                             ("2", "8", "22", "33"))
+            self.assertEqual(submission["fence"], str(0xCC))
+            self.assertEqual(submission["vk_result"], "-4")
+            wait = next(row for row in rows if row["record_type"] == "libplacebo_wait")
+            self.assertEqual((wait["semaphore"], wait["semaphore_value"], wait["stage_mask"]),
+                             (str(0xBB), "41", str(0x100)))
+            command = next(row for row in rows if row["record_type"] == "libplacebo_command")
+            self.assertEqual(command["command_buffer"], str(0xDD))
+
+    @staticmethod
+    def _physical_events(source=(2, 7, 3), feedback_id=100, presented_ns=1_002_000_000,
+                         arrival_ns=1_004_000_000, refresh_ns=6_947_000,
+                         sequence=500, flags=1, clock_id=1, recorder_clock_id=1,
+                         valid=True, clock_known=True):
+        def bits(value):
+            return struct.unpack("<Q", struct.pack("<d", value))[0]
+
+        return [
+            {"seq": 1, "mono_ns": 1_000_000_000, "component": 1, "event": 2,
+             "result": 1, "reason": 10,
+             "facts": list(source) + [2, 11, bits(101_001_000.0), bits(101_000_000.0), bits(1.0),
+                                       bits(.0167), 0, 9, 0]},
+            {"seq": 2, "mono_ns": 1_000_100_000, "component": 5, "event": 4,
+             "result": 0, "reason": 1,
+             "facts": list(source) + [721, 1, 3, 90, 7, 7, 88, 44, 1234]},
+            {"seq": 3, "mono_ns": 1_001_200_000, "component": 11, "event": 2,
+             "result": 0, "reason": 208,
+             "facts": list(source) + [9, 1, 4, 721, 3, 90, 7, 88, feedback_id]},
+            {"seq": 4, "mono_ns": 1_001_500_000, "component": 6, "event": 3,
+             "result": 0, "reason": 110,
+             "facts": list(source) + [90, 7, 721, 2, *source, feedback_id, 1]},
+            {"seq": 5, "mono_ns": arrival_ns, "component": 6, "event": 4,
+             "result": 0, "reason": 0,
+             "facts": [feedback_id, 55, arrival_ns, presented_ns if valid else 0,
+                       refresh_ns if valid else 0, sequence if valid else 0, flags,
+                       clock_id, int(valid), 1, recorder_clock_id, int(clock_known)]},
+            # The later owner-thread consumption has no callback schema and must not replace it.
+            {"seq": 6, "mono_ns": arrival_ns + 3_000_000, "component": 6, "event": 4,
+             "result": 0, "reason": 0, "facts": [feedback_id, 55, 0, 0, 0, 0, 0, 0]},
+        ]
+
+    def test_physical_presentation_exact_join_preserves_protocol_and_arrival(self):
+        rows, summary = build_physical_presentation(self._physical_events())
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["native_attempt_id"], 4)
+        self.assertEqual((row["source_epoch"], row["source_sequence"],
+                          row["timeline_generation"]), (2, 7, 3))
+        self.assertEqual((row["ticket_authority_generation"], row["ticket_identity"]), (7, 88))
+        self.assertEqual((row["output_slot"], row["slot_generation"],
+                          row["target_generation"]), (1, 4, 721))
+        self.assertEqual(row["compositor_presented_ns"], 1_002_000_000)
+        self.assertEqual(row["callback_arrival_mono_ns"], 1_004_000_000)
+        self.assertEqual(row["callback_delivery_delay_ns"], 2_000_000)
+        self.assertEqual(row["refresh_interval_ns"], 6_947_000)
+        self.assertEqual(row["compositor_sequence"], 500)
+        self.assertEqual(row["presentation_flags"], 1)
+        self.assertEqual(row["physical_presentation_phase_ns"], 1_000_000)
+        self.assertEqual(summary["clock_comparable_presented"], 1)
+
+    def test_physical_feedback_duplicate_stale_id_and_clock_mismatch_fail_closed(self):
+        events = self._physical_events()
+        duplicate = dict(events[4], seq=7, mono_ns=1_005_000_000)
+        events.append(duplicate)
+        stale = dict(events[4], seq=8, facts=[999] + events[4]["facts"][1:])
+        events.append(stale)
+        # A separate exact submission whose compositor clock is not comparable.
+        events.extend(self._physical_events((2, 8, 3), 101, clock_id=2)[1:])
+        rows, summary = build_physical_presentation(events)
+        by_id = {row["feedback_id"]: row for row in rows}
+        self.assertEqual(set(by_id), {100, 101})
+        self.assertEqual(summary["duplicate_feedback_ids"], 1)
+        self.assertEqual(summary["feedback_without_exact_native_attempt"], 1)
+        self.assertTrue(by_id[100]["clock_comparable"])
+        self.assertFalse(by_id[101]["clock_comparable"])
+        self.assertEqual(by_id[101]["physical_presentation_phase_ns"], "")
+
+    def test_physical_presentation_missing_timestamp_and_sequence_wrap(self):
+        first = self._physical_events((2, 20, 3), 200, sequence=(1 << 64) - 2)
+        second = self._physical_events((2, 21, 3), 201, presented_ns=1_035_000_000,
+                                       arrival_ns=1_036_000_000, sequence=0)
+        missing = self._physical_events((2, 22, 3), 202, valid=False)
+        rows, summary = build_physical_presentation(first + second + missing)
+        row_map = {row["feedback_id"]: row for row in rows}
+        self.assertEqual(row_map[202]["compositor_presented_ns"], "")
+        self.assertEqual(row_map[202]["refresh_interval_ns"], "")
+        self.assertEqual(row_map[202]["physical_presentation_phase_ns"], "")
+        self.assertEqual(summary["refresh_count_spacing"]["p50"], 2)
+        self.assertEqual(summary["refresh_count_spacing_histogram"]["2"], 1)
+
+    def test_physical_presentation_selected_interval_uses_current_time(self):
+        events = self._physical_events((2, 30, 3), 300)
+        rows, summary = build_physical_presentation(events, 999_000_000, 1_001_000_000)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(summary["selection_window_mono_ns"],
+                         {"start_inclusive": 999_000_000, "end_exclusive": 1_001_000_000})
+        rows, _ = build_physical_presentation(events, 1_001_000_000, None)
+        self.assertEqual(rows, [])
+
+    def test_physical_phase_with_unknown_protocol_clock_is_not_inferred(self):
+        rows, summary = build_physical_presentation(
+            self._physical_events(clock_id=1, recorder_clock_id=1, clock_known=False))
+        self.assertFalse(rows[0]["clock_comparable"])
+        self.assertEqual(rows[0]["compositor_presented_ns"], 1_002_000_000)
+        self.assertEqual(rows[0]["physical_presentation_phase_ns"], "")
+        self.assertEqual(summary["clock_comparable_presented"], 0)
+
+    def test_discarded_feedback_keeps_arrival_but_has_no_physical_time(self):
+        events = self._physical_events(valid=False)
+        events[4]["result"] = 1
+        rows, summary = build_physical_presentation(events)
+        self.assertEqual(rows[0]["feedback_result"], "DISCARDED")
+        self.assertEqual(rows[0]["callback_arrival_mono_ns"], 1_004_000_000)
+        self.assertEqual(rows[0]["compositor_presented_ns"], "")
+        self.assertEqual(rows[0]["refresh_interval_ns"], "")
+        self.assertEqual(summary["discarded_feedback_count"], 1)
+
+    def test_current_t_reconciliation_preserves_each_opportunity_and_exact_result(self):
+        source = [2, 17, 4]
+        other_guard_mask = ((1 << 28) - 1) & ~1
+        events = [
+            {"seq": 1, "mono_ns": 10, "thread": 9, "component": 16, "event": 12,
+             "result": 7, "reason": 244,
+             "facts": source + [5, 88, 2, 18, 4, 5, 89, (1 | (3 << 8)), 1 | (1 << 1) |
+                                (1 << 3) | (1 << 7) | (1 << 8)]},
+            {"seq": 2, "mono_ns": 11, "thread": 9, "component": 16, "event": 12,
+             "result": 0, "reason": 240,
+             "facts": source + [5, 88, other_guard_mask, 0, 0, 4, 1, 3, 0, 0]},
+            {"seq": 3, "mono_ns": 20, "thread": 9, "component": 16, "event": 12,
+             "result": 6, "reason": 244,
+             "facts": source + [5, 88, 0, 0, 0, 0, 0, 0xff,
+                                (1 << 5) | (1 << 10)]},
+            {"seq": 4, "mono_ns": 21, "thread": 9, "component": 16, "event": 12,
+             "result": 0, "reason": 240,
+             "facts": source + [5, 88, other_guard_mask, 0, 0, 4, 1, 3, 0, 0]},
+            {"seq": 5, "mono_ns": 30, "thread": 9, "component": 16, "event": 12,
+             "result": 6, "reason": 244,
+             "facts": source + [5, 88, 0, 0, 0, 0, 0, 0xff,
+                                (1 << 5) | (1 << 10)]},
+            {"seq": 6, "mono_ns": 31, "thread": 9, "component": 16, "event": 12,
+             "result": 1, "reason": 240,
+             "facts": source + [5, 88, other_guard_mask | 1, 0, 0, 4, 1, 3, 0, 0]},
+        ]
+        rows = build_current_t_reconciliation(events)
+        self.assertEqual(len(rows), 3)  # repeated identical source is not deduplicated
+        self.assertEqual(rows[0]["producer_source"], "2:18:4")
+        self.assertEqual(rows[0]["reconcile_status"], "PENDING")
+        self.assertEqual(rows[0]["pending_count"], 3)
+        self.assertEqual(rows[0]["classification"], "C_GENUINELY_PENDING")
+        self.assertEqual(rows[0]["other_continuation_guards_pass"], 1)
+        self.assertEqual(rows[1]["reconcile_status"], "NOT_ATTEMPTED")
+        self.assertEqual(rows[1]["exact_t_before"], 1)
+        self.assertEqual(rows[1]["classification"],
+                         "B_SYNCHRONOUS_T_BUT_CONTINUATION_NOT_ADMITTED")
+        self.assertEqual(rows[2]["current_t_ready_for_continuation"], 1)
+        self.assertEqual(rows[2]["continuation_admitted"], 1)
+        self.assertEqual(rows[2]["classification"], "B_EXACT_T_CONTINUATION_ADMITTED")
+
+    def test_video_diagnostic_mode_and_conversion_lineage_are_explicit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            trace = root / "events.jsonl"
+            events = [
+                {"seq": 1, "mono_ns": 10, "thread": 1, "component": 16,
+                 "event": 12, "result": 2, "reason": 0,
+                 "facts": [7, 9, 1] + [0] * 9},
+                {"seq": 2, "mono_ns": 20, "thread": 1, "component": 16,
+                 "event": 12, "result": 2, "reason": 1,
+                 "facts": [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0]},
+                {"seq": 3, "mono_ns": 30, "thread": 1, "component": 13,
+                 "event": 3, "result": 0, "reason": 3,
+                 "facts": [2, 3, 4, 9, 0, 1, 11, 0, 0, 7, 8, 10]},
+                {"seq": 4, "mono_ns": 40, "thread": 1, "component": 16,
+                 "event": 12, "result": 1, "reason": 2,
+                 "facts": [7, 9] + [0] * 10},
+            ]
+            trace.write_text(json.dumps({"schema": 1, "session": 9, "capacity": 8,
+                                         "recorded": len(events), "dropped": 0}) + "\n" +
+                             "\n".join(json.dumps(event) for event in events) + "\n",
+                             encoding="utf-8")
+            report = analyze(trace, root / "out")
+            mode = report["video_diagnostic"]
+            self.assertEqual(mode["modes_observed"], ["VIDEO_ONLY"])
+            self.assertEqual(mode["source_ticket_count"], 1)
+            self.assertEqual(mode["video_only_conversion_submissions"], 1)
+            self.assertEqual(mode["video_only_direct_input_submissions"], 0)
+            self.assertEqual(mode["video_only_video_gui_composition_violations"], 0)
+            self.assertEqual(mode["gui_suppression_transition_count"], 1)
+            with (root / "out" / mode["mode_lineage_csv"]).open(encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(rows[0]["event_kind"], "flight_mode_selection")
+            self.assertEqual(rows[0]["mode"], "VIDEO_ONLY")
+            self.assertEqual(rows[1]["source"], "2:3:4")
+
+    def test_pq_pending_composition_reports_join_invocation_transitions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            trace = root / "events.jsonl"
+            events = [
+                {"seq": 1, "mono_ns": 100, "thread": 1, "component": 23,
+                 "event": 12, "result": 2, "reason": 1,
+                 "facts": [7, 55, 2, 1, 3, 1, 9, 12, 4, 88, 88, 0]},
+                {"seq": 2, "mono_ns": 110, "thread": 1, "component": 23,
+                 "event": 12, "result": 2, "reason": 2,
+                 "facts": [7, 55, 2, 1, 2, 2, 88, 88, 0, 0, 1, 88]},
+                {"seq": 3, "mono_ns": 120, "thread": 1, "component": 23,
+                 "event": 12, "result": 5, "reason": 3,
+                 "facts": [7, 55, 0, 0, 5, 1, 0, 0, 0, 0, 4, 6]},
+                {"seq": 4, "mono_ns": 130, "thread": 1, "component": 23,
+                 "event": 12, "result": 0, "reason": 14,
+                 "facts": [7, 55, 1, 2, 3, 4, 2, 3, 4, 9, 10, 88]},
+            ]
+            trace.write_text("\n".join([
+                json.dumps({"schema": 1, "session": 1, "capacity": 4,
+                            "recorded": len(events), "dropped": 0}),
+                *(json.dumps(event) for event in events),
+            ]) + "\n", encoding="utf-8")
+            analyze(trace, root / "out")
+            with (root / "out" / "pq_pending_composition_reconcile.csv").open(
+                    encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["invocation_id"], "7")
+            self.assertEqual(rows[0]["opportunity_id"], "55")
+            self.assertEqual(rows[0]["composition_reconcile_result"], "2")
+            self.assertEqual(rows[0]["pq_execution_capacity"], "0")
+            self.assertEqual(rows[0]["blocker"], "PUBLICATION_OCCUPIED")
+            self.assertEqual(rows[0]["pending_source_identity"], "2:3:4")
+            self.assertEqual(rows[0]["pending_work_ticket"], "9:10")
+            self.assertEqual(rows[0]["pending_composition_target"], "1:2:3:4")
+            self.assertEqual(rows[0]["pending_producer_token"], "88")
+            with (root / "out" / "pq_pending_composition_chain.csv").open(
+                    encoding="utf-8") as stream:
+                chain = list(csv.DictReader(stream))
+            self.assertEqual([row["ordinal"] for row in chain], ["1", "2", "3", "4"])
+            self.assertEqual([row["transition"] for row in chain],
+                             ["ENTRY", "COMPOSITION_RECONCILE", "EXECUTION_CAPACITY",
+                              "PENDING_SOURCE_DETAILS"])
+
     def test_identity_and_chronological_merge(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -33,7 +1677,375 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertEqual([event["seq"] for event in events], [0, 1])
             report = analyze(trace, root / "out")
             self.assertTrue(report["trace_complete"])
-            self.assertEqual(len(list((root / "out").glob("*.csv"))), 19)
+            self.assertEqual(len(list((root / "out").glob("*.csv"))), 80)
+            self.assertEqual(report["queue_gap_analysis"]["csv"], "queue_gap_analysis.csv")
+            self.assertEqual(report["shutdown_presentation_ownership"]["csv"],
+                             "shutdown_presentation_ownership.csv")
+            for name in ("queue_gap_analysis.csv", "shutdown_presentation_ownership.csv",
+                         "pq_pending_composition_reconcile.csv",
+                         "pq_pending_composition_chain.csv",
+                         "sdro_output_to_present_chain.csv",
+                         "sdro_output_to_present_summary.csv",
+                         "video_source_to_presentation.csv",
+                         "video_composition_decisions.csv",
+                         "video_output_provenance.csv",
+                         "video_frame_input_resolution.csv",
+                         "gui_only_pq_handoff.csv",
+                         "gui_only_pq_readyoutput_to_present.csv",
+                         "gui_only_pq_present_attempts.csv",
+                         "cadence_timing_breakdown.csv", "shutdown_owner_admission.csv",
+                         "gui_input_to_physical.csv", "gui_navigation_mutations.csv",
+                         "gui_navigation_target_chain.csv",
+                         "gui_navigation_snapshot_bindings.csv",
+                         "producer_target_ownership.csv", "producer_capacity_exhaustion.csv",
+                         "owner_pacing.csv",
+                         "gui_transaction_lifecycle.csv", "wayland_gui_presentation.csv",
+                         "candidate_lifecycle.csv", "preparation_intent_lifecycle.csv",
+                         "blocked_work.csv", "output_recipe_lifecycle.csv"):
+                with (root / "out" / name).open(encoding="utf-8") as stream:
+                    self.assertIsNotNone(next(csv.reader(stream)))
+
+    def test_gui_progression_joins_application_iteration_without_inventing_content_identity(self):
+        def event(seq, mono_ns, component, operation, reason, result, facts):
+            return {"seq": seq, "mono_ns": mono_ns, "component": component,
+                    "event": operation, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        events = [
+            event(1, 100, 21, 13, 2, 0, [1001, 77, 0, 0]),
+            event(2, 110, 21, 13, 7, 1, [1002, 77, 1, 0, 55]),
+            event(3, 130, 21, 14, 2, 0, [1001, 77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 30]),
+            event(4, 140, 21, 13, 3, 0, [1003, 77, 0, 0]),
+            event(5, 160, 21, 14, 3, 0, [1003, 77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20]),
+            event(6, 170, 21, 13, 11, 0, [1004, 77, 88, 1]),
+            event(7, 175, 21, 14, 11, 0, [1004, 77, 88, 1, 0, 0, 0, 0, 0, 0, 0, 5]),
+            event(8, 165, 21, 1, 8, 1, [88, 0, 1, 165, 1, 103, 273, 0, 0, 4]),
+            event(9, 176, 21, 5, 23, 1, [88, 77, 273, 82, 8, 0, 92, 1, 55, 12, 55, 13]),
+            event(10, 100, 21, 5, 24, 1, [2000, 25, 500, 40]),
+            event(11, 180, 21, 5, 25, 1,
+                  [2001, 77, 88, 2, 1, 8, 0, 3, 9, 7001, 5]),
+            event(12, 175, 21, 5, 26, 1,
+                  [7001, 88, 77, 4, 55, 92, 1200, 3, 5, 50000, 0,
+                   (16 << 32) | 2]),
+            event(15, 185, 21, 5, 7, 1, [7004, 77, 1, 0, 0, 1, 1, 1, 0, 1]),
+            event(13, 190, 21, 3, 27, 1,
+                  [7002, 77, 7001, 88, 2, 1, 5, 8, 3, 4001, 71, 6]),
+            event(14, 220, 21, 4, 28, 1,
+                  [7003, 80, 2, 1, 5, 8, 3, 71, 6, 10, 2, 3]),
+            event(16, 181, 13, 12, 313, 0,
+                  [77, 2, 2, 5, 3, 1, 6, 3, 2, 1, 5, 8]),
+        ]
+        reports = build_gui_progression_reports(events, [])
+        self.assertEqual(len(reports["owner_pacing"]), 3)
+        self.assertEqual(reports["owner_pacing"][0]["application_iteration"], 77)
+        self.assertEqual(reports["gui_input_to_physical"][0]["input_identity"], 88)
+        input_row = reports["gui_input_to_physical"][0]
+        self.assertEqual(input_row["key_scancode"], 103)
+        self.assertEqual(input_row["key_symbol"], 273)
+        self.assertEqual(input_row["action_ids"], "92")
+        self.assertEqual(input_row["action_handled"], "1")
+        self.assertEqual(input_row["window_before_after"], "55:55")
+        self.assertEqual(input_row["focus_before_after"], "12:13")
+        self.assertEqual(input_row["repeat_rate_cps"], 25)
+        self.assertEqual(input_row["repeat_delay_ms"], 500)
+        self.assertEqual(input_row["gui_content_generation"], 3)
+        self.assertEqual(input_row["gui_render_eligibility"], 1)
+        self.assertEqual(input_row["gui_content_target"], "2:1:8")
+        self.assertEqual(input_row["repeat_ordinal"], 4)
+        self.assertEqual(input_row["navigation_mutation_count"], 1)
+        self.assertEqual(input_row["selection_before_after"], "3:5")
+        self.assertEqual(input_row["move_calls"], "2")
+        self.assertEqual(input_row["gui_content_navigation_mutation_identity"], 7001)
+        self.assertEqual(input_row["gui_target_command_instance"], 4001)
+        self.assertEqual(input_row["gui_target_completion_seq"], 14)
+        chain = reports["gui_navigation_target_chain"][0]
+        self.assertEqual(chain["target_identity"], "2:1:5:8")
+        self.assertEqual(chain["completion_join"], "EXACT_SUBMISSION_AND_COMPLETION")
+        self.assertEqual(chain["submission_join"], "EXACT_SUBMISSION")
+        self.assertEqual(chain["composition_join"], "EXACT_GUI_TARGET_CONTENT")
+        self.assertEqual(chain["composition_source_ticket"], "2:5:3;ticket=1:6")
+        mutation = reports["gui_navigation_mutations"][0]
+        self.assertEqual(mutation["mutation_identity"], 7001)
+        self.assertEqual(mutation["selection_changed"], True)
+        self.assertIn("NO_MATCHED_NATIVE_PRESENT",
+                      reports["gui_input_to_physical"][0]["join_quality"])
+
+    def test_gui_navigation_target_join_reports_pending_ambiguous_and_superseded(self):
+        def event(seq, mono_ns, operation, reason, facts):
+            return {"seq": seq, "mono_ns": mono_ns, "component": 21,
+                    "event": operation, "reason": reason, "result": 1,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        # Slot 0 is valid. Semantic mutation 7001 is intentionally unrelated in magnitude to
+        # content generation 3 and must join only through exact recorded identities.
+        content = event(1, 10, 5, 25, [9001, 77, 88, 2, 0, 8, 2, 3, 9, 7001, 5])
+        submit = event(2, 20, 3, 27, [9002, 77, 7001, 88, 2, 0, 5, 8, 3, 4001, 71, 6])
+        pending = build_gui_progression_reports([content, submit], [])[
+            "gui_navigation_target_chain"][0]
+        self.assertEqual(pending["completion_join"], "SUBMISSION_PENDING")
+
+        duplicate = event(3, 21, 3, 27, [9003, 77, 7001, 88, 2, 0, 5, 8, 3, 4002, 72, 6])
+        ambiguous = build_gui_progression_reports([content, submit, duplicate], [])[
+            "gui_navigation_target_chain"][0]
+        self.assertEqual(ambiguous["completion_join"], "AMBIGUOUS_SUBMISSION")
+
+        newer_content = event(4, 30, 5, 25, [9004, 78, 89, 2, 0, 8, 3, 4, 10, 7002, 5])
+        superseded = build_gui_progression_reports([content, newer_content], [])[
+            "gui_navigation_target_chain"][0]
+        self.assertEqual(superseded["completion_join"],
+                         "SUPERSEDED_BEFORE_TARGET_SUBMISSION")
+
+        missing = event(5, 40, 5, 25, [9005, 78, 0, 2, 0, 8, 3, 4, 10, 0, 5])
+        missing_row = build_gui_progression_reports([missing], [])[
+            "gui_navigation_target_chain"][0]
+        self.assertEqual(missing_row["completion_join"], "NO_MATCHING_TARGET_EVENT_RECORDED")
+        self.assertEqual(missing_row["semantic_association"],
+                         "SEMANTIC_LINK_NOT_RECORDED_ON_CONTENT_EVENT")
+
+    def test_gui_navigation_snapshot_binding_joins_coalescing_and_exact_materialization(self):
+        def event(seq, mono_ns, reason, facts):
+            return {"seq": seq, "mono_ns": mono_ns, "component": 21,
+                    "event": 12, "reason": reason, "result": 1,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        events = [
+            event(1, 10, 26, [101, 11, 20, 1, 8, 5, 0, 4, 5]),
+            event(2, 11, 26, [102, 12, 21, 2, 8, 5, 0, 5, 6]),
+            event(3, 12, 26, [103, 13, 22, 3, 8, 5, 0, 6, 7]),
+            # Exact submission has target identity and completion token; the provenance event
+            # binds those identities to one immutable GUI transaction and the coalesced inputs.
+            event(4, 20, 27, [500, 30, 103, 13, 1, 0, 4, 8, 4, 900, 77, 6]),
+            event(5, 21, 35, [501, 5, 103, 13, 22, 101, 2, 1, 0, 4, 8, 77]),
+            event(6, 30, 28, [502, 30, 1, 0, 4, 8, 5, 77, 6]),
+            event(7, 31, 36, [503, 5, 103, 13, 22, 101, 2, 1, 0, 4, 8, 5]),
+        ]
+        report = build_gui_progression_reports(events, [])
+        self.assertEqual(len(report["gui_navigation_snapshot_bindings"]), 1)
+        row = report["gui_navigation_snapshot_bindings"][0]
+        self.assertEqual(row["mutation_identity"], 103)
+        self.assertEqual(row["input_identity"], 13)
+        self.assertEqual(row["coalesced_mutation_identities"], "101;102;103")
+        self.assertEqual(row["coalescing_join"], "EXACT_NAVIGATION_MUTATIONS")
+        self.assertEqual(row["target_identity"], "1:0:4:8")
+        self.assertEqual(row["submission_join"], "EXACT_TARGET_AND_TOKEN")
+        self.assertEqual(row["completion_join"], "EXACT_COMPLETION")
+        self.assertEqual(row["content_generation"], 5)
+        self.assertEqual(row["materialization_join"], "EXACT_SUCCESSFUL_CONTENT")
+
+        # No content-materialized event means the immutable snapshot did not establish a new
+        # publishable GUI generation; the diagnostic join must not promote target completion.
+        pending = build_gui_progression_reports(events[:-1], [])[
+            "gui_navigation_snapshot_bindings"][0]
+        self.assertEqual(pending["completion_join"], "EXACT_COMPLETION")
+        self.assertEqual(pending["materialization_join"],
+                         "NO_SUCCESSFUL_CONTENT_GENERATION_JOIN")
+
+    def test_gui_target_with_zero_semantic_fields_still_joins_exact_target_lifecycle(self):
+        def event(seq, mono_ns, operation, reason, facts):
+            return {"seq": seq, "mono_ns": mono_ns, "component": 21,
+                    "event": operation, "reason": reason, "result": 1,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        content = event(1, 10, 5, 25, [10, 4, 0, 3, 0, 8, 11, 12, 9, 0, 2])
+        submit = event(2, 20, 3, 27, [11, 8, 901, 902, 3, 0, 2, 8, 12, 77, 88, 6])
+        complete = event(3, 30, 4, 28, [12, 9, 3, 0, 2, 8, 12, 88, 6, 1, 2, 3])
+        row = build_gui_progression_reports([content, submit, complete], [])[\
+            "gui_navigation_target_chain"][0]
+        self.assertEqual(row["completion_join"], "EXACT_SUBMISSION_AND_COMPLETION")
+        self.assertEqual(row["target_identity"], "3:0:2:8")
+        self.assertEqual(row["semantic_association"],
+                         "SEMANTIC_LINK_NOT_RECORDED_ON_CONTENT_EVENT")
+
+    def test_video_gui_owner_snapshot_classification_is_conservative(self):
+        from analyze import classify_video_gui_owner_snapshot
+
+        source = {"facts": [1, 2, 4, 5, 6, 7, 1, 1, 1, 1, 1, 9]}
+        capacity = {"facts": [1, 3, 4, 1, 1, 3, 1, 3, 1, 0, 0, 0]}
+        generations = {"facts": [1, 2, 3, 1, 1, 1, 7, 2, 0, 4, 8, 0]}
+        authority = {"facts": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]}
+        no_start = {"facts": [42, 0, 2, 7, 3, 1, 1, 1, 1, 1, 1, 0]}
+        attempted_start = {"facts": [42, 0, 2, 7, 3, 1, 1, 1, 1, 1, 1, 1 << 16]}
+        self.assertEqual(classify_video_gui_owner_snapshot(
+            source, capacity, generations, authority, no_start),
+                         "ELIGIBLE_NOT_ATTEMPTED")
+        self.assertEqual(classify_video_gui_owner_snapshot(
+            source, capacity, generations, authority, attempted_start), "START_ATTEMPTED")
+        pending = dict(capacity, facts=capacity["facts"][:3] + [3] + capacity["facts"][4:])
+        self.assertEqual(classify_video_gui_owner_snapshot(
+            source, pending, generations, authority, no_start),
+                         "PENDING_TRANSACTION")
+        self.assertEqual(classify_video_gui_owner_snapshot(
+            None, capacity, generations, authority, no_start),
+                         "INSUFFICIENT_EVIDENCE")
+
+        owner_events = [
+            {"seq": 1, "mono_ns": 1, "component": 6, "event": 1, "reason": 322,
+             "result": 1, "facts": [42, 1, 7, 1, 0, 0, 1, 1, 9, 4, 3, 0]},
+            {"seq": 2, "mono_ns": 2, "component": 6, "event": 1, "reason": 344,
+             "result": 1, "facts": [42, *source["facts"][1:]]},
+            {"seq": 3, "mono_ns": 3, "component": 6, "event": 1, "reason": 345,
+             "result": 1, "facts": [42, *capacity["facts"][1:]]},
+            {"seq": 4, "mono_ns": 4, "component": 6, "event": 1, "reason": 346,
+             "result": 1, "facts": [42, *generations["facts"][1:]]},
+            {"seq": 5, "mono_ns": 5, "component": 6, "event": 1, "reason": 347,
+             "result": 1, "facts": [42, *authority["facts"][1:]]},
+            {"seq": 6, "mono_ns": 6, "component": 6, "event": 1, "reason": 325,
+             "result": 1, "facts": no_start["facts"]},
+        ]
+        owner_row = build_owner_opportunities(owner_events)[0]
+        self.assertEqual(owner_row["opportunity_identity"], 42)
+        self.assertEqual(owner_row["video_gui_start_classification"],
+                         "ELIGIBLE_NOT_ATTEMPTED")
+        self.assertFalse(owner_row["video_gui_start_attempted"])
+
+        owner_events[-1] = dict(owner_events[-1], facts=attempted_start["facts"])
+        attempted_row = build_owner_opportunities(owner_events)[0]
+        self.assertEqual(attempted_row["video_gui_start_classification"], "START_ATTEMPTED")
+        self.assertTrue(attempted_row["video_gui_start_attempted"])
+
+    def test_candidate_arm_decodes_candidate_target_source_and_coordinator_identity(self):
+        facts = [900, 41, 73, 12, 8, 19, 501, 22, 2, 49, 3, 7]
+        events = [{"seq": 1, "mono_ns": 50, "component": 22, "event": 1,
+                   "reason": 5, "result": 1, "facts": facts}]
+        row = build_gui_progression_reports(events, [])["candidate_lifecycle"][0]
+        self.assertEqual(row["candidate_owner"], 73)
+        self.assertEqual(row["runtime_generation"], 12)
+        self.assertEqual(row["target_generation"], 8)
+        self.assertEqual(row["coordinator_lifetime"], 501)
+        self.assertEqual(row["coordinator_transition"], 22)
+        self.assertEqual(row["source_witness_or_selected"], "2:49:3")
+
+    def test_queue_gap_output_joins_exact_composition_and_labels_unproven_execution(self):
+        source = (2, 1752, 3)
+        ticket = (19, 71)
+        command = 99
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 4, "event": 4, "reason": 0,
+             "result": 0, "facts": [98] + [0] * 11},
+            {"seq": 2, "mono_ns": 120, "component": 18, "event": 3, "reason": 1,
+             "result": 0, "facts": [77, 1, 0xAA, 0, 0, 2, 2, 0, 0, 0, 0, 150]},
+            {"seq": 3, "mono_ns": 180, "component": 13, "event": 12, "reason": 3,
+             "result": 0,
+             "facts": [*source, *ticket, 90, command, 20, 1, 3, 1, 0]},
+            {"seq": 4, "mono_ns": 200, "component": 17, "event": 3, "reason": 1,
+             "result": 0, "facts": [3, 0xAA, 0, 0, command, 4, 5, 6, 1, 0, 0, 0]},
+            {"seq": 5, "mono_ns": 195, "component": 17, "event": 3, "reason": 3,
+             "result": 0, "facts": [3, 0xAA, command, 2, 0, 0xBB, 7, 0x100, 0, 0, 6, 0]},
+            {"seq": 6, "mono_ns": 196, "component": 17, "event": 3, "reason": 4,
+             "result": 0, "facts": [4, 0xAA, command, 3, 0, 0xCC, 8, 0x200, 0, 0, 6, 0]},
+            {"seq": 7, "mono_ns": 190, "component": 16, "event": 12, "reason": 241,
+             "result": 0,
+             "facts": [*source, *ticket, 0, 0, 0, 0, 0, 1 << 10, 0]},
+        ]
+        timestamps = [
+            {"command_instance": "98", "queue_sequence": "1", "queue_handle": str(0xAA),
+             "queue_family": "0", "queue_index": "0", "timestamp_end": "500",
+             "previous_end_to_start_ns": "", "query_result": 0},
+            {"command_instance": str(command), "queue_sequence": "3",
+             "queue_handle": str(0xAA), "queue_family": "0", "queue_index": "0",
+             "timestamp_start": "900", "previous_end_to_start_ns": "1500000",
+             "query_result": 0},
+        ]
+        submissions = [{"record_type": "submission", "command_instance": str(command)}]
+        rows = build_queue_gap_analysis(events, timestamps, submissions)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["source_epoch"], row["source_sequence"], row["ticket"]),
+                         (2, 1752, 71))
+        self.assertEqual(row["first_classified_cause"], "EXPLICIT_DEPENDENCY")
+        self.assertEqual(row["libplacebo_submits_in_interval"], 1)
+        self.assertEqual(row["explicit_dependency_edges_for_next_composition"], 1)
+        self.assertIn("semaphore=187", row["next_composition_dependency_facts"])
+        self.assertIn("does not prove GPU execution", row["evidence_note"])
+
+    def test_shutdown_presented_feedback_does_not_prove_wsi_release(self):
+        owner, runtime, source, ticket = 5, 2, (3, 77, 4), (6, 8)
+        image = (10, 11, 1, 13)  # surface, swapchain, image index, generation
+        feedback = 55
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 19, "event": 12, "reason": 1,
+             "result": 2,
+             "facts": [owner, runtime, 9, *source, *ticket, *image]},
+            {"seq": 2, "mono_ns": 101, "component": 19, "event": 12, "reason": 2,
+             "result": 2,
+             "facts": [owner, runtime, 9, 1, 13, 2, 2, 50, 90, 123, 6, 8]},
+            {"seq": 3, "mono_ns": 102, "component": 19, "event": 12, "reason": 3,
+             "result": 0,
+             "facts": [owner, runtime, 11, 1, 13, 20, 1, 33, 44, feedback, 66, 1]},
+            {"seq": 4, "mono_ns": 103, "component": 6, "event": 3, "reason": 100,
+             "result": 0, "facts": [10, 11, 13, 1, 66, 7, 2, 3, 4, 5, 999, 1]},
+            {"seq": 5, "mono_ns": 104, "component": 6, "event": 3, "reason": 110,
+             "result": 1, "facts": [*source, owner, runtime, 44, 1, *source, feedback, 0]},
+            {"seq": 6, "mono_ns": 105, "component": 6, "event": 4, "reason": 0,
+             "result": 0,
+             "facts": [feedback, 1, 105, 106, 16, 4, 1, 1, 1, 1, 1, 1]},
+            {"seq": 7, "mono_ns": 106, "component": 4, "event": 4, "reason": 0,
+             "result": 0, "facts": [90] + [0] * 11},
+        ]
+        rows = build_shutdown_presentation_ownership(events)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["target_pool_generation"], row["target_slot"],
+                          row["target_slot_generation"], row["target_generation"]),
+                         (20, 1, 33, 44))
+        self.assertEqual(row["copy_state"], "COMPLETE")
+        self.assertEqual(row["feedback_state"], "MATCHED_PRESENTED")
+        self.assertEqual(row["present_fence"], 999)
+        self.assertEqual(row["wsi_release_state"], "PRESENT_ENQUEUED_RELEASE_UNKNOWN")
+        self.assertEqual(row["terminal_state"], "OWNED_AT_QUIESCENCE_SNAPSHOT")
+
+    def test_vulkan_submission_dependencies_join_exact_command_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            trace = root / "events.jsonl"
+            events = [
+                {"seq": 1, "mono_ns": 10, "thread": 1, "component": 17,
+                 "event": 3, "result": 0, "reason": 1,
+                 "facts": [7, 0xAA, 0, 0, 42, 3, 9, 5, 2, 1, 2, 88]},
+                {"seq": 2, "mono_ns": 11, "thread": 1, "component": 17,
+                 "event": 3, "result": 0, "reason": 3,
+                 "facts": [7, 0xAA, 42, 88, 0, 0xBB, 91, 0x100, 0, 0, 5, 0]},
+                {"seq": 3, "mono_ns": 12, "thread": 1, "component": 17,
+                 "event": 12, "result": 0, "reason": 7,
+                 "facts": [42, 2, 1752, 3, 19, 71, 1, 0, 4, 5, 88, 5]},
+                {"seq": 4, "mono_ns": 13, "thread": 1, "component": 17,
+                 "event": 4, "result": 0, "reason": 8,
+                 "facts": [42, 100, 110, 36, struct.unpack("<I", struct.pack("<f", 1.0))[0],
+                           5, 0, 4, 88, 5, 0, 0]},
+                {"seq": 5, "mono_ns": 14, "thread": 1, "component": 17,
+                 "event": 9, "result": 0, "reason": 10,
+                 "facts": [6, 7, 42, 0xBB, 88, 0xAA, 5, 0, 5, 3, 9, 0]},
+            ]
+            trace.write_text(json.dumps({"schema": 1, "session": 9, "capacity": 5,
+                                         "recorded": len(events), "attempted": len(events),
+                                         "dropped": 0}) + "\n" +
+                             "\n".join(json.dumps(event) for event in events) + "\n",
+                             encoding="utf-8")
+            analyze(trace, root / "out")
+            with (root / "out" / "vulkan_submission_dependencies.csv").open(
+                    encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            dependency = next(row for row in rows if row["record_type"] == "dependency")
+            self.assertEqual((dependency["queue_sequence"], dependency["queue_handle"]),
+                             ("7", str(0xAA)))
+            self.assertEqual(dependency["command_instance"], "42")
+            self.assertEqual((dependency["source_epoch"], dependency["source_sequence"],
+                              dependency["timeline"]), ("2", "1752", "3"))
+            self.assertEqual((dependency["ticket_authority"], dependency["ticket"]),
+                             ("19", "71"))
+            self.assertEqual((dependency["dependency"], dependency["semaphore"],
+                              dependency["semaphore_value"], dependency["stage_mask"]),
+                             ("WAIT_TIMELINE", str(0xBB), "91", str(0x100)))
+            marker_link = next(row for row in rows
+                               if row["record_type"] == "work_to_marker_link")
+            self.assertEqual((marker_link["queue_sequence"], marker_link["dependency_index"],
+                              marker_link["completion_value"]), ("6", "7", "88"))
+            with (root / "out" / "vulkan_gpu_timestamps.csv").open(
+                    encoding="utf-8") as stream:
+                timestamps = list(csv.DictReader(stream))
+            self.assertEqual(timestamps[0]["gpu_command_duration_ns"], "10.0")
+            self.assertEqual((timestamps[0]["source_sequence"], timestamps[0]["ticket"]),
+                             ("1752", "71"))
 
     def test_video_producer_spans_join_exact_source_ticket_and_queue_lock_phases(self):
         facts_begin = [2, 49, 3, 7, 88, 12, 55, 4, 9, 10, 0, 0]
@@ -172,6 +2184,41 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertEqual(header["capture_source"], "shared_mmap_after_process_exit")
             report = analyze(trace, root / "out")
             self.assertFalse(report["trace_complete"])
+
+    def test_v2_binary_separates_tail_overwrite_from_writer_loss(self):
+        with tempfile.TemporaryDirectory() as temp:
+            trace = Path(temp) / "events.jsonl"
+            binary = Path(str(trace) + ".flightbin")
+            data = bytearray(struct.pack("<8sIIQQQQQII", b"KODIFLT1", 2, 136, 4, 77,
+                                         8, 4, 0, 1, 1))
+            for sequence in (0, 1, 6, 7):
+                data += struct.pack("<QQQHHHH12QQ", sequence, 100 + sequence, 3,
+                                    9, 12, 1, 0, sequence, *([0] * 11), sequence * 2 + 2)
+            binary.write_bytes(data)
+            header, events = read_trace(trace)
+            self.assertEqual(header["schema"], 2)
+            self.assertEqual(header["profile"], "CLOCK_CADENCE")
+            self.assertTrue(header["profile_valid"])
+            self.assertEqual(header["attempted"], 8)
+            self.assertEqual(header["recorded"], 4)
+            self.assertEqual(header["overwritten"], 4)
+            self.assertEqual(header["write_failures"], 0)
+            self.assertEqual(header["dropped"], 0)
+            self.assertEqual([event["seq"] for event in events], [0, 1, 6, 7])
+            report = analyze(trace, Path(temp) / "analysis")
+            self.assertFalse(report["trace_complete"])
+            self.assertEqual(report["overwritten"], 4)
+
+            # A writer collision is actual event loss, not an intentional tail replacement.
+            binary.write_bytes(struct.pack("<8sIIQQQQQII", b"KODIFLT1", 2, 136, 4, 78,
+                                           8, 3, 1, 1, 1) + b"".join(
+                struct.pack("<QQQHHHH12QQ", sequence, 200 + sequence, 3,
+                            9, 12, 1, 0, sequence, *([0] * 11), sequence * 2 + 2)
+                for sequence in (0, 1, 6, 7)))
+            header, _ = read_trace(trace)
+            self.assertEqual(header["overwritten"], 3)
+            self.assertEqual(header["write_failures"], 1)
+            self.assertEqual(header["dropped"], 1)
 
     def test_nonterminal_output_slot_reports_exact_owner_frame_and_dependency(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -383,8 +2430,11 @@ class FlightAnalyzerTest(unittest.TestCase):
              "reason": 0, "facts": source + [0] * 9},
             {"seq": 12, "mono_ns": 18, "component": 2, "event": 3,
              "result": 0, "reason": 0, "facts": source + [0] * 9},
-            {"seq": 2, "mono_ns": 20, "component": 2, "event": 4,
+            # This renderer result is deliberately not treated as exact producer T readiness.
+            {"seq": 2, "mono_ns": 19, "component": 2, "event": 4,
              "reason": 0, "facts": source + [0] * 9},
+            {"seq": 13, "mono_ns": 20, "component": 15, "event": 12,
+             "reason": 49, "facts": [99, 0, 2, 3, 5, 1, *source, 1, 7, 501]},
             {"seq": 20, "mono_ns": 21, "component": 13, "event": 1,
              "result": 0, "reason": 2, "facts": source + [0] * 9},
             {"seq": 21, "mono_ns": 25, "component": 13, "event": 3,
@@ -417,6 +2467,8 @@ class FlightAnalyzerTest(unittest.TestCase):
         rows, summary = build_frame_pipeline(events)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["scheduler_to_t_ns"], 10)
+        self.assertEqual(rows[0]["video_t_ready_event_seq"], 13)
+        self.assertEqual(rows[0]["video_t_ready_observation"], "HOST_STABLE_PROMOTION")
         self.assertEqual(rows[0]["video_execution_to_t_ready_ns"], 2)
         self.assertEqual(rows[0]["composition_mode"], "VIDEO_GUI")
         self.assertEqual(rows[0]["t_to_composition_admission_ns"], 1)
@@ -429,6 +2481,29 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual(rows[0]["presented_feedback_count"], 2)
         self.assertEqual(summary["unique_presented_video_sources"], 1)
         self.assertEqual(summary["repeated_presentations_after_first"], 1)
+
+    def test_frame_pipeline_joins_video_only_conversion_and_owner_boundary(self):
+        source = [2, 244, 3]
+        events = [
+            {"seq": 1, "mono_ns": 10, "component": 1, "event": 2,
+             "reason": 0, "facts": source + [0] * 9},
+            {"seq": 2, "mono_ns": 16, "component": 6, "event": 3,
+             "reason": 110, "facts": [0] * 10 + [778, 1]},
+            {"seq": 3, "mono_ns": 20, "component": 13, "event": 1,
+             "reason": 3, "facts": source + [0] * 9},
+            {"seq": 4, "mono_ns": 25, "component": 13, "event": 3,
+             "reason": 3, "facts": source + [0] * 9},
+            {"seq": 5, "mono_ns": 30, "component": 13, "event": 4,
+             "reason": 3, "facts": source + [0] * 9},
+        ]
+
+        rows, _ = build_frame_pipeline(events)
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["composition_mode"], "VIDEO_ONLY_CONVERSION")
+        self.assertEqual(rows[0]["t_to_composition_admission_ns"], "")
+        self.assertEqual(rows[0]["composition_admission_to_submit_ns"], 5)
+        self.assertEqual(rows[0]["presentation_boundaries_current_to_composition"], 1)
 
     def test_frame_pipeline_localizes_render_manager_submission_lead_loss(self):
         source = [2, 49, 3]
@@ -497,6 +2572,10 @@ class FlightAnalyzerTest(unittest.TestCase):
             {"seq": 10, "mono_ns": 260, "component": 5, "event": 4,
              "result": 2, "reason": 1,
              "facts": source + [900, 0, 4, 3, 6, 7, 88, 13, 56]},
+            {"seq": 11, "mono_ns": 150, "component": 17, "event": 4, "reason": 13,
+             "result": 1, "facts": [55, 12, 0, 1, 6, 2, 1, 115, 120, 120, 5, 0]},
+            {"seq": 12, "mono_ns": 250, "component": 17, "event": 4, "reason": 13,
+             "result": 1, "facts": [56, 13, 0, 2, 6, 2, 1, 215, 220, 220, 5, 0]},
         ]
         rows, summary = build_gpu_command_timing(events)
         self.assertEqual(len(rows), 2)
@@ -565,8 +2644,10 @@ class FlightAnalyzerTest(unittest.TestCase):
         events = [
             selection(10, 100, source_a, (1, 7), 410000.0, 411000.0, 1.0, 0),
             selection(11, 200, source_b, (2, 8), 426683.0, 427000.0, 1.0, 0),
-            {"seq": 12, "mono_ns": 300, "component": 2, "event": 4, "result": 1,
+            {"seq": 12, "mono_ns": 299, "component": 2, "event": 4, "result": 1,
              "reason": 0, "facts": [*source_a, 1, 7, 5, 501, 0, 0, 0, 0]},
+            {"seq": 13, "mono_ns": 300, "component": 15, "event": 12, "result": 1,
+             "reason": 49, "facts": [99, 0, 2, 3, 5, 1, *source_a, 1, 7, 501]},
         ]
         rows = build_scheduler_timing(events)
         first = rows[0]
@@ -576,6 +2657,26 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual(first["scheduler_source_at_t_ready"], "2:42:3")
         self.assertEqual(first["scheduler_sequence_distance"], 1)
         self.assertEqual(first["paused"], 0)
+
+    def test_current_t_reconciliation_joins_normal_ticketless_continuation(self):
+        source = [3, 120, 4]
+        passed = (1 << 11) - 1
+        events = [
+            {"seq": 1, "mono_ns": 100, "thread": 6, "component": 16, "event": 12,
+             "result": 7, "reason": 244,
+             "facts": source + [0, 0, *source, 0, 0, 0, 1 << 5]},
+            {"seq": 2, "mono_ns": 101, "thread": 6, "component": 16, "event": 12,
+             "result": 0, "reason": 249,
+             "facts": source + [0, 0, passed, 0, 2, 1, 4, 77, 1]},
+        ]
+        rows = build_current_t_reconciliation(events)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source"], "3:120:4")
+        self.assertEqual(rows[0]["ticket_identity"], 0)
+        self.assertEqual(rows[0]["normal_continuation_result"], "ADMITTED")
+        self.assertEqual(rows[0]["normal_continuation_invoked"], 1)
+        self.assertEqual(rows[0]["normal_continuation_event_seq"], 2)
+        self.assertEqual(rows[0]["classification"], "NORMAL_EXACT_T_CONTINUATION_INVOKED")
 
     def test_composition_rejection_reports_exact_input_gate(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -592,6 +2693,39 @@ class FlightAnalyzerTest(unittest.TestCase):
                                                          newline="") as source:
                 row = next(csv.DictReader(source))
             self.assertEqual(row["component_detail"], "DESCRIPTOR_CONTRACT_INVALID")
+
+    def test_queued_preparation_bridge_reason_is_readable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            trace = root / "events.jsonl"
+            event = {"seq": 1, "mono_ns": 10, "thread": 2, "component": 15,
+                     "event": 6, "result": 0, "reason": 211,
+                     "facts": [2, 8, 3, 1, 4, 5, 6, 7, 8, 9, 0, 10]}
+            trace.write_text(json.dumps({"schema": 1, "session": 8, "capacity": 1,
+                                         "recorded": 1, "dropped": 0}) + "\n" +
+                             json.dumps(event) + "\n", encoding="utf-8")
+            analyze(trace, root / "out")
+            with (root / "out" / "timeline.csv").open(encoding="utf-8",
+                                                         newline="") as source:
+                row = next(csv.DictReader(source))
+            self.assertEqual(row["reason_detail"], "SNAPSHOT_UNAVAILABLE")
+
+    def test_no_producer_candidate_observation_preserves_absent_ticket_and_owner_context(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            trace = root / "events.jsonl"
+            event = {"seq": 4, "mono_ns": 40, "thread": 2, "component": 15,
+                     "event": 12, "result": 0, "reason": 210,
+                     "facts": [0, 0, 0, 0, 0, 0, 0, 0, 7, 8, 9, 10]}
+            trace.write_text(json.dumps({"schema": 1, "session": 8, "capacity": 1,
+                                         "recorded": 1, "dropped": 0}) + "\n" +
+                             json.dumps(event) + "\n", encoding="utf-8")
+            analyze(trace, root / "out")
+            with (root / "out" / "timeline.csv").open(encoding="utf-8",
+                                                         newline="") as source:
+                row = next(csv.DictReader(source))
+            self.assertEqual(row["reason_detail"], "NO_PRODUCER_CANDIDATE")
+            self.assertEqual(row["facts_text"], "0:0:0:0:0:0:0:0:7:8:9:10")
 
     def test_user_pause_and_resume_are_distinct_from_clock_observation(self):
         events = [

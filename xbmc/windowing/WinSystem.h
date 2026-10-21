@@ -123,6 +123,11 @@ public:
   //! Backends without owner-thread output progression intentionally do nothing.
   virtual void OnOutputPreparationReady() noexcept {}
 
+  //! Nonblocking owner-loop gate before GUI/video rendering. Backends may defer rendering while
+  //! still allowing the application to process input and FrameMove; native presentation remains
+  //! subject to its independent output and ownership authorities.
+  [[nodiscard]] virtual bool PrepareRenderFrame() { return true; }
+
   //! Shared logical presentation-target authority for the application lifetime.
   KODI::VIDEO::PresentationTargetAuthority& GetPresentationTargetAuthority() noexcept
   {

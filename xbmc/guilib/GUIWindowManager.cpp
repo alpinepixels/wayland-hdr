@@ -50,6 +50,7 @@
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
+#include "utils/FlightRecorder.h"
 #include "video/dialogs/GUIDialogVideoInfo.h"
 #include "video/dialogs/GUIDialogVideoManagerExtras.h"
 #include "video/dialogs/GUIDialogVideoManagerVersions.h"
@@ -781,8 +782,21 @@ void CGUIWindowManager::Delete(int id)
 
 void CGUIWindowManager::PreviousWindow()
 {
-  // deactivate any window
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  if (!m_dispatchingWindowTransition &&
+      (m_waitingForWindowClose || !m_pendingWindowTransitions.empty()))
+  {
+    PendingWindowTransition transition;
+    transition.kind = PendingWindowTransition::Kind::PREVIOUS;
+    m_pendingWindowTransitions.emplace_back(std::move(transition));
+    return;
+  }
+  PreviousWindow_Internal();
+}
+
+void CGUIWindowManager::PreviousWindow_Internal()
+{
+  // deactivate any window
   CLog::Log(LOGDEBUG,"CGUIWindowManager::PreviousWindow: Deactivate");
   int currentWindow = GetActiveWindow();
   CGUIWindow *pCurrentWindow = GetWindow(currentWindow);
@@ -806,21 +820,27 @@ void CGUIWindowManager::PreviousWindow()
     // no previous window history yet - check if we should just activate home
     if (GetActiveWindow() != WINDOW_INVALID && GetActiveWindow() != WINDOW_HOME)
     {
-      CloseWindowSync(pCurrentWindow);
+      if (!BeginWindowClose(pCurrentWindow))
+      {
+        DeferPreviousWindow(currentWindow);
+        return;
+      }
       ClearWindowHistory();
       ActivateWindow(WINDOW_HOME);
     }
     return;
   }
-  m_windowHistory.pop_back();
-  int previousWindow = GetActiveWindow();
-  m_windowHistory.emplace_back(currentWindow);
+  const int previousWindow = m_windowHistory[m_windowHistory.size() - 2];
 
   CGUIWindow *pNewWindow = GetWindow(previousWindow);
   if (!pNewWindow)
   {
     CLog::Log(LOGERROR, "Unable to activate the previous window");
-    CloseWindowSync(pCurrentWindow);
+    if (!BeginWindowClose(pCurrentWindow))
+    {
+      DeferPreviousWindow(currentWindow);
+      return;
+    }
     ClearWindowHistory();
     ActivateWindow(WINDOW_HOME);
     return;
@@ -832,7 +852,11 @@ void CGUIWindowManager::PreviousWindow()
   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetNextWindow(previousWindow);
 
   // deinitialize our window
-  CloseWindowSync(pCurrentWindow);
+  if (!BeginWindowClose(pCurrentWindow, previousWindow))
+  {
+    DeferPreviousWindow(currentWindow);
+    return;
+  }
 
   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetNextWindow(WINDOW_INVALID);
   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetPreviousWindow(currentWindow);
@@ -880,6 +904,17 @@ void CGUIWindowManager::ActivateWindow(int iWindowID, const std::vector<std::str
     CSingleExit leaveIt(CServiceBroker::GetWinSystem()->GetGfxContext());
     CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_ACTIVATE_WINDOW, iWindowID,
                                                swappingWindows ? 1 : 0, nullptr, "", params);
+  }
+  else if (!m_dispatchingWindowTransition &&
+           (m_waitingForWindowClose || !m_pendingWindowTransitions.empty()))
+  {
+    PendingWindowTransition transition;
+    transition.kind = PendingWindowTransition::Kind::ACTIVATE;
+    transition.windowID = iWindowID;
+    transition.params = params;
+    transition.swappingWindows = swappingWindows;
+    transition.force = force;
+    m_pendingWindowTransitions.emplace_back(std::move(transition));
   }
   else
   {
@@ -965,7 +1000,13 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
   int currentWindow = GetActiveWindow();
   CGUIWindow *pWindow = GetWindow(currentWindow);
   if (pWindow)
-    CloseWindowSync(pWindow, iWindowID);
+  {
+    if (!BeginWindowClose(pWindow, iWindowID))
+    {
+      DeferActivation(iWindowID, params, swappingWindows, force, currentWindow);
+      return;
+    }
+  }
   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetNextWindow(WINDOW_INVALID);
 
   // Add window to the history list (we must do this before we activate it,
@@ -1322,6 +1363,9 @@ void RenderDialogWithOsdDiagnostic(CGUIWindow& window, const char* pass)
 
 void CGUIWindowManager::Process(unsigned int currentTime)
 {
+  KODI::UTILS::FlightDiagnosticSpan processSpan(
+      KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_PROCESS,
+      {currentTime, static_cast<uint64_t>(GetActiveWindow()), m_dirtyregions.size(), 0, 0, 0, 0, 0, 0});
   assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
@@ -1359,6 +1403,8 @@ void CGUIWindowManager::Process(unsigned int currentTime)
 
   for (auto& itr : m_dirtyregions)
     m_tracker.MarkDirtyRegion(itr);
+  processSpan.SetFact(2, m_dirtyregions.size());
+  processSpan.SetResult(m_dirtyregions.empty() ? 0 : 1);
 }
 
 void CGUIWindowManager::MarkDirty()
@@ -1368,6 +1414,16 @@ void CGUIWindowManager::MarkDirty()
 
 void CGUIWindowManager::MarkDirty(const CRect& rect)
 {
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_DIRTY_INVALIDATION),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(),
+         static_cast<uint64_t>(GetActiveWindow()),
+         KODI::UTILS::CurrentFlightInputIdentity(), 1, 0, 0, 0, 0, 0, 0, 0});
+  }
   m_tracker.MarkDirtyRegion(CDirtyRegion(rect));
 
   CGUIWindow* pWindow = GetWindow(GetActiveWindow());
@@ -1466,6 +1522,9 @@ void CGUIWindowManager::RenderEx() const
 
 bool CGUIWindowManager::Render()
 {
+  KODI::UTILS::FlightDiagnosticSpan renderSpan(
+      KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_RENDER,
+      {static_cast<uint64_t>(GetActiveWindow()), m_dirtyregions.size(), 0, 0, 0, 0, 0, 0, 0});
   assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
   CSingleExit lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
@@ -1547,6 +1606,9 @@ bool CGUIWindowManager::Render()
               CRenderSystemBase::m_GUIElementCount);
   }
 
+  renderSpan.SetResult(hasRendered ? 1 : 0);
+  renderSpan.SetFact(1, dirtyRegions.size());
+  renderSpan.SetFact(2, bufferAge);
   return hasRendered;
 }
 
@@ -1555,7 +1617,13 @@ void CGUIWindowManager::AfterRender()
   CServiceBroker::GetWinSystem()->GetGfxContext().ResetDepth();
   CGUIWindow* pWindow = GetWindow(GetActiveWindow());
   if (pWindow)
+  {
     pWindow->AfterRender();
+    if (m_waitingForWindowClose && !m_pendingWindowTransitions.empty() &&
+        m_pendingWindowTransitions.front().closingWindowID == pWindow->GetID() &&
+        !pWindow->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+      m_waitingForWindowClose = false;
+  }
 
   // make copy of vector as we may remove items from it as we go
   auto activeDialogs = m_activeDialogs;
@@ -1573,6 +1641,9 @@ void CGUIWindowManager::AfterRender()
 
 void CGUIWindowManager::FrameMove()
 {
+  KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
+      KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_FRAME_MOVE,
+      {static_cast<uint64_t>(GetActiveWindow()), m_activeDialogs.size(), 0, 0, 0, 0, 0, 0, 0});
   assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
@@ -1597,6 +1668,12 @@ void CGUIWindowManager::FrameMove()
   {
     window->FrameMove();
   }
+
+  // Window-close animations are progressed by the ordinary application owner and rendered only
+  // when the normal Wayland callback gate permits it. Do not pump a nested render loop while an
+  // activation/back action is waiting for the close transition to finish.
+  if (m_iNested == 0)
+    AdvancePendingWindowTransitions();
 
   CServiceBroker::GetGUI()->GetInfoManager().UpdateAVInfo();
 }
@@ -1690,6 +1767,10 @@ void CGUIWindowManager::DeInitialize()
   for (const auto& window : m_deleteWindows)
     window->FreeResources(true);
   m_deleteWindows.clear();
+
+  m_pendingWindowTransitions.clear();
+  m_waitingForWindowClose = false;
+  m_dispatchingWindowTransition = false;
 
   m_initialized = false;
 }
@@ -2012,8 +2093,11 @@ void CGUIWindowManager::ClearWindowHistory()
     m_windowHistory.pop_back();
 }
 
-void CGUIWindowManager::CloseWindowSync(CGUIWindow *window, int nextWindowID /*= 0*/)
+bool CGUIWindowManager::BeginWindowClose(CGUIWindow* window, int nextWindowID)
 {
+  if (!window)
+    return true;
+
   // Abort touch action if active
   if (m_touchGestureActive && !m_inhibitTouchGestureEvents)
   {
@@ -2025,10 +2109,83 @@ void CGUIWindowManager::CloseWindowSync(CGUIWindow *window, int nextWindowID /*=
   }
 
   window->Close(false, nextWindowID);
+  return !window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE);
+}
 
-  bool renderLoopProcessed = true;
-  while (window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE) && renderLoopProcessed)
-    renderLoopProcessed = ProcessRenderLoop(true);
+void CGUIWindowManager::DeferActivation(int windowID,
+                                       const std::vector<std::string>& params,
+                                       bool swappingWindows,
+                                       bool force,
+                                       int closingWindowID)
+{
+  PendingWindowTransition transition;
+  transition.kind = PendingWindowTransition::Kind::ACTIVATE;
+  transition.windowID = windowID;
+  transition.params = params;
+  transition.swappingWindows = swappingWindows;
+  transition.force = force;
+  transition.closingWindowID = closingWindowID;
+  m_pendingWindowTransitions.emplace_front(std::move(transition));
+  m_waitingForWindowClose = true;
+}
+
+void CGUIWindowManager::DeferPreviousWindow(int closingWindowID)
+{
+  PendingWindowTransition transition;
+  transition.kind = PendingWindowTransition::Kind::PREVIOUS;
+  transition.closingWindowID = closingWindowID;
+  m_pendingWindowTransitions.emplace_front(std::move(transition));
+  m_waitingForWindowClose = true;
+}
+
+void CGUIWindowManager::AdvancePendingWindowTransitions()
+{
+  if (m_waitingForWindowClose)
+  {
+    if (m_pendingWindowTransitions.empty() ||
+        GetActiveWindow() != m_pendingWindowTransitions.front().closingWindowID ||
+        !GetWindow(m_pendingWindowTransitions.front().closingWindowID))
+    {
+      // The exact window whose close animation authorized the deferred transition disappeared
+      // or was superseded. Drop that continuation rather than applying it to another window.
+      m_waitingForWindowClose = false;
+      if (!m_pendingWindowTransitions.empty())
+        m_pendingWindowTransitions.pop_front();
+      CServiceBroker::GetGUI()
+          ->GetInfoManager()
+          .GetInfoProviders()
+          .GetGUIControlsInfoProvider()
+          .SetNextWindow(WINDOW_INVALID);
+    }
+    else
+      return;
+  }
+  if (m_pendingWindowTransitions.empty())
+    return;
+
+  PendingWindowTransition transition = std::move(m_pendingWindowTransitions.front());
+  m_pendingWindowTransitions.pop_front();
+  if (transition.closingWindowID != WINDOW_INVALID &&
+      GetActiveWindow() != transition.closingWindowID)
+  {
+    // The close completion no longer belongs to the current window-history head. Reject this
+    // obsolete continuation rather than applying its target to a different active window.
+    if (m_pendingWindowTransitions.empty())
+      CServiceBroker::GetGUI()
+          ->GetInfoManager()
+          .GetInfoProviders()
+          .GetGUIControlsInfoProvider()
+          .SetNextWindow(WINDOW_INVALID);
+    return;
+  }
+
+  m_dispatchingWindowTransition = true;
+  if (transition.kind == PendingWindowTransition::Kind::ACTIVATE)
+    ActivateWindow_Internal(transition.windowID, transition.params,
+                            transition.swappingWindows, transition.force);
+  else
+    PreviousWindow_Internal();
+  m_dispatchingWindowTransition = false;
 }
 
 #ifdef _DEBUG

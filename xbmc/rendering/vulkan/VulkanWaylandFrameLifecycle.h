@@ -17,6 +17,7 @@ enum class VulkanWaylandImageState
   SUBMITTED,
   PRESENT_QUEUED,
   PRESENT_ENQUEUE_UNKNOWN,
+  PRESENT_RELEASED,
 };
 
 enum class VulkanWaylandFrameStatus
@@ -24,6 +25,7 @@ enum class VulkanWaylandFrameStatus
   SUCCESS,
   INVALID_REQUEST,
   NOT_READY,
+  ACQUIRE_PENDING,
   TIMEOUT,
   SUBOPTIMAL,
   OUT_OF_DATE,
@@ -44,6 +46,8 @@ struct VulkanWaylandFrameRecord
 {
   uint32_t index{};
   VkSemaphore acquireSemaphore{};
+  VkFence acquireFence{};
+  uint32_t acquireFenceIndex{};
   VkSemaphore renderFinishedSemaphore{};
   uint64_t swapchainGeneration{};
   uint64_t imageGeneration{};
@@ -66,7 +70,8 @@ public:
       VulkanWaylandSwapchain& swapchain,
       uint32_t semaphoreIndex,
       uint64_t timeout,
-      VulkanWaylandAcquiredImage& acquired) noexcept;
+      VulkanWaylandAcquiredImage& acquired,
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus MarkSubmitted(
       const VulkanWaylandAcquiredImage& acquired,
       const VulkanCompletionToken& token) noexcept;
@@ -75,7 +80,8 @@ public:
       VulkanQueueAuthority& queueAuthority,
       VulkanQueueCoordinate presentQueue,
       const VulkanWaylandAcquiredImage& acquired,
-      VulkanWaylandPresentOperation& operation) noexcept;
+      VulkanWaylandPresentOperation& operation,
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus PollPresentRelease(
       VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandPresentOperationIdentity& operation) noexcept;
@@ -93,6 +99,13 @@ public:
 
   [[nodiscard]] bool CanDestroyForDestructiveActivation(
       VulkanWaylandSwapchain& swapchain) noexcept;
+  //! Consume only exact present-fence release evidence during an owner-controlled drain.
+  [[nodiscard]] VulkanWaylandFrameStatus ProgressPresentedReleases(
+      VulkanWaylandSwapchain& swapchain) noexcept;
+  //! Wait only on exact, already-enqueued present fences; never wait on GPU copy completion.
+  [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitForPresentedReleases(
+      VulkanWaylandSwapchain& swapchain) noexcept;
+  [[nodiscard]] bool HasOutstandingPresentationOwnership() const noexcept;
 
   [[nodiscard]] VulkanWaylandImageState State(uint32_t index) const noexcept;
   [[nodiscard]] const VulkanWaylandFrameRecord* Record(uint32_t index) const noexcept;

@@ -2,8 +2,10 @@
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
+#include "utils/FlightRecorder.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <limits>
 #include <new>
 #include <utility>
@@ -12,6 +14,34 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
+void RecordGuiPoolReturn(uint64_t site, VulkanGuiTargetPoolStatus status,
+                         const VulkanGuiTargetSlotIdentity* identity,
+                         uint64_t stateBefore, uint64_t stateAfter,
+                         uint64_t contentGeneration, uint64_t readers,
+                         uint64_t completionToken, uint64_t predicate,
+                         uint64_t expected, uint64_t observed, uint64_t nextEdge,
+                         uint16_t availability, bool asynchronous) noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+  static_cast<void>(readers);
+  if (availability == 0 && !asynchronous && status != VulkanGuiTargetPoolStatus::ACQUIRED)
+    availability = 1; // Pool refusal is not self-progressing; caller or owner must act.
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::GUI_OUTPUT_LIFECYCLE,
+      KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>(availability | (asynchronous ? 4 : 0) |
+                            (asynchronous && (site == 202 || site == 203 || site == 207 ||
+                                              site == 208 || site == 400) ? 8 : 0)), 347,
+      {KODI::UTILS::CurrentFlightDiagnosticOpportunityIdentity(), site,
+       static_cast<uint64_t>(status), stateBefore, stateAfter,
+       identity ? identity->poolGeneration : 0, identity ? identity->slot : UINT64_MAX,
+       identity ? identity->slotGeneration : 0, identity ? identity->targetGeneration : 0,
+       completionToken, identity ? contentGeneration : readers,
+       ((predicate & 0xffff) << 48) | ((expected & 0xffff) << 32) |
+           ((observed & 0xffff) << 16) | (nextEdge & 0xffff)});
+}
+
 void LogPixelProbeResult(const VulkanGuiTargetSlotIdentity& id,
                          const VulkanOffscreenTarget& target,
                          VkExtent2D targetExtent,
@@ -49,14 +79,29 @@ VulkanGuiCompletedTargetLease::VulkanGuiCompletedTargetLease(VulkanGuiTargetPool
                                                              VulkanGuiTargetSlotIdentity identity,
                                                              VkExtent2D extent,
                                                              VkFormat format,
-                                                             VkImageLayout layout) noexcept
+                                                             VkImageLayout layout,
+                                                             uint64_t contentGeneration,
+                                                             uint64_t consumerLeaseIdentity,
+                                                             uint64_t navigationMutationIdentity,
+                                                             uint64_t inputIdentity,
+                                                             uint64_t applicationIteration) noexcept
   : m_pool(pool),
     m_identity(identity),
     m_extent(extent),
     m_format(format),
     m_layout(layout),
+    m_contentGeneration(contentGeneration),
+    m_consumerLeaseIdentity(consumerLeaseIdentity),
+    m_navigationMutationIdentity(navigationMutationIdentity),
+    m_inputIdentity(inputIdentity),
+    m_applicationIteration(applicationIteration),
     m_active(true)
 {
+}
+
+bool VulkanGuiCompletedTargetLease::IsValid() const noexcept
+{
+  return m_pool && m_active && m_pool->FindConsumer(*this) != nullptr;
 }
 
 VulkanGuiCompletedTargetLease::~VulkanGuiCompletedTargetLease()
@@ -73,6 +118,7 @@ VulkanGuiCompletedTargetView VulkanGuiCompletedTargetLease::View() const noexcep
 bool VulkanGuiCompletedTargetView::IsValid() const noexcept
 {
   return m_lease && m_lease->m_active && m_lease->m_pool &&
+         m_lease->m_pool->FindConsumer(*m_lease) != nullptr &&
          m_lease->m_pool->Find(m_lease->m_identity) != nullptr &&
          m_lease->m_pool->Find(m_lease->m_identity)->target != nullptr;
 }
@@ -121,6 +167,26 @@ uint64_t VulkanGuiCompletedTargetView::ImageGeneration() const noexcept
   return target->ImageGeneration();
 }
 
+uint64_t VulkanGuiCompletedTargetView::ContentGeneration() const noexcept
+{
+  return IsValid() ? m_lease->m_contentGeneration : 0;
+}
+
+uint64_t VulkanGuiCompletedTargetView::NavigationMutationIdentity() const noexcept
+{
+  return IsValid() ? m_lease->m_navigationMutationIdentity : 0;
+}
+
+uint64_t VulkanGuiCompletedTargetView::InputIdentity() const noexcept
+{
+  return IsValid() ? m_lease->m_inputIdentity : 0;
+}
+
+uint64_t VulkanGuiCompletedTargetView::ApplicationIteration() const noexcept
+{
+  return IsValid() ? m_lease->m_applicationIteration : 0;
+}
+
 KODI::VIDEO::LinearSignalEnvelope VulkanGuiCompletedTargetView::SignalEnvelope() const noexcept
 {
   if (!IsValid())
@@ -140,6 +206,11 @@ VulkanGuiCompletedTargetLease::VulkanGuiCompletedTargetLease(
     m_extent(other.m_extent),
     m_format(other.m_format),
     m_layout(other.m_layout),
+    m_contentGeneration(other.m_contentGeneration),
+    m_consumerLeaseIdentity(other.m_consumerLeaseIdentity),
+    m_navigationMutationIdentity(other.m_navigationMutationIdentity),
+    m_inputIdentity(other.m_inputIdentity),
+    m_applicationIteration(other.m_applicationIteration),
     m_active(std::exchange(other.m_active, false))
 {
 }
@@ -156,6 +227,11 @@ VulkanGuiCompletedTargetLease& VulkanGuiCompletedTargetLease::operator=(
     m_extent = other.m_extent;
     m_format = other.m_format;
     m_layout = other.m_layout;
+    m_contentGeneration = other.m_contentGeneration;
+    m_consumerLeaseIdentity = other.m_consumerLeaseIdentity;
+    m_navigationMutationIdentity = other.m_navigationMutationIdentity;
+    m_inputIdentity = other.m_inputIdentity;
+    m_applicationIteration = other.m_applicationIteration;
     m_active = std::exchange(other.m_active, false);
   }
   return *this;
@@ -196,11 +272,11 @@ VulkanGuiTargetPool::VulkanGuiTargetPool(
       return;
     }
     Slot slot;
+    slot.consumers.reserve(MAX_CONCURRENT_CONTENT_READERS);
     slot.identity = {m_poolGeneration, m_slots.size(), 0, m_executionContext,
                      target->ImageGeneration()};
     slot.target = std::move(target);
-    slot.consumerToken = {};
-    slot.consumerUseRecorded = false;
+    slot.consumers.clear();
     m_slots.emplace_back(std::move(slot));
   }
 }
@@ -237,6 +313,19 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::AcquireForGui(
     if (!executor.InstallTarget(target, loadExisting, slot.generation))
     {
       slot.target = std::move(target);
+      RecordSlotLifecycle(slot, VulkanGuiTargetSlotState::FREE,
+                          VulkanGuiTargetSlotState::GUI_OWNED, 0,
+                          m_currentContentSlot.value_or(m_slots.size()), slot.contentValid &&
+                              slot.target->State() == VulkanOffscreenTargetState::READY,
+                          0, static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                       GUI_TARGET_ACQUIRE),
+                          VulkanGuiTargetPoolStatus::INVALID_POOL);
+      RecordGuiPoolReturn(100, VulkanGuiTargetPoolStatus::INVALID_POOL, &slot.identity,
+                          static_cast<uint64_t>(VulkanGuiTargetSlotState::FREE),
+                          static_cast<uint64_t>(slot.state), slot.contentGeneration,
+                          slot.consumers.size(), slot.guiToken.timelineValue, 100,
+                          static_cast<uint64_t>(VulkanGuiFrameExecutorState::READY),
+                          static_cast<uint64_t>(executor.State()), 1, 0, false);
       return VulkanGuiTargetPoolStatus::INVALID_POOL;
     }
     slot.state = VulkanGuiTargetSlotState::GUI_OWNED;
@@ -251,7 +340,69 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::AcquireForGui(
               imageGeneration, static_cast<int>(VulkanGuiTargetSlotState::FREE),
               static_cast<int>(slot.state), slot.contentValid, isCurrent, !loadExisting,
               slot.identity.poolGeneration, m_extent.width, m_extent.height);
+    RecordSlotLifecycle(slot, VulkanGuiTargetSlotState::FREE,
+                        VulkanGuiTargetSlotState::GUI_OWNED, 0,
+                        m_currentContentSlot.value_or(m_slots.size()), false, 0,
+                        static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                  GUI_TARGET_ACQUIRE),
+                        VulkanGuiTargetPoolStatus::ACQUIRED);
+    RecordGuiPoolReturn(101, VulkanGuiTargetPoolStatus::ACQUIRED, &slot.identity,
+                        static_cast<uint64_t>(VulkanGuiTargetSlotState::FREE),
+                        static_cast<uint64_t>(slot.state), slot.contentGeneration,
+                        slot.consumers.size(), slot.guiToken.timelineValue, 101,
+                        static_cast<uint64_t>(VulkanGuiTargetSlotState::FREE),
+                        static_cast<uint64_t>(slot.state), 2, 2, false);
     return VulkanGuiTargetPoolStatus::ACQUIRED;
+  }
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+   for (const auto& slot : m_slots)
+   {
+    uint64_t dependencyToken = slot.guiToken.IsValid() ? slot.guiToken.timelineValue : 0;
+    bool asyncDependency = slot.guiToken.IsValid();
+    uint64_t site = 102;
+    uint64_t expected = static_cast<uint64_t>(VulkanGuiTargetSlotState::FREE);
+    uint64_t observed = static_cast<uint64_t>(slot.state);
+    uint64_t nextEdge = 3;
+    const bool isCurrent = m_currentContentSlot &&
+                           *m_currentContentSlot == static_cast<std::size_t>(&slot - m_slots.data());
+    if (slot.state == VulkanGuiTargetSlotState::FREE && !slot.target)
+    {
+      site = 108;
+      expected = 1;
+      observed = 0;
+      nextEdge = 4;
+    }
+    else if (slot.state == VulkanGuiTargetSlotState::FREE && isCurrent && m_slots.size() > 1)
+    {
+      site = 107;
+      expected = 0;
+      observed = 1;
+      nextEdge = 5;
+    }
+    else if (slot.state == VulkanGuiTargetSlotState::GUI_OWNED)
+      nextEdge = 6;
+    else if (slot.state == VulkanGuiTargetSlotState::CONSUMER_OWNED)
+      nextEdge = 7;
+    else if (slot.state == VulkanGuiTargetSlotState::CONTAINED)
+      nextEdge = 8;
+    for (const auto& consumer : slot.consumers)
+    {
+      if (consumer.pending)
+      {
+        asyncDependency = true;
+        if (dependencyToken == 0 && consumer.completion.IsValid())
+          dependencyToken = consumer.completion.timelineValue;
+      }
+    }
+    RecordGuiPoolReturn(site, VulkanGuiTargetPoolStatus::NO_SLOT_AVAILABLE, &slot.identity,
+                        static_cast<uint64_t>(slot.state), static_cast<uint64_t>(slot.state),
+                        slot.contentGeneration, slot.consumers.size(), dependencyToken, site,
+                        expected, observed, nextEdge, 1, asyncDependency);
+   }
+   if (m_slots.empty())
+     RecordGuiPoolReturn(106, VulkanGuiTargetPoolStatus::NO_SLOT_AVAILABLE, nullptr,
+                         0, 0, 0, 0, 0, 106, 1, 0, 3, 0, false);
   }
   return VulkanGuiTargetPoolStatus::NO_SLOT_AVAILABLE;
 }
@@ -275,7 +426,9 @@ std::optional<VulkanGuiCompletedTargetLease> VulkanGuiTargetPool::
   if (m_currentContentSlot && *m_currentContentSlot < m_slots.size())
   {
     slot = &m_slots[*m_currentContentSlot];
-    if (slot->state != VulkanGuiTargetSlotState::FREE)
+    if (slot->state != VulkanGuiTargetSlotState::FREE &&
+        slot->state != VulkanGuiTargetSlotState::CONSUMER_OWNED &&
+        slot->state != VulkanGuiTargetSlotState::CONSUMER_PENDING)
       reason = "slot_not_free";
     else if (!slot->contentValid || !slot->target)
       reason = !slot->contentValid ? "content_not_valid" : "target_absent";
@@ -284,26 +437,45 @@ std::optional<VulkanGuiCompletedTargetLease> VulkanGuiTargetPool::
              slot->target->Image()->Layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
              !VulkanGuiWorkingTargetContract::Matches(*slot->target))
       reason = "target_contract_invalid";
-    else if (slot->generation == std::numeric_limits<uint64_t>::max())
-      reason = "slot_generation_exhausted";
+    else if (m_nextConsumerLeaseIdentity == 0 ||
+             m_nextConsumerLeaseIdentity == std::numeric_limits<uint64_t>::max())
+      reason = "consumer_lease_identity_exhausted";
+    else if (slot->consumers.size() >= MAX_CONCURRENT_CONTENT_READERS)
+      reason = "consumer_reader_capacity_exhausted";
     else
     {
-      ++slot->generation;
-      slot->identity.slotGeneration = slot->generation;
-      slot->consumerToken = {};
-      slot->consumerUseRecorded = false;
-      slot->state = VulkanGuiTargetSlotState::CONSUMER_OWNED;
+      const uint64_t consumerIdentity = m_nextConsumerLeaseIdentity++;
+      const auto stateBefore = slot->state;
+      const auto consumersBefore = slot->consumers.size();
+      const auto currentBefore = m_currentContentSlot.value_or(m_slots.size());
+      const bool readyBefore = slot->contentValid && slot->target &&
+                               slot->target->State() == VulkanOffscreenTargetState::READY;
+      slot->consumers.push_back({consumerIdentity, {}, false, false});
+      UpdateConsumerState(*slot);
+      RecordSlotLifecycle(*slot, stateBefore, slot->state, consumersBefore, currentBefore,
+                          readyBefore, consumerIdentity,
+                          static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                    GUI_CONTENT_LEASE_ACQUIRE),
+                          VulkanGuiTargetPoolStatus::ACQUIRED);
+      RecordConsumerLifecycle(*slot, consumerIdentity, 0,
+                              static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                       GUI_CONTENT_LEASE_ACQUIRE),
+                              false, true, false, false, false, false);
       KODI_VULKAN_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-GUI-COMPOSITION-INPUT phase=ACQUIRE source=CURRENT_CONTENT "
           "poolGeneration={} slot={} slotGeneration={} targetGeneration={} imageGeneration={} "
-          "state={} contentValid=true result=ACQUIRED",
+          "consumerLease={} consumerCount={} state={} contentValid=true result=ACQUIRED",
           slot->identity.poolGeneration, slot->identity.slot, slot->identity.slotGeneration,
-          slot->identity.targetGeneration, slot->target->ImageGeneration(),
+          slot->identity.targetGeneration, slot->target->ImageGeneration(), consumerIdentity,
+          slot->consumers.size(),
           static_cast<int>(slot->state));
       return VulkanGuiCompletedTargetLease(this, slot->identity, m_extent,
                                            slot->target->Image()->Format(),
-                                           slot->target->Image()->Layout());
+                                           slot->target->Image()->Layout(),
+                                           slot->contentGeneration, consumerIdentity,
+                                           slot->navigationMutationIdentity, slot->inputIdentity,
+                                           slot->applicationIteration);
     }
   }
 
@@ -322,11 +494,27 @@ bool VulkanGuiTargetPool::HasCurrentContent() const noexcept
   if (!m_currentContentSlot || *m_currentContentSlot >= m_slots.size())
     return false;
   const auto& slot = m_slots[*m_currentContentSlot];
-  return slot.state == VulkanGuiTargetSlotState::FREE && slot.contentValid && slot.target &&
+  const bool readableState = slot.state == VulkanGuiTargetSlotState::FREE ||
+                             slot.state == VulkanGuiTargetSlotState::CONSUMER_OWNED ||
+                             slot.state == VulkanGuiTargetSlotState::CONSUMER_PENDING;
+  return readableState && slot.contentValid && slot.target &&
          slot.target->State() == VulkanOffscreenTargetState::READY &&
          slot.target->ExecutionContext() == m_executionContext && slot.target->Image() &&
          slot.target->Image()->Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
          VulkanGuiWorkingTargetContract::Matches(*slot.target);
+}
+
+std::optional<VulkanGuiCurrentContentIdentity>
+VulkanGuiTargetPool::CurrentContentIdentity() const noexcept
+{
+  if (!HasCurrentContent() || !m_currentContentSlot || *m_currentContentSlot >= m_slots.size())
+    return std::nullopt;
+  const auto& slot = m_slots[*m_currentContentSlot];
+  VulkanGuiCurrentContentIdentity identity{slot.identity, slot.contentGeneration,
+                                           slot.target->ImageGeneration(),
+                                           slot.navigationMutationIdentity, slot.inputIdentity,
+                                           slot.applicationIteration};
+  return identity.IsValid() ? std::optional{identity} : std::nullopt;
 }
 
 bool VulkanGuiTargetPool::HasDefinedContent() const noexcept
@@ -353,18 +541,43 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
     std::optional<VulkanGuiCompletedTargetLease>& lease,
     const VulkanGuiPixelProbeSelection* pixelProbeSelection) noexcept
 {
+  auto returnAt = [&](uint64_t site, VulkanGuiTargetPoolStatus status, const Slot* slot,
+                      uint64_t stateBefore, uint64_t predicate, uint64_t expected,
+                      uint64_t observed, uint64_t nextEdge, uint16_t availability,
+                      bool asynchronous)
+  {
+    RecordGuiPoolReturn(site, status, slot ? &slot->identity : nullptr, stateBefore,
+                        slot ? static_cast<uint64_t>(slot->state) : 0,
+                        slot ? slot->contentGeneration : 0,
+                        slot ? slot->consumers.size() : 0,
+                        slot ? slot->guiToken.timelineValue : transaction.completionToken.timelineValue,
+                        predicate, expected, observed, nextEdge, availability, asynchronous);
+    return status;
+  };
   if (lease)
   {
     // A caller can move the lease out of its optional while leaving the optional
     // engaged. Such a moved-from lease no longer owns a slot and is safe to
     // clear; only an active lease needs the pool's exact unconsumed-release path.
-    if (lease->IsValid() && ReleaseUnconsumed(*lease) != VulkanGuiTargetPoolStatus::ACQUIRED)
-      return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+    if (lease->IsValid())
+    {
+      const auto released = ReleaseUnconsumed(*lease);
+      if (released != VulkanGuiTargetPoolStatus::ACQUIRED)
+        return returnAt(200, VulkanGuiTargetPoolStatus::INVALID_LEASE, nullptr, 0, 200,
+                        static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                        static_cast<uint64_t>(released), 1, 0, false);
+    }
     lease.reset();
   }
   for (std::size_t i = 0; i < m_slots.size(); ++i)
   {
     auto& slot = m_slots[i];
+    const auto previousState = slot.state;
+    const auto consumersBefore = slot.consumers.size();
+    const auto currentBefore = m_currentContentSlot.value_or(m_slots.size());
+    const bool readyBefore = slot.contentValid && slot.target &&
+                             slot.target->State() == VulkanOffscreenTargetState::READY;
+    const auto slotStateBefore = static_cast<uint64_t>(previousState);
     if (slot.state != VulkanGuiTargetSlotState::GUI_OWNED &&
         slot.state != VulkanGuiTargetSlotState::GUI_PENDING)
       continue;
@@ -376,12 +589,23 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
       if (!slot.target || !slot.pixelProbeSelection)
       {
         Contain(slot);
-        return VulkanGuiTargetPoolStatus::CONTAINED;
+        return returnAt(201, VulkanGuiTargetPoolStatus::CONTAINED, &slot, slotStateBefore,
+                        201, 1, 0, 2, 0, false);
       }
       const auto result =
           slot.pixelProbe->Poll(*slot.target, *slot.target->m_commandPool, m_executionContext);
       if (result.status == VulkanGuiPixelProbeStatus::PENDING)
-        return VulkanGuiTargetPoolStatus::PIXEL_PROBE_PENDING;
+      {
+        RecordSlotLifecycle(slot, previousState, slot.state, consumersBefore, currentBefore,
+                            readyBefore, 0,
+                            static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                      GUI_TARGET_RECONCILE_PENDING),
+                            VulkanGuiTargetPoolStatus::PIXEL_PROBE_PENDING);
+        return returnAt(202, VulkanGuiTargetPoolStatus::PIXEL_PROBE_PENDING, &slot,
+                        slotStateBefore, 202,
+                        static_cast<uint64_t>(VulkanGuiPixelProbeStatus::COMPLETE),
+                        static_cast<uint64_t>(result.status), 3, 1, true);
+      }
       if (result.status == VulkanGuiPixelProbeStatus::COMPLETION_FAILED && slot.target &&
           slot.target->State() == VulkanOffscreenTargetState::TRANSITION_PENDING)
       {
@@ -392,7 +616,10 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
                   slot.identity.poolGeneration, slot.identity.slot, slot.identity.slotGeneration,
                   slot.identity.targetGeneration, slot.target->ImageGeneration(),
                   slot.pixelProbeToken.timelineValue);
-        return VulkanGuiTargetPoolStatus::PIXEL_PROBE_PENDING;
+        return returnAt(203, VulkanGuiTargetPoolStatus::PIXEL_PROBE_PENDING, &slot,
+                        slotStateBefore, 203,
+                        static_cast<uint64_t>(VulkanGuiPixelProbeStatus::COMPLETE),
+                        static_cast<uint64_t>(result.status), 3, 1, true);
       }
       if (result.status != VulkanGuiPixelProbeStatus::COMPLETE)
       {
@@ -404,7 +631,9 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
                   slot.identity.targetGeneration, slot.target->ImageGeneration(),
                   slot.pixelProbeToken.timelineValue);
         Contain(slot);
-        return VulkanGuiTargetPoolStatus::CONTAINED;
+        return returnAt(204, VulkanGuiTargetPoolStatus::CONTAINED, &slot, slotStateBefore,
+                        204, static_cast<uint64_t>(VulkanGuiPixelProbeStatus::COMPLETE),
+                        static_cast<uint64_t>(result.status), 4, 0, false);
       }
       LogPixelProbeResult(slot.identity, *slot.target, m_extent, *slot.pixelProbeSelection, result);
       slot.pixelProbe.reset();
@@ -419,9 +648,21 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
           completed->targetGeneration != slot.identity.targetGeneration)
       {
         Contain(slot);
-        return VulkanGuiTargetPoolStatus::CONTAINED;
+        return returnAt(205, VulkanGuiTargetPoolStatus::CONTAINED, &slot, slotStateBefore,
+                        205, 1, 0, 4, 0, false);
       }
       slot.target = std::move(completed->target);
+      if (KODI::UTILS::FlightRecorderIsEnabled())
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::COMPLETE,
+            1, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_TARGET_WORK_COMPLETED),
+            {KODI::UTILS::NextFlightDiagnosticIdentity(),
+             KODI::UTILS::CurrentFlightApplicationIteration(), slot.identity.poolGeneration,
+             slot.identity.slot, slot.identity.slotGeneration, slot.identity.targetGeneration,
+             slot.contentGeneration, slot.guiToken.timelineValue,
+             slot.guiToken.executionContext.contextGeneration,
+             slot.target ? slot.target->ImageGeneration() : 0,
+             static_cast<uint64_t>(previousState), static_cast<uint64_t>(slot.state)});
       slot.guiToken = {};
     }
     if (!materializationComplete)
@@ -429,10 +670,15 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
       slot.contentValid = false;
       if (m_currentContentSlot && *m_currentContentSlot == i)
         m_currentContentSlot.reset();
-      slot.consumerToken = {};
-      slot.consumerUseRecorded = false;
+      slot.consumers.clear();
       slot.state = VulkanGuiTargetSlotState::FREE;
-      return VulkanGuiTargetPoolStatus::CONTENT_INCOMPLETE;
+      RecordSlotLifecycle(slot, previousState, VulkanGuiTargetSlotState::FREE,
+                          consumersBefore, currentBefore, readyBefore, 0,
+                          static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                    GUI_TARGET_COMPLETE),
+                          VulkanGuiTargetPoolStatus::CONTENT_INCOMPLETE);
+      return returnAt(206, VulkanGuiTargetPoolStatus::CONTENT_INCOMPLETE, &slot,
+                      slotStateBefore, 206, 1, 0, 5, 2, false);
     }
     if (!m_pixelProbeAttempted && VulkanGuiPixelProbeEnabled() && pixelProbeSelection &&
         pixelProbeSelection->targetGeneration == slot.identity.targetGeneration)
@@ -469,7 +715,10 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
           slot.pixelProbeToken = result.token;
           slot.pixelProbeSelection = *pixelProbeSelection;
           slot.pixelProbe = std::move(probe);
-          return VulkanGuiTargetPoolStatus::PIXEL_PROBE_PENDING;
+          return returnAt(207, VulkanGuiTargetPoolStatus::PIXEL_PROBE_PENDING, &slot,
+                          slotStateBefore, 207,
+                          static_cast<uint64_t>(VulkanGuiPixelProbeStatus::COMPLETE),
+                          static_cast<uint64_t>(result.status), 3, 1, true);
         }
         if (result.status == VulkanGuiPixelProbeStatus::COMPLETE)
         {
@@ -489,7 +738,10 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
                     slot.identity.poolGeneration, slot.identity.slot, slot.identity.slotGeneration,
                     slot.identity.targetGeneration, slot.target->ImageGeneration(),
                     result.token.timelineValue);
-          return VulkanGuiTargetPoolStatus::PIXEL_PROBE_PENDING;
+          return returnAt(208, VulkanGuiTargetPoolStatus::PIXEL_PROBE_PENDING, &slot,
+                          slotStateBefore, 208,
+                          static_cast<uint64_t>(VulkanGuiPixelProbeStatus::COMPLETE),
+                          static_cast<uint64_t>(result.status), 3, 1, true);
         }
         else if (result.status == VulkanGuiPixelProbeStatus::SUBMISSION_UNCERTAIN ||
                  result.status == VulkanGuiPixelProbeStatus::COMPLETION_FAILED ||
@@ -512,7 +764,9 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
                         ? "completion_not_proven"
                         : "submission_evidence_uncertain");
           Contain(slot);
-          return VulkanGuiTargetPoolStatus::CONTAINED;
+          return returnAt(209, VulkanGuiTargetPoolStatus::CONTAINED, &slot, slotStateBefore,
+                          209, static_cast<uint64_t>(VulkanGuiPixelProbeStatus::COMPLETE),
+                          static_cast<uint64_t>(result.status), 4, 0, false);
         }
         else
         {
@@ -525,25 +779,96 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
         }
       }
     }
+    if (m_nextContentGeneration == std::numeric_limits<uint64_t>::max())
+    {
+      Contain(slot);
+      return returnAt(210, VulkanGuiTargetPoolStatus::CONTAINED, &slot, slotStateBefore,
+                      210, 1, 0, 4, 0, false);
+    }
+    const uint64_t previousContentGeneration = slot.contentGeneration;
+    slot.contentGeneration = m_nextContentGeneration++;
+    slot.navigationMutationIdentity = transaction.navigationMutationIdentity;
+    slot.inputIdentity = transaction.inputIdentity;
+    slot.applicationIteration = transaction.applicationIteration;
+    slot.navigationCoalescedFromMutationIdentity =
+        transaction.navigationCoalescedFromMutationIdentity;
+    slot.navigationCoalescedMutationCount = transaction.navigationCoalescedMutationCount;
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_CONTENT_GENERATION_COMPLETED),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           slot.applicationIteration, slot.inputIdentity, slot.identity.poolGeneration,
+           slot.identity.slot, slot.identity.targetGeneration, previousContentGeneration,
+           slot.contentGeneration, slot.target->ImageGeneration(),
+           slot.navigationMutationIdentity,
+           slot.identity.slotGeneration, 0});
+    if (KODI::UTILS::FlightRecorderIsEnabled() && slot.navigationMutationIdentity)
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_CONTENT_NAVIGATION_MATERIALIZED),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(), slot.guiSequence,
+           slot.navigationMutationIdentity, slot.inputIdentity, slot.applicationIteration,
+           slot.navigationCoalescedFromMutationIdentity,
+           slot.navigationCoalescedMutationCount, slot.identity.poolGeneration,
+           slot.identity.slot, slot.identity.slotGeneration, slot.identity.targetGeneration,
+           slot.contentGeneration});
     slot.contentValid = true;
+    KODI::UTILS::ClearCurrentFlightGuiNavigationProvenanceIfMatches(
+        slot.navigationMutationIdentity);
     const auto previousCurrent = m_currentContentSlot;
     m_currentContentSlot = i;
+    const auto stateBeforeComplete = slot.state;
+    const auto readersBefore = slot.consumers.size();
     slot.state = VulkanGuiTargetSlotState::GUI_COMPLETE;
-    lease =
-        VulkanGuiCompletedTargetLease(this, slot.identity, m_extent, slot.target->Image()->Format(),
-                                      slot.target->Image()->Layout());
-    slot.state = VulkanGuiTargetSlotState::CONSUMER_OWNED;
+    RecordSlotLifecycle(slot, stateBeforeComplete, VulkanGuiTargetSlotState::GUI_COMPLETE,
+                        readersBefore, previousCurrent.value_or(m_slots.size()), readyBefore, 0,
+                        static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                  GUI_TARGET_COMPLETE),
+                        VulkanGuiTargetPoolStatus::ACQUIRED);
+    if (m_nextConsumerLeaseIdentity == 0 ||
+        slot.consumers.size() >= MAX_CONCURRENT_CONTENT_READERS ||
+        m_nextConsumerLeaseIdentity == std::numeric_limits<uint64_t>::max())
+    {
+      Contain(slot);
+      return returnAt(211, VulkanGuiTargetPoolStatus::CONTAINED, &slot, slotStateBefore,
+                      211, std::numeric_limits<uint64_t>::max(), m_nextContentGeneration,
+                      4, 0, false);
+    }
+    const uint64_t consumerIdentity = m_nextConsumerLeaseIdentity++;
+    slot.consumers.push_back({consumerIdentity, {}, false, false});
+    lease = VulkanGuiCompletedTargetLease(this, slot.identity, m_extent,
+                                          slot.target->Image()->Format(),
+                                          slot.target->Image()->Layout(), slot.contentGeneration,
+                                          consumerIdentity, slot.navigationMutationIdentity,
+                                          slot.inputIdentity, slot.applicationIteration);
+    UpdateConsumerState(slot);
+    RecordConsumerLifecycle(slot, consumerIdentity, 0,
+                            static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                     GUI_CONTENT_LEASE_ACQUIRE),
+                            false, true, false, false, false, false);
+    RecordSlotLifecycle(slot, VulkanGuiTargetSlotState::GUI_COMPLETE,
+                        VulkanGuiTargetSlotState::CONSUMER_OWNED, readersBefore,
+                        previousCurrent.value_or(m_slots.size()), false, consumerIdentity,
+                        static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                  GUI_CONTENT_LEASE_ACQUIRE),
+                        VulkanGuiTargetPoolStatus::ACQUIRED);
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-GUI-TARGET phase=PUBLISH_COMPLETE slot={} slotGeneration={} "
               "targetGeneration={} imageGeneration={} previousReadableSlot={} newReadableSlot={} "
-              "poolGeneration={} extent={}x{} contentValid=true",
+              "poolGeneration={} extent={}x{} contentValid=true consumerLease={} readers={}",
               slot.identity.slot, slot.identity.slotGeneration, slot.identity.targetGeneration,
               slot.target->ImageGeneration(), previousCurrent ? *previousCurrent : m_slots.size(),
-              i, slot.identity.poolGeneration, m_extent.width, m_extent.height);
+              i, slot.identity.poolGeneration, m_extent.width, m_extent.height, consumerIdentity,
+              slot.consumers.size());
     m_fullReconstructionRequest = false;
-    return VulkanGuiTargetPoolStatus::ACQUIRED;
+    return returnAt(213, VulkanGuiTargetPoolStatus::ACQUIRED, &slot, slotStateBefore,
+                    213, 1, 1, 6, 2, false);
   }
-  return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+  return returnAt(214, VulkanGuiTargetPoolStatus::INVALID_LEASE, nullptr, 0, 214,
+                  static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                  static_cast<uint64_t>(VulkanGuiTargetPoolStatus::INVALID_LEASE), 1, 0, false);
 }
 
 VulkanGuiTargetPoolStatus VulkanGuiTargetPool::MarkGuiPending(
@@ -555,11 +880,60 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::MarkGuiPending(
         slot.identity.executionContext == transaction.executionContext &&
         slot.identity.targetGeneration == transaction.targetGeneration)
     {
+      const auto previous = slot.state;
+      const auto consumers = slot.consumers.size();
+      const auto current = m_currentContentSlot.value_or(m_slots.size());
+      const bool ready = slot.contentValid && slot.target &&
+                         slot.target->State() == VulkanOffscreenTargetState::READY;
       slot.state = VulkanGuiTargetSlotState::GUI_PENDING;
       slot.guiToken = transaction.completionToken;
+      slot.navigationMutationIdentity = transaction.navigationMutationIdentity;
+      slot.inputIdentity = transaction.inputIdentity;
+      slot.applicationIteration = transaction.applicationIteration;
+      slot.navigationCoalescedFromMutationIdentity =
+          transaction.navigationCoalescedFromMutationIdentity;
+      slot.navigationCoalescedMutationCount = transaction.navigationCoalescedMutationCount;
+      slot.guiSequence = transaction.sequence;
+      if (KODI::UTILS::FlightRecorderIsEnabled())
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SUBMIT,
+            1, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_TARGET_WORK_SUBMITTED),
+            {KODI::UTILS::NextFlightDiagnosticIdentity(),
+             transaction.applicationIteration,
+             transaction.navigationMutationIdentity,
+             transaction.inputIdentity, slot.identity.poolGeneration,
+             slot.identity.slot, slot.identity.slotGeneration, slot.identity.targetGeneration,
+             slot.contentGeneration, transaction.recording.instance.value,
+             transaction.completionToken.timelineValue,
+             transaction.executionContext.contextGeneration});
+      if (KODI::UTILS::FlightRecorderIsEnabled() && transaction.navigationMutationIdentity)
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+            static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                      GUI_TARGET_NAVIGATION_SNAPSHOT_BOUND),
+            {KODI::UTILS::NextFlightDiagnosticIdentity(), transaction.sequence,
+             transaction.navigationMutationIdentity, transaction.inputIdentity,
+             transaction.applicationIteration,
+             transaction.navigationCoalescedFromMutationIdentity,
+             transaction.navigationCoalescedMutationCount, slot.identity.poolGeneration,
+             slot.identity.slot, slot.identity.slotGeneration, slot.identity.targetGeneration,
+             transaction.completionToken.timelineValue});
+      RecordSlotLifecycle(slot, previous, VulkanGuiTargetSlotState::GUI_PENDING, consumers,
+                          current, ready, 0,
+                          static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                    GUI_TARGET_MARK_PENDING),
+                          VulkanGuiTargetPoolStatus::ACQUIRED);
+      RecordGuiPoolReturn(300, VulkanGuiTargetPoolStatus::ACQUIRED, &slot.identity,
+                          static_cast<uint64_t>(previous), static_cast<uint64_t>(slot.state),
+                          slot.contentGeneration, consumers, transaction.completionToken.timelineValue,
+                          300, static_cast<uint64_t>(VulkanGuiTargetSlotState::GUI_OWNED),
+                          static_cast<uint64_t>(slot.state), 1, 2, false);
       return VulkanGuiTargetPoolStatus::ACQUIRED;
     }
   }
+  RecordGuiPoolReturn(301, VulkanGuiTargetPoolStatus::INVALID_LEASE, nullptr, 0, 0, 0, 0,
+                      transaction.completionToken.timelineValue, 301,
+                      transaction.targetGeneration, 0, 2, 0, false);
   return VulkanGuiTargetPoolStatus::INVALID_LEASE;
 }
 
@@ -572,13 +946,30 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CancelGuiFrame(VulkanGuiFrameExec
       continue;
     if (!executor.CancelFrame())
     {
+      const auto stateBefore = slot.state;
       Contain(slot);
+      RecordGuiPoolReturn(302, VulkanGuiTargetPoolStatus::CONTAINED, &slot.identity,
+                          static_cast<uint64_t>(stateBefore),
+                          static_cast<uint64_t>(slot.state), slot.contentGeneration,
+                          slot.consumers.size(), slot.guiToken.timelineValue, 302, 1, 0,
+                          3, 0, false);
       return VulkanGuiTargetPoolStatus::CONTAINED;
     }
+    const auto previous = slot.state;
+    const auto consumers = slot.consumers.size();
+    const auto current = m_currentContentSlot.value_or(m_slots.size());
+    const bool ready = slot.contentValid && slot.target &&
+                       slot.target->State() == VulkanOffscreenTargetState::READY;
     auto target = executor.TakeReadyTarget();
     if (!target)
     {
+      const auto stateBefore = slot.state;
       Contain(slot);
+      RecordGuiPoolReturn(303, VulkanGuiTargetPoolStatus::CONTAINED, &slot.identity,
+                          static_cast<uint64_t>(stateBefore),
+                          static_cast<uint64_t>(slot.state), slot.contentGeneration,
+                          slot.consumers.size(), slot.guiToken.timelineValue, 303, 1, 0,
+                          3, 0, false);
       return VulkanGuiTargetPoolStatus::CONTAINED;
     }
     slot.target = std::move(target);
@@ -591,8 +982,20 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CancelGuiFrame(VulkanGuiFrameExec
         m_currentContentSlot.reset();
     }
     slot.state = VulkanGuiTargetSlotState::FREE;
+    RecordSlotLifecycle(slot, previous, VulkanGuiTargetSlotState::FREE, consumers, current,
+                        ready, 0,
+                        static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                  GUI_TARGET_CANCEL),
+                        VulkanGuiTargetPoolStatus::ACQUIRED);
+    RecordGuiPoolReturn(304, VulkanGuiTargetPoolStatus::ACQUIRED, &slot.identity,
+                        static_cast<uint64_t>(previous), static_cast<uint64_t>(slot.state),
+                        slot.contentGeneration, consumers, 0, 304, 1, 1, 4, 2, false);
     return VulkanGuiTargetPoolStatus::ACQUIRED;
   }
+  RecordGuiPoolReturn(305, VulkanGuiTargetPoolStatus::INVALID_LEASE, nullptr, 0, 0, 0,
+                      m_slots.size(), 0, 305,
+                      static_cast<uint64_t>(VulkanGuiTargetSlotState::GUI_OWNED),
+                      static_cast<uint64_t>(m_slots.size()), 2, 0, false);
   return VulkanGuiTargetPoolStatus::INVALID_LEASE;
 }
 
@@ -600,31 +1003,262 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::ReleaseUnconsumed(
     VulkanGuiCompletedTargetLease& lease) noexcept
 {
   auto* slot = Find(lease.m_identity);
-  if (!slot || !lease.m_active || slot->state != VulkanGuiTargetSlotState::CONSUMER_OWNED ||
-      slot->consumerUseRecorded)
+  auto* consumer = FindConsumer(lease);
+  const auto stateBefore = slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED;
+  if (!slot || !consumer || consumer->completionRecorded || consumer->pending)
+  {
+    if (slot)
+    {
+      const auto ready = slot->contentValid && slot->target &&
+                         slot->target->State() == VulkanOffscreenTargetState::READY;
+      RecordConsumerLifecycle(*slot, lease.m_consumerLeaseIdentity, 0,
+                              static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                       GUI_CONTENT_LEASE_RELEASE),
+                              consumer != nullptr, consumer != nullptr,
+                              consumer && consumer->pending, consumer && consumer->pending,
+                              consumer && consumer->completionRecorded,
+                              consumer && consumer->completionRecorded);
+      RecordSlotLifecycle(*slot, slot->state, slot->state, slot->consumers.size(),
+                          m_currentContentSlot.value_or(m_slots.size()), ready,
+                          lease.m_consumerLeaseIdentity,
+                          static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                    GUI_CONTENT_LEASE_RELEASE),
+                          VulkanGuiTargetPoolStatus::INVALID_LEASE);
+    }
+    RecordGuiPoolReturn(400, VulkanGuiTargetPoolStatus::INVALID_LEASE,
+                        slot ? &slot->identity : nullptr, static_cast<uint64_t>(stateBefore),
+                        static_cast<uint64_t>(slot ? slot->state : stateBefore),
+                        slot ? slot->contentGeneration : 0,
+                        slot ? slot->consumers.size() : 0, lease.m_consumerLeaseIdentity,
+                        !slot ? 400 : !consumer ? 401 : consumer->completionRecorded ? 402 :
+                        consumer->pending ? 403 : 404,
+                        0, 1, 1, 1, false);
     return VulkanGuiTargetPoolStatus::INVALID_LEASE;
-  slot->state = VulkanGuiTargetSlotState::FREE;
-  slot->consumerToken = {};
-  slot->consumerUseRecorded = false;
+  }
+  const auto previous = slot->state;
+  const auto consumers = slot->consumers.size();
+  const auto current = m_currentContentSlot.value_or(m_slots.size());
+  const bool ready = slot->contentValid && slot->target &&
+                     slot->target->State() == VulkanOffscreenTargetState::READY;
+  std::erase_if(slot->consumers, [&](const ConsumerUse& use)
+                { return use.identity == lease.m_consumerLeaseIdentity; });
+  UpdateConsumerState(*slot);
+  RecordConsumerLifecycle(*slot, lease.m_consumerLeaseIdentity, 0,
+                          static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                   GUI_CONTENT_LEASE_RELEASE),
+                          true, false, false, false, false, false);
   lease.m_active = false;
   lease.m_pool = nullptr;
+  RecordSlotLifecycle(*slot, previous, slot->state, consumers, current, ready,
+                      lease.m_consumerLeaseIdentity,
+                      static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                GUI_CONTENT_LEASE_RELEASE),
+                      VulkanGuiTargetPoolStatus::ACQUIRED);
+  RecordGuiPoolReturn(401, VulkanGuiTargetPoolStatus::ACQUIRED, &slot->identity,
+                      static_cast<uint64_t>(previous), static_cast<uint64_t>(slot->state),
+                      slot->contentGeneration, slot->consumers.size(),
+                      lease.m_consumerLeaseIdentity, 0, 0, 1, 2, 2, false);
   return VulkanGuiTargetPoolStatus::ACQUIRED;
+}
+
+std::optional<VulkanGuiRetainedContentLeaseIdentity>
+VulkanGuiTargetPool::ObserveRetainableCurrentContent(
+    const VulkanGuiCompletedTargetLease& lease,
+    VulkanGuiRetainedContentQualification* qualification) const noexcept
+{
+  if (qualification)
+    *qualification = {};
+  const auto* slot = Find(lease.m_identity);
+  const auto* consumer = FindConsumer(lease);
+  const auto ownedSlots = std::count_if(m_slots.begin(), m_slots.end(), [](const Slot& owned)
+  {
+    return owned.state != VulkanGuiTargetSlotState::FREE &&
+           owned.state != VulkanGuiTargetSlotState::CONTAINED;
+  });
+  if (qualification)
+  {
+    qualification->outstandingSlotCount = ownedSlots;
+    if (slot)
+    {
+      qualification->poolGeneration = slot->identity.poolGeneration;
+      qualification->slot = slot->identity.slot;
+      qualification->slotGeneration = slot->identity.slotGeneration;
+      qualification->targetGeneration = slot->identity.targetGeneration;
+      qualification->contentGeneration = slot->contentGeneration;
+      qualification->imageGeneration = slot->target ? slot->target->ImageGeneration() : 0;
+      qualification->consumerCount = slot->consumers.size();
+      qualification->consumerLeaseIdentity = lease.m_consumerLeaseIdentity;
+    }
+  }
+
+  // Keep this as one evaluation: each bit is the exact predicate used below to authorize
+  // retention, and the returned identity is issued only if every predicate passes.
+  uint64_t firstFailedPredicate = UINT64_MAX;
+  const auto check = [qualification, &firstFailedPredicate](unsigned bit, bool pass)
+  {
+    if (!pass && firstFailedPredicate == UINT64_MAX)
+      firstFailedPredicate = bit;
+    if (qualification)
+    {
+      qualification->evaluatedMask |= uint64_t{1} << (bit + 2);
+      if (pass)
+        qualification->passedMask |= uint64_t{1} << (bit + 2);
+    }
+    return pass;
+  };
+  bool valid = true;
+  valid &= check(0, slot != nullptr && consumer != nullptr);
+  const bool currentSlot = slot && m_currentContentSlot &&
+                           *m_currentContentSlot == lease.m_identity.slot;
+  valid &= check(1, currentSlot);
+  valid &= check(2, slot && slot->contentValid && slot->target);
+  valid &= check(3, slot && slot->consumers.size() == 1);
+  valid &= check(4, consumer && !consumer->completionRecorded && !consumer->pending);
+  valid &= check(5, slot && slot->state == VulkanGuiTargetSlotState::CONSUMER_OWNED);
+  valid &= check(6, slot && slot->target &&
+                        slot->target->State() == VulkanOffscreenTargetState::READY);
+  valid &= check(7, slot && slot->target && slot->target->Image());
+  valid &= check(8, slot && slot->target &&
+                        slot->target->ExecutionContext() == m_executionContext);
+  valid &= check(9, slot && slot->target && slot->target->Image() &&
+                        slot->target->Image()->Layout() ==
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  valid &= check(10, slot && slot->target &&
+                         VulkanGuiWorkingTargetContract::Matches(*slot->target));
+  valid &= check(11, ownedSlots == 1);
+  if (!valid)
+  {
+    RecordGuiPoolReturn(440, VulkanGuiTargetPoolStatus::INVALID_LEASE,
+                        slot ? &slot->identity : nullptr,
+                        static_cast<uint64_t>(slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED),
+                        static_cast<uint64_t>(slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED),
+                        slot ? slot->contentGeneration : 0,
+                        slot ? slot->consumers.size() : 0, lease.m_consumerLeaseIdentity,
+                        firstFailedPredicate == UINT64_MAX ? 451 : 440 + firstFailedPredicate,
+                        1, 0, 1, 1, false);
+    return std::nullopt;
+  }
+
+  VulkanGuiRetainedContentLeaseIdentity identity{
+      {slot->identity, slot->contentGeneration, slot->target->ImageGeneration()},
+      lease.m_consumerLeaseIdentity};
+  return identity.IsValid() ? std::optional{identity} : std::nullopt;
+}
+
+VulkanGuiTargetPoolStatus VulkanGuiTargetPool::ReleaseRetainedCurrentContent(
+    VulkanGuiCompletedTargetLease& lease,
+    const VulkanGuiRetainedContentLeaseIdentity& identity) noexcept
+{
+  const auto observed = ObserveRetainableCurrentContent(lease);
+  if (!identity.IsValid() || !observed || *observed != identity)
+  {
+    const auto* slot = Find(lease.m_identity);
+    RecordGuiPoolReturn(430, VulkanGuiTargetPoolStatus::INVALID_LEASE,
+                        slot ? &slot->identity : nullptr,
+                        static_cast<uint64_t>(slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED),
+                        static_cast<uint64_t>(slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED),
+                        slot ? slot->contentGeneration : 0,
+                        slot ? slot->consumers.size() : 0, lease.m_consumerLeaseIdentity,
+                        !identity.IsValid() ? 430 : !observed ? 431 : 432,
+                        1, 0, 1, 1, false);
+    return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+  }
+  const auto* slot = Find(lease.m_identity);
+  RecordGuiPoolReturn(431, VulkanGuiTargetPoolStatus::ACQUIRED,
+                      slot ? &slot->identity : nullptr,
+                      static_cast<uint64_t>(slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED),
+                      static_cast<uint64_t>(slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED),
+                      slot ? slot->contentGeneration : 0,
+                      slot ? slot->consumers.size() : 0, lease.m_consumerLeaseIdentity,
+                      0, 1, 1, 2, 2, false);
+  return ReleaseUnconsumed(lease);
 }
 
 VulkanGuiTargetPoolStatus VulkanGuiTargetPool::RecordConsumerUse(
     VulkanGuiCompletedTargetLease& lease, const VulkanCompletionToken& token) noexcept
 {
   auto* slot = Find(lease.m_identity);
-  if (!slot || !lease.m_active || slot->state != VulkanGuiTargetSlotState::CONSUMER_OWNED ||
+  auto* consumer = FindConsumer(lease);
+  if (!slot || !consumer || consumer->pending ||
       !token.IsValid() || token.executionContext != m_executionContext ||
       token.executionContext != m_completion->ExecutionContext() ||
       token.queue != m_completion->QueueCoordinate() ||
       token.semaphore != m_completion->Semaphore())
+  {
+    if (slot)
+    {
+      const auto ready = slot->contentValid && slot->target &&
+                         slot->target->State() == VulkanOffscreenTargetState::READY;
+      RecordConsumerLifecycle(*slot, lease.m_consumerLeaseIdentity,
+                              token.IsValid() ? token.timelineValue : 0,
+                              static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                       GUI_READ_RECORD),
+                              consumer != nullptr, consumer != nullptr,
+                              consumer && consumer->pending, consumer && consumer->pending,
+                              consumer && consumer->completionRecorded,
+                              consumer && consumer->completionRecorded);
+      RecordSlotLifecycle(*slot, slot->state, slot->state, slot->consumers.size(),
+                          m_currentContentSlot.value_or(m_slots.size()), ready,
+                          lease.m_consumerLeaseIdentity,
+                          static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                    GUI_READ_RECORD),
+                          VulkanGuiTargetPoolStatus::INVALID_LEASE);
+    }
+    const uint64_t predicate = !slot ? 410 : !consumer ? 411 : consumer->pending ? 412 :
+        !token.IsValid() ? 413 : token.executionContext != m_executionContext ? 414 :
+        token.executionContext != m_completion->ExecutionContext() ? 415 :
+        token.queue != m_completion->QueueCoordinate() ? 416 : 417;
+    RecordGuiPoolReturn(410, VulkanGuiTargetPoolStatus::INVALID_LEASE,
+                        slot ? &slot->identity : nullptr,
+                        static_cast<uint64_t>(slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED),
+                        static_cast<uint64_t>(slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED),
+                        slot ? slot->contentGeneration : 0,
+                        slot ? slot->consumers.size() : 0, lease.m_consumerLeaseIdentity,
+                        predicate, 1, 0, 1, 1, false);
     return VulkanGuiTargetPoolStatus::INVALID_LEASE;
-  if (slot->consumerUseRecorded && token.timelineValue <= slot->consumerToken.timelineValue)
+  }
+  if (consumer->completionRecorded &&
+      token.timelineValue <= consumer->completion.timelineValue)
+  {
+    RecordConsumerLifecycle(*slot, lease.m_consumerLeaseIdentity, token.timelineValue,
+                            static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                     GUI_READ_RECORD),
+                            true, true, consumer->pending, consumer->pending, true, true);
+    RecordSlotLifecycle(*slot, slot->state, slot->state, slot->consumers.size(),
+                        m_currentContentSlot.value_or(m_slots.size()),
+                        slot->contentValid && slot->target &&
+                            slot->target->State() == VulkanOffscreenTargetState::READY,
+                        lease.m_consumerLeaseIdentity,
+                        static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                  GUI_READ_RECORD),
+                        VulkanGuiTargetPoolStatus::INVALID_LEASE);
+    RecordGuiPoolReturn(411, VulkanGuiTargetPoolStatus::INVALID_LEASE, &slot->identity,
+                        static_cast<uint64_t>(slot->state), static_cast<uint64_t>(slot->state),
+                        slot->contentGeneration, slot->consumers.size(),
+                        lease.m_consumerLeaseIdentity, 418, consumer->completion.timelineValue,
+                        token.timelineValue, 1, 1, false);
     return VulkanGuiTargetPoolStatus::INVALID_LEASE;
-  slot->consumerToken = token;
-  slot->consumerUseRecorded = true;
+  }
+  const auto previous = slot->state;
+  const auto consumers = slot->consumers.size();
+  const auto current = m_currentContentSlot.value_or(m_slots.size());
+  const bool ready = slot->contentValid && slot->target &&
+                     slot->target->State() == VulkanOffscreenTargetState::READY;
+  consumer->completion = token;
+  consumer->completionRecorded = true;
+  RecordConsumerLifecycle(*slot, consumer->identity, token.timelineValue,
+                          static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                   GUI_READ_RECORD),
+                          true, true, consumer->pending, consumer->pending, false, true);
+  RecordSlotLifecycle(*slot, previous, previous, consumers, current, ready,
+                      lease.m_consumerLeaseIdentity,
+                      static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                GUI_READ_RECORD),
+                      VulkanGuiTargetPoolStatus::ACQUIRED);
+  RecordGuiPoolReturn(412, VulkanGuiTargetPoolStatus::ACQUIRED, &slot->identity,
+                      static_cast<uint64_t>(previous), static_cast<uint64_t>(previous),
+                      slot->contentGeneration, slot->consumers.size(),
+                      lease.m_consumerLeaseIdentity, 0, 1, 1, 2, 2, false);
   return VulkanGuiTargetPoolStatus::ACQUIRED;
 }
 
@@ -632,20 +1266,60 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::FinishConsumerUse(
     VulkanGuiCompletedTargetLease& lease) noexcept
 {
   auto* slot = Find(lease.m_identity);
-  if (!slot || !lease.m_active || slot->state != VulkanGuiTargetSlotState::CONSUMER_OWNED ||
-      !slot->consumerUseRecorded || !slot->consumerToken.IsValid())
+  auto* consumer = FindConsumer(lease);
+  if (!slot || !consumer || !consumer->completionRecorded || !consumer->completion.IsValid())
+  {
+    if (slot)
+      RecordSlotLifecycle(*slot, slot->state, slot->state, slot->consumers.size(),
+                          m_currentContentSlot.value_or(m_slots.size()),
+                          slot->contentValid && slot->target &&
+                              slot->target->State() == VulkanOffscreenTargetState::READY,
+                          lease.m_consumerLeaseIdentity,
+                          static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                    GUI_READ_PENDING),
+                          VulkanGuiTargetPoolStatus::INVALID_LEASE);
+    const uint64_t predicate = !slot ? 420 : !consumer ? 421 :
+        !consumer->completionRecorded ? 422 : 423;
+    RecordGuiPoolReturn(420, VulkanGuiTargetPoolStatus::INVALID_LEASE,
+                        slot ? &slot->identity : nullptr,
+                        static_cast<uint64_t>(slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED),
+                        static_cast<uint64_t>(slot ? slot->state : VulkanGuiTargetSlotState::CONTAINED),
+                        slot ? slot->contentGeneration : 0,
+                        slot ? slot->consumers.size() : 0, lease.m_consumerLeaseIdentity,
+                        predicate, 1, 0, 1, 1, false);
     return VulkanGuiTargetPoolStatus::INVALID_LEASE;
-  slot->state = VulkanGuiTargetSlotState::CONSUMER_PENDING;
+  }
+  consumer->pending = true;
+  const auto before = slot->state;
+  const auto consumers = slot->consumers.size();
+  const auto current = m_currentContentSlot.value_or(m_slots.size());
+  const bool ready = slot->contentValid && slot->target &&
+                     slot->target->State() == VulkanOffscreenTargetState::READY;
+  RecordConsumerLifecycle(*slot, consumer->identity, consumer->completion.timelineValue,
+                          static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                   GUI_READ_PENDING),
+                          true, true, false, true, consumer->completionRecorded,
+                          consumer->completionRecorded);
+  UpdateConsumerState(*slot);
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VULKAN-GUI-COMPOSITION-INPUT phase=RELEASE targetGeneration={} imageGeneration={} "
-            "slot={} slotGeneration={} completionToken={} stateBefore={} stateAfter={} "
+            "slot={} slotGeneration={} consumerLease={} completionToken={} stateBefore={} stateAfter={} "
             "completionObserved=false",
             slot->identity.targetGeneration, slot->target->ImageGeneration(), slot->identity.slot,
-            slot->identity.slotGeneration, slot->consumerToken.timelineValue,
-            static_cast<int>(VulkanGuiTargetSlotState::CONSUMER_OWNED),
+            slot->identity.slotGeneration, consumer->identity, consumer->completion.timelineValue,
+            static_cast<int>(before),
             static_cast<int>(slot->state));
   lease.m_active = false;
   lease.m_pool = nullptr;
+  RecordSlotLifecycle(*slot, before, slot->state, consumers, current, ready,
+                      consumer->identity,
+                      static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                GUI_READ_PENDING),
+                      VulkanGuiTargetPoolStatus::ACQUIRED);
+  RecordGuiPoolReturn(421, VulkanGuiTargetPoolStatus::ACQUIRED, &slot->identity,
+                      static_cast<uint64_t>(before), static_cast<uint64_t>(slot->state),
+                      slot->contentGeneration, slot->consumers.size(),
+                      lease.m_consumerLeaseIdentity, 0, 1, 1, 2, 2, false);
   return VulkanGuiTargetPoolStatus::ACQUIRED;
 }
 
@@ -660,27 +1334,60 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::Poll() noexcept
 {
   for (auto& slot : m_slots)
   {
-    if (slot.state != VulkanGuiTargetSlotState::CONSUMER_PENDING)
+    if (slot.consumers.empty())
       continue;
-    const auto status = m_completion->Poll(slot.consumerToken);
-    if (status == VulkanCompletionPollStatus::COMPLETE)
+    for (auto it = slot.consumers.begin(); it != slot.consumers.end();)
     {
-      const auto completedToken = slot.consumerToken.timelineValue;
-      slot.consumerToken = {};
-      slot.consumerUseRecorded = false;
-      slot.state = VulkanGuiTargetSlotState::FREE;
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                "VULKAN-GUI-COMPOSITION-INPUT phase=RELEASE targetGeneration={} "
-                "imageGeneration={} slot={} slotGeneration={} completionToken={} "
-                "stateBefore={} stateAfter={} contentValid={} completionObserved=true",
-                slot.identity.targetGeneration, slot.target ? slot.target->ImageGeneration() : 0,
-                slot.identity.slot, slot.identity.slotGeneration, completedToken,
-                static_cast<int>(VulkanGuiTargetSlotState::CONSUMER_PENDING),
-                static_cast<int>(slot.state), slot.contentValid);
+      if (!it->pending)
+      {
+        ++it;
+        continue;
+      }
+      const auto status = m_completion->Poll(it->completion);
+      if (status == VulkanCompletionPollStatus::COMPLETE)
+      {
+        const auto previous = slot.state;
+        const auto consumersBefore = slot.consumers.size();
+        const auto current = m_currentContentSlot.value_or(m_slots.size());
+        const bool ready = slot.contentValid && slot.target &&
+                           slot.target->State() == VulkanOffscreenTargetState::READY;
+        const auto completedToken = it->completion.timelineValue;
+        const auto consumerIdentity = it->identity;
+        RecordConsumerLifecycle(slot, consumerIdentity, completedToken,
+                                static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                         GUI_READ_COMPLETE),
+                                true, false, true, false, true, false);
+        it = slot.consumers.erase(it);
+        UpdateConsumerState(slot);
+        RecordSlotLifecycle(slot, previous, slot.state, consumersBefore, current, ready,
+                            consumerIdentity,
+                            static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                      GUI_READ_COMPLETE),
+                            VulkanGuiTargetPoolStatus::ACQUIRED);
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGINFO,
+            "VULKAN-GUI-COMPOSITION-INPUT phase=RELEASE targetGeneration={} imageGeneration={} "
+            "slot={} slotGeneration={} consumerLease={} completionToken={} state={} "
+            "remainingReaders={} contentValid={} completionObserved=true",
+            slot.identity.targetGeneration, slot.target ? slot.target->ImageGeneration() : 0,
+            slot.identity.slot, slot.identity.slotGeneration, consumerIdentity, completedToken,
+            static_cast<int>(slot.state), slot.consumers.size(), slot.contentValid);
+      }
+      else if (status == VulkanCompletionPollStatus::QUERY_FAILED ||
+               status == VulkanCompletionPollStatus::DEVICE_LOST)
+      {
+        Contain(slot);
+        break;
+      }
+      else
+      {
+        RecordConsumerLifecycle(slot, it->identity, it->completion.timelineValue,
+                                static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                         GUI_READ_RECONCILE_PENDING),
+                                true, true, true, true, true, true);
+        ++it;
+      }
     }
-    else if (status == VulkanCompletionPollStatus::QUERY_FAILED ||
-             status == VulkanCompletionPollStatus::DEVICE_LOST)
-      Contain(slot);
   }
   return VulkanGuiTargetPoolStatus::ACQUIRED;
 }
@@ -696,6 +1403,160 @@ bool VulkanGuiTargetPool::HasOutstandingOwnership() const noexcept
   return false;
 }
 
+void VulkanGuiTargetPool::RecordSlotLifecycle(
+    const Slot& slot,
+    VulkanGuiTargetSlotState previous,
+    VulkanGuiTargetSlotState requested,
+    std::size_t consumersBefore,
+    std::size_t currentBefore,
+    bool readyBefore,
+    uint64_t leaseIdentity,
+    uint16_t operation,
+    VulkanGuiTargetPoolStatus result) const noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+  const std::size_t slotIndex = static_cast<std::size_t>(&slot - m_slots.data());
+  const std::size_t currentAfter = m_currentContentSlot.value_or(m_slots.size());
+  const bool readyAfter = slot.contentValid && slot.target &&
+                          slot.target->State() == VulkanOffscreenTargetState::READY;
+  const auto statePack = static_cast<uint64_t>(previous) |
+                         (static_cast<uint64_t>(requested) << 8) |
+                         (static_cast<uint64_t>(slot.state) << 16);
+  const auto consumerPack = (static_cast<uint64_t>(consumersBefore) << 32) |
+                            static_cast<uint64_t>(slot.consumers.size());
+  const auto currentPack = (static_cast<uint64_t>(currentBefore) << 32) | currentAfter;
+  const auto readinessPack = static_cast<uint64_t>(readyBefore) |
+                             (static_cast<uint64_t>(readyAfter) << 1) |
+                             (static_cast<uint64_t>(slot.contentValid) << 2);
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::RUNTIME, KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>(operation | (static_cast<uint16_t>(result) << 8)),
+      static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipReason::SLOT_LIFECYCLE),
+      {m_commandOrigin.ownerIdentity, m_commandOrigin.runtimeGeneration, m_poolGeneration,
+       slotIndex, slot.identity.slotGeneration, slot.identity.targetGeneration, leaseIdentity,
+       slot.contentGeneration, statePack, consumerPack, currentPack, readinessPack});
+}
+
+void VulkanGuiTargetPool::RecordOwnershipFlightEvents(
+    uint64_t runtimeOwner,
+    uint64_t runtimeGeneration,
+    uint64_t presentationTargetGeneration) const noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+
+  std::size_t outstanding = 0;
+  for (const auto& slot : m_slots)
+    outstanding += slot.state != VulkanGuiTargetSlotState::FREE &&
+                   slot.state != VulkanGuiTargetSlotState::CONTAINED;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::RUNTIME, KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>(outstanding != 0), 250,
+      {runtimeOwner, runtimeGeneration, presentationTargetGeneration, m_poolGeneration,
+       outstanding, m_slots.size(), m_currentContentSlot.value_or(m_slots.size()),
+       m_executionContext.contextGeneration, HasCurrentContent(), HasDefinedContent(), 0, 0});
+
+  for (const auto& slot : m_slots)
+  {
+    if (slot.state == VulkanGuiTargetSlotState::FREE ||
+        slot.state == VulkanGuiTargetSlotState::CONTAINED)
+      continue;
+    const bool current = m_currentContentSlot &&
+                         *m_currentContentSlot == static_cast<std::size_t>(&slot - m_slots.data());
+    const bool targetReady = slot.target && slot.target->State() == VulkanOffscreenTargetState::READY;
+    const auto layout = slot.target && slot.target->Image()
+                            ? static_cast<uint64_t>(slot.target->Image()->Layout())
+                            : uint64_t{0};
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RUNTIME, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(slot.state), 251,
+        {runtimeOwner, runtimeGeneration, presentationTargetGeneration, slot.identity.poolGeneration,
+         slot.identity.slot, slot.identity.slotGeneration, slot.identity.targetGeneration,
+         slot.contentGeneration, slot.contentValid, current, slot.consumers.size(),
+         slot.target ? slot.target->ImageGeneration() : 0});
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RUNTIME, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(targetReady), 256,
+        {runtimeOwner, runtimeGeneration, presentationTargetGeneration,
+         slot.identity.poolGeneration, slot.identity.slot, slot.identity.slotGeneration,
+         slot.identity.targetGeneration, slot.target ? slot.target->ImageGeneration() : 0,
+         slot.target ? static_cast<uint64_t>(slot.target->State()) : 0,
+         slot.target && slot.target->Image() ? layout : 0,
+         slot.target ? slot.target->ExecutionContext().contextGeneration : 0, current});
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RUNTIME, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(slot.state),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipReason::SLOT_DEPENDENCY),
+        {runtimeOwner, runtimeGeneration, presentationTargetGeneration,
+         slot.identity.poolGeneration, slot.identity.slot, slot.identity.slotGeneration,
+         slot.identity.targetGeneration, slot.guiToken.IsValid(), slot.guiToken.timelineValue,
+         slot.guiToken.executionContext.contextGeneration, slot.pixelProbeToken.IsValid(),
+         slot.pixelProbeToken.timelineValue});
+    for (const auto& consumer : slot.consumers)
+    {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::RUNTIME, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>((consumer.pending ? 1 : 0) |
+                                (consumer.completionRecorded ? 2 : 0) |
+                                (targetReady ? 4 : 0)), 252,
+          {runtimeOwner, runtimeGeneration, presentationTargetGeneration,
+           slot.identity.poolGeneration, slot.identity.slot, slot.identity.slotGeneration,
+           consumer.identity, consumer.completion.timelineValue, consumer.pending,
+           consumer.completionRecorded, current, layout});
+    }
+  }
+}
+
+void VulkanGuiTargetPool::RecordConsumerLifecycle(
+    const Slot& slot,
+    uint64_t leaseIdentity,
+    uint64_t completionToken,
+    uint8_t operation,
+    bool presentBefore,
+    bool presentAfter,
+    bool pendingBefore,
+    bool pendingAfter,
+    bool recordedBefore,
+    bool recordedAfter) const noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::RUNTIME, KODI::UTILS::FlightEvent::STATE,
+      operation, static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipReason::CONSUMER_LIFECYCLE),
+      {m_commandOrigin.ownerIdentity, m_commandOrigin.runtimeGeneration,
+       slot.identity.poolGeneration, slot.identity.slot, slot.identity.slotGeneration,
+       slot.identity.targetGeneration, leaseIdentity, completionToken,
+       static_cast<uint64_t>(presentBefore) | (static_cast<uint64_t>(presentAfter) << 1),
+       static_cast<uint64_t>(pendingBefore) | (static_cast<uint64_t>(pendingAfter) << 1),
+       static_cast<uint64_t>(recordedBefore) | (static_cast<uint64_t>(recordedAfter) << 1),
+       m_executionContext.contextGeneration});
+}
+
+void VulkanGuiTargetPool::AppendOwnershipDiagnosticKey(std::vector<uint64_t>& key) const
+{
+  key.insert(key.end(), {m_poolGeneration, m_slots.size(),
+                         m_currentContentSlot.value_or(m_slots.size())});
+  for (const auto& slot : m_slots)
+  {
+    if (slot.state == VulkanGuiTargetSlotState::FREE ||
+        slot.state == VulkanGuiTargetSlotState::CONTAINED)
+      continue;
+    key.insert(key.end(), {slot.identity.slot, slot.identity.slotGeneration,
+                           slot.identity.targetGeneration, static_cast<uint64_t>(slot.state),
+                           slot.contentGeneration, slot.contentValid, slot.consumers.size(),
+                           slot.target ? slot.target->ImageGeneration() : 0,
+                           slot.target ? static_cast<uint64_t>(slot.target->State()) : 0,
+                           slot.target && slot.target->Image()
+                               ? static_cast<uint64_t>(slot.target->Image()->Layout())
+                               : 0});
+    for (const auto& consumer : slot.consumers)
+      key.insert(key.end(), {consumer.identity, consumer.pending, consumer.completionRecorded,
+                             consumer.completion.timelineValue});
+  }
+}
+
 VulkanGuiTargetPool::Slot* VulkanGuiTargetPool::Find(
     const VulkanGuiTargetSlotIdentity& identity) noexcept
 {
@@ -705,18 +1566,86 @@ VulkanGuiTargetPool::Slot* VulkanGuiTargetPool::Find(
   return slot.identity == identity ? &slot : nullptr;
 }
 
+const VulkanGuiTargetPool::Slot* VulkanGuiTargetPool::Find(
+    const VulkanGuiTargetSlotIdentity& identity) const noexcept
+{
+  if (identity.slot >= m_slots.size())
+    return nullptr;
+  const auto& slot = m_slots[identity.slot];
+  return slot.identity == identity ? &slot : nullptr;
+}
+
+const VulkanGuiTargetPool::ConsumerUse* VulkanGuiTargetPool::FindConsumer(
+    const VulkanGuiCompletedTargetLease& lease) const noexcept
+{
+  if (!lease.m_active || lease.m_pool != this)
+    return nullptr;
+  const auto* slot = lease.m_identity.slot < m_slots.size()
+                         ? &m_slots[lease.m_identity.slot]
+                         : nullptr;
+  if (!slot || slot->identity != lease.m_identity)
+    return nullptr;
+  const auto it = std::find_if(slot->consumers.begin(), slot->consumers.end(),
+                               [&](const ConsumerUse& use)
+                               { return use.identity == lease.m_consumerLeaseIdentity; });
+  return it == slot->consumers.end() ? nullptr : &*it;
+}
+
+VulkanGuiTargetPool::ConsumerUse* VulkanGuiTargetPool::FindConsumer(
+    const VulkanGuiCompletedTargetLease& lease) noexcept
+{
+  return const_cast<ConsumerUse*>(std::as_const(*this).FindConsumer(lease));
+}
+
+void VulkanGuiTargetPool::UpdateConsumerState(Slot& slot) noexcept
+{
+  if (slot.state == VulkanGuiTargetSlotState::CONTAINED ||
+      slot.state == VulkanGuiTargetSlotState::GUI_OWNED ||
+      slot.state == VulkanGuiTargetSlotState::GUI_PENDING ||
+      slot.state == VulkanGuiTargetSlotState::RETIRING)
+    return;
+  if (slot.consumers.empty())
+    slot.state = VulkanGuiTargetSlotState::FREE;
+  else if (std::any_of(slot.consumers.begin(), slot.consumers.end(),
+                       [](const ConsumerUse& use) { return !use.pending; }))
+    slot.state = VulkanGuiTargetSlotState::CONSUMER_OWNED;
+  else
+    slot.state = VulkanGuiTargetSlotState::CONSUMER_PENDING;
+}
+
 void VulkanGuiTargetPool::Contain(Slot& slot) noexcept
 {
+  const auto previous = slot.state;
+  const auto consumersBefore = slot.consumers.size();
+  const auto currentBefore = m_currentContentSlot.value_or(m_slots.size());
+  const bool readyBefore = slot.contentValid && slot.target &&
+                           slot.target->State() == VulkanOffscreenTargetState::READY;
   if (m_currentContentSlot && *m_currentContentSlot < m_slots.size() &&
       &m_slots[*m_currentContentSlot] == &slot)
     m_currentContentSlot.reset();
   const bool noSubmission =
       slot.state == VulkanGuiTargetSlotState::FREE ||
       slot.state == VulkanGuiTargetSlotState::GUI_OWNED ||
-      (slot.state == VulkanGuiTargetSlotState::CONSUMER_OWNED && !slot.consumerUseRecorded);
+      std::none_of(slot.consumers.begin(), slot.consumers.end(),
+                   [](const ConsumerUse& use) { return use.completionRecorded; });
   auto target = std::move(slot.target);
-  const auto token = slot.consumerToken.IsValid() ? slot.consumerToken : slot.guiToken;
+  VulkanCompletionToken token = slot.guiToken;
+  for (const auto& consumer : slot.consumers)
+  {
+    if (consumer.completionRecorded && consumer.completion.IsValid() &&
+        (!token.IsValid() || consumer.completion.timelineValue > token.timelineValue))
+      token = consumer.completion;
+  }
   auto pixelProbe = std::move(slot.pixelProbe);
+  for (const auto& consumer : slot.consumers)
+  {
+    RecordConsumerLifecycle(slot, consumer.identity,
+                            consumer.completionRecorded ? consumer.completion.timelineValue : 0,
+                            static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                     GUI_SLOT_CONTAIN),
+                            true, false, consumer.pending, consumer.pending,
+                            consumer.completionRecorded, consumer.completionRecorded);
+  }
   slot.pixelProbeToken = {};
   if (pixelProbe)
   {
@@ -746,15 +1675,31 @@ void VulkanGuiTargetPool::Contain(Slot& slot) noexcept
       retirement->AbandonForDeviceTeardown();
   }
   slot.state = VulkanGuiTargetSlotState::CONTAINED;
-  slot.consumerToken = {};
   slot.guiToken = {};
-  slot.consumerUseRecorded = false;
+  slot.consumers.clear();
+  RecordSlotLifecycle(slot, previous, VulkanGuiTargetSlotState::CONTAINED, consumersBefore,
+                      currentBefore, readyBefore, 0,
+                      static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                GUI_SLOT_CONTAIN),
+                      VulkanGuiTargetPoolStatus::CONTAINED);
 }
 
 void VulkanGuiTargetPool::AbandonLease(VulkanGuiCompletedTargetLease& lease) noexcept
 {
   if (auto* slot = Find(lease.m_identity))
+  {
+    const auto previous = slot->state;
+    const auto consumers = slot->consumers.size();
+    const auto current = m_currentContentSlot.value_or(m_slots.size());
+    const bool ready = slot->contentValid && slot->target &&
+                       slot->target->State() == VulkanOffscreenTargetState::READY;
     Contain(*slot);
+    RecordSlotLifecycle(*slot, previous, VulkanGuiTargetSlotState::CONTAINED, consumers, current,
+                        ready, lease.m_consumerLeaseIdentity,
+                        static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipOperation::
+                                                  GUI_SLOT_CONTAIN),
+                        VulkanGuiTargetPoolStatus::CONTAINED);
+  }
   lease.m_active = false;
   lease.m_pool = nullptr;
 }

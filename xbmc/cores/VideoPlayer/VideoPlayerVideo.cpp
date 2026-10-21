@@ -796,7 +796,7 @@ bool CVideoPlayerVideo::StartNewDecoderGeneration(DecoderGenerationReason reason
   }
 
   KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGWARNING,
+      LOGINFO,
       "DECODERGEN transition oldTimeline={} newTimeline={} oldEpoch={} newEpoch={} reason={} "
       "lastFramePolicy={}",
       m_pClock ? m_pClock->GetTimelineGeneration() : 0,
@@ -1505,14 +1505,21 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
                                       waitOutcome.reservation, colorPolicy);
   if (!submission.Accepted())
   {
+    const bool capacityRetry =
+        submission.result == CRenderManager::PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED;
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGWARNING,
+        capacityRetry ? LOGDEBUG : LOGWARNING,
         "SUBMISSION-DIAG caller result={} resources=free:{}/reservations:{}/retiring:{} "
         "backendCapacity:{}/producerBlock:{}/admission:{}",
         static_cast<int>(submission.result), submission.resources.logicalFreeSlots,
         submission.resources.reservationSlots, submission.resources.retiringLifetimes,
         static_cast<int>(submission.resources.backendCapacity),
         static_cast<int>(submission.resources.producerBlock), submission.resources.admissionOpen);
+    // Bounded backend capacity pressure is retryable: preserve this decoded
+    // picture and re-enter the normal output/admission path. Other rejection
+    // classes retain their existing terminal behavior.
+    if (capacityRetry)
+      return OUTPUT_AGAIN;
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
   }
@@ -1526,7 +1533,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
 
   if (forceNextPicture)
   {
-    CLog::Log(LOGWARNING,
+    CLog::Log(LOGINFO,
               "CLOCKOWNER request reason=recovery-picture pts={} timeline={} "
               "epoch={} decodedSequence={} packetSequence={} boundary={}",
               pPicture->pts, m_pClock->GetTimelineGeneration(), pPicture->identity.epoch,
@@ -1536,7 +1543,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
     m_renderManager.ShowVideo(true);
     m_forceNextPicture = false;
 
-    CLog::Log(LOGWARNING, "VIDEORECOVERY accepted and committed pts={} epoch={} sequence={}",
+    CLog::Log(LOGINFO, "VIDEORECOVERY accepted and committed pts={} epoch={} sequence={}",
               pPicture->pts, pPicture->identity.epoch, pPicture->identity.sequence);
   }
 

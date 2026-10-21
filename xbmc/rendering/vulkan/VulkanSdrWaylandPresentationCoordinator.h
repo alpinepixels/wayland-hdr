@@ -33,6 +33,76 @@ enum class VulkanSdrWaylandPresentationResult
   COMPLETION_FAILED,
 };
 
+// Diagnostic classification only. These values identify the exact no-submit branch taken by
+// the existing SDR presenter; they never participate in admission or lifetime decisions.
+enum class VulkanSdrPresentationBlocker : uint16_t
+{
+  NONE = 0,
+  NO_PUBLICATION = 1,
+  REQUEST_INVALID = 2,
+  TARGET_OR_RUNTIME_MISMATCH = 3,
+  EXECUTOR_PENDING = 4,
+  EXECUTOR_NOT_WAITING_FOR_RELEASE = 5,
+  ACQUIRE_NOT_READY = 6,
+  ACQUIRE_PENDING = 7,
+  ACQUIRE_RELEASE_PENDING = 8,
+  ACQUIRE_RELEASE_READY = 9,
+  ACQUIRE_CANCEL_PENDING = 10,
+  ACQUIRE_CANCEL_BLOCKED = 11,
+  ACQUIRE_FAILED = 12,
+  COMMAND_BEGIN_OR_END_FAILED = 13,
+  SUBMIT_FAILED = 14,
+  PRESENT_FAILED = 15,
+  INVALID_INPUT = 16,
+  AUTHORIZATION_REJECTED = 17,
+  COMPLETION_PENDING = 18,
+  COMPLETION_FAILED = 19,
+  STALE_REQUEST = 20,
+  TARGET_NOT_READY = 21,
+  EXECUTION_CONTEXT_MISMATCH = 22,
+  SURFACE_OR_DRAWABLE_MISMATCH = 23,
+  SWAPCHAIN_GENERATION_MISMATCH = 24,
+  GEOMETRY_MISMATCH = 25,
+  REALIZATION_MISMATCH = 26,
+  PUBLICATION_CONTRACT_MISMATCH = 27,
+  TARGET_IDENTITY_INVALID = 28,
+  TARGET_GENERATION_INVALID = 29,
+  GEOMETRY_INVALID = 30,
+  SURFACE_IDENTITY_INVALID = 31,
+  DRAWABLE_GENERATION_INVALID = 32,
+  REALIZATION_FORMAT_INVALID = 33,
+  REALIZATION_DEPTH_INVALID = 34,
+  REALIZATION_CONTEXT_MISMATCH = 35,
+  REALIZATION_GENERATION_INVALID = 36,
+  COMPLETION_CONTEXT_MISMATCH = 37,
+  QUEUE_CONTEXT_MISMATCH = 38,
+  NATIVE_SURFACE_MISMATCH = 39,
+  NATIVE_DRAWABLE_MISMATCH = 40,
+  PRESENTATION_GENERATION_MISMATCH = 41,
+  EXTENT_MISMATCH = 42,
+  OUTPUT_EXECUTION_MISMATCH = 43,
+  OUTPUT_REALIZATION_GENERATION_MISMATCH = 44,
+  OUTPUT_INVALID = 45,
+  SDR_COMPATIBILITY_MISMATCH = 46,
+  ACQUIRE_TIMEOUT = 47,
+  ACQUIRE_RELEASE_UNSUPPORTED = 48,
+  ACQUIRE_RELEASE_FAILED = 49,
+  COMMAND_BEGIN_FAILED = 50,
+  COMMAND_END_FAILED = 51,
+  ACQUIRE_OUT_OF_DATE = 52,
+  ACQUIRE_SURFACE_LOST = 53,
+  ACQUIRE_DEVICE_LOST = 54,
+  ACQUIRE_AUTHORIZATION_REJECTED = 55,
+  PUBLICATION_POINTER_MISSING = 56,
+  TARGET_OBJECT_MISSING = 57,
+  COMMAND_POOL_MISSING = 58,
+  COMPLETION_AUTHORITY_MISSING = 59,
+  QUEUE_AUTHORITY_MISSING = 60,
+  REQUEST_EXECUTION_CONTEXT_INVALID = 61,
+  REALIZATION_EXECUTION_CONTEXT_INVALID = 62,
+  OTHER_RETURN = 255,
+};
+
 struct VulkanSdrWaylandPresentationRequest
 {
   VulkanCompletedSdrOutputPublication* publication{};
@@ -45,6 +115,7 @@ struct VulkanSdrWaylandPresentationRequest
   GraphicsExecutionContextIdentity executionContext;
   uint64_t realizationGeneration{};
   uint32_t semaphoreIndex{};
+  uint64_t diagnosticOpportunityIdentity{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -77,6 +148,8 @@ struct VulkanSdrWaylandPresentationReceipt
   bool nativeSubmitAttempted{};
   VkResult nativeSubmitResult{VK_SUCCESS};
   bool successorRequested{};
+  VulkanSdrPresentationBlocker diagnosticBlocker{VulkanSdrPresentationBlocker::NONE};
+  uint64_t diagnosticOpportunityIdentity{};
 };
 
 //! True only for the existing SDR source/swapchain representation and signal contract.
@@ -99,7 +172,8 @@ public:
 
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Present(
       const VulkanSdrWaylandPresentationRequest& request) noexcept;
-  [[nodiscard]] VulkanSdrWaylandPresentationReceipt Reconcile() noexcept;
+  [[nodiscard]] VulkanSdrWaylandPresentationReceipt Reconcile(
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   [[nodiscard]] bool IsPending() const noexcept
   {
     return m_executor != nullptr;
@@ -112,7 +186,8 @@ public:
   }
 
 private:
-  [[nodiscard]] bool ValidateRequest(const VulkanSdrWaylandPresentationRequest& request) const noexcept;
+  [[nodiscard]] bool ValidateRequest(const VulkanSdrWaylandPresentationRequest& request,
+                                     VulkanSdrPresentationBlocker& blocker) const noexcept;
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt MakeReceipt(
       VulkanSdrWaylandPresentationResult result) const noexcept;
   VulkanWaylandPresentationTarget* m_target{};
@@ -125,6 +200,7 @@ private:
   VulkanCommandOrigin m_commandOrigin;
   std::unique_ptr<VulkanWaylandPresentationExecutor> m_executor;
   VulkanSdrWaylandPresentationReceipt m_lastReceipt;
+  uint64_t m_lastDiagnosticOpportunityIdentity{};
 };
 
 } // namespace KODI::RENDERING::VULKAN

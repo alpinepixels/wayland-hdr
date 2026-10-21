@@ -46,10 +46,16 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus BeginInitialMaterializationFrame(
       VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem&) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb) noexcept
+  {
+    return m_frame.RecordClear(argb);
+  }
+  [[nodiscard]] bool HasRecordedClear() const noexcept { return m_frame.HasRecordedClear(); }
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelFrame(VulkanGuiTargetPool& pool) noexcept;
+  void PrepareForTerminalTeardown() noexcept { m_frame.PrepareForTerminalTeardown(); }
   [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus Poll(
       VulkanGuiTargetPool& pool, std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept;

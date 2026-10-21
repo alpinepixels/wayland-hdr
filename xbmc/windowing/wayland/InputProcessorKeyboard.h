@@ -76,6 +76,7 @@ private:
   // Save complete XBMC_Event so no keymap lookups which might not be thread-safe
   // are needed in the repeat callback
   XBMC_Event m_keyToRepeat;
+  std::atomic<uint64_t> m_keyRepeatOrdinal{};
 
   CTimer m_keyRepeatTimer;
 };

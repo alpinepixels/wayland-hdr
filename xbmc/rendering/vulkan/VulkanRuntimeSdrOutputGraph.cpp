@@ -14,6 +14,7 @@ std::pair<VulkanRuntimeSdrOutputGraphStatus, std::unique_ptr<VulkanRuntimeSdrOut
 VulkanRuntimeSdrOutputGraph::Create(const VulkanRuntimeSdrOutputGraphInput& input)
 {
   if (input.extent.width == 0 || input.extent.height == 0 || input.poolGeneration == 0 ||
+      input.targetCount == 0 || input.targetCount > 2 ||
       input.realization.format == VK_FORMAT_UNDEFINED ||
       input.realization.executionContext != input.foundation.Device().ExecutionContext())
     return {VulkanRuntimeSdrOutputGraphStatus::INVALID_INPUT, nullptr};
@@ -21,20 +22,25 @@ VulkanRuntimeSdrOutputGraph::Create(const VulkanRuntimeSdrOutputGraphInput& inpu
                                                  input.pipelineApi, input.descriptorApi);
   if (!pipeline.pipeline)
     return {VulkanRuntimeSdrOutputGraphStatus::PIPELINE_FAILED, nullptr};
-  auto image = CreateVulkanOwnedImage(
-      input.imageApi, input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
-       {input.foundation.Device().ExecutionContext(), input.realization.format, input.extent,
-       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-           VK_IMAGE_USAGE_SAMPLED_BIT});
-  if (!image.image)
-  {
-    input.descriptorApi.destroyDescriptorSetLayout(input.foundation.Device().Get(), pipeline.descriptorLayout, nullptr);
-    return {VulkanRuntimeSdrOutputGraphStatus::TARGET_FAILED, nullptr};
-  }
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
-  targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
-      std::move(image.image), input.foundation.Commands(), input.foundation.Completion(),
-      input.foundation.Device().ExecutionContext(), input.offscreenApi));
+  targets.reserve(input.targetCount);
+  for (std::size_t index = 0; index < input.targetCount; ++index)
+  {
+    auto image = CreateVulkanOwnedImage(
+        input.imageApi, input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
+        {input.foundation.Device().ExecutionContext(), input.realization.format, input.extent,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_SAMPLED_BIT});
+    if (!image.image)
+    {
+      input.descriptorApi.destroyDescriptorSetLayout(input.foundation.Device().Get(),
+                                                      pipeline.descriptorLayout, nullptr);
+      return {VulkanRuntimeSdrOutputGraphStatus::TARGET_FAILED, nullptr};
+    }
+    targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+        std::move(image.image), input.foundation.Commands(), input.foundation.Completion(),
+        input.foundation.Device().ExecutionContext(), input.offscreenApi));
+  }
   auto targetPool = std::make_unique<VulkanOutputTargetPool>(
       std::move(targets), input.foundation.Completion(), input.foundation.Device().ExecutionContext(),
       input.extent, input.realization.format, input.poolGeneration);

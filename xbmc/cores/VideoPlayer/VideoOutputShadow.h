@@ -1002,6 +1002,10 @@ public:
   [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
       const OutputExistingPhysicalBaselineFacts& facts,
       const VideoOutputContracts& contracts);
+  //! Called only after final window destruction closes owner admission. Binds the exact active
+  //! runtime to the coordinator's retirement record before native owner completion begins.
+  [[nodiscard]] OutputCoordinatorResult BeginFinalShutdownRetirement(
+      OutputOwnerInstanceIdentity runtimeOwner);
   void RecordPresentationTargetRealization(
       const PresentationTargetRealizationParticipantIdentity& participant);
   void RecordPresentationTargetRealizationTerminality(

@@ -3,6 +3,7 @@
 #include "VulkanGuiDrawRecorder.h"
 #include "VulkanGuiGeometryArena.h"
 #include "VulkanDeferredRetirement.h"
+#include "VulkanGuiTexturePendingDependencyLease.h"
 
 #include <memory>
 #include <vector>
@@ -44,6 +45,13 @@ struct VulkanGuiFrameTransaction
   VkImageLayout initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   uint64_t sequence{};
   VulkanCompletionToken completionToken;
+  // Diagnostic provenance captured when this immutable draw snapshot begins. These identifiers
+  // correlate GUI materialization to input; they grant no rendering or presentation authority.
+  uint64_t navigationMutationIdentity{};
+  uint64_t inputIdentity{};
+  uint64_t applicationIteration{};
+  uint64_t navigationCoalescedFromMutationIdentity{};
+  uint64_t navigationCoalescedMutationCount{};
   [[nodiscard]] bool IsValid() const noexcept
   {
     return recording.IsValid() && executionContext.IsValid() && targetGeneration != 0 && sequence != 0;
@@ -67,6 +75,11 @@ public:
   VulkanGuiFrameExecutor& operator=(const VulkanGuiFrameExecutor&) = delete;
 
   [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept { return m_state; }
+  [[nodiscard]] uint64_t TargetGeneration() const noexcept
+  {
+    return m_target ? m_target->ImageGeneration() : 0;
+  }
+  [[nodiscard]] uint64_t Sequence() const noexcept { return m_sequence; }
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
@@ -77,6 +90,8 @@ public:
   //! Begins the one zero-draw frame that establishes defined initial target contents.
   //! Ordinary empty-frame suppression remains unchanged for all other frames.
   [[nodiscard]] VulkanGuiFrameStatus BeginInitialMaterializationFrame() noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb) noexcept;
+  [[nodiscard]] bool HasRecordedClear() const noexcept { return m_clearRecorded; }
   [[nodiscard]] bool LoadedExistingContent() const noexcept { return m_loadExisting; }
   [[nodiscard]] uint64_t FrameGeneration() const noexcept { return m_frameGeneration; }
   [[nodiscard]] VkExtent2D TargetExtent() const noexcept
@@ -84,8 +99,12 @@ public:
     return m_target && m_target->Image() ? m_target->Image()->Extent() : VkExtent2D{};
   }
   [[nodiscard]] VulkanGuiFrameStatus RecordDraw(const VulkanGuiDrawRequest&, VulkanGuiTextureBindingLease) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordDraw(
+      const VulkanGuiDrawRequest&, VulkanGuiTexturePendingDependencyLease) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] bool CancelFrame() noexcept;
+  //! Terminal-only containment/drain before graph-owned parents are destroyed.
+  void PrepareForTerminalTeardown() noexcept { Contain(); }
   [[nodiscard]] std::unique_ptr<VulkanOffscreenTarget> TakeReadyTarget() noexcept;
   [[nodiscard]] bool HasRecordedDraws() const noexcept { return m_geometryDrawCount != 0; }
   void SetAbortEmptyFrame(bool enabled) noexcept { m_abortEmptyFrame = enabled; }
@@ -97,6 +116,10 @@ public:
 
 private:
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame(bool allowEmpty) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordDrawImpl(const VulkanGuiDrawRequest&,
+                                                    VkDescriptorSet descriptorSet,
+                                                    const GraphicsExecutionContextIdentity&,
+                                                    bool validLease) noexcept;
   void Contain() noexcept;
   [[nodiscard]] VulkanGuiGeometryArenaStatus ReserveGeometry(
       const VulkanGuiGeometryRequest& request,
@@ -117,14 +140,21 @@ private:
   VulkanGuiFrameExecutorState m_state{VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE};
   bool m_abortEmptyFrame{};
   bool m_allowEmptyFrame{};
+  bool m_clearRecorded{};
   VulkanCommandRecording m_recording;
   VulkanCommandOrigin m_commandOrigin;
   VkImageLayout m_initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   std::vector<VulkanGuiTextureBindingLease> m_leases;
+  std::vector<VulkanGuiTexturePendingDependencyLease> m_pendingDependencyLeases;
   std::vector<std::unique_ptr<VulkanGuiGeometryArena>> m_geometryArenas;
   std::size_t m_geometryDrawCount{};
   uint64_t m_nextGeometryArenaGeneration{1};
   uint64_t m_sequence{};
+  uint64_t m_navigationMutationIdentity{};
+  uint64_t m_inputIdentity{};
+  uint64_t m_applicationIteration{};
+  uint64_t m_navigationCoalescedFromMutationIdentity{};
+  uint64_t m_navigationCoalescedMutationCount{};
   VulkanGuiFrameTransaction m_pending;
 };
 } // namespace KODI::RENDERING::VULKAN

@@ -1,14 +1,121 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "LibplaceboRenderTarget.h"
+#include "utils/FlightRecorder.h"
 
 #include <algorithm>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+void LibplaceboRenderTargetResource::RecordFlightOwnershipSnapshot(
+    uint64_t snapshotIdentity,
+    uint64_t poolIdentity,
+    uint64_t entryIndex,
+    uint16_t poolState) const noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+
+  const auto reason = static_cast<uint16_t>(KODI::UTILS::FlightProducerTargetReason::CAPACITY_READER);
+  for (const auto& use : m_outstandingWork)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(use.completion.state), reason,
+        {snapshotIdentity, poolIdentity, entryIndex, 1, use.presentation.epoch,
+         use.presentation.sequence, use.presentation.timelineGeneration,
+         use.work.workGeneration, use.content.contentGeneration, 0, 0, 0});
+
+  for (const auto& use : m_presenterUses)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(use.physicalCompletion), reason,
+        {snapshotIdentity, poolIdentity, entryIndex, 2, use.identity.presentation.epoch,
+         use.identity.presentation.sequence, use.identity.presentation.timelineGeneration,
+         use.identity.renderedWork.workGeneration, use.identity.content.contentGeneration,
+         use.identity.presentationUseGeneration, 0, 0});
+
+  for (const auto& use : m_preparationReads)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(use.lifecycle), reason,
+        {snapshotIdentity, poolIdentity, entryIndex, 3, use.identity.source.epoch,
+         use.identity.source.sequence, use.identity.source.timelineGeneration,
+         use.identity.renderedWork.workGeneration, use.identity.content.contentGeneration,
+         use.identity.useGeneration, use.identity.workTicketIdentity.authorityGeneration,
+         use.identity.workTicketIdentity.value});
+
+  // A target with no reader records still emits an explicit row, so an empty reader set cannot
+  // be confused with an absent snapshot. result=0 denotes NO_OUTSTANDING_READER.
+  if (m_outstandingWork.empty() && m_presenterUses.empty() && m_preparationReads.empty())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE, 0,
+        reason, {snapshotIdentity, poolIdentity, entryIndex, 0,
+                 m_content ? m_content->presentation.epoch : 0,
+                 m_content ? m_content->presentation.sequence : 0,
+                 m_content ? m_content->presentation.timelineGeneration : 0,
+                 m_content ? m_content->identity.renderedWork.workGeneration : 0,
+                 m_content ? m_content->identity.contentGeneration : 0, poolState, 0, 0});
+}
+
 LibplaceboRenderTargetResource::~LibplaceboRenderTargetResource()
 {
   if (m_texture && m_physical)
     m_physical->Destroy(m_texture);
+}
+
+LibplaceboTargetPreparationReadLease::~LibplaceboTargetPreparationReadLease()
+{
+  if (m_target && m_active)
+    static_cast<void>(m_target->CancelPreparationRead(m_identity));
+}
+
+LibplaceboTargetPreparationReadLease::LibplaceboTargetPreparationReadLease(
+    LibplaceboTargetPreparationReadLease&& other) noexcept
+  : m_target(std::exchange(other.m_target, nullptr)),
+    m_identity(std::move(other.m_identity)),
+    m_active(std::exchange(other.m_active, false))
+{
+}
+
+LibplaceboTargetPreparationReadLease& LibplaceboTargetPreparationReadLease::operator=(
+    LibplaceboTargetPreparationReadLease&& other) noexcept
+{
+  if (this != &other)
+  {
+    if (m_target && m_active)
+      static_cast<void>(m_target->CancelPreparationRead(m_identity));
+    m_target = std::exchange(other.m_target, nullptr);
+    m_identity = std::move(other.m_identity);
+    m_active = std::exchange(other.m_active, false);
+  }
+  return *this;
+}
+
+bool LibplaceboTargetPreparationReadLease::Cancel() noexcept
+{
+  if (!m_target || !m_active)
+    return false;
+  const bool cancelled = m_target->CancelPreparationRead(m_identity) ==
+                         LibplaceboRenderTargetStatus::SUCCESS;
+  if (cancelled)
+  {
+    m_target = nullptr;
+    m_active = false;
+  }
+  return cancelled;
+}
+
+bool LibplaceboTargetPreparationReadLease::MarkSubmitted() noexcept
+{
+  if (!m_target || !m_active)
+    return false;
+  const bool submitted = m_target->SubmitPreparationRead(m_identity, true) ==
+                         LibplaceboRenderTargetStatus::SUCCESS;
+  if (submitted)
+  {
+    m_target = nullptr;
+    m_active = false;
+  }
+  return submitted;
 }
 
 namespace
@@ -143,13 +250,22 @@ uint32_t LibplaceboRenderTargetResource::OutstandingUseCount() const
       std::count_if(m_outstandingWork.begin(), m_outstandingWork.end(), [](const auto& work)
                     { return work.completion.state != RendererCompletionState::COMPLETE; }) +
       std::count_if(m_presenterUses.begin(), m_presenterUses.end(), [](const auto& use)
-                    { return use.physicalCompletion != RendererCompletionState::COMPLETE; }));
+                    { return use.physicalCompletion != RendererCompletionState::COMPLETE; }) +
+      m_preparationReads.size());
 }
 uint32_t LibplaceboRenderTargetResource::PendingPresenterUseCount() const
 {
   return static_cast<uint32_t>(
       std::count_if(m_presenterUses.begin(), m_presenterUses.end(), [](const auto& use)
                     { return use.physicalCompletion != RendererCompletionState::COMPLETE; }));
+}
+
+bool LibplaceboRenderTargetResource::HasPreparationRead(
+    const RendererPreparationReadIdentity& identity) const noexcept
+{
+  return std::any_of(m_preparationReads.begin(), m_preparationReads.end(),
+                     [&identity](const TargetPreparationReadRecord& read)
+                     { return read.identity == identity; });
 }
 LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::RegisterWork(
     const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context)
@@ -234,7 +350,9 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::ReserveContent(
     // Sequential OpenGL command ordering already made this overwrite legal
     // while historical presentation/render completions were pending; those
     // exact historical uses remain tracked independently after replacement.
-    if (m_content->lifecycle != RenderTargetContentLifecycle::PRESENTABLE)
+    if (m_content->lifecycle != RenderTargetContentLifecycle::PRESENTABLE ||
+        std::any_of(m_preparationReads.begin(), m_preparationReads.end(),
+                    [this](const auto& use) { return use.identity.content == m_content->identity; }))
       return LibplaceboRenderTargetStatus::CONTENT_BUSY;
     m_content.reset();
     PruneCompletedRenderUses();
@@ -313,6 +431,9 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::RetireContent(
       m_content->lifecycle == RenderTargetContentLifecycle::COMMITTED ||
       m_content->lifecycle == RenderTargetContentLifecycle::PROVISIONAL)
     return LibplaceboRenderTargetStatus::PENDING_CONTENT;
+  if (std::any_of(m_preparationReads.begin(), m_preparationReads.end(),
+                  [&content](const auto& use) { return use.identity.content == content; }))
+    return LibplaceboRenderTargetStatus::PENDING_BORROW;
   const auto work =
       std::find_if(m_outstandingWork.begin(), m_outstandingWork.end(),
                    [&content](const auto& value) { return value.work == content.renderedWork; });
@@ -440,6 +561,92 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::ReconcilePresentati
   m_presenterUses.erase(item);
   PruneCompletedRenderUses();
   return LibplaceboRenderTargetStatus::SUCCESS;
+}
+
+LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::ReservePreparationRead(
+    const VideoPictureIdentity& source,
+    KODI::VIDEO::VideoPresentationWorkTicketIdentity workTicketIdentity,
+    const RendererWorkIdentity& work,
+    const RenderTargetContentIdentity& content,
+    const GraphicsExecutionContextIdentity& context,
+    LibplaceboTargetPreparationReadLease& lease)
+{
+  lease = {};
+  if (!workTicketIdentity.IsValid() || !source.IsPresentationAdmissible() || !work.IsValid() ||
+      !content.IsValid() ||
+      context != m_descriptor.identity.executionContext || content.target != m_descriptor.identity ||
+      content.renderedWork != work)
+    return LibplaceboRenderTargetStatus::STALE_CONTEXT;
+  if (m_lifecycle != LibplaceboRenderTargetLifecycle::ACTIVE || !m_content ||
+      m_content->identity != content || !SamePresentationIdentity(m_content->presentation, source) ||
+      m_content->lifecycle != RenderTargetContentLifecycle::PRESENTABLE ||
+      m_content->physicalCompletion != RendererCompletionState::COMPLETE)
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  const auto renderUse = FindOutstandingRenderUse(work, context);
+  if (!renderUse || renderUse->content != content ||
+      !SamePresentationIdentity(renderUse->presentation, source) ||
+      renderUse->completion.state != RendererCompletionState::COMPLETE)
+    return LibplaceboRenderTargetStatus::PENDING_CONTENT;
+  if (m_nextPreparationReadGeneration == UINT64_MAX)
+    return LibplaceboRenderTargetStatus::INVALID_STATE;
+  const RendererPreparationReadIdentity identity{workTicketIdentity, source, work, content,
+                                                  m_descriptor.identity, context,
+                                                  ++m_nextPreparationReadGeneration};
+  m_preparationReads.push_back({identity, RendererPreparationReadLifecycle::PROVISIONAL});
+  lease = LibplaceboTargetPreparationReadLease{this, identity};
+  return LibplaceboRenderTargetStatus::SUCCESS;
+}
+
+LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::CancelPreparationRead(
+    const RendererPreparationReadIdentity& use) noexcept
+{
+  const auto item = std::find_if(m_preparationReads.begin(), m_preparationReads.end(),
+                                 [&use](const auto& record) { return record.identity == use; });
+  if (item == m_preparationReads.end())
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  if (item->lifecycle != RendererPreparationReadLifecycle::PROVISIONAL)
+    return LibplaceboRenderTargetStatus::INVALID_STATE;
+  m_preparationReads.erase(item);
+  return LibplaceboRenderTargetStatus::SUCCESS;
+}
+
+LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::SubmitPreparationRead(
+    const RendererPreparationReadIdentity& use, bool submitted) noexcept
+{
+  const auto item = std::find_if(m_preparationReads.begin(), m_preparationReads.end(),
+                                 [&use](const auto& record) { return record.identity == use; });
+  if (item == m_preparationReads.end())
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  if (item->lifecycle != RendererPreparationReadLifecycle::PROVISIONAL)
+    return LibplaceboRenderTargetStatus::INVALID_STATE;
+  if (submitted)
+    item->lifecycle = RendererPreparationReadLifecycle::PENDING;
+  else
+    m_preparationReads.erase(item);
+  return LibplaceboRenderTargetStatus::SUCCESS;
+}
+
+LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::ReconcilePreparationRead(
+    const RendererPreparationReadIdentity& use, RendererCompletionState completion) noexcept
+{
+  const auto item = std::find_if(m_preparationReads.begin(), m_preparationReads.end(),
+                                 [&use](const auto& record) { return record.identity == use; });
+  if (item == m_preparationReads.end())
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  if (item->lifecycle == RendererPreparationReadLifecycle::PROVISIONAL)
+    return LibplaceboRenderTargetStatus::INVALID_STATE;
+  if (completion == RendererCompletionState::PENDING)
+    return LibplaceboRenderTargetStatus::PENDING_BORROW;
+  if (completion == RendererCompletionState::COMPLETE)
+  {
+    m_preparationReads.erase(item);
+    PruneCompletedRenderUses();
+    return LibplaceboRenderTargetStatus::SUCCESS;
+  }
+  item->lifecycle = RendererPreparationReadLifecycle::FAILED_CONTAINMENT;
+  return completion == RendererCompletionState::STALE_CONTEXT
+             ? LibplaceboRenderTargetStatus::STALE_CONTEXT
+             : LibplaceboRenderTargetStatus::BACKEND_OR_DEVICE_LOST;
 }
 
 void LibplaceboRenderTargetResource::PruneCompletedRenderUses()

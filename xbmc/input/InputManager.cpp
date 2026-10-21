@@ -10,6 +10,7 @@
 #include "SeekHandler.h"
 
 #include "ServiceBroker.h"
+#include "utils/FlightRecorder.h"
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationComponents.h"
@@ -48,6 +49,9 @@
 #include "utils/log.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <limits>
 #include <math.h>
 #include <mutex>
 
@@ -368,19 +372,55 @@ bool CInputManager::Process(int windowId, float frameTime)
 
 bool CInputManager::OnEvent(XBMC_Event& newEvent)
 {
+  const bool keyboardEvent = newEvent.type == XBMC_KEYDOWN || newEvent.type == XBMC_KEYUP;
+  KODI::UTILS::FlightDiagnosticSpan inputSpan(
+      KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_EVENT,
+      {KODI::UTILS::CurrentFlightInputIdentity(), newEvent.type,
+       keyboardEvent ? newEvent.key.keysym.scancode : 0,
+       keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.sym) : 0,
+       keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.unicode) : 0,
+       keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.mod) : 0,
+       KODI::UTILS::CurrentFlightKeyRepeatOrdinal(), 0, 0});
   switch (newEvent.type)
   {
     case XBMC_KEYDOWN:
     {
+      KODI::UTILS::FlightDiagnosticSpan keyboardStateSpan(
+          KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_KEYBOARD_STAGE,
+          {KODI::UTILS::CurrentFlightInputIdentity(), newEvent.type, 1, 0, 0, 0, 0, 0, 0});
       m_Keyboard.ProcessKeyDown(newEvent.key.keysym);
+      keyboardStateSpan.SetResult(1);
+      KODI::UTILS::FlightDiagnosticSpan translateSpan(
+          KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_KEYBOARD_STAGE,
+          {KODI::UTILS::CurrentFlightInputIdentity(), newEvent.type, 2,
+           newEvent.key.keysym.scancode, static_cast<uint64_t>(newEvent.key.keysym.sym), 0, 0,
+           0, 0});
       CKey key = m_Keyboard.TranslateKey(newEvent.key.keysym);
+      translateSpan.SetResult(1);
+      KODI::UTILS::FlightDiagnosticSpan dispatchSpan(
+          KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_KEYBOARD_STAGE,
+          {KODI::UTILS::CurrentFlightInputIdentity(), newEvent.type, 3,
+           key.GetButtonCode(), key.GetKeycode(), key.GetVKey(), key.GetModifiers(), 0, 0});
       OnKey(key);
+      dispatchSpan.SetResult(1);
       break;
     }
     case XBMC_KEYUP:
+    {
+      KODI::UTILS::FlightDiagnosticSpan keyboardStateSpan(
+          KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_KEYBOARD_STAGE,
+          {KODI::UTILS::CurrentFlightInputIdentity(), newEvent.type, 4, 0, 0, 0, 0, 0, 0});
       m_Keyboard.ProcessKeyUp();
+      keyboardStateSpan.SetResult(1);
+      KODI::UTILS::FlightDiagnosticSpan dispatchSpan(
+          KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_KEYBOARD_STAGE,
+          {KODI::UTILS::CurrentFlightInputIdentity(), newEvent.type, 5,
+           newEvent.key.keysym.scancode, static_cast<uint64_t>(newEvent.key.keysym.sym), 0, 0,
+           0, 0});
       OnKeyUp(m_Keyboard.TranslateKey(newEvent.key.keysym));
+      dispatchSpan.SetResult(1);
       break;
+    }
     case XBMC_KEYCOMPOSING_COMPOSING:
     case XBMC_KEYCOMPOSING_CANCELLED:
     case XBMC_KEYCOMPOSING_FINISHED:
@@ -396,14 +436,25 @@ bool CInputManager::OnEvent(XBMC_Event& newEvent)
     {
       bool handled = false;
 
+      std::size_t handlerIndex{};
       for (auto driverHandler : m_mouseHandlers)
       {
+        KODI::UTILS::FlightDiagnosticSpan handlerSpan(
+            KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_MOUSE_HANDLER,
+            {KODI::UTILS::CurrentFlightInputIdentity(), newEvent.type, handlerIndex,
+             0, 0, 0, 0, 0, 0});
+        bool invoked{};
+        bool handlerHandled{};
         switch (newEvent.type)
         {
           case XBMC_MOUSEMOTION:
           {
+            invoked = true;
             if (driverHandler->OnPosition(newEvent.motion.x, newEvent.motion.y))
+            {
               handled = true;
+              handlerHandled = true;
+            }
             break;
           }
           case XBMC_MOUSEBUTTONDOWN:
@@ -411,8 +462,12 @@ bool CInputManager::OnEvent(XBMC_Event& newEvent)
             MOUSE::BUTTON_ID buttonId;
             if (CMouseTranslator::TranslateEventID(newEvent.button.button, buttonId))
             {
+              invoked = true;
               if (driverHandler->OnButtonPress(buttonId))
+              {
                 handled = true;
+                handlerHandled = true;
+              }
             }
             break;
           }
@@ -420,12 +475,19 @@ bool CInputManager::OnEvent(XBMC_Event& newEvent)
           {
             MOUSE::BUTTON_ID buttonId;
             if (CMouseTranslator::TranslateEventID(newEvent.button.button, buttonId))
+            {
+              invoked = true;
               driverHandler->OnButtonRelease(buttonId);
+            }
             break;
           }
           default:
             break;
         }
+
+        handlerSpan.SetResult(static_cast<uint16_t>((invoked ? 1 : 0) |
+                                                    (handlerHandled ? 2 : 0)));
+        ++handlerIndex;
 
         if (handled)
           break;
@@ -433,8 +495,21 @@ bool CInputManager::OnEvent(XBMC_Event& newEvent)
 
       if (!handled)
       {
+        KODI::UTILS::FlightDiagnosticSpan fallbackSpan(
+            KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_MOUSE_FALLBACK,
+            {KODI::UTILS::CurrentFlightInputIdentity(), newEvent.type,
+             KODI::UTILS::CurrentFlightApplicationIteration(), 0, 0, 0, 0, 0, 0});
         m_Mouse.HandleEvent(newEvent);
+        fallbackSpan.SetResult(1);
+        KODI::UTILS::FlightDiagnosticSpan processMouseSpan(
+            KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_PROCESS_MOUSE,
+            {KODI::UTILS::CurrentFlightInputIdentity(), newEvent.type,
+             static_cast<uint64_t>(static_cast<int64_t>(
+                 CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindowOrDialog())),
+             0, 0, 0,
+             0, 0, 0});
         ProcessMouse(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindowOrDialog());
+        processMouseSpan.SetResult(1);
       }
       break;
     }
@@ -553,6 +628,47 @@ bool CInputManager::OnKey(const CKey& key)
 
 bool CInputManager::HandleKey(const CKey& key)
 {
+  const auto dispatchWithDiagnostic = [&](const CAction& action, auto&& dispatch) {
+    const auto inputIdentity = KODI::UTILS::CurrentFlightInputIdentity();
+    auto* gui = CServiceBroker::GetGUI();
+    const auto activeWindow = gui ? gui->GetWindowManager().GetActiveWindowOrDialog() : 0;
+    KODI::UTILS::FlightDiagnosticSpan actionSpan(
+        KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_KEY_EVENT_STAGE,
+        std::array<uint64_t, 9>{inputIdentity, 3,
+         static_cast<uint64_t>(static_cast<int64_t>(action.GetID())),
+         static_cast<uint64_t>(static_cast<int64_t>(activeWindow)), key.GetButtonCode(),
+         key.GetVKey(), 0, 0, 0});
+    auto* windowManager = CServiceBroker::GetGUI()
+                              ? &CServiceBroker::GetGUI()->GetWindowManager()
+                              : nullptr;
+    const auto focusedControl = [windowManager]() {
+      if (!windowManager)
+        return 0;
+      const auto* window = windowManager->GetWindow(windowManager->GetActiveWindowOrDialog());
+      return window ? window->GetFocusedControlID() : 0;
+    };
+    const int windowBefore = windowManager ? windowManager->GetActiveWindowOrDialog() : 0;
+    const int focusBefore = focusedControl();
+    const bool handled = dispatch();
+    actionSpan.SetResult(handled ? 1 : 0);
+    const int windowAfter = windowManager ? windowManager->GetActiveWindowOrDialog() : 0;
+    const int focusAfter = focusedControl();
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+          handled ? 1 : 0,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_ACTION_DISPATCH),
+          {KODI::UTILS::CurrentFlightInputIdentity(),
+           KODI::UTILS::CurrentFlightApplicationIteration(), key.GetButtonCode(),
+           key.GetKeycode(), key.GetVKey(), key.GetModifiers(),
+           static_cast<uint64_t>(action.GetID()), handled ? 1u : 0u,
+           static_cast<uint64_t>(static_cast<int64_t>(windowBefore)),
+           static_cast<uint64_t>(static_cast<int64_t>(focusBefore)),
+           static_cast<uint64_t>(static_cast<int64_t>(windowAfter)),
+           static_cast<uint64_t>(static_cast<int64_t>(focusAfter))});
+    return handled;
+  };
+
   // Turn the mouse off, as we've just got a keypress from controller or remote
   m_Mouse.SetActive(false);
 
@@ -682,7 +798,7 @@ bool CInputManager::HandleKey(const CKey& key)
       CLog::LogF(LOGDEBUG, "{} pressed, trying keyboard action {:x}",
                  m_Keyboard.GetKeyName(key.GetButtonCode()), action.GetID());
 
-      if (g_application.OnAction(action))
+      if (dispatchWithDiagnostic(action, [&] { return g_application.OnAction(action); }))
         return true;
       // failed to handle the keyboard action, drop down through to standard action
     }
@@ -698,13 +814,24 @@ bool CInputManager::HandleKey(const CKey& key)
     CLog::LogF(LOGDEBUG, "{} pressed, window {}, action is {}",
                m_Keyboard.GetKeyName(key.GetButtonCode()), iWin, action.GetName());
 
-  return ExecuteInputAction(action);
+  return dispatchWithDiagnostic(action, [&] { return ExecuteInputAction(action); });
 }
 
 void CInputManager::OnKeyUp(const CKey& key)
 {
+  const auto inputIdentity = KODI::UTILS::CurrentFlightInputIdentity();
+  uint64_t handlerIndex = 0;
   for (auto handler : m_keyboardHandlers)
+  {
+    KODI::UTILS::FlightDiagnosticSpan handlerSpan(
+        KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_KEY_EVENT_STAGE,
+        std::array<uint64_t, 9>{inputIdentity, 1, handlerIndex,
+         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handler)), key.GetButtonCode(),
+         key.GetVKey(), key.GetModifiers(), 0, 0});
     handler->OnKeyRelease(key);
+    handlerSpan.SetResult(1);
+    ++handlerIndex;
+  }
 
   // Paused seek-bar scrub: the physical Right-key release
   // closes the transient held-scrub state immediately.
@@ -722,7 +849,12 @@ void CInputManager::OnKeyUp(const CKey& key)
   {
     CKey key = m_LastKey;
     m_LastKey.Reset(); // OnKey is reentrant; need to do this before entering
+    KODI::UTILS::FlightDiagnosticSpan handleSpan(
+        KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_KEY_EVENT_STAGE,
+        std::array<uint64_t, 9>{inputIdentity, 2, handlerIndex, key.GetButtonCode(), key.GetVKey(),
+         key.GetModifiers(), 0, 0, 0});
     HandleKey(key);
+    handleSpan.SetResult(1);
   }
   else
     m_LastKey.Reset();
@@ -971,14 +1103,38 @@ std::vector<std::shared_ptr<const KEYMAP::IWindowKeymap>> CInputManager::GetJoys
 void CInputManager::RegisterKeyboardDriverHandler(KEYBOARD::IKeyboardDriverHandler* handler)
 {
   if (std::ranges::find(m_keyboardHandlers, handler) == m_keyboardHandlers.end())
+  {
     m_keyboardHandlers.insert(m_keyboardHandlers.begin(), handler);
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+          1, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                       INPUT_MANAGER_KEY_HANDLER_REGISTRATION),
+          {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handler)), 0,
+           m_keyboardHandlers.size(),
+           static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_keyboardHandlers.front()))});
+  }
 }
 
 void CInputManager::UnregisterKeyboardDriverHandler(KEYBOARD::IKeyboardDriverHandler* handler)
 {
+  const auto it = std::ranges::find(m_keyboardHandlers, handler);
+  const bool registered = it != m_keyboardHandlers.end();
+  const auto index = !registered
+                         ? std::numeric_limits<uint64_t>::max()
+                         : static_cast<uint64_t>(std::distance(m_keyboardHandlers.begin(), it));
   m_keyboardHandlers.erase(
       std::remove(m_keyboardHandlers.begin(), m_keyboardHandlers.end(), handler),
       m_keyboardHandlers.end());
+  if (registered && KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        0, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                     INPUT_MANAGER_KEY_HANDLER_REGISTRATION),
+        {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handler)), index,
+         m_keyboardHandlers.size(),
+         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+             m_keyboardHandlers.empty() ? nullptr : m_keyboardHandlers.front()))});
 }
 
 void CInputManager::RegisterMouseDriverHandler(MOUSE::IMouseDriverHandler* handler)

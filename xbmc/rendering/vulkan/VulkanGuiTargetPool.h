@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <vector>
+#include <vector>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -58,6 +59,58 @@ struct VulkanGuiTargetSlotIdentity
   }
 };
 
+struct VulkanGuiCurrentContentIdentity
+{
+  VulkanGuiTargetSlotIdentity target;
+  uint64_t contentGeneration{};
+  uint64_t imageGeneration{};
+  // Semantic provenance attached to this completed GUI snapshot. Zero means the snapshot
+  // was not materialized from a recorded navigation mutation; it is not a content generation.
+  uint64_t navigationMutationIdentity{};
+  uint64_t inputIdentity{};
+  uint64_t applicationIteration{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return target.IsValid() && contentGeneration != 0 && imageGeneration != 0;
+  }
+  friend bool operator==(const VulkanGuiCurrentContentIdentity&,
+                         const VulkanGuiCurrentContentIdentity&) = default;
+};
+
+//! Exact completed GUI content held only as an unconsumed owner lease. This is
+//! distinct from an in-flight GPU reader: it may be retained across physical
+//! output replacement, but cannot be retired until the successor is PRESENTED.
+struct VulkanGuiRetainedContentLeaseIdentity
+{
+  VulkanGuiCurrentContentIdentity content;
+  uint64_t consumerLeaseIdentity{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return content.IsValid() && consumerLeaseIdentity != 0;
+  }
+  friend bool operator==(const VulkanGuiRetainedContentLeaseIdentity&,
+                         const VulkanGuiRetainedContentLeaseIdentity&) = default;
+};
+
+// Facts from the authoritative retained-content qualification. Masks distinguish failed from
+// unevaluated predicates; these are observations only and grant no lifetime authority.
+struct VulkanGuiRetainedContentQualification
+{
+  uint64_t evaluatedMask{};
+  uint64_t passedMask{};
+  uint64_t poolGeneration{};
+  uint64_t slot{};
+  uint64_t slotGeneration{};
+  uint64_t targetGeneration{};
+  uint64_t contentGeneration{};
+  uint64_t imageGeneration{};
+  uint64_t consumerLeaseIdentity{};
+  uint64_t consumerCount{};
+  uint64_t outstandingSlotCount{};
+};
+
 class VulkanGuiTargetPool;
 class VulkanGuiCompletedTargetView;
 
@@ -71,7 +124,7 @@ public:
   VulkanGuiCompletedTargetLease(VulkanGuiCompletedTargetLease&&) noexcept;
   VulkanGuiCompletedTargetLease& operator=(VulkanGuiCompletedTargetLease&&) noexcept;
 
-  [[nodiscard]] bool IsValid() const noexcept { return m_pool != nullptr && m_active; }
+  [[nodiscard]] bool IsValid() const noexcept;
   [[nodiscard]] const VulkanGuiTargetSlotIdentity& Identity() const noexcept { return m_identity; }
   [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
   [[nodiscard]] VkFormat Format() const noexcept { return m_format; }
@@ -85,12 +138,22 @@ private:
                                 VulkanGuiTargetSlotIdentity,
                                 VkExtent2D,
                                 VkFormat,
-                                VkImageLayout) noexcept;
+                                VkImageLayout,
+                                uint64_t contentGeneration,
+                                uint64_t consumerLeaseIdentity,
+                                uint64_t navigationMutationIdentity,
+                                uint64_t inputIdentity,
+                                uint64_t applicationIteration) noexcept;
   VulkanGuiTargetPool* m_pool{};
   VulkanGuiTargetSlotIdentity m_identity;
   VkExtent2D m_extent{};
   VkFormat m_format{VK_FORMAT_UNDEFINED};
   VkImageLayout m_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+  uint64_t m_contentGeneration{};
+  uint64_t m_consumerLeaseIdentity{};
+  uint64_t m_navigationMutationIdentity{};
+  uint64_t m_inputIdentity{};
+  uint64_t m_applicationIteration{};
   bool m_active{};
 };
 
@@ -107,6 +170,11 @@ public:
   [[nodiscard]] VkImageLayout Layout() const noexcept;
   [[nodiscard]] VkImageUsageFlags Usage() const noexcept;
   [[nodiscard]] uint64_t ImageGeneration() const noexcept;
+  //! Monotonic identity of the completed GUI-content publication, independent of target storage.
+  [[nodiscard]] uint64_t ContentGeneration() const noexcept;
+  [[nodiscard]] uint64_t NavigationMutationIdentity() const noexcept;
+  [[nodiscard]] uint64_t InputIdentity() const noexcept;
+  [[nodiscard]] uint64_t ApplicationIteration() const noexcept;
   [[nodiscard]] KODI::VIDEO::LinearSignalEnvelope SignalEnvelope() const noexcept;
   [[nodiscard]] bool PremultipliedAlpha() const noexcept;
   [[nodiscard]] const VulkanGuiTargetSlotIdentity& Identity() const noexcept { return m_identity; }
@@ -125,6 +193,7 @@ private:
 class VulkanGuiTargetPool final
 {
 public:
+  static constexpr std::size_t MAX_CONCURRENT_CONTENT_READERS = 4;
   friend class VulkanGuiCompletedTargetLease;
   friend class VulkanGuiCompletedTargetView;
   VulkanGuiTargetPool(std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets,
@@ -145,6 +214,7 @@ public:
   // content while its slot is owned by GUI recording or an in-flight reader.
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentContentLease() noexcept;
   [[nodiscard]] bool HasCurrentContent() const noexcept;
+  [[nodiscard]] std::optional<VulkanGuiCurrentContentIdentity> CurrentContentIdentity() const noexcept;
   //! True while a valid completed image exists, including while leased to a consumer.
   [[nodiscard]] bool HasDefinedContent() const noexcept;
   [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;
@@ -159,6 +229,13 @@ public:
       const VulkanGuiPixelProbeSelection* pixelProbeSelection = nullptr) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseUnconsumed(
       VulkanGuiCompletedTargetLease& lease) noexcept;
+  [[nodiscard]] std::optional<VulkanGuiRetainedContentLeaseIdentity>
+  ObserveRetainableCurrentContent(
+      const VulkanGuiCompletedTargetLease& lease,
+      VulkanGuiRetainedContentQualification* qualification = nullptr) const noexcept;
+  [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseRetainedCurrentContent(
+      VulkanGuiCompletedTargetLease& lease,
+      const VulkanGuiRetainedContentLeaseIdentity& identity) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus RecordConsumerUse(
       VulkanGuiCompletedTargetLease& lease, const VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus FinishConsumerUse(
@@ -167,6 +244,11 @@ public:
       VulkanGuiCompletedTargetLease& lease, const VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus Poll() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
+  //! Emit a bounded read-only snapshot of the existing nonterminal slot and reader owners.
+  void RecordOwnershipFlightEvents(uint64_t runtimeOwner,
+                                  uint64_t runtimeGeneration,
+                                  uint64_t presentationTargetGeneration) const noexcept;
+  void AppendOwnershipDiagnosticKey(std::vector<uint64_t>& key) const;
 
   [[nodiscard]] std::size_t SlotCount() const noexcept { return m_slots.size(); }
   [[nodiscard]] std::optional<VulkanGuiTargetSlotIdentity> SlotIdentity(
@@ -184,6 +266,7 @@ public:
   }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
+    m_commandOrigin = origin;
     for (auto& slot : m_slots)
     {
       if (slot.target)
@@ -192,22 +275,59 @@ public:
   }
 
 private:
+  struct ConsumerUse
+  {
+    uint64_t identity{};
+    VulkanCompletionToken completion;
+    bool completionRecorded{};
+    bool pending{};
+  };
   struct Slot
   {
     std::unique_ptr<VulkanOffscreenTarget> target;
     VulkanGuiTargetSlotState state{VulkanGuiTargetSlotState::FREE};
     uint64_t generation{};
+    uint64_t contentGeneration{};
+    uint64_t navigationMutationIdentity{};
+    uint64_t inputIdentity{};
+    uint64_t applicationIteration{};
+    uint64_t navigationCoalescedFromMutationIdentity{};
+    uint64_t navigationCoalescedMutationCount{};
     VulkanGuiTargetSlotIdentity identity;
-    VulkanCompletionToken consumerToken;
     VulkanCompletionToken guiToken;
-    bool consumerUseRecorded{};
+    uint64_t guiSequence{};
+    std::vector<ConsumerUse> consumers;
     bool contentValid{};
     std::unique_ptr<VulkanGuiPixelProbe> pixelProbe;
     std::optional<VulkanGuiPixelProbeSelection> pixelProbeSelection;
     VulkanCompletionToken pixelProbeToken;
   };
 
+  void RecordSlotLifecycle(const Slot& slot,
+                          VulkanGuiTargetSlotState previous,
+                          VulkanGuiTargetSlotState requested,
+                          std::size_t consumersBefore,
+                          std::size_t currentBefore,
+                          bool readyBefore,
+                          uint64_t leaseIdentity,
+                          uint16_t operation,
+                          VulkanGuiTargetPoolStatus result) const noexcept;
+  void RecordConsumerLifecycle(const Slot& slot,
+                               uint64_t leaseIdentity,
+                               uint64_t completionToken,
+                               uint8_t operation,
+                               bool presentBefore,
+                               bool presentAfter,
+                               bool pendingBefore,
+                               bool pendingAfter,
+                               bool recordedBefore,
+                               bool recordedAfter) const noexcept;
+
   [[nodiscard]] Slot* Find(const VulkanGuiTargetSlotIdentity&) noexcept;
+  [[nodiscard]] const Slot* Find(const VulkanGuiTargetSlotIdentity&) const noexcept;
+  [[nodiscard]] const ConsumerUse* FindConsumer(const VulkanGuiCompletedTargetLease&) const noexcept;
+  [[nodiscard]] ConsumerUse* FindConsumer(const VulkanGuiCompletedTargetLease&) noexcept;
+  void UpdateConsumerState(Slot&) noexcept;
   void Contain(Slot&) noexcept;
   void AbandonLease(VulkanGuiCompletedTargetLease&) noexcept;
 
@@ -217,6 +337,9 @@ private:
   GraphicsExecutionContextIdentity m_executionContext;
   VkExtent2D m_extent{};
   uint64_t m_poolGeneration{};
+  uint64_t m_nextContentGeneration{1};
+  uint64_t m_nextConsumerLeaseIdentity{1};
+  VulkanCommandOrigin m_commandOrigin;
   std::vector<Slot> m_slots;
   std::optional<std::size_t> m_currentContentSlot;
   bool m_fullReconstructionRequest{};

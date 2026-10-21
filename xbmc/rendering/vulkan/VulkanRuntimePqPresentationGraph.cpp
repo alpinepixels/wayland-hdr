@@ -3,6 +3,8 @@
 #include "utils/log.h"
 #include "utils/FlightRecorder.h"
 
+#include <atomic>
+
 namespace KODI::RENDERING::VULKAN
 {
 VulkanRuntimePqPresentationGraph::VulkanRuntimePqPresentationGraph(
@@ -23,29 +25,99 @@ std::pair<VulkanRuntimePqPresentationGraphStatus,
           std::unique_ptr<VulkanRuntimePqPresentationGraph>>
 VulkanRuntimePqPresentationGraph::Create(const VulkanRuntimePqPresentationGraphInput& input)
 {
-  if (!input.foundation.HasDevice() || !input.wayland.IsCoreReady() ||
-      input.foundation.Device().PresentFamily() == UINT32_MAX ||
-      !input.foundation.Device().QueueAuthority().Contains(
-          {input.foundation.Device().PresentFamily(), 0}))
+  using Invalid = KODI::UTILS::FlightPqPresentInvalidReason;
+  Invalid invalid = Invalid::NONE;
+  const auto recordInvalid = [&input](Invalid reason, uint64_t facts1 = 0,
+                                      uint64_t facts2 = 0) noexcept
+  {
+    if (!KODI::UTILS::FlightRecorderIsEnabled())
+      return;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
+        static_cast<uint16_t>(reason), 253,
+        {0, 0, input.foundation.HasDevice(), input.wayland.IsCoreReady(),
+         facts1, facts2, 0, 0, 0, 0, 0, 0});
+  };
+  if (!input.foundation.HasDevice())
+    invalid = Invalid::FOUNDATION_MISSING;
+  else if (!input.wayland.IsCoreReady())
+    invalid = Invalid::WAYLAND_MISSING;
+  else if (input.foundation.Device().PresentFamily() == UINT32_MAX)
+    invalid = Invalid::PRESENT_QUEUE_FAMILY_INVALID;
+  else if (!input.foundation.Device().QueueAuthority().Contains(
+               {input.foundation.Device().PresentFamily(), 0}))
+    invalid = Invalid::PRESENT_QUEUE_NOT_AUTHORIZED;
+  if (invalid != Invalid::NONE)
+  {
+    recordInvalid(invalid,
+                  input.foundation.HasDevice()
+                      ? input.foundation.Device().PresentFamily() : UINT32_MAX,
+                  input.foundation.HasDevice()
+                      ? input.foundation.Device().QueueAuthority().Contains(
+                            {input.foundation.Device().PresentFamily(), 0}) : 0);
     return {VulkanRuntimePqPresentationGraphStatus::INVALID_INPUT, nullptr};
+  }
 
   const auto identity = input.foundation.Device().ExecutionContext();
   const auto& realization = input.wayland.Realization();
   const auto& representation = input.wayland.PreparedPqPresentationRepresentation();
-  if (input.output.ExecutionContext() != identity ||
-      !input.output.CandidateIdentity().IsValid() || input.output.RuntimeGeneration() == 0 ||
-      input.output.Format() != VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-      realization.executionContext != identity ||
-      realization.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-      realization.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
-      realization.transfer != KODI::VIDEO::OutputColorTransfer::PQ ||
-      realization.primaries != KODI::VIDEO::OutputColorPrimaries::BT2020 ||
-      realization.channelDepth != 10 || !representation || !representation->IsValid() ||
-      representation->format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-      representation->extent.width != input.output.Extent().width ||
-      representation->extent.height != input.output.Extent().height ||
-      representation->signal.signal != VulkanWaylandPresentationSignal::PQ)
+  const bool outputContextMatches = input.output.ExecutionContext() == identity;
+  const bool realizationContextMatches = realization.executionContext == identity;
+  const bool candidateValid = input.output.CandidateIdentity().IsValid();
+  const bool runtimeGenerationValid = input.output.RuntimeGeneration() != 0;
+  const bool outputFormatValid = input.output.Format() == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  const bool realizationFormatValid = realization.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  const bool surfaceEncodingValid = realization.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  const bool transferValid = realization.transfer == KODI::VIDEO::OutputColorTransfer::PQ;
+  const bool primariesValid = realization.primaries == KODI::VIDEO::OutputColorPrimaries::BT2020;
+  const bool depthValid = realization.channelDepth == 10;
+  const bool representationPresent = representation.has_value();
+  const bool representationValid = representationPresent && representation->IsValid();
+  const bool representationFormatValid = representationValid &&
+      representation->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  const bool representationExtentValid = representationValid &&
+      representation->extent.width == input.output.Extent().width &&
+      representation->extent.height == input.output.Extent().height;
+  const bool representationSignalValid = representationValid &&
+      representation->signal.signal == VulkanWaylandPresentationSignal::PQ;
+  invalid = !outputContextMatches || !realizationContextMatches
+                ? Invalid::EXECUTION_CONTEXT_MISMATCH
+            : !candidateValid ? Invalid::CANDIDATE_IDENTITY_INVALID
+            : !runtimeGenerationValid ? Invalid::RUNTIME_GENERATION_INVALID
+            : !outputFormatValid ? Invalid::OUTPUT_FORMAT_MISMATCH
+            : !realizationFormatValid ? Invalid::REALIZATION_FORMAT_MISMATCH
+            : !surfaceEncodingValid ? Invalid::SURFACE_ENCODING_MISMATCH
+            : !transferValid ? Invalid::TRANSFER_MISMATCH
+            : !primariesValid ? Invalid::PRIMARIES_MISMATCH
+            : !depthValid ? Invalid::CHANNEL_DEPTH_MISMATCH
+            : !representationPresent ? Invalid::REPRESENTATION_ABSENT
+            : !representationValid ? Invalid::REPRESENTATION_INVALID
+            : !representationFormatValid ? Invalid::REPRESENTATION_FORMAT_MISMATCH
+            : !representationExtentValid ? Invalid::REPRESENTATION_EXTENT_MISMATCH
+            : !representationSignalValid ? Invalid::REPRESENTATION_SIGNAL_MISMATCH
+                                         : Invalid::NONE;
+  if (invalid != Invalid::NONE)
+  {
+    const uint64_t mask = static_cast<uint64_t>(outputContextMatches) |
+        (static_cast<uint64_t>(realizationContextMatches) << 1U) |
+        (static_cast<uint64_t>(candidateValid) << 2U) |
+        (static_cast<uint64_t>(runtimeGenerationValid) << 3U) |
+        (static_cast<uint64_t>(outputFormatValid) << 4U) |
+        (static_cast<uint64_t>(realizationFormatValid) << 5U) |
+        (static_cast<uint64_t>(surfaceEncodingValid) << 6U) |
+        (static_cast<uint64_t>(transferValid) << 7U) |
+        (static_cast<uint64_t>(primariesValid) << 8U) |
+        (static_cast<uint64_t>(depthValid) << 9U) |
+        (static_cast<uint64_t>(representationPresent) << 10U) |
+        (static_cast<uint64_t>(representationValid) << 11U) |
+        (static_cast<uint64_t>(representationFormatValid) << 12U) |
+        (static_cast<uint64_t>(representationExtentValid) << 13U) |
+        (static_cast<uint64_t>(representationSignalValid) << 14U);
+    recordInvalid(invalid,
+                  mask,
+                  input.output.RuntimeGeneration());
     return {VulkanRuntimePqPresentationGraphStatus::INVALID_INPUT, nullptr};
+  }
 
   return {VulkanRuntimePqPresentationGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimePqPresentationGraph>(
@@ -55,16 +127,110 @@ VulkanRuntimePqPresentationGraph::Create(const VulkanRuntimePqPresentationGraphI
 
 bool VulkanRuntimePqPresentationGraph::CanPresent() const noexcept
 {
-  if (!m_foundation || !m_wayland || !m_output || !m_wayland->Target().IsReady())
-    return false;
-  const auto* output = ReadyOutput();
-  if (!output)
-    return false;
-  const auto* swapchain = m_wayland->Target().Swapchain();
-  const auto* lifecycle = m_wayland->Target().Lifecycle();
-  return swapchain && lifecycle && swapchain->IsValid() &&
-         swapchain->ExecutionContext() == m_identity &&
-         IsVulkanPqPresentationCompatible(*output, m_wayland->Realization(), *swapchain);
+  // Preserve the production short-circuit order: later accessors are only called after their
+  // owning objects and earlier prerequisites have passed. The mask is an observation of these
+  // same checks, not a second admission policy.
+  uint16_t firstFailedPredicate{};
+  uint64_t passed{};
+  static std::atomic<uint64_t> nextDiagnosticId{1};
+  const uint64_t diagnosticId = KODI::UTILS::FlightRecorderIsEnabled()
+                                    ? nextDiagnosticId.fetch_add(1, std::memory_order_relaxed)
+                                    : 0;
+  const VulkanCompletedPqOutput* output{};
+  const auto pass = [this, &passed, diagnosticId, &output](unsigned bit, bool value) noexcept
+  {
+    if (value)
+      passed |= uint64_t{1} << bit;
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+          value ? KODI::UTILS::FlightEvent::STATE : KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(value), 283,
+          {diagnosticId,
+           m_output && m_output->CandidateIdentity().IsValid()
+               ? m_output->CandidateIdentity().value
+               : 0,
+           m_output ? m_output->RuntimeGeneration() : 0,
+           static_cast<uint64_t>(bit + 1), static_cast<uint64_t>(value), 1,
+           static_cast<uint64_t>(value), m_identity.contextGeneration,
+           output ? output->view.handle.targetGeneration : 0,
+           output && output->videoSourceIdentity ? output->videoSourceIdentity->epoch : 0,
+           output && output->videoSourceIdentity ? output->videoSourceIdentity->sequence : 0,
+           output && output->workTicket ? output->workTicket->identity.value : 0});
+    return value;
+  };
+  bool result = pass(0, m_foundation != nullptr);
+  if (!result) firstFailedPredicate = 1;
+  if (result)
+  {
+    result = pass(1, m_wayland != nullptr);
+    if (!result) firstFailedPredicate = 2;
+  }
+  if (result)
+  {
+    result = pass(2, m_output != nullptr);
+    if (!result) firstFailedPredicate = 3;
+  }
+  if (result)
+  {
+    result = pass(3, m_wayland->Target().IsReady());
+    if (!result) firstFailedPredicate = 4;
+  }
+  if (result)
+  {
+    output = ReadyOutput();
+    result = pass(4, output != nullptr);
+    if (!result) firstFailedPredicate = 5;
+  }
+  const VulkanWaylandSwapchain* swapchain{};
+  const VulkanWaylandFrameLifecycle* lifecycle{};
+  if (result)
+  {
+    swapchain = m_wayland->Target().Swapchain();
+    result = pass(5, swapchain != nullptr);
+    if (!result) firstFailedPredicate = 6;
+  }
+  if (result)
+  {
+    lifecycle = m_wayland->Target().Lifecycle();
+    result = pass(6, lifecycle != nullptr);
+    if (!result) firstFailedPredicate = 7;
+  }
+  if (result)
+  {
+    result = pass(7, swapchain->IsValid());
+    if (!result) firstFailedPredicate = 8;
+  }
+  if (result)
+  {
+    result = pass(8, swapchain->ExecutionContext() == m_identity);
+    if (!result) firstFailedPredicate = 9;
+  }
+  if (result)
+  {
+    result = pass(9, IsVulkanPqPresentationCompatible(
+                         *output, m_wayland->Realization(), *swapchain));
+    if (!result) firstFailedPredicate = 10;
+  }
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto source = output ? output->videoSourceIdentity : std::nullopt;
+    const auto ticket = output ? output->workTicket : std::nullopt;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+        result ? KODI::UTILS::FlightEvent::ADMIT : KODI::UTILS::FlightEvent::REJECT,
+        firstFailedPredicate, 271,
+        {diagnosticId, passed, firstFailedPredicate,
+         output ? output->candidate.value : (m_output ? m_output->CandidateIdentity().value : 0),
+         output ? output->runtimeGeneration : (m_output ? m_output->RuntimeGeneration() : 0),
+         source ? source->epoch : 0, source ? source->sequence : 0,
+         source ? source->timelineGeneration : 0,
+         ticket ? ticket->identity.value : 0,
+         output ? output->view.handle.targetGeneration : 0,
+         swapchain ? swapchain->Generation() : 0,
+         m_identity.contextGeneration});
+  }
+  return result;
 }
 
 const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() const noexcept
@@ -159,20 +325,115 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
                                                           std::optional<KODI::VIDEO::VideoPresentationPermit> permit,
                                                           KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks) noexcept
 {
+  using Invalid = KODI::UTILS::FlightPqPresentInvalidReason;
+  const uint64_t invocation = KODI::UTILS::FlightRecorderIsEnabled()
+                                  ? ++m_nextDiagnosticInvocation : 0;
+  const auto* currentOutput = m_output && m_output->Publication().Current()
+                                  ? &*m_output->Publication().Current() : nullptr;
+  const auto ticket = currentOutput ? currentOutput->workTicket : std::nullopt;
+  const auto source = currentOutput ? currentOutput->videoSourceIdentity : std::nullopt;
+  const auto targetGeneration = currentOutput ? currentOutput->view.handle.targetGeneration : 0;
+  const auto recordDecision = [this, invocation, &ticket, &source, targetGeneration, &permit](
+                                  VulkanRuntimePqPresentationGraphStatus decision,
+                                  uint64_t executorResult = 0) noexcept {
+    if (!KODI::UTILS::FlightRecorderIsEnabled())
+      return;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+        decision == VulkanRuntimePqPresentationGraphStatus::FAILED ||
+                decision == VulkanRuntimePqPresentationGraphStatus::INVALID_INPUT
+            ? KODI::UTILS::FlightEvent::REJECT
+            : KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(decision), 286,
+        {invocation, m_output ? m_output->CandidateIdentity().value : 0,
+         m_output ? m_output->RuntimeGeneration() : 0,
+         source ? source->epoch : 0, source ? source->sequence : 0,
+         source ? source->timelineGeneration : 0,
+         ticket ? ticket->identity.value : 0, permit ? permit->identity.value : 0,
+         targetGeneration,
+         m_executor ? static_cast<uint64_t>(m_executor->State()) : 0,
+         executorResult, m_wayland && m_wayland->Target().IsReady()});
+  };
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::SELECT,
+        0, 254,
+        {invocation, m_output ? m_output->CandidateIdentity().value : 0,
+         m_output ? m_output->RuntimeGeneration() : 0,
+         source ? source->epoch : 0, source ? source->sequence : 0,
+         source ? source->timelineGeneration : 0,
+         ticket ? ticket->identity.value : 0, currentOutput ? currentOutput->publicationGeneration : 0,
+         currentOutput ? currentOutput->view.handle.slot : 0,
+         currentOutput ? currentOutput->view.handle.slotGeneration : 0,
+         currentOutput ? currentOutput->view.handle.targetGeneration : 0,
+         permit ? permit->identity.value : 0});
+    if (permitCallbacks.diagnosticWsiDecisionIdentity != 0)
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+          1, 297,
+          {permitCallbacks.diagnosticWsiDecisionIdentity, invocation,
+           permit ? permit->identity.value : 0, permit ? permit->feedbackId : 0,
+           m_output ? m_output->CandidateIdentity().value : 0,
+           m_output ? m_output->RuntimeGeneration() : 0,
+           source ? source->epoch : 0, source ? source->sequence : 0,
+           source ? source->timelineGeneration : 0,
+           ticket ? ticket->identity.value : 0,
+           currentOutput ? currentOutput->publicationGeneration : 0,
+           targetGeneration});
+  }
   if (!m_foundation || !m_wayland || !m_output || m_identity !=
           m_foundation->Device().ExecutionContext())
+  {
+    const auto reason = !m_foundation ? Invalid::FOUNDATION_MISSING :
+                        !m_wayland ? Invalid::WAYLAND_MISSING :
+                        !m_output ? Invalid::OUTPUT_GRAPH_MISSING : Invalid::EXECUTION_CONTEXT_MISMATCH;
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(reason), 255,
+          {invocation, m_output ? m_output->CandidateIdentity().value : 0,
+           m_output ? m_output->RuntimeGeneration() : 0,
+           currentOutput && source ? source->epoch : 0,
+           currentOutput && source ? source->sequence : 0,
+           currentOutput && source ? source->timelineGeneration : 0,
+           ticket ? ticket->identity.value : 0, permit ? permit->identity.value : 0,
+           m_identity.contextGeneration,
+           m_foundation && m_foundation->HasDevice()
+               ? m_foundation->Device().ExecutionContext().contextGeneration : 0,
+           static_cast<uint64_t>(m_executor != nullptr), 0});
     return VulkanRuntimePqPresentationGraphStatus::INVALID_INPUT;
+  }
   if (!m_wayland->Target().IsReady())
+  {
+    recordDecision(VulkanRuntimePqPresentationGraphStatus::TARGET_NOT_READY);
     return VulkanRuntimePqPresentationGraphStatus::TARGET_NOT_READY;
+  }
 
   if (!m_executor)
   {
     const auto& published = m_output->Publication().Current();
     if (published && published->videoSourceIdentity && !permit)
+    {
+      if (KODI::UTILS::FlightRecorderIsEnabled())
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
+            static_cast<uint16_t>(Invalid::VIDEO_OUTPUT_WITHOUT_PERMIT), 255,
+            {invocation, published->videoSourceIdentity->epoch,
+             published->videoSourceIdentity->sequence,
+             published->videoSourceIdentity->timelineGeneration,
+             published->workTicket ? published->workTicket->identity.value : 0,
+             published->publicationGeneration, published->view.handle.slot,
+             published->view.handle.slotGeneration, published->view.handle.targetGeneration,
+             0, published->candidate.value, published->runtimeGeneration});
       return VulkanRuntimePqPresentationGraphStatus::INVALID_INPUT;
+    }
     auto output = m_output->Publication().Take();
     if (!output)
+    {
+      recordDecision(VulkanRuntimePqPresentationGraphStatus::NO_COMPLETED_OUTPUT);
       return VulkanRuntimePqPresentationGraphStatus::NO_COMPLETED_OUTPUT;
+    }
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::OUTPUT_SLOT, KODI::UTILS::FlightEvent::SELECT, 1, 206,
         {output->videoSourceIdentity ? output->videoSourceIdentity->epoch : 0,
@@ -186,7 +447,21 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
     auto* swapchain = m_wayland->Target().Swapchain();
     auto* lifecycle = m_wayland->Target().Lifecycle();
     if (!swapchain || !lifecycle)
+    {
+      const auto reason = !swapchain ? Invalid::SWAPCHAIN_MISSING : Invalid::LIFECYCLE_MISSING;
+      if (KODI::UTILS::FlightRecorderIsEnabled())
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
+            static_cast<uint16_t>(reason), 255,
+            {invocation, output->videoSourceIdentity ? output->videoSourceIdentity->epoch : 0,
+             output->videoSourceIdentity ? output->videoSourceIdentity->sequence : 0,
+             output->videoSourceIdentity ? output->videoSourceIdentity->timelineGeneration : 0,
+             output->workTicket ? output->workTicket->identity.value : 0,
+             output->publicationGeneration, output->view.handle.slot,
+             output->view.handle.slotGeneration, output->view.handle.targetGeneration,
+             m_wayland->Target().IsReady(), swapchain != nullptr, lifecycle != nullptr});
       return VulkanRuntimePqPresentationGraphStatus::INVALID_INPUT;
+    }
     m_executor = std::make_unique<VulkanPqWaylandPresentationExecutor>(
         std::move(*output), m_wayland->Realization(), *swapchain, *lifecycle,
         m_foundation->Commands(), m_foundation->Completion(),
@@ -198,17 +473,60 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
   }
 
   if (m_executor->State() == VulkanWaylandPresentationStatus::PENDING)
+  {
+    recordDecision(VulkanRuntimePqPresentationGraphStatus::PENDING,
+                   static_cast<uint64_t>(VulkanWaylandPresentationStatus::PENDING));
     return VulkanRuntimePqPresentationGraphStatus::PENDING;
+  }
 
   const auto result = m_executor->Execute(semaphoreIndex, timeoutNanoseconds);
   if (result == VulkanWaylandPresentationStatus::SUCCESS ||
       result == VulkanWaylandPresentationStatus::ACQUIRE_SUBOPTIMAL)
+  {
+    recordDecision(VulkanRuntimePqPresentationGraphStatus::SUBMITTED,
+                   static_cast<uint64_t>(result));
     return VulkanRuntimePqPresentationGraphStatus::SUBMITTED;
+  }
+  if (result == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+  {
+    m_executor.reset();
+    recordDecision(VulkanRuntimePqPresentationGraphStatus::CANCELLED,
+                   static_cast<uint64_t>(result));
+    return VulkanRuntimePqPresentationGraphStatus::CANCELLED;
+  }
+  if (result == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+      result == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
+  {
+    recordDecision(VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE,
+                   static_cast<uint64_t>(result));
+    return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+  }
   if (result == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
       result == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT)
+  {
+    recordDecision(VulkanRuntimePqPresentationGraphStatus::NO_IMAGE_AVAILABLE,
+                   static_cast<uint64_t>(result));
+    return VulkanRuntimePqPresentationGraphStatus::NO_IMAGE_AVAILABLE;
+  }
+  if (result == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
+  {
+    recordDecision(VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE,
+                   static_cast<uint64_t>(result));
     return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+  }
   if (result == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_PENDING)
+  {
+    recordDecision(VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE,
+                   static_cast<uint64_t>(result));
     return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+  }
+  if ((result == VulkanWaylandPresentationStatus::ACQUIRE_OUT_OF_DATE ||
+       result == VulkanWaylandPresentationStatus::ACQUIRE_SURFACE_LOST ||
+       result == VulkanWaylandPresentationStatus::ACQUIRE_DEVICE_LOST) &&
+      m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+    m_executor.reset();
+  recordDecision(VulkanRuntimePqPresentationGraphStatus::FAILED,
+                 static_cast<uint64_t>(result));
   return VulkanRuntimePqPresentationGraphStatus::FAILED;
 }
 
@@ -216,6 +534,26 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
 {
   if (!m_executor)
     return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
+  if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+  {
+    m_executor.reset();
+    return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
+  }
+  if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
+    return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+  if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
+  {
+    const auto status = m_executor->Reconcile();
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+        status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
+      return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+    {
+      m_executor.reset();
+      return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
+    }
+    return VulkanRuntimePqPresentationGraphStatus::FAILED;
+  }
   if (m_executor->IsWaitingForPresentRelease())
   {
     const auto status = m_executor->Reconcile();
@@ -223,6 +561,29 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
       return VulkanRuntimePqPresentationGraphStatus::PENDING;
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_READY)
       return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+    return VulkanRuntimePqPresentationGraphStatus::FAILED;
+  }
+  if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
+  {
+    const auto status = m_executor->Reconcile();
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+    {
+      m_executor.reset();
+      return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
+    }
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+        status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
+      return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
+        status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT)
+    {
+      return VulkanRuntimePqPresentationGraphStatus::NO_IMAGE_AVAILABLE;
+    }
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
+      return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+    if (status == VulkanWaylandPresentationStatus::PENDING ||
+        status == VulkanWaylandPresentationStatus::CONTAINED)
+      return VulkanRuntimePqPresentationGraphStatus::PENDING;
     return VulkanRuntimePqPresentationGraphStatus::FAILED;
   }
   if (m_executor->State() != VulkanWaylandPresentationStatus::PENDING &&
@@ -246,10 +607,81 @@ bool VulkanRuntimePqPresentationGraph::HasOutstandingOwnership() const noexcept
   return m_executor != nullptr;
 }
 
+void VulkanRuntimePqPresentationGraph::RecordShutdownOwnership(
+    uint64_t runtimeOwner, uint64_t runtimeGeneration) const noexcept
+{
+  using KODI::UTILS::FlightComponent;
+  using KODI::UTILS::FlightEvent;
+  using KODI::UTILS::FlightPresentationOwnershipReason;
+  if (!KODI::UTILS::FlightRecorderIsEnabled() || !m_executor || !m_wayland)
+    return;
+
+  const auto* output = m_executor->CompletedSource();
+  const auto& acquired = m_executor->AcquiredImage();
+  const auto* swapchain = m_wayland->Target().Swapchain();
+  const auto* lifecycle = m_wayland->Target().Lifecycle();
+  const auto* image = lifecycle && acquired.IsValid() ? lifecycle->Record(acquired.index) : nullptr;
+  const auto* operation = image && image->presentOperation ? &*image->presentOperation : nullptr;
+  const auto* permit = m_executor->Permit() ? &*m_executor->Permit() : nullptr;
+  const auto* ticket = output && output->workTicket ? &*output->workTicket : nullptr;
+  const auto* source = output && output->videoSourceIdentity ? &*output->videoSourceIdentity : nullptr;
+
+  KODI::UTILS::RecordFlightEvent(
+      FlightComponent::PRESENTATION_OWNERSHIP, FlightEvent::STATE,
+      static_cast<uint16_t>(m_executor->State()),
+      static_cast<uint16_t>(FlightPresentationOwnershipReason::REQUEST),
+      {runtimeOwner, runtimeGeneration, output ? output->candidate.value : 0,
+       source ? source->epoch : 0, source ? source->sequence : 0,
+       source ? source->timelineGeneration : 0,
+       ticket ? ticket->identity.authorityGeneration : 0,
+       ticket ? ticket->identity.value : 0,
+       swapchain ? swapchain->SurfaceGeneration() : 0,
+       swapchain ? swapchain->Generation() : 0, acquired.index, acquired.imageGeneration});
+  KODI::UTILS::RecordFlightEvent(
+      FlightComponent::PRESENTATION_OWNERSHIP, FlightEvent::STATE,
+      static_cast<uint16_t>(m_executor->State()),
+      static_cast<uint16_t>(FlightPresentationOwnershipReason::EXECUTION_STATE),
+      {runtimeOwner, runtimeGeneration, output ? output->candidate.value : 0,
+       acquired.index, acquired.imageGeneration,
+       static_cast<uint64_t>(m_executor->State()), image ? static_cast<uint64_t>(image->state) : 0,
+       m_executor->CompletionToken().timelineValue, m_executor->Recording().instance.value,
+       static_cast<uint64_t>(reinterpret_cast<uintptr_t>(acquired.acquireFence)),
+       permit ? permit->identity.authorityGeneration : 0,
+       permit ? permit->identity.value : 0});
+  KODI::UTILS::RecordFlightEvent(
+      FlightComponent::PRESENTATION_OWNERSHIP, FlightEvent::STATE,
+      operation ? static_cast<uint16_t>(operation->status) : 0,
+      static_cast<uint16_t>(FlightPresentationOwnershipReason::OUTPUT_STATE),
+      {runtimeOwner, runtimeGeneration,
+       swapchain ? swapchain->Generation() : 0, acquired.index, acquired.imageGeneration,
+       output ? output->view.handle.poolGeneration : 0,
+       output ? output->view.handle.slot : 0,
+       output ? output->view.handle.slotGeneration : 0,
+       output ? output->view.handle.targetGeneration : 0,
+       permit ? permit->feedbackId : 0,
+       operation ? operation->identity.serial : 0,
+       operation && operation->releaseFenceRequired ? uint64_t{1} : uint64_t{0}});
+}
+
+VulkanRuntimePqPresentationGraphStatus
+VulkanRuntimePqPresentationGraph::CancelPendingAcquire() noexcept
+{
+  if (!m_executor)
+    return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
+  const auto status = m_executor->CancelAcquireRequest();
+  if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+  {
+    m_executor.reset();
+    return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
+  }
+  if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+      status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
+    return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+  return VulkanRuntimePqPresentationGraphStatus::FAILED;
+}
+
 bool VulkanRuntimePqPresentationGraph::IsPending() const noexcept
 {
-  return m_executor && (m_executor->State() == VulkanWaylandPresentationStatus::PENDING ||
-                        m_executor->State() == VulkanWaylandPresentationStatus::CONTAINED ||
-                        m_executor->IsWaitingForPresentRelease());
+  return m_executor && m_executor->IsPending();
 }
 } // namespace KODI::RENDERING::VULKAN

@@ -7,6 +7,7 @@
  */
 
 #include "cores/VideoPlayer/VideoRenderers/PresentationScheduler.h"
+#include "cores/VideoPlayer/VideoRenderers/PresentationPhase.h"
 
 #include <gtest/gtest.h>
 
@@ -17,6 +18,36 @@
 #include <random>
 
 using namespace KODI::VIDEO;
+
+TEST(TestPresentationPhase, AveragingAcrossPeriodBoundaryUsesCircularPhase)
+{
+  constexpr double period = 41'708.333333;
+  CircularPhaseAccumulator samples;
+  for (int i = 0; i < 16; ++i)
+  {
+    samples.Add(period * 0.98, period);
+    samples.Add(period * 1.02, period);
+  }
+
+  ASSERT_EQ(samples.Samples(), 32);
+  const auto mean = samples.Mean();
+  ASSERT_TRUE(mean);
+  EXPECT_NEAR(*mean, 0.0, period * 1e-12);
+}
+
+TEST(TestPresentationPhase, RateChangeStartsANewPhaseWindow)
+{
+  constexpr double periodA = 41'708.333333;
+  constexpr double periodB = 6'946.759259;
+  CircularPhaseAccumulator samples;
+  samples.Add(periodA * 0.25, periodA);
+  samples.Add(periodB * 0.25, periodB);
+
+  EXPECT_EQ(samples.Samples(), 1);
+  EXPECT_DOUBLE_EQ(samples.Period(), periodB);
+  ASSERT_TRUE(samples.Mean());
+  EXPECT_NEAR(*samples.Mean(), periodB * 0.25, periodB * 1e-12);
+}
 
 namespace
 {

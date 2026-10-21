@@ -2021,7 +2021,7 @@ void CVideoPlayer::Prepare()
                   starttime.count());
     }
 
-    CLog::Log(LOGWARNING,
+    CLog::Log(LOGINFO,
               "CLOCKOWNER request reason=startup-position pts={} timeline={}",
               DVD_MSEC_TO_TIME(starttime.count()),
               m_clock.GetTimelineGeneration());
@@ -2308,7 +2308,7 @@ void CVideoPlayer::Process()
       }
       if (m_dvd.syncClock)
       {
-        CLog::Log(LOGWARNING,
+        CLog::Log(LOGINFO,
                   "CLOCKOWNER request reason=dvd-menu-sync pts={} timeline={}",
                   pPacket->dts,
                   m_clock.GetTimelineGeneration());
@@ -2882,7 +2882,7 @@ void CVideoPlayer::HandlePlaySpeed()
       }
 
       CLog::Log(
-          LOGWARNING,
+          LOGINFO,
           "CLOCKFRONTIER reason=stream-sync "
           "timeline={} chosen={} basis={} "
           "audioFrontier={} videoFrontier={} "
@@ -2903,7 +2903,7 @@ void CVideoPlayer::HandlePlaySpeed()
           m_playSpeed == DVD_PLAYSPEED_PAUSE);
 
       CLog::Log(
-          LOGWARNING,
+          LOGINFO,
           "CLOCKOWNER request reason=stream-sync pts={} timeline={} "
           "audioStart={} audioCache={} audioTotal={} audioPackets={} "
           "videoStart={} videoCache={} videoTotal={} videoPackets={} paused={}",
@@ -3109,7 +3109,7 @@ void CVideoPlayer::TimelineNormalizer::Reset(KODI::VIDEO::VideoLifecycleTransiti
   const uint64_t previousGeneration = m_generation;
   m_offset = 0.0;
   ++m_generation;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGWARNING,
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
             "VIDEOTIMELINE transition oldTimeline={} newTimeline={} reason={}",
             previousGeneration, m_generation,
             KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
@@ -3671,7 +3671,7 @@ void CVideoPlayer::HandleMessages()
       CDVDMsgPlayerSeek& msg(*std::static_pointer_cast<CDVDMsgPlayerSeek>(pMsg));
 
       CLog::Log(
-          LOGWARNING,
+          LOGINFO,
           "SEEKTRACE request targetMs={} backward={} accurate={} sync={} trickplay={} "
           "relative={} timeline={} clock={:.3f}",
           msg.GetTime(),
@@ -3746,7 +3746,7 @@ void CVideoPlayer::HandleMessages()
         m_State.lastSeek = m_clock.GetAbsoluteClock();
 
         CLog::Log(
-            LOGWARNING,
+            LOGINFO,
             "SEEKTRACE demux-complete targetMs={} startPts={:.3f} backward={} "
             "accurate={} sync={} timelineBeforeFlush={}",
             time,
@@ -3759,7 +3759,7 @@ void CVideoPlayer::HandleMessages()
         FlushBuffers(start, msg.GetAccurate(), msg.GetSync(), VideoFlushPolicy::INVALIDATE,
                      KODI::VIDEO::VideoLifecycleTransitionReason::SEEK);
 
-        CLog::Log(LOGWARNING,
+        CLog::Log(LOGINFO,
                   "SEEKTRACE flush-complete targetMs={} startPts={:.3f} timeline={}",
                   time,
                   start,
@@ -4316,7 +4316,7 @@ void CVideoPlayer::SetCaching(ECacheState state)
   if(m_caching == state)
     return;
 
-  CLog::Log(LOGWARNING,
+  CLog::Log(LOGINFO,
             "CACHESTATE transition old={} new={} playSpeed={} streamSpeed={} clockPaused={}",
             static_cast<int>(m_caching),
             static_cast<int>(state),
@@ -4347,7 +4347,7 @@ void CVideoPlayer::SetCaching(ECacheState state)
 
   m_clock.SetSpeedAdjust(0);
 
-  CLog::Log(LOGWARNING,
+  CLog::Log(LOGINFO,
             "CACHESTATE applied state={} playSpeed={} streamSpeed={} clockPaused={} clockSpeed={:.6f}",
             static_cast<int>(m_caching),
             m_playSpeed,
@@ -5473,7 +5473,7 @@ void CVideoPlayer::FlushBuffers(double pts,
 
   if (pts != DVD_NOPTS_VALUE && sync)
   {
-    CLog::Log(LOGWARNING,
+    CLog::Log(LOGINFO,
               "CLOCKOWNER request reason=flush-target pts={} timeline={} accurate={} "
               "policy={}",
               pts,

@@ -142,7 +142,18 @@ TEST(VulkanDiagnosticControlTest, OnlyRoutineStaleRecoveryRejectionUsesVideoCate
                                                  "VIDEORECOVERY begin decoder-reopen trigger={}"));
 }
 
-TEST(VulkanDiagnosticControlTest, ExplicitCategoryGateCanSuppressOnlyTransientUnavailable)
+TEST(VulkanDiagnosticControlTest, ExpectedCurrentIdentityRejectionIsCategoryGated)
+{
+  const auto disabled = VulkanDiagnosticControl::Parse("");
+  const auto video = VulkanDiagnosticControl::Parse("video");
+  constexpr auto rejection =
+      "R1-CURRENT-AUTHORIZATION result=REJECTED reason=TIMELINE_GENERATION_MISMATCH";
+  EXPECT_FALSE(VulkanDiagnosticControl::ShouldLog(disabled, LOGINFO, rejection));
+  EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(video, LOGINFO, rejection));
+  EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(disabled, LOGERROR, rejection));
+}
+
+TEST(VulkanDiagnosticControlTest, KnownCategoryPrecedesGenericFailureWords)
 {
   const auto disabled = VulkanDiagnosticControl::Parse("");
   const auto composition = VulkanDiagnosticControl::Parse("composition");
@@ -150,9 +161,11 @@ TEST(VulkanDiagnosticControlTest, ExplicitCategoryGateCanSuppressOnlyTransientUn
       disabled, VulkanDiagnosticCategory::COMPOSITION, LOGINFO));
   EXPECT_TRUE(VulkanDiagnosticControl::ShouldLogCategory(
       composition, VulkanDiagnosticCategory::COMPOSITION, LOGINFO));
-  EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(
-      disabled, LOGINFO,
-      "VULKAN-VIDEO-COMPOSITION VIDEO_UNAVAILABLE predicate=PUBLICATION_JOIN reason={}"));
+  constexpr auto unavailable =
+      "VULKAN-VIDEO-COMPOSITION VIDEO_UNAVAILABLE predicate=PUBLICATION_JOIN reason={}";
+  EXPECT_FALSE(VulkanDiagnosticControl::ShouldLog(disabled, LOGINFO, unavailable));
+  EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(composition, LOGINFO, unavailable));
+  EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(disabled, LOGERROR, unavailable));
   EXPECT_TRUE(
       VulkanDiagnosticControl::ShouldLogCategory(VulkanDiagnosticCategory::COMPOSITION, LOGERROR));
 }

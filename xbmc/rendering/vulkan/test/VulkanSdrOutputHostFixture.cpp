@@ -249,7 +249,7 @@ bool VulkanSdrOutputHostFixture::Build(uint64_t realizationGeneration)
   VulkanSdrOutputRequest request{
       std::move(sourceLease), sourceView,
       VulkanGuiWorkingTargetContract::SignalEnvelope(sourceView.identity.targetGeneration),
-      m_transform, 1, realizationGeneration, m_descriptorSet};
+      m_transform, 1, realizationGeneration, m_descriptorSet, {}};
   if (executor.Execute(std::move(request)) != VulkanSdrOutputExecutorStatus::SUCCESS ||
       !Poll(executor))
     return false;

@@ -210,6 +210,8 @@ struct WaylandImageDescriptionOwnerTask
 {
   std::function<void()> execute;
   std::function<void()> reconcile;
+  // Numeric WaylandOwnerTaskPurpose; carried only for forensic attribution.
+  uint8_t diagnosticPurpose{};
 };
 
 enum class WaylandCandidateImageDescriptionAttachmentExecutionResult

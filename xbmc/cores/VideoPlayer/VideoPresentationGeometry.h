@@ -90,6 +90,7 @@ struct VideoSourceGeometry
   VideoSourceFactOrigin orientationOrigin{VideoSourceFactOrigin::UNRESOLVED};
   int orientationDegrees{};
 
+
   [[nodiscard]] bool IsStructurallyValid() const noexcept;
 };
 
@@ -142,12 +143,22 @@ struct VideoPresentationGeometryPublication
   VideoSourceGeometry source;
   VideoSemanticGeometrySnapshot semantic;
 
+
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
     return frame.IsPresentationAdmissible() && source.IsStructurallyValid() &&
            semantic.IsStructurallyValid() && source.frame == frame;
   }
 };
+
+// Bind canonical semantic geometry to an exact source geometry. This is
+// intentionally independent of scheduler CURRENT: callers may derive a
+// preparation snapshot from an authentic queued source, while presentation
+// authority remains a separate RenderManager contract.
+[[nodiscard]] std::optional<VideoPresentationGeometryPublication>
+MakeVideoPresentationGeometryPublication(
+    const VideoSourceGeometry& source,
+    const VideoSemanticGeometrySnapshot& semantic) noexcept;
 
 struct PresentationTargetGeometry
 {

@@ -9,6 +9,7 @@
 #include "ApplicationMessenger.h"
 
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "guilib/GUIMessage.h"
 #include "messaging/IMessageTarget.h"
 #include "threads/SingleLock.h"
@@ -123,7 +124,10 @@ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
     m_vecWindowMessages.push(msg);
   else
     m_vecMessages.push(msg);
-  lock.unlock(); // this releases the lock on the vec of messages and
+  lock.unlock();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable();
+  // this releases the lock on the vec of messages and
       //   allows the ProcessMessage to execute and therefore
       //   delete the message itself. Therefore any access
       //   of the message itself after this point constitutes

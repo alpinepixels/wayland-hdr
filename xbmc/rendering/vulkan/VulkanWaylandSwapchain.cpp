@@ -54,7 +54,8 @@ VulkanWaylandSwapchain::VulkanWaylandSwapchain(VulkanWaylandSwapchain&& other) n
     m_images(std::move(other.m_images)),
     m_nextPresentSerial(std::exchange(other.m_nextPresentSerial, 1)),
     m_presentFenceEnabled(std::exchange(other.m_presentFenceEnabled, false)),
-    m_acquiredImageReleaseEnabled(std::exchange(other.m_acquiredImageReleaseEnabled, false))
+    m_acquiredImageReleaseEnabled(std::exchange(other.m_acquiredImageReleaseEnabled, false)),
+    m_hostObservableAcquire(std::exchange(other.m_hostObservableAcquire, false))
 {
 }
 
@@ -82,6 +83,7 @@ VulkanWaylandSwapchain& VulkanWaylandSwapchain::operator=(
     m_presentFenceEnabled = std::exchange(other.m_presentFenceEnabled, false);
     m_acquiredImageReleaseEnabled =
         std::exchange(other.m_acquiredImageReleaseEnabled, false);
+    m_hostObservableAcquire = std::exchange(other.m_hostObservableAcquire, false);
   }
   return *this;
 }
@@ -101,6 +103,9 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
       api.destroySwapchain == nullptr || api.getSwapchainImages == nullptr ||
       api.createImageView == nullptr || api.destroyImageView == nullptr ||
       api.createSemaphore == nullptr || api.destroySemaphore == nullptr ||
+      (request.hostObservableAcquire &&
+       (api.createFence == nullptr || api.destroyFence == nullptr || api.resetFences == nullptr ||
+        api.getFenceStatus == nullptr)) ||
       (request.presentFenceEnabled &&
        (api.createFence == nullptr || api.destroyFence == nullptr || api.resetFences == nullptr ||
         api.getFenceStatus == nullptr)) ||
@@ -253,6 +258,32 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
       api.destroySwapchain(request.device, swapchain, nullptr);
       return VulkanWaylandSwapchainStatus::SYNCHRONIZATION_FAILED;
     }
+    if (request.hostObservableAcquire)
+    {
+      VkFenceCreateInfo acquireFenceInfo{};
+      acquireFenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+      acquireFenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+      if (api.createFence(request.device, &acquireFenceInfo, nullptr, &record.acquireFence) !=
+              VK_SUCCESS ||
+          record.acquireFence == VK_NULL_HANDLE)
+      {
+        api.destroySemaphore(request.device, record.acquireSemaphore, nullptr);
+        api.destroySemaphore(request.device, record.renderFinishedSemaphore, nullptr);
+        api.destroyImageView(request.device, record.view, nullptr);
+        for (const auto& created : records)
+        {
+          if (created.acquireFence != VK_NULL_HANDLE)
+            api.destroyFence(request.device, created.acquireFence, nullptr);
+          if (created.presentFence != VK_NULL_HANDLE)
+            api.destroyFence(request.device, created.presentFence, nullptr);
+          api.destroySemaphore(request.device, created.acquireSemaphore, nullptr);
+          api.destroySemaphore(request.device, created.renderFinishedSemaphore, nullptr);
+          api.destroyImageView(request.device, created.view, nullptr);
+        }
+        api.destroySwapchain(request.device, swapchain, nullptr);
+        return VulkanWaylandSwapchainStatus::SYNCHRONIZATION_FAILED;
+      }
+    }
     if (request.presentFenceEnabled)
     {
       VkFenceCreateInfo fenceInfo{};
@@ -260,11 +291,14 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
       if (api.createFence(request.device, &fenceInfo, nullptr, &record.presentFence) != VK_SUCCESS ||
           record.presentFence == VK_NULL_HANDLE)
       {
+        api.destroyFence(request.device, record.acquireFence, nullptr);
         api.destroySemaphore(request.device, record.acquireSemaphore, nullptr);
         api.destroySemaphore(request.device, record.renderFinishedSemaphore, nullptr);
         api.destroyImageView(request.device, record.view, nullptr);
         for (const auto& created : records)
         {
+          if (created.acquireFence != VK_NULL_HANDLE)
+            api.destroyFence(request.device, created.acquireFence, nullptr);
           if (created.presentFence != VK_NULL_HANDLE)
             api.destroyFence(request.device, created.presentFence, nullptr);
           api.destroySemaphore(request.device, created.acquireSemaphore, nullptr);
@@ -294,6 +328,7 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   m_nextPresentSerial = 1;
   m_presentFenceEnabled = request.presentFenceEnabled;
   m_acquiredImageReleaseEnabled = request.acquiredImageReleaseEnabled;
+  m_hostObservableAcquire = request.hostObservableAcquire;
   CLog::Log(LOGINFO,
             "VULKAN_SWAPCHAIN state=READY surface_generation={} swapchain_generation={} "
             "swapchain=0x{:x} old_swapchain=0x{:x} image_count={}",
@@ -312,6 +347,8 @@ void VulkanWaylandSwapchain::Destroy() noexcept
         m_api.destroySemaphore(m_device, image.acquireSemaphore, nullptr);
       if (image.renderFinishedSemaphore != VK_NULL_HANDLE && m_api.destroySemaphore)
         m_api.destroySemaphore(m_device, image.renderFinishedSemaphore, nullptr);
+      if (image.acquireFence != VK_NULL_HANDLE && m_api.destroyFence)
+        m_api.destroyFence(m_device, image.acquireFence, nullptr);
       if (image.presentFence != VK_NULL_HANDLE && m_api.destroyFence)
         m_api.destroyFence(m_device, image.presentFence, nullptr);
       if (image.view != VK_NULL_HANDLE && m_api.destroyImageView)
@@ -336,6 +373,7 @@ void VulkanWaylandSwapchain::Destroy() noexcept
   m_nextPresentSerial = 1;
   m_presentFenceEnabled = false;
   m_acquiredImageReleaseEnabled = false;
+  m_hostObservableAcquire = false;
 }
 
 VkImage VulkanWaylandSwapchain::Image(uint32_t index) const noexcept
@@ -363,19 +401,43 @@ VkSemaphore VulkanWaylandSwapchain::AcquireSemaphore(uint32_t index) const noexc
   return index < m_images.size() ? m_images[index].acquireSemaphore : VK_NULL_HANDLE;
 }
 
+VkFence VulkanWaylandSwapchain::AcquireFence(uint32_t index) const noexcept
+{
+  return index < m_images.size() ? m_images[index].acquireFence : VK_NULL_HANDLE;
+}
+
 VulkanWaylandAcquireStatus VulkanWaylandSwapchain::Acquire(
     uint32_t semaphoreIndex,
     VkFence fence,
     uint64_t timeout,
-    VulkanWaylandAcquiredImage& acquired) noexcept
+    VulkanWaylandAcquiredImage& acquired,
+    uint64_t diagnosticOpportunityIdentity) noexcept
 {
+  static_cast<void>(fence);
   acquired = {};
   if (!IsValid() || m_api.acquireNextImage == nullptr || semaphoreIndex >= m_images.size())
     return VulkanWaylandAcquireStatus::FAILED;
+  auto& acquireRecord = m_images[semaphoreIndex];
+  VkSemaphore acquireSemaphore = acquireRecord.acquireSemaphore;
+  VkFence acquireFence = fence;
+  if (m_hostObservableAcquire)
+  {
+    if (acquireRecord.acquireFence == VK_NULL_HANDLE || acquireRecord.acquireFencePending ||
+        m_api.resetFences(m_device, 1, &acquireRecord.acquireFence) != VK_SUCCESS)
+      return VulkanWaylandAcquireStatus::FAILED;
+    acquireSemaphore = VK_NULL_HANDLE;
+    acquireFence = acquireRecord.acquireFence;
+  }
   uint32_t imageIndex{};
-  const VkResult result = m_api.acquireNextImage(m_device, m_swapchain, timeout,
-                                                  m_images[semaphoreIndex].acquireSemaphore,
-                                                  fence, &imageIndex);
+  // Host-observable acquire mode exists to move the WSI dependency off the shared graphics
+  // queue. Keep acquisition itself nonblocking as well; readiness is observed via
+  // vkGetFenceStatus from the normal owner progression.
+  const uint64_t acquireTimeout = m_hostObservableAcquire ? 0 : timeout;
+  const VkResult result = m_api.acquireNextImage(m_device, m_swapchain, acquireTimeout,
+                                                  acquireSemaphore, acquireFence, &imageIndex);
+  const uint64_t acquireIdentity = m_hostObservableAcquire
+                                       ? HandleValue(acquireRecord.acquireFence)
+                                       : HandleValue(acquireSemaphore);
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
       result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR
@@ -385,29 +447,72 @@ VulkanWaylandAcquireStatus VulkanWaylandSwapchain::Acquire(
       {m_surfaceGeneration, m_swapchainGeneration, imageIndex,
        imageIndex < m_images.size() ? m_images[imageIndex].generation : 0,
        semaphoreIndex, m_executionContext.contextGeneration,
-       static_cast<uint64_t>(m_colorSpace), static_cast<uint64_t>(m_format), timeout,
-       m_images.size(), 0, 0});
+       static_cast<uint64_t>(m_colorSpace), static_cast<uint64_t>(m_format), acquireTimeout,
+       m_images.size(),
+       acquireIdentity, diagnosticOpportunityIdentity});
   switch (result)
   {
     case VK_SUCCESS:
       if (imageIndex >= m_images.size())
         return VulkanWaylandAcquireStatus::FAILED;
-      acquired = {imageIndex, m_images[semaphoreIndex].acquireSemaphore,
-                  m_swapchainGeneration, m_images[imageIndex].generation};
+      acquired = {imageIndex, acquireSemaphore,
+                  m_swapchainGeneration, m_images[imageIndex].generation,
+                  m_hostObservableAcquire ? acquireRecord.acquireFence : fence,
+                  semaphoreIndex};
+      if (m_hostObservableAcquire)
+      {
+        acquireRecord.acquireFencePending = true;
+        acquireRecord.acquireFenceObserved = false;
+      }
       return VulkanWaylandAcquireStatus::ACQUIRED;
     case VK_NOT_READY: return VulkanWaylandAcquireStatus::NOT_READY;
     case VK_TIMEOUT: return VulkanWaylandAcquireStatus::TIMEOUT;
     case VK_SUBOPTIMAL_KHR:
       if (imageIndex >= m_images.size())
         return VulkanWaylandAcquireStatus::SUBOPTIMAL;
-      acquired = {imageIndex, m_images[semaphoreIndex].acquireSemaphore,
-                  m_swapchainGeneration, m_images[imageIndex].generation};
+      acquired = {imageIndex, acquireSemaphore,
+                  m_swapchainGeneration, m_images[imageIndex].generation,
+                  m_hostObservableAcquire ? acquireRecord.acquireFence : fence,
+                  semaphoreIndex};
+      if (m_hostObservableAcquire)
+      {
+        acquireRecord.acquireFencePending = true;
+        acquireRecord.acquireFenceObserved = false;
+      }
       return VulkanWaylandAcquireStatus::SUBOPTIMAL;
     case VK_ERROR_OUT_OF_DATE_KHR: return VulkanWaylandAcquireStatus::OUT_OF_DATE;
     case VK_ERROR_SURFACE_LOST_KHR: return VulkanWaylandAcquireStatus::SURFACE_LOST;
     case VK_ERROR_DEVICE_LOST: return VulkanWaylandAcquireStatus::DEVICE_LOST;
     default: return VulkanWaylandAcquireStatus::FAILED;
   }
+}
+
+VulkanWaylandAcquireStatus VulkanWaylandSwapchain::PollAcquireReady(
+    const VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  if (!IsValid() || acquired.swapchainGeneration != m_swapchainGeneration ||
+      acquired.index >= m_images.size() || acquired.acquireFenceIndex >= m_images.size() ||
+      m_images[acquired.index].generation != acquired.imageGeneration ||
+      (m_hostObservableAcquire &&
+       (m_images[acquired.acquireFenceIndex].acquireFence != acquired.acquireFence ||
+        acquired.acquireFence == VK_NULL_HANDLE)))
+    return VulkanWaylandAcquireStatus::FAILED;
+  if (!m_hostObservableAcquire)
+    return VulkanWaylandAcquireStatus::ACQUIRED;
+  auto& record = m_images[acquired.acquireFenceIndex];
+  if (record.acquireFenceObserved)
+    return VulkanWaylandAcquireStatus::ACQUIRED;
+  if (!record.acquireFencePending || m_api.getFenceStatus == nullptr)
+    return VulkanWaylandAcquireStatus::FAILED;
+  const VkResult status = m_api.getFenceStatus(m_device, acquired.acquireFence);
+  if (status == VK_NOT_READY)
+    return VulkanWaylandAcquireStatus::NOT_READY;
+  if (status != VK_SUCCESS)
+    return status == VK_ERROR_DEVICE_LOST ? VulkanWaylandAcquireStatus::DEVICE_LOST
+                                          : VulkanWaylandAcquireStatus::FAILED;
+  record.acquireFencePending = false;
+  record.acquireFenceObserved = true;
+  return VulkanWaylandAcquireStatus::ACQUIRED;
 }
 
 VulkanWaylandPresentStatus VulkanWaylandSwapchain::Present(
@@ -446,7 +551,27 @@ VulkanWaylandPresentStatus VulkanWaylandSwapchain::Present(
   presentInfo.swapchainCount = 1;
   presentInfo.pSwapchains = &m_swapchain;
   presentInfo.pImageIndices = &imageIndex;
+  // The local present serial is allocated before the driver call, so ENTER and RETURN can be
+  // joined exactly even though source/ticket authority belongs to the higher presentation owner.
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::SPAN_BEGIN,
+        0, 274,
+        {attemptedIdentity.serial, attemptedIdentity.surfaceGeneration,
+         attemptedIdentity.swapchainGeneration, attemptedIdentity.imageGeneration, imageIndex,
+         m_executionContext.contextGeneration, HandleValue(presentQueue),
+         HandleValue(renderFinishedSemaphore), HandleValue(presentFence), m_presentFenceEnabled,
+         static_cast<uint64_t>(m_colorSpace), static_cast<uint64_t>(m_format)});
   const VkResult result = m_api.queuePresent(presentQueue, &presentInfo);
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::SPAN_END,
+        static_cast<uint16_t>(result), 275,
+        {attemptedIdentity.serial, attemptedIdentity.surfaceGeneration,
+         attemptedIdentity.swapchainGeneration, attemptedIdentity.imageGeneration, imageIndex,
+         m_executionContext.contextGeneration, static_cast<uint64_t>(result),
+         HandleValue(presentQueue), HandleValue(renderFinishedSemaphore),
+         HandleValue(presentFence), m_presentFenceEnabled, 0});
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
       result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR
@@ -456,7 +581,9 @@ VulkanWaylandPresentStatus VulkanWaylandSwapchain::Present(
       {attemptedIdentity.surfaceGeneration, attemptedIdentity.swapchainGeneration,
        attemptedIdentity.imageGeneration, imageIndex, attemptedIdentity.serial,
        m_executionContext.contextGeneration, static_cast<uint64_t>(m_colorSpace),
-       static_cast<uint64_t>(m_format)});
+       static_cast<uint64_t>(m_format),
+       HandleValue(renderFinishedSemaphore), HandleValue(presentQueue),
+       HandleValue(presentFence), m_presentFenceEnabled});
   operation.result = result;
   operation.identity = attemptedIdentity;
   operation.releaseFenceRequired = m_presentFenceEnabled;
@@ -572,6 +699,29 @@ VulkanWaylandPresentReleaseStatus VulkanWaylandSwapchain::PollPresentRelease(
   return VulkanWaylandPresentReleaseStatus::RELEASED;
 }
 
+VulkanWaylandPresentReleaseStatus VulkanWaylandSwapchain::WaitPresentRelease(
+    const VulkanWaylandPresentOperationIdentity& operation) noexcept
+{
+  if (!m_presentFenceEnabled)
+    return VulkanWaylandPresentReleaseStatus::UNSUPPORTED;
+  if (!operation.IsValid() || operation.executionContext != m_executionContext ||
+      operation.surfaceGeneration != m_surfaceGeneration ||
+      operation.swapchainGeneration != m_swapchainGeneration)
+    return VulkanWaylandPresentReleaseStatus::STALE_OPERATION;
+  auto it = std::find_if(m_images.begin(), m_images.end(), [&operation](const auto& image) {
+    return image.generation == operation.imageGeneration;
+  });
+  if (it == m_images.end() || !it->presentFenceArmed ||
+      it->presentSerial != operation.serial || it->presentFence == VK_NULL_HANDLE ||
+      !m_api.waitForFences)
+    return VulkanWaylandPresentReleaseStatus::STALE_OPERATION;
+  const VkResult status = m_api.waitForFences(m_device, 1, &it->presentFence, VK_TRUE, UINT64_MAX);
+  if (status != VK_SUCCESS)
+    return status == VK_ERROR_DEVICE_LOST ? VulkanWaylandPresentReleaseStatus::QUERY_FAILED
+                                          : VulkanWaylandPresentReleaseStatus::QUERY_FAILED;
+  return PollPresentRelease(operation);
+}
+
 VulkanWaylandPresentReleaseStatus VulkanWaylandSwapchain::ResetPresentFenceForReuse(
     const VulkanWaylandPresentOperationIdentity& operation) noexcept
 {
@@ -605,7 +755,12 @@ VulkanWaylandAcquiredReleaseStatus VulkanWaylandSwapchain::ReleaseAcquiredImage(
   // The acquire semaphore signal is asynchronous. This API cannot wait for or consume that
   // signal, so do not release/destroy a semaphore unless a completed queue wait proved it was
   // consumed. An aborted pre-submit acquisition therefore remains ACQUIRED and fail-closed.
-  if (!acquireSemaphoreConsumed)
+  if ((!acquireSemaphoreConsumed && acquired.acquireSemaphore != VK_NULL_HANDLE) ||
+      (acquired.acquireSemaphore == VK_NULL_HANDLE &&
+       (acquired.acquireFence == VK_NULL_HANDLE ||
+        acquired.acquireFenceIndex >= m_images.size() ||
+        m_images[acquired.acquireFenceIndex].acquireFence != acquired.acquireFence ||
+        !m_images[acquired.acquireFenceIndex].acquireFenceObserved)))
     return VulkanWaylandAcquiredReleaseStatus::FAILED;
   if (!acquired.IsValid() || acquired.swapchainGeneration != m_swapchainGeneration ||
       acquired.index >= m_images.size() ||
@@ -638,6 +793,12 @@ VulkanWaylandAcquiredReleaseStatus VulkanWaylandSwapchain::ReleaseAcquiredImage(
     if (replaceRenderFinished)
       m_api.destroySemaphore(m_device, newRenderFinishedSemaphore, nullptr);
     return VulkanWaylandAcquiredReleaseStatus::FAILED;
+  }
+  if (acquired.acquireFence != VK_NULL_HANDLE)
+  {
+    auto& acquire = m_images[acquired.acquireFenceIndex];
+    acquire.acquireFencePending = false;
+    acquire.acquireFenceObserved = false;
   }
   if (replaceRenderFinished)
   {

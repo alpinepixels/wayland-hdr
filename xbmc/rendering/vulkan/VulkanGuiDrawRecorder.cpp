@@ -72,23 +72,18 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
   return VulkanGuiDrawRecordStatus::SUCCESS;
 }
 
-VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
-    VkCommandBuffer commandBuffer,
-    VkExtent2D extent,
-    const VulkanGuiDrawRequest& request,
-    const VulkanGuiTextureBindingLease& lease,
-    const VulkanGuiPipelineSet& pipelines,
-    VulkanGuiGeometryAllocation& geometry,
-    const VulkanGuiOffscreenDrawNativeApi& api) noexcept
+VulkanGuiDrawRecordStatus RecordVulkanGuiDrawDescriptor(
+    VkCommandBuffer commandBuffer, VkExtent2D extent, const VulkanGuiDrawRequest& request,
+    VkDescriptorSet descriptorSet, bool validLease, const VulkanGuiPipelineSet& pipelines,
+    VulkanGuiGeometryAllocation& geometry, const VulkanGuiOffscreenDrawNativeApi& api) noexcept
 {
-  if (!geometry.IsValid() || geometry.arenaGeneration == 0 || !lease.IsValid() ||
-      !api.bindPipeline || !api.setViewport || !api.setScissor ||
+  if (!geometry.IsValid() || geometry.arenaGeneration == 0 || !validLease ||
+      descriptorSet == VK_NULL_HANDLE || !api.bindPipeline || !api.setViewport || !api.setScissor ||
       !api.bindVertexBuffers || !api.bindIndexBuffer || !api.bindDescriptorSets ||
       !api.pushConstants || !api.drawIndexed)
     return VulkanGuiDrawRecordStatus::INVALID_REQUEST;
   if (request.hasClip && (request.clip.x2 <= request.clip.x1 || request.clip.y2 <= request.clip.y1))
     return VulkanGuiDrawRecordStatus::EMPTY_CLIP;
-
   const auto width = static_cast<int32_t>(extent.width);
   const auto height = static_cast<int32_t>(extent.height);
   VkRect2D scissor{{0, 0}, extent};
@@ -102,10 +97,8 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
       return VulkanGuiDrawRecordStatus::EMPTY_CLIP;
     scissor = {{x1, y1}, {static_cast<uint32_t>(x2 - x1), static_cast<uint32_t>(y2 - y1)}};
   }
-
   const auto& pipeline = request.blendPolicy == GUITextureBlendPolicy::OPAQUE
-                             ? pipelines.Opaque()
-                             : pipelines.Accumulator();
+                             ? pipelines.Opaque() : pipelines.Accumulator();
   api.bindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Pipeline());
   const VkViewport viewport{0.0F, static_cast<float>(extent.height), static_cast<float>(extent.width),
                             -static_cast<float>(extent.height), 0.0F, 1.0F};
@@ -114,9 +107,8 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
   const VkDeviceSize vertexOffset = geometry.vertexOffset;
   api.bindVertexBuffers(commandBuffer, 0, 1, &geometry.buffer, &vertexOffset);
   api.bindIndexBuffer(commandBuffer, geometry.buffer, geometry.indexOffset, VK_INDEX_TYPE_UINT16);
-  const VkDescriptorSet descriptor = lease.DescriptorSet();
   api.bindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Layout(), 0, 1,
-                         &descriptor, 0, nullptr);
+                         &descriptorSet, 0, nullptr);
   const auto color = request.color;
   const VulkanGuiPushConstants push{{static_cast<float>((color >> 16) & 0xff) / 255.0F,
                                      static_cast<float>((color >> 8) & 0xff) / 255.0F,
@@ -127,5 +119,24 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
                     0, sizeof(push), &push);
   api.drawIndexed(commandBuffer, 6, 1, 0, 0, 0);
   return VulkanGuiDrawRecordStatus::SUCCESS;
+}
+
+VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
+    VkCommandBuffer commandBuffer, VkExtent2D extent, const VulkanGuiDrawRequest& request,
+    const VulkanGuiTextureBindingLease& lease, const VulkanGuiPipelineSet& pipelines,
+    VulkanGuiGeometryAllocation& geometry, const VulkanGuiOffscreenDrawNativeApi& api) noexcept
+{
+  return RecordVulkanGuiDrawDescriptor(commandBuffer, extent, request, lease.DescriptorSet(),
+                                       lease.IsValid(), pipelines, geometry, api);
+}
+
+VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
+    VkCommandBuffer commandBuffer, VkExtent2D extent, const VulkanGuiDrawRequest& request,
+    const VulkanGuiTexturePendingDependencyLease& lease,
+    const VulkanGuiPipelineSet& pipelines, VulkanGuiGeometryAllocation& geometry,
+    const VulkanGuiOffscreenDrawNativeApi& api) noexcept
+{
+  return RecordVulkanGuiDrawDescriptor(commandBuffer, extent, request, lease.DescriptorSet(),
+                                       lease.IsValid(), pipelines, geometry, api);
 }
 } // namespace KODI::RENDERING::VULKAN

@@ -70,10 +70,12 @@ protected:
   std::unique_ptr<VulkanOutputTargetPool> MakePool(
       VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
       VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-          VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+          VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      std::size_t targetCount = 1)
   {
     std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
-    targets.emplace_back(MakeTarget(format, usage));
+    for (std::size_t i = 0; i < targetCount; ++i)
+      targets.emplace_back(MakeTarget(format, usage));
     return std::make_unique<VulkanOutputTargetPool>(std::move(targets), *completion, TEST::Identity(),
                                                     VkExtent2D{640, 360}, format, 9);
   }
@@ -190,7 +192,7 @@ TEST_F(VulkanOutputTargetPoolTest, PackedTenBitTargetCannotBePublishedAsComplete
   view.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   VulkanCompositionTargetIdentity source{1, 2, 3, 4, 5, TEST::Identity()};
   VulkanCompletedSdrOutput output{std::move(lease), view, source, std::nullopt,
-                                  TEST::Identity(), 1, 1, Marker()};
+                                  TEST::Identity(), 1, 1, Marker(), std::nullopt};
   EXPECT_FALSE(output.IsValid());
   VulkanCompletedSdrOutputPublication publication;
   EXPECT_FALSE(publication.Publish(std::move(output)));
@@ -309,6 +311,96 @@ TEST_F(VulkanOutputTargetPoolTest, CompleteRequiresExplicitRetirementAndInvalida
   VulkanOutputTargetLease next;
   ASSERT_EQ(pool->Acquire(next), VulkanOutputTargetPoolStatus::ACQUIRED);
   EXPECT_NE(next.Handle(), old);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, PendingPresentationReadOnAAllowsIndependentTargetB)
+{
+  auto pool = MakePool(VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                       2);
+  ASSERT_TRUE(pool->IsValid());
+  ASSERT_EQ(pool->TargetCount(), 2U);
+
+  VulkanOutputTargetLease a;
+  ASSERT_EQ(pool->Acquire(a), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto aHandle = a.Handle();
+  const auto aProducer = Marker();
+  ASSERT_EQ(a.MarkSubmitted(aProducer), VulkanOutputTargetPoolStatus::PENDING);
+  state.counter = aProducer.timelineValue;
+  ASSERT_EQ(a.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+  const auto aRead = Marker();
+  ASSERT_EQ(a.MarkCompletedReadSubmitted(aRead), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(a.Poll(), VulkanOutputTargetPoolStatus::PENDING);
+
+  VulkanOutputTargetLease b;
+  ASSERT_EQ(pool->Acquire(b), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_NE(aHandle.slot, b.Handle().slot);
+  EXPECT_NE(aHandle.targetGeneration, b.Handle().targetGeneration);
+  EXPECT_EQ(aHandle.poolGeneration, b.Handle().poolGeneration);
+  const auto bHandle = b.Handle();
+  const auto bProducer = Marker();
+  ASSERT_EQ(b.MarkSubmitted(bProducer), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(pool->State(aHandle.slot), VulkanOutputTargetState::PENDING);
+  EXPECT_EQ(pool->State(bHandle.slot), VulkanOutputTargetState::PENDING);
+
+  VulkanOutputTargetLease exhausted;
+  EXPECT_EQ(pool->Acquire(exhausted), VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE);
+  EXPECT_FALSE(exhausted.IsValid());
+
+  // The queue timeline orders A's read before B's producer. Observing A's exact read completion
+  // therefore frees A but cannot imply completion of the later B producer.
+  state.counter = aRead.timelineValue;
+  EXPECT_EQ(a.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+  EXPECT_EQ(pool->Poll(bHandle), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(pool->State(bHandle.slot), VulkanOutputTargetState::PENDING);
+  EXPECT_EQ(pool->State(aHandle.slot), VulkanOutputTargetState::COMPLETE);
+  EXPECT_EQ(a.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+  VulkanOutputTargetLease reused;
+  ASSERT_EQ(pool->Acquire(reused), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(reused.Handle().slot, aHandle.slot);
+  EXPECT_NE(reused.Handle().slotGeneration, aHandle.slotGeneration);
+  EXPECT_NE(reused.Handle().targetGeneration, aHandle.targetGeneration);
+  EXPECT_EQ(pool->Poll(aHandle), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
+  EXPECT_EQ(reused.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+  state.counter = bProducer.timelineValue;
+  EXPECT_EQ(pool->Poll(bHandle), VulkanOutputTargetPoolStatus::COMPLETE);
+  EXPECT_EQ(b.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, TwoPendingTargetsRemainFailClosedUntilTheirOwnCompletions)
+{
+  auto pool = MakePool(VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                       2);
+  VulkanOutputTargetLease a;
+  VulkanOutputTargetLease b;
+  ASSERT_EQ(pool->Acquire(a), VulkanOutputTargetPoolStatus::ACQUIRED);
+  ASSERT_EQ(pool->Acquire(b), VulkanOutputTargetPoolStatus::ACQUIRED);
+  ASSERT_NE(a.Handle().slot, b.Handle().slot);
+  const auto aToken = Marker();
+  const auto bToken = Marker();
+  const auto aSlot = a.Handle().slot;
+  const auto bSlot = b.Handle().slot;
+  ASSERT_EQ(a.MarkSubmitted(aToken), VulkanOutputTargetPoolStatus::PENDING);
+  ASSERT_EQ(b.MarkSubmitted(bToken), VulkanOutputTargetPoolStatus::PENDING);
+
+  VulkanOutputTargetLease unavailable;
+  EXPECT_EQ(pool->Acquire(unavailable), VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE);
+  EXPECT_EQ(pool->Poll(a.Handle()), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(pool->Poll(b.Handle()), VulkanOutputTargetPoolStatus::PENDING);
+  state.counter = aToken.timelineValue;
+  EXPECT_EQ(pool->Poll(a.Handle()), VulkanOutputTargetPoolStatus::COMPLETE);
+  EXPECT_EQ(pool->Poll(b.Handle()), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(a.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+  VulkanOutputTargetLease onlyAReusable;
+  ASSERT_EQ(pool->Acquire(onlyAReusable), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(onlyAReusable.Handle().slot, aSlot);
+  EXPECT_EQ(pool->State(bSlot), VulkanOutputTargetState::PENDING);
+  EXPECT_EQ(onlyAReusable.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+
+  state.counter = bToken.timelineValue;
+  EXPECT_EQ(pool->Poll(b.Handle()), VulkanOutputTargetPoolStatus::COMPLETE);
+  EXPECT_EQ(b.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
 }
 
 TEST_F(VulkanOutputTargetPoolTest, WrongGenerationCannotMutateTarget)

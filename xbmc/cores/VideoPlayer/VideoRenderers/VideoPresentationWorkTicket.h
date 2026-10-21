@@ -261,6 +261,14 @@ struct VideoPresentationPermitCallbacks
   void (*finishIssue)(void*, const VideoPresentationPermit&,
                       VideoPresentationIssueResult,
                       const VideoPresentationNativeAttemptIdentity&) noexcept{};
+  //! Non-mutating revalidation while a WSI acquire is pending, before GPU copy submission.
+  bool (*validateIssue)(void*, const VideoPresentationPermit&) noexcept{};
+  //! Terminally cancel only a still-reserved permit when its pending acquire becomes stale.
+  void (*cancelIssue)(void*, const VideoPresentationPermit&) noexcept{};
+  //! Diagnostic join key only. Never read by authority or issue decisions.
+  uint64_t diagnosticWsiDecisionIdentity{};
+  //! Snapshot of the already-computed caller PQ readiness enum; diagnostic only.
+  uint16_t diagnosticPqReadiness{};
 };
 
 } // namespace KODI::VIDEO

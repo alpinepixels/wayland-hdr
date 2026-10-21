@@ -44,6 +44,7 @@ public:
   [[nodiscard]] VulkanGuiSamplingPolicy SamplingPolicy() const noexcept { return m_policy; }
   [[nodiscard]] VkDescriptorSet DescriptorSet() const noexcept { return m_set; }
   [[nodiscard]] bool IsValid() const noexcept { return m_resource && m_resource->IsValid() && m_set != VK_NULL_HANDLE; }
+  void AbandonForDeviceTeardown() const noexcept;
 
 private:
   friend VulkanGuiTextureBindingStatus CreateVulkanGuiTextureBinding(
@@ -61,8 +62,8 @@ private:
   }
 
   std::unique_ptr<VulkanGuiTextureResource> m_resource;
-  VulkanGuiDescriptorPool* m_pool{};
-  VkDescriptorSet m_set{};
+  mutable VulkanGuiDescriptorPool* m_pool{};
+  mutable VkDescriptorSet m_set{};
   VulkanGuiSamplingPolicy m_policy{VulkanGuiSamplingPolicy::LINEAR_CLAMP};
 };
 

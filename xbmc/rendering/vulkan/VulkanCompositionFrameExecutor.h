@@ -43,6 +43,10 @@ struct VulkanCompositionFrameInput
   KODI::VIDEO::LinearSignalEnvelope guiSignalEnvelope;
   VulkanCompositionMode compositionMode{VulkanCompositionMode::VIDEO_GUI};
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
+  // Present-source work normally acquires its read from the CURRENT publication. Queued
+  // preparation may instead transfer the exact producer-owned, ticket-bound preparation read.
+  // The executor treats both as GPU consumers and attaches the same exact completion token.
+  std::optional<VulkanCompletedVideoTargetPreparationReadLease> preparationVideoLease{};
 };
 
 struct VulkanCompletedCompositionTarget
@@ -56,12 +60,18 @@ struct VulkanCompletedCompositionTarget
   KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
   std::optional<VideoPictureIdentity> videoSourceIdentity;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
+  VulkanCompletionToken producerCompletion;
+  VulkanGpuCompletionDependency producerDependency;
+  std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
     return lease.IsValid() && view.IsValid() && executionContext.IsValid() &&
            view.identity.executionContext == executionContext && view.mode == mode &&
            referenceWhiteIsSdr && alphaPremultiplied &&
+           producerCompletion.IsValid() && producerDependency.IsValid() &&
+           producerDependency.Token() == producerCompletion &&
+           producerCompletion.executionContext == executionContext &&
            signalEnvelope.IsAssociatedWith(view.identity.targetGeneration) &&
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
            (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
@@ -69,8 +79,9 @@ struct VulkanCompletedCompositionTarget
   }
 };
 
-//! Submitted VIDEO_GUI target whose producer write is still pending. Its move-only producer
-//! lease remains owned by the coordinator while one exact downstream PQ read may be reserved.
+//! Submitted composition target whose producer write is still pending. The exact mode and
+//! optional video identity distinguish GUI_ONLY from VIDEO_GUI; only the latter carries a
+//! source/ticket authority contract.
 struct VulkanPendingCompositionTarget
 {
   VulkanCompositionTargetLease lease;
@@ -84,6 +95,7 @@ struct VulkanPendingCompositionTarget
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
   VulkanCompletionToken producerCompletion;
   VulkanGpuCompletionDependency producerDependency;
+  std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -93,8 +105,11 @@ struct VulkanPendingCompositionTarget
            producerDependency.IsValid() && producerDependency.Token() == producerCompletion &&
            producerCompletion.executionContext == executionContext &&
            signalEnvelope.IsAssociatedWith(view.identity.targetGeneration) &&
-           videoSourceIdentity && videoSourceIdentity->IsPresentationAdmissible() &&
-           workTicket && workTicket->IsValid() && workTicket->source == *videoSourceIdentity;
+           (videoSourceIdentity
+                ? videoSourceIdentity->IsPresentationAdmissible() && workTicket &&
+                      workTicket->IsValid() && workTicket->source == *videoSourceIdentity
+                : !workTicket && (mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
+                                  mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020));
   }
 };
 
@@ -140,15 +155,34 @@ public:
   //! GUI-only transaction has already been accepted.
   [[nodiscard]] bool BindVideoPublication(
       VulkanCompletedVideoTargetPublication& videoPublication) noexcept;
+  void SetVideoOnlyPipeline(const VulkanGraphicsPipeline* pipeline) noexcept
+  {
+    m_videoOnlyPipeline = pipeline;
+  }
   [[nodiscard]] std::optional<VulkanCompletedCompositionTarget> TakeCompleted() noexcept;
   [[nodiscard]] std::optional<VulkanPendingCompositionTarget> TakePendingVideoGui() noexcept;
+  [[nodiscard]] std::optional<VulkanPendingCompositionTarget> TakePendingGuiOnly() noexcept;
   [[nodiscard]] bool RearmForNextFrame() noexcept;
 
   [[nodiscard]] VulkanCompositionFrameStatus State() const noexcept { return m_state; }
   [[nodiscard]] bool HasCompletedResult() const noexcept { return m_completed.has_value(); }
   [[nodiscard]] bool HasVideoLease() const noexcept { return m_videoLease.has_value(); }
+  //! True while either the current-source or preparation-only video read is owned.
+  [[nodiscard]] bool HasVideoReadLease() const noexcept;
   [[nodiscard]] bool HasGuiLease() const noexcept { return m_guiLease.has_value(); }
+  //! Confirms that the in-flight GUI read is the exact immutable snapshot admitted for this
+  //! composition. A newer current GUI snapshot does not revoke this lease.
+  [[nodiscard]] bool HasGuiLeaseFor(
+      const VulkanGuiCurrentContentIdentity& identity) const noexcept
+  {
+    return m_guiLease && m_guiLease->IsValid() && m_guiContentIdentity &&
+           *m_guiContentIdentity == identity;
+  }
   [[nodiscard]] bool HasOutputLease() const noexcept { return m_outputLease.has_value(); }
+  [[nodiscard]] std::optional<VulkanCompositionTargetIdentity> OutputTargetIdentity() const noexcept
+  {
+    return m_outputLease ? std::optional{m_outputIdentity} : std::nullopt;
+  }
   [[nodiscard]] uint64_t GuiGeneration() const noexcept { return m_guiIdentity.slotGeneration; }
   [[nodiscard]] uint32_t CompositionRecordCount() const noexcept { return m_recordCount; }
   [[nodiscard]] uint32_t SubmissionCount() const noexcept { return m_submissionCount; }
@@ -160,6 +194,11 @@ public:
 private:
   void ReleasePreIssue() noexcept;
   void ContainIssued() noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetView VideoReadView() const noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus MarkVideoReadPending(
+      const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus ContainVideoRead() noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus ReleaseVideoRead() noexcept;
   [[nodiscard]] bool SameAuthority() const noexcept;
   [[nodiscard]] VulkanCompositionRequest MakeRequest() const noexcept;
 
@@ -170,11 +209,13 @@ private:
   VulkanCompletionAuthority* m_completion{};
   const VulkanGraphicsPipeline* m_pipeline{};
   const VulkanGraphicsPipeline* m_guiOnlyPipeline{};
+  const VulkanGraphicsPipeline* m_videoOnlyPipeline{};
   GraphicsExecutionContextIdentity m_executionContext;
   VulkanCompositionNativeApi m_compositionApi;
   VulkanCompositionFrameStatus m_state{VulkanCompositionFrameStatus::SUCCESS};
 
   std::optional<VulkanCompletedVideoTargetReadLease> m_videoLease;
+  std::optional<VulkanCompletedVideoTargetPreparationReadLease> m_preparationVideoLease;
   std::optional<VulkanGuiCompletedTargetLease> m_guiLease;
   std::optional<VulkanCompositionTargetLease> m_outputLease;
   std::optional<VulkanCompletedCompositionTarget> m_completed;
@@ -187,6 +228,7 @@ private:
   VulkanCompositionTargetIdentity m_outputIdentity;
   KODI::VIDEO::LinearSignalEnvelope m_compositionSignalEnvelope;
   VulkanGuiTargetSlotIdentity m_guiIdentity;
+  std::optional<VulkanGuiCurrentContentIdentity> m_guiContentIdentity;
   uint32_t m_recordCount{};
   uint32_t m_submissionCount{};
   uint32_t m_markerAttachmentCount{};

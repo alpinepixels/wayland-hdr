@@ -94,6 +94,10 @@ public:
   // quiesce through exact command completion instead.
   [[nodiscard]] bool ConsumeTerminalTeardownAuthority(
       VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
+  //! Drain/contain deferred children before a runtime graph destroys their native parents.
+  //! The authority remains unconsumed for the final command-pool/device teardown.
+  [[nodiscard]] bool PrepareRetirementForTerminalTeardown(
+      const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
   [[nodiscard]] VulkanDeferredRetirement& Retirement() noexcept { return *m_retirement; }
   [[nodiscard]] const VulkanDeferredRetirement& Retirement() const noexcept
   {

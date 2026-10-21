@@ -868,7 +868,14 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
   // This is Kodi's native Wayland presentation transaction boundary. G6 may
   // decide whether an exact video submission observation can be published, but
   // it does not own or gate the platform cadence transaction.
-  PrepareFramePresentation();
+  bool frameCallbackReady{};
+  uint64_t callbackGeneration{};
+  if (!ConsumeRenderFrameCallbackPermission(frameCallbackReady, callbackGeneration))
+    frameCallbackReady = PrepareFrameCallbackNonBlocking(&callbackGeneration);
+  // The callback remains the presentation permission, but it no longer blocks Kodi's owner.
+  // Do not create presentation feedback for an EGL swap that is not going to happen.
+  if (frameCallbackReady)
+    PrepareFramePresentation(true, false);
 
   {
     // The physical lock covers the EGL present operation itself. It must end
@@ -887,7 +894,7 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
                 "WAYLAND EGL: presentation unavailable while no physical surface lifetime is current");
     }
 
-    if (physicalPresentationAllowed && rendered)
+    if (physicalPresentationAllowed && rendered && frameCallbackReady)
     {
         const auto surface = m_outputPreparationSurfaceOwner.GetSnapshot();
         const auto surfaceQualification =

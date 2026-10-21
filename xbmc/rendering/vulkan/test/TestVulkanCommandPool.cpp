@@ -609,6 +609,9 @@ TEST_F(VulkanCommandPoolTest, ShutdownWaitValidatesAndConsumesTheObservedExactTo
   EXPECT_EQ(completionState.waitedValue, 1U);
   EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::FREE);
   EXPECT_TRUE(pool->IsQuiescent());
+  EXPECT_EQ(pool->ResolveShutdownObligation(obligation, 100),
+            VulkanCommandShutdownResolveStatus::STALE_OBLIGATION)
+      << "duplicate completion consumption cannot release or retire the command slot twice";
 }
 
 TEST_F(VulkanCommandPoolTest, PreSubmitMarkerFailureRetainsSafeDiscardProvenance)

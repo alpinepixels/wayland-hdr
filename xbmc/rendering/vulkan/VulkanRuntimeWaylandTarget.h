@@ -90,6 +90,9 @@ public:
       const VulkanWaylandPresentationTargetIdentity& expectedIdentity) noexcept;
   [[nodiscard]] VulkanWaylandPresentationShutdownStatus DestroyForFinalShutdown(
       const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
+  [[nodiscard]] VulkanWaylandFrameStatus ProgressPresentedReleasesForQuiesce() noexcept;
+  [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitForPresentedReleasesForFinalShutdown() noexcept;
+  [[nodiscard]] bool HasOutstandingPresentationOwnership() const noexcept;
 
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus RealizeOutput(
       const VulkanOutputTransformContract& contract,

@@ -41,6 +41,7 @@ set(SOURCES ColorManagementCapabilities.cpp
 set(HEADERS ColorManagementCapabilities.h
             EglSurfaceCapabilities.h
             PixelRatio.h
+            PresentationFeedbackTiming.h
             ImageDescriptionPreparation.h
             ImageDescriptionPreparationWayland.h
             ImageDescriptionPreparationOwner.h

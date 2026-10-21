@@ -208,6 +208,61 @@ void Complete(Fixture& fixture, LibplaceboRenderTargetResource& target,
                                            physical->ImageGeneration(), Marker, 1, layout));
   physical->MarkCompletion();
 }
+
+VideoPresentationWorkTicket Ticket(Fixture& fixture)
+{
+  PresentationTargetIdentity target{
+      {1}, {1},
+      {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+       OutputColorTransfer::SDR, OutputColorRange::FULL, OutputEncoding::SDR_BT709},
+      {PresentationTargetComponentModel::RGB,
+       PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN}};
+  VideoPresentationWorkTicket ticket;
+  ticket.identity = {1, 1};
+  ticket.source = fixture.source;
+  ticket.handle = {static_cast<int>(fixture.slot.index), fixture.slot.generation};
+  ticket.timelineGeneration = fixture.source.timelineGeneration;
+  ticket.schedulerLifecycleGeneration = 1;
+  ticket.rendererLifecycleGeneration = 1;
+  ticket.rendererExecutionGeneration = 1;
+  ticket.runtimeOwnerIdentity = 1;
+  ticket.runtimeGeneration = 1;
+  ticket.executionContextGeneration = Context().contextGeneration;
+  ticket.presentationTargetGeneration = 1;
+  ticket.presentationTargetIdentity = target;
+  ticket.outputPolicyAuthorityIdentity = 1;
+  ticket.outputPolicyGeneration = 1;
+  ticket.rendererPolicyGeneration = 1;
+  ticket.displayPolicyGeneration = 1;
+  ticket.settingsPolicyGeneration = 1;
+  return ticket;
+}
+
+VideoPresentationPreparationSnapshot PreparationSnapshot(Fixture& fixture)
+{
+  VideoPresentationPreparationSnapshot snapshot;
+  snapshot.workTicket = Ticket(fixture);
+  VideoSourceGeometry source;
+  source.frame = fixture.source;
+  source.layout.kind = VideoSourceLayoutKind::UNKNOWN;
+  source.layout.decodedWidth = 16;
+  source.layout.decodedHeight = 16;
+  source.layout.visibleWidth = 16;
+  source.layout.visibleHeight = 16;
+  source.layout.codedWidth = 16;
+  source.layout.codedHeight = 16;
+  source.orientationOrigin = VideoSourceFactOrigin::FRAME;
+  VideoSemanticGeometrySnapshot semantic;
+  semantic.source = {0.0, 0.0, 1.0, 1.0};
+  semantic.destination = {0.0, 0.0, 16.0, 16.0};
+  semantic.view = semantic.destination;
+  semantic.identity = {1};
+  const auto geometry = MakeVideoPresentationGeometryPublication(source, semantic);
+  if (geometry)
+    snapshot.geometry = *geometry;
+  return snapshot;
+}
 } // namespace
 
 TEST(VulkanCompletedVideoTargetPublicationTest, PublishesExactPoolTargetAndIsIdempotent)
@@ -236,6 +291,326 @@ TEST(VulkanCompletedVideoTargetPublicationTest, PublishesExactPoolTargetAndIsIde
             IsolatedTargetReservationStatus::ACCEPTED);
   publication.Invalidate();
   EXPECT_FALSE(publication.Current());
+}
+
+TEST(VulkanCompletedVideoTargetPublicationTest,
+     RetiresEachRetainedOutputThroughItsExactOwningPool)
+{
+  Fixture fixture;
+  CLibplaceboIsolatedTargetPool poolA{1};
+  CLibplaceboIsolatedTargetPool poolB{1};
+  const VideoPictureIdentity sourceA{2, 527, 3};
+  const VideoPictureIdentity sourceB{2, 528, 3};
+  const RendererSlotHandle slotA{0, 264};
+  const RendererSlotHandle slotB{1, 264};
+  const auto resourceA = PresentationResourceLease::Primary({0, 1});
+  const auto resourceB = PresentationResourceLease::Primary({1, 1});
+
+  const auto reservationA = poolA.Reserve(slotA, sourceA, {}, [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservationA.IsAccepted());
+  const RendererWorkIdentity workA{slotA, resourceA, 527, {}};
+  ASSERT_TRUE(poolA.Commit(reservationA, workA));
+  Complete(fixture, *reservationA.target, workA, sourceA);
+
+  const auto reservationB = poolB.Reserve(slotB, sourceB, {}, [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservationB.IsAccepted());
+  const RendererWorkIdentity workB{slotB, resourceB, 528, {}};
+  ASSERT_TRUE(poolB.Commit(reservationB, workB));
+  Complete(fixture, *reservationB.target, workB, sourceB);
+
+  VulkanCompletedVideoTargetPublication publication;
+  ASSERT_EQ(publication.Publish(poolA, *reservationA.target,
+                                Candidate(fixture, *reservationA.target, workA, sourceA),
+                                VideoSourceLifetimeIdentity::FromPicture(sourceA)),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+  ASSERT_EQ(publication.Publish(poolB, *reservationB.target,
+                                Candidate(fixture, *reservationB.target, workB, sourceB),
+                                VideoSourceLifetimeIdentity::FromPicture(sourceB)),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+
+  ASSERT_TRUE(publication.RetireSource(sourceA));
+  poolA.Reclaim(Context());
+  poolB.Reclaim(Context());
+
+  EXPECT_EQ(poolA.Find(workA), nullptr)
+      << "source A's retained publication must release its own pool after retirement";
+  EXPECT_EQ(poolB.Find(workB), reservationB.target)
+      << "retiring A must not release the newer publication in pool B";
+  EXPECT_TRUE(publication.Current());
+  ASSERT_EQ(publication.Current()->source, sourceB);
+}
+
+TEST(VulkanCompletedVideoTargetPublicationTest,
+     ExactCurrentLookupRequiresMatchingCompletedSourceAndTicket)
+{
+  Fixture fixture;
+  const auto reservation = fixture.pool.Reserve(fixture.slot, fixture.source, {},
+                                                [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservation.IsAccepted());
+  const RendererWorkIdentity work{fixture.slot, fixture.resource, 31, {}};
+  ASSERT_TRUE(fixture.pool.Commit(reservation, work));
+  Complete(fixture, *reservation.target, work);
+
+  VulkanCompletedVideoTargetPublication publication;
+  auto candidate = Candidate(fixture, *reservation.target, work);
+  candidate.workTicket = Ticket(fixture);
+  ASSERT_EQ(publication.Publish(fixture.pool, *reservation.target, candidate,
+                                VideoSourceLifetimeIdentity::FromPicture(fixture.source)),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+
+  VideoPresentationInfo current;
+  current.valid = true;
+  current.current = true;
+  current.identity = fixture.source;
+  current.workTicket = candidate.workTicket;
+  current.handle = candidate.workTicket->handle;
+  ASSERT_TRUE(current.IsCurrent());
+  EXPECT_EQ(publication.FindExactCurrent(current), publication.FindExact(fixture.source));
+
+  auto newerProducerTicket = Ticket(fixture);
+  ++newerProducerTicket.source.sequence;
+  ++newerProducerTicket.identity.value;
+  ASSERT_TRUE(newerProducerTicket.IsValid());
+  EXPECT_NE(newerProducerTicket.source, current.identity);
+  EXPECT_EQ(publication.FindExactCurrent(current), publication.FindExact(fixture.source))
+      << "an unrelated newer producer ticket cannot hide the exact completed CURRENT T";
+
+  auto wrongTicket = current;
+  ++wrongTicket.workTicket->identity.value;
+  ASSERT_TRUE(wrongTicket.IsCurrent());
+  EXPECT_EQ(publication.FindExactCurrent(wrongTicket), nullptr)
+      << "a structurally valid but different ticket cannot borrow the source's completed T";
+
+  auto wrongSource = current;
+  ++wrongSource.identity.sequence;
+  EXPECT_FALSE(wrongSource.IsCurrent());
+  EXPECT_EQ(publication.FindExactCurrent(wrongSource), nullptr);
+
+  auto currentWithoutPublishedT = current;
+  ++currentWithoutPublishedT.identity.sequence;
+  ++currentWithoutPublishedT.workTicket->source.sequence;
+  ++currentWithoutPublishedT.workTicket->identity.value;
+  ASSERT_TRUE(currentWithoutPublishedT.IsCurrent());
+  EXPECT_EQ(publication.FindExactCurrent(currentWithoutPublishedT), nullptr)
+      << "a valid different CURRENT source cannot reuse the previous source's T";
+
+  auto nonCurrent = current;
+  nonCurrent.current = false;
+  EXPECT_EQ(publication.FindExactCurrent(nonCurrent), nullptr);
+
+  auto noTicket = current;
+  noTicket.workTicket.reset();
+  EXPECT_EQ(publication.FindExactCurrent(noTicket), nullptr);
+}
+
+TEST(VulkanCompletedVideoTargetPublicationTest,
+     QueuedPreparationReadDoesNotPublishCurrentAndRetainsUntilExactGpuCompletion)
+{
+  Fixture fixture;
+  const auto reservation = fixture.pool.Reserve(fixture.slot, fixture.source, {},
+                                                [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservation.IsAccepted());
+  const RendererWorkIdentity work{fixture.slot, fixture.resource, 19, {}};
+  ASSERT_TRUE(fixture.pool.Commit(reservation, work));
+  Complete(fixture, *reservation.target, work);
+  auto completion = fixture.MakeCompletion();
+  ASSERT_TRUE(completion);
+  VulkanCompletionToken producerCompletion;
+  ASSERT_EQ(completion->IssueMarker(producerCompletion), VulkanCompletionIssueStatus::SUCCESS);
+  fixture.stateValue.counter = producerCompletion.timelineValue;
+
+  auto candidate = Candidate(fixture, *reservation.target, work);
+  candidate.producerCompletion = producerCompletion;
+  auto snapshot = PreparationSnapshot(fixture);
+  candidate.workTicket = snapshot.workTicket;
+  VulkanCompletedVideoTargetPublication publication;
+  VulkanCompletedVideoTargetPreparationReadLease read;
+
+  auto wrongTicket = snapshot;
+  ++wrongTicket.workTicket.identity.value;
+  EXPECT_EQ(publication.AcquirePreparationRead(fixture.pool, *reservation.target, candidate,
+                                               wrongTicket, *completion, read),
+            VulkanCompletedVideoTargetReadStatus::INVALID_CURRENT);
+  auto wrongTarget = candidate;
+  ++wrongTarget.content.target.targetGeneration;
+  auto wrongSnapshot = snapshot;
+  ++wrongSnapshot.geometry.semantic.identity.value;
+  EXPECT_EQ(publication.AcquirePreparationRead(fixture.pool, *reservation.target, wrongTarget,
+                                               snapshot, *completion, read),
+            VulkanCompletedVideoTargetReadStatus::STALE_TARGET);
+  wrongSnapshot.geometry.frame.sequence++;
+  EXPECT_EQ(publication.AcquirePreparationRead(fixture.pool, *reservation.target, candidate,
+                                               wrongSnapshot, *completion, read),
+            VulkanCompletedVideoTargetReadStatus::INVALID_CURRENT);
+
+  ASSERT_EQ(publication.AcquirePreparationRead(fixture.pool, *reservation.target, candidate,
+                                               snapshot, *completion, read),
+            VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  ASSERT_TRUE(read.IsValid());
+  EXPECT_EQ(read.View().source, fixture.source);
+  EXPECT_EQ(read.WorkTicket(), *candidate.workTicket);
+  EXPECT_EQ(read.PreparationSnapshot().workTicket, snapshot.workTicket);
+  EXPECT_EQ(read.PreparationSnapshot().geometry.frame, snapshot.geometry.frame);
+  EXPECT_EQ(read.PreparationSnapshot().geometry.semantic.identity,
+            snapshot.geometry.semantic.identity);
+  EXPECT_FALSE(publication.Current()) << "preparation access is not CURRENT publication";
+  EXPECT_EQ(reservation.target->CurrentContent()->lifecycle,
+            RenderTargetContentLifecycle::PRESENTABLE);
+
+  const auto preparationUse = read.Identity();
+  ASSERT_EQ(read.ReleaseUnconsumed(), VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  EXPECT_EQ(reservation.target->PreparationReadUseCount(), 0U);
+
+  ASSERT_EQ(publication.AcquirePreparationRead(fixture.pool, *reservation.target, candidate,
+                                               snapshot, *completion, read),
+            VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  const auto submittedUse = read.Identity();
+  EXPECT_NE(submittedUse.useGeneration, preparationUse.useGeneration);
+  VulkanCompletionToken consumerCompletion;
+  ASSERT_EQ(completion->IssueMarker(consumerCompletion), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(read.MarkReadPending(consumerCompletion), VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  EXPECT_EQ(reservation.target->PreparationReadUseCount(), 1U);
+
+  fixture.pool.RequestRelease(fixture.slot);
+  fixture.pool.Reclaim(Context());
+  EXPECT_EQ(fixture.pool.Find(work), reservation.target)
+      << "accepted preparation read keeps the exact target alive";
+  EXPECT_EQ(publication.PollReadCompletions(), VulkanCompletedVideoTargetReadStatus::PENDING);
+
+  fixture.stateValue.counter = consumerCompletion.timelineValue;
+  EXPECT_EQ(publication.PollReadCompletions(), VulkanCompletedVideoTargetReadStatus::COMPLETE);
+  EXPECT_EQ(reservation.target->PreparationReadUseCount(), 0U);
+  fixture.pool.Reclaim(Context());
+  EXPECT_EQ(fixture.pool.Find(work), nullptr);
+  EXPECT_FALSE(publication.Current());
+}
+
+TEST(VulkanCompletedVideoTargetPublicationTest,
+     PreparedCandidateRemainsSeparateUntilExactAdoptionAndRetiresAfterReadCompletion)
+{
+  Fixture fixture;
+  const auto reservation = fixture.pool.Reserve(fixture.slot, fixture.source, {},
+                                                [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservation.IsAccepted());
+  const RendererWorkIdentity work{fixture.slot, fixture.resource, 29, {}};
+  ASSERT_TRUE(fixture.pool.Commit(reservation, work));
+  Complete(fixture, *reservation.target, work);
+  auto completion = fixture.MakeCompletion();
+  ASSERT_TRUE(completion);
+  VulkanCompletionToken producerCompletion;
+  ASSERT_EQ(completion->IssueMarker(producerCompletion), VulkanCompletionIssueStatus::SUCCESS);
+
+  auto candidate = Candidate(fixture, *reservation.target, work);
+  candidate.producerCompletion = producerCompletion;
+  auto snapshot = PreparationSnapshot(fixture);
+  candidate.workTicket = snapshot.workTicket;
+  const VideoSourceLifetimeIdentity lifetime{fixture.source.epoch,
+                                               fixture.source.timelineGeneration};
+  VulkanCompletedVideoTargetPublication publication;
+  EXPECT_EQ(publication.RetainForPreparation(fixture.pool, *reservation.target, candidate,
+                                             lifetime),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+  EXPECT_TRUE(publication.HasPrepared(snapshot.workTicket));
+  EXPECT_FALSE(publication.Current());
+  EXPECT_EQ(publication.FindExact(fixture.source), nullptr)
+      << "preparation ownership is not semantic CURRENT publication";
+  EXPECT_EQ(publication.RetainForPreparation(fixture.pool, *reservation.target, candidate,
+                                             lifetime),
+            VulkanCompletedVideoTargetPublicationStatus::ALREADY_CURRENT);
+
+  auto wrongTicket = snapshot.workTicket;
+  ++wrongTicket.identity.value;
+  EXPECT_EQ(publication.AdoptPrepared(fixture.pool, wrongTicket, lifetime),
+            VulkanCompletedVideoTargetPublicationStatus::STALE_SOURCE);
+
+  VulkanCompletedVideoTargetPreparationReadLease read;
+  EXPECT_EQ(publication.AcquirePreparationRead(fixture.pool, snapshot, *completion, read),
+            VulkanCompletedVideoTargetReadStatus::PENDING)
+      << "a complete renderer record cannot substitute for the exact Vulkan completion token";
+  EXPECT_FALSE(read.IsValid());
+  EXPECT_EQ(reservation.target->PreparationReadUseCount(), 0U);
+
+  fixture.stateValue.counter = producerCompletion.timelineValue;
+  ASSERT_EQ(publication.AcquirePreparationRead(fixture.pool, snapshot, *completion, read),
+            VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  ASSERT_TRUE(read.IsValid());
+  EXPECT_EQ(read.View().source, fixture.source);
+  const auto exactUse = read.Identity();
+  ASSERT_TRUE(publication.RetireSource(fixture.source));
+  EXPECT_FALSE(publication.HasPrepared(snapshot.workTicket));
+  EXPECT_FALSE(publication.Current());
+  fixture.pool.RequestRelease(fixture.slot);
+  fixture.pool.Reclaim(Context());
+  EXPECT_EQ(fixture.pool.Find(work), reservation.target)
+      << "ticket revocation cannot release the live preparation read";
+
+  ASSERT_EQ(read.ReleaseUnconsumed(), VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  EXPECT_FALSE(read.IsValid());
+  EXPECT_TRUE(exactUse.IsValid());
+  fixture.pool.Reclaim(Context());
+  EXPECT_EQ(fixture.pool.Find(work), nullptr)
+      << "the exact unsubmitted read cancellation permits ordinary target reclamation";
+  EXPECT_EQ(publication.AdoptPrepared(fixture.pool, snapshot.workTicket, lifetime),
+            VulkanCompletedVideoTargetPublicationStatus::STALE_SOURCE)
+      << "the retired target generation cannot be adopted after retirement";
+
+  const RendererSlotHandle reusedSlot{fixture.slot.index, fixture.slot.generation + 1};
+  const VideoPictureIdentity reusedSource{fixture.source.epoch, fixture.source.sequence + 1,
+                                          fixture.source.timelineGeneration};
+  const auto reusedResource = PresentationResourceLease::Primary(
+      RenderFrameHandle{static_cast<int>(reusedSlot.index), reusedSlot.generation});
+  const RendererWorkIdentity reusedWork{reusedSlot, reusedResource, 30, {}};
+  const auto reusedReservation = fixture.pool.Reserve(
+      reusedSlot, reusedSource, {}, [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reusedReservation.IsAccepted());
+  ASSERT_TRUE(fixture.pool.Commit(reusedReservation, reusedWork));
+  Complete(fixture, *reusedReservation.target, reusedWork, reusedSource);
+  auto reusedCandidate = Candidate(fixture, *reusedReservation.target, reusedWork, reusedSource);
+  EXPECT_EQ(reusedCandidate.targetGeneration, candidate.targetGeneration)
+      << "the same physical target may be recycled only after exact read release; slot/ticket "
+         "generation, not target storage identity alone, prevents stale acquisition";
+  EXPECT_NE(reusedWork.slot, work.slot);
+  EXPECT_EQ(publication.AcquirePreparationRead(fixture.pool, snapshot, *completion, read),
+            VulkanCompletedVideoTargetReadStatus::STALE_SOURCE)
+      << "the old ticket cannot acquire a target after slot and target generation reuse";
+}
+
+TEST(VulkanCompletedVideoTargetPublicationTest, UncertainPreparationReadRemainsContained)
+{
+  Fixture fixture;
+  const auto reservation = fixture.pool.Reserve(fixture.slot, fixture.source, {},
+                                                [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservation.IsAccepted());
+  const RendererWorkIdentity work{fixture.slot, fixture.resource, 9, {}};
+  ASSERT_TRUE(fixture.pool.Commit(reservation, work));
+  Complete(fixture, *reservation.target, work);
+  auto completion = fixture.MakeCompletion();
+  ASSERT_TRUE(completion);
+  VulkanCompletionToken producerCompletion;
+  ASSERT_EQ(completion->IssueMarker(producerCompletion), VulkanCompletionIssueStatus::SUCCESS);
+  fixture.stateValue.counter = producerCompletion.timelineValue;
+
+  auto candidate = Candidate(fixture, *reservation.target, work);
+  candidate.producerCompletion = producerCompletion;
+  auto snapshot = PreparationSnapshot(fixture);
+  candidate.workTicket = snapshot.workTicket;
+  VulkanCompletedVideoTargetPublication publication;
+  VulkanCompletedVideoTargetPreparationReadLease read;
+  ASSERT_EQ(publication.AcquirePreparationRead(fixture.pool, *reservation.target, candidate,
+                                               snapshot, *completion, read),
+            VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  const auto use = read.Identity();
+  ASSERT_EQ(read.ContainAfterIssue(), VulkanCompletedVideoTargetReadStatus::CONTAINED);
+  EXPECT_EQ(reservation.target->PreparationReadUseCount(), 1U);
+
+  fixture.pool.RequestRelease(fixture.slot);
+  fixture.pool.Reclaim(Context());
+  EXPECT_EQ(fixture.pool.Find(work), reservation.target)
+      << "uncertain consumer issue cannot release the exact target";
+  EXPECT_EQ(publication.PollReadCompletions(), VulkanCompletedVideoTargetReadStatus::CONTAINED);
+  EXPECT_EQ(reservation.target->PreparationReadUseCount(), 1U);
+  EXPECT_FALSE(publication.Current());
+  EXPECT_TRUE(use.IsValid());
 }
 
 TEST(VulkanCompletedVideoTargetPublicationTest, StaleSourceCannotPublishAndInvalidationRevokes)

@@ -43,6 +43,10 @@ VideoPictureIdentity Presentation(uint64_t sequence)
 {
   return {1, sequence, 3};
 }
+KODI::VIDEO::VideoPresentationWorkTicketIdentity TicketIdentity(uint64_t value)
+{
+  return {1, value};
+}
 PresentationResourceLease PrimaryLease(const RendererSlotHandle& slot)
 {
   return PresentationResourceLease::Primary(
@@ -162,6 +166,87 @@ TEST_F(IsolatedTargetPoolTest, ExactTargetWaitsForBothProducerAndPresentationCom
   const auto next = pool.Reserve({0, 12}, Presentation(2), {}, [this] { return CreateTarget(); });
   ASSERT_TRUE(next.IsAccepted());
   EXPECT_EQ(next.targetIdentity, reservation.targetIdentity);
+  EXPECT_EQ(pool.Find(work), nullptr);
+}
+
+TEST_F(IsolatedTargetPoolTest, PreparationReadRetainsExactTargetUntilConsumerCompletion)
+{
+  CLibplaceboIsolatedTargetPool pool{1};
+  const RendererSlotHandle slot{0, 31};
+  const auto source = Presentation(31);
+  const auto reservation = pool.Reserve(slot, source, {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(reservation.IsAccepted());
+  const auto work = Work(slot, 301);
+  Issue(*reservation.target, work, source, 401);
+  ASSERT_TRUE(pool.Commit(reservation, work));
+  const auto content = reservation.target->CurrentContent()->identity;
+
+  LibplaceboTargetPreparationReadLease incompleteRead;
+  EXPECT_EQ(reservation.target->ReservePreparationRead(source, TicketIdentity(31), work, content,
+                                                       Context(), incompleteRead),
+            LibplaceboRenderTargetStatus::STALE_CONTENT)
+      << "producer completion is required before a preparation read";
+  EXPECT_FALSE(incompleteRead.IsValid());
+  ASSERT_EQ(reservation.target->ReconcileWork({Context(), work, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+
+  // This exact queued-source read does not mark the content CURRENT or enter
+  // the presentation-reserved lifecycle.
+  LibplaceboTargetPreparationReadLease read;
+  EXPECT_EQ(reservation.target->ReservePreparationRead(source, {}, work, content, Context(), read),
+            LibplaceboRenderTargetStatus::STALE_CONTEXT)
+      << "a source without authentic work-ticket identity cannot lease completed T";
+  ASSERT_EQ(reservation.target->ReservePreparationRead(source, TicketIdentity(31), work, content,
+                                                       Context(), read),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_TRUE(read.IsValid());
+  const auto use = read.Identity();
+  ASSERT_TRUE(use.IsValid());
+  EXPECT_EQ(reservation.target->PreparationReadUseCount(), 1U);
+  EXPECT_EQ(reservation.target->CurrentContent()->lifecycle,
+            RenderTargetContentLifecycle::PRESENTABLE);
+
+  // A provisional read can be canceled exactly before submission.
+  auto stale = use;
+  ++stale.useGeneration;
+  EXPECT_EQ(reservation.target->CancelPreparationRead(stale),
+            LibplaceboRenderTargetStatus::STALE_CONTENT);
+  ASSERT_TRUE(read.Cancel());
+  EXPECT_EQ(reservation.target->PreparationReadUseCount(), 0U);
+
+  LibplaceboTargetPreparationReadLease submitted;
+  ASSERT_EQ(reservation.target->ReservePreparationRead(source, TicketIdentity(31), work, content,
+                                                       Context(), submitted),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  const auto submittedUse = submitted.Identity();
+  ASSERT_TRUE(submitted.MarkSubmitted());
+  EXPECT_FALSE(submitted.IsValid());
+  EXPECT_EQ(reservation.target->SubmitPreparationRead(submittedUse, true),
+            LibplaceboRenderTargetStatus::INVALID_STATE);
+
+  // Supersession/retirement requests cannot release the allocation while the
+  // accepted or uncertain preparation consumer is still outstanding.
+  pool.RequestRelease(slot);
+  pool.Reclaim(Context());
+  EXPECT_EQ(pool.Find(work), reservation.target);
+  EXPECT_EQ(reservation.target->OutstandingUseCount(), 1U);
+  EXPECT_EQ(reservation.target->ReconcilePreparationRead(submittedUse,
+                                                        RendererCompletionState::PENDING),
+            LibplaceboRenderTargetStatus::PENDING_BORROW);
+  EXPECT_EQ(reservation.target->ReconcilePreparationRead(submittedUse,
+                                                        RendererCompletionState::FAILED),
+            LibplaceboRenderTargetStatus::BACKEND_OR_DEVICE_LOST);
+  EXPECT_EQ(pool.Find(work), reservation.target);
+
+  // Later exact completion resolves containment and is the only event that
+  // allows ordinary target-pool reclamation.
+  ASSERT_EQ(reservation.target->ReconcilePreparationRead(submittedUse,
+                                                         RendererCompletionState::COMPLETE),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  EXPECT_EQ(reservation.target->ReconcilePreparationRead(submittedUse,
+                                                        RendererCompletionState::COMPLETE),
+            LibplaceboRenderTargetStatus::STALE_CONTENT);
+  pool.Reclaim(Context());
   EXPECT_EQ(pool.Find(work), nullptr);
 }
 

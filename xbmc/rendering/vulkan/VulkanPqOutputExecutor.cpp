@@ -203,6 +203,19 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
   }
   const auto acquiredHandle = m_outputLease.Handle();
   const auto& source = m_request.sourceView.identity;
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_OUTPUT,
+        KODI::UTILS::FlightEvent::ADMIT,
+        1, 278,
+        {m_request.videoSourceIdentity ? m_request.videoSourceIdentity->epoch : 0,
+         m_request.videoSourceIdentity ? m_request.videoSourceIdentity->sequence : 0,
+         m_request.videoSourceIdentity ? m_request.videoSourceIdentity->timelineGeneration : 0,
+         m_request.workTicket ? m_request.workTicket->identity.authorityGeneration : 0,
+         m_request.workTicket ? m_request.workTicket->identity.value : 0,
+         acquiredHandle.poolGeneration, acquiredHandle.slot, acquiredHandle.slotGeneration,
+         acquiredHandle.targetGeneration, m_candidate.value, m_runtimeGeneration,
+         m_executionContext.contextGeneration});
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::OUTPUT_SLOT,
       KODI::UTILS::FlightEvent::ADMIT,
@@ -331,6 +344,21 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
     ContainIssued();
     return VulkanPqOutputExecutorStatus::SUBMIT_FAILED;
   }
+  if (KODI::UTILS::FlightRecorderIsEnabled() && m_request.videoSourceIdentity)
+  {
+    const auto& sourceIdentity = *m_request.videoSourceIdentity;
+    const auto& target = m_outputLease.Handle();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+        KODI::UTILS::FlightEvent::STATE, 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::SOURCE_BINDING),
+        {m_recording.instance.value, sourceIdentity.epoch, sourceIdentity.sequence,
+         sourceIdentity.timelineGeneration,
+         m_request.workTicket ? m_request.workTicket->identity.authorityGeneration : 0,
+         m_request.workTicket ? m_request.workTicket->identity.value : 0,
+         target.poolGeneration, target.slot, target.slotGeneration, target.targetGeneration,
+         m_token.timelineValue, m_executionContext.contextGeneration});
+  }
   if (m_request.pendingSourceRead.IsValid() &&
       m_request.pendingSourceRead.MarkSubmitted(m_completionDependency) !=
           VulkanCompositionTargetPoolStatus::PENDING)
@@ -383,7 +411,8 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Reconcile() noexcept
                                  m_request.transform.range,
                                  VulkanPqOutputAlphaContract::OPAQUE, m_outputEnvelope,
                                  m_request.outputTransformGeneration, m_token,
-                                 m_request.workTicket};
+                                 m_request.workTicket, 0,
+                                 m_request.guiContentIdentity};
   if (m_request.pendingSourceRead.IsValid())
   {
     if (!m_request.pendingSourceRead.ReleaseCompleted())
@@ -399,6 +428,22 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Reconcile() noexcept
   }
   m_completed.emplace(std::move(output));
   m_state = VulkanPqOutputExecutorStatus::COMPLETE;
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto& completed = *m_completed;
+    const auto& handle = completed.view.handle;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_OUTPUT,
+        KODI::UTILS::FlightEvent::COMPLETE, 1, 279,
+        {completed.videoSourceIdentity ? completed.videoSourceIdentity->epoch : 0,
+         completed.videoSourceIdentity ? completed.videoSourceIdentity->sequence : 0,
+         completed.videoSourceIdentity ? completed.videoSourceIdentity->timelineGeneration : 0,
+         completed.workTicket ? completed.workTicket->identity.authorityGeneration : 0,
+         completed.workTicket ? completed.workTicket->identity.value : 0,
+         handle.poolGeneration, handle.slot, handle.slotGeneration, handle.targetGeneration,
+         completed.completion.timelineValue, completed.candidate.value,
+         completed.runtimeGeneration});
+  }
   return m_state;
 }
 

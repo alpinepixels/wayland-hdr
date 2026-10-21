@@ -18,7 +18,20 @@ enum class VulkanCompositionMode
 {
   GUI_ONLY,
   VIDEO_GUI,
+  //! Diagnostic video-only linear conversion. It samples the exact producer T into the normal
+  //! composition target but has no GUI descriptor, lease, content generation or readiness input.
+  VIDEO_ONLY,
 };
+
+[[nodiscard]] constexpr bool IsVideoCompositionMode(VulkanCompositionMode mode) noexcept
+{
+  return mode == VulkanCompositionMode::VIDEO_GUI || mode == VulkanCompositionMode::VIDEO_ONLY;
+}
+
+[[nodiscard]] constexpr bool HasGuiCompositionInput(VulkanCompositionMode mode) noexcept
+{
+  return mode == VulkanCompositionMode::GUI_ONLY || mode == VulkanCompositionMode::VIDEO_GUI;
+}
 
 struct VulkanCompositionVideoPlacement
 {
@@ -75,11 +88,14 @@ struct VulkanCompositionDescriptorBinding
 
   [[nodiscard]] bool IsValid(VulkanCompositionMode expected = VulkanCompositionMode::VIDEO_GUI) const noexcept
   {
-    return descriptorSet != VK_NULL_HANDLE && guiImageView != VK_NULL_HANDLE &&
-           executionContext.IsValid() && mode == expected &&
-           (expected == VulkanCompositionMode::GUI_ONLY ||
-            (videoImageView != VK_NULL_HANDLE &&
-             videoSampling == VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP));
+    return descriptorSet != VK_NULL_HANDLE && executionContext.IsValid() && mode == expected &&
+           (expected == VulkanCompositionMode::GUI_ONLY
+                ? guiImageView != VK_NULL_HANDLE
+            : expected == VulkanCompositionMode::VIDEO_ONLY
+                ? videoImageView != VK_NULL_HANDLE &&
+                      videoSampling == VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP
+                : videoImageView != VK_NULL_HANDLE && guiImageView != VK_NULL_HANDLE &&
+                      videoSampling == VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP);
   }
 };
 

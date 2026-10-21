@@ -41,9 +41,13 @@ struct DurableHeader
   uint64_t capacity{};
   uint64_t session{};
   std::atomic<uint64_t> attempted{0};
+  std::atomic<uint64_t> overwritten{0};
+  std::atomic<uint64_t> writeFailures{0};
+  uint32_t profile{};
+  uint32_t reserved{};
 };
 static_assert(sizeof(EventRecord) == 136);
-static_assert(sizeof(DurableHeader) == 40);
+static_assert(sizeof(DurableHeader) == 64);
 struct Recorder
 {
   std::once_flag initOnce;
@@ -53,6 +57,10 @@ struct Recorder
   std::atomic<uint64_t> fallbackAttempted{0};
   uint64_t capacity{}, session{};
   std::string path;
+  FlightRecorderProfile profile{FlightRecorderProfile::FULL};
+  bool profileValid{true};
+  std::atomic<uint64_t> overwritten{0};
+  std::atomic<uint64_t> writeFailures{0};
   bool enabled{};
 #if defined(__unix__) || defined(__APPLE__)
   int durableFd{-1};
@@ -66,11 +74,25 @@ Recorder& State()
   return recorder;
 }
 thread_local FlightVideoTraceScope* g_activeVideoTraceScope{};
+thread_local uint64_t g_applicationIterationIdentity{};
+thread_local uint64_t g_inputEventIdentity{};
+thread_local uint64_t g_keyRepeatOrdinal{};
+thread_local uint64_t g_diagnosticOpportunityIdentity{};
+std::mutex g_guiNavigationProvenanceMutex;
+FlightGuiNavigationProvenance g_guiNavigationProvenance;
+std::atomic<uint64_t> g_diagnosticIdentity{1};
 uint64_t MonotonicNs() noexcept
 {
+#if defined(CLOCK_MONOTONIC)
+  timespec time{};
+  if (clock_gettime(CLOCK_MONOTONIC, &time) == 0)
+    return static_cast<uint64_t>(time.tv_sec) * 1000000000ULL + static_cast<uint64_t>(time.tv_nsec);
+  return 0;
+#else
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now().time_since_epoch())
                                    .count());
+#endif
 }
 void WriteAtExit() noexcept
 {
@@ -89,12 +111,46 @@ void WriteAtExit() noexcept
   const uint64_t attempted = state.durableHeader
                                  ? state.durableHeader->attempted.load(std::memory_order_acquire)
                                  : state.fallbackAttempted.load(std::memory_order_acquire);
-  std::fprintf(
-      file,
-      "{\"schema\":1,\"session\":%llu,\"capacity\":%llu,\"recorded\":%llu,\"dropped\":%llu}\n",
-      static_cast<unsigned long long>(state.session),
-      static_cast<unsigned long long>(state.capacity), static_cast<unsigned long long>(recorded),
-      static_cast<unsigned long long>(attempted - recorded));
+  uint64_t firstSequence = UINT64_MAX;
+  uint64_t lastSequence{};
+  for (uint64_t i = 0; i < state.capacity; ++i)
+  {
+    const auto& e = state.records[i];
+    const uint64_t stamp = e.stamp.load(std::memory_order_acquire);
+    if (stamp == UINT64_MAX || (stamp & 1) != 0)
+      continue;
+    firstSequence = std::min(firstSequence, e.sequence);
+    lastSequence = std::max(lastSequence, e.sequence);
+  }
+  const uint64_t overwritten = state.durableHeader
+                                   ? state.durableHeader->overwritten.load(std::memory_order_acquire)
+                                   : state.overwritten.load(std::memory_order_acquire);
+  const uint64_t writeFailures = state.durableHeader
+                                    ? state.durableHeader->writeFailures.load(
+                                          std::memory_order_acquire)
+                                    : state.writeFailures.load(std::memory_order_acquire);
+  // A bounded prefix/tail recorder intentionally replaces older tail records. Report that
+  // separately from records which could not be committed; otherwise a rolling trace looks
+  // like writer loss even when every selected event was successfully written.
+  const uint64_t uncommitted = attempted > recorded + overwritten
+                                   ? attempted - recorded - overwritten
+                                   : 0;
+  std::fprintf(file,
+               "{\"schema\":2,\"session\":%llu,\"capacity\":%llu,\"profile\":\"%s\","
+               "\"recorded\":%llu,\"attempted\":%llu,\"overwritten\":%llu,"
+               "\"write_failures\":%llu,\"profile_valid\":%s,\"dropped\":%llu,"
+               "\"first_sequence\":%llu,"
+               "\"last_sequence\":%llu}\n",
+               static_cast<unsigned long long>(state.session),
+               static_cast<unsigned long long>(state.capacity),
+               FlightRecorderProfileName(state.profile), static_cast<unsigned long long>(recorded),
+               static_cast<unsigned long long>(attempted),
+               static_cast<unsigned long long>(overwritten),
+               static_cast<unsigned long long>(writeFailures),
+               state.profileValid ? "true" : "false",
+               static_cast<unsigned long long>(uncommitted),
+               static_cast<unsigned long long>(firstSequence),
+               static_cast<unsigned long long>(lastSequence));
   for (uint64_t i = 0; i < state.capacity; ++i)
   {
     const auto& e = state.records[i];
@@ -129,6 +185,9 @@ void Initialize(Recorder& state) noexcept
   if (!path || !*path)
     return;
   state.path = path;
+  const char* profile = std::getenv("KODI_VULKAN_FLIGHT_PROFILE");
+  state.profile = ParseFlightRecorderProfile(profile ? std::string_view{profile} : "FULL",
+                                             state.profileValid);
   uint64_t capacity = 500'000;
   if (const char* value = std::getenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS"))
   {
@@ -146,7 +205,7 @@ void Initialize(Recorder& state) noexcept
   state.durableFd = open(durablePath.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0600);
   if (state.durableFd >= 0)
   {
-    state.durableMappingBytes = sizeof(DurableHeader) + capacity * sizeof(EventRecord);
+      state.durableMappingBytes = sizeof(DurableHeader) + capacity * sizeof(EventRecord);
     if (ftruncate(state.durableFd, static_cast<off_t>(state.durableMappingBytes)) == 0)
       state.durableMapping = mmap(nullptr, state.durableMappingBytes, PROT_READ | PROT_WRITE,
                                   MAP_SHARED, state.durableFd, 0);
@@ -154,10 +213,12 @@ void Initialize(Recorder& state) noexcept
     {
       state.durableHeader = new (state.durableMapping) DurableHeader;
       std::memcpy(state.durableHeader->magic, "KODIFLT1", 8);
-      state.durableHeader->version = 1;
+      state.durableHeader->version = 2;
       state.durableHeader->recordBytes = sizeof(EventRecord);
       state.durableHeader->capacity = capacity;
       state.durableHeader->session = state.session;
+      state.durableHeader->profile = static_cast<uint32_t>(state.profile);
+      state.durableHeader->reserved = state.profileValid ? 1U : 0U;
       state.records = reinterpret_cast<EventRecord*>(static_cast<char*>(state.durableMapping) +
                                                      sizeof(DurableHeader));
       for (uint64_t i = 0; i < capacity; ++i)
@@ -189,9 +250,306 @@ void Initialize(Recorder& state) noexcept
 }
 } // namespace
 
+FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value, bool& valid) noexcept
+{
+  auto equals = [value](std::string_view expected)
+  {
+    if (value.size() != expected.size())
+      return false;
+    for (size_t i = 0; i < value.size(); ++i)
+    {
+      char actual = value[i];
+      char wanted = expected[i];
+      if (actual >= 'a' && actual <= 'z')
+        actual = static_cast<char>(actual - 'a' + 'A');
+      if (wanted >= 'a' && wanted <= 'z')
+        wanted = static_cast<char>(wanted - 'a' + 'A');
+      if (actual != wanted)
+        return false;
+    }
+    return true;
+  };
+  valid = true;
+  if (equals("FULL"))
+    return FlightRecorderProfile::FULL;
+  if (equals("CLOCK_CADENCE"))
+    return FlightRecorderProfile::CLOCK_CADENCE;
+  if (equals("VULKAN_PRESENTATION"))
+    return FlightRecorderProfile::VULKAN_PRESENTATION;
+  if (equals("SHUTDOWN_OWNERSHIP"))
+    return FlightRecorderProfile::SHUTDOWN_OWNERSHIP;
+  valid = false;
+  return FlightRecorderProfile::FULL;
+}
+
+const char* FlightRecorderProfileName(FlightRecorderProfile profile) noexcept
+{
+  switch (profile)
+  {
+    case FlightRecorderProfile::FULL: return "FULL";
+    case FlightRecorderProfile::CLOCK_CADENCE: return "CLOCK_CADENCE";
+    case FlightRecorderProfile::VULKAN_PRESENTATION: return "VULKAN_PRESENTATION";
+    case FlightRecorderProfile::SHUTDOWN_OWNERSHIP: return "SHUTDOWN_OWNERSHIP";
+  }
+  return "FULL";
+}
+
+bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
+                                 FlightComponent component,
+                                 FlightEvent event,
+                                 uint16_t reason) noexcept
+{
+  if (profile == FlightRecorderProfile::FULL)
+    return true;
+
+  // Containment and explicit revocation are cross-profile safety evidence.
+  if (event == FlightEvent::REJECT || event == FlightEvent::REVOKE)
+    return true;
+
+  const auto is = [component, event, reason](FlightComponent c, FlightEvent e,
+                                            uint16_t r = 0)
+  {
+    return component == c && event == e && (r == 0 || reason == r);
+  };
+  switch (profile)
+  {
+    case FlightRecorderProfile::FULL:
+      return true;
+    case FlightRecorderProfile::CLOCK_CADENCE:
+      return is(FlightComponent::RENDER_MANAGER, FlightEvent::SELECT, 10) ||
+             is(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END, 11) ||
+             component == FlightComponent::VIDEO_RENDERER ||
+             component == FlightComponent::DECODER ||
+             component == FlightComponent::AUDIO_CLOCK ||
+             component == FlightComponent::VIDEO_OUTPUT_AUTHORITY ||
+             component == FlightComponent::OUTPUT_SLOT ||
+             component == FlightComponent::COMPOSITION ||
+             component == FlightComponent::PLAYBACK_CONTROL ||
+             component == FlightComponent::VIDEO_PRODUCER ||
+             (component == FlightComponent::VIDEO_DIAGNOSTIC && reason >= 240 && reason <= 249) ||
+             (component == FlightComponent::VULKAN_COMMAND &&
+              (event == FlightEvent::SUBMIT || event == FlightEvent::COMPLETE)) ||
+             (component == FlightComponent::VULKAN_OUTPUT && event != FlightEvent::STATE) ||
+             (component == FlightComponent::WAYLAND_PRESENT &&
+              (reason == 0 || reason == 112 || (reason >= 113 && reason <= 122) ||
+               (reason >= 270 && reason <= 275))) ||
+             (component == FlightComponent::GUI_APPLICATION &&
+              (reason == 8 || reason == 9 || reason == 10 || reason == 11 || reason == 12 ||
+               reason == 23 || reason == 26 || reason == 35 || reason == 36 || reason == 37 ||
+               reason == 38)) ||
+             (component == FlightComponent::GUI_OUTPUT_LIFECYCLE && reason >= 101 &&
+              reason <= 104) ||
+             component == FlightComponent::VULKAN_SUBMISSION ||
+             component == FlightComponent::LIBPLACEBO_SUBMISSION;
+    case FlightRecorderProfile::VULKAN_PRESENTATION:
+      return is(FlightComponent::RENDER_MANAGER, FlightEvent::SELECT, 10) ||
+             component == FlightComponent::VIDEO_RENDERER ||
+             component == FlightComponent::VULKAN_COMMAND ||
+             component == FlightComponent::VULKAN_OUTPUT ||
+             component == FlightComponent::OUTPUT_SLOT ||
+             component == FlightComponent::COMPOSITION ||
+             component == FlightComponent::VIDEO_PRODUCER ||
+             (component == FlightComponent::VIDEO_DIAGNOSTIC && reason >= 240 &&
+              reason <= 249) ||
+             component == FlightComponent::VULKAN_SUBMISSION ||
+             component == FlightComponent::LIBPLACEBO_SUBMISSION ||
+             component == FlightComponent::PRESENTATION_OWNERSHIP ||
+             component == FlightComponent::GUI_OUTPUT_LIFECYCLE ||
+             (component == FlightComponent::WAYLAND_PRESENT &&
+              (reason == 0 || reason == 100 || reason == 101 || reason == 102 || reason == 103 ||
+               reason == 104 || reason == 105 || reason == 106 || reason == 110 || reason == 111 ||
+               reason == 112 || (reason >= 113 && reason <= 122) ||
+               (reason >= 270 && reason <= 282) || (reason >= 284 && reason <= 349)));
+    case FlightRecorderProfile::SHUTDOWN_OWNERSHIP:
+      return component == FlightComponent::PRESENTATION_OWNERSHIP ||
+             component == FlightComponent::SHUTDOWN_OWNER_ADMISSION ||
+             component == FlightComponent::OUTPUT_SLOT ||
+             component == FlightComponent::SDR_OUTPUT_LIFECYCLE ||
+             component == FlightComponent::GUI_OUTPUT_LIFECYCLE ||
+             (component == FlightComponent::VULKAN_COMMAND &&
+              (event == FlightEvent::COMPLETE || event == FlightEvent::RETIRE ||
+               event == FlightEvent::FREE)) ||
+             (component == FlightComponent::RUNTIME && reason >= 250 && reason <= 263) ||
+             (component == FlightComponent::WAYLAND_PRESENT &&
+              (reason == 0 || (reason >= 100 && reason <= 122) ||
+               (reason >= 270 && reason <= 289)));
+  }
+  return false;
+}
+
 uint64_t FlightRecorderMonotonicNowNs() noexcept
 {
   return MonotonicNs();
+}
+
+uint64_t FlightRecorderMonotonicClockId() noexcept
+{
+#if defined(CLOCK_MONOTONIC)
+  return static_cast<uint64_t>(CLOCK_MONOTONIC);
+#else
+  return 0;
+#endif
+}
+
+uint64_t NextFlightDiagnosticIdentity() noexcept
+{
+  const uint64_t identity = g_diagnosticIdentity.fetch_add(1, std::memory_order_relaxed);
+  return identity == 0 ? g_diagnosticIdentity.fetch_add(1, std::memory_order_relaxed) : identity;
+}
+
+uint64_t CurrentFlightApplicationIteration() noexcept
+{
+  return g_applicationIterationIdentity;
+}
+
+uint64_t CurrentFlightDiagnosticOpportunityIdentity() noexcept
+{
+  return g_diagnosticOpportunityIdentity;
+}
+
+FlightDiagnosticOpportunityScope::FlightDiagnosticOpportunityScope(uint64_t identity) noexcept
+  : m_previous(g_diagnosticOpportunityIdentity)
+{
+  g_diagnosticOpportunityIdentity = identity;
+}
+
+FlightDiagnosticOpportunityScope::~FlightDiagnosticOpportunityScope()
+{
+  g_diagnosticOpportunityIdentity = m_previous;
+}
+
+uint64_t CurrentFlightInputIdentity() noexcept
+{
+  return g_inputEventIdentity;
+}
+
+uint64_t CurrentFlightKeyRepeatOrdinal() noexcept
+{
+  return g_keyRepeatOrdinal;
+}
+
+uint64_t CurrentFlightGuiNavigationMutationIdentity() noexcept
+{
+  return CurrentFlightGuiNavigationProvenance().mutationIdentity;
+}
+
+FlightGuiNavigationProvenance CurrentFlightGuiNavigationProvenance() noexcept
+{
+  std::lock_guard lock(g_guiNavigationProvenanceMutex);
+  return g_guiNavigationProvenance;
+}
+
+void SetCurrentFlightGuiNavigationMutationIdentity(uint64_t identity,
+                                                   uint64_t inputIdentity,
+                                                   uint64_t applicationIteration) noexcept
+{
+  if (!identity)
+    return;
+  std::lock_guard lock(g_guiNavigationProvenanceMutex);
+  if (g_guiNavigationProvenance.mutationIdentity == identity)
+    return;
+  const auto previous = g_guiNavigationProvenance;
+  g_guiNavigationProvenance.mutationIdentity = identity;
+  g_guiNavigationProvenance.inputIdentity = inputIdentity;
+  g_guiNavigationProvenance.applicationIteration = applicationIteration;
+  if (previous.mutationIdentity)
+  {
+    g_guiNavigationProvenance.coalescedFromMutationIdentity =
+        previous.coalescedFromMutationIdentity
+            ? previous.coalescedFromMutationIdentity
+            : previous.mutationIdentity;
+    g_guiNavigationProvenance.coalescedMutationCount =
+        previous.coalescedMutationCount + 1;
+  }
+  else
+  {
+    g_guiNavigationProvenance.coalescedFromMutationIdentity = 0;
+    g_guiNavigationProvenance.coalescedMutationCount = 0;
+  }
+}
+
+uint64_t CurrentFlightGuiNavigationInputIdentity() noexcept
+{
+  return CurrentFlightGuiNavigationProvenance().inputIdentity;
+}
+
+uint64_t CurrentFlightGuiNavigationApplicationIteration() noexcept
+{
+  return CurrentFlightGuiNavigationProvenance().applicationIteration;
+}
+
+void ClearCurrentFlightGuiNavigationProvenance() noexcept
+{
+  std::lock_guard lock(g_guiNavigationProvenanceMutex);
+  g_guiNavigationProvenance = {};
+}
+
+void ClearCurrentFlightGuiNavigationProvenanceIfMatches(uint64_t mutationIdentity) noexcept
+{
+  if (!mutationIdentity)
+    return;
+  std::lock_guard lock(g_guiNavigationProvenanceMutex);
+  if (g_guiNavigationProvenance.mutationIdentity == mutationIdentity)
+    g_guiNavigationProvenance = {};
+}
+
+FlightKeyRepeatOrdinalScope::FlightKeyRepeatOrdinalScope(uint64_t ordinal) noexcept
+  : m_previous(g_keyRepeatOrdinal)
+{
+  g_keyRepeatOrdinal = ordinal;
+}
+
+FlightKeyRepeatOrdinalScope::~FlightKeyRepeatOrdinalScope()
+{
+  g_keyRepeatOrdinal = m_previous;
+}
+
+FlightApplicationIterationScope::FlightApplicationIterationScope(uint64_t identity) noexcept
+  : m_previous(g_applicationIterationIdentity)
+{
+  g_applicationIterationIdentity = identity;
+}
+
+FlightApplicationIterationScope::~FlightApplicationIterationScope()
+{
+  g_applicationIterationIdentity = m_previous;
+}
+
+FlightInputEventScope::FlightInputEventScope(uint64_t identity, uint64_t repeatOrdinal) noexcept
+  : m_previous(g_inputEventIdentity), m_previousRepeatOrdinal(g_keyRepeatOrdinal)
+{
+  g_inputEventIdentity = identity;
+  g_keyRepeatOrdinal = repeatOrdinal;
+}
+
+FlightInputEventScope::~FlightInputEventScope()
+{
+  g_inputEventIdentity = m_previous;
+  g_keyRepeatOrdinal = m_previousRepeatOrdinal;
+}
+
+FlightDiagnosticSpan::FlightDiagnosticSpan(FlightGuiPathReason reason,
+                                           const std::array<uint64_t, 9>& facts) noexcept
+  : m_reason(reason), m_active(FlightRecorderIsEnabled())
+{
+  if (!m_active)
+    return;
+  m_facts[0] = NextFlightDiagnosticIdentity();
+  m_facts[1] = CurrentFlightApplicationIteration();
+  std::copy(facts.begin(), facts.end(), m_facts.begin() + 2);
+  m_startNs = FlightRecorderMonotonicNowNs();
+  RecordFlightEvent(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 0,
+                    static_cast<uint16_t>(m_reason), m_facts);
+}
+
+FlightDiagnosticSpan::~FlightDiagnosticSpan()
+{
+  if (!m_active)
+    return;
+  const uint64_t endNs = FlightRecorderMonotonicNowNs();
+  m_facts[11] = endNs >= m_startNs ? endNs - m_startNs : 0;
+  RecordFlightEvent(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_END, m_result,
+                    static_cast<uint16_t>(m_reason), m_facts);
 }
 
 void InitializeFlightRecorder() noexcept
@@ -216,12 +574,20 @@ void RecordFlightEvent(FlightComponent component,
   auto& state = State();
   if (!state.enabled)
     return;
+  if (!FlightRecorderProfileAllows(state.profile, component, event, reason))
+    return;
   const uint64_t index =
       state.durableHeader ? state.durableHeader->attempted.fetch_add(1, std::memory_order_relaxed)
                           : state.fallbackAttempted.fetch_add(1, std::memory_order_relaxed);
   uint64_t slotIndex{};
   if (!FlightRecorderBudget::SlotFor(index, state.capacity, slotIndex))
+  {
+    if (state.durableHeader)
+      state.durableHeader->writeFailures.fetch_add(1, std::memory_order_relaxed);
+    else
+      state.writeFailures.fetch_add(1, std::memory_order_relaxed);
     return;
+  }
   auto& record = state.records[slotIndex];
   uint64_t previousStamp = record.stamp.load(std::memory_order_acquire);
   const uint64_t claimedStamp = index * 2 + 1;
@@ -229,10 +595,23 @@ void RecordFlightEvent(FlightComponent component,
   {
     if (previousStamp != UINT64_MAX &&
         ((previousStamp & 1) != 0 || (previousStamp / 2 - 1) >= index))
+    {
+      if (state.durableHeader)
+        state.durableHeader->writeFailures.fetch_add(1, std::memory_order_relaxed);
+      else
+        state.writeFailures.fetch_add(1, std::memory_order_relaxed);
       return;
+    }
     if (record.stamp.compare_exchange_weak(previousStamp, claimedStamp, std::memory_order_acq_rel,
                                            std::memory_order_acquire))
       break;
+  }
+  if (previousStamp != UINT64_MAX)
+  {
+    if (state.durableHeader)
+      state.durableHeader->overwritten.fetch_add(1, std::memory_order_relaxed);
+    else
+      state.overwritten.fetch_add(1, std::memory_order_relaxed);
   }
   record.sequence = index;
   record.monotonicNs = MonotonicNs();
@@ -245,16 +624,15 @@ void RecordFlightEvent(FlightComponent component,
   record.stamp.store(index * 2 + 2, std::memory_order_release);
 }
 
-FlightVideoSpan::FlightVideoSpan(FlightVideoStage stage,
-                                 FlightVideoWorkIdentity identity) noexcept
+FlightVideoSpan::FlightVideoSpan(FlightVideoStage stage, FlightVideoWorkIdentity identity) noexcept
   : FlightVideoSpan(stage, std::optional<FlightVideoWorkIdentity>{identity})
 {
 }
 
-FlightVideoSpan::FlightVideoSpan(
-    FlightVideoStage stage,
-    std::optional<FlightVideoWorkIdentity> identity) noexcept
-  : m_stage(stage), m_identity(identity.value_or(FlightVideoWorkIdentity{})),
+FlightVideoSpan::FlightVideoSpan(FlightVideoStage stage,
+                                 std::optional<FlightVideoWorkIdentity> identity) noexcept
+  : m_stage(stage),
+    m_identity(identity.value_or(FlightVideoWorkIdentity{})),
     m_active(identity.has_value() && FlightRecorderIsEnabled())
 {
   if (m_active)
@@ -277,7 +655,8 @@ void FlightVideoSpan::Finish() noexcept
 }
 
 FlightVideoTraceScope::FlightVideoTraceScope(FlightVideoWorkIdentity identity) noexcept
-  : m_identity(identity), m_previous(g_activeVideoTraceScope),
+  : m_identity(identity),
+    m_previous(g_activeVideoTraceScope),
     m_active(FlightRecorderIsEnabled())
 {
   if (m_active)
@@ -304,6 +683,13 @@ FlightVideoTraceScope::~FlightVideoTraceScope()
 bool HasFlightVideoTraceScope() noexcept
 {
   return g_activeVideoTraceScope != nullptr;
+}
+
+std::optional<FlightVideoWorkIdentity> CurrentFlightVideoWorkIdentity() noexcept
+{
+  if (!g_activeVideoTraceScope)
+    return std::nullopt;
+  return g_activeVideoTraceScope->m_identity;
 }
 
 void RecordFlightVideoLogDuration(uint64_t durationNs) noexcept

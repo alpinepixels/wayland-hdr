@@ -9,6 +9,7 @@
 #include "InputProcessorKeyboard.h"
 
 #include "LangInfo.h"
+#include "utils/FlightRecorder.h"
 #include "utils/log.h"
 
 #include "platform/linux/input/EvdevKeyMapping.h"
@@ -105,6 +106,13 @@ void CInputProcessorKeyboard::OnKeyboardRepeatInfo(CSeat* seat, std::int32_t rat
   // rate is in characters per second, so convert to msec interval
   m_keyRepeatInterval = (rate != 0) ? static_cast<int> (1000.0f / rate) : 0;
   m_keyRepeatDelay = delay;
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        1, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::WAYLAND_KEY_REPEAT_CONFIG),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(), static_cast<uint64_t>(rate),
+         static_cast<uint64_t>(delay), static_cast<uint64_t>(m_keyRepeatInterval),
+         0, 0, 0, 0, 0, 0, 0, 0});
 }
 
 void CInputProcessorKeyboard::ConvertAndSendKey(std::uint32_t scancode, bool pressed)
@@ -187,6 +195,8 @@ void CInputProcessorKeyboard::ConvertAndSendKey(std::uint32_t scancode, bool pre
   {
     // Can't modify keyToRepeat until we're sure the thread isn't accessing it
     m_keyRepeatTimer.Stop(true);
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      m_keyRepeatOrdinal.store(0, std::memory_order_relaxed);
     // Update/Set key
     m_keyToRepeat = event;
     // Start timer with initial delay
@@ -227,7 +237,15 @@ void CInputProcessorKeyboard::KeyRepeatTimeout()
   // further up the chain if we want to handle this as a repeat or long-press.
   XBMC_Event event = m_keyToRepeat;
   event.type = XBMC_KEYDOWN;
-  m_handler.OnKeyboardEvent(event);
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const uint64_t repeatOrdinal =
+        m_keyRepeatOrdinal.fetch_add(1, std::memory_order_relaxed) + 1;
+    KODI::UTILS::FlightKeyRepeatOrdinalScope repeatScope(repeatOrdinal);
+    m_handler.OnKeyboardEvent(event);
+  }
+  else
+    m_handler.OnKeyboardEvent(event);
 }
 
 void CInputProcessorKeyboard::NotifyKeyComposingEvent(uint8_t eventType,

@@ -114,6 +114,65 @@ VideoSemanticGeometrySnapshot Semantic(VisibleSourceRectF source = {0, 0, 1920, 
 }
 } // namespace
 
+TEST(TestVideoPresentationGeometry, QueuedAndSelectedSourcesUseTheSameExactGeometryDerivation)
+{
+  auto queuedSource = SourceDimensions(1280, 720, 1280, 720);
+  queuedSource.frame = {1, 5, 2};
+  const auto queuedSemantic = Semantic({0, 0, 1280, 720}, {0, 0, 1920, 1080},
+                                       {0, 0, 1920, 1080});
+
+  const VideoPresentationGeometryPublication selectedPath{queuedSource.frame, queuedSource,
+                                                          queuedSemantic};
+  const auto queuedPreparationPath =
+      MakeVideoPresentationGeometryPublication(queuedSource, queuedSemantic);
+
+  ASSERT_TRUE(selectedPath.IsStructurallyValid());
+  ASSERT_TRUE(queuedPreparationPath);
+  EXPECT_EQ(queuedPreparationPath->frame, selectedPath.frame);
+  EXPECT_EQ(queuedPreparationPath->source.frame, selectedPath.source.frame);
+  EXPECT_EQ(queuedPreparationPath->source.layout.decodedWidth,
+            selectedPath.source.layout.decodedWidth);
+  EXPECT_EQ(queuedPreparationPath->source.layout.visibleHeight,
+            selectedPath.source.layout.visibleHeight);
+  EXPECT_EQ(queuedPreparationPath->semantic.identity, selectedPath.semantic.identity);
+  EXPECT_EQ(queuedPreparationPath->frame, queuedSource.frame);
+  EXPECT_EQ(queuedPreparationPath->source.frame, queuedSource.frame);
+  EXPECT_EQ(queuedPreparationPath->source.layout.decodedWidth,
+            queuedSource.layout.decodedWidth);
+  EXPECT_EQ(queuedPreparationPath->source.layout.visibleHeight,
+            queuedSource.layout.visibleHeight);
+  EXPECT_EQ(queuedPreparationPath->source.sampleAspectRatio.numerator,
+            queuedSource.sampleAspectRatio.numerator);
+  EXPECT_EQ(queuedPreparationPath->source.sampleAspectRatio.denominator,
+            queuedSource.sampleAspectRatio.denominator);
+  EXPECT_EQ(queuedPreparationPath->source.orientationOrigin,
+            queuedSource.orientationOrigin);
+  EXPECT_EQ(queuedPreparationPath->source.orientationDegrees,
+            queuedSource.orientationDegrees);
+  EXPECT_EQ(queuedPreparationPath->semantic, queuedSemantic);
+
+  auto previousSource = Source();
+  previousSource.frame = {1, 4, 2};
+  const auto previousPublication =
+      MakeVideoPresentationGeometryPublication(previousSource, Semantic());
+  ASSERT_TRUE(previousPublication);
+  EXPECT_NE(previousPublication->frame, queuedPreparationPath->frame);
+  EXPECT_NE(previousPublication->source.layout.decodedWidth,
+            queuedPreparationPath->source.layout.decodedWidth);
+}
+
+TEST(TestVideoPresentationGeometry, PreparationGeometryFailsClosedForMissingSourceOrSemanticFacts)
+{
+  const auto source = Source();
+  auto invalidSource = source;
+  invalidSource.frame = {};
+  EXPECT_FALSE(MakeVideoPresentationGeometryPublication(invalidSource, Semantic()));
+
+  auto invalidSemantic = Semantic();
+  invalidSemantic.identity = {};
+  EXPECT_FALSE(MakeVideoPresentationGeometryPublication(source, invalidSemantic));
+}
+
 TEST(TestVideoPresentationGeometry, VisiblePictureMapsToDecodedResourceCropExactlyOnce)
 {
   const auto source = Source(13, 7, 19, 8);

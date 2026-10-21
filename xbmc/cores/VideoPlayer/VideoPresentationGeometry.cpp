@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace KODI::VIDEO
 {
@@ -74,6 +75,20 @@ bool VideoSemanticGeometryFacts::IsStructurallyValid() const noexcept
          PositiveRect(destination.x1, destination.y1, destination.x2, destination.y2) &&
          PositiveRect(view.x1, view.y1, view.x2, view.y2) && ValidRotation(rotation) &&
          ValidWarp(warp);
+}
+
+std::optional<VideoPresentationGeometryPublication>
+MakeVideoPresentationGeometryPublication(
+    const VideoSourceGeometry& source,
+    const VideoSemanticGeometrySnapshot& semantic) noexcept
+{
+  if (!source.IsStructurallyValid() || !semantic.IsStructurallyValid())
+    return std::nullopt;
+
+  VideoPresentationGeometryPublication publication{source.frame, source, semantic};
+  return publication.IsStructurallyValid()
+             ? std::optional<VideoPresentationGeometryPublication>{std::move(publication)}
+             : std::nullopt;
 }
 
 std::optional<VideoSemanticGeometrySnapshot> VideoSemanticGeometryAuthority::Observe(

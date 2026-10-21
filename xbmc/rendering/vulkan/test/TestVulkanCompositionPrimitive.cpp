@@ -476,6 +476,53 @@ TEST_F(VulkanCompositionPrimitiveTest, GuiOnlyRejectsAStaleOrMissingGuiBinding)
   EXPECT_EQ(recordState.drawCount, 0U);
 }
 
+TEST_F(VulkanCompositionPrimitiveTest, VideoOnlyUsesExactVideoInputWithoutGuiContract)
+{
+  auto pipeline = MakePipeline();
+  ASSERT_TRUE(pipeline);
+  auto request = Request();
+  request.compositionMode = VulkanCompositionMode::VIDEO_ONLY;
+  request.gui = {};
+  request.guiReferenceWhiteNits.reset();
+  request.descriptors.guiImageView = VK_NULL_HANDLE;
+  request.descriptors.guiLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  request.descriptors.mode = VulkanCompositionMode::VIDEO_ONLY;
+
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_EQ(recordState.drawCount, 1U);
+}
+
+TEST_F(VulkanCompositionPrimitiveTest, VideoOnlyFailsClosedForStaleTargetOrInvalidEncoding)
+{
+  auto pipeline = MakePipeline();
+  ASSERT_TRUE(pipeline);
+  auto request = Request();
+  request.compositionMode = VulkanCompositionMode::VIDEO_ONLY;
+  request.gui = {};
+  request.guiReferenceWhiteNits.reset();
+  request.descriptors.guiImageView = VK_NULL_HANDLE;
+  request.descriptors.guiLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  request.descriptors.mode = VulkanCompositionMode::VIDEO_ONLY;
+
+  request.video.targetGeneration++;
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::INVALID_VIDEO_CONTRACT);
+  EXPECT_EQ(recordState.drawCount, 0U);
+
+  request = Request();
+  request.compositionMode = VulkanCompositionMode::VIDEO_ONLY;
+  request.gui = {};
+  request.guiReferenceWhiteNits.reset();
+  request.descriptors.guiImageView = VK_NULL_HANDLE;
+  request.descriptors.guiLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  request.descriptors.mode = VulkanCompositionMode::VIDEO_ONLY;
+  request.video.color.primaries = GuiColorPrimaries::BT2020;
+  EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::INCOMPATIBLE_COLOR_DOMAIN);
+  EXPECT_EQ(recordState.drawCount, 0U);
+}
+
 TEST(VulkanCompositionColorTest, ConvertsLinearBt709WithoutTransferOrClamping)
 {
   const auto converted = ConvertLinearBt709ToBt2020({1.0F, 0.0F, 0.0F});

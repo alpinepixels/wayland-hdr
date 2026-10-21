@@ -56,6 +56,17 @@ public:
   {
     return m_waitingForPresentRelease;
   }
+  [[nodiscard]] bool IsPending() const noexcept
+  {
+    return m_state == VulkanWaylandPresentationStatus::PENDING ||
+           m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
+           m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+           m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED ||
+           m_state == VulkanWaylandPresentationStatus::CONTAINED ||
+           m_waitingForPresentRelease;
+  }
+  //! Revoke an unsubmitted request; acquired WSI state remains owned until exact release.
+  [[nodiscard]] VulkanWaylandPresentationStatus CancelAcquireRequest() noexcept;
   [[nodiscard]] VulkanWaylandPresentationInvalidInput InvalidInputReason() const noexcept
   {
     return m_invalidInput;
@@ -69,6 +80,9 @@ private:
     return m_state = VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
   void Contain(bool submitted) noexcept;
+  [[nodiscard]] bool RetireUnsubmittedOutput() noexcept;
+  [[nodiscard]] VulkanWaylandPresentationStatus BeginAcquireCancellation() noexcept;
+  [[nodiscard]] VulkanWaylandPresentationStatus AdvanceAcquireCancellation() noexcept;
 
   std::optional<VulkanCompletedPqOutput> m_output;
   VulkanWaylandOutputRealization m_realization;
@@ -92,6 +106,10 @@ private:
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};
   bool m_waitingForPresentRelease{};
+  uint32_t m_pendingSemaphoreIndex{};
+  uint64_t m_pendingAcquireTimeout{};
+  bool m_acquireWaitReported{};
+  bool m_permitCancellationNotified{};
 };
 
 [[nodiscard]] bool IsVulkanPqPresentationCompatible(

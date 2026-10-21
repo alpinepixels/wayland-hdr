@@ -592,6 +592,41 @@ std::optional<OutputActiveOwnerIdentity> VideoOutputCoordinator::AllocateActiveO
   return OutputActiveOwnerIdentity{*next};
 }
 
+OutputCoordinatorResult VideoOutputCoordinator::BeginFinalShutdownRetirement(
+    OutputActiveOwnerIdentity ownerIdentity)
+{
+  if (!ownerIdentity.IsValid())
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+  if (!m_active)
+  {
+    // A second shutdown progression must not create a second retirement record.
+    const auto found = std::find_if(m_retiring.begin(), m_retiring.end(),
+                                    [ownerIdentity](const auto& record)
+                                    { return record.ownerIdentity == ownerIdentity; });
+    return {found != m_retiring.end() ? OutputCoordinatorResultCode::RETIREMENT_UPDATED
+                                     : OutputCoordinatorResultCode::STALE_TRANSITION};
+  }
+  if (m_active->ownerIdentity != ownerIdentity || m_preparedActivation)
+    return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
+
+  const auto& resources = m_active->resources;
+  if (!resources.surface || !resources.surface->IsValid())
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+  try
+  {
+    m_retiring.reserve(m_retiring.size() + 1);
+  }
+  catch (...)
+  {
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+  }
+  // Preserve current output owner, exact tokens, presentation correlation and output generation.
+  // The terminal conditions are still checked by CompleteRetiringResource for each kind.
+  RetireResources(0, resources, m_active->outputGeneration, m_active->targetUse, ownerIdentity);
+  m_active.reset();
+  return {OutputCoordinatorResultCode::RETIREMENT_UPDATED};
+}
+
 void VideoOutputCoordinator::RetireResources(uint64_t retirementGeneration,
                                              const OutputResourceTokens& resources,
                                              std::optional<uint64_t> outputGeneration,

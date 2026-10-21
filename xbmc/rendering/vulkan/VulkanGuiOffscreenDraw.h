@@ -72,6 +72,7 @@ struct VulkanGuiOffscreenDrawNativeApi
   PFN_vkCmdBindDescriptorSets bindDescriptorSets{vkCmdBindDescriptorSets};
   PFN_vkCmdPushConstants pushConstants{vkCmdPushConstants};
   PFN_vkCmdDrawIndexed drawIndexed{vkCmdDrawIndexed};
+  PFN_vkCmdClearAttachments clearAttachments{vkCmdClearAttachments};
 };
 
 struct VulkanGuiPushConstants

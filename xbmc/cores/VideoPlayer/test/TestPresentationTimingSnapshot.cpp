@@ -23,19 +23,19 @@ using namespace KODI::VIDEO;
 
 namespace
 {
-int64_t RationalFrameTicks(uint64_t frameIndex)
+int64_t RationalFrameTicks(uint64_t frameIndex, int64_t denominator = 60000)
 {
   constexpr int64_t numerator = static_cast<int64_t>(DVD_TIME_BASE) * 1001;
-  constexpr int64_t denominator = 60000;
   return static_cast<int64_t>((frameIndex * numerator + denominator / 2) / denominator);
 }
 
-int64_t RationalHostTicks(uint64_t frameIndex, int64_t hostFrequency)
+int64_t RationalHostTicks(uint64_t frameIndex,
+                          int64_t hostFrequency,
+                          long double fpsDenominator = 60000.0L)
 {
   constexpr long double numerator = 1001.0L;
-  constexpr long double denominator = 60000.0L;
   return static_cast<int64_t>(std::llround(
-      static_cast<long double>(frameIndex) * numerator * hostFrequency / denominator));
+      static_cast<long double>(frameIndex) * numerator * hostFrequency / fpsDenominator));
 }
 } // namespace
 
@@ -329,6 +329,31 @@ TEST(TestPresentationTimingSnapshot, InjectedRunningClockTracksRational5994Caden
     EXPECT_FALSE(timing.paused);
     EXPECT_DOUBLE_EQ(timing.playbackSpeed, 1.0);
     EXPECT_EQ(timing.timelineGeneration, 23U);
+    EXPECT_NEAR(timing.mediaTime, static_cast<double>(expectedPts), 1.0)
+        << "frameIndex=" << frameIndex << " exactRationalPts=" << expectedPts;
+    EXPECT_GE(timing.mediaTime, previousMediaTime);
+    previousMediaTime = timing.mediaTime;
+  }
+}
+
+TEST(TestPresentationTimingSnapshot, InjectedRunningClockTracksRational23976Cadence)
+{
+  constexpr int64_t hostOrigin = 30'000'000'000LL;
+  std::atomic<int64_t> hostTicks{hostOrigin};
+  CDVDClock clock([&hostTicks] { return hostTicks.load(); });
+  clock.Discontinuity(0.0);
+  clock.SetTimelineGeneration(24);
+
+  const int64_t hostFrequency = static_cast<int64_t>(clock.GetFrequency());
+  ASSERT_GT(hostFrequency, 0);
+  double previousMediaTime = -1.0;
+  for (uint64_t frameIndex = 0; frameIndex <= 1200; ++frameIndex)
+  {
+    hostTicks.store(hostOrigin + RationalHostTicks(frameIndex, hostFrequency, 24000.0L));
+    const auto timing = clock.GetTimingSnapshot(false);
+    const auto expectedPts = RationalFrameTicks(frameIndex, 24000);
+
+    EXPECT_EQ(timing.timelineGeneration, 24U);
     EXPECT_NEAR(timing.mediaTime, static_cast<double>(expectedPts), 1.0)
         << "frameIndex=" << frameIndex << " exactRationalPts=" << expectedPts;
     EXPECT_GE(timing.mediaTime, previousMediaTime);

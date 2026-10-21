@@ -10,6 +10,7 @@
 
 #include "windowing/Signals.h"
 #include "windowing/VideoSync.h"
+#include "windowing/wayland/PresentationFeedbackTiming.h"
 
 #include <cstdint>
 

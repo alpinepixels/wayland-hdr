@@ -2,6 +2,7 @@
 #include "rendering/vulkan/VulkanGuiTextureBinding.h"
 #include "rendering/vulkan/test/VulkanTestFixtureHelpers.h"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <vector>
@@ -160,6 +161,7 @@ void VKAPI_PTR Barrier(VkCommandBuffer, VkPipelineStageFlags src, VkPipelineStag
                                                       : VK_PIPELINE_STAGE_TRANSFER_BIT));
   if (count == 1)
     g_state->barriers.push_back(*barrier);
+  g_state->command.events.emplace_back("ImageBarrier");
 }
 
 VulkanGuiTextureUploadNativeApi Api()
@@ -222,21 +224,37 @@ TEST_F(VulkanGuiTextureUploadTest, ExactTransitionsCopyAndAtomicPublication)
   EXPECT_EQ(upload->StagingMemoryProperties(), VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
   state.command.counter = 0;
   EXPECT_EQ(upload->Begin(), VulkanGuiTextureUploadStatus::SUCCESS);
+  const auto recordingIdentity = upload->PendingRecordingIdentity();
+  ASSERT_NE(recordingIdentity, 0U);
+  EXPECT_EQ(std::count(state.command.events.begin(), state.command.events.end(),
+                       "CommandPool::Submit"), 1);
 
   EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::PENDING);
   EXPECT_EQ(upload->PublishedResource(), nullptr);
+  EXPECT_EQ(upload->State(), VulkanGuiTextureUploadState::UPLOAD_PENDING);
+  EXPECT_NE(upload->StagingBuffer(), VK_NULL_HANDLE);
+  EXPECT_EQ(state.bufferDestroy, 0);
+  EXPECT_EQ(state.memoryFree, 0);
+  EXPECT_EQ(upload->PendingRecordingIdentity(), recordingIdentity);
   state.command.counter = 1;
-  EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::PENDING);
-  state.command.counter = 2;
-  EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::PENDING);
-  state.command.counter = 3;
   EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::COMPLETE);
+  EXPECT_EQ(upload->PendingRecordingIdentity(), 0U);
+  EXPECT_EQ(state.bufferDestroy, 1);
+  EXPECT_EQ(state.memoryFree, 1);
 
   ASSERT_EQ(state.barriers.size(), 2U);
   EXPECT_EQ(state.barriers[0].oldLayout, VK_IMAGE_LAYOUT_UNDEFINED);
   EXPECT_EQ(state.barriers[0].newLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   EXPECT_EQ(state.barriers[1].oldLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   EXPECT_EQ(state.barriers[1].newLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_EQ(state.barriers[0].srcAccessMask, 0U);
+  EXPECT_EQ(state.barriers[0].dstAccessMask, VK_ACCESS_TRANSFER_WRITE_BIT);
+  EXPECT_EQ(state.barriers[1].srcAccessMask, VK_ACCESS_TRANSFER_WRITE_BIT);
+  EXPECT_EQ(state.barriers[1].dstAccessMask, VK_ACCESS_SHADER_READ_BIT);
+  EXPECT_EQ(state.command.events,
+            (std::vector<std::string>{"CommandPool::Begin", "ImageBarrier",
+                                      "CopyBufferToImage", "ImageBarrier",
+                                      "CommandPool::End", "CommandPool::Submit"}));
   EXPECT_EQ(state.copyCalls, 1);
   EXPECT_EQ(state.copy.bufferOffset, 0U);
   EXPECT_EQ(state.copy.bufferRowLength, 0U);
@@ -248,6 +266,38 @@ TEST_F(VulkanGuiTextureUploadTest, ExactTransitionsCopyAndAtomicPublication)
   EXPECT_TRUE(upload->PublishedResource()->IsValid());
   EXPECT_EQ(upload->PublishedResource()->Layout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   EXPECT_EQ(upload->PublishedResource()->GuiResourceGeneration(), upload->GuiResourceGeneration());
+  EXPECT_EQ(std::count(state.command.events.begin(), state.command.events.end(),
+                       "CommandPool::Submit"), 1);
+}
+
+TEST_F(VulkanGuiTextureUploadTest, DeviceLossDuringExactCompletionContainsInFlightResources)
+{
+  auto upload = MakeUpload();
+  ASSERT_EQ(upload->Initialize(), VulkanGuiTextureUploadStatus::SUCCESS);
+  state.command.counter = 0;
+  ASSERT_EQ(upload->Begin(), VulkanGuiTextureUploadStatus::SUCCESS);
+  ASSERT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::PENDING);
+  ASSERT_NE(upload->StagingBuffer(), VK_NULL_HANDLE);
+
+  state.command.counterResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::CONTAINED);
+  EXPECT_EQ(upload->State(), VulkanGuiTextureUploadState::CONTAINED);
+  EXPECT_EQ(upload->PublishedResource(), nullptr);
+  EXPECT_NE(upload->StagingBuffer(), VK_NULL_HANDLE);
+  EXPECT_EQ(state.bufferDestroy, 0);
+  EXPECT_EQ(state.memoryFree, 0);
+}
+
+TEST_F(VulkanGuiTextureUploadTest, FailedSubmissionCannotPublish)
+{
+  auto upload = MakeUpload();
+  ASSERT_EQ(upload->Initialize(), VulkanGuiTextureUploadStatus::SUCCESS);
+  state.command.submitResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(upload->Begin(), VulkanGuiTextureUploadStatus::SUBMISSION_FAILED);
+  EXPECT_EQ(upload->State(), VulkanGuiTextureUploadState::CONTAINED);
+  EXPECT_EQ(upload->PublishedResource(), nullptr);
+  EXPECT_EQ(std::count(state.command.events.begin(), state.command.events.end(),
+                       "CommandPool::Submit"), 1);
 }
 
 TEST_F(VulkanGuiTextureUploadTest, NonCoherentMemoryFlushesAlignedRange)
@@ -393,10 +443,6 @@ TEST_F(VulkanGuiTextureUploadTest, SamplerAndBindingUseExactImmutableContract)
   ASSERT_EQ(upload->Begin(), VulkanGuiTextureUploadStatus::SUCCESS);
   EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::PENDING);
   state.command.counter = 1;
-  EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::PENDING);
-  state.command.counter = 2;
-  EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::PENDING);
-  state.command.counter = 3;
   ASSERT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::COMPLETE);
   auto resource = upload->TakePublishedResource();
   ASSERT_NE(resource, nullptr);

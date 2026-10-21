@@ -269,6 +269,7 @@ private:
   CWinSystemBase* m_pWinSystem = nullptr;
   mutable std::recursive_mutex m_activeAEMutex;
   IAE* m_pActiveAE = nullptr;
+  mutable std::mutex m_appPortMutex;
   std::shared_ptr<CAppInboundProtocol> m_pAppPort;
   std::shared_ptr<CSettingsComponent> m_pSettingsComponent;
   CDecoderFilterManager* m_decoderFilterManager = nullptr;

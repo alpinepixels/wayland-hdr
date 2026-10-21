@@ -5,13 +5,24 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
+template<typename Handle>
+uint64_t HandleValue(Handle handle) noexcept
+{
+  if constexpr (std::is_pointer_v<Handle>)
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+  else
+    return static_cast<uint64_t>(handle);
+}
+
 std::optional<VulkanCommandRecordingIdentity> NextRecordingIdentity() noexcept
 {
   static std::atomic<uint64_t> next{1};
@@ -41,6 +52,45 @@ bool IsTerminalCompletionFailure(VulkanCompletionPollStatus status) noexcept
   return status == VulkanCompletionPollStatus::DEVICE_LOST ||
          status == VulkanCompletionPollStatus::INVALID_TOKEN ||
          status == VulkanCompletionPollStatus::WRONG_EXECUTION_DOMAIN;
+}
+
+void TraceSubmission(VkResult result, uint64_t sequence, VkQueue queue,
+                     const VulkanCommandRecording& recording,
+                     VulkanQueueCoordinate coordinate, uint64_t completionValue,
+                     uint64_t waitCount, uint64_t signalCount) noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+      result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
+                           : KODI::UTILS::FlightEvent::REJECT,
+      static_cast<uint16_t>(result),
+      static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::HEADER),
+      {sequence, HandleValue(queue), coordinate.family,
+       coordinate.index, recording.instance.value, recording.origin.ownerIdentity,
+       recording.origin.runtimeGeneration, recording.executionContext.contextGeneration,
+       static_cast<uint64_t>(recording.slot), waitCount, signalCount, completionValue});
+}
+
+void TraceDependency(KODI::UTILS::FlightVulkanSubmitReason reason, VkResult result,
+                     uint64_t sequence, VkQueue queue,
+                     const VulkanCommandRecording& recording,
+                     VulkanQueueCoordinate coordinate, uint64_t completionValue,
+                     uint32_t index, VkSemaphore semaphore, uint64_t value,
+                     uint64_t stageMask) noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+      result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
+                           : KODI::UTILS::FlightEvent::REJECT,
+      static_cast<uint16_t>(result), static_cast<uint16_t>(reason),
+      {sequence, HandleValue(queue),
+       recording.instance.value, completionValue, index,
+       HandleValue(semaphore), value, stageMask,
+       coordinate.family, coordinate.index, recording.executionContext.contextGeneration, 0});
 }
 } // namespace
 
@@ -72,6 +122,10 @@ VulkanCommandPool::VulkanCommandPool(VulkanCommandPool&& other) noexcept
     m_queue(other.m_queue),
     m_api(other.m_api),
     m_pool(std::exchange(other.m_pool, VK_NULL_HANDLE)),
+    m_timestampQueryPool(std::exchange(other.m_timestampQueryPool, VK_NULL_HANDLE)),
+    m_timestampValidBits(other.m_timestampValidBits),
+    m_timestampPeriod(other.m_timestampPeriod),
+    m_gpuTimestampCapture(std::exchange(other.m_gpuTimestampCapture, false)),
     m_slots(std::move(other.m_slots)),
     m_abandonedForDeviceTeardown(std::exchange(other.m_abandonedForDeviceTeardown, false)),
     m_lastSubmitAttempted(std::exchange(other.m_lastSubmitAttempted, false)),
@@ -99,6 +153,10 @@ VulkanCommandPool& VulkanCommandPool::operator=(VulkanCommandPool&& other) noexc
     m_queue = other.m_queue;
     m_api = other.m_api;
     m_pool = std::exchange(other.m_pool, VK_NULL_HANDLE);
+    m_timestampQueryPool = std::exchange(other.m_timestampQueryPool, VK_NULL_HANDLE);
+    m_timestampValidBits = other.m_timestampValidBits;
+    m_timestampPeriod = other.m_timestampPeriod;
+    m_gpuTimestampCapture = std::exchange(other.m_gpuTimestampCapture, false);
     m_slots = std::move(other.m_slots);
     m_abandonedForDeviceTeardown =
         std::exchange(other.m_abandonedForDeviceTeardown, false);
@@ -146,6 +204,26 @@ VulkanCommandPoolCreateStatus VulkanCommandPool::Initialize() noexcept
   }
   for (std::size_t i = 0; i < m_slots.size(); ++i)
     m_slots[i].commandBuffer = buffers[i];
+  m_timestampValidBits = m_queueAuthority->TimestampValidBits(m_queue);
+  m_timestampPeriod = m_queueAuthority->TimestampPeriod();
+  if (KODI::UTILS::FlightRecorderIsEnabled() && m_timestampValidBits != 0 &&
+      m_timestampPeriod > 0.0F && m_slots.size() <= UINT32_MAX / 2)
+  {
+    VkQueryPoolCreateInfo queryInfo{};
+    queryInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    queryInfo.queryCount = static_cast<uint32_t>(m_slots.size() * 2);
+    if (vkCreateQueryPool(m_device, &queryInfo, nullptr, &m_timestampQueryPool) == VK_SUCCESS)
+      m_gpuTimestampCapture = true;
+  }
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+        KODI::UTILS::FlightEvent::STATE, 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::GPU_TIMESTAMP_CAPABILITY),
+        {m_identity.contextGeneration, m_queue.family, m_queue.index, m_timestampValidBits,
+         std::bit_cast<uint32_t>(m_timestampPeriod),
+         static_cast<uint64_t>(m_timestampQueryPool != VK_NULL_HANDLE), m_slots.size()});
   return VulkanCommandPoolCreateStatus::SUCCESS;
 }
 
@@ -181,11 +259,25 @@ VulkanCommandBeginStatus VulkanCommandPool::Begin(
   beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   if (m_api.beginCommandBuffer(it->commandBuffer, &beginInfo) != VK_SUCCESS)
     return VulkanCommandBeginStatus::BEGIN_FAILED;
+  if (m_gpuTimestampCapture)
+  {
+    const uint32_t firstQuery = static_cast<uint32_t>(slotIndex * 2);
+    vkCmdResetQueryPool(it->commandBuffer, m_timestampQueryPool, firstQuery, 2);
+    vkCmdWriteTimestamp(it->commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                        m_timestampQueryPool, firstQuery);
+  }
   it->state = VulkanCommandSlotState::RECORDING;
   it->instance = *instance;
   it->origin = origin;
   it->failure = {};
   it->completion = {};
+  it->completionPollAttempts = 0;
+  it->completionPollPendingResults = 0;
+  it->firstCompletionPollNs = 0;
+  it->firstPendingCompletionPollNs = 0;
+  it->lastPendingCompletionPollNs = 0;
+  it->lastCompletionPollStartNs = 0;
+  it->maximumCompletionPollIntervalNs = 0;
   recording = {slotIndex, it->commandBuffer, m_identity, *instance, origin};
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::VULKAN_COMMAND,
@@ -204,6 +296,12 @@ VulkanCommandEndStatus VulkanCommandPool::End(
   auto* slot = Find(recording);
   if (slot == nullptr || slot->state != VulkanCommandSlotState::RECORDING)
     return VulkanCommandEndStatus::INVALID_RECORDING;
+  if (m_gpuTimestampCapture)
+  {
+    const uint32_t firstQuery = static_cast<uint32_t>(recording.slot * 2);
+    vkCmdWriteTimestamp(recording.commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        m_timestampQueryPool, firstQuery + 1);
+  }
   if (m_api.endCommandBuffer(slot->commandBuffer) != VK_SUCCESS)
     return VulkanCommandEndStatus::END_FAILED;
   slot->state = VulkanCommandSlotState::EXECUTABLE;
@@ -270,8 +368,12 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   submitInfo.commandBufferCount = 1;
   submitInfo.pCommandBuffers = &slot->commandBuffer;
   m_lastSubmitAttempted = true;
+  const uint64_t submitSequence = KODI::UTILS::FlightRecorderIsEnabled()
+                                      ? m_queueAuthority->NextSubmissionSequence(m_queue)
+                                      : 0;
   const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
   m_lastSubmitResult = result;
+  TraceSubmission(result, submitSequence, *queue, recording, m_queue, 0, 0, 0);
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::VULKAN_COMMAND,
       result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
@@ -293,7 +395,20 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   lock.reset();
   m_completionAuthority = &completion;
 
-  const auto markerStatus = completion.IssueMarker(token);
+  uint64_t markerSequence{};
+  const auto markerStatus = completion.IssueMarker(token, &markerSequence);
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+        markerStatus == VulkanCompletionIssueStatus::SUCCESS
+            ? KODI::UTILS::FlightEvent::TRANSFER
+            : KODI::UTILS::FlightEvent::REJECT,
+        static_cast<uint16_t>(markerStatus),
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::COMMAND_MARKER_BINDING),
+        {submitSequence, markerSequence, recording.instance.value,
+         HandleValue(token.semaphore), token.timelineValue, HandleValue(*queue),
+         m_queue.family, m_queue.index, identity.contextGeneration,
+         slot->origin.ownerIdentity, slot->origin.runtimeGeneration, 0});
   if (markerStatus != VulkanCompletionIssueStatus::SUCCESS)
   {
     slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
@@ -427,8 +542,35 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   submitInfo.signalSemaphoreCount = signalSemaphores.size();
   submitInfo.pSignalSemaphores = signalSemaphores.data();
   m_lastSubmitAttempted = true;
+  const uint64_t submitSequence = KODI::UTILS::FlightRecorderIsEnabled()
+                                      ? m_queueAuthority->NextSubmissionSequence(m_queue)
+                                      : 0;
   const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
   m_lastSubmitResult = result;
+  TraceSubmission(result, submitSequence, *queue, recording, m_queue,
+                  reservedToken.timelineValue, waitSemaphores.size(), signalSemaphores.size());
+  for (uint32_t i = 0; i < synchronization.waitCount; ++i)
+    TraceDependency(KODI::UTILS::FlightVulkanSubmitReason::WAIT_BINARY, result,
+                    submitSequence, *queue, recording, m_queue,
+                    reservedToken.timelineValue, i, synchronization.waits[i].semaphore, 0,
+                    synchronization.waits[i].stageMask);
+  for (uint32_t i = 0; i < synchronization.timelineWaitCount; ++i)
+  {
+    const auto& wait = synchronization.timelineWaits[i];
+    const auto& token = wait.dependency->Token();
+    TraceDependency(KODI::UTILS::FlightVulkanSubmitReason::WAIT_TIMELINE, result,
+                    submitSequence, *queue, recording, m_queue,
+                    reservedToken.timelineValue, synchronization.waitCount + i,
+                    token.semaphore, token.timelineValue, wait.stageMask);
+  }
+  for (uint32_t i = 0; i < synchronization.signalCount; ++i)
+    TraceDependency(KODI::UTILS::FlightVulkanSubmitReason::SIGNAL_BINARY, result,
+                    submitSequence, *queue, recording, m_queue,
+                    reservedToken.timelineValue, i, synchronization.signals[i].semaphore, 0, 0);
+  TraceDependency(KODI::UTILS::FlightVulkanSubmitReason::SIGNAL_TIMELINE, result,
+                  submitSequence, *queue, recording, m_queue,
+                  reservedToken.timelineValue, synchronization.signalCount,
+                  completion.Semaphore(), reservedToken.timelineValue, 0);
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::VULKAN_COMMAND,
       result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
@@ -480,15 +622,74 @@ VulkanCommandPollStatus VulkanCommandPool::Poll(
     return VulkanCommandPollStatus::INVALID_COMMAND;
   if (m_completionAuthority == nullptr)
     return VulkanCommandPollStatus::COMPLETION_EVIDENCE_UNAVAILABLE;
+  const bool pollAccountingEnabled = KODI::UTILS::FlightRecorderIsEnabled();
+  const uint64_t pollStartNs = pollAccountingEnabled
+                                   ? KODI::UTILS::FlightRecorderMonotonicNowNs()
+                                   : 0;
+  if (pollAccountingEnabled)
+  {
+    if (slot->completionPollAttempts != 0 &&
+        pollStartNs >= slot->lastCompletionPollStartNs)
+      slot->maximumCompletionPollIntervalNs =
+          std::max(slot->maximumCompletionPollIntervalNs,
+                   pollStartNs - slot->lastCompletionPollStartNs);
+    if (slot->completionPollAttempts == 0)
+      slot->firstCompletionPollNs = pollStartNs;
+    ++slot->completionPollAttempts;
+    slot->lastCompletionPollStartNs = pollStartNs;
+  }
   const auto completion = m_completionAuthority->Poll(slot->completion);
-  if (completion == VulkanCompletionPollStatus::PENDING)
+  const auto recordPoll = [&](KODI::UTILS::FlightVulkanSubmitReason reason)
   {
     KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::VULKAN_COMMAND, KODI::UTILS::FlightEvent::DEFER,
-        static_cast<uint16_t>(completion), 2,
-        {slot->instance.value, slot->origin.ownerIdentity, slot->origin.runtimeGeneration,
-         slot->completion.timelineValue, slot->completion.presentationGeneration,
-         slot->origin.executionContext.contextGeneration, recording.slot, m_queue.family});
+        KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+        completion == VulkanCompletionPollStatus::COMPLETE ? KODI::UTILS::FlightEvent::COMPLETE
+                                                            : KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(completion), static_cast<uint16_t>(reason),
+        {slot->instance.value, slot->completion.timelineValue,
+         slot->completion.presentationGeneration, slot->origin.ownerIdentity,
+         slot->origin.runtimeGeneration, slot->origin.executionContext.contextGeneration,
+         recording.slot, m_queue.family, m_queue.index});
+  };
+  if (!slot->firstCompletionPollRecorded)
+  {
+    recordPoll(KODI::UTILS::FlightVulkanSubmitReason::COMPLETION_FIRST_POLL);
+    slot->firstCompletionPollRecorded = true;
+  }
+  if (completion == VulkanCompletionPollStatus::PENDING)
+  {
+    if (pollAccountingEnabled)
+    {
+      ++slot->completionPollPendingResults;
+      if (slot->firstPendingCompletionPollNs == 0)
+        slot->firstPendingCompletionPollNs = pollStartNs;
+      slot->lastPendingCompletionPollNs = pollStartNs;
+    }
+    if (!slot->firstPendingCompletionRecorded)
+    {
+      recordPoll(KODI::UTILS::FlightVulkanSubmitReason::COMPLETION_FIRST_PENDING);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VULKAN_COMMAND, KODI::UTILS::FlightEvent::DEFER,
+          static_cast<uint16_t>(completion), 2,
+          {slot->instance.value, slot->origin.ownerIdentity, slot->origin.runtimeGeneration,
+           slot->completion.timelineValue, slot->completion.presentationGeneration,
+           slot->origin.executionContext.contextGeneration, recording.slot, m_queue.family});
+      slot->firstPendingCompletionRecorded = true;
+    }
+  }
+  else if (completion == VulkanCompletionPollStatus::COMPLETE && pollAccountingEnabled)
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+        KODI::UTILS::FlightEvent::COMPLETE, static_cast<uint16_t>(completion),
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::COMPLETION_POLL_SUMMARY),
+        {slot->instance.value, slot->completion.timelineValue,
+         slot->completion.presentationGeneration, recording.slot,
+         slot->completion.executionContext.contextGeneration,
+         slot->completionPollAttempts, slot->completionPollPendingResults,
+         slot->firstCompletionPollNs, slot->firstPendingCompletionPollNs,
+         slot->lastPendingCompletionPollNs, slot->maximumCompletionPollIntervalNs,
+         (static_cast<uint64_t>(m_queue.family) << 32) | m_queue.index});
   }
   return ApplyCompletion(*slot, completion, VulkanCommandShutdownFailurePhase::COMPLETION_POLL);
 }
@@ -636,6 +837,23 @@ VulkanCommandPollStatus VulkanCommandPool::ApplyCompletion(
     return VulkanCommandPollStatus::PENDING;
   if (status == VulkanCompletionPollStatus::COMPLETE)
   {
+    if (m_gpuTimestampCapture && m_timestampQueryPool != VK_NULL_HANDLE)
+    {
+      std::array<uint64_t, 2> timestamps{};
+      const auto index = static_cast<uint32_t>(&slot - m_slots.data());
+      const VkResult queryStatus = vkGetQueryPoolResults(
+          m_device, m_timestampQueryPool, index * 2, 2, sizeof(timestamps), timestamps.data(),
+          sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+          queryStatus == VK_SUCCESS ? KODI::UTILS::FlightEvent::COMPLETE
+                                    : KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(queryStatus),
+          static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::GPU_TIMESTAMPS),
+          {slot.instance.value, timestamps[0], timestamps[1], m_timestampValidBits,
+           std::bit_cast<uint32_t>(m_timestampPeriod), m_queue.family, m_queue.index, index,
+           slot.completion.timelineValue, slot.origin.executionContext.contextGeneration});
+    }
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::VULKAN_COMMAND,
         KODI::UTILS::FlightEvent::COMPLETE, static_cast<uint16_t>(status),
@@ -748,6 +966,15 @@ void VulkanCommandPool::ReleaseSlot(Slot& slot) noexcept
   slot.origin = {};
   slot.completion = {};
   slot.failure = {};
+  slot.firstCompletionPollRecorded = false;
+  slot.firstPendingCompletionRecorded = false;
+  slot.completionPollAttempts = 0;
+  slot.completionPollPendingResults = 0;
+  slot.firstCompletionPollNs = 0;
+  slot.firstPendingCompletionPollNs = 0;
+  slot.lastPendingCompletionPollNs = 0;
+  slot.lastCompletionPollStartNs = 0;
+  slot.maximumCompletionPollIntervalNs = 0;
 }
 
 void VulkanCommandPool::Reset() noexcept
@@ -760,6 +987,10 @@ void VulkanCommandPool::Reset() noexcept
               "VulkanCommandPool: refusing reset of a non-quiescent live pool");
     return;
   }
+  if (m_timestampQueryPool != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE)
+    vkDestroyQueryPool(m_device, m_timestampQueryPool, nullptr);
+  m_timestampQueryPool = VK_NULL_HANDLE;
+  m_gpuTimestampCapture = false;
   if (m_pool != VK_NULL_HANDLE && m_api.destroyCommandPool != nullptr)
     m_api.destroyCommandPool(m_device, m_pool, nullptr);
   m_pool = VK_NULL_HANDLE;
@@ -776,6 +1007,10 @@ bool VulkanCommandPool::CanConsumeTerminalAuthority(
 
 void VulkanCommandPool::DestroyAfterTerminalAuthority() noexcept
 {
+  if (m_timestampQueryPool != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE)
+    vkDestroyQueryPool(m_device, m_timestampQueryPool, nullptr);
+  m_timestampQueryPool = VK_NULL_HANDLE;
+  m_gpuTimestampCapture = false;
   if (m_pool != VK_NULL_HANDLE && m_api.destroyCommandPool != nullptr &&
       m_device != VK_NULL_HANDLE)
     m_api.destroyCommandPool(m_device, m_pool, nullptr);

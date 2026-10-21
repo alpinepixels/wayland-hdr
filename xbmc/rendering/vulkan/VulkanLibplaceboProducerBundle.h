@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+
+class CRenderManager;
 #include <string>
 
 namespace KODI::RENDERING::VULKAN
@@ -99,7 +101,28 @@ public:
   {
     return m_publication;
   }
+  [[nodiscard]] const VulkanCompletedVideoTargetPublication& Publication() const noexcept
+  {
+    return m_publication;
+  }
   [[nodiscard]] bool HasActiveTransaction() const noexcept { return m_work.has_value(); }
+  [[nodiscard]] const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>&
+  PendingWorkTicket() const noexcept
+  {
+    return m_workTicket;
+  }
+  [[nodiscard]] bool HasPreparedCandidate(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+  {
+    return m_publication.HasPrepared(ticket);
+  }
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  PreparedCandidateTicket() const noexcept
+  {
+    return m_publication.PreparedCandidateTicket();
+  }
+  [[nodiscard]] bool RevokePreparedCandidate(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
   [[nodiscard]] KODI::UTILS::FlightVideoWorkIdentity CurrentFlightIdentity() const noexcept;
   [[nodiscard]] const KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain& ExecutionDomain() const
       noexcept
@@ -170,11 +193,41 @@ public:
       bool referenceWhiteIsSdr = true,
       bool alphaOpaque = true);
 
+  //! Reconcile one authentic queued ticket into the bounded preparation owner,
+  //! without replacing the semantic CURRENT publication.
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+  ReconcileForPreparation(
+      CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      const VideoPictureIdentity& schedulerCurrent,
+      const KODI::VIDEO::GuiCompositionColorDomain& color) noexcept;
+
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquirePreparationRead(
+      CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetPublicationStatus AdoptPrepared(
+      CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
+
+  //! Poll exact submitted consumers of published T and reclaim only targets whose
+  //! completion authority has confirmed release. Called from runtime-owner progression even
+  //! when no new producer transaction is pending.
+  void ProgressReadCompletions() noexcept { ReclaimTargets(); }
+
 private:
   VulkanLibplaceboProducerBundle() = default;
 
   void ReclaimTargets() noexcept;
   void ClearCompletedTransaction() noexcept;
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult ReconcileInternal(
+      const VideoPictureIdentity& presentationSource,
+      const VideoSourceLifetimeIdentity& currentLifetime,
+      const KODI::VIDEO::GuiCompositionColorDomain& color,
+      bool referenceWhiteIsSdr,
+      bool alphaOpaque,
+      CRenderManager* preparationAuthority,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot* preparationSnapshot);
   [[nodiscard]] bool RollbackImportedResource(
       const KODI::VIDEO::LIBPLACEBO::RendererSlotHandle& slot,
       const KODI::VIDEO::LIBPLACEBO::PresentationResourceLease& resource,

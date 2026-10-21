@@ -39,7 +39,8 @@ bool VulkanWaylandPresentationTarget::CanDestroy() const noexcept
     return true;
   for (uint32_t i = 0; i < m_swapchain.ImageCount(); ++i)
   {
-    if (m_lifecycle.State(i) != VulkanWaylandImageState::FREE)
+    if (m_lifecycle.State(i) != VulkanWaylandImageState::FREE &&
+        m_lifecycle.State(i) != VulkanWaylandImageState::PRESENT_RELEASED)
       return false;
   }
   return true;
@@ -89,9 +90,10 @@ VulkanWaylandPresentationShutdownStatus VulkanWaylandPresentationTarget::Inspect
       authority->ExecutionContext() != m_identity.executionContext)
     return VulkanWaylandPresentationShutdownStatus::INVALID_AUTHORITY;
 
-  // Device-idle/device-lost authority proves queue work is terminal. Vulkan WSI permits the
-  // swapchain to be destroyed while the presentation engine still references a presented image;
-  // its backing memory remains implementation-owned until that reference ends.
+  // Terminal device authority covers Vulkan queue work, not the presentation engine's use of an
+  // enqueued image. Require the exact per-present release fence to be consumed before teardown.
+  if (m_lifecycle.HasOutstandingPresentationOwnership())
+    return VulkanWaylandPresentationShutdownStatus::PRESENTATION_RELEASE_PENDING;
   return VulkanWaylandPresentationShutdownStatus::TERMINALLY_DESTRUCTIBLE;
 }
 
@@ -99,7 +101,18 @@ VulkanWaylandPresentationShutdownStatus VulkanWaylandPresentationTarget::Destroy
     const VulkanTerminalDeviceTeardownAuthority& authority,
     const VulkanWaylandPresentationTargetIdentity& expectedIdentity) noexcept
 {
-  const auto readiness = InspectFinalShutdown(&authority, expectedIdentity);
+  auto readiness = InspectFinalShutdown(&authority, expectedIdentity);
+  if (readiness == VulkanWaylandPresentationShutdownStatus::PRESENTATION_RELEASE_PENDING)
+  {
+    // Validate the caller's exact authority and target before polling any present fence. A stale
+    // teardown request must neither consume another generation's evidence nor mutate its record.
+    const auto release = m_lifecycle.ProgressPresentedReleases(m_swapchain);
+    if (release == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING)
+      return VulkanWaylandPresentationShutdownStatus::PRESENTATION_RELEASE_PENDING;
+    if (release != VulkanWaylandFrameStatus::SUCCESS)
+      return VulkanWaylandPresentationShutdownStatus::INVALID_TARGET_STATE;
+    readiness = InspectFinalShutdown(&authority, expectedIdentity);
+  }
   if (readiness != VulkanWaylandPresentationShutdownStatus::TERMINALLY_DESTRUCTIBLE)
     return readiness;
 

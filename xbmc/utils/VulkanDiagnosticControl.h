@@ -129,17 +129,22 @@ public:
     if (level == LOGWARNING || level == LOGERROR || level == LOGFATAL)
       return true;
 
-    if (IsAlwaysMessage(message) || IsFailureDiagnostic(message))
+    if (IsAlwaysMessage(message))
       return true;
 
     const auto category = CategoryForMessage(message);
-    if (category == VulkanDiagnosticCategory::ALWAYS)
+    if (category)
+    {
+      if (*category == VulkanDiagnosticCategory::ALWAYS)
+        return true;
+      if (*category == VulkanDiagnosticCategory::SPECIAL_PROBE)
+        return false;
+      return configuration.IsEnabled(*category);
+    }
+
+    if (IsFailureDiagnostic(message))
       return true;
-    if (category == VulkanDiagnosticCategory::SPECIAL_PROBE)
-      return false;
-    if (!category)
-      return true;
-    return configuration.IsEnabled(*category);
+    return true;
   }
 
   static bool ShouldLogFormat(int level, std::string_view format)
@@ -228,6 +233,23 @@ private:
 
   static std::optional<VulkanDiagnosticCategory> CategoryForMessage(std::string_view message)
   {
+    if (StartsWith(message, "R1-T-") || StartsWith(message, "R1-OUTPUT-") ||
+        StartsWith(message, "R1-CURRENT-AUTHORIZATION") ||
+        StartsWith(message, "R1-NATIVE-T-PREP") ||
+        StartsWith(message, "VIDEO-GEOMETRY-"))
+      return VulkanDiagnosticCategory::VIDEO;
+    if (StartsWith(message, "VIDEO_GUI_COMPOSITION") ||
+        StartsWith(message, "VULKAN-SDR-PENDING-COMPOSITION") ||
+        StartsWith(message, "VULKAN-PQ-PENDING-GUI"))
+      return VulkanDiagnosticCategory::COMPOSITION;
+    if (StartsWith(message, "VULKAN-RUNTIME-EXECUTION") ||
+        StartsWith(message, "VULKAN-RUNTIME-STAGING") ||
+        StartsWith(message, "VULKAN-RUNTIME-STAGE-GATE") ||
+        StartsWith(message, "RUNTIME-OUTPUT-CANDIDATE"))
+      return VulkanDiagnosticCategory::RUNTIME;
+    if (StartsWith(message, "VULKAN-VIDEO-FRAME-SOURCE-CHANGE") ||
+        StartsWith(message, "VIDEO-FRAME-SOURCE-DECISION"))
+      return VulkanDiagnosticCategory::VIDEO;
     if (StartsWith(message, "VULKAN-FRAME-DISPATCH"))
     {
       if (Contains(message, "PRESENT"))

@@ -105,7 +105,14 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::Initialize() noexcept
                                       imageRequest);
   if (image.status != VulkanOwnedImageCreateStatus::SUCCESS)
     return VulkanGuiTextureUploadStatus::IMAGE_CREATION_FAILED;
-  m_image = std::move(image.image);
+  try
+  {
+    m_image = std::shared_ptr<VulkanOwnedImage>(std::move(image.image));
+  }
+  catch (...)
+  {
+    return VulkanGuiTextureUploadStatus::IMAGE_CREATION_FAILED;
+  }
 
   const auto bytes = static_cast<VkDeviceSize>(m_request.pixelBytes);
   VkBufferCreateInfo bufferInfo{};
@@ -170,50 +177,44 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::Begin() noexcept
 {
   if (m_state != VulkanGuiTextureUploadState::READY_TO_BEGIN || !m_image)
     return VulkanGuiTextureUploadStatus::INVALID_REQUEST;
-  return BeginTransition(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  return BeginUpload();
 }
 
-VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::BeginTransition(VkImageLayout newLayout) noexcept
+VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::BeginUpload() noexcept
 {
-  VulkanImageLayoutBarrierIntent intent{};
-  if (!GetVulkanImageLayoutBarrierIntent(m_image->Layout(), newLayout, intent))
+  const auto oldLayout = m_image->Layout();
+  constexpr auto intermediateLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  constexpr auto newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  VulkanImageLayoutBarrierIntent uploadIntent{};
+  VulkanImageLayoutBarrierIntent sampleIntent{};
+  if (!GetVulkanImageLayoutBarrierIntent(oldLayout, intermediateLayout, uploadIntent) ||
+      !GetVulkanImageLayoutBarrierIntent(intermediateLayout, newLayout, sampleIntent))
     return VulkanGuiTextureUploadStatus::INVALID_REQUEST;
-  VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_request.executionContext, m_commandOrigin) !=
-      VulkanCommandBeginStatus::SUCCESS)
-    return VulkanGuiTextureUploadStatus::COMMAND_BEGIN_FAILED;
-  VkImageMemoryBarrier barrier{};
-  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-  barrier.srcAccessMask = intent.srcAccess;
-  barrier.dstAccessMask = intent.dstAccess;
-  barrier.oldLayout = m_image->Layout();
-  barrier.newLayout = newLayout;
-  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.image = m_image->Image();
-  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  m_api.cmdPipelineBarrier(recording.commandBuffer, intent.srcStage, intent.dstStage, 0, 0,
-                           nullptr, 0, nullptr, 1, &barrier);
-  if (m_commandPool->End(recording, m_request.executionContext) != VulkanCommandEndStatus::SUCCESS)
-    return VulkanGuiTextureUploadStatus::COMMAND_END_FAILED;
-  if (m_commandPool->Submit(recording, m_request.executionContext, *m_completion) !=
-      VulkanCommandSubmitStatus::SUCCESS)
-  {
-    Contain();
-    return VulkanGuiTextureUploadStatus::SUBMISSION_FAILED;
-  }
-  m_workIssued = true;
-  m_pending = {recording, m_image->Layout(), newLayout, ++m_sequence};
-  m_state = VulkanGuiTextureUploadState::UPLOAD_PENDING;
-  return VulkanGuiTextureUploadStatus::SUCCESS;
-}
 
-VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::BeginCopy() noexcept
-{
   VulkanCommandRecording recording;
   if (m_commandPool->Begin(recording, m_request.executionContext, m_commandOrigin) !=
       VulkanCommandBeginStatus::SUCCESS)
     return VulkanGuiTextureUploadStatus::COMMAND_BEGIN_FAILED;
+
+  const auto makeBarrier = [&](VkImageLayout from, VkImageLayout to,
+                               const VulkanImageLayoutBarrierIntent& intent) {
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcAccessMask = intent.srcAccess;
+    barrier.dstAccessMask = intent.dstAccess;
+    barrier.oldLayout = from;
+    barrier.newLayout = to;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = m_image->Image();
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    return barrier;
+  };
+
+  const auto uploadBarrier = makeBarrier(oldLayout, intermediateLayout, uploadIntent);
+  m_api.cmdPipelineBarrier(recording.commandBuffer, uploadIntent.srcStage, uploadIntent.dstStage,
+                           0, 0, nullptr, 0, nullptr, 1, &uploadBarrier);
+
   VkBufferImageCopy region{};
   region.bufferOffset = 0;
   region.bufferRowLength = 0;
@@ -222,18 +223,24 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::BeginCopy() noexcept
   region.imageOffset = {0, 0, 0};
   region.imageExtent = {m_request.extent.width, m_request.extent.height, 1};
   m_api.cmdCopyBufferToImage(recording.commandBuffer, m_buffer, m_image->Image(),
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                             intermediateLayout, 1, &region);
+
+  const auto sampleBarrier = makeBarrier(intermediateLayout, newLayout, sampleIntent);
+  m_api.cmdPipelineBarrier(recording.commandBuffer, sampleIntent.srcStage, sampleIntent.dstStage,
+                           0, 0, nullptr, 0, nullptr, 1, &sampleBarrier);
+
   if (m_commandPool->End(recording, m_request.executionContext) != VulkanCommandEndStatus::SUCCESS)
     return VulkanGuiTextureUploadStatus::COMMAND_END_FAILED;
-  if (m_commandPool->Submit(recording, m_request.executionContext, *m_completion) !=
-      VulkanCommandSubmitStatus::SUCCESS)
+  VulkanCompletionToken token;
+  if (m_commandPool->Submit(recording, m_request.executionContext, *m_completion, token,
+                            m_submittedDependency) != VulkanCommandSubmitStatus::SUCCESS)
   {
     Contain();
     return VulkanGuiTextureUploadStatus::SUBMISSION_FAILED;
   }
   m_workIssued = true;
-  m_pending = {recording, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ++m_sequence};
+  m_pending = {recording, oldLayout, intermediateLayout, newLayout, ++m_sequence};
+  m_state = VulkanGuiTextureUploadState::UPLOAD_PENDING;
   return VulkanGuiTextureUploadStatus::SUCCESS;
 }
 
@@ -252,7 +259,8 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::PollTransaction() noexcept
     Contain();
     return VulkanGuiTextureUploadStatus::CONTAINED;
   }
-  m_image->CommitCompletedLayout(m_pending.oldLayout, m_pending.newLayout);
+  m_image->CommitCompletedLayout(m_pending.oldLayout, m_pending.intermediateLayout);
+  m_image->CommitCompletedLayout(m_pending.intermediateLayout, m_pending.newLayout);
   m_pending = {};
   return VulkanGuiTextureUploadStatus::SUCCESS;
 }
@@ -267,24 +275,9 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::Poll() noexcept
   if (transitionStatus != VulkanGuiTextureUploadStatus::SUCCESS)
     return transitionStatus;
 
-  if (m_image->Layout() == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && m_sequence == 1)
-  {
-    const auto copyStatus = BeginCopy();
-    if (copyStatus != VulkanGuiTextureUploadStatus::SUCCESS)
-      return copyStatus;
-    return VulkanGuiTextureUploadStatus::PENDING;
-  }
-  if (m_image->Layout() == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-  {
-    ResetStaging(false);
-    const auto finalStatus = BeginTransition(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    const auto status = finalStatus == VulkanGuiTextureUploadStatus::SUCCESS
-                            ? VulkanGuiTextureUploadStatus::PENDING
-                            : finalStatus;
-    return status;
-  }
   if (m_image->Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
   {
+    ResetStaging(false);
     m_resource = std::unique_ptr<VulkanGuiTextureResource>(
         new VulkanGuiTextureResource(std::move(m_image), m_request.executionContext, m_guiGeneration));
     m_state = VulkanGuiTextureUploadState::COMPLETE;

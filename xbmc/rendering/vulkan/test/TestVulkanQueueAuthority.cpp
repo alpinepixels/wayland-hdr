@@ -43,6 +43,28 @@ TEST(VulkanQueueAuthority, SplitQueueAuthorities)
   EXPECT_TRUE(authority->Contains({4, 0}));
 }
 
+TEST(VulkanQueueAuthority, SubmissionSequenceIsQueueLocalAndMonotonic)
+{
+  auto authority = MakeAuthority(true);
+  {
+    auto lock = authority->Acquire({3, 0});
+    ASSERT_TRUE(lock);
+    EXPECT_EQ(authority->NextSubmissionSequence({3, 0}), 1U);
+    EXPECT_EQ(authority->NextSubmissionSequence({3, 0}), 2U);
+  }
+  {
+    auto lock = authority->Acquire({4, 0});
+    ASSERT_TRUE(lock);
+    EXPECT_EQ(authority->NextSubmissionSequence({4, 0}), 1U);
+  }
+  {
+    auto lock = authority->Acquire({3, 0});
+    ASSERT_TRUE(lock);
+    EXPECT_EQ(authority->NextSubmissionSequence({3, 0}), 3U);
+  }
+  EXPECT_EQ(authority->NextSubmissionSequence({99, 0}), 0U);
+}
+
 TEST(VulkanQueueAuthority, SameQueueSameLock)
 {
   auto authority = MakeAuthority();

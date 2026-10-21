@@ -54,6 +54,18 @@ namespace TEST
 class WaylandVulkanOutputRealizationTestAccess;
 }
 
+// A callback is current only for the exact request on the exact Wayland surface lifetime.
+// This is a readiness check, not presentation authority.
+constexpr bool IsWaylandFrameCallbackCompletionCurrent(uint64_t requestGeneration,
+                                                       uint64_t currentGeneration,
+                                                       uint64_t requestSurfaceGeneration,
+                                                       uint64_t currentSurfaceGeneration)
+{
+  return requestGeneration != 0 && requestGeneration == currentGeneration &&
+         requestSurfaceGeneration != 0 &&
+         requestSurfaceGeneration == currentSurfaceGeneration;
+}
+
 class CRegistry;
 class CWaylandGraphicsDeviceFeedback;
 class CWindowDecorator;
@@ -83,6 +95,7 @@ public:
 
   bool InitWindowSystem() override;
   bool DestroyWindowSystem() override;
+  [[nodiscard]] bool PrepareRenderFrame() override;
 
   bool CreateNewWindow(const std::string& name,
                        bool fullScreen,
@@ -149,6 +162,8 @@ public:
   float GetSyncOutputRefreshRate();
   float GetDisplayLatency() override;
   float GetFrameLatencyAdjustment() override;
+  [[nodiscard]] std::optional<int64_t> MapPresentationTimestampToHostCounter(
+      const timespec& timestamp) const;
   std::unique_ptr<CVideoSync> GetVideoSync(CVideoReferenceClock* clock) override;
 
   void Register(IDispResource* resource) override;
@@ -169,6 +184,11 @@ public:
     timespec timestamp{};
     uint32_t refreshInterval{};
     uint64_t compositorSequence{};
+    uint32_t presentationFlags{};
+    uint32_t presentationClockId{};
+    bool presentationClockKnown{};
+    uint64_t callbackArrivalMonotonicNs{};
+    uint64_t diagnosticOpportunityIdentity{};
   };
   using NativePresentationFeedbackHandler =
       std::function<void(const NativePresentationFeedback&)>;
@@ -204,6 +224,11 @@ public:
 protected:
   //! Called on Wayland output/surface events that may change output-environment facts.
   virtual void OnOutputEnvironmentMayHaveChanged() {}
+  //! Isolated test seam for the shared nonblocking application render gate.
+  virtual bool QueryFrameCallbackForRender(uint64_t& completedCallbackGeneration)
+  {
+    return PrepareFrameCallbackNonBlocking(&completedCallbackGeneration);
+  }
 
   void QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event);
   std::unique_ptr<KODI::WINDOWING::IOSScreenSaver> GetOSScreenSaverImpl() override;
@@ -220,6 +245,11 @@ protected:
   // committed. Wayland regions use surface-local logical coordinates, never
   // scaled attached-buffer pixels.
   void ReassertMainSurfaceOpaqueRegion();
+  // A Wayland frame callback is a hint for the *next commit*, not permission to
+  // progress runtime ownership. Never arm it from the application render gate.
+  void ArmFrameCallbackForNativePresentation() { RequestFrameCallback(); }
+  void CancelUncommittedNativeFrameCallback() { InvalidateFrameCallback(4); }
+  void CancelSupersededDrawableFrameCallback() { InvalidateFrameCallback(5); }
   std::unique_ptr<CConnection> const& GetConnection()
   {
     return m_connection;
@@ -232,14 +262,45 @@ protected:
 
   uint64_t PrepareFramePresentation(bool requestPresentationFeedback = true,
                                    bool waitForFrameCallback = true);
+  //! Consume/rearm the exact frame callback without blocking the application owner.
+  //! A false result means rendering/input may continue, but no native presentation is permitted.
+  [[nodiscard]] bool PrepareFrameCallbackNonBlocking(uint64_t* completedCallbackGeneration =
+                                                         nullptr);
+  //! Consume readiness observed before this exact application render pass. This is a pacing gate,
+  //! not native presentation authority.
+  [[nodiscard]] bool ConsumeRenderFrameCallbackPermission(bool& ready,
+                                                          uint64_t& callbackGeneration) noexcept;
+  [[nodiscard]] bool RecordRenderFrameCallbackPermission(bool ready,
+                                                         uint64_t callbackGeneration) noexcept;
+  //! Diagnostic-only callback correlation; never participates in pacing or eligibility.
+  [[nodiscard]] uint64_t FrameCallbackTraceGeneration() const noexcept
+  {
+    return m_frameCallbackGeneration.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool HasFrameCallbackTraceRequest() const noexcept
+  {
+    return static_cast<bool>(m_frameCallback);
+  }
+  [[nodiscard]] uint64_t NextSurfaceCommitTraceIdentity() noexcept
+  {
+    return ++m_surfaceCommitTraceIdentity;
+  }
   //! Bind the prepared wp_presentation_feedback request to a native presentation attempt.
   //! First-present authority is bound before native submission; ordinary frames bind after submit.
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId);
+  //! Read-only count of outstanding wp_presentation_feedback objects for diagnostics.
+  [[nodiscard]] uint64_t OutstandingNativePresentationFeedbackCount() const noexcept;
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId,
                                                          uint64_t authorityIdentity);
+  [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId,
+                                                         uint64_t authorityIdentity,
+                                                         uint64_t diagnosticOpportunityIdentity);
   //! Cancel a pre-associated first-present feedback authority when no native present was accepted.
   [[nodiscard]] bool CancelNativePresentationFeedback(uint64_t feedbackId,
                                                       uint64_t authorityIdentity) noexcept;
+  //! Destroy the exact feedback request prepared for the current native attempt when no image
+  //! was acquired. Caller must invoke this before the next wl_surface.commit.
+  [[nodiscard]] bool CancelUncommittedPresentationFeedback(uint64_t feedbackId) noexcept;
   void FinishFramePresentation();
   //! Consume Wayland runtime-state messages at a native backend render boundary.
   void ProcessRuntimeWaylandState();
@@ -295,6 +356,9 @@ protected:
 
 private:
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  void RequestFrameCallback();
+  void InvalidateFrameCallback(uint64_t reason);
 
   // IInputHandler
   void OnEnter(InputType type) override;
@@ -396,6 +460,16 @@ private:
   // -----------------------
   wayland::callback_t m_frameCallback;
   CEvent m_frameCallbackEvent;
+  // Identifies and fences the one outstanding frame-callback lifecycle. A stale callback from
+  // an earlier request cannot signal readiness for a later request; the generation itself does
+  // not grant presentation permission.
+  std::atomic<uint64_t> m_frameCallbackGeneration{};
+  bool m_renderFrameCallbackGateEvaluated{};
+  bool m_renderFrameCallbackPermission{};
+  uint64_t m_renderFrameCallbackGeneration{};
+  // Local Kodi-side commit correlation only; Wayland/Vulkan WSI does not expose a protocol
+  // commit serial. It is never consulted by rendering or presentation code.
+  uint64_t m_surfaceCommitTraceIdentity{};
 
   // Seat handling
   // -------------
@@ -421,12 +495,14 @@ private:
 
   // Presentation feedback
   // ---------------------
-  clockid_t m_presentationClock;
+  clockid_t m_presentationClock{};
+  bool m_presentationClockKnown{};
   struct SurfaceSubmission
   {
     uint64_t feedbackId{};
     bool nativePresentationAuthorityBound{};
     uint64_t nativePresentationAuthorityIdentity{};
+    uint64_t diagnosticOpportunityIdentity{};
     bool nativePresentationFeedbackTerminal{};
     timespec submissionTime;
     float latency;
@@ -436,7 +512,7 @@ private:
                       wayland::presentation_feedback_t const& feedback);
   };
   std::list<SurfaceSubmission> m_surfaceSubmissions;
-  CCriticalSection m_surfaceSubmissionsMutex;
+  mutable CCriticalSection m_surfaceSubmissionsMutex;
   uint64_t m_nextPresentationFeedbackId{1};
   /// Protocol object ID of the sync output returned by wp_presentation
   std::uint32_t m_syncOutputID;

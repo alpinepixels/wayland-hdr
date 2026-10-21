@@ -152,7 +152,8 @@ VulkanDevice::VulkanDevice(VkInstance instance,
                            uint32_t apiVersion,
                            PFN_vkDeviceWaitIdle waitIdle,
                            std::shared_ptr<const VulkanEnabledFeatureChain> enabledFeatures,
-                           std::vector<VulkanDeviceQueueFamily> queueFamilies) noexcept
+                           std::vector<VulkanDeviceQueueFamily> queueFamilies,
+                           float timestampPeriod) noexcept
   : m_instance(instance),
     m_physicalDevice(physicalDevice),
     m_device(device),
@@ -174,14 +175,16 @@ VulkanDevice::VulkanDevice(VkInstance instance,
                 queue = graphicsQueue;
               else if (index == 0 && family.familyIndex == presentFamily)
                 queue = presentQueue;
-              bindings.push_back({{family.familyIndex, index}, queue});
+              bindings.push_back(
+                  {{family.familyIndex, index}, queue, family.timestampValidBits});
             }
           if (bindings.empty())
           {
             bindings.push_back({{graphicsFamily, 0}, graphicsQueue});
             bindings.push_back({{presentFamily, 0}, presentQueue});
           }
-          return std::make_unique<VulkanQueueAuthority>(identity, std::move(bindings));
+          return std::make_unique<VulkanQueueAuthority>(
+              identity, std::move(bindings), timestampPeriod);
         }()),
     m_enabledExtensions(std::move(enabledExtensions)),
     m_enabledFeatures(enabledFeatures ? std::move(enabledFeatures)
@@ -556,7 +559,8 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
          {},
          candidate == candidates.end() ? 0 : candidate->videoCodecOperations,
          operations,
-         hasVideoQueue && api.getQueueFamilies2 != nullptr});
+         hasVideoQueue && api.getQueueFamilies2 != nullptr,
+         queueProperties[family].timestampValidBits});
   }
 
   VkDeviceCreateInfo createInfo{};
@@ -617,7 +621,7 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
       queues.presentFamily, graphicsQueue, presentQueue, identity, std::move(enabledExtensions),
       timelineProperties.maxTimelineSemaphoreValueDifference, dynamicRenderingCommands,
       selected.apiVersion, api.waitIdle, std::move(enabledFeatureChain),
-      std::move(createdQueueFamilies));
+      std::move(createdQueueFamilies), deviceProperties.properties.limits.timestampPeriod);
   result.status = queues.status == VulkanQueueSelectionStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       ? VulkanDeviceStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       : VulkanDeviceStatus::SUCCESS_SPLIT_GRAPHICS_PRESENT;

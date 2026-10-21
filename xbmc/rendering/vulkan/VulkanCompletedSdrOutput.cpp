@@ -1,6 +1,7 @@
 #include "VulkanCompletedSdrOutput.h"
 
 #include "VulkanImageLayout.h"
+#include "utils/FlightRecorder.h"
 
 #include <utility>
 
@@ -50,9 +51,50 @@ void VulkanCompletedSdrOutputReadLease::Release() noexcept
 
 bool VulkanCompletedSdrOutputPublication::Publish(VulkanCompletedSdrOutput output) noexcept
 {
-  if (!output.IsValid() || m_current || m_readers != 0)
-    return false;
+  return TryPublish(output) == PublishResult::PUBLISHED;
+}
+
+VulkanCompletedSdrOutputPublication::PublishResult
+VulkanCompletedSdrOutputPublication::TryPublish(VulkanCompletedSdrOutput& output) noexcept
+{
+  const bool outputValid = output.IsValid();
+  if (!outputValid || m_current || m_readers != 0)
+  {
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::REJECT,
+          !outputValid ? 1 : m_current ? 2 : 3, 312,
+          {KODI::UTILS::CurrentFlightApplicationIteration(), outputValid,
+           static_cast<uint64_t>(m_current.has_value()), m_readers,
+           output.view.handle.poolGeneration, output.view.handle.slot,
+           output.view.handle.slotGeneration, output.view.handle.targetGeneration,
+           output.view.handle.imageGeneration, output.outputTransformGeneration,
+           output.realizationGeneration, output.completion.timelineValue});
+    return outputValid ? PublishResult::OCCUPIED : PublishResult::INVALID_OUTPUT;
+  }
   m_current.emplace(std::move(output));
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto& current = *m_current;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::STATE, 1, 312,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), 1, 0, m_readers,
+         current.view.handle.poolGeneration, current.view.handle.slot,
+         current.view.handle.slotGeneration, current.view.handle.targetGeneration,
+         current.view.handle.imageGeneration, current.outputTransformGeneration,
+         current.realizationGeneration, current.completion.timelineValue});
+  }
+  return PublishResult::PUBLISHED;
+}
+
+bool VulkanCompletedSdrOutputPublication::TransferCurrentTo(
+    VulkanCompletedSdrOutputPublication& destination) noexcept
+{
+  if (&destination == this || !m_current || m_readers != 0 || destination.m_current ||
+      destination.m_readers != 0 || !m_current->IsValid())
+    return false;
+  destination.m_current.emplace(std::move(*m_current));
+  m_current.reset();
   return true;
 }
 

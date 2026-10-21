@@ -4,6 +4,8 @@
 #include "VulkanRuntimePqOutputDescriptor.h"
 #include "VulkanCompositionFrameExecutor.h"
 
+#include <cstddef>
+
 namespace KODI::RENDERING::VULKAN
 {
 class VulkanRuntimeBundle;
@@ -24,7 +26,20 @@ enum class VulkanRuntimePqOutputProgressStatus
   NO_TARGET,
   PUBLICATION_OCCUPIED,
   INVALID_INPUT,
+  DESCRIPTOR_UNAVAILABLE,
+  SOURCE_READ_LEASE_UNAVAILABLE,
   EXECUTION_FAILED,
+};
+
+enum class VulkanPqExecutionCapacityBlocker : uint8_t
+{
+  NONE,
+  GRAPH_UNAVAILABLE,
+  EXECUTOR_NOT_COMPLETE,
+  OUTPUT_LEASE_HELD,
+  COMPLETED_RESULT_HELD,
+  PUBLICATION_OCCUPIED,
+  NO_FREE_TARGET,
 };
 
 struct VulkanRuntimePqOutputGraphInput
@@ -43,6 +58,8 @@ struct VulkanRuntimePqOutputGraphInput
   VulkanOffscreenNativeApi offscreenApi{};
   VulkanPqOutputNativeApi outputApi{};
   VulkanDescriptorNativeApi descriptorApi{};
+  //! Production uses one. VIDEO_ONLY qualification may request the bounded two-target probe.
+  std::size_t targetCount{1};
 };
 
 class VulkanRuntimePqOutputGraph final
@@ -84,6 +101,11 @@ public:
     return m_candidate;
   }
   [[nodiscard]] uint64_t RuntimeGeneration() const noexcept { return m_runtimeGeneration; }
+  //! Last failed pending-input predicate; bounded diagnostic state only.
+  [[nodiscard]] const char* LastPendingCompositionRejection() const noexcept
+  {
+    return m_lastPendingCompositionRejection;
+  }
   [[nodiscard]] VkFormat Format() const noexcept { return m_targets ? m_targets->Format()
                                                                     : VK_FORMAT_UNDEFINED; }
   [[nodiscard]] VkExtent2D Extent() const noexcept
@@ -91,6 +113,18 @@ public:
     return m_targets ? m_targets->Extent() : VkExtent2D{};
   }
   [[nodiscard]] bool CanAcceptComposition() const noexcept;
+  //! Execution capacity and mailbox publication are independent gates. With the
+  //! current single target they may both be occupied by the same output; keeping
+  //! them separately observable prevents future capacity changes from weakening
+  //! either lifetime contract.
+  [[nodiscard]] bool HasExecutionCapacity() const noexcept;
+  //! Read-only explanation of HasExecutionCapacity(); diagnostic only.
+  [[nodiscard]] VulkanPqExecutionCapacityBlocker
+  AdmissionBlockerForDiagnostics(bool sourceBearingVideo) const noexcept;
+  [[nodiscard]] bool HasPublicationCapacity() const noexcept
+  {
+    return !m_publication.HasCurrent();
+  }
   [[nodiscard]] VulkanRuntimePqOutputProgressStatus ExecuteComposition(
       VulkanCompletedCompositionTarget source,
       const VulkanOutputTransformContract& transform,
@@ -99,6 +133,13 @@ public:
       VulkanPendingCompositionTarget& source,
       const VulkanOutputTransformContract& transform,
       uint64_t outputTransformGeneration) noexcept;
+  //! GUI_ONLY HDR/PQ path: consume an exact pending composition target without introducing
+  //! video identity or ticket semantics. Host completion remains required for retirement.
+  [[nodiscard]] VulkanRuntimePqOutputProgressStatus ExecutePendingGuiOnlyComposition(
+      VulkanPendingCompositionTarget& source,
+      const VulkanOutputTransformContract& transform,
+      uint64_t outputTransformGeneration,
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   [[nodiscard]] VulkanRuntimePqOutputProgressStatus Reconcile() noexcept;
   //! Retire only an exact, completed GUI-only PQ output that is blocking a retained VIDEO_GUI
   //! composition. The caller proves the retained frame identity before invoking this method.
@@ -211,6 +252,7 @@ private:
   mutable BlockedInputDiagnosticState m_lastBlockedInputDiagnostic;
   mutable ReconcileDiagnosticState m_lastReconcileDiagnostic;
   mutable SupersessionDiagnosticState m_lastSupersessionDiagnostic;
+  const char* m_lastPendingCompositionRejection{"NONE"};
   GraphicsExecutionContextIdentity m_identity;
   KODI::VIDEO::OutputOwnerInstanceIdentity m_candidate;
   uint64_t m_runtimeGeneration{};

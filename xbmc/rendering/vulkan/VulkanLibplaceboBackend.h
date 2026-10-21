@@ -27,7 +27,8 @@ class VulkanLibplaceboBackend;
 
 struct VulkanLibplaceboBackendResult
 {
-  VulkanLibplaceboBackendStatus status{VulkanLibplaceboBackendStatus::IMPORT_PARAMETER_CONTRACT_INVALID};
+  VulkanLibplaceboBackendStatus status{
+      VulkanLibplaceboBackendStatus::IMPORT_PARAMETER_CONTRACT_INVALID};
   std::unique_ptr<VulkanLibplaceboBackend> backend;
   std::string diagnostic;
 
@@ -87,6 +88,8 @@ private:
   pl_vulkan m_vulkan{};
   pl_gpu m_gpu{};
   KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain m_executionDomain;
+  uint64_t m_submitTraceRegistration{};
+  uint64_t m_libplaceboExecutionId{};
   VulkanLibplaceboBackendStatus m_initializationStatus{
       VulkanLibplaceboBackendStatus::IMPORT_PARAMETER_CONTRACT_INVALID};
 };

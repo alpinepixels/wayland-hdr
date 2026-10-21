@@ -15,6 +15,7 @@
 #include "guilib/WindowIDs.h"
 #include "messaging/IMessageTarget.h"
 
+#include <deque>
 #include <list>
 #include <memory>
 #include <unordered_map>
@@ -269,7 +270,12 @@ private:
    */
   void RemoveFromWindowHistory(int windowID);
   void ClearWindowHistory();
-  void CloseWindowSync(CGUIWindow *window, int nextWindowID = 0);
+  [[nodiscard]] bool BeginWindowClose(CGUIWindow* window, int nextWindowID = 0);
+  void PreviousWindow_Internal();
+  void AdvancePendingWindowTransitions();
+  void DeferActivation(int windowID, const std::vector<std::string>& params,
+                       bool swappingWindows, bool force, int closingWindowID);
+  void DeferPreviousWindow(int closingWindowID);
   int GetTopmostDialog(bool modal, bool ignoreClosing) const;
 
   friend class KODI::MESSAGING::CApplicationMessenger;
@@ -282,8 +288,25 @@ private:
    * \param force True to ignore checks which refuses opening the window, otherwise false
    */
   void ActivateWindow_Internal(int windowID, const std::vector<std::string> &params, bool swappingWindows, bool force = false);
-
   bool ProcessRenderLoop(bool renderOnly);
+
+  struct PendingWindowTransition
+  {
+    enum class Kind
+    {
+      ACTIVATE,
+      PREVIOUS,
+    };
+    Kind kind{Kind::ACTIVATE};
+    int windowID{WINDOW_INVALID};
+    std::vector<std::string> params;
+    bool swappingWindows{};
+    bool force{};
+    int closingWindowID{WINDOW_INVALID};
+  };
+  std::deque<PendingWindowTransition> m_pendingWindowTransitions;
+  bool m_waitingForWindowClose{};
+  bool m_dispatchingWindowTransition{};
 
   bool HandleAction(const CAction &action) const;
 

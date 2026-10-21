@@ -10,6 +10,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/PresentationResources.h"
 #include "rendering/vulkan/test/VulkanTestFixtureHelpers.h"
+#include "utils/FlightRecorder.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -26,6 +27,14 @@ namespace
 {
 const VkPhysicalDevice Physical = reinterpret_cast<VkPhysicalDevice>(0x11);
 VkImageMemoryBarrier g_outputBarrier{};
+std::vector<float> g_guiClearAlpha;
+
+void GuiClear(VkCommandBuffer, uint32_t count, const VkClearAttachment* attachments,
+              uint32_t, const VkClearRect*)
+{
+  if (count == 1 && attachments)
+    g_guiClearAlpha.push_back(attachments->clearValue.color.float32[3]);
+}
 
 void GuiBegin(VkCommandBuffer, const VkRenderingInfo*) {}
 void GuiEnd(VkCommandBuffer) {}
@@ -97,7 +106,7 @@ void VKAPI_CALL CompositionOutputBarrier(VkCommandBuffer,
 VulkanGuiOffscreenDrawNativeApi GuiApi()
 {
   return {GuiBegin, GuiEnd, GuiBindPipeline, GuiViewport, GuiScissor, GuiVertex, GuiIndex,
-          GuiDescriptors, GuiPush, GuiDrawIndexed};
+          GuiDescriptors, GuiPush, GuiDrawIndexed, GuiClear};
 }
 
 void CompositionBind(VkCommandBuffer commandBuffer, VkPipelineBindPoint bindPoint,
@@ -266,6 +275,7 @@ protected:
   VideoPictureIdentity source{1, 2, 3};
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool> videoPool;
   KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* videoTarget{};
+  std::optional<VulkanCompletedVideoTargetCandidate> videoCandidate;
   std::unique_ptr<VulkanDevice> device;
 
   void SetUp() override
@@ -388,7 +398,15 @@ protected:
     return BuildVideoFixture(hdr);
   }
 
-  bool BuildVideoFixture(bool hdr, bool qualifyYuvEnvelope = false)
+  bool RebuildVideoForPreparation()
+  {
+    videoPublication.Invalidate();
+    videoTarget = nullptr;
+    videoPool.reset();
+    return BuildVideoFixture(false, true, false);
+  }
+
+  bool BuildVideoFixture(bool hdr, bool qualifyYuvEnvelope = false, bool publishCurrent = true)
   {
     static pl_log_t log;
     static pl_gpu_t gpu;
@@ -470,12 +488,104 @@ protected:
       videoTarget->Descriptor().identity.targetGeneration, physical->ImageGeneration(),
       {Context(), {2, 0}, Semaphore, 1},
       colorDomain, true, true, envelopePolicy.envelope, envelopePolicy.identity, std::nullopt};
-    const auto publicationStatus =
-        videoPublication.Publish(*videoPool, *videoTarget, candidate,
-                                 VideoSourceLifetimeIdentity::FromPicture(source));
+    videoCandidate = candidate;
+    if (!publishCurrent)
+      return true;
+    const auto publicationStatus = videoPublication.Publish(
+        *videoPool, *videoTarget, candidate, VideoSourceLifetimeIdentity::FromPicture(source));
     if (publicationStatus != VulkanCompletedVideoTargetPublicationStatus::SUCCESS)
       ADD_FAILURE() << "Video publication status=" << static_cast<int>(publicationStatus);
     return publicationStatus == VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
+  }
+
+  bool AcquirePreparationLease(
+      VulkanCompletedVideoTargetPreparationReadLease& lease,
+      KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot)
+  {
+    if (!videoCandidate || !videoPool || !videoTarget)
+      return false;
+    using namespace KODI::VIDEO;
+    const PresentationTargetOutputProjection projection{
+        OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+        OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+    const auto targetIdentity = BuildPresentationTargetIdentity(
+        KODI::WINDOWING::PresentationSurfaceIdentity{1},
+        KODI::WINDOWING::PresentationDrawableGeneration{1}, projection,
+        {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+         PresentationTargetAlphaRequirement::UNKNOWN});
+    if (!targetIdentity)
+    {
+      ADD_FAILURE() << "preparation target identity was not constructed";
+      return false;
+    }
+    ticket.identity = {1, 1};
+    ticket.source = source;
+    ticket.handle = {static_cast<int>(videoCandidate->work.slot.index),
+                     videoCandidate->work.slot.generation};
+    ticket.timelineGeneration = source.timelineGeneration;
+    ticket.schedulerLifecycleGeneration = 1;
+    ticket.rendererLifecycleGeneration = 1;
+    ticket.rendererExecutionGeneration = 1;
+    ticket.runtimeOwnerIdentity = 1;
+    ticket.runtimeGeneration = 1;
+    ticket.executionContextGeneration = Context().contextGeneration;
+    ticket.presentationTargetGeneration = 1;
+    ticket.presentationTargetIdentity = *targetIdentity;
+    ticket.outputPolicyAuthorityIdentity = 1;
+    ticket.outputPolicyGeneration = 1;
+    ticket.rendererPolicyGeneration = 1;
+    ticket.displayPolicyGeneration = 1;
+    ticket.settingsPolicyGeneration = 1;
+    if (!ticket.IsValid())
+    {
+      ADD_FAILURE() << "preparation ticket invalid: handle=" << ticket.handle.ToString()
+                    << " sourceTimeline=" << source.timelineGeneration
+                    << " targetIdentity=" << ticket.presentationTargetIdentity.IsValid();
+      return false;
+    }
+
+    VideoSourceGeometry sourceGeometry;
+    sourceGeometry.frame = source;
+    sourceGeometry.layout.kind = VideoSourceLayoutKind::UNKNOWN;
+    sourceGeometry.layout.decodedWidth = sourceGeometry.layout.visibleWidth =
+        sourceGeometry.layout.codedWidth = 4;
+    sourceGeometry.layout.decodedHeight = sourceGeometry.layout.visibleHeight =
+        sourceGeometry.layout.codedHeight = 4;
+    sourceGeometry.orientationOrigin = VideoSourceFactOrigin::FRAME;
+    VideoSemanticGeometrySnapshot semantic;
+    semantic.source = {0.0, 0.0, 1.0, 1.0};
+    semantic.destination = {0.0, 0.0, 4.0, 4.0};
+    semantic.view = semantic.destination;
+    semantic.identity = {1};
+    const auto geometry = MakeVideoPresentationGeometryPublication(sourceGeometry, semantic);
+    if (!geometry)
+    {
+      ADD_FAILURE() << "preparation geometry publication was not constructed";
+      return false;
+    }
+    snapshot = {ticket, *geometry};
+
+    auto candidate = *videoCandidate;
+    candidate.workTicket = ticket;
+    state.counter = completion->LastAllocatedValue();
+    VulkanCompletionToken producerCompletion;
+    if (completion->IssueMarker(producerCompletion) != VulkanCompletionIssueStatus::SUCCESS)
+      return false;
+    state.counter = producerCompletion.timelineValue;
+    candidate.producerCompletion = producerCompletion;
+    const auto retained = videoPublication.RetainForPreparation(
+        *videoPool, *videoTarget, candidate, VideoSourceLifetimeIdentity::FromPicture(source));
+    if (retained != VulkanCompletedVideoTargetPublicationStatus::SUCCESS)
+    {
+      ADD_FAILURE() << "RetainForPreparation status=" << static_cast<int>(retained);
+      return false;
+    }
+    const auto acquired = videoPublication.AcquirePreparationRead(
+        *videoPool, snapshot, *completion, lease);
+    if (acquired != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+      ADD_FAILURE() << "AcquirePreparationRead status=" << static_cast<int>(acquired);
+    return acquired == VulkanCompletedVideoTargetReadStatus::ACQUIRED;
   }
 
   bool BuildOutputFixture(bool hdr)
@@ -502,12 +612,14 @@ protected:
     return outputPool->SlotCount() == 1;
   }
 
-  bool ProduceGuiLease(std::optional<VulkanGuiCompletedTargetLease>& lease)
+  bool ProduceGuiLease(std::optional<VulkanGuiCompletedTargetLease>& lease,
+                       std::optional<uint32_t> clear = std::nullopt)
   {
     VulkanGuiFrameTransaction transaction;
     state.counter = completion->LastAllocatedValue();
     return guiPool->AcquireForGui(*guiFrame) == VulkanGuiTargetPoolStatus::ACQUIRED &&
            guiFrame->BeginFrame() == VulkanGuiFrameStatus::SUCCESS &&
+           (!clear || guiFrame->RecordClear(*clear) == VulkanGuiFrameStatus::SUCCESS) &&
            guiFrame->EndFrame(transaction) == VulkanGuiFrameStatus::SUCCESS &&
            guiPool->MarkGuiPending(transaction) == VulkanGuiTargetPoolStatus::ACQUIRED &&
            (state.counter = UINT64_MAX, guiFrame->Poll(transaction)) == VulkanGuiOffscreenPollStatus::COMPLETE &&
@@ -667,8 +779,11 @@ TEST_F(VulkanCompositionFrameExecutorFixture, SdrTransactionPendingThenCompletes
 TEST_F(VulkanCompositionFrameExecutorFixture,
        VideoGuiReadsPublishedFrontWhileProducerRendersSuccessor)
 {
+  g_guiClearAlpha.clear();
   std::optional<VulkanGuiCompletedTargetLease> initialGuiLease;
-  ASSERT_TRUE(ProduceGuiLease(initialGuiLease));
+  ASSERT_TRUE(ProduceGuiLease(initialGuiLease, 0x80402010));
+  ASSERT_EQ(g_guiClearAlpha.size(), 1U);
+  EXPECT_FLOAT_EQ(g_guiClearAlpha[0], 128.0F / 255.0F);
   const auto initialView = initialGuiLease->View();
   ASSERT_TRUE(initialView.IsValid());
   const auto initialImage = initialView.Image();
@@ -725,7 +840,13 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   ASSERT_EQ(guiPool->AcquireForGui(*guiFrame), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_TRUE(guiPool->ConsumeFullReconstructionRequest());
   VulkanGuiFrameTransaction successorTransaction;
+  guiFrame->SetAbortEmptyFrame(true);
   ASSERT_EQ(guiFrame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  // Fullscreen replacement is meaningful work even without geometry draws. Its exact
+  // transparent clear must survive publication and become the next VIDEO_GUI input.
+  ASSERT_EQ(guiFrame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(g_guiClearAlpha.size(), 2U);
+  EXPECT_FLOAT_EQ(g_guiClearAlpha[1], 0.0F);
   ASSERT_EQ(guiFrame->EndFrame(successorTransaction), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(guiPool->MarkGuiPending(successorTransaction), VulkanGuiTargetPoolStatus::ACQUIRED);
   const auto successorToken = successorTransaction.completionToken.timelineValue;
@@ -772,11 +893,21 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   const auto successorImageGeneration = successorView.ImageGeneration();
   const auto successorTargetGeneration = successorView.Identity().targetGeneration;
   const auto successorSlotGeneration = successorView.Identity().slotGeneration;
+  const auto successorContentGeneration = successorView.ContentGeneration();
   EXPECT_NE(successorImage, initialImage);
   EXPECT_EQ(successorView.Identity().slot, 1U);
 
-  auto staleFront = guiPool->AcquireCurrentContentLease();
-  ASSERT_FALSE(staleFront);
+  // Current GUI content admits independent exact readers. The composition/user
+  // lease returned by CompleteGuiFrame remains live while this second reader
+  // observes the same published generation.
+  auto independentFrontReader = guiPool->AcquireCurrentContentLease();
+  ASSERT_TRUE(independentFrontReader);
+  const auto independentFrontView = independentFrontReader->View();
+  ASSERT_TRUE(independentFrontView.IsValid());
+  EXPECT_EQ(independentFrontView.Image(), successorImage);
+  EXPECT_EQ(independentFrontView.Identity(), successorLease->Identity());
+  EXPECT_EQ(independentFrontView.ContentGeneration(), successorContentGeneration);
+  EXPECT_EQ(guiPool->State(1), VulkanGuiTargetSlotState::CONSUMER_OWNED);
   // G0 cannot be overwritten before N's exact completion, but is now the
   // non-current reusable back slot. A producer acquisition must choose G0,
   // request a full reconstruction, and leave leased current G1 untouched.
@@ -784,6 +915,11 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   EXPECT_TRUE(guiPool->ConsumeFullReconstructionRequest());
   ASSERT_EQ(guiPool->CancelGuiFrame(*guiFrame), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_EQ(guiPool->State(1), VulkanGuiTargetSlotState::CONSUMER_OWNED);
+  ASSERT_EQ(guiPool->ReleaseUnconsumed(*independentFrontReader),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  independentFrontReader.reset();
+  EXPECT_EQ(guiPool->State(1), VulkanGuiTargetSlotState::CONSUMER_OWNED)
+      << "releasing one exact reader must not retire the other reader's current GUI content";
 
   // The freshly published target is currently protected by successorLease.
   ASSERT_EQ(guiPool->ReleaseUnconsumed(*successorLease), VulkanGuiTargetPoolStatus::ACQUIRED);
@@ -796,7 +932,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   EXPECT_EQ(retainedView.ImageView(), successorImageView);
   EXPECT_EQ(retainedView.ImageGeneration(), successorImageGeneration);
   EXPECT_EQ(retainedView.Identity().targetGeneration, successorTargetGeneration);
-  EXPECT_NE(retainedView.Identity().slotGeneration, successorSlotGeneration);
+  EXPECT_EQ(retainedView.Identity().slotGeneration, successorSlotGeneration);
+  EXPECT_EQ(retainedView.ContentGeneration(), successorContentGeneration);
 
   auto secondInput = makeInput(std::move(*retainedGuiLease));
   ASSERT_TRUE(secondInput.source.IsPresentationAdmissible());
@@ -828,6 +965,174 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   ASSERT_TRUE(secondOutput);
   EXPECT_EQ(secondOutput->view.image, firstOutputImage);
   ASSERT_EQ(secondOutput->lease.ReleaseCompleted(), VulkanCompositionTargetPoolStatus::ACQUIRED);
+}
+
+TEST_F(VulkanCompositionFrameExecutorFixture,
+       PreparationOwnedVideoLeaseIsConsumedThroughCompositionAndCompletedExactly)
+{
+  ASSERT_TRUE(RebuildVideoForPreparation());
+  VulkanCompletedVideoTargetPreparationReadLease preparationRead;
+  KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  KODI::VIDEO::VideoPresentationPreparationSnapshot snapshot;
+  ASSERT_TRUE(AcquirePreparationLease(preparationRead, ticket, snapshot));
+  EXPECT_FALSE(videoPublication.Current());
+
+  std::optional<VulkanGuiCompletedTargetLease> guiLease;
+  ASSERT_TRUE(ProduceGuiLease(guiLease));
+  state.counter = completion->LastAllocatedValue();
+  const auto gui = guiLease->View();
+  const auto video = preparationRead.View();
+  VulkanCompositionFrameInput input;
+  input.source = source;
+  input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd8), video.imageView,
+                       gui.ImageView(), video.layout, gui.Layout(), Context(),
+                       VulkanCompositionMode::VIDEO_GUI};
+  input.videoPlacement = CanonicalVideoPlacement(
+      source, {video.extent.width, video.extent.height}, {4, 4}, video.targetGeneration,
+      video.imageGeneration);
+  ASSERT_TRUE(input.videoPlacement.canonicalGeometry);
+  input.videoPlacement.canonicalGeometry->targetIdentity = ticket.presentationTargetIdentity;
+  input.videoPlacement.canonicalGeometry->targetGeneration =
+      {ticket.presentationTargetGeneration};
+  input.mode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+                    KODI::VIDEO::GuiColorTransfer::LINEAR,
+                    KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  input.guiSignalEnvelope = gui.SignalEnvelope();
+  input.guiReferenceWhiteIsSdr = true;
+  input.guiPremultipliedAlpha = true;
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.workTicket = ticket;
+  input.guiLease = std::move(*guiLease);
+  input.preparationVideoLease.emplace(std::move(preparationRead));
+
+  VulkanCompositionFrameExecutor executor(videoPublication, *guiPool, *outputPool, *commands,
+                                          *completion, *pipeline, Context(), CompositionApi());
+  const auto executeStatus = executor.Execute(std::move(input));
+  ASSERT_EQ(executeStatus, VulkanCompositionFrameStatus::SUCCESS)
+      << "markers=" << executor.MarkerAttachmentCount()
+      << " token=" << executor.PendingCompletionValue();
+  const auto compositionToken = executor.PendingCompletionValue();
+  ASSERT_NE(compositionToken, 0U);
+  EXPECT_EQ(videoTarget->PreparationReadUseCount(), 1U);
+  EXPECT_FALSE(videoPublication.Current());
+
+  state.counter = compositionToken;
+  ASSERT_EQ(executor.Reconcile(), VulkanCompositionFrameStatus::COMPLETE);
+  EXPECT_EQ(videoTarget->PreparationReadUseCount(), 0U);
+  EXPECT_FALSE(videoPublication.Current());
+  auto completed = executor.TakeCompleted();
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(completed->videoSourceIdentity, source);
+  EXPECT_EQ(completed->workTicket, ticket);
+  ASSERT_EQ(completed->lease.ReleaseCompleted(), VulkanCompositionTargetPoolStatus::ACQUIRED);
+  EXPECT_TRUE(executor.RearmForNextFrame());
+}
+
+TEST_F(VulkanCompositionFrameExecutorFixture,
+       VideoOnlyConsumesExactPreparationReadWithoutGuiLeaseOrPublication)
+{
+  ASSERT_TRUE(RebuildVideoForPreparation());
+  VulkanCompletedVideoTargetPreparationReadLease preparationRead;
+  KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  KODI::VIDEO::VideoPresentationPreparationSnapshot snapshot;
+  ASSERT_TRUE(AcquirePreparationLease(preparationRead, ticket, snapshot));
+  ASSERT_FALSE(videoPublication.Current());
+  state.counter = completion->LastAllocatedValue();
+
+  const auto video = preparationRead.View();
+  ASSERT_TRUE(video.IsStructurallyValid());
+  VulkanCompositionFrameInput input;
+  input.source = source;
+  input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd9), video.imageView,
+                       VK_NULL_HANDLE, video.layout, VK_IMAGE_LAYOUT_UNDEFINED, Context(),
+                       VulkanCompositionMode::VIDEO_ONLY};
+  input.videoPlacement = CanonicalVideoPlacement(
+      source, {video.extent.width, video.extent.height}, {4, 4}, video.targetGeneration,
+      video.imageGeneration);
+  ASSERT_TRUE(input.videoPlacement.canonicalGeometry);
+  input.videoPlacement.canonicalGeometry->targetIdentity = ticket.presentationTargetIdentity;
+  input.videoPlacement.canonicalGeometry->targetGeneration =
+      {ticket.presentationTargetGeneration};
+  input.mode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  input.guiReferenceWhiteIsSdr = true;
+  input.guiPremultipliedAlpha = true;
+  input.compositionMode = VulkanCompositionMode::VIDEO_ONLY;
+  input.workTicket = ticket;
+  input.preparationVideoLease.emplace(std::move(preparationRead));
+
+  VulkanCompositionFrameExecutor executor(videoPublication, *guiPool, *outputPool, *commands,
+                                          *completion, *pipeline, Context(), CompositionApi());
+  executor.SetVideoOnlyPipeline(pipeline.get());
+  ASSERT_EQ(executor.Execute(std::move(input)), VulkanCompositionFrameStatus::SUCCESS);
+  const auto compositionToken = executor.PendingCompletionValue();
+  ASSERT_NE(compositionToken, 0U);
+  EXPECT_FALSE(executor.HasGuiLease());
+  EXPECT_EQ(videoTarget->PreparationReadUseCount(), 1U);
+  EXPECT_FALSE(videoPublication.Current());
+  EXPECT_EQ(guiPool->State(0), VulkanGuiTargetSlotState::FREE);
+
+  state.counter = compositionToken - 1;
+  EXPECT_EQ(executor.Reconcile(), VulkanCompositionFrameStatus::PENDING);
+  EXPECT_EQ(videoTarget->PreparationReadUseCount(), 1U);
+  state.counter = compositionToken;
+  ASSERT_EQ(executor.Reconcile(), VulkanCompositionFrameStatus::COMPLETE);
+  EXPECT_EQ(videoTarget->PreparationReadUseCount(), 0U);
+  EXPECT_FALSE(videoPublication.Current());
+  auto completed = executor.TakeCompleted();
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(completed->videoSourceIdentity, source);
+  EXPECT_EQ(completed->workTicket, ticket);
+  ASSERT_EQ(completed->lease.ReleaseCompleted(), VulkanCompositionTargetPoolStatus::ACQUIRED);
+  EXPECT_TRUE(executor.RearmForNextFrame());
+}
+
+TEST_F(VulkanCompositionFrameExecutorFixture,
+       PreparationLeaseRejectsChangedSemanticGeometryAndReleasesBeforeIssue)
+{
+  ASSERT_TRUE(RebuildVideoForPreparation());
+  VulkanCompletedVideoTargetPreparationReadLease preparationRead;
+  KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  KODI::VIDEO::VideoPresentationPreparationSnapshot snapshot;
+  ASSERT_TRUE(AcquirePreparationLease(preparationRead, ticket, snapshot));
+  EXPECT_FALSE(videoPublication.Current());
+  std::optional<VulkanGuiCompletedTargetLease> guiLease;
+  ASSERT_TRUE(ProduceGuiLease(guiLease));
+  state.counter = completion->LastAllocatedValue();
+  const auto gui = guiLease->View();
+  const auto video = preparationRead.View();
+  VulkanCompositionFrameInput input;
+  input.source = source;
+  input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xd8), video.imageView,
+                       gui.ImageView(), video.layout, gui.Layout(), Context(),
+                       VulkanCompositionMode::VIDEO_GUI};
+  input.videoPlacement = CanonicalVideoPlacement(
+      source, {video.extent.width, video.extent.height}, {4, 4}, video.targetGeneration,
+      video.imageGeneration);
+  ASSERT_TRUE(input.videoPlacement.canonicalGeometry);
+  input.videoPlacement.canonicalGeometry->targetIdentity = ticket.presentationTargetIdentity;
+  input.videoPlacement.canonicalGeometry->targetGeneration =
+      {ticket.presentationTargetGeneration};
+  ++input.videoPlacement.canonicalGeometry->semanticIdentity.value;
+  input.mode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  input.guiColor = {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+                    KODI::VIDEO::GuiColorTransfer::LINEAR,
+                    KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  input.guiSignalEnvelope = gui.SignalEnvelope();
+  input.guiReferenceWhiteIsSdr = true;
+  input.guiPremultipliedAlpha = true;
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.workTicket = ticket;
+  input.guiLease = std::move(*guiLease);
+  input.preparationVideoLease.emplace(std::move(preparationRead));
+
+  VulkanCompositionFrameExecutor executor(videoPublication, *guiPool, *outputPool, *commands,
+                                          *completion, *pipeline, Context(), CompositionApi());
+  EXPECT_EQ(executor.Execute(std::move(input)), VulkanCompositionFrameStatus::INVALID_INPUT);
+  EXPECT_FALSE(executor.HasPendingCompletionToken());
+  EXPECT_EQ(videoTarget->PreparationReadUseCount(), 0U);
+  EXPECT_FALSE(videoPublication.Current());
+  EXPECT_EQ(outputPool->State(0), VulkanCompositionTargetSlotState::FREE);
 }
 
 TEST_F(VulkanCompositionFrameExecutorFixture,
@@ -920,7 +1225,13 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   videoPool.reset();
   ASSERT_TRUE(BuildVideoFixture(false, true));
   std::optional<VulkanGuiCompletedTargetLease> guiLease;
+  constexpr uint64_t navigationMutationIdentity = 771;
+  constexpr uint64_t navigationInputIdentity = 772;
+  constexpr uint64_t navigationApplicationIteration = 773;
+  KODI::UTILS::SetCurrentFlightGuiNavigationMutationIdentity(
+      navigationMutationIdentity, navigationInputIdentity, navigationApplicationIteration);
   ASSERT_TRUE(ProduceGuiLease(guiLease));
+  EXPECT_EQ(KODI::UTILS::CurrentFlightGuiNavigationMutationIdentity(), 0U);
 
   const auto video = videoPublication.Current();
   ASSERT_TRUE(video);
@@ -930,6 +1241,13 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
 
   const auto guiView = guiLease->View();
   ASSERT_TRUE(guiView.IsValid());
+  const VulkanGuiCurrentContentIdentity guiContentIdentity{
+      guiView.Identity(), guiView.ContentGeneration(), guiView.ImageGeneration(),
+      guiView.NavigationMutationIdentity(), guiView.InputIdentity(),
+      guiView.ApplicationIteration()};
+  EXPECT_EQ(guiView.NavigationMutationIdentity(), navigationMutationIdentity);
+  EXPECT_EQ(guiView.InputIdentity(), navigationInputIdentity);
+  EXPECT_EQ(guiView.ApplicationIteration(), navigationApplicationIteration);
   ASSERT_TRUE(guiView.SignalEnvelope().IsKnown());
   const VkImageView guiImageView = guiView.ImageView();
   const VkImageLayout guiLayout = guiView.Layout();
@@ -986,6 +1304,12 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   ASSERT_EQ(composition.Reconcile(), VulkanCompositionFrameStatus::COMPLETE);
   auto completedComposition = composition.TakeCompleted();
   ASSERT_TRUE(completedComposition);
+  ASSERT_TRUE(completedComposition->guiContentIdentity);
+  EXPECT_EQ(completedComposition->guiContentIdentity->target, guiContentIdentity.target);
+  EXPECT_EQ(completedComposition->guiContentIdentity->contentGeneration,
+            guiContentIdentity.contentGeneration);
+  EXPECT_EQ(completedComposition->guiContentIdentity->navigationMutationIdentity,
+            navigationMutationIdentity);
   ASSERT_TRUE(completedComposition->signalEnvelope.IsKnown());
   ASSERT_TRUE(completedComposition->signalEnvelope.IsAssociatedWith(
       completedComposition->view.identity.targetGeneration));
@@ -1041,7 +1365,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
                                     transform,
                                     transform.videoProvenance->renderTargetAdapterGeneration,
                                     9,
-                                    reinterpret_cast<VkDescriptorSet>(0xe2)};
+                                    reinterpret_cast<VkDescriptorSet>(0xe2), {},
+                                    completedComposition->guiContentIdentity};
   ASSERT_EQ(sdrOutput.Execute(std::move(sdrRequest)), VulkanSdrOutputExecutorStatus::SUCCESS);
   EXPECT_TRUE(sdrOutput.HasOutputLease());
   EXPECT_EQ(sdrOutputPool.State(0), VulkanOutputTargetState::PENDING);
@@ -1051,6 +1376,193 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   auto completedOutput = sdrOutput.TakeCompleted();
   ASSERT_TRUE(completedOutput);
   EXPECT_TRUE(completedOutput->IsValid());
+  ASSERT_TRUE(completedOutput->guiContentIdentity);
+  EXPECT_EQ(completedOutput->guiContentIdentity, completedComposition->guiContentIdentity);
+}
+
+TEST_F(VulkanCompositionFrameExecutorFixture,
+       GuiMutationProvenanceBelongsToSubmittedSnapshotNotCompletionTime)
+{
+  constexpr uint64_t coalescedMutation = 870;
+  constexpr uint64_t submittedMutation = 881;
+  constexpr uint64_t submittedInput = 882;
+  constexpr uint64_t submittedIteration = 883;
+  constexpr uint64_t laterMutation = 991;
+  constexpr uint64_t laterInput = 992;
+  constexpr uint64_t laterIteration = 993;
+
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  state.counter = completion->LastAllocatedValue();
+  KODI::UTILS::ClearCurrentFlightGuiNavigationProvenance();
+  KODI::UTILS::SetCurrentFlightGuiNavigationMutationIdentity(
+      coalescedMutation, submittedInput - 1, submittedIteration - 1);
+  KODI::UTILS::SetCurrentFlightGuiNavigationMutationIdentity(
+      submittedMutation, submittedInput, submittedIteration);
+  ASSERT_EQ(guiPool->AcquireForGui(*guiFrame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_EQ(guiFrame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(guiFrame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(transaction.navigationMutationIdentity, submittedMutation);
+  ASSERT_EQ(transaction.inputIdentity, submittedInput);
+  ASSERT_EQ(transaction.applicationIteration, submittedIteration);
+  ASSERT_EQ(transaction.navigationCoalescedFromMutationIdentity, coalescedMutation);
+  ASSERT_EQ(transaction.navigationCoalescedMutationCount, 1U);
+  ASSERT_EQ(guiPool->MarkGuiPending(transaction), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(KODI::UTILS::CurrentFlightGuiNavigationMutationIdentity(), submittedMutation)
+      << "submission is not proof that the GUI content was successfully materialized";
+
+  // A later input mutation occurs while the submitted image is still GPU-pending. Completion
+  // must retain the provenance captured by this exact command, not sample the later TLS state.
+  KODI::UTILS::SetCurrentFlightGuiNavigationMutationIdentity(
+      laterMutation, laterInput, laterIteration);
+  state.counter = UINT64_MAX;
+  ASSERT_EQ(guiFrame->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  ASSERT_EQ(guiPool->CompleteGuiFrame(*guiFrame, transaction, true, lease),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(lease);
+  const auto completedView = lease->View();
+  EXPECT_EQ(completedView.NavigationMutationIdentity(), submittedMutation);
+  EXPECT_EQ(completedView.InputIdentity(), submittedInput);
+  EXPECT_EQ(completedView.ApplicationIteration(), submittedIteration);
+  EXPECT_EQ(KODI::UTILS::CurrentFlightGuiNavigationMutationIdentity(), laterMutation)
+      << "completion of the earlier target must not clear a newer navigation mutation";
+  KODI::UTILS::ClearCurrentFlightGuiNavigationProvenanceIfMatches(laterMutation);
+}
+
+TEST_F(VulkanCompositionFrameExecutorFixture,
+       GuiOnlySdrOutputSubmitsAgainstExactPendingCompositionTimeline)
+{
+  std::optional<VulkanGuiCompletedTargetLease> guiLease;
+  ASSERT_TRUE(ProduceGuiLease(guiLease));
+  const auto gui = guiLease->View();
+  ASSERT_TRUE(gui.IsValid());
+  const auto guiImageView = gui.ImageView();
+  const auto guiLayout = gui.Layout();
+  const auto guiSignalEnvelope = gui.SignalEnvelope();
+
+  VulkanCompletedVideoTargetPublication noVideoPublication;
+  VulkanCompositionFrameExecutor composition(
+      noVideoPublication, *guiPool, *outputPool, *commands, *completion, *pipeline,
+      pipeline.get(), Context(), CompositionApi());
+  VulkanCompositionFrameInput input;
+  input.guiLease = std::move(*guiLease);
+  input.descriptors = {reinterpret_cast<VkDescriptorSet>(0xe3), VK_NULL_HANDLE,
+                       guiImageView, VK_IMAGE_LAYOUT_UNDEFINED, guiLayout, Context(),
+                       VulkanCompositionMode::GUI_ONLY};
+  input.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
+                    KODI::VIDEO::GuiColorPrimaries::BT709,
+                    KODI::VIDEO::GuiColorTransfer::LINEAR,
+                    KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  input.guiReferenceWhiteIsSdr = true;
+  input.guiPremultipliedAlpha = true;
+  input.guiSignalEnvelope = guiSignalEnvelope;
+  input.compositionMode = VulkanCompositionMode::GUI_ONLY;
+
+  ASSERT_NE(input.descriptors.descriptorSet, VK_NULL_HANDLE);
+  ASSERT_NE(input.descriptors.guiImageView, VK_NULL_HANDLE);
+  ASSERT_TRUE(input.descriptors.executionContext.IsValid());
+  ASSERT_EQ(input.descriptors.mode, VulkanCompositionMode::GUI_ONLY);
+  ASSERT_TRUE(input.guiLease.IsValid());
+  ASSERT_TRUE(input.descriptors.IsValid(VulkanCompositionMode::GUI_ONLY));
+  ASSERT_TRUE(Context().IsValid());
+  ASSERT_EQ(guiPool->ExecutionContext(), Context());
+  ASSERT_EQ(outputPool->ExecutionContext(), Context());
+  ASSERT_EQ(guiPool->CompletionAuthority(), completion.get());
+  ASSERT_EQ(outputPool->CompletionAuthority(), completion.get());
+  ASSERT_EQ(commands->QueueAuthority(), completion->QueueAuthority());
+  ASSERT_EQ(commands->QueueCoordinate(), completion->QueueCoordinate());
+
+  state.counter = 0;
+  ASSERT_EQ(composition.Execute(std::move(input)), VulkanCompositionFrameStatus::SUCCESS);
+  const auto producerToken = completion->LastAllocatedValue();
+  ASSERT_GT(producerToken, state.counter);
+  EXPECT_EQ(composition.State(), VulkanCompositionFrameStatus::PENDING);
+
+  auto pending = composition.TakePendingGuiOnly();
+  ASSERT_TRUE(pending);
+  ASSERT_TRUE(pending->IsValid());
+  EXPECT_FALSE(pending->videoSourceIdentity);
+  EXPECT_FALSE(pending->workTicket);
+  EXPECT_EQ(pending->producerCompletion.timelineValue, producerToken);
+  EXPECT_EQ(outputPool->State(pending->view.identity.slot),
+            VulkanCompositionTargetSlotState::PENDING);
+
+  VulkanCompositionTargetReadLease pendingRead;
+  ASSERT_TRUE(pending->lease.ReserveDependentRead(pending->producerDependency, pendingRead));
+  EXPECT_EQ(outputPool->State(pending->view.identity.slot),
+            VulkanCompositionTargetSlotState::PENDING);
+
+  auto outputImage = CreateVulkanOwnedImage(
+      ImageApi(), Physical, Device,
+      {Context(), VK_FORMAT_R8G8B8A8_UNORM, {4, 4},
+       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
+  ASSERT_TRUE(outputImage.image);
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> outputTargets;
+  outputTargets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+      std::move(outputImage.image), *commands, *completion, Context(), OffscreenApi()));
+  VulkanOutputTargetPool sdrTargets(std::move(outputTargets), *completion, Context(), {4, 4},
+                                    VK_FORMAT_R8G8B8A8_UNORM, 93);
+  ASSERT_TRUE(sdrTargets.IsValid());
+  auto sdrPipeline = MakePipeline(VK_FORMAT_R8G8B8A8_UNORM);
+  ASSERT_TRUE(sdrPipeline);
+
+  VulkanOutputTransformContract transform;
+  transform.inputTarget = pending->view.identity;
+  transform.inputExecutionContext = Context();
+  transform.inputExtent = pending->view.extent;
+  transform.inputFormat = pending->view.format;
+  transform.inputLayout = pending->view.layout;
+  transform.inputMode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  transform.inputReferenceWhiteIsSdr = true;
+  transform.inputPremultipliedAlpha = true;
+  transform.surfaceEncoding = KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  transform.primaries = KODI::VIDEO::OutputColorPrimaries::BT709;
+  transform.transfer = KODI::VIDEO::OutputColorTransfer::SDR;
+  transform.range = KODI::VIDEO::OutputColorRange::FULL;
+  transform.channelDepth = 8;
+  transform.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  transform.outputWidth = 4;
+  transform.outputHeight = 4;
+  transform.targetFormat = KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  transform.sdrReferenceWhiteNits = 203.0F;
+  transform.videoProvenance = KODI::VIDEO::VideoOutputContractGenerations{
+      1, 2, 3, 4, 5, 6, 7, Context().contextGeneration, 8, 9};
+  ASSERT_TRUE(transform.IsValid());
+
+  VulkanSdrOutputExecutor sdr(*outputPool, sdrTargets, *commands, *completion, *sdrPipeline,
+                              Context(), {BeginRendering, EndRendering, CompositionBind,
+                                          CompositionViewport, CompositionScissor,
+                                          CompositionDescriptors, CompositionPush, CompositionDraw});
+  VulkanSdrOutputRequest request{{}, pending->view, pending->signalEnvelope, transform, 8, 9,
+                                 reinterpret_cast<VkDescriptorSet>(0xe4),
+                                 std::move(pendingRead), pending->guiContentIdentity};
+  ASSERT_EQ(sdr.Execute(std::move(request)), VulkanSdrOutputExecutorStatus::SUCCESS);
+  const auto consumerToken = sdr.CompletionToken();
+  ASSERT_TRUE(consumerToken.IsValid());
+  EXPECT_GT(consumerToken.timelineValue, producerToken);
+  EXPECT_TRUE(sdr.HasPendingSourceRead());
+  EXPECT_EQ(sdrTargets.State(0), VulkanOutputTargetState::PENDING);
+  EXPECT_EQ(outputPool->State(pending->view.identity.slot),
+            VulkanCompositionTargetSlotState::PENDING);
+
+  // Neither command has host completion yet. The dependent submission must nevertheless have
+  // been accepted with its exact timeline wait; no CPU completion wait is used for admission.
+  EXPECT_EQ(sdr.Reconcile(), VulkanSdrOutputExecutorStatus::PENDING);
+  EXPECT_EQ(outputPool->State(pending->view.identity.slot),
+            VulkanCompositionTargetSlotState::PENDING);
+  EXPECT_TRUE(pending->lease.IsValid());
+
+  state.counter = consumerToken.timelineValue;
+  ASSERT_EQ(sdr.Reconcile(), VulkanSdrOutputExecutorStatus::COMPLETE);
+  EXPECT_FALSE(sdr.HasPendingSourceRead());
+  EXPECT_EQ(outputPool->State(pending->view.identity.slot),
+            VulkanCompositionTargetSlotState::COMPLETE);
+  ASSERT_EQ(composition.Reconcile(), VulkanCompositionFrameStatus::COMPLETE);
+  ASSERT_EQ(pending->lease.ReleaseCompleted(), VulkanCompositionTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(composition.RearmForNextFrame());
+  auto completed = sdr.TakeCompleted();
+  ASSERT_TRUE(completed);
+  EXPECT_TRUE(completed->IsValid());
 }
 
 TEST_F(VulkanCompositionFrameExecutorFixture,

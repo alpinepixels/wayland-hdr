@@ -269,6 +269,8 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentation(
           m_swapchainApi.createFence != nullptr && m_swapchainApi.destroyFence != nullptr &&
           m_swapchainApi.resetFences != nullptr && m_swapchainApi.getFenceStatus != nullptr,
       m_foundation->Device().Capabilities().SwapchainImageReleaseEnabled() &&
+          m_swapchainApi.releaseSwapchainImages != nullptr,
+      m_foundation->Device().Capabilities().SwapchainImageReleaseEnabled() &&
           m_swapchainApi.releaseSwapchainImages != nullptr};
   if (swapchain.Create(request, m_swapchainApi) != VulkanWaylandSwapchainStatus::SUCCESS)
     return VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED;
@@ -309,6 +311,26 @@ VulkanWaylandPresentationShutdownStatus VulkanRuntimeWaylandTarget::DestroyForFi
   m_presentationFormatContract.reset();
   m_pqPresentationPrepared = false;
   return status;
+}
+
+VulkanWaylandFrameStatus VulkanRuntimeWaylandTarget::ProgressPresentedReleasesForQuiesce() noexcept
+{
+  if (!m_target.IsReady())
+    return VulkanWaylandFrameStatus::SUCCESS;
+  return m_target.Lifecycle()->ProgressPresentedReleases(*m_target.Swapchain());
+}
+
+VulkanWaylandPresentReleaseStatus
+VulkanRuntimeWaylandTarget::WaitForPresentedReleasesForFinalShutdown() noexcept
+{
+  if (!m_target.IsReady())
+    return VulkanWaylandPresentReleaseStatus::RELEASED;
+  return m_target.Lifecycle()->WaitForPresentedReleases(*m_target.Swapchain());
+}
+
+bool VulkanRuntimeWaylandTarget::HasOutstandingPresentationOwnership() const noexcept
+{
+  return m_target.IsReady() && m_target.Lifecycle()->HasOutstandingPresentationOwnership();
 }
 
 VulkanWaylandPresentationShutdownStatus VulkanRuntimeWaylandTarget::DestroyForFinalShutdown(

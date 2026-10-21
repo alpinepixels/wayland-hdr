@@ -15,8 +15,10 @@ enum class VulkanRuntimePqPresentationGraphStatus
   PENDING,
   SUBMITTED,
   COMPLETE,
+  CANCELLED,
   WAITING_FOR_ACQUIRE,
   FAILED,
+  NO_IMAGE_AVAILABLE,
 };
 
 struct VulkanRuntimePqPresentationGraphInput
@@ -46,13 +48,28 @@ public:
       std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
       KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {}) noexcept;
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile() noexcept;
+  [[nodiscard]] VulkanRuntimePqPresentationGraphStatus CancelPendingAcquire() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
+  //! Emit a read-only, exact request snapshot for a quiescence diagnostic.
+  void RecordShutdownOwnership(uint64_t runtimeOwner, uint64_t runtimeGeneration) const noexcept;
   [[nodiscard]] const std::optional<KODI::VIDEO::VideoPresentationPermit>& ActivePermit() const noexcept
   {
     static const std::optional<KODI::VIDEO::VideoPresentationPermit> empty;
     return m_executor ? m_executor->Permit() : empty;
   }
   [[nodiscard]] bool IsPending() const noexcept;
+  [[nodiscard]] bool HasSubmittedPresentationWork() const noexcept
+  {
+    return m_executor &&
+           (m_executor->State() == VulkanWaylandPresentationStatus::PENDING ||
+            m_executor->State() == VulkanWaylandPresentationStatus::CONTAINED);
+  }
+  [[nodiscard]] bool HasPendingAcquire() const noexcept
+  {
+    return m_executor &&
+           (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
+            m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING);
+  }
   [[nodiscard]] bool IsWaitingForPresentRelease() const noexcept
   {
     return m_executor && m_executor->IsWaitingForPresentRelease();
@@ -60,6 +77,15 @@ public:
   //! Exact completed output retained for a first-present retry or awaiting its initial acquire.
   //! This is distinct from Publication().Current() after ownership has moved into the executor.
   [[nodiscard]] const VulkanCompletedPqOutput* ReadyOutput() const noexcept;
+  //! Source owned by an accepted native submission whose copy has not retired yet.
+  //! This observation grants no permission to present it again. Acquire-pending and
+  //! uncertain/contained submissions deliberately do not satisfy this contract.
+  [[nodiscard]] const VulkanCompletedPqOutput* SubmittedOutput() const noexcept
+  {
+    return m_executor && m_executor->State() == VulkanWaylandPresentationStatus::PENDING
+               ? m_executor->CompletedSource()
+               : nullptr;
+  }
   [[nodiscard]] const VulkanCompletionToken* PendingCopyCompletionToken() const noexcept
   {
     return m_executor ? &m_executor->CompletionToken() : nullptr;
@@ -105,5 +131,6 @@ private:
   VulkanCommandOrigin m_commandOrigin;
   std::unique_ptr<VulkanPqWaylandPresentationExecutor> m_executor;
   mutable ReadyOutputDiagnosticState m_lastReadyOutputDiagnostic;
+  uint64_t m_nextDiagnosticInvocation{}; // tracing correlation only
 };
 } // namespace KODI::RENDERING::VULKAN

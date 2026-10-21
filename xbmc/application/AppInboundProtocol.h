@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "application/ApplicationWakeSignal.h"
 #include "threads/CriticalSection.h"
 #include "windowing/XBMC_events.h"
 
@@ -24,12 +25,23 @@ public:
   bool OnEvent(const XBMC_Event& newEvent);
   void SetRenderGUI(bool renderGUI);
   void Close();
+  void NotifyWorkAvailable() { m_workAvailable.Notify(); }
+  CApplicationWakeSignal& WorkAvailable() { return m_workAvailable; }
 
 protected:
   void HandleEvents();
 
+  struct QueuedAppEvent
+  {
+    XBMC_Event event{};
+    uint64_t diagnosticIdentity{};
+    uint64_t arrivalMonotonicNs{};
+    uint64_t keyRepeatOrdinal{};
+  };
+
   bool m_closed = false;
   CApplication &m_pApp;
-  std::deque<XBMC_Event> m_portEvents;
+  std::deque<QueuedAppEvent> m_portEvents;
   CCriticalSection m_portSection;
+  CApplicationWakeSignal m_workAvailable;
 };

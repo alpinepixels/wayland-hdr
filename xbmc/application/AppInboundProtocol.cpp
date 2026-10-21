@@ -24,6 +24,7 @@
 #include "settings/SettingsComponent.h"
 #include "threads/SingleLock.h"
 #include "windowing/WinSystem.h"
+#include "utils/FlightRecorder.h"
 
 CAppInboundProtocol::CAppInboundProtocol(CApplication &app) : m_pApp(app)
 {
@@ -31,17 +32,49 @@ CAppInboundProtocol::CAppInboundProtocol(CApplication &app) : m_pApp(app)
 
 bool CAppInboundProtocol::OnEvent(const XBMC_Event& newEvent)
 {
+  const bool recording = KODI::UTILS::FlightRecorderIsEnabled();
+  const uint64_t inputIdentity = KODI::UTILS::CurrentFlightInputIdentity() != 0
+                                     ? KODI::UTILS::CurrentFlightInputIdentity()
+                                     : (recording ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0);
+  const uint64_t nowNs = recording ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  const bool keyboardEvent = newEvent.type == XBMC_KEYDOWN || newEvent.type == XBMC_KEYUP;
   std::unique_lock lock(m_portSection);
   if (m_closed)
+  {
+    if (recording)
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::REJECT, 0,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APP_INPUT_QUEUED),
+          {inputIdentity, 0, newEvent.type, nowNs, 1,
+           keyboardEvent ? newEvent.key.keysym.scancode : 0,
+           keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.sym) : 0,
+           keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.unicode) : 0,
+           keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.mod) : 0, 0, 0, 0});
     return false;
-  m_portEvents.push_back(newEvent);
+  }
+  const uint64_t repeatOrdinal = KODI::UTILS::CurrentFlightKeyRepeatOrdinal();
+  m_portEvents.push_back({newEvent, inputIdentity, nowNs, repeatOrdinal});
+  if (recording)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::ADMIT, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APP_INPUT_QUEUED),
+        {inputIdentity, 0, newEvent.type, nowNs, m_portEvents.size(),
+         keyboardEvent ? newEvent.key.keysym.scancode : 0,
+         keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.sym) : 0,
+         keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.unicode) : 0,
+         keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.mod) : 0, repeatOrdinal, 0, 0});
+  lock.unlock();
+  NotifyWorkAvailable();
   return true;
 }
 
 void CAppInboundProtocol::Close()
 {
-  std::unique_lock lock(m_portSection);
-  m_closed = true;
+  {
+    std::unique_lock lock(m_portSection);
+    m_closed = true;
+  }
+  m_workAvailable.Close();
 }
 
 void CAppInboundProtocol::SetRenderGUI(bool renderGUI)
@@ -49,6 +82,7 @@ void CAppInboundProtocol::SetRenderGUI(bool renderGUI)
   auto& components = CServiceBroker::GetAppComponents();
   const auto appPower = components.GetComponent<CApplicationPowerHandling>();
   appPower->SetRenderGUI(renderGUI);
+  NotifyWorkAvailable();
 }
 
 void CAppInboundProtocol::HandleEvents()
@@ -56,9 +90,27 @@ void CAppInboundProtocol::HandleEvents()
   std::unique_lock lock(m_portSection);
   while (!m_portEvents.empty())
   {
-    auto newEvent = m_portEvents.front();
+    auto queued = m_portEvents.front();
     m_portEvents.pop_front();
     CSingleExit lock(m_portSection);
+    KODI::UTILS::FlightInputEventScope inputScope(queued.diagnosticIdentity,
+                                                 queued.keyRepeatOrdinal);
+    KODI::UTILS::FlightDiagnosticSpan inputSpan(
+        KODI::UTILS::FlightGuiPathReason::APP_INPUT_CONSUMED,
+        {queued.diagnosticIdentity, queued.event.type,
+         KODI::UTILS::FlightRecorderIsEnabled()
+             ? KODI::UTILS::FlightRecorderMonotonicNowNs() - queued.arrivalMonotonicNs
+             : 0,
+         (queued.event.type == XBMC_KEYDOWN || queued.event.type == XBMC_KEYUP)
+             ? queued.event.key.keysym.scancode : 0,
+         (queued.event.type == XBMC_KEYDOWN || queued.event.type == XBMC_KEYUP)
+             ? static_cast<uint64_t>(queued.event.key.keysym.sym) : 0,
+         (queued.event.type == XBMC_KEYDOWN || queued.event.type == XBMC_KEYUP)
+             ? static_cast<uint64_t>(queued.event.key.keysym.unicode) : 0,
+         (queued.event.type == XBMC_KEYDOWN || queued.event.type == XBMC_KEYUP)
+             ? static_cast<uint64_t>(queued.event.key.keysym.mod) : 0,
+         0, 0});
+    auto& newEvent = queued.event;
     switch (newEvent.type)
     {
       case XBMC_QUIT:

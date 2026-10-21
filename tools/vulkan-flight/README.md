@@ -3,9 +3,22 @@
 This is opt-in diagnostic instrumentation, not an output-lifecycle or recovery mechanism.
 With `KODI_VULKAN_FLIGHT_RECORDER` unset, event recording is disabled. Set it to an absolute
 JSONL output path to enable recording; `KODI_VULKAN_FLIGHT_RECORDER_EVENTS` selects capacity
-(default 500,000, maximum 4,000,000). The fixed-size records use a bounded prefix plus rolling
-tail. Overwritten, torn, or otherwise uncommitted records count as loss; any loss or row-count
-mismatch makes the analyzer report the trace as incomplete.
+(default 500,000, maximum 4,000,000). `KODI_VULKAN_FLIGHT_PROFILE` selects `FULL` (default),
+`CLOCK_CADENCE`, `VULKAN_PRESENTATION`, or `SHUTDOWN_OWNERSHIP`; focused profiles filter before
+timestamping and recorder reservation. The fixed-size records use a bounded prefix plus rolling
+tail. Schema-2 headers distinguish intentionally overwritten tail history from uncommitted
+events and writer failures. Any overwrite, uncommitted event, invalid profile, or row-count mismatch
+makes the analyzer report the trace as incomplete; an overwrite is never described as lossless.
+The supervised Fedora collector defaults to the recorder's bounded 4,000,000-event maximum
+(environment override supported). Set `KODI_VULKAN_FLIGHT_PROFILE` explicitly for focused
+captures. `KODI_FLIGHT_BUILD_TARGETS` accepts a space-separated subset of the four supported
+targets (`rendering_vulkan_test`, `rendering_vulkan`, `kodi-test`, `kodi`); absent that setting,
+the collector builds all four and streams progress to the terminal while retaining the full log.
+The analyzer reports profile, attempted, recorded, overwritten, write-failure, and uncommitted
+counts; require zero overwrites/uncommitted events and matching rows for a complete capture.
+The `VULKAN_PRESENTATION` profile omits the repeated per-predicate Wayland `CanPresent` detail
+(reason 283) while retaining the per-opportunity summary/failure decision; use `FULL` only when
+that exhaustive gate breakdown is specifically required.
 
 On POSIX, a sibling `<path>.flightbin` is a preallocated `MAP_SHARED` sidecar. The recorder
 persists its format header at initialization and then uses ordinary mapped stores and atomic
@@ -24,6 +37,18 @@ output-environment/coordinator timeline, `playback_control.csv`, `playback_segme
 Producer output also includes `video_producer_hot_path.csv`, a per-stage percentile summary, and
 `video_producer_submission_reconciliation.csv`, which joins exact source/ticket phases to the outer
 RenderManager submission interval.
+
+The producer target pool records `CAPACITY_SNAPSHOT` (reason 40) only on an actual bounded-pool
+exhaustion. Its `snapshot_identity` links one `CAPACITY_ENTRY` (41) per materialized pool entry and
+the exact `CAPACITY_READER` (42) records owned by each target. `producer_capacity_exhaustion.csv`
+joins exclusively on that snapshot identity plus entry index; it lists each occupied pool state,
+source/slot/target generation, borrow count, and reader type/identity/state. Reader types distinguish
+producer render use, presentation use and preparation read. Pool transitions (reasons 43–47, 49–50)
+record reserve, commit, release request, cancellation, exact reclaim-to-FREE, stable promotion and
+presentation-use marking. `RESERVATION_RESULT` (48) carries the exact attempted source/ticket and
+target identity. Generic render-target ownership records do not themselves own the numeric backend
+completion token; where that token matters, join the source/work generation to the exact producer
+completion/timeline record. The analyzer deliberately does not fill it by timing proximity.
 Scheduler selection snapshots (RenderManager SELECT reason 10) retain exact source and handle,
 source PTS/duration, playback speed/pause state, media clock sample, timeline and playback-state
 generation, and scheduler decision. Admission facts append source PTS/duration and sampled clock
@@ -71,11 +96,76 @@ The libplacebo queue callback records measured queue-mutex acquisition wait insi
 wider callback interval also includes admission checks. These CPU intervals are not GPU execution.
 `pl_gpu_flush()` is timed as a CPU call; its return is not treated as GPU completion. The work-ticket
 and renderer work generation plus exact timeline signal value correlate the libplacebo operation to
-its completion. The current libplacebo hooks do not expose its internal Vulkan command-buffer or
-`vkQueueSubmit` instance/result, so no Kodi command-instance identity or submission success is
-invented. Completion remains a separate exact timeline poll/reconcile observation. When the recorder
-is disabled, producer spans and per-log timing scopes stay inactive; only an opt-in-state check is
-performed at producer and queue diagnostic boundaries.
+its completion. With the recorder enabled, the real libplacebo Vulkan import receives a custom
+`get_proc_addr` that interposes only `vkQueueSubmit`, `vkQueueSubmit2`, and
+`vkQueueSubmit2KHR`. Each wrapper records the exact queue, queue-local sequence, command buffers,
+waits/signals, timeline values when supplied, stage masks, fence, API, host entry timestamp and
+native `VkResult`, then returns that result unchanged. All other Vulkan entry points resolve through
+the original loader. A stable execution-context ID is joined to the physical-device/context
+generation; source/ticket is attached only when the existing synchronous Kodi work-ticket trace
+scope is active, keyed by execution ID and queue sequence. No source is inferred from timestamp
+proximity. These are host submit observations, not GPU execution timestamps or completion evidence.
+Completion remains the separate exact timeline poll/reconcile observation. When the recorder is
+disabled, the original loader proc-address path is passed directly to libplacebo.
+
+`vulkan_submission_dependencies.csv` records each Kodi `vkQueueSubmit` through the command pool and
+completion-marker authority, with a queue-local sequence, queue handle/family/index, command
+recording instance, runtime/context, result, completion value, and one row for every binary/timeline
+wait and signal (including semaphore handle, value, and wait stage mask). A source-binding record
+joins PQ conversion and native presentation commands to exact S/I/G, ticket and output target; the
+composition executor already records the same command-instance/source/ticket mapping. Marker-only
+submits are explicit, and plain command submissions link to their subsequently submitted completion
+marker by both queue-local sequence and command instance. Queue handles are process-local identifiers,
+not portable device identities. Libplacebo rows use record types `libplacebo_submission`,
+`libplacebo_command`, `libplacebo_wait`, and `libplacebo_signal` in the same CSV, with
+`execution_id`, submit API, native result, and exact source/ticket only when explicitly bound.
+`libplacebo_execution_contexts.csv` maps the execution ID to the Vulkan physical-device identity,
+context generation and queue coordinate. A legacy `VkTimelineSemaphoreSubmitInfo` means a value
+was supplied; it does not by itself classify the semaphore handle as timeline versus binary.
+Wayland acquire reason 101 now includes the exact acquire-semaphore handle in facts[10], and present
+reason 100 includes the exact render-finished wait semaphore and present-queue handle in facts[8:10].
+This permits an exact semaphore-handle join from acquire → presentation-copy submit → present.
+
+`queue_gap_analysis.csv` reports long same-queue intervals between timestamped Kodi command
+buffers, retaining host completion-observation and GPU timestamp gaps as separate clock domains.
+It joins the next composition to its exact command recording and source/ticket, includes
+intervening Kodi and libplacebo queue submissions, and lists the recorded dependency edges for
+that composition. Owner eligibility/action fields come only from matching source/ticket
+`RUNTIME_PROGRESS_CALL` facts. Cause labels are conservative: a libplacebo submission proves
+queue work was submitted, not that it executed for the full interval; absent dependency or
+eligibility evidence remains unknown rather than attributed by timestamp proximity.
+
+`shutdown_presentation_ownership.csv` snapshots exact PQ presentation requests still owned when
+runtime quiescence is waiting. It joins source/ticket, target slot/generation, acquired swapchain
+image generation, presentation-copy command/completion, native present fence/operation, and
+acquire synchronization handle and matching callback feedback ID. The acquire handle is labeled
+as a generic sync handle because the production path can record either its acquire semaphore or
+host-observable acquire fence; the executor snapshot separately records the fence handle.
+A matching PRESENTED/DISCARDED callback is separate from WSI image
+release. Release is reported only from the exact present-fence completion event or exact
+reacquisition of the same image generation; otherwise it remains explicitly unknown or pending.
+Rows are observational snapshots and do not imply terminalization or grant release authority.
+Only requests with a shutdown snapshot event are reported; the analyzer does not infer missing
+ownership rows from unrelated events.
+
+When the selected queue family reports nonzero `timestampValidBits`, the device reports a positive
+`timestampPeriod`, and the opt-in recorder is enabled during command-pool initialization, each Kodi
+command buffer receives TOP_OF_PIPE and BOTTOM_OF_PIPE timestamp queries. Results are read only
+after the exact completion token is observed complete, with no WAIT flag or GPU wait added. The
+analyzer writes raw ticks, valid-bit width, period, command duration, and the same-queue gap from the
+previous timestamped command. These timestamps bound the whole command buffer; explicit semaphore
+edges remain the authority for identifying waits, and TOP_OF_PIPE is not claimed to be a precise
+post-semaphore start for every wait stage. The host completion-poll interval remains a separate
+observation bound. Query-pool creation failure or unsupported timestamps is recorded as capability
+state and does not fail command-pool initialization.
+
+Queued VIDEO_GUI preparation bridge observations use `VIDEO_PRODUCER` reasons 210–226. Reason 210
+is a transition-keyed empty-candidate observation: its source, ticket, slot, renderer and work fields
+are zero because no producer candidate exists; facts 8–11 carry runtime generation, execution
+context generation, presentation-target generation and runtime owner. The owner emits it once per
+unchanged empty state, and a changed owner/runtime/target context creates a new observation. Other
+reasons retain the exact producer ticket and source tuple. This makes an absent candidate distinct
+from an owner bridge that was not visited, without borrowing CURRENT identity or logging per frame.
 
 VIDEO_GUI composition emits a compact source/ticket-to-command-instance link; PQ submit/complete
 events carry the same ticket, completion-token and command-instance identities. Vulkan command
@@ -124,6 +214,24 @@ executor, an outstanding GPU/read token, or unknown identity remains protected.
 The unchanged no-result/publication snapshot (201) and admission snapshot (202) are recorded
 only when their exact captured state changes. These are observations only: they do not retire
 stale output, free a slot, or alter readiness.
+VIDEO_DIAGNOSTIC reason 242 records each VIDEO_ONLY presenter readiness evaluation (including
+repeated checks): result 1 is READY; 2–12 identify the exact first blocker. Its facts join the
+completed output source/ticket, RenderManager CURRENT source/ticket, and runtime owner/generation.
+This event observes the result already selected by the production predicate; it does not
+reimplement readiness or confer presentation authority.
+Reason 243 records the exact duration of the existing source-correlated Wayland frame-callback
+pacing call between the two readiness checks, so publication-to-native delay can be separated
+from owner execution time without adding a wait or changing pacing.
+Reason 244 records every steady-state PresentRender current-T reconciliation opportunity without
+deduplicating repeated sources. `result` is the exact observation category; facts preserve the
+CURRENT source/ticket, pending or retained producer source/ticket, the production reconciliation
+status and pending count, plus before/after producer transaction, submission and exact-T state.
+The analyzer joins the next same-thread continuation-mask record where available and writes
+`current_t_reconciliation.csv`. In that continuation mask, bit zero now means exact CURRENT-T
+readiness, while the result records whether progression was actually admitted; remaining bits
+show whether the other continuation guards passed. The reconciliation record separately retains
+whether a producer completion was polled and reconciled. A PENDING status is genuine provider
+evidence; absence of a poll is never interpreted as completion.
 Reason 208 records the exact PQ output selected immediately before the presentation executor may
 consume the single-consumer publication. Its feedback ID preserves source and slot lineage if the
 later presenter-disposition event occurs after `ReadyOutput()` is empty.
@@ -135,11 +243,56 @@ lower-level `vkQueuePresentKHR` boundary and intentionally has no video source i
 analyzer uses only the source-bearing Kodi disposition for source/current comparisons; it does
 not misclassify source-less low-level queue records as source-less PQ output.
 
+`WAYLAND_PRESENT` reason 0 callback records use schema version 1 in `facts[9]`:
+`[feedbackId, authorityIdentity, callbackArrivalMonotonicNs, compositorTimestampNs,
+refreshIntervalNs, compositorSequence, presentationFlags, presentationClockId,
+timestampValid, schemaVersion, recorderClockId, presentationClockKnown]`. Discarded feedback has
+no compositor timestamp, refresh interval, or sequence. `callbackArrivalMonotonicNs` is sampled
+at callback entry; it is not a substitute for the compositor timestamp. The recorder uses
+`CLOCK_MONOTONIC` on Linux. The analyzer computes physical phase only when the compositor has
+reported its clock ID and that ID matches the recorder clock ID; otherwise raw timestamp/clock
+identity remain available while physical phase stays blank. The protocol-provided compositor
+timestamp is preserved unchanged.
+
+`wayland_frame_callback_timeline.csv` joins each existing frame-callback request, its actual
+`on_done` wake and every 50 ms owner wait using a recorder-local diagnostic generation.
+`wait_outcome` is the actual `CEvent::Wait` result (`TIMEOUT` or `SIGNALED`), not an inferred
+wakeup. Native-present and high-level presenter events between request and callback are temporal
+counts only, not protocol commit associations. The actual Wayland/Vulkan commit identity remains
+unavailable.
+
+`physical_presentation.csv` joins accepted high-level native presenter attempts to callback
+records using the exact feedback ID. Native attempt ID is the flight event sequence. Source work
+ticket is joined from the exact source-bearing PQ completion record; target slot/generations are
+joined from the output-selection record. RenderManager PTS/media-time snapshots are in DVD clock
+units (1,000,000 units/second); projected PTS monotonic is derived from the snapshot's monotonic
+time, media time, PTS and playback speed. `physical_presentation` in `report.json` reports
+timestamp-phase, callback-delivery, physical-interval and refresh-sequence distributions, source
+ordering, and the fraction of measured sequence steps that are two or three refreshes. Use
+`--presentation-start-ns` and `--presentation-end-ns` to restrict this analysis to a steady
+interval using RenderManager CURRENT monotonic time when available. Legacy callback-only records
+remain joinable by ID but do not provide compositor phase.
+
 ## Other recorded boundaries
 
 - Decoder output/admission, accepted video frame and RenderManager slot/current transitions.
 - Video renderer target-T qualification, composition/PQ output submission and completion.
-- Vulkan command recording origin, queue submission and consumed completion identity.
+- Vulkan command recording origin, queue-local submit order, semaphore dependency edges, optional
+  supported GPU timestamp brackets and consumed completion identity.
+- `gpu_command_timing.csv` and `cadence_timing_breakdown.csv` include one bounded exact-command
+  completion-poll summary: poll opportunities, pending results, first/last pending poll, and the
+  maximum interval between poll starts. No event is emitted for each poll; unresolved submissions
+  remain distinguishable from completed commands and are not inferred complete.
+- `cadence_timing_breakdown.csv` joins source-stage host times to the next observed CURRENT
+  transition and reports remaining host-clock margin. Queue-local GPU ticks and host monotonic
+  timestamps remain separate unless a calibrated-correlation record is present; the analyzer does
+  not infer GPU start latency from incomparable clocks.
+- Shutdown `shutdown_owner_admission.csv` snapshots are observations of existing ColorManager and
+  Wayland owners only. Bounded accepted task IDs carry diagnostic purpose labels (or UNKNOWN); they
+  grant no close, retirement, or release authority. GUI retirement rows include the exact owner
+  instance; final-shutdown progress rows identify the first unmet predicate or the exact
+  `CompleteGuiCompositeRetirement` status. These records report calls already made by the existing
+  owner path and never initiate or authorize retirement.
 - Exact Wayland presenter disposition, swapchain acquire/present-release, and native feedback
   callback plus owner-thread consumption.
 - Stable output-authority comparison components, adapter/surface/metadata/target facts,
@@ -175,3 +328,60 @@ tools/vulkan-flight/collect-fedora-wayland.sh --renderer=vulkan --decode=vulkan 
 
 The collector builds `rendering_vulkan_test`, `rendering_vulkan`, `kodi-test`, and `kodi` before
 asking whether to launch. Do not interpret a build/package-only archive as a runtime capture.
+
+## VIDEO_ONLY diagnostic comparison
+
+The Vulkan-only startup selector is `KODI_VULKAN_VIDEO_MODE`; it defaults to `NORMAL`, and only
+the exact value `VIDEO_ONLY` opts in. The value is immutable within the process. During active
+video, VIDEO_ONLY suppresses new GUI frame admission, initial GUI target materialization and
+Vulkan GUI draw-sink submissions. The GUI executor is still polled to reconcile work and release
+any GUI leases admitted before the playback-mode boundary. GUI_ONLY navigation before and after
+video remains enabled. GUI traversal may still perform application-side CPU work, so this
+experiment isolates Vulkan GUI target production and VIDEO_GUI composition, not all GUI update
+or traversal CPU cost.
+
+VIDEO_ONLY is a **conversion route**, not a direct PQ input. The video producer publishes an exact
+sampled Vulkan T image in the qualified linear working domain, with source/ticket, target/image
+generation and completion/read ownership. The PQ graph does not accept that T image: its input
+contract requires the completion-tracked `VulkanCompositionTargetPool` target and a transform
+bound to that exact target identity/layout/domain. A dedicated one-input VIDEO_ONLY fragment pass
+applies the canonical source crop, destination geometry, rotation and sampling into the existing
+`R16G16B16A16_SFLOAT` linear composition target. It binds no GUI descriptor, lease, image, content
+generation or GUI reference-white authority. The ordinary PQ executor, output target, native
+permit, Vulkan present and Wayland feedback path remain unchanged. Conversion cost remains part of
+the diagnostic and is not mislabeled as direct input.
+
+The collector saves the resolved mode in `kodi/video-diagnostic-config.txt`, the process
+environment and command line, and saves HEAD plus hashes of the captured tracked diff and
+untracked-source archive in `source-tree-provenance.txt`. The analyzer writes
+`video_diagnostic_mode.csv`: a flight-mode selection record, exact source/ticket mode records,
+and GUI-suppression transitions. It separately counts VIDEO_ONLY conversion submissions and
+flags a VIDEO_GUI submission for a source explicitly classified VIDEO_ONLY. A flight with such a
+same-source violation is not a valid VIDEO_ONLY comparison.
+
+For comparable A1 NORMAL, B VIDEO_ONLY, A2 NORMAL flights, use the collector's actual renderer,
+decoder and GUI options. It remains interactive and will not launch Kodi until confirmed:
+
+```bash
+KODI_VULKAN_VIDEO_MODE=NORMAL tools/vulkan-flight/collect-fedora-wayland.sh --renderer=vulkan --decode=vulkan --gui=sdr
+KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY tools/vulkan-flight/collect-fedora-wayland.sh --renderer=vulkan --decode=vulkan --gui=sdr
+KODI_VULKAN_VIDEO_MODE=NORMAL tools/vulkan-flight/collect-fedora-wayland.sh --renderer=vulkan --decode=vulkan --gui=sdr
+```
+
+Use the same HDR10 reference file, output resolution/refresh/HDR mode and playback interaction
+for all three. Confirm the archive's `selected_mode`, source HEAD/diff fingerprints, runtime
+selection evidence, and analyzer's zero VIDEO_GUI violation count before comparing rates.
+# GUI semantic-to-presentation provenance
+
+Component 22 (`gui_output_lifecycle`) carries immutable links from the GUI snapshot consumed
+by an accepted output transaction. Reasons 101/102 record SDR/PQ publication; reasons 103/104 record
+accepted SDR/PQ native presentation attempts. These are deliberately disjoint from reasons 1–6
+used by GUI preparation and candidate events. Publication records carry output identity and
+target generation followed by GUI pool/slot/slot-generation/target-generation, content
+generation, and the navigation mutation identity captured with that completed GUI target.
+Native-attempt records carry the same output and GUI identities plus the exact feedback ID.
+The analyzer writes `gui_semantic_presentation.csv`, joining these records to compositor
+feedback by feedback ID. The output row's content generation is not inferred from current GUI
+state. Old captures without component-22 records remain historically unjoined; zero semantic
+mutation/input fields on a completed GUI snapshot are classified as missing semantic linkage,
+not as malformed target identity.

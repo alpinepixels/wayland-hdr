@@ -7,12 +7,19 @@
  */
 
 #include "ServiceBroker.h"
+#include "guilib/GUIComponent.h"
+#include "guilib/GUIAudioManager.h"
 #include "guilib/GUIControl.h"
 #include "guilib/GUIControlGroup.h"
+#include "GUIInfoManager.h"
 #include "guilib/GUIWindow.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
+#include "messaging/ApplicationMessenger.h"
 #include "rendering/RenderSystem.h"
+#include "settings/SettingsComponent.h"
+#include "guilib/GUIWindowManager.h"
+#include "threads/Thread.h"
 #include "windowing/WinSystem.h"
 
 #include <functional>
@@ -98,6 +105,135 @@ public:
 
 private:
   CWinSystemBase* m_previousWinSystem;
+};
+
+class CTestGUIComponent : public CGUIComponent
+{
+public:
+  CTestGUIComponent() : CGUIComponent(false)
+  {
+    m_pWindowManager = std::make_unique<CGUIWindowManager>();
+    m_guiInfoManager = std::make_unique<CGUIInfoManager>();
+    m_guiAudioManager = std::make_unique<CGUIAudioManager>();
+    CServiceBroker::RegisterGUI(this);
+  }
+
+  ~CTestGUIComponent() override
+  {
+    if (m_pWindowManager)
+    {
+      m_pWindowManager->DeInitialize();
+      m_pWindowManager.reset();
+    }
+  }
+};
+
+class CScopedGUIRegistration
+{
+public:
+  CScopedGUIRegistration() : m_previous(CServiceBroker::GetGUI()) {}
+
+  ~CScopedGUIRegistration()
+  {
+    if (m_previous)
+      CServiceBroker::RegisterGUI(m_previous);
+    else
+      CServiceBroker::UnregisterGUI();
+  }
+
+private:
+  CGUIComponent* m_previous;
+};
+
+class CScopedAppMessengerRegistration
+{
+public:
+  CScopedAppMessengerRegistration()
+    : m_previous(CServiceBroker::GetAppMessenger()),
+      m_messenger(std::make_shared<KODI::MESSAGING::CApplicationMessenger>())
+  {
+    m_messenger->SetProcessThread(CThread::GetCurrentThreadId());
+    CServiceBroker::RegisterAppMessenger(m_messenger);
+  }
+
+  ~CScopedAppMessengerRegistration()
+  {
+    if (m_previous)
+      CServiceBroker::RegisterAppMessenger(m_previous);
+    else
+      CServiceBroker::UnregisterAppMessenger();
+  }
+
+private:
+  std::shared_ptr<KODI::MESSAGING::CApplicationMessenger> m_previous;
+  std::shared_ptr<KODI::MESSAGING::CApplicationMessenger> m_messenger;
+};
+
+class CScopedSettingsComponentRegistration
+{
+public:
+  CScopedSettingsComponentRegistration()
+    : m_previous(CServiceBroker::GetSettingsComponent()),
+      m_settings(std::make_shared<CSettingsComponent>())
+  {
+    CServiceBroker::RegisterSettingsComponent(m_settings);
+  }
+
+  ~CScopedSettingsComponentRegistration()
+  {
+    if (m_previous)
+      CServiceBroker::RegisterSettingsComponent(m_previous);
+    else
+      CServiceBroker::UnregisterSettingsComponent();
+  }
+
+private:
+  std::shared_ptr<CSettingsComponent> m_previous;
+  std::shared_ptr<CSettingsComponent> m_settings;
+};
+
+class CTestAnimatedWindow : public CGUIWindow
+{
+public:
+  explicit CTestAnimatedWindow(int id) : CGUIWindow(id, "") {}
+
+  bool HasAnimation(ANIMATION_TYPE type) override
+  {
+    return type == ANIM_TYPE_WINDOW_CLOSE || CGUIWindow::HasAnimation(type);
+  }
+
+  void QueueAnimation(ANIMATION_TYPE type) override
+  {
+    if (type == ANIM_TYPE_WINDOW_CLOSE)
+      ++m_closeAnimationStarts;
+    else
+      CGUIWindow::QueueAnimation(type);
+  }
+
+  void FrameMove() override { ++m_frameMoves; }
+  bool OnAction(const CAction&) override
+  {
+    ++m_actions;
+    return true;
+  }
+  int CloseAnimationStarts() const { return m_closeAnimationStarts; }
+  int FrameMoves() const { return m_frameMoves; }
+  int Actions() const { return m_actions; }
+  int Initializations() const { return m_initializations; }
+  bool Activated() const { return m_active; }
+
+protected:
+  void OnInitWindow() override
+  {
+    ++m_initializations;
+    CGUIWindow::OnInitWindow();
+  }
+
+private:
+  int m_closeAnimationStarts{};
+  int m_frameMoves{};
+  int m_actions{};
+  int m_initializations{};
 };
 
 /*! \brief A focusable control that runs a callback when it is handed an action.
@@ -266,4 +402,103 @@ TEST(TestGUIWindowOnAction, RecoversFocusAfterInitialization)
   window.DoProcess(0, dirtyRegions);
 
   EXPECT_EQ(1, window.GetFocusRequests());
+}
+
+TEST(TestGUIWindowTransition, ActivationDefersCloseContinuationToNormalOwnerProgression)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+
+  auto* source = new CTestAnimatedWindow(5100);
+  auto* target = new CTestAnimatedWindow(5101);
+  ASSERT_TRUE(manager.Add(source));
+  ASSERT_TRUE(manager.Add(target));
+  manager.ActivateWindow(5100);
+  ASSERT_EQ(manager.GetActiveWindow(), 5100);
+
+  manager.ActivateWindow(5101);
+  EXPECT_EQ(manager.GetActiveWindow(), 5100);
+  EXPECT_EQ(source->CloseAnimationStarts(), 1);
+  for (int i = 0; i < 4; ++i)
+    manager.FrameMove(); // callback-gated: ordinary GUI/input owner work continues
+  EXPECT_EQ(source->FrameMoves(), 4);
+  EXPECT_TRUE(manager.OnAction(CAction(ACTION_MOVE_LEFT)));
+  EXPECT_EQ(source->Actions(), 1);
+  EXPECT_EQ(manager.GetActiveWindow(), 5100);
+
+  manager.AfterRender(); // the exact close animation's legal completion point
+  manager.FrameMove();
+  EXPECT_EQ(manager.GetActiveWindow(), 5101);
+  EXPECT_EQ(source->CloseAnimationStarts(), 1);
+  EXPECT_TRUE(target->Activated());
+  EXPECT_EQ(target->Initializations(), 1);
+  manager.AfterRender();
+  manager.FrameMove();
+  EXPECT_EQ(target->Initializations(), 1);
+  manager.Remove(5100);
+  manager.Remove(5101);
+}
+
+TEST(TestGUIWindowTransition, PreviousWindowDefersHistoryMutationUntilCloseCompletes)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+
+  auto* home = new CTestAnimatedWindow(5200);
+  auto* child = new CTestAnimatedWindow(5201);
+  ASSERT_TRUE(manager.Add(home));
+  ASSERT_TRUE(manager.Add(child));
+  manager.ActivateWindow(5200);
+  manager.ActivateWindow(5201);
+  ASSERT_EQ(manager.GetActiveWindow(), 5200); // home close is pending
+  manager.AfterRender();
+  manager.FrameMove();
+  ASSERT_EQ(manager.GetActiveWindow(), 5201);
+
+  manager.PreviousWindow();
+  EXPECT_EQ(manager.GetActiveWindow(), 5201);
+  EXPECT_EQ(child->CloseAnimationStarts(), 1);
+  manager.FrameMove();
+  EXPECT_EQ(manager.GetActiveWindow(), 5201); // no premature history mutation
+  manager.AfterRender();
+  manager.FrameMove();
+  EXPECT_EQ(manager.GetActiveWindow(), 5200);
+  EXPECT_EQ(child->CloseAnimationStarts(), 1);
+  manager.Remove(5200);
+  manager.Remove(5201);
+}
+
+TEST(TestGUIWindowTransition, ShutdownCancelsDeferredActivationWithoutStaleReplay)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+
+  auto* source = new CTestAnimatedWindow(5300);
+  auto* target = new CTestAnimatedWindow(5301);
+  ASSERT_TRUE(manager.Add(source));
+  ASSERT_TRUE(manager.Add(target));
+  manager.ActivateWindow(5300);
+  manager.ActivateWindow(5301);
+  ASSERT_FALSE(target->Activated());
+
+  manager.Remove(5300);
+  manager.Remove(5301);
+  manager.DeInitialize();
+  manager.FrameMove();
+  EXPECT_FALSE(target->Activated());
 }

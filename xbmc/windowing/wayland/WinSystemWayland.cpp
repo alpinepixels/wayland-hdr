@@ -21,12 +21,14 @@
 #include "ShellSurfaceXdgShell.h"
 #include "ShellSurfaceXdgShellUnstableV6.h"
 #include "Util.h"
+#include "PresentationFeedbackTiming.h"
 #include "VideoSyncWpPresentation.h"
 #include "WaylandGraphicsDeviceFeedback.h"
 #include "WaylandRuntimeStateProtocol.h"
 #include "WinEventsWayland.h"
 #include "WindowDecorator.h"
 #include "application/Application.h"
+#include "application/AppInboundProtocol.h"
 #include "cores/RetroPlayer/process/wayland/RPProcessInfoWayland.h"
 #include "cores/VideoPlayer/Process/wayland/ProcessInfoWayland.h"
 #include "cores/VideoPlayer/VideoReferenceClock.h"
@@ -43,6 +45,7 @@
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
 #include "utils/ActorProtocol.h"
+#include "utils/FlightRecorder.h"
 #include "utils/MathUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/TimeUtils.h"
@@ -53,11 +56,13 @@
 #include "platform/linux/TimeUtils.h"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <string_view>
+#include <thread>
 
 using namespace KODI::WINDOWING;
 using namespace KODI::WINDOWING::WAYLAND;
@@ -182,6 +187,7 @@ bool CWinSystemWayland::InitWindowSystem()
     {
       CLog::Log(LOGINFO, "Wayland presentation clock: {}", clockId);
       m_presentationClock = static_cast<clockid_t> (clockId);
+      m_presentationClockKnown = true;
     };
   }
 
@@ -249,6 +255,13 @@ bool CWinSystemWayland::DestroyWindowSystem()
   m_cursorTheme = wayland::cursor_theme_t{};
   m_outputsInPreparation.clear();
   m_outputs.clear();
+  if (m_frameCallback && KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto surface = GetPresentationSurfaceIdentity();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::RETIRE, 0,
+        116, {FrameCallbackTraceGeneration(), surface ? surface->generation : 0, 1});
+  }
   m_frameCallback = wayland::callback_t{};
   m_screenSaverManager.reset();
 
@@ -269,6 +282,48 @@ bool CWinSystemWayland::DestroyWindowSystem()
   // must not inherit the base class's placeholder failure result.
   static_cast<void>(CWinSystemBase::DestroyWindowSystem());
   CLog::Log(LOGINFO, "WAYLAND-QUIESCENCE destruction=COMPLETE");
+  return true;
+}
+
+bool CWinSystemWayland::PrepareRenderFrame()
+{
+  uint64_t completedCallbackGeneration{};
+  const bool ready = QueryFrameCallbackForRender(completedCallbackGeneration);
+  return RecordRenderFrameCallbackPermission(ready, completedCallbackGeneration);
+}
+
+bool CWinSystemWayland::RecordRenderFrameCallbackPermission(
+    bool ready, uint64_t completedCallbackGeneration) noexcept
+{
+  m_renderFrameCallbackGateEvaluated = true;
+  m_renderFrameCallbackPermission = ready;
+  m_renderFrameCallbackGeneration = completedCallbackGeneration;
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto surface = GetPresentationSurfaceIdentity();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+        ready ? KODI::UTILS::FlightEvent::COMPLETE : KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(ready),
+        static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::FRAME_CALLBACK_RENDER_GATE),
+        {KODI::UTILS::CurrentFlightApplicationIteration(), completedCallbackGeneration,
+         FrameCallbackTraceGeneration(), surface ? surface->generation : 0,
+         static_cast<uint64_t>(HasFrameCallbackTraceRequest()),
+         static_cast<uint64_t>(ready), 1, 0, 0, 0, 0, 0});
+  }
+  return ready;
+}
+
+bool CWinSystemWayland::ConsumeRenderFrameCallbackPermission(
+    bool& ready, uint64_t& callbackGeneration) noexcept
+{
+  if (!m_renderFrameCallbackGateEvaluated)
+    return false;
+  ready = m_renderFrameCallbackPermission;
+  callbackGeneration = m_renderFrameCallbackGeneration;
+  m_renderFrameCallbackGateEvaluated = false;
+  m_renderFrameCallbackPermission = false;
+  m_renderFrameCallbackGeneration = 0;
   return true;
 }
 
@@ -544,6 +599,10 @@ void CWinSystemWayland::CompleteWaylandWindowDestruction()
   // owner-thread physical completion, including derived current-context GUI
   // retirement.
   CWinEventsWayland::SetDisplay(nullptr);
+
+  // Surface teardown cancels the exact callback request. Its generation is advanced before
+  // destroying either proxy, so a late listener can never leave readiness for a successor.
+  InvalidateFrameCallback(2);
 
   if (m_graphicsDeviceFeedback)
     m_graphicsDeviceFeedback->Stop();
@@ -1961,6 +2020,22 @@ timespec CWinSystemWayland::GetPresentationClockTime()
   return time;
 }
 
+std::optional<int64_t> CWinSystemWayland::MapPresentationTimestampToHostCounter(
+    const timespec& timestamp) const
+{
+  if (!m_presentationClockKnown)
+    return std::nullopt;
+
+  timespec sampledPresentationClock{};
+  const int64_t hostBeforeSample = CurrentHostCounter();
+  if (clock_gettime(m_presentationClock, &sampledPresentationClock) != 0)
+    return std::nullopt;
+  const int64_t hostAfterSample = CurrentHostCounter();
+
+  return KODI::WINDOWING::WAYLAND::MapPresentationTimestampToHostCounter(
+      timestamp, sampledPresentationClock, hostBeforeSample, hostAfterSample);
+}
+
 uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFeedback,
                                                      bool waitForFrameCallback)
 {
@@ -2005,6 +2080,10 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
                                            std::uint32_t tvNsec, std::uint32_t refresh,
                                            std::uint32_t seqHi, std::uint32_t seqLo,
                                            const wayland::presentation_feedback_kind& flags) {
+      const uint64_t callbackArrivalMonotonicNs =
+          KODI::UTILS::FlightRecorderIsEnabled()
+              ? KODI::UTILS::FlightRecorderMonotonicNowNs()
+              : 0;
       timespec tv = { .tv_sec = static_cast<std::time_t> ((static_cast<std::uint64_t>(tvSecHi) << 32) + tvSecLo), .tv_nsec = static_cast<long>(tvNsec) };
       std::int64_t latency{KODI::LINUX::TimespecDifference(iter->submissionTime, tv)};
       std::uint64_t msc{(static_cast<std::uint64_t>(seqHi) << 32) + seqLo};
@@ -2012,12 +2091,14 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
 
       uint64_t correlatedFeedbackId{};
       uint64_t authorityIdentity{};
+      uint64_t diagnosticOpportunityIdentity{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
         if (iter->nativePresentationAuthorityBound)
         {
           correlatedFeedbackId = iter->feedbackId;
           authorityIdentity = iter->nativePresentationAuthorityIdentity;
+          diagnosticOpportunityIdentity = iter->diagnosticOpportunityIdentity;
           iter->nativePresentationFeedbackTerminal = true;
         }
       }
@@ -2036,7 +2117,10 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       {
         m_nativePresentationFeedbackHandlers.Invoke(NativePresentationFeedback{
             correlatedFeedbackId, authorityIdentity,
-            NativePresentationFeedback::Result::PRESENTED, tv, refresh, msc});
+            NativePresentationFeedback::Result::PRESENTED, tv, refresh, msc,
+            static_cast<uint32_t>(flags), static_cast<uint32_t>(m_presentationClock),
+            m_presentationClockKnown, callbackArrivalMonotonicNs,
+            diagnosticOpportunityIdentity});
       }
 
       iter->latency = latency / 1e9f; // nanoseconds to seconds
@@ -2056,14 +2140,20 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
     };
     feedback.on_discarded() = [this,iter]()
     {
+      const uint64_t callbackArrivalMonotonicNs =
+          KODI::UTILS::FlightRecorderIsEnabled()
+              ? KODI::UTILS::FlightRecorderMonotonicNowNs()
+              : 0;
       uint64_t correlatedFeedbackId{};
       uint64_t authorityIdentity{};
+      uint64_t diagnosticOpportunityIdentity{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
         if (iter->nativePresentationAuthorityBound)
         {
           correlatedFeedbackId = iter->feedbackId;
           authorityIdentity = iter->nativePresentationAuthorityIdentity;
+          diagnosticOpportunityIdentity = iter->diagnosticOpportunityIdentity;
           iter->nativePresentationFeedbackTerminal = true;
         }
         m_surfaceSubmissions.erase(iter);
@@ -2079,7 +2169,9 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       {
         m_nativePresentationFeedbackHandlers.Invoke(NativePresentationFeedback{
             correlatedFeedbackId, authorityIdentity,
-            NativePresentationFeedback::Result::DISCARDED, {}, 0, 0});
+            NativePresentationFeedback::Result::DISCARDED, {}, 0, 0, 0,
+            static_cast<uint32_t>(m_presentationClock), m_presentationClockKnown,
+            callbackArrivalMonotonicNs, diagnosticOpportunityIdentity});
       }
       CLog::Log(LOGDEBUG, "Presentation: Frame was discarded by compositor");
     };
@@ -2113,29 +2205,182 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
     // while it is minimized (since the wait needs to be interrupted for that).
     // -> Use Wait with timeout here so we can maintain a reasonable frame rate
     //    even when the window is not visible and we do not get any frame callbacks.
-    if (m_frameCallbackEvent.Wait(50ms))
+    const bool frameCallbackPresentBeforeWait = static_cast<bool>(m_frameCallback);
+    const uint64_t frameCallbackTraceGeneration = FrameCallbackTraceGeneration();
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+    {
+      const auto surface = GetPresentationSurfaceIdentity();
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::ADMIT, 3,
+          116, {frameCallbackTraceGeneration, surface ? surface->generation : 0, 3});
+    }
+    const uint64_t callbackWaitStartNs = KODI::UTILS::FlightRecorderIsEnabled()
+                                             ? KODI::UTILS::FlightRecorderMonotonicNowNs()
+                                             : 0;
+    const bool frameCallbackSignalled = m_frameCallbackEvent.Wait(50ms);
+    if (callbackWaitStartNs != 0)
+    {
+      const uint64_t callbackWaitEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+          frameCallbackSignalled ? KODI::UTILS::FlightEvent::COMPLETE
+                                 : KODI::UTILS::FlightEvent::DEFER,
+          frameCallbackSignalled ? 1 : 0, 113,
+          {frameCallbackTraceGeneration, frameCallbackPresentBeforeWait,
+           frameCallbackSignalled, static_cast<bool>(m_frameCallback), callbackWaitEndNs -
+                                                                           callbackWaitStartNs,
+           50'000'000,
+           GetPresentationSurfaceIdentity()
+               ? GetPresentationSurfaceIdentity()->generation : 0,
+           0, 0, 0, 0});
+    }
+    if (frameCallbackSignalled)
     {
       // Only reset frame callback object a callback was received so a
       // new one is not requested continuously
+      if (KODI::UTILS::FlightRecorderIsEnabled())
+      {
+        const auto surface = GetPresentationSurfaceIdentity();
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::RETIRE,
+            1, 116,
+            {frameCallbackTraceGeneration, surface ? surface->generation : 0, 2});
+      }
       m_frameCallback = {};
       m_frameCallbackEvent.Reset();
     }
   }
 
-  if (!m_frameCallback)
-  {
-    // Get frame callback event for checking in the next call to this function
-    m_frameCallback = m_surface.frame();
-    m_frameCallback.on_done() = [this](std::uint32_t)
-    {
-      m_frameCallbackEvent.Set();
-    };
-  }
+  RequestFrameCallback();
   }
   return feedbackId;
 }
 
+void CWinSystemWayland::RequestFrameCallback()
+{
+  if (m_frameCallback)
+    return;
+
+  // This generation identifies the exact callback request even when flight recording is off.
+  const uint64_t frameCallbackTraceGeneration =
+      m_frameCallbackGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+  m_frameCallbackEvent.Reset();
+  m_frameCallback = m_surface.frame();
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto surface = GetPresentationSurfaceIdentity();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::ADMIT, 0,
+        115, {frameCallbackTraceGeneration, surface ? surface->generation : 0,
+              static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()))});
+  }
+  const auto callbackSurface = GetPresentationSurfaceIdentity();
+  const uint64_t callbackSurfaceGeneration = callbackSurface ? callbackSurface->generation : 0;
+  const std::weak_ptr<CAppInboundProtocol> appPort = CServiceBroker::GetAppPort();
+  m_frameCallback.on_done() = [this, frameCallbackTraceGeneration,
+                               callbackSurfaceGeneration, appPort](std::uint32_t callbackTimeMs)
+  {
+    const auto currentSurface = GetPresentationSurfaceIdentity();
+    const bool requestStillCurrent = currentSurface &&
+        IsWaylandFrameCallbackCompletionCurrent(
+            frameCallbackTraceGeneration,
+            m_frameCallbackGeneration.load(std::memory_order_relaxed),
+            callbackSurfaceGeneration, currentSurface->generation);
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+    {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+          requestStillCurrent ? KODI::UTILS::FlightEvent::COMPLETE
+                              : KODI::UTILS::FlightEvent::REJECT,
+          requestStillCurrent ? 0 : 1, 114,
+          {frameCallbackTraceGeneration, callbackSurfaceGeneration, callbackTimeMs,
+           requestStillCurrent, 0, 0, 0, 0, 0, 0, 0, 0});
+    }
+    if (requestStillCurrent)
+    {
+      m_frameCallbackEvent.Set();
+      if (const auto port = appPort.lock())
+        port->NotifyWorkAvailable();
+    }
+  };
+}
+
+void CWinSystemWayland::InvalidateFrameCallback(uint64_t reason)
+{
+  const uint64_t oldGeneration = FrameCallbackTraceGeneration();
+  const uint64_t newGeneration =
+      m_frameCallbackGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+  const bool hadCallback = static_cast<bool>(m_frameCallback);
+  if (hadCallback && KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto surface = GetPresentationSurfaceIdentity();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::RETIRE,
+        0, 116,
+        {oldGeneration, surface ? surface->generation : 0, 3, newGeneration, reason});
+  }
+  m_frameCallback = {};
+  m_frameCallbackEvent.Reset();
+  // A render permit is scoped to the callback/surface lifetime that produced it. Shutdown and
+  // surface replacement must not leave previously observed permission consumable.
+  m_renderFrameCallbackGateEvaluated = false;
+  m_renderFrameCallbackPermission = false;
+  m_renderFrameCallbackGeneration = 0;
+  // The application may be waiting for work after a nonblocking render defer.
+  // Cancellation/replacement is a state change that must wake that owner too.
+  if (const auto appPort = CServiceBroker::GetAppPort())
+    appPort->NotifyWorkAvailable();
+}
+
+bool CWinSystemWayland::PrepareFrameCallbackNonBlocking(uint64_t* completedCallbackGeneration)
+{
+  if (completedCallbackGeneration)
+    *completedCallbackGeneration = 0;
+  if (m_frameCallback)
+  {
+    const uint64_t callbackGeneration = FrameCallbackTraceGeneration();
+    if (!m_frameCallbackEvent.Wait(0ms))
+    {
+      if (KODI::UTILS::FlightRecorderIsEnabled())
+      {
+        const auto surface = GetPresentationSurfaceIdentity();
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::DEFER,
+            0, 348,
+            {callbackGeneration, surface ? surface->generation : 0, 0, 1, 1, 0, 0, 0,
+             KODI::UTILS::CurrentFlightApplicationIteration(), 0, 0, 0});
+      }
+      return false;
+    }
+    if (completedCallbackGeneration)
+      *completedCallbackGeneration = callbackGeneration;
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+    {
+      const auto surface = GetPresentationSurfaceIdentity();
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::COMPLETE,
+          1, 348,
+          {callbackGeneration, surface ? surface->generation : 0, 1, 0, 0, 0, 0, 0,
+           KODI::UTILS::CurrentFlightApplicationIteration(), 0, 0, 0});
+    }
+    m_frameCallback = {};
+    m_frameCallbackEvent.Reset();
+  }
+
+  // Render admission never requests the next callback: a deferred native frame might not
+  // commit any wl_surface content, in which case such a callback could never complete.
+  // The Vulkan presenter arms the callback immediately before a possible native commit;
+  // EGL keeps its existing pre-swap request in PrepareFramePresentation().
+  return true;
+}
+
 bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId)
+{
+  return AssociateNativePresentationFeedback(feedbackId, 0, 0);
+}
+
+bool CWinSystemWayland::AssociateNativePresentationFeedback(
+    uint64_t feedbackId, uint64_t authorityIdentity, uint64_t diagnosticOpportunityIdentity)
 {
   if (feedbackId == 0)
     return false;
@@ -2146,7 +2391,19 @@ bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId)
   if (submission == m_surfaceSubmissions.end() || submission->nativePresentationAuthorityBound)
     return false;
   submission->nativePresentationAuthorityBound = true;
+  submission->nativePresentationAuthorityIdentity = authorityIdentity;
+  submission->diagnosticOpportunityIdentity = diagnosticOpportunityIdentity;
   return true;
+}
+
+uint64_t CWinSystemWayland::OutstandingNativePresentationFeedbackCount() const noexcept
+{
+  std::unique_lock lock(m_surfaceSubmissionsMutex);
+  return static_cast<uint64_t>(std::count_if(
+      m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
+      [](const SurfaceSubmission& submission) {
+        return !submission.nativePresentationFeedbackTerminal;
+      }));
 }
 
 bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId,
@@ -2154,15 +2411,7 @@ bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId,
 {
   if (feedbackId == 0 || authorityIdentity == 0)
     return false;
-  std::unique_lock lock(m_surfaceSubmissionsMutex);
-  const auto submission = std::find_if(
-      m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
-      [feedbackId](const SurfaceSubmission& candidate) { return candidate.feedbackId == feedbackId; });
-  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationAuthorityBound)
-    return false;
-  submission->nativePresentationAuthorityBound = true;
-  submission->nativePresentationAuthorityIdentity = authorityIdentity;
-  return true;
+  return AssociateNativePresentationFeedback(feedbackId, authorityIdentity, 0);
 }
 
 bool CWinSystemWayland::CancelNativePresentationFeedback(uint64_t feedbackId,
@@ -2180,6 +2429,25 @@ bool CWinSystemWayland::CancelNativePresentationFeedback(uint64_t feedbackId,
     return false;
   submission->nativePresentationAuthorityBound = false;
   submission->nativePresentationAuthorityIdentity = 0;
+  return true;
+}
+
+bool CWinSystemWayland::CancelUncommittedPresentationFeedback(uint64_t feedbackId) noexcept
+{
+  if (feedbackId == 0)
+    return false;
+  std::unique_lock lock(m_surfaceSubmissionsMutex);
+  const auto submission = std::find_if(
+      m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
+      [feedbackId](const SurfaceSubmission& candidate) { return candidate.feedbackId == feedbackId; });
+  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationAuthorityBound ||
+      submission->nativePresentationFeedbackTerminal)
+    return false;
+
+  // The caller holds the exact feedback ID returned in this same PresentRender opportunity and
+  // calls before any surface commit. Erasing the wrapper destroys the protocol request, so the
+  // following callback-only commit cannot consume presentation feedback intended for a buffer.
+  m_surfaceSubmissions.erase(submission);
   return true;
 }
 

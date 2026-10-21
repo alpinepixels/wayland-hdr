@@ -216,6 +216,8 @@ public:
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseCompleted(
       VulkanCompositionTargetLease& lease) noexcept;
+  //! Read-only admission observation; does not poll, acquire, or change slot ownership.
+  [[nodiscard]] bool HasFreeTarget() const noexcept;
   [[nodiscard]] bool ReserveDependentRead(VulkanCompositionTargetLease& lease,
                                           const VulkanGpuCompletionDependency& dependency,
                                           VulkanCompositionTargetReadLease& readLease) noexcept;
@@ -245,6 +247,9 @@ public:
                                   VkImageLayout newLayout) noexcept;
 
   [[nodiscard]] VulkanCompositionTargetSlotState State(std::size_t slot) const noexcept;
+  //! Read-only exact-slot observation for diagnostics; does not poll or advance ownership.
+  [[nodiscard]] std::optional<uint8_t> DependentReadCount(
+      const VulkanCompositionTargetIdentity& identity) const noexcept;
   [[nodiscard]] std::size_t SlotCount() const noexcept { return m_slots.size(); }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {

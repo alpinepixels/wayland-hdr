@@ -16,6 +16,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanGuiSamplerBank.cpp
             VulkanGuiDescriptorPool.cpp
             VulkanGuiTextureBinding.cpp
+            VulkanGuiTexturePendingDependencyLease.cpp
             VulkanGuiTextureSourceSnapshot.cpp
             VulkanGuiLiveTextureAssociation.cpp
             VulkanGuiDrawRecorder.cpp
@@ -31,6 +32,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanOffscreenDraw.cpp
             VulkanGraphicsPipeline.cpp
             VulkanLibplaceboBackend.cpp
+            VulkanLibplaceboSubmitTrace.cpp
             VulkanLibplaceboRenderTargetProvider.cpp
             VulkanQueueAuthority.cpp
             VulkanBackendLease.cpp
@@ -75,6 +77,7 @@ set(HEADERS VulkanDevice.h
             VulkanGuiDescriptorPool.h
             VulkanGuiTextureBinding.h
             VulkanGuiTextureBindingLease.h
+            VulkanGuiTexturePendingDependencyLease.h
             VulkanGuiTextureSourceSnapshot.h
             VulkanGuiLiveTextureAssociation.h
             VulkanGuiDrawRecorder.h
@@ -90,6 +93,7 @@ set(HEADERS VulkanDevice.h
             VulkanOffscreenDraw.h
             VulkanGraphicsPipeline.h
             VulkanLibplaceboBackend.h
+            VulkanLibplaceboSubmitTrace.h
             VulkanLibplaceboRenderTargetProvider.h
             VulkanQueueAuthority.h
             VulkanBackendLease.h
@@ -113,6 +117,7 @@ set(HEADERS VulkanDevice.h
             VulkanGuiWorkingTargetContract.h
             VulkanCompositionColor.h
             VulkanCompositionPrimitive.h
+            VulkanVideoDiagnosticMode.h
             VulkanDescriptorNativeApi.h
             VulkanCompositionPipeline.h
             VulkanCompositionFrameExecutor.h
@@ -200,6 +205,25 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
     VERBATIM)
   add_custom_target(vulkan_gui_only_composition_shader_assets DEPENDS ${VULKAN_GUI_ONLY_COMPOSITION_SHADER_HEADER})
   add_dependencies(rendering_vulkan vulkan_gui_only_composition_shader_assets)
+  set(VULKAN_VIDEO_ONLY_COMPOSITION_SHADER_HEADER ${VULKAN_COMPOSITION_SHADER_DIR}/VideoOnlyCompositionShaderSet.h)
+  add_custom_command(
+    OUTPUT ${VULKAN_VIDEO_ONLY_COMPOSITION_SHADER_HEADER}
+    COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.3
+            -o ${VULKAN_COMPOSITION_SHADER_DIR}/vulkan_video_only_composition.frag.spv
+            ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_video_only_composition.frag
+    COMMAND ${CMAKE_COMMAND}
+            -DINPUT_VERTEX=${VULKAN_COMPOSITION_SHADER_DIR}/vulkan_composition.vert.spv
+            -DINPUT_FRAGMENT=${VULKAN_COMPOSITION_SHADER_DIR}/vulkan_video_only_composition.frag.spv
+            -DOUTPUT=${VULKAN_VIDEO_ONLY_COMPOSITION_SHADER_HEADER}
+            -DNAME=VideoOnlyCompositionShaderSet
+            -P ${CMAKE_SOURCE_DIR}/cmake/scripts/GenerateVulkanShaderHeader.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_video_only_composition.frag
+            ${VULKAN_COMPOSITION_SHADER_HEADER}
+            ${CMAKE_SOURCE_DIR}/cmake/scripts/GenerateVulkanShaderHeader.cmake
+    VERBATIM)
+  add_custom_target(vulkan_video_only_composition_shader_assets DEPENDS ${VULKAN_VIDEO_ONLY_COMPOSITION_SHADER_HEADER})
+  add_dependencies(rendering_vulkan vulkan_video_only_composition_shader_assets)
+  target_include_directories(${CORE_LIBRARY} PRIVATE ${VULKAN_COMPOSITION_SHADER_DIR})
   set(VULKAN_SDR_OUTPUT_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated-vulkan-sdr-output-shaders)
   set(VULKAN_SDR_OUTPUT_SHADER_HEADER ${VULKAN_SDR_OUTPUT_SHADER_DIR}/VulkanSdrOutputShaderSet.h)
   add_custom_command(

@@ -16,6 +16,30 @@ namespace KODI::WINDOWING::WAYLAND::TEST
 class WaylandVulkanOutputRealizationTestAccess
 {
 public:
+  static bool RecordFrameCallbackRenderPermission(CWinSystemWayland& system, bool ready,
+                                                 uint64_t generation)
+  {
+    return system.RecordRenderFrameCallbackPermission(ready, generation);
+  }
+
+  static bool ConsumeFrameCallbackRenderPermission(CWinSystemWayland& system, bool& ready,
+                                                  uint64_t& generation)
+  {
+    return system.ConsumeRenderFrameCallbackPermission(ready, generation);
+  }
+
+  static void InvalidateFrameCallback(CWinSystemWayland& system)
+  {
+    system.InvalidateFrameCallback(2);
+  }
+
+  static void SetVideoProducerRequestForTesting(
+      CWinSystemWaylandVulkan& system,
+      KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleRequest request)
+  {
+    system.m_videoProducerRequestForTesting = std::move(request);
+  }
+
   static bool RuntimeRecipeHasOutputTransitionCorrelation(
       const CWinSystemWaylandVulkan& system)
   {
@@ -170,6 +194,12 @@ public:
           clearCandidateAttachmentAuthority)
   {
     system.m_prepareFramePresentationForTesting = std::move(prepareFramePresentation);
+    // These joined tests mock native presentation and do not own a Wayland callback proxy.
+    // Model the shared gate as ready unless a test explicitly installs a pending callback.
+    system.m_prepareFrameCallbackForTesting = [](uint64_t& completedGeneration) {
+      completedGeneration = 0;
+      return true;
+    };
     system.m_associatePresentationFeedbackForTesting =
         std::move(associatePresentationFeedback);
     system.m_cancelPresentationFeedbackForTesting =
@@ -180,10 +210,32 @@ public:
         std::move(clearCandidateAttachmentAuthority);
   }
 
+  static void SetFrameCallbackGateForTesting(CWinSystemWaylandVulkan& system,
+                                             std::function<bool(uint64_t&)> gate)
+  {
+    system.m_prepareFrameCallbackForTesting = std::move(gate);
+  }
+
   static void SetMainSurfaceCommitForTesting(CWinSystemWaylandVulkan& system,
                                              std::function<void()> commit)
   {
     system.m_commitMainSurfaceForTesting = std::move(commit);
+  }
+
+  static void SetWsiAcquireRetryHooksForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::function<uint64_t(bool, bool)> prepareFeedback,
+      std::function<bool(uint64_t, uint64_t)> associateFeedback,
+      std::function<bool(uint64_t)> cancelUncommittedFeedback,
+      std::function<void()> armCallback,
+      std::function<void()> cancelCallback)
+  {
+    system.m_prepareFramePresentationForTesting = std::move(prepareFeedback);
+    system.m_associatePresentationFeedbackForTesting = std::move(associateFeedback);
+    system.m_cancelUncommittedPresentationFeedbackForTesting =
+        std::move(cancelUncommittedFeedback);
+    system.m_armFrameCallbackForTesting = std::move(armCallback);
+    system.m_cancelFrameCallbackForTesting = std::move(cancelCallback);
   }
 
   static void SetOutputAuthorizationHandoffForTesting(
@@ -767,6 +819,12 @@ public:
     if (!controller->SetRecipe(system.m_runtimeRecipe))
       return false;
     system.m_runtimeController = std::move(controller);
+    if (system.m_runtimeRecipe.runtimeOutputRequest)
+    {
+      std::lock_guard lock(system.m_runtimeOutputRequestMutex);
+      if (system.m_pendingRuntimeOutputRequest == system.m_runtimeRecipe.runtimeOutputRequest)
+        system.m_pendingRuntimeOutputRequest.reset();
+    }
     return true;
   }
 

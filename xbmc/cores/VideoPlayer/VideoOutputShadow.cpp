@@ -3596,6 +3596,85 @@ OutputCoordinatorResult VideoOutputTransitionService::AdoptExistingPhysicalBasel
   return m_observer.AdoptExistingPhysicalBaseline(facts, contracts);
 }
 
+OutputCoordinatorResult VideoOutputTransitionService::BeginFinalShutdownRetirement(
+    OutputOwnerInstanceIdentity runtimeOwner)
+{
+  if (!runtimeOwner.IsValid())
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+
+  std::lock_guard lock(m_mutex);
+  auto& coordinator = m_observer.Coordinator();
+  const auto& active = coordinator.GetActive();
+  if (!active || coordinator.HasPreparedActivation())
+    return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
+
+  const auto ownerIdentity = active->ownerIdentity;
+  const auto& resources = active->resources;
+  const auto tokenFor = [&](OutputResourceKind kind) -> std::optional<OutputResourceToken>
+  {
+    switch (kind)
+    {
+      case OutputResourceKind::SURFACE: return resources.surface;
+      case OutputResourceKind::METADATA: return resources.metadata.token;
+      case OutputResourceKind::RENDER_TARGET: return resources.target.token;
+      case OutputResourceKind::RUNTIME_OUTPUT_TARGET:
+        return resources.runtimeOutputTarget ? resources.runtimeOutputTarget->token : std::nullopt;
+      case OutputResourceKind::GUI_COMPOSITE: return resources.gui.token;
+    }
+    return std::nullopt;
+  };
+
+  // Validate every coordinator token against exactly one ACTIVE binding from the same runtime.
+  // A token from another owner, a transferred resource, or a prepared successor cannot be
+  // promoted to retirement by this final-shutdown operation.
+  const auto bindings = m_observer.OwnerBindingsFor(ownerIdentity);
+  constexpr OutputResourceKind kinds[]{OutputResourceKind::SURFACE, OutputResourceKind::METADATA,
+                                       OutputResourceKind::RENDER_TARGET,
+                                       OutputResourceKind::RUNTIME_OUTPUT_TARGET,
+                                       OutputResourceKind::GUI_COMPOSITE};
+  for (const auto kind : kinds)
+  {
+    const auto token = tokenFor(kind);
+    if (!token)
+      continue;
+    const auto matches = std::count_if(bindings.begin(), bindings.end(), [&](const auto& binding)
+    {
+      return binding.kind == kind && binding.currentOwner == ownerIdentity &&
+             binding.ownerInstanceIdentity == runtimeOwner &&
+             binding.requirement.HasToken() && binding.requirement.token == token &&
+             binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+    });
+    if (matches != 1)
+      return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+  }
+  for (const auto& binding : bindings)
+  {
+    if (binding.lifecycle != OutputOwnerBindingLifecycle::ACTIVE)
+      continue;
+    if (!binding.requirement.HasToken() || binding.requirement.token != tokenFor(binding.kind) ||
+        binding.ownerInstanceIdentity != runtimeOwner)
+      return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+  }
+
+  const auto begun = coordinator.BeginFinalShutdownRetirement(ownerIdentity);
+  if (begun.code != OutputCoordinatorResultCode::RETIREMENT_UPDATED)
+    return begun;
+
+  bool changed = false;
+  for (auto& binding : m_observer.m_ownerBindings)
+  {
+    if (binding.currentOwner == ownerIdentity &&
+        binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE)
+    {
+      binding.lifecycle = OutputOwnerBindingLifecycle::RETIRING;
+      changed = true;
+    }
+  }
+  if (changed)
+    m_observer.BumpOwnerBindingRevision();
+  return begun;
+}
+
 void VideoOutputTransitionService::RecordPresentationTargetRealization(
     const PresentationTargetRealizationParticipantIdentity& participant)
 {

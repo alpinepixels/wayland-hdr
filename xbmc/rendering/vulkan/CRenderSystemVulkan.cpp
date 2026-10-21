@@ -86,8 +86,8 @@ CRenderSystemVulkan::PrepareHostActivation(VulkanRuntimeBundle& bundle,
     prepared.textureRegistration = CGUITextureVulkan::PrepareRegistration();
     prepared.fontFactory = CGUIFontTTFVulkan::PrepareFactory();
     if (bridge)
-      prepared.drawSink = [bridge](const GUITextureDrawItem& item)
-      { static_cast<void>(bridge->ConsumeDrawItem(item)); };
+      prepared.drawSink = [this, bridge](const GUITextureDrawItem& item)
+      { SubmitGuiTextureDrawItem(item, *bridge); };
 
     const auto ticket = prepared.ticket;
     m_preparedHostActivation.emplace(std::move(prepared));
@@ -160,8 +160,8 @@ bool CRenderSystemVulkan::AttachGuiFrameBridge(VulkanGuiFrameBridge& bridge) noe
 
   m_guiBridge = &bridge;
   m_guiReconstructionRequested.store(true, std::memory_order_release);
-  CGUITextureVulkan::SetDrawSink([bridgePtr = &bridge](const GUITextureDrawItem& item) {
-    static_cast<void>(bridgePtr->ConsumeDrawItem(item));
+  CGUITextureVulkan::SetDrawSink([this, bridgePtr = &bridge](const GUITextureDrawItem& item) {
+    SubmitGuiTextureDrawItem(item, *bridgePtr);
   });
   return true;
 }
@@ -235,7 +235,9 @@ bool CRenderSystemVulkan::ResetRenderSystem(int width, int height)
 bool CRenderSystemVulkan::BeginRender()
 {
   if (m_bRenderCreated && m_bundle)
-    m_bundle->ProgressNativeFrameWork();
+    m_bundle->ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN);
+  m_guiFrameSuppressed = ShouldSuppressGuiRendering();
+  RecordGuiSuppressionTransition(m_guiFrameSuppressed);
   const bool baseReady = m_bRenderCreated && m_bundle && !m_state.frameOpen;
   const bool bundleFrame = baseReady && m_bundle->BeginFrame();
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
@@ -244,22 +246,23 @@ bool CRenderSystemVulkan::BeginRender()
              m_bRenderCreated, m_bundle != nullptr, m_state.frameOpen, bundleFrame);
   if (!bundleFrame)
     return false;
-  if (!m_guiAdmissionDeferred && m_guiBridge)
+  if (!m_guiFrameSuppressed && !m_guiAdmissionDeferred && m_guiBridge)
   {
     const auto guiStatus = m_guiBridge->BeginFrame();
     if (m_guiBridge->ConsumeFullReconstructionRequest())
       m_guiReconstructionRequested.store(true, std::memory_order_release);
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH VULKAN_GUI_BEGIN status={}",
                static_cast<int>(guiStatus));
-    if (guiStatus != VulkanGuiFrameStatus::SUCCESS)
+    if (guiStatus != VulkanGuiFrameStatus::SUCCESS || !FlushPendingGuiClear())
     {
+      if (guiStatus == VulkanGuiFrameStatus::SUCCESS)
+        (void)m_guiBridge->CancelFrame();
       (void)m_bundle->EndFrame();
       return false;
     }
   }
   ++m_state.frameGeneration;
   m_state.runtimeGeneration = m_bundle->Generation();
-  m_state.clearRequested = false;
   m_state.frameOpen = true;
   m_GUIElementCount = 0;
   return true;
@@ -267,17 +270,26 @@ bool CRenderSystemVulkan::BeginRender()
 
 VulkanGuiFrameStatus CRenderSystemVulkan::BeginGuiFrame() noexcept
 {
+  if (ShouldSuppressGuiRendering())
+    return VulkanGuiFrameStatus::NO_WORK;
   if (m_guiBridge)
     m_guiBridge->SetAbortEmptyFrame(true);
   const auto status = m_guiBridge ? m_guiBridge->BeginFrame()
                                   : VulkanGuiFrameStatus::INVALID_EXECUTOR;
   if (m_guiBridge && m_guiBridge->ConsumeFullReconstructionRequest())
     m_guiReconstructionRequested.store(true, std::memory_order_release);
+  if (status == VulkanGuiFrameStatus::SUCCESS && !FlushPendingGuiClear())
+  {
+    (void)m_guiBridge->CancelFrame();
+    return VulkanGuiFrameStatus::DRAW_FAILED;
+  }
   return status;
 }
 
 VulkanGuiFrameStatus CRenderSystemVulkan::EndGuiFrame() noexcept
 {
+  if (ShouldSuppressGuiRendering())
+    return VulkanGuiFrameStatus::NO_WORK;
   if (!m_guiBridge)
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   const auto status = m_guiBridge->EndFrame();
@@ -295,7 +307,7 @@ bool CRenderSystemVulkan::EndRender()
 {
   if (!m_state.frameOpen || !m_bundle)
     return false;
-  if (!m_guiAdmissionDeferred && m_guiBridge)
+  if (!m_guiFrameSuppressed && !m_guiAdmissionDeferred && m_guiBridge)
   {
     const auto status = m_guiBridge->EndFrame();
     if (!m_guiBridge->MaterializationComplete())
@@ -306,8 +318,39 @@ bool CRenderSystemVulkan::EndRender()
   if (!m_bundle->EndFrame())
     return false;
   m_state.frameOpen = false;
+  m_guiFrameSuppressed = false;
   m_guiAdmissionDeferred = false;
   return true;
+}
+
+bool CRenderSystemVulkan::ShouldSuppressGuiRendering() const noexcept
+{
+  return m_bundle && m_bundle->IsVideoOnlyDiagnosticActive();
+}
+
+void CRenderSystemVulkan::RecordGuiSuppressionTransition(bool suppressed) noexcept
+{
+  if (m_videoOnlyGuiSuppressionRecorded == suppressed)
+    return;
+  m_videoOnlyGuiSuppressionRecorded = suppressed;
+  if (m_bundle && m_bundle->Foundation())
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_DIAGNOSTIC,
+        KODI::UTILS::FlightEvent::STATE, suppressed ? 1 : 0, 2,
+        {m_bundle->Generation(), m_bundle->OwnerInstanceIdentity().value});
+  }
+}
+
+void CRenderSystemVulkan::SubmitGuiTextureDrawItem(const GUITextureDrawItem& item,
+                                                   VulkanGuiFrameBridge& bridge) noexcept
+{
+  if (ShouldSuppressGuiRendering())
+  {
+    RecordGuiSuppressionTransition(true);
+    return;
+  }
+  static_cast<void>(bridge.ConsumeDrawItem(item));
 }
 
 void CRenderSystemVulkan::PresentRender(bool rendered, bool videoLayer)
@@ -316,9 +359,31 @@ void CRenderSystemVulkan::PresentRender(bool rendered, bool videoLayer)
     m_bundle->Present(rendered, videoLayer);
 }
 
+bool CRenderSystemVulkan::FlushPendingGuiClear() noexcept
+{
+  if (!m_state.clearRequested)
+    return true;
+  if (!m_guiBridge || m_guiBridge->State() != VulkanGuiFrameExecutorState::RECORDING)
+    return false;
+  if (m_guiBridge->RecordClear(static_cast<uint32_t>(m_state.clearColor)) !=
+      VulkanGuiFrameStatus::SUCCESS)
+    return false;
+  m_state.clearRequested = false;
+  return true;
+}
+
+bool CRenderSystemVulkan::HasRecordedGuiClear() const noexcept
+{
+  return m_guiBridge && m_guiBridge->State() == VulkanGuiFrameExecutorState::RECORDING &&
+         m_guiBridge->HasRecordedClear();
+}
+
 void CRenderSystemVulkan::InvalidateColorBuffer()
 {
+  m_state.clearColor = 0;
   m_state.clearRequested = true;
+  if (m_guiBridge && m_guiBridge->State() == VulkanGuiFrameExecutorState::RECORDING)
+    (void)FlushPendingGuiClear();
 }
 
 bool CRenderSystemVulkan::ClearBuffers(KODI::UTILS::COLOR::Color color)
@@ -327,7 +392,10 @@ bool CRenderSystemVulkan::ClearBuffers(KODI::UTILS::COLOR::Color color)
     return false;
   m_state.clearColor = color;
   m_state.clearRequested = true;
-  return true;
+  // A clear requested before admission is held for the next legitimate GUI
+  // transaction, not applied to a target without owner authority.
+  return !m_guiBridge || m_guiBridge->State() != VulkanGuiFrameExecutorState::RECORDING ||
+         FlushPendingGuiClear();
 }
 
 bool CRenderSystemVulkan::IsExtSupported(const char* extension) const

@@ -577,8 +577,7 @@ LivePresentationOutputObservation ObserveLivePresentationOutput(
 
 void CRenderManager::CClockSync::Reset()
 {
-  m_error = 0;
-  m_errCount = 0;
+  m_phaseErrors.Reset();
   m_syncOffset = 0;
   m_enabled = false;
 }
@@ -1187,10 +1186,8 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
                                        info.source.displayGeometry.sampleAspectRatio,
                                        info.source.displayGeometry.orientationOrigin,
                                        info.source.displayGeometry.orientationDegrees};
-    VideoPresentationGeometryPublication publication{current.identity, std::move(sourceGeometry),
-                                                     *semanticGeometry};
-    if (publication.IsStructurallyValid())
-      info.geometryPublication = std::move(publication);
+    info.geometryPublication =
+        MakeVideoPresentationGeometryPublication(sourceGeometry, *semanticGeometry);
   }
   info.executionScanState = current.executionScanState;
   info.stereoMode = current.stereoMode;
@@ -1463,11 +1460,10 @@ CRenderManager::GetRetainedVideoPresentationInfo() const
                                      info.source.displayGeometry.sampleAspectRatio,
                                      info.source.displayGeometry.orientationOrigin,
                                      info.source.displayGeometry.orientationDegrees};
-  VideoPresentationGeometryPublication publication{past.identity, std::move(sourceGeometry),
-                                                   semantic};
-  if (!publication.IsStructurallyValid())
+  const auto publication = MakeVideoPresentationGeometryPublication(sourceGeometry, semantic);
+  if (!publication)
     return std::nullopt;
-  info.geometryPublication = std::move(publication);
+  info.geometryPublication = *publication;
   return info;
 }
 
@@ -1511,13 +1507,129 @@ bool CRenderManager::ValidateVideoPresentationWorkTicket(
          KODI::VIDEO::VideoPresentationWorkTicketState::VALID;
 }
 
+std::optional<KODI::VIDEO::VideoPresentationPreparationSnapshot>
+CRenderManager::GetVideoPresentationPreparationSnapshot(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const
+{
+  using namespace KODI::VIDEO;
+  if (!ticket.IsValid())
+    return std::nullopt;
+
+  // Match the selected-source lock order: renderer/semantic authority first,
+  // then the scheduler slot. No scheduler state is changed here.
+  std::unique_lock stateLock(m_statelock);
+  if (!m_pRenderer || m_renderState != STATE_CONFIGURED ||
+      m_rendererExecutionGeneration != ticket.rendererExecutionGeneration ||
+      !m_publishedRendererCapabilities ||
+      m_publishedRendererCapabilities->rendererExecutionGeneration !=
+          ticket.rendererExecutionGeneration)
+    return std::nullopt;
+
+  const auto semantic = GetAuthoritativeSemanticGeometry();
+  if (!semantic || !semantic->IsStructurallyValid())
+    return std::nullopt;
+
+  std::unique_lock presentationLock(m_presentlock);
+  if (!m_acceptingPresentations ||
+      ticket.identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
+      ticket.schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
+      ticket.timelineGeneration != m_dvdClock.GetTimelineGeneration() ||
+      ticket.handle.index <= 0 || ticket.handle.index >= m_QueueSize)
+    return std::nullopt;
+
+  const auto& slot = m_slots[ticket.handle.index];
+  const bool queued = slot.state == RenderSlotState::QUEUED &&
+                      std::find(m_queued.begin(), m_queued.end(), ticket.handle) != m_queued.end();
+  const bool selectedCurrent = slot.state == RenderSlotState::PRESENT_CURRENT &&
+                               m_current == ticket.handle;
+  if ((!queued && !selectedCurrent) || !slot.presentation ||
+      slot.presentation->handle != ticket.handle || slot.presentation->identity != ticket.source ||
+      !slot.presentation->workTicket || *slot.presentation->workTicket != ticket ||
+      slot.presentation->workTicketRevoked ||
+      slot.presentation->colorPolicy.rendererGeneration != ticket.rendererPolicyGeneration ||
+      slot.presentation->colorPolicy.displayGeneration != ticket.displayPolicyGeneration ||
+      slot.presentation->colorPolicy.settingsGeneration != ticket.settingsPolicyGeneration ||
+      (selectedCurrent &&
+       slot.presentation->presentationEligibility != VideoPresentationEligibilityState::ELIGIBLE))
+    return std::nullopt;
+
+  const auto& frame = *slot.presentation;
+  const auto source = MakeQualifiedVideoSource(
+      frame.identity, frame.sourceColorState, frame.sourceCodedFormat, frame.sourceScanState,
+      frame.sourceTemporalState, frame.sourceDisplayGeometry);
+  VideoSourceGeometry sourceGeometry{frame.identity, source.Layout(),
+                                     source.displayGeometry.sampleAspectRatio,
+                                     source.displayGeometry.orientationOrigin,
+                                     source.displayGeometry.orientationDegrees};
+  const auto geometry = MakeVideoPresentationGeometryPublication(sourceGeometry, *semantic);
+  if (!geometry)
+    return std::nullopt;
+
+  VideoPresentationPreparationSnapshot snapshot{ticket, *geometry};
+  return snapshot.IsValid() ? std::optional{std::move(snapshot)} : std::nullopt;
+}
+
+bool CRenderManager::ValidateVideoPresentationPreparationSnapshot(
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) const
+{
+  if (!snapshot.IsValid())
+    return false;
+  const auto current = GetVideoPresentationPreparationSnapshot(snapshot.workTicket);
+  // The exact ticket/slot generation makes source facts immutable for this
+  // slot lifetime. Semantic identity is separately monotonic and revokes the
+  // snapshot whenever the renderer's transform facts change.
+  return current && current->workTicket == snapshot.workTicket &&
+         current->geometry.frame == snapshot.geometry.frame &&
+         current->geometry.semantic == snapshot.geometry.semantic &&
+         current->geometry.source.frame == snapshot.geometry.source.frame;
+}
+
 KODI::VIDEO::VideoPresentationOutputDisposition
 CRenderManager::GetVideoPresentationOutputDisposition(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
     const KODI::VIDEO::VideoPresentationOutputIdentity& output) const
 {
   std::unique_lock lock(m_presentlock);
-  return GetVideoPresentationOutputDispositionLocked(ticket, output);
+  const auto disposition = GetVideoPresentationOutputDispositionLocked(ticket, output);
+  if (KODI::UTILS::FlightRecorderIsEnabled() &&
+      disposition.state != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE)
+  {
+    const auto current = GetCurrentPresentation();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RENDER_MANAGER,
+        KODI::UTILS::FlightEvent::REJECT,
+        static_cast<uint16_t>(disposition.reason), 287,
+        {ticket.source.epoch, ticket.source.sequence, ticket.source.timelineGeneration,
+         ticket.identity.authorityGeneration, ticket.identity.value,
+         current.identity.epoch, current.identity.sequence, current.identity.timelineGeneration,
+         current.workTicket ? current.workTicket->identity.authorityGeneration : 0,
+         current.workTicket ? current.workTicket->identity.value : 0,
+         static_cast<uint64_t>(disposition.state),
+         static_cast<uint64_t>(disposition.reason)});
+  }
+  if (KODI::UTILS::FlightRecorderIsEnabled() &&
+      disposition.state != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RENDER_MANAGER,
+        KODI::UTILS::FlightEvent::REJECT,
+        static_cast<uint16_t>(disposition.state), 281,
+        {ticket.source.epoch, ticket.source.sequence, ticket.source.timelineGeneration,
+         ticket.identity.authorityGeneration, ticket.identity.value,
+         output.publicationGeneration, output.poolGeneration, output.slot,
+         output.slotGeneration, output.targetGeneration, output.runtimeOwnerIdentity,
+         output.runtimeGeneration});
+  if (KODI::UTILS::FlightRecorderIsEnabled() &&
+      disposition.state != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RENDER_MANAGER,
+        KODI::UTILS::FlightEvent::REJECT,
+        static_cast<uint16_t>(disposition.reason), 282,
+        {ticket.source.epoch, ticket.source.sequence, ticket.source.timelineGeneration,
+         ticket.identity.authorityGeneration, ticket.identity.value,
+         output.publicationGeneration, output.poolGeneration, output.slot,
+         output.slotGeneration, output.targetGeneration,
+         static_cast<uint64_t>(disposition.state), output.runtimeGeneration});
+  return disposition;
 }
 
 KODI::VIDEO::VideoPresentationOutputDisposition
@@ -1602,6 +1714,20 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
 {
   using namespace KODI::VIDEO;
   std::unique_lock lock(m_presentlock);
+  const bool tracePermit = KODI::UTILS::FlightRecorderIsEnabled();
+  const uint64_t diagnosticRequest = tracePermit
+                                        ? ++m_nextVideoPermitDiagnosticRequest
+                                        : 0;
+  if (tracePermit)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::SELECT,
+        0, 249,
+        {diagnosticRequest, ticket.identity.value, ticket.source.epoch,
+         ticket.source.sequence, ticket.source.timelineGeneration,
+         static_cast<uint64_t>(ticket.handle.index), ticket.handle.generation,
+         output.publicationGeneration,
+         output.slotGeneration, output.targetGeneration, feedbackId,
+         static_cast<uint64_t>(m_schedulerLifecycle)});
   // Completed attempts no longer need a live record: the monotonically increasing permit
   // identity makes an absent, previously-issued identity terminal. Prune these tombstones here
   // so repeated frame presentation does not grow the registry for the lifetime of playback.
@@ -1614,32 +1740,118 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
                          state == VideoPresentationPermitState::DISCARDED ||
                          state == VideoPresentationPermitState::TERMINAL;
                 });
-  if (!ticket.IsValid() || !output.IsValid() || feedbackId == 0 ||
-      m_schedulerLifecycle != PresentationLifecycleState::RUNNING ||
-      ticket.identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
-      ticket.schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
-      ticket.timelineGeneration != m_dvdClock.GetTimelineGeneration() ||
-      GetVideoPresentationOutputDispositionLocked(ticket, output).state !=
-          VideoPresentationEligibilityState::ELIGIBLE ||
-      output.runtimeOwnerIdentity != ticket.runtimeOwnerIdentity ||
-      output.runtimeGeneration != ticket.runtimeGeneration ||
-      output.executionContextGeneration != ticket.executionContextGeneration ||
-      output.workTicketIdentity != ticket.identity || output.source != ticket.source ||
-      output.targetGeneration == 0 ||
-      ticket.presentationTargetGeneration == 0 ||
-      !ticket.presentationTargetIdentity.IsValid() ||
-      std::any_of(m_videoPresentationPermits.begin(), m_videoPresentationPermits.end(),
-                  [feedbackId](const auto& entry)
-                  {
-                    return entry.second.permit.feedbackId == feedbackId &&
-                           entry.second.state != VideoPresentationPermitState::TERMINAL &&
-                           entry.second.state != VideoPresentationPermitState::DISCARDED &&
-                           entry.second.state != VideoPresentationPermitState::CANCELLED &&
-                           entry.second.state != VideoPresentationPermitState::REVOKED &&
-                           entry.second.state !=
-                               VideoPresentationPermitState::DEFINITIVELY_NOT_SUBMITTED;
-                  }) ||
-      m_nextVideoPresentationPermitIdentity == std::numeric_limits<uint64_t>::max())
+  VideoPresentationOutputDisposition disposition;
+  bool duplicateFeedback{};
+  using Reject = KODI::UTILS::FlightVideoPermitRejectReason;
+  Reject firstFailure = Reject::NONE;
+  uint64_t evaluatedGates{};
+  uint64_t passedGates{};
+#define PERMIT_GATE(bit, condition, reason, expectedValue, observedValue) \
+  do { \
+    if (firstFailure == Reject::NONE) { \
+      const bool gatePassed = (condition); \
+      if (tracePermit) { \
+        evaluatedGates |= (uint64_t{1} << (bit)); \
+        if (gatePassed) passedGates |= (uint64_t{1} << (bit)); \
+        KODI::UTILS::RecordFlightEvent( \
+            KODI::UTILS::FlightComponent::WAYLAND_PRESENT, \
+            gatePassed ? KODI::UTILS::FlightEvent::STATE \
+                       : KODI::UTILS::FlightEvent::REJECT, \
+            static_cast<uint16_t>(gatePassed), 270, \
+            {diagnosticRequest, static_cast<uint64_t>((bit) + 1), \
+             static_cast<uint64_t>(gatePassed), static_cast<uint64_t>(expectedValue), \
+             static_cast<uint64_t>(observedValue), ticket.source.epoch, \
+             ticket.source.sequence, ticket.source.timelineGeneration, \
+             ticket.identity.value, ticket.identity.authorityGeneration, \
+             output.workTicketIdentity.value, output.targetGeneration}); \
+      } \
+      if (!gatePassed) firstFailure = Reject::reason; \
+    } \
+  } while (false)
+  PERMIT_GATE(0, ticket.IsValid(), TICKET_INVALID, 1, ticket.IsValid());
+  PERMIT_GATE(1, output.IsValid(), OUTPUT_INVALID, 1, output.IsValid());
+  PERMIT_GATE(2, feedbackId != 0, FEEDBACK_ID_ZERO, 1, feedbackId != 0);
+  PERMIT_GATE(3, m_schedulerLifecycle == PresentationLifecycleState::RUNNING,
+              SCHEDULER_NOT_RUNNING, PresentationLifecycleState::RUNNING,
+              m_schedulerLifecycle);
+  PERMIT_GATE(4, ticket.identity.authorityGeneration == m_videoWorkTicketAuthorityGeneration,
+              TICKET_AUTHORITY_GENERATION, m_videoWorkTicketAuthorityGeneration,
+              ticket.identity.authorityGeneration);
+  PERMIT_GATE(5, ticket.schedulerLifecycleGeneration == m_schedulerLifecycleGeneration,
+              SCHEDULER_LIFECYCLE_GENERATION, m_schedulerLifecycleGeneration,
+              ticket.schedulerLifecycleGeneration);
+  PERMIT_GATE(6, ticket.timelineGeneration == m_dvdClock.GetTimelineGeneration(),
+              TIMELINE_GENERATION, m_dvdClock.GetTimelineGeneration(), ticket.timelineGeneration);
+  if (firstFailure == Reject::NONE)
+    disposition = GetVideoPresentationOutputDispositionLocked(ticket, output);
+  PERMIT_GATE(7, disposition.state == VideoPresentationEligibilityState::ELIGIBLE,
+              OUTPUT_DISPOSITION_NOT_ELIGIBLE, VideoPresentationEligibilityState::ELIGIBLE,
+              disposition.state);
+  PERMIT_GATE(8, output.runtimeOwnerIdentity == ticket.runtimeOwnerIdentity,
+              RUNTIME_OWNER_MISMATCH, ticket.runtimeOwnerIdentity, output.runtimeOwnerIdentity);
+  PERMIT_GATE(9, output.runtimeGeneration == ticket.runtimeGeneration,
+              RUNTIME_GENERATION_MISMATCH, ticket.runtimeGeneration, output.runtimeGeneration);
+  PERMIT_GATE(10, output.executionContextGeneration == ticket.executionContextGeneration,
+              EXECUTION_CONTEXT_MISMATCH, ticket.executionContextGeneration,
+              output.executionContextGeneration);
+  PERMIT_GATE(11, output.workTicketIdentity == ticket.identity, WORK_TICKET_MISMATCH,
+              ticket.identity.value, output.workTicketIdentity.value);
+  PERMIT_GATE(12, output.source == ticket.source, SOURCE_MISMATCH,
+              ticket.source.sequence, output.source.sequence);
+  PERMIT_GATE(13, output.targetGeneration != 0, OUTPUT_TARGET_GENERATION_ZERO,
+              1, output.targetGeneration != 0);
+  PERMIT_GATE(14, ticket.presentationTargetGeneration != 0 &&
+                      ticket.presentationTargetIdentity.IsValid(), PRESENTATION_TARGET_INVALID,
+              1, ticket.presentationTargetGeneration != 0 &&
+                     ticket.presentationTargetIdentity.IsValid());
+  if (firstFailure == Reject::NONE)
+    duplicateFeedback = std::any_of(
+        m_videoPresentationPermits.begin(), m_videoPresentationPermits.end(),
+        [feedbackId](const auto& entry)
+        {
+          return entry.second.permit.feedbackId == feedbackId &&
+                 entry.second.state != VideoPresentationPermitState::TERMINAL &&
+                 entry.second.state != VideoPresentationPermitState::DISCARDED &&
+                 entry.second.state != VideoPresentationPermitState::CANCELLED &&
+                 entry.second.state != VideoPresentationPermitState::REVOKED &&
+                 entry.second.state != VideoPresentationPermitState::DEFINITIVELY_NOT_SUBMITTED;
+        });
+  PERMIT_GATE(15, !duplicateFeedback, DUPLICATE_FEEDBACK_ID, 0, duplicateFeedback);
+  PERMIT_GATE(16, m_nextVideoPresentationPermitIdentity !=
+                      std::numeric_limits<uint64_t>::max(), PERMIT_ID_EXHAUSTED,
+              std::numeric_limits<uint64_t>::max(), m_nextVideoPresentationPermitIdentity);
+#undef PERMIT_GATE
+  if (tracePermit)
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(firstFailure), 250,
+        {diagnosticRequest, ticket.identity.value, ticket.source.epoch,
+         ticket.source.sequence, ticket.source.timelineGeneration,
+         ticket.identity.authorityGeneration, ticket.schedulerLifecycleGeneration,
+         ticket.timelineGeneration, output.publicationGeneration, output.slotGeneration,
+         output.targetGeneration, feedbackId});
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+        firstFailure == Reject::NONE ? KODI::UTILS::FlightEvent::ADMIT
+                                     : KODI::UTILS::FlightEvent::REJECT,
+        static_cast<uint16_t>(firstFailure), 251,
+        {diagnosticRequest, ticket.identity.value, ticket.source.epoch,
+         ticket.source.sequence, ticket.source.timelineGeneration,
+         static_cast<uint64_t>(ticket.handle.index), ticket.handle.generation,
+         output.runtimeOwnerIdentity, output.runtimeGeneration,
+         output.executionContextGeneration, output.targetGeneration,
+         feedbackId});
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(firstFailure), 265,
+        {diagnosticRequest, evaluatedGates, passedGates,
+         static_cast<uint64_t>(firstFailure), static_cast<uint64_t>(disposition.state),
+         static_cast<uint64_t>(disposition.reason), ticket.identity.value,
+         ticket.identity.authorityGeneration, ticket.schedulerLifecycleGeneration,
+         ticket.timelineGeneration, output.targetGeneration, feedbackId});
+  }
+  if (firstFailure != Reject::NONE)
   {
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
@@ -1647,7 +1859,8 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
         {ticket.identity.value, ticket.source.epoch, ticket.source.sequence,
          ticket.source.timelineGeneration, ticket.handle.generation, output.publicationGeneration,
          output.slotGeneration, output.targetGeneration, feedbackId,
-         static_cast<uint64_t>(ticket.handle.index), ticket.handle.generation, 0});
+         static_cast<uint64_t>(ticket.handle.index), ticket.handle.generation,
+         0});
     return std::nullopt;
   }
 
@@ -1671,14 +1884,48 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
   permit.output = output;
   permit.feedbackId = feedbackId;
   if (!permit.IsValid())
+  {
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(Reject::PERMIT_STRUCTURALLY_INVALID), 251,
+          {diagnosticRequest, permit.identity.value, permit.workTicketIdentity.value,
+           permit.source.epoch, permit.source.sequence, permit.source.timelineGeneration,
+           permit.output.publicationGeneration, permit.output.targetGeneration});
     return std::nullopt;
+  }
 
+  if (ticket.handle.index <= 0 || ticket.handle.index >= m_QueueSize)
+  {
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(Reject::SLOT_INDEX_INVALID), 251,
+          {diagnosticRequest, ticket.identity.value,
+           static_cast<uint64_t>(ticket.handle.index),
+           ticket.handle.generation, ticket.source.epoch, ticket.source.sequence,
+           ticket.source.timelineGeneration});
+    return std::nullopt;
+  }
   auto& slot = m_slots[ticket.handle.index];
   if ((slot.state != RenderSlotState::PRESENT_CURRENT &&
        slot.state != RenderSlotState::PRESENT_PAST) || !slot.presentation ||
       slot.presentation->handle != ticket.handle || slot.presentation->identity != ticket.source ||
       slot.presentation->workTicket != ticket || slot.presentation->workTicketRevoked)
+  {
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(Reject::SLOT_STATE_OR_BINDING_MISMATCH), 251,
+          {diagnosticRequest, ticket.identity.value,
+           static_cast<uint64_t>(ticket.handle.index),
+           ticket.handle.generation, ticket.source.epoch, ticket.source.sequence,
+           ticket.source.timelineGeneration, static_cast<uint64_t>(slot.state),
+           slot.presentation ? slot.presentation->identity.epoch : 0,
+           slot.presentation ? slot.presentation->identity.sequence : 0,
+           slot.presentation && slot.presentation->workTicketRevoked, 0});
     return std::nullopt;
+  }
   if (slot.presentation->presentationPermit)
   {
     const auto existing = m_videoPresentationPermits.find(
@@ -1689,6 +1936,16 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
         existing->second.permit.output == output &&
         existing->second.permit.feedbackId == feedbackId)
       return existing->second.permit;
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(Reject::EXISTING_PERMIT_NOT_REUSABLE), 251,
+          {diagnosticRequest, slot.presentation->presentationPermit->identity.value,
+           permit.identity.value, ticket.identity.value, ticket.source.epoch,
+           ticket.source.sequence, ticket.source.timelineGeneration,
+           static_cast<uint64_t>(existing != m_videoPresentationPermits.end()),
+           existing != m_videoPresentationPermits.end()
+               ? static_cast<uint64_t>(existing->second.state) : 0});
     return std::nullopt;
   }
   auto reservedFrame = *slot.presentation;
@@ -1704,6 +1961,15 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
        permit.source.sequence, permit.source.timelineGeneration, permit.output.publicationGeneration,
        permit.output.poolGeneration, permit.output.slot, permit.output.slotGeneration,
        permit.output.targetGeneration, permit.runtimeOwnerIdentity, permit.feedbackId});
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::ADMIT,
+        static_cast<uint16_t>(Reject::NONE), 252,
+        {diagnosticRequest, permit.identity.value, permit.workTicketIdentity.value,
+         permit.source.epoch, permit.source.sequence, permit.source.timelineGeneration,
+         permit.runtimeOwnerIdentity, permit.runtimeGeneration,
+         permit.executionContextGeneration, permit.output.publicationGeneration,
+         permit.output.targetGeneration, permit.feedbackId});
   return permit;
 }
 
@@ -2784,8 +3050,8 @@ CRenderManager::BeginVulkanOutputActivationDeferral(
   }
   if (!pendingStateEligible)
   {
-    CLog::Log(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGINFO,
         "R1-OUTPUT-DEFERRAL result=WAITING stage=PENDING_NOT_READY "
         "pendingState={} correlationMatches=true",
         static_cast<int>(pending->state));
@@ -3276,7 +3542,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
     if (!current)
     {
       CLog::Log(
-          LOGERROR,
+          LOGDEBUG,
           "R1-COLLECT-BLOCK reason=NO_CURRENT frame={} accepting={} lifecycle={}",
           renderedFrame.handle.ToString(),
           m_acceptingPresentations,
@@ -3303,8 +3569,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       return;
     }
 
-    CLog::Log(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
         "R1-T-COLLECT frame={} targetValid={} producerGeneration={} "
         "targetExecution={} rendererGeneration={} qualification={}",
         renderedFrame.handle.ToString(),
@@ -3497,8 +3763,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
              renderedFrame.handle.generation, facts.executionContextGeneration,
              result.publicationGeneration, targetSnapshot.publicationGeneration});
 
-        CLog::Log(
-            LOGINFO,
+        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
             "R1-T-PUBLISH frame={} status={} assignedGeneration={} "
             "producerGeneration={} systemNeutral=false",
             renderedFrame.handle.ToString(),
@@ -5546,6 +5812,41 @@ bool CRenderManager::IsPresenting()
 
 void CRenderManager::FrameMove()
 {
+  const uint64_t frameMoveStartNs = KODI::UTILS::FlightRecorderIsEnabled()
+                                        ? KODI::UTILS::FlightRecorderMonotonicNowNs()
+                                        : 0;
+  const ScopeExit recordFrameMove([this, frameMoveStartNs]() noexcept
+  {
+    if (frameMoveStartNs == 0 || !KODI::UTILS::FlightRecorderIsEnabled())
+      return;
+    const uint64_t frameMoveEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    std::unique_lock lock(m_presentlock);
+    const PresentationFrame current = GetCurrentPresentation();
+    uint64_t queuedEpoch{};
+    uint64_t queuedSequence{};
+    uint64_t queuedTimeline{};
+    uint64_t queuedPtsBits{};
+    if (!m_queued.empty())
+    {
+      const auto queued = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
+      if (queued)
+      {
+        queuedEpoch = queued->identity.epoch;
+        queuedSequence = queued->identity.sequence;
+        queuedTimeline = queued->identity.timelineGeneration;
+        queuedPtsBits = std::bit_cast<uint64_t>(queued->pts);
+      }
+    }
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RENDER_MANAGER, KODI::UTILS::FlightEvent::SPAN_END,
+        static_cast<uint16_t>(m_presentstep), 11,
+        {m_frameMoveCount, frameMoveEndNs - frameMoveStartNs,
+         current.identity.epoch, current.identity.sequence, current.identity.timelineGeneration,
+         m_queued.size(), queuedEpoch, queuedSequence, queuedTimeline, queuedPtsBits,
+         static_cast<uint64_t>(m_presentstep),
+         static_cast<uint64_t>(CountSlots(RenderSlotState::FREE)) |
+             (static_cast<uint64_t>(CountSlots(RenderSlotState::RETIRING)) << 32U)});
+  });
   bool firstFrame = false;
   const auto reaperNow = std::chrono::steady_clock::now();
   UpdateResolution();
@@ -7376,12 +7677,13 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
   {
     if (m_lastCurrentOutputAuthorizationFailureReason != reason)
     {
-      CLog::Log(LOGWARNING,
-                "R1-CURRENT-AUTHORIZATION result=REJECTED reason={} frame={} "
-                "epoch={} sequence={} timelineGeneration={} expectedTimelineGeneration={} "
-                "currentHandle={}",
-                reason, frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
-                frame.identity.timelineGeneration, timelineGeneration, m_current.ToString());
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+          "R1-CURRENT-AUTHORIZATION result=REJECTED reason={} frame={} "
+          "epoch={} sequence={} timelineGeneration={} expectedTimelineGeneration={} "
+          "currentHandle={}",
+          reason, frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
+          frame.identity.timelineGeneration, timelineGeneration, m_current.ToString());
       m_lastCurrentOutputAuthorizationFailureReason = reason;
     }
     return std::optional<CurrentOutputAuthorizationCommand>{};
@@ -10449,6 +10751,8 @@ void CRenderManager::PublishQualifiedRuntimeContentRequirement(
     if (m_lastRuntimeContentRequirementPublication &&
         m_lastRuntimeContentRequirementPublication->requirement == requirement &&
         m_lastRuntimeContentRequirementPublication->sourceEpoch == picture.identity.epoch &&
+        m_lastRuntimeContentRequirementPublication->sourceSequence ==
+            picture.identity.sequence &&
         m_lastRuntimeContentRequirementPublication->timelineGeneration ==
             picture.identity.timelineGeneration &&
         m_lastRuntimeContentRequirementPublication->rendererLifecycleGeneration ==
@@ -10520,6 +10824,7 @@ bool CRenderManager::IsVideoOutputPreparationRequestCurrent(
   // policy/lifecycle publication from interleaving with the check.
   std::scoped_lock lock(m_rendererLifecycleMutex, m_statelock, m_presentlock);
   if (!m_lastVideoOutputPreparationRequest || *m_lastVideoOutputPreparationRequest != request ||
+      m_lastVideoOutputPreparationRequest->sourceIdentity != request.sourceIdentity ||
       !m_pRenderer || m_pRenderer->GetRendererExecutionGeneration() !=
                           request.rendererExecutionGeneration ||
       m_schedulerLifecycleGeneration != request.rendererLifecycleGeneration ||
@@ -11369,6 +11674,12 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             preparation.intentGeneration =
                 m_lastVideoOutputPreparationRequest->intentGeneration;
 
+          // SameIntent identifies the reusable output-preparation environment, not the exact
+          // source tuple that is eligible to consume it. Keep the authoritative request bound
+          // to this picture even when its environment reuses the same preparation generation.
+          if (preparation.IsValid())
+            m_lastVideoOutputPreparationRequest = preparation;
+
           auto* const winSystem = CServiceBroker::GetWinSystem();
           if (preparation.IsValid() && winSystem)
             winSystem->OnVideoOutputPreparationRequested(preparation);
@@ -11639,7 +11950,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   if (submission.status != RendererSubmissionStatus::ACCEPTED)
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGERROR,
+        submission.status == RendererSubmissionStatus::RETRY_LATER ? LOGDEBUG : LOGERROR,
         "FRAMEOWNER renderer submission rejected handle={} status={} disposition={}",
         handle.ToString(), static_cast<int>(submission.status),
         submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED
@@ -13117,6 +13428,70 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
     m_forceNext = false;
 
   LogFrameTransition("QUEUED", "CURRENT", *selected);
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto ticketIdentityFor = [this](const RenderFrameHandle& handle)
+        -> std::optional<KODI::VIDEO::VideoPresentationWorkTicketIdentity>
+    {
+      if (handle.index <= 0 || handle.index >= m_QueueSize)
+        return std::nullopt;
+      const auto& frame = m_slots[handle.index].presentation;
+      return frame && frame->handle == handle && frame->workTicket
+                 ? std::optional{frame->workTicket->identity}
+                 : std::nullopt;
+    };
+    const auto oldTicket = snapshot.current
+                               ? ticketIdentityFor(snapshot.current->handle)
+                               : std::nullopt;
+    const auto newTicket = ticketIdentityFor(selected->handle);
+    const bool sourceChanged = !snapshot.current ||
+                               snapshot.current->identity != selected->identity ||
+                               oldTicket != newTicket;
+    if (sourceChanged)
+    {
+      const auto oldSource = snapshot.current
+                                 ? snapshot.current->identity
+                                 : VideoPictureIdentity{};
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::RENDER_MANAGER,
+          KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(decision.type), 269,
+          {oldSource.epoch, oldSource.sequence, oldSource.timelineGeneration,
+           oldTicket ? oldTicket->authorityGeneration : 0,
+           oldTicket ? oldTicket->value : 0,
+           selected->identity.epoch, selected->identity.sequence,
+           selected->identity.timelineGeneration,
+           newTicket ? newTicket->authorityGeneration : 0,
+           newTicket ? newTicket->value : 0,
+           static_cast<uint64_t>(decision.reason), currentTiming.playbackStateGeneration});
+      // Snapshot outstanding permit bindings against the same authoritative disposition query
+      // used at issue. This does not revoke or mutate a permit; BeginVideoPresentationIssue
+      // remains the owner of that transition. The event makes CURRENT-driven invalidation
+      // directly joinable to the exact reservation rather than relying on event timing.
+      if (KODI::UTILS::FlightRecorderIsEnabled())
+      {
+        for (const auto& [permitKey, permitRecord] : m_videoPresentationPermits)
+        {
+          const auto& permit = permitRecord.permit;
+          if (permit.source != oldSource && permit.source != selected->identity)
+            continue;
+          const auto disposition = GetVideoPresentationOutputDispositionLocked(
+              permit.workTicket, permit.output);
+          KODI::UTILS::RecordFlightEvent(
+              KODI::UTILS::FlightComponent::RENDER_MANAGER,
+              KODI::UTILS::FlightEvent::STATE,
+              static_cast<uint16_t>(disposition.state), 276,
+              {oldSource.epoch, oldSource.sequence, oldSource.timelineGeneration,
+               selected->identity.epoch, selected->identity.sequence,
+               selected->identity.timelineGeneration, permit.identity.value,
+               static_cast<uint64_t>(permitRecord.state),
+               static_cast<uint64_t>(disposition.state),
+               static_cast<uint64_t>(disposition.reason), permit.output.targetGeneration,
+               permit.feedbackId});
+        }
+      }
+    }
+  }
   // The scheduler decision is sampled in DVD clock units, while the recorder's
   // monotonic timestamp provides the host-time axis shared with T/output/present events.
   // This is observational only; it does not participate in scheduler revalidation.
@@ -13383,20 +13758,24 @@ void CRenderManager::PrepareNextRender()
   KODI::VIDEO::ClockCorrectionRequest correction;
   if (proposedClockSync.m_enabled)
   {
+    if (proposedClockSync.m_phaseErrors.Period() != frameDuration)
+    {
+      proposedClockSync.m_phaseErrors.Reset(frameDuration);
+      proposedClockSync.m_syncOffset = 0.0;
+    }
     const auto first = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
     if (!first.has_value())
       return;
     const double nextPts = clock.playbackSpeed < 0.0 ? renderPts : first->pts;
-    const double error = fmod(renderPts - nextPts, frameDuration);
-    proposedClockSync.m_error += error;
-    ++proposedClockSync.m_errCount;
-    if (proposedClockSync.m_errCount > 30)
+    proposedClockSync.m_phaseErrors.Add(renderPts - nextPts, frameDuration);
+    if (proposedClockSync.m_phaseErrors.Samples() > 30)
     {
-      const double average = proposedClockSync.m_error / proposedClockSync.m_errCount;
-      proposedClockSync.m_syncOffset = average;
-      proposedClockSync.m_error = 0.0;
-      proposedClockSync.m_errCount = 0;
-      correction = {KODI::VIDEO::ClockCorrectionType::ADJUST, -average};
+      if (const auto average = proposedClockSync.m_phaseErrors.Mean())
+      {
+        proposedClockSync.m_syncOffset = *average;
+        correction = {KODI::VIDEO::ClockCorrectionType::ADJUST, -*average};
+      }
+      proposedClockSync.m_phaseErrors.ClearSamples();
     }
     if (!pauseFreezesPresentationTime)
       renderPts += frameDuration / 2.0 - proposedClockSync.m_syncOffset;
@@ -16035,7 +16414,7 @@ void CRenderManager::LogPresentationState(const char* reason)
 {
   std::unique_lock lock(m_presentlock);
 
-  CLog::LogF(LOGWARNING, "PRESENTATIONSTATE reason={} {}", reason, GetRenderBufferState());
+  CLog::LogF(LOGINFO, "PRESENTATIONSTATE reason={} {}", reason, GetRenderBufferState());
 }
 
 std::string CRenderManager::GetRenderBufferState() const
@@ -16136,15 +16515,16 @@ void CRenderManager::CheckEnableClockSync()
     diff = std::abs(std::round(diff) - diff);
   }
 
-  if (diff < 0.0005)
+  const bool shouldEnable = diff < 0.0005;
+  if (m_clockSync.m_enabled != shouldEnable)
   {
-    m_clockSync.m_enabled = true;
+    // A display-rate/sync policy transition starts a fresh phase-estimation epoch.
+    m_clockSync.m_phaseErrors.ClearSamples();
+    m_clockSync.m_syncOffset = 0.0;
+    m_clockSync.m_enabled = shouldEnable;
   }
-  else
-  {
-    m_clockSync.m_enabled = false;
+  if (!shouldEnable)
     m_dvdClock.SetVsyncAdjust(0);
-  }
 
   m_playerPort->UpdateClockSync(m_clockSync.m_enabled);
 }

@@ -87,6 +87,23 @@ bool VulkanDeferredRetirement::CanDestroyAfterTerminalAuthority(
          authority.ExecutionContext() == m_completion->ExecutionContext();
 }
 
+bool VulkanDeferredRetirement::PrepareForTerminalTeardown(
+    const VulkanTerminalDeviceTeardownAuthority& authority) noexcept
+{
+  if (!CanDestroyAfterTerminalAuthority(authority))
+    return false;
+  if (authority.Disposition() == VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN)
+  {
+    DestroyAfterTerminalAuthority();
+    return true;
+  }
+
+  // A lost device has no per-command completion witness. Disarm every deferred owner before
+  // graph objects (descriptor pools, samplers and device-bound parents) can be destroyed.
+  AbandonForDeviceTeardown();
+  return true;
+}
+
 void VulkanDeferredRetirement::DestroyAfterTerminalAuthority() noexcept
 {
   // The device owner has established that submitted work is no longer using

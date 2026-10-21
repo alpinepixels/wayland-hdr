@@ -21,6 +21,7 @@ struct VulkanRuntimeSdrOutputGraphInput
   VulkanOffscreenNativeApi offscreenApi{};
   VulkanSdrOutputNativeApi outputApi{};
   VulkanDescriptorNativeApi descriptorApi{};
+  std::size_t targetCount{1};
 };
 class VulkanRuntimeSdrOutputGraph final
 {
@@ -32,6 +33,7 @@ public:
                                  std::unique_ptr<VulkanRuntimeSdrOutputGraph>>
   Create(const VulkanRuntimeSdrOutputGraphInput& input);
   [[nodiscard]] VulkanSdrOutputExecutor& Executor() noexcept { return *m_executor; }
+  [[nodiscard]] const VulkanSdrOutputExecutor& Executor() const noexcept { return *m_executor; }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
     if (m_executor)
@@ -42,6 +44,10 @@ public:
   [[nodiscard]] VulkanOutputTargetPool& Targets() noexcept { return *m_targets; }
   [[nodiscard]] const VulkanOutputTargetPool& Targets() const noexcept { return *m_targets; }
   [[nodiscard]] VulkanCompletedSdrOutputPublication& Publication() noexcept { return m_publication; }
+  [[nodiscard]] const VulkanCompletedSdrOutputPublication& Publication() const noexcept
+  {
+    return m_publication;
+  }
   [[nodiscard]] const VulkanWaylandOutputRealization& Realization() const noexcept { return m_realization; }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept

@@ -891,7 +891,7 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
 
     if (std::abs(syncerror) > DVD_MSEC_TO_TIME(m_disconAdjustTimeMs))
     {
-      CLog::Log(LOGWARNING,
+      CLog::Log(LOGINFO,
                 "CLOCKOWNER request reason=audio-error-adjust error={} thresholdMs={} "
                 "timeline={}",
                 syncerror,
@@ -900,7 +900,7 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
 
       double correction = m_pClock->ErrorAdjust(syncerror, "CVideoPlayerAudio::OutputPacket");
 
-      CLog::Log(LOGWARNING,
+      CLog::Log(LOGINFO,
                 "CLOCKOWNER result reason=audio-error-adjust correction={} timeline={}",
                 correction,
                 m_pClock->GetTimelineGeneration());

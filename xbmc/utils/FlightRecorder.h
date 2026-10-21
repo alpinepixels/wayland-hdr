@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace KODI::UTILS
 {
@@ -27,6 +29,276 @@ enum class FlightComponent : uint16_t
   COMPOSITION = 13,
   PLAYBACK_CONTROL = 14,
   VIDEO_PRODUCER = 15,
+  VIDEO_DIAGNOSTIC = 16,
+  VULKAN_SUBMISSION = 17,
+  LIBPLACEBO_SUBMISSION = 18,
+  PRESENTATION_OWNERSHIP = 19,
+  SHUTDOWN_OWNER_ADMISSION = 20,
+  GUI_APPLICATION = 21,
+  GUI_OUTPUT_LIFECYCLE = 22,
+  PQ_GUI_COORDINATOR = 23,
+  SDR_OUTPUT_LIFECYCLE = 24,
+  GUI_ONLY_PQ_HANDOFF = 25,
+};
+
+// Application, GUI and input timeline observations. These describe calls already made by the
+// application/window system; their correlation identities are diagnostic only.
+enum class FlightGuiPathReason : uint16_t
+{
+  APPLICATION_LOOP = 1,
+  APPLICATION_FRAME_MOVE = 2,
+  APPLICATION_RENDER = 3,
+  GUI_WINDOW_PROCESS = 4,
+  GUI_WINDOW_FRAME_MOVE = 5,
+  GUI_WINDOW_RENDER = 6,
+  GUI_REDRAW_DECISION = 7,
+  WAYLAND_INPUT_QUEUED = 8,
+  WAYLAND_INPUT_DELIVERED = 9,
+  APP_INPUT_QUEUED = 10,
+  APP_INPUT_CONSUMED = 11,
+  INPUT_MANAGER_EVENT = 12,
+  WAYLAND_POLL = 13,
+  WAYLAND_DISPATCH = 14,
+  WAYLAND_OWNER_TASK_BATCH = 15,
+  GUI_DIRTY_INVALIDATION = 16,
+  BEGIN_RENDER = 17,
+  PRESENT_RENDER = 18,
+  PROGRESS_NATIVE_FRAME_WORK = 19,
+  APPLICATION_PROCESS = 20,
+  BLOCKED_WORK = 21,
+  CANDIDATE_BUILD = 22,
+  GUI_ACTION_DISPATCH = 23,
+  WAYLAND_KEY_REPEAT_CONFIG = 24,
+  GUI_CONTENT_GENERATION_COMPLETED = 25,
+  GUI_NAVIGATION_MUTATION = 26,
+  GUI_TARGET_WORK_SUBMITTED = 27,
+  GUI_TARGET_WORK_COMPLETED = 28,
+  INPUT_MANAGER_KEYBOARD_STAGE = 29,
+  INPUT_MANAGER_MOUSE_HANDLER = 30,
+  INPUT_MANAGER_MOUSE_FALLBACK = 31,
+  INPUT_MANAGER_PROCESS_MOUSE = 32,
+  INPUT_MANAGER_TOUCH_TRANSLATION = 33,
+  APPLICATION_WAIT_FOR_RENDER_PERMIT = 34,
+  GUI_TARGET_NAVIGATION_SNAPSHOT_BOUND = 35,
+  GUI_CONTENT_NAVIGATION_MATERIALIZED = 36,
+  INPUT_MANAGER_KEY_EVENT_STAGE = 37,
+  INPUT_MANAGER_KEY_HANDLER_REGISTRATION = 38,
+};
+
+enum class FlightGuiOutputReason : uint16_t
+{
+  PREPARATION_REQUEST = 1,
+  PREPARATION_INTENT = 2,
+  PREPARATION_VALIDATION = 3,
+  CANDIDATE_BUILD = 4,
+  CANDIDATE_ARM = 5,
+  BLOCKED_WORK = 6,
+};
+
+// Immutable diagnostic links from the GUI snapshot already consumed by an output transaction.
+// These events observe existing output/native transitions and grant no authority.
+enum class FlightGuiOutputLifecycleReason : uint16_t
+{
+  SDR_PUBLICATION = 101,
+  PQ_PUBLICATION = 102,
+  SDR_NATIVE_ATTEMPT = 103,
+  PQ_NATIVE_ATTEMPT = 104,
+};
+
+enum class FlightPreparationPredicate : uint16_t
+{
+  NONE = 0,
+  OWNER_THREAD = 1,
+  INVALID_INTENT = 2,
+  WAYLAND_TARGET_ABSENT = 3,
+  PQ_CONTRACT_ABSENT = 4,
+  PQ_CONTRACT_INVALID = 5,
+  IMAGE_DESCRIPTION_OWNER_ABSENT = 6,
+  COMPOSITION_GRAPH_ABSENT = 7,
+  COMPOSITION_PREPARATION_ABSENT = 8,
+  COMPOSITION_PREPARATION_INVALID = 9,
+  OUTPUT_ENVIRONMENT_ABSENT = 10,
+  GUI_ENVIRONMENT_FACTS_NOT_AUTHORITATIVE = 11,
+  OUTPUT_RANGE_ABSENT = 12,
+  GUI_REFERENCE_WHITE_ABSENT = 13,
+  PREPARED_PQ_REPRESENTATION_ABSENT = 14,
+  SURFACE_ENCODING_NOT_PQ = 15,
+  PRIMARIES_NOT_BT2020 = 16,
+  TRANSFER_NOT_PQ = 17,
+  OUTPUT_RANGE_MISMATCH = 18,
+  CHANNEL_DEPTH_MISMATCH = 19,
+  PREPARATION_MODE_NOT_HDR_LINEAR_BT2020 = 20,
+  OUTPUT_POLICY_ABSENT = 21,
+  OUTPUT_POLICY_AUTHORITY_MISMATCH = 22,
+  OUTPUT_POLICY_GENERATION_MISMATCH = 23,
+  PRESENTATION_TARGET_GENERATION_MISMATCH = 24,
+  PRESENTATION_TARGET_IDENTITY_MISMATCH = 25,
+  RESOURCE_PENDING = 26,
+  RESOURCE_NOT_READY = 27,
+  READY_RESOURCE_FACTS_ABSENT = 28,
+  RUNTIME_OWNER_MISMATCH = 29,
+  OUTPUT_POLICY_MISMATCH = 30,
+  SURFACE_OR_DRAWABLE_MISMATCH = 31,
+  OUTPUT_DESCRIPTION_CONTRACT_MISMATCH = 32,
+  WORKING_DOMAIN_OR_EXECUTION_CONTEXT_MISMATCH = 33,
+  CANDIDATE_SCOPE_REJECTED = 34,
+  UNKNOWN = 65535,
+};
+// Exact Vulkan vkQueueSubmit observations. SUBMIT records are emitted only while the
+// opt-in recorder is enabled. Header facts identify queue order and command provenance;
+// WAIT/SIGNAL records serialize each semaphore dependency without packing away values/stages.
+enum class FlightVulkanSubmitReason : uint16_t
+{
+  HEADER = 1,
+  WAIT_BINARY = 2,
+  WAIT_TIMELINE = 3,
+  SIGNAL_BINARY = 4,
+  SIGNAL_TIMELINE = 5,
+  COMPLETION_MARKER = 6,
+  SOURCE_BINDING = 7,
+  GPU_TIMESTAMPS = 8,
+  GPU_TIMESTAMP_CAPABILITY = 9,
+  COMMAND_MARKER_BINDING = 10,
+  COMPLETION_FIRST_POLL = 11,
+  COMPLETION_FIRST_PENDING = 12,
+  // One bounded summary emitted when an exact command's completion is observed.
+  // facts: instance, token value, presentation generation, slot, execution-context generation,
+  // poll attempts, pending results, first poll ns, first/last pending poll-start ns,
+  // maximum interval between poll starts, packed queue family/index. Event mono_ns is
+  // completion observation.
+  COMPLETION_POLL_SUMMARY = 13,
+};
+// GUI_ONLY composition -> SDR output dependent-read lifecycle. These are observations of
+// existing command/lease ownership; they grant no scheduling or release authority.
+enum class FlightSdrOutputReason : uint16_t
+{
+  PENDING_COMPOSITION_HANDOFF = 1,
+  DEPENDENT_READ_RESERVED = 2,
+  SUBMITTED_WITH_PENDING_SOURCE = 3,
+  DEPENDENT_READ_RELEASED = 4,
+  SOURCE_TARGET_RETIRED = 5,
+  EXECUTOR_RECONCILE = 6,
+  EXECUTOR_TAKE_COMPLETED = 7,
+  OUTPUT_PUBLICATION = 8,
+  PRESENT_DECISION = 9,
+  OWNER_RETURN = 10,
+  EXECUTOR_SOURCE_IDENTITY = 12,
+  DEPENDENT_READ_STATE = 13,
+  SAME_OWNER_PRESENT_CONTINUATION = 14,
+  NO_TARGET_AVAILABLE = 15,
+  // Exact source provenance for every successfully published SDR output.
+  // facts: pool generation, slot, slot generation, target generation, image generation,
+  // source epoch/sequence/timeline, optional ticket authority generation/value (0/0 absent),
+  // runtime generation, execution-context generation. result: 1=video source bound,
+  // 2=source-less GUI_ONLY publication, 3=source-less video-mode publication. Diagnostic only.
+  VIDEO_SOURCE_BINDING = 16,
+  // Coordinator transaction context for a completed SDR publication. facts: transaction ID,
+  // reconciliation opportunity (zero only if unavailable), exact output pool/slot/slot and
+  // target generations, image generation, videoExpected, qualification decision, effective
+  // composition mode, output completion token, GUI content generation. Diagnostic only.
+  OUTPUT_TRANSACTION_CONTEXT = 17,
+};
+
+//! GUI_ONLY HDR/PQ pending-composition handoff. These are observations of the existing
+//! composition/PQ command and lease lifecycle; they confer no completion or presentation authority.
+enum class FlightGuiOnlyPqHandoffReason : uint16_t
+{
+  PENDING_PRODUCER = 1,
+  DEPENDENT_READ_RESERVED = 2,
+  OUTPUT_SUBMITTED = 3,
+  HOST_COMPOSITION_COMPLETE = 4,
+  OUTPUT_PUBLISHED = 5,
+  DEPENDENT_READ_RELEASED = 6,
+  TARGET_RETIRED = 7,
+  REJECTED = 8,
+  SAME_OWNER_PRESENT_REEVALUATION = 9,
+  SAME_OWNER_PRESENT_RESULT = 10,
+  PUBLICATION_OWNER_TRANSITION = 11,
+  PUBLICATION_TARGET_PRESENTER_RESULT = 12,
+  READYOUTPUT_PRESENTER_OBSERVATION = 13,
+  READYOUTPUT_PRESENTER_WSI_STATE = 14,
+  READYOUTPUT_RUNTIME_PROGRESS_STATE = 15,
+  POST_TAKE_CONTINUATION = 16,
+};
+
+// Owner-side PQ VIDEO_GUI coordinator reconciliation. Facts are numeric snapshots only; these
+// events do not grant admission, completion, publication, or retirement authority. The first
+// fact on every event is a recorder-local invocation identity, followed by the exact owner
+// opportunity when one was propagated (zero means unavailable).
+enum class FlightPqGuiReconcileReason : uint16_t
+{
+  ENTRY = 1,
+  COMPOSITION_RECONCILE = 2,
+  EXECUTION_CAPACITY = 3,
+  EXECUTE_PENDING_COMPOSITION = 4,
+  WAITING_FOR_SUBMISSION = 5,
+  PUBLICATION_MATCH = 6,
+  SOURCE_RELEASE = 7,
+  EXECUTOR_REARM = 8,
+  TERMINAL = 9,
+  ENTRY_EXECUTOR_STATE = 10,
+  PUBLICATION_IDENTITY_DETAILS = 11,
+  PUBLICATION_SOURCE_DETAILS = 12,
+  CAPACITY_LIFETIME_DETAILS = 13,
+  PENDING_SOURCE_DETAILS = 14,
+};
+// LIBPLACEBO_SUBMISSION event reasons. Header facts are execution ID, Vulkan context
+// generation, queue handle/family/index, per-queue sequence, API, submit/command/wait/signal
+// counts, and host timestamp immediately before the native call. Dependency records are keyed
+// by execution ID + queue sequence; source binding records carry that same key and the complete
+// FlightVideoWorkIdentity split over two events. Reason FULL_RESULT stores all 32 VkResult bits;
+// the event result field remains a compact signed-16-compatible summary.
+enum class FlightLibplaceboSubmitReason : uint16_t
+{
+  HEADER = 1,
+  WAIT = 2,
+  SIGNAL = 3,
+  COMMAND_BUFFER = 4,
+  SOURCE_BIND_BEGIN = 5,
+  SOURCE_BIND_DETAIL = 6,
+  SOURCE_BIND_END = 7,
+  FENCE = 8,
+  EXECUTION_CONTEXT = 9,
+  FULL_RESULT = 10,
+  INTERCEPT_UNAVAILABLE = 11,
+};
+// Shutdown-only, read-only snapshots of an already-owned PQ presentation request.
+// REQUEST identifies the exact source/ticket and WSI image; EXECUTION_STATE and
+// OUTPUT_STATE repeat the owner/runtime/image key and expose current executor, GPU,
+// target, permit, and WSI facts. These observations grant no release authority.
+enum class FlightPresentationOwnershipReason : uint16_t
+{
+  REQUEST = 1,
+  EXECUTION_STATE = 2,
+  OUTPUT_STATE = 3,
+};
+enum class FlightShutdownOwnerAdmissionReason : uint16_t
+{
+  QUIESCENCE_RESULT = 1,
+  ACTIVE_OUTPUT = 2,
+  GUI_PARTICIPANT = 3,
+  PREPARATION_OWNER = 4,
+  RETIREMENT = 5,
+  GUI_CONSUMER = 6,
+  WAYLAND_OWNER_REQUEST = 7,
+  GUI_RETIREMENT_PROGRESS = 8,
+};
+enum class FlightGuiRetirementRejectReason : uint16_t
+{
+  NONE = 0,
+  RESOURCE_IDENTITY_UNAVAILABLE = 1,
+  OWNER_INSTANCE_MISMATCH = 2,
+  CREATION_OWNER_MISMATCH = 3,
+  RESOURCE_GENERATION_MISMATCH = 4,
+  RUNTIME_NOT_QUIESCENT = 5,
+  COMPOSITION_GRAPH_UNAVAILABLE = 6,
+  TARGET_OWNERSHIP_OUTSTANDING = 7,
+  PARTICIPANT_SNAPSHOT_UNAVAILABLE = 8,
+  RETIRING_RECORD_ABSENT = 9,
+  PARTICIPANT_STILL_OWNS_RESOURCE = 10,
+  COMPLETION_STATUS_REJECTED = 11,
+  COMPLETION_ACCEPTED_RESOURCE_NOT_TERMINAL = 12,
+  CONSUMER_USE_OUTSTANDING = 13,
 };
 enum class FlightEvent : uint16_t
 {
@@ -45,6 +317,461 @@ enum class FlightEvent : uint16_t
   SPAN_BEGIN = 13,
   SPAN_END = 14,
 };
+
+// Bounded capture selections. FULL preserves the original opt-in recorder behavior.
+// Focused profiles are deliberately explicit and are serialized in the capture header.
+enum class FlightRecorderProfile : uint32_t
+{
+  FULL = 0,
+  CLOCK_CADENCE = 1,
+  VULKAN_PRESENTATION = 2,
+  SHUTDOWN_OWNERSHIP = 3,
+};
+
+[[nodiscard]] FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value,
+                                                               bool& valid) noexcept;
+[[nodiscard]] const char* FlightRecorderProfileName(FlightRecorderProfile profile) noexcept;
+[[nodiscard]] bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
+                                               FlightComponent component,
+                                               FlightEvent event,
+                                               uint16_t reason) noexcept;
+
+// WAYLAND_PRESENT reason 117's result is this source-derived first presenter gate. Values 1-8
+// are pre-WSI deferrals/failures; 9 is SUBMITTED; 10 means this was not a deferred/first-present
+// decision. These labels describe the actual caller branch, not an inferred compositor cause.
+enum class FlightWaylandPresenterDecision : uint16_t
+{
+  ACTIVE_RUNTIME_MISSING = 1,
+  FIRST_FEEDBACK_MISSING = 2,
+  FIRST_FEEDBACK_ASSOCIATION_REJECTED = 3,
+  PQ_READINESS_WAITING = 4,
+  PQ_READINESS_FAILED_CLOSED = 5,
+  ACTIVATION_COMMIT_BARRIER = 6,
+  RUNTIME_PRESENTATION_DEFERRED = 7,
+  RUNTIME_PRESENTATION_FAILED = 8,
+  NATIVE_SUBMITTED = 9,
+  OTHER = 10,
+  WSI_ACQUIRE_NO_IMAGE_CALLBACK_RETRY = 11,
+  FIRST_CANDIDATE_OUTPUT_CALLBACK_RETRY = 12,
+};
+
+// Generic SDR GUI presenter diagnostics. These events are observational only and are emitted
+// only with the opt-in recorder. Reason 297 is one row per PresentRender opportunity; facts are
+// opportunity ID, PresentRender start ns, app iteration, runtime owner/generation, surface and
+// drawable generation, target generation, feedback ID, callback trace generation, outstanding
+// feedback count, and packed callback/render/video flags. Reasons 298/299 are emitted by the SDR
+// presentation coordinator for the exact result and publication/image synchronization identity.
+// Reason 300 is the runtime's first no-submit gate or dispatch decision. None of these IDs are
+// Wayland protocol object IDs or authority.
+enum class FlightGenericSdrPresentReason : uint16_t
+{
+  PRESENT_RENDER_OPPORTUNITY = 297,
+  COORDINATOR_RESULT = 298,
+  PUBLICATION_AND_SYNC = 299,
+  RUNTIME_GATE = 300,
+  PUBLICATION_HANDLE = 301,
+  RECONCILE_RESULT = 302,
+  VALIDATION_PREDICATE = 303,
+  EXECUTOR_EXECUTE_RESULT = 304,
+  EXECUTOR_RECONCILE_RESULT = 305,
+  NATIVE_PRESENT_CALL_RETURN = 306,
+  NATIVE_PRESENT_CALL_ENTER = 307,
+  ACQUIRE_CALL_ENTER = 308,
+  ACQUIRE_CALL_RETURN = 309,
+  COORDINATOR_EXECUTOR_SNAPSHOT = 310,
+  SDR_OUTPUT_PUBLICATION_OWNER = 312,
+  GUI_COMPOSITION_TRANSACTION_IDENTITY = 313,
+  VALIDATION_TARGET_CONTEXT_PUBLICATION_DETAILS = 314,
+  VALIDATION_EXTENT_FORMAT_REALIZATION_DETAILS = 315,
+  FEEDBACK_ASSOCIATION_RESULT = 317,
+  PRESENTATION_FEEDBACK_OPPORTUNITY = 318,
+  PRESENT_RENDER_ROUTE = 320,
+  PRESENT_RELEASE_IMAGE_SNAPSHOT = 321,
+  PRESENT_RENDER_OWNER_ENTRY = 322,
+  PRESENT_RENDER_RUNTIME_SELECTION = 323,
+  RUNTIME_PROGRESS_OWNER_ENTRY = 324,
+  RUNTIME_PROGRESS_OWNER_STOP = 325,
+  PRESENT_RENDER_OWNER_STOP = 326,
+  PRESENT_RENDER_ENVIRONMENT = 327,
+  RUNTIME_PROGRESS_INITIAL_SKIP = 329,
+  RUNTIME_PROGRESS_GUI_POLL = 330,
+  RUNTIME_PROGRESS_COORDINATOR_RECONCILE = 331,
+  PRESENT_RENDER_FRAME_CALLBACK_LINK = 332,
+  PRESENT_TARGET_PREFLIGHT_DETAIL = 333,
+  PRESENT_RENDER_OUTPUT_OWNER_SNAPSHOT = 334,
+  PRESENT_RENDER_STOP_DEPENDENCIES = 335,
+  FRAME_COORDINATOR_START_RESULT = 336,
+  FRAME_COORDINATOR_RECONCILE_RESULT = 337,
+  GUI_COMPOSITION_OPPORTUNITY_LINK = 338,
+  SDR_COORDINATOR_NEXT_EDGE = 342,
+  SDR_GUI_RETURN = 343,
+  VIDEO_GUI_OWNER_SOURCE_SNAPSHOT = 344,
+  VIDEO_GUI_OWNER_CAPACITY_SNAPSHOT = 345,
+  VIDEO_GUI_OWNER_GENERATION_SNAPSHOT = 346,
+  VIDEO_GUI_OWNER_AUTHORITY_SNAPSHOT = 347,
+  FRAME_CALLBACK_PRESENTATION_GATE = 348,
+  FRAME_CALLBACK_RENDER_GATE = 349,
+};
+
+enum class FlightGuiCompositionDiagnosticReason : uint16_t
+{
+  ADMISSION_ATTEMPT = 310,
+  OUTPUT_LEASE_ACQUIRED = 311,
+  TRANSACTION_IDENTITY = 313,
+};
+
+// Stable diagnostic subreasons for the first-presentation permit/PQ validation corridor.
+// These values are telemetry only and never participate in admission or lifetime decisions.
+enum class FlightVideoPermitRejectReason : uint16_t
+{
+  NONE = 0,
+  TICKET_INVALID = 1,
+  OUTPUT_INVALID = 2,
+  FEEDBACK_ID_ZERO = 3,
+  SCHEDULER_NOT_RUNNING = 4,
+  TICKET_AUTHORITY_GENERATION = 5,
+  SCHEDULER_LIFECYCLE_GENERATION = 6,
+  TIMELINE_GENERATION = 7,
+  OUTPUT_DISPOSITION_NOT_ELIGIBLE = 8,
+  RUNTIME_OWNER_MISMATCH = 9,
+  RUNTIME_GENERATION_MISMATCH = 10,
+  EXECUTION_CONTEXT_MISMATCH = 11,
+  WORK_TICKET_MISMATCH = 12,
+  SOURCE_MISMATCH = 13,
+  OUTPUT_TARGET_GENERATION_ZERO = 14,
+  PRESENTATION_TARGET_INVALID = 15,
+  DUPLICATE_FEEDBACK_ID = 16,
+  PERMIT_ID_EXHAUSTED = 17,
+  SLOT_INDEX_INVALID = 18,
+  SLOT_STATE_OR_BINDING_MISMATCH = 19,
+  EXISTING_PERMIT_NOT_REUSABLE = 20,
+  PERMIT_STRUCTURALLY_INVALID = 21,
+};
+
+enum class FlightPqPresentInvalidReason : uint16_t
+{
+  NONE = 0,
+  FOUNDATION_MISSING = 1,
+  WAYLAND_MISSING = 2,
+  OUTPUT_GRAPH_MISSING = 3,
+  EXECUTION_CONTEXT_MISMATCH = 4,
+  VIDEO_OUTPUT_WITHOUT_PERMIT = 5,
+  SWAPCHAIN_MISSING = 6,
+  LIFECYCLE_MISSING = 7,
+  PRESENT_QUEUE_FAMILY_INVALID = 8,
+  PRESENT_QUEUE_NOT_AUTHORIZED = 9,
+  CANDIDATE_IDENTITY_INVALID = 10,
+  RUNTIME_GENERATION_INVALID = 11,
+  OUTPUT_FORMAT_MISMATCH = 12,
+  REALIZATION_FORMAT_MISMATCH = 13,
+  SURFACE_ENCODING_MISMATCH = 14,
+  TRANSFER_MISMATCH = 15,
+  PRIMARIES_MISMATCH = 16,
+  CHANNEL_DEPTH_MISMATCH = 17,
+  REPRESENTATION_ABSENT = 18,
+  REPRESENTATION_INVALID = 19,
+  REPRESENTATION_FORMAT_MISMATCH = 20,
+  REPRESENTATION_EXTENT_MISMATCH = 21,
+  REPRESENTATION_SIGNAL_MISMATCH = 22,
+};
+
+enum class FlightPqActivationGate : uint16_t
+{
+  NONE = 0,
+  CANDIDATE_DESCRIPTION_READY = 1,
+  PQ_OUTPUT_AND_DESTINATION_READY = 2,
+  ACTIVATION_IDENTITY_VALID = 3,
+  FIRST_PRESENT_NOT_ALREADY_SUBMITTED = 4,
+  TRANSITION_SLOT_AVAILABLE = 5,
+  TARGET_NOT_POISONED = 6,
+};
+
+// First-presentation corridor extensions (FlightComponent::WAYLAND_PRESENT unless noted):
+// Reasons 290/291/295 are the bounded records of one WSI_PRESENT_ELIGIBILITY decision. They
+// share facts[0] decisionIdentity; 290 carries runtime/target/output/permit identity, 291 carries
+// output and scheduler CURRENT source/tickets, 295 carries activation/callback/PQ gates, 296
+// carries the runtime-recipe owner identity tuple and exact correlation match, and 297 joins the
+// actual PQ graph invocation ID. Reason 294
+// immediately precedes VulkanWaylandFrameLifecycle::Present and joins the decision to the acquired
+// swapchain image. Existing 274/275 remain actual vkQueuePresent enter/return. Reasons 292/293
+// capture sealed candidate/target authority loss and absence of a production retarget edge.
+// Their recorded source is the qualification witness. Source advancement alone does not emit
+// these events; the actual presentation source/output is bound by the permit/native attempt.
+// 270 is one evaluated RenderManager permit predicate; facts[0..4] are request ID, predicate
+// index, pass, expected scalar, observed scalar and facts[5..11] retain source/ticket/output
+// identity. 271 is the ordered CanPresent() result; facts[0] is its diagnostic call ID, facts[1]
+// the passed-predicate mask and facts[2] the first failed predicate (0 means admitted), followed
+// by candidate/runtime/source/ticket/target/swapchain/execution identity. 283 records each
+// evaluated CanPresent predicate with call ID, expected and observed booleans, and available
+// candidate/output identity. 272/273 bracket the owner-side exact-target presentation
+// dispatch with candidate, source/ticket, permit, feedback, readiness and activation phase.
+// 274/275 bracket the actual vkQueuePresentKHR invocation using its allocated WSI serial and
+// exact surface/swapchain/image generations. 276 (RENDER_MANAGER) revalidates each outstanding
+// permit against the authoritative output disposition at a CURRENT transition; it is an
+// observation only, not a permit revocation. 286 records the detailed PQ presentation-graph
+// result, including its invocation and underlying executor status. 287 records the rejected
+// output's expected source/ticket and the actual scheduler CURRENT source/ticket alongside the
+// production disposition state/reason. Existing
+// BeginVideoPresentationIssue remains the sole state-changing authority for permit revocation.
+// 288/289 record the pre-issue Begin/Validate callback's first failed authoritative stage against
+// the exact permit, active/preparing presentation-target generations, runtime identity and ticket.
+
+// WAYLAND_PRESENT reason 112 joins a source/ticket and feedback ID to the exact
+// vkQueuePresentKHR operation. facts[0..4] are source/ticket, [5] feedback ID, [6] Vulkan
+// present serial, [7..10] surface/swapchain/image index/image generation, and [11] the low 32-bit
+// VkResult plus acquire-fence/semaphore and release-fence-required bits 32..34. This local serial
+// is not a wl_surface commit ID; the Vulkan WSI implementation does not expose that ID.
+// RENDER_MANAGER reason 11 / SPAN_END records one FrameMove owner iteration. facts are frame-move
+// count, duration ns, CURRENT S/I/G, queued count and front S/I/G/PTS, presentstep, then packed
+// FREE/RETIRING slot counts (low/high 32 bits). Scheduler decision type/reason and clock/PTS are
+// joined from the existing reason-10 SELECT observation for that exact CURRENT source.
+// WAYLAND_PRESENT reason 113 records each existing 50ms frame-callback wait: callback trace
+// generation, callback-present-before, wait-signalled, callback-handle-still-present-before-owner-
+// reset, elapsed ns, timeout ns. Reason 114 is the on_done wake event and reason 115 is callback
+// request admission, both carrying the same diagnostic generation. Reason 116 records the local
+// callback proxy's owner-side destroy/clear. Reason 117 is the per-PresentRender candidate/commit
+// decision snapshot, reason 118 the explicit Kodi wl_surface.commit(), and reason 119 the exact
+// PQ runtime present progression result. Reason 120 is the corresponding target/readiness result
+// at PresentCompletedOutputForPresentationTarget(). Reason 121 brackets the caller's pacing
+// operation with exact source/ticket/runtime/PTA/callback context; reason 122 snapshots PQ
+// readiness, candidate description and activation phase at that owner opportunity. All IDs are local correlations;
+// no event claims a compositor commit serial or grants authority. Callback generation is not a
+// Wayland object ID or scheduling authority.
+
+// Compact owner-opportunity diagnostics for the steady-state VIDEO_ONLY continuation and
+// runtime-owner progression. While flight recording is enabled, each source-correlated owner
+// invocation is recorded, including repeated identical states. These codes identify
+// flight-recorder reason fields only; they do not participate in runtime eligibility or ownership.
+enum class FlightVideoProgressReason : uint16_t
+{
+  PRESENT_RENDER_CONTINUATION = 240,
+  RUNTIME_PROGRESS_CALL = 241,
+  PQ_PRESENT_READINESS = 242,
+  PQ_FRAME_CALLBACK_PACING = 243,
+  CURRENT_T_RECONCILIATION = 244,
+  // Every coordinator Start attempt: decision is the production VIDEO_GUI qualification
+  // result, including an explicit GUI_ONLY request versus a VIDEO_GUI-to-GUI_ONLY fallback.
+  // facts: diagnostic transaction, owner opportunity, source epoch/sequence/timeline,
+  // ticket authority/value, videoExpected, requested/effective mode, decision, coordinator
+  // state before, exact producer publication present. Diagnostic only.
+  COMPOSITION_START_DECISION = 245,
+  // Exact RenderManager CURRENT-to-runtime-input resolution at the owner boundary.
+  // facts: owner opportunity, runtime owner/generation, CURRENT source/ticket, exact T target
+  // and image generation, runtime target generation, and execution context. Diagnostic only.
+  VIDEO_FRAME_INPUT_RESOLUTION = 246,
+  // SetPresentedVideoFrame transfer result, correlated to the same owner opportunity.
+  // facts: owner opportunity, runtime owner/generation, expected, previous frame/source,
+  // accepted new frame/source. Diagnostic only.
+  VIDEO_FRAME_INPUT_TRANSFER = 247,
+  // Resolution predicates paired with VIDEO_FRAME_INPUT_RESOLUTION.
+  // facts: owner opportunity, videoExpected, CURRENT, ticket-valid, exact T, frame-resolved,
+  // coordinator state; result is FlightVideoFrameResolutionReason. Diagnostic only.
+  VIDEO_FRAME_INPUT_STATE = 248,
+  // One bounded steady-state NORMAL VIDEO_GUI late-T admission decision at PresentRender.
+  // facts: opportunity, source epoch/sequence/timeline, ticket authority/value (zero when the
+  // canonical NORMAL path is ticketless), exact-T/geometry/runtime/source/coordinator/GUI and
+  // target-capacity predicate mask, blocker result, runtime owner/generation, active PTA target
+  // generation. This is diagnostic only; native presentation still uses the existing presenter.
+  NORMAL_VIDEO_GUI_LATE_T_CONTINUATION = 249,
+};
+
+enum class FlightNormalVideoGuiContinuationResult : uint16_t
+{
+  ADMITTED = 0,
+  STEADY_STATE_RUNTIME_UNAVAILABLE = 1,
+  CURRENT_UNAVAILABLE = 2,
+  EXACT_T_UNAVAILABLE = 3,
+  TICKET_REVOKED = 4,
+  GEOMETRY_INVALID = 5,
+  PRESENTED_SOURCE_MISMATCH = 6,
+  FIRST_CANDIDATE = 7,
+  COORDINATOR_NOT_COMPLETE = 8,
+  GUI_CONTENT_UNAVAILABLE = 9,
+  COMPOSITION_TARGET_UNAVAILABLE = 10,
+  OUTPUT_TARGET_UNAVAILABLE = 11,
+  CURRENT_CHANGED_BEFORE_ADMISSION = 12,
+  RUNTIME_REPLACED = 13,
+};
+
+enum class FlightVideoFrameResolutionReason : uint16_t
+{
+  RESOLVED = 0,
+  PRESENTATION_INVALID = 1,
+  RETAINED_WORK_NOT_ELIGIBLE = 2,
+  GEOMETRY_PUBLICATION_ABSENT = 3,
+  GEOMETRY_PUBLICATION_INVALID = 4,
+  PUBLICATION_FRAME_IDENTITY_MISMATCH = 5,
+  RENDERER_EXECUTION_GENERATION_ABSENT = 6,
+  COMPOSITION_GRAPH_ABSENT = 7,
+  EXACT_COMPLETED_VIDEO_TARGET_ABSENT = 8,
+  EXACT_COMPLETED_VIDEO_TARGET_INVALID = 9,
+  RUNTIME_TARGET_IDENTITY_INVALID = 10,
+  RUNTIME_TARGET_GENERATION_ABSENT = 11,
+  RENDER_MANAGER_WORK_TICKET_REVOKED = 12,
+  CANONICAL_GEOMETRY_OR_PLACEMENT_REJECTED = 13,
+};
+
+// One event per steady-state PresentRender owner opportunity. The event observes the existing
+// producer reconciliation gate/result; it never polls completion or changes eligibility.
+// result is FlightCurrentTReconcileReason. facts[0..2] are the
+// RenderManager CURRENT source, [3..4] its exact ticket authority/value, [5..7] the producer's
+// pending-ticket source, [8..9] its ticket authority/value, [10] the production result's pending
+// count (zero when not called) in bits 8+, with the production result enum in bits 0..7 (0xff
+// when not called), and [11] flags: attempted, active producer transaction before/after,
+// pending graph submission before/after, exact completed T before/after, RenderManager ticket
+// validated, producer ticket exactly matched, CURRENT still exact after the call, matching
+// prepared candidate existed before, and reconciledCurrentT (bits 0..11 respectively).
+enum class FlightCurrentTReconcileReason : uint16_t
+{
+  NO_CURRENT_SOURCE = 1,
+  NO_CURRENT_TICKET = 2,
+  NO_PENDING_PRODUCER_TICKET = 3,
+  PRODUCER_TICKET_MISMATCH = 4,
+  RENDER_MANAGER_TICKET_INVALID = 5,
+  EXACT_T_ALREADY_AVAILABLE = 6,
+  RECONCILE_PENDING = 7,
+  RECONCILE_CONTAINED = 8,
+  RECONCILE_STALE_CONTEXT = 9,
+  RECONCILE_STALE_IDENTITY = 10,
+  RECONCILE_INVALID_RESULT = 11,
+  CURRENT_CHANGED_DURING_RECONCILE = 12,
+  SUCCESS_EXACT_T_AVAILABLE = 13,
+  SUCCESS_EXACT_T_UNAVAILABLE = 14,
+};
+
+// PQ_PRESENT_READINESS is emitted for every steady-state presenter readiness evaluation while
+// recording is enabled; unlike the human-readable summary, it is not state-change deduplicated.
+// result is the exact first blocker already selected by the production readiness predicate:
+// 1 READY, 2 OUTPUT_GRAPH_MISSING, 3 PRESENTATION_GRAPH_MISSING,
+// 4 PRESENTATION_GRAPH_NOT_READY, 5 COMPLETED_OUTPUT_NOT_READY,
+// 6 EXPECTED_VIDEO_OUTPUT_NOT_CURRENT, 7 CANDIDATE_OWNER_MISMATCH,
+// 8 RUNTIME_GENERATION_MISMATCH, 9 EXECUTION_CONTEXT_MISMATCH,
+// 10 TARGET_GENERATION_MISMATCH, 11 PRESENTATION_TARGET_INVALID, 12 UNKNOWN.
+// facts[0..2] are completed-output source; [3..4] output ticket authority/value; [5..7] exact
+// RenderManager CURRENT source; [8..9] its exact ticket authority/value; [10..11] runtime owner/
+// generation. Missing output/current/ticket identities are zero. This is observation only and
+// does not invoke or reproduce eligibility checks.
+// PQ_FRAME_CALLBACK_PACING records the existing PrepareRuntimeFramePresentation(false,true)
+// duration between the first and second steady-state readiness checks. facts[0..2] are CURRENT
+// source; [3..4] its ticket authority/value; [5..6] runtime owner/generation; [7] call duration
+// in ns; [8..9] the wait-for-callback/request-feedback arguments. It records the call duration,
+// but does not add a wait or change the pacing decision.
+
+// GUI lifetime events use FlightComponent::RUNTIME / STATE. Reasons 250..256 are bounded
+// ownership censuses/qualification snapshots. Reason 260 is every pool lifecycle attempt/result
+// (value low byte=operation, next byte=VulkanGuiTargetPoolStatus; never deduplicated). Facts:
+// owner, runtime generation, pool generation, slot, slot generation, target generation, lease
+// identity, content generation, packed previous/requested/resulting states, packed consumer
+// before/after, packed current-slot before/after, packed ready/content-valid before/after. Reasons:
+// 250 pool summary,
+// 251 nonterminal pool slot, 252 exact consumer lease, 253 resolver summary, 254 pending resolver
+// entry, 255 retained-content qualification, 256 slot target readiness/context, 257 exact GUI and
+// pixel-probe completion dependencies for each outstanding slot. Slot facts: owner, runtime generation, PTA target
+// generation, pool generation, slot, slot generation, target generation, content generation,
+// content-valid, current-slot, reader count, image generation. Lease facts: owner/runtime/PTA,
+// pool/slot/slot generation, lease ID, completion value, pending, completion-recorded, current,
+// layout. Resolver-entry facts: owner/runtime/PTA, source key/access ordinal, retired,
+// upload-state, upload-command-pending, completed resource, binding, context generation. The
+// retained-qualification event carries evaluated/pass masks followed by exact pool/slot/content/
+// Lease/count identities; qualification bits 0..1 are resolver-clear/frame-ready, bits 2..3 are
+// bridge lease exists/valid, and bits 4..15 are pool lease validity, current slot, content/target,
+// single reader, no pending completion, consumer-owned state, ready target, image, context, layout,
+// working-target contract and exactly-one-owned-slot predicates. Reason 261 records each consumer
+// operation with exact lease/token and present/pending/recorded before/after. Reason 262 records
+// resolver lifecycle (value low byte=operation, next byte=upload/publication result); facts include
+// exact source key and pending Vulkan command-recording instance for joining completion evidence.
+enum class FlightGuiOwnershipReason : uint16_t
+{
+  POOL_SUMMARY = 250,
+  POOL_SLOT = 251,
+  CONSUMER_LEASE = 252,
+  RESOLVER_SUMMARY = 253,
+  RESOLVER_ENTRY = 254,
+  RETAINED_QUALIFICATION = 255,
+  SLOT_TARGET = 256,
+  SLOT_DEPENDENCY = 257,
+  SLOT_LIFECYCLE = 260,
+  CONSUMER_LIFECYCLE = 261,
+  RESOLVER_LIFECYCLE = 262,
+  //! Each pending-draw binding admission attempt; value is its exact result enum.
+  PENDING_BINDING_ADMISSION = 263,
+};
+// Lifecycle-event facts use a single monotonic recorder timestamp. SLOT_LIFECYCLE packs the
+// operation in value[7:0] and VulkanGuiTargetPoolStatus in value[15:8]; slot/read state and
+// count fields contain before/after pairs. CONSUMER_LIFECYCLE records exact lease and completion
+// token plus present/pending/recorded before/after. RESOLVER_LIFECYCLE packs operation in
+// value[7:0] and upload/publication result in value[15:8]; facts include source identity and the
+// exact Vulkan command recording instance while upload work is pending. PENDING_BINDING_ADMISSION
+// records each pending-draw binding result: facts are owner/runtime/context/source, packed resolver
+// and upload state, command recording, upload/image generation, semaphore/timeline, packed queue,
+// and packed descriptor capacity/outstanding/native VkResult. These are transition/attempt
+// records, not state-change-deduplicated snapshots.
+enum class FlightGuiOwnershipOperation : uint16_t
+{
+  GUI_TARGET_ACQUIRE = 1,
+  GUI_TARGET_MARK_PENDING = 2,
+  GUI_TARGET_CANCEL = 3,
+  GUI_TARGET_COMPLETE = 4,
+  GUI_CONTENT_LEASE_ACQUIRE = 5,
+  GUI_CONTENT_LEASE_RELEASE = 6,
+  GUI_READ_RECORD = 7,
+  GUI_READ_PENDING = 8,
+  GUI_READ_COMPLETE = 9,
+  GUI_SLOT_CONTAIN = 10,
+  GUI_RESOLVER_TRANSITION = 11,
+  GUI_READ_RECONCILE_PENDING = 12,
+  GUI_TARGET_RECONCILE_PENDING = 13,
+};
+enum class FlightGuiResolverOperation : uint16_t
+{
+  ENTRY_CREATED = 1,
+  RETIRED_UPLOAD_REMOVED = 2,
+  PUBLICATION_READY = 3,
+  PUBLICATION_FAILED = 4,
+  UPLOAD_MISSING = 5,
+  RETIRED_UPLOAD_COMPLETED = 6,
+  INVALID_COMPLETED_RESOURCE = 7,
+  UPLOAD_TO_PUBLICATION_PENDING = 8,
+  PUBLICATION_FAILED_AFTER_UPLOAD = 9,
+  UPLOAD_CONTAINED = 10,
+  UPLOAD_FAILED = 11,
+  SOURCE_RETIRED = 12,
+  RETIRED_ENTRY_REMOVED = 13,
+  EVICTION_FAILED = 14,
+  READY_ENTRY_EVICTED = 15,
+  PUBLICATION_DEFERRED = 16,
+  UPLOAD_RECONCILE_PENDING = 17,
+};
+
+// PRESENT_RENDER_CONTINUATION facts[5] is the passed-predicate mask and facts[6] is
+// its complement over bits 0..26; facts[7] is a mask of short-circuit predicates not evaluated
+// at this decision. Bits, in order: producer reconciliation yielded exact
+// current T; not first-candidate lane; runtime selected; controller ACTIVE; controller
+// executing; no activation phase; no staged successor; no PQ surface transition; no pending
+// FPA; first promotion consumed; active PTA target exists; target lifecycle ACTIVE; no PTA
+// preparing target; committed runtime is current execution runtime; selected runtime ACTIVE;
+// VIDEO_ONLY; video expected; committed-target generation matches; committed-target identity
+// matches; RenderManager current; ticket present; RenderManager validates ticket; presented
+// identity exists; presented identity matches current; selected runtime is committed owner;
+// RenderManager exists; selected target matches the captured ACTIVE target. facts[0..4] are source
+// and ticket identity; facts[8..11] are runtime owner/generation, producer-reconciliation-attempted,
+// and a bitfield (bit 0 exact current T reconciled, bit 1 steady-state eligible before publication,
+// bit 2 continuation invoked).
+//
+// RUNTIME_PROGRESS_CALL is emitted at each source-correlated function exit as one joined
+// entry/exit observation; repeated equal observations remain separate owner opportunities.
+// facts[0..4] are source/ticket; [5..6] owner/runtime generation; [7] call mode in low 16 bits
+// and call origin in the next 8 bits; [8..9]
+// coordinator entry/exit states (+1, zero means unavailable); [10] bitfield: bit 0 entry
+// coordinator pending at entry, 1 coordinator pending at reconcile decision/reconcile attempted,
+// 2 reached COMPLETE, 3 reached COMPOSITION_COMPLETE, 4 VIDEO_UNAVAILABLE from reconcile,
+// 5 PQ admission queried, 6 capacity admitted, 7 publication occupied, 8 output lease held,
+// 9 completed output held, 10 same-call Start's non-mutating prerequisites appear ready (not a
+// promise that lease acquisition will succeed), 11 Start attempted, 12 VIDEO_UNAVAILABLE from
+// Start, 13 PQ handoff attempted, 14..16 PQ admission blocker enum, 17..20/21..24 composition
+// executor entry/exit state, 25..28/29..32 GUI executor entry/exit state, 33..36/37..40 PQ
+// executor entry/exit state, 41..48 last composition decision, 49..55 reconcile result (+1),
+// 57..60 Start result (+1). facts[11] is the last coordinator/PQ result (+1).
 
 // Stable diagnostic stage identifiers for the synchronous Vulkan Video producer path.
 // These are observations only; they grant no execution or completion authority.
@@ -94,10 +821,56 @@ enum class FlightVideoStage : uint16_t
   VULKAN_QUEUE_MUTEX_WAIT_END = 94,
 };
 
+// Reason codes for the owner-thread queued VIDEO_GUI preparation bridge.
+// These are observations only and deliberately do not imply readiness or authority.
+enum class FlightQueuedPreparationReason : uint16_t
+{
+  NONE = 0,
+  NO_PRODUCER_CANDIDATE = 210,
+  SNAPSHOT_UNAVAILABLE = 211,
+  T_COMPLETION_PENDING = 212,
+  CURRENT_SELECTION_UNAVAILABLE = 213,
+  SOURCE_ALREADY_CURRENT = 214,
+  SOURCE_SELECTION_ADVANCED = 215,
+  PREPARATION_ALREADY_OWNED = 216,
+  COMPOSITION_RESOURCE_OCCUPIED = 217,
+  AUTHORITY_INVALIDATED = 218,
+  PREPARATION_READ_UNAVAILABLE = 219,
+  GEOMETRY_OR_TARGET_UNAVAILABLE = 220,
+  COMPOSITION_SUBMITTED = 221,
+  COMPOSITION_COMPLETED = 222,
+  PREPARED_RESULT_ADOPTED = 223,
+  COMPOSITION_FAILED = 224,
+  PRODUCER_COMPLETION_CONTAINED = 225,
+  GUI_CONTENT_UNAVAILABLE = 226,
+};
+
+// Producer isolated-target ownership observations. These records describe the existing pool
+// entries and target reader records; they do not reserve, release, or otherwise mutate them.
+// A capacity snapshot is a linked summary (reason 40), one row per pool entry (41), followed by
+// one row per exact outstanding reader (42). facts are documented at the emitting call sites.
+enum class FlightProducerTargetReason : uint16_t
+{
+  CAPACITY_SNAPSHOT = 40,
+  CAPACITY_ENTRY = 41,
+  CAPACITY_READER = 42,
+  RESERVATION = 43,
+  COMMIT = 44,
+  RELEASE_REQUEST = 45,
+  CANCEL = 46,
+  RECLAIM_FREE = 47,
+  RESERVATION_RESULT = 48,
+  STABLE_PROMOTION = 49,
+  PRESENTATION_USE = 50,
+};
+
 // Facts for VIDEO_PRODUCER events: source epoch/sequence/timeline, ticket
 // authority/value, renderer slot index/generation, renderer execution generation,
 // runtime generation, graphics execution-context generation, target generation,
-// and work generation (in that order).
+// and work generation (in that order). NO_PRODUCER_CANDIDATE (reason 210) is the
+// deliberate exception: source/ticket/slot/renderer/work fields are zero because no candidate
+// exists; runtime generation, execution-context generation, target generation and runtime owner
+// occupy facts 8-11.
 struct FlightVideoWorkIdentity
 {
   uint64_t sourceEpoch{};
@@ -115,9 +888,12 @@ struct FlightVideoWorkIdentity
 
   [[nodiscard]] std::array<uint64_t, 12> Facts() const noexcept
   {
-    return {sourceEpoch, sourceSequence, timelineGeneration, ticketAuthorityGeneration,
-            ticketValue, slotIndex, slotGeneration, rendererExecutionGeneration,
-            runtimeGeneration, executionContextGeneration, targetGeneration, workGeneration};
+    return {sourceEpoch,        sourceSequence,
+            timelineGeneration, ticketAuthorityGeneration,
+            ticketValue,        slotIndex,
+            slotGeneration,     rendererExecutionGeneration,
+            runtimeGeneration,  executionContextGeneration,
+            targetGeneration,   workGeneration};
   }
 };
 
@@ -172,6 +948,38 @@ private:
   std::atomic<uint64_t> m_dropped{0};
 };
 
+// Diagnostic-only state-change suppression. The key describes an observation already made
+// authoritative elsewhere; this cache grants no playback or resource authority.
+class FlightRecorderTransitionDeduplicator
+{
+public:
+  static constexpr std::size_t SLOT_COUNT = 17;
+  using Key = std::array<uint64_t, 16>;
+
+  [[nodiscard]] bool ShouldRecord(std::size_t slot, const Key& key) noexcept
+  {
+    if (slot >= m_keys.size() || (m_keys[slot] && *m_keys[slot] == key))
+      return false;
+    m_keys[slot] = key;
+    return true;
+  }
+
+  void Reset(std::size_t slot) noexcept
+  {
+    if (slot < m_keys.size())
+      m_keys[slot].reset();
+  }
+
+  void ResetAll() noexcept
+  {
+    for (auto& key : m_keys)
+      key.reset();
+  }
+
+private:
+  std::array<std::optional<Key>, SLOT_COUNT> m_keys;
+};
+
 // Fixed numeric fact tuple, interpreted at each call site and documented alongside its source.
 void RecordFlightEvent(FlightComponent component,
                        FlightEvent event,
@@ -183,8 +991,7 @@ class FlightVideoSpan
 {
 public:
   FlightVideoSpan(FlightVideoStage stage, FlightVideoWorkIdentity identity) noexcept;
-  FlightVideoSpan(FlightVideoStage stage,
-                  std::optional<FlightVideoWorkIdentity> identity) noexcept;
+  FlightVideoSpan(FlightVideoStage stage, std::optional<FlightVideoWorkIdentity> identity) noexcept;
   ~FlightVideoSpan();
   FlightVideoSpan(const FlightVideoSpan&) = delete;
   FlightVideoSpan& operator=(const FlightVideoSpan&) = delete;
@@ -216,6 +1023,7 @@ public:
 
 private:
   friend void RecordFlightVideoLogDuration(uint64_t durationNs) noexcept;
+  friend std::optional<FlightVideoWorkIdentity> CurrentFlightVideoWorkIdentity() noexcept;
   FlightVideoWorkIdentity m_identity;
   FlightVideoTraceScope* m_previous{};
   uint64_t m_logDurationNs{};
@@ -224,6 +1032,107 @@ private:
 };
 
 [[nodiscard]] bool HasFlightVideoTraceScope() noexcept;
+[[nodiscard]] std::optional<FlightVideoWorkIdentity> CurrentFlightVideoWorkIdentity() noexcept;
 void RecordFlightVideoLogDuration(uint64_t durationNs) noexcept;
 [[nodiscard]] uint64_t FlightRecorderMonotonicNowNs() noexcept;
+//! Clock identifier used by FlightRecorderMonotonicNowNs(), or zero when not comparable.
+[[nodiscard]] uint64_t FlightRecorderMonotonicClockId() noexcept;
+[[nodiscard]] uint64_t NextFlightDiagnosticIdentity() noexcept;
+[[nodiscard]] uint64_t CurrentFlightApplicationIteration() noexcept;
+[[nodiscard]] uint64_t CurrentFlightDiagnosticOpportunityIdentity() noexcept;
+
+class FlightDiagnosticOpportunityScope
+{
+public:
+  explicit FlightDiagnosticOpportunityScope(uint64_t identity) noexcept;
+  ~FlightDiagnosticOpportunityScope();
+  FlightDiagnosticOpportunityScope(const FlightDiagnosticOpportunityScope&) = delete;
+  FlightDiagnosticOpportunityScope& operator=(const FlightDiagnosticOpportunityScope&) = delete;
+
+private:
+  uint64_t m_previous{};
+};
+[[nodiscard]] uint64_t CurrentFlightInputIdentity() noexcept;
+[[nodiscard]] uint64_t CurrentFlightKeyRepeatOrdinal() noexcept;
+[[nodiscard]] uint64_t CurrentFlightGuiNavigationMutationIdentity() noexcept;
+struct FlightGuiNavigationProvenance
+{
+  uint64_t mutationIdentity{};
+  uint64_t inputIdentity{};
+  uint64_t applicationIteration{};
+  uint64_t coalescedFromMutationIdentity{};
+  uint64_t coalescedMutationCount{};
+};
+//! Cross-owner diagnostic mailbox. This is observation only and never drives GUI state.
+[[nodiscard]] FlightGuiNavigationProvenance CurrentFlightGuiNavigationProvenance() noexcept;
+void SetCurrentFlightGuiNavigationMutationIdentity(uint64_t identity,
+                                                   uint64_t inputIdentity = 0,
+                                                   uint64_t applicationIteration = 0) noexcept;
+[[nodiscard]] uint64_t CurrentFlightGuiNavigationInputIdentity() noexcept;
+[[nodiscard]] uint64_t CurrentFlightGuiNavigationApplicationIteration() noexcept;
+void ClearCurrentFlightGuiNavigationProvenance() noexcept;
+void ClearCurrentFlightGuiNavigationProvenanceIfMatches(uint64_t mutationIdentity) noexcept;
+
+class FlightKeyRepeatOrdinalScope
+{
+public:
+  explicit FlightKeyRepeatOrdinalScope(uint64_t ordinal) noexcept;
+  ~FlightKeyRepeatOrdinalScope();
+  FlightKeyRepeatOrdinalScope(const FlightKeyRepeatOrdinalScope&) = delete;
+  FlightKeyRepeatOrdinalScope& operator=(const FlightKeyRepeatOrdinalScope&) = delete;
+
+private:
+  uint64_t m_previous{};
+};
+
+class FlightApplicationIterationScope
+{
+public:
+  explicit FlightApplicationIterationScope(uint64_t identity) noexcept;
+  ~FlightApplicationIterationScope();
+  FlightApplicationIterationScope(const FlightApplicationIterationScope&) = delete;
+  FlightApplicationIterationScope& operator=(const FlightApplicationIterationScope&) = delete;
+
+private:
+  uint64_t m_previous{};
+};
+
+class FlightInputEventScope
+{
+public:
+  explicit FlightInputEventScope(uint64_t identity, uint64_t repeatOrdinal = 0) noexcept;
+  ~FlightInputEventScope();
+  FlightInputEventScope(const FlightInputEventScope&) = delete;
+  FlightInputEventScope& operator=(const FlightInputEventScope&) = delete;
+
+private:
+  uint64_t m_previous{};
+  uint64_t m_previousRepeatOrdinal{};
+};
+
+// Span facts reserve [0] for operation identity, [1] for the application-loop correlation,
+// [2..10] for call-site facts and [11] for duration on SPAN_END.
+class FlightDiagnosticSpan
+{
+public:
+  FlightDiagnosticSpan(FlightGuiPathReason reason,
+                       const std::array<uint64_t, 9>& facts = {}) noexcept;
+  ~FlightDiagnosticSpan();
+  FlightDiagnosticSpan(const FlightDiagnosticSpan&) = delete;
+  FlightDiagnosticSpan& operator=(const FlightDiagnosticSpan&) = delete;
+  void SetResult(uint16_t result) noexcept { m_result = result; }
+  [[nodiscard]] uint64_t Identity() const noexcept { return m_facts[0]; }
+  void SetFact(std::size_t index, uint64_t value) noexcept
+  {
+    if (index < 9)
+      m_facts[index + 2] = value;
+  }
+
+private:
+  FlightGuiPathReason m_reason;
+  std::array<uint64_t, 12> m_facts{};
+  uint64_t m_startNs{};
+  uint16_t m_result{};
+  bool m_active{};
+};
 } // namespace KODI::UTILS

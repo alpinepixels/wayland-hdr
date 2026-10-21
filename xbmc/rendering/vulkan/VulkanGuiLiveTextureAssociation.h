@@ -19,6 +19,7 @@ public:
   }
 
   [[nodiscard]] VulkanGuiTextureResolveResult Resolve(const CTexture& texture) noexcept;
+  [[nodiscard]] VulkanGuiTextureResolveResult ResolveForDraw(const CTexture& texture) noexcept;
   [[nodiscard]] VulkanGuiTextureResolverPollStatus Poll() noexcept { return m_resolver ? m_resolver->Poll() : VulkanGuiTextureResolverPollStatus::FAILED; }
   void SetResolver(VulkanGuiTextureResolver& resolver) noexcept { m_resolver = &resolver; }
   [[nodiscard]] std::size_t AssociationCount() const noexcept { return m_sources.size(); }
@@ -27,6 +28,8 @@ public:
       GUITextureSourceIdentity identity) const noexcept;
 
 private:
+  [[nodiscard]] VulkanGuiTextureResolveResult ResolveInternal(const CTexture& texture,
+                                                              bool allowPendingDependency) noexcept;
   struct Entry
   {
     std::shared_ptr<const VulkanGuiTextureSourceSnapshot> snapshot;

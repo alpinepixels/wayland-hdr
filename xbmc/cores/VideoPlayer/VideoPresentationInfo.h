@@ -9,6 +9,7 @@
 #pragma once
 
 #include "VideoColorPolicy.h"
+#include "VideoPresentationGeometry.h"
 #include "VideoExecutionScanState.h"
 #include "ImportedVideoRepresentation.h"
 #include "VideoScaleRelationship.h"
@@ -182,6 +183,22 @@ struct VideoPresentationInfo
   }
 
   [[nodiscard]] bool IsCurrent() const noexcept { return current && IsValid(); }
+};
+
+// Revocable, read-only geometry inputs for preparation of an exact queued
+// source. The ticket binds slot/timeline/renderer/runtime/target/output-policy
+// generations; geometry binds that source's own layout to the current semantic
+// transform identity. This value grants no CURRENT or presentation authority.
+struct VideoPresentationPreparationSnapshot
+{
+  VideoPresentationWorkTicket workTicket;
+  VideoPresentationGeometryPublication geometry;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return workTicket.IsValid() && geometry.IsStructurallyValid() &&
+           geometry.frame == workTicket.source && geometry.source.frame == workTicket.source;
+  }
 };
 
 [[nodiscard]] inline bool IsCurrentNativePresentation(

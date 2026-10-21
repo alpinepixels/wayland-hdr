@@ -24,6 +24,7 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/CharsetConverter.h"
+#include "utils/FlightRecorder.h"
 #include "utils/MathUtils.h"
 #include "utils/SortUtils.h"
 #include "utils/StringUtils.h"
@@ -416,6 +417,40 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
   // stop the timer on any other action
   m_matchTimer.Stop();
 
+  const bool navigationAction = action.GetID() == ACTION_MOVE_LEFT ||
+                                action.GetID() == ACTION_MOVE_RIGHT ||
+                                action.GetID() == ACTION_MOVE_UP ||
+                                action.GetID() == ACTION_MOVE_DOWN;
+  const int selectedBefore = navigationAction ? GetSelectedItem() : -1;
+  const float scrollAccumulatorBefore = navigationAction ? m_scrollItemsPerFrame : 0.0f;
+  const auto recordNavigation = [&](bool handled, unsigned int movesApplied,
+                                    unsigned int frameDurationMs) {
+    if (!navigationAction || !KODI::UTILS::FlightRecorderIsEnabled())
+      return;
+    const int selectedAfter = GetSelectedItem();
+    const uint64_t mutationIdentity = KODI::UTILS::NextFlightDiagnosticIdentity();
+    const bool selectionChanged = selectedBefore != selectedAfter;
+    if (selectionChanged)
+      KODI::UTILS::SetCurrentFlightGuiNavigationMutationIdentity(
+          mutationIdentity, KODI::UTILS::CurrentFlightInputIdentity(),
+          KODI::UTILS::CurrentFlightApplicationIteration());
+    const auto toMicros = [](float value) {
+      return static_cast<uint64_t>(std::max(0.0f, value) * 1000000.0f + 0.5f);
+    };
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        handled ? 1 : 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_MUTATION),
+        {mutationIdentity, KODI::UTILS::CurrentFlightInputIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(),
+         KODI::UTILS::CurrentFlightKeyRepeatOrdinal(), static_cast<uint64_t>(GetID()),
+         static_cast<uint64_t>(action.GetID()), action.GetHoldTime(),
+         static_cast<uint64_t>(static_cast<int64_t>(selectedBefore)),
+         static_cast<uint64_t>(static_cast<int64_t>(selectedAfter)),
+         toMicros(scrollAccumulatorBefore), toMicros(m_scrollItemsPerFrame),
+         (static_cast<uint64_t>(frameDurationMs) << 32) | movesApplied});
+  };
+
   switch (action.GetID())
   {
   case ACTION_MOVE_LEFT:
@@ -425,7 +460,11 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
   case ACTION_NAV_BACK:
   case ACTION_PREVIOUS_MENU:
     {
-      if (!HasFocus()) return false;
+      if (!HasFocus())
+      {
+        recordNavigation(false, 0, 0);
+        return false;
+      }
 
       if (action.GetHoldTime() > HOLD_TIME_START &&
         ((m_orientation == VERTICAL && (action.GetID() == ACTION_MOVE_UP || action.GetID() == ACTION_MOVE_DOWN)) ||
@@ -443,16 +482,22 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
         m_lastHoldTime = CTimeUtils::GetFrameTime();
 
         if(m_scrollItemsPerFrame < 1.0f)//not enough hold time accumulated for one step
+        {
+          recordNavigation(true, 0, frameDuration);
           return true;
+        }
 
+        unsigned int movesApplied = 0;
         while (m_scrollItemsPerFrame >= 1)
         {
           if (action.GetID() == ACTION_MOVE_LEFT || action.GetID() == ACTION_MOVE_UP)
             MoveUp(false);
           else
             MoveDown(false);
+          ++movesApplied;
           m_scrollItemsPerFrame--;
         }
+        recordNavigation(true, movesApplied, frameDuration);
         return true;
       }
       else
@@ -461,7 +506,9 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
         //a sane initial value for calculating m_scrollItemsPerPage
         m_lastHoldTime = CTimeUtils::GetFrameTime();
         m_scrollItemsPerFrame = 0.0f;
-        return CGUIControl::OnAction(action);
+        const bool handled = CGUIControl::OnAction(action);
+        recordNavigation(handled, 0, 0);
+        return handled;
       }
     }
   case ACTION_CONTEXT_MENU:

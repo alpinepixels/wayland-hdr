@@ -1,6 +1,10 @@
 #include "VulkanPqWaylandPresentationExecutor.h"
 
 #include "VulkanImageLayout.h"
+#include "utils/FlightRecorder.h"
+
+#include <cstdint>
+#include <type_traits>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -8,6 +12,14 @@ namespace
 {
 constexpr VkFormat PQ_FORMAT = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 constexpr VkImageLayout SOURCE_LAYOUT = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+template<typename Handle>
+uint64_t HandleValue(Handle handle) noexcept
+{
+  if constexpr (std::is_pointer_v<Handle>)
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+  else
+    return static_cast<uint64_t>(handle);
+}
 }
 
 bool IsVulkanPqPresentationCompatible(const VulkanCompletedPqOutput& output,
@@ -69,7 +81,10 @@ VulkanPqWaylandPresentationExecutor::VulkanPqWaylandPresentationExecutor(
 
 VulkanPqWaylandPresentationExecutor::~VulkanPqWaylandPresentationExecutor()
 {
-  if (m_state == VulkanWaylandPresentationStatus::PENDING)
+  if (m_state == VulkanWaylandPresentationStatus::PENDING ||
+      m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
+      m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+      m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
     Contain(true);
 }
 
@@ -89,11 +104,97 @@ void VulkanPqWaylandPresentationExecutor::Contain(bool submitted) noexcept
   m_state = VulkanWaylandPresentationStatus::COMPLETION_FAILED;
 }
 
+bool VulkanPqWaylandPresentationExecutor::RetireUnsubmittedOutput() noexcept
+{
+  if (!m_output)
+    return true;
+  if (!m_output->lease.IsValid() ||
+      m_output->lease.RetireComplete() != VulkanOutputTargetPoolStatus::RETIRED)
+    return false;
+  m_output.reset();
+  return true;
+}
+
+VulkanWaylandPresentationStatus
+VulkanPqWaylandPresentationExecutor::CancelAcquireRequest() noexcept
+{
+  if (m_state != VulkanWaylandPresentationStatus::ACQUIRE_PENDING &&
+      m_state != VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
+    return m_state;
+  return BeginAcquireCancellation();
+}
+
+VulkanWaylandPresentationStatus
+VulkanPqWaylandPresentationExecutor::BeginAcquireCancellation() noexcept
+{
+  if (m_permit && !m_permitCancellationNotified)
+  {
+    if (m_permitCallbacks.cancelIssue)
+      m_permitCallbacks.cancelIssue(m_permitCallbacks.context, *m_permit);
+    m_permitCancellationNotified = true;
+  }
+  if (m_acquired.swapchainGeneration == 0)
+  {
+    if (!RetireUnsubmittedOutput())
+    {
+      m_state = VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED;
+      return m_state;
+    }
+    m_state = VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED;
+    return m_state;
+  }
+  m_state = VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING;
+  return AdvanceAcquireCancellation();
+}
+
+VulkanWaylandPresentationStatus
+VulkanPqWaylandPresentationExecutor::AdvanceAcquireCancellation() noexcept
+{
+  if (m_state != VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+      !m_lifecycle || !m_swapchain || m_acquired.swapchainGeneration == 0)
+    return m_state;
+  const auto ready = m_swapchain->PollAcquireReady(m_acquired);
+  if (ready == VulkanWaylandAcquireStatus::NOT_READY)
+    return m_state;
+  if (ready != VulkanWaylandAcquireStatus::ACQUIRED)
+  {
+    m_state = VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED;
+    return m_state;
+  }
+  const auto released = m_lifecycle->AbandonAcquired(*m_swapchain, m_acquired);
+  if (released != VulkanWaylandFrameStatus::SUCCESS)
+  {
+    // Keep the lifecycle's exact ACQUIRED image record alive. Without the maintenance
+    // release authority, releasing or reusing this image would be unsafe.
+    m_state = VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED;
+    return m_state;
+  }
+  m_acquired = {};
+  if (!RetireUnsubmittedOutput())
+  {
+    m_state = VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED;
+    return m_state;
+  }
+  m_state = VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED;
+  return m_state;
+}
+
 VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
     uint32_t semaphoreIndex, uint64_t timeout) noexcept
 {
-  if (m_state != VulkanWaylandPresentationStatus::COMPLETE)
+  if (m_state != VulkanWaylandPresentationStatus::COMPLETE &&
+      m_state != VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::STATE);
+  if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
+  {
+    semaphoreIndex = m_pendingSemaphoreIndex;
+    timeout = m_pendingAcquireTimeout;
+  }
+  if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
+    return AdvanceAcquireCancellation();
+  if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED ||
+      m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+    return m_state;
   if (!m_output)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::MISSING_PUBLICATION);
   if (!m_swapchain)
@@ -133,9 +234,12 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
         m_permit->output.runtimeGeneration == m_runtimeGeneration &&
         m_permit->presentationTargetIdentity.IsValid() && m_permit->feedbackId != 0 &&
         m_permitCallbacks.context && m_permitCallbacks.beginIssue &&
-        m_permitCallbacks.finishIssue;
+        m_permitCallbacks.finishIssue && m_permitCallbacks.validateIssue &&
+        m_permitCallbacks.cancelIssue;
     if (!exactPermit)
       return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_EXECUTION_IDENTITY);
+    if (!m_permitCallbacks.validateIssue(m_permitCallbacks.context, *m_permit))
+      return BeginAcquireCancellation();
   }
   else if (m_permit)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_EXECUTION_IDENTITY);
@@ -155,10 +259,13 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
       case VulkanWaylandFrameStatus::TIMEOUT:
         return VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT;
       case VulkanWaylandFrameStatus::OUT_OF_DATE:
+        static_cast<void>(BeginAcquireCancellation());
         return VulkanWaylandPresentationStatus::ACQUIRE_OUT_OF_DATE;
       case VulkanWaylandFrameStatus::SURFACE_LOST:
+        static_cast<void>(BeginAcquireCancellation());
         return VulkanWaylandPresentationStatus::ACQUIRE_SURFACE_LOST;
       case VulkanWaylandFrameStatus::DEVICE_LOST:
+        static_cast<void>(BeginAcquireCancellation());
         return VulkanWaylandPresentationStatus::ACQUIRE_DEVICE_LOST;
       case VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING:
         m_waitingForPresentRelease = true;
@@ -167,11 +274,57 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
         return VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_UNSUPPORTED;
       case VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED:
         return VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_FAILED;
+      case VulkanWaylandFrameStatus::ACQUIRE_PENDING:
+        m_pendingSemaphoreIndex = semaphoreIndex;
+        m_pendingAcquireTimeout = timeout;
+        m_state = VulkanWaylandPresentationStatus::ACQUIRE_PENDING;
+        if (!m_acquireWaitReported && KODI::UTILS::FlightRecorderIsEnabled())
+        {
+          const auto* source = m_output->videoSourceIdentity
+                                   ? &*m_output->videoSourceIdentity
+                                   : nullptr;
+          const auto& target = m_output->view.handle;
+          KODI::UTILS::RecordFlightEvent(
+              KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+              KODI::UTILS::FlightEvent::DEFER, 0, 107,
+              {source ? source->epoch : 0, source ? source->sequence : 0,
+               source ? source->timelineGeneration : 0,
+               m_output->workTicket
+                   ? m_output->workTicket->identity.authorityGeneration
+                   : 0,
+               m_output->workTicket ? m_output->workTicket->identity.value : 0,
+               target.poolGeneration, target.slot, target.slotGeneration,
+               target.targetGeneration, m_permit ? m_permit->identity.value : 0,
+               m_permit ? m_permit->feedbackId : 0,
+               HandleValue(m_acquired.acquireFence)});
+          m_acquireWaitReported = true;
+        }
+        return VulkanWaylandPresentationStatus::ACQUIRE_PENDING;
       default:
         return VulkanWaylandPresentationStatus::ACQUIRE_FAILED;
     }
   }
+  if (m_acquireWaitReported && KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto* source = m_output->videoSourceIdentity ? &*m_output->videoSourceIdentity : nullptr;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::COMPLETE,
+        0, 108,
+        {source ? source->epoch : 0, source ? source->sequence : 0,
+         source ? source->timelineGeneration : 0,
+         m_output->workTicket ? m_output->workTicket->identity.authorityGeneration : 0,
+         m_output->workTicket ? m_output->workTicket->identity.value : 0,
+         m_output->view.handle.poolGeneration, m_output->view.handle.slot,
+         m_output->view.handle.slotGeneration, m_output->view.handle.targetGeneration,
+         m_permit ? m_permit->identity.value : 0,
+         m_permit ? m_permit->feedbackId : 0, HandleValue(m_acquired.acquireFence)});
+  }
+  m_state = VulkanWaylandPresentationStatus::COMPLETE;
+  m_acquireWaitReported = false;
   m_waitingForPresentRelease = false;
+  if (m_permit &&
+      !m_permitCallbacks.validateIssue(m_permitCallbacks.context, *m_permit))
+    return BeginAcquireCancellation();
   if (m_swapchain->Image(m_acquired.index) == VK_NULL_HANDLE)
   {
     m_invalidInput = VulkanWaylandPresentationInvalidInput::ACQUIRED_IMAGE;
@@ -205,13 +358,25 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
   VulkanImageLayoutBarrierIntent sourceToCopy{};
   VulkanImageLayoutBarrierIntent destinationToCopy{};
   if (!GetVulkanImageLayoutBarrierIntent(SOURCE_LAYOUT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                          sourceToCopy) ||
-      !GetVulkanImageLayoutBarrierIntent(oldDestination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                          destinationToCopy) ||
-      !m_output->lease.RecordCompletedReadLayoutBarrier(
+                                          sourceToCopy))
+  {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::SOURCE_BARRIER_INTENT;
+    static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
+    Contain(false);
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+  if (!GetVulkanImageLayoutBarrierIntent(oldDestination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                          destinationToCopy))
+  {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::DESTINATION_BARRIER_INTENT;
+    static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
+    Contain(false);
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+  if (!m_output->lease.RecordCompletedReadLayoutBarrier(
           m_recording.commandBuffer, SOURCE_LAYOUT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))
   {
-    m_invalidInput = VulkanWaylandPresentationInvalidInput::BARRIER_INTENT;
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::SOURCE_READ_BARRIER;
     static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
@@ -249,6 +414,7 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
       !GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, presentIntent))
   {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::POST_COPY_BARRIER_INTENT;
     static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
@@ -282,15 +448,32 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
     Contain(false);
     return VulkanWaylandPresentationStatus::COMMAND_END_FAILED;
   }
+  const VulkanBinarySemaphoreSignal signal{m_swapchain->RenderFinishedSemaphore(m_acquired.index)};
   const VulkanBinarySemaphoreWait wait{m_acquired.acquireSemaphore,
                                        VK_PIPELINE_STAGE_TRANSFER_BIT};
-  const VulkanBinarySemaphoreSignal signal{m_swapchain->RenderFinishedSemaphore(m_acquired.index)};
-  const VulkanCommandSubmitSynchronization sync{&wait, 1, &signal, 1};
+  const VulkanCommandSubmitSynchronization sync{
+      m_acquired.acquireSemaphore != VK_NULL_HANDLE ? &wait : nullptr,
+      m_acquired.acquireSemaphore != VK_NULL_HANDLE ? 1U : 0U, &signal, 1};
   if (m_commandPool->Submit(m_recording, m_identity, *m_completion, sync, m_token) !=
       VulkanCommandSubmitStatus::SUCCESS)
   {
     Contain(true);
     return VulkanWaylandPresentationStatus::SUBMIT_FAILED;
+  }
+  if (KODI::UTILS::FlightRecorderIsEnabled() && m_output->videoSourceIdentity)
+  {
+    const auto& sourceIdentity = *m_output->videoSourceIdentity;
+    const auto& target = m_output->lease.Handle();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+        KODI::UTILS::FlightEvent::STATE, 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::SOURCE_BINDING),
+        {m_recording.instance.value, sourceIdentity.epoch, sourceIdentity.sequence,
+         sourceIdentity.timelineGeneration,
+         m_output->workTicket ? m_output->workTicket->identity.authorityGeneration : 0,
+         m_output->workTicket ? m_output->workTicket->identity.value : 0,
+         target.poolGeneration, target.slot, target.slotGeneration, target.targetGeneration,
+         m_token.timelineValue, m_identity.contextGeneration});
   }
   m_token.presentationGeneration = m_swapchain->Generation();
   if (m_output->lease.MarkCompletedReadSubmitted(m_token) !=
@@ -311,8 +494,72 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
     Contain(true);
     return VulkanWaylandPresentationStatus::AUTHORIZATION_REJECTED;
   }
+  // This is the final Kodi-owned observation point before VulkanWaylandFrameLifecycle::Present
+  // reaches vkQueuePresentKHR. The first record pair (290/291) carries the activation and
+  // policy gates; this record joins that exact decision to the acquired WSI image.
+  if (KODI::UTILS::FlightRecorderIsEnabled() && m_output)
+  {
+    const auto& source = m_output->videoSourceIdentity;
+    const auto& ticket = m_output->workTicket;
+    const auto& handle = m_output->lease.Handle();
+    const uint64_t acquireState =
+        static_cast<uint64_t>(m_acquired.acquireFence != VK_NULL_HANDLE) |
+        (static_cast<uint64_t>(m_acquired.acquireSemaphore != VK_NULL_HANDLE) << 1U);
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+        1, 294,
+        {m_permitCallbacks.diagnosticWsiDecisionIdentity,
+         m_permit ? m_permit->identity.value : 0,
+         m_permit ? m_permit->feedbackId : 0,
+         source ? source->epoch : 0,
+         source ? source->sequence : 0,
+         source ? source->timelineGeneration : 0,
+         ticket ? ticket->identity.authorityGeneration : 0,
+         ticket ? ticket->identity.value : 0,
+         m_output->publicationGeneration, handle.poolGeneration, handle.slot,
+         handle.slotGeneration});
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+        2, 294,
+        {m_permitCallbacks.diagnosticWsiDecisionIdentity,
+         handle.targetGeneration, m_acquired.index, m_acquired.swapchainGeneration,
+         m_acquired.imageGeneration, m_identity.contextGeneration, m_runtimeGeneration,
+         m_candidate.value,
+         static_cast<uint64_t>(m_presentQueue.family),
+         static_cast<uint64_t>(m_presentQueue.index), acquireState,
+         1}); // Native call is next; compositor feedback remains a separate later event.
+  }
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
                                             m_acquired, presentOperation);
+  // Bind the source-authorized attempt to the exact WSI image/operation returned by
+  // vkQueuePresentKHR. This is a diagnostic join key, not a compositor commit ID: Vulkan does
+  // not expose the Wayland wl_surface commit serial created inside the WSI implementation.
+  if (KODI::UTILS::FlightRecorderIsEnabled() && m_output->videoSourceIdentity)
+  {
+    const auto& source = *m_output->videoSourceIdentity;
+    const auto& ticket = m_output->workTicket;
+    const uint64_t facts11 = static_cast<uint32_t>(presentOperation.result) |
+                             (static_cast<uint64_t>(m_acquired.acquireFence != VK_NULL_HANDLE)
+                              << 32U) |
+                             (static_cast<uint64_t>(m_acquired.acquireSemaphore != VK_NULL_HANDLE)
+                              << 33U) |
+                             (static_cast<uint64_t>(presentOperation.releaseFenceRequired) << 34U);
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+        presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED
+            ? KODI::UTILS::FlightEvent::SUBMIT
+            : presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED
+                  ? KODI::UTILS::FlightEvent::REJECT
+                  : KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(presentOperation.result), 112,
+        {source.epoch, source.sequence, source.timelineGeneration,
+         ticket ? ticket->identity.authorityGeneration : 0,
+         ticket ? ticket->identity.value : 0,
+         m_permit ? m_permit->feedbackId : 0, presentOperation.identity.serial,
+         presentOperation.identity.surfaceGeneration,
+         presentOperation.identity.swapchainGeneration, m_acquired.index,
+         presentOperation.identity.imageGeneration, facts11});
+  }
   if (m_permit)
   {
     const auto& identity = presentOperation.identity;
@@ -346,6 +593,22 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
 
 VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile() noexcept
 {
+  if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
+    return AdvanceAcquireCancellation();
+  if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED ||
+      m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+    return m_state;
+  if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
+  {
+    const auto status = Execute(m_pendingSemaphoreIndex, m_pendingAcquireTimeout);
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
+        status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT)
+      return status;
+    if (status == VulkanWaylandPresentationStatus::SUCCESS ||
+        status == VulkanWaylandPresentationStatus::ACQUIRE_SUBOPTIMAL)
+      return m_state;
+    return status;
+  }
   if (m_state == VulkanWaylandPresentationStatus::COMPLETE && m_waitingForPresentRelease)
   {
     const auto status = m_lifecycle->PollAcquiredPresentRelease(*m_swapchain, m_acquired);

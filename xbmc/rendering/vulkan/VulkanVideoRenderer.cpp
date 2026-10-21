@@ -671,7 +671,7 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
     RetireOutputPreparationTarget();
 
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO,
+        LOGDEBUG,
         "R1-NATIVE-T-PREP result=WAIT "
         "reason=FRAME_AUTHORITY_MISSING handle={}",
         handle.ToString());
@@ -684,7 +684,7 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
     RetireOutputPreparationTarget();
 
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO,
+        LOGDEBUG,
         "R1-NATIVE-T-PREP result=WAIT "
         "reason=FIELD_ROUTE_NOT_R1 handle={} fieldFlags={}",
         handle.ToString(), fieldFlags);
@@ -701,7 +701,7 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
     RetireOutputPreparationTarget();
 
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO,
+        LOGDEBUG,
         "R1-NATIVE-T-PREP result=WAIT "
         "reason=RUNTIME_INVALID handle={}",
         handle.ToString());
@@ -720,7 +720,7 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
     RetireOutputPreparationTarget();
 
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO,
+        LOGDEBUG,
         "R1-NATIVE-T-PREP result=WAIT "
         "reason=EXACT_COMPLETED_TARGET_MISSING "
         "handle={} source={}:{}:{}",
@@ -830,7 +830,7 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
   m_outputPreparationPublicationIdentity = identity;
 
   KODI_VULKAN_DIAGNOSTIC_LOGF(
-      LOGINFO,
+      LOGDEBUG,
       "R1-NATIVE-T-PREP result=READY "
       "handle={} source={}:{}:{} execution={} "
       "targetGeneration={} imageGeneration={} producerGeneration={}",
@@ -863,7 +863,7 @@ void VulkanVideoRenderer::PrepareQualifiedOutputRenderTarget(
     RetireOutputPreparationTarget();
 
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO,
+        LOGDEBUG,
         "R1-NATIVE-T-PREP result=WAIT "
         "reason=FRAME_GRAPH_MISSING handle={}",
         handle.ToString());
@@ -992,6 +992,9 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
 
   if (graph->HasPendingSubmission() || graph->Producer().HasActiveTransaction())
   {
+    const auto pendingIdentity = graph->Producer().CurrentFlightIdentity();
+    const bool pendingSubmissionBefore = graph->HasPendingSubmission();
+    const bool activeProducerBefore = graph->Producer().HasActiveTransaction();
     KODI::UTILS::FlightVideoSpan reconcileSpan{
         KODI::UTILS::FlightVideoStage::RENDERER_PENDING_RECONCILE,
         graph->Producer().CurrentFlightIdentity()};
@@ -1001,8 +1004,31 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
     const bool terminal =
         completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS ||
         completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED;
-    if (!terminal || graph->HasOutstandingOwnership())
+    const bool outstandingOwnershipAfter = graph->HasOutstandingOwnership();
+    if (!terminal || outstandingOwnershipAfter)
     {
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          completion.status ==
+                  KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING
+              ? LOGDEBUG
+              : LOGERROR,
+          "VULKAN-VIDEO-SUBMIT stage=PENDING_RECONCILE_BLOCK requested={}:{}:{} "
+          "handle={}:{} ticket={}/{} pendingSource={}:{}:{} pendingTicket={}/{} "
+          "result={} completed={} pending={} contained={} terminal={} "
+          "pendingBefore={} activeBefore={} pendingAfter={} activeAfter={} ownershipAfter={}",
+          picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+          handle.index, handle.generation,
+          execution.contributors.presentationWorkTicket
+              ? execution.contributors.presentationWorkTicket->identity.authorityGeneration : 0,
+          execution.contributors.presentationWorkTicket
+              ? execution.contributors.presentationWorkTicket->identity.value : 0,
+          pendingIdentity.sourceEpoch, pendingIdentity.sourceSequence,
+          pendingIdentity.timelineGeneration, pendingIdentity.ticketAuthorityGeneration,
+          pendingIdentity.ticketValue,
+          KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatusName(completion.status),
+          completion.completed, completion.pending, completion.contained, terminal,
+          pendingSubmissionBefore, activeProducerBefore, graph->HasPendingSubmission(),
+          graph->Producer().HasActiveTransaction(), outstandingOwnershipAfter);
       if (executionLeasePinned)
         m_frameExecutionLeases.erase(frameKey);
       return {completion.status ==

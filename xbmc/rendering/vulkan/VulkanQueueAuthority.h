@@ -3,6 +3,8 @@
 #include "rendering/GraphicsExecutionContext.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -48,10 +50,12 @@ public:
   {
     VulkanQueueCoordinate coordinate;
     VkQueue queue{};
+    uint32_t timestampValidBits{};
   };
 
   VulkanQueueAuthority(GraphicsExecutionContextIdentity identity,
-                       std::vector<QueueBinding> bindings);
+                       std::vector<QueueBinding> bindings,
+                       float timestampPeriod = 0.0F);
   ~VulkanQueueAuthority() = default;
   VulkanQueueAuthority(const VulkanQueueAuthority&) = delete;
   VulkanQueueAuthority& operator=(const VulkanQueueAuthority&) = delete;
@@ -63,6 +67,11 @@ public:
   [[nodiscard]] bool Contains(VulkanQueueCoordinate coordinate) const noexcept;
   [[nodiscard]] std::optional<VkQueue> Queue(VulkanQueueCoordinate coordinate) const noexcept;
   [[nodiscard]] std::optional<VulkanQueueLock> Acquire(VulkanQueueCoordinate coordinate) noexcept;
+  //! Diagnostic sequence for actual vkQueueSubmit calls, allocated while the caller holds
+  //! this queue's existing external-synchronization lock. It does not affect submission order.
+  [[nodiscard]] uint64_t NextSubmissionSequence(VulkanQueueCoordinate coordinate) noexcept;
+  [[nodiscard]] uint32_t TimestampValidBits(VulkanQueueCoordinate coordinate) const noexcept;
+  [[nodiscard]] float TimestampPeriod() const noexcept { return m_timestampPeriod; }
   [[nodiscard]] std::size_t RecordCount() const noexcept { return m_records.size(); }
   [[nodiscard]] bool IsClosedForTerminalTeardown() const noexcept;
 
@@ -84,21 +93,24 @@ private:
 
   struct QueueRecord
   {
-    QueueRecord(VulkanQueueCoordinate coordinateIn, VkQueue queueIn)
-      : coordinate(coordinateIn), queue(queueIn)
+    QueueRecord(VulkanQueueCoordinate coordinateIn, VkQueue queueIn, uint32_t timestampBitsIn)
+      : coordinate(coordinateIn), queue(queueIn), timestampValidBits(timestampBitsIn)
     {
     }
     QueueRecord(const QueueRecord&) = delete;
     QueueRecord& operator=(const QueueRecord&) = delete;
     VulkanQueueCoordinate coordinate;
     VkQueue queue{};
+    uint32_t timestampValidBits{};
     std::mutex mutex;
+    std::atomic<uint64_t> submissionSequence{0};
   };
 
   [[nodiscard]] QueueRecord* Find(VulkanQueueCoordinate coordinate) noexcept;
   [[nodiscard]] const QueueRecord* Find(VulkanQueueCoordinate coordinate) const noexcept;
 
   GraphicsExecutionContextIdentity m_identity;
+  float m_timestampPeriod{};
   std::vector<std::unique_ptr<QueueRecord>> m_records;
   mutable std::mutex m_admissionMutex;
   bool m_closedForTerminalTeardown{};

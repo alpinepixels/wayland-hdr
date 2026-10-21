@@ -211,6 +211,7 @@ public:
                                                 VkImageLayout newLayout) noexcept;
 
   [[nodiscard]] VulkanOutputTargetState State(std::size_t slot) const noexcept;
+  [[nodiscard]] bool IsExactHandleCurrent(const VulkanOutputTargetHandle& handle) const noexcept;
   [[nodiscard]] std::size_t TargetCount() const noexcept { return m_targets.size(); }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {

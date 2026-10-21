@@ -13,9 +13,11 @@
 #include "threads/CriticalSection.h"
 #include "threads/Thread.h"
 #include "utils/log.h"
+#include "utils/FlightRecorder.h"
 
 #include "platform/posix/utils/FileHandle.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <exception>
 #include <memory>
@@ -54,6 +56,9 @@ WaylandOwnerTaskEnqueueResult CWaylandOwnerTaskExecutor::Enqueue(WaylandOwnerTas
     std::unique_lock lock(m_mutex);
     if (m_state != WaylandOwnerTaskExecutorState::RUNNING)
       return WaylandOwnerTaskEnqueueResult::ADMISSION_CLOSED;
+    if (m_nextTaskIdentity == 0)
+      return WaylandOwnerTaskEnqueueResult::INVALID_TASK;
+    task.requestIdentity = m_nextTaskIdentity++;
     m_tasks.emplace_back(std::move(task));
     ++m_outstandingTasks;
   }
@@ -114,6 +119,8 @@ size_t CWaylandOwnerTaskExecutor::ExecuteBatch(size_t maximumTasks)
         break;
       task = std::move(m_tasks.front());
       m_tasks.pop_front();
+      m_activeTaskIdentity = task.requestIdentity;
+      m_activeTaskPurpose = task.purpose;
     }
 
     try
@@ -165,6 +172,29 @@ WaylandOwnerTaskExecutorState CWaylandOwnerTaskExecutor::GetState() const
   return m_state;
 }
 
+WaylandOwnerAdmissionSnapshot CWaylandOwnerTaskExecutor::GetAdmissionSnapshot() const
+{
+  constexpr size_t MAX_IDENTITIES = 16;
+  std::unique_lock lock(m_mutex);
+  WaylandOwnerAdmissionSnapshot snapshot;
+  snapshot.ownerIdentity = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
+  snapshot.state = m_state;
+  snapshot.outstandingRequests = m_outstandingTasks;
+  snapshot.queuedRequests = m_tasks.size();
+  snapshot.activeRequest = m_activeTaskIdentity;
+  snapshot.activePurpose = m_activeTaskPurpose;
+  snapshot.queuedRequestsDetails.reserve(std::min(MAX_IDENTITIES, m_tasks.size()));
+  for (const auto& task : m_tasks)
+  {
+    if (snapshot.queuedRequestsDetails.size() == MAX_IDENTITIES)
+      break;
+    snapshot.queuedRequestsDetails.push_back({task.requestIdentity, task.purpose});
+  }
+  snapshot.omittedQueuedIdentities =
+      snapshot.queuedRequests - snapshot.queuedRequestsDetails.size();
+  return snapshot;
+}
+
 void CWaylandOwnerTaskExecutor::CompleteOne()
 {
   {
@@ -175,6 +205,8 @@ void CWaylandOwnerTaskExecutor::CompleteOne()
       std::terminate();
     }
     --m_outstandingTasks;
+    m_activeTaskIdentity = 0;
+    m_activeTaskPurpose = WaylandOwnerTaskPurpose::UNKNOWN;
     if (m_state == WaylandOwnerTaskExecutorState::CLOSING && m_outstandingTasks == 0)
       m_state = WaylandOwnerTaskExecutorState::CLOSED;
   }
@@ -299,6 +331,11 @@ public:
     return m_ownerTasks.WaitForOutstandingTasks();
   }
 
+  WaylandOwnerAdmissionSnapshot GetOwnerAdmissionSnapshot() const
+  {
+    return m_ownerTasks.GetAdmissionSnapshot();
+  }
+
 private:
   void InterruptPoll()
   {
@@ -366,7 +403,16 @@ private:
         wayland::read_intent readIntent = m_display.obtain_read_intent();
         m_display.flush();
 
+        KODI::UTILS::FlightDiagnosticSpan pollSpan(
+            KODI::UTILS::FlightGuiPathReason::WAYLAND_POLL,
+            {ownerTasksPending, m_ownerTasks.OutstandingTaskCount(),
+             static_cast<uint64_t>(waylandPoll.fd), static_cast<uint64_t>(cancelPoll.fd),
+             ownerTasksPending ? 0ULL : UINT64_MAX, 0, 0, 0, 0});
         const int pollResult = poll(pollFds.data(), pollFds.size(), ownerTasksPending ? 0 : -1);
+        pollSpan.SetResult(pollResult >= 0 ? 1 : 0);
+        pollSpan.SetFact(0, static_cast<uint64_t>(static_cast<int64_t>(pollResult)));
+        pollSpan.SetFact(1, static_cast<uint64_t>(waylandPoll.revents));
+        pollSpan.SetFact(2, static_cast<uint64_t>(cancelPoll.revents));
         if (pollResult < 0)
         {
           if (errno == EINTR)
@@ -400,9 +446,23 @@ private:
         // Read events and release intent; this does not block
         readIntent.read();
         // Dispatch default event queue
-        m_display.dispatch_pending();
+        {
+          KODI::UTILS::FlightDiagnosticSpan dispatchSpan(
+              KODI::UTILS::FlightGuiPathReason::WAYLAND_DISPATCH,
+              {static_cast<uint64_t>(waylandPoll.revents), ownerTasksPending,
+               m_ownerTasks.OutstandingTaskCount(), 0, 0, 0, 0, 0, 0});
+          m_display.dispatch_pending();
+          dispatchSpan.SetResult(1);
+        }
 
-        static_cast<void>(m_ownerTasks.ExecuteBatch(OWNER_TASK_BATCH_SIZE));
+        {
+          KODI::UTILS::FlightDiagnosticSpan taskSpan(
+              KODI::UTILS::FlightGuiPathReason::WAYLAND_OWNER_TASK_BATCH,
+              {m_ownerTasks.OutstandingTaskCount(), OWNER_TASK_BATCH_SIZE, 0, 0, 0, 0, 0, 0, 0});
+          taskSpan.SetFact(0, m_ownerTasks.ExecuteBatch(OWNER_TASK_BATCH_SIZE));
+          taskSpan.SetFact(1, m_ownerTasks.OutstandingTaskCount());
+          taskSpan.SetResult(1);
+        }
 
         if (auto* roundtripQueue = m_roundtripQueue.exchange(nullptr))
         {
@@ -553,13 +613,20 @@ WaylandOwnerTaskWaitStatus CWinEventsWayland::WaitForOwnerTasks()
   return WaylandOwnerTaskWaitStatus::OWNER_UNAVAILABLE;
 }
 
+WaylandOwnerAdmissionSnapshot CWinEventsWayland::GetOwnerAdmissionSnapshot()
+{
+  auto owner = AcquireMessagePumpCall();
+  return owner.Get() ? owner.Get()->GetOwnerAdmissionSnapshot()
+                     : WaylandOwnerAdmissionSnapshot{};
+}
+
 bool CWinEventsWayland::MessagePump()
 {
   std::shared_ptr<CAppInboundProtocol> appPort = CServiceBroker::GetAppPort();
   // Forward any events that may have been pushed to our queue
   while (true)
   {
-    XBMC_Event event;
+    QueuedInputEvent queued;
     {
       // Scoped lock for reentrancy
       std::unique_lock lock(m_queueMutex);
@@ -571,12 +638,25 @@ bool CWinEventsWayland::MessagePump()
 
       // First get event and remove it from the queue, then pass it on - be aware that this
       // function must be reentrant
-      event = m_queue.front();
+      queued = m_queue.front();
       m_queue.pop();
     }
 
     if (appPort)
-      appPort->OnEvent(event);
+    {
+      const uint64_t nowNs = KODI::UTILS::FlightRecorderIsEnabled()
+                                 ? KODI::UTILS::FlightRecorderMonotonicNowNs()
+                                 : 0;
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::TRANSFER,
+          1, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::WAYLAND_INPUT_DELIVERED),
+          {queued.diagnosticIdentity, 0, queued.event.type, queued.arrivalMonotonicNs,
+           nowNs >= queued.arrivalMonotonicNs ? nowNs - queued.arrivalMonotonicNs : 0,
+           0, 0, 0, 0, 0, 0, 0});
+      KODI::UTILS::FlightInputEventScope inputScope(queued.diagnosticIdentity,
+                                                   queued.keyRepeatOrdinal);
+      appPort->OnEvent(queued.event);
+    }
   }
 
   return true;
@@ -584,6 +664,25 @@ bool CWinEventsWayland::MessagePump()
 
 void CWinEventsWayland::MessagePush(XBMC_Event* ev)
 {
+  const bool recording = KODI::UTILS::FlightRecorderIsEnabled();
+  const uint64_t diagnosticIdentity = recording ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
+  const uint64_t arrivalNs = recording ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
   std::unique_lock lock(m_queueMutex);
-  m_queue.emplace(*ev);
+  const uint64_t repeatOrdinal = KODI::UTILS::CurrentFlightKeyRepeatOrdinal();
+  m_queue.push({*ev, diagnosticIdentity, arrivalNs, repeatOrdinal});
+  if (recording)
+  {
+    const bool keyboardEvent = ev->type == XBMC_KEYDOWN || ev->type == XBMC_KEYUP;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::ADMIT,
+        1, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::WAYLAND_INPUT_QUEUED),
+        {diagnosticIdentity, 0, ev->type, arrivalNs, m_queue.size(),
+         keyboardEvent ? ev->key.keysym.scancode : 0,
+         keyboardEvent ? static_cast<uint64_t>(ev->key.keysym.sym) : 0,
+         keyboardEvent ? static_cast<uint64_t>(ev->key.keysym.unicode) : 0,
+         keyboardEvent ? static_cast<uint64_t>(ev->key.keysym.mod) : 0, repeatOrdinal, 0, 0});
+  }
+  lock.unlock();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable();
 }

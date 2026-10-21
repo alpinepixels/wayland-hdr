@@ -80,12 +80,13 @@ VulkanRuntimeGuiGraph::Create(const VulkanRuntimeGuiGraphInput& input)
     return {VulkanRuntimeGuiGraphStatus::TARGET_FAILED, nullptr};
   auto resolver = std::make_unique<VulkanGuiTextureResolver>(
       identity, input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
-      input.foundation.Commands(), input.foundation.Completion(), *samplers, *descriptors);
+      input.foundation.Commands(), input.foundation.Completion(), *samplers, *descriptors,
+      input.textureUploadApi);
   auto consumer = std::make_unique<VulkanGuiConsumer>(
       *resolver, nullptr, std::move(pipelines),
       input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
       input.foundation.Commands(), input.foundation.Completion(), identity,
-      VulkanGuiGeometryNativeApi{}, input.drawApi, &input.foundation.Retirement());
+      input.geometryApi, input.drawApi, &input.foundation.Retirement());
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
   targets.reserve(2);
   targets.emplace_back(std::move(poolTarget));
@@ -97,5 +98,18 @@ VulkanRuntimeGuiGraph::Create(const VulkanRuntimeGuiGraphInput& input)
           std::unique_ptr<VulkanRuntimeGuiGraph>(new VulkanRuntimeGuiGraph(
               input.foundation, std::move(samplers), std::move(descriptors), std::move(resolver),
               std::move(consumer), std::move(targetPool), identity))};
+}
+
+void VulkanRuntimeGuiGraph::PrepareForTerminalTeardown(
+    VulkanTerminalDeviceTeardownDisposition disposition) noexcept
+{
+  if (disposition == VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN && m_resolver)
+    m_resolver->AbandonForDeviceTeardown();
+  m_frame.PrepareForTerminalTeardown();
+  // These destructors can enqueue exact target/upload retirements. Keep the descriptor and sampler
+  // owners alive until Foundation has resolved that deferred list under terminal authority.
+  m_targets.reset();
+  m_consumer.reset();
+  m_resolver.reset();
 }
 } // namespace KODI::RENDERING::VULKAN

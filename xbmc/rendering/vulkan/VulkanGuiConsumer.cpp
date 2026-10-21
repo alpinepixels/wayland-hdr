@@ -3,10 +3,12 @@
 
 #include "VulkanGuiTargetPool.h"
 #include "guilib/Texture.h"
+#include "utils/FlightRecorder.h"
 #include "utils/log.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -34,6 +36,80 @@ const char* ConsumerStatusName(VulkanGuiConsumerStatus status) noexcept
       return "INCOMPLETE";
   }
   return "UNKNOWN";
+}
+
+uint16_t GuiConsumerReturnSite(const char* reason) noexcept
+{
+  if (std::strcmp(reason, "executor_not_recording") == 0) return 1;
+  if (std::strcmp(reason, "diffuse_texture_unsupported") == 0) return 2;
+  if (std::strcmp(reason, "hdr_source_over_unsupported") == 0) return 3;
+  if (std::strcmp(reason, "non_finite_vertex") == 0) return 4;
+  if (std::strcmp(reason, "zero_alpha_source_over_noop") == 0) return 5;
+  if (std::strcmp(reason, "texture_pointer_absent") == 0) return 6;
+  if (std::strcmp(reason, "source_color_domain_unqualified") == 0) return 7;
+  if (std::strcmp(reason, "resolver_invalid_source") == 0) return 8;
+  if (std::strcmp(reason, "resolver_pending") == 0) return 9;
+  if (std::strcmp(reason, "resolver_unsupported") == 0) return 10;
+  if (std::strcmp(reason, "resolver_contained") == 0) return 11;
+  if (std::strcmp(reason, "resolver_failed_pre_issue") == 0) return 12;
+  if (std::strcmp(reason, "resolved_lease_invalid") == 0) return 13;
+  if (std::strcmp(reason, "texture_snapshot_color_domain_mismatch") == 0) return 14;
+  if (std::strcmp(reason, "geometry_arena_capacity_exhausted") == 0) return 15;
+  if (std::strcmp(reason, "record_draw_failed") == 0) return 16;
+  if (std::strcmp(reason, "resolver_status") == 0) return 17;
+  return 0;
+}
+
+void RecordGuiConsumerReturn(uint16_t site, VulkanGuiConsumerStatus status,
+                             VulkanGuiFrameExecutorState stateBefore,
+                             VulkanGuiFrameExecutorState stateAfter,
+                             uint64_t frameGeneration,
+                             const VulkanGuiFrameTransaction& transaction,
+                             GUITextureSourceIdentity source, uint64_t snapshotIdentity,
+                             uint64_t itemOrdinal, int resolverStatus) noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+  // Successful per-item recording is ordinary draw-loop traffic. Consumer failures,
+  // pending work, and contained items remain observable.
+  if (status == VulkanGuiConsumerStatus::RECORDED)
+    return;
+  const bool pending = status == VulkanGuiConsumerStatus::PENDING;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::GUI_OUTPUT_LIFECYCLE,
+      KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>((pending ? 1 :
+                            (status == VulkanGuiConsumerStatus::RECORDED ||
+                             (site == 5 && status == VulkanGuiConsumerStatus::CONTAINED))
+                                ? 2 : 1) | (site == 9 ? 8 : 0)), 345,
+      {KODI::UTILS::CurrentFlightDiagnosticOpportunityIdentity(), site,
+       static_cast<uint64_t>(status), static_cast<uint64_t>(stateBefore),
+       static_cast<uint64_t>(stateAfter), frameGeneration, transaction.targetGeneration,
+       transaction.completionToken.timelineValue, source.instance.value,
+       source.generation.value, snapshotIdentity,
+       (itemOrdinal << 16) | (static_cast<uint64_t>(static_cast<uint32_t>(resolverStatus)) & 0xffff)});
+}
+
+void RecordGuiConsumerFrameReturn(uint16_t site, uint64_t status,
+                                 VulkanGuiFrameExecutorState stateBefore,
+                                 VulkanGuiFrameExecutorState stateAfter, uint64_t targetGeneration,
+                                 uint64_t sequence, uint64_t completionToken,
+                                 uint64_t predicate, uint64_t expected, uint64_t observed,
+                                 uint64_t nextEdge, uint16_t availability, bool asynchronous) noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+  if (availability == 0 && !asynchronous && status != 0)
+    availability = 1; // Failed predicate requires corrected input or a new owner operation.
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::GUI_OUTPUT_LIFECYCLE,
+      KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>(availability | (asynchronous ? 4 : 0) |
+                            (asynchronous && (site == 400 || site == 404 || site == 501) ? 8 : 0)), 346,
+      {KODI::UTILS::CurrentFlightDiagnosticOpportunityIdentity(), site, status,
+       static_cast<uint64_t>(stateBefore), static_cast<uint64_t>(stateAfter),
+       targetGeneration, sequence, completionToken, predicate, expected, observed,
+       nextEdge});
 }
 
 const char* BlendPolicyName(GUITextureBlendPolicy policy) noexcept
@@ -135,14 +211,30 @@ VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame() noexcept
 VulkanGuiFrameStatus VulkanGuiConsumer::BeginInitialMaterializationFrame(
     VulkanGuiTargetPool& pool) noexcept
 {
+  const auto before = m_frame.State();
   const auto acquire = pool.AcquireForGui(m_frame);
   if (acquire != VulkanGuiTargetPoolStatus::ACQUIRED)
+  {
+    RecordGuiConsumerFrameReturn(100, static_cast<uint64_t>(VulkanGuiFrameStatus::TARGET_NOT_READY),
+                                 before, m_frame.State(), m_frame.TargetGeneration(),
+                                 m_diagnosticFrameSequence, 0, 100,
+                                 static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                                 static_cast<uint64_t>(acquire), 1, 0, false);
     return VulkanGuiFrameStatus::TARGET_NOT_READY;
-  return BeginFrame(true);
+  }
+  const auto result = BeginFrame(true);
+  RecordGuiConsumerFrameReturn(101, static_cast<uint64_t>(result), before, m_frame.State(),
+                               m_frame.TargetGeneration(), m_diagnosticFrameSequence,
+                               m_transaction.completionToken.timelineValue, 101,
+                               static_cast<uint64_t>(VulkanGuiFrameStatus::SUCCESS),
+                               static_cast<uint64_t>(result), 2,
+                               result == VulkanGuiFrameStatus::SUCCESS ? 2 : 0, false);
+  return result;
 }
 
 VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame(bool initialMaterialization) noexcept
 {
+  const auto stateBefore = m_frame.State();
   m_transaction = {};
   m_frameEnded = false;
   m_materializationComplete = true;
@@ -156,16 +248,38 @@ VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame(bool initialMaterialization) 
   m_pixelProbeSelection.reset();
   if (m_diagnosticFrameSequence != std::numeric_limits<std::uint64_t>::max())
     ++m_diagnosticFrameSequence;
-  return initialMaterialization ? m_frame.BeginInitialMaterializationFrame()
-                               : m_frame.BeginFrame();
+  const auto result = initialMaterialization ? m_frame.BeginInitialMaterializationFrame()
+                                             : m_frame.BeginFrame();
+  RecordGuiConsumerFrameReturn(102, static_cast<uint64_t>(result), stateBefore, m_frame.State(),
+                               m_frame.TargetGeneration(), m_diagnosticFrameSequence,
+                               m_transaction.completionToken.timelineValue, 102,
+                               static_cast<uint64_t>(VulkanGuiFrameStatus::SUCCESS),
+                               static_cast<uint64_t>(result), 2,
+                               result == VulkanGuiFrameStatus::SUCCESS ? 2 : 0, false);
+  return result;
 }
 
 VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame(VulkanGuiTargetPool& pool) noexcept
 {
+  const auto before = m_frame.State();
   const auto acquire = pool.AcquireForGui(m_frame);
   if (acquire != VulkanGuiTargetPoolStatus::ACQUIRED)
+  {
+    RecordGuiConsumerFrameReturn(103, static_cast<uint64_t>(VulkanGuiFrameStatus::TARGET_NOT_READY),
+                                 before, m_frame.State(), m_frame.TargetGeneration(),
+                                 m_diagnosticFrameSequence, 0, 103,
+                                 static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                                 static_cast<uint64_t>(acquire), 1, 0, false);
     return VulkanGuiFrameStatus::TARGET_NOT_READY;
-  return BeginFrame();
+  }
+  const auto result = BeginFrame();
+  RecordGuiConsumerFrameReturn(104, static_cast<uint64_t>(result), before, m_frame.State(),
+                               m_frame.TargetGeneration(), m_diagnosticFrameSequence,
+                               m_transaction.completionToken.timelineValue, 104,
+                               static_cast<uint64_t>(VulkanGuiFrameStatus::SUCCESS),
+                               static_cast<uint64_t>(result), 2,
+                               result == VulkanGuiFrameStatus::SUCCESS ? 2 : 0, false);
+  return result;
 }
 
 VulkanGuiConsumerStatus VulkanGuiConsumer::ResolveStatus(
@@ -183,6 +297,8 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ResolveStatus(
       return VulkanGuiConsumerStatus::CONTAINED;
     case VulkanGuiTextureResolveStatus::READY:
       return VulkanGuiConsumerStatus::RECORDED;
+    case VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY:
+      return VulkanGuiConsumerStatus::RECORDED;
     case VulkanGuiTextureResolveStatus::FAILED_PRE_ISSUE:
       return VulkanGuiConsumerStatus::FAILED;
   }
@@ -191,12 +307,13 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ResolveStatus(
 
 VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawItem& item) noexcept
 {
+  const auto stateBefore = m_frame.State();
   ++m_drawItemCount;
   m_quadCount += item.quads.size();
   const auto itemOrdinal = m_drawItemCount;
   if (item.quads.empty())
     ++m_emptyNoOpCount;
-  auto finish = [this, &item, itemOrdinal](VulkanGuiConsumerStatus status,
+  auto finish = [this, &item, itemOrdinal, stateBefore](VulkanGuiConsumerStatus status,
                                            const char* reason = "status_branch",
                                            int resolverStatus = -1, bool materializedNoOp = false)
   {
@@ -264,6 +381,15 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
     }
     else if (status == VulkanGuiConsumerStatus::RECORDED)
       ++m_recordedItemCount;
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+    {
+      const auto* texture = item.texture;
+      const auto source = texture ? texture->SourceIdentity() : GUITextureSourceIdentity{};
+      const auto snapshotIdentity = texture ? m_association.SnapshotIdentity(source) : 0;
+      RecordGuiConsumerReturn(GuiConsumerReturnSite(reason), status, stateBefore,
+                              m_frame.State(), m_frame.FrameGeneration(), m_transaction,
+                              source, snapshotIdentity, itemOrdinal, resolverStatus);
+    }
     return status;
   };
   if (m_frame.State() != VulkanGuiFrameExecutorState::RECORDING)
@@ -307,8 +433,9 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
   if (item.sourceColorDomain != KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention())
     return finish(VulkanGuiConsumerStatus::UNSUPPORTED, "source_color_domain_unqualified");
 
-  const auto resolved = m_association.Resolve(*item.texture);
-  if (resolved.status != VulkanGuiTextureResolveStatus::READY)
+  const auto resolved = m_association.ResolveForDraw(*item.texture);
+  if (resolved.status != VulkanGuiTextureResolveStatus::READY &&
+      resolved.status != VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY)
   {
     const auto status = ResolveStatus(resolved.status);
     const char* reason = "resolver_status";
@@ -324,7 +451,10 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
       reason = "resolver_failed_pre_issue";
     return finish(status, reason, static_cast<int>(resolved.status));
   }
-  if (!resolved.lease.IsValid())
+  const bool pendingDependency =
+      resolved.status == VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY;
+  if ((pendingDependency && !resolved.dependencyLease.IsValid()) ||
+      (!pendingDependency && !resolved.lease.IsValid()))
     return finish(VulkanGuiConsumerStatus::FAILED, "resolved_lease_invalid",
                   static_cast<int>(resolved.status));
   const auto snapshot = m_association.Snapshot(item.texture->SourceIdentity());
@@ -345,8 +475,9 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
       request.vertices[i] = {quad.vertices[i].x, quad.vertices[i].y, quad.vertices[i].u,
                              quad.vertices[i].v};
     }
-    auto lease = resolved.lease.Clone();
-    const auto drawStatus = m_frame.RecordDraw(request, std::move(lease));
+    const auto drawStatus = pendingDependency
+                                ? m_frame.RecordDraw(request, resolved.dependencyLease.Clone())
+                                : m_frame.RecordDraw(request, resolved.lease.Clone());
     if (drawStatus != VulkanGuiFrameStatus::SUCCESS)
       return finish(VulkanGuiConsumerStatus::FAILED,
                     drawStatus == VulkanGuiFrameStatus::GEOMETRY_CAPACITY_EXHAUSTED
@@ -539,8 +670,16 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
 
 VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame() noexcept
 {
+  const auto stateBefore = m_frame.State();
   if (m_frameEnded)
+  {
+    RecordGuiConsumerFrameReturn(200, static_cast<uint64_t>(VulkanGuiFrameStatus::INVALID_STATE),
+                                 stateBefore, m_frame.State(), m_transaction.targetGeneration,
+                                 m_diagnosticFrameSequence,
+                                 m_transaction.completionToken.timelineValue, 200, 0, 1,
+                                 3, 0, false);
     return VulkanGuiFrameStatus::INVALID_STATE;
+  }
   const auto status = m_frame.EndFrame(m_transaction);
   SelectPixelProbeCandidate();
   if (status == VulkanGuiFrameStatus::SUCCESS || status == VulkanGuiFrameStatus::NO_WORK)
@@ -561,6 +700,13 @@ VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame() noexcept
               m_statusCounts[6], m_materializationComplete,
               static_cast<int>(m_transaction.initialLayout));
   }
+  RecordGuiConsumerFrameReturn(201, static_cast<uint64_t>(status), stateBefore, m_frame.State(),
+                               m_transaction.targetGeneration, m_diagnosticFrameSequence,
+                               m_transaction.completionToken.timelineValue, 201,
+                               static_cast<uint64_t>(VulkanGuiFrameStatus::SUCCESS),
+                               static_cast<uint64_t>(status), 4,
+                               status == VulkanGuiFrameStatus::SUCCESS ? 1 : 0,
+                               status == VulkanGuiFrameStatus::SUCCESS);
   return status;
 }
 
@@ -620,76 +766,233 @@ void VulkanGuiConsumer::SelectPixelProbeCandidate() noexcept
 
 VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame(VulkanGuiTargetPool& pool) noexcept
 {
+  const auto stateBefore = m_frame.State();
   const auto status = EndFrame();
   if (status == VulkanGuiFrameStatus::NO_WORK)
   {
     const auto poolStatus = pool.CancelGuiFrame(m_frame, !m_materializationComplete);
-    return poolStatus == VulkanGuiTargetPoolStatus::ACQUIRED ? status
-                                                             : VulkanGuiFrameStatus::INVALID_STATE;
+    const auto result = poolStatus == VulkanGuiTargetPoolStatus::ACQUIRED ? status
+                                                                         : VulkanGuiFrameStatus::INVALID_STATE;
+    RecordGuiConsumerFrameReturn(202, static_cast<uint64_t>(result), m_frame.State(),
+                                 m_frame.State(), m_transaction.targetGeneration,
+                                 m_diagnosticFrameSequence, 0, 202,
+                                 static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                                 static_cast<uint64_t>(poolStatus), 5,
+                                 poolStatus == VulkanGuiTargetPoolStatus::ACQUIRED ? 2 : 0,
+                                 false);
+    return result;
   }
   if (status != VulkanGuiFrameStatus::SUCCESS)
-    return status;
-  if (pool.MarkGuiPending(m_transaction) != VulkanGuiTargetPoolStatus::ACQUIRED)
+  {
+    // A revoked pending-upload dependency can reject the frame before queue
+    // submission. Return its exact unsubmitted target to the pool instead of
+    // leaving the slot GUI_OWNED and exhausting future GUI admissions.
+    const auto targetGeneration = m_transaction.targetGeneration;
+    const auto poolStatus = pool.CancelGuiFrame(m_frame, true);
+    const auto stateAfter = m_frame.State();
+    const auto result = poolStatus == VulkanGuiTargetPoolStatus::ACQUIRED ||
+                                poolStatus == VulkanGuiTargetPoolStatus::CONTAINED
+                            ? status
+                            : VulkanGuiFrameStatus::INVALID_STATE;
+    m_transaction = {};
+    m_frameEnded = true;
+    RecordGuiConsumerFrameReturn(203, static_cast<uint64_t>(result), stateBefore,
+                                 stateAfter, targetGeneration,
+                                 m_diagnosticFrameSequence, 0, 203,
+                                 static_cast<uint64_t>(VulkanGuiFrameStatus::SUCCESS),
+                                 static_cast<uint64_t>(poolStatus), 4, 0, false);
+    return result;
+  }
+  const auto poolStatus = pool.MarkGuiPending(m_transaction);
+  if (poolStatus != VulkanGuiTargetPoolStatus::ACQUIRED)
+  {
+    RecordGuiConsumerFrameReturn(204, static_cast<uint64_t>(VulkanGuiFrameStatus::INVALID_STATE),
+                                 m_frame.State(), m_frame.State(), m_transaction.targetGeneration,
+                                 m_diagnosticFrameSequence,
+                                 m_transaction.completionToken.timelineValue, 204,
+                                 static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                                 static_cast<uint64_t>(poolStatus), 6, 0, false);
     return VulkanGuiFrameStatus::INVALID_STATE;
+  }
+  RecordGuiConsumerFrameReturn(205, static_cast<uint64_t>(status), m_frame.State(),
+                               m_frame.State(), m_transaction.targetGeneration,
+                               m_diagnosticFrameSequence,
+                               m_transaction.completionToken.timelineValue, 205,
+                               static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                               static_cast<uint64_t>(poolStatus), 7, 1, true);
   return status;
 }
 
 VulkanGuiFrameStatus VulkanGuiConsumer::CancelFrame() noexcept
 {
+  const auto before = m_frame.State();
+  const auto transaction = m_transaction;
   if (m_frameEnded)
+  {
+    RecordGuiConsumerFrameReturn(300, static_cast<uint64_t>(VulkanGuiFrameStatus::INVALID_STATE),
+                                 before, m_frame.State(), m_transaction.targetGeneration,
+                                 m_diagnosticFrameSequence, 0, 300, 0, 1, 3, 0, false);
     return VulkanGuiFrameStatus::INVALID_STATE;
+  }
   if (!m_frame.CancelFrame())
+  {
+    RecordGuiConsumerFrameReturn(301, static_cast<uint64_t>(VulkanGuiFrameStatus::INVALID_STATE),
+                                 before, m_frame.State(), m_transaction.targetGeneration,
+                                 m_diagnosticFrameSequence, 0, 301, 1, 0, 3, 0, false);
     return VulkanGuiFrameStatus::INVALID_STATE;
+  }
   m_transaction = {};
   m_frameEnded = true;
+  RecordGuiConsumerFrameReturn(302, static_cast<uint64_t>(VulkanGuiFrameStatus::SUCCESS), before,
+                               m_frame.State(), transaction.targetGeneration,
+                               m_diagnosticFrameSequence, transaction.completionToken.timelineValue,
+                               302, 1, 1, 4, 2, false);
   return VulkanGuiFrameStatus::SUCCESS;
 }
 
 VulkanGuiFrameStatus VulkanGuiConsumer::CancelFrame(VulkanGuiTargetPool& pool) noexcept
 {
+  const auto before = m_frame.State();
+  const auto transaction = m_transaction;
   if (m_frameEnded)
+  {
+    RecordGuiConsumerFrameReturn(303, static_cast<uint64_t>(VulkanGuiFrameStatus::INVALID_STATE),
+                                 before, m_frame.State(), m_transaction.targetGeneration,
+                                 m_diagnosticFrameSequence, 0, 303, 0, 1, 3, 0, false);
     return VulkanGuiFrameStatus::INVALID_STATE;
+  }
   if (!m_frame.CancelFrame())
+  {
+    RecordGuiConsumerFrameReturn(304, static_cast<uint64_t>(VulkanGuiFrameStatus::INVALID_STATE),
+                                 before, m_frame.State(), m_transaction.targetGeneration,
+                                 m_diagnosticFrameSequence, 0, 304, 1, 0, 3, 0, false);
     return VulkanGuiFrameStatus::INVALID_STATE;
+  }
   const auto status = pool.CancelGuiFrame(m_frame);
   if (status != VulkanGuiTargetPoolStatus::ACQUIRED)
+  {
+    RecordGuiConsumerFrameReturn(305, static_cast<uint64_t>(VulkanGuiFrameStatus::INVALID_STATE),
+                                 before, m_frame.State(), m_transaction.targetGeneration,
+                                 m_diagnosticFrameSequence, 0, 305,
+                                 static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                                 static_cast<uint64_t>(status), 5, 0, false);
     return VulkanGuiFrameStatus::INVALID_STATE;
+  }
   m_transaction = {};
   m_frameEnded = true;
+  RecordGuiConsumerFrameReturn(306, static_cast<uint64_t>(VulkanGuiFrameStatus::SUCCESS), before,
+                               m_frame.State(), transaction.targetGeneration,
+                               m_diagnosticFrameSequence, transaction.completionToken.timelineValue, 306,
+                               static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                               static_cast<uint64_t>(status), 6, 2, false);
   return VulkanGuiFrameStatus::SUCCESS;
 }
 
 VulkanGuiConsumerStatus VulkanGuiConsumer::Poll() noexcept
 {
+  const auto stateBefore = m_frame.State();
   const auto resolverStatus = m_association.Poll();
   if (m_frame.State() == VulkanGuiFrameExecutorState::FRAME_PENDING)
   {
     const auto status = m_frame.Poll(m_transaction);
     if (status == VulkanGuiOffscreenPollStatus::PENDING)
+    {
+      RecordGuiConsumerFrameReturn(400, static_cast<uint64_t>(VulkanGuiConsumerStatus::PENDING),
+                                   stateBefore, m_frame.State(), m_transaction.targetGeneration,
+                                   m_transaction.sequence,
+                                   m_transaction.completionToken.timelineValue, 400,
+                                   static_cast<uint64_t>(VulkanGuiOffscreenPollStatus::COMPLETE),
+                                   static_cast<uint64_t>(status), 1, 1, true);
       return VulkanGuiConsumerStatus::PENDING;
+    }
     if (status == VulkanGuiOffscreenPollStatus::COMPLETE)
-      return m_materializationComplete ? VulkanGuiConsumerStatus::RECORDED
-                                       : VulkanGuiConsumerStatus::INCOMPLETE;
-    return status == VulkanGuiOffscreenPollStatus::CONTAINED ? VulkanGuiConsumerStatus::CONTAINED
-                                                             : VulkanGuiConsumerStatus::FAILED;
+    {
+      const auto result = m_materializationComplete ? VulkanGuiConsumerStatus::RECORDED
+                                                    : VulkanGuiConsumerStatus::INCOMPLETE;
+      RecordGuiConsumerFrameReturn(401, static_cast<uint64_t>(result), stateBefore,
+                                   m_frame.State(), m_transaction.targetGeneration,
+                                   m_transaction.sequence,
+                                   m_transaction.completionToken.timelineValue, 401,
+                                   static_cast<uint64_t>(VulkanGuiOffscreenPollStatus::COMPLETE),
+                                   static_cast<uint64_t>(status), 2, 2, false);
+      return result;
+    }
+    const auto result = status == VulkanGuiOffscreenPollStatus::CONTAINED
+                            ? VulkanGuiConsumerStatus::CONTAINED
+                            : VulkanGuiConsumerStatus::FAILED;
+    RecordGuiConsumerFrameReturn(402, static_cast<uint64_t>(result), stateBefore,
+                                 m_frame.State(), m_transaction.targetGeneration,
+                                 m_transaction.sequence,
+                                 m_transaction.completionToken.timelineValue, 402,
+                                 static_cast<uint64_t>(VulkanGuiOffscreenPollStatus::COMPLETE),
+                                 static_cast<uint64_t>(status), 3, 0, false);
+    return result;
   }
   if (m_frameEnded && !m_materializationComplete)
+  {
+    RecordGuiConsumerFrameReturn(403, static_cast<uint64_t>(VulkanGuiConsumerStatus::INCOMPLETE),
+                                 stateBefore, m_frame.State(), m_transaction.targetGeneration,
+                                 m_transaction.sequence,
+                                 m_transaction.completionToken.timelineValue, 403, 1, 0,
+                                 4, 2, false);
     return VulkanGuiConsumerStatus::INCOMPLETE;
+  }
   if (resolverStatus == VulkanGuiTextureResolverPollStatus::PENDING)
+  {
+    RecordGuiConsumerFrameReturn(404, static_cast<uint64_t>(VulkanGuiConsumerStatus::PENDING),
+                                 stateBefore, m_frame.State(), m_transaction.targetGeneration,
+                                 m_transaction.sequence,
+                                 m_transaction.completionToken.timelineValue, 404,
+                                 static_cast<uint64_t>(VulkanGuiTextureResolverPollStatus::READY),
+                                 static_cast<uint64_t>(resolverStatus), 5, 1, true);
     return VulkanGuiConsumerStatus::PENDING;
+  }
   if (resolverStatus == VulkanGuiTextureResolverPollStatus::CONTAINED)
+  {
+    RecordGuiConsumerFrameReturn(405, static_cast<uint64_t>(VulkanGuiConsumerStatus::CONTAINED),
+                                 stateBefore, m_frame.State(), m_transaction.targetGeneration,
+                                 m_transaction.sequence,
+                                 m_transaction.completionToken.timelineValue, 405,
+                                 static_cast<uint64_t>(VulkanGuiTextureResolverPollStatus::READY),
+                                 static_cast<uint64_t>(resolverStatus), 6, 0, false);
     return VulkanGuiConsumerStatus::CONTAINED;
+  }
   if (resolverStatus == VulkanGuiTextureResolverPollStatus::FAILED)
+  {
+    RecordGuiConsumerFrameReturn(406, static_cast<uint64_t>(VulkanGuiConsumerStatus::FAILED),
+                                 stateBefore, m_frame.State(), m_transaction.targetGeneration,
+                                 m_transaction.sequence,
+                                 m_transaction.completionToken.timelineValue, 406,
+                                 static_cast<uint64_t>(VulkanGuiTextureResolverPollStatus::READY),
+                                 static_cast<uint64_t>(resolverStatus), 6, 0, false);
     return VulkanGuiConsumerStatus::FAILED;
+  }
+  RecordGuiConsumerFrameReturn(407, static_cast<uint64_t>(VulkanGuiConsumerStatus::RECORDED),
+                               stateBefore, m_frame.State(), m_transaction.targetGeneration,
+                               m_transaction.sequence,
+                               m_transaction.completionToken.timelineValue, 407,
+                               static_cast<uint64_t>(VulkanGuiTextureResolverPollStatus::READY),
+                               static_cast<uint64_t>(resolverStatus), 7, 2, false);
   return VulkanGuiConsumerStatus::RECORDED;
 }
 
 VulkanGuiConsumerStatus VulkanGuiConsumer::Poll(
     VulkanGuiTargetPool& pool, std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept
 {
+  const auto stateBefore = m_frame.State();
   const auto status = Poll();
   if (m_frame.State() != VulkanGuiFrameExecutorState::COMPLETED)
+  {
+    RecordGuiConsumerFrameReturn(500, static_cast<uint64_t>(status), stateBefore,
+                                 m_frame.State(), m_transaction.targetGeneration,
+                                 m_transaction.sequence,
+                                 m_transaction.completionToken.timelineValue, 500,
+                                 static_cast<uint64_t>(VulkanGuiFrameExecutorState::COMPLETED),
+                                 static_cast<uint64_t>(m_frame.State()), 1,
+                                 status == VulkanGuiConsumerStatus::PENDING ? 1 : 2,
+                                 status == VulkanGuiConsumerStatus::PENDING);
     return status;
+  }
   const auto poolStatus =
       pool.CompleteGuiFrame(m_frame, m_transaction, m_materializationComplete, lease,
                             m_pixelProbeSelection ? &*m_pixelProbeSelection : nullptr);
@@ -697,23 +1000,66 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::Poll(
       poolStatus == VulkanGuiTargetPoolStatus::CONTAINED)
     m_pixelProbeSelection.reset();
   if (poolStatus == VulkanGuiTargetPoolStatus::PIXEL_PROBE_PENDING)
+  {
+    RecordGuiConsumerFrameReturn(501, static_cast<uint64_t>(VulkanGuiConsumerStatus::PENDING),
+                                 stateBefore, m_frame.State(), m_transaction.targetGeneration,
+                                 m_transaction.sequence,
+                                 m_transaction.completionToken.timelineValue, 501,
+                                 static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                                 static_cast<uint64_t>(poolStatus), 2, 1, true);
     return VulkanGuiConsumerStatus::PENDING;
+  }
   if (poolStatus == VulkanGuiTargetPoolStatus::CONTENT_INCOMPLETE)
+  {
+    RecordGuiConsumerFrameReturn(502, static_cast<uint64_t>(VulkanGuiConsumerStatus::INCOMPLETE),
+                                 stateBefore, m_frame.State(), m_transaction.targetGeneration,
+                                 m_transaction.sequence,
+                                 m_transaction.completionToken.timelineValue, 502,
+                                 static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                                 static_cast<uint64_t>(poolStatus), 3, 2, false);
     return VulkanGuiConsumerStatus::INCOMPLETE;
+  }
   if (poolStatus != VulkanGuiTargetPoolStatus::ACQUIRED)
+  {
+    RecordGuiConsumerFrameReturn(503, static_cast<uint64_t>(VulkanGuiConsumerStatus::CONTAINED),
+                                 stateBefore, m_frame.State(), m_transaction.targetGeneration,
+                                 m_transaction.sequence,
+                                 m_transaction.completionToken.timelineValue, 503,
+                                 static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                                 static_cast<uint64_t>(poolStatus), 4, 0, false);
     return VulkanGuiConsumerStatus::CONTAINED;
+  }
+  RecordGuiConsumerFrameReturn(504, static_cast<uint64_t>(status), stateBefore,
+                               m_frame.State(), m_transaction.targetGeneration,
+                               m_transaction.sequence,
+                               m_transaction.completionToken.timelineValue, 504,
+                               static_cast<uint64_t>(VulkanGuiTargetPoolStatus::ACQUIRED),
+                               static_cast<uint64_t>(poolStatus), 5, 2, false);
   return status;
 }
 
 std::optional<VulkanCompletedDrawTarget> VulkanGuiConsumer::TakeCompletedTarget() noexcept
 {
+  const auto stateBefore = m_frame.State();
   if (!m_materializationComplete)
   {
     // Consume and retire the completed GPU target without exposing it as
     // authoritative GUI content.
     static_cast<void>(m_frame.TakeCompletedTarget());
+    RecordGuiConsumerFrameReturn(600, 0, stateBefore, m_frame.State(),
+                                 m_transaction.targetGeneration, m_transaction.sequence,
+                                 m_transaction.completionToken.timelineValue, 600,
+                                 1, 0, 1, 2, false);
     return std::nullopt;
   }
-  return m_frame.TakeCompletedTarget();
+  auto result = m_frame.TakeCompletedTarget();
+  RecordGuiConsumerFrameReturn(601, result ? 1 : 0, stateBefore, m_frame.State(),
+                               result ? result->targetGeneration : m_transaction.targetGeneration,
+                               m_transaction.sequence,
+                               m_transaction.completionToken.timelineValue, 601,
+                               static_cast<uint64_t>(VulkanGuiFrameExecutorState::COMPLETED),
+                               static_cast<uint64_t>(stateBefore), result ? 2 : 1,
+                               result ? 2 : 0, false);
+  return result;
 }
 } // namespace KODI::RENDERING::VULKAN

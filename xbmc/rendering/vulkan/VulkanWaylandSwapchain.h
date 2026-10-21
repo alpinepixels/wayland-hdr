@@ -29,6 +29,7 @@ struct VulkanWaylandSwapchainRequest
   std::optional<VulkanWaylandPresentationRepresentation> presentationRepresentation;
   bool presentFenceEnabled{};
   bool acquiredImageReleaseEnabled{};
+  bool hostObservableAcquire{};
 };
 
 [[nodiscard]] uint32_t ResolveVulkanWaylandSwapchainImageCount(
@@ -50,6 +51,7 @@ struct VulkanWaylandSwapchainNativeApi
   PFN_vkResetFences resetFences{vkResetFences};
   PFN_vkGetFenceStatus getFenceStatus{vkGetFenceStatus};
   PFN_vkReleaseSwapchainImagesKHR releaseSwapchainImages{};
+  PFN_vkWaitForFences waitForFences{vkWaitForFences};
 };
 
 enum class VulkanWaylandSwapchainStatus
@@ -139,12 +141,16 @@ struct VulkanWaylandAcquiredImage
   VkSemaphore acquireSemaphore{};
   uint64_t swapchainGeneration{};
   uint64_t imageGeneration{};
+  VkFence acquireFence{};
+  uint32_t acquireFenceIndex{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return acquireSemaphore != VK_NULL_HANDLE && swapchainGeneration != 0 &&
+    return swapchainGeneration != 0 &&
            imageGeneration != 0;
   }
+  friend bool operator==(const VulkanWaylandAcquiredImage&,
+                         const VulkanWaylandAcquiredImage&) = default;
 };
 
 enum class VulkanWaylandAcquiredReleaseStatus
@@ -202,19 +208,27 @@ public:
   [[nodiscard]] VkImageView ImageView(uint32_t index) const noexcept;
   [[nodiscard]] uint64_t ImageGeneration(uint32_t index) const noexcept;
   [[nodiscard]] VkSemaphore AcquireSemaphore(uint32_t index) const noexcept;
+  [[nodiscard]] VkFence AcquireFence(uint32_t index) const noexcept;
   [[nodiscard]] VkSemaphore RenderFinishedSemaphore(uint32_t index) const noexcept;
 
   [[nodiscard]] VulkanWaylandAcquireStatus Acquire(
       uint32_t semaphoreIndex,
       VkFence fence,
       uint64_t timeout,
-      VulkanWaylandAcquiredImage& acquired) noexcept;
+      VulkanWaylandAcquiredImage& acquired,
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Nonblocking readiness check for an image acquired with its exact fence.
+  [[nodiscard]] VulkanWaylandAcquireStatus PollAcquireReady(
+      const VulkanWaylandAcquiredImage& acquired) noexcept;
   [[nodiscard]] VulkanWaylandPresentStatus Present(
       VkQueue presentQueue,
       uint32_t imageIndex,
       VkSemaphore renderFinishedSemaphore,
       VulkanWaylandPresentOperation& operation) noexcept;
   [[nodiscard]] VulkanWaylandPresentReleaseStatus PollPresentRelease(
+      const VulkanWaylandPresentOperationIdentity& operation) noexcept;
+  //! Block only on the exact present fence identified by this operation.
+  [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitPresentRelease(
       const VulkanWaylandPresentOperationIdentity& operation) noexcept;
   [[nodiscard]] VulkanWaylandPresentReleaseStatus ResetPresentFenceForReuse(
       const VulkanWaylandPresentOperationIdentity& operation) noexcept;
@@ -223,6 +237,10 @@ public:
       bool acquireSemaphoreConsumed,
       bool renderFinishedSemaphoreConsumed) noexcept;
   [[nodiscard]] bool PresentFenceEnabled() const noexcept { return m_presentFenceEnabled; }
+  [[nodiscard]] bool HostObservableAcquireEnabled() const noexcept
+  {
+    return m_hostObservableAcquire;
+  }
 
 private:
   struct ImageRecord
@@ -231,9 +249,12 @@ private:
     VkImageView view{};
     VkSemaphore acquireSemaphore{};
     VkSemaphore renderFinishedSemaphore{};
+    VkFence acquireFence{};
     VkFence presentFence{};
     uint64_t generation{};
     uint64_t presentSerial{};
+    bool acquireFencePending{};
+    bool acquireFenceObserved{};
     bool presentFenceArmed{};
     bool presentReleaseObserved{};
   };
@@ -255,5 +276,6 @@ private:
   uint64_t m_nextPresentSerial{1};
   bool m_presentFenceEnabled{};
   bool m_acquiredImageReleaseEnabled{};
+  bool m_hostObservableAcquire{};
 };
 } // namespace KODI::RENDERING::VULKAN

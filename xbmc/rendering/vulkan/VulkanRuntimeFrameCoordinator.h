@@ -5,9 +5,12 @@
 #include "VulkanRuntimeSdrOutputGraph.h"
 #include "VulkanRuntimeVideoGraph.h"
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
 
 #include <memory>
 #include <optional>
+
+class CRenderManager;
 #include <optional>
 
 namespace KODI::RENDERING::VULKAN
@@ -103,6 +106,32 @@ struct VulkanRuntimeFrameInput
   VulkanCompositionMode compositionMode{VulkanCompositionMode::GUI_ONLY};
 };
 
+//! Immutable identity of the controller-owned candidate for first-present SDR completion.
+//! This is provenance only; FPA/PTA remain the authorities for validity and presentation.
+struct VulkanFirstCandidateSdrBinding
+{
+  uint64_t activationTicket{};
+  uint64_t feedbackProvenance{};
+  KODI::VIDEO::PhysicalActivationRuntimeIdentity runtime;
+  KODI::VIDEO::PresentationTargetInstance target;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return activationTicket != 0 && feedbackProvenance != 0 && runtime.IsValid() &&
+           target.IsStructurallyValid() &&
+           target.lifecycle == KODI::VIDEO::PresentationTargetLifecycle::PREPARING;
+  }
+  friend bool operator==(const VulkanFirstCandidateSdrBinding& a,
+                         const VulkanFirstCandidateSdrBinding& b) noexcept
+  {
+    return a.activationTicket == b.activationTicket &&
+           a.feedbackProvenance == b.feedbackProvenance && a.runtime == b.runtime &&
+           a.target.identity == b.target.identity && a.target.generation == b.target.generation &&
+           a.target.lifecycle == b.target.lifecycle &&
+           a.target.useAdmission == b.target.useAdmission;
+  }
+};
+
 //! Resolve one published frame against the exact resources and sealed execution target of a
 //! consuming runtime. This is geometry construction only; it does not consult or mutate PTA/FPA.
 [[nodiscard]] std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFrame(
@@ -159,20 +188,115 @@ public:
   }
   VulkanRuntimeFrameCoordinator(const VulkanRuntimeFrameCoordinator&) = delete;
   VulkanRuntimeFrameCoordinator& operator=(const VulkanRuntimeFrameCoordinator&) = delete;
+  ~VulkanRuntimeFrameCoordinator();
 
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Advance(
-      const VulkanRuntimeFrameInput& input) noexcept;
+      const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   //! Progresses work already accepted by the GUI/video producer owners. This
   //! may consume a completed GUI lease and create downstream composition or
   //! output work, but it never begins a producer frame or admits source work.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressAccepted(
-      const VulkanRuntimeFrameInput& input) noexcept;
+      const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   //! True if input carries a valid VIDEO_GUI frame identity that has not yet
   //! been accepted by this coordinator. Stable GUI content is intentionally not
   //! an admission token.
   [[nodiscard]] bool HasUnconsumedAcceptedVideoInput(
       const VulkanRuntimeFrameInput& input) const noexcept;
-  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Reconcile() noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Reconcile(
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Exact, derived gate for the one-shot NORMAL SDR GUI PresentRender observation.
+  //! The exact SDR output transaction can remain owned by the output executor
+  //! after the composition executor has lawfully rearmed. This is NOT native
+  //! presentation permission and does not qualify another composition by itself.
+  [[nodiscard]] bool HasPendingSdrOutputFlight() const noexcept
+  {
+    return m_sdrOutputFlight.has_value();
+  }
+  [[nodiscard]] bool HasPendingGuiOnlySdr() const noexcept;
+  //! Retire only the exact completed, unpublished ordinary SDR result after runtime revocation.
+  [[nodiscard]] bool CancelRetainedGuiOnlySdr() noexcept;
+  [[nodiscard]] std::optional<VulkanOutputTargetHandle>
+  RetainedGuiOnlySdrHandleForDiagnostics() const noexcept
+  {
+    return m_retainedGuiOnlySdr ? std::optional{m_retainedGuiOnlySdr->view.handle} : std::nullopt;
+  }
+  //! One nonblocking observation of already-submitted first-candidate NORMAL SDR work.
+  //! It cannot submit, publish, rearm, reset the transaction, or activate video.
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ObserveFirstCandidateGuiOnlySdr(
+      const VulkanFirstCandidateSdrBinding& binding,
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Transfer the exact held result into candidate-scoped SDR presentation storage after the
+  //! caller has revalidated FPA/PTA and associated the exact native feedback request.
+  [[nodiscard]] bool FinalizeFirstCandidateGuiOnlySdr(
+      const VulkanFirstCandidateSdrBinding& binding,
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Move an exact already-published, unread SDR result into the candidate-only route.
+  [[nodiscard]] bool AdoptPublishedFirstCandidateGuiOnlySdr(
+      const VulkanFirstCandidateSdrBinding& binding) noexcept;
+  //! Retire an exact held, unpublished output after caller-proven candidate invalidation.
+  [[nodiscard]] bool CancelFirstCandidateGuiOnlySdr(
+      const VulkanFirstCandidateSdrBinding& binding) noexcept;
+  //! Candidate-scoped publication used only by the exact first-present route. This is not
+  //! generic output visibility or presentation authority; the binding must match exactly.
+  [[nodiscard]] VulkanCompletedSdrOutputPublication* FirstCandidateSdrPublication(
+      const VulkanFirstCandidateSdrBinding& binding) noexcept
+  {
+    return m_firstCandidateSdrPublishedBinding == std::optional{binding} &&
+                   m_firstCandidateSdrPublication.Current()
+               ? &m_firstCandidateSdrPublication
+               : nullptr;
+  }
+  [[nodiscard]] const VulkanCompletedSdrOutputPublication* FirstCandidateSdrPublication(
+      const VulkanFirstCandidateSdrBinding& binding) const noexcept
+  {
+    return m_firstCandidateSdrPublishedBinding == std::optional{binding} &&
+                   m_firstCandidateSdrPublication.Current()
+               ? &m_firstCandidateSdrPublication
+               : nullptr;
+  }
+  //! Runtime drain cancellation for the exact binding already captured by observation.
+  [[nodiscard]] bool CancelHeldFirstCandidateGuiOnlySdr() noexcept;
+  //! Retry only a previously requested exact candidate-output retirement after its readers drain.
+  void ProgressFirstCandidateSdrCancellation() noexcept;
+  [[nodiscard]] bool HasHeldFirstCandidateGuiOnlySdr() const noexcept
+  {
+    return m_heldFirstCandidateSdr.has_value();
+  }
+  [[nodiscard]] VulkanOutputTargetHandle HeldFirstCandidateSdrOutputHandleForDiagnostics()
+      const noexcept
+  {
+    return m_heldFirstCandidateSdr ? m_heldFirstCandidateSdr->output.view.handle
+                                   : VulkanOutputTargetHandle{};
+  }
+  //! Submit one authentic queued-source VIDEO_GUI composition. This owns only the new
+  //! composition command/result; ticket validity and T completion remain owned by RM/video graph.
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus PrepareQueuedVideoGui(
+      CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      const VulkanRuntimeFrameInput& input,
+      VulkanCompletedVideoTargetPreparationReadLease&& videoLease) noexcept;
+  //! Reconcile/cancel the bounded preparation transaction using exact existing authorities.
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressQueuedVideoGuiPreparation(
+      CRenderManager& renderManager) noexcept;
+  [[nodiscard]] bool AdoptPreparedVideoGui(
+      CRenderManager& renderManager, const VulkanRuntimeFrameInput& selectedInput) noexcept;
+  [[nodiscard]] bool HasPreparedVideoGuiOutput() const noexcept;
+  [[nodiscard]] const VulkanCompletedCompositionTarget* PreparedVideoGuiOutput() const noexcept
+  {
+    return HasPreparedVideoGuiOutput() ? &*m_preparedVideoGui->completed : nullptr;
+  }
+  [[nodiscard]] const VulkanCompletedCompositionTarget* CompletedCompositionForDiagnostics()
+      const noexcept
+  {
+    return m_compositionTarget ? &*m_compositionTarget : nullptr;
+  }
+  [[nodiscard]] bool HasQueuedVideoGuiTransaction() const noexcept
+  {
+    return m_preparedVideoGui.has_value();
+  }
+  //! Read-only identity of the exact composition transaction already owned by the preparation lane.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  QueuedVideoGuiWorkTicket() const noexcept;
   //! Binds a newly admitted video graph without replacing the coordinator.
   //! Existing GUI-only work may already be pending in the shared composition
   //! executor and must retain its original reconciliation owner.
@@ -201,6 +325,21 @@ public:
   {
     return m_compositionTarget.has_value();
   }
+  [[nodiscard]] bool HasPendingCompositionTargetForDiagnostics() const noexcept
+  {
+    return m_pendingCompositionTarget.has_value();
+  }
+  [[nodiscard]] std::optional<VulkanCompositionTargetIdentity>
+  PendingCompositionTargetIdentityForDiagnostics() const noexcept
+  {
+    return m_pendingCompositionTarget
+               ? std::optional{m_pendingCompositionTarget->view.identity}
+               : std::nullopt;
+  }
+  [[nodiscard]] bool PendingSdrSubmittedForDiagnostics() const noexcept
+  {
+    return m_pendingSdrSubmitted;
+  }
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus State() const noexcept { return m_state; }
   [[nodiscard]] VulkanCompositionMode LastAcceptedCompositionMode() const noexcept
   {
@@ -226,11 +365,67 @@ public:
   }
 
 private:
+  struct LastVideoGuiTransaction
+  {
+    VideoPictureIdentity source;
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+    VulkanCompositionVideoPlacement placement;
+    VulkanGuiTargetSlotIdentity guiTarget;
+    uint64_t guiContentGeneration{};
+    uint64_t rendererExecutionGeneration{};
+    uint64_t runtimeGeneration{};
+    uint64_t outputTransformGeneration{};
+    uint64_t realizationGeneration{};
+  };
+
+  struct PreparedVideoGuiTransaction
+  {
+    KODI::VIDEO::VideoPresentationPreparationSnapshot snapshot;
+    VulkanRuntimeFrameInput input;
+    VulkanGuiCurrentContentIdentity guiContent;
+    std::optional<VulkanCompletedCompositionTarget> completed;
+  };
+
+  //! Immutable lineage and descriptor lifetime for one SDR output after the
+  //! exact composition lease was transferred to the output executor. No
+  //! composition or output target lease is duplicated by this record.
+  struct SdrOutputFlight
+  {
+    VulkanRuntimeFrameInput input;
+    std::optional<VideoPictureIdentity> videoSource;
+    uint64_t compositionTargetGeneration{};
+    std::unique_ptr<VulkanRuntimeSdrOutputDescriptor> descriptor;
+    uint64_t diagnosticTransactionIdentity{};
+    int compositionDecision{};
+  };
+
+  struct HeldFirstCandidateSdr
+  {
+    VulkanFirstCandidateSdrBinding binding;
+    VulkanCompletedSdrOutput output;
+    bool compositionLeaseReleased{};
+  };
+
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Start(
-      const VulkanRuntimeFrameInput& input) noexcept;
+      const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus StartImpl(
+      const VulkanRuntimeFrameInput& input,
+      uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileImpl(
+      uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileComposition() noexcept;
-  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileOutput() noexcept;
-  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingVideoGui() noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileOutput(
+      uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingVideoGui(
+      uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingGuiOnlySdr(
+      uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus SubmitPendingGuiOnlyPq(
+      uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingGuiOnlyPq(
+      uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus SubmitPendingGuiOnlySdr(
+      uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] bool ActivatePendingVideoGraph() noexcept;
   [[nodiscard]] bool HasValidPendingTransaction() const noexcept;
   void ResetTransient() noexcept;
@@ -250,9 +445,26 @@ private:
   VulkanCompositionMode m_lastAcceptedCompositionMode{VulkanCompositionMode::GUI_ONLY};
   std::unique_ptr<VulkanCompositionDescriptorSet> m_compositionDescriptor;
   std::unique_ptr<VulkanRuntimeSdrOutputDescriptor> m_outputDescriptor;
+  //! Output-stage record independent of the current composition transaction.
+  std::optional<SdrOutputFlight> m_sdrOutputFlight;
+  std::unique_ptr<VulkanCompositionDescriptorSet> m_preparationDescriptor;
   std::optional<VulkanCompletedCompositionTarget> m_compositionTarget;
   std::optional<VulkanPendingCompositionTarget> m_pendingCompositionTarget;
+  //! Single move-only owner of a completed ordinary SDR output awaiting publication capacity.
+  std::optional<VulkanCompletedSdrOutput> m_retainedGuiOnlySdr;
+  std::optional<LastVideoGuiTransaction> m_lastVideoGuiTransaction;
+  std::optional<PreparedVideoGuiTransaction> m_preparedVideoGui;
+  std::optional<HeldFirstCandidateSdr> m_heldFirstCandidateSdr;
+  std::optional<VulkanFirstCandidateSdrBinding> m_firstCandidateSdrObservationBinding;
+  VulkanCompletedSdrOutputPublication m_firstCandidateSdrPublication;
+  std::optional<VulkanFirstCandidateSdrBinding> m_firstCandidateSdrPublishedBinding;
+  bool m_firstCandidateSdrCancellationRequested{};
   bool m_pendingPqSubmitted{};
+  bool m_pendingSdrSubmitted{};
+  bool m_pendingGuiOnlyPqSubmitted{};
   int m_lastCompositionDecision{-1};
+  // Recorder-only correlation identity for the single coordinator transaction. It carries no
+  // source, readiness, publication, or presentation authority.
+  uint64_t m_diagnosticTransactionIdentity{};
 };
 } // namespace KODI::RENDERING::VULKAN

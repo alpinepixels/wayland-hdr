@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -35,6 +36,8 @@ struct VulkanRuntimeGuiGraphInput
   VulkanOwnedImageNativeApi imageApi{};
   VulkanOffscreenNativeApi offscreenApi{};
   VulkanGuiOffscreenDrawNativeApi drawApi{};
+  VulkanGuiGeometryNativeApi geometryApi{};
+  VulkanGuiTextureUploadNativeApi textureUploadApi{};
 };
 
 class VulkanRuntimeGuiGraph final
@@ -50,7 +53,12 @@ public:
   Create(const VulkanRuntimeGuiGraphInput& input);
 
   [[nodiscard]] VulkanGuiFrameBridge& Frame() noexcept { return m_frame; }
+  [[nodiscard]] const VulkanGuiFrameBridge& Frame() const noexcept { return m_frame; }
   [[nodiscard]] VulkanGuiTargetPool& Targets() noexcept { return *m_targets; }
+  //! Move all GUI-owned asynchronous work to Foundation retirement while descriptors and
+  //! target-pool owners are still alive. Called only under terminal device authority.
+  void PrepareForTerminalTeardown(
+      VulkanTerminalDeviceTeardownDisposition disposition) noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_identity;
@@ -58,6 +66,56 @@ public:
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept
   {
     return m_targets->HasOutstandingOwnership() || m_resolver->HasOutstandingWork();
+  }
+  void RecordOwnershipFlightEvents(uint64_t runtimeOwner,
+                                  uint64_t runtimeGeneration,
+                                  uint64_t presentationTargetGeneration) const noexcept
+  {
+    if (m_targets)
+      m_targets->RecordOwnershipFlightEvents(runtimeOwner, runtimeGeneration,
+                                             presentationTargetGeneration);
+    if (m_resolver)
+      m_resolver->RecordOutstandingFlightEvents(runtimeOwner, runtimeGeneration,
+                                                presentationTargetGeneration);
+  }
+  void AppendOwnershipDiagnosticKey(std::vector<uint64_t>& key) const
+  {
+    if (m_targets)
+      m_targets->AppendOwnershipDiagnosticKey(key);
+    if (m_resolver)
+      m_resolver->AppendOutstandingDiagnosticKey(key);
+  }
+  [[nodiscard]] std::optional<VulkanGuiRetainedContentLeaseIdentity>
+  ObserveRetainableCurrentContent(
+      VulkanGuiRetainedContentQualification* qualification = nullptr) const noexcept
+  {
+    if (!m_targets || !m_resolver)
+      return std::nullopt;
+    if (qualification)
+    {
+      qualification->evaluatedMask |= uint64_t{1} << 0;
+      if (!m_resolver->HasOutstandingWork())
+        qualification->passedMask |= uint64_t{1} << 0;
+    }
+    if (m_resolver->HasOutstandingWork())
+      return std::nullopt;
+    const auto frameState = m_frame.State();
+    if (qualification)
+    {
+      qualification->evaluatedMask |= uint64_t{1} << 1;
+      if (frameState == VulkanGuiFrameExecutorState::READY ||
+          frameState == VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE)
+        qualification->passedMask |= uint64_t{1} << 1;
+    }
+    if (frameState != VulkanGuiFrameExecutorState::READY &&
+        frameState != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE)
+      return std::nullopt;
+    return m_frame.ObserveRetainableCurrentContent(qualification);
+  }
+  [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseRetainedCurrentContent(
+      const VulkanGuiRetainedContentLeaseIdentity& identity) noexcept
+  {
+    return m_frame.ReleaseRetainedCurrentContent(identity);
   }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {

@@ -85,7 +85,7 @@ VulkanRuntimeFoundation::Create(const VulkanRuntimeFoundationInput& input)
 bool VulkanRuntimeFoundation::ConsumeTerminalTeardownAuthority(
     VulkanTerminalDeviceTeardownAuthority& authority) noexcept
 {
-  if (m_terminalTeardownAuthorized || !authority.IsValid() || !m_device ||
+  if (!PrepareRetirementForTerminalTeardown(authority) || m_terminalTeardownAuthorized || !m_device ||
       authority.Device() != m_device->Get() ||
       authority.ExecutionContext() != m_device->ExecutionContext() ||
       !m_device->QueueAuthority().IsClosedForTerminalTeardown() ||
@@ -102,6 +102,28 @@ bool VulkanRuntimeFoundation::ConsumeTerminalTeardownAuthority(
     m_commands->DestroyAfterTerminalAuthority();
   authority.Consume();
   m_terminalTeardownAuthorized = true;
+  return true;
+}
+
+bool VulkanRuntimeFoundation::PrepareRetirementForTerminalTeardown(
+    const VulkanTerminalDeviceTeardownAuthority& authority) noexcept
+{
+  if (m_terminalTeardownAuthorized || !authority.IsValid() || !m_device ||
+      authority.Device() != m_device->Get() ||
+      authority.ExecutionContext() != m_device->ExecutionContext() ||
+      !m_device->QueueAuthority().IsClosedForTerminalTeardown() ||
+      (m_commands && !m_commands->CanConsumeTerminalAuthority(authority)) ||
+      (m_completion &&
+       (m_completion->Device() != authority.Device() ||
+        m_completion->ExecutionContext() != authority.ExecutionContext())) ||
+      (m_retirement && !m_retirement->CanDestroyAfterTerminalAuthority(authority)))
+    return false;
+
+  if (m_retirement)
+  {
+    if (!m_retirement->PrepareForTerminalTeardown(authority))
+      return false;
+  }
   return true;
 }
 

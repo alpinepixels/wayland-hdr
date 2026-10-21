@@ -339,6 +339,12 @@ public:
                : KODI::VIDEO::RendererQualifiedExecutionClass::DIRECT_ONLY;
   }
   RendererSubmissionCapacity GetSubmissionCapacity() const override { return m_capacity; }
+  void SetSubmissionOutcome(RendererSubmissionStatus status,
+                            RendererSubmissionCapacity capacity)
+  {
+    m_status = status;
+    m_capacity = capacity;
+  }
   uint64_t ExecutionGeneration() const { return GetRendererExecutionGeneration(); }
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override
@@ -583,8 +589,8 @@ public:
   std::vector<std::string>* callOrder{};
 
 private:
-  const RendererSubmissionStatus m_status;
-  const RendererSubmissionCapacity m_capacity;
+  RendererSubmissionStatus m_status;
+  RendererSubmissionCapacity m_capacity;
   const RendererSubmissionDisposition m_disposition;
 };
 
@@ -2384,22 +2390,20 @@ public:
 
   struct ClockSyncState
   {
-    double error;
-    int errorCount;
+    KODI::VIDEO::CircularPhaseAccumulator phaseErrors;
     double syncOffset;
     bool enabled;
   };
 
   static ClockSyncState GetClockSyncState(const CRenderManager& manager)
   {
-    return {manager.m_clockSync.m_error, manager.m_clockSync.m_errCount,
+    return {manager.m_clockSync.m_phaseErrors,
             manager.m_clockSync.m_syncOffset, manager.m_clockSync.m_enabled};
   }
 
   static void SetClockSyncState(CRenderManager& manager, const ClockSyncState& state)
   {
-    manager.m_clockSync.m_error = state.error;
-    manager.m_clockSync.m_errCount = state.errorCount;
+    manager.m_clockSync.m_phaseErrors = state.phaseErrors;
     manager.m_clockSync.m_syncOffset = state.syncOffset;
     manager.m_clockSync.m_enabled = state.enabled;
   }
@@ -2411,7 +2415,7 @@ public:
       const ClockSyncState& proposal)
   {
     CRenderManager::CClockSync proposedClockSync{
-        proposal.error, proposal.errorCount, proposal.syncOffset, proposal.enabled};
+        proposal.phaseErrors, proposal.syncOffset, proposal.enabled};
     return static_cast<int>(
         manager.ApplySchedulerDecision(snapshot, decision, &proposedClockSync));
   }
@@ -5588,6 +5592,185 @@ TEST(TestRenderManagerPresentationInfo, StaleRendererCapabilitiesDoNotCarryActiv
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
 }
 
+TEST(TestRenderManagerPreparationSnapshot, QueuedTicketGetsExactSourceGeometryWithoutCurrentMutation)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.SetPresentationGeometry({0, 0, 1280, 720}, {0, 0, 1920, 1080},
+                                   {0, 0, 1920, 1080}, 0);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  CTestRenderManagerFlushAccess::ObserveInitialSemanticGeometry(manager, renderer);
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+  RendererPresentationCapabilities capabilities;
+  capabilities.rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  CTestRenderManagerFlushAccess::PublishRendererCapabilities(manager, capabilities);
+
+  auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 41);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  auto queued = CTestRenderManagerFlushAccess::MakeFrame(2, 42);
+  queued.sourceColorState.layout.decodedWidth = 1280;
+  queued.sourceColorState.layout.decodedHeight = 720;
+  queued.sourceColorState.layout.visibleWidth = 1280;
+  queued.sourceColorState.layout.visibleHeight = 720;
+  queued.sourceColorState.layout.codedWidth = 1280;
+  queued.sourceColorState.layout.codedHeight = 720;
+  queued.sourceDisplayGeometry.sampleAspectRatio = {1, 1, VideoSourceFactOrigin::STREAM};
+  queued.sourceDisplayGeometry.streamDisplayAspect = 16.0 / 9.0;
+  queued.sourceDisplayGeometry.streamDisplayAspectOrigin = VideoSourceFactOrigin::STREAM;
+  queued.sourceDisplayGeometry.orientationOrigin = VideoSourceFactOrigin::STREAM;
+  queued.sourcePacketSequence = 4200;
+  auto ticket = CTestRenderManagerFlushAccess::AttachIssueTicket(manager, queued, 1);
+  ticket.rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  queued.workTicket = ticket;
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+
+  EXPECT_TRUE(ticket.IsValid());
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(ticket),
+            VideoPresentationWorkTicketState::VALID);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SemanticGeometry(manager));
+
+  const auto beforeCurrent = CTestRenderManagerFlushAccess::Current(manager);
+  const auto snapshot = manager.GetVideoPresentationPreparationSnapshot(ticket);
+  if (!snapshot)
+  {
+    ADD_FAILURE() << "Queued preparation snapshot rejected; renderer execution generation="
+                  << CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager)
+                  << " ticket generation=" << ticket.rendererExecutionGeneration;
+    EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+    return;
+  }
+  ASSERT_TRUE(snapshot->IsValid());
+  EXPECT_EQ(snapshot->workTicket, ticket);
+  EXPECT_EQ(snapshot->geometry.frame, queued.identity);
+  EXPECT_EQ(snapshot->geometry.source.frame, queued.identity);
+  EXPECT_EQ(snapshot->geometry.source.layout.decodedWidth, 1280U);
+  EXPECT_EQ(snapshot->geometry.source.layout.visibleHeight, 720U);
+  EXPECT_EQ(snapshot->geometry.semantic.identity,
+            CTestRenderManagerFlushAccess::SemanticGeometry(manager)->identity);
+  EXPECT_TRUE(manager.ValidateVideoPresentationPreparationSnapshot(*snapshot));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Current(manager).handle, beforeCurrent.handle);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Current(manager).identity, beforeCurrent.identity);
+
+  auto wrongRendererGeneration = ticket;
+  ++wrongRendererGeneration.rendererExecutionGeneration;
+  EXPECT_FALSE(manager.GetVideoPresentationPreparationSnapshot(wrongRendererGeneration));
+
+  CTestRenderManagerFlushAccess::SetCurrent(manager, queued);
+  EXPECT_TRUE(manager.ValidateVideoPresentationPreparationSnapshot(*snapshot))
+      << "authentic selection preserves matching preparation facts for adoption";
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerPreparationSnapshot, RejectsSemanticAndTimelineRevocation)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.SetPresentationGeometry({0, 0, 1920, 1080}, {0, 0, 1920, 1080},
+                                   {0, 0, 1920, 1080}, 0);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  CTestRenderManagerFlushAccess::ObserveInitialSemanticGeometry(manager, renderer);
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+  RendererPresentationCapabilities capabilities;
+  capabilities.rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  CTestRenderManagerFlushAccess::PublishRendererCapabilities(manager, capabilities);
+
+  auto queued = CTestRenderManagerFlushAccess::MakeFrame(2, 43);
+  queued.sourceDisplayGeometry.sampleAspectRatio = {1, 1, VideoSourceFactOrigin::STREAM};
+  queued.sourceDisplayGeometry.streamDisplayAspect = 16.0 / 9.0;
+  queued.sourceDisplayGeometry.streamDisplayAspectOrigin = VideoSourceFactOrigin::STREAM;
+  queued.sourceDisplayGeometry.orientationOrigin = VideoSourceFactOrigin::STREAM;
+  auto ticket = CTestRenderManagerFlushAccess::AttachIssueTicket(manager, queued, 1);
+  ticket.rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  queued.workTicket = ticket;
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+  const auto snapshot = manager.GetVideoPresentationPreparationSnapshot(ticket);
+  if (!snapshot)
+  {
+    ADD_FAILURE() << "Queued preparation snapshot rejected";
+    EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+    return;
+  }
+
+  renderer.SetPresentationGeometry({0, 0, 1920, 1080}, {0, 0, 1080, 1920},
+                                   {0, 0, 1920, 1080}, 90);
+  CTestRenderManagerFlushAccess::ObserveInitialSemanticGeometry(manager, renderer);
+  EXPECT_FALSE(manager.ValidateVideoPresentationPreparationSnapshot(*snapshot));
+
+  const auto refreshed = manager.GetVideoPresentationPreparationSnapshot(ticket);
+  ASSERT_TRUE(refreshed);
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.ValidateVideoPresentationPreparationSnapshot(*refreshed));
+  EXPECT_FALSE(manager.GetVideoPresentationPreparationSnapshot(ticket));
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerPreparationSnapshot, SlotSupersessionRevokesThePriorSnapshot)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.SetPresentationGeometry({0, 0, 1920, 1080}, {0, 0, 1920, 1080},
+                                   {0, 0, 1920, 1080}, 0);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  CTestRenderManagerFlushAccess::ObserveInitialSemanticGeometry(manager, renderer);
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+  RendererPresentationCapabilities capabilities;
+  capabilities.rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  CTestRenderManagerFlushAccess::PublishRendererCapabilities(manager, capabilities);
+
+  auto oldFrame = CTestRenderManagerFlushAccess::MakeFrame(2, 44);
+  oldFrame.sourceDisplayGeometry.sampleAspectRatio = {1, 1, VideoSourceFactOrigin::STREAM};
+  oldFrame.sourceDisplayGeometry.streamDisplayAspect = 16.0 / 9.0;
+  oldFrame.sourceDisplayGeometry.streamDisplayAspectOrigin = VideoSourceFactOrigin::STREAM;
+  oldFrame.sourceDisplayGeometry.orientationOrigin = VideoSourceFactOrigin::STREAM;
+  auto oldTicket = CTestRenderManagerFlushAccess::AttachIssueTicket(manager, oldFrame, 1);
+  oldTicket.rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  oldFrame.workTicket = oldTicket;
+  CTestRenderManagerFlushAccess::SetQueued(manager, oldFrame);
+  const auto oldSnapshot = manager.GetVideoPresentationPreparationSnapshot(oldTicket);
+  ASSERT_TRUE(oldSnapshot);
+
+  auto replacement = CTestRenderManagerFlushAccess::MakeFrame(2, 45);
+  replacement.sourceDisplayGeometry.sampleAspectRatio = {1, 1, VideoSourceFactOrigin::STREAM};
+  replacement.sourceDisplayGeometry.streamDisplayAspect = 16.0 / 9.0;
+  replacement.sourceDisplayGeometry.streamDisplayAspectOrigin = VideoSourceFactOrigin::STREAM;
+  replacement.sourceDisplayGeometry.orientationOrigin = VideoSourceFactOrigin::STREAM;
+  auto replacementTicket =
+      CTestRenderManagerFlushAccess::AttachIssueTicket(manager, replacement, 2);
+  replacementTicket.rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  replacement.workTicket = replacementTicket;
+  CTestRenderManagerFlushAccess::SetQueued(manager, replacement);
+
+  EXPECT_FALSE(manager.ValidateVideoPresentationPreparationSnapshot(*oldSnapshot));
+  EXPECT_TRUE(manager.GetVideoPresentationPreparationSnapshot(replacementTicket));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
 TEST(TestRenderManagerConfigure, PostCapabilityQueryRevalidationRejectsStaleTransaction)
 {
   CDVDClock clock;
@@ -7884,6 +8067,8 @@ TEST(TestRenderManagerColorTransport,
     EXPECT_EQ(nextRequest.intentGeneration, request.intentGeneration);
     EXPECT_TRUE(nextRequest.SameIntent(request));
     EXPECT_NE(nextRequest.sourceIdentity.sequence, request.sourceIdentity.sequence);
+    EXPECT_TRUE(manager.IsVideoOutputPreparationRequestCurrent(nextRequest));
+    EXPECT_FALSE(manager.IsVideoOutputPreparationRequestCurrent(request));
   }
 
   clock.SetTimelineGeneration(2);
@@ -8037,10 +8222,27 @@ TEST(TestRenderManagerColorTransport,
 
   ++picture.identity.sequence;
   manager.PublishQualifiedRuntimeContentRequirement(picture, processedPolicy);
-  EXPECT_EQ(winSystem.contentRequirementPublications.size(), 1U)
-      << "consecutive SDR frames under the same PQ output intent keep stable source semantics";
-  EXPECT_EQ(winSystem.contentRequirementPublications.back().requirement,
-            KODI::WINDOWING::RuntimeContentRequirement::SDR);
+  ASSERT_EQ(winSystem.contentRequirementPublications.size(), 2U)
+      << "the semantic requirement stays SDR, but its source-qualified publication must advance "
+         "so a later exact picture can receive its own preparation intent";
+  const auto successorPublication = winSystem.contentRequirementPublications.back();
+  EXPECT_EQ(successorPublication.requirement, KODI::WINDOWING::RuntimeContentRequirement::SDR);
+  EXPECT_EQ(successorPublication.sourceEpoch, picture.identity.epoch);
+  EXPECT_EQ(successorPublication.sourceSequence, picture.identity.sequence);
+  EXPECT_EQ(successorPublication.timelineGeneration, picture.identity.timelineGeneration);
+  EXPECT_NE(successorPublication.publicationGeneration, publication.publicationGeneration);
+  EXPECT_FALSE(manager.IsRuntimeContentRequirementPublicationCurrent(publication));
+  EXPECT_TRUE(manager.IsRuntimeContentRequirementPublicationCurrent(successorPublication));
+
+  const auto successorPreparation = manager.CreateVideoOutputPreparationRequestForOutput(
+      successorPublication, applicationRequest, outputEnvironment, pqOutputState, pqOutput);
+  ASSERT_TRUE(successorPreparation);
+  ASSERT_TRUE(successorPreparation->IsValid());
+  EXPECT_EQ(successorPreparation->sourceIdentity, picture.identity);
+  ASSERT_TRUE(successorPreparation->outputProcessingIntent);
+  EXPECT_EQ(successorPreparation->outputProcessingIntent->sourceRequirement,
+            successorPublication);
+  EXPECT_TRUE(manager.IsVideoOutputPreparationRequestCurrent(*successorPreparation));
 
   auto stale = publication;
   ++stale.settingsPolicyGeneration;
@@ -15272,10 +15474,12 @@ TEST(TestRenderManagerSchedulerBoundary,
   CTestRenderManagerFlushAccess::SetQueued(
       manager, CTestRenderManagerFlushAccess::MakeFrame(1, 183));
 
-  const CTestRenderManagerFlushAccess::ClockSyncState initial{
-      125.5, 17, -8.25, true};
-  const CTestRenderManagerFlushAccess::ClockSyncState proposal{
-      900.0, 31, 45.0, true};
+  KODI::VIDEO::CircularPhaseAccumulator initialErrors;
+  initialErrors.Add(125.5, 1000.0);
+  const CTestRenderManagerFlushAccess::ClockSyncState initial{initialErrors, -8.25, true};
+  KODI::VIDEO::CircularPhaseAccumulator proposedErrors;
+  proposedErrors.Add(900.0, 1000.0);
+  const CTestRenderManagerFlushAccess::ClockSyncState proposal{proposedErrors, 45.0, true};
   CTestRenderManagerFlushAccess::SetClockSyncState(manager, initial);
 
   auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
@@ -15290,8 +15494,9 @@ TEST(TestRenderManagerSchedulerBoundary,
       CTestRenderManagerFlushAccess::StaleTiming());
 
   const auto actual = CTestRenderManagerFlushAccess::GetClockSyncState(manager);
-  EXPECT_DOUBLE_EQ(actual.error, initial.error);
-  EXPECT_EQ(actual.errorCount, initial.errorCount);
+  EXPECT_EQ(actual.phaseErrors.Samples(), initial.phaseErrors.Samples());
+  EXPECT_DOUBLE_EQ(actual.phaseErrors.Period(), initial.phaseErrors.Period());
+  EXPECT_EQ(actual.phaseErrors.Mean(), initial.phaseErrors.Mean());
   EXPECT_DOUBLE_EQ(actual.syncOffset, initial.syncOffset);
   EXPECT_EQ(actual.enabled, initial.enabled);
 }
@@ -15306,10 +15511,15 @@ TEST(TestRenderManagerSchedulerBoundary,
   CTestRenderManagerFlushAccess::SetQueued(
       manager, CTestRenderManagerFlushAccess::MakeFrame(1, 184));
 
-  const CTestRenderManagerFlushAccess::ClockSyncState initial{
-      10.0, 2, -1.0, true};
-  const CTestRenderManagerFlushAccess::ClockSyncState proposal{
-      33.5, 3, 4.25, true};
+  KODI::VIDEO::CircularPhaseAccumulator initialErrors;
+  initialErrors.Add(10.0, 1000.0);
+  initialErrors.Add(20.0, 1000.0);
+  const CTestRenderManagerFlushAccess::ClockSyncState initial{initialErrors, -1.0, true};
+  KODI::VIDEO::CircularPhaseAccumulator proposedErrors;
+  proposedErrors.Add(11.5, 1000.0);
+  proposedErrors.Add(22.0, 1000.0);
+  proposedErrors.Add(33.5, 1000.0);
+  const CTestRenderManagerFlushAccess::ClockSyncState proposal{proposedErrors, 4.25, true};
   CTestRenderManagerFlushAccess::SetClockSyncState(manager, initial);
 
   auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
@@ -15322,8 +15532,9 @@ TEST(TestRenderManagerSchedulerBoundary,
       CTestRenderManagerFlushAccess::Applied());
 
   const auto actual = CTestRenderManagerFlushAccess::GetClockSyncState(manager);
-  EXPECT_DOUBLE_EQ(actual.error, proposal.error);
-  EXPECT_EQ(actual.errorCount, proposal.errorCount);
+  EXPECT_EQ(actual.phaseErrors.Samples(), proposal.phaseErrors.Samples());
+  EXPECT_DOUBLE_EQ(actual.phaseErrors.Period(), proposal.phaseErrors.Period());
+  EXPECT_EQ(actual.phaseErrors.Mean(), proposal.phaseErrors.Mean());
   EXPECT_DOUBLE_EQ(actual.syncOffset, proposal.syncOffset);
   EXPECT_EQ(actual.enabled, proposal.enabled);
 }
@@ -15706,7 +15917,8 @@ TEST(TestRenderManagerResources, RetryableBackendBlockRestoresLogicalCapacity)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
-  CRenderManager manager(clock, nullptr);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
                                    RendererSubmissionCapacity::BLOCKED);
@@ -15747,6 +15959,21 @@ TEST(TestRenderManagerResources, RetryableBackendBlockRestoresLogicalCapacity)
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
   EXPECT_EQ(outcome.resources.backendCapacity, RendererSubmissionCapacity::BLOCKED);
   EXPECT_EQ(outcome.resources.logicalFreeSlots, 2U);
+
+  // Re-admit the same retained decoded identity after the backend reports
+  // capacity again. The failed SUBMITTING slot was cancelled above; this
+  // attempt must use a fresh RenderManager reservation and execute once.
+  renderer.SetSubmissionOutcome(RendererSubmissionStatus::ACCEPTED,
+                                RendererSubmissionCapacity::AVAILABLE);
+  const auto retryReservation = manager.ReservePresentation(identity);
+  ASSERT_TRUE(retryReservation.has_value());
+  const auto retried = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *retryReservation, policy);
+  EXPECT_EQ(retried.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+  EXPECT_EQ(renderer.submissionCalls, 2);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsFree(manager, retryReservation->handle.index));
+  EXPECT_TRUE(manager.Flush(false, {RenderFlushReason::SHUTDOWN}));
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 

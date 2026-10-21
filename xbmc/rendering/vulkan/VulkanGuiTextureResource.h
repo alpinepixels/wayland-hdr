@@ -44,17 +44,25 @@ public:
     return m_image && m_image->IsValid() && m_image->Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
            m_guiGeneration != 0 && m_executionContext.IsValid();
   }
+  void AbandonForDeviceTeardown() noexcept
+  {
+    if (m_image)
+      m_image->AbandonForDeviceTeardown();
+  }
 
 private:
   friend class VulkanGuiTextureUpload;
-  VulkanGuiTextureResource(std::unique_ptr<VulkanOwnedImage> image,
+  VulkanGuiTextureResource(std::shared_ptr<VulkanOwnedImage> image,
                            GraphicsExecutionContextIdentity executionContext,
                            uint64_t guiGeneration) noexcept
     : m_image(std::move(image)), m_executionContext(executionContext), m_guiGeneration(guiGeneration)
   {
   }
 
-  std::unique_ptr<VulkanOwnedImage> m_image;
+  // A submitted-but-not-yet-host-observed GUI upload lease may outlive upload
+  // reconciliation. Sharing the exact image object lets those GPU consumers
+  // retain it without claiming the upload is READY.
+  std::shared_ptr<VulkanOwnedImage> m_image;
   GraphicsExecutionContextIdentity m_executionContext;
   uint64_t m_guiGeneration{};
 };

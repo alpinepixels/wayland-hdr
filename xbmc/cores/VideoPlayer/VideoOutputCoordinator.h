@@ -644,6 +644,10 @@ public:
   //! Cancel only unpublished transition state while retaining the exact drawable active tuple and
   //! existing retiring resources. Used for logical requalification, not physical invalidation.
   [[nodiscard]] bool RequalifyActive() noexcept;
+  //! Final-window-shutdown only: withdraw this exact current physical output into normal
+  //! resource retirement without inventing a successor or rewriting resource tokens.
+  [[nodiscard]] OutputCoordinatorResult BeginFinalShutdownRetirement(
+      OutputActiveOwnerIdentity ownerIdentity);
   [[nodiscard]] OutputCoordinatorResult MarkReady(uint64_t transitionGeneration,
                                                   const OutputResourceTokens& prerequisites);
   [[nodiscard]] OutputCoordinatorResult BindRuntimeOutputTarget(

@@ -8,6 +8,7 @@
 
 #include "Application.h"
 #include "utils/VulkanDiagnosticControl.h"
+#include "utils/FlightRecorder.h"
 
 #include "Autorun.h"
 #include "CompileInfo.h"
@@ -1043,9 +1044,26 @@ void ServiceCaptureTaps()
 
 void CApplication::Render()
 {
+  static_cast<void>(RenderFrame());
+}
+
+CApplication::RenderIterationResult CApplication::RenderFrame()
+{
+  KODI::UTILS::FlightDiagnosticSpan renderSpan(
+      KODI::UTILS::FlightGuiPathReason::APPLICATION_RENDER,
+      {m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0, 0, 0});
   // do not render if we are stopped or in background
   if (m_bStop)
-    return;
+    return RenderIterationResult::PROGRESSED;
+
+  // Wayland frame callbacks pace rendering, not the application owner. Keep Process()/FrameMove()
+  // active while this nonblocking gate is closed, but do not repeatedly execute the full GUI and
+  // video render path before compositor permission is available.
+  if (!CServiceBroker::GetWinSystem()->PrepareRenderFrame())
+  {
+    renderSpan.SetResult(0);
+    return RenderIterationResult::FRAME_CALLBACK_PENDING;
+  }
 
   // Opt-in only. This reserves the render-pass/swap correlation before GUI
   // and video rendering begin; it does not affect dirty-region or Flip logic.
@@ -1076,9 +1094,10 @@ void CApplication::Render()
              appPlayer->IsPlayingVideo(), appPlayer->IsRenderingVideo(),
              appPlayer->IsRenderingVideoLayer(), m_skipGuiRender);
   const bool beginRender = renderSystem->BeginRender();
+  renderSpan.SetFact(0, beginRender);
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}", beginRender);
   if (!beginRender)
-    return;
+    return RenderIterationResult::PROGRESSED;
 
   const bool guiEnabled = appPower->GetRenderGUI();
   const bool forceGuiReconstruction =
@@ -1093,6 +1112,16 @@ void CApplication::Render()
   const bool guiWillRender = guiEnabled && (forceGuiReconstruction || !m_skipGuiRender);
   const auto guiCompositeDisposition =
       CServiceBroker::GetWinSystem()->BeginGuiComposite(guiWillRender);
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+      guiWillRender ? 1 : 0,
+      static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_REDRAW_DECISION),
+      {KODI::UTILS::NextFlightDiagnosticIdentity(),
+       KODI::UTILS::CurrentFlightApplicationIteration(), guiEnabled,
+       forceGuiReconstruction, m_skipGuiRender,
+       CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions(), beginRender,
+       appPlayer->IsRenderingVideoLayer(), appPlayer->IsPlayingVideo(),
+       static_cast<uint64_t>(guiCompositeDisposition), 0, 0});
   // A Vulkan successor target may require a full retained-image reconstruction.
   // BeginGuiComposite acquires that target, so consume this request here—before
   // GUIWindowManager::Render computes/uses its dirty-region list.
@@ -1181,6 +1210,10 @@ void CApplication::Render()
   }
 
   const bool endRender = renderSystem->EndRender();
+  renderSpan.SetResult(endRender ? 1 : 0);
+  renderSpan.SetFact(1, guiWillRender);
+  renderSpan.SetFact(2, guiRenderExecuted);
+  renderSpan.SetFact(3, hasRendered);
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
              endRender, hasRendered);
   if (renderSystem->ConsumeGuiReconstructionRequest())
@@ -1203,6 +1236,7 @@ void CApplication::Render()
   CServiceBroker::GetWinSystem()->GetGfxContext().Flip(hasRendered, videoLayer);
 
   CTimeUtils::UpdateFrameTime(hasRendered);
+  return RenderIterationResult::PROGRESSED;
 }
 
 bool CApplication::OnAction(const CAction &action)
@@ -1788,6 +1822,14 @@ void CApplication::UnlockFrameMoveGuard()
 
 void CApplication::FrameMove(bool processEvents, bool processGUI)
 {
+  KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
+      KODI::UTILS::FlightGuiPathReason::APPLICATION_FRAME_MOVE,
+      {processEvents, processGUI, m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0});
+  // Deliver window-system events before consuming the application input queue.
+  // Wayland input is transferred to that queue by MessagePump; pumping only
+  // after FrameMove made each event wait for the next application iteration.
+  CServiceBroker::GetWinSystem()->MessagePump();
+
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
   if (processEvents)
@@ -1875,7 +1917,14 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
     }
 
     if (!m_bStop)
+    {
+      KODI::UTILS::FlightDiagnosticSpan guiProcessSpan(
+          KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_PROCESS,
+          {CTimeUtils::GetFrameTime(),
+           static_cast<uint64_t>(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow()),
+           0, 0, 0, 0, 0, 0, 0});
       CServiceBroker::GetGUI()->GetWindowManager().Process(CTimeUtils::GetFrameTime());
+    }
 
     // Dirty-driven skip: on paths with a persistent framebuffer (D2P plane or
     // HDR GUI compositing FBO), skip Render when no controls dirtied themselves
@@ -1883,7 +1932,13 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
     if (!m_skipGuiRender && appPlayer->IsRenderingVideoLayer() &&
         !CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions())
       m_skipGuiRender = true;
-    CServiceBroker::GetGUI()->GetWindowManager().FrameMove();
+    {
+      KODI::UTILS::FlightDiagnosticSpan guiFrameMoveSpan(
+          KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_FRAME_MOVE,
+          {static_cast<uint64_t>(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow()),
+           0, 0, 0, 0, 0, 0, 0, 0});
+      CServiceBroker::GetGUI()->GetWindowManager().FrameMove();
+    }
   }
 
   appPlayer->FrameMove();
@@ -1907,6 +1962,7 @@ int CApplication::Run()
   std::chrono::time_point<std::chrono::steady_clock> lastFrameTime;
   std::chrono::milliseconds frameTime;
   const unsigned int noRenderFrameTime = 15; // Simulates ~66fps
+  const auto appWakePort = m_pMsgHandling;
 
   CFileItemList& playlist = CServiceBroker::GetAppParams()->GetPlaylist();
   if (playlist.Size() > 0)
@@ -1919,10 +1975,20 @@ int CApplication::Run()
   // Run the app
   while (!m_bStop)
   {
+    const auto wakeGeneration = appWakePort ? appWakePort->WorkAvailable().Snapshot() : 0;
+    const uint64_t appIteration = KODI::UTILS::NextFlightDiagnosticIdentity();
+    KODI::UTILS::FlightApplicationIterationScope iterationScope(appIteration);
+    KODI::UTILS::FlightDiagnosticSpan iterationSpan(
+        KODI::UTILS::FlightGuiPathReason::APPLICATION_LOOP,
+        {appIteration, m_bStop, 0, 0, 0, 0, 0, 0, 0});
     // Animate and render a frame
 
     lastFrameTime = std::chrono::steady_clock::now();
+    KODI::UTILS::FlightDiagnosticSpan processSpan(
+        KODI::UTILS::FlightGuiPathReason::APPLICATION_PROCESS,
+        {m_bStop, 0, 0, 0, 0, 0, 0, 0, 0});
     Process();
+    processSpan.SetResult(m_bStop ? 0 : 1);
 
     bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
     if (!m_bStop)
@@ -1930,9 +1996,11 @@ int CApplication::Run()
       FrameMove(true, renderGUI);
     }
 
+    bool frameCallbackPending = false;
     if (renderGUI && !m_bStop)
     {
-      Render();
+      frameCallbackPending =
+          RenderFrame() == RenderIterationResult::FRAME_CALLBACK_PENDING;
     }
     else if (!renderGUI)
     {
@@ -1941,6 +2009,36 @@ int CApplication::Run()
       if (frameTime.count() < noRenderFrameTime)
         KODI::TIME::Sleep(std::chrono::milliseconds(noRenderFrameTime - frameTime.count()));
     }
+
+    if (frameCallbackPending && !m_bStop && appWakePort)
+    {
+      // The only timed wake is the existing ProcessSlow maintenance deadline
+      // (which runs after 500 ms). Input, application messages, callback
+      // completion, and callback invalidation wake this wait immediately.
+      constexpr float PROCESS_SLOW_DEADLINE_MS = 501.0f;
+      const float remainingMs =
+          std::max(0.0f, PROCESS_SLOW_DEADLINE_MS - m_slowTimer.GetElapsedMilliseconds());
+      const uint64_t waitStartNs = KODI::UTILS::FlightRecorderIsEnabled()
+                                       ? KODI::UTILS::FlightRecorderMonotonicNowNs()
+                                       : 0;
+      const bool workNotified = appWakePort->WorkAvailable().WaitForChangeFor(
+          wakeGeneration, std::chrono::duration<float, std::milli>{remainingMs});
+      if (waitStartNs != 0)
+      {
+        const uint64_t waitEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION,
+            workNotified ? KODI::UTILS::FlightEvent::TRANSFER : KODI::UTILS::FlightEvent::DEFER,
+            static_cast<uint16_t>(workNotified),
+            static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                      APPLICATION_WAIT_FOR_RENDER_PERMIT),
+            {appIteration, wakeGeneration, appWakePort->WorkAvailable().Snapshot(),
+             static_cast<uint64_t>(remainingMs * 1'000'000.0f), waitEndNs - waitStartNs,
+             static_cast<uint64_t>(workNotified), static_cast<uint64_t>(m_bStop),
+             0, 0, 0, 0, 0});
+      }
+    }
+    iterationSpan.SetResult(m_bStop ? 0 : 1);
   }
 
   if (!Cleanup())

@@ -8,13 +8,15 @@ namespace KODI::RENDERING::VULKAN
 {
 
 VulkanQueueAuthority::VulkanQueueAuthority(GraphicsExecutionContextIdentity identity,
-                                           std::vector<QueueBinding> bindings)
-  : m_identity(identity)
+                                           std::vector<QueueBinding> bindings,
+                                           float timestampPeriod)
+  : m_identity(identity), m_timestampPeriod(timestampPeriod)
 {
   for (const auto& binding : bindings)
   {
     if (binding.queue != VK_NULL_HANDLE && !Contains(binding.coordinate))
-      m_records.push_back(std::make_unique<QueueRecord>(binding.coordinate, binding.queue));
+      m_records.push_back(std::make_unique<QueueRecord>(binding.coordinate, binding.queue,
+                                                        binding.timestampValidBits));
   }
 }
 
@@ -91,6 +93,22 @@ std::optional<VulkanQueueLock> VulkanQueueAuthority::Acquire(
       return std::nullopt;
   }
   return lock;
+}
+
+uint64_t VulkanQueueAuthority::NextSubmissionSequence(
+    VulkanQueueCoordinate coordinate) noexcept
+{
+  auto* record = Find(coordinate);
+  if (!record)
+    return 0;
+  return record->submissionSequence.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+uint32_t VulkanQueueAuthority::TimestampValidBits(
+    VulkanQueueCoordinate coordinate) const noexcept
+{
+  const auto* record = Find(coordinate);
+  return record ? record->timestampValidBits : 0;
 }
 
 bool VulkanQueueAuthority::IsClosedForTerminalTeardown() const noexcept

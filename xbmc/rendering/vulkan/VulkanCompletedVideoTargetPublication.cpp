@@ -28,6 +28,79 @@ bool SameSourceLifetime(const VideoPictureIdentity& source,
 }
 } // namespace
 
+VulkanCompletedVideoTargetPreparationReadLease::VulkanCompletedVideoTargetPreparationReadLease(
+    VulkanCompletedVideoTargetPublication* publication,
+    LibplaceboTargetPreparationReadLease lease,
+    VulkanCompletedVideoTargetView view,
+    KODI::VIDEO::VideoPresentationPreparationSnapshot preparationSnapshot,
+    VulkanCompletionAuthority* completion) noexcept
+  : m_publication(publication),
+    m_lease(std::move(lease)),
+    m_view(view),
+    m_preparationSnapshot(std::move(preparationSnapshot)),
+    m_completion(completion)
+{
+}
+
+VulkanCompletedVideoTargetPreparationReadLease::~VulkanCompletedVideoTargetPreparationReadLease()
+{
+  if (m_publication && m_lease.IsValid())
+    static_cast<void>(ReleaseUnconsumed());
+}
+
+VulkanCompletedVideoTargetPreparationReadLease::VulkanCompletedVideoTargetPreparationReadLease(
+    VulkanCompletedVideoTargetPreparationReadLease&& other) noexcept
+  : m_publication(std::exchange(other.m_publication, nullptr)),
+    m_lease(std::move(other.m_lease)),
+    m_view(other.m_view),
+    m_preparationSnapshot(std::move(other.m_preparationSnapshot)),
+    m_completion(std::exchange(other.m_completion, nullptr))
+{
+}
+
+VulkanCompletedVideoTargetPreparationReadLease&
+VulkanCompletedVideoTargetPreparationReadLease::operator=(
+    VulkanCompletedVideoTargetPreparationReadLease&& other) noexcept
+{
+  if (this != &other)
+  {
+    if (m_publication && m_lease.IsValid())
+      static_cast<void>(ReleaseUnconsumed());
+    m_publication = std::exchange(other.m_publication, nullptr);
+    m_lease = std::move(other.m_lease);
+    m_view = other.m_view;
+    m_preparationSnapshot = std::move(other.m_preparationSnapshot);
+    m_completion = std::exchange(other.m_completion, nullptr);
+  }
+  return *this;
+}
+
+VulkanCompletedVideoTargetReadStatus
+VulkanCompletedVideoTargetPreparationReadLease::ReleaseUnconsumed() noexcept
+{
+  if (!m_publication)
+    return VulkanCompletedVideoTargetReadStatus::INVALID_LEASE;
+  const auto result = m_publication->ReleasePreparationRead(*this);
+  if (result == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+    m_publication = nullptr;
+  return result;
+}
+
+VulkanCompletedVideoTargetReadStatus
+VulkanCompletedVideoTargetPreparationReadLease::MarkReadPending(
+    const VulkanCompletionToken& token) noexcept
+{
+  return m_publication ? m_publication->MarkPreparationReadPending(*this, token)
+                       : VulkanCompletedVideoTargetReadStatus::INVALID_LEASE;
+}
+
+VulkanCompletedVideoTargetReadStatus
+VulkanCompletedVideoTargetPreparationReadLease::ContainAfterIssue() noexcept
+{
+  return m_publication ? m_publication->ContainPreparationRead(*this)
+                       : VulkanCompletedVideoTargetReadStatus::INVALID_LEASE;
+}
+
 VulkanCompletedVideoTargetReadLease::VulkanCompletedVideoTargetReadLease(
     VulkanCompletedVideoTargetPublication* publication,
     RendererPresentationUseIdentity use,
@@ -175,37 +248,191 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
     return VulkanCompletedVideoTargetPublicationStatus::RETENTION_FAILED;
 
   m_pool = &pool;
-  m_retained.push_back({completed, candidate.work});
+  m_retained.push_back({completed, candidate.work, &pool});
   m_current = std::move(completed);
   return VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
 }
 
+VulkanCompletedVideoTargetPublicationStatus
+VulkanCompletedVideoTargetPublication::RetainForPreparation(
+    CLibplaceboIsolatedTargetPool& pool,
+    LibplaceboRenderTargetResource& target,
+    const VulkanCompletedVideoTargetCandidate& candidate,
+    const VideoSourceLifetimeIdentity& currentLifetime)
+{
+  if (m_prepared && m_prepared->candidate.workTicket == candidate.workTicket &&
+      m_prepared->candidate.work == candidate.work &&
+      m_prepared->candidate.content == candidate.content)
+    return VulkanCompletedVideoTargetPublicationStatus::ALREADY_CURRENT;
+  if (m_prepared)
+    return VulkanCompletedVideoTargetPublicationStatus::RETENTION_FAILED;
+  if (!candidate.workTicket || !candidate.workTicket->IsValid() ||
+      candidate.workTicket->source != candidate.source ||
+      !candidate.work.resource.primaryHandle ||
+      candidate.workTicket->handle != *candidate.work.resource.primaryHandle)
+    return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
+  if (!candidate.source.IsPresentationAdmissible() || !candidate.work.IsValid() ||
+      !candidate.content.IsValid() || !candidate.executionContext.IsValid() ||
+      !candidate.producerCompletion.IsValid() ||
+      candidate.producerCompletion.executionContext != candidate.executionContext ||
+      candidate.producerCompletion.timelineValue == 0 || candidate.targetGeneration == 0 ||
+      candidate.imageGeneration == 0 || !candidate.color.IsStructurallyValid() ||
+      !candidate.referenceWhiteIsSdr || !candidate.alphaOpaque ||
+      !candidate.signalEnvelope.IsAssociatedWith(candidate.targetGeneration))
+    return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
+  if (!SameSourceLifetime(candidate.source, currentLifetime))
+    return VulkanCompletedVideoTargetPublicationStatus::STALE_SOURCE;
+  if (target.Lifecycle() != LibplaceboRenderTargetLifecycle::ACTIVE ||
+      candidate.executionContext != target.Descriptor().identity.executionContext ||
+      candidate.content.target != target.Descriptor().identity ||
+      candidate.content.renderedWork != candidate.work ||
+      candidate.targetGeneration != target.Descriptor().identity.targetGeneration ||
+      pool.Find(candidate.work) != &target)
+    return VulkanCompletedVideoTargetPublicationStatus::STALE_TARGET;
+  const auto& content = target.CurrentContent();
+  if (!content || content->identity != candidate.content ||
+      content->physicalCompletion != RendererCompletionState::COMPLETE ||
+      !content->IsPresentable())
+    return VulkanCompletedVideoTargetPublicationStatus::PENDING_COMPLETION;
+  auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(target);
+  if (!physical || physical->Ownership() != VulkanLibplaceboPhysicalOwnership::NATIVE_HELD ||
+      physical->ImageGeneration() != candidate.imageGeneration ||
+      physical->ExecutionContext() != candidate.executionContext ||
+      physical->Layout() == VK_IMAGE_LAYOUT_UNDEFINED)
+    return VulkanCompletedVideoTargetPublicationStatus::STALE_TARGET;
+  if (!pool.PromoteStable(candidate.work, StableTargetPromotionPolicy::RETAIN_PREVIOUS))
+    return VulkanCompletedVideoTargetPublicationStatus::RETENTION_FAILED;
+
+  m_pool = &pool;
+  m_prepared.emplace(PreparedCandidate{candidate});
+  return VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
+}
+
+VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublication::AdoptPrepared(
+    CLibplaceboIsolatedTargetPool& pool,
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const VideoSourceLifetimeIdentity& currentLifetime)
+{
+  if (!ticket.IsValid() || !m_prepared || m_pool != &pool ||
+      m_prepared->candidate.workTicket != ticket || m_prepared->candidate.source != ticket.source)
+    return VulkanCompletedVideoTargetPublicationStatus::STALE_SOURCE;
+  if (!SameSourceLifetime(ticket.source, currentLifetime))
+    return VulkanCompletedVideoTargetPublicationStatus::STALE_SOURCE;
+  auto* target = pool.Find(m_prepared->candidate.work);
+  const auto& candidate = m_prepared->candidate;
+  if (!target || target->Lifecycle() != LibplaceboRenderTargetLifecycle::ACTIVE ||
+      target->Descriptor().identity.targetGeneration != candidate.targetGeneration ||
+      target->Descriptor().identity.executionContext != candidate.executionContext ||
+      !target->CurrentContent() || target->CurrentContent()->identity != candidate.content ||
+      target->CurrentContent()->physicalCompletion != RendererCompletionState::COMPLETE ||
+      !target->CurrentContent()->IsPresentable())
+    return VulkanCompletedVideoTargetPublicationStatus::STALE_TARGET;
+  auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(*target);
+  if (!physical || physical->Ownership() != VulkanLibplaceboPhysicalOwnership::NATIVE_HELD ||
+      physical->ImageGeneration() != candidate.imageGeneration ||
+      physical->Layout() == VK_IMAGE_LAYOUT_UNDEFINED)
+    return VulkanCompletedVideoTargetPublicationStatus::STALE_TARGET;
+
+  VulkanCompletedVideoTarget completed{candidate.source,
+                                       candidate.executionContext,
+                                       physical->ImageHandle(),
+                                       physical->ImageView(),
+                                       physical->Format(),
+                                       physical->Extent(),
+                                       physical->Layout(),
+                                       candidate.targetGeneration,
+                                       candidate.imageGeneration,
+                                       physical->Image()->Usage(),
+                                       candidate.color,
+                                       candidate.referenceWhiteIsSdr,
+                                       candidate.alphaOpaque,
+                                       candidate.signalEnvelope,
+                                       candidate.producerCompletion,
+                                       candidate.signalEnvelopePolicy,
+                                       candidate.workTicket};
+  if (!completed.IsStructurallyValid())
+    return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
+  m_retained.push_back({completed, candidate.work, &pool});
+  m_current = std::move(completed);
+  m_prepared.reset();
+  return VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
+}
+
+VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::AcquirePreparationRead(
+    CLibplaceboIsolatedTargetPool& pool,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& preparationSnapshot,
+    VulkanCompletionAuthority& completion,
+    VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept
+{
+  lease = {};
+  if (!preparationSnapshot.IsValid() || !m_prepared || m_pool != &pool ||
+      m_preparationReadActive || !m_pendingPreparationReads.empty() ||
+      m_prepared->candidate.source != preparationSnapshot.workTicket.source ||
+      m_prepared->candidate.workTicket != preparationSnapshot.workTicket)
+    return VulkanCompletedVideoTargetReadStatus::STALE_SOURCE;
+  auto* target = pool.Find(m_prepared->candidate.work);
+  return target ? AcquirePreparationRead(pool, *target, m_prepared->candidate,
+                                         preparationSnapshot, completion, lease)
+                : VulkanCompletedVideoTargetReadStatus::STALE_TARGET;
+}
+
 void VulkanCompletedVideoTargetPublication::Invalidate()
 {
-  if (m_pool)
-    for (const auto& retained : m_retained)
-      m_pool->InvalidateStable(retained.work);
+  for (const auto& retained : m_retained)
+  {
+    if (retained.pool)
+      retained.pool->InvalidateStable(retained.work);
+  }
   m_retained.clear();
+  if (m_prepared && m_pool)
+    m_pool->InvalidateStable(m_prepared->candidate.work);
+  m_prepared.reset();
   m_current.reset();
-  if (m_pendingReads.empty())
+  if (m_pendingReads.empty() && m_pendingPreparationReads.empty() &&
+      !m_preparationReadActive)
     m_pool = nullptr;
 }
 
 bool VulkanCompletedVideoTargetPublication::RetireSource(
     const VideoPictureIdentity& source)
 {
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGDEBUG,
+      "VULKAN-VIDEO-PUBLICATION retire_source requested={}:{}:{} prepared={}:{}:{} ticket={} "
+      "retainedCount={} current={}:{}:{}",
+      source.epoch, source.sequence, source.timelineGeneration,
+      m_prepared ? m_prepared->candidate.source.epoch : 0,
+      m_prepared ? m_prepared->candidate.source.sequence : 0,
+      m_prepared ? m_prepared->candidate.source.timelineGeneration : 0,
+      m_prepared && m_prepared->candidate.workTicket
+          ? m_prepared->candidate.workTicket->identity.value
+          : 0,
+      m_retained.size(), m_current ? m_current->source.epoch : 0,
+      m_current ? m_current->source.sequence : 0,
+      m_current ? m_current->source.timelineGeneration : 0);
   const auto retained = std::find_if(m_retained.begin(), m_retained.end(),
                                      [&](const RetainedPublication& entry)
                                      { return SameSource(entry.target.source, source); });
-  if (retained == m_retained.end())
+  const bool hasPrepared = m_prepared && SameSource(m_prepared->candidate.source, source);
+  if (retained == m_retained.end() && !hasPrepared)
     return false;
 
-  if (m_pool)
-    m_pool->InvalidateStable(retained->work);
-  if (m_current && SameSource(m_current->source, source))
-    m_current.reset();
-  m_retained.erase(retained);
-  if (m_retained.empty() && m_pendingReads.empty())
+  if (retained != m_retained.end())
+  {
+    if (retained->pool)
+      retained->pool->InvalidateStable(retained->work);
+    if (m_current && SameSource(m_current->source, source))
+      m_current.reset();
+    m_retained.erase(retained);
+  }
+  if (hasPrepared)
+  {
+    if (m_pool)
+      m_pool->InvalidateStable(m_prepared->candidate.work);
+    m_prepared.reset();
+  }
+  if (m_retained.empty() && !m_prepared && m_pendingReads.empty() &&
+      m_pendingPreparationReads.empty() && !m_preparationReadActive)
     m_pool = nullptr;
   return true;
 }
@@ -280,6 +507,95 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Acqu
   return VulkanCompletedVideoTargetReadStatus::ACQUIRED;
 }
 
+VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::AcquirePreparationRead(
+    CLibplaceboIsolatedTargetPool& pool,
+    LibplaceboRenderTargetResource& target,
+    const VulkanCompletedVideoTargetCandidate& candidate,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& preparationSnapshot,
+    VulkanCompletionAuthority& completion,
+    VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept
+{
+  lease = {};
+  const auto& ticket = preparationSnapshot.workTicket;
+  if (!preparationSnapshot.IsValid() ||
+      preparationSnapshot.geometry.frame != candidate.source ||
+      !ticket.IsValid() || !candidate.workTicket || *candidate.workTicket != ticket ||
+      candidate.source != ticket.source || !candidate.work.IsValid() ||
+      !candidate.content.IsValid() || candidate.content.renderedWork != candidate.work ||
+      !candidate.executionContext.IsValid() || candidate.executionContext != completion.ExecutionContext() ||
+      ticket.executionContextGeneration != candidate.executionContext.contextGeneration ||
+      !candidate.producerCompletion.IsValid() ||
+      candidate.producerCompletion.executionContext != candidate.executionContext ||
+      candidate.producerCompletion.semaphore != completion.Semaphore() ||
+      candidate.producerCompletion.queue != completion.QueueCoordinate() ||
+      !candidate.color.IsStructurallyValid() || !candidate.referenceWhiteIsSdr ||
+      !candidate.alphaOpaque || !candidate.signalEnvelope.IsAssociatedWith(candidate.targetGeneration))
+    return VulkanCompletedVideoTargetReadStatus::INVALID_CURRENT;
+
+  if (completion.Poll(candidate.producerCompletion) != VulkanCompletionPollStatus::COMPLETE)
+    return VulkanCompletedVideoTargetReadStatus::PENDING;
+
+  if (target.Lifecycle() != LibplaceboRenderTargetLifecycle::ACTIVE ||
+      pool.Find(candidate.work) != &target ||
+      target.Descriptor().identity.executionContext != candidate.executionContext ||
+      target.Descriptor().identity.targetGeneration != candidate.targetGeneration ||
+      candidate.content.target != target.Descriptor().identity)
+    return VulkanCompletedVideoTargetReadStatus::STALE_TARGET;
+
+  const auto& content = target.CurrentContent();
+  if (!content || content->identity != candidate.content ||
+      content->physicalCompletion != RendererCompletionState::COMPLETE ||
+      content->lifecycle != RenderTargetContentLifecycle::PRESENTABLE ||
+      !target.IsCurrentPresentableContent(candidate.source, candidate.content,
+                                          candidate.executionContext))
+    return VulkanCompletedVideoTargetReadStatus::STALE_TARGET;
+
+  auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(target);
+  if (!physical || physical->Ownership() != VulkanLibplaceboPhysicalOwnership::NATIVE_HELD ||
+      physical->ImageGeneration() != candidate.imageGeneration ||
+      physical->ImageHandle() == VK_NULL_HANDLE || physical->ImageView() == VK_NULL_HANDLE ||
+      physical->Layout() == VK_IMAGE_LAYOUT_UNDEFINED)
+    return VulkanCompletedVideoTargetReadStatus::STALE_TARGET;
+  LibplaceboTargetPreparationReadLease targetLease;
+  const auto reserve = target.ReservePreparationRead(
+      candidate.source, ticket.identity, candidate.work, candidate.content,
+      candidate.executionContext, targetLease);
+  if (reserve != LibplaceboRenderTargetStatus::SUCCESS)
+    return reserve == LibplaceboRenderTargetStatus::PENDING_CONTENT
+               ? VulkanCompletedVideoTargetReadStatus::PENDING
+               : VulkanCompletedVideoTargetReadStatus::STALE_TARGET;
+
+  VulkanCompletedVideoTarget prepared{candidate.source,
+                                      candidate.executionContext,
+                                      physical->ImageHandle(),
+                                      physical->ImageView(),
+                                      physical->Format(),
+                                      physical->Extent(),
+                                      physical->Layout(),
+                                      candidate.targetGeneration,
+                                      candidate.imageGeneration,
+                                      physical->Image()->Usage(),
+                                      candidate.color,
+                                      candidate.referenceWhiteIsSdr,
+                                      candidate.alphaOpaque,
+                                      candidate.signalEnvelope,
+                                      candidate.producerCompletion,
+                                      candidate.signalEnvelopePolicy,
+                                      candidate.workTicket};
+  if (!prepared.IsStructurallyValid())
+  {
+    static_cast<void>(targetLease.Cancel());
+    return VulkanCompletedVideoTargetReadStatus::INVALID_CURRENT;
+  }
+  m_pool = &pool;
+  lease = VulkanCompletedVideoTargetPreparationReadLease{
+      this, std::move(targetLease), MakeVulkanCompletedVideoTargetView(prepared),
+      preparationSnapshot,
+      &completion};
+  m_preparationReadActive = true;
+  return VulkanCompletedVideoTargetReadStatus::ACQUIRED;
+}
+
 VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::ReleaseUnconsumed(
     VulkanCompletedVideoTargetReadLease& lease) noexcept
 {
@@ -327,6 +643,60 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Cont
   return VulkanCompletedVideoTargetReadStatus::CONTAINED;
 }
 
+VulkanCompletedVideoTargetReadStatus
+VulkanCompletedVideoTargetPublication::ReleasePreparationRead(
+    VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept
+{
+  if (!lease.m_lease.IsValid() || lease.m_publication != this || !m_pool)
+    return VulkanCompletedVideoTargetReadStatus::INVALID_LEASE;
+  if (!lease.m_lease.Cancel())
+    return VulkanCompletedVideoTargetReadStatus::INVALID_LEASE;
+  m_preparationReadActive = false;
+  lease.m_completion = nullptr;
+  if (m_retained.empty() && !m_prepared && m_pendingReads.empty() &&
+      m_pendingPreparationReads.empty() && !m_preparationReadActive)
+    m_pool = nullptr;
+  return VulkanCompletedVideoTargetReadStatus::ACQUIRED;
+}
+
+VulkanCompletedVideoTargetReadStatus
+VulkanCompletedVideoTargetPublication::MarkPreparationReadPending(
+    VulkanCompletedVideoTargetPreparationReadLease& lease,
+    const VulkanCompletionToken& token) noexcept
+{
+  if (!lease.m_lease.IsValid() || lease.m_publication != this || !m_pool ||
+      !lease.m_completion || !token.IsValid() ||
+      token.executionContext != lease.m_lease.Identity().executionContext ||
+      token.executionContext != lease.m_completion->ExecutionContext() ||
+      token.queue != lease.m_completion->QueueCoordinate() ||
+      token.semaphore != lease.m_completion->Semaphore())
+    return VulkanCompletedVideoTargetReadStatus::INVALID_LEASE;
+  if (!lease.m_lease.MarkSubmitted())
+    return VulkanCompletedVideoTargetReadStatus::INVALID_LEASE;
+  m_pendingPreparationReads.push_back(
+      {lease.m_lease.Identity().renderedWork, lease.m_lease.Identity(), lease.m_completion, token});
+  m_preparationReadActive = false;
+  lease.m_publication = nullptr;
+  lease.m_completion = nullptr;
+  return VulkanCompletedVideoTargetReadStatus::ACQUIRED;
+}
+
+VulkanCompletedVideoTargetReadStatus
+VulkanCompletedVideoTargetPublication::ContainPreparationRead(
+    VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept
+{
+  if (!lease.m_lease.IsValid() || lease.m_publication != this || !m_pool)
+    return VulkanCompletedVideoTargetReadStatus::INVALID_LEASE;
+  if (!lease.m_lease.MarkSubmitted())
+    return VulkanCompletedVideoTargetReadStatus::INVALID_LEASE;
+  m_pendingPreparationReads.push_back({lease.m_lease.Identity().renderedWork,
+                                       lease.m_lease.Identity(), nullptr, {}});
+  m_preparationReadActive = false;
+  lease.m_publication = nullptr;
+  lease.m_completion = nullptr;
+  return VulkanCompletedVideoTargetReadStatus::CONTAINED;
+}
+
 VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::PollReadCompletions() noexcept
 {
   bool pending = false;
@@ -357,8 +727,34 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Poll
         contained = true;
     }
   }
+  for (auto& read : m_pendingPreparationReads)
+  {
+    if (!read.completion || !read.token.IsValid())
+    {
+      contained = true;
+      continue;
+    }
+    const auto status = read.completion->Poll(read.token);
+    auto* target = m_pool ? m_pool->Find(read.work) : nullptr;
+    if (status == VulkanCompletionPollStatus::PENDING)
+      pending = true;
+    else if (status == VulkanCompletionPollStatus::COMPLETE && target &&
+             target->ReconcilePreparationRead(read.use, RendererCompletionState::COMPLETE) ==
+                 LibplaceboRenderTargetStatus::SUCCESS)
+      read.completion = nullptr;
+    else
+    {
+      if (target)
+        static_cast<void>(target->ReconcilePreparationRead(read.use,
+                                                           RendererCompletionState::FAILED));
+      contained = true;
+    }
+  }
   std::erase_if(m_pendingReads, [](const PendingRead& read) { return read.completion == nullptr; });
-  if (m_retained.empty() && m_pendingReads.empty())
+  std::erase_if(m_pendingPreparationReads,
+                [](const PendingPreparationRead& read) { return read.completion == nullptr; });
+  if (m_retained.empty() && !m_prepared && m_pendingReads.empty() &&
+      m_pendingPreparationReads.empty())
     m_pool = nullptr;
   return contained ? VulkanCompletedVideoTargetReadStatus::CONTAINED
                    : pending ? VulkanCompletedVideoTargetReadStatus::PENDING

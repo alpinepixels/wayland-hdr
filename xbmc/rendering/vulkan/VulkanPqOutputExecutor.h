@@ -36,6 +36,7 @@ struct VulkanPqOutputRequest
   std::optional<::VideoPictureIdentity> videoSourceIdentity;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
   VulkanCompositionTargetReadLease pendingSourceRead;
+  std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
 };
 
 struct VulkanPqOutputNativeApi
@@ -74,6 +75,10 @@ public:
   [[nodiscard]] VulkanPqOutputExecutorStatus State() const noexcept { return m_state; }
   [[nodiscard]] bool HasOutputLease() const noexcept { return m_outputLease.IsValid(); }
   [[nodiscard]] bool HasCompletedResult() const noexcept { return m_completed.has_value(); }
+  [[nodiscard]] bool HasPendingSourceRead() const noexcept
+  {
+    return m_request.pendingSourceRead.IsValid();
+  }
   [[nodiscard]] const std::optional<::VideoPictureIdentity>& CurrentSourceIdentity() const noexcept
   {
     return m_request.videoSourceIdentity;

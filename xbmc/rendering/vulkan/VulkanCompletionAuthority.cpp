@@ -1,9 +1,23 @@
 #include "VulkanCompletionAuthority.h"
 
+#include "utils/FlightRecorder.h"
+
+#include <type_traits>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace
+{
+template<typename Handle>
+uint64_t HandleValue(Handle handle) noexcept
+{
+  if constexpr (std::is_pointer_v<Handle>)
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+  else
+    return static_cast<uint64_t>(handle);
+}
+} // namespace
 
 VulkanCompletionAuthority::VulkanCompletionAuthority(
     VkDevice device,
@@ -94,8 +108,10 @@ VulkanCompletionCreateStatus VulkanCompletionAuthority::Initialize() noexcept
 }
 
 VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
-    VulkanCompletionToken& token) noexcept
+    VulkanCompletionToken& token, uint64_t* queueSubmissionSequence) noexcept
 {
+  if (queueSubmissionSequence)
+    *queueSubmissionSequence = 0;
   const auto status = ReserveMarker(token);
   if (status != VulkanCompletionIssueStatus::SUCCESS)
     return status;
@@ -118,7 +134,33 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
   submitInfo.pNext = &timelineInfo;
   submitInfo.signalSemaphoreCount = 1;
   submitInfo.pSignalSemaphores = &m_semaphore;
+  const uint64_t submitSequence = KODI::UTILS::FlightRecorderIsEnabled()
+                                      ? m_queueAuthority->NextSubmissionSequence(m_queue)
+                                      : 0;
+  if (queueSubmissionSequence)
+    *queueSubmissionSequence = submitSequence;
   const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+        result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
+                             : KODI::UTILS::FlightEvent::REJECT,
+        static_cast<uint16_t>(result),
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::COMPLETION_MARKER),
+        {submitSequence, HandleValue(*queue),
+         m_queue.family, m_queue.index, 0, 0, 0, m_identity.contextGeneration, UINT64_MAX, 0,
+         1, value});
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+        result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
+                             : KODI::UTILS::FlightEvent::REJECT,
+        static_cast<uint16_t>(result),
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::SIGNAL_TIMELINE),
+        {submitSequence, HandleValue(*queue), 0, value, 0,
+         HandleValue(m_semaphore), value, 0,
+         m_queue.family, m_queue.index, m_identity.contextGeneration, 0});
+  }
   if (result != VK_SUCCESS)
   {
     token = {};

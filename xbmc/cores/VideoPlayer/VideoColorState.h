@@ -100,6 +100,7 @@ struct VideoStoragePacking
   uint8_t bitShift{0};
   VideoSamplePacking alignment{VideoSamplePacking::UNKNOWN};
 
+
   [[nodiscard]] bool IsStructurallyValid() const;
 };
 
@@ -282,6 +283,7 @@ struct VideoSourceLayout
   uint8_t sampleDepth{0};
   uint8_t storageDepth{0};
   VideoStoragePacking packing;
+
 
   // Descriptor-derived decoded sample topology. Empty is retained as a
   // compatibility state for producers/tests not yet migrated to qualification.

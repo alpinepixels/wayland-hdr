@@ -617,6 +617,52 @@ TEST(TestVideoOutputShadow, PostExecutionAbandonmentCommitsCoordinatorAndOwnerBi
                            })) << "no candidate resource may retain prepared promotion authority";
 }
 
+TEST(TestVideoOutputShadow, FinalShutdownRetiresExactActiveOwnerWithoutSuccessor)
+{
+  VideoOutputTransitionService service;
+  const auto facts = PhysicalBaseline();
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(facts, RuntimeContracts(false)).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto& active = service.Observer().Coordinator().GetActive();
+  ASSERT_TRUE(active);
+  const auto physicalOwner = active->ownerIdentity;
+  const auto surfaceToken = *active->resources.surface;
+  const auto outputToken = *active->resources.runtimeOutputTarget->token;
+  const auto targetUse = active->targetUse;
+
+  EXPECT_NE(service.BeginFinalShutdownRetirement({facts.runtimeOwner.value + 1}).code,
+            OutputCoordinatorResultCode::RETIREMENT_UPDATED);
+  ASSERT_TRUE(service.Observer().Coordinator().GetActive());
+  ASSERT_TRUE(service.Observer().Coordinator().GetRetiring().empty());
+
+  ASSERT_EQ(service.BeginFinalShutdownRetirement(facts.runtimeOwner).code,
+            OutputCoordinatorResultCode::RETIREMENT_UPDATED);
+  EXPECT_FALSE(service.Observer().Coordinator().GetActive());
+  ASSERT_EQ(service.Observer().Coordinator().GetRetiring().size(), 1U);
+  const auto& retiring = service.Observer().Coordinator().GetRetiring().front();
+  EXPECT_EQ(retiring.ownerIdentity, physicalOwner);
+  EXPECT_EQ(retiring.targetUse, targetUse);
+  EXPECT_EQ(retiring.surface.token, surfaceToken);
+  EXPECT_EQ(retiring.runtimeOutputTarget.token, outputToken);
+
+  const auto bindings = service.OwnerBindingsFor(physicalOwner);
+  for (const auto& binding : bindings)
+  {
+    if (binding.requirement.HasToken())
+      EXPECT_EQ(binding.lifecycle, OutputOwnerBindingLifecycle::RETIRING);
+  }
+  EXPECT_EQ(service.CompleteOwnerResourceRetirement(
+                physicalOwner, OutputResourceKind::SURFACE, surfaceToken,
+                OutputResourceCompletion::TERMINAL_SUCCESS).status,
+            OutputOwnerRetirementStatus::UPDATED);
+  EXPECT_EQ(service.CompleteOwnerResourceRetirement(
+                physicalOwner, OutputResourceKind::RUNTIME_OUTPUT_TARGET, outputToken,
+                OutputResourceCompletion::TERMINAL_SUCCESS).status,
+            OutputOwnerRetirementStatus::COMPLETE);
+  EXPECT_TRUE(service.Observer().Coordinator().GetRetiring().empty());
+  EXPECT_TRUE(service.Observer().Coordinator().GetActive() == std::nullopt);
+}
+
 TEST(TestVideoOutputShadow, PhysicalStartupBaselineAdoptionIsIdempotentAndFailClosed)
 {
   VideoOutputTransitionService service;

@@ -35,6 +35,7 @@ struct VulkanCompletedPqOutput
   VulkanCompletionToken completion;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
   uint64_t publicationGeneration{};
+  std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -49,6 +50,7 @@ struct VulkanCompletedPqOutput
            (range == KODI::VIDEO::OutputColorRange::FULL ||
             range == KODI::VIDEO::OutputColorRange::LIMITED) &&
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
+           (!guiContentIdentity || guiContentIdentity->IsValid()) &&
            (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
                             workTicket->source == *videoSourceIdentity)) &&
            signalEnvelope.IsValid() &&

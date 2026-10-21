@@ -1529,6 +1529,122 @@ TEST(VulkanLibplaceboProducerBundleTest, RetiredPublicationTargetRecyclesAtCapac
   g_state = nullptr;
 }
 
+TEST(VulkanLibplaceboProducerBundleTest,
+     TargetCapacityBackpressureRetainsDecodedSourceForRetryAndSuccessor)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto request = MakeRequest(device);
+  request.targetPoolCapacity = 2;
+  auto result = VulkanLibplaceboProducerBundle::Create(request);
+  ASSERT_TRUE(result.Succeeded());
+  auto bundle = std::move(result.bundle);
+  SourceImporter importer;
+  const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                      RendererFieldPass::FRAME};
+  const auto colorDomain = GuiCompositionColorDomain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+
+  auto colorA = Request();
+  VideoPicture pictureA;
+  pictureA.identity = colorA.identity;
+  pictureA.sourceColorState = colorA.source;
+  const auto renderA = bundle->ExecuteProduction(
+      pictureA, QualifiedVideoExecution::Process(colorA), field, colorA, importer, 320, 180);
+  ASSERT_EQ(renderA.status, LibplaceboOperationStatus::SUCCESS);
+  state.completionCounter = state.submittedMarker;
+  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, pictureA.identity, colorDomain).status,
+            RendererCompletionReconcileStatus::SUCCESS);
+  ASSERT_TRUE(bundle->Publication().Current());
+  EXPECT_EQ(bundle->Publication().Current()->source, pictureA.identity);
+
+  auto colorB = Request();
+  colorB.identity = {1, 3, 3};
+  colorB.handle = {1, 5};
+  VideoPicture pictureB;
+  pictureB.identity = colorB.identity;
+  pictureB.sourceColorState = colorB.source;
+  const auto renderB = bundle->ExecuteProduction(
+      pictureB, QualifiedVideoExecution::Process(colorB), field, colorB, importer, 320, 180);
+  ASSERT_EQ(renderB.status, LibplaceboOperationStatus::SUCCESS);
+  state.completionCounter = state.submittedMarker;
+  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, pictureB.identity, colorDomain).status,
+            RendererCompletionReconcileStatus::SUCCESS);
+  ASSERT_TRUE(bundle->Publication().Current());
+  EXPECT_EQ(bundle->Publication().Current()->source, pictureB.identity);
+
+  // A's source lifetime ends, but an exact pending presentation-use record
+  // continues to own its target independently of B's completed target.
+  auto* const targetA = bundle->TargetPool().Find(renderA.work);
+  ASSERT_NE(targetA, nullptr);
+  ASSERT_TRUE(targetA->CurrentContent());
+  const RendererPresentationUseIdentity useA{
+      pictureA.identity, renderA.work, targetA->CurrentContent()->identity,
+      targetA->Descriptor().identity, Identity, 301};
+  ASSERT_EQ(targetA->ReservePresentationUse(useA), LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(targetA->SubmitPresentationUse(useA, true), LibplaceboRenderTargetStatus::SUCCESS);
+  bundle->TargetPool().MarkPresentationUse(renderA.work);
+  const auto frameA = *renderA.work.resource.primaryHandle;
+  ASSERT_EQ(bundle->RetireRendererFrame(frameA, RendererRetirementReason::PRESENTATION_SUPERSEDED),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  ASSERT_EQ(bundle->ReleaseRendererFrame(frameA, importer, importer),
+            RendererReleaseStatus::RELEASED);
+  EXPECT_NE(bundle->TargetPool().Find(renderA.work), nullptr);
+
+  // C passes exact graph/import admission, then receives bounded target
+  // backpressure. No C GPU command is submitted and B remains published.
+  auto colorC = Request();
+  colorC.identity = {1, 4, 3};
+  colorC.handle = {0, 6};
+  VideoPicture pictureC;
+  pictureC.identity = colorC.identity;
+  pictureC.sourceColorState = colorC.source;
+  const auto importsBeforeC = state.sourceImportCalls;
+  const auto blockedC = bundle->ExecuteProduction(
+      pictureC, QualifiedVideoExecution::Process(colorC), field, colorC, importer, 320, 180);
+  EXPECT_EQ(blockedC.status, LibplaceboOperationStatus::RETRY_LATER);
+  EXPECT_FALSE(bundle->HasActiveTransaction());
+  ASSERT_TRUE(bundle->Publication().Current());
+  EXPECT_EQ(bundle->Publication().Current()->source, pictureB.identity);
+  EXPECT_EQ(state.sourceImportCalls, importsBeforeC + 1);
+  EXPECT_EQ(state.submittedMarker, 2U);
+  EXPECT_EQ(importer.releases, 2);
+
+  // Only A's exact consumer completion allows target reclamation. Retry the
+  // retained decoded C source with a fresh renderer-slot generation.
+  ASSERT_EQ(targetA->ReconcilePresentationUse(
+                {Identity, useA, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  auto retryColorC = colorC;
+  retryColorC.handle = {0, 7};
+  const auto retryC = bundle->ExecuteProduction(
+      pictureC, QualifiedVideoExecution::Process(retryColorC), field, retryColorC, importer, 320,
+      180);
+  ASSERT_EQ(retryC.status, LibplaceboOperationStatus::SUCCESS);
+  state.completionCounter = state.submittedMarker;
+  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, pictureC.identity, colorDomain).status,
+            RendererCompletionReconcileStatus::SUCCESS);
+  ASSERT_TRUE(bundle->Publication().Current());
+  EXPECT_EQ(bundle->Publication().Current()->source, pictureC.identity);
+  EXPECT_EQ(state.submittedMarker, 3U);
+
+  const auto frameB = *renderB.work.resource.primaryHandle;
+  ASSERT_EQ(bundle->RetireRendererFrame(frameB, RendererRetirementReason::PRESENTATION_SUPERSEDED),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  ASSERT_EQ(bundle->ReleaseRendererFrame(frameB, importer, importer),
+            RendererReleaseStatus::RELEASED);
+  const auto frameC = *retryC.work.resource.primaryHandle;
+  ASSERT_EQ(bundle->RetireRendererFrame(frameC, RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  ASSERT_EQ(bundle->ReleaseRendererFrame(frameC, importer, importer),
+            RendererReleaseStatus::RELEASED);
+  bundle.reset();
+  EXPECT_EQ(importer.releases, 4);
+  g_state = nullptr;
+}
+
 TEST(VulkanLibplaceboProducerBundleTest, PublicationFailureDoesNotReleaseActiveTransaction)
 {
   State state;

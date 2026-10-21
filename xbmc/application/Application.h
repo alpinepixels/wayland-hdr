@@ -244,6 +244,13 @@ public:
   bool m_AppFocused{true};
 
 private:
+  enum class RenderIterationResult
+  {
+    FRAME_CALLBACK_PENDING,
+    PROGRESSED,
+  };
+
+  [[nodiscard]] RenderIterationResult RenderFrame();
   void PrintStartupLog();
   void ResetCurrentItem();
 

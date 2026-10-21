@@ -11,6 +11,16 @@ VulkanGuiTextureBinding::~VulkanGuiTextureBinding()
   m_set = VK_NULL_HANDLE;
 }
 
+void VulkanGuiTextureBinding::AbandonForDeviceTeardown() const noexcept
+{
+  if (m_resource)
+    m_resource->AbandonForDeviceTeardown();
+  // Leave the descriptor allocated until the owning pool is destroyed. A
+  // possibly in-flight or device-lost command must not observe it freed early.
+  m_pool = nullptr;
+  m_set = VK_NULL_HANDLE;
+}
+
 VulkanGuiTextureBinding::VulkanGuiTextureBinding(VulkanGuiTextureBinding&& other) noexcept
   : m_resource(std::move(other.m_resource)),
     m_pool(std::exchange(other.m_pool, nullptr)),

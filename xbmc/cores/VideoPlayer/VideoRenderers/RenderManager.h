@@ -29,6 +29,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationScheduler.h"
+#include "cores/VideoPlayer/VideoRenderers/PresentationPhase.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderCapture.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushRequest.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
@@ -393,6 +394,13 @@ public:
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
   [[nodiscard]] bool ValidateVideoPresentationWorkTicket(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
+  // Read-only source-bound geometry for authentic queued work. Acquisition
+  // neither advances scheduler state nor creates output/presentation authority.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationPreparationSnapshot>
+  GetVideoPresentationPreparationSnapshot(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
+  [[nodiscard]] bool ValidateVideoPresentationPreparationSnapshot(
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationOutputDisposition
   GetVideoPresentationOutputDisposition(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
@@ -745,8 +753,7 @@ protected:
   struct CClockSync
   {
     void Reset();
-    double m_error{0.0};
-    int m_errCount{0};
+    KODI::VIDEO::CircularPhaseAccumulator m_phaseErrors;
     double m_syncOffset{0.0};
     bool m_enabled{false};
   };
@@ -924,6 +931,7 @@ protected:
   uint64_t m_nextVideoWorkTicketIdentity{}; // m_presentlock
   uint64_t m_videoPresentationPermitAuthorityGeneration{1}; // m_presentlock
   uint64_t m_nextVideoPresentationPermitIdentity{}; // m_presentlock
+  uint64_t m_nextVideoPermitDiagnosticRequest{}; // m_presentlock; trace correlation only
   struct VideoPresentationPermitRecord
   {
     KODI::VIDEO::VideoPresentationPermit permit;

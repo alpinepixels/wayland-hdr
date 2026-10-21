@@ -105,7 +105,8 @@ public:
   VulkanCompletionAuthority& operator=(VulkanCompletionAuthority&& other) noexcept;
 
   [[nodiscard]] VulkanCompletionCreateStatus Initialize() noexcept;
-  [[nodiscard]] VulkanCompletionIssueStatus IssueMarker(VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanCompletionIssueStatus IssueMarker(
+      VulkanCompletionToken& token, uint64_t* queueSubmissionSequence = nullptr) noexcept;
   // Reserves a monotonic value for inclusion in a caller-owned VkSubmitInfo.
   // The value is consumed even when the caller's submission subsequently fails.
   [[nodiscard]] VulkanCompletionIssueStatus ReserveMarker(VulkanCompletionToken& token) noexcept;

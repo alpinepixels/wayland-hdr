@@ -359,6 +359,9 @@ TEST(VulkanRuntimeFoundationTest, TerminalAuthorityDestroysInOrderWithoutFakingQ
             VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN);
   state.events.clear();
 
+  ASSERT_TRUE(fixture.foundation->PrepareRetirementForTerminalTeardown(*attempt.authority));
+  EXPECT_EQ(state.events, (std::vector<std::string>{"retirement"}));
+  EXPECT_EQ(state.abandonedItems, 0);
   ASSERT_TRUE(fixture.foundation->ConsumeTerminalTeardownAuthority(*attempt.authority));
   EXPECT_FALSE(attempt.authority->IsValid());
   EXPECT_EQ(fixture.foundation->Retirement().PendingCount(), 0U);
@@ -388,6 +391,8 @@ TEST(VulkanRuntimeFoundationTest, DeviceLostAuthorityPreservesTerminalFailurePro
   g_state = &state;
   auto fixture = MakeFoundation(state);
   ASSERT_TRUE(SubmitAndLoseMarker(*fixture.foundation, fixture.identity, 0));
+  ASSERT_TRUE(fixture.foundation->Retirement().RetainWithoutCompletion(
+      std::make_unique<RetirementProbe>(state)));
   auto attempt = fixture.foundation->Device().EstablishTerminalTeardownAuthority();
   ASSERT_EQ(attempt.status, VulkanDeviceTerminalTeardownStatus::AUTHORIZED);
   ASSERT_EQ(attempt.result, VK_ERROR_DEVICE_LOST);
@@ -395,12 +400,13 @@ TEST(VulkanRuntimeFoundationTest, DeviceLostAuthorityPreservesTerminalFailurePro
   EXPECT_EQ(attempt.authority->Disposition(),
             VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN);
   ASSERT_TRUE(fixture.foundation->ConsumeTerminalTeardownAuthority(*attempt.authority));
+  EXPECT_EQ(state.abandonedItems, 1);
   EXPECT_EQ(fixture.foundation->Commands().State(0),
             VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE);
   EXPECT_FALSE(fixture.foundation->Commands().IsQuiescent());
   fixture.foundation.reset();
-  EXPECT_EQ(state.events, (std::vector<std::string>{"command_pool", "semaphore", "device",
-                                                    "instance"}));
+  EXPECT_EQ(state.events, (std::vector<std::string>{"retirement", "command_pool", "semaphore",
+                                                    "device", "instance"}));
   g_state = nullptr;
 }
 

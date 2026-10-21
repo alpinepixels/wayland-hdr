@@ -83,6 +83,7 @@ struct VulkanDeviceQueueFamily
   // Physical operations with required extensions/features enabled on this VkDevice.
   VkVideoCodecOperationFlagsKHR enabledVideoCodecOperations{};
   bool videoCodecOperationsKnown{};
+  uint32_t timestampValidBits{};
 };
 
 struct VulkanDynamicRenderingCommands
@@ -201,7 +202,8 @@ public:
                uint32_t apiVersion = VK_API_VERSION_1_3,
                PFN_vkDeviceWaitIdle waitIdle = vkDeviceWaitIdle,
                std::shared_ptr<const VulkanEnabledFeatureChain> enabledFeatures = {},
-               std::vector<VulkanDeviceQueueFamily> queueFamilies = {}) noexcept;
+               std::vector<VulkanDeviceQueueFamily> queueFamilies = {},
+               float timestampPeriod = 0.0F) noexcept;
   ~VulkanDevice();
   VulkanDevice(const VulkanDevice&) = delete;
   VulkanDevice& operator=(const VulkanDevice&) = delete;

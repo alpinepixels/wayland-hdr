@@ -206,6 +206,8 @@ struct VulkanNativeRuntimeAdmissionFacts
   VulkanOwnedImageNativeApi guiImageApi{};
   VulkanOffscreenNativeApi guiOffscreenApi{};
   VulkanGuiOffscreenDrawNativeApi guiDrawApi{};
+  VulkanGuiGeometryNativeApi guiGeometryApi{};
+  VulkanGuiTextureUploadNativeApi guiTextureUploadApi{};
 
   VulkanLibplaceboProducerBundleRequest videoRequest{};
 
@@ -242,6 +244,8 @@ struct VulkanNativeRuntimeRecipe
   VulkanOwnedImageNativeApi guiImageApi{};
   VulkanOffscreenNativeApi guiOffscreenApi{};
   VulkanGuiOffscreenDrawNativeApi guiDrawApi{};
+  VulkanGuiGeometryNativeApi guiGeometryApi{};
+  VulkanGuiTextureUploadNativeApi guiTextureUploadApi{};
   std::optional<VulkanLibplaceboProducerBundleRequest> videoRequest;
   uint64_t compositionPoolGeneration{};
   VulkanGraphicsPipelineNativeApi compositionPipelineApi{};

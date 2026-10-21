@@ -424,6 +424,13 @@ VulkanOutputTargetState VulkanOutputTargetPool::State(std::size_t slot) const no
   return slot < m_targets.size() ? m_targets[slot].state : VulkanOutputTargetState::RETIRING;
 }
 
+bool VulkanOutputTargetPool::IsExactHandleCurrent(
+    const VulkanOutputTargetHandle& handle) const noexcept
+{
+  return handle.IsValid() && handle.slot < m_targets.size() &&
+         m_targets[handle.slot].handle == handle;
+}
+
 VulkanOutputTargetPool::Target* VulkanOutputTargetPool::Find(
     const VulkanOutputTargetHandle& handle) noexcept
 {

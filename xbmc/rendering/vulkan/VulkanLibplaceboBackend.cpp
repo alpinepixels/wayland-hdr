@@ -1,14 +1,19 @@
 #include "VulkanLibplaceboBackend.h"
 
-#include <libplacebo/gpu.h>
+#include "VulkanLibplaceboSubmitTrace.h"
+#include "utils/FlightRecorder.h"
 
+#include <atomic>
 #include <utility>
 #include <vector>
+
+#include <libplacebo/gpu.h>
 
 namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
+std::atomic<uint64_t> g_nextLibplaceboExecutionId{1};
 bool ValidFeatures(const VkPhysicalDeviceFeatures2& features,
                    const VkPhysicalDeviceVulkan12Features& features12,
                    const VkPhysicalDeviceVulkan13Features& features13)
@@ -25,7 +30,9 @@ bool ValidFeatures(const VkPhysicalDeviceFeatures2& features,
 
 VulkanLibplaceboBackend::VulkanLibplaceboBackend(const VulkanDevice& device,
                                                  VulkanLibplaceboApi api)
-  : m_device(&device), m_identity(device.ExecutionContext()), m_api(api)
+  : m_device(&device),
+    m_identity(device.ExecutionContext()),
+    m_api(api)
 {
 }
 
@@ -42,12 +49,15 @@ VulkanLibplaceboBackend::VulkanLibplaceboBackend(VulkanLibplaceboBackend&& other
     m_vulkan(std::exchange(other.m_vulkan, nullptr)),
     m_gpu(std::exchange(other.m_gpu, nullptr)),
     m_executionDomain(other.m_executionDomain),
+    m_submitTraceRegistration(std::exchange(other.m_submitTraceRegistration, 0)),
+    m_libplaceboExecutionId(other.m_libplaceboExecutionId),
     m_initializationStatus(other.m_initializationStatus)
 {
   other.m_device = nullptr;
 }
 
-VulkanLibplaceboBackend& VulkanLibplaceboBackend::operator=(VulkanLibplaceboBackend&& other) noexcept
+VulkanLibplaceboBackend& VulkanLibplaceboBackend::operator=(
+    VulkanLibplaceboBackend&& other) noexcept
 {
   if (this != &other)
   {
@@ -59,6 +69,8 @@ VulkanLibplaceboBackend& VulkanLibplaceboBackend::operator=(VulkanLibplaceboBack
     m_vulkan = std::exchange(other.m_vulkan, nullptr);
     m_gpu = std::exchange(other.m_gpu, nullptr);
     m_executionDomain = other.m_executionDomain;
+    m_submitTraceRegistration = std::exchange(other.m_submitTraceRegistration, 0);
+    m_libplaceboExecutionId = other.m_libplaceboExecutionId;
     m_initializationStatus = other.m_initializationStatus;
     other.m_device = nullptr;
   }
@@ -77,7 +89,11 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot VulkanLibplaceboBackend::Snap
     capabilities.dmaBufTextureImport = (m_gpu->import_caps.tex & PL_HANDLE_DMA_BUF) != 0;
     capabilities.dmaBufModifierQuery = true;
   }
-  return {m_log, m_gpu, m_identity, capabilities, m_gpu != nullptr && m_executionDomain.IsValid(),
+  return {m_log,
+          m_gpu,
+          m_identity,
+          capabilities,
+          m_gpu != nullptr && m_executionDomain.IsValid(),
           m_executionDomain};
 }
 
@@ -92,7 +108,9 @@ bool VulkanLibplaceboBackend::UsesNativeLibplaceboVulkanApi() const noexcept
 bool VulkanLibplaceboBackend::BindExecutionDomain(
     KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain domain) noexcept
 {
-  if (!domain.IsValid() || domain.kind != KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE ||
+  if (!domain.IsValid() ||
+      domain.kind !=
+          KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE ||
       domain.generation != m_identity.contextGeneration)
     return false;
   if (m_executionDomain.IsValid())
@@ -110,8 +128,8 @@ bool VulkanLibplaceboBackend::Initialize()
       !m_device->ExecutionContext().IsValid() ||
       m_device->ExecutionContext().backendType != GraphicsBackendType::VULKAN ||
       !m_device->QueueAuthority().Contains({m_device->GraphicsFamily(), 0}) ||
-      m_api.createLog == nullptr || m_api.destroyLog == nullptr ||
-      m_api.importVulkan == nullptr || m_api.destroyVulkan == nullptr)
+      m_api.createLog == nullptr || m_api.destroyLog == nullptr || m_api.importVulkan == nullptr ||
+      m_api.destroyVulkan == nullptr)
   {
     m_initializationStatus = VulkanLibplaceboBackendStatus::IMPORT_PARAMETER_CONTRACT_INVALID;
     return false;
@@ -135,8 +153,33 @@ bool VulkanLibplaceboBackend::Initialize()
   for (const auto& extension : enabledExtensions)
     extensionNames.push_back(extension.c_str());
   const auto callbacks = MakeLibplaceboQueueCallbacks(m_device->QueueAuthority());
+  if (m_api.importVulkan == pl_vulkan_import && KODI::UTILS::FlightRecorderIsEnabled())
+    m_libplaceboExecutionId = g_nextLibplaceboExecutionId.fetch_add(1, std::memory_order_relaxed);
+  const auto queue = m_device->QueueAuthority().Queue({m_device->GraphicsFamily(), 0});
+  if (!queue)
+  {
+    m_initializationStatus = VulkanLibplaceboBackendStatus::GRAPHICS_QUEUE_NOT_REGISTERED;
+    return false;
+  }
+  if (m_libplaceboExecutionId != 0)
+  {
+    m_submitTraceRegistration = RegisterLibplaceboSubmitTrace(
+        m_device->Instance(), m_device->Get(), vkGetInstanceProcAddr, *queue,
+        {m_device->GraphicsFamily(), 0}, m_libplaceboExecutionId,
+        m_device->ExecutionContext().physicalDevice.value,
+        m_device->ExecutionContext().contextGeneration);
+    if (!m_submitTraceRegistration)
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::LIBPLACEBO_SUBMISSION, KODI::UTILS::FlightEvent::DEFER, 0,
+          static_cast<uint16_t>(KODI::UTILS::FlightLibplaceboSubmitReason::INTERCEPT_UNAVAILABLE),
+          {m_libplaceboExecutionId, m_device->ExecutionContext().physicalDevice.value,
+           m_device->ExecutionContext().contextGeneration,
+           static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_device->Get()))});
+  }
   pl_vulkan_import_params params{};
   params.instance = m_device->Instance();
+  params.get_proc_addr =
+      m_submitTraceRegistration ? LibplaceboTraceGetInstanceProcAddr() : vkGetInstanceProcAddr;
   params.phys_device = m_device->PhysicalDevice();
   params.device = m_device->Get();
   params.extensions = extensionNames.data();
@@ -157,6 +200,7 @@ bool VulkanLibplaceboBackend::Initialize()
       !ValidFeatures(features, features12, features13) || params.lock_queue == nullptr ||
       params.unlock_queue == nullptr || params.queue_ctx == nullptr)
   {
+    UnregisterLibplaceboSubmitTrace(std::exchange(m_submitTraceRegistration, 0));
     m_initializationStatus = VulkanLibplaceboBackendStatus::IMPORT_PARAMETER_CONTRACT_INVALID;
     return false;
   }
@@ -164,6 +208,7 @@ bool VulkanLibplaceboBackend::Initialize()
   m_log = m_api.createLog(PL_API_VER, nullptr);
   if (m_log == nullptr)
   {
+    UnregisterLibplaceboSubmitTrace(std::exchange(m_submitTraceRegistration, 0));
     m_initializationStatus = VulkanLibplaceboBackendStatus::LIBPLACEBO_IMPORT_FAILED;
     return false;
   }
@@ -171,6 +216,7 @@ bool VulkanLibplaceboBackend::Initialize()
   m_vulkan = m_api.importVulkan(m_log, &params);
   if (m_vulkan == nullptr)
   {
+    UnregisterLibplaceboSubmitTrace(std::exchange(m_submitTraceRegistration, 0));
     pl_log log = std::exchange(m_log, nullptr);
     m_api.destroyLog(&log);
     m_initializationStatus = VulkanLibplaceboBackendStatus::LIBPLACEBO_IMPORT_FAILED;
@@ -180,6 +226,7 @@ bool VulkanLibplaceboBackend::Initialize()
   if (m_gpu == nullptr)
   {
     m_api.destroyVulkan(&m_vulkan);
+    UnregisterLibplaceboSubmitTrace(std::exchange(m_submitTraceRegistration, 0));
     pl_log log = std::exchange(m_log, nullptr);
     m_api.destroyLog(&log);
     m_initializationStatus = VulkanLibplaceboBackendStatus::LIBPLACEBO_GPU_MISSING;
@@ -196,12 +243,13 @@ void VulkanLibplaceboBackend::Shutdown() noexcept
   pl_log log = std::exchange(m_log, nullptr);
   if (vulkan != nullptr)
     m_api.destroyVulkan(&vulkan);
+  UnregisterLibplaceboSubmitTrace(std::exchange(m_submitTraceRegistration, 0));
   if (log != nullptr)
     m_api.destroyLog(&log);
 }
 
 VulkanLibplaceboBackendResult CreateVulkanLibplaceboBackend(const VulkanDevice& device,
-                                                           VulkanLibplaceboApi api)
+                                                            VulkanLibplaceboApi api)
 {
   VulkanLibplaceboBackendResult result;
   if (device.Instance() == VK_NULL_HANDLE || device.PhysicalDevice() == VK_NULL_HANDLE ||

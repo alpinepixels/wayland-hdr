@@ -2,6 +2,7 @@
 
 #include "VulkanGuiOffscreenDraw.h"
 #include "VulkanGuiGeometryArena.h"
+#include "VulkanGuiTexturePendingDependencyLease.h"
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -30,6 +31,20 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
     VkExtent2D extent,
     const VulkanGuiDrawRequest& request,
     const VulkanGuiTextureBindingLease& lease,
+    const VulkanGuiPipelineSet& pipelines,
+    VulkanGuiGeometryAllocation& geometry,
+    const VulkanGuiOffscreenDrawNativeApi& api) noexcept;
+
+VulkanGuiDrawRecordStatus RecordVulkanGuiDrawDescriptor(
+    VkCommandBuffer commandBuffer, VkExtent2D extent, const VulkanGuiDrawRequest& request,
+    VkDescriptorSet descriptorSet, bool validLease, const VulkanGuiPipelineSet& pipelines,
+    VulkanGuiGeometryAllocation& geometry, const VulkanGuiOffscreenDrawNativeApi& api) noexcept;
+
+VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
+    VkCommandBuffer commandBuffer,
+    VkExtent2D extent,
+    const VulkanGuiDrawRequest& request,
+    const VulkanGuiTexturePendingDependencyLease& lease,
     const VulkanGuiPipelineSet& pipelines,
     VulkanGuiGeometryAllocation& geometry,
     const VulkanGuiOffscreenDrawNativeApi& api) noexcept;

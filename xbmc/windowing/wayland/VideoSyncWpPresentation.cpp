@@ -55,30 +55,45 @@ float CVideoSyncWpPresentation::GetFps()
 
 void CVideoSyncWpPresentation::HandlePresentation(timespec tv, std::uint32_t refresh, std::uint32_t syncOutputID, float syncOutputRefreshRate, std::uint64_t msc)
 {
-  auto mscDiff = msc - m_lastMsc;
+  const auto mscUpdate = EvaluatePresentationMsc(msc, m_lastMsc);
 
   CLog::Log(LOGDEBUG, LOGAVTIMING,
             "VideoSyncWpPresentation: tv {}.{:09} s next refresh in +{} ns (fps {:f}) sync output "
             "id {} fps {:f} msc {} mscdiff {}",
             static_cast<std::uint64_t>(tv.tv_sec), static_cast<std::uint64_t>(tv.tv_nsec), refresh,
-            1.0e9 / refresh, syncOutputID, syncOutputRefreshRate, msc, mscDiff);
+            1.0e9 / refresh, syncOutputID, syncOutputRefreshRate, msc,
+            mscUpdate.vblanks);
 
   if (m_fps != syncOutputRefreshRate || (m_syncOutputID != 0 && m_syncOutputID != syncOutputID))
   {
-    // Restart if fps changes or sync output changes (which means that the msc jumps)
+    // Restart if fps changes or sync output changes. This callback belongs to
+    // the old reference-clock configuration and must not update it.
     CLog::Log(LOGDEBUG, "fps or sync output changed, restarting Wayland video sync");
     m_stopEvent.Set();
+    return;
   }
   m_syncOutputID = syncOutputID;
 
-  if (m_lastMsc == 0)
+  if (mscUpdate.state == PresentationMscState::DUPLICATE)
   {
-    // If this is the first time or MSC is not supported, assume we moved one frame
-    mscDiff = 1;
+    return;
   }
+  if (mscUpdate.state == PresentationMscState::REGRESSED)
+  {
+    // A sequence reset/regression invalidates the existing vblank phase. Let
+    // VideoReferenceClock restart and establish a new baseline.
+    CLog::Log(LOGDEBUG, "Wayland presentation sequence regressed, restarting video sync");
+    m_stopEvent.Set();
+    return;
+  }
+
   m_lastMsc = msc;
 
-  // FIXME use timespec instead of currenthostcounter()? Possibly difficult
-  // due to different clock base
-  m_refClock->UpdateClock(mscDiff, CurrentHostCounter());
+  const auto hostTimestamp = m_winSystem.MapPresentationTimestampToHostCounter(tv);
+  // The compositor's presentation timestamp is preferable because callback
+  // dispatch latency must not become reference-clock phase. If the compositor
+  // clock sample is unavailable, retain the established host-observation
+  // fallback rather than stopping clock progression.
+  m_refClock->UpdateClock(mscUpdate.vblanks,
+                          hostTimestamp.value_or(CurrentHostCounter()));
 }

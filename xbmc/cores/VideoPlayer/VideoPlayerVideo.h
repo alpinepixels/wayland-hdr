@@ -88,7 +88,7 @@ public:
 
   void Reset()
   {
-    CLog::Log(LOGWARNING,
+    CLog::Log(LOGDEBUG,
               "RECOVERYSTATE reset packets={} hasBoundary={} phase={}",
               m_packets.size(),
               m_hasRecoveryBoundary,
@@ -160,7 +160,7 @@ public:
 
   std::list<DVDMessageListItem> BeginReplay()
   {
-    CLog::Log(LOGWARNING,
+    CLog::Log(LOGDEBUG,
               "RECOVERYSTATE begin-replay packets={} hasBoundary={} phase={}",
               m_packets.size(),
               m_hasRecoveryBoundary,
@@ -181,7 +181,7 @@ public:
 
   void BeginWaitingForBoundary()
   {
-    CLog::Log(LOGWARNING,
+    CLog::Log(LOGDEBUG,
               "RECOVERYSTATE begin-waiting packets={} hasBoundary={} phase={}",
               m_packets.size(),
               m_hasRecoveryBoundary,

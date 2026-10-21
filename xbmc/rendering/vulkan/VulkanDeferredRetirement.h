@@ -38,9 +38,15 @@ public:
 
 private:
   friend class VulkanRuntimeFoundation;
+  friend class VulkanGuiTextureResolverTestAccess;
 
   [[nodiscard]] bool CanDestroyAfterTerminalAuthority(
       const VulkanTerminalDeviceTeardownAuthority& authority) const noexcept;
+  //! Resolve deferred native owners while their graph-owned parents are still alive.
+  //! DEVICE_LOST cannot certify individual resource completion, so that path contains
+  //! native handles instead of invoking resource destructors.
+  [[nodiscard]] bool PrepareForTerminalTeardown(
+      const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
   void DestroyAfterTerminalAuthority() noexcept;
 
   struct Entry

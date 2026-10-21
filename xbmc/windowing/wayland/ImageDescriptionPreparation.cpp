@@ -245,7 +245,7 @@ public:
 
     const auto submission = m_executor->Enqueue(
         {[self] { self->AttachOnOwnerThread(); },
-         [self] { self->ReconcileAttachmentFailure(); }});
+         [self] { self->ReconcileAttachmentFailure(); }, 2});
 
     if (submission != WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
     {
@@ -361,7 +361,7 @@ private:
 
     const auto submission = m_executor->Enqueue(
         {[self] { self->DestroyOnOwnerThread(); },
-         [self] { self->ReconcileDestructionFailure(); }});
+         [self] { self->ReconcileDestructionFailure(); }, 3});
 
     m_completion->RecordCleanupSubmission(submission);
 
@@ -1079,7 +1079,7 @@ WaylandImageDescriptionPreparationCreateResult CWaylandImageDescriptionPreparati
        {
          static_cast<void>(
              callback.Failed(WaylandImageDescriptionFailureDisposition::CLEANUP_REQUIRED));
-       }});
+       }, 2});
 
   if (submission != WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
   {

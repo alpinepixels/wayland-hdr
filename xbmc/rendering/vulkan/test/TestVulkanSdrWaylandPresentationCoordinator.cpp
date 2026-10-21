@@ -22,8 +22,11 @@ TEST(VulkanSdrWaylandPresentationCoordinatorTest, EmptyPublicationIsRejectedBefo
   VulkanCompletedSdrOutputPublication publication;
   VulkanSdrWaylandPresentationRequest request;
   request.publication = &publication;
-  EXPECT_EQ(coordinator.Present(request).result,
-            VulkanSdrWaylandPresentationResult::STALE_SOURCE);
+  request.diagnosticOpportunityIdentity = 1234;
+  const auto receipt = coordinator.Present(request);
+  EXPECT_EQ(receipt.result, VulkanSdrWaylandPresentationResult::STALE_SOURCE);
+  EXPECT_EQ(receipt.diagnosticBlocker, VulkanSdrPresentationBlocker::NO_PUBLICATION);
+  EXPECT_EQ(receipt.diagnosticOpportunityIdentity, 1234U);
   EXPECT_FALSE(coordinator.IsPending());
 }
 
@@ -36,8 +39,11 @@ TEST(VulkanSdrWaylandPresentationCoordinatorTest, NullPublicationIsRejectedBefor
   VulkanSdrWaylandPresentationCoordinator coordinator(
       target, commandPool, completion, queueAuthority, {0, 0}, Identity);
   VulkanSdrWaylandPresentationRequest request;
-  EXPECT_EQ(coordinator.Present(request).result,
-            VulkanSdrWaylandPresentationResult::STALE_SOURCE);
+  request.diagnosticOpportunityIdentity = 5678;
+  const auto receipt = coordinator.Present(request);
+  EXPECT_EQ(receipt.result, VulkanSdrWaylandPresentationResult::STALE_SOURCE);
+  EXPECT_EQ(receipt.diagnosticBlocker, VulkanSdrPresentationBlocker::PUBLICATION_POINTER_MISSING);
+  EXPECT_EQ(receipt.diagnosticOpportunityIdentity, 5678U);
 }
 
 TEST(VulkanSdrWaylandPresentationCoordinatorTest, PresentationGuardRejectsPackedTenBitAndPq)

@@ -10,8 +10,10 @@
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "windowing/wayland/WinSystemWayland.h"
 #include "settings/lib/ISettingCallback.h"
+#include "utils/FlightRecorder.h"
 
 #include <atomic>
+#include <array>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -101,6 +103,7 @@ public:
   void OnRuntimeContentRequirementChanged(
       const KODI::WINDOWING::RuntimeContentRequirementPublication& publication) override;
   bool InitRenderSystem() override;
+  [[nodiscard]] bool PrepareRenderFrame() override;
   bool PrepareVideoRenderer(CRenderManager& renderManager) override;
   void DetachVideoRenderManager(CRenderManager& renderManager) override;
   bool SetVideoOutput(const VideoPicture* videoPicture) override;
@@ -114,6 +117,7 @@ public:
   void PresentRender(bool rendered, bool videoLayer) override;
   bool DestroyRenderSystem() override;
   bool PrepareWindowSystemDestruction() override;
+  bool RetireGuiCompositeResourcesForWindowDestruction() override;
   bool DestroyWindow() override;
   bool DestroyWindowSystem() override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeShutdownWaitStatus
@@ -321,9 +325,11 @@ private:
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
           FirstPresentationAuthority* firstPresentation = nullptr) noexcept;
   [[nodiscard]] uint64_t PrepareRuntimeFramePresentation(bool requestFeedback,
-                                                         bool waitForFrameCallback);
-  [[nodiscard]] bool AssociateRuntimePresentationFeedback(uint64_t feedbackId,
-                                                          uint64_t authorityIdentity);
+                                                         bool waitForFrameCallback,
+                                                         uint64_t diagnosticOpportunityIdentity = 0);
+  [[nodiscard]] bool AssociateRuntimePresentationFeedback(
+      uint64_t feedbackId, uint64_t authorityIdentity,
+      uint64_t diagnosticOpportunityIdentity = 0);
   [[nodiscard]] bool SetRuntimeCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity);
   [[nodiscard]] bool ClearRuntimeCandidatePqAttachmentAuthority(
@@ -361,6 +367,10 @@ private:
                                                        uint64_t authorityIdentity) noexcept;
   [[nodiscard]] static bool BeginVideoPresentationIssue(
       void* context, const KODI::VIDEO::VideoPresentationPermit& permit) noexcept;
+  [[nodiscard]] static bool ValidateVideoPresentationIssue(
+      void* context, const KODI::VIDEO::VideoPresentationPermit& permit) noexcept;
+  static void CancelVideoPresentationIssue(
+      void* context, const KODI::VIDEO::VideoPresentationPermit& permit) noexcept;
   static void FinishVideoPresentationIssue(
       void* context,
       const KODI::VIDEO::VideoPresentationPermit& permit,
@@ -375,7 +385,8 @@ private:
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       const KODI::VIDEO::VideoOutputColorState* desiredOutput) noexcept;
   void UnregisterOutputEnvironmentSettingsCallback() noexcept;
-  void PublishCurrentVideoFrame() noexcept;
+  void PublishCurrentVideoFrame(bool* reconciledCurrentT = nullptr,
+                                bool recordCurrentTReconciliation = false) noexcept;
   enum class OutputPreparationFactsStatus
   {
     READY,
@@ -444,6 +455,7 @@ private:
     bool operator==(const VideoGeometryConsumeDiagnosticKey&) const = default;
   };
   std::optional<VideoGeometryConsumeDiagnosticKey> m_lastVideoGeometryConsumeDiagnosticKey;
+  KODI::UTILS::FlightRecorderTransitionDeduplicator m_queuedPreparationFlightDiagnostics;
 
   KODI::VIDEO::OutputSurfacePreparationProducerOwner m_outputPreparationSurfaceOwner;
   KODI::VIDEO::GuiCompositePreparationProducerOwner m_outputPreparationGuiOwner;
@@ -466,6 +478,14 @@ private:
   KODI::RENDERING::VULKAN::VulkanPqSurfaceActivation m_pqSurfaceActivation;
   std::string m_lastPqSteadyStateReadinessDiagnostic;
   std::string m_lastPresentRenderDiagnostic;
+  // Recorder correlation only for one existing pacing-wrapper invocation.
+  uint64_t m_framePacingTraceIdentity{};
+  // Diagnostic decision identity only; does not participate in any WSI or activation authority.
+  uint64_t m_wsiEligibilityTraceIdentity{};
+  // Flight-local correlation only: one monotonic identity for each PresentRender opportunity.
+  uint64_t m_genericSdrPresentOpportunityIdentity{};
+  uint16_t m_wsiEligibilityPqReadiness{};
+  std::array<uint64_t, 8> m_lastFirstPresentRecoveryDiagnosticKey{};
   std::optional<KODI::VIDEO::OutputEnvironmentIdentity>
       m_lastOutputEnvironmentDiagnosticIdentity;
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
@@ -520,6 +540,8 @@ private:
       m_nativeRuntimeSnapshotForTesting;
   std::optional<KODI::RENDERING::VULKAN::VulkanNativeRuntimeApis>
       m_nativeRuntimeApisForTesting;
+  std::optional<KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleRequest>
+      m_videoProducerRequestForTesting;
   std::function<std::shared_ptr<CWaylandCandidateImageDescriptionOwner>(
       KODI::VIDEO::OutputOwnerInstanceIdentity,
       uint64_t,
@@ -534,8 +556,12 @@ private:
   std::optional<WaylandCandidateImageDescriptionAuthoritySnapshot>
       m_candidateImageDescriptionAuthorityForTesting;
   std::function<uint64_t(bool, bool)> m_prepareFramePresentationForTesting;
+  std::function<bool(uint64_t&)> m_prepareFrameCallbackForTesting;
   std::function<bool(uint64_t, uint64_t)> m_associatePresentationFeedbackForTesting;
   std::function<bool(uint64_t, uint64_t)> m_cancelPresentationFeedbackForTesting;
+  std::function<bool(uint64_t)> m_cancelUncommittedPresentationFeedbackForTesting;
+  std::function<void()> m_armFrameCallbackForTesting;
+  std::function<void()> m_cancelFrameCallbackForTesting;
   std::function<void()> m_commitMainSurfaceForTesting;
   std::function<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand&)>

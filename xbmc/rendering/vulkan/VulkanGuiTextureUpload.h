@@ -88,12 +88,24 @@ public:
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
   [[nodiscard]] VulkanGuiTextureUploadStatus Poll() noexcept;
   [[nodiscard]] VulkanGuiTextureUploadState State() const noexcept { return m_state; }
+  [[nodiscard]] uint64_t PendingRecordingIdentity() const noexcept
+  {
+    return m_pending.recording.instance.value;
+  }
   [[nodiscard]] const VulkanGuiTextureResource* PublishedResource() const noexcept
   {
     return m_resource.get();
   }
   [[nodiscard]] std::unique_ptr<VulkanGuiTextureResource> TakePublishedResource() noexcept;
   [[nodiscard]] uint64_t GuiResourceGeneration() const noexcept { return m_guiGeneration; }
+  [[nodiscard]] std::shared_ptr<VulkanOwnedImage> PendingImage() const noexcept
+  {
+    return m_state == VulkanGuiTextureUploadState::UPLOAD_PENDING ? m_image : nullptr;
+  }
+  [[nodiscard]] const VulkanGpuCompletionDependency& SubmittedDependency() const noexcept
+  {
+    return m_submittedDependency;
+  }
   [[nodiscard]] uint32_t StagingMemoryType() const noexcept { return m_stagingMemoryType; }
   [[nodiscard]] VkMemoryPropertyFlags StagingMemoryProperties() const noexcept
   {
@@ -107,12 +119,12 @@ private:
   {
     VulkanCommandRecording recording;
     VkImageLayout oldLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageLayout intermediateLayout{VK_IMAGE_LAYOUT_UNDEFINED};
     VkImageLayout newLayout{VK_IMAGE_LAYOUT_UNDEFINED};
     uint64_t sequence{};
   };
 
-  [[nodiscard]] VulkanGuiTextureUploadStatus BeginTransition(VkImageLayout newLayout) noexcept;
-  [[nodiscard]] VulkanGuiTextureUploadStatus BeginCopy() noexcept;
+  [[nodiscard]] VulkanGuiTextureUploadStatus BeginUpload() noexcept;
   [[nodiscard]] VulkanGuiTextureUploadStatus PollTransaction() noexcept;
   void Contain() noexcept;
   void ResetStaging(bool abandon) noexcept;
@@ -122,7 +134,7 @@ private:
   VulkanCompletionAuthority* m_completion{};
   VulkanGuiTextureUploadNativeApi m_api;
   VulkanCommandOrigin m_commandOrigin;
-  std::unique_ptr<VulkanOwnedImage> m_image;
+  std::shared_ptr<VulkanOwnedImage> m_image;
   VkBuffer m_buffer{};
   VkDeviceMemory m_memory{};
   VkDeviceSize m_allocationSize{};
@@ -133,6 +145,7 @@ private:
   uint64_t m_sequence{};
   VulkanGuiTextureUploadState m_state{VulkanGuiTextureUploadState::CONTAINED};
   Transaction m_pending;
+  VulkanGpuCompletionDependency m_submittedDependency;
   std::unique_ptr<VulkanGuiTextureResource> m_resource;
   bool m_workIssued{false};
 };

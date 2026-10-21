@@ -18,6 +18,7 @@
 #include "WinEventsWayland.h"
 #include "commons/ilog.h"
 #include "messaging/ApplicationMessenger.h"
+#include "utils/FlightRecorder.h"
 #include "utils/Map.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
@@ -2268,7 +2269,150 @@ bool CColorManager::WaitForOwnerAdmissionQuiescence()
   const bool quiescent = restorationTasksDrained && transactionCleanupComplete &&
                          preparationOwnerClosed && guiCompositeQuiescent;
   if (!quiescent)
+  {
+    const auto barrier = m_restorationTaskBarrier
+                             ? m_restorationTaskBarrier->GetSnapshot()
+                             : WaylandPreNativeRestorationBarrierSnapshot{};
+    const auto waylandOwner = CWinEventsWayland::GetOwnerAdmissionSnapshot();
+    const auto active = m_activeOutputTransactionCoordinator->GetSnapshot();
+    const auto gui = m_activeOutputTransactionCoordinator->GetGuiParticipantSnapshot();
+    const auto preparationOwner = m_preparationOwner ? m_preparationOwner->GetSnapshot()
+                                                     : WaylandImageDescriptionPreparationOwnerSnapshot{};
+    const uint16_t blockers = static_cast<uint16_t>((!restorationTasksDrained ? 1 : 0) |
+                                                     (!retirementSubmitted ? 2 : 0) |
+                                                     (!transactionCleanupComplete ? 4 : 0) |
+                                                     (!preparationOwnerClosed ? 8 : 0) |
+                                                     (!guiCompositeQuiescent ? 16 : 0));
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::SHUTDOWN_OWNER_ADMISSION,
+        KODI::UTILS::FlightEvent::REJECT, blockers,
+        static_cast<uint16_t>(KODI::UTILS::FlightShutdownOwnerAdmissionReason::QUIESCENCE_RESULT),
+        {restorationTasksDrained, retirementSubmitted, transactionCleanupComplete,
+         preparationOwnerClosed, guiCompositeQuiescent, barrier.outstandingOperations,
+         barrier.closed, static_cast<uint64_t>(waylandOwner.state),
+         waylandOwner.outstandingRequests, waylandOwner.queuedRequests,
+         waylandOwner.activeRequest, waylandOwner.omittedQueuedIdentities});
+    CLog::LogF(LOGERROR,
+               "WAYLAND-QUIESCENCE owner-admission snapshot blockers={} restorationDrained={} "
+               "restorationOutstanding={} restorationClosed={} retirementSubmitted={} "
+               "retirementComplete={} preparationOwnerComplete={} guiCompositeQuiescent={} "
+               "waylandExecutorState={} waylandOutstanding={} waylandQueued={} "
+               "waylandActiveRequest={} omittedRequestIds={}",
+               blockers, restorationTasksDrained, barrier.outstandingOperations, barrier.closed,
+               retirementSubmitted, transactionCleanupComplete, preparationOwnerClosed,
+               guiCompositeQuiescent, static_cast<uint64_t>(waylandOwner.state),
+               waylandOwner.outstandingRequests, waylandOwner.queuedRequests,
+               waylandOwner.activeRequest, waylandOwner.omittedQueuedIdentities);
+    if (active)
+    {
+      const auto& identity = active->identity;
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::SHUTDOWN_OWNER_ADMISSION,
+          KODI::UTILS::FlightEvent::STATE, static_cast<uint16_t>(active->state),
+          static_cast<uint16_t>(KODI::UTILS::FlightShutdownOwnerAdmissionReason::ACTIVE_OUTPUT),
+          {static_cast<uint64_t>(identity.kind), identity.surfaceMailboxRequestGeneration,
+           identity.surfaceLifetimeToken, identity.outputLifetimeGeneration,
+           identity.bindingGeneration, static_cast<uint64_t>(identity.authorization.owner),
+           identity.authorization.identity.epoch, identity.authorization.identity.sequence,
+           identity.authorization.identity.timelineGeneration,
+           static_cast<uint64_t>(identity.authorization.handle.index),
+           identity.authorization.handle.generation,
+           identity.GetPreparedResourceGeneration()});
+    }
+    if (gui)
+    {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::SHUTDOWN_OWNER_ADMISSION,
+          KODI::UTILS::FlightEvent::STATE, static_cast<uint16_t>(gui->state),
+          static_cast<uint16_t>(KODI::UTILS::FlightShutdownOwnerAdmissionReason::GUI_PARTICIPANT),
+          {gui->preparing ? 1ULL : 0ULL,
+           gui->preparing ? static_cast<uint64_t>(gui->preparing->authorization.owner) : 0,
+           gui->preparing ? gui->preparing->authorization.identity.epoch : 0,
+           gui->preparing ? gui->preparing->authorization.identity.sequence : 0,
+           gui->preparing ? gui->preparing->authorization.identity.timelineGeneration : 0,
+           gui->ready ? gui->ready->resource.generation : 0,
+           gui->active ? gui->active->resource.generation : 0, gui->retiring.size(),
+           gui->activePhysicalResourceAvailable, gui->consumerUse ? 1ULL : 0ULL,
+           gui->consumerUse ? gui->consumerUse->resource.generation : 0,
+           gui->consumerUse ? gui->consumerUse->target.targetGeneration.value : 0});
+      for (size_t index = 0; index < gui->retiring.size(); ++index)
+      {
+        const auto& retiring = gui->retiring[index];
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::SHUTDOWN_OWNER_ADMISSION,
+            KODI::UTILS::FlightEvent::STATE, retiring.backendCompletionPending ? 0 : 1,
+            static_cast<uint16_t>(KODI::UTILS::FlightShutdownOwnerAdmissionReason::GUI_CONSUMER),
+            {index, retiring.candidate.resource.generation,
+             static_cast<uint64_t>(retiring.candidate.request.authorization.owner),
+             retiring.candidate.request.authorization.identity.epoch,
+             retiring.candidate.request.authorization.identity.sequence,
+             retiring.candidate.request.authorization.identity.timelineGeneration,
+             retiring.backendCompletionPending,
+             retiring.candidate.resource.ownerInstanceIdentity.value});
+      }
+      if (gui->consumerUse)
+      {
+        const auto& use = *gui->consumerUse;
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::SHUTDOWN_OWNER_ADMISSION,
+            KODI::UTILS::FlightEvent::STATE, 0,
+            static_cast<uint16_t>(KODI::UTILS::FlightShutdownOwnerAdmissionReason::GUI_CONSUMER),
+            {use.resource.generation, use.target.targetGeneration.value,
+             use.target.targetIdentity.surface.generation,
+             use.target.targetIdentity.drawable.value,
+             static_cast<uint64_t>(use.target.targetIdentity.output.surfaceEncoding),
+             static_cast<uint64_t>(use.target.targetIdentity.output.targetEncoding)});
+      }
+    }
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::SHUTDOWN_OWNER_ADMISSION,
+        KODI::UTILS::FlightEvent::STATE, preparationOwner.shutdownComplete ? 1 : 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightShutdownOwnerAdmissionReason::PREPARATION_OWNER),
+        {preparationOwner.ownerIdentity, preparationOwner.bindingGeneration,
+         preparationOwner.surfaceLifetimeToken, preparationOwner.lastSurfaceLifetimeToken,
+         preparationOwner.revocationGeneration, preparationOwner.preparedResourceGeneration,
+         preparationOwner.shutdownPending, preparationOwner.shutdownComplete});
+    for (const auto& request : waylandOwner.queuedRequestsDetails)
+    {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::SHUTDOWN_OWNER_ADMISSION,
+          KODI::UTILS::FlightEvent::STATE, 0,
+          static_cast<uint16_t>(KODI::UTILS::FlightShutdownOwnerAdmissionReason::WAYLAND_OWNER_REQUEST),
+          {waylandOwner.ownerIdentity, static_cast<uint64_t>(waylandOwner.state),
+           request.identity, 0, waylandOwner.queuedRequests, waylandOwner.outstandingRequests,
+           static_cast<uint64_t>(request.purpose)});
+    }
+    if (waylandOwner.activeRequest)
+    {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::SHUTDOWN_OWNER_ADMISSION,
+          KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightShutdownOwnerAdmissionReason::WAYLAND_OWNER_REQUEST),
+          {waylandOwner.ownerIdentity, static_cast<uint64_t>(waylandOwner.state),
+           waylandOwner.activeRequest, 1, waylandOwner.queuedRequests,
+           waylandOwner.outstandingRequests, static_cast<uint64_t>(waylandOwner.activePurpose)});
+    }
+    for (size_t index = 0; index < 2; ++index)
+    {
+      const auto retirement = m_activeOutputTransactionCoordinator->GetCleanupObservation(index);
+      if (!retirement || !retirement->completion)
+        continue;
+      const auto completion = retirement->completion->GetSnapshot();
+      const auto& identity = retirement->identity;
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::SHUTDOWN_OWNER_ADMISSION,
+          KODI::UTILS::FlightEvent::STATE, completion.complete ? 1 : 0,
+          static_cast<uint16_t>(KODI::UTILS::FlightShutdownOwnerAdmissionReason::RETIREMENT),
+          {index, static_cast<uint64_t>(retirement->role),
+           retirement->preparedResourceGeneration, completion.preparedResourceGeneration,
+           completion.retirementRequested, completion.complete, completion.completionCount,
+           static_cast<uint64_t>(completion.cleanupState),
+           static_cast<uint64_t>(completion.ownerTaskSubmission),
+           identity.surfaceMailboxRequestGeneration, identity.surfaceLifetimeToken,
+           identity.GetPreparedResourceGeneration()});
+    }
     LogPreparationQuiescenceLiveness("unresolved", livenessThreshold);
+  }
   return quiescent;
 }
 

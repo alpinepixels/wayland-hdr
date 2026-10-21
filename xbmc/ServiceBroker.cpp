@@ -361,14 +361,17 @@ void CServiceBroker::NotifyAEDeviceCountChange(const char* driver)
 // application
 std::shared_ptr<CAppInboundProtocol> CServiceBroker::GetAppPort()
 {
+  std::scoped_lock lock(g_serviceBroker.m_appPortMutex);
   return g_serviceBroker.m_pAppPort;
 }
 void CServiceBroker::RegisterAppPort(std::shared_ptr<CAppInboundProtocol> port)
 {
+  std::scoped_lock lock(g_serviceBroker.m_appPortMutex);
   g_serviceBroker.m_pAppPort = std::move(port);
 }
 void CServiceBroker::UnregisterAppPort()
 {
+  std::scoped_lock lock(g_serviceBroker.m_appPortMutex);
   g_serviceBroker.m_pAppPort.reset();
 }
 

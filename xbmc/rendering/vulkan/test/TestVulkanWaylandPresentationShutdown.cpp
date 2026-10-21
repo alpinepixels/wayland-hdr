@@ -16,7 +16,9 @@ namespace
 {
 std::optional<VulkanWaylandFrameStatus> PresentOneImage(VulkanRuntimeBundle& bundle,
                                                         uint32_t semaphoreIndex,
-                                                        uint64_t markerValue)
+                                                        uint64_t markerValue,
+                                                        VulkanWaylandAcquiredImage* acquiredOut =
+                                                            nullptr)
 {
   auto* const wayland = bundle.WaylandTarget();
   auto* const foundation = bundle.Foundation();
@@ -32,6 +34,8 @@ std::optional<VulkanWaylandFrameStatus> PresentOneImage(VulkanRuntimeBundle& bun
   if (lifecycle->Acquire(*swapchain, semaphoreIndex, 0, acquired) !=
       VulkanWaylandFrameStatus::SUCCESS)
     return std::nullopt;
+  if (acquiredOut)
+    *acquiredOut = acquired;
 
   const auto presentQueue = VulkanQueueCoordinate{foundation->Device().PresentFamily(), 0};
   VulkanCompletionToken completion;
@@ -52,6 +56,8 @@ TEST(VulkanWaylandPresentationShutdownTest,
      MultiplePresentedImagesRemainPresentedUntilExactTerminalDestruction)
 {
   TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
+  state.presentFenceStatus = VK_NOT_READY;
   auto built = TEST::BuildGuiOnlyRuntime(state);
   ASSERT_TRUE(built.Succeeded());
   auto& bundle = *built.bundle;
@@ -116,9 +122,17 @@ TEST(VulkanWaylandPresentationShutdownTest,
   EXPECT_TRUE(lifecycle->Record(1)->completion.IsValid());
   EXPECT_FALSE(wayland->Target().CanDestroy());
   EXPECT_EQ(wayland->InspectFinalShutdown(&*attempt.authority, identity),
-            VulkanWaylandPresentationShutdownStatus::TERMINALLY_DESTRUCTIBLE);
+            VulkanWaylandPresentationShutdownStatus::PRESENTATION_RELEASE_PENDING);
   EXPECT_EQ(wayland->CommitPresentation(identity.swapchainGeneration + 1),
             VulkanRuntimeWaylandTargetStatus::TERMINAL_TEARDOWN_STARTED);
+
+  state.presentFenceStatus = VK_SUCCESS;
+  ASSERT_EQ(lifecycle->ProgressPresentedReleases(*wayland->Target().Swapchain()),
+            VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(lifecycle->State(0), VulkanWaylandImageState::PRESENT_RELEASED);
+  EXPECT_EQ(lifecycle->State(1), VulkanWaylandImageState::PRESENT_RELEASED);
+  EXPECT_EQ(wayland->InspectFinalShutdown(&*attempt.authority, identity),
+            VulkanWaylandPresentationShutdownStatus::TERMINALLY_DESTRUCTIBLE);
 
   const auto acquisitionsBeforeShutdown = state.acquisitions;
   const auto presentsBeforeShutdown = state.presents;
@@ -181,6 +195,8 @@ TEST(VulkanWaylandPresentationShutdownTest,
   for (const auto& presentCase : cases)
   {
     TEST::NativeGraphState state;
+    state.enableSwapchainMaintenance1 = true;
+    state.presentFenceStatus = VK_SUCCESS;
     state.queuePresentResult = presentCase.result;
     if (presentCase.result == VK_ERROR_DEVICE_LOST)
       state.waitDeviceIdleResult = VK_ERROR_DEVICE_LOST;
@@ -193,7 +209,8 @@ TEST(VulkanWaylandPresentationShutdownTest,
     const auto identity = wayland->Target().Identity();
     auto* const lifecycle = wayland->Target().Lifecycle();
 
-    const auto status = PresentOneImage(bundle, 0, markerValue++);
+    VulkanWaylandAcquiredImage acquired;
+    const auto status = PresentOneImage(bundle, 0, markerValue++, &acquired);
     ASSERT_TRUE(status.has_value());
     EXPECT_EQ(*status, presentCase.frameStatus);
     ASSERT_NE(lifecycle, nullptr);
@@ -205,6 +222,20 @@ TEST(VulkanWaylandPresentationShutdownTest,
     ASSERT_EQ(attempt.status, VulkanDeviceTerminalTeardownStatus::AUTHORIZED);
     ASSERT_TRUE(attempt.authority.has_value());
     EXPECT_EQ(attempt.authority->Disposition(), presentCase.teardownDisposition);
+    if (presentCase.imageState == VulkanWaylandImageState::SUBMITTED)
+    {
+      ASSERT_EQ(lifecycle->CompleteSubmission(*wayland->Target().Swapchain(), acquired),
+                VulkanWaylandFrameStatus::SUCCESS)
+          << "a never-enqueued acquired image requires exact swapchain-image release";
+      EXPECT_EQ(lifecycle->State(0), VulkanWaylandImageState::FREE);
+    }
+    else
+    {
+      ASSERT_EQ(lifecycle->ProgressPresentedReleases(*wayland->Target().Swapchain()),
+                VulkanWaylandFrameStatus::SUCCESS)
+          << "queued/uncertain native presents require their exact present-fence witness";
+      EXPECT_EQ(lifecycle->State(0), VulkanWaylandImageState::PRESENT_RELEASED);
+    }
     EXPECT_EQ(wayland->DestroyForFinalShutdown(*attempt.authority, identity),
               VulkanWaylandPresentationShutdownStatus::DESTROYED);
     EXPECT_EQ(state.acquisitions, 1U);

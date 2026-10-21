@@ -28,8 +28,17 @@ public:
   //! Returns NO_WORK when valid current content already exists.
   [[nodiscard]] VulkanGuiFrameStatus MaterializeInitialContent() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem& item) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb) noexcept
+  {
+    return m_consumer ? m_consumer->RecordClear(argb) : VulkanGuiFrameStatus::INVALID_EXECUTOR;
+  }
+  [[nodiscard]] bool HasRecordedClear() const noexcept
+  {
+    return m_consumer && m_consumer->HasRecordedClear();
+  }
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelFrame() noexcept;
+  void PrepareForTerminalTeardown() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> TakeCompletedLease() noexcept;
@@ -41,6 +50,11 @@ public:
   {
     return m_completedLease && m_completedLease->IsValid();
   }
+  [[nodiscard]] std::optional<VulkanGuiRetainedContentLeaseIdentity>
+  ObserveRetainableCurrentContent(
+      VulkanGuiRetainedContentQualification* qualification = nullptr) const noexcept;
+  [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseRetainedCurrentContent(
+      const VulkanGuiRetainedContentLeaseIdentity& identity) noexcept;
   [[nodiscard]] bool HasCurrentContent() const noexcept;
   [[nodiscard]] bool HasDefinedContent() const noexcept;
   [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;

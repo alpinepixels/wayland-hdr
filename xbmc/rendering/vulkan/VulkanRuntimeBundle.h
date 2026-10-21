@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <atomic>
 #include <cmath>
@@ -20,6 +21,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "VulkanRuntimeFrameCoordinator.h"
 #include "VulkanDescriptorNativeApi.h"
+#include "utils/FlightRecorder.h"
 #include "VulkanNativeOutputPolicy.h"
 #include <string>
 #include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
@@ -38,11 +40,26 @@ class VulkanRuntimeGenerationControllerTestAccess;
 namespace KODI::WINDOWING::WAYLAND
 {
 class CWaylandCandidateImageDescriptionOwner;
+class CWinSystemWaylandVulkan;
 }
 
 namespace KODI::RENDERING::VULKAN
 {
+enum class VulkanNativeProgressOrigin : uint8_t
+{
+  UNSPECIFIED,
+  RENDERER_BEGIN,
+  WAYLAND_PRESENT_LATE_T,
+  WAYLAND_PRESENT_OUTPUT_DISPOSITION,
+  VIDEO_GRAPH_DETACH,
+  CANDIDATE_EXECUTION,
+  QUIESCE_DRAIN,
+  WAYLAND_PRESENT_GUI_ONLY_PQ,
+  WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI,
+};
+
 class VulkanRuntimeExecutionAuthority;
+class VulkanRuntimeGenerationController;
 }
 
 namespace KODI::RENDERING::VULKAN
@@ -101,11 +118,17 @@ struct VulkanRuntimeLocalQuiescenceCertificate
   bool nativeTrackingRequired{};
   VulkanCommandOrigin runtime;
   VulkanRuntimeOutstandingOwnership graphOwnership;
+  std::optional<VulkanGuiRetainedContentLeaseIdentity> retainedGuiContent;
+  VulkanGuiRetainedContentQualification retainedGuiQualification;
   VulkanCommandShutdownObservation foundationCommands;
 
   [[nodiscard]] bool IsComplete() const noexcept
   {
-    if (!graphOwnership.Empty())
+    const bool retainedGuiOnly = graphOwnership.gui && retainedGuiContent &&
+                                 retainedGuiContent->IsValid() &&
+                                 !graphOwnership.composition && !graphOwnership.output &&
+                                 !graphOwnership.presentation && !graphOwnership.video;
+    if (!graphOwnership.Empty() && !retainedGuiOnly)
       return false;
     if (!nativeTrackingRequired)
       return foundationCommands.obligations.empty();
@@ -208,12 +231,16 @@ public:
     SUBMITTED,
     FAILED,
     DEFER_SURFACE_COMMIT,
+    WAITING_FOR_FRAME_CALLBACK,
   };
 
   struct VulkanNativeFrameProgressResult
   {
     VulkanNativePresentationDisposition presentation{
         VulkanNativePresentationDisposition::NONE};
+    bool submittedSourceLessPqOutput{};
+    uint64_t submittedPqPublicationGeneration{};
+    VulkanOutputTargetHandle submittedPqOutputHandle{};
   };
 
   enum class NativeCreateStatus
@@ -258,6 +285,12 @@ public:
     VulkanOffscreenNativeApi outputOffscreenApi{};
     VulkanSdrOutputNativeApi outputApi{};
     VulkanPqOutputNativeApi pqOutputApi{};
+    // Zero selects the runtime's mode-specific default. A nonzero value is an explicit,
+    // bounded PQ-target capacity request (the graph independently validates its range).
+    std::size_t pqOutputTargetCount{};
+    // SDR GUI output targets; bounded to two independently owned targets.
+    // This is an allocation count only and grants no presentation or retirement authority.
+    std::size_t sdrOutputTargetCount{2};
     VulkanDescriptorNativeApi descriptorApi{};
     VulkanWaylandPresentationNativeApi presentationApi{};
     VkSwapchainKHR oldSwapchain{VK_NULL_HANDLE};
@@ -353,6 +386,12 @@ public:
     return m_state == VulkanRuntimeState::ACTIVE;
   }
   [[nodiscard]] bool BeginQuiesce() noexcept;
+  // Only the final-shutdown controller can authorize discarding GUI content that has no
+  // remaining composition, output, presentation, video or command-pool consumer.
+  void AuthorizeFinalShutdownGuiRetirement() noexcept
+  {
+    m_finalShutdownGuiRetirementAuthorized = true;
+  }
   //! Controller-authorized disposal for a staged candidate that never acquired first-present
   //! authority. This permits draining/discarding its unconsumed GUI materialization only.
   [[nodiscard]] bool AuthorizeUnpresentedCandidateRetirement() noexcept;
@@ -362,6 +401,11 @@ public:
       const KODI::VIDEO::PresentationTargetGeneration& generation,
       const KODI::VIDEO::PresentationTargetIdentity& identity) noexcept;
   [[nodiscard]] bool ProgressQuiesce() noexcept;
+  [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitForFinalShutdownPresentationRelease() noexcept;
+  [[nodiscard]] bool HasOutstandingPresentationOwnership() const noexcept
+  {
+    return m_native.wayland && m_native.wayland->HasOutstandingPresentationOwnership();
+  }
   // A successful runtime quiesce is a latched proof about this runtime's generation-local work.
   // Later work by a successor sharing the Foundation cannot revoke that proof.
   [[nodiscard]] bool IsLocallyQuiescent() const noexcept { return m_quiescenceReached; }
@@ -501,6 +545,9 @@ public:
     return m_nativeReady;
   }
   [[nodiscard]] bool IsVideoFrameExpected() const noexcept { return m_videoFrameExpected; }
+  //! VIDEO_ONLY is a process-start diagnostic and applies only while a video participant is
+  //! active. GUI_ONLY navigation remains unchanged before and after playback.
+  [[nodiscard]] bool IsVideoOnlyDiagnosticActive() const noexcept;
   [[nodiscard]] bool HasPresentedVideoFrame() const noexcept
   {
     return m_presentedVideoFrame.has_value();
@@ -511,11 +558,24 @@ public:
                ? std::optional<::VideoPictureIdentity>{m_presentedVideoFrame->source}
                : std::nullopt;
   }
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  PresentedVideoWorkTicket() const noexcept
+  {
+    return m_presentedVideoFrame ? m_presentedVideoFrame->workTicket : std::nullopt;
+  }
+  [[nodiscard]] bool HasPresentedVideoFrameExact(
+      const ::VideoPictureIdentity& source,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+  {
+    return m_presentedVideoFrame && m_presentedVideoFrame->IsValid() &&
+           m_presentedVideoFrame->source == source && m_presentedVideoFrame->workTicket == ticket;
+  }
   [[nodiscard]] uint64_t SwapchainGeneration() const noexcept
   {
     return m_native.wayland ? m_native.wayland->Target().Identity().swapchainGeneration : 0;
   }
   [[nodiscard]] VulkanRuntimeGuiGraph* GuiGraph() noexcept { return m_native.gui.get(); }
+  [[nodiscard]] const VulkanRuntimeGuiGraph* GuiGraph() const noexcept { return m_native.gui.get(); }
   [[nodiscard]] VulkanRuntimeVideoGraph* VideoGraph() noexcept { return m_native.video.get(); }
   [[nodiscard]] const VulkanRuntimeVideoGraph* VideoGraph() const noexcept
   {
@@ -581,6 +641,16 @@ public:
   {
     return m_outputTransformGeneration;
   }
+  [[nodiscard]] uint64_t RealizationGeneration() const noexcept
+  {
+    return m_realizationGeneration;
+  }
+  [[nodiscard]] std::optional<float> GuiReferenceWhiteNits() const noexcept
+  {
+    return m_outputEnvironment && m_outputEnvironment->HasAuthoritativeGuiFacts()
+               ? m_outputEnvironment->guiReferenceWhiteNits
+               : std::nullopt;
+  }
   [[nodiscard]] VulkanRuntimePresentationGraph* PresentationGraph() noexcept
   {
     return m_native.presentation.get();
@@ -608,6 +678,11 @@ public:
   [[nodiscard]] VulkanRuntimeFrameCoordinator* FrameCoordinator() noexcept
   {
     return m_frameCoordinator.get();
+  }
+  [[nodiscard]] const std::optional<VulkanOutputTargetHandle>&
+  LastPresentedOutputForDiagnostics() const noexcept
+  {
+    return m_lastPresentedOutput;
   }
   [[nodiscard]] VIDEOPLAYER::RendererCreationContext RendererContext() const noexcept;
   void PublishRendererContext(CRenderManager& renderManager) const noexcept;
@@ -662,7 +737,28 @@ public:
   }
   [[nodiscard]] bool BeginFrame() noexcept;
   [[nodiscard]] bool EndFrame() noexcept;
-  void ProgressNativeFrameWork() noexcept;
+  //! Progresses existing work and publishes completed output, but never initiates SDR WSI
+  //! presentation. The legacy return is false; target-qualified PresentRender owns admission.
+  bool ProgressNativeFrameWork(
+      VulkanNativeProgressOrigin origin = VulkanNativeProgressOrigin::UNSPECIFIED,
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Performs one nonblocking completion observation for exact active NORMAL SDR GUI-only work.
+  //! Does not admit work or touch WSI; PresentRender retains callback and native-issue authority.
+  [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
+  ReconcilePendingGuiOnlySdrForPresentRender(uint64_t diagnosticOpportunityIdentity) noexcept;
+  //! Candidate-only completion observation/finalization. The caller must supply the exact
+  //! currently claimed FPA binding; these methods never create that authority.
+  [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
+  ObserveFirstCandidateGuiOnlySdr(
+      const VulkanFirstCandidateSdrBinding& binding,
+      uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] bool FinalizeFirstCandidateGuiOnlySdr(
+      const VulkanFirstCandidateSdrBinding& binding,
+      uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] bool AdoptPublishedFirstCandidateGuiOnlySdr(
+      const VulkanFirstCandidateSdrBinding& binding) noexcept;
+  [[nodiscard]] bool CancelFirstCandidateGuiOnlySdr(
+      const VulkanFirstCandidateSdrBinding& binding) noexcept;
   //! Drain only already-accepted owner work while an ACTIVE runtime's video participant detaches.
   void ProgressNativeVideoGraphDetach() noexcept;
   [[nodiscard]] VulkanNativeFrameProgressResult PresentCompletedNativeFrame(
@@ -674,7 +770,9 @@ public:
       const KODI::VIDEO::PresentationTargetIdentity& identity,
       uint64_t presentationFeedbackId = 0,
       std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
-      KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {}) noexcept;
+      KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {},
+      uint64_t diagnosticOpportunityIdentity = 0,
+      const VulkanFirstCandidateSdrBinding* firstCandidateSdrBinding = nullptr) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
@@ -694,8 +792,32 @@ public:
   [[nodiscard]] bool FinishRetire() noexcept;
 
 private:
+  friend class VulkanRuntimeGenerationController;
   friend class TEST::VulkanRuntimeBundleTestAccess;
   friend class TEST::VulkanRuntimeGenerationControllerTestAccess;
+  friend class KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+
+  //! After an exact source-less GUI_ONLY PQ publication was accepted by native presentation,
+  //! offer the newly available publication slot to the existing coordinator once. This does
+  //! not reconcile/poll asynchronous work and is called only by the steady-state,
+  //! target-qualified Wayland presenter.
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus
+  ProgressGuiOnlyCompositionAfterPqTake(const VulkanOutputTargetHandle& submittedHandle,
+                                        uint64_t publicationGeneration,
+                                        uint64_t presentationGeneration,
+                                        const KODI::VIDEO::PresentationTargetIdentity& target,
+                                        uint64_t diagnosticOpportunityIdentity) noexcept;
+
+  //! Begin replacement quiescence only for the exact ACTIVE predecessor named by the
+  //! controller's immutable physical-activation plan. This is the sole path that may carry
+  //! completed GUI content across local quiescence for successor first presentation.
+  [[nodiscard]] bool BeginQuiesceForPhysicalReplacement(
+      const KODI::VIDEO::PhysicalActivationRuntimeIdentity& predecessorRuntime,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget) noexcept;
+
+  //! Release the exact completed GUI lease retained by local quiescence. Called
+  //! only after the controller consumes matching successor PRESENTED evidence.
+  [[nodiscard]] bool ReleaseRetainedGuiContentAfterPresentedSuccessor() noexcept;
 
   class MovableVideoGraphPointer
   {
@@ -757,7 +879,10 @@ private:
 
     bool operator==(const VideoGuiCompositionDiagnosticState&) const = default;
   };
-  void ProgressNativeFrameWork(NativeFrameProgressMode mode) noexcept;
+  bool ProgressNativeFrameWork(
+      NativeFrameProgressMode mode,
+      VulkanNativeProgressOrigin origin = VulkanNativeProgressOrigin::UNSPECIFIED,
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   void LogVideoGuiCompositionState(uint8_t phase,
                                    int operationResult = -1,
                                    const VideoPictureIdentity* compositionSource = nullptr) noexcept;
@@ -765,10 +890,17 @@ private:
       NativeFrameProgressMode mode,
       uint64_t presentationFeedbackId = 0,
       std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
-      KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {}) noexcept;
+      KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {},
+      uint64_t diagnosticOpportunityIdentity = 0,
+      VulkanCompletedSdrOutputPublication* candidateSdrPublication = nullptr) noexcept;
   VulkanNativeFrameProgressResult ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
   bool m_quiescenceReached{};
+  bool m_physicalSuccessorGuiHandoffAuthorized{};
+  bool m_finalShutdownGuiRetirementAuthorized{};
+  // Diagnostic-only signature for the last observed QUIESCING predicate set. This suppresses
+  // repeated owner-loop logging without caching or changing any lifetime authority.
+  std::vector<uint64_t> m_lastQuiescenceProgressDiagnostic;
   std::optional<VulkanRuntimeLocalQuiescenceCertificate> m_localQuiescenceCertificate;
   VulkanRuntimeCapabilities m_capabilities;
   Callbacks m_callbacks;
@@ -814,6 +946,7 @@ private:
   bool m_candidateImageDescriptionAdmissionClosed{};
   std::unique_ptr<VulkanRuntimeFrameCoordinator> m_frameCoordinator;
   bool m_videoFrameExpected{};
+  bool m_videoDiagnosticModeRecorded{};
   std::optional<VulkanRuntimeFrameInput::VideoFrame> m_presentedVideoFrame;
   std::optional<KODI::VIDEO::VideoPresentationOutputDisposition>
       m_videoPresentationOutputDisposition;

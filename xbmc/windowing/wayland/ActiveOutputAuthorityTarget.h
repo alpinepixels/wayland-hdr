@@ -2258,6 +2258,12 @@ enum class WaylandActiveOutputPreNativeRestorationTaskStatus
   INVALID,
 };
 
+struct WaylandPreNativeRestorationBarrierSnapshot
+{
+  uint64_t outstandingOperations{};
+  bool closed{};
+};
+
 // This is deliberately a pre-native task boundary. The shared operation state owns only immutable
 // qualification/lease data and the coordinator; it never retains CColorManager or a Wayland
 // proxy. Closing the coordinator invalidates every task before its would-mutate hook can run.
@@ -2308,7 +2314,7 @@ public:
         std::move(currentQualification), std::move(qualifiedWouldMutate), std::move(terminal),
         std::move(mutationBegun), state);
     const auto submission = executor->Enqueue(
-        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }});
+        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }, 1});
     if (submission == WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
       return WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED;
 
@@ -2356,7 +2362,7 @@ public:
         std::move(currentQualification), std::move(nativeMutation), std::move(terminal),
         std::move(mutationBegun), state);
     const auto submission = executor->Enqueue(
-        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }});
+        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }, 1});
     if (submission == WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
       return WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED;
 
@@ -2397,7 +2403,7 @@ public:
                                                  std::move(currentQualification),
                                                  std::move(wouldMutate), state);
     const auto submission = executor->Enqueue(
-        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }});
+        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }, 1});
     if (submission == WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
       return WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED;
 
@@ -2446,7 +2452,7 @@ public:
         std::move(currentQualification), std::move(nativeMutation), std::move(terminal),
         std::move(mutationBegun), state);
     const auto submission = executor->Enqueue(
-        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }});
+        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }, 1});
     if (submission == WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
       return WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED;
 
@@ -2488,6 +2494,12 @@ public:
   {
     std::scoped_lock lock(m_state->mutex);
     return m_state->outstanding;
+  }
+
+  [[nodiscard]] WaylandPreNativeRestorationBarrierSnapshot GetSnapshot() const
+  {
+    std::scoped_lock lock(m_state->mutex);
+    return {m_state->outstanding, m_state->closed};
   }
 
 private:

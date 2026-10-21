@@ -334,6 +334,7 @@ public:
   std::optional<VulkanNativeRuntimeSnapshot> current{Snapshot(1)};
   VulkanRuntimeGenerationController* controller{};
   std::vector<std::string> calls;
+  std::vector<VulkanRuntimeBundle*> retiredResourceProgressOwners;
   std::vector<uint64_t> builds;
   std::vector<VulkanNativeRuntimeRecipe> builtRecipes;
   std::vector<VulkanRuntimeBundle*> attached;
@@ -503,9 +504,10 @@ public:
   }
 
   VulkanRuntimeRetiredResourcesProgress ProgressRetiredRuntimeResourcesWithStatus(
-      VulkanRuntimeBundle&) noexcept override
+      VulkanRuntimeBundle& runtime) noexcept override
   {
     calls.emplace_back("retired_resources_progress");
+    retiredResourceProgressOwners.push_back(&runtime);
     return holdRetiredResources ? VulkanRuntimeRetiredResourcesProgress::PENDING
                                 : VulkanRuntimeRetiredResourcesProgress::COMPLETE;
   }
@@ -588,6 +590,7 @@ public:
       lastCandidateImageDescriptionOwner;
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandImageDescriptionPhysicalCompletionRecord>
       lastCandidateImageDescriptionCompletion;
+  bool enableSwapchainMaintenance1ForBuild{};
   std::vector<std::unique_ptr<TEST::NativeGraphState>> states;
   VideoPreparationTestApiState videoPreparationApiState;
   std::vector<VulkanRuntimeBundle*> attached;
@@ -607,6 +610,7 @@ public:
   };
   std::vector<TerminalAuthorityEntry> terminalAuthorities;
   unsigned int terminalAuthorityAttempts{};
+  std::vector<std::vector<uint64_t>> terminalAuthoritySnapshots;
   unsigned int terminalRuntimeFinalizations{};
   bool retiredAfterTerminalAuthority{};
   bool retiredWithNormalQuiescence{};
@@ -676,6 +680,10 @@ public:
     builtTransitionCorrelations.push_back(candidateRecipe.outputTransitionCorrelation);
     states.emplace_back(std::make_unique<TEST::NativeGraphState>());
     auto& candidateState = *states.back();
+    // Enable present-release fences only for tests that explicitly request the
+    // exact WSI release contract before the device is constructed.
+    candidateState.enableSwapchainMaintenance1 =
+        enableSwapchainMaintenance1ForBuild;
     if (failNextSwapchainCreate)
     {
       candidateState.swapchainCreateResult = VK_ERROR_INITIALIZATION_FAILED;
@@ -955,7 +963,10 @@ public:
   {
     using Progress = VulkanRuntimeRetiredResourcesProgress;
     ++retiredResourceProgressCalls;
-    if (!runtime.IsLocallyQuiescent())
+    // Exact terminal device authority permits final-shutdown teardown without fabricating
+    // the ordinary local command/lease quiescence certificate. Match the production Wayland
+    // host: only a genuinely live, nonterminal runtime must first become locally quiescent.
+    if (!runtime.IsLocallyQuiescent() && !runtime.IsFinalShutdownTerminal())
       return Progress::PENDING;
     const auto candidateStatus = runtime.ProgressCandidateImageDescriptionRetirement();
     if (candidateStatus ==
@@ -985,6 +996,7 @@ public:
   bool AuthorizeFinalShutdownRuntime(VulkanRuntimeBundle& runtime) noexcept override
   {
     ++terminalAuthorityAttempts;
+    terminalAuthoritySnapshots.emplace_back(runtime.ShutdownProgressSnapshot());
     const auto& foundation = runtime.FoundationDomain();
     if (!foundation)
       return false;
@@ -1295,6 +1307,35 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_TRUE(predecessor->IsActive());
 
   static_cast<void>(controller.Progress());
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_TRUE(predecessor->IsActive());
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       HeldVideoCandidateRefreshesToNewExactPreparationSource)
+{
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  auto* const candidate = StageHeldPqVideoCandidate();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_NE(candidate, nullptr);
+  const auto initial = controller.StagedPreparationObservation();
+  ASSERT_TRUE(initial);
+  ASSERT_EQ(initial->armState, VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
+  ASSERT_EQ(initial->intent.sourceIdentity.sequence, 41u);
+
+  auto refreshedRecipe = host.recipe;
+  ASSERT_TRUE(refreshedRecipe.videoOutputPreparationIntent);
+  refreshedRecipe.videoOutputPreparationIntent->sourceIdentity.sequence = 42;
+  host.recipe = refreshedRecipe;
+  ASSERT_TRUE(controller.SetRecipe(refreshedRecipe));
+
+  const auto refreshed = controller.StagedPreparationObservation();
+  ASSERT_TRUE(refreshed);
+  EXPECT_EQ(controller.StagedExecutionRuntime(), candidate);
+  EXPECT_EQ(refreshed->candidateOwner, initial->candidateOwner);
+  EXPECT_EQ(refreshed->candidateRuntimeGeneration, initial->candidateRuntimeGeneration);
+  EXPECT_EQ(refreshed->intent.sourceIdentity.sequence, 42u);
+  EXPECT_EQ(refreshed->armState, VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
   EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
   EXPECT_TRUE(predecessor->IsActive());
 }
@@ -3616,6 +3657,32 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
   EXPECT_EQ(host.retired.size(), 1u);
 }
 
+TEST_F(VulkanRuntimeGenerationControllerTest,
+       FinalShutdownProgressesCurrentRuntimeExternalRetirementBeforeDetach)
+{
+  PublishInitial();
+  auto* const exactRuntime = controller.CurrentExecutionRuntime();
+  ASSERT_NE(exactRuntime, nullptr);
+  host.holdRetiredResources = true;
+  controller.RequestShutdown();
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_TRUE(host.retired.empty())
+      << "runtime-local QUIESCE is not authority to detach an unresolved external owner";
+  ASSERT_EQ(host.retiredResourceProgressOwners.size(), 1u);
+  EXPECT_EQ(host.retiredResourceProgressOwners.front(), exactRuntime);
+
+  // This models the authoritative external completion event; no rendered frame is required.
+  host.holdRetiredResources = false;
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  ASSERT_EQ(host.retiredResourceProgressOwners.size(), 2u);
+  EXPECT_EQ(host.retiredResourceProgressOwners.back(), exactRuntime);
+  ASSERT_EQ(host.calls.back(), "detach");
+  EXPECT_LT(std::find(host.calls.begin(), host.calls.end(), "retired_resources_progress"),
+            std::find(host.calls.begin(), host.calls.end(), "retire"));
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), nullptr);
+}
+
 TEST_F(VulkanRuntimeGenerationControllerTest, TwoCompleteReplacementTransactionsAdvanceRuntimeIdentityTwice)
 {
   PublishInitial();
@@ -4934,7 +5001,26 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(controller.AdmittedGeneration(), 2u);
 }
 
-TEST_F(VulkanNativeGraphGenerationControllerTest,
+// This test performs an accepted VkQueuePresentKHR. GPU reconciliation alone does not
+// release that WSI image; the replacement requires an exact present-fence witness.
+// Qualify the maintenance1 path with a fixture that enables it BEFORE runtime build.
+struct VulkanNativeGraphGenerationControllerPresentReleaseTest
+  : VulkanNativeGraphGenerationControllerTest
+{
+  void SetUp() override
+  {
+    host.controller = &controller;
+    host.enableSwapchainMaintenance1ForBuild = true;
+    ASSERT_TRUE(controller.SetRecipe(host.recipe));
+    ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+    ASSERT_TRUE(controller.IsActive());
+    ASSERT_TRUE(controller.CurrentExecutionRuntime()->HasNativeGraph());
+    ASSERT_TRUE(controller.CurrentExecutionRuntime()->FoundationDomain()->Device()
+                    .Capabilities().SwapchainPresentFenceEnabled());
+  }
+};
+
+TEST_F(VulkanNativeGraphGenerationControllerPresentReleaseTest,
        OutputBackpressureDrainsBeforeControllerReplacement)
 {
   auto* oldRuntime = controller.CurrentExecutionRuntime();
@@ -4973,14 +5059,15 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   };
 
   ASSERT_TRUE(submitGuiAndStartComposition());
-  EXPECT_EQ(completeComposition(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  EXPECT_EQ(completeComposition(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
   EXPECT_EQ(oldRuntime->FrameCoordinator()->Reconcile(),
             VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   ASSERT_TRUE(oldRuntime->OutputGraph()->Publication().Current());
   ASSERT_TRUE(submitGuiAndStartComposition());
   EXPECT_EQ(completeComposition(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
-  ASSERT_TRUE(oldRuntime->FrameCoordinator()->HasRetainedComposition());
+  ASSERT_TRUE(oldRuntime->OutputGraph()->HasOutstandingOwnership());
+  EXPECT_FALSE(oldRuntime->FrameCoordinator()->HasRetainedComposition());
 
   const auto& native = oldRuntime->WaylandTarget()->Target().Identity();
   VulkanSdrWaylandPresentationRequest request;
@@ -4996,18 +5083,130 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   request.semaphoreIndex = 0;
   EXPECT_EQ(oldRuntime->PresentationGraph()->Coordinator().Present(request).result,
             VulkanSdrWaylandPresentationResult::PRESENTED);
-  ASSERT_TRUE(oldRuntime->BeginQuiesce());
+  // Complete A's *accepted* native presentation before withdrawing its publication.
+  // B may be GPU-complete, but it cannot publish until that exact reader is finished.
+  auto& presentedA = oldRuntime->PresentationGraph()->Coordinator();
+  for (unsigned int i = 0; i < 16 && presentedA.IsPending(); ++i)
+  {
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    static_cast<void>(presentedA.Reconcile());
+  }
+  ASSERT_FALSE(presentedA.IsPending()) << "A's exact native reader must finish first";
+  ASSERT_FALSE(state.presentFences.empty()) << "Accepted native present must carry its release fence";
+  if (oldRuntime->OutputGraph()->Publication().Current())
+  {
+    ASSERT_TRUE(oldRuntime->OutputGraph()->Publication().Retire());
+  }
+  // The controller must initiate replacement: manually quiescing the bundle first
+  // bypasses the authoritative drawable/physical-target transition.
   host.drawableGeneration = 2;
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   ASSERT_EQ(host.attached.size(), 1u);
   EXPECT_EQ(host.attached.front(), oldRuntime);
-  EXPECT_TRUE(oldRuntime->FrameCoordinator()->HasRetainedComposition());
   EXPECT_EQ(state.outputDrawCalls, 1u);
-  EXPECT_TRUE(DrainUntilGeneration(2));
+  const bool replaced = DrainUntilGeneration(2);
+  if (!replaced)
+  {
+    ADD_FAILURE() << "Generation replacement blocked: runtime="
+                  << ::testing::PrintToString(oldRuntime->ShutdownProgressSnapshot())
+                  << " outputPoolOutstanding="
+                  << oldRuntime->OutputGraph()->Targets().HasOutstandingOwnership()
+                  << " outputExecutor="
+                  << static_cast<int>(oldRuntime->OutputGraph()->Executor().State());
+  }
   EXPECT_EQ(state.outputDrawCalls, 2u);
-  EXPECT_EQ(state.presents, 2u);
+  // DRAIN consumes B's original output lease; it cannot invent an unaccepted second
+  // Wayland submission after quiescence has revoked fresh presentation authority.
+  EXPECT_EQ(state.presents, 1u);
   EXPECT_EQ(host.retired.size(), 1u);
   EXPECT_EQ(controller.AdmittedGeneration(), 2u);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       FinalShutdownLeavesSubmittedCompositionCommandForItsOwningExecutor)
+{
+  auto* runtime = controller.CurrentExecutionRuntime();
+  ASSERT_NE(runtime, nullptr);
+  auto foundation = runtime->FoundationDomain();
+  ASSERT_TRUE(foundation);
+  auto& state = *host.states.back();
+  state.autoComplete = false;
+
+  auto& frame = runtime->GuiGraph()->Frame();
+  ASSERT_EQ(frame.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(frame.Poll(), VulkanGuiConsumerStatus::RECORDED);
+
+  VulkanRuntimeFrameInput input;
+  input.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
+                    KODI::VIDEO::GuiColorPrimaries::BT709,
+                    KODI::VIDEO::GuiColorTransfer::LINEAR,
+                    KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  input.guiReferenceWhiteIsSdr = true;
+  input.guiPremultipliedAlpha = true;
+  input.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  input.outputTransform = TEST::OutputContract(runtime->CompositionGraph()->ExecutionContext());
+  input.outputTransformGeneration =
+      input.outputTransform.videoProvenance->renderTargetAdapterGeneration;
+  input.realizationGeneration = runtime->SwapchainGeneration();
+  ASSERT_EQ(runtime->FrameCoordinator()->Advance(input),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_TRUE(runtime->CompositionGraph()->Executor().HasPendingCompletionToken());
+  ASSERT_FALSE(runtime->ObserveOutstandingOwnership().Empty());
+
+  const auto commandObservation = foundation->ObserveShutdown();
+  ASSERT_FALSE(commandObservation.obligations.empty());
+  const auto compositionCompletion =
+      runtime->CompositionGraph()->Executor().PendingCompletionValue();
+  ASSERT_GT(compositionCompletion, 0U);
+  ASSERT_TRUE(std::any_of(commandObservation.obligations.begin(),
+                          commandObservation.obligations.end(),
+                          [&](const VulkanCommandShutdownObligation& obligation) {
+                            return obligation.completion.timelineValue == compositionCompletion &&
+                                   obligation.action ==
+                                       VulkanCommandShutdownAction::WAIT_EXACT_SUBMISSION;
+                          }));
+
+  // The SDR output graph is realized after CreateNative. Its command must still
+  // carry the exact immutable runtime origin, not UNKNOWN provenance that lets
+  // generic foundation shutdown consume the slot ahead of its graph executor.
+  ASSERT_NE(runtime->OutputGraph(), nullptr);
+  const auto& outputExecutor = runtime->OutputGraph()->Executor();
+  ASSERT_EQ(outputExecutor.State(), VulkanSdrOutputExecutorStatus::PENDING);
+  const uint64_t outputCompletion = outputExecutor.CompletionToken().timelineValue;
+  ASSERT_GT(outputCompletion, 0U);
+  const auto outputCommand = std::find_if(
+      commandObservation.obligations.begin(), commandObservation.obligations.end(),
+      [outputCompletion](const VulkanCommandShutdownObligation& obligation) {
+        return obligation.completion.timelineValue == outputCompletion &&
+               obligation.action == VulkanCommandShutdownAction::WAIT_EXACT_SUBMISSION;
+      });
+  ASSERT_NE(outputCommand, commandObservation.obligations.end());
+  EXPECT_TRUE(outputCommand->origin.IsValid());
+  EXPECT_TRUE(outputCommand->origin.runtimeLocalDependenciesQualified);
+  EXPECT_EQ(outputCommand->origin, runtime->CommandOrigin());
+
+  // Make the composition token complete immediately before the final shutdown progression.
+  // The dependent SDR output remains pending; its first exact wait times out and a later wait
+  // observes completion. Each executor must consume its own exact command before retirement.
+  state.completedValue = std::max(state.completedValue, compositionCompletion);
+  state.completeOnExactShutdownWait = true;
+  state.exactShutdownWaitTimeouts = 1;
+  EXPECT_EQ(controller.ProgressFinalShutdown(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_GE(state.waitCalls, 2U)
+      << "a transient exact-wait timeout must preserve quiescence and retry the same token";
+  EXPECT_EQ(state.waitTimeout, UINT64_MAX)
+      << "shutdown retries the exact unbounded Vulkan timeline wait, not a timed poll";
+  EXPECT_GE(std::count(state.waitedValues.begin(), state.waitedValues.end(), outputCompletion), 2)
+      << "the same exact output token must remain pending, then complete on the retry";
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), nullptr);
+  ASSERT_EQ(host.retiredAfterQuiescence.size(), 1U);
+  EXPECT_TRUE(host.retiredAfterQuiescence.front())
+      << "Fallback snapshot: " << ::testing::PrintToString(host.terminalAuthoritySnapshots);
+  EXPECT_EQ(host.terminalAuthorityAttempts, 0U)
+      << "Fallback snapshot: " << ::testing::PrintToString(host.terminalAuthoritySnapshots);
+  EXPECT_TRUE(foundation->Commands().IsQuiescent());
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest, ShutdownDuringRealGuiDrainNeverBuildsReplacement)

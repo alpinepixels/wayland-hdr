@@ -1,9 +1,63 @@
 #include "VulkanWaylandPresentationExecutor.h"
 
 #include "VulkanImageLayout.h"
+#include "utils/FlightRecorder.h"
+
+#include <cstdint>
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace
+{
+class ExecutorFlightResult final
+{
+public:
+  ExecutorFlightResult(const VulkanWaylandPresentationExecutor& executor, uint16_t reason) noexcept
+    : m_executor(executor), m_reason(reason), m_before(executor.Status())
+  {
+  }
+  ~ExecutorFlightResult()
+  {
+    if (!KODI::UTILS::FlightRecorderIsEnabled())
+      return;
+    const auto& image = m_executor.AcquiredImage();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(m_executor.Status()), m_reason,
+        {m_executor.DiagnosticOpportunityIdentity(), static_cast<uint64_t>(m_before),
+         static_cast<uint64_t>(m_executor.Status()), m_executor.IsPending(),
+         m_executor.IsWaitingForPresentRelease(), image.index, image.imageGeneration,
+         m_executor.CompletionToken().timelineValue,
+         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image.acquireSemaphore)),
+         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image.acquireFence)),
+         static_cast<uint64_t>(m_executor.InvalidInputReason()),
+         static_cast<uint64_t>(m_executor.AcquireAttempted())});
+    if (const auto* record = m_executor.DiagnosticImageRecord();
+        record && image.imageGeneration != 0)
+    {
+      const auto& operation = record->presentOperation;
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(record->state), 321,
+          {m_executor.DiagnosticOpportunityIdentity(), record->index,
+           record->swapchainGeneration, record->imageGeneration,
+           static_cast<uint64_t>(record->state), operation ? operation->identity.serial : 0,
+           operation ? operation->identity.surfaceGeneration : 0,
+           operation ? operation->identity.swapchainGeneration : 0,
+           operation ? operation->identity.imageGeneration : 0,
+           operation ? static_cast<uint64_t>(operation->releaseFenceRequired) : 0,
+           operation ? static_cast<uint64_t>(operation->enqueue) : 0,
+           operation ? static_cast<uint64_t>(operation->result) : 0});
+    }
+  }
+
+private:
+  const VulkanWaylandPresentationExecutor& m_executor;
+  uint16_t m_reason;
+  VulkanWaylandPresentationStatus m_before;
+};
+} // namespace
+
 VulkanWaylandPresentationExecutor::VulkanWaylandPresentationExecutor(
     VulkanCompletedSdrOutputPublication& publication,
     VulkanWaylandSwapchain& swapchain,
@@ -28,7 +82,8 @@ VulkanWaylandPresentationExecutor::VulkanWaylandPresentationExecutor(
 
 VulkanWaylandPresentationExecutor::~VulkanWaylandPresentationExecutor()
 {
-  if (m_state == VulkanWaylandPresentationStatus::PENDING)
+  if (m_state == VulkanWaylandPresentationStatus::PENDING ||
+      m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
     Contain(true);
 }
 
@@ -51,8 +106,16 @@ void VulkanWaylandPresentationExecutor::Contain(bool submitted) noexcept
 VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     uint32_t semaphoreIndex, uint64_t timeout) noexcept
 {
-  if (m_state != VulkanWaylandPresentationStatus::COMPLETE)
+  m_acquireAttempted = false;
+  const ExecutorFlightResult flightResult(*this, 304);
+  if (m_state != VulkanWaylandPresentationStatus::COMPLETE &&
+      m_state != VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::STATE);
+  if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
+  {
+    semaphoreIndex = m_pendingSemaphoreIndex;
+    timeout = m_pendingAcquireTimeout;
+  }
   if (!m_publication)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::MISSING_PUBLICATION);
   if (!m_swapchain)
@@ -77,7 +140,27 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
   if (m_api.cmdCopyImage == nullptr)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::API_COPY_IMAGE);
 
-  const auto acquireStatus = m_lifecycle->Acquire(*m_swapchain, semaphoreIndex, timeout, m_acquired);
+  m_acquireAttempted = true;
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::SUBMIT,
+        0, 308,
+        {m_diagnosticOpportunityIdentity, semaphoreIndex, timeout, m_swapchain->Generation(),
+         static_cast<uint64_t>(m_state), static_cast<uint64_t>(m_acquired.IsValid()),
+         m_acquired.index, m_acquired.imageGeneration, 0, 0, 0, 0});
+  const auto acquireStatus = m_lifecycle->Acquire(*m_swapchain, semaphoreIndex, timeout,
+                                                  m_acquired,
+                                                  m_diagnosticOpportunityIdentity);
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(acquireStatus), 309,
+        {m_diagnosticOpportunityIdentity, static_cast<uint64_t>(acquireStatus),
+         m_acquired.swapchainGeneration, m_acquired.index, m_acquired.imageGeneration,
+         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_acquired.acquireSemaphore)),
+         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_acquired.acquireFence)),
+         m_acquired.acquireFenceIndex, static_cast<uint64_t>(m_acquired.IsValid()),
+         static_cast<uint64_t>(m_state), 0, 0});
   if (acquireStatus != VulkanWaylandFrameStatus::SUCCESS &&
       acquireStatus != VulkanWaylandFrameStatus::SUBOPTIMAL)
   {
@@ -100,6 +183,11 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
         return VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_UNSUPPORTED;
       case VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED:
         return VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_FAILED;
+      case VulkanWaylandFrameStatus::ACQUIRE_PENDING:
+        m_pendingSemaphoreIndex = semaphoreIndex;
+        m_pendingAcquireTimeout = timeout;
+        m_state = VulkanWaylandPresentationStatus::ACQUIRE_PENDING;
+        return VulkanWaylandPresentationStatus::ACQUIRE_PENDING;
       default:
         return VulkanWaylandPresentationStatus::ACQUIRE_FAILED;
     }
@@ -231,10 +319,12 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     Contain(false);
     return VulkanWaylandPresentationStatus::COMMAND_END_FAILED;
   }
+  const VulkanBinarySemaphoreSignal signal{m_swapchain->RenderFinishedSemaphore(m_acquired.index)};
   const VulkanBinarySemaphoreWait wait{m_acquired.acquireSemaphore,
                                        VK_PIPELINE_STAGE_TRANSFER_BIT};
-  const VulkanBinarySemaphoreSignal signal{m_swapchain->RenderFinishedSemaphore(m_acquired.index)};
-  const VulkanCommandSubmitSynchronization sync{&wait, 1, &signal, 1};
+  const VulkanCommandSubmitSynchronization sync{
+      m_acquired.acquireSemaphore != VK_NULL_HANDLE ? &wait : nullptr,
+      m_acquired.acquireSemaphore != VK_NULL_HANDLE ? 1U : 0U, &signal, 1};
   if (m_commandPool->Submit(m_recording, m_identity, *m_completion, sync, m_token) !=
       VulkanCommandSubmitStatus::SUCCESS)
   {
@@ -249,7 +339,8 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
   }
   VulkanWaylandPresentOperation presentOperation{};
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
-                                            m_acquired, presentOperation);
+                                            m_acquired, presentOperation,
+                                            m_diagnosticOpportunityIdentity);
   if (present != VulkanWaylandFrameStatus::SUCCESS &&
       present != VulkanWaylandFrameStatus::SUBOPTIMAL)
   {
@@ -264,6 +355,18 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
 
 VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Reconcile() noexcept
 {
+  const ExecutorFlightResult flightResult(*this, 305);
+  if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
+  {
+    const auto status = Execute(m_pendingSemaphoreIndex, m_pendingAcquireTimeout);
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
+        status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT)
+      return status;
+    if (status == VulkanWaylandPresentationStatus::SUCCESS ||
+        status == VulkanWaylandPresentationStatus::ACQUIRE_SUBOPTIMAL)
+      return m_state;
+    return status;
+  }
   if (m_state == VulkanWaylandPresentationStatus::COMPLETE && m_waitingForPresentRelease)
   {
     const auto status = m_lifecycle->PollAcquiredPresentRelease(*m_swapchain, m_acquired);

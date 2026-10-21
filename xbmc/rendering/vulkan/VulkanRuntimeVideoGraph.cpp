@@ -1,4 +1,5 @@
 #include "VulkanRuntimeVideoGraph.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
 #include "utils/VulkanDiagnosticControl.h"
 
@@ -263,7 +264,14 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
 KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
 VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
 {
-  if (!m_producer || !m_pendingSubmission)
+  if (!m_producer)
+    return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
+
+  // Published T reads are independent of whether another producer submission is pending.
+  // Progress their exact completion records on every normal owner pass; otherwise the final
+  // consumer of a source can remain retained indefinitely after its completion is signalled.
+  m_producer->ProgressReadCompletions();
+  if (!m_pendingSubmission)
     return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
 
   const auto pending = *m_pendingSubmission;
@@ -318,6 +326,249 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
                pending.identity.timelineGeneration);
   }
   return result;
+}
+
+KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+VulkanRuntimeVideoGraph::ReconcilePendingSubmissionForPreparation(
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
+{
+  using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult;
+  using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
+  using KODI::VIDEO::VideoPresentationWorkTicketState;
+  if (!m_producer || !snapshot.IsValid() || !m_runtimeValid ||
+      !m_runtimeValid->load(std::memory_order_acquire) ||
+      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork())
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+
+  const auto pending = m_pendingSubmission;
+  const auto& producerTicket = m_producer->PendingWorkTicket();
+  const auto current = renderManager.GetVideoPresentationInfo();
+  if (current.valid == false || current.current == false ||
+      current.identity == snapshot.workTicket.source ||
+      renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
+          VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot))
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+
+  if (pending)
+  {
+    if (!producerTicket || *producerTicket != snapshot.workTicket ||
+        pending->identity != snapshot.workTicket.source ||
+        pending->handle != snapshot.workTicket.handle)
+      return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+  }
+  else if (!m_producer->HasPreparedCandidate(snapshot.workTicket))
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+
+  std::optional<::VideoSourceLifetimeIdentity> canonicalLifetime;
+  uint64_t canonicalGeneration{};
+  {
+    std::lock_guard lifetimeLock(m_sourceLifetimeMutex);
+    canonicalLifetime = m_canonicalSourceLifetimeAuthority;
+    canonicalGeneration = m_canonicalSourceLifetimeAuthorityGeneration;
+  }
+  if (!canonicalLifetime || !canonicalLifetime->IsValid() ||
+      canonicalLifetime->epoch != snapshot.workTicket.source.epoch ||
+      canonicalLifetime->timelineGeneration != snapshot.workTicket.timelineGeneration)
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+
+  if (!pending)
+  {
+    const auto read = RetainPreparedRead(renderManager, snapshot);
+    if (read == VulkanCompletedVideoTargetReadStatus::STALE_SOURCE)
+      static_cast<void>(RevokePreparedCandidate(snapshot.workTicket));
+    bool lifetimeStillCurrent{};
+    {
+      std::lock_guard lifetimeLock(m_sourceLifetimeMutex);
+      lifetimeStillCurrent =
+          canonicalGeneration == m_canonicalSourceLifetimeAuthorityGeneration &&
+          canonicalLifetime == m_canonicalSourceLifetimeAuthority;
+    }
+    if (!lifetimeStillCurrent)
+    {
+      static_cast<void>(RevokePreparedCandidate(snapshot.workTicket));
+      return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+    }
+    return read == VulkanCompletedVideoTargetReadStatus::ACQUIRED
+               ? RendererCompletionReconcileResult{RendererCompletionReconcileStatus::SUCCESS, 0,
+                                                   0, 0}
+               : RendererCompletionReconcileResult{RendererCompletionReconcileStatus::PENDING, 0,
+                                                   1, 0};
+  }
+
+  KODI::UTILS::FlightVideoSpan reconcileSpan{
+      KODI::UTILS::FlightVideoStage::GRAPH_COMPLETION_RECONCILE,
+      m_producer->CurrentFlightIdentity()};
+  const auto result = m_producer->ReconcileForPreparation(
+      renderManager, snapshot, current.identity, pending->color);
+  reconcileSpan.SetResult(static_cast<uint16_t>(result.status));
+  reconcileSpan.Finish();
+  if (result.status == RendererCompletionReconcileStatus::SUCCESS ||
+      result.status == RendererCompletionReconcileStatus::CONTAINED)
+    m_pendingSubmission.reset();
+  if (result.status == RendererCompletionReconcileStatus::SUCCESS)
+  {
+    const auto read = RetainPreparedRead(renderManager, snapshot);
+    if (read != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+    {
+      if (read == VulkanCompletedVideoTargetReadStatus::STALE_SOURCE)
+        static_cast<void>(RevokePreparedCandidate(snapshot.workTicket));
+      return {read == VulkanCompletedVideoTargetReadStatus::PENDING
+                  ? RendererCompletionReconcileStatus::PENDING
+                  : RendererCompletionReconcileStatus::STALE_IDENTITY,
+              result.completed, 1, result.contained};
+    }
+  }
+  bool lifetimeStillCurrent{};
+  {
+    std::lock_guard lifetimeLock(m_sourceLifetimeMutex);
+    lifetimeStillCurrent =
+        canonicalGeneration == m_canonicalSourceLifetimeAuthorityGeneration &&
+        canonicalLifetime == m_canonicalSourceLifetimeAuthority;
+  }
+  if (!lifetimeStillCurrent)
+  {
+    static_cast<void>(RevokePreparedCandidate(snapshot.workTicket));
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, result.completed,
+            result.pending, result.contained};
+  }
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      result.status == RendererCompletionReconcileStatus::SUCCESS ? LOGINFO : LOGDEBUG,
+      "VULKAN-VIDEO-PREPARATION queued_completion source={}:{}:{} ticket={} current={}:{}:{} "
+      "result={} completed={} pending={} contained={} currentPublicationUnchanged=true",
+      snapshot.workTicket.source.epoch, snapshot.workTicket.source.sequence,
+      snapshot.workTicket.timelineGeneration, snapshot.workTicket.identity.value,
+      current.identity.epoch, current.identity.sequence, current.identity.timelineGeneration,
+      KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatusName(result.status),
+      result.completed, result.pending, result.contained);
+  return result;
+}
+
+VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::AcquirePreparationRead(
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept
+{
+  lease = {};
+  if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork() ||
+      !snapshot.IsValid() ||
+      renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
+          KODI::VIDEO::VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot))
+    return VulkanCompletedVideoTargetReadStatus::STALE_SOURCE;
+  return m_producer->AcquirePreparationRead(renderManager, snapshot, lease);
+}
+
+VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::RetainPreparedRead(
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
+{
+  if (!snapshot.IsValid() ||
+      renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
+          KODI::VIDEO::VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot))
+    return VulkanCompletedVideoTargetReadStatus::STALE_SOURCE;
+  if (m_preparationRead && m_preparationRead->IsValid())
+    return m_preparationRead->WorkTicket() == snapshot.workTicket
+               ? VulkanCompletedVideoTargetReadStatus::ACQUIRED
+               : VulkanCompletedVideoTargetReadStatus::STALE_SOURCE;
+  VulkanCompletedVideoTargetPreparationReadLease lease;
+  const auto status = AcquirePreparationRead(renderManager, snapshot, lease);
+  if (status == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+    m_preparationRead.emplace(std::move(lease));
+  return status;
+}
+
+std::optional<VulkanCompletedVideoTargetPreparationReadLease>
+VulkanRuntimeVideoGraph::TakePreparedRead(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+{
+  if (!m_preparationRead || !m_preparationRead->IsValid() ||
+      m_preparationRead->WorkTicket() != ticket)
+    return std::nullopt;
+  auto lease = std::move(*m_preparationRead);
+  m_preparationRead.reset();
+  return lease;
+}
+
+void VulkanRuntimeVideoGraph::ProgressPreparedRead(CRenderManager& renderManager) noexcept
+{
+  if (!m_preparationRead || !m_preparationRead->IsValid())
+  {
+    m_preparationRead.reset();
+    return;
+  }
+  const auto& snapshot = m_preparationRead->PreparationSnapshot();
+  if (renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) ==
+          KODI::VIDEO::VideoPresentationWorkTicketState::VALID &&
+      renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot))
+    return;
+
+  const auto source = snapshot.workTicket.source;
+  const auto workTicket = snapshot.workTicket;
+  const auto ticket = workTicket.identity.value;
+  const auto release = m_preparationRead->ReleaseUnconsumed();
+  if (release == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+    m_preparationRead.reset();
+  const bool candidateRevoked = release == VulkanCompletedVideoTargetReadStatus::ACQUIRED &&
+                                RevokePreparedCandidate(workTicket);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      candidateRevoked ? LOGINFO : LOGWARNING,
+      "VULKAN-VIDEO-PREPARATION queued_read_revoked source={}:{}:{} ticket={} "
+      "result={} candidateRetired={} targetRetainedByOtherOwners={}",
+      source.epoch, source.sequence, source.timelineGeneration, ticket,
+      static_cast<int>(release), candidateRevoked,
+      !candidateRevoked);
+}
+
+bool VulkanRuntimeVideoGraph::RevokePreparedCandidate(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+{
+  if (!m_producer)
+    return false;
+  if (m_preparationRead && m_preparationRead->WorkTicket() == ticket)
+  {
+    const auto released = m_preparationRead->ReleaseUnconsumed();
+    if (released != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+      return false;
+    m_preparationRead.reset();
+  }
+  return m_producer->RevokePreparedCandidate(ticket);
+}
+
+VulkanCompletedVideoTargetPublicationStatus VulkanRuntimeVideoGraph::AdoptPrepared(
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
+{
+  const auto current = renderManager.GetVideoPresentationInfo();
+  if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !current.valid ||
+      !current.current ||
+      current.identity != snapshot.workTicket.source || !current.workTicket ||
+      *current.workTicket != snapshot.workTicket ||
+      renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
+          KODI::VIDEO::VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot))
+    return VulkanCompletedVideoTargetPublicationStatus::STALE_SOURCE;
+  const auto adopted = m_producer->AdoptPrepared(renderManager, snapshot);
+  if (adopted == VulkanCompletedVideoTargetPublicationStatus::SUCCESS && m_preparationRead &&
+      m_preparationRead->WorkTicket() == snapshot.workTicket)
+  {
+    const auto released = m_preparationRead->ReleaseUnconsumed();
+    if (released == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+      m_preparationRead.reset();
+    else
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGWARNING,
+          "VULKAN-VIDEO-PREPARATION selected_read_release_pending source={}:{}:{} ticket={} "
+          "status={}",
+          snapshot.workTicket.source.epoch, snapshot.workTicket.source.sequence,
+          snapshot.workTicket.source.timelineGeneration,
+          snapshot.workTicket.identity.value, static_cast<int>(released));
+  }
+  return adopted;
 }
 
 RendererRetirementNotificationStatus VulkanRuntimeVideoGraph::RetireFrame(

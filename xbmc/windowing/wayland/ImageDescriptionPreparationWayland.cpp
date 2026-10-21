@@ -527,7 +527,8 @@ CWaylandImageDescriptionOwnerExecutorAdapter::Enqueue(
     WaylandImageDescriptionOwnerTask task)
 {
   return MapWaylandImageDescriptionOwnerTaskEnqueueResult(
-      m_submitter({std::move(task.execute), std::move(task.reconcile)}));
+      m_submitter({std::move(task.execute), std::move(task.reconcile), 0,
+                   static_cast<WaylandOwnerTaskPurpose>(task.diagnosticPurpose)}));
 }
 
 CWaylandImageDescriptionPreparationBackend::

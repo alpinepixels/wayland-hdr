@@ -4,6 +4,9 @@
  */
 
 #include "threads/Event.h"
+#include "application/AppInboundProtocol.h"
+#include "application/Application.h"
+#include "ServiceBroker.h"
 #include "windowing/wayland/WinEventsWayland.h"
 #include "windowing/wayland/WinSystemWayland.h"
 #include "windowing/wayland/WinSystemWaylandEGLContext.h"
@@ -47,6 +50,7 @@ class CVetoableWaylandEGLWindowSystem final : public CWinSystemWaylandEGLContext
 {
 public:
   void HoldContextRetirement(bool hold) { m_holdContextRetirement = hold; }
+  void SetFrameCallbackReady(bool ready) { m_callbackReady = ready; }
 
   unsigned int contextRetirementCalls{0};
   unsigned int eglDestroyCalls{0};
@@ -60,6 +64,12 @@ public:
 
 protected:
   bool CreateContext() override { return true; }
+
+  bool QueryFrameCallbackForRender(uint64_t& completedGeneration) override
+  {
+    completedGeneration = m_callbackReady ? 41 : 0;
+    return m_callbackReady;
+  }
 
   bool OnContextDestroying() override
   {
@@ -75,6 +85,7 @@ protected:
 
 private:
   bool m_holdContextRetirement{false};
+  bool m_callbackReady{false};
 };
 } // namespace
 
@@ -146,6 +157,60 @@ TEST(TestWaylandOwnerTaskExecutor, RunningAdmissionIsNonblockingAndWakesOwner)
   EXPECT_EQ(wakes, 1U);
   EXPECT_EQ(executor.OutstandingTaskCount(), 1U);
   EXPECT_EQ(executor.ExecuteBatch(1), 1U);
+}
+
+TEST(TestWaylandOwnerTaskExecutor, ShutdownSnapshotTracksExactAcceptedTaskUntilTerminalEvent)
+{
+  CEvent taskStarted;
+  CEvent releaseTask;
+  CWaylandOwnerTaskExecutor executor([] {});
+  ASSERT_EQ(executor.Enqueue({[&]
+                              {
+                                taskStarted.Set();
+                                releaseTask.Wait();
+                              },
+                              [] {}, 0, WaylandOwnerTaskPurpose::OUTPUT_RESTORATION}),
+            WaylandOwnerTaskEnqueueResult::ACCEPTED);
+  const auto queued = executor.GetAdmissionSnapshot();
+  EXPECT_NE(queued.ownerIdentity, 0U);
+  ASSERT_EQ(queued.outstandingRequests, 1U);
+  ASSERT_EQ(queued.queuedRequests, 1U);
+  ASSERT_EQ(queued.queuedRequestsDetails.size(), 1U);
+  const uint64_t requestIdentity = queued.queuedRequestsDetails.front().identity;
+  EXPECT_EQ(queued.queuedRequestsDetails.front().purpose,
+            WaylandOwnerTaskPurpose::OUTPUT_RESTORATION);
+  ASSERT_NE(requestIdentity, 0U);
+
+  std::thread owner([&] { EXPECT_EQ(executor.ExecuteBatch(1), 1U); });
+  const bool started = taskStarted.Wait(std::chrono::seconds(2));
+  if (!started)
+  {
+    releaseTask.Set();
+    owner.join();
+    FAIL() << "accepted task did not start on the owner thread";
+    return;
+  }
+  const auto active = executor.GetAdmissionSnapshot();
+  EXPECT_EQ(active.state, WaylandOwnerTaskExecutorState::RUNNING);
+  EXPECT_EQ(active.outstandingRequests, 1U);
+  EXPECT_EQ(active.queuedRequests, 0U);
+  EXPECT_EQ(active.activeRequest, requestIdentity);
+  EXPECT_EQ(active.activePurpose, WaylandOwnerTaskPurpose::OUTPUT_RESTORATION);
+
+  executor.CloseAdmission();
+  const auto closing = executor.GetAdmissionSnapshot();
+  EXPECT_EQ(closing.state, WaylandOwnerTaskExecutorState::CLOSING);
+  EXPECT_EQ(closing.outstandingRequests, 1U);
+  EXPECT_EQ(closing.activeRequest, requestIdentity);
+  releaseTask.Set();
+  owner.join();
+
+  const auto terminal = executor.GetAdmissionSnapshot();
+  EXPECT_EQ(terminal.state, WaylandOwnerTaskExecutorState::CLOSED);
+  EXPECT_EQ(terminal.outstandingRequests, 0U);
+  EXPECT_EQ(terminal.activeRequest, 0U);
+  EXPECT_EQ(executor.Enqueue({[] {}, [] {}}),
+            WaylandOwnerTaskEnqueueResult::ADMISSION_CLOSED);
 }
 
 TEST(TestWaylandOwnerTaskExecutor, EmptyTaskIsRejectedWithoutOwnershipTransfer)
@@ -400,4 +465,81 @@ TEST(TestWinEventsWaylandOwnerTask, MissingDisplayHasNoUsableOwner)
 {
   EXPECT_EQ(CWinEventsWayland::EnqueueOwnerTask({[] {}, [] {}}),
             WaylandOwnerTaskEnqueueResult::OWNER_UNAVAILABLE);
+}
+
+TEST(TestWaylandFrameCallback, CompletionCannotCrossRequestOrSurfaceLifetime)
+{
+  EXPECT_TRUE(IsWaylandFrameCallbackCompletionCurrent(12, 12, 7, 7));
+  EXPECT_FALSE(IsWaylandFrameCallbackCompletionCurrent(12, 13, 7, 7))
+      << "a callback canceled by stop/teardown cannot satisfy a successor request";
+  EXPECT_FALSE(IsWaylandFrameCallbackCompletionCurrent(12, 12, 7, 8))
+      << "a callback from a replaced surface cannot authorize its successor";
+  EXPECT_FALSE(IsWaylandFrameCallbackCompletionCurrent(0, 0, 7, 7));
+}
+
+TEST(TestWaylandFrameCallback, SharedEglRenderGateDefersAndConsumesOneExactReadyPermit)
+{
+  using TEST::WaylandVulkanOutputRealizationTestAccess;
+  CVetoableWaylandEGLWindowSystem system;
+  bool ready{};
+  uint64_t generation{};
+
+  for (unsigned int i = 0; i < 4; ++i)
+  {
+    EXPECT_FALSE(system.PrepareRenderFrame());
+    ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                    ConsumeFrameCallbackRenderPermission(system, ready, generation));
+    EXPECT_FALSE(ready);
+    EXPECT_EQ(generation, 0U);
+  }
+
+  system.SetFrameCallbackReady(true);
+  EXPECT_TRUE(system.PrepareRenderFrame());
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                  ConsumeFrameCallbackRenderPermission(system, ready, generation));
+  EXPECT_TRUE(ready);
+  EXPECT_EQ(generation, 41U);
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                   ConsumeFrameCallbackRenderPermission(system, ready, generation));
+}
+
+TEST(TestWaylandFrameCallback, ShutdownInvalidationRevokesUnconsumedRenderPermission)
+{
+  using TEST::WaylandVulkanOutputRealizationTestAccess;
+  CVetoableWaylandEGLWindowSystem system;
+  system.SetFrameCallbackReady(true);
+
+  ASSERT_TRUE(system.PrepareRenderFrame());
+  WaylandVulkanOutputRealizationTestAccess::InvalidateFrameCallback(system);
+
+  bool ready{};
+  uint64_t generation{};
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                   ConsumeFrameCallbackRenderPermission(system, ready, generation));
+  EXPECT_FALSE(ready);
+  EXPECT_EQ(generation, 0U);
+}
+
+TEST(TestWaylandFrameCallback, InvalidationWakesApplicationOwnerWithoutGrantingPermission)
+{
+  using TEST::WaylandVulkanOutputRealizationTestAccess;
+  const auto previousPort = CServiceBroker::GetAppPort();
+  auto appPort = std::make_shared<CAppInboundProtocol>(g_application);
+  CServiceBroker::RegisterAppPort(appPort);
+
+  CCompletingWaylandWindowSystem system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::RecordFrameCallbackRenderPermission(
+      system, true, 42));
+  const auto observed = appPort->WorkAvailable().Snapshot();
+  WaylandVulkanOutputRealizationTestAccess::InvalidateFrameCallback(system);
+
+  EXPECT_TRUE(appPort->WorkAvailable().WaitForChangeFor(
+      observed, std::chrono::milliseconds::zero()));
+  bool ready{};
+  uint64_t generation{};
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ConsumeFrameCallbackRenderPermission(
+      system, ready, generation));
+
+  CServiceBroker::RegisterAppPort(previousPort);
+  appPort->Close();
 }

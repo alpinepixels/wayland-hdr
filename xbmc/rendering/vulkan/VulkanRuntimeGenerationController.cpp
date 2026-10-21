@@ -1151,7 +1151,7 @@ bool VulkanRuntimeGenerationController::BeginRender() noexcept
                          : !generationAdmitted ? "GENERATION_ADMISSION_REJECTED"
                          : !baseRenderReady ? "BASE_RENDER_REJECTED"
                                              : "ADMITTED";
-    CLog::Log(LOGINFO,
+    CLog::Log(LOGDEBUG,
               "VULKAN-GUI-BEGIN-RENDER result={} reason={} controllerProgress={} "
               "generationState={} admittedDrawable={} latestDrawable={} runtimeOwner={} "
               "runtimeGeneration={} runtimeState={} guiPresent={} guiExecutorState={} "
@@ -1284,6 +1284,10 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
     // the active generation can still submit or reconcile work.
     if (m_currentRuntime)
     {
+      // Final shutdown has no physical successor entitled to retain current GUI content.
+      // This grants only exact, dependency-free GUI lease retirement in ProgressQuiesce;
+      // it does not authorize releasing submitted GPU commands or native presentation.
+      m_currentRuntime->AuthorizeFinalShutdownGuiRetirement();
       if (m_currentRuntime->IsActive() || m_currentRuntime->State() == VulkanRuntimeState::READY)
       {
         ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
@@ -1318,6 +1322,20 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       }
       if (!m_currentRuntime->IsFinalShutdownTerminal() &&
           !m_currentRuntime->IsCandidateImageDescriptionRetirementTerminal())
+        return VulkanRuntimeGenerationProgress::WAITING;
+
+      // Final shutdown must service the current runtime's exact external output-owner records
+      // before RetireActive() detaches the only runtime capable of proving their backend
+      // completion. This is distinct from the runtime-local quiescence certificate above.
+      const auto currentResources =
+          m_host.ProgressRetiredRuntimeResourcesWithStatus(*m_currentRuntime);
+      if (currentResources == VulkanRuntimeRetiredResourcesProgress::OWNER_ADMISSION_CLOSED)
+        return VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED;
+      if (currentResources != VulkanRuntimeRetiredResourcesProgress::COMPLETE)
+        return currentResources == VulkanRuntimeRetiredResourcesProgress::FAILED
+                   ? VulkanRuntimeGenerationProgress::UNAVAILABLE
+                   : VulkanRuntimeGenerationProgress::WAITING;
+      if (!m_host.RetiredRuntimeResourcesTerminal(*m_currentRuntime))
         return VulkanRuntimeGenerationProgress::WAITING;
     }
 
@@ -1508,8 +1526,77 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressFinal
       addFoundation(m_stagedSuccessor->candidate.get());
 
     bool madeVulkanProgress = false;
+    bool exactCompletionPending = false;
+    // Guard only submitted work with an exact live runtime origin, not every command on
+    // a Foundation merely because some graph has outstanding ownership. In particular,
+    // standalone/unknown-origin commands must retain the established final device-idle
+    // authority path; graph executors must consume their own submitted command slots.
+    const auto graphOwnsCommand = [this](const VulkanRuntimeFoundation* foundation,
+                                        const VulkanCommandOrigin& origin) {
+      const auto owns = [foundation, &origin](const VulkanRuntimeBundle* runtime) {
+        return origin.IsValid() && origin.runtimeLocalDependenciesQualified && runtime &&
+               runtime->Foundation() == foundation &&
+               !runtime->ObserveOutstandingOwnership().Empty() &&
+               runtime->CommandOrigin() == origin;
+      };
+      return owns(m_currentRuntime.get()) || owns(m_retainedPredecessor.get()) ||
+             (m_activationTransaction && owns(m_activationTransaction->candidate.get())) ||
+             (m_stagedSuccessor && owns(m_stagedSuccessor->candidate.get()));
+    };
     for (const auto& [foundation, runtime] : foundations)
     {
+      const auto observation = foundation->ObserveShutdown();
+      if (!observation.commandPoolAvailable)
+        return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+      bool hasGraphOwnedCommand = false;
+      for (const auto& obligation : observation.obligations)
+      {
+        if (!graphOwnsCommand(foundation, obligation.origin))
+          continue;
+        hasGraphOwnedCommand = true;
+        if (obligation.action != VulkanCommandShutdownAction::WAIT_EXACT_SUBMISSION)
+          continue; // Give recording/discard operations back to their graph owner.
+        if (!obligation.completion.IsValid())
+          return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+        // Waiting supplies evidence but must not release an executor-owned command slot.
+        const auto waited = foundation->Completion().Wait(obligation.completion, UINT64_MAX);
+        if (waited == VulkanCompletionPollStatus::PENDING)
+        {
+          // A Vulkan timeline wait may report a timeout even for the exact shutdown wait.
+          // Keep QUIESCING and re-enter the runtime owner before issuing the same exact,
+          // unbounded wait again. The wait is the completion event source; this is not a
+          // completion poll and does not release or retire the executor-owned command slot.
+          exactCompletionPending = true;
+          break;
+        }
+        if (waited != VulkanCompletionPollStatus::COMPLETE)
+        {
+          // The exact wait failed: retain the normal terminal *device* authority route,
+          // rather than treating this as ordinary completion or releasing the slot.
+          if (!m_host.HasFinalShutdownAuthority(*runtime))
+          {
+            if (!m_host.AuthorizeFinalShutdownRuntime(*runtime))
+              return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+            madeVulkanProgress = true;
+          }
+          break;
+        }
+        const auto beforeOwnerProgress = ShutdownProgressSnapshot();
+        const auto ownerProgress = Progress();
+        if (ownerProgress != VulkanRuntimeGenerationProgress::WAITING)
+          return ownerProgress;
+        if (ShutdownProgressSnapshot() != beforeOwnerProgress)
+          madeVulkanProgress = true;
+        // An unchanged owner snapshot is not evidence of completion and must not trigger
+        // a second blind poll/release. Defer terminal policy to the existing host route.
+        break;
+      }
+      if (madeVulkanProgress)
+        break;
+      if (hasGraphOwnedCommand)
+        continue;
+      // No graph-owned command obligation: use the original foundation shutdown path.
+      // This handles standalone commands and original device-idle fallback semantics.
       switch (foundation->ProgressShutdownCommands())
       {
         case VulkanRuntimeFoundationShutdownProgress::QUIESCENT:
@@ -1531,6 +1618,30 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressFinal
       }
       if (madeVulkanProgress)
         break;
+    }
+    if (exactCompletionPending)
+      continue;
+    if (madeVulkanProgress)
+      continue;
+
+    // The command pools and runtime owner progression above are clear. Before asking the
+    // application owner to close admission or granting terminal device authority, service each
+    // exact queued present fence. This is the shutdown wake/progression route for WSI ownership,
+    // independent of a future render frame, GPU-idle inference, or Wayland feedback.
+    for (const auto& [foundation, runtime] : foundations)
+    {
+      static_cast<void>(foundation);
+      if (!runtime->HasOutstandingPresentationOwnership())
+        continue;
+      const auto release = runtime->WaitForFinalShutdownPresentationRelease();
+      if (release == VulkanWaylandPresentReleaseStatus::RELEASED)
+      {
+        madeVulkanProgress = true;
+        break;
+      }
+      // A pending acquired/submitted image or failed exact fence query has no final-shutdown
+      // release certificate. Do not fall through to terminal device authority.
+      return VulkanRuntimeGenerationProgress::UNAVAILABLE;
     }
     if (madeVulkanProgress)
       continue;
@@ -2114,6 +2225,51 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
            m_activeExecutionRecord->OwnerIdentity() == execution.active.owner;
   };
 
+  // A staged successor may replace the physical output without using the later activation-
+  // transaction path (for example, a candidate whose presentation eligibility is already
+  // complete). In that case the same exact, current physical plan is the authority for retaining
+  // the predecessor's GUI content during quiescence. A recipe/realization replacement without
+  // this plan must continue through generic quiescence.
+  const auto stagedPhysicalReplacementPlanCurrent = [this](StagedSuccessor& staged) noexcept {
+    if (!staged.presentationCorrelation)
+      return true;
+    if (!m_currentRuntime || !staged.candidate || !staged.outputPlanPreflightComplete ||
+        !m_host.PreparePhysicalActivationPlan(*staged.candidate, m_currentRuntime.get(),
+                                              staged.outputPreparation))
+      return false;
+    const auto& plan = staged.outputPreparation.physicalActivationPlan;
+    const KODI::VIDEO::PhysicalActivationRuntimeIdentity predecessorIdentity{
+        m_currentRuntime->OwnerInstanceIdentity(), m_currentRuntime->Generation()};
+    const KODI::VIDEO::PhysicalActivationRuntimeIdentity candidateIdentity{
+        staged.candidate->OwnerInstanceIdentity(), staged.candidate->Generation()};
+    const bool exactPlan = plan.IsValid() && plan.correlation == *staged.presentationCorrelation &&
+                           plan.predecessorRuntimeIdentity == predecessorIdentity &&
+                           plan.candidateRuntimeIdentity == candidateIdentity &&
+                           plan.predecessorTargetUse && plan.predecessorTargetUse->IsValid() &&
+                           plan.predecessorTargetUse->targetGeneration.value ==
+                               m_currentRuntime->OutputPresentationTargetGeneration() &&
+                           plan.predecessorTargetUse->targetIdentity ==
+                               m_currentRuntime->OutputPresentationTargetIdentity() &&
+                           plan.candidateTargetUse && plan.candidateTargetUse->IsValid() &&
+                           plan.candidateTargetUse->targetGeneration.value ==
+                               staged.candidate->OutputPresentationTargetGeneration() &&
+                           plan.candidateTargetUse->targetIdentity ==
+                               staged.candidate->OutputPresentationTargetIdentity();
+    return exactPlan;
+  };
+  const auto beginStagedPredecessorQuiescence = [this](StagedSuccessor& staged) noexcept {
+    if (!m_currentRuntime || !m_state.RequestReplacement())
+      return false;
+    if (!staged.presentationCorrelation)
+      return m_currentRuntime->BeginQuiesce();
+    const auto& plan = staged.outputPreparation.physicalActivationPlan;
+    const KODI::VIDEO::PhysicalActivationRuntimeIdentity predecessorIdentity{
+        m_currentRuntime->OwnerInstanceIdentity(), m_currentRuntime->Generation()};
+    return plan.predecessorTargetUse &&
+           m_currentRuntime->BeginQuiesceForPhysicalReplacement(
+               predecessorIdentity, *plan.predecessorTargetUse);
+  };
+
   if (m_stagedSuccessor && !m_stagedSuccessor->stale &&
       m_stagedSuccessor->presentationArm == VulkanRuntimePresentationArmState::ARMED &&
       m_stagedSuccessor->outputCandidateScope && m_stagedSuccessor->presentationCorrelation &&
@@ -2466,11 +2622,8 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                         CandidateBuildReadiness::READY,
                         VulkanRuntimePresentationEligibility::ELIGIBLE,
                         staged.candidate.get());
-        KODI_VULKAN_DIAGNOSTIC_LOG(
-            LOGINFO,
-            "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} readiness=EXECUTION_READY "
-            "presentation=HELD_FOR_CORRELATION",
-            staged.candidate->OwnerInstanceIdentity().value, staged.candidate->Generation());
+        // reportStageGate is the transition-keyed record for this unchanged wait state. Avoid
+        // repeating the same execution-ready message on every owner visit.
         return VulkanRuntimeGenerationProgress::CURRENT;
       }
 
@@ -2595,11 +2748,15 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
 
         if (m_state.CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE)
         {
+          if (!stagedPhysicalReplacementPlanCurrent(staged))
+          {
+            m_lastProgressFailureReason = "ACTIVATION_PHYSICAL_PLAN_STALE";
+            return VulkanRuntimeGenerationProgress::WAITING;
+          }
           if (m_activeExecutionRecord != staged.executionRecord)
             ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
                                                "REPLACEMENT_TRANSACTION_QUIESCE");
-          if (!m_currentRuntime || !m_state.RequestReplacement() ||
-              !m_currentRuntime->BeginQuiesce())
+          if (!beginStagedPredecessorQuiescence(staged))
           {
             m_lastProgressFailureReason = "ACTIVATION_PREDECESSOR_QUIESCE_FAILED";
             return VulkanRuntimeGenerationProgress::UNAVAILABLE;
@@ -2784,6 +2941,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
           return VulkanRuntimeGenerationProgress::CURRENT;
         }
 
+        if (!stagedPhysicalReplacementPlanCurrent(*m_stagedSuccessor))
+        {
+          m_lastProgressFailureReason = "ACTIVATION_PHYSICAL_PLAN_STALE";
+          return VulkanRuntimeGenerationProgress::CURRENT;
+        }
         if (!m_stagedSuccessor->executionPublished)
         {
           m_executionAuthority->PublishCandidate(m_stagedSuccessor->executionRecord,
@@ -2792,14 +2954,10 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
         }
         ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
                                            "SUCCESSOR_ELIGIBLE_FOR_ACTIVATION");
-        const bool replacementRequested = m_state.RequestReplacement();
-        const bool runtimeQuiesceStarted =
-            replacementRequested && m_currentRuntime->BeginQuiesce();
-        if (!replacementRequested || !runtimeQuiesceStarted)
+        const bool runtimeQuiesceStarted = beginStagedPredecessorQuiescence(*m_stagedSuccessor);
+        if (!runtimeQuiesceStarted)
         {
-          m_lastProgressFailureReason =
-              replacementRequested ? "ARMED_CANDIDATE_RUNTIME_QUIESCE_REJECTED"
-                                   : "ARMED_CANDIDATE_REPLACEMENT_REJECTED";
+          m_lastProgressFailureReason = "ARMED_CANDIDATE_RUNTIME_QUIESCE_REJECTED";
           KODI_VULKAN_DIAGNOSTIC_LOG(
               LOGERROR,
               "VULKAN-RUNTIME-REVERSE-OUTPUT result=UNAVAILABLE "
@@ -3164,6 +3322,34 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     m_state.CandidateBecameStale(generation);
     return VulkanRuntimeGenerationProgress::WAITING;
   }
+  // A VIDEO_GUI activation seals the preparation intent together with its completed output.
+  // RenderManager may publish a newer exact-source intent while this pre-commit transaction is
+  // waiting for output/PRESENTED. Keep the transaction immutable: withdraw this candidate and
+  // let the ordinary REALIZING path build from the latest recipe. In particular, do not turn a
+  // correctly rejected mixed-source seal into a sticky controller failure after the
+  // predecessor has already quiesced.
+  if (transaction.phase != Phase::COMMITTING &&
+      transaction.videoOutputPreparationIntent != m_recipe.videoOutputPreparationIntent)
+  {
+    const auto generation = snapshot->drawableGeneration.value;
+    const auto& sealed = transaction.videoOutputPreparationIntent;
+    const auto& desired = m_recipe.videoOutputPreparationIntent;
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-ACTIVATION candidate=STALE reason=VIDEO_PREPARATION_INTENT_CHANGED "
+        "sealedPresent={} sealedSource={}:{}:{} desiredPresent={} desiredSource={}:{}:{} "
+        "drawableGeneration={} predecessorQuiescent={}",
+        sealed.has_value(), sealed ? sealed->sourceIdentity.epoch : 0,
+        sealed ? sealed->sourceIdentity.sequence : 0,
+        sealed ? sealed->sourceIdentity.timelineGeneration : 0, desired.has_value(),
+        desired ? desired->sourceIdentity.epoch : 0,
+        desired ? desired->sourceIdentity.sequence : 0,
+        desired ? desired->sourceIdentity.timelineGeneration : 0, generation,
+        m_currentRuntime && m_currentRuntime->IsLocallyQuiescent());
+    CancelActivationTransaction();
+    m_state.CandidateBecameStale(generation);
+    return VulkanRuntimeGenerationProgress::WAITING;
+  }
   if (transaction.phase != Phase::COMMITTING &&
       (!SnapshotMatchesRuntime(*snapshot, *transaction.candidate) ||
        !RuntimeMatchesDesiredRecipe(*transaction.candidate, m_recipe,
@@ -3308,10 +3494,30 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
   if (!transaction.initial && m_state.CurrentState() ==
                                   VulkanRuntimeGenerationState::State::ACTIVE)
   {
+    const auto& physicalPlan = transaction.outputPreparation.physicalActivationPlan;
+    const bool exactPhysicalPredecessor =
+        m_currentRuntime && physicalPlan.IsValid() &&
+        physicalPlan.predecessorRuntimeIdentity && physicalPlan.predecessorTargetUse &&
+        *physicalPlan.predecessorRuntimeIdentity ==
+            KODI::VIDEO::PhysicalActivationRuntimeIdentity{
+                m_currentRuntime->OwnerInstanceIdentity(), m_currentRuntime->Generation()} &&
+        physicalPlan.predecessorTargetUse->targetGeneration.value ==
+            m_currentRuntime->OutputPresentationTargetGeneration() &&
+        physicalPlan.predecessorTargetUse->targetIdentity ==
+            m_currentRuntime->OutputPresentationTargetIdentity();
+    if (!exactPhysicalPredecessor)
+    {
+      m_lastProgressFailureReason = "ACTIVATION_PREDECESSOR_PHYSICAL_AUTHORITY_MISMATCH";
+      CancelActivationTransaction();
+      m_state.Fail();
+      return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+    }
     if (m_activeExecutionRecord != transaction.executionRecord)
       ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
                                          "REPLACEMENT_TRANSACTION_QUIESCE");
-    if (!m_currentRuntime || !m_state.RequestReplacement() || !m_currentRuntime->BeginQuiesce())
+    if (!m_state.RequestReplacement() ||
+        !m_currentRuntime->BeginQuiesceForPhysicalReplacement(
+            *physicalPlan.predecessorRuntimeIdentity, *physicalPlan.predecessorTargetUse))
     {
       m_lastProgressFailureReason = "ACTIVATION_PREDECESSOR_QUIESCE_FAILED";
       CancelActivationTransaction();
@@ -3323,6 +3529,15 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
   if (!transaction.initial && m_state.CurrentState() ==
                                   VulkanRuntimeGenerationState::State::QUIESCING)
   {
+    // The candidate execution record was published before the predecessor entered
+    // QUIESCING. Keep progressing that exact PREPARING runtime while the predecessor drains:
+    // candidate VIDEO_GUI/PQ completion is independent of physical currentness and must not
+    // depend on predecessor quiescence completing first. The candidate still cannot acquire
+    // physical activation or a native presentation permit here; those remain behind the normal
+    // REALIZING and PRESENTED gates below.
+    if (transaction.candidate && transaction.candidate->RequiresCandidateVideoExecution())
+      transaction.candidate->ProgressCandidateVideoExecution();
+
     if (!m_currentRuntime || !m_currentRuntime->ProgressQuiesce() ||
         !m_currentRuntime->IsLocallyQuiescent())
       return VulkanRuntimeGenerationProgress::WAITING;
@@ -4072,6 +4287,28 @@ VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGFATAL,
         "PHYSICAL_PROMOTION phase=COMMIT result=FAILED reason=SEALED_AUTHORITY_COMMIT_REJECTED");
+    m_state.Fail();
+    return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  }
+
+  // The predecessor may carry one exact, completed GUI content lease in its
+  // quiescence certificate. Keep that content intact through candidate staging,
+  // swapchain realization and native submission; only the matching consumed
+  // PRESENTED transaction makes it obsolete. GPU-reader ownership was excluded
+  // when the certificate was formed, and runtime retirement remains separately
+  // blocked until this exact lease is released.
+  if (m_retainedPredecessor && m_retainedPredecessor->LocalQuiescenceCertificate() &&
+      m_retainedPredecessor->LocalQuiescenceCertificate()->retainedGuiContent &&
+      !m_retainedPredecessor->ReleaseRetainedGuiContentAfterPresentedSuccessor())
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGFATAL,
+        "PHYSICAL_PROMOTION phase=PREDECESSOR_GUI_RELEASE result=FAILED "
+        "reason=EXACT_RETAINED_CONTENT_NO_LONGER_MATCHES predecessorOwner={} "
+        "predecessorRuntime={} successorOwner={} successorRuntime={}",
+        m_retainedPredecessor->OwnerInstanceIdentity().value,
+        m_retainedPredecessor->Generation(), m_currentRuntime->OwnerInstanceIdentity().value,
+        m_currentRuntime->Generation());
     m_state.Fail();
     return VulkanRuntimeGenerationProgress::UNAVAILABLE;
   }

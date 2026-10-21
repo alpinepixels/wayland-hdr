@@ -16,11 +16,18 @@ const VkSemaphore AcquireSemaphore = reinterpret_cast<VkSemaphore>(0x76);
 const VkSemaphore RenderSemaphore = reinterpret_cast<VkSemaphore>(0x77);
 const VkQueue Queue = reinterpret_cast<VkQueue>(0x78);
 const VkFence PresentFence = reinterpret_cast<VkFence>(0x7a);
+const VkFence AcquireFence = reinterpret_cast<VkFence>(0x7b);
 const GraphicsExecutionContextIdentity Identity{GraphicsBackendType::VULKAN,
                                                GraphicsPhysicalDeviceIdentity{6}, 9};
 VkResult presentFenceStatus{VK_NOT_READY};
+VkResult acquireFenceStatus{VK_SUCCESS};
 unsigned int releaseImageCalls{};
 unsigned int acquireImageCalls{};
+VkSemaphore lastAcquireSemaphore{};
+VkFence lastAcquireFence{};
+uint64_t lastAcquireTimeout{};
+unsigned int acquireFenceStatusCalls{};
+unsigned int presentFenceWaitCalls{};
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchain(VkDevice, const VkSwapchainCreateInfoKHR*,
                                                 const VkAllocationCallbacks*, VkSwapchainKHR* out)
@@ -58,18 +65,22 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice, const VkSemaphoreCreate
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL DestroySemaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks*) {}
-VKAPI_ATTR VkResult VKAPI_CALL Acquire(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence,
+VKAPI_ATTR VkResult VKAPI_CALL Acquire(VkDevice, VkSwapchainKHR, uint64_t timeout, VkSemaphore semaphore,
+                                       VkFence fence,
                                        uint32_t* index)
 {
   ++acquireImageCalls;
+  lastAcquireTimeout = timeout;
+  lastAcquireSemaphore = semaphore;
+  lastAcquireFence = fence;
   *index = 0;
   return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL Present(VkQueue, const VkPresentInfoKHR*) { return VK_SUCCESS; }
-VKAPI_ATTR VkResult VKAPI_CALL CreateFence(VkDevice, const VkFenceCreateInfo*,
+VKAPI_ATTR VkResult VKAPI_CALL CreateFence(VkDevice, const VkFenceCreateInfo* info,
                                             const VkAllocationCallbacks*, VkFence* out)
 {
-  *out = PresentFence;
+  *out = info->flags & VK_FENCE_CREATE_SIGNALED_BIT ? AcquireFence : PresentFence;
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL DestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*) {}
@@ -77,9 +88,17 @@ VKAPI_ATTR VkResult VKAPI_CALL ResetFence(VkDevice, uint32_t, const VkFence*)
 {
   return VK_SUCCESS;
 }
-VKAPI_ATTR VkResult VKAPI_CALL GetFenceStatus(VkDevice, VkFence)
+VKAPI_ATTR VkResult VKAPI_CALL GetFenceStatus(VkDevice, VkFence fence)
 {
-  return presentFenceStatus;
+  if (fence == AcquireFence)
+    ++acquireFenceStatusCalls;
+  return fence == AcquireFence ? acquireFenceStatus : presentFenceStatus;
+}
+VKAPI_ATTR VkResult VKAPI_CALL WaitPresentFence(VkDevice, uint32_t count, const VkFence* fences,
+                                                 VkBool32, uint64_t)
+{
+  ++presentFenceWaitCalls;
+  return count == 1 && fences && fences[0] == PresentFence ? VK_SUCCESS : VK_ERROR_UNKNOWN;
 }
 VKAPI_ATTR VkResult VKAPI_CALL ReleaseImages(VkDevice, const VkReleaseSwapchainImagesInfoKHR*)
 {
@@ -87,7 +106,8 @@ VKAPI_ATTR VkResult VKAPI_CALL ReleaseImages(VkDevice, const VkReleaseSwapchainI
   return VK_SUCCESS;
 }
 
-VulkanWaylandSwapchain MakeSwapchain(uint64_t generation = 3, bool presentFence = false)
+VulkanWaylandSwapchain MakeSwapchain(uint64_t generation = 3, bool presentFence = false,
+                                     bool hostAcquire = false)
 {
   VulkanWaylandSwapchain result;
   VulkanWaylandSwapchainRequest request;
@@ -103,21 +123,84 @@ VulkanWaylandSwapchain MakeSwapchain(uint64_t generation = 3, bool presentFence 
   request.capabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
   request.capabilities.supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   request.presentFenceEnabled = presentFence;
-  request.acquiredImageReleaseEnabled = presentFence;
+  request.acquiredImageReleaseEnabled = hostAcquire;
+  request.hostObservableAcquire = hostAcquire;
   VulkanWaylandSwapchainNativeApi api{CreateSwapchain, DestroySwapchain, GetImages, CreateView,
                                       DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
                                       Present};
-  if (presentFence)
+  if (presentFence || hostAcquire)
   {
     api.createFence = CreateFence;
     api.destroyFence = DestroyFence;
     api.resetFences = ResetFence;
     api.getFenceStatus = GetFenceStatus;
+    api.waitForFences = WaitPresentFence;
     api.releaseSwapchainImages = ReleaseImages;
   }
   EXPECT_EQ(result.Create(request, api),
             VulkanWaylandSwapchainStatus::SUCCESS);
   return result;
+}
+
+TEST(TestVulkanWaylandFrameLifecycle,
+     HostObservableAcquireWaitsOutsideQueueAndResumesExactImageWithoutReacquiring)
+{
+  acquireImageCalls = 0;
+  acquireFenceStatusCalls = 0;
+  acquireFenceStatus = VK_NOT_READY;
+  lastAcquireSemaphore = VK_NULL_HANDLE;
+  lastAcquireFence = VK_NULL_HANDLE;
+  auto swapchain = MakeSwapchain(33, false, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanWaylandAcquiredImage acquired{};
+
+  EXPECT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired),
+            VulkanWaylandFrameStatus::ACQUIRE_PENDING);
+  ASSERT_TRUE(acquired.IsValid());
+  EXPECT_EQ(lastAcquireSemaphore, VK_NULL_HANDLE);
+  EXPECT_EQ(lastAcquireFence, AcquireFence);
+  EXPECT_EQ(lastAcquireTimeout, 0U);
+  EXPECT_EQ(lifecycle.State(acquired.index), VulkanWaylandImageState::ACQUIRED);
+  EXPECT_EQ(acquireImageCalls, 1U);
+  EXPECT_EQ(acquireFenceStatusCalls, 1U);
+
+  acquireFenceStatus = VK_SUCCESS;
+  VulkanWaylandAcquiredImage resumed{};
+  EXPECT_EQ(lifecycle.Acquire(swapchain, 0, 0, resumed), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(resumed, acquired);
+  EXPECT_EQ(acquireImageCalls, 1U) << "resume polls the acquired image rather than acquiring twice";
+  EXPECT_EQ(acquireFenceStatusCalls, 2U)
+      << "each distinct owner pass uses the nonblocking status API once";
+}
+
+TEST(TestVulkanWaylandFrameLifecycle,
+     StalePendingAcquireReleasesOnlyAfterFenceAndTerminalizesOnce)
+{
+  releaseImageCalls = 0;
+  acquireImageCalls = 0;
+  acquireFenceStatusCalls = 0;
+  acquireFenceStatus = VK_NOT_READY;
+  auto swapchain = MakeSwapchain(34, false, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanWaylandAcquiredImage acquired{};
+
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired),
+            VulkanWaylandFrameStatus::ACQUIRE_PENDING);
+  EXPECT_FALSE(lifecycle.CanDestroyForDestructiveActivation(swapchain));
+  EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, acquired),
+            VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED)
+      << "an unresolved acquire is retained, not freed or returned to the swapchain";
+  EXPECT_EQ(releaseImageCalls, 0U);
+  EXPECT_EQ(lifecycle.State(acquired.index), VulkanWaylandImageState::ACQUIRED);
+
+  acquireFenceStatus = VK_SUCCESS;
+  ASSERT_EQ(swapchain.PollAcquireReady(acquired), VulkanWaylandAcquireStatus::ACQUIRED);
+  ASSERT_EQ(lifecycle.AbandonAcquired(swapchain, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(releaseImageCalls, 1U);
+  EXPECT_EQ(lifecycle.State(acquired.index), VulkanWaylandImageState::FREE);
+  EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, acquired),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(releaseImageCalls, 1U) << "duplicate owner cleanup cannot release twice";
 }
 
 TEST(TestVulkanWaylandFrameLifecycle,
@@ -148,6 +231,47 @@ TEST(TestVulkanWaylandFrameLifecycle,
   EXPECT_TRUE(lifecycle.CanDestroyForDestructiveActivation(swapchain));
   EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED)
       << "present-release evidence must not fabricate the ordinary reusable FREE state";
+}
+
+TEST(TestVulkanWaylandFrameLifecycle,
+     FinalShutdownConsumesOnlyTheExactPresentFenceReleaseOnce)
+{
+  presentFenceWaitCalls = 0;
+  presentFenceStatus = VK_NOT_READY;
+  auto swapchain = MakeSwapchain(312, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanCompletionToken token;
+  token.semaphore = reinterpret_cast<VkSemaphore>(0x7b);
+  token.timelineValue = 312;
+  token.presentationGeneration = 312;
+  token.queue = {0, 0};
+  token.executionContext = Identity;
+  ASSERT_EQ(lifecycle.MarkSubmitted(acquired, token), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanWaylandPresentOperation operation{};
+  ASSERT_EQ(lifecycle.Present(swapchain, authority, {0, 0}, acquired, operation),
+            VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_TRUE(operation.releaseFenceRequired);
+
+  EXPECT_EQ(lifecycle.ProgressPresentedReleases(swapchain),
+            VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING);
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED);
+
+  presentFenceStatus = VK_SUCCESS;
+  EXPECT_EQ(lifecycle.WaitForPresentedReleases(swapchain),
+            VulkanWaylandPresentReleaseStatus::RELEASED);
+  EXPECT_EQ(presentFenceWaitCalls, 1U);
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED)
+      << "the wait observes release but does not mutate lifecycle state by itself";
+  EXPECT_EQ(lifecycle.ProgressPresentedReleases(swapchain), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(presentFenceWaitCalls, 1U);
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_RELEASED);
+  EXPECT_FALSE(lifecycle.HasOutstandingPresentationOwnership());
+  EXPECT_EQ(lifecycle.ProgressPresentedReleases(swapchain), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_RELEASED)
+      << "duplicate shutdown progression is idempotent and does not fabricate FREE";
 }
 
 TEST(TestVulkanWaylandFrameLifecycle,

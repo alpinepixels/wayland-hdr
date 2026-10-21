@@ -32,11 +32,21 @@ namespace
 {
 struct State
 {
+  struct SubmittedWaits
+  {
+    std::vector<VkSemaphore> semaphores;
+    std::vector<VkPipelineStageFlags> stages;
+    std::vector<uint64_t> values;
+  };
   DrawFixtureState command;
+  std::vector<SubmittedWaits> submittedWaits;
   std::vector<std::byte> mapped = std::vector<std::byte>(16 * 1024 * 1024);
   VkBufferCreateInfo bufferInfo{};
   VkViewport viewport{};
   VkRect2D scissor{};
+  VkClearAttachment lastClearAttachment{};
+  VkClearRect lastClearRect{};
+  unsigned clearCalls{};
   VkBuffer vertexBuffer{};
   VkDeviceSize vertexOffset{};
   VkBuffer indexBuffer{};
@@ -76,6 +86,55 @@ struct State
   VkImageLayout pixelCopyLayout{VK_IMAGE_LAYOUT_UNDEFINED};
 };
 State* state{};
+
+class PendingSourceTexture final : public CTexture
+{
+public:
+  PendingSourceTexture() : CTexture(2, 2, XB_FMT_RGBA8) {}
+  void CreateTextureObject() override {}
+  void DestroyTextureObject() override {}
+  void LoadToGPU() override {}
+  void BindToUnit(unsigned int) override {}
+};
+
+VulkanGuiTextureSourceSnapshot MakePendingSourceSnapshot()
+{
+  ScopedVulkanGuiTextureTestServices services;
+  PendingSourceTexture texture;
+  const std::array<uint8_t, 16> pixels{1, 2, 3, 255, 4, 5, 6, 255,
+                                       7, 8, 9, 255, 10, 11, 12, 255};
+  texture.Update(2, 2, 8, XB_FMT_RGBA8, pixels.data(), false);
+  return CaptureVulkanGuiTextureSourceSnapshot(texture).snapshot;
+}
+
+VkResult VKAPI_PTR CaptureQueueSubmit(VkQueue queue, uint32_t count,
+                                      const VkSubmitInfo* submits, VkFence fence)
+{
+  if (state && count == 1 && submits)
+  {
+    State::SubmittedWaits capture;
+    if (submits->waitSemaphoreCount)
+    {
+      capture.semaphores.assign(submits->pWaitSemaphores,
+                                submits->pWaitSemaphores + submits->waitSemaphoreCount);
+      capture.stages.assign(submits->pWaitDstStageMask,
+                            submits->pWaitDstStageMask + submits->waitSemaphoreCount);
+    }
+    if (const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfo*>(submits->pNext);
+        timeline && timeline->waitSemaphoreValueCount)
+      capture.values.assign(timeline->pWaitSemaphoreValues,
+                           timeline->pWaitSemaphoreValues + timeline->waitSemaphoreValueCount);
+    state->submittedWaits.emplace_back(std::move(capture));
+  }
+  return TEST::QueueSubmit(queue, count, submits, fence);
+}
+
+VulkanCommandNativeApi CommandApi()
+{
+  auto api = TEST::CommandApi();
+  api.queueSubmit = CaptureQueueSubmit;
+  return api;
+}
 
 VkResult VKAPI_PTR CreateBuffer(VkDevice,
                                 const VkBufferCreateInfo* i,
@@ -373,10 +432,22 @@ DrawIndexedGui(VkCommandBuffer, uint32_t a, uint32_t b, uint32_t c, int32_t d, u
   state->draw[3] = d;
   state->draw[4] = e;
 }
+void VKAPI_PTR ClearAttachmentsGui(VkCommandBuffer, uint32_t attachments,
+                                   const VkClearAttachment* attachment, uint32_t rectCount,
+                                   const VkClearRect* rect)
+{
+  state->command.events.emplace_back("ClearAttachments");
+  ++state->clearCalls;
+  if (attachments == 1 && attachment)
+    state->lastClearAttachment = *attachment;
+  if (rectCount == 1 && rect)
+    state->lastClearRect = *rect;
+}
 VulkanGuiOffscreenDrawNativeApi GuiDrawApi()
 {
   return {BeginGui,      EndGui,       BindPipelineGui,   SetViewportGui, SetScissorGui,
-          BindVertexGui, BindIndexGui, BindDescriptorGui, PushGui,        DrawIndexedGui};
+          BindVertexGui, BindIndexGui, BindDescriptorGui, PushGui,        DrawIndexedGui,
+          ClearAttachmentsGui};
 }
 
 class VulkanGuiOffscreenDrawTest : public testing::Test
@@ -619,7 +690,8 @@ protected:
 
   bool ProducePoolSlot(VulkanGuiTargetPool& targetPool,
                        std::optional<VulkanGuiCompletedTargetLease>& lease,
-                       VulkanGuiFrameTransaction& transaction)
+                       VulkanGuiFrameTransaction& transaction,
+                       KODI::UTILS::COLOR::Color color = 0xffffffff)
   {
     state->command.counter = completion->LastAllocatedValue();
     const auto acquire = targetPool.AcquireForGui(*frame);
@@ -627,7 +699,15 @@ protected:
                            ? frame->BeginFrame()
                            : VulkanGuiFrameStatus::INVALID_STATE;
     if (begin == VulkanGuiFrameStatus::SUCCESS)
-      static_cast<void>(frame->RecordDraw({}, Lease(binding)));
+    {
+      VulkanGuiDrawRequest request;
+      request.color = color;
+      if (frame->RecordDraw(request, Lease(binding)) != VulkanGuiFrameStatus::SUCCESS)
+      {
+        ADD_FAILURE() << "GUI draw was not recorded for color=" << color;
+        return false;
+      }
+    }
     const auto end = begin == VulkanGuiFrameStatus::SUCCESS ? frame->EndFrame(transaction)
                                                             : VulkanGuiFrameStatus::INVALID_STATE;
     const auto pending = end == VulkanGuiFrameStatus::SUCCESS
@@ -896,6 +976,49 @@ TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolProducerConsumerProducerLifecycle)
   EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE);
 }
 
+TEST_F(VulkanGuiOffscreenDrawTest, CompletedContentIdentityAdvancesWhenTargetStorageIsReused)
+{
+  auto targetPool = MakeTwoSlotPool(76);
+  ASSERT_TRUE(targetPool);
+
+  std::optional<VulkanGuiCompletedTargetLease> first;
+  VulkanGuiFrameTransaction firstTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, first, firstTransaction, 0xffffffff));
+  const auto firstIdentity = first->Identity();
+  const auto firstView = first->View();
+  ASSERT_TRUE(firstView.IsValid());
+  const auto firstContentGeneration = firstView.ContentGeneration();
+  const auto firstImageGeneration = firstView.ImageGeneration();
+  const auto firstRecordedColor = state->lastPushConstants.color[0];
+  ASSERT_NE(firstContentGeneration, 0U);
+  ASSERT_EQ(targetPool->ReleaseUnconsumed(*first), VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  std::optional<VulkanGuiCompletedTargetLease> second;
+  VulkanGuiFrameTransaction secondTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, second, secondTransaction, 0xff0000ff));
+  ASSERT_NE(second->Identity().slot, firstIdentity.slot);
+  ASSERT_EQ(targetPool->ReleaseUnconsumed(*second), VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  // The third completed GUI draw changes the recorded tint and reuses the first physical target.
+  // Storage lineage stays exact while content identity advances independently.
+  std::optional<VulkanGuiCompletedTargetLease> changed;
+  VulkanGuiFrameTransaction changedTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, changed, changedTransaction, 0xff00ff00));
+  const auto changedIdentity = changed->Identity();
+  const auto changedView = changed->View();
+  ASSERT_TRUE(changedView.IsValid());
+  const auto changedRecordedColor = state->lastPushConstants.color[0];
+  EXPECT_EQ(changedIdentity.poolGeneration, firstIdentity.poolGeneration);
+  EXPECT_EQ(changedIdentity.slot, firstIdentity.slot);
+  EXPECT_EQ(changedIdentity.executionContext, firstIdentity.executionContext);
+  EXPECT_EQ(changedIdentity.targetGeneration, firstIdentity.targetGeneration);
+  EXPECT_NE(changedIdentity.slotGeneration, firstIdentity.slotGeneration);
+  EXPECT_EQ(changedView.ImageGeneration(), firstImageGeneration);
+  EXPECT_GT(changedView.ContentGeneration(), firstContentGeneration);
+  EXPECT_NE(changedRecordedColor, firstRecordedColor);
+  EXPECT_EQ(targetPool->ReleaseUnconsumed(*changed), VulkanGuiTargetPoolStatus::ACQUIRED);
+}
+
 TEST_F(VulkanGuiOffscreenDrawTest, EmptyFrameAbortsBeforeSubmission)
 {
   const auto submissionsBefore =
@@ -910,6 +1033,242 @@ TEST_F(VulkanGuiOffscreenDrawTest, EmptyFrameAbortsBeforeSubmission)
   EXPECT_EQ(
       std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit"),
       submissionsBefore);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ClearOnlyFrameIsSubmittedWithExactArgbAndTargetExtent)
+{
+  frame->SetAbortEmptyFrame(true);
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordClear(0x80402010), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_TRUE(frame->HasRecordedClear());
+  EXPECT_EQ(state->clearCalls, 1u);
+  EXPECT_EQ(state->lastClearAttachment.aspectMask, VK_IMAGE_ASPECT_COLOR_BIT);
+  EXPECT_EQ(state->lastClearAttachment.colorAttachment, 0u);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[0], 64.0F / 255.0F);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[1], 32.0F / 255.0F);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[2], 16.0F / 255.0F);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[3], 128.0F / 255.0F);
+  EXPECT_EQ(state->lastClearRect.rect.extent.width, 64u);
+  EXPECT_EQ(state->lastClearRect.rect.extent.height, 32u);
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_TRUE(transaction.IsValid());
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(),
+                       "CommandPool::Submit"), 1);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ClearOccursAfterEarlierDrawWithinSameGuiTransaction)
+{
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  const auto& events = state->command.events;
+  const auto draw = std::find(events.begin(), events.end(), "DrawIndexed");
+  const auto clear = std::find(events.begin(), events.end(), "ClearAttachments");
+  const auto end = std::find(events.begin(), events.end(), "EndRendering");
+  ASSERT_NE(draw, events.end());
+  ASSERT_NE(clear, events.end());
+  ASSERT_NE(end, events.end());
+  EXPECT_LT(draw, clear);
+  EXPECT_LT(clear, end);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[3], 0.0F);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, PendingTextureDrawWaitsOnExactUploadTimelineBeforeSampling)
+{
+  const auto source = MakePendingSourceSnapshot();
+  ASSERT_TRUE(source.IsValid());
+  state->submittedWaits.clear();
+
+  auto resolved = resolver->ResolveForDraw(source);
+  ASSERT_EQ(resolved.status, VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY);
+  ASSERT_TRUE(resolved.dependencyLease.IsValid());
+  const auto uploadDependency = resolved.dependencyLease.Dependency().Token();
+  EXPECT_FALSE(resolved.lease.IsValid());
+  EXPECT_EQ(resolved.dependencyLease.SourceIdentity(), source.Identity());
+
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiDrawRequest request;
+  request.vertices = {{{0.0F, 0.0F, 0.0F, 0.0F},
+                       {16.0F, 0.0F, 1.0F, 0.0F},
+                       {16.0F, 16.0F, 1.0F, 1.0F},
+                       {0.0F, 16.0F, 0.0F, 1.0F}}};
+  ASSERT_EQ(frame->RecordDraw(request, resolved.dependencyLease.Clone()),
+            VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+
+  ASSERT_EQ(state->submittedWaits.size(), 2U);
+  EXPECT_TRUE(state->submittedWaits[0].semaphores.empty());
+  ASSERT_EQ(state->submittedWaits[1].semaphores.size(), 1U);
+  ASSERT_EQ(state->submittedWaits[1].values.size(), 1U);
+  ASSERT_EQ(state->submittedWaits[1].stages.size(), 1U);
+  EXPECT_EQ(state->submittedWaits[1].semaphores[0], uploadDependency.semaphore);
+  EXPECT_EQ(state->submittedWaits[1].values[0], uploadDependency.timelineValue);
+  EXPECT_EQ(state->submittedWaits[1].stages[0], VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+  EXPECT_EQ(state->descriptorSet, resolved.dependencyLease.DescriptorSet());
+  resolved.dependencyLease = {};
+
+  // Host reconciliation is deliberately independent from GPU dependency
+  // ordering. The upload and draw can be submitted, but READY publication waits
+  // for exact upload completion and retirement of the dependent frame reader.
+  state->command.counter = completion->LastAllocatedValue();
+  static_cast<void>(resolver->Poll());
+  EXPECT_EQ(resolver->State(source.Identity()),
+            VulkanGuiTextureResolverEntryState::PUBLICATION_PENDING);
+  EXPECT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  EXPECT_EQ(resolver->Poll(), VulkanGuiTextureResolverPollStatus::READY);
+  EXPECT_EQ(resolver->State(source.Identity()), VulkanGuiTextureResolverEntryState::READY);
+  EXPECT_EQ(resolver->Resolve(source).status, VulkanGuiTextureResolveStatus::READY);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RevokedPendingTextureDrawIsContainedAfterExactGpuCompletion)
+{
+  const auto source = MakePendingSourceSnapshot();
+  ASSERT_TRUE(source.IsValid());
+  state->submittedWaits.clear();
+
+  auto resolved = resolver->ResolveForDraw(source);
+  ASSERT_EQ(resolved.status, VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY);
+  ASSERT_TRUE(resolved.dependencyLease.IsValid());
+  const auto uploadToken = resolved.dependencyLease.Dependency().Token();
+  const auto uploadImageView = resolved.dependencyLease.ImageView();
+
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiDrawRequest request;
+  request.vertices = {{{0.0F, 0.0F, 0.0F, 0.0F},
+                       {16.0F, 0.0F, 1.0F, 0.0F},
+                       {16.0F, 16.0F, 1.0F, 1.0F},
+                       {0.0F, 16.0F, 0.0F, 1.0F}}};
+  ASSERT_EQ(frame->RecordDraw(request, resolved.dependencyLease.Clone()),
+            VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(state->submittedWaits.size(), 2U);
+  ASSERT_EQ(state->submittedWaits[1].values.size(), 1U);
+  EXPECT_EQ(state->submittedWaits[1].values[0], uploadToken.timelineValue);
+
+  // Revocation removes semantic eligibility immediately, but the accepted draw
+  // remains an exact GPU consumer until its own command completion is observed.
+  ASSERT_TRUE(resolver->RetireSource(source.Identity()));
+  EXPECT_FALSE(resolved.dependencyLease.IsValid());
+  state->command.counter = uploadToken.timelineValue;
+  static_cast<void>(resolver->Poll());
+  EXPECT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::PENDING);
+  EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::FRAME_PENDING);
+  EXPECT_EQ(resolved.dependencyLease.ImageView(), uploadImageView);
+  EXPECT_EQ(state->command.imageDestroy, 0);
+  EXPECT_EQ(state->descriptorFrees, 0);
+
+  state->command.counter = transaction.completionToken.timelineValue;
+  EXPECT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::CONTAINED);
+  EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::CONTAINED);
+  // With no retirement service installed in this isolated executor fixture,
+  // containment abandons GPU objects for device teardown after completion.
+  EXPECT_EQ(resolved.dependencyLease.ImageView(), VK_NULL_HANDLE);
+  EXPECT_EQ(state->command.imageDestroy, 0);
+  EXPECT_EQ(state->descriptorFrees, 0);
+
+  resolved.dependencyLease = {};
+  EXPECT_EQ(state->command.imageDestroy, 0);
+  EXPECT_EQ(state->descriptorFrees, 0);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, FailedPendingDependencySubmissionContainsWithoutPublishing)
+{
+  const auto source = MakePendingSourceSnapshot();
+  auto resolved = resolver->ResolveForDraw(source);
+  ASSERT_EQ(resolved.status, VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY);
+  ASSERT_TRUE(resolved.dependencyLease.IsValid());
+  const auto uploadToken = resolved.dependencyLease.Dependency().Token();
+
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiDrawRequest request;
+  request.vertices = {{{0.0F, 0.0F, 0.0F, 0.0F},
+                       {16.0F, 0.0F, 1.0F, 0.0F},
+                       {16.0F, 16.0F, 1.0F, 1.0F},
+                       {0.0F, 16.0F, 0.0F, 1.0F}}};
+  ASSERT_EQ(frame->RecordDraw(request, resolved.dependencyLease.Clone()),
+            VulkanGuiFrameStatus::SUCCESS);
+  state->command.submitResult = VK_ERROR_DEVICE_LOST;
+  VulkanGuiFrameTransaction transaction;
+  EXPECT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUBMISSION_FAILED);
+  EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::CONTAINED);
+  EXPECT_FALSE(transaction.IsValid());
+  EXPECT_EQ(state->command.imageDestroy, 0);
+  EXPECT_EQ(state->descriptorFrees, 0);
+
+  // The queue error is uncertain/device-loss containment: no GPU completion or
+  // host READY claim is inferred, and the native image is abandoned rather
+  // than destroyed while the earlier upload may still be in flight.
+  EXPECT_FALSE(resolved.dependencyLease.IsValid());
+  EXPECT_EQ(resolved.dependencyLease.ImageView(), VK_NULL_HANDLE);
+  state->command.submitResult = VK_SUCCESS;
+  state->command.counter = uploadToken.timelineValue;
+  static_cast<void>(resolver->Poll());
+  EXPECT_EQ(state->command.imageDestroy, 0);
+  EXPECT_EQ(state->descriptorFrees, 0);
+  resolved.dependencyLease = {};
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RenderSystemClearOnlyFrameReachesBridgeSubmission)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  VulkanRuntimeBundle bundle;
+  VulkanRuntimeCapabilities capabilities;
+  capabilities.vendor = "test-vendor";
+  capabilities.renderer = "test-renderer";
+  capabilities.version = "1.3-test";
+  capabilities.versionMajor = 1;
+  capabilities.versionMinor = 3;
+  capabilities.maxTextureSize = 8192;
+  ASSERT_TRUE(bundle.MarkReady(capabilities));
+
+  CRenderSystemVulkan renderSystem;
+  ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
+  ASSERT_TRUE(renderSystem.InitRenderSystem());
+  ASSERT_TRUE(renderSystem.AttachGuiFrameBridge(*bridge));
+  renderSystem.SetGuiAdmissionDeferred(true);
+  ASSERT_TRUE(renderSystem.BeginRender());
+  ASSERT_EQ(renderSystem.BeginGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.ClearBuffers(0));
+  EXPECT_TRUE(renderSystem.HasRecordedGuiClear());
+  ASSERT_EQ(renderSystem.EndGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.EndRender());
+  EXPECT_EQ(state->clearCalls, 1u);
+  renderSystem.DetachGuiFrameBridge();
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ClearQueuedBeforeGuiAdmissionSurvivesBeginRender)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  VulkanRuntimeBundle bundle;
+  VulkanRuntimeCapabilities capabilities;
+  capabilities.vendor = "test-vendor";
+  capabilities.renderer = "test-renderer";
+  capabilities.version = "1.3-test";
+  capabilities.versionMajor = 1;
+  capabilities.versionMinor = 3;
+  capabilities.maxTextureSize = 8192;
+  ASSERT_TRUE(bundle.MarkReady(capabilities));
+
+  CRenderSystemVulkan renderSystem;
+  ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
+  ASSERT_TRUE(renderSystem.InitRenderSystem());
+  ASSERT_TRUE(renderSystem.AttachGuiFrameBridge(*bridge));
+  renderSystem.SetGuiAdmissionDeferred(true);
+  ASSERT_TRUE(renderSystem.BeginRender());
+  ASSERT_TRUE(renderSystem.ClearBuffers(0));
+  EXPECT_TRUE(renderSystem.RenderState().clearRequested);
+  ASSERT_EQ(renderSystem.BeginGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_FALSE(renderSystem.RenderState().clearRequested);
+  EXPECT_TRUE(renderSystem.HasRecordedGuiClear());
+  ASSERT_EQ(renderSystem.EndGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.EndRender());
+  EXPECT_EQ(state->clearCalls, 1u);
+  renderSystem.DetachGuiFrameBridge();
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, EmptyPooledFrameReturnsTargetWithoutSubmission)
@@ -1091,6 +1450,16 @@ TEST_F(VulkanGuiOffscreenDrawTest, ConsumerCompletionTokenProvenanceIsExact)
             VulkanGuiTargetPoolStatus::INVALID_LEASE);
   EXPECT_EQ(targetPool->MarkConsumerPending(*lease, valid), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  state->command.counter = valid.timelineValue - 1;
+  ASSERT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  state->command.counter = valid.timelineValue;
+  ASSERT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
+  EXPECT_FALSE(lease->IsValid());
+  // The replacement uses the independent back target; completion does not authorize
+  // overwriting the retained front image or resurrecting its consumed read lease.
+  EXPECT_EQ(targetPool->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, CompletionQueryFailureContainsOnlyAffectedSlot)
@@ -1199,6 +1568,69 @@ TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerReadUsesLatestMarker)
   state->command.counter = tokens[2].timelineValue;
   EXPECT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, CurrentGuiContentSupportsIndependentExactGpuReaders)
+{
+  auto targetPool = MakeTwoSlotPool(611);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> first;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, first, transaction));
+  const auto firstView = first->View();
+  ASSERT_TRUE(firstView.IsValid());
+  const auto contentGeneration = firstView.ContentGeneration();
+  const auto targetIdentity = firstView.Identity();
+
+  auto second = targetPool->AcquireCurrentContentLease();
+  ASSERT_TRUE(second);
+  ASSERT_TRUE(second->IsValid());
+  EXPECT_EQ(second->Identity(), targetIdentity);
+  EXPECT_EQ(second->View().ContentGeneration(), contentGeneration);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_OWNED);
+  std::vector<VulkanGuiCompletedTargetLease> boundedReaders;
+  for (std::size_t index = 2; index < VulkanGuiTargetPool::MAX_CONCURRENT_CONTENT_READERS; ++index)
+  {
+    auto reader = targetPool->AcquireCurrentContentLease();
+    ASSERT_TRUE(reader);
+    boundedReaders.emplace_back(std::move(*reader));
+  }
+  EXPECT_FALSE(targetPool->AcquireCurrentContentLease())
+      << "shared immutable content reader ownership is explicitly bounded";
+  for (auto& reader : boundedReaders)
+    ASSERT_EQ(targetPool->ReleaseUnconsumed(reader), VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken firstCompletion;
+  ASSERT_EQ(completion->IssueMarker(firstCompletion), VulkanCompletionIssueStatus::SUCCESS);
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken secondCompletion;
+  ASSERT_EQ(completion->IssueMarker(secondCompletion), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_LT(firstCompletion.timelineValue, secondCompletion.timelineValue);
+  ASSERT_EQ(targetPool->RecordConsumerUse(*first, firstCompletion),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_EQ(targetPool->RecordConsumerUse(*second, secondCompletion),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_EQ(targetPool->FinishConsumerUse(*first), VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_EQ(targetPool->FinishConsumerUse(*second), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+
+  state->command.counter = firstCompletion.timelineValue;
+  ASSERT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING)
+      << "one completed GPU reader cannot release content still read by another submission";
+  EXPECT_EQ(targetPool->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING)
+      << "GUI writer acquisition uses a different slot while this content is still read";
+  ASSERT_EQ(targetPool->CancelGuiFrame(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  state->command.counter = secondCompletion.timelineValue;
+  ASSERT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
+  auto afterRelease = targetPool->AcquireCurrentContentLease();
+  ASSERT_TRUE(afterRelease);
+  EXPECT_EQ(afterRelease->View().ContentGeneration(), contentGeneration);
+  EXPECT_EQ(targetPool->ReleaseUnconsumed(*afterRelease), VulkanGuiTargetPoolStatus::ACQUIRED);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerReadRejectsRegressiveAndWrongTokens)
@@ -1496,13 +1928,9 @@ TEST_F(VulkanGuiOffscreenDrawTest, ConsumerMapsMultiQuadItemAndSharesAssociation
   ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   auto item = ConsumerItem(source, 2);
   const auto firstStatus = consumer->ConsumeDrawItem(item);
-  ASSERT_EQ(firstStatus, VulkanGuiConsumerStatus::PENDING);
+  ASSERT_EQ(firstStatus, VulkanGuiConsumerStatus::RECORDED);
   state->command.counter = completion->LastAllocatedValue();
   EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
-  state->command.counter = completion->LastAllocatedValue();
-  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
-  state->command.counter = completion->LastAllocatedValue();
-  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
   const auto submissionsBeforeFrame =
       std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit");
   ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
@@ -1512,14 +1940,16 @@ TEST_F(VulkanGuiOffscreenDrawTest, ConsumerMapsMultiQuadItemAndSharesAssociation
   EXPECT_EQ(
       std::count(state->command.events.begin(), state->command.events.end(), "BeginRendering"), 1);
   EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"),
-            4);
+            6);
   EXPECT_EQ(
       std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit"),
       submissionsBeforeFrame + 1);
   EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
   state->command.counter = UINT64_MAX;
-  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::INCOMPLETE);
-  EXPECT_FALSE(consumer->TakeCompletedTarget().has_value());
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  const auto completed = consumer->TakeCompletedTarget();
+  ASSERT_TRUE(completed && completed->target);
+  EXPECT_EQ(completed->target->State(), VulkanOffscreenTargetState::READY);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, ConsumerRejectsUnknownSourceColorDomainBeforeResolution)
@@ -1590,18 +2020,13 @@ TEST_F(VulkanGuiOffscreenDrawTest, ConsumerMapsA8R8G8B8SourceThroughUpload)
   ConsumerSourceTexture source(true, XB_FMT_A8R8G8B8);
   ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   const auto item = ConsumerItem(source);
-  ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::PENDING);
-  state->command.counter = completion->LastAllocatedValue();
-  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
-  state->command.counter = completion->LastAllocatedValue();
-  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
-  state->command.counter = completion->LastAllocatedValue();
-  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
   ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
   ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
   state->command.counter = UINT64_MAX;
-  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::INCOMPLETE);
-  EXPECT_FALSE(consumer->TakeCompletedTarget().has_value());
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  const auto completed = consumer->TakeCompletedTarget();
+  ASSERT_TRUE(completed && completed->target);
+  EXPECT_EQ(completed->target->State(), VulkanOffscreenTargetState::READY);
   EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"),
             1);
 }
@@ -1704,25 +2129,9 @@ TEST_F(VulkanGuiOffscreenDrawTest, ZeroAlphaUnavailableItemDoesNotBlockPooledGui
   noOpItem.color = 0x00ffffff;
   noOpItem.blendPolicy = GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER;
 
-  // First traversal requests the source upload and is correctly incomplete;
-  // after the resolver reaches READY, a fresh GUI reconstruction records the
-  // visible item and the transparent unavailable item in the same complete
-  // pooled frame.
+  // The visible item is sampled only after the exact upload timeline dependency;
+  // a transparent unavailable item is a materialized no-op in the same frame.
   consumer->SetAbortEmptyFrame(true);
-  state->command.counter = completion->LastAllocatedValue();
-  ASSERT_EQ(consumer->BeginFrame(*targetPool), VulkanGuiFrameStatus::SUCCESS);
-  EXPECT_EQ(consumer->ConsumeDrawItem(visibleItem), VulkanGuiConsumerStatus::PENDING);
-  EXPECT_FALSE(consumer->MaterializationComplete());
-  ASSERT_EQ(consumer->EndFrame(*targetPool), VulkanGuiFrameStatus::NO_WORK);
-  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
-  auto firstPoll = VulkanGuiConsumerStatus::PENDING;
-  for (int poll = 0; poll < 8 && resolver->EntryCount() != 0; ++poll)
-  {
-    state->command.counter = completion->LastAllocatedValue();
-    firstPoll = consumer->Poll();
-  }
-  EXPECT_EQ(firstPoll, VulkanGuiConsumerStatus::INCOMPLETE);
-
   state->command.counter = completion->LastAllocatedValue();
   ASSERT_EQ(consumer->BeginFrame(*targetPool), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(consumer->ConsumeDrawItem(visibleItem), VulkanGuiConsumerStatus::RECORDED);
@@ -1844,32 +2253,141 @@ TEST_F(VulkanGuiOffscreenDrawTest, IncompleteFrameCoalescesReconstructionRequest
   renderSystem.DetachGuiFrameBridge();
 }
 
-TEST_F(VulkanGuiOffscreenDrawTest, ConsumerSkipsPendingAndUnsupportedItems)
+TEST_F(VulkanGuiOffscreenDrawTest, PendingDependencyDrawsWhileUnsupportedItemInvalidatesMaterialization)
 {
   ScopedVulkanGuiTextureTestServices services;
   ConsumerSourceTexture source;
   ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   auto pending = ConsumerItem(source);
   const auto pendingStatus = consumer->ConsumeDrawItem(pending);
-  EXPECT_EQ(pendingStatus, VulkanGuiConsumerStatus::PENDING)
+  EXPECT_EQ(pendingStatus, VulkanGuiConsumerStatus::RECORDED)
       << "association count=" << consumer->AssociationCount();
-  state->command.counter = completion->LastAllocatedValue();
-  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
-  state->command.counter = completion->LastAllocatedValue();
-  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
-  state->command.counter = completion->LastAllocatedValue();
-  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
   auto unsupported = ConsumerItem(source);
   unsupported.diffuse = &source;
   EXPECT_EQ(consumer->ConsumeDrawItem(unsupported), VulkanGuiConsumerStatus::UNSUPPORTED);
-  auto ready = ConsumerItem(source);
-  EXPECT_EQ(consumer->ConsumeDrawItem(ready), VulkanGuiConsumerStatus::RECORDED);
-  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"),
-            1);
   ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
   state->command.counter = UINT64_MAX;
   EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::INCOMPLETE);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"),
+            1);
   EXPECT_FALSE(consumer->TakeCompletedTarget().has_value());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest,
+       RevokedPendingDependencyReturnsTargetAndAllowsFreshSuccessorFrames)
+{
+  ScopedVulkanGuiTextureTestServices services;
+
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(MakeTarget(Identity(), VulkanGuiWorkingTargetContract::FORMAT));
+  targets.emplace_back(MakeTarget(Identity(), VulkanGuiWorkingTargetContract::FORMAT));
+  ASSERT_TRUE(targets[0] && targets[1]);
+  VulkanGuiTargetPool targetPool(std::move(targets), *completion, Identity(), {64, 32}, 71);
+
+  std::unique_ptr<VulkanGuiPipelineSet> consumerPipelines;
+  VulkanDevice device(reinterpret_cast<VkInstance>(0x10),
+                      reinterpret_cast<VkPhysicalDevice>(0x11), Device, nullptr, 3, 3,
+                      Queue, Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
+                      {TEST::BeginRendering, TEST::EndRendering});
+  static const std::array<uint32_t, 4> words{0x07230203, 1, 2, 3};
+  VulkanGuiPipelineSetRequest pipelineRequest{Identity(),
+                                               VulkanGuiWorkingTargetContract::FORMAT,
+                                               reinterpret_cast<VkDescriptorSetLayout>(0xe2),
+                                               words,
+                                               words,
+                                               PipelineApi()};
+  ASSERT_EQ(CreateVulkanGuiPipelineSet(device, pipelineRequest, consumerPipelines),
+            VulkanGuiPipelineSetStatus::SUCCESS);
+  VulkanGuiConsumer joinedConsumer(*resolver, {}, std::move(consumerPipelines),
+                                   reinterpret_cast<VkPhysicalDevice>(0x11), Device, *pool,
+                                   *completion, Identity(), GeometryApi(), GuiDrawApi());
+  VulkanGuiFrameBridge joinedBridge(joinedConsumer, targetPool);
+
+  ConsumerSourceTexture revokedSource;
+  // Keep the fake timeline behind this upload so the joined path observes the
+  // exact submitted-but-incomplete dependency that is revoked below.
+  state->command.counter = 0;
+
+  ASSERT_EQ(joinedBridge.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(joinedBridge.ConsumeDrawItem(ConsumerItem(revokedSource)),
+            VulkanGuiConsumerStatus::RECORDED);
+  const auto revokedTokenValue = completion->LastAllocatedValue();
+  ASSERT_GT(revokedTokenValue, 0U);
+  const auto revokedSourceIdentity = revokedSource.SourceIdentity();
+  const std::array<uint8_t, 16> replacementPixels{21, 22, 23, 255, 24, 25, 26, 255,
+                                                   27, 28, 29, 255, 30, 31, 32, 255};
+  revokedSource.Update(2, 2, 8, XB_FMT_RGBA8, replacementPixels.data(), false);
+  ASSERT_NE(revokedSource.SourceIdentity(), revokedSourceIdentity);
+  // Resolving the replacement generation through the same live consumer causes
+  // its authoritative association to revoke the old pending upload identity.
+  static_cast<void>(joinedBridge.ConsumeDrawItem(ConsumerItem(revokedSource)));
+  const auto submitsBeforeRejectedFrame = state->submittedWaits.size();
+  EXPECT_EQ(joinedBridge.EndFrame(), VulkanGuiFrameStatus::INVALID_STATE);
+  EXPECT_EQ(state->submittedWaits.size(), submitsBeforeRejectedFrame);
+  EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(targetPool.State(1), VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(joinedConsumer.State(), VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE);
+  EXPECT_FALSE(targetPool.HasCurrentContent());
+  const int descriptorFreesBeforeUploadCompletion = state->descriptorFrees;
+
+  // Revoking presentation/materialization eligibility does not cancel the
+  // already-issued upload. Its descriptor and image remain owned until the
+  // upload's own timeline completion is observed.
+  EXPECT_EQ(state->command.counter, 0U);
+  EXPECT_EQ(state->descriptorFrees, descriptorFreesBeforeUploadCompletion);
+  state->command.counter = UINT64_MAX;
+  static_cast<void>(resolver->Poll());
+  EXPECT_GT(state->descriptorFrees, descriptorFreesBeforeUploadCompletion);
+
+  auto produceFreshGeneration = [&](ConsumerSourceTexture& source)
+  {
+    state->command.counter = 0;
+    const auto submitsBeforeDraw = state->submittedWaits.size();
+
+    const auto begin = joinedBridge.BeginFrame();
+    EXPECT_EQ(begin, VulkanGuiFrameStatus::SUCCESS);
+    if (begin != VulkanGuiFrameStatus::SUCCESS)
+      return uint64_t{0};
+    EXPECT_EQ(joinedBridge.ConsumeDrawItem(ConsumerItem(source)),
+              VulkanGuiConsumerStatus::RECORDED);
+    const auto uploadTokenValue = completion->LastAllocatedValue();
+    const auto uploadSubmissionCount = state->submittedWaits.size();
+    const auto end = joinedBridge.EndFrame();
+    EXPECT_EQ(end, VulkanGuiFrameStatus::SUCCESS);
+    if (end != VulkanGuiFrameStatus::SUCCESS)
+      return uint64_t{0};
+    EXPECT_EQ(uploadSubmissionCount, submitsBeforeDraw + 1);
+    EXPECT_EQ(state->submittedWaits.size(), uploadSubmissionCount + 1);
+    if (state->submittedWaits.size() != uploadSubmissionCount + 1)
+      return uint64_t{0};
+    EXPECT_EQ(state->submittedWaits.back().values.size(), 1U);
+    if (state->submittedWaits.back().values.size() != 1U)
+      return uint64_t{0};
+    EXPECT_EQ(state->submittedWaits.back().values[0], uploadTokenValue);
+
+    state->command.counter = UINT64_MAX;
+    EXPECT_EQ(joinedBridge.Poll(), VulkanGuiConsumerStatus::RECORDED);
+    EXPECT_TRUE(joinedBridge.HasUnconsumedCompletedLease());
+    if (!joinedBridge.HasUnconsumedCompletedLease())
+      return uint64_t{0};
+    VulkanGuiTargetSlotIdentity releasedIdentity;
+    EXPECT_EQ(joinedBridge.ReleaseUnpresentedContentLease(releasedIdentity),
+              VulkanGuiTargetPoolStatus::ACQUIRED);
+    EXPECT_TRUE(releasedIdentity.IsValid());
+    EXPECT_TRUE(targetPool.HasCurrentContent());
+    EXPECT_FALSE(targetPool.HasOutstandingOwnership());
+    return source.SourceIdentity().instance.value;
+  };
+
+  ConsumerSourceTexture generation1;
+  const auto generation1Identity = produceFreshGeneration(generation1);
+  ConsumerSourceTexture generation2;
+  const auto generation2Identity = produceFreshGeneration(generation2);
+  EXPECT_NE(generation1Identity, generation2Identity);
+  EXPECT_TRUE(targetPool.CurrentContentIdentity().has_value());
+  EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(targetPool.State(1), VulkanGuiTargetSlotState::FREE);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, ConsumerRejectsInvalidItemBeforeRecording)

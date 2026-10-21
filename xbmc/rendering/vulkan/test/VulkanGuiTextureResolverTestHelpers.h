@@ -31,6 +31,10 @@ struct State
   int memoryFrees{};
   int descriptorAllocations{};
   int descriptorFrees{};
+  int invalidDescriptorFrees{};
+  int invalidNativeDestructions{};
+  bool logicalDeviceValid{true};
+  bool descriptorPoolValid{};
   int descriptorUpdates{};
   int samplerCreates{};
   int samplerDestroys{};
@@ -63,7 +67,7 @@ inline VkResult VKAPI_PTR CreateImage(VkDevice d, const VkImageCreateInfo* i,
   ++g_state->imageCreates; return TEST::CreateImage(d, i, a, p);
 }
 inline void VKAPI_PTR DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks* a)
-{ ++g_state->imageDestroys; TEST::DestroyImage(d, i, a); }
+{ ++g_state->imageDestroys; if (!g_state->logicalDeviceValid) ++g_state->invalidNativeDestructions; TEST::DestroyImage(d, i, a); }
 inline void VKAPI_PTR ImageRequirements(VkDevice d, VkImage i, VkMemoryRequirements* p)
 { TEST::Requirements(d, i, p); }
 inline VkResult VKAPI_PTR AllocateImageMemory(VkDevice d, const VkMemoryAllocateInfo* i,
@@ -74,22 +78,24 @@ inline VkResult VKAPI_PTR AllocateImageMemory(VkDevice d, const VkMemoryAllocate
   ++g_state->allocations; return TEST::AllocateMemory(d, i, a, p);
 }
 inline void VKAPI_PTR FreeImageMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks* a)
-{ ++g_state->memoryFrees; TEST::FreeMemory(d, m, a); }
+{ ++g_state->memoryFrees; if (!g_state->logicalDeviceValid) ++g_state->invalidNativeDestructions; TEST::FreeMemory(d, m, a); }
 inline VkResult VKAPI_PTR BindImageMemory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o)
 { return TEST::BindMemory(d, i, m, o); }
 inline VkResult VKAPI_PTR CreateImageView(VkDevice d, const VkImageViewCreateInfo* i,
                                           const VkAllocationCallbacks* a, VkImageView* p)
 { ++g_state->imageViews; return TEST::CreateView(d, i, a, p); }
 inline void VKAPI_PTR DestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks* a)
-{ TEST::DestroyView(d, v, a); }
+{ if (!g_state->logicalDeviceValid) ++g_state->invalidNativeDestructions; TEST::DestroyView(d, v, a); }
 
 inline VkResult VKAPI_PTR CreateBuffer(VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer* p)
 { if (g_state->bufferResult != VK_SUCCESS) return g_state->bufferResult; ++g_state->bufferCreates; *p = reinterpret_cast<VkBuffer>(0x101); return VK_SUCCESS; }
-inline void VKAPI_PTR DestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) { ++g_state->bufferDestroys; }
+inline void VKAPI_PTR DestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*)
+{ ++g_state->bufferDestroys; if (!g_state->logicalDeviceValid) ++g_state->invalidNativeDestructions; }
 inline void VKAPI_PTR BufferRequirements(VkDevice, VkBuffer, VkMemoryRequirements* p) { *p = {4096, 256, 0x3}; }
 inline VkResult VKAPI_PTR AllocateBufferMemory(VkDevice, const VkMemoryAllocateInfo* i, const VkAllocationCallbacks*, VkDeviceMemory* p)
 { if (g_state->allocationResult != VK_SUCCESS && i->memoryTypeIndex == 1) return g_state->allocationResult; ++g_state->allocations; *p = reinterpret_cast<VkDeviceMemory>(0x111); return VK_SUCCESS; }
-inline void VKAPI_PTR FreeBufferMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) { ++g_state->memoryFrees; }
+inline void VKAPI_PTR FreeBufferMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*)
+{ ++g_state->memoryFrees; if (!g_state->logicalDeviceValid) ++g_state->invalidNativeDestructions; }
 inline VkResult VKAPI_PTR BindBufferMemory(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; }
 inline VkResult VKAPI_PTR MapMemory(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** p)
 { if (g_state->mapResult != VK_SUCCESS) return g_state->mapResult; *p = g_state->mapped.data(); return VK_SUCCESS; }
@@ -115,16 +121,25 @@ inline VulkanCommandNativeApi CommandApi()
 
 inline VkResult VKAPI_PTR CreateSampler(VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler* p)
 { if (g_state->samplerResult != VK_SUCCESS) return g_state->samplerResult; *p = g_state->samplerCreates++ == 0 ? Nearest : Linear; return VK_SUCCESS; }
-inline void VKAPI_PTR DestroySampler(VkDevice, VkSampler, const VkAllocationCallbacks*) { ++g_state->samplerDestroys; }
+inline void VKAPI_PTR DestroySampler(VkDevice, VkSampler, const VkAllocationCallbacks*)
+{ ++g_state->samplerDestroys; if (!g_state->logicalDeviceValid) ++g_state->invalidNativeDestructions; }
 inline VkResult VKAPI_PTR CreateSetLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout* p)
 { *p = SetLayout; return VK_SUCCESS; }
-inline void VKAPI_PTR DestroySetLayout(VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*) {}
+inline void VKAPI_PTR DestroySetLayout(VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*)
+{ if (!g_state->logicalDeviceValid) ++g_state->invalidNativeDestructions; }
 inline VkResult VKAPI_PTR CreateDescriptorPool(VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool* p)
-{ *p = DescriptorPool; return VK_SUCCESS; }
-inline void VKAPI_PTR DestroyDescriptorPool(VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) {}
+{ *p = DescriptorPool; g_state->descriptorPoolValid = true; return VK_SUCCESS; }
+inline void VKAPI_PTR DestroyDescriptorPool(VkDevice, VkDescriptorPool, const VkAllocationCallbacks*)
+{ if (!g_state->logicalDeviceValid) ++g_state->invalidNativeDestructions; g_state->descriptorPoolValid = false; }
 inline VkResult VKAPI_PTR AllocateSet(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet* p)
 { ++g_state->descriptorAllocations; if (g_state->descriptorResult != VK_SUCCESS) return g_state->descriptorResult; *p = DescriptorSet; return VK_SUCCESS; }
-inline VkResult VKAPI_PTR FreeSet(VkDevice, VkDescriptorPool, uint32_t, const VkDescriptorSet*) { ++g_state->descriptorFrees; return VK_SUCCESS; }
+inline VkResult VKAPI_PTR FreeSet(VkDevice, VkDescriptorPool, uint32_t, const VkDescriptorSet*)
+{
+  ++g_state->descriptorFrees;
+  if (!g_state->logicalDeviceValid || !g_state->descriptorPoolValid)
+    ++g_state->invalidDescriptorFrees;
+  return VK_SUCCESS;
+}
 inline void VKAPI_PTR UpdateSets(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const VkCopyDescriptorSet*) { ++g_state->descriptorUpdates; }
 
 inline VulkanGuiTextureUploadNativeApi UploadApi()
@@ -186,7 +201,7 @@ public:
     texture.Update(width, height, texture.GetTextureWidth() * 4, XB_FMT_RGBA8, pixels.data(), false);
     return CaptureVulkanGuiTextureSourceSnapshot(texture).snapshot;
   }
-  void Complete() { state.command.counter = 3; }
+  void Complete() { state.command.counter = completion->LastAllocatedValue(); }
 
   VulkanGuiTextureResolverPollStatus CompleteUpload(const VulkanGuiTextureSourceSnapshot& source)
   {

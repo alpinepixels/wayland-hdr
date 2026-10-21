@@ -33,6 +33,10 @@ struct VulkanSdrOutputRequest
   uint64_t outputTransformGeneration{};
   uint64_t realizationGeneration{};
   VkDescriptorSet descriptorSet{};
+  // Present only when the source is still GPU-pending. The matching producer lease stays with
+  // its coordinator owner; this exact read lease orders one SDR consumer against its dependency.
+  VulkanCompositionTargetReadLease pendingSourceRead;
+  std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
 };
 
 struct VulkanSdrOutputNativeApi
@@ -63,13 +67,20 @@ public:
   VulkanSdrOutputExecutor& operator=(const VulkanSdrOutputExecutor&) = delete;
 
   [[nodiscard]] VulkanSdrOutputExecutorStatus Execute(
-      VulkanSdrOutputRequest request) noexcept;
+      VulkanSdrOutputRequest request,
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
-  [[nodiscard]] VulkanSdrOutputExecutorStatus Reconcile() noexcept;
-  [[nodiscard]] std::optional<VulkanCompletedSdrOutput> TakeCompleted() noexcept;
+  [[nodiscard]] VulkanSdrOutputExecutorStatus Reconcile(
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedSdrOutput> TakeCompleted(
+      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   [[nodiscard]] VulkanSdrOutputExecutorStatus State() const noexcept { return m_state; }
   [[nodiscard]] bool HasOutputLease() const noexcept { return m_outputLease.IsValid(); }
   [[nodiscard]] bool HasCompletedResult() const noexcept { return m_completed.has_value(); }
+  [[nodiscard]] bool HasPendingSourceRead() const noexcept
+  {
+    return m_request.pendingSourceRead.IsValid();
+  }
   [[nodiscard]] VulkanOutputTargetHandle OutputLeaseHandle() const noexcept
   {
     return m_outputLease.Handle();
@@ -82,6 +93,7 @@ public:
       return m_outputLease.Handle();
     return m_completed ? m_completed->view.handle : VulkanOutputTargetHandle{};
   }
+  [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
 
 private:
   void ReleasePreIssue() noexcept;
@@ -99,6 +111,8 @@ private:
   VulkanCommandRecording m_recording;
   VulkanCommandOrigin m_commandOrigin;
   VulkanCompletionToken m_token;
+  VulkanGpuCompletionDependency m_completionDependency;
+  uint64_t m_originOpportunityIdentity{};
   std::optional<VulkanCompletedSdrOutput> m_completed;
 };
 } // namespace KODI::RENDERING::VULKAN

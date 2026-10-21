@@ -42,6 +42,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanLibplaceboBackend.cpp)
   list(APPEND SOURCES TestVulkanCompositionPrimitive.cpp)
   list(APPEND SOURCES TestVulkanCompositionFrameExecutor.cpp)
+  list(APPEND SOURCES TestVulkanVideoDiagnosticMode.cpp)
   list(APPEND SOURCES TestVulkanOutputTransformContract.cpp)
   list(APPEND SOURCES TestVulkanOutputNumericalPolicy.cpp)
   list(APPEND SOURCES TestVulkanWaylandSurfaceOwner.cpp TestVulkanWaylandSwapchain.cpp
@@ -66,6 +67,19 @@ target_include_directories(rendering_vulkan_test PRIVATE ${FFMPEG_INCLUDE_DIRS})
 
 if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
   find_library(WAYLAND_CLIENT_LIBRARY NAMES wayland-client REQUIRED)
+  add_executable(vulkan-libplacebo-submit-trace-qualification
+                 TestVulkanLibplaceboSubmitTrace.cpp
+                 VulkanLibplaceboSubmitTraceMain.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanLibplaceboSubmitTrace.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/utils/FlightRecorder.cpp)
+  target_include_directories(vulkan-libplacebo-submit-trace-qualification PRIVATE
+                             ${CMAKE_SOURCE_DIR}/xbmc ${GTEST_INCLUDE_DIR})
+  target_link_libraries(vulkan-libplacebo-submit-trace-qualification PRIVATE
+                        ${VULKAN_LIBRARY} ${GTEST_LIBRARY_RELEASE})
+  add_test(NAME vulkan-libplacebo-submit-trace-qualification
+           COMMAND vulkan-libplacebo-submit-trace-qualification)
+  set_target_properties(vulkan-libplacebo-submit-trace-qualification PROPERTIES
+                        FOLDER "Build Utilities/tests")
   add_executable(vulkan-libplacebo-host-qualification
                  VulkanLibplaceboHostQualification.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDevice.cpp
@@ -73,6 +87,8 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDeviceSelection.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanInstance.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanLibplaceboBackend.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanLibplaceboSubmitTrace.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/utils/FlightRecorder.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueAuthority.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueSelection.cpp)
   target_include_directories(vulkan-libplacebo-host-qualification PRIVATE ${CMAKE_SOURCE_DIR}/xbmc)

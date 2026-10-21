@@ -55,6 +55,7 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus BeginGuiFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndGuiFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelGuiFrame() noexcept;
+  [[nodiscard]] bool HasRecordedGuiClear() const noexcept;
   void SetGuiAdmissionDeferred(bool deferred) noexcept { m_guiAdmissionDeferred = deferred; }
   void PresentRender(bool rendered, bool videoLayer) override;
   void InvalidateColorBuffer() override;
@@ -99,6 +100,11 @@ public:
   [[nodiscard]] bool IsFrameOpen() const noexcept { return m_state.frameOpen; }
 
 private:
+  [[nodiscard]] bool FlushPendingGuiClear() noexcept;
+  [[nodiscard]] bool ShouldSuppressGuiRendering() const noexcept;
+  void SubmitGuiTextureDrawItem(const GUITextureDrawItem& item,
+                                VulkanGuiFrameBridge& bridge) noexcept;
+  void RecordGuiSuppressionTransition(bool suppressed) noexcept;
   struct PreparedHostActivation
   {
     HostActivationTicket ticket;
@@ -122,6 +128,8 @@ private:
   std::optional<PreparedHostActivation> m_preparedHostActivation;
   std::atomic_bool m_guiReconstructionRequested{false};
   bool m_guiAdmissionDeferred{};
+  bool m_guiFrameSuppressed{};
+  bool m_videoOnlyGuiSuppressionRecorded{};
   uint64_t m_nextHostActivationTicket{};
   VulkanGuiRenderState m_state;
   VulkanGuiRenderState m_savedState;

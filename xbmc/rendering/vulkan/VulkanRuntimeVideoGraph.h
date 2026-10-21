@@ -208,12 +208,60 @@ public:
   }
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
   ReconcilePendingSubmission() noexcept;
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+  ReconcilePendingSubmissionForPreparation(
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquirePreparationRead(
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus RetainPreparedRead(
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
+  [[nodiscard]] bool HasPreparedRead() const noexcept
+  {
+    return m_preparationRead && m_preparationRead->IsValid();
+  }
+  //! Read-only projection of the producer publication's exact retained preparation candidate.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  PreparedCandidateTicket() const noexcept
+  {
+    return m_producer ? m_producer->PreparedCandidateTicket() : std::nullopt;
+  }
+  //! Read-only projection of the one bounded queued-preparation source: prefer a retained
+  //! completed candidate, otherwise expose the exact in-flight producer ticket for completion
+  //! reconciliation. This does not create or retain candidate state.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  PreparationCandidateTicket() const noexcept
+  {
+    if (!m_producer)
+      return std::nullopt;
+    if (const auto prepared = m_producer->PreparedCandidateTicket())
+      return prepared;
+    if (m_producer->HasActiveTransaction())
+      return m_producer->PendingWorkTicket();
+    return std::nullopt;
+  }
+  [[nodiscard]] const VulkanCompletedVideoTargetPreparationReadLease* PreparedRead() const noexcept
+  {
+    return HasPreparedRead() ? &*m_preparationRead : nullptr;
+  }
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetPreparationReadLease>
+  TakePreparedRead(const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
+  void ProgressPreparedRead(::CRenderManager& renderManager) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetPublicationStatus AdoptPrepared(
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
   [[nodiscard]] RendererRetirementNotificationStatus RetireFrame(
       const RenderFrameHandle& handle, RendererRetirementReason reason);
   [[nodiscard]] RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle);
 
 private:
   friend class TEST::VulkanRuntimeVideoGraphTestAccess;
+
+  [[nodiscard]] bool RevokePreparedCandidate(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
 
   VulkanRuntimeVideoGraph(VulkanRuntimeFoundation& foundation,
                           std::unique_ptr<VulkanLibplaceboProducerBundle> producer,
@@ -268,6 +316,7 @@ private:
   std::optional<::VideoPictureIdentity> m_publicationSourceAuthority;
   std::mutex m_sourceLifetimeMutex;
   std::optional<::VideoSourceLifetimeIdentity> m_canonicalSourceLifetimeAuthority;
+  std::optional<VulkanCompletedVideoTargetPreparationReadLease> m_preparationRead;
   uint64_t m_canonicalSourceLifetimeAuthorityGeneration{0};
 };
 } // namespace KODI::RENDERING::VULKAN

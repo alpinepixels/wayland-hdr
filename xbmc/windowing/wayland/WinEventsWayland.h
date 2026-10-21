@@ -18,6 +18,7 @@
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <vector>
 
 namespace wayland
 {
@@ -38,6 +39,14 @@ enum class WaylandOwnerTaskEnqueueResult
   ADMISSION_CLOSED,
   OWNER_UNAVAILABLE,
   INVALID_TASK,
+};
+
+enum class WaylandOwnerTaskPurpose : uint8_t
+{
+  UNKNOWN,
+  OUTPUT_RESTORATION,
+  IMAGE_DESCRIPTION_PREPARATION,
+  IMAGE_DESCRIPTION_RETIREMENT,
 };
 
 enum class WaylandOwnerTaskExecutorState
@@ -69,6 +78,28 @@ struct WaylandOwnerTask
   // Called after execute throws. Both callables are required: callable destruction is not proof
   // that an accepted physical-resource obligation reached a terminal boundary.
   std::function<void()> reconcile;
+  // Process-local identity and operation label are diagnostic only, never authority. The identity
+  // is assigned by the owning executor at acceptance and conveys no resource-release authority.
+  uint64_t requestIdentity{};
+  WaylandOwnerTaskPurpose purpose{WaylandOwnerTaskPurpose::UNKNOWN};
+};
+
+struct WaylandOwnerAcceptedRequest
+{
+  uint64_t identity{};
+  WaylandOwnerTaskPurpose purpose{WaylandOwnerTaskPurpose::UNKNOWN};
+};
+
+struct WaylandOwnerAdmissionSnapshot
+{
+  uint64_t ownerIdentity{};
+  WaylandOwnerTaskExecutorState state{WaylandOwnerTaskExecutorState::CLOSED};
+  uint64_t outstandingRequests{};
+  uint64_t queuedRequests{};
+  uint64_t activeRequest{};
+  WaylandOwnerTaskPurpose activePurpose{WaylandOwnerTaskPurpose::UNKNOWN};
+  std::vector<WaylandOwnerAcceptedRequest> queuedRequestsDetails;
+  uint64_t omittedQueuedIdentities{};
 };
 
 // Thread-confined execution with concurrent nonblocking admission. The owning Wayland message
@@ -88,6 +119,7 @@ public:
   [[nodiscard]] bool HasPendingTasks() const;
   [[nodiscard]] uint64_t OutstandingTaskCount() const;
   [[nodiscard]] WaylandOwnerTaskExecutorState GetState() const;
+  [[nodiscard]] WaylandOwnerAdmissionSnapshot GetAdmissionSnapshot() const;
 
 private:
   void CompleteOne();
@@ -100,6 +132,9 @@ private:
   std::thread::id m_ownerThread;
   WaylandOwnerTaskExecutorState m_state{WaylandOwnerTaskExecutorState::RUNNING};
   uint64_t m_outstandingTasks{0};
+  uint64_t m_nextTaskIdentity{1};
+  uint64_t m_activeTaskIdentity{};
+  WaylandOwnerTaskPurpose m_activeTaskPurpose{WaylandOwnerTaskPurpose::UNKNOWN};
 };
 
 class CWinEventsWayland : public IWinEvents
@@ -115,13 +150,22 @@ public:
   [[nodiscard]] static WaylandOwnerTaskEnqueueResult EnqueueOwnerTask(WaylandOwnerTask task);
   //! Event-wait accepted owner work while keeping the message-pump lifetime leased.
   [[nodiscard]] static WaylandOwnerTaskWaitStatus WaitForOwnerTasks();
+  //! Read-only snapshot of the still-live display owner's accepted task state.
+  [[nodiscard]] static WaylandOwnerAdmissionSnapshot GetOwnerAdmissionSnapshot();
 
 private:
+  struct QueuedInputEvent
+  {
+    XBMC_Event event{};
+    uint64_t diagnosticIdentity{};
+    uint64_t arrivalMonotonicNs{};
+    uint64_t keyRepeatOrdinal{};
+  };
   friend class CWinSystemWayland;
   static void SetDisplay(wayland::display_t* display);
 
   CCriticalSection m_queueMutex;
-  std::queue<XBMC_Event> m_queue;
+  std::queue<QueuedInputEvent> m_queue;
 };
 
 } // namespace WAYLAND

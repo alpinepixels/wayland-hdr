@@ -11,6 +11,8 @@ namespace KODI::RENDERING::VULKAN
 {
 class VulkanOffscreenDraw;
 class VulkanGuiTextureUpload;
+class VulkanGuiTextureResource;
+class VulkanGuiTexturePendingBinding;
 class VulkanGuiOffscreenDraw;
 class VulkanGuiFrameExecutor;
 class VulkanCompositionTargetPool;
@@ -95,6 +97,8 @@ private:
   friend class VulkanOffscreenTarget;
   friend class VulkanOffscreenDraw;
   friend class VulkanGuiTextureUpload;
+  friend class VulkanGuiTextureResource;
+  friend class VulkanGuiTexturePendingBinding;
   friend class VulkanGuiOffscreenDraw;
   friend class VulkanGuiFrameExecutor;
   friend class VulkanCompositionTargetPool;

@@ -136,7 +136,9 @@ struct VulkanRuntimeStagedOutputRequestObservation
   std::optional<SigtQualification> sigtQualification;
 };
 
-//! Exact VIDEO_GUI output-preparation facts sealed for a later compositor-confirmed activation.
+//! Exact VIDEO_GUI qualification facts sealed for a later compositor-confirmed activation.
+//! The composed source witnesses qualification; presentation admission separately selects and
+//! seals the actual source/ticket/output in a RenderManager permit and native attempt.
 //! This carries qualification only; it is not an independent presentation or currentness authority.
 struct VulkanVideoOutputCandidatePreparation
 {
@@ -689,6 +691,9 @@ public:
 
   struct FirstPresentationAuthority
   {
+    // Candidate/target activation authority, not source-selection or native-issue authority.
+    // videoOutputActivationAuthority retains the original qualification witness; advancing the
+    // scheduler does not bind a different frame here or mutate this sealed candidate record.
     FirstPresentationProvenance provenance{FirstPresentationProvenance::TRANSITION};
     uint64_t feedbackProvenanceIdentity{};
     KODI::VIDEO::PhysicalActivationPlan plan;

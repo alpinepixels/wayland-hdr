@@ -63,6 +63,7 @@ struct VulkanRuntimeCompositionGraphInput
   VulkanCompositionNativeApi compositionApi{};
   VulkanDescriptorNativeApi descriptorApi{};
   VulkanCompositionWorkingDomain workingDomain;
+  std::size_t targetCount{1};
 };
 
 class VulkanRuntimeCompositionGraph final
@@ -80,10 +81,18 @@ public:
   {
     return *m_executor;
   }
+  //! One bounded queued-source composition lane. It shares the same command,
+  //! completion, GUI and target authorities; it does not publish video or PQ output.
+  [[nodiscard]] VulkanCompositionFrameExecutor& PreparationExecutor() noexcept
+  {
+    return *m_preparationExecutor;
+  }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
     if (m_executor)
       m_executor->SetCommandOrigin(origin);
+    if (m_preparationExecutor)
+      m_preparationExecutor->SetCommandOrigin(origin);
     if (m_targets)
       m_targets->SetCommandOrigin(origin);
   }
@@ -104,7 +113,10 @@ public:
   }
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept
   {
-    return m_targets->HasOutstandingOwnership() || m_publication.Current().has_value();
+    return m_targets->HasOutstandingOwnership() || m_publication.Current().has_value() ||
+           (m_executor && (m_executor->HasOutputLease() || m_executor->HasCompletedResult())) ||
+           (m_preparationExecutor && (m_preparationExecutor->HasOutputLease() ||
+                                      m_preparationExecutor->HasCompletedResult()));
   }
 
 private:
@@ -113,8 +125,10 @@ private:
                                 VulkanGuiTargetPool& guiPool,
                                 std::unique_ptr<VulkanGraphicsPipeline> pipeline,
                                 std::unique_ptr<VulkanGraphicsPipeline> guiOnlyPipeline,
+                                std::unique_ptr<VulkanGraphicsPipeline> videoOnlyPipeline,
                                 VkDescriptorSetLayout descriptorLayout,
                                 VkDescriptorSetLayout guiOnlyDescriptorLayout,
+                                VkDescriptorSetLayout videoOnlyDescriptorLayout,
                                 VulkanCompositionNativeApi compositionApi,
                                 VulkanDescriptorNativeApi descriptorApi,
                                 GraphicsExecutionContextIdentity identity,
@@ -124,8 +138,10 @@ private:
       m_guiPool(&guiPool),
       m_pipeline(std::move(pipeline)),
       m_guiOnlyPipeline(std::move(guiOnlyPipeline)),
+      m_videoOnlyPipeline(std::move(videoOnlyPipeline)),
       m_descriptorLayout(descriptorLayout),
       m_guiOnlyDescriptorLayout(guiOnlyDescriptorLayout),
+      m_videoOnlyDescriptorLayout(videoOnlyDescriptorLayout),
       m_descriptorApi(descriptorApi),
       m_identity(identity),
       m_workingDomain(workingDomain)
@@ -133,17 +149,25 @@ private:
     m_executor = std::make_unique<VulkanCompositionFrameExecutor>(
         m_publication, *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
         *m_pipeline, m_guiOnlyPipeline.get(), identity, compositionApi);
+    m_preparationExecutor = std::make_unique<VulkanCompositionFrameExecutor>(
+        m_publication, *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
+        *m_pipeline, m_guiOnlyPipeline.get(), identity, compositionApi);
+    m_executor->SetVideoOnlyPipeline(m_videoOnlyPipeline.get());
+    m_preparationExecutor->SetVideoOnlyPipeline(m_videoOnlyPipeline.get());
   }
   VulkanRuntimeFoundation* m_foundation{};
   std::unique_ptr<VulkanCompositionTargetPool> m_targets;
   VulkanGuiTargetPool* m_guiPool{};
   std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
   std::unique_ptr<VulkanGraphicsPipeline> m_guiOnlyPipeline;
+  std::unique_ptr<VulkanGraphicsPipeline> m_videoOnlyPipeline;
   VkDescriptorSetLayout m_descriptorLayout{};
   VkDescriptorSetLayout m_guiOnlyDescriptorLayout{};
+  VkDescriptorSetLayout m_videoOnlyDescriptorLayout{};
   VulkanDescriptorNativeApi m_descriptorApi;
   VulkanCompletedVideoTargetPublication m_publication;
   std::unique_ptr<VulkanCompositionFrameExecutor> m_executor;
+  std::unique_ptr<VulkanCompositionFrameExecutor> m_preparationExecutor;
   GraphicsExecutionContextIdentity m_identity;
   VulkanCompositionWorkingDomain m_workingDomain;
 };

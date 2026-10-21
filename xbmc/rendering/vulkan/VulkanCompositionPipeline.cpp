@@ -4,6 +4,7 @@
 #include "VulkanGuiWorkingTargetContract.h"
 #include "VulkanCompositionShaderSet.h"
 #include "GuiOnlyCompositionShaderSet.h"
+#include "VideoOnlyCompositionShaderSet.h"
 
 #include <array>
 
@@ -70,14 +71,16 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
     const VulkanDescriptorNativeApi& api) noexcept
 {
   VulkanCompositionDescriptorSetResult result;
+  const bool guiMode = images.mode != VulkanCompositionMode::VIDEO_ONLY;
+  const bool videoMode = images.mode != VulkanCompositionMode::GUI_ONLY;
   if (device.Get() == VK_NULL_HANDLE || layout == VK_NULL_HANDLE ||
-      images.guiImageView == VK_NULL_HANDLE ||
-      images.guiLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
-      (images.mode == VulkanCompositionMode::VIDEO_GUI &&
-       (images.videoImageView == VK_NULL_HANDLE || images.videoLayout != VK_IMAGE_LAYOUT_GENERAL)))
+      (guiMode && (images.guiImageView == VK_NULL_HANDLE ||
+                   images.guiLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) ||
+      (videoMode && (images.videoImageView == VK_NULL_HANDLE ||
+                     images.videoLayout != VK_IMAGE_LAYOUT_GENERAL)))
     return result;
 
-  const uint32_t bindingCount = images.mode == VulkanCompositionMode::GUI_ONLY ? 1 : 2;
+  const uint32_t bindingCount = images.mode == VulkanCompositionMode::VIDEO_GUI ? 2 : 1;
   VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, bindingCount};
   VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
                                       1, 1, &poolSize};
@@ -103,13 +106,13 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
   guiSamplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   guiSamplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   VkSampler guiSampler{};
-  if (api.createSampler(device.Get(), &guiSamplerInfo, nullptr, &guiSampler) != VK_SUCCESS)
+  if (guiMode && api.createSampler(device.Get(), &guiSamplerInfo, nullptr, &guiSampler) != VK_SUCCESS)
   {
     api.destroyDescriptorPool(device.Get(), pool, nullptr);
     return result;
   }
   VkSampler videoSampler{};
-  if (images.mode == VulkanCompositionMode::VIDEO_GUI)
+  if (videoMode)
   {
     VkSamplerCreateInfo videoSamplerInfo = guiSamplerInfo;
     videoSamplerInfo.magFilter = VK_FILTER_LINEAR;
@@ -136,6 +139,13 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imagesInfo[1], nullptr, nullptr};
     api.updateDescriptorSets(device.Get(), 2, writes.data(), 0, nullptr);
   }
+  else if (images.mode == VulkanCompositionMode::VIDEO_ONLY)
+  {
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
+                 VULKAN_COMPOSITION_VIDEO_BINDING, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imagesInfo[0], nullptr, nullptr};
+    api.updateDescriptorSets(device.Get(), 1, writes.data(), 0, nullptr);
+  }
   else
   {
     writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
@@ -160,9 +170,17 @@ VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
   VkDescriptorSetLayoutBinding guiOnlyBinding{VULKAN_COMPOSITION_GUI_BINDING,
                                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                                               VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+  VkDescriptorSetLayoutBinding videoOnlyBinding{VULKAN_COMPOSITION_VIDEO_BINDING,
+                                                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                                VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
   if (mode == VulkanCompositionMode::GUI_ONLY)
   {
     bindings = &guiOnlyBinding;
+    bindingCount = 1;
+  }
+  else if (mode == VulkanCompositionMode::VIDEO_ONLY)
+  {
+    bindings = &videoOnlyBinding;
     bindingCount = 1;
   }
   VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -177,6 +195,8 @@ VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
   const auto vertex = VulkanCompositionShaderSet::Vertex();
   const auto fragment = mode == VulkanCompositionMode::GUI_ONLY
                             ? GuiOnlyCompositionShaderSet::Fragment()
+                        : mode == VulkanCompositionMode::VIDEO_ONLY
+                            ? VideoOnlyCompositionShaderSet::Fragment()
                             : VulkanCompositionShaderSet::Fragment();
   const VulkanGraphicsPipelineRequest request{
       device.ExecutionContext(), VulkanGuiWorkingTargetContract::FORMAT,

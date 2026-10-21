@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace KODI::RENDERING::VULKAN::TEST
@@ -18,6 +20,13 @@ struct NativeGraphSubmission
   std::vector<uint64_t> signalValues;
 };
 
+struct NativeGraphPresentFence
+{
+  VkSwapchainKHR swapchain{};
+  uint32_t imageIndex{};
+  VkFence fence{};
+};
+
 struct NativeGraphState
 {
   DrawFixtureState draw;
@@ -28,19 +37,32 @@ struct NativeGraphState
   VkSemaphore waitedSemaphore{};
   uint64_t waitedValue{};
   uint64_t waitTimeout{};
+  std::vector<uint64_t> waitedValues;
   uint64_t nextHandle{0x1000};
   VkResult swapchainCreateResult{VK_SUCCESS};
   void* beforeSwapchainCreateContext{};
   void (*beforeSwapchainCreate)(void*) noexcept{};
   bool autoComplete{true};
+  bool completeOnExactShutdownWait{false};
+  unsigned int exactShutdownWaitTimeouts{};
   VkResult counterResult{VK_SUCCESS};
+  unsigned int counterQueries{};
   VkResult waitResult{VK_SUCCESS};
   VkResult acquireResult{VK_SUCCESS};
   VkResult queuePresentResult{VK_SUCCESS};
+  VkResult acquireFenceStatus{VK_SUCCESS};
   VkResult presentFenceStatus{VK_SUCCESS};
+  std::optional<VkResult> nextPresentFenceStatus;
+  std::vector<NativeGraphPresentFence> presentFences;
+  std::vector<std::pair<VkFence, VkResult>> presentFenceStatusByFence;
+  std::vector<std::pair<VkSwapchainKHR, VkResult>> presentFenceStatusBySwapchain;
+  VkResult presentFenceWaitResult{VK_SUCCESS};
   bool enableSwapchainMaintenance1{};
   unsigned int presentFenceCreates{};
   unsigned int presentFenceResets{};
+  unsigned int presentFenceWaits{};
+  unsigned int acquireFenceCreates{};
+  std::vector<VkFence> acquireFences;
   unsigned int releasedSwapchainImages{};
   VkResult waitDeviceIdleResult{VK_SUCCESS};
   unsigned int waitCalls{};
@@ -285,6 +307,7 @@ inline VKAPI_ATTR VkResult VKAPI_CALL NativeGraphQueueSubmit(VkQueue, uint32_t,
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL CounterValue(VkDevice, VkSemaphore, uint64_t* value)
 {
+  ++g_nativeGraphState->counterQueries;
   if (g_nativeGraphState->counterResult != VK_SUCCESS)
     return g_nativeGraphState->counterResult;
   *value = g_nativeGraphState->completedValue;
@@ -297,9 +320,19 @@ inline VKAPI_ATTR VkResult VKAPI_CALL WaitTimelineSemaphores(
   g_nativeGraphState->waitedSemaphore =
       info->semaphoreCount == 1 ? info->pSemaphores[0] : VK_NULL_HANDLE;
   g_nativeGraphState->waitedValue = info->semaphoreCount == 1 ? info->pValues[0] : 0;
+  g_nativeGraphState->waitedValues.push_back(g_nativeGraphState->waitedValue);
   g_nativeGraphState->waitTimeout = timeout;
   if (g_nativeGraphState->waitResult != VK_SUCCESS)
     return g_nativeGraphState->waitResult;
+  if (g_nativeGraphState->completeOnExactShutdownWait && info->semaphoreCount == 1 &&
+      g_nativeGraphState->exactShutdownWaitTimeouts > 0)
+  {
+    --g_nativeGraphState->exactShutdownWaitTimeouts;
+    return VK_TIMEOUT;
+  }
+  if (g_nativeGraphState->completeOnExactShutdownWait && info->semaphoreCount == 1)
+    g_nativeGraphState->completedValue =
+        std::max(g_nativeGraphState->completedValue, info->pValues[0]);
   return info->semaphoreCount == 1 &&
                  g_nativeGraphState->completedValue >= info->pValues[0]
              ? VK_SUCCESS
@@ -502,29 +535,94 @@ inline VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue, const VkPresentInfoK
 {
   ++g_nativeGraphState->presents;
   if (presentInfo && presentInfo->swapchainCount == 1 && presentInfo->pSwapchains)
+  {
     g_nativeGraphState->presentedSwapchains.emplace_back(presentInfo->pSwapchains[0]);
+    for (auto* next = static_cast<const VkBaseInStructure*>(presentInfo->pNext); next;
+         next = next->pNext)
+    {
+      if (next->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR)
+      {
+        const auto* const fenceInfo =
+            reinterpret_cast<const VkSwapchainPresentFenceInfoKHR*>(next);
+        if (fenceInfo->swapchainCount == 1 && fenceInfo->pFences &&
+            presentInfo->pImageIndices)
+        {
+          const VkFence fence = fenceInfo->pFences[0];
+          g_nativeGraphState->presentFences.push_back(
+              {presentInfo->pSwapchains[0], presentInfo->pImageIndices[0], fence});
+          if (g_nativeGraphState->nextPresentFenceStatus)
+          {
+            g_nativeGraphState->presentFenceStatusByFence.emplace_back(
+                fence, *g_nativeGraphState->nextPresentFenceStatus);
+            g_nativeGraphState->nextPresentFenceStatus.reset();
+          }
+        }
+        break;
+      }
+    }
+  }
   return g_nativeGraphState->queuePresentResult;
 }
-inline VKAPI_ATTR VkResult VKAPI_CALL CreatePresentFence(VkDevice, const VkFenceCreateInfo*,
+inline VKAPI_ATTR VkResult VKAPI_CALL CreatePresentFence(VkDevice,
+                                                         const VkFenceCreateInfo* info,
                                                          const VkAllocationCallbacks*, VkFence* out)
 {
-  ++g_nativeGraphState->presentFenceCreates;
   *out = Opaque<VkFence>(NextHandle());
+  if (info && (info->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0)
+  {
+    ++g_nativeGraphState->acquireFenceCreates;
+    g_nativeGraphState->acquireFences.emplace_back(*out);
+  }
+  else
+    ++g_nativeGraphState->presentFenceCreates;
   return VK_SUCCESS;
 }
 inline VKAPI_ATTR void VKAPI_CALL DestroyPresentFence(VkDevice, VkFence,
                                                        const VkAllocationCallbacks*)
 {
 }
-inline VKAPI_ATTR VkResult VKAPI_CALL ResetPresentFences(VkDevice, uint32_t,
-                                                          const VkFence*)
+inline VKAPI_ATTR VkResult VKAPI_CALL ResetPresentFences(VkDevice, uint32_t count,
+                                                          const VkFence* fences)
 {
-  ++g_nativeGraphState->presentFenceResets;
+  for (uint32_t i = 0; i < count; ++i)
+    if (std::find(g_nativeGraphState->acquireFences.begin(),
+                  g_nativeGraphState->acquireFences.end(), fences[i]) ==
+        g_nativeGraphState->acquireFences.end())
+      ++g_nativeGraphState->presentFenceResets;
   return VK_SUCCESS;
 }
-inline VKAPI_ATTR VkResult VKAPI_CALL QueryPresentFence(VkDevice, VkFence)
+inline VKAPI_ATTR VkResult VKAPI_CALL QueryPresentFence(VkDevice, VkFence fence)
 {
+  if (std::find(g_nativeGraphState->acquireFences.begin(),
+                g_nativeGraphState->acquireFences.end(), fence) !=
+      g_nativeGraphState->acquireFences.end())
+    return g_nativeGraphState->acquireFenceStatus;
+  const auto present = std::find_if(
+      g_nativeGraphState->presentFences.rbegin(), g_nativeGraphState->presentFences.rend(),
+      [fence](const auto& item) { return item.fence == fence; });
+  if (present != g_nativeGraphState->presentFences.rend())
+  {
+    const auto exactStatus = std::find_if(
+        g_nativeGraphState->presentFenceStatusByFence.rbegin(),
+        g_nativeGraphState->presentFenceStatusByFence.rend(),
+        [fence](const auto& item) { return item.first == fence; });
+    if (exactStatus != g_nativeGraphState->presentFenceStatusByFence.rend())
+      return exactStatus->second;
+    const auto status = std::find_if(
+        g_nativeGraphState->presentFenceStatusBySwapchain.rbegin(),
+        g_nativeGraphState->presentFenceStatusBySwapchain.rend(),
+        [&present](const auto& item) { return item.first == present->swapchain; });
+    if (status != g_nativeGraphState->presentFenceStatusBySwapchain.rend())
+      return status->second;
+  }
   return g_nativeGraphState->presentFenceStatus;
+}
+inline VKAPI_ATTR VkResult VKAPI_CALL WaitPresentFence(VkDevice, uint32_t count,
+                                                       const VkFence*, VkBool32,
+                                                       uint64_t)
+{
+  ++g_nativeGraphState->presentFenceWaits;
+  return g_nativeGraphState->presentFenceWaitResult;
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL ReleaseSwapchainImages(
     VkDevice, const VkReleaseSwapchainImagesInfoKHR*)
@@ -572,6 +670,7 @@ inline VulkanNativeRuntimeApis NativeApis()
   apis.swapchain.destroyFence = DestroyPresentFence;
   apis.swapchain.resetFences = ResetPresentFences;
   apis.swapchain.getFenceStatus = QueryPresentFence;
+  apis.swapchain.waitForFences = WaitPresentFence;
   apis.swapchain.releaseSwapchainImages = ReleaseSwapchainImages;
   apis.descriptors = DescriptorApi();
   apis.presentation = {PipelineBarrier, CopyImage};
@@ -711,9 +810,11 @@ inline VulkanNativeRuntimeSnapshot GuiOnlySnapshot(const VulkanNativeRuntimeReci
           recipe.foundation.expectedIdentity, recipe.outputEnvironment.Identity()};
 }
 
-inline VulkanNativeRuntimeBuilder::OutputResolver GuiOnlyOutputResolver()
+inline VulkanNativeRuntimeBuilder::OutputResolver GuiOnlyOutputResolver(
+    std::size_t sdrOutputTargetCount = 1)
 {
-  return [](VulkanRuntimeBundle& bundle, const VulkanNativeRuntimeSnapshot& snapshot)
+  return [sdrOutputTargetCount](VulkanRuntimeBundle& bundle,
+                                const VulkanNativeRuntimeSnapshot& snapshot)
              -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
     auto* composition = bundle.CompositionGraph();
     if (!composition)
@@ -728,6 +829,7 @@ inline VulkanNativeRuntimeBuilder::OutputResolver GuiOnlyOutputResolver()
     output.outputPipelineApi = PipelineApi();
     output.outputImageApi = ImageApi();
     output.outputOffscreenApi = OffscreenApi();
+    output.sdrOutputTargetCount = sdrOutputTargetCount;
     return output;
   };
 }
@@ -751,7 +853,8 @@ inline VulkanNativeRuntimeBuilder::OutputResolver PqInternalOutputResolver()
 inline VulkanNativeRuntimeBuilderResult BuildGuiOnlyRuntime(
     NativeGraphState& state, uint64_t drawableGeneration = 1,
     std::optional<VulkanNativeRuntimeRecipe> suppliedRecipe = std::nullopt,
-    VkExtent2D extent = {64, 36}, VulkanRuntimeBundle* predecessor = nullptr)
+    VkExtent2D extent = {64, 36}, VulkanRuntimeBundle* predecessor = nullptr,
+    std::size_t sdrOutputTargetCount = 1)
 {
   g_nativeGraphState = &state;
   g_state = &state.draw;
@@ -767,6 +870,6 @@ inline VulkanNativeRuntimeBuilderResult BuildGuiOnlyRuntime(
   snapshot.guiExtent = extent;
   auto apis = NativeApis();
   return VulkanNativeRuntimeBuilder::CreateFromRecipe(
-      recipe, snapshot, GuiOnlyOutputResolver(), apis, predecessor);
+      recipe, snapshot, GuiOnlyOutputResolver(sdrOutputTargetCount), apis, predecessor);
 }
 } // namespace KODI::RENDERING::VULKAN::TEST

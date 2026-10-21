@@ -1,5 +1,7 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "VulkanLibplaceboProducerBundle.h"
+
+#include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/FlightRecorder.h"
@@ -535,6 +537,19 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         targetReservation.target->Descriptor().identity.targetGeneration);
   targetReserveSpan.SetResult(static_cast<uint16_t>(targetReservation.status));
   targetReserveSpan.Finish();
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    auto reservationIdentity = traceIdentity;
+    reservationIdentity.targetGeneration = targetReservation.targetIdentity.targetGeneration;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_PRODUCER, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(targetReservation.status),
+        static_cast<uint16_t>(KODI::UTILS::FlightProducerTargetReason::RESERVATION_RESULT),
+        reservationIdentity.Facts());
+    if (targetReservation.status ==
+        KODI::VIDEO::LIBPLACEBO::IsolatedTargetReservationStatus::CAPACITY_EXHAUSTED)
+      m_targetPool->RecordCapacitySnapshot(reservationIdentity.Facts());
+  }
   if (!targetReservation.IsAccepted())
   {
     const bool rolledBack = RollbackImportedResource(
@@ -543,7 +558,15 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
                "VULKAN-VIDEO-TARGET TARGET_RESERVATION_ABORT_ROLLBACK status={}({}) rollback={}",
                TargetReservationStatusName(targetReservation.status),
                static_cast<int>(targetReservation.status), rolledBack);
-    return invalid(LibplaceboOperationStatus::STALE_TARGET);
+    // Exhaustion is bounded backpressure, not stale identity. The exact
+    // imported resource and renderer slot have been rolled back above, so the
+    // caller may retry this still-owned decoded picture through its normal
+    // admission path after existing completion/release evidence makes
+    // capacity available. Allocation and identity failures remain fail-closed.
+    return invalid(targetReservation.status ==
+                           KODI::VIDEO::LIBPLACEBO::IsolatedTargetReservationStatus::CAPACITY_EXHAUSTED
+                       ? LibplaceboOperationStatus::RETRY_LATER
+                       : LibplaceboOperationStatus::STALE_TARGET);
   }
   auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(*targetReservation.target);
   auto* authority = m_completionProvider->Authority();
@@ -1136,6 +1159,97 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
     bool referenceWhiteIsSdr,
     bool alphaOpaque)
 {
+  return ReconcileInternal(presentationSource, currentLifetime, color, referenceWhiteIsSdr,
+                           alphaOpaque, nullptr, nullptr);
+}
+
+RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileForPreparation(
+    CRenderManager& renderManager,
+    const VideoPresentationPreparationSnapshot& snapshot,
+    const VideoPictureIdentity& schedulerCurrent,
+    const GuiCompositionColorDomain& color) noexcept
+{
+  const auto current = renderManager.GetVideoPresentationInfo();
+  if (!snapshot.IsValid() || !current.valid || !current.current ||
+      current.identity != schedulerCurrent || current.identity == snapshot.workTicket.source ||
+      renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
+          VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot) || !m_work ||
+      !m_source || !m_workTicket || *m_workTicket != snapshot.workTicket ||
+      *m_source != snapshot.workTicket.source || !m_signalEnvelope.IsStructurallyValid())
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+
+  const VideoSourceLifetimeIdentity currentLifetime{snapshot.workTicket.source.epoch,
+                                                     snapshot.workTicket.timelineGeneration};
+  return ReconcileInternal(schedulerCurrent, currentLifetime, color, true, true,
+                           &renderManager, &snapshot);
+}
+
+VulkanCompletedVideoTargetReadStatus VulkanLibplaceboProducerBundle::AcquirePreparationRead(
+    CRenderManager& renderManager,
+    const VideoPresentationPreparationSnapshot& snapshot,
+    VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept
+{
+  lease = {};
+  if (!snapshot.IsValid() ||
+      renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
+          VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot) || !m_targetPool ||
+      !m_completionProvider || !m_completionProvider->Authority())
+    return VulkanCompletedVideoTargetReadStatus::STALE_SOURCE;
+  return m_publication.AcquirePreparationRead(*m_targetPool, snapshot,
+                                               *m_completionProvider->Authority(), lease);
+}
+
+VulkanCompletedVideoTargetPublicationStatus VulkanLibplaceboProducerBundle::AdoptPrepared(
+    CRenderManager& renderManager,
+    const VideoPresentationPreparationSnapshot& snapshot) noexcept
+{
+  const auto current = renderManager.GetVideoPresentationInfo();
+  if (!snapshot.IsValid() ||
+      !current.valid || !current.current || current.identity != snapshot.workTicket.source ||
+      !current.workTicket || *current.workTicket != snapshot.workTicket ||
+      renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
+          VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot) || !m_targetPool)
+    return VulkanCompletedVideoTargetPublicationStatus::STALE_SOURCE;
+  return m_publication.AdoptPrepared(
+      *m_targetPool, snapshot.workTicket,
+      {snapshot.workTicket.source.epoch, snapshot.workTicket.timelineGeneration});
+}
+
+bool VulkanLibplaceboProducerBundle::RevokePreparedCandidate(
+    const VideoPresentationWorkTicket& ticket) noexcept
+{
+  if (!m_targetPool)
+    return false;
+  const auto work = m_publication.PreparedWork(ticket);
+  if (!work)
+    return false;
+  const bool retirementRequested = m_publication.RetireSource(ticket.source);
+  if (!retirementRequested)
+    return false;
+  ReclaimTargets();
+  const bool targetStillOwned = m_targetPool->Find(*work) != nullptr;
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-VIDEO-PREPARATION candidate_revoked source={}:{}:{} ticket={} "
+      "workGeneration={} stableOwnershipRevoked={} targetStillOwned={} "
+      "inFlightOwnershipPreserved=true",
+      ticket.source.epoch, ticket.source.sequence, ticket.source.timelineGeneration,
+      ticket.identity.value, work->workGeneration, retirementRequested, targetStillOwned);
+  return true;
+}
+
+RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileInternal(
+    const VideoPictureIdentity& presentationSource,
+    const VideoSourceLifetimeIdentity& currentLifetime,
+    const GuiCompositionColorDomain& color,
+    bool referenceWhiteIsSdr,
+    bool alphaOpaque,
+    CRenderManager* preparationAuthority,
+    const VideoPresentationPreparationSnapshot* preparationSnapshot)
+{
   if (m_revokedCompletedWork)
   {
     ReclaimTargets();
@@ -1162,6 +1276,8 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
       currentLifetime.timelineGeneration == m_source->timelineGeneration;
   const auto renderedSource = m_source;
   bool published = false;
+  bool preparationRetained = false;
+  bool preparationRevoked = false;
   VulkanCompletedVideoTargetPublicationStatus publicationStatus{
       VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE};
   const auto workTicket = m_workTicket;
@@ -1181,7 +1297,9 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
       m_work ? m_work->workGeneration : 0};
   const auto observer = [this, &presentationSource, &currentLifetime, &color, workTicket,
                         referenceWhiteIsSdr, alphaOpaque,
-                        sourceLifetimeCurrent, renderedSource, &published, &publicationStatus](
+                        sourceLifetimeCurrent, renderedSource, preparationAuthority,
+                        preparationSnapshot, &published, &preparationRetained,
+                        &preparationRevoked, &publicationStatus](
                             const RendererCompletionReservation& reservation,
                             LibplaceboRenderTargetResource& target,
                             const TargetRenderUseRecord& use,
@@ -1216,8 +1334,32 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
         m_signalEnvelopePolicy,
         workTicket};
     static_cast<void>(completion);
-    publicationStatus = m_publication.Publish(*m_targetPool, target, candidate, currentLifetime);
-    published = publicationStatus == VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
+    if (preparationSnapshot)
+    {
+      if (!preparationAuthority ||
+          !preparationAuthority->ValidateVideoPresentationPreparationSnapshot(
+              *preparationSnapshot) ||
+          preparationAuthority->GetVideoPresentationWorkTicketState(workTicket.value_or(
+              KODI::VIDEO::VideoPresentationWorkTicket{})) !=
+              KODI::VIDEO::VideoPresentationWorkTicketState::VALID)
+      {
+        preparationRevoked = true;
+        publicationStatus = VulkanCompletedVideoTargetPublicationStatus::STALE_SOURCE;
+      }
+      else
+      {
+        publicationStatus = m_publication.RetainForPreparation(
+            *m_targetPool, target, candidate, currentLifetime);
+        preparationRetained =
+            publicationStatus == VulkanCompletedVideoTargetPublicationStatus::SUCCESS ||
+            publicationStatus == VulkanCompletedVideoTargetPublicationStatus::ALREADY_CURRENT;
+      }
+    }
+    else
+    {
+      publicationStatus = m_publication.Publish(*m_targetPool, target, candidate, currentLifetime);
+      published = publicationStatus == VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
+    }
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-COMPLETION PUBLICATION_RESULT status={} published={} "
                "source={}:{}:{} presentationSource={}:{}:{} canonicalLifetime={}:{} "
@@ -1272,7 +1414,8 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
                  physical != nullptr);
     }
   }
-  if (result.status == RendererCompletionReconcileStatus::SUCCESS && published)
+  if (result.status == RendererCompletionReconcileStatus::SUCCESS &&
+      (published || preparationRetained))
   {
     // The exact work, target and source have already been transferred to the
     // immutable publication and the pool's STABLE entry.  Release only the
@@ -1281,9 +1424,10 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
     ClearCompletedTransaction();
     ReclaimTargets();
   }
-  else if (result.status == RendererCompletionReconcileStatus::SUCCESS && !published)
+  else if (result.status == RendererCompletionReconcileStatus::SUCCESS && !published &&
+           !preparationRetained)
   {
-    if (!sourceLifetimeCurrent)
+    if (!sourceLifetimeCurrent || preparationRevoked)
     {
       const auto revokedWork = *m_work;
       if (!m_targetPool->RequestRelease(revokedWork))

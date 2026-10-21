@@ -117,7 +117,8 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
   VulkanRuntimeGuiGraphInput guiInput{
       *foundation, facts.guiExtent, facts.guiTargetGeneration, facts.guiPoolGeneration,
       facts.guiDescriptorCapacity, facts.samplerApi, facts.descriptorApi, facts.guiPipelineApi,
-      facts.guiImageApi, facts.guiOffscreenApi, facts.guiDrawApi};
+      facts.guiImageApi, facts.guiOffscreenApi, facts.guiDrawApi, facts.guiGeometryApi,
+      facts.guiTextureUploadApi};
   auto guiResult = VulkanRuntimeGuiGraph::Create(guiInput);
   if (guiResult.first != VulkanRuntimeGuiGraphStatus::SUCCESS || !guiResult.second)
   {
@@ -134,6 +135,10 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
       *foundation, gui.get(), facts.guiExtent, facts.compositionPoolGeneration,
       facts.compositionPipelineApi, facts.compositionImageApi, facts.compositionOffscreenApi,
       facts.compositionApi, apis.descriptors, workingDomain.domain};
+  // The runtime has one current and one bounded preparation executor. Their
+  // completed composition targets can overlap while the current frame's PQ
+  // consumer still owns its source, so give this graph the minimum two slots.
+  compositionInput.targetCount = 2;
   auto compositionResult = VulkanRuntimeCompositionGraph::Create(compositionInput);
   if (compositionResult.first != VulkanRuntimeCompositionGraphStatus::SUCCESS ||
       !compositionResult.second)
@@ -190,6 +195,8 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::Create(
   recipe.guiImageApi = facts.guiImageApi;
   recipe.guiOffscreenApi = facts.guiOffscreenApi;
   recipe.guiDrawApi = facts.guiDrawApi;
+  recipe.guiGeometryApi = facts.guiGeometryApi;
+  recipe.guiTextureUploadApi = facts.guiTextureUploadApi;
   // Create(facts) is the explicit full-admission API and therefore retains its
   // mandatory video-graph semantics even when the supplied request is invalid.
   recipe.videoRequest = facts.videoRequest;
@@ -275,6 +282,8 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
   facts.guiImageApi = recipe.guiImageApi;
   facts.guiOffscreenApi = recipe.guiOffscreenApi;
   facts.guiDrawApi = recipe.guiDrawApi;
+  facts.guiGeometryApi = recipe.guiGeometryApi;
+  facts.guiTextureUploadApi = recipe.guiTextureUploadApi;
   facts.videoRequest = recipe.videoRequest.value_or(VulkanLibplaceboProducerBundleRequest{});
   facts.compositionPoolGeneration = recipe.compositionPoolGeneration;
   facts.compositionPipelineApi = recipe.compositionPipelineApi;

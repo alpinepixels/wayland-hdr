@@ -14,6 +14,10 @@ enum class VulkanWaylandPresentationStatus
   COMPLETE,
   INVALID_INPUT,
   ACQUIRE_FAILED,
+  ACQUIRE_PENDING,
+  ACQUIRE_CANCEL_PENDING,
+  ACQUIRE_CANCELLED,
+  ACQUIRE_CANCEL_BLOCKED,
   COMMAND_BEGIN_FAILED,
   COMMAND_END_FAILED,
   SUBMIT_FAILED,
@@ -57,6 +61,10 @@ enum class VulkanWaylandPresentationInvalidInput
   SOURCE_EXECUTION_IDENTITY,
   ACQUIRED_RECORD,
   BARRIER_INTENT,
+  SOURCE_BARRIER_INTENT,
+  DESTINATION_BARRIER_INTENT,
+  SOURCE_READ_BARRIER,
+  POST_COPY_BARRIER_INTENT,
 };
 
 struct VulkanWaylandPresentationNativeApi
@@ -85,8 +93,17 @@ public:
   [[nodiscard]] VulkanWaylandPresentationStatus Reconcile() noexcept;
   [[nodiscard]] bool IsPending() const noexcept
   {
-    return m_state == VulkanWaylandPresentationStatus::PENDING;
+    return m_state == VulkanWaylandPresentationStatus::PENDING ||
+           m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
+           m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+           m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED;
   }
+  [[nodiscard]] VulkanWaylandPresentationStatus Status() const noexcept { return m_state; }
+  [[nodiscard]] uint64_t DiagnosticOpportunityIdentity() const noexcept
+  {
+    return m_diagnosticOpportunityIdentity;
+  }
+  [[nodiscard]] bool AcquireAttempted() const noexcept { return m_acquireAttempted; }
   [[nodiscard]] bool IsWaitingForPresentRelease() const noexcept
   {
     return m_waitingForPresentRelease;
@@ -95,8 +112,16 @@ public:
   {
     return m_acquired;
   }
+  [[nodiscard]] const VulkanWaylandFrameRecord* DiagnosticImageRecord() const noexcept
+  {
+    return m_lifecycle ? m_lifecycle->Record(m_acquired.index) : nullptr;
+  }
   [[nodiscard]] const VulkanCommandRecording& Recording() const noexcept { return m_recording; }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
+  void SetDiagnosticOpportunityIdentity(uint64_t identity) noexcept
+  {
+    m_diagnosticOpportunityIdentity = identity;
+  }
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
   [[nodiscard]] VulkanWaylandPresentationInvalidInput InvalidInputReason() const noexcept
   {
@@ -125,10 +150,14 @@ private:
   VulkanCompletionToken m_token;
   VulkanCommandRecording m_recording;
   VulkanCommandOrigin m_commandOrigin;
+  uint64_t m_diagnosticOpportunityIdentity{};
+  bool m_acquireAttempted{};
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};
   bool m_waitingForPresentRelease{};
+  uint32_t m_pendingSemaphoreIndex{};
+  uint64_t m_pendingAcquireTimeout{};
 };
 
 } // namespace KODI::RENDERING::VULKAN

@@ -30,6 +30,7 @@ const char* ResolveStatusName(VulkanGuiTextureResolveStatus status) noexcept
   {
     case VulkanGuiTextureResolveStatus::READY: return "READY";
     case VulkanGuiTextureResolveStatus::PENDING: return "PENDING";
+    case VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY: return "PENDING_DEPENDENCY";
     case VulkanGuiTextureResolveStatus::INVALID_SOURCE: return "INVALID_SOURCE";
     case VulkanGuiTextureResolveStatus::UNSUPPORTED: return "UNSUPPORTED";
     case VulkanGuiTextureResolveStatus::FAILED_PRE_ISSUE: return "FAILED_PRE_ISSUE";
@@ -40,6 +41,18 @@ const char* ResolveStatusName(VulkanGuiTextureResolveStatus status) noexcept
 } // namespace
 
 VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::Resolve(const CTexture& texture) noexcept
+{
+  return ResolveInternal(texture, false);
+}
+
+VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveForDraw(
+    const CTexture& texture) noexcept
+{
+  return ResolveInternal(texture, true);
+}
+
+VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
+    const CTexture& texture, bool allowPendingDependency) noexcept
 {
   const auto identity = texture.SourceIdentity();
   if (!identity.IsValid() || !m_resolver)
@@ -54,7 +67,8 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::Resolve(const CTe
 
   if (const auto found = m_sources.find(identity); found != m_sources.end())
   {
-    auto result = m_resolver->Resolve(*found->second.snapshot);
+    auto result = allowPendingDependency ? m_resolver->ResolveForDraw(*found->second.snapshot)
+                                         : m_resolver->Resolve(*found->second.snapshot);
     if (result.status == VulkanGuiTextureResolveStatus::INVALID_SOURCE)
     {
       KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
@@ -110,7 +124,8 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::Resolve(const CTe
   }
 
   m_sources.emplace(identity, Entry{replacement});
-  auto result = m_resolver->Resolve(*replacement);
+  auto result = allowPendingDependency ? m_resolver->ResolveForDraw(*replacement)
+                                       : m_resolver->Resolve(*replacement);
   if (result.status == VulkanGuiTextureResolveStatus::INVALID_SOURCE)
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,

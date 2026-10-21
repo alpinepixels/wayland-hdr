@@ -2,6 +2,7 @@
 
 #include "VulkanOutputTargetPool.h"
 #include "VulkanCompositionTargetPool.h"
+#include "VulkanGuiTargetPool.h"
 
 #include <cstdint>
 #include <optional>
@@ -18,6 +19,7 @@ struct VulkanCompletedSdrOutput
   uint64_t outputTransformGeneration{};
   uint64_t realizationGeneration{};
   VulkanCompletionToken completion;
+  std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -25,6 +27,7 @@ struct VulkanCompletedSdrOutput
            executionContext.IsValid() &&
            view.handle.executionContext == executionContext && source.IsValid() &&
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
+           (!guiContentIdentity || guiContentIdentity->IsValid()) &&
            source.executionContext == executionContext && outputTransformGeneration != 0 &&
            realizationGeneration != 0 && completion.IsValid() &&
            completion.executionContext == executionContext &&
@@ -63,7 +66,17 @@ private:
 class VulkanCompletedSdrOutputPublication final
 {
 public:
+  enum class PublishResult
+  {
+    PUBLISHED,
+    OCCUPIED,
+    INVALID_OUTPUT,
+  };
+
   [[nodiscard]] bool Publish(VulkanCompletedSdrOutput output) noexcept;
+  //! On rejection the caller retains the original completed output and its exact lease.
+  [[nodiscard]] PublishResult TryPublish(VulkanCompletedSdrOutput& output) noexcept;
+  [[nodiscard]] bool TransferCurrentTo(VulkanCompletedSdrOutputPublication& destination) noexcept;
   [[nodiscard]] bool AcquireRead(VulkanCompletedSdrOutputReadLease& lease) noexcept;
   [[nodiscard]] bool RecordReadLayoutBarrier(const VulkanCompletedSdrOutputReadLease& lease,
                                              VkCommandBuffer commandBuffer,
@@ -77,6 +90,8 @@ public:
   {
     return m_current;
   }
+  //! Read-only publication ownership observation; this does not acquire or release a lease.
+  [[nodiscard]] uint32_t ReaderCount() const noexcept { return m_readers; }
 
 private:
   friend class VulkanCompletedSdrOutputReadLease;

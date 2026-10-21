@@ -6,6 +6,11 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "application/AppInboundProtocol.h"
+#include "application/Application.h"
+#include "application/ApplicationWakeSignal.h"
+#include "ServiceBroker.h"
+#include "messaging/ApplicationMessenger.h"
 #include "threads/Event.h"
 #include "threads/IRunnable.h"
 #include "threads/test/TestHelpers.h"
@@ -14,6 +19,7 @@
 #include <initializer_list>
 #include <memory>
 #include <stdio.h>
+#include <thread>
 #include <vector>
 
 using namespace XbmcThreads;
@@ -752,4 +758,221 @@ TEST(TestMassEvent, Polling)
 
   RunMassEventTest(m,false);
   delete g_event;
+}
+
+// S3a: waking the application is separate from a Wayland render permit.
+TEST(TestApplicationWakeSignal, EarlierNotificationCannotBeLost)
+{
+  CApplicationWakeSignal signal;
+  const auto observed = signal.Snapshot();
+  signal.Notify();
+  EXPECT_TRUE(signal.WaitForChangeFor(observed, 0ms));
+  EXPECT_NE(observed, signal.Snapshot());
+}
+
+TEST(TestApplicationWakeSignal, NotifyReleasesWaitingOwner)
+{
+  CApplicationWakeSignal signal;
+  const auto observed = signal.Snapshot();
+  std::atomic_bool released{false};
+  std::thread waiter([&] { released = signal.WaitForChangeFor(observed, 5s); });
+  signal.Notify();
+  waiter.join();
+  EXPECT_TRUE(released);
+}
+
+TEST(TestApplicationWakeSignal, UnchangedGenerationCannotGrantWake)
+{
+  CApplicationWakeSignal signal;
+  const auto observed = signal.Snapshot();
+  EXPECT_FALSE(signal.WaitForChangeFor(observed, 0ms));
+  signal.Notify();
+  const auto current = signal.Snapshot();
+  EXPECT_FALSE(signal.WaitForChangeFor(current, 0ms));
+}
+
+TEST(TestApplicationWakeSignal, CloseIsTerminalAndReleasesWaiter)
+{
+  CApplicationWakeSignal signal;
+  const auto observed = signal.Snapshot();
+  std::atomic_bool released{false};
+  std::thread waiter([&] { released = signal.WaitForChangeFor(observed, 5s); });
+  signal.Close();
+  waiter.join();
+  EXPECT_TRUE(released);
+  EXPECT_TRUE(signal.IsClosed());
+  EXPECT_TRUE(signal.WaitForChangeFor(observed, 0ms));
+}
+
+TEST(TestApplicationWakeSignal, ClosedPortCannotAccumulateNewNotifications)
+{
+  CApplicationWakeSignal signal;
+  signal.Close();
+  const auto finalGeneration = signal.Snapshot();
+  signal.Notify();
+  EXPECT_EQ(finalGeneration, signal.Snapshot());
+  EXPECT_FALSE(signal.WaitForChangeFor(finalGeneration, 0ms));
+}
+
+
+// S3b.2: exercise the real S3a producer path, not just the notification primitive.
+// These tests do not introduce any application-loop suspension.
+TEST(TestApplicationWakePort, InputEnqueueNotifiesOwner)
+{
+  CAppInboundProtocol port(g_application);
+  const auto observed = port.WorkAvailable().Snapshot();
+  XBMC_Event input{};
+  input.type = XBMC_MOUSEMOTION;
+  ASSERT_TRUE(port.OnEvent(input));
+  EXPECT_TRUE(port.WorkAvailable().WaitForChangeFor(observed, 0ms));
+  port.Close();
+}
+
+TEST(TestApplicationWakePort, ConcurrentInputNotificationCannotBeLost)
+{
+  CAppInboundProtocol port(g_application);
+  const auto observed = port.WorkAvailable().Snapshot();
+  XBMC_Event input{};
+  input.type = XBMC_MOUSEMOTION;
+  std::atomic_bool accepted{false};
+  std::thread producer([&] { accepted.store(port.OnEvent(input)); });
+  const bool woken = port.WorkAvailable().WaitForChangeFor(observed, 5s);
+  producer.join();
+  EXPECT_TRUE(accepted.load());
+  EXPECT_TRUE(woken);
+  port.Close();
+}
+
+TEST(TestApplicationWakePort, InputWakeDoesNotGrantPresentationAndCallbackWakeAdmitsOnce)
+{
+  CAppInboundProtocol port(g_application);
+  bool callbackReady{false};
+  unsigned int nativeAttempts{0};
+  const auto attemptIfPermitted = [&] {
+    if (callbackReady)
+    {
+      ++nativeAttempts;
+      callbackReady = false; // one exact callback permit is consumed once
+    }
+  };
+
+  auto observed = port.WorkAvailable().Snapshot();
+  XBMC_Event input{};
+  input.type = XBMC_MOUSEMOTION;
+  ASSERT_TRUE(port.OnEvent(input));
+  EXPECT_TRUE(port.WorkAvailable().WaitForChangeFor(observed, 0ms));
+  attemptIfPermitted();
+  EXPECT_EQ(nativeAttempts, 0U)
+      << "input wakes owner processing but cannot grant Wayland presentation permission";
+
+  observed = port.WorkAvailable().Snapshot();
+  std::atomic_bool ownerWoke{false};
+  std::thread owner([&] {
+    ownerWoke = port.WorkAvailable().WaitForChangeFor(observed, 5s);
+    if (ownerWoke.load())
+      attemptIfPermitted();
+  });
+  callbackReady = true;
+  port.NotifyWorkAvailable(); // the exact callback completion uses this same wake channel
+  owner.join();
+
+  EXPECT_TRUE(ownerWoke.load());
+  EXPECT_EQ(nativeAttempts, 1U);
+  attemptIfPermitted();
+  EXPECT_EQ(nativeAttempts, 1U) << "repeated owner work cannot reuse a consumed callback permit";
+  port.Close();
+}
+
+TEST(TestApplicationWakePort, CloseWakesAndRejectsFurtherInput)
+{
+  CAppInboundProtocol port(g_application);
+  const auto observed = port.WorkAvailable().Snapshot();
+  port.Close();
+  EXPECT_TRUE(port.WorkAvailable().WaitForChangeFor(observed, 0ms));
+  EXPECT_TRUE(port.WorkAvailable().IsClosed());
+  const auto closedGeneration = port.WorkAvailable().Snapshot();
+  XBMC_Event input{};
+  input.type = XBMC_MOUSEMOTION;
+  EXPECT_FALSE(port.OnEvent(input));
+  EXPECT_EQ(closedGeneration, port.WorkAvailable().Snapshot());
+}
+
+
+// S3b.3 prerequisite: prove that *real messenger queue admission* notifies
+// the application owner, independently of Wayland frame callback permission.
+// This does not assert that the full application loop is safe to wait.
+namespace
+{
+struct ScopedMessengerWakePort
+{
+  std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+  std::shared_ptr<CAppInboundProtocol> current{std::make_shared<CAppInboundProtocol>(g_application)};
+
+  ScopedMessengerWakePort() { CServiceBroker::RegisterAppPort(current); }
+  ~ScopedMessengerWakePort()
+  {
+    CServiceBroker::RegisterAppPort(std::move(previous));
+    current->Close();
+  }
+};
+} // namespace
+
+TEST(TestApplicationMessengerWake, NormalQueueAdmissionWakesOwner)
+{
+  ScopedMessengerWakePort port;
+  KODI::MESSAGING::CApplicationMessenger messenger;
+  const auto before = port.current->WorkAvailable().Snapshot();
+  messenger.PostMsg(TMSG_CALLBACK);
+  EXPECT_TRUE(port.current->WorkAvailable().WaitForChangeFor(before, 0ms));
+  messenger.Cleanup();
+}
+
+TEST(TestApplicationMessengerWake, WindowQueueAdmissionWakesOwner)
+{
+  ScopedMessengerWakePort port;
+  KODI::MESSAGING::CApplicationMessenger messenger;
+  const auto before = port.current->WorkAvailable().Snapshot();
+  messenger.PostMsg(TMSG_GUI_MESSAGE);
+  EXPECT_TRUE(port.current->WorkAvailable().WaitForChangeFor(before, 0ms));
+  messenger.Cleanup();
+}
+
+TEST(TestApplicationMessengerWake, CrossThreadQuitEnqueueDoesNotRequireFrameCallback)
+{
+  ScopedMessengerWakePort port;
+  KODI::MESSAGING::CApplicationMessenger messenger;
+  const auto before = port.current->WorkAvailable().Snapshot();
+  std::thread producer([&] { messenger.PostMsg(TMSG_QUIT); });
+  const bool notified = port.current->WorkAvailable().WaitForChangeFor(before, 5s);
+  producer.join();
+  EXPECT_TRUE(notified);
+  messenger.Cleanup();
+  // Queue admission is tested, not the application shutdown handler.
+}
+
+TEST(TestApplicationMessengerWake, ClosedPortIgnoresLaterMessages)
+{
+  ScopedMessengerWakePort port;
+  KODI::MESSAGING::CApplicationMessenger messenger;
+  port.current->Close();
+  const auto closedGeneration = port.current->WorkAvailable().Snapshot();
+  messenger.PostMsg(TMSG_CALLBACK);
+  EXPECT_EQ(closedGeneration, port.current->WorkAvailable().Snapshot());
+  messenger.Cleanup();
+}
+
+TEST(TestApplicationMessengerWake, RegistrationChangeNotifiesOnlyCurrentPort)
+{
+  ScopedMessengerWakePort first;
+  auto second = std::make_shared<CAppInboundProtocol>(g_application);
+  KODI::MESSAGING::CApplicationMessenger messenger;
+  const auto beforeFirst = first.current->WorkAvailable().Snapshot();
+  const auto beforeSecond = second->WorkAvailable().Snapshot();
+  CServiceBroker::RegisterAppPort(second);
+  messenger.PostMsg(TMSG_CALLBACK);
+  EXPECT_EQ(beforeFirst, first.current->WorkAvailable().Snapshot());
+  EXPECT_TRUE(second->WorkAvailable().WaitForChangeFor(beforeSecond, 0ms));
+  CServiceBroker::RegisterAppPort(first.current);
+  messenger.Cleanup();
+  second->Close();
 }

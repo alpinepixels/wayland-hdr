@@ -7,6 +7,7 @@
 
 #include "LibplaceboBackend.h"
 #include "RendererCompletion.h"
+#include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 #include "rendering/GraphicsRenderTargetIdentity.h"
 
 #include <cstdint>
@@ -144,6 +145,81 @@ struct RendererPresentationUseIdentity
   {
     return !(*this == other);
   }
+};
+
+// A preparation read protects exact completed target content for a
+// non-presenting consumer (for example early VIDEO_GUI preparation). It is
+// deliberately distinct from RendererPresentationUseIdentity: it conveys no
+// presentation/currentness authority and never changes content lifecycle.
+struct RendererPreparationReadIdentity
+{
+  KODI::VIDEO::VideoPresentationWorkTicketIdentity workTicketIdentity;
+  VideoPictureIdentity source;
+  RendererWorkIdentity renderedWork;
+  RenderTargetContentIdentity content;
+  LibplaceboRenderTargetIdentity target;
+  GraphicsExecutionContextIdentity executionContext;
+  uint64_t useGeneration{};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return workTicketIdentity.IsValid() && source.IsPresentationAdmissible() &&
+           renderedWork.IsValid() && content.IsValid() &&
+           target.IsValid() && executionContext.IsValid() && useGeneration != 0 &&
+           content.target == target && content.renderedWork == renderedWork &&
+           target.executionContext == executionContext;
+  }
+  bool operator==(const RendererPreparationReadIdentity&) const = default;
+};
+
+enum class RendererPreparationReadLifecycle
+{
+  PROVISIONAL,
+  PENDING,
+  FAILED_CONTAINMENT,
+};
+
+struct TargetPreparationReadRecord
+{
+  RendererPreparationReadIdentity identity;
+  RendererPreparationReadLifecycle lifecycle{RendererPreparationReadLifecycle::PROVISIONAL};
+};
+
+class LibplaceboRenderTargetResource;
+
+// Move-only pre-submit lease. Destruction/cancel releases only a provisional
+// read; accepted or uncertain reads are retained by the target until exact
+// completion reconciliation.
+class LibplaceboTargetPreparationReadLease final
+{
+public:
+  LibplaceboTargetPreparationReadLease() = default;
+  ~LibplaceboTargetPreparationReadLease();
+  LibplaceboTargetPreparationReadLease(const LibplaceboTargetPreparationReadLease&) = delete;
+  LibplaceboTargetPreparationReadLease& operator=(
+      const LibplaceboTargetPreparationReadLease&) = delete;
+  LibplaceboTargetPreparationReadLease(LibplaceboTargetPreparationReadLease&&) noexcept;
+  LibplaceboTargetPreparationReadLease& operator=(
+      LibplaceboTargetPreparationReadLease&&) noexcept;
+
+  [[nodiscard]] bool IsValid() const noexcept { return m_target != nullptr && m_active; }
+  [[nodiscard]] const RendererPreparationReadIdentity& Identity() const noexcept
+  {
+    return m_identity;
+  }
+  [[nodiscard]] bool Cancel() noexcept;
+  [[nodiscard]] bool MarkSubmitted() noexcept;
+
+private:
+  friend class LibplaceboRenderTargetResource;
+  LibplaceboTargetPreparationReadLease(LibplaceboRenderTargetResource* target,
+                                       RendererPreparationReadIdentity identity) noexcept
+    : m_target(target), m_identity(std::move(identity)), m_active(true)
+  {
+  }
+  LibplaceboRenderTargetResource* m_target{};
+  RendererPreparationReadIdentity m_identity;
+  bool m_active{};
 };
 
 enum class RendererPresentationUseLifecycle
@@ -295,10 +371,21 @@ public:
   [[nodiscard]] uint32_t BorrowCount() const { return m_borrows; }
   [[nodiscard]] uint32_t OutstandingUseCount() const;
   [[nodiscard]] uint32_t PendingPresenterUseCount() const;
+  [[nodiscard]] uint32_t PreparationReadUseCount() const
+  {
+    return static_cast<uint32_t>(m_preparationReads.size());
+  }
+  [[nodiscard]] bool HasPreparationRead(
+      const RendererPreparationReadIdentity& identity) const noexcept;
   [[nodiscard]] uint32_t RenderUseRecordCount() const
   {
     return static_cast<uint32_t>(m_outstandingWork.size());
   }
+  //! Emit a bounded, read-only snapshot of this target's physical owners/readers.
+  void RecordFlightOwnershipSnapshot(uint64_t snapshotIdentity,
+                                     uint64_t poolIdentity,
+                                     uint64_t entryIndex,
+                                     uint16_t poolState) const noexcept;
   [[nodiscard]] const std::optional<RenderTargetContentRecord>& CurrentContent() const
   {
     return m_content;
@@ -365,6 +452,19 @@ public:
       const RendererPresentationUseIdentity& use, bool submitted);
   [[nodiscard]] LibplaceboRenderTargetStatus ReconcilePresentationUse(
       const RendererPresentationCompletionToken& completion);
+  [[nodiscard]] LibplaceboRenderTargetStatus ReservePreparationRead(
+      const VideoPictureIdentity& source,
+      KODI::VIDEO::VideoPresentationWorkTicketIdentity workTicketIdentity,
+      const RendererWorkIdentity& work,
+      const RenderTargetContentIdentity& content,
+      const GraphicsExecutionContextIdentity& context,
+      LibplaceboTargetPreparationReadLease& lease);
+  [[nodiscard]] LibplaceboRenderTargetStatus CancelPreparationRead(
+      const RendererPreparationReadIdentity& use) noexcept;
+  [[nodiscard]] LibplaceboRenderTargetStatus SubmitPreparationRead(
+      const RendererPreparationReadIdentity& use, bool submitted) noexcept;
+  [[nodiscard]] LibplaceboRenderTargetStatus ReconcilePreparationRead(
+      const RendererPreparationReadIdentity& use, RendererCompletionState completion) noexcept;
 
 private:
   friend class LibplaceboRenderTargetBorrow;
@@ -389,6 +489,8 @@ private:
   uint32_t m_borrows{};
   std::vector<TargetRenderUseRecord> m_outstandingWork;
   std::vector<TargetPresenterUseRecord> m_presenterUses;
+  std::vector<TargetPreparationReadRecord> m_preparationReads;
+  uint64_t m_nextPreparationReadGeneration{};
   std::optional<RenderTargetContentRecord> m_content;
   bool m_retirementRequested{};
 };

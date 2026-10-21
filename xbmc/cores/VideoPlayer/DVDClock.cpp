@@ -204,7 +204,7 @@ bool CDVDClock::SetSpeedLocked(int iSpeed)
       return false;
     m_pauseClock = m_videoRefClock->GetTime();
 
-    CLog::Log(LOGWARNING,
+    CLog::Log(LOGINFO,
               "CLOCKSPEED applied requested={} paused=true pauseClock={}",
               iSpeed,
               m_pauseClock);
@@ -230,7 +230,7 @@ bool CDVDClock::SetSpeedLocked(int iSpeed)
           static_cast<double>(current - m_startClock) * newfreq / m_systemUsed);
   m_systemUsed = newfreq;
 
-  CLog::Log(LOGWARNING,
+  CLog::Log(LOGINFO,
             "CLOCKSPEED applied requested={} paused=false pauseClock={} systemUsed={}",
             iSpeed,
             m_pauseClock,
@@ -318,7 +318,7 @@ void CDVDClock::Discontinuity(double clock, double absolute)
                        m_iDisc != clock || m_bReset || m_systemAdjust != 0 ||
                        m_speedAdjust != 0;
 
-  CLog::Log(LOGWARNING,
+  CLog::Log(LOGINFO,
             "CLOCK discontinuity pts={} timeline={}",
             clock,
             m_timelineGeneration);
