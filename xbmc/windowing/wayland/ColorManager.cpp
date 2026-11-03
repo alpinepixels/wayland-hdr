@@ -16,6 +16,7 @@
 #include "Registry.h"
 #include "ServiceBroker.h"
 #include "WinEventsWayland.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 #include "commons/ilog.h"
 #include "messaging/ApplicationMessenger.h"
 #include "utils/FlightRecorder.h"
@@ -27,6 +28,142 @@
 #include <exception>
 #include <mutex>
 #include <optional>
+
+using namespace KODI::WINDOWING::WAYLAND;
+
+bool CWaylandIdleSdrRecoveryState::Retain(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+    uint64_t qualification)
+{
+  if (!command.IsTransportValid() ||
+      command.authorization.owner != KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL ||
+      qualification == 0 || qualification != command.qualificationGeneration ||
+      command.policy.desiredOutput.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709 ||
+      command.policy.desiredOutput.mode != KODI::VIDEO::VideoOutputMode::SDR ||
+      command.authorization.handle != RenderFrameHandle::ReservedPresentation())
+  {
+    return false;
+  }
+
+  std::scoped_lock lock(m_mutex);
+  if (m_pending &&
+      (qualification < m_pending->qualification ||
+       (qualification == m_pending->qualification &&
+        command.mailboxGeneration <= m_pending->command.mailboxGeneration)))
+  {
+    return false;
+  }
+  m_pending = Item{command, qualification, DeliveryState::READY};
+  return true;
+}
+
+std::optional<CWaylandIdleSdrRecoveryState::Item> CWaylandIdleSdrRecoveryState::Peek() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_pending;
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+CWaylandIdleSdrRecoveryState::Take(const Item& expected)
+{
+  std::scoped_lock lock(m_mutex);
+  if (!m_pending || expected.qualification == 0 ||
+      expected.qualification != m_pending->qualification ||
+      expected.command.qualificationGeneration != m_pending->command.qualificationGeneration ||
+      expected.command.mailboxGeneration != m_pending->command.mailboxGeneration)
+  {
+    return std::nullopt;
+  }
+  auto command = std::move(m_pending->command);
+  m_pending.reset();
+  return command;
+}
+
+bool CWaylandIdleSdrRecoveryState::Reconcile(
+    const Item& expected,
+    KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus result)
+{
+  using Delivery = KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
+  std::scoped_lock lock(m_mutex);
+  if (!m_pending || expected.qualification != m_pending->qualification ||
+      expected.command.qualificationGeneration != m_pending->command.qualificationGeneration ||
+      expected.command.mailboxGeneration != m_pending->command.mailboxGeneration)
+    return false;
+
+  switch (result)
+  {
+    case Delivery::ACCEPTED:
+    case Delivery::DUPLICATE:
+    case Delivery::STALE:
+    case Delivery::REJECTED:
+    case Delivery::INVALID:
+      // These results terminalize this exact command: it was admitted, already admitted,
+      // superseded, rejected, or malformed. A later command must carry new exact identity.
+      m_pending.reset();
+      return true;
+    case Delivery::PENDING:
+      // Physical replacement began, so this command itself must never be resubmitted. Keep its
+      // generation as an explicit marker until a newly qualified successor replaces it.
+      m_pending->deliveryState = DeliveryState::WAITING_FOR_EXACT_SUCCESSOR;
+      return true;
+    case Delivery::UNAVAILABLE:
+      // No ownership transfer occurred. Preserve the exact command, but wait for an explicit
+      // owner-availability notification instead of retrying it on every MessagePump pass.
+      m_pending->deliveryState = DeliveryState::WAITING_FOR_OWNER_AVAILABILITY;
+      return true;
+  }
+  return false;
+}
+
+void CWaylandIdleSdrRecoveryState::OwnerAvailabilityChanged()
+{
+  std::scoped_lock lock(m_mutex);
+  if (m_pending && m_pending->deliveryState == DeliveryState::WAITING_FOR_OWNER_AVAILABILITY)
+    m_pending->deliveryState = DeliveryState::READY;
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus>
+KODI::WINDOWING::WAYLAND::ServiceWaylandIdleSdrRecoveryState(
+    CWaylandIdleSdrRecoveryState& state,
+    const std::function<WaylandPendingOutputSuccessorStatus(
+        const KODI::VIDEO::CurrentOutputAuthorizationCommand&)>& validate,
+    const std::function<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus(
+        const KODI::VIDEO::CurrentOutputAuthorizationCommand&)>& submit)
+{
+  using Delivery = KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
+  using Status = WaylandPendingOutputSuccessorStatus;
+  if (!validate || !submit)
+    return Delivery::INVALID;
+
+  const auto item = state.Peek();
+  if (!item)
+    return std::nullopt;
+  if (item->deliveryState != CWaylandIdleSdrRecoveryState::DeliveryState::READY)
+    return std::nullopt;
+  const auto validity = validate(item->command);
+  if (validity == Status::CLOSED)
+  {
+    static_cast<void>(state.Reconcile(*item, Delivery::UNAVAILABLE));
+    return Delivery::UNAVAILABLE;
+  }
+  if (validity == Status::INVALID)
+  {
+    static_cast<void>(state.Reconcile(*item, Delivery::INVALID));
+    return Delivery::INVALID;
+  }
+  if (validity == Status::STALE || validity == Status::DUPLICATE)
+  {
+    const auto result = validity == Status::STALE ? Delivery::STALE : Delivery::DUPLICATE;
+    static_cast<void>(state.Reconcile(*item, result));
+    return result;
+  }
+
+  // Keep the exact item resident while the callback runs. Reentrant retention can replace it;
+  // reconciliation below is identity-checked and therefore cannot consume that newer command.
+  const auto result = submit(item->command);
+  static_cast<void>(state.Reconcile(*item, result));
+  return result;
+}
 
 #ifdef HAS_WAYLAND_COLOR_MANAGEMENT
 
@@ -1624,6 +1761,54 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
   return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::INVALID, "UNREACHABLE");
 }
 
+bool CColorManager::RetainIdleSdrRecovery(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+    uint64_t replacementQualification)
+{
+  return m_idleSdrRecovery.Retain(command, replacementQualification);
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+CColorManager::PeekIdleSdrRecovery(uint64_t& qualification)
+{
+  const auto item = m_idleSdrRecovery.Peek();
+  qualification = item ? item->qualification : 0;
+  return item ? std::optional{item->command} : std::nullopt;
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+CColorManager::TakeIdleSdrRecovery(uint64_t currentQualification)
+{
+  const auto item = m_idleSdrRecovery.Peek();
+  if (!item || currentQualification == 0 || item->qualification != currentQualification)
+    return std::nullopt;
+  return m_idleSdrRecovery.Take(*item);
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+CColorManager::TakeIdleSdrRecovery(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& expected,
+    uint64_t currentQualification)
+{
+  return m_idleSdrRecovery.Take({expected, currentQualification});
+}
+
+WaylandPendingOutputSuccessorStatus CColorManager::ValidateIdleSdrRecovery(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  return m_activeOutputTransactionCoordinator
+             ? m_activeOutputTransactionCoordinator->ValidatePendingOutputSuccessor(command)
+             : WaylandPendingOutputSuccessorStatus::CLOSED;
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus>
+CColorManager::ServiceIdleSdrRecovery(const IdleSdrRecoverySubmitter& submitter)
+{
+  return ServiceWaylandIdleSdrRecoveryState(
+      m_idleSdrRecovery,
+      [this](const auto& command) { return ValidateIdleSdrRecovery(command); }, submitter);
+}
+
 void CColorManager::SetQualifiedOutputSurfaceTransitionHandler(
     QualifiedOutputSurfaceTransitionHandler handler)
 {
@@ -2923,6 +3108,50 @@ KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
 CColorManager::SubmitCurrentOutputAuthorizationCommand(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& /*command*/,
     bool /*requireGuiParticipant*/)
+{
+  return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
+}
+
+bool CColorManager::RetainIdleSdrRecovery(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+    uint64_t replacementQualification)
+{
+  return m_idleSdrRecovery.Retain(command, replacementQualification);
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+CColorManager::PeekIdleSdrRecovery(uint64_t& qualification)
+{
+  const auto item = m_idleSdrRecovery.Peek();
+  qualification = item ? item->qualification : 0;
+  return item ? std::optional{item->command} : std::nullopt;
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+CColorManager::TakeIdleSdrRecovery(uint64_t currentQualification)
+{
+  const auto item = m_idleSdrRecovery.Peek();
+  if (!item || currentQualification == 0 || item->qualification != currentQualification)
+    return std::nullopt;
+  return m_idleSdrRecovery.Take(*item);
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+CColorManager::TakeIdleSdrRecovery(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& expected,
+    uint64_t currentQualification)
+{
+  return m_idleSdrRecovery.Take({expected, currentQualification});
+}
+
+WaylandPendingOutputSuccessorStatus CColorManager::ValidateIdleSdrRecovery(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& /*command*/)
+{
+  return WaylandPendingOutputSuccessorStatus::CLOSED;
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus>
+CColorManager::ServiceIdleSdrRecovery(const IdleSdrRecoverySubmitter& /*submitter*/)
 {
   return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
 }

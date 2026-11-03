@@ -415,6 +415,8 @@ public:
       const CurrentOutputAuthorizationCommand& command);
   [[nodiscard]] SystemNeutralOutputCompletionLedgerResult Complete(
       const CurrentOutputAuthorizationCommand& command, bool physicalSuccess);
+  [[nodiscard]] SystemNeutralOutputCompletionLedgerResult Cancel(
+      const CurrentOutputAuthorizationCommand& command);
   void CancelPending() noexcept;
 
 private:

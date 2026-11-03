@@ -4748,7 +4748,33 @@ void CRenderManager::NotifyOutputAdapterChange()
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
 }
 
-void CRenderManager::NotifySurfaceReplacement()
+void CRenderManager::NotifySurfaceReplacement(uint64_t invalidationIdentity)
+{
+  {
+    std::unique_lock lock(m_presentlock);
+    if (m_idleSdrCommandDispatchInFlight)
+    {
+      // A reentrant callback records its exact protocol identity. The dispatch owner reconciles
+      // it after the external call returns and the queued copy is later acknowledged by identity.
+      m_idleSdrSurfaceReplacementObservedDuringDispatch = true;
+      if (invalidationIdentity != 0)
+        m_idleSdrSurfaceReplacementIdentitiesDuringDispatch.push_back(invalidationIdentity);
+      return;
+    }
+    if (invalidationIdentity != 0 &&
+        m_preprocessedSurfaceReplacementIdentities.erase(invalidationIdentity) != 0)
+    {
+      CLog::Log(LOGDEBUG,
+                "OUTPUT-IDLE-SDR-SUCCESSOR state=EXACT_QUEUED_REPLACEMENT_ALREADY_RECONCILED "
+                "invalidation={}",
+                invalidationIdentity);
+      return;
+    }
+  }
+  ProcessSurfaceReplacement();
+}
+
+void CRenderManager::ProcessSurfaceReplacement()
 {
   std::optional<AuthorityRevocationSnapshot> revocation;
   {
@@ -4777,13 +4803,18 @@ void CRenderManager::NotifySurfaceReplacement()
   // transition.  If the frame changed during fanout, exact construction fails
   // closed and the normal current-frame publisher owns the successor.
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> successor;
+  std::optional<PresentationFrame> successorFrame;
   if (revocation)
   {
     std::unique_lock lock(m_presentlock);
     const PresentationFrame current = GetCurrentPresentation();
     if (const auto command = BuildCurrentOutputAuthorizationCommandLocked(
             current, m_dvdClock.GetTimingSnapshot().timelineGeneration))
+    {
       successor = PublishOutputShadowCommandAndCopyLocked(*command);
+      if (successor)
+        successorFrame = current;
+    }
   }
 
   if (successor)
@@ -4858,6 +4889,58 @@ void CRenderManager::NotifySurfaceReplacement()
         handoffStatus == Status::PENDING)
     {
       DrainOutputShadowMailbox();
+
+      // Surface replacement reset the collector, including its producer
+      // publication-generation joins. Re-sample the existing surface, target
+      // and GUI producers once for this newly accepted exact successor. This
+      // is preparation only: the collector and image-description coordinator
+      // still validate current source, output mailbox, qualification and target
+      // generations before any physical contract can be promoted. Without this
+      // bounded re-collection, recovery depended on a later renderer pass to
+      // happen to publish the same producer snapshots again.
+      if (successorFrame)
+        CollectOutputPreparationProducerSnapshotsAfterRender(*successorFrame);
+    }
+  }
+  else if (revocation)
+  {
+    // The idle-SDR request is transferred out of the player mailbox, so it is
+    // not available from GetCurrentPresentation() after CloseFile(). If that
+    // request caused this EGL surface replacement, its original mailbox and
+    // qualification cannot adopt the replacement lifetime. Retire that exact
+    // transfer and publish a fresh system-neutral successor. The platform
+    // still validates the replacement surface and owns physical activation;
+    // this only restores the missing successor handoff.
+    std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> transferredIdle;
+    {
+      std::unique_lock lock(m_presentlock);
+      std::unique_lock shadowLock(m_outputShadowMutex);
+      if (m_transferredCanonicalIdleSdrSuccessor &&
+          m_transferredCanonicalIdleSdrSuccessor->authorization.owner ==
+              KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL)
+      {
+        transferredIdle = m_transferredCanonicalIdleSdrSuccessor;
+        m_transferredCanonicalIdleSdrSuccessor.reset();
+      }
+    }
+
+    if (transferredIdle)
+    {
+      if (auto* winSystem = CServiceBroker::GetWinSystem())
+      {
+        const auto cancelled =
+            winSystem->CancelSystemNeutralOutputAuthorizationCommand(*transferredIdle);
+        CLog::Log(LOGDEBUG,
+                  "OUTPUT-IDLE-SDR-SUCCESSOR state=SUPERSEDED_BY_SURFACE_REPLACEMENT "
+                  "mailbox={} qualification={} ledgerResult={}",
+                  transferredIdle->mailboxGeneration, transferredIdle->qualificationGeneration,
+                  static_cast<int>(cancelled));
+      }
+
+      const bool reissued = PublishCanonicalIdleSdrSuccessor(true);
+      CLog::Log(reissued ? LOGINFO : LOGDEBUG,
+                "OUTPUT-IDLE-SDR-SUCCESSOR state={} reason=SURFACE_REPLACEMENT_SUCCESSOR",
+                reissued ? "REQUALIFIED" : "NOT_REISSUED");
     }
   }
 }
@@ -7914,6 +7997,10 @@ void CRenderManager::RevokeOutputShadowAuthorizationLocked(
       coordinator.GetPending().has_value() ||
       coordinator.GetActive().has_value() ||
       !coordinator.GetRetiring().empty();
+  const bool transferredSystemNeutralCommand =
+      m_transferredCanonicalIdleSdrSuccessor &&
+      m_transferredCanonicalIdleSdrSuccessor->authorization.owner ==
+          KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL;
 
   if (invalidationPending)
   {
@@ -12341,6 +12428,11 @@ void CRenderManager::ClosePresentationAdmission()
 
 bool CRenderManager::RequestCanonicalIdleSdrSuccessor()
 {
+  return PublishCanonicalIdleSdrSuccessor(false);
+}
+
+bool CRenderManager::PublishCanonicalIdleSdrSuccessor(bool retainForOwnerService)
+{
   using namespace KODI::VIDEO;
 
   std::optional<CurrentOutputAuthorizationCommand> command;
@@ -12386,13 +12478,61 @@ bool CRenderManager::RequestCanonicalIdleSdrSuccessor()
 
   auto* winSystem = CServiceBroker::GetWinSystem();
   using DeliveryStatus = CurrentOutputAuthorizationCommandDeliveryStatus;
-  const auto delivery = winSystem
-                            ? winSystem->DeliverCurrentOutputAuthorizationCommandWithStatus(
-                                  *command)
-                            : DeliveryStatus::UNAVAILABLE;
+  DeliveryStatus delivery{DeliveryStatus::UNAVAILABLE};
+  bool trackedPlatformDispatch{false};
+  if (winSystem && retainForOwnerService &&
+      winSystem->SupportsCanonicalIdleSdrRecoveryService())
+  {
+    // The command is already exact and mailbox-qualified. Retention transfers only the
+    // obligation; the later Wayland owner pass repeats all physical/coordinator qualification.
+    delivery = winSystem->RetainCanonicalIdleSdrSuccessor(*command)
+                   ? DeliveryStatus::PENDING
+                   : DeliveryStatus::REJECTED;
+  }
+  else if (winSystem)
+  {
+    {
+      std::unique_lock lock(m_presentlock);
+      m_idleSdrCommandDispatchInFlight = true;
+      m_idleSdrSurfaceReplacementObservedDuringDispatch = false;
+      m_idleSdrSurfaceReplacementIdentitiesDuringDispatch.clear();
+      trackedPlatformDispatch = true;
+    }
+    delivery = winSystem->DeliverCurrentOutputAuthorizationCommandWithStatus(*command);
+  }
   if (delivery != DeliveryStatus::ACCEPTED && delivery != DeliveryStatus::DUPLICATE &&
       delivery != DeliveryStatus::PENDING)
   {
+    bool observedDuringDispatch{false};
+    std::vector<uint64_t> invalidationIdentities;
+    if (trackedPlatformDispatch)
+    {
+      std::unique_lock lock(m_presentlock);
+      m_idleSdrCommandDispatchInFlight = false;
+      observedDuringDispatch = m_idleSdrSurfaceReplacementObservedDuringDispatch;
+      m_idleSdrSurfaceReplacementObservedDuringDispatch = false;
+      invalidationIdentities.swap(m_idleSdrSurfaceReplacementIdentitiesDuringDispatch);
+    }
+    if (winSystem && winSystem->SupportsCanonicalIdleSdrRecoveryService())
+    {
+      auto queued = winSystem->GetOutputAuthorityInvalidationIdsForCommand(*command);
+      invalidationIdentities.insert(invalidationIdentities.end(), queued.begin(), queued.end());
+    }
+    std::sort(invalidationIdentities.begin(), invalidationIdentities.end());
+    invalidationIdentities.erase(
+        std::unique(invalidationIdentities.begin(), invalidationIdentities.end()),
+        invalidationIdentities.end());
+    for (const uint64_t identity : invalidationIdentities)
+    {
+      {
+        std::unique_lock lock(m_presentlock);
+        m_preprocessedSurfaceReplacementIdentities.insert(identity);
+      }
+      ProcessSurfaceReplacement();
+    }
+    if (observedDuringDispatch && invalidationIdentities.empty())
+      ProcessSurfaceReplacement();
+
     // The platform never accepted this exact successor. Remove the pending
     // logical transport before an observer can claim canonical SDR.
     {
@@ -12409,17 +12549,62 @@ bool CRenderManager::RequestCanonicalIdleSdrSuccessor()
   // The platform has accepted the exact system-neutral transaction. Transfer this mailbox
   // entry without updating the player-local shadow: physical/current output truth remains with
   // the platform coordinator and its application-scoped terminal ledger.
+  bool supersededDuringDispatch = false;
   {
     std::unique_lock shadowLock(m_outputShadowMutex);
     const auto transfer = m_outputAuthorizationMailbox.TransferSystemNeutralToPlatform(*command);
     if (transfer != CurrentOutputMailboxResult::TRANSFERRED_TO_PLATFORM)
     {
-      CLog::LogF(LOGERROR,
-                 "OUTPUT-IDLE-SDR-SUCCESSOR state=FAILED reason=mailbox-transfer status={}",
-                 static_cast<int>(transfer));
-      return false;
+      // The platform call above is reentrant. A synchronous surface
+      // replacement can invalidate this exact mailbox command before the
+      // transfer is committed. In that case never restore the obsolete
+      // command: reconcile the invalidation by constructing a fresh canonical
+      // successor after the external call has returned and all RM locks are
+      // released.
+      const auto latest = m_outputAuthorizationMailbox.LatestCommand();
+      supersededDuringDispatch =
+          !latest || latest->mailboxGeneration != command->mailboxGeneration ||
+          latest->qualificationGeneration != command->qualificationGeneration;
+      if (supersededDuringDispatch)
+        CLog::Log(LOGDEBUG,
+                  "OUTPUT-IDLE-SDR-SUCCESSOR state=RECONCILE_REENTRANT_INVALIDATION "
+                  "mailbox={} qualification={}",
+                  command->mailboxGeneration, command->qualificationGeneration);
+      if (!supersededDuringDispatch)
+      {
+        CLog::LogF(LOGERROR,
+                   "OUTPUT-IDLE-SDR-SUCCESSOR state=FAILED reason=mailbox-transfer status={}",
+                   static_cast<int>(transfer));
+        return false;
+      }
     }
-    m_transferredCanonicalIdleSdrSuccessor = *command;
+    else
+      m_transferredCanonicalIdleSdrSuccessor = *command;
+  }
+  bool observedDuringDispatch{false};
+  std::vector<uint64_t> invalidationIdentities;
+  if (trackedPlatformDispatch)
+  {
+    std::unique_lock lock(m_presentlock);
+    m_idleSdrCommandDispatchInFlight = false;
+    observedDuringDispatch = m_idleSdrSurfaceReplacementObservedDuringDispatch;
+    m_idleSdrSurfaceReplacementObservedDuringDispatch = false;
+    invalidationIdentities.swap(m_idleSdrSurfaceReplacementIdentitiesDuringDispatch);
+  }
+  if (delivery == DeliveryStatus::PENDING && !retainForOwnerService && winSystem &&
+      winSystem->SupportsCanonicalIdleSdrRecoveryService())
+  {
+    auto queued = winSystem->GetOutputAuthorityInvalidationIdsForCommand(*command);
+    invalidationIdentities.insert(invalidationIdentities.end(), queued.begin(), queued.end());
+  }
+  if (supersededDuringDispatch)
+  {
+    if (winSystem)
+      static_cast<void>(winSystem->CancelSystemNeutralOutputAuthorizationCommand(*command));
+    // A reentrant surface replacement superseded this exact transfer. Do not
+    // dispatch again from the original platform call stack; the platform owner
+    // retains the recovery obligation for its later service pass.
+    return false;
   }
   CLog::LogF(LOGINFO,
              "OUTPUT-IDLE-SDR-SUCCESSOR state=TRANSFERRED_TO_PLATFORM mailbox={} qualification={} "
@@ -12427,6 +12612,25 @@ bool CRenderManager::RequestCanonicalIdleSdrSuccessor()
              command->mailboxGeneration, command->qualificationGeneration,
              command->authorization.rendererGeneration, command->authorization.displayGeneration,
              command->authorization.settingsGeneration);
+
+  std::sort(invalidationIdentities.begin(), invalidationIdentities.end());
+  invalidationIdentities.erase(
+      std::unique(invalidationIdentities.begin(), invalidationIdentities.end()),
+      invalidationIdentities.end());
+  for (const uint64_t identity : invalidationIdentities)
+  {
+    {
+      std::unique_lock lock(m_presentlock);
+      m_preprocessedSurfaceReplacementIdentities.insert(identity);
+    }
+    CLog::Log(LOGDEBUG,
+              "OUTPUT-IDLE-SDR-SUCCESSOR state=PROCESS_QUEUED_REPLACEMENT_AFTER_DISPATCH "
+              "mailbox={} qualification={} invalidation={}",
+              command->mailboxGeneration, command->qualificationGeneration, identity);
+    ProcessSurfaceReplacement();
+  }
+  if (observedDuringDispatch && invalidationIdentities.empty())
+    ProcessSurfaceReplacement();
   return true;
 }
 

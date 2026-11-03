@@ -180,6 +180,158 @@ private:
   KODI::CSignalHandlerList<OutputAuthorityInvalidationHandler> outputAuthorityInvalidationHandlers;
 };
 
+// Run the production Wayland output-invalidation queue and message consumer
+// without requiring an EGL context or a compositor connection. Only the
+// physical command submission is simulated; queueing, registration and
+// signal delivery remain the real CWinSystemWayland implementation.
+class CQueuedIdleSdrWaylandWinSystem final : public KODI::WINDOWING::WAYLAND::CWinSystemWayland
+{
+public:
+  KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+  SubmitCurrentOutputAuthorizationCommandWithStatus(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override
+  {
+    ++dispatchDepth;
+    maximumDispatchDepth = std::max(maximumDispatchDepth, dispatchDepth);
+    commands.push_back(command);
+    if (!origin &&
+        command.authorization.owner == KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL)
+    {
+      origin = command;
+      queuedReplacement = true;
+      const auto begin = replacementSurface.BeginPhysicalLifetime(
+          KODI::VIDEO::OutputSurfaceEncoding::SDR);
+      EXPECT_EQ(begin.status,
+                KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED);
+      const auto publish = replacementSurface.PublishAvailable(
+          KODI::VIDEO::OutputSurfaceEncoding::SDR, 10,
+          KODI::VIDEO::OutputColorRange::FULL);
+      EXPECT_EQ(publish.status,
+                KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED);
+      replacementLifetime = KODI::WINDOWING::WAYLAND::QualifiedOutputSurfaceLifetime{
+          command, replacementSurface.GetSnapshot().publicationGeneration,
+          KODI::VIDEO::OutputSurfaceEncoding::SDR,
+          KODI::WINDOWING::WAYLAND::QualifiedOutputSurfaceSuccessorState::AWAITING_EXACT_SUCCESSOR};
+      if (queueOriginInvalidation)
+      {
+        const uint64_t identity =
+            QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+        queuedInvalidationIds.push_back(identity);
+        queuedInvalidationIdsByCommand[{command.mailboxGeneration,
+                                        command.qualificationGeneration}]
+            .push_back(identity);
+      }
+      --dispatchDepth;
+      originatingDispatchReturned = true;
+      return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING;
+    }
+
+    if (!origin || !replacementLifetime ||
+        KODI::WINDOWING::WAYLAND::ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+            command, replacementSurface.GetSnapshot(), *replacementLifetime,
+            KODI::WINDOWING::WAYLAND::OutputPresentationAdmission::GUI_CONTROL) !=
+            KODI::WINDOWING::WAYLAND::QualifiedOutputSurfaceAlreadyCurrentStatus::ACCEPTED)
+    {
+      --dispatchDepth;
+      return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::STALE;
+    }
+
+    const auto admitted = transactionCoordinator.SubmitPendingOutputSuccessor(command);
+    if (admitted != KODI::WINDOWING::WAYLAND::WaylandPendingOutputSuccessorStatus::ACCEPTED)
+    {
+      --dispatchDepth;
+      return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::STALE;
+    }
+    acceptedSuccessors.push_back(command);
+    --dispatchDepth;
+    return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED;
+  }
+
+  bool RetainCanonicalIdleSdrSuccessor(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override
+  {
+    return recovery.Retain(command, command.qualificationGeneration);
+  }
+
+  std::vector<uint64_t> GetOutputAuthorityInvalidationIdsForCommand(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const override
+  {
+    const auto key = std::pair{command.mailboxGeneration, command.qualificationGeneration};
+    const auto it = queuedInvalidationIdsByCommand.find(key);
+    return it == queuedInvalidationIdsByCommand.end() ? std::vector<uint64_t>{} : it->second;
+  }
+
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus>
+  ServiceCanonicalIdleSdrSuccessor() override
+  {
+    ++serviceCalls;
+    return KODI::WINDOWING::WAYLAND::ServiceWaylandIdleSdrRecoveryState(
+        recovery,
+        [this](const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+        {
+          if (!origin || command.mailboxGeneration <= origin->mailboxGeneration ||
+              command.qualificationGeneration <= origin->qualificationGeneration)
+            return KODI::WINDOWING::WAYLAND::WaylandPendingOutputSuccessorStatus::STALE;
+          return transactionCoordinator.ValidatePendingOutputSuccessor(command);
+        },
+        [this](const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+        {
+          EXPECT_TRUE(originatingDispatchReturned);
+          EXPECT_EQ(dispatchDepth, 0U);
+          return DeliverCurrentOutputAuthorizationCommandWithStatus(command);
+        });
+  }
+
+  DisplayCapabilityQuery QueryDisplayCapabilities() const override { return {}; }
+  std::vector<KODI::VIDEO::CurrentOutputAuthorizationCommand> commands;
+  std::vector<KODI::VIDEO::CurrentOutputAuthorizationCommand> acceptedSuccessors;
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> origin;
+  KODI::VIDEO::OutputSurfacePreparationProducerOwner replacementSurface;
+  std::optional<KODI::WINDOWING::WAYLAND::QualifiedOutputSurfaceLifetime> replacementLifetime;
+  KODI::WINDOWING::WAYLAND::CWaylandActiveOutputTransactionCoordinator transactionCoordinator;
+  KODI::WINDOWING::WAYLAND::CWaylandIdleSdrRecoveryState recovery;
+  unsigned int serviceCalls{0};
+  unsigned int dispatchDepth{0};
+  unsigned int maximumDispatchDepth{0};
+  bool originatingDispatchReturned{false};
+  bool queuedReplacement{false};
+  bool queueOriginInvalidation{true};
+  std::vector<uint64_t> queuedInvalidationIds;
+  std::map<std::pair<uint64_t, uint64_t>, std::vector<uint64_t>> queuedInvalidationIdsByCommand;
+
+  uint64_t QueueReplacementForTest()
+  {
+    const auto currentOrigin = recovery.Peek();
+    const auto lifetimeOrigin = currentOrigin ? currentOrigin->command : origin;
+    if (lifetimeOrigin)
+    {
+      const auto begin = replacementSurface.BeginPhysicalLifetime(
+          KODI::VIDEO::OutputSurfaceEncoding::SDR);
+      EXPECT_EQ(begin.status,
+                KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED);
+      const auto publish = replacementSurface.PublishAvailable(
+          KODI::VIDEO::OutputSurfaceEncoding::SDR, 10,
+          KODI::VIDEO::OutputColorRange::FULL);
+      EXPECT_EQ(publish.status,
+                KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED);
+      replacementLifetime = KODI::WINDOWING::WAYLAND::QualifiedOutputSurfaceLifetime{
+          *lifetimeOrigin, replacementSurface.GetSnapshot().publicationGeneration,
+          KODI::VIDEO::OutputSurfaceEncoding::SDR,
+          KODI::WINDOWING::WAYLAND::QualifiedOutputSurfaceSuccessorState::
+              AWAITING_EXACT_SUCCESSOR};
+    }
+    return QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+  }
+
+  void DrainQueuedInvalidationsForTest()
+  {
+    ProcessRuntimeWaylandState();
+  }
+
+protected:
+  void SetContextSize(CSizeInt) override {}
+};
+
 class CTestPlayerCallback final : public IPlayerCallback
 {
 public:
@@ -202,7 +354,7 @@ class CVideoPlayerAuthorityRouterProbe final : public CVideoPlayer
 {
 public:
   static void Dispatch(CRenderManager& renderManager,
-                       CWinSystemBase::OutputAuthorityInvalidation event)
+                       const CWinSystemBase::OutputAuthorityInvalidationEvent& event)
   {
     DispatchOutputAuthorityInvalidation(renderManager, event);
   }
@@ -13938,7 +14090,7 @@ TEST(TestRenderManagerOutputShadow, SurfaceReplacementProductionSignalDispatches
   CRecordingOutputCommandWinSystem winSystem;
   CScopedWinSystemRegistration registeredWinSystem(&winSystem);
   auto registration = winSystem.RegisterOnOutputAuthorityInvalidation(
-      [&manager](CWinSystemBase::OutputAuthorityInvalidation event)
+      [&manager](const CWinSystemBase::OutputAuthorityInvalidationEvent& event)
       { CVideoPlayerAuthorityRouterProbe::Dispatch(manager, event); });
 
   // This is the production signal route used by CVideoPlayer's Wayland
@@ -14016,6 +14168,357 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+}
+
+TEST(TestRenderManagerOutputShadow,
+     SurfaceReplacementRequalifiesTransferredIdleSdrAfterVideoPlayerClose)
+{
+  using namespace KODI::VIDEO;
+
+  CScopedJobManagerRegistration registeredJobManager;
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.deliveryStatusSequence = {
+      CurrentOutputAuthorizationCommandDeliveryStatus::PENDING,
+      CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED};
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  auto completionLedger = std::make_shared<SystemNeutralOutputCompletionLedger>();
+  winSystem.SetSystemNeutralOutputCompletionLedger(completionLedger);
+
+  CTestPlayerCallback playerCallback;
+  CTestVideoPlayerForIdleCompletion player(playerCallback);
+  auto& manager = player.RenderManagerForTest();
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots)
+                  .outputEnvironment.HasAuthoritativeGuiFacts());
+
+  ASSERT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  const auto replaced = winSystem.commands.front();
+  ASSERT_EQ(replaced.authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+  EXPECT_EQ(replaced.mailboxGeneration, 1U);
+  EXPECT_EQ(replaced.qualificationGeneration, 1U);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager));
+
+  // The production WinSystem invalidation signal is registered by CVideoPlayer
+  // and routes through DispatchOutputAuthorityInvalidation to this manager.
+  // There is no CURRENT video frame after close from which the ordinary
+  // presentation successor path could rebuild an output command.
+  winSystem.EmitOutputAuthorityInvalidation(
+      CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+
+  ASSERT_EQ(winSystem.commands.size(), 2U);
+  const auto successor = winSystem.commands.back();
+  ASSERT_EQ(successor.authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+  EXPECT_GT(successor.mailboxGeneration, replaced.mailboxGeneration);
+  EXPECT_GT(successor.qualificationGeneration, replaced.qualificationGeneration);
+  EXPECT_EQ(successor.authorization.identity, replaced.authorization.identity);
+  EXPECT_EQ(successor.authorization.handle.index, replaced.authorization.handle.index);
+  EXPECT_EQ(successor.authorization.handle.generation, replaced.authorization.handle.generation);
+  EXPECT_EQ(successor.authorization.rendererGeneration,
+            replaced.authorization.rendererGeneration);
+  EXPECT_EQ(successor.authorization.displayGeneration, replaced.authorization.displayGeneration);
+  EXPECT_EQ(successor.authorization.settingsGeneration,
+            replaced.authorization.settingsGeneration);
+  EXPECT_TRUE(HasSameQualifiedOutputPolicyContract(successor.policy, replaced.policy));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+
+  // The superseded exact transfer cannot report a late success. The fresh
+  // command remains the sole completion identity for the requalified output.
+  winSystem.idleSdrCompletionHandler(replaced, true);
+  EXPECT_EQ(winSystem.completionResult, SystemNeutralOutputCompletionLedgerResult::STALE);
+  winSystem.idleSdrCompletionHandler(successor, true);
+  EXPECT_EQ(winSystem.completionResult,
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+}
+
+// These tests exercise the real Wayland Actor::Protocol enqueue/consume path,
+// unlike SynchronousSurfaceReplacementDuringIdleSdrDispatchPreservesSuccessor.
+// The queued replacement models the exact timing of an EGL transition returning
+// REPLACED_AWAITING_EXACT_SUCCESSOR; no callback is emitted in Submit().
+TEST(TestRenderManagerOutputShadow,
+     QueuedWaylandSurfaceReplacementReissuesIdleSdrWhilePlayerRegistered)
+{
+  using namespace KODI::VIDEO;
+  CScopedJobManagerRegistration registeredJobManager;
+  CQueuedIdleSdrWaylandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  size_t deliveredInvalidations = 0;
+  auto observer = winSystem.RegisterOnOutputAuthorityInvalidation(
+      [&](const CWinSystemBase::OutputAuthorityInvalidationEvent& event)
+      {
+        if (event.type == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
+          ++deliveredInvalidations;
+      });
+
+  CTestPlayerCallback playerCallback;
+  CTestVideoPlayerForIdleCompletion player(playerCallback);
+  auto& manager = player.RenderManagerForTest();
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots)
+                  .outputEnvironment.HasAuthoritativeGuiFacts());
+
+  ASSERT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
+  ASSERT_TRUE(winSystem.queuedReplacement);
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_EQ(deliveredInvalidations, 0U); // Submission only queued the event.
+
+  winSystem.DrainQueuedInvalidationsForTest(); // Actual OUTPUT_AUTHORITY_INVALIDATION consumer.
+
+  EXPECT_EQ(deliveredInvalidations, 1U);
+  ASSERT_EQ(winSystem.commands.size(), 2U);
+  EXPECT_GT(winSystem.commands.back().mailboxGeneration,
+            winSystem.commands.front().mailboxGeneration);
+  EXPECT_GT(winSystem.commands.back().qualificationGeneration,
+            winSystem.commands.front().qualificationGeneration);
+}
+
+TEST(TestRenderManagerOutputShadow,
+     DistinctQueuedSurfaceReplacementsReconcileByExactEventIdentity)
+{
+  using namespace KODI::VIDEO;
+  CScopedJobManagerRegistration registeredJobManager;
+  CQueuedIdleSdrWaylandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  size_t delivered{};
+  auto observer = winSystem.RegisterOnOutputAuthorityInvalidation(
+      [&](const CWinSystemBase::OutputAuthorityInvalidationEvent& event)
+      {
+        if (event.type == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
+          ++delivered;
+      });
+  CTestPlayerCallback playerCallback;
+  CTestVideoPlayerForIdleCompletion player(playerCallback);
+  auto& manager = player.RenderManagerForTest();
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots)
+                  .outputEnvironment.HasAuthoritativeGuiFacts());
+
+  ASSERT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
+  ASSERT_EQ(winSystem.queuedInvalidationIds.size(), 1U);
+  const auto firstEvent = winSystem.queuedInvalidationIds.front();
+  ASSERT_NE(firstEvent, 0U);
+  const auto firstRetained = winSystem.recovery.Peek();
+  ASSERT_TRUE(firstRetained);
+  const uint64_t firstSurfaceGeneration =
+      winSystem.replacementSurface.GetSnapshot().publicationGeneration;
+
+  // A distinct second replacement is queued before either protocol message is consumed. The
+  // first event's acknowledgement must match its identity and leave the second event actionable.
+  const auto secondEvent = winSystem.QueueReplacementForTest();
+  ASSERT_NE(secondEvent, 0U);
+  ASSERT_NE(firstEvent, secondEvent);
+  EXPECT_GT(winSystem.replacementSurface.GetSnapshot().publicationGeneration,
+            firstSurfaceGeneration);
+  EXPECT_EQ(delivered, 0U);
+  winSystem.DrainQueuedInvalidationsForTest();
+
+  EXPECT_EQ(delivered, 2U);
+  ASSERT_EQ(winSystem.serviceCalls, 1U);
+  ASSERT_EQ(winSystem.acceptedSuccessors.size(), 1U);
+  EXPECT_GT(winSystem.acceptedSuccessors.front().mailboxGeneration,
+            firstRetained->command.mailboxGeneration);
+  EXPECT_GT(winSystem.acceptedSuccessors.front().qualificationGeneration,
+            firstRetained->command.qualificationGeneration);
+  EXPECT_EQ(winSystem.maximumDispatchDepth, 1U);
+}
+
+TEST(TestRenderManagerOutputShadow,
+     PendingWithoutQueuedReplacementCannotSuppressLaterSurfaceReplacement)
+{
+  using namespace KODI::VIDEO;
+  CScopedJobManagerRegistration registeredJobManager;
+  CQueuedIdleSdrWaylandWinSystem winSystem;
+  winSystem.queueOriginInvalidation = false;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  size_t delivered{};
+  auto observer = winSystem.RegisterOnOutputAuthorityInvalidation(
+      [&](const CWinSystemBase::OutputAuthorityInvalidationEvent& event)
+      {
+        if (event.type == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
+          ++delivered;
+      });
+  CTestPlayerCallback playerCallback;
+  CTestVideoPlayerForIdleCompletion player(playerCallback);
+  auto& manager = player.RenderManagerForTest();
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots)
+                  .outputEnvironment.HasAuthoritativeGuiFacts());
+
+  ASSERT_TRUE(manager.RequestCanonicalIdleSdrSuccessor()); // PENDING, but queue is empty.
+  EXPECT_TRUE(winSystem.queuedInvalidationIds.empty());
+  EXPECT_FALSE(winSystem.recovery.Peek());
+
+  const auto unrelatedReplacement = winSystem.QueueReplacementForTest();
+  ASSERT_NE(unrelatedReplacement, 0U);
+  winSystem.DrainQueuedInvalidationsForTest();
+
+  EXPECT_EQ(delivered, 1U);
+  ASSERT_EQ(winSystem.serviceCalls, 1U);
+  ASSERT_EQ(winSystem.acceptedSuccessors.size(), 1U);
+  EXPECT_EQ(winSystem.maximumDispatchDepth, 1U);
+}
+
+TEST(TestRenderManagerOutputShadow,
+     QueuedWaylandSurfaceReplacementAfterPlayerTeardownRequiresSurvivingIdleSdrSuccessor)
+{
+  using namespace KODI::VIDEO;
+  CScopedJobManagerRegistration registeredJobManager;
+  CQueuedIdleSdrWaylandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  auto completionLedger = std::make_shared<SystemNeutralOutputCompletionLedger>();
+  winSystem.SetSystemNeutralOutputCompletionLedger(completionLedger);
+  size_t deliveredInvalidations = 0;
+  auto observer = winSystem.RegisterOnOutputAuthorityInvalidation(
+      [&](const CWinSystemBase::OutputAuthorityInvalidationEvent& event)
+      {
+        if (event.type == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
+          ++deliveredInvalidations;
+      });
+
+  CTestPlayerCallback playerCallback;
+  auto player = std::make_unique<CTestVideoPlayerForIdleCompletion>(playerCallback);
+  auto& manager = player->RenderManagerForTest();
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots)
+                  .outputEnvironment.HasAuthoritativeGuiFacts());
+
+  ASSERT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
+  ASSERT_TRUE(winSystem.queuedReplacement);
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_EQ(deliveredInvalidations, 0U);
+
+  const auto retainedBeforeTeardown = winSystem.recovery.Peek();
+  ASSERT_TRUE(retainedBeforeTeardown)
+      << "the producer must transfer the exact successor before its owner is destroyed";
+  const auto first = winSystem.commands.front();
+  const auto retainedCommand = retainedBeforeTeardown->command;
+  EXPECT_GT(retainedCommand.mailboxGeneration, first.mailboxGeneration);
+  EXPECT_GT(retainedCommand.qualificationGeneration, first.qualificationGeneration);
+
+  // The real destructor unregisters the player callback before CloseFile completes. The exact
+  // successor must already be owned by the surviving platform slot at this point.
+  player.reset();
+  const auto retainedAfterTeardown = winSystem.recovery.Peek();
+  ASSERT_TRUE(retainedAfterTeardown);
+  EXPECT_EQ(retainedAfterTeardown->command.mailboxGeneration,
+            retainedCommand.mailboxGeneration);
+  EXPECT_EQ(retainedAfterTeardown->command.qualificationGeneration,
+            retainedCommand.qualificationGeneration);
+
+  winSystem.DrainQueuedInvalidationsForTest();
+  ASSERT_EQ(deliveredInvalidations, 1U);
+
+  ASSERT_EQ(winSystem.serviceCalls, 1U);
+  ASSERT_EQ(winSystem.acceptedSuccessors.size(), 1U);
+  ASSERT_EQ(winSystem.commands.size(), 2U);
+  const auto& successor = winSystem.acceptedSuccessors.front();
+  EXPECT_EQ(successor.authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+  EXPECT_GT(successor.mailboxGeneration, first.mailboxGeneration);
+  EXPECT_GT(successor.qualificationGeneration, first.qualificationGeneration);
+  EXPECT_EQ(successor.mailboxGeneration, retainedCommand.mailboxGeneration);
+  EXPECT_EQ(successor.qualificationGeneration, retainedCommand.qualificationGeneration);
+  EXPECT_EQ(KODI::WINDOWING::WAYLAND::ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+                successor, winSystem.replacementSurface.GetSnapshot(),
+                *winSystem.replacementLifetime,
+                KODI::WINDOWING::WAYLAND::OutputPresentationAdmission::GUI_CONTROL),
+            KODI::WINDOWING::WAYLAND::QualifiedOutputSurfaceAlreadyCurrentStatus::ACCEPTED);
+  EXPECT_EQ(winSystem.transactionCoordinator.ValidatePendingOutputSuccessor(successor),
+            KODI::WINDOWING::WAYLAND::WaylandPendingOutputSuccessorStatus::DUPLICATE);
+  EXPECT_EQ(winSystem.transactionCoordinator.ValidatePendingOutputSuccessor(first),
+            KODI::WINDOWING::WAYLAND::WaylandPendingOutputSuccessorStatus::STALE);
+  EXPECT_EQ(KODI::WINDOWING::WAYLAND::ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+                first, winSystem.replacementSurface.GetSnapshot(),
+                *winSystem.replacementLifetime,
+                KODI::WINDOWING::WAYLAND::OutputPresentationAdmission::GUI_CONTROL),
+            KODI::WINDOWING::WAYLAND::QualifiedOutputSurfaceAlreadyCurrentStatus::STALE);
+  EXPECT_EQ(winSystem.maximumDispatchDepth, 1U);
+  EXPECT_EQ(completionLedger->Complete(first, true),
+            SystemNeutralOutputCompletionLedgerResult::STALE);
+  EXPECT_EQ(completionLedger->Complete(successor, true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+
+  winSystem.DrainQueuedInvalidationsForTest();
+  EXPECT_EQ(winSystem.serviceCalls, 2U);
+  EXPECT_EQ(winSystem.commands.size(), 2U);
+  EXPECT_EQ(winSystem.acceptedSuccessors.size(), 1U);
+  EXPECT_EQ(winSystem.maximumDispatchDepth, 1U);
+}
+
+TEST(TestRenderManagerOutputShadow,
+     SynchronousSurfaceReplacementDuringIdleSdrDispatchPreservesSuccessor)
+{
+  using namespace KODI::VIDEO;
+  CScopedJobManagerRegistration registeredJobManager;
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.deliveryStatus = CurrentOutputAuthorizationCommandDeliveryStatus::PENDING;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  auto ledger = std::make_shared<SystemNeutralOutputCompletionLedger>();
+  winSystem.SetSystemNeutralOutputCompletionLedger(ledger);
+  CTestPlayerCallback playerCallback;
+  CTestVideoPlayerForIdleCompletion player(playerCallback);
+  auto& manager = player.RenderManagerForTest();
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots)
+                  .outputEnvironment.HasAuthoritativeGuiFacts());
+
+  bool invalidatedInsideDispatch = false;
+  winSystem.onOutputCommandDispatch = [&](const auto& command)
+  {
+    if (command.authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL &&
+        !invalidatedInsideDispatch)
+    {
+      invalidatedInsideDispatch = true;
+      winSystem.EmitOutputAuthorityInvalidation(
+          CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+    }
+  };
+  EXPECT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
+  ASSERT_TRUE(invalidatedInsideDispatch);
+  // PENDING is a transferred obligation rather than failure. The original submit has returned
+  // before the fresh generation is handed off, so the callback never nests a platform dispatch.
+  ASSERT_EQ(winSystem.commands.size(), 2U);
+  EXPECT_GT(winSystem.commands.back().mailboxGeneration,
+            winSystem.commands.front().mailboxGeneration);
+  EXPECT_GT(winSystem.commands.back().qualificationGeneration,
+            winSystem.commands.front().qualificationGeneration);
 }
 
 TEST(TestRenderManagerOutputShadow,
@@ -14244,6 +14747,296 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
             successor->mailboxGeneration);
   EXPECT_EQ(platform->commands.front().collectorQualificationGeneration, collectorGeneration);
 
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerOutputImageDescriptionPreparation,
+     SurfaceSuccessorRecollectsExactProducersWithoutAnotherRenderOpportunity)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset() { static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr)); }
+  } rendererReset{manager};
+  const auto frame = ConfigureStage4ACurrent(manager, 8810);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
+  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+
+  const auto publications = MakeStage4APublications(frame);
+  OutputSurfacePreparationProducerOwner surfaceOwner;
+  GuiCompositePreparationProducerOwner guiOwner;
+  VideoRenderTargetPreparationProducerOwner targetOwner;
+  ASSERT_EQ(surfaceOwner.BeginPhysicalLifetime(OutputSurfaceEncoding::PQ).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(surfaceOwner
+                .PublishAvailable(OutputSurfaceEncoding::PQ, 10, OutputColorRange::FULL)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(guiOwner
+                .PublishAvailable(GuiCompositeEncoding::SDR_IN_PQ, 203.0F,
+                                  OutputColorRange::FULL)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(targetOwner
+                .PublishAvailable(publications.target.executionContextGeneration,
+                                  publications.target.encoding, publications.target.range.value(),
+                                  publications.target.allocationWidth,
+                                  publications.target.allocationHeight,
+                                  publications.target.format,
+                                  publications.target.nativeHlg)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  // Establish the failed first intent: the surface and GUI describe PQ, while
+  // the initial render-target facts disagree. The physical successor must
+  // collect a fresh target snapshot rather than reusing this incoherent tuple.
+  ASSERT_EQ(manager.PublishOutputSurfacePreparation(
+                publications.surface,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto incoherentTarget = publications.target;
+  incoherentTarget.encoding = OutputEncoding::SDR_BT709;
+  ASSERT_EQ(manager.PublishVideoRenderTargetPreparation(
+                incoherentTarget,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(manager.PublishGuiCompositePreparation(
+                publications.gui,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(platform->commands.size(), 1U);
+  const auto obsoletePreparation = platform->commands.front();
+  auto wrongMetadata = publications.metadata;
+  wrongMetadata.encoding = OutputSurfaceEncoding::SDR;
+  ASSERT_EQ(manager.PublishOutputImageDescriptionPreparation(
+                wrongMetadata,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+
+  const uint64_t oldCollector =
+      CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager);
+  winSystem.onOutputCommandDispatch = [&](const CurrentOutputAuthorizationCommand& command) {
+    if (command.mailboxGeneration <= obsoletePreparation.outputCommandMailboxGeneration)
+      return;
+    ASSERT_EQ(surfaceOwner.BeginPhysicalLifetime(OutputSurfaceEncoding::PQ).status,
+              OutputPreparationProducerPublicationStatus::PUBLISHED);
+    ASSERT_EQ(surfaceOwner
+                  .PublishAvailable(OutputSurfaceEncoding::PQ, 10, OutputColorRange::FULL)
+                  .status,
+              OutputPreparationProducerPublicationStatus::PUBLISHED);
+    winSystem.outputPreparationSurfaceSnapshot = surfaceOwner.GetSnapshot();
+    winSystem.outputPreparationGuiSnapshot = guiOwner.GetSnapshot();
+  };
+  winSystem.outputPreparationSurfaceSnapshot = surfaceOwner.GetSnapshot();
+  winSystem.outputPreparationGuiSnapshot = guiOwner.GetSnapshot();
+  renderer.outputPreparationTargetSnapshot = targetOwner.GetSnapshot();
+
+  // This is the sole recovery trigger. No additional picture, input event or
+  // renderer pass is injected between surface replacement and the new request.
+  manager.NotifySurfaceReplacement();
+  const auto successor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(successor);
+  ASSERT_GT(successor->mailboxGeneration, obsoletePreparation.outputCommandMailboxGeneration);
+  ASSERT_GT(successor->qualificationGeneration,
+            obsoletePreparation.transitionGeneration);
+  ASSERT_EQ(platform->commands.size(), 2U);
+  const auto& exactPreparation = platform->commands.back();
+  EXPECT_EQ(exactPreparation.authorization.identity.epoch, frame.identity.epoch);
+  EXPECT_EQ(exactPreparation.authorization.identity.sequence, frame.identity.sequence);
+  EXPECT_EQ(exactPreparation.authorization.identity.timelineGeneration,
+            frame.identity.timelineGeneration);
+  EXPECT_EQ(exactPreparation.authorization.handle, frame.handle);
+  EXPECT_EQ(exactPreparation.outputCommandMailboxGeneration, successor->mailboxGeneration);
+  EXPECT_EQ(exactPreparation.transitionGeneration, successor->qualificationGeneration);
+  EXPECT_GT(exactPreparation.collectorQualificationGeneration, oldCollector);
+
+  auto readyMetadata = publications.metadata;
+  readyMetadata.preparedResourceGeneration = 8810;
+  EXPECT_EQ(manager.CommitOutputImageDescriptionPreparation(
+                {OutputImageDescriptionPreparationEventKind::READY, exactPreparation, 8810,
+                 OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED},
+                readyMetadata)
+                .status,
+            OutputImageDescriptionPreparationCommitStatus::PUBLISHED);
+  const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+  ASSERT_TRUE(accepted);
+  EXPECT_EQ(accepted->target.executionContextGeneration,
+            publications.target.executionContextGeneration);
+  EXPECT_EQ(accepted->target.encoding, publications.target.encoding);
+  EXPECT_EQ(accepted->metadata.preparedResourceGeneration, 8810U);
+  const auto currentCommand = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(currentCommand);
+  EXPECT_TRUE(currentCommand->preparation.has_value());
+  EXPECT_EQ(currentCommand->authorization.identity.sequence, frame.identity.sequence);
+  EXPECT_EQ(currentCommand->authorization.handle, frame.handle);
+  ASSERT_FALSE(winSystem.commands.empty());
+  EXPECT_TRUE(winSystem.commands.back().preparation.has_value());
+  EXPECT_EQ(winSystem.commands.back().mailboxGeneration, currentCommand->mailboxGeneration);
+
+  // Completion from the rejected pre-replacement request cannot replace the
+  // exact accepted successor contract.
+  auto staleMetadata = publications.metadata;
+  staleMetadata.preparedResourceGeneration = 8809;
+  EXPECT_EQ(manager.CommitOutputImageDescriptionPreparation(
+                {OutputImageDescriptionPreparationEventKind::READY, obsoletePreparation, 8809,
+                 OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED},
+                staleMetadata)
+                .status,
+            OutputImageDescriptionPreparationCommitStatus::STALE_QUALIFICATION);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager)->metadata
+                .preparedResourceGeneration,
+            8810U);
+
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerOutputImageDescriptionPreparation,
+     RapidSurfaceReplacementsRejectOlderPreparationAndKeepCurrentSuccessor)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset() { static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr)); }
+  } rendererReset{manager};
+  const auto frame = ConfigureStage4ACurrent(manager, 8811);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
+  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+  const auto publications = MakeStage4APublications(frame);
+  OutputSurfacePreparationProducerOwner surfaceOwner;
+  GuiCompositePreparationProducerOwner guiOwner;
+  VideoRenderTargetPreparationProducerOwner targetOwner;
+  ASSERT_EQ(surfaceOwner.BeginPhysicalLifetime(OutputSurfaceEncoding::PQ).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(surfaceOwner
+                .PublishAvailable(OutputSurfaceEncoding::PQ, 10, OutputColorRange::FULL)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(guiOwner
+                .PublishAvailable(GuiCompositeEncoding::SDR_IN_PQ, 203.0F,
+                                  OutputColorRange::FULL)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(targetOwner
+                .PublishAvailable(publications.target.executionContextGeneration,
+                                  publications.target.encoding, publications.target.range.value(),
+                                  publications.target.allocationWidth,
+                                  publications.target.allocationHeight,
+                                  publications.target.format,
+                                  publications.target.nativeHlg)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  winSystem.outputPreparationSurfaceSnapshot = surfaceOwner.GetSnapshot();
+  winSystem.outputPreparationGuiSnapshot = guiOwner.GetSnapshot();
+  renderer.outputPreparationTargetSnapshot = targetOwner.GetSnapshot();
+  winSystem.onOutputCommandDispatch = [&](const CurrentOutputAuthorizationCommand& command) {
+    if (command.mailboxGeneration <= 1)
+      return;
+    ASSERT_EQ(surfaceOwner.BeginPhysicalLifetime(OutputSurfaceEncoding::PQ).status,
+              OutputPreparationProducerPublicationStatus::PUBLISHED);
+    ASSERT_EQ(surfaceOwner
+                  .PublishAvailable(OutputSurfaceEncoding::PQ, 10, OutputColorRange::FULL)
+                  .status,
+              OutputPreparationProducerPublicationStatus::PUBLISHED);
+    winSystem.outputPreparationSurfaceSnapshot = surfaceOwner.GetSnapshot();
+  };
+
+  manager.NotifySurfaceReplacement();
+  ASSERT_EQ(platform->commands.size(), 1U);
+  const auto firstPreparation = platform->commands.back();
+  const auto firstSurfaceSuccessor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(firstSurfaceSuccessor);
+
+  manager.NotifySurfaceReplacement();
+  ASSERT_EQ(platform->commands.size(), 2U);
+  const auto currentPreparation = platform->commands.back();
+  const auto currentSurfaceSuccessor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(currentSurfaceSuccessor);
+  EXPECT_GT(currentSurfaceSuccessor->mailboxGeneration,
+            firstSurfaceSuccessor->mailboxGeneration);
+  EXPECT_GT(currentPreparation.collectorQualificationGeneration,
+            firstPreparation.collectorQualificationGeneration);
+
+  auto staleMetadata = publications.metadata;
+  staleMetadata.preparedResourceGeneration = 8811;
+  EXPECT_EQ(manager.CommitOutputImageDescriptionPreparation(
+                {OutputImageDescriptionPreparationEventKind::READY, firstPreparation, 8811,
+                 OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED},
+                staleMetadata)
+                .status,
+            OutputImageDescriptionPreparationCommitStatus::STALE_QUALIFICATION);
+
+  auto readyMetadata = publications.metadata;
+  readyMetadata.preparedResourceGeneration = 8812;
+  EXPECT_EQ(manager.CommitOutputImageDescriptionPreparation(
+                {OutputImageDescriptionPreparationEventKind::READY, currentPreparation, 8812,
+                 OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED},
+                readyMetadata)
+                .status,
+            OutputImageDescriptionPreparationCommitStatus::PUBLISHED);
+  const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+  ASSERT_TRUE(accepted);
+  EXPECT_EQ(accepted->target.executionContextGeneration,
+            publications.target.executionContextGeneration);
+  EXPECT_EQ(accepted->target.encoding, publications.target.encoding);
+  EXPECT_EQ(accepted->metadata.preparedResourceGeneration, 8812U);
+
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerOutputImageDescriptionPreparation,
+     CancelledCurrentPresentationDoesNotRearmPreparation)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager, 8812);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
+  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+  CTestRenderManagerFlushAccess::SetPresentationLifecycleLocked(
+      manager, PresentationLifecycleState::SHUTDOWN, false);
+
+  manager.NotifySurfaceReplacement();
+  manager.NotifySurfaceReplacement();
+
+  EXPECT_TRUE(platform->commands.empty());
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
   manager.SetOutputImageDescriptionPreparationPlatform({});
 }
 

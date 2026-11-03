@@ -50,6 +50,49 @@ class CWaylandImageDescriptionPreparationOwner;
 class CWaylandImageDescriptionPreparationPlatform;
 class IWaylandImageDescriptionProtocolObjectFactory;
 
+// A single exact command retained for later Wayland-owner service. This is a mailbox-like
+// transport slot, not output authority; every take is followed by ordinary coordinator and
+// physical-surface validation.
+class CWaylandIdleSdrRecoveryState
+{
+public:
+  enum class DeliveryState
+  {
+    READY,
+    WAITING_FOR_EXACT_SUCCESSOR,
+    WAITING_FOR_OWNER_AVAILABILITY,
+  };
+
+  struct Item
+  {
+    KODI::VIDEO::CurrentOutputAuthorizationCommand command;
+    uint64_t qualification{};
+    DeliveryState deliveryState{DeliveryState::READY};
+  };
+
+  [[nodiscard]] bool Retain(const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+                            uint64_t qualification);
+  [[nodiscard]] std::optional<Item> Peek() const;
+  [[nodiscard]] std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> Take(
+      const Item& expected);
+  [[nodiscard]] bool Reconcile(
+      const Item& expected,
+      KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus result);
+  void OwnerAvailabilityChanged();
+
+private:
+  mutable std::mutex m_mutex;
+  std::optional<Item> m_pending;
+};
+
+[[nodiscard]] std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus>
+ServiceWaylandIdleSdrRecoveryState(
+    CWaylandIdleSdrRecoveryState& state,
+    const std::function<WaylandPendingOutputSuccessorStatus(
+        const KODI::VIDEO::CurrentOutputAuthorizationCommand&)>& validate,
+    const std::function<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus(
+        const KODI::VIDEO::CurrentOutputAuthorizationCommand&)>& submit);
+
 [[nodiscard]] WaylandColorCapabilityFeature NormalizeCapabilityFeature(
     wayland::color_manager_v1_feature feature);
 [[nodiscard]] WaylandColorCapabilityTransfer NormalizeCapabilityTransfer(
@@ -264,6 +307,9 @@ void InstallWaylandImageDescriptionActivationRouter(
 class CColorManager
 {
 public:
+  using IdleSdrRecoverySubmitter =
+      std::function<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus(
+          const KODI::VIDEO::CurrentOutputAuthorizationCommand&)>;
   using CapabilityLossHandler = std::function<void()>;
   using OutputChangeHandler = std::function<void()>;
   using ActiveOutputCommitHandler =
@@ -335,6 +381,22 @@ public:
   SubmitCurrentOutputAuthorizationCommand(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
       bool requireGuiParticipant = false);
+  [[nodiscard]] bool RetainIdleSdrRecovery(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      uint64_t replacementQualification);
+  [[nodiscard]] std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+  PeekIdleSdrRecovery(uint64_t& qualification);
+  [[nodiscard]] std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+  TakeIdleSdrRecovery(uint64_t currentQualification);
+  [[nodiscard]] std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+  TakeIdleSdrRecovery(const KODI::VIDEO::CurrentOutputAuthorizationCommand& expected,
+                      uint64_t currentQualification);
+  [[nodiscard]] WaylandPendingOutputSuccessorStatus ValidateIdleSdrRecovery(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
+  [[nodiscard]] std::optional<
+      KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus>
+  ServiceIdleSdrRecovery(const IdleSdrRecoverySubmitter& submitter);
+  void NotifyIdleSdrRecoveryOwnerAvailable() { m_idleSdrRecovery.OwnerAvailabilityChanged(); }
   void SetQualifiedOutputSurfaceTransitionHandler(
       QualifiedOutputSurfaceTransitionHandler handler);
   void SetActiveOutputCommitHandler(ActiveOutputCommitHandler handler);
@@ -396,6 +458,9 @@ private:
   // Serializes command admission. SDR surface authority is installed only after this eligibility
   // check; HDR authority remains unarmed until the committed READY router installs its pair.
   std::mutex m_currentOutputCommandMutex;
+  // Exact system-neutral successor and replacement qualification retained for
+  // later platform-owner service; this is scheduling state, not output authority.
+  CWaylandIdleSdrRecoveryState m_idleSdrRecovery;
   QualifiedOutputSurfaceTransitionHandler m_qualifiedOutputSurfaceTransitionHandler;
   std::mutex m_activeOutputCommitMutex;
   ActiveOutputCommitHandler m_activeOutputCommitHandler;

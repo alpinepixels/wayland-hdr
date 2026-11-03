@@ -108,8 +108,14 @@ public:
     OUTPUT_ADAPTER_CHANGE,
   };
 
+  struct OutputAuthorityInvalidationEvent
+  {
+    OutputAuthorityInvalidation type;
+    uint64_t identity{};
+  };
+
   using OutputAuthorityInvalidationHandler =
-      std::function<void(OutputAuthorityInvalidation)>;
+      std::function<void(const OutputAuthorityInvalidationEvent&)>;
 
   CWinSystemBase();
   virtual ~CWinSystemBase();
@@ -127,6 +133,13 @@ public:
   //! still allowing the application to process input and FrameMove; native presentation remains
   //! subject to its independent output and ownership authorities.
   [[nodiscard]] virtual bool PrepareRenderFrame() { return true; }
+
+  //! Diagnostic-only identity for the exact frame callback that made PrepareRenderFrame defer.
+  //! Zero means the backend has no callback identity to expose; this grants no pacing authority.
+  [[nodiscard]] virtual uint64_t PendingFrameCallbackDiagnosticIdentity() const noexcept
+  {
+    return 0;
+  }
 
   //! Shared logical presentation-target authority for the application lifetime.
   KODI::VIDEO::PresentationTargetAuthority& GetPresentationTargetAuthority() noexcept
@@ -399,6 +412,11 @@ public:
   virtual void Unregister(IDispResource *resource) = 0;
   virtual KODI::CSignalRegistration RegisterOnOutputAuthorityInvalidation(
       const OutputAuthorityInvalidationHandler& handler);
+  virtual std::vector<uint64_t> GetOutputAuthorityInvalidationIdsForCommand(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const
+  {
+    return {};
+  }
   virtual std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetPreparingResourceAuthorityTarget()
   {
@@ -421,12 +439,32 @@ public:
   {
     return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
   }
+  // A platform that owns a surviving, non-presentation owner loop may retain an already
+  // qualified idle-SDR successor for later service. This stores transport work only; ordinary
+  // command submission remains the sole physical-output authority.
+  [[nodiscard]] virtual bool SupportsCanonicalIdleSdrRecoveryService() const noexcept
+  {
+    return false;
+  }
+  [[nodiscard]] virtual bool RetainCanonicalIdleSdrSuccessor(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+  {
+    return false;
+  }
   // The application-owned ledger is only a lifetime bridge for exact terminal results. It does
   // not represent current output state; the platform coordinator remains authoritative.
   virtual void SetSystemNeutralOutputCompletionLedger(
       std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> ledger)
   {
     m_systemNeutralOutputCompletionLedger = std::move(ledger);
+  }
+  [[nodiscard]] KODI::VIDEO::SystemNeutralOutputCompletionLedgerResult
+  CancelSystemNeutralOutputAuthorizationCommand(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+  {
+    auto ledger = m_systemNeutralOutputCompletionLedger;
+    return ledger ? ledger->Cancel(command)
+                  : KODI::VIDEO::SystemNeutralOutputCompletionLedgerResult::STALE;
   }
   [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   DeliverCurrentOutputAuthorizationCommandWithStatus(

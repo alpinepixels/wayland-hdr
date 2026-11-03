@@ -775,8 +775,7 @@ void CWinSystemWaylandVulkan::OnRuntimeContentRequirementChanged(
 void CWinSystemWaylandVulkan::OnOutputEnvironmentMayHaveChanged()
 {
   m_outputEnvironmentRefreshRequested.store(true, std::memory_order_release);
-  if (const auto appPort = CServiceBroker::GetAppPort())
-    appPort->NotifyWorkAvailable();
+  CWinSystemWayland::OnOutputEnvironmentMayHaveChanged();
 }
 
 void CWinSystemWaylandVulkan::UnregisterOutputEnvironmentSettingsCallback() noexcept

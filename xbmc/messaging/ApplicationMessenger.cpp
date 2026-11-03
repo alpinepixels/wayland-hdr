@@ -10,6 +10,7 @@
 
 #include "ServiceBroker.h"
 #include "application/AppInboundProtocol.h"
+#include "application/ApplicationProcessTrace.h"
 #include "guilib/GUIMessage.h"
 #include "messaging/IMessageTarget.h"
 #include "threads/SingleLock.h"
@@ -28,17 +29,18 @@ namespace MESSAGING
 
 class CDelayedMessage : public CThread
 {
-  public:
-    CDelayedMessage(const ThreadMessage& msg, unsigned int delay);
-    void Process() override;
+public:
+  CDelayedMessage(const ThreadMessage& msg, unsigned int delay);
+  void Process() override;
 
-  private:
-    unsigned int   m_delay;
-    ThreadMessage  m_msg;
+private:
+  unsigned int m_delay;
+  ThreadMessage m_msg;
 };
 
 CDelayedMessage::CDelayedMessage(const ThreadMessage& msg, unsigned int delay)
-  : CThread("DelayedMessage"), m_msg(msg)
+  : CThread("DelayedMessage"),
+    m_msg(msg)
 {
   m_delay = delay;
 }
@@ -112,7 +114,6 @@ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
     }
   }
 
-
   if (m_bStop)
     return -1;
 
@@ -126,15 +127,15 @@ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
     m_vecMessages.push(msg);
   lock.unlock();
   if (auto port = CServiceBroker::GetAppPort())
-    port->NotifyWorkAvailable();
+    port->NotifyWorkAvailable(ApplicationWakeReason::MESSAGE);
   // this releases the lock on the vec of messages and
-      //   allows the ProcessMessage to execute and therefore
-      //   delete the message itself. Therefore any access
-      //   of the message itself after this point constitutes
-      //   a race condition (yarc - "yet another race condition")
-      //
+  //   allows the ProcessMessage to execute and therefore
+  //   delete the message itself. Therefore any access
+  //   of the message itself after this point constitutes
+  //   a race condition (yarc - "yet another race condition")
+  //
   if (waitEvent) // ... it just so happens we have a spare reference to the
-                 //  waitEvent ... just for such contingencies :)
+  //  waitEvent ... just for such contingencies :)
   {
     // ensure the thread doesn't hold the graphics lock
     CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
@@ -154,22 +155,28 @@ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
 
 int CApplicationMessenger::SendMsg(uint32_t messageId)
 {
-   return SendMsg(ThreadMessage{ messageId }, true);
+  return SendMsg(ThreadMessage{messageId}, true);
 }
 
 int CApplicationMessenger::SendMsg(uint32_t messageId, int param1, int param2, void* payload)
 {
-  return SendMsg(ThreadMessage{ messageId, param1, param2, payload }, true);
+  return SendMsg(ThreadMessage{messageId, param1, param2, payload}, true);
 }
 
-int CApplicationMessenger::SendMsg(uint32_t messageId, int param1, int param2, void* payload, std::string strParam)
+int CApplicationMessenger::SendMsg(
+    uint32_t messageId, int param1, int param2, void* payload, std::string strParam)
 {
   return SendMsg(ThreadMessage{messageId, param1, param2, payload, std::move(strParam),
                                std::vector<std::string>{}},
                  true);
 }
 
-int CApplicationMessenger::SendMsg(uint32_t messageId, int param1, int param2, void* payload, std::string strParam, std::vector<std::string> params)
+int CApplicationMessenger::SendMsg(uint32_t messageId,
+                                   int param1,
+                                   int param2,
+                                   void* payload,
+                                   std::string strParam,
+                                   std::vector<std::string> params)
 {
   return SendMsg(
       ThreadMessage{messageId, param1, param2, payload, std::move(strParam), std::move(params)},
@@ -183,27 +190,33 @@ void CApplicationMessenger::PostMsg(ThreadMessage&& message)
 
 void CApplicationMessenger::PostMsg(uint32_t messageId)
 {
-  SendMsg(ThreadMessage{ messageId }, false);
+  SendMsg(ThreadMessage{messageId}, false);
 }
 
 void CApplicationMessenger::PostMsg(uint32_t messageId, int64_t param3)
 {
-  SendMsg(ThreadMessage{ messageId, param3 }, false);
+  SendMsg(ThreadMessage{messageId, param3}, false);
 }
 
 void CApplicationMessenger::PostMsg(uint32_t messageId, int param1, int param2, void* payload)
 {
-  SendMsg(ThreadMessage{ messageId, param1, param2, payload }, false);
+  SendMsg(ThreadMessage{messageId, param1, param2, payload}, false);
 }
 
-void CApplicationMessenger::PostMsg(uint32_t messageId, int param1, int param2, void* payload, std::string strParam)
+void CApplicationMessenger::PostMsg(
+    uint32_t messageId, int param1, int param2, void* payload, std::string strParam)
 {
   SendMsg(ThreadMessage{messageId, param1, param2, payload, std::move(strParam),
                         std::vector<std::string>{}},
           false);
 }
 
-void CApplicationMessenger::PostMsg(uint32_t messageId, int param1, int param2, void* payload, std::string strParam, std::vector<std::string> params)
+void CApplicationMessenger::PostMsg(uint32_t messageId,
+                                    int param1,
+                                    int param2,
+                                    void* payload,
+                                    std::string strParam,
+                                    std::vector<std::string> params)
 {
   SendMsg(ThreadMessage{messageId, param1, param2, payload, std::move(strParam), std::move(params)},
           false);
@@ -225,7 +238,12 @@ void CApplicationMessenger::ProcessMessages()
     std::shared_ptr<CEvent> waitEvent = pMsg->waitEvent;
     lock.unlock(); // <- see the large comment in SendMessage ^
 
-    ProcessMessage(pMsg);
+    {
+      KODI::APPLICATION::ApplicationProcessTrace operation(
+          KODI::APPLICATION::ProcessOperation::MESSENGER_APP_MESSAGE, pMsg->dwMessage,
+          static_cast<uint64_t>(static_cast<bool>(waitEvent)), "queued application message");
+      ProcessMessage(pMsg);
+    }
 
     if (waitEvent)
       waitEvent->Set();
@@ -235,12 +253,12 @@ void CApplicationMessenger::ProcessMessages()
   }
 }
 
-void CApplicationMessenger::ProcessMessage(ThreadMessage *pMsg)
+void CApplicationMessenger::ProcessMessage(ThreadMessage* pMsg)
 {
   //special case for this that we handle ourselves
   if (pMsg->dwMessage == TMSG_CALLBACK)
   {
-    ThreadMessageCallback *callback = static_cast<ThreadMessageCallback*>(pMsg->lpVoid);
+    ThreadMessageCallback* callback = static_cast<ThreadMessageCallback*>(pMsg->lpVoid);
     callback->callback(callback->userptr);
     return;
   }
@@ -273,7 +291,12 @@ void CApplicationMessenger::ProcessWindowMessages()
     std::shared_ptr<CEvent> waitEvent = pMsg->waitEvent;
     lock.unlock(); // <- see the large comment in SendMessage ^
 
-    ProcessMessage(pMsg);
+    {
+      KODI::APPLICATION::ApplicationProcessTrace operation(
+          KODI::APPLICATION::ProcessOperation::MESSENGER_WINDOW_MESSAGE, pMsg->dwMessage,
+          static_cast<uint64_t>(static_cast<bool>(waitEvent)), "queued window message");
+      ProcessMessage(pMsg);
+    }
     if (waitEvent)
       waitEvent->Set();
     delete pMsg;
@@ -282,7 +305,9 @@ void CApplicationMessenger::ProcessWindowMessages()
   }
 }
 
-void CApplicationMessenger::SendGUIMessage(const CGUIMessage &message, int windowID, bool waitResult)
+void CApplicationMessenger::SendGUIMessage(const CGUIMessage& message,
+                                           int windowID,
+                                           bool waitResult)
 {
   ThreadMessage tMsg(TMSG_GUI_MESSAGE);
   tMsg.param1 = windowID == WINDOW_INVALID ? 0 : windowID;
@@ -300,5 +325,5 @@ bool CApplicationMessenger::IsProcessThread() const
 {
   return m_processThreadId == CThread::GetCurrentThreadId();
 }
-}
-}
+} // namespace MESSAGING
+} // namespace KODI

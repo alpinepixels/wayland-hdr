@@ -34,6 +34,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <thread>
 #include <time.h>
 
 #include <wayland-client.hpp>
@@ -96,6 +97,10 @@ public:
   bool InitWindowSystem() override;
   bool DestroyWindowSystem() override;
   [[nodiscard]] bool PrepareRenderFrame() override;
+  [[nodiscard]] uint64_t PendingFrameCallbackDiagnosticIdentity() const noexcept override
+  {
+    return m_frameCallback ? FrameCallbackTraceGeneration() : 0;
+  }
 
   bool CreateNewWindow(const std::string& name,
                        bool fullScreen,
@@ -196,6 +201,8 @@ public:
       const NativePresentationFeedbackHandler& handler);
   CSignalRegistration RegisterOnOutputAuthorityInvalidation(
       const OutputAuthorityInvalidationHandler& handler) override;
+  std::vector<uint64_t> GetOutputAuthorityInvalidationIdsForCommand(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetPreparingResourceAuthorityTarget() override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
@@ -205,6 +212,19 @@ public:
   [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
+  // Retains a fully formed canonical SDR successor for a later Wayland owner pass. This is
+  // scheduling state only; physical qualification is repeated by the normal ColorManager path.
+  [[nodiscard]] bool RetainCanonicalIdleSdrSuccessor(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
+  [[nodiscard]] bool SupportsCanonicalIdleSdrRecoveryService() const noexcept override
+  {
+    return true;
+  }
+  // Services one retained successor after Wayland message dispatch has unwound. A null result
+  // means there was no serviceable item on this owner pass.
+  [[nodiscard]] std::optional<
+      KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus>
+  virtual ServiceCanonicalIdleSdrSuccessor();
   void SetSystemNeutralOutputCompletionLedger(
       std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> ledger) override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
@@ -223,14 +243,14 @@ public:
 
 protected:
   //! Called on Wayland output/surface events that may change output-environment facts.
-  virtual void OnOutputEnvironmentMayHaveChanged() {}
+  virtual void OnOutputEnvironmentMayHaveChanged();
   //! Isolated test seam for the shared nonblocking application render gate.
   virtual bool QueryFrameCallbackForRender(uint64_t& completedCallbackGeneration)
   {
     return PrepareFrameCallbackNonBlocking(&completedCallbackGeneration);
   }
 
-  void QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event);
+  uint64_t QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event);
   std::unique_ptr<KODI::WINDOWING::IOSScreenSaver> GetOSScreenSaverImpl() override;
   CSizeInt GetBufferSize() const
   {
@@ -523,6 +543,12 @@ private:
   CSignalHandlerList<PresentationFeedbackHandler> m_presentationFeedbackHandlers;
   CSignalHandlerList<NativePresentationFeedbackHandler> m_nativePresentationFeedbackHandlers;
   CSignalHandlerList<OutputAuthorityInvalidationHandler> m_outputAuthorityInvalidationHandlers;
+  mutable std::mutex m_outputInvalidationCorrelationMutex;
+  std::optional<std::pair<uint64_t, uint64_t>> m_dispatchingOutputCommandIdentity;
+  std::thread::id m_dispatchingOutputCommandThread;
+  mutable std::map<std::pair<uint64_t, uint64_t>, std::vector<uint64_t>>
+      m_outputInvalidationIdsByCommand;
+  std::atomic<uint64_t> m_nextOutputAuthorityInvalidationId{1};
 
   std::chrono::steady_clock::time_point m_frameStartTime{};
 
@@ -589,6 +615,7 @@ private:
   bool m_isInitialSetFullScreen{true};
 
   std::unique_ptr<CColorManager> m_colorManager;
+  std::atomic_bool m_servicingCanonicalIdleSdrSuccessor{false};
   // Overrides only the external display query in deterministic integration tests. Production
   // leaves this empty and continues to query the initialized CColorManager.
   std::optional<DisplayCapabilityQuery> m_displayCapabilityQueryForTesting;

@@ -427,7 +427,8 @@ protected:
   // registered Wayland callback and deterministic tests exercise the same
   // authority handoff.
   static void DispatchOutputAuthorityInvalidation(
-      CRenderManager& renderManager, CWinSystemBase::OutputAuthorityInvalidation event);
+      CRenderManager& renderManager,
+      const CWinSystemBase::OutputAuthorityInvalidationEvent& event);
 
   void OnStartup() override;
   void OnExit() override;

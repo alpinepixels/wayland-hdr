@@ -83,6 +83,12 @@ enum class FlightGuiPathReason : uint16_t
   GUI_CONTENT_NAVIGATION_MATERIALIZED = 36,
   INPUT_MANAGER_KEY_EVENT_STAGE = 37,
   INPUT_MANAGER_KEY_HANDLER_REGISTRATION = 38,
+  OWNER_WAIT_BOUNDARY = 39,
+  OWNER_WAKE_NOTIFICATION = 40,
+  // GUI_APPLICATION span; facts[2] operation code, [3] parent CApplication::Process span,
+  // [4] owner thread identity, [5] related message/invoker identity, [6] operation detail,
+  // [7] subject hash, and facts[11] elapsed monotonic nanoseconds on SPAN_END.
+  APPLICATION_PROCESS_OPERATION = 41,
 };
 
 enum class FlightGuiOutputReason : uint16_t

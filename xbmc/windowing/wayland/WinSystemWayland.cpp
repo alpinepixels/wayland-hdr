@@ -117,6 +117,7 @@ namespace WinSystemWaylandMessagePayload
 struct MsgOutputAuthorityInvalidation
 {
   CWinSystemWayland::OutputAuthorityInvalidation event;
+  uint64_t identity;
 };
 
 struct MsgConfigure
@@ -571,7 +572,9 @@ bool CWinSystemWayland::PrepareWaylandWindowDestruction()
 
   if (replacedSurface)
     m_outputAuthorityInvalidationHandlers.Invoke(
-        OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+        OutputAuthorityInvalidationEvent{
+            OutputAuthorityInvalidation::SURFACE_REPLACEMENT,
+            m_nextOutputAuthorityInvalidationId.fetch_add(1, std::memory_order_relaxed)});
 
   if (m_colorManager)
   {
@@ -1185,11 +1188,29 @@ void CWinSystemWayland::ProcessMessages()
         break;
       case WinSystemWaylandProtocol::OUTPUT_AUTHORITY_INVALIDATION:
       {
-        const auto event =
+        const auto notification =
             reinterpret_cast<WinSystemWaylandMessagePayload::MsgOutputAuthorityInvalidation*>(
-                message->data)
-                ->event;
-        m_outputAuthorityInvalidationHandlers.Invoke(event);
+                message->data);
+        if (m_colorManager)
+          m_colorManager->NotifyIdleSdrRecoveryOwnerAvailable();
+        m_outputAuthorityInvalidationHandlers.Invoke(
+            OutputAuthorityInvalidationEvent{notification->event, notification->identity});
+        // A command owner may already have consumed this exact identity for immediate
+        // post-dispatch reconciliation. Otherwise the normal callback path has now observed it.
+        // Remove the reverse association only after callbacks run, so a reentrant dispatch owner
+        // can still collect the identity from its in-flight notification record.
+        {
+          std::scoped_lock lock(m_outputInvalidationCorrelationMutex);
+          for (auto it = m_outputInvalidationIdsByCommand.begin();
+               it != m_outputInvalidationIdsByCommand.end();)
+          {
+            std::erase(it->second, notification->identity);
+            if (it->second.empty())
+              it = m_outputInvalidationIdsByCommand.erase(it);
+            else
+              ++it;
+          }
+        }
         break;
       }
     }
@@ -2461,6 +2482,10 @@ void CWinSystemWayland::FinishFramePresentation()
 void CWinSystemWayland::ProcessRuntimeWaylandState()
 {
   ProcessMessages();
+  // Message delivery may be deferred while a configure is awaiting application. Do not submit a
+  // successor against surface facts until the queued invalidations/configure work has unwound.
+  if (!m_waitingForApply)
+    static_cast<void>(ServiceCanonicalIdleSdrSuccessor());
 }
 
 float CWinSystemWayland::GetFrameLatencyAdjustment()
@@ -2503,6 +2528,19 @@ KODI::CSignalRegistration CWinSystemWayland::RegisterOnOutputAuthorityInvalidati
     const OutputAuthorityInvalidationHandler& handler)
 {
   return m_outputAuthorityInvalidationHandlers.Register(handler);
+}
+
+std::vector<uint64_t> CWinSystemWayland::GetOutputAuthorityInvalidationIdsForCommand(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const
+{
+  const auto key = std::pair{command.mailboxGeneration, command.qualificationGeneration};
+  std::scoped_lock lock(m_outputInvalidationCorrelationMutex);
+  const auto it = m_outputInvalidationIdsByCommand.find(key);
+  if (it == m_outputInvalidationIdsByCommand.end())
+    return {};
+  auto ids = std::move(it->second);
+  m_outputInvalidationIdsByCommand.erase(it);
+  return ids;
 }
 
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
@@ -2553,6 +2591,58 @@ CWinSystemWayland::SubmitCurrentOutputAuthorizationCommandWithStatus(
   return SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(command, false);
 }
 
+bool CWinSystemWayland::RetainCanonicalIdleSdrSuccessor(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  if (!m_colorManager || !command.IsTransportValid() ||
+      command.authorization.owner != KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL ||
+      command.policy.desiredOutput.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709 ||
+      command.policy.desiredOutput.mode != KODI::VIDEO::VideoOutputMode::SDR)
+  {
+    return false;
+  }
+  const bool retained =
+      m_colorManager->RetainIdleSdrRecovery(command, command.qualificationGeneration);
+  if (retained)
+  {
+    if (const auto appPort = CServiceBroker::GetAppPort())
+      appPort->NotifyWorkAvailable(ApplicationWakeReason::OUTPUT_ENVIRONMENT,
+                                   command.qualificationGeneration);
+  }
+  return retained;
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus>
+CWinSystemWayland::ServiceCanonicalIdleSdrSuccessor()
+{
+  using Delivery = KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
+
+  if (m_waitingForApply)
+    return std::nullopt;
+  if (!m_colorManager)
+    return Delivery::UNAVAILABLE;
+
+  bool expected{false};
+  if (!m_servicingCanonicalIdleSdrSuccessor.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel))
+  {
+    // A reentrant owner-service call cannot dispatch while the prior handoff is on stack.
+    return std::nullopt;
+  }
+  struct ServiceGuard
+  {
+    std::atomic_bool& active;
+    ~ServiceGuard() { active.store(false, std::memory_order_release); }
+  } guard{m_servicingCanonicalIdleSdrSuccessor};
+
+  // ColorManager validates currentness, keeps the exact command resident through handoff, and
+  // reconciles its delivery result after the callback. Neither recovery nor command locks are
+  // held across physical dispatch.
+  return m_colorManager->ServiceIdleSdrRecovery(
+      [this](const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+      { return DeliverCurrentOutputAuthorizationCommandWithStatus(command); });
+}
+
 void CWinSystemWayland::SetSystemNeutralOutputCompletionLedger(
     std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> ledger)
 {
@@ -2564,6 +2654,7 @@ void CWinSystemWayland::SetSystemNeutralOutputCompletionLedger(
       m_colorManager->SetCanonicalIdleSdrSuccessorCompletionHandler({});
       return;
     }
+    m_colorManager->NotifyIdleSdrRecoveryOwnerAvailable();
     const std::weak_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> weakLedger = ledger;
     m_colorManager->SetCanonicalIdleSdrSuccessorCompletionHandler(
         [weakLedger](const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
@@ -2582,8 +2673,28 @@ CWinSystemWayland::SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
 {
   if (m_colorManager)
   {
+    const auto key = std::pair{command.mailboxGeneration, command.qualificationGeneration};
+    std::optional<std::pair<uint64_t, uint64_t>> previousDispatch;
+    std::thread::id previousDispatchThread;
+    {
+      std::scoped_lock lock(m_outputInvalidationCorrelationMutex);
+      previousDispatch = m_dispatchingOutputCommandIdentity;
+      previousDispatchThread = m_dispatchingOutputCommandThread;
+      m_dispatchingOutputCommandIdentity = key;
+      m_dispatchingOutputCommandThread = std::this_thread::get_id();
+    }
     const auto status = m_colorManager->SubmitCurrentOutputAuthorizationCommand(
         command, requireGuiParticipant);
+    {
+      std::scoped_lock lock(m_outputInvalidationCorrelationMutex);
+      if (m_dispatchingOutputCommandIdentity == key)
+      {
+        m_dispatchingOutputCommandIdentity = previousDispatch;
+        m_dispatchingOutputCommandThread = previousDispatchThread;
+      }
+      if (status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING)
+        m_outputInvalidationIdsByCommand.erase(key);
+    }
     if (status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED &&
         status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE &&
         status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING)
@@ -2640,12 +2751,32 @@ CWinSystemWayland::GetOutputImageDescriptionPreparationPlatform()
   return m_colorManager ? m_colorManager->GetOutputImageDescriptionPreparationPlatform() : nullptr;
 }
 
-void CWinSystemWayland::QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event)
+uint64_t CWinSystemWayland::QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event)
 {
-  OnOutputEnvironmentMayHaveChanged();
-  const WinSystemWaylandMessagePayload::MsgOutputAuthorityInvalidation message{event};
+  const uint64_t identity =
+      m_nextOutputAuthorityInvalidationId.fetch_add(1, std::memory_order_relaxed);
+  const WinSystemWaylandMessagePayload::MsgOutputAuthorityInvalidation message{event, identity};
+  {
+    std::scoped_lock lock(m_outputInvalidationCorrelationMutex);
+    if (event == OutputAuthorityInvalidation::SURFACE_REPLACEMENT &&
+        m_dispatchingOutputCommandIdentity &&
+        m_dispatchingOutputCommandThread == std::this_thread::get_id())
+    {
+      m_outputInvalidationIdsByCommand[*m_dispatchingOutputCommandIdentity].push_back(identity);
+    }
+  }
   m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_AUTHORITY_INVALIDATION, &message,
                             sizeof(message));
+  // Queue before waking so the owner cannot consume the wake and return before this message is
+  // visible. The wake is work notification only; it grants no frame-callback/presentation right.
+  OnOutputEnvironmentMayHaveChanged();
+  return identity;
+}
+
+void CWinSystemWayland::OnOutputEnvironmentMayHaveChanged()
+{
+  if (const auto appPort = CServiceBroker::GetAppPort())
+    appPort->NotifyWorkAvailable(ApplicationWakeReason::OUTPUT_ENVIRONMENT);
 }
 
 std::unique_ptr<CVideoSync> CWinSystemWayland::GetVideoSync(CVideoReferenceClock* clock)
@@ -2789,5 +2920,9 @@ void CWinSystemWayland::OnClose()
 
 bool CWinSystemWayland::MessagePump()
 {
-  return m_winEvents->MessagePump();
+  const bool result = m_winEvents ? m_winEvents->MessagePump() : true;
+  // This is the application-owner service boundary. Process queued Wayland invalidations first;
+  // ProcessRuntimeWaylandState then services recovery only after that delivery has unwound.
+  ProcessRuntimeWaylandState();
+  return result;
 }

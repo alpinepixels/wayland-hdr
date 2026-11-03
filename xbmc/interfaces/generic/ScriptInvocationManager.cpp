@@ -8,6 +8,7 @@
 
 #include "ScriptInvocationManager.h"
 
+#include "application/ApplicationProcessTrace.h"
 #include "interfaces/generic/ILanguageInvocationHandler.h"
 #include "interfaces/generic/ILanguageInvoker.h"
 #include "interfaces/generic/LanguageInvokerThread.h"
@@ -133,7 +134,8 @@ void CScriptInvocationManager::RegisterLanguageInvocationHandler(
                         { RegisterLanguageInvocationHandler(invocationHandler, extension); });
 }
 
-void CScriptInvocationManager::UnregisterLanguageInvocationHandler(ILanguageInvocationHandler *invocationHandler)
+void CScriptInvocationManager::UnregisterLanguageInvocationHandler(
+    ILanguageInvocationHandler* invocationHandler)
 {
   if (invocationHandler == nullptr)
     return;
@@ -147,7 +149,7 @@ void CScriptInvocationManager::UnregisterLanguageInvocationHandler(ILanguageInvo
   invocationHandler->Uninitialize();
 }
 
-bool CScriptInvocationManager::HasLanguageInvoker(const std::string &script) const
+bool CScriptInvocationManager::HasLanguageInvoker(const std::string& script) const
 {
   std::string extension = URIUtils::GetExtension(script);
   StringUtils::ToLower(extension);
@@ -336,7 +338,12 @@ bool CScriptInvocationManager::Stop(int scriptId, bool wait /* = false */)
   if (invokerThread == nullptr)
     return false;
 
-  return invokerThread->Stop(wait);
+  KODI::APPLICATION::ApplicationProcessTrace operation(
+      KODI::APPLICATION::ProcessOperation::SCRIPT_INVOCATION_STOP, static_cast<uint64_t>(scriptId),
+      static_cast<uint64_t>(wait));
+  const bool stopped = invokerThread->Stop(wait);
+  operation.SetResult(static_cast<uint16_t>(stopped));
+  return stopped;
 }
 
 void CScriptInvocationManager::StopRunningScripts(bool wait /* = false */)
@@ -349,7 +356,7 @@ void CScriptInvocationManager::StopRunningScripts(bool wait /* = false */)
                         });
 }
 
-bool CScriptInvocationManager::Stop(const std::string &scriptPath, bool wait /* = false */)
+bool CScriptInvocationManager::Stop(const std::string& scriptPath, bool wait /* = false */)
 {
   if (scriptPath.empty())
     return false;
@@ -393,7 +400,8 @@ void CScriptInvocationManager::OnExecutionDone(int scriptId)
     script->second.done = true;
 }
 
-CScriptInvocationManager::LanguageInvokerThread CScriptInvocationManager::getInvokerThread(int scriptId) const
+CScriptInvocationManager::LanguageInvokerThread CScriptInvocationManager::getInvokerThread(
+    int scriptId) const
 {
   if (scriptId < 0)
     return LanguageInvokerThread();

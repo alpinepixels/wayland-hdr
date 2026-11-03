@@ -208,6 +208,21 @@ SystemNeutralOutputCompletionLedgerResult SystemNeutralOutputCompletionLedger::C
   return entry->result;
 }
 
+SystemNeutralOutputCompletionLedgerResult SystemNeutralOutputCompletionLedger::Cancel(
+    const CurrentOutputAuthorizationCommand& command)
+{
+  if (!command.IsTransportValid() ||
+      command.authorization.owner != OutputAuthorizationOwner::SYSTEM_NEUTRAL)
+    return SystemNeutralOutputCompletionLedgerResult::INVALID;
+
+  std::scoped_lock lock(m_mutex);
+  Entry* entry = FindExact(command);
+  if (!entry || entry->result != SystemNeutralOutputCompletionLedgerResult::ACCEPTED)
+    return SystemNeutralOutputCompletionLedgerResult::STALE;
+  entry->result = SystemNeutralOutputCompletionLedgerResult::CANCELLED;
+  return entry->result;
+}
+
 void SystemNeutralOutputCompletionLedger::CancelPending() noexcept
 {
   std::scoped_lock lock(m_mutex);

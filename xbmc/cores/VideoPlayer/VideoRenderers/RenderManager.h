@@ -50,6 +50,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -615,7 +616,7 @@ public:
   DeferredAuthorityTargetBinding(KODI::VIDEO::VideoAuthorityRevocationTarget target) const;
 
   void NotifyPlatformCapabilityLoss();
-  void NotifySurfaceReplacement();
+  void NotifySurfaceReplacement(uint64_t invalidationIdentity = 0);
   void NotifyOutputAdapterChange();
   void AddOverlay(std::shared_ptr<CDVDOverlay> o,
                   double pts,
@@ -1293,6 +1294,14 @@ protected:
       m_outputImageDescriptionPreparationPlatform;
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
       m_transferredCanonicalIdleSdrSuccessor;
+  // Protected by m_presentlock. A physical PENDING handoff queues one surface-replacement event.
+  // If the event is consumed while dispatch is still on the stack, defer its RenderManager
+  // reconciliation until dispatch returns; otherwise process it once and consume the later
+  // queued duplicate.
+  bool m_idleSdrCommandDispatchInFlight{false};
+  bool m_idleSdrSurfaceReplacementObservedDuringDispatch{false};
+  std::vector<uint64_t> m_idleSdrSurfaceReplacementIdentitiesDuringDispatch;
+  std::set<uint64_t> m_preprocessedSurfaceReplacementIdentities;
   mutable KODI::VIDEO::VideoRuntimeQualificationProbe m_runtimeQualificationProbe;
   mutable std::string m_lastDolbyVisionSourceDiagnostic;
   mutable std::string m_lastDolbyVisionBaseDiagnostic;
@@ -1606,6 +1615,8 @@ protected:
                                                uint64_t timelineGeneration) const;
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
   BuildCanonicalIdleSdrSuccessorCommandLocked() const;
+  void ProcessSurfaceReplacement();
+  [[nodiscard]] bool PublishCanonicalIdleSdrSuccessor(bool retainForOwnerService);
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
   GetStableOutputAuthorizationCommandLocked() const;
   KODI::VIDEO::CurrentOutputMailboxResult PublishOutputShadowCommandLocked(

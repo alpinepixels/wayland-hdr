@@ -9,12 +9,12 @@
 
 #include "addons/AddonManager.h"
 #include "addons/addoninfo/AddonType.h"
+#include "application/ApplicationProcessTrace.h"
 #include "interfaces/generic/ScriptInvocationManager.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
 #include <mutex>
-
 
 namespace ADDON
 {
@@ -23,8 +23,7 @@ CService::CService(const AddonInfoPtr& addonInfo) : CAddon(addonInfo, AddonType:
 {
 }
 
-CServiceAddonManager::CServiceAddonManager(CAddonMgr& addonMgr) :
-    m_addonMgr(addonMgr)
+CServiceAddonManager::CServiceAddonManager(CAddonMgr& addonMgr) : m_addonMgr(addonMgr)
 {
 }
 
@@ -100,6 +99,8 @@ void CServiceAddonManager::Start(const AddonPtr& addon)
 
 void CServiceAddonManager::Stop()
 {
+  KODI::APPLICATION::ApplicationProcessTrace operation(
+      KODI::APPLICATION::ProcessOperation::SERVICE_ADDON_STOP_ALL);
   m_addonMgr.Events().Unsubscribe(this);
   m_addonMgr.UnloadEvents().Unsubscribe(this);
   std::unique_lock lock(m_criticalSection);
@@ -112,6 +113,8 @@ void CServiceAddonManager::Stop()
 
 void CServiceAddonManager::Stop(const std::string& addonId)
 {
+  KODI::APPLICATION::ApplicationProcessTrace operation(
+      KODI::APPLICATION::ProcessOperation::SERVICE_ADDON_STOP_ONE, 0, 0, addonId);
   std::unique_lock lock(m_criticalSection);
   auto it = m_services.find(addonId);
   if (it != m_services.end())
@@ -125,9 +128,12 @@ void CServiceAddonManager::Stop(
     const std::map<std::string, int, std::less<>>::value_type& service) const
 {
   CLog::Log(LOGDEBUG, "CServiceAddonManager: stopping {}.", service.first);
+  KODI::APPLICATION::ApplicationProcessTrace operation(
+      KODI::APPLICATION::ProcessOperation::SERVICE_ADDON_STOP,
+      static_cast<uint64_t>(service.second), 0, service.first);
   if (!CScriptInvocationManager::GetInstance().Stop(service.second))
   {
     CLog::Log(LOGINFO, "CServiceAddonManager: failed to stop {} (may have ended)", service.first);
   }
 }
-}
+} // namespace ADDON

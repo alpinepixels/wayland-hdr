@@ -853,13 +853,14 @@ void CVideoPlayer::DestroyPlayers()
 }
 
 void CVideoPlayer::DispatchOutputAuthorityInvalidation(
-    CRenderManager& renderManager, CWinSystemBase::OutputAuthorityInvalidation event)
+    CRenderManager& renderManager,
+    const CWinSystemBase::OutputAuthorityInvalidationEvent& notification)
 {
-  if (event == CWinSystemBase::OutputAuthorityInvalidation::PLATFORM_CAPABILITY_LOSS)
+  if (notification.type == CWinSystemBase::OutputAuthorityInvalidation::PLATFORM_CAPABILITY_LOSS)
     renderManager.NotifyPlatformCapabilityLoss();
-  else if (event == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
-    renderManager.NotifySurfaceReplacement();
-  else if (event == CWinSystemBase::OutputAuthorityInvalidation::OUTPUT_ADAPTER_CHANGE)
+  else if (notification.type == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
+    renderManager.NotifySurfaceReplacement(notification.identity);
+  else if (notification.type == CWinSystemBase::OutputAuthorityInvalidation::OUTPUT_ADAPTER_CHANGE)
     renderManager.NotifyOutputAdapterChange();
 }
 
@@ -924,7 +925,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
         std::make_unique<PlatformAuthorityInvalidationRegistration>();
     m_platformAuthorityInvalidationRegistration->registration =
         system->RegisterOnOutputAuthorityInvalidation(
-            [this](CWinSystemBase::OutputAuthorityInvalidation event)
+            [this](const CWinSystemBase::OutputAuthorityInvalidationEvent& event)
             { DispatchOutputAuthorityInvalidation(m_renderManager, event); });
     m_platformAuthorityInvalidationRegistration->qualifiedNativePresentationRegistration =
         system->RegisterOnQualifiedNativePresentationSubmission(

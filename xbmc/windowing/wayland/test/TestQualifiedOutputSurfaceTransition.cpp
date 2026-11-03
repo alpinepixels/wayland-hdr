@@ -5,7 +5,9 @@
 
 #include "windowing/wayland/QualifiedOutputSurfaceTransition.h"
 #include "windowing/wayland/ColorManager.h"
+#include "windowing/wayland/WinSystemWayland.h"
 
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <mutex>
@@ -17,6 +19,32 @@ using namespace KODI::WINDOWING::WAYLAND;
 
 namespace
 {
+class COwnerPumpRecoveryWaylandSystem final : public CWinSystemWayland
+{
+public:
+  using OwnerService = std::function<std::optional<CurrentOutputAuthorizationCommandDeliveryStatus>()>;
+
+  void QueueInvalidation(OutputAuthorityInvalidation event)
+  {
+    QueueOutputAuthorityInvalidation(event);
+  }
+
+  void SetOwnerService(OwnerService service) { m_ownerService = std::move(service); }
+
+protected:
+  void SetContextSize(CSizeInt) override {}
+
+public:
+  std::optional<CurrentOutputAuthorizationCommandDeliveryStatus>
+  ServiceCanonicalIdleSdrSuccessor() override
+  {
+    return m_ownerService ? m_ownerService() : std::nullopt;
+  }
+
+private:
+  OwnerService m_ownerService;
+};
+
 CurrentOutputAuthorizationCommand Command(OutputEncoding encoding,
                                           VideoOutputMode mode,
                                           uint64_t mailbox,
@@ -321,6 +349,33 @@ TEST(TestQualifiedOutputSurfaceTransition,
 }
 
 TEST(TestQualifiedOutputSurfaceTransition,
+     CanonicalIdleSdrSuccessorAdoptsOnlyItsExactReplacementSurface)
+{
+  auto original = Command(OutputEncoding::SDR_BT709, VideoOutputMode::SDR, 7, 11);
+  original.authorization.owner = OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+  original.authorization.identity = {};
+  original.authorization.handle = RenderFrameHandle::ReservedPresentation();
+  ASSERT_TRUE(original.IsTransportValid());
+  const auto surface = Surface(OutputSurfaceEncoding::SDR);
+  const auto lifetime = ReplacementLifetime(original, surface);
+  const auto successor = SuccessorOf(original, 8, 12);
+
+  EXPECT_EQ(ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+                successor, surface, lifetime, OutputPresentationAdmission::GUI_CONTROL),
+            QualifiedOutputSurfaceAlreadyCurrentStatus::ACCEPTED);
+  EXPECT_EQ(ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+                original, surface, lifetime, OutputPresentationAdmission::GUI_CONTROL),
+            QualifiedOutputSurfaceAlreadyCurrentStatus::STALE);
+
+  auto mismatched = successor;
+  ++mismatched.authorization.settingsGeneration;
+  ++mismatched.policy.settingsGeneration;
+  EXPECT_EQ(ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+                mismatched, surface, lifetime, OutputPresentationAdmission::GUI_CONTROL),
+            QualifiedOutputSurfaceAlreadyCurrentStatus::STALE);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition,
      WrongLifetimeOrStaleCommandCannotAdoptAlreadyCurrentPhysicalSurface)
 {
   const auto original = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 10, 10);
@@ -569,6 +624,303 @@ TEST(TestQualifiedOutputSurfaceTransition,
   ASSERT_TRUE(pending);
   EXPECT_EQ(pending->command.mailboxGeneration, successor.mailboxGeneration);
   EXPECT_EQ(pending->command.qualificationGeneration, successor.qualificationGeneration);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, DeferredCanonicalIdleSdrRecoveryRequiresExactPhysicalSuccessor)
+{
+  // The current ColorManager recovery slot only retains/takes a command; it
+  // does not expose a platform dispatch/service operation. Keep this contract
+  // test explicit: stale qualification cannot be consumed, while the exact
+  // qualification can be taken once. Physical acceptance must still be
+  // established by the existing successor classifier, not by retention.
+  const auto origin = Command(OutputEncoding::SDR_BT709, VideoOutputMode::SDR, 71, 81);
+  auto canonical = origin;
+  canonical.authorization.owner = OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+  canonical.authorization.identity = {};
+  canonical.authorization.handle = RenderFrameHandle::ReservedPresentation();
+  ASSERT_TRUE(canonical.IsTransportValid());
+
+  const auto surface = Surface(OutputSurfaceEncoding::SDR);
+  const auto lifetime = ReplacementLifetime(canonical, surface);
+  const auto successor = SuccessorOf(canonical, 72, 82);
+  EXPECT_EQ(ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+                canonical, surface, lifetime, OutputPresentationAdmission::GUI_CONTROL),
+            QualifiedOutputSurfaceAlreadyCurrentStatus::STALE);
+  EXPECT_EQ(ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+                successor, surface, lifetime,
+                OutputPresentationAdmission::GUI_CONTROL),
+            QualifiedOutputSurfaceAlreadyCurrentStatus::ACCEPTED);
+
+  const auto wrongSurface = Surface(OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+                successor, wrongSurface, lifetime, OutputPresentationAdmission::GUI_CONTROL),
+            QualifiedOutputSurfaceAlreadyCurrentStatus::STALE);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition,
+     ColorManagerServicesDeferredCanonicalIdleSdrSuccessorOnlyOnce)
+{
+  CWaylandIdleSdrRecoveryState recovery;
+
+  auto origin = Command(OutputEncoding::SDR_BT709, VideoOutputMode::SDR, 71, 81);
+  origin.authorization.owner = OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+  origin.authorization.identity = {};
+  origin.authorization.handle = RenderFrameHandle::ReservedPresentation();
+  ASSERT_TRUE(origin.IsTransportValid());
+  const auto surface = Surface(OutputSurfaceEncoding::SDR);
+  const auto lifetime = ReplacementLifetime(origin, surface);
+  const auto successor = SuccessorOf(origin, 72, 82);
+
+  std::mutex commandMutex;
+  auto coordinator = std::make_shared<CWaylandActiveOutputTransactionCoordinator>();
+  int dispatchDepth{};
+  int maximumDispatchDepth{};
+  bool originalDispatchReturned{};
+  int successorDispatches{};
+  QualifiedOutputSurfaceTransitionHandler handler =
+      [&](const CurrentOutputAuthorizationCommand& command)
+  {
+    if (command.mailboxGeneration == origin.mailboxGeneration)
+    {
+      ++dispatchDepth;
+      maximumDispatchDepth = std::max(maximumDispatchDepth, dispatchDepth);
+      EXPECT_TRUE(recovery.Retain(successor, successor.qualificationGeneration));
+      EXPECT_EQ(successorDispatches, 0);
+      --dispatchDepth;
+      return QualifiedOutputSurfaceTransitionStatus::PENDING;
+    }
+    return ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+               command, surface, lifetime, OutputPresentationAdmission::GUI_CONTROL) ==
+                   QualifiedOutputSurfaceAlreadyCurrentStatus::ACCEPTED
+               ? QualifiedOutputSurfaceTransitionStatus::ACCEPTED
+               : QualifiedOutputSurfaceTransitionStatus::STALE;
+  };
+
+  const auto originResult = ExecuteWaylandQualifiedSurfaceTransitionHandoff(
+      commandMutex, coordinator, handler, origin);
+  originalDispatchReturned = true;
+  EXPECT_EQ(originResult.status, CurrentOutputAuthorizationCommandDeliveryStatus::PENDING);
+  EXPECT_EQ(coordinator->GetPendingOutputSuccessor(), std::nullopt);
+
+  // The predecessor generation cannot remove or consume the retained exact successor.
+  EXPECT_FALSE(recovery.Take({successor, origin.qualificationGeneration}));
+  const auto retained = recovery.Peek();
+  ASSERT_TRUE(retained);
+  EXPECT_EQ(retained->command.mailboxGeneration, successor.mailboxGeneration);
+  EXPECT_EQ(retained->command.qualificationGeneration, successor.qualificationGeneration);
+  EXPECT_EQ(retained->qualification, successor.qualificationGeneration);
+
+  const auto service = [&](const auto& submit)
+  {
+    return ServiceWaylandIdleSdrRecoveryState(
+        recovery,
+        [&](const CurrentOutputAuthorizationCommand& command)
+        { return coordinator->ValidatePendingOutputSuccessor(command); },
+        submit);
+  };
+  const auto serviceResult = service(
+      [&](const CurrentOutputAuthorizationCommand& command)
+      {
+        EXPECT_TRUE(originalDispatchReturned);
+        ++dispatchDepth;
+        maximumDispatchDepth = std::max(maximumDispatchDepth, dispatchDepth);
+        ++successorDispatches;
+        const auto physical = ExecuteWaylandQualifiedSurfaceTransitionHandoff(
+            commandMutex, coordinator, handler, command);
+        --dispatchDepth;
+        if (!physical.continueCoordinatorAdmission)
+          return physical.status;
+        const auto admitted = coordinator->SubmitPendingOutputSuccessor(command);
+        return admitted == WaylandPendingOutputSuccessorStatus::ACCEPTED
+                   ? CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED
+                   : CurrentOutputAuthorizationCommandDeliveryStatus::STALE;
+      });
+  ASSERT_TRUE(serviceResult);
+  EXPECT_EQ(*serviceResult, CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED);
+  EXPECT_EQ(maximumDispatchDepth, 1);
+  EXPECT_EQ(successorDispatches, 1);
+  EXPECT_FALSE(service(
+      [&](const CurrentOutputAuthorizationCommand&) {
+        ++successorDispatches;
+        return CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED;
+      }));
+  EXPECT_EQ(successorDispatches, 1);
+
+  const auto admitted = coordinator->GetPendingOutputSuccessor();
+  ASSERT_TRUE(admitted);
+  EXPECT_EQ(admitted->command.mailboxGeneration, successor.mailboxGeneration);
+  EXPECT_EQ(admitted->command.qualificationGeneration, successor.qualificationGeneration);
+
+  // A late predecessor is rejected by the same coordinator currentness check and cannot replace
+  // the successor's physical-output contract.
+  const auto staleResult = ExecuteWaylandQualifiedSurfaceTransitionHandoff(
+      commandMutex, coordinator, handler, origin);
+  EXPECT_EQ(staleResult.status, CurrentOutputAuthorizationCommandDeliveryStatus::STALE);
+  const auto remainsAdmitted = coordinator->GetPendingOutputSuccessor();
+  ASSERT_TRUE(remainsAdmitted);
+  EXPECT_EQ(remainsAdmitted->command.mailboxGeneration, successor.mailboxGeneration);
+  EXPECT_EQ(remainsAdmitted->command.qualificationGeneration, successor.qualificationGeneration);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition,
+     ApplicationOwnerMessagePumpProcessesInvalidationBeforeDeferredSdrRecovery)
+{
+  using Delivery = CurrentOutputAuthorizationCommandDeliveryStatus;
+  using RecoveryState = CWaylandIdleSdrRecoveryState;
+  COwnerPumpRecoveryWaylandSystem winSystem;
+  const auto invalidation = CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT;
+  size_t deliveredInvalidations{};
+  auto registration = winSystem.RegisterOnOutputAuthorityInvalidation(
+      [&](const CWinSystemBase::OutputAuthorityInvalidationEvent& event)
+      {
+        if (event.type == invalidation)
+          ++deliveredInvalidations;
+      });
+
+  auto predecessor = Command(OutputEncoding::SDR_BT709, VideoOutputMode::SDR, 71, 81);
+  predecessor.authorization.owner = OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+  predecessor.authorization.identity = {};
+  predecessor.authorization.handle = RenderFrameHandle::ReservedPresentation();
+  const auto successor = SuccessorOf(predecessor, 72, 82);
+  RecoveryState recovery;
+  ASSERT_TRUE(recovery.Retain(successor, successor.qualificationGeneration));
+  EXPECT_FALSE(recovery.Retain(predecessor, predecessor.qualificationGeneration));
+  bool originatingDispatchReturned{false};
+  bool surfaceQualificationCurrent{true};
+  unsigned int serviceCalls{};
+  unsigned int submitAttempts{};
+  unsigned int acceptedSubmissions{};
+  std::optional<CurrentOutputAuthorizationCommand> accepted;
+  const auto validate = [&](const CurrentOutputAuthorizationCommand& command)
+  {
+    if (command.mailboxGeneration == predecessor.mailboxGeneration ||
+        command.qualificationGeneration != successor.qualificationGeneration ||
+        !surfaceQualificationCurrent)
+      return WaylandPendingOutputSuccessorStatus::STALE;
+    return WaylandPendingOutputSuccessorStatus::ACCEPTED;
+  };
+  winSystem.SetOwnerService([&]()
+      -> std::optional<CurrentOutputAuthorizationCommandDeliveryStatus>
+  {
+    ++serviceCalls;
+    EXPECT_EQ(deliveredInvalidations, 1U);
+    EXPECT_TRUE(originatingDispatchReturned);
+    return ServiceWaylandIdleSdrRecoveryState(
+        recovery, validate,
+        [&](const CurrentOutputAuthorizationCommand& command)
+        {
+          ++submitAttempts;
+          EXPECT_EQ(command.mailboxGeneration, successor.mailboxGeneration);
+          if (submitAttempts == 1)
+            return Delivery::UNAVAILABLE;
+          accepted = command;
+          ++acceptedSubmissions;
+          return Delivery::ACCEPTED;
+        });
+  });
+
+  // The production MessagePump drains the actual Actor::Protocol invalidation before its owner
+  // service call; no EGL swap or frame-callback permission is involved.
+  winSystem.QueueInvalidation(invalidation);
+  originatingDispatchReturned = true;
+  EXPECT_TRUE(winSystem.MessagePump());
+  EXPECT_EQ(deliveredInvalidations, 1U);
+  EXPECT_EQ(submitAttempts, 1U);
+  const auto blocked = recovery.Peek();
+  ASSERT_TRUE(blocked);
+  EXPECT_EQ(blocked->deliveryState, RecoveryState::DeliveryState::WAITING_FOR_OWNER_AVAILABILITY);
+
+  // Repeated owner passes cannot blindly resubmit after UNAVAILABLE.
+  EXPECT_TRUE(winSystem.MessagePump());
+  EXPECT_EQ(submitAttempts, 1U);
+  EXPECT_EQ(acceptedSubmissions, 0U);
+
+  // An explicit availability transition rearms the exact retained command.
+  recovery.OwnerAvailabilityChanged();
+  EXPECT_TRUE(winSystem.MessagePump());
+  EXPECT_EQ(submitAttempts, 2U);
+  EXPECT_EQ(acceptedSubmissions, 1U);
+  ASSERT_TRUE(accepted);
+  EXPECT_EQ(accepted->mailboxGeneration, successor.mailboxGeneration);
+  EXPECT_EQ(accepted->qualificationGeneration, successor.qualificationGeneration);
+  EXPECT_FALSE(recovery.Peek());
+  EXPECT_TRUE(winSystem.MessagePump());
+  EXPECT_EQ(acceptedSubmissions, 1U);
+  EXPECT_EQ(validate(predecessor), WaylandPendingOutputSuccessorStatus::STALE);
+  EXPECT_EQ(accepted->mailboxGeneration, successor.mailboxGeneration);
+  surfaceQualificationCurrent = false;
+  EXPECT_EQ(validate(successor), WaylandPendingOutputSuccessorStatus::STALE);
+  EXPECT_EQ(accepted->mailboxGeneration, successor.mailboxGeneration);
+  EXPECT_EQ(serviceCalls, 4U);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, IdleSdrRecoveryReconcilesEveryDeliveryDisposition)
+{
+  using Delivery = CurrentOutputAuthorizationCommandDeliveryStatus;
+  using RecoveryState = CWaylandIdleSdrRecoveryState;
+  const auto makeCommand = [](uint64_t mailbox, uint64_t qualification)
+  {
+    auto command = Command(OutputEncoding::SDR_BT709, VideoOutputMode::SDR, mailbox,
+                           qualification);
+    command.authorization.owner = OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+    command.authorization.identity = {};
+    command.authorization.handle = RenderFrameHandle::ReservedPresentation();
+    return command;
+  };
+  const auto current = [](const CurrentOutputAuthorizationCommand&)
+  { return WaylandPendingOutputSuccessorStatus::ACCEPTED; };
+
+  for (const auto terminal : {Delivery::ACCEPTED, Delivery::DUPLICATE, Delivery::STALE,
+                              Delivery::REJECTED, Delivery::INVALID})
+  {
+    RecoveryState state;
+    const auto command = makeCommand(90, 100);
+    ASSERT_TRUE(state.Retain(command, command.qualificationGeneration));
+    EXPECT_EQ(ServiceWaylandIdleSdrRecoveryState(
+                  state, current, [terminal](const auto&) { return terminal; }),
+              terminal);
+    EXPECT_FALSE(state.Peek());
+  }
+
+  {
+    RecoveryState state;
+    const auto command = makeCommand(91, 101);
+    ASSERT_TRUE(state.Retain(command, command.qualificationGeneration));
+    EXPECT_EQ(ServiceWaylandIdleSdrRecoveryState(
+                  state, current, [](const auto&) { return Delivery::PENDING; }),
+              Delivery::PENDING);
+    const auto pending = state.Peek();
+    ASSERT_TRUE(pending);
+    EXPECT_EQ(pending->deliveryState, RecoveryState::DeliveryState::WAITING_FOR_EXACT_SUCCESSOR);
+    unsigned int retries{};
+    EXPECT_FALSE(ServiceWaylandIdleSdrRecoveryState(
+        state, current, [&](const auto&) { ++retries; return Delivery::ACCEPTED; }));
+    EXPECT_EQ(retries, 0U);
+  }
+
+  {
+    RecoveryState state;
+    const auto command = makeCommand(92, 102);
+    ASSERT_TRUE(state.Retain(command, command.qualificationGeneration));
+    EXPECT_EQ(ServiceWaylandIdleSdrRecoveryState(
+                  state,
+                  [](const auto&) { return WaylandPendingOutputSuccessorStatus::CLOSED; },
+                  [](const auto&) { return Delivery::ACCEPTED; }),
+              Delivery::UNAVAILABLE);
+    const auto unavailable = state.Peek();
+    ASSERT_TRUE(unavailable);
+    EXPECT_EQ(unavailable->deliveryState,
+              RecoveryState::DeliveryState::WAITING_FOR_OWNER_AVAILABILITY);
+    unsigned int retries{};
+    EXPECT_FALSE(ServiceWaylandIdleSdrRecoveryState(
+        state, current, [&](const auto&) { ++retries; return Delivery::ACCEPTED; }));
+    EXPECT_EQ(retries, 0U);
+    state.OwnerAvailabilityChanged();
+    EXPECT_EQ(ServiceWaylandIdleSdrRecoveryState(
+                  state, current, [](const auto&) { return Delivery::ACCEPTED; }),
+              Delivery::ACCEPTED);
+    EXPECT_FALSE(state.Peek());
+  }
 }
 
 TEST(TestQualifiedOutputSurfaceTransition,

@@ -18,6 +18,7 @@
 #include "addons/AddonManager.h"
 #include "addons/addoninfo/AddonInfo.h"
 #include "addons/addoninfo/AddonType.h"
+#include "application/ApplicationProcessTrace.h"
 #include "dialogs/GUIDialogKaiToast.h"
 #include "filesystem/SpecialProtocol.h"
 #include "guilib/GUIComponent.h"
@@ -471,11 +472,17 @@ FILE* CPythonInvoker::PyFile_AsFileWithMode(PyObject* py_file, const char* mode)
 
 bool CPythonInvoker::stop(bool abort)
 {
+  KODI::APPLICATION::ApplicationProcessTrace operation(
+      KODI::APPLICATION::ProcessOperation::PYTHON_INVOKER_STOP, static_cast<uint64_t>(GetId()),
+      static_cast<uint64_t>(abort), m_sourceFile);
   std::unique_lock lock(m_critical);
   m_stop = true;
 
   if (!IsRunning() && !m_threadState)
+  {
+    operation.SetResult(1); // already stopped before this request
     return false;
+  }
 
   if (m_threadState != NULL)
   {
@@ -528,6 +535,8 @@ bool CPythonInvoker::stop(bool abort)
         CServiceBroker::GetAppMessenger()->ProcessMessages();
       }
     }
+
+    operation.SetResult(timeout.IsTimePast() ? 2 : 1); // timeout or stopped-event observed
 
     lock.lock();
 
