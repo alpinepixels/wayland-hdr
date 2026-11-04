@@ -405,6 +405,23 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::Poll() noexcept
                        : VulkanCompositionTargetPoolStatus::COMPLETE;
 }
 
+std::optional<VulkanCompositionTargetSlotObservation>
+VulkanCompositionTargetPool::ObserveSlot(std::size_t slotIndex) const noexcept
+{
+  if (slotIndex >= m_slots.size())
+    return std::nullopt;
+  const auto& slot = m_slots[slotIndex];
+  return VulkanCompositionTargetSlotObservation{
+      slot.identity, slot.state, slot.token, slot.dependentToken,
+      slot.target != nullptr,
+      slot.target && slot.target->State() == VulkanOffscreenTargetState::READY &&
+          slot.target->Image() && slot.target->Image()->IsValid() &&
+          slot.identity.executionContext == m_executionContext &&
+          slot.identity.poolGeneration == m_poolGeneration,
+      slot.producerComplete, slot.dependentReadReserved, slot.dependentReadSubmitted,
+      slot.dependentComplete};
+}
+
 bool VulkanCompositionTargetPool::HasOutstandingOwnership() const noexcept
 {
   for (const auto& slot : m_slots)

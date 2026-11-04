@@ -22,12 +22,14 @@ from analyze import (analyze, build_frame_pipeline, build_invariants, build_play
                      build_wayland_callback_commit_liveness,
                      build_first_presentation_liveness, read_trace)
 from analyze import build_queue_gap_analysis, build_shutdown_presentation_ownership
+from analyze import build_owner_wait_observations, build_producer_capacity_waits
 from analyze import build_sdr_output_to_present_reports
 from analyze import build_gui_only_pq_readyoutput_reports
 from analyze import build_cadence_timing_breakdown
 from analyze import (build_first_present_causal_chain, build_source_presentation_authority,
                      build_output_lifetimes, build_wsi_present_eligibility,
                      build_first_present_recovery, build_gui_progression_reports,
+                     build_renderer_comparison_timeline,
                      build_generic_sdr_present_decisions,
                      build_generic_sdr_progression_chain,
                      build_generic_sdr_gui_returns,
@@ -36,10 +38,377 @@ from analyze import (build_first_present_causal_chain, build_source_presentation
                      build_generic_sdr_publication_lifecycle,
                      build_gui_semantic_presentation,
                      build_owner_opportunities, build_gui_composition_chain,
-                     build_wsi_image_lifecycle, build_gui_progression_reports)
+                     build_wsi_image_lifecycle, build_gui_progression_reports,
+                     build_resource_admission_reports,
+                     build_application_process_operations)
 
 
 class FlightAnalyzerTest(unittest.TestCase):
+    def test_application_process_operation_spans_preserve_parent_and_message_identity(self):
+        def event(kind, seq, facts, result=0):
+            return {"component": 21, "event": kind, "reason": 41, "result": result,
+                    "mono_ns": seq * 10, "seq": seq,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        facts = [701, 99, 7, 55, 1234, 0xAABB, 1, 0]
+        rows = build_application_process_operations([
+            event(13, 10, facts),
+            event(14, 11, facts + [0, 0, 0, 250000000], result=1),
+            event(13, 12, [702, 100, 9, 0, 5678, 44, 1, 0]),
+        ])
+        paired = rows[0]
+        self.assertEqual("MESSENGER_APP_MESSAGE", paired["operation"])
+        self.assertEqual(701, paired["span_identity"])
+        self.assertEqual(99, paired["application_iteration"])
+        self.assertEqual(55, paired["parent_process_identity"])
+        self.assertEqual(1234, paired["owner_thread_identity"])
+        self.assertEqual(0xAABB, paired["related_identity"])
+        self.assertEqual(250000000, paired["duration_ns"])
+        self.assertEqual("PAIRED", paired["boundary_status"])
+        self.assertEqual("BEGIN_WITHOUT_END", rows[1]["boundary_status"])
+
+    def test_renderer_comparison_pairs_exact_backend_and_wayland_feedback_identity(self):
+        pts_bits = struct.unpack("<Q", struct.pack("<d", 12.5))[0]
+
+        def event(component, kind, result, reason, mono_ns, facts):
+            return {"component": component, "event": kind, "result": result,
+                    "reason": reason, "mono_ns": mono_ns, "seq": mono_ns,
+                    "thread": 44, "facts": facts + [0] * (12 - len(facts))}
+
+        source = [8, 19, 3]
+        render_identity = source + [2, 7, pts_bits, 5, 33, 12]
+        render_begin = event(1, 13, 0, 360, 1000, render_identity + [0, 1, 900])
+        render_end = event(1, 14, 4, 361, 1250,
+                           render_identity + [4, 1, 900])
+        egl_facts = [77, 900, 6, 501, 1, 1, 1, 0, 12] + source
+        egl_decision = event(6, 1, 1, 362, 1300, egl_facts)
+        egl_result = event(6, 4, 1, 363, 1400, egl_facts)
+        feedback = event(6, 4, 0, 364, 2000,
+                         [501, 0, 0, 987654321, 6944444, 22, 0, 2, 1, 1990, 12, 77])
+
+        rows = build_renderer_comparison_timeline(
+            [render_begin, render_end, egl_decision, egl_result, feedback])
+        spans = [row for row in rows if row["kind"] == "backend_render_span"]
+        self.assertEqual(1, len(spans))
+        self.assertEqual(250, spans[0]["duration_ns"])
+        self.assertEqual(12.5, spans[0]["pts_dvd_time"])
+        self.assertEqual((8, 19, 3), (spans[0]["source_epoch"],
+                                      spans[0]["source_sequence"],
+                                      spans[0]["timeline_generation"]))
+        decisions = [row for row in rows if row["kind"].startswith("egl_present_")]
+        self.assertEqual([77, 77], [row["opportunity_id"] for row in decisions])
+        self.assertEqual([501, 501], [row["feedback_id"] for row in decisions])
+        self.assertEqual("PRESENTED", rows[-1]["feedback_result"])
+        self.assertEqual(501, rows[-1]["feedback_id"])
+        self.assertEqual(77, rows[-1]["opportunity_id"])
+
+    def test_owner_wait_preserves_generation_and_does_not_infer_eligibility(self):
+        def event(component, kind, reason, result, time, facts):
+            return {"component": component, "event": kind, "reason": reason,
+                    "result": result, "mono_ns": time, "seq": time,
+                    "facts": facts + [0] * (12-len(facts))}
+        events = [
+            event(1, 12, 300, 1, 80, [9, 2, 7, 3, 1, 11, 4600, 4500, 20, 1, 4, 1]),
+            event(1, 12, 302, 0x100, 80, [9, 2, 7, 3, 1, 11, 4, 8, 3, 1, 0, 0]),
+            {"component": 6, "event": 1, "reason": 115, "result": 0, "mono_ns": 90,
+             "seq": 90, "facts": [123, 7, 1] + [0] * 9},
+            event(21, 13, 39, 0, 100, [9, 4, 500, 100, 1, 0, 1, 99, 123]),
+            event(21, 12, 40, 5, 120, [4, 5, 123, 119, 99]),
+            event(21, 12, 40, 3, 130, [5, 6, 0, 129, 99]),
+            event(21, 12, 40, 1, 135, [2, 3, 0, 134, 99]),
+            {"component": 6, "event": 4, "reason": 114, "result": 0, "mono_ns": 136,
+             "seq": 136, "facts": [123, 7, 400, 1] + [0] * 8},
+            event(21, 14, 39, 1, 140, [9, 4, 6, 100, 140, 1, 0, 500, 99, 0, 123]),
+            event(21, 14, 39, 0, 200, [10, 6, 6, 150, 200, 0, 0, 50, 99, 0]),
+        ]
+        rows = build_owner_wait_observations(events, True)
+        self.assertEqual(rows[0]["wake_sources"], "5,3")
+        self.assertEqual(rows[0]["wake_attribution"], "MULTIPLE_POSSIBLE_NOTIFIERS")
+        self.assertEqual(rows[0]["scheduler_source"], "2:7:3")
+        self.assertEqual(rows[0]["scheduler_slot"], "1:11")
+        self.assertEqual(rows[0]["scheduler_snapshot_readiness"],
+                         "KNOWN_READY_AT_SCHEDULER_SNAPSHOT")
+        self.assertEqual(rows[0]["readiness_during_wait"], "UNKNOWN_NOT_RESAMPLED")
+        self.assertEqual(rows[0]["pending_callback_identity"], 123)
+        self.assertEqual(rows[0]["callback_lifecycle_join"],
+                         "EXACT_REQUEST_AND_TERMINAL_EVENT")
+        self.assertEqual(rows[1]["evidence"], "INCOMPLETE_OR_MISSING_ENTRY")
+        self.assertEqual(build_owner_wait_observations(events, False)[0]["evidence"],
+                         "INCOMPLETE_OR_MISSING_ENTRY")
+
+    def test_owner_wait_distinguishes_timeout_stop_close_and_missing_signal_identity(self):
+        def event(kind, reason, result, time, facts):
+            return {"component": 21, "event": kind, "reason": reason, "result": result,
+                    "mono_ns": time, "seq": time, "facts": facts + [0] * (12-len(facts))}
+        events = [
+            event(13, 39, 0, 10, [1, 3, 20, 10, 1, 0, 1, 70]),
+            event(14, 39, 0, 30, [1, 3, 3, 10, 30, 0, 0, 20, 70, 0]),
+            event(13, 39, 0, 40, [2, 8, 20, 40, 1, 0, 1, 70]),
+            event(12, 40, 8, 50, [8, 9, 0, 49, 70]),
+            event(14, 39, 1, 55, [2, 8, 9, 40, 55, 1, 0, 20, 70, 1]),
+            event(13, 39, 0, 60, [3, 1, 20, 60, 1, 0, 1, 70]),
+            event(12, 40, 3, 65, [1, 2, 0, 64, 71]),
+            event(14, 39, 1, 70, [3, 1, 2, 60, 70, 1, 0, 20, 0, 0]),
+            event(13, 39, 0, 80, [4, 1, 20, 80, 1, 0, 1, 70]),
+            event(14, 39, 1, 90, [4, 1, 2, 80, 90, 1, 1, 20, 70, 0]),
+        ]
+        rows = build_owner_wait_observations(events, True)
+        self.assertEqual([row["wake_attribution"] for row in rows],
+                         ["TIMEOUT", "SIGNAL_CLOSED_AT_RETURN",
+                          "SIGNAL_IDENTITY_MISSING_OR_MISMATCHED", "STOP_OBSERVED"])
+
+    def test_owner_timeout_and_exact_resource_blocker_remain_distinct(self):
+        owner_events = [
+            {"component": 21, "event": 13, "reason": 39, "result": 0,
+             "mono_ns": 100, "seq": 1,
+             "facts": [7, 2, 500, 100, 1, 0, 1, 99, 123] + [0] * 3},
+            {"component": 21, "event": 14, "reason": 39, "result": 0,
+             "mono_ns": 200, "seq": 2,
+             "facts": [7, 2, 2, 100, 200, 0, 0, 100, 99, 0, 123] + [0]},
+        ]
+        waits = build_owner_wait_observations(owner_events, True)
+        self.assertEqual(waits[0]["wake_attribution"], "TIMEOUT")
+        self.assertEqual(waits[0]["readiness_during_wait"], "UNKNOWN_NOT_RESAMPLED")
+
+        resource_event = {
+            "component": 26, "event": 6, "reason": 1, "result": 1,
+            "mono_ns": 150, "seq": 3,
+            "facts": [901, 2, 4, 5, 6, 7, 8, 3, 9, 1, 0, 1],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            attempts, _, _, _ = build_resource_admission_reports(
+                [resource_event], Path(directory))
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["first_reason"], "NO_SLOT_AVAILABLE")
+        self.assertEqual(attempts[0]["observed_compatible_free_targets"], 0)
+
+    def test_producer_capacity_wait_pairs_exact_attempts_and_all_results(self):
+        events = []
+        outcomes = [(0, 1, 1), (0, 2, 2), (2, 3, 3), (3, 4, 4), (4, 5, 5), (5, 6, 6),
+                    (1, 7, 7)]
+        for index, (result, branch, capacity_result) in enumerate(outcomes, start=1):
+            start = 100 * index
+            attempt = 1000 + index
+            events.append({"component": 1, "event": 13, "reason": 301, "result": 0,
+                           "mono_ns": start, "facts": [attempt, 2, index, 9, 0, 250, 44,
+                                                         1, 0, 0, 0, 0x101]})
+            if branch not in (6, 7):
+                has_free = capacity_result != 3
+                backend_checked = has_free
+                backend_blocked = capacity_result == 4
+                available = capacity_result == 1
+                events.append({"component": 1, "event": 12, "reason": 301,
+                               "result": available, "mono_ns": start + 1,
+                               "facts": [attempt, int(has_free), 1, 0, 2, int(has_free),
+                                         int(backend_checked), int(backend_blocked), int(available),
+                                         1, 44, 1]})
+            events.append({"component": 1, "event": 14, "reason": 301, "result": result,
+                           "mono_ns": start + 5, "facts": [attempt, 2, index, 9, 5,
+                                                             0 if result == 0 else (1 << 64) - 1,
+                                                             6 if result == 0 else 0, 1, 1,
+                                                             0, 2, branch]})
+        rows = build_producer_capacity_waits(events, True)
+        self.assertEqual(len(rows), len(outcomes))
+        self.assertTrue(all(row["identity_match"] for row in rows))
+        self.assertTrue(all(row["evidence"] == "COMPLETE_EXACT_ATTEMPT" for row in rows))
+        self.assertEqual([row["result"] for row in rows],
+                         ["AVAILABLE", "AVAILABLE", "TIMEOUT", "INTERRUPTED", "STOPPED",
+                          "ADMISSION_CLOSED", "ALREADY_SATISFIED"])
+        self.assertEqual(rows[0]["branch"], "IMMEDIATE_RESERVATION")
+        self.assertEqual(rows[1]["branch"], "RESERVATION_AFTER_CAPACITY_WAIT")
+        self.assertEqual(rows[2]["capacity_at_first_check"], "NO_FREE_RENDER_SLOT")
+
+    def test_producer_capacity_wait_marks_missing_exit_and_identity_mismatch(self):
+        events = [
+            {"component": 1, "event": 13, "reason": 301, "result": 0, "mono_ns": 10,
+             "facts": [11, 2, 7, 3, 0, 250, 9, 1, 0, 0, 0, 0x101]},
+            {"component": 1, "event": 14, "reason": 301, "result": 0, "mono_ns": 20,
+             "facts": [12, 2, 7, 3, 10, 0, 6, 1, 0, 0, 2, 1]},
+        ]
+        rows = build_producer_capacity_waits(events, True)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["evidence"], "MISSING_EXIT")
+        self.assertEqual(rows[1]["evidence"], "MISSING_ENTRY")
+        missing = build_producer_capacity_waits(events[:1], True)[0]
+        self.assertEqual(missing["result"], "MISSING_EXIT")
+        self.assertEqual(missing["evidence"], "MISSING_EXIT")
+
+    def test_producer_capacity_wait_duplicate_events_have_one_canonical_row(self):
+        entry = {"component": 1, "event": 13, "reason": 301, "result": 0,
+                 "seq": 1, "mono_ns": 10,
+                 "facts": [41, 7, 8, 9, 0, 250, 3, 1, 0, 0, 0, 0x101]}
+        state = {"component": 1, "event": 12, "reason": 301, "result": 1,
+                 "seq": 2, "mono_ns": 11,
+                 "facts": [41, 1, 0, 0, 0, 1, 1, 0, 1, 1, 3, 1]}
+        exit_event = {"component": 1, "event": 14, "reason": 301, "result": 0,
+                      "seq": 3, "mono_ns": 12,
+                      "facts": [41, 7, 8, 9, 2, 0, 5, 1, 0, 0, 0, 1]}
+        rows = build_producer_capacity_waits(
+            [entry, entry.copy(), state, state.copy(), exit_event, exit_event.copy()], True)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["result"], "AVAILABLE")
+        self.assertEqual(rows[0]["evidence"], "COMPLETE_EXACT_ATTEMPT")
+        self.assertEqual(rows[0]["duplicate_begin_count"], 2)
+        self.assertEqual(rows[0]["duplicate_exit_count"], 2)
+
+    def test_producer_capacity_waits_keep_independent_attempts_and_mark_loss_incomplete(self):
+        def pair(attempt, source_sequence, start):
+            return [
+                {"component": 1, "event": 13, "reason": 301, "result": 0,
+                 "seq": start, "mono_ns": start,
+                 "facts": [attempt, 5, source_sequence, 2, 0, 250, 3, 1, 0, 0, 0, 0x101]},
+                {"component": 1, "event": 14, "reason": 301, "result": 0,
+                 "seq": start + 1, "mono_ns": start + 1,
+                 "facts": [attempt, 5, source_sequence, 2, 1, 0, 6, 1, 0, 0, 0, 1]},
+            ]
+        events = pair(51, 10, 100) + pair(52, 11, 200)
+        rows = build_producer_capacity_waits(events, True)
+        self.assertEqual([row["attempt_identity"] for row in rows], [51, 52])
+        self.assertTrue(all(row["evidence"] == "COMPLETE_EXACT_ATTEMPT" for row in rows))
+        lost_rows = build_producer_capacity_waits(events, False)
+        self.assertEqual(len(lost_rows), 2)
+        self.assertTrue(all(row["evidence"] == "TRACE_INCOMPLETE" for row in lost_rows))
+
+    def test_producer_capacity_wait_conflicting_duplicate_is_ambiguous_once(self):
+        entry_a = {"component": 1, "event": 13, "reason": 301, "result": 0,
+                   "seq": 1, "mono_ns": 10,
+                   "facts": [61, 1, 2, 3, 0, 250, 1, 1, 0, 0, 0, 0x101]}
+        entry_b = dict(entry_a, seq=2, mono_ns=11,
+                       facts=[61, 1, 99, 3, 0, 250, 1, 1, 0, 0, 0, 0x101])
+        rows = build_producer_capacity_waits([entry_a, entry_b], True)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["result"], "MISSING_EXIT")
+        self.assertEqual(rows[0]["evidence"], "DUPLICATE_IDENTITY_CONFLICT")
+
+    def test_resource_admission_preserves_retries_and_marks_local_snapshot(self):
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 26, "event": 6, "result": 1,
+             "reason": 1, "facts": [501, 2, 9, 4, 7, 31, 88, 6, 1, 1, 0, 1]},
+            {"seq": 2, "mono_ns": 100, "component": 26, "event": 12, "result": 2,
+             "reason": 2, "facts": [501, 0, 4, 5, 12, 2, 70, 3, 0, 0, 49, 6]},
+            {"seq": 3, "mono_ns": 110, "component": 26, "event": 6, "result": 1,
+             "reason": 1, "facts": [502, 2, 9, 4, 7, 31, 88, 6, 1, 1, 0, 1]},
+            {"seq": 4, "mono_ns": 110, "component": 26, "event": 12, "result": 2,
+             "reason": 2, "facts": [502, 0, 4, 5, 12, 2, 70, 3, 0, 0, 49, 6]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            attempts, slots, summary, owner_states = build_resource_admission_reports(
+                events, Path(directory))
+            self.assertEqual([row["attempt_id"] for row in attempts], [501, 502])
+            self.assertEqual([row["snapshot_status"] for row in attempts],
+                             ["OWNER_LOCAL_COMPLETE", "OWNER_LOCAL_COMPLETE"])
+            self.assertEqual([row["occupied_slot_count"] for row in attempts], [1, 1])
+            self.assertEqual(len(slots), 2)
+            self.assertEqual(summary[0]["attempts"], 2)
+            self.assertEqual(owner_states, [])
+
+    def test_resource_admission_does_not_infer_missing_target_as_free(self):
+        events = [
+            {"seq": 1, "mono_ns": 100, "component": 26, "event": 6, "result": 1,
+             "reason": 3, "facts": [601, 3, 12, 4, 8, 40, 91, 6, 0, 0x90, 2, 0]},
+            {"seq": 2, "mono_ns": 100, "component": 26, "event": 12, "result": 2,
+             "reason": 4, "facts": [601, 0, 8, 7, 19, 2, 88, 5, 3, 3, 6, 6]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            attempts, slots, _, _ = build_resource_admission_reports(events, Path(directory))
+        self.assertEqual(len(slots), 1)
+        self.assertEqual(attempts[0]["snapshot_status"],
+                         "INCOMPLETE_OR_DROPPED_SLOT_OBSERVATION")
+        self.assertEqual(attempts[0]["observed_compatible_free_targets"], 0)
+        self.assertEqual(attempts[0]["blocker_mask"], 0x90)
+
+    def test_resource_admission_decodes_complete_emitter_payloads(self):
+        attempt = 7001
+        events = [
+            # C++ composition emitter: capacity=facts[9], free=facts[10],
+            # acquisition result=facts[11].
+            {"seq": 1, "mono_ns": 100, "component": 26, "event": 6, "result": 1,
+             "reason": 1, "facts": [attempt, 2, 9, 14, 3, 8, 55, 12, 44, 3, 1, 1]},
+            # Composition target emitter: flags in facts[10], context generation in [11].
+            {"seq": 2, "mono_ns": 100, "component": 26, "event": 12, "result": 2,
+             "reason": 2, "facts": [attempt, 0, 6, 7, 31, 2, 90, 4, 91, 5, 0b111111, 44]},
+            # Direct PQ path packs path=0 and failure=20; capacity/free are [10]/[11].
+            {"seq": 3, "mono_ns": 200, "component": 26, "event": 6, "result": 3,
+             "reason": 3, "facts": [attempt + 1, 2, 9, 15, 8, 56, 12, 44, 20,
+                                      0b10110101, 2, 1]},
+            # PQ target layout differs from composition: validity, queue, context, image gen.
+            {"seq": 4, "mono_ns": 200, "component": 26, "event": 12, "result": 2,
+             "reason": 4, "facts": [attempt + 1, 1, 10, 11, 32, 2, 93, 6, 7,
+                                      (5 << 32) | 2, 77, 901]},
+            {"seq": 5, "mono_ns": 200, "component": 26, "event": 12, "result": 1,
+             "reason": 5, "facts": [attempt + 1, 1, 10, 1, 11, 32, 2, 9, 15, 8, 56, 902]},
+            {"seq": 6, "mono_ns": 200, "component": 26, "event": 12, "result": 3,
+             "reason": 6, "facts": [attempt + 1, 3, 1, 1, 1, 2, 9, 15, 8, 56, 31, 93]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            attempts, slots, _, owner_states = build_resource_admission_reports(
+                events, Path(directory))
+            with (Path(directory) / "resource_admission_slots.csv").open() as stream:
+                slot_csv = list(csv.DictReader(stream))
+            with (Path(directory) / "resource_admission_owner_state.csv").open() as stream:
+                owner_csv = list(csv.DictReader(stream))
+
+        composition = next(row for row in attempts if row["owner"] == "COMPOSITION")
+        self.assertEqual(composition["configured_target_capacity"], 3)
+        self.assertEqual(composition["observed_compatible_free_targets"], 1)
+        self.assertEqual(composition["event_result"], 1)
+        self.assertEqual(composition["execution_context_generation"], 44)
+        self.assertEqual(composition["first_reason"], "NO_SLOT_AVAILABLE")
+        comp_slot = next(row for row in slots if row["pool"] == "COMPOSITION")
+        self.assertEqual(comp_slot["execution_context_generation"], 44)
+        self.assertEqual(comp_slot["producer_complete"], 1)
+        self.assertEqual(comp_slot["dependent_read_reserved"], 1)
+        self.assertEqual(comp_slot["dependent_read_submitted"], 1)
+        self.assertEqual(comp_slot["dependent_complete"], 1)
+        self.assertEqual(comp_slot["target_present"], 1)
+        self.assertEqual(comp_slot["target_valid"], 1)
+
+        pq = next(row for row in attempts if row["owner"] == "PQ")
+        self.assertEqual(pq["owner_path"], 0)
+        self.assertEqual(pq["first_reason"], "DIRECT_INPUT_INVALID_OR_TRANSFORM_REJECTED")
+        self.assertEqual(pq["configured_target_capacity"], 2)
+        self.assertEqual(pq["observed_compatible_free_targets"], 1)
+        self.assertEqual(pq["execution_context_generation"], 44)
+        self.assertEqual(pq["blocker_mask"], 0b10110101)
+        pq_slot = next(row for row in slots if row["pool"] == "PQ_OUTPUT")
+        self.assertEqual(pq_slot["target_present"], 1)
+        self.assertEqual(pq_slot["target_valid"], 1)
+        self.assertEqual(pq_slot["target_exact_current"], 1)
+        self.assertEqual((pq_slot["queue_family"], pq_slot["queue_index"]), (5, 2))
+        self.assertEqual(pq_slot["execution_context_generation"], 77)
+        self.assertEqual(pq_slot["image_generation"], 901)
+        self.assertEqual(len(owner_states), 2)
+        self.assertEqual({row["state_kind"] for row in owner_states},
+                         {"PQ_PUBLICATION", "PQ_EXECUTOR"})
+        publication = next(row for row in owner_states if row["state_kind"] == "PQ_PUBLICATION")
+        self.assertEqual(publication["occupied"], 1)
+        self.assertEqual(publication["source"], "2:9:15")
+        self.assertEqual(publication["image_generation"], 902)
+        executor = next(row for row in owner_states if row["state_kind"] == "PQ_EXECUTOR")
+        self.assertEqual((executor["output_lease"], executor["completed_result"],
+                          executor["pending_source_read"]), (1, 1, 1))
+        self.assertEqual(executor["completion_timeline"], 93)
+        self.assertEqual(len(slot_csv), 2)
+        self.assertEqual({row["image_generation"] for row in slot_csv}, {"", "901"})
+        self.assertEqual(len(owner_csv), 2)
+
+    def test_direct_and_pending_pq_failure_code_domains_are_distinct(self):
+        events = [
+            {"seq": 1, "mono_ns": 1, "component": 26, "event": 6, "result": 1,
+             "reason": 3, "facts": [1, 1, 2, 3, 4, 5, 6, 7, 20, 0, 1, 0]},
+            {"seq": 2, "mono_ns": 2, "component": 26, "event": 6, "result": 1,
+             "reason": 3, "facts": [2, 1, 2, 3, 4, 5, 6, 7, (1 << 32) | 20, 0, 1, 0]},
+            {"seq": 3, "mono_ns": 3, "component": 26, "event": 6, "result": 1,
+             "reason": 3, "facts": [3, 1, 2, 3, 4, 5, 6, 7, 21, 0, 1, 0]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            attempts, _, _, _ = build_resource_admission_reports(events, Path(directory))
+        self.assertEqual([row["first_reason"] for row in attempts], [
+            "DIRECT_INPUT_INVALID_OR_TRANSFORM_REJECTED",
+            "UNKNOWN_PENDING_PREDICATE",
+            "DIRECT_DESCRIPTOR_UNAVAILABLE",
+        ])
+
     def test_gui_resolver_pending_binding_preserves_exact_dependency_and_pressure(self):
         event = {"seq": 18, "mono_ns": 900, "component": 9, "event": 4,
                  "reason": 263, "result": 112,
@@ -1479,6 +1848,30 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual(row["physical_presentation_phase_ns"], 1_000_000)
         self.assertEqual(summary["clock_comparable_presented"], 1)
 
+    def test_physical_output_identity_join_survives_selection_feedback_dedup(self):
+        events = self._physical_events()
+        # The output-selection record is keyed to an earlier owner opportunity, while
+        # the eventual native attempt has its own feedback ID. Exact source and target
+        # generation still identify the same immutable output without temporal matching.
+        events[2]["facts"][11] = 99
+        rows, _ = build_physical_presentation(events)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["output_slot"], rows[0]["slot_generation"],
+                          rows[0]["target_generation"]), (1, 4, 721))
+        self.assertTrue(rows[0]["selected_output_source_matches"])
+
+    def test_physical_output_identity_join_rejects_ambiguous_source_generation(self):
+        events = self._physical_events()
+        conflicting = dict(events[2], seq=7, facts=list(events[2]["facts"]))
+        conflicting["facts"][4] = 2  # another slot claims the same source/target generation
+        conflicting["facts"][11] = 101
+        events.append(conflicting)
+        events[2]["facts"][11] = 99
+        rows, _ = build_physical_presentation(events)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["output_slot"], "")
+        self.assertEqual(rows[0]["selected_output_source_matches"], "")
+
     def test_physical_feedback_duplicate_stale_id_and_clock_mismatch_fail_closed(self):
         events = self._physical_events()
         duplicate = dict(events[4], seq=7, mono_ns=1_005_000_000)
@@ -1677,7 +2070,7 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertEqual([event["seq"] for event in events], [0, 1])
             report = analyze(trace, root / "out")
             self.assertTrue(report["trace_complete"])
-            self.assertEqual(len(list((root / "out").glob("*.csv"))), 80)
+            self.assertEqual(len(list((root / "out").glob("*.csv"))), 88)
             self.assertEqual(report["queue_gap_analysis"]["csv"], "queue_gap_analysis.csv")
             self.assertEqual(report["shutdown_presentation_ownership"]["csv"],
                              "shutdown_presentation_ownership.csv")
@@ -2208,6 +2601,26 @@ class FlightAnalyzerTest(unittest.TestCase):
             report = analyze(trace, Path(temp) / "analysis")
             self.assertFalse(report["trace_complete"])
             self.assertEqual(report["overwritten"], 4)
+
+            # The S0-D.1 profile is serialized independently; do not silently decode it as FULL.
+            binary.write_bytes(struct.pack("<8sIIQQQQQII", b"KODIFLT1", 2, 136, 4, 79,
+                                           4, 0, 0, 4, 1) + b"".join(
+                struct.pack("<QQQHHHH12QQ", sequence, 300 + sequence, 3,
+                            1, 2, 3, 4, sequence, *([0] * 11), sequence * 2 + 2)
+                for sequence in range(4)))
+            header, _ = read_trace(trace)
+            self.assertEqual(header["profile"], "SLOT_ADMISSION")
+            self.assertTrue(header["profile_valid"])
+
+            # Renderer-comparison profile is a distinct serialized value.
+            binary.write_bytes(struct.pack("<8sIIQQQQQII", b"KODIFLT1", 2, 136, 4, 80,
+                                           4, 0, 0, 6, 1) + b"".join(
+                struct.pack("<QQQHHHH12QQ", sequence, 400 + sequence, 3,
+                            1, 2, 3, 4, sequence, *([0] * 11), sequence * 2 + 2)
+                for sequence in range(4)))
+            header, _ = read_trace(trace)
+            self.assertEqual(header["profile"], "RENDERER_COMPARISON")
+            self.assertTrue(header["profile_valid"])
 
             # A writer collision is actual event loss, not an intentional tail replacement.
             binary.write_bytes(struct.pack("<8sIIQQQQQII", b"KODIFLT1", 2, 136, 4, 78,

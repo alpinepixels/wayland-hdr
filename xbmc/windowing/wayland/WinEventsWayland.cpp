@@ -684,5 +684,5 @@ void CWinEventsWayland::MessagePush(XBMC_Event* ev)
   }
   lock.unlock();
   if (auto port = CServiceBroker::GetAppPort())
-    port->NotifyWorkAvailable();
+    port->NotifyWorkAvailable(ApplicationWakeReason::WAYLAND_INPUT, diagnosticIdentity);
 }

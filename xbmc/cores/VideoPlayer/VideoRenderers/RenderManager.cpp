@@ -97,6 +97,15 @@ bool IsSameCanonicalIdleSdrIntent(
          HasSameQualifiedOutputPolicyContract(existing.policy, requested.policy);
 }
 
+bool OutputImageDescriptionPreparationAuthorityAdvanced(
+    const std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>& lastPreparation,
+    const std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>& stableOutputCommand,
+    uint64_t collectorQualificationGeneration)
+{
+  return !lastPreparation || !stableOutputCommand ||
+         lastPreparation->collectorQualificationGeneration != collectorQualificationGeneration;
+}
+
 bool IsNotOlderThanNativeSubmissionFrontier(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
     const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& frontier)
@@ -323,6 +332,34 @@ bool HasSameStableOutputAuthority(
     return true;
   }
   return HasSameNonGuiOutputAdapterPreparation(*active.preparation, *candidate.preparation);
+}
+
+void RecordRendererComparisonRenderBoundary(
+    KODI::UTILS::FlightEvent event,
+    uint16_t result,
+    const VideoPictureIdentity& source,
+    const RenderFrameHandle& handle,
+    double pts,
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket,
+    uint64_t rendererExecutionGeneration)
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+  const bool completed = event == KODI::UTILS::FlightEvent::SPAN_END;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::RENDER_MANAGER, event, result,
+      static_cast<uint16_t>(completed
+                                ? KODI::UTILS::FlightRendererComparisonReason::
+                                      RENDER_MANAGER_BACKEND_END
+                                : KODI::UTILS::FlightRendererComparisonReason::
+                                      RENDER_MANAGER_BACKEND_BEGIN),
+      {source.epoch, source.sequence, source.timelineGeneration,
+       static_cast<uint64_t>(handle.index), handle.generation, std::bit_cast<uint64_t>(pts),
+       ticket ? ticket->identity.authorityGeneration : 0,
+       ticket ? ticket->identity.value : 0, rendererExecutionGeneration,
+       completed ? static_cast<uint64_t>(result) : 0,
+       static_cast<uint64_t>(ticket.has_value()),
+       KODI::UTILS::CurrentFlightApplicationIteration()});
 }
 
 const char* FirstStableOutputAuthorityDifference(
@@ -2731,12 +2768,9 @@ CRenderManager::PublishVideoRenderTargetPreparation(
                                                          *m_outputAdapterPreparation));
       const auto stableOutputCommand = GetStableOutputAuthorizationCommandLocked();
       const bool exactPreparationAuthorityAdvanced =
-          !m_lastOutputImageDescriptionPreparationCommand ||
-          !stableOutputCommand ||
-          m_lastOutputImageDescriptionPreparationCommand->outputCommandMailboxGeneration !=
-              stableOutputCommand->mailboxGeneration ||
-          m_lastOutputImageDescriptionPreparationCommand->collectorQualificationGeneration !=
-              m_outputPreparationAuthority.QualificationGeneration();
+          OutputImageDescriptionPreparationAuthorityAdvanced(
+              m_lastOutputImageDescriptionPreparationCommand, stableOutputCommand,
+              m_outputPreparationAuthority.QualificationGeneration());
       if (outputEnvironmentAdvanced || exactPreparationAuthorityAdvanced)
         preparationCommand = BuildOutputImageDescriptionPreparationCommandLocked();
     }
@@ -2940,6 +2974,28 @@ bool CRenderManager::StageVulkanExistingOutputBaseline(
     CLog::Log(LOGINFO, "BASELINE-ADOPT stage=STAGED runtimeOwner={} runtimeGeneration={}",
               runtimeOwner.value, runtimeGeneration);
   return staged;
+}
+
+std::optional<uint64_t> CRenderManager::TerminalVideoProducerHandoffQualification() const
+{
+  // This is deliberately a proof query, not a way to publish or recreate video authority. It is
+  // available only after UnInit has completed renderer destruction, physical ownership
+  // reconciliation, mailbox invalidation/drain, and removal of the borrowed renderer publication.
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  if (m_renderState != STATE_UNCONFIGURED || m_terminalShutdownPending || m_pRenderer ||
+      m_acceptingPresentations ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::SHUTDOWN ||
+      ScanShutdownPhysicalOwnershipLocked().unresolvedCount != 0)
+    return std::nullopt;
+
+  std::unique_lock shadowLock(m_outputShadowMutex);
+  if (!m_outputAuthorizationMailbox.Empty() || m_outputShadowObserver.Authorization() ||
+      m_outputShadowObserver.CurrentCommand())
+    return std::nullopt;
+
+  const uint64_t qualification = m_outputAuthorizationMailbox.QualificationGeneration();
+  return qualification != 0 ? std::optional{qualification} : std::nullopt;
 }
 
 KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::CancelVulkanRuntimeOutputOwnersCandidate(
@@ -4000,7 +4056,12 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
     outputAdapterTupleAdvanced =
         outputAdapterTupleAdvanced ||
         updatedGuiPreparedResourceGeneration != previousGuiPreparedResourceGeneration;
-    if (outputAdapterTupleAdvanced)
+    const auto stableOutputCommand = GetStableOutputAuthorizationCommandLocked();
+    const bool exactPreparationAuthorityAdvanced =
+        OutputImageDescriptionPreparationAuthorityAdvanced(
+            m_lastOutputImageDescriptionPreparationCommand, stableOutputCommand,
+            m_outputPreparationAuthority.QualificationGeneration());
+    if (outputAdapterTupleAdvanced || exactPreparationAuthorityAdvanced)
       preparationCommand = BuildOutputImageDescriptionPreparationCommandLocked();
 
     const auto storedSurface = m_outputPreparationAuthority.StoredSurfacePreparation();
@@ -6634,17 +6695,6 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
 
   m_captureBlit.reset();
 
-  // The window system may hold a non-owning RenderManager reference published
-  // during video renderer admission. Revoke that exact borrow at the
-  // manager-owned terminal boundary: all producer/physical ownership has been
-  // reconciled, the renderer is unpublished, and this RenderManager is still
-  // alive.
-  //
-  // Do not put this in the renderer destructor: renderer instances can be
-  // destroyed/replaced while the same RenderManager remains authoritative.
-  if (auto* winSystem = CServiceBroker::GetWinSystem())
-    winSystem->DetachVideoRenderManager(*this);
-
   delete rendererToDelete;
 
   lock.lock();
@@ -6733,6 +6783,19 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
       return false;
     }
   }
+
+  // The window system holds a non-owning RenderManager reference published during video
+  // renderer admission. Revoke that exact borrow at the manager-owned terminal boundary: all
+  // producer and physical ownership is reconciled, renderer video authorization has been
+  // invalidated and drained, and this RenderManager is still alive. Platform detach can now
+  // stage the still-active physical GUI baseline against the cleared video coordinator; doing
+  // this before the invalidation above is rejected because the old video coordinator still owns
+  // its active transaction.
+  //
+  // Do not put this in the renderer destructor: renderer instances can be destroyed/replaced
+  // while the same RenderManager remains authoritative.
+  if (auto* winSystem = CServiceBroker::GetWinSystem())
+    winSystem->DetachVideoRenderManager(*this);
 
   m_initEvent.Set();
   return true;
@@ -8009,7 +8072,7 @@ void CRenderManager::RevokeOutputShadowAuthorizationLocked(
     return;
   }
 
-  if (!commandPending && !shadowStatePresent)
+  if (!commandPending && !shadowStatePresent && !transferredSystemNeutralCommand)
   {
     complete(VideoAuthorityTargetOutcome::NO_OBLIGATION);
     return;
@@ -10255,6 +10318,20 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
                                                          correlation};
   PresentationAuthorizationValidator validator(*this, authorization);
   RendererFrameRealizationResult realization;
+  const auto renderUpdate = [&](bool renderClear, unsigned int renderFlags,
+                                unsigned int renderAlpha) {
+    RecordRendererComparisonRenderBoundary(
+        KODI::UTILS::FlightEvent::SPAN_BEGIN, 0, snapshot.current.identity,
+        snapshot.current.handle, snapshot.current.pts, snapshot.current.workTicket,
+        authorization.rendererExecutionGeneration);
+    auto result = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, renderClear,
+                                            renderFlags, renderAlpha, authorization, validator);
+    RecordRendererComparisonRenderBoundary(
+        KODI::UTILS::FlightEvent::SPAN_END, static_cast<uint16_t>(result.status),
+        snapshot.current.identity, snapshot.current.handle, snapshot.current.pts,
+        snapshot.current.workTicket, authorization.rendererExecutionGeneration);
+    return result;
+  };
 
   if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
   {
@@ -10269,20 +10346,15 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
 
   if (snapshot.current.presentField == FS_BOT)
   {
-    realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                                            flags | RENDER_FLAG_BOT, alpha, authorization,
-                                            validator);
+    realization = renderUpdate(clear, flags | RENDER_FLAG_BOT, alpha);
   }
   else if (snapshot.current.presentField == FS_TOP)
   {
-    realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                                            flags | RENDER_FLAG_TOP, alpha, authorization,
-                                            validator);
+    realization = renderUpdate(clear, flags | RENDER_FLAG_TOP, alpha);
   }
   else
   {
-    realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear, flags,
-                                            alpha, authorization, validator);
+    realization = renderUpdate(clear, flags, alpha);
   }
 
   static_cast<void>(HandleRendererFrameRealizationResult(realization));
@@ -10316,28 +10388,34 @@ void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
                                                          correlation};
   PresentationAuthorizationValidator validator(*this, authorization);
   RendererFrameRealizationResult realization;
+  const auto renderUpdate = [&](bool renderClear, unsigned int renderFlags,
+                                unsigned int renderAlpha) {
+    RecordRendererComparisonRenderBoundary(
+        KODI::UTILS::FlightEvent::SPAN_BEGIN, 0, snapshot.current.identity,
+        snapshot.current.handle, snapshot.current.pts, snapshot.current.workTicket,
+        authorization.rendererExecutionGeneration);
+    auto result = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, renderClear,
+                                            renderFlags, renderAlpha, authorization, validator);
+    RecordRendererComparisonRenderBoundary(
+        KODI::UTILS::FlightEvent::SPAN_END, static_cast<uint16_t>(result.status),
+        snapshot.current.identity, snapshot.current.handle, snapshot.current.pts,
+        snapshot.current.workTicket, authorization.rendererExecutionGeneration);
+    return result;
+  };
 
   if (snapshot.step == PRESENT_FRAME)
   {
     if (snapshot.current.presentField == FS_BOT)
-      realization = m_pRenderer->RenderUpdate(
-          snapshot.current.handle, snapshot.past, clear,
-          flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha, authorization, validator);
+      realization = renderUpdate(clear, flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha);
     else
-      realization = m_pRenderer->RenderUpdate(
-          snapshot.current.handle, snapshot.past, clear,
-          flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha, authorization, validator);
+      realization = renderUpdate(clear, flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha);
   }
   else
   {
     if (snapshot.current.presentField == FS_TOP)
-      realization = m_pRenderer->RenderUpdate(
-          snapshot.current.handle, snapshot.past, clear,
-          flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha, authorization, validator);
+      realization = renderUpdate(clear, flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha);
     else
-      realization = m_pRenderer->RenderUpdate(
-          snapshot.current.handle, snapshot.past, clear,
-          flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha, authorization, validator);
+      realization = renderUpdate(clear, flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha);
   }
 
   static_cast<void>(HandleRendererFrameRealizationResult(realization));
@@ -10369,12 +10447,24 @@ void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
                                                          correlation};
   PresentationAuthorizationValidator validator(*this, authorization);
   RendererFrameRealizationResult realization;
+  const auto renderUpdate = [&](bool renderClear, unsigned int renderFlags,
+                                unsigned int renderAlpha) {
+    RecordRendererComparisonRenderBoundary(
+        KODI::UTILS::FlightEvent::SPAN_BEGIN, 0, snapshot.current.identity,
+        snapshot.current.handle, snapshot.current.pts, snapshot.current.workTicket,
+        authorization.rendererExecutionGeneration);
+    auto result = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, renderClear,
+                                            renderFlags, renderAlpha, authorization, validator);
+    RecordRendererComparisonRenderBoundary(
+        KODI::UTILS::FlightEvent::SPAN_END, static_cast<uint16_t>(result.status),
+        snapshot.current.identity, snapshot.current.handle, snapshot.current.pts,
+        snapshot.current.workTicket, authorization.rendererExecutionGeneration);
+    return result;
+  };
 
   if (snapshot.current.presentField == FS_BOT)
   {
-    realization = m_pRenderer->RenderUpdate(
-        snapshot.current.handle, snapshot.past, clear,
-        flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha, authorization, validator);
+    realization = renderUpdate(clear, flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha);
     if (HandleRendererFrameRealizationResult(realization))
     {
       CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
@@ -10382,15 +10472,11 @@ void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
       return;
     }
 
-    realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
-                                            flags | RENDER_FLAG_TOP, alpha / 2, authorization,
-                                            validator);
+    realization = renderUpdate(false, flags | RENDER_FLAG_TOP, alpha / 2);
   }
   else
   {
-    realization = m_pRenderer->RenderUpdate(
-        snapshot.current.handle, snapshot.past, clear,
-        flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha, authorization, validator);
+    realization = renderUpdate(clear, flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha);
     if (HandleRendererFrameRealizationResult(realization))
     {
       CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
@@ -10398,9 +10484,7 @@ void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
       return;
     }
 
-    realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
-                                            flags | RENDER_FLAG_BOT, alpha / 2, authorization,
-                                            validator);
+    realization = renderUpdate(false, flags | RENDER_FLAG_BOT, alpha / 2);
   }
 
   static_cast<void>(HandleRendererFrameRealizationResult(realization));
@@ -12691,18 +12775,64 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
 {
   std::unique_lock lock(m_presentlock);
 
+  const bool diagnostics = KODI::UTILS::FlightRecorderIsEnabled();
+  const uint64_t attemptIdentity = diagnostics ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
+  const uint64_t waitBeginNs = diagnostics ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  // Reason 301 is one exact producer admission attempt, including immediate outcomes. The
+  // attempt identity is diagnostic only; it does not participate in reservation or scheduling.
+  if (diagnostics)
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RENDER_MANAGER, KODI::UTILS::FlightEvent::SPAN_BEGIN,
+        0, 301,
+        {attemptIdentity, identity.epoch, identity.sequence, identity.timelineGeneration,
+         static_cast<uint64_t>(request), static_cast<uint64_t>(timeout.count()),
+         KODI::UTILS::CurrentFlightApplicationIteration(),
+         static_cast<uint64_t>(CountSlots(RenderSlotState::FREE)),
+         static_cast<uint64_t>(CountSlots(RenderSlotState::RETIRING)),
+         static_cast<uint64_t>(m_queued.size()), static_cast<uint64_t>(m_presentstep),
+         0x100u | static_cast<uint64_t>(m_acceptingPresentations)});
+  }
+
+  // A single exit helper ensures every authoritative result, including immediate admission,
+  // pause satisfaction, interruption, stop and closure, has one exact terminal span record.
+  // Branch values: 1 immediate reservation, 2 reservation after capacity wait, 3 timeout,
+  // 4 interrupted, 5 stopped, 6 admission closed, 7 already satisfied, 8 reservation failed.
+  const auto finish = [&](BufferWaitResult result,
+                          std::optional<PresentationReservation> reservation,
+                          uint64_t branch) -> BufferWaitOutcome
+  {
+    const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
+    if (diagnostics)
+    {
+      const uint64_t endNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::RENDER_MANAGER, KODI::UTILS::FlightEvent::SPAN_END,
+          static_cast<uint16_t>(result), 301,
+          {attemptIdentity, identity.epoch, identity.sequence, identity.timelineGeneration,
+           endNs >= waitBeginNs ? endNs - waitBeginNs : 0,
+           reservation ? static_cast<uint64_t>(reservation->handle.index)
+                       : std::numeric_limits<uint64_t>::max(),
+           reservation ? reservation->handle.generation : 0,
+           static_cast<uint64_t>(CountSlots(RenderSlotState::FREE)),
+           static_cast<uint64_t>(CountSlots(RenderSlotState::RETIRING)),
+           static_cast<uint64_t>(m_queued.size()), static_cast<uint64_t>(m_presentstep), branch});
+    }
+    return {result, reservation.value_or(PresentationReservation{}), resources};
+  };
+
   if (!m_acceptingPresentations)
-    return {BufferWaitResult::ADMISSION_CLOSED, {}, GetResourceSnapshotLocked()};
+    return finish(BufferWaitResult::ADMISSION_CLOSED, {}, 6);
 
   XbmcThreads::EndTime<> endtime{timeout};
   while (IsPausedPresentationSatisfied(identity, request))
   {
     if (!m_acceptingPresentations)
-      return {BufferWaitResult::ADMISSION_CLOSED, {}, GetResourceSnapshotLocked()};
+      return finish(BufferWaitResult::ADMISSION_CLOSED, {}, 6);
     if (interrupt && interrupt())
-      return {BufferWaitResult::INTERRUPTED, {}, GetResourceSnapshotLocked()};
+      return finish(BufferWaitResult::INTERRUPTED, {}, 4);
     if (bStop)
-      return {BufferWaitResult::STOPPED, {}, GetResourceSnapshotLocked()};
+      return finish(BufferWaitResult::STOPPED, {}, 5);
 
     // The decoded candidate remains owned by VideoPlayerVideo while the
     // current presentation satisfies paused output. Park on the authoritative
@@ -12710,7 +12840,7 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
     // 1 ms producer retry loop. The timeout keeps the wait bounded and returns
     // the explicit retained-picture outcome without manufacturing a slot.
     if (endtime.IsTimePast())
-      return {BufferWaitResult::ALREADY_SATISFIED, {}, GetResourceSnapshotLocked()};
+      return finish(BufferWaitResult::ALREADY_SATISFIED, {}, 7);
 
     m_presentevent.wait(lock, endtime.GetTimeLeft(),
                         [&]()
@@ -12726,15 +12856,36 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
     return m_pRenderer &&
            m_pRenderer->GetSubmissionCapacity() == RendererSubmissionCapacity::BLOCKED;
   };
-  while (!FindFreeSlotIndex().has_value() || backendCapacityBlocked())
+  const auto admissionCapacity = [&]
+  {
+    const bool hasFreeSlot = FindFreeSlotIndex().has_value();
+    const bool backendChecked = hasFreeSlot;
+    const bool backendBlocked = backendChecked && backendCapacityBlocked();
+    return std::array<bool, 3>{hasFreeSlot, backendBlocked,
+                               hasFreeSlot && !backendBlocked};
+  };
+  auto capacity = admissionCapacity();
+  if (diagnostics)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RENDER_MANAGER, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(capacity[2]), 301,
+        {attemptIdentity, static_cast<uint64_t>(CountSlots(RenderSlotState::FREE)),
+         static_cast<uint64_t>(CountSlots(RenderSlotState::RETIRING)),
+         static_cast<uint64_t>(m_queued.size()), static_cast<uint64_t>(m_presentstep),
+         static_cast<uint64_t>(capacity[0]), static_cast<uint64_t>(capacity[0]),
+         static_cast<uint64_t>(capacity[1]), static_cast<uint64_t>(capacity[2]),
+         static_cast<uint64_t>(m_acceptingPresentations),
+         KODI::UTILS::CurrentFlightApplicationIteration(), 1});
+  const bool waitedForCapacity = !capacity[2];
+  while (!capacity[2])
   {
     if (!m_acceptingPresentations)
-      return {BufferWaitResult::ADMISSION_CLOSED, {}, GetResourceSnapshotLocked()};
+      return finish(BufferWaitResult::ADMISSION_CLOSED, {}, 6);
     if (interrupt && interrupt())
-      return {BufferWaitResult::INTERRUPTED, {}, GetResourceSnapshotLocked()};
+      return finish(BufferWaitResult::INTERRUPTED, {}, 4);
 
     if (bStop)
-      return {BufferWaitResult::STOPPED, {}, GetResourceSnapshotLocked()};
+      return finish(BufferWaitResult::STOPPED, {}, 5);
 
     if (endtime.IsTimePast())
     {
@@ -12760,7 +12911,7 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
             static_cast<int>(record.lastReleaseStatus), record.waitingForPhysicalCompletion);
       }
 
-      return {BufferWaitResult::TIMEOUT, {}, GetResourceSnapshotLocked()};
+      return finish(BufferWaitResult::TIMEOUT, {}, 3);
     }
 
     m_presentevent.wait(lock, endtime.GetTimeLeft(),
@@ -12770,19 +12921,20 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
                                  (FindFreeSlotIndex().has_value() && !backendCapacityBlocked()) ||
                                  bStop || (interrupt && interrupt());
                         });
+    capacity = admissionCapacity();
   }
 
   const std::optional<PresentationReservation> reservation = ReservePresentationLocked(identity);
   if (!reservation.has_value())
   {
     CLog::LogF(LOGERROR, "SLOTREGISTRY free slot disappeared before presentation reservation");
-    return {BufferWaitResult::TIMEOUT, {}, GetResourceSnapshotLocked()};
+    return finish(BufferWaitResult::TIMEOUT, {}, 8);
   }
 
   // The reservation makes this overlay index stable through picture submission.
   m_overlays.Release(reservation->handle.index);
 
-  return {BufferWaitResult::AVAILABLE, *reservation, GetResourceSnapshotLocked()};
+  return finish(BufferWaitResult::AVAILABLE, *reservation, waitedForCapacity ? 2 : 1);
 }
 
 KODI::VIDEO::PresentationPlaybackMode CRenderManager::GetPlaybackModeLocked(
@@ -13813,6 +13965,38 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
     const CClockSync* proposedClockSync)
 {
   const KODI::VIDEO::PresentationDecision decision = KODI::VIDEO::EvaluatePresentation(snapshot);
+  if (!snapshot.queue.empty())
+  {
+    const auto& front = snapshot.queue.front();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RENDER_MANAGER, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(decision.type), 300,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), front.identity.epoch,
+         front.identity.sequence, front.identity.timelineGeneration,
+         static_cast<uint64_t>(front.handle.index), front.handle.generation,
+         std::bit_cast<uint64_t>(front.pts),
+         std::bit_cast<uint64_t>(snapshot.timing.MediaTime()),
+         std::bit_cast<uint64_t>(snapshot.timing.DisplayLatency()),
+         std::bit_cast<uint64_t>(snapshot.timing.PlaybackSpeed()),
+         snapshot.timing.PlaybackStateGeneration(), static_cast<uint64_t>(decision.reason)});
+    // Keep scheduler lifecycle/discontinuity and the exact observed resource context beside the
+    // decision record. This is a read-only companion keyed by the same owner iteration, source,
+    // and logical slot; it is not a second scheduler evaluation.
+    const uint16_t contextResult =
+        static_cast<uint16_t>(snapshot.lifecycle) |
+        (static_cast<uint16_t>(snapshot.resources.backendCapacity) << 8);
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RENDER_MANAGER, KODI::UTILS::FlightEvent::STATE,
+        contextResult, 302,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), front.identity.epoch,
+         front.identity.sequence, front.identity.timelineGeneration,
+         static_cast<uint64_t>(front.handle.index), front.handle.generation,
+         snapshot.timing.PlaybackStateGeneration(), snapshot.observedLifecycleGeneration,
+         static_cast<uint64_t>(snapshot.queue.size()),
+         static_cast<uint64_t>(snapshot.resources.logicalFreeSlots),
+         static_cast<uint64_t>(snapshot.resources.reservationSlots),
+         static_cast<uint64_t>(snapshot.resources.retiringLifetimes)});
+  }
   ++m_schedulerEvaluationCount;
   const SchedulerApplicationResult result =
       ApplySchedulerDecision(snapshot, decision, proposedClockSync);

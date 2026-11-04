@@ -2,6 +2,7 @@
 
 #include "../VulkanRuntimeGenerationController.h"
 
+#include <array>
 #include <memory>
 
 namespace KODI::RENDERING::VULKAN::TEST
@@ -59,6 +60,20 @@ public:
     return controller.m_lastProgressFailureReason;
   }
 
+  static bool CanStageBesideActive(VulkanRuntimeGenerationController& controller)
+  {
+    const auto snapshot = controller.m_host.AcquireSnapshot();
+    return snapshot && controller.HostCanStageBesideActive(controller.m_recipe, *snapshot);
+  }
+
+  static uint64_t RuntimeOutputRequestGeneration(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_recipe.runtimeOutputRequest
+               ? controller.m_recipe.runtimeOutputRequest->generation
+               : 0;
+  }
+
   static int LastProgressFailureCode(const VulkanRuntimeGenerationController& controller)
   {
     return controller.m_lastProgressFailureCode;
@@ -75,6 +90,14 @@ public:
   {
     return controller.m_retainedExecutionRecord
                ? controller.m_retainedExecutionRecord->OutstandingLeases()
+               : 0;
+  }
+
+  static uint64_t ActiveExecutionOutstandingLeases(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_activeExecutionRecord
+               ? controller.m_activeExecutionRecord->OutstandingLeases()
                : 0;
   }
 
@@ -147,6 +170,28 @@ public:
       const VulkanRuntimeGenerationController& controller)
   {
     return controller.m_retainedPredecessor.get();
+  }
+
+  static std::array<uint64_t, 13> RetainedPredecessorOwnership(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    const auto* const runtime = controller.m_retainedPredecessor.get();
+    if (!runtime)
+      return {};
+    const auto ownership = runtime->ObserveOutstandingOwnership();
+    return {runtime->OwnerInstanceIdentity().value,
+            runtime->Generation(),
+            static_cast<uint64_t>(runtime->State()),
+            runtime->OutputPresentationTargetGeneration(),
+            static_cast<uint64_t>(controller.m_host.RuntimeRequiredByPresentationAuthority(*runtime)),
+            static_cast<uint64_t>(controller.m_host.RetiredRuntimeResourcesTerminal(*runtime)),
+            ownership.gui,
+            ownership.composition,
+            ownership.output,
+            ownership.presentation,
+            ownership.video,
+            static_cast<uint64_t>(runtime->IsLocallyQuiescent()),
+            static_cast<uint64_t>(runtime->IsSharedFoundationQuiescent())};
   }
 
   static VulkanRuntimeRetiredResourcesProgress ReapRetainedPredecessor(

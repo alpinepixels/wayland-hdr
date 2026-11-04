@@ -302,6 +302,7 @@ public:
     ProducersQuiesced() = default;
     friend class CVideoPlayer;
     friend class CTestRenderManagerFlushAccess;
+  friend class CTestVulkanNativeTransportAccess;
   };
 
   CRenderManager(CDVDClock& clock, IRenderMsg* player);
@@ -502,6 +503,10 @@ public:
       uint64_t swapchainGeneration,
       uint64_t executionContextGeneration,
       const KODI::VIDEO::OutputSurfacePreparationProducerFacts& surfaceFacts);
+  //! Returns the exact output-qualification generation only after terminal renderer/output
+  //! authority has been drained. This is evidence for a surviving physical-baseline handoff; it
+  //! grants no video submission or presentation authority.
+  [[nodiscard]] std::optional<uint64_t> TerminalVideoProducerHandoffQualification() const;
   [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus CancelVulkanRuntimeOutputOwnersCandidate(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);

@@ -13,6 +13,63 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
+void RecordCompositionTargetAdmission(const VulkanCompositionTargetPool& pool,
+                                     const VulkanCompositionFrameInput& input,
+                                     const VulkanCommandOrigin& origin,
+                                     VulkanCompositionTargetPoolStatus result) noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+
+  const uint64_t attempt = KODI::UTILS::NextFlightDiagnosticIdentity();
+  const auto capacity = pool.SlotCount();
+  uint64_t compatibleFree = 0;
+  for (std::size_t slot = 0; slot < capacity; ++slot)
+  {
+    const auto observation = pool.ObserveSlot(slot);
+    if (observation && observation->state == VulkanCompositionTargetSlotState::FREE &&
+        observation->targetValid && pool.Mode() == input.mode &&
+        pool.Extent().width != 0 && pool.Extent().height != 0)
+      ++compatibleFree;
+  }
+
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::RESOURCE_ADMISSION, KODI::UTILS::FlightEvent::DEFER,
+      static_cast<uint16_t>(result),
+      static_cast<uint16_t>(KODI::UTILS::FlightResourceAdmissionReason::COMPOSITION_ATTEMPT),
+      {attempt, static_cast<uint64_t>(input.compositionMode), input.source.epoch,
+       input.source.sequence, input.source.timelineGeneration,
+       input.workTicket ? input.workTicket->identity.authorityGeneration : 0,
+       input.workTicket ? input.workTicket->identity.value : 0, origin.runtimeGeneration,
+       pool.ExecutionContext().contextGeneration, capacity, compatibleFree,
+       static_cast<uint64_t>(result)});
+
+  for (std::size_t slot = 0; slot < capacity; ++slot)
+  {
+    const auto observation = pool.ObserveSlot(slot);
+    if (!observation)
+      continue;
+    const uint64_t obligations =
+        (observation->producerComplete ? 1ULL : 0ULL) |
+        (observation->dependentReadReserved ? 1ULL << 1 : 0ULL) |
+        (observation->dependentReadSubmitted ? 1ULL << 2 : 0ULL) |
+        (observation->dependentComplete ? 1ULL << 3 : 0ULL) |
+        (observation->targetPresent ? 1ULL << 4 : 0ULL) |
+        (observation->targetValid ? 1ULL << 5 : 0ULL);
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RESOURCE_ADMISSION, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(observation->state),
+        static_cast<uint16_t>(KODI::UTILS::FlightResourceAdmissionReason::COMPOSITION_TARGET),
+        {attempt, slot, observation->identity.poolGeneration,
+         observation->identity.slotGeneration, observation->identity.targetGeneration,
+         static_cast<uint64_t>(observation->state),
+         observation->producerCompletion.timelineValue,
+         observation->producerCompletion.presentationGeneration,
+         observation->dependentCompletion.timelineValue,
+         observation->dependentCompletion.presentationGeneration, obligations,
+         pool.ExecutionContext().contextGeneration});
+  }
+}
 } // namespace
 
 VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
@@ -364,6 +421,7 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   const auto outputAcquire = m_outputPool->Acquire(output);
   if (outputAcquire != VulkanCompositionTargetPoolStatus::ACQUIRED)
   {
+    RecordCompositionTargetAdmission(*m_outputPool, m_input, m_commandOrigin, outputAcquire);
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::DEFER,
         static_cast<uint16_t>(outputAcquire), 21,

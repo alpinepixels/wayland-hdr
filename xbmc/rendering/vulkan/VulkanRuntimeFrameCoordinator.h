@@ -278,6 +278,10 @@ public:
   //! Reconcile/cancel the bounded preparation transaction using exact existing authorities.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressQueuedVideoGuiPreparation(
       CRenderManager& renderManager) noexcept;
+  //! Drain and discard the exact queued VIDEO_GUI preparation during video detach. This
+  //! preserves accepted GPU/resource ownership while no longer requiring the dying RenderManager.
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressQueuedVideoGuiPreparationForDetach()
+      noexcept;
   [[nodiscard]] bool AdoptPreparedVideoGui(
       CRenderManager& renderManager, const VulkanRuntimeFrameInput& selectedInput) noexcept;
   [[nodiscard]] bool HasPreparedVideoGuiOutput() const noexcept;
@@ -365,6 +369,8 @@ public:
   }
 
 private:
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressQueuedVideoGuiPreparationImpl(
+      CRenderManager* renderManager, bool videoDetach) noexcept;
   struct LastVideoGuiTransaction
   {
     VideoPictureIdentity source;

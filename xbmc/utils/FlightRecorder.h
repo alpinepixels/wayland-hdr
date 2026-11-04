@@ -39,6 +39,20 @@ enum class FlightComponent : uint16_t
   PQ_GUI_COORDINATOR = 23,
   SDR_OUTPUT_LIFECYCLE = 24,
   GUI_ONLY_PQ_HANDOFF = 25,
+  RESOURCE_ADMISSION = 26,
+};
+
+// Owner-local resource admission observations. These records describe one exact attempt and
+// the pool/executor state sampled by its owning component. They are diagnostic only and never
+// authorize admission, acquisition, completion, publication, or retirement.
+enum class FlightResourceAdmissionReason : uint16_t
+{
+  COMPOSITION_ATTEMPT = 1,
+  COMPOSITION_TARGET = 2,
+  PQ_ATTEMPT = 3,
+  PQ_TARGET = 4,
+  PQ_PUBLICATION = 5,
+  PQ_EXECUTOR = 6,
 };
 
 // Application, GUI and input timeline observations. These describe calls already made by the
@@ -332,6 +346,23 @@ enum class FlightRecorderProfile : uint32_t
   CLOCK_CADENCE = 1,
   VULKAN_PRESENTATION = 2,
   SHUTDOWN_OWNERSHIP = 3,
+  SLOT_ADMISSION = 4,
+  OWNER_PROGRESS = 5,
+  RENDERER_COMPARISON = 6,
+};
+
+// Renderer-comparison-only additions. RenderManager reasons bracket the exact
+// backend RenderUpdate transaction for one selected source. Wayland reasons
+// bracket EGL's callback-gated swap decision/result and protocol feedback.
+// They are observations, not presentation authority.
+enum class FlightRendererComparisonReason : uint16_t
+{
+  RENDER_MANAGER_BACKEND_BEGIN = 360,
+  RENDER_MANAGER_BACKEND_END = 361,
+  EGL_PRESENT_DECISION = 362,
+  EGL_PRESENT_RESULT = 363,
+  WAYLAND_FEEDBACK_PRESENTED = 364,
+  WAYLAND_FEEDBACK_DISCARDED = 365,
 };
 
 [[nodiscard]] FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value,
@@ -344,7 +375,8 @@ enum class FlightRecorderProfile : uint32_t
 
 // WAYLAND_PRESENT reason 117's result is this source-derived first presenter gate. Values 1-8
 // are pre-WSI deferrals/failures; 9 is SUBMITTED; 10 means this was not a deferred/first-present
-// decision. These labels describe the actual caller branch, not an inferred compositor cause.
+// decision; 11/12 describe callback retries and 13 the first-candidate callback bootstrap. These
+// labels describe the actual caller branch, not an inferred compositor cause.
 enum class FlightWaylandPresenterDecision : uint16_t
 {
   ACTIVE_RUNTIME_MISSING = 1,
@@ -359,6 +391,7 @@ enum class FlightWaylandPresenterDecision : uint16_t
   OTHER = 10,
   WSI_ACQUIRE_NO_IMAGE_CALLBACK_RETRY = 11,
   FIRST_CANDIDATE_OUTPUT_CALLBACK_RETRY = 12,
+  FIRST_CANDIDATE_CALLBACK_BOOTSTRAP = 13,
 };
 
 // Generic SDR GUI presenter diagnostics. These events are observational only and are emitted
@@ -985,6 +1018,26 @@ public:
 private:
   std::array<std::optional<Key>, SLOT_COUNT> m_keys;
 };
+
+// OWNER_PROGRESS may suppress repeated selection snapshots for one unchanged exact PQ output.
+// The key excludes only the per-opportunity feedback ID; output/source/completion identities
+// remain in the key. All other recorder profiles preserve every event.
+[[nodiscard]] bool FlightRecorderProfileAllowsTransition(
+    FlightRecorderProfile profile,
+    FlightComponent component,
+    FlightEvent event,
+    uint16_t reason,
+    const std::array<uint64_t, 12>& facts,
+    FlightRecorderTransitionDeduplicator& deduplicator,
+    std::size_t deduplicationSlot) noexcept;
+
+void RecordFlightEventDeduplicated(FlightRecorderTransitionDeduplicator& deduplicator,
+                                   std::size_t deduplicationSlot,
+                                   FlightComponent component,
+                                   FlightEvent event,
+                                   uint16_t result,
+                                   uint16_t reason,
+                                   const std::array<uint64_t, 12>& facts = {}) noexcept;
 
 // Fixed numeric fact tuple, interpreted at each call site and documented alongside its source.
 void RecordFlightEvent(FlightComponent component,

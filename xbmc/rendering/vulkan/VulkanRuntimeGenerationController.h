@@ -1158,6 +1158,10 @@ private:
   {
     std::optional<VulkanRuntimeRealizationKey> activeKey;
     uint64_t recipeRevision{};
+    uint64_t outputRequestGeneration{};
+    uint64_t preparingTargetGeneration{};
+    uint64_t preparingSurfaceGeneration{};
+    uint64_t preparingDrawable{};
     friend bool operator==(const StagedPreparationFailureKey&,
                            const StagedPreparationFailureKey&) = default;
   };

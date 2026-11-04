@@ -6,7 +6,7 @@ import json
 import math
 import statistics
 import struct
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 
 COMPONENTS = {1: "render_manager", 2: "video_renderer", 3: "libplacebo",
@@ -18,7 +18,7 @@ COMPONENTS = {1: "render_manager", 2: "video_renderer", 3: "libplacebo",
               19: "presentation_ownership", 20: "shutdown_owner_admission",
               21: "gui_application", 22: "gui_output_lifecycle",
               23: "pq_gui_coordinator", 24: "sdr_output_lifecycle",
-              25: "gui_only_pq_handoff"}
+              25: "gui_only_pq_handoff", 26: "resource_admission"}
 PQ_GUI_RECONCILE_REASONS = {
     1: "ENTRY", 2: "COMPOSITION_RECONCILE", 3: "EXECUTION_CAPACITY",
     4: "EXECUTE_PENDING_COMPOSITION", 5: "WAITING_FOR_SUBMISSION",
@@ -119,7 +119,17 @@ GUI_PATH_REASONS = {
     35: "GUI_TARGET_NAVIGATION_SNAPSHOT_BOUND",
     36: "GUI_CONTENT_NAVIGATION_MATERIALIZED",
     37: "INPUT_MANAGER_KEY_EVENT_STAGE",
-    38: "INPUT_MANAGER_KEY_HANDLER_REGISTRATION",
+    38: "INPUT_MANAGER_KEY_HANDLER_REGISTRATION", 39: "OWNER_WAIT_BOUNDARY",
+    40: "OWNER_WAKE_NOTIFICATION", 41: "APPLICATION_PROCESS_OPERATION",
+}
+APPLICATION_PROCESS_OPERATIONS = {
+    1: "WINDOW_MANAGER_THREAD_MESSAGES", 2: "MESSENGER_WINDOW_MESSAGES",
+    3: "SCRIPT_INVOCATION_PROCESS", 4: "MESSENGER_MESSAGES",
+    5: "SKIN_PENDING_RELOAD", 6: "PROCESS_SLOW", 7: "MESSENGER_APP_MESSAGE",
+    8: "MESSENGER_WINDOW_MESSAGE", 9: "PYTHON_INVOKER_STOP",
+    10: "SCRIPT_INVOCATION_STOP", 11: "SERVICE_ADDON_STOP",
+    12: "SCRIPT_PROCESS_CONTEXT_HANDOFF", 13: "FRAME_MOVE_GUARD_REACQUIRE",
+    14: "SERVICE_ADDON_STOP_ALL", 15: "SERVICE_ADDON_STOP_ONE",
 }
 GUI_OUTPUT_REASONS = {
     1: "PREPARATION_REQUEST", 2: "PREPARATION_INTENT",
@@ -162,6 +172,9 @@ WAYLAND_PRESENTER_DECISIONS = {
     5: "PQ_READINESS_FAILED_CLOSED", 6: "ACTIVATION_COMMIT_BARRIER",
     7: "RUNTIME_PRESENTATION_DEFERRED", 8: "RUNTIME_PRESENTATION_FAILED",
     9: "NATIVE_SUBMITTED", 10: "OTHER",
+    11: "WSI_ACQUIRE_NO_IMAGE_CALLBACK_RETRY",
+    12: "FIRST_CANDIDATE_OUTPUT_CALLBACK_RETRY",
+    13: "FIRST_CANDIDATE_CALLBACK_BOOTSTRAP",
 }
 GENERIC_SDR_RUNTIME_GATES = {
     1: "PRESENTATION_GRAPH_MISSING", 2: "OUTPUT_GRAPH_MISSING",
@@ -438,7 +451,8 @@ def read_trace(path):
              write_failures, profile_code, profile_valid_code) = struct.unpack_from(
                  "<8sIIQQQQQII", data, 0)
             profile = {0: "FULL", 1: "CLOCK_CADENCE", 2: "VULKAN_PRESENTATION",
-                       3: "SHUTDOWN_OWNERSHIP"}.get(profile_code, "UNKNOWN")
+                       3: "SHUTDOWN_OWNERSHIP", 4: "SLOT_ADMISSION",
+                       5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON"}.get(profile_code, "UNKNOWN")
             profile_valid = profile_valid_code == 1
         events = []
         for slot in range(capacity):
@@ -459,6 +473,7 @@ def read_trace(path):
                    max(0, attempted - recorded - (overwritten or 0)))
         header = {"schema": version, "session": session, "capacity": capacity,
                   "recorded": recorded, "dropped": dropped,
+                  "uncommitted": dropped,
                   "attempted": attempted, "overwritten": overwritten,
                   "write_failures": write_failures, "profile": profile,
                   "profile_valid": profile_valid,
@@ -472,6 +487,7 @@ def read_trace(path):
             header.setdefault("profile_valid", True)
             header.setdefault("overwritten", None)
             header.setdefault("write_failures", None)
+            header.setdefault("uncommitted", header.get("dropped", 0))
             events = [json.loads(line) for line in source if line.strip()]
     events.sort(key=lambda e: (e["mono_ns"], e["seq"]))
     return header, events
@@ -482,6 +498,92 @@ def write_csv(path, rows, fields):
         writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+
+
+def build_renderer_comparison_timeline(events):
+    """Export only the shared RenderManager and EGL/Wayland comparison boundaries.
+
+    This is intentionally an event export, not a cross-run clock join: host monotonic
+    origins and source counters are local to each process. Pairing is exact within a run.
+    """
+    rows = []
+    begins = defaultdict(deque)
+    for event in events:
+        component = event["component"]
+        reason = event["reason"]
+        facts = event["facts"]
+        row = {
+            "seq": event["seq"], "mono_ns": event["mono_ns"],
+            "thread": event["thread"], "component": component,
+            "event": event["event"], "result": event["result"], "reason": reason,
+            "kind": "", "source_epoch": "", "source_sequence": "",
+            "timeline_generation": "", "slot_index": "", "slot_generation": "",
+            "pts_dvd_time": "", "ticket_authority_generation": "", "ticket": "",
+            "renderer_generation": "", "application_iteration": "",
+            "duration_ns": "", "opportunity_id": "", "callback_generation": "",
+            "feedback_id": "", "rendered": "", "callback_ready": "",
+            "physical_allowed": "", "admission": "", "surface_generation": "",
+            "feedback_result": "", "presented_timestamp_ns": "",
+            "refresh_interval_ns": "", "compositor_sequence": "",
+            "feedback_authority_bound": "", "feedback_authority_id": "",
+            "callback_arrival_mono_ns": "",
+            "raw_facts": ":".join(str(value) for value in facts),
+        }
+        if component == 1 and reason in (360, 361):
+            key = tuple(facts[index] for index in (0, 1, 2, 3, 4, 6, 7, 8, 11))
+            row.update({
+                "kind": "backend_render_begin" if reason == 360 else "backend_render_end",
+                "source_epoch": facts[0], "source_sequence": facts[1],
+                "timeline_generation": facts[2], "slot_index": facts[3],
+                "slot_generation": facts[4],
+                "pts_dvd_time": struct.unpack("<d", struct.pack("<Q", facts[5]))[0],
+                "ticket_authority_generation": facts[6], "ticket": facts[7],
+                "renderer_generation": facts[8],
+                "application_iteration": facts[11],
+            })
+            if reason == 360:
+                begins[key].append((event["mono_ns"], row))
+                rows.append(row)
+            else:
+                start = begins[key].popleft() if begins[key] else None
+                if start is not None:
+                    start_ns, start_row = start
+                    start_row["kind"] = "backend_render_span"
+                    start_row["duration_ns"] = event["mono_ns"] - start_ns
+                    start_row["result"] = event["result"]
+                else:
+                    row["kind"] = "backend_render_end_unmatched"
+                    rows.append(row)
+        elif component == 6 and reason in (362, 363):
+            row.update({
+                "kind": "egl_present_decision" if reason == 362 else "egl_present_result",
+                "opportunity_id": facts[0], "application_iteration": facts[1],
+                "callback_generation": facts[2], "feedback_id": facts[3],
+                "rendered": facts[4], "callback_ready": facts[5],
+                "physical_allowed": facts[6], "admission": facts[7],
+                "surface_generation": facts[8], "source_epoch": facts[9],
+                "source_sequence": facts[10], "timeline_generation": facts[11],
+            })
+            rows.append(row)
+        elif component == 6 and reason in (364, 365):
+            presented = reason == 364
+            row.update({
+                "kind": "wayland_feedback_presented" if presented else "wayland_feedback_discarded",
+                "feedback_id": facts[0], "feedback_authority_bound": facts[1],
+                "feedback_authority_id": facts[2],
+                "presented_timestamp_ns": facts[3] if presented else "",
+                "refresh_interval_ns": facts[4] if presented else "",
+                "compositor_sequence": facts[5] if presented else "",
+                "callback_arrival_mono_ns": facts[9] if presented else facts[3],
+                "surface_generation": facts[10] if presented else facts[9],
+                "opportunity_id": facts[11] if presented else facts[10],
+                "feedback_result": "PRESENTED" if presented else "DISCARDED",
+            })
+            rows.append(row)
+    for pending in begins.values():
+        for _, row in pending:
+            row["kind"] = "backend_render_begin_unmatched"
+    return rows
 
 
 def build_invariants(events):
@@ -1192,6 +1294,62 @@ def build_application_render_waits(events):
     return rows
 
 
+def build_application_process_operations(events):
+    """Pair exact application-owner operation spans and preserve incomplete boundaries."""
+    starts = {}
+    rows = []
+    for event in events:
+        if event["component"] != 21 or event["reason"] != 41:
+            continue
+        facts = event["facts"]
+        if len(facts) < 12:
+            continue
+        identity = facts[0]
+        if event["event"] == 13:
+            starts[identity] = event
+        elif event["event"] == 14:
+            begin = starts.pop(identity, None)
+            begin_facts = begin["facts"] if begin else facts
+            operation = begin_facts[2]
+            rows.append({
+                "span_identity": identity,
+                "application_iteration": begin_facts[1],
+                "operation": APPLICATION_PROCESS_OPERATIONS.get(
+                    operation, f"UNKNOWN_{operation}"),
+                "parent_process_identity": begin_facts[3],
+                "owner_thread_identity": begin_facts[4],
+                "related_identity": begin_facts[5],
+                "detail": begin_facts[6],
+                "subject_hash": begin_facts[7],
+                "start_seq": begin["seq"] if begin else "",
+                "end_seq": event["seq"],
+                "start_mono_ns": begin["mono_ns"] if begin else "",
+                "end_mono_ns": event["mono_ns"],
+                "duration_ns": facts[11],
+                "result": event["result"],
+                "boundary_status": "PAIRED" if begin else "END_WITHOUT_BEGIN",
+            })
+    for identity, begin in starts.items():
+        facts = begin["facts"]
+        operation = facts[2]
+        rows.append({
+            "span_identity": identity,
+            "application_iteration": facts[1],
+            "operation": APPLICATION_PROCESS_OPERATIONS.get(operation,
+                                                             f"UNKNOWN_{operation}"),
+            "parent_process_identity": facts[3],
+            "owner_thread_identity": facts[4],
+            "related_identity": facts[5],
+            "detail": facts[6],
+            "subject_hash": facts[7],
+            "start_seq": begin["seq"], "end_seq": "",
+            "start_mono_ns": begin["mono_ns"], "end_mono_ns": "",
+            "duration_ns": "", "result": "", "boundary_status": "BEGIN_WITHOUT_END",
+        })
+    return sorted(rows, key=lambda row: (row["start_mono_ns"] or 0,
+                                         row["start_seq"] or 0))
+
+
 def build_gui_progression_reports(events, native_attempts):
     """Build joined application/input/GUI/Wayland views from exact local correlations."""
     app_events = [e for e in events if e["component"] == 21]
@@ -1843,6 +2001,7 @@ def build_gui_progression_reports(events, native_attempts):
             "owner_pacing": owner_rows,
             "owner_pacing_summary": summary,
             "application_render_waits": build_application_render_waits(events),
+            "application_process_operations": build_application_process_operations(events),
             "input_key_release_stages": key_stage_rows,
             "gui_transaction_lifecycle": gui_lifecycle,
             "wayland_gui_presentation": presentation_rows,
@@ -3030,10 +3189,11 @@ def build_generic_sdr_composition_lifecycle(events):
 
 
 def build_physical_presentation(events, start_ns=None, end_ns=None):
-    """Join compositor timestamps to exact native attempts by feedback ID only."""
+    """Join compositor timestamps and exact output identity to native attempts."""
     scheduler = {}
     source_tickets = {}
     selected_targets = {}
+    selected_targets_by_source_generation = {}
     attempts = {}
     feedback = {}
     duplicate_feedback_ids = 0
@@ -3050,11 +3210,24 @@ def build_physical_presentation(events, start_ns=None, end_ns=None):
             source_tickets[tuple(f[:3])] = (f[8], f[9])
         # Output selection carries exact pool/slot/target generation and feedback ID.
         if c == 11 and op == 2 and reason == 208 and len(f) >= 12 and f[11]:
-            selected_targets[f[11]] = {"source": tuple(f[:3]), "pool_generation": f[3],
-                                       "slot": f[4], "slot_generation": f[5],
-                                       "target_generation": f[6], "candidate": f[7],
-                                       "runtime_owner": f[8],
-                                       "execution_context": f[9], "completion_token": f[10]}
+            target = {"source": tuple(f[:3]), "pool_generation": f[3],
+                      "slot": f[4], "slot_generation": f[5],
+                      "target_generation": f[6], "candidate": f[7],
+                      "runtime_owner": f[8], "execution_context": f[9],
+                      "completion_token": f[10]}
+            selected_targets[f[11]] = target
+            # Profile-local deduplication may retain only the first selection event for
+            # one immutable target, whose feedback ID can precede its eventual native use.
+            # Recover that join only from exact source + target-generation identity, and
+            # refuse it if distinct selected outputs claim the same key.
+            key = (target["source"], target["target_generation"])
+            previous = selected_targets_by_source_generation.get(key)
+            if previous is None:
+                selected_targets_by_source_generation[key] = target
+            elif any(previous[field] != target[field] for field in (
+                    "pool_generation", "slot", "slot_generation", "candidate",
+                    "runtime_owner", "execution_context", "completion_token")):
+                selected_targets_by_source_generation[key] = None
         if c == 6 and reason in (110, 111) and op == 3:
             feedback_id = f[10] if len(f) > 10 else 0
             if not feedback_id:
@@ -3108,6 +3281,10 @@ def build_physical_presentation(events, start_ns=None, end_ns=None):
         if source is None:
             continue
         source = tuple(source)
+        target = selected_targets.get(feedback_id, {})
+        if not target:
+            target = selected_targets_by_source_generation.get(
+                (source, attempt["target_generation"])) or {}
         clock_id = record["presentation_clock_id"]
         recorder_clock_id = record["recorder_clock_id"]
         clock_comparable = bool(record["timestamp_valid"] and
@@ -3656,6 +3833,258 @@ def summarize_gui_semantic_presentation(rows):
             "freshness_classifications": dict(sorted(
                 (label, sum(row["freshness_at_native_issue"] == label for row in rows))
                 for label in {row["freshness_at_native_issue"] for row in rows}))}
+
+
+def build_owner_wait_observations(events, trace_complete):
+    """Join exact signal generations and scheduler snapshots without inventing wake causes."""
+    entries = {}
+    wakes = []
+    scheduler = defaultdict(list)
+    scheduler_context = defaultdict(list)
+    callback_requests = {}
+    callback_done = defaultdict(list)
+    callback_cancels = defaultdict(list)
+    for event in events:
+        f = event["facts"]
+        if event["component"] == 21 and event["reason"] == 39:
+            if event["event"] == 13:
+                entries[f[0]] = event
+        elif event["component"] == 21 and event["reason"] == 40:
+            wakes.append(event)
+        elif event["component"] == 1 and event["reason"] == 300 and f[0]:
+            scheduler[f[0]].append(event)
+        elif event["component"] == 1 and event["reason"] == 302 and f[0]:
+            scheduler_context[f[0]].append(event)
+        elif event["component"] == 6 and event["reason"] == 115 and event["event"] == 1:
+            callback_requests[f[0]] = event
+        elif event["component"] == 6 and event["reason"] == 114 and event["event"] in (4, 5):
+            callback_done[f[0]].append(event)
+        elif event["component"] == 6 and event["reason"] == 116 and event["event"] == 10:
+            callback_cancels[f[0]].append(event)
+    rows = []
+    completed = set()
+    for event in events:
+        if event["component"] != 21 or event["reason"] != 39 or event["event"] != 14:
+            continue
+        f = event["facts"]
+        entry = entries.get(f[0])
+        if entry is None or entry["mono_ns"] > event["mono_ns"]:
+            entry = None
+        completed.add(f[0])
+        signal_identity = entry["facts"][7] if entry and len(entry["facts"]) > 7 else 0
+        callback_identity = entry["facts"][8] if entry and len(entry["facts"]) > 8 else 0
+        return_signal_identity = f[8] if len(f) > 8 else 0
+        return_callback_identity = f[10] if len(f) > 10 else 0
+        closed = bool(f[9]) if len(f) > 9 else None
+        exact_signal = bool(signal_identity and return_signal_identity == signal_identity)
+        causes = [wake for wake in wakes
+                  if exact_signal and len(wake["facts"]) > 4 and
+                  wake["facts"][4] == signal_identity and
+                  f[1] < wake["facts"][1] <= f[2] and
+                  wake["facts"][3] <= f[4]]
+        callback_notification_ids = sorted({wake["facts"][2] for wake in causes
+                                            if wake["result"] in (5, 6) and wake["facts"][2]})
+        callback_request_row = callback_requests.get(callback_identity) if callback_identity else None
+        callback_done_rows = callback_done.get(callback_identity, []) if callback_identity else []
+        callback_cancel_rows = callback_cancels.get(callback_identity, []) if callback_identity else []
+        callback_terminal = sorted(callback_done_rows + callback_cancel_rows,
+                                   key=lambda row: row["mono_ns"])
+        if not callback_identity:
+            callback_join = "CALLBACK_ID_UNAVAILABLE"
+        elif callback_identity != return_callback_identity:
+            callback_join = "CALLBACK_ID_MISMATCH_AT_RETURN"
+        elif callback_request_row is None:
+            callback_join = "EXACT_ID_NO_REQUEST_EVENT"
+        elif callback_terminal:
+            callback_join = "EXACT_REQUEST_AND_TERMINAL_EVENT"
+        else:
+            callback_join = "EXACT_REQUEST_WITHOUT_TERMINAL_IN_CAPTURE"
+        callback_notification_ids = sorted(set(callback_notification_ids) |
+                                            ({callback_identity} if callback_identity else set()))
+        callback_request_rows = [callback_requests.get(identity)
+                                 for identity in callback_notification_ids]
+        callback_done_rows = [done for identity in callback_notification_ids
+                              for done in callback_done.get(identity, [])]
+        callback_cancel_rows = [cancel for identity in callback_notification_ids
+                                for cancel in callback_cancels.get(identity, [])]
+        if not entry:
+            wake_classification = "MISSING_WAIT_ENTRY"
+        elif bool(f[6]) and closed is True:
+            wake_classification = "STOP_AND_SIGNAL_CLOSED"
+        elif bool(f[6]):
+            wake_classification = "STOP_OBSERVED"
+        elif closed is True:
+            wake_classification = "SIGNAL_CLOSED_AT_RETURN"
+        elif not bool(f[5]):
+            wake_classification = "TIMEOUT" if closed is False else "UNKNOWN_RETURN_CAUSE"
+        elif not exact_signal:
+            wake_classification = "SIGNAL_IDENTITY_MISSING_OR_MISMATCHED"
+        elif not causes:
+            wake_classification = "NOTIFIED_WITHOUT_MATCHING_EVENT"
+        elif len(causes) == 1:
+            wake_classification = "MATCHING_NOTIFICATION"
+        else:
+            wake_classification = "MULTIPLE_POSSIBLE_NOTIFIERS"
+
+        decisions = [decision for decision in scheduler.get(f[0], [])
+                     if entry and decision["mono_ns"] <= entry["mono_ns"]]
+        decision = decisions[-1] if decisions else None
+        decision_facts = decision["facts"] if decision else []
+        context_candidates = [context for context in scheduler_context.get(f[0], [])
+                              if decision and context["facts"][1:6] == decision_facts[1:6] and
+                              context["mono_ns"] <= decision["mono_ns"]]
+        context = context_candidates[-1] if context_candidates else None
+        decision_names = {0: "WAIT", 1: "PRESENT", 2: "SKIP", 3: "HOLD_CURRENT",
+                          4: "REJECT_STALE", 5: "REQUEST_BUFFER", 6: "BLOCKED_RESOURCE",
+                          7: "INVALID_INPUT"}
+        scheduler_decision = decision_names.get(decision["result"], "UNKNOWN") if decision else "UNKNOWN"
+        scheduler_snapshot_readiness = (
+            "KNOWN_READY_AT_SCHEDULER_SNAPSHOT" if decision and decision["result"] == 1 else
+            "KNOWN_NOT_READY_AT_SCHEDULER_SNAPSHOT" if decision and decision["result"] == 0 else
+            f"EXACT_DECISION_{scheduler_decision}_AT_SNAPSHOT" if decision else "UNKNOWN")
+        raw_wake_classification = wake_classification
+        if not trace_complete:
+            wake_classification = "TRACE_INCOMPLETE_CAUSE_NOT_QUALIFIED"
+        if not trace_complete:
+            scheduler_snapshot_readiness = "TRACE_INCOMPLETE_CAUSE_NOT_QUALIFIED"
+        rows.append({
+            "iteration": f[0], "entry_ns": entry["facts"][3] if entry else "",
+            "return_ns": f[4], "duration_ns": f[4] - f[3] if f[4] >= f[3] else "",
+            "entry_generation": f[1], "return_generation": f[2], "timeout_ns": f[7],
+            "notified": f[5], "stopped_at_return": f[6], "signal_closed_at_return": closed,
+            "signal_instance_identity": signal_identity or "",
+            "return_signal_instance_identity": return_signal_identity or "",
+            "matching_notification_count": len(causes),
+            "wake_sources": ",".join(str(w["result"]) for w in causes),
+            "wake_attribution": wake_classification,
+            "wake_candidate_classification": raw_wake_classification,
+            "callback_notification_ids": ",".join(map(str, callback_notification_ids)),
+            "pending_callback_identity": callback_identity or "",
+            "return_callback_identity": return_callback_identity or "",
+            "callback_request_event_seqs": ",".join(
+                str(row["seq"]) for row in callback_request_rows if row),
+            "callback_done_event_seqs": ",".join(str(row["seq"]) for row in callback_done_rows),
+            "callback_cancel_event_seqs": ",".join(str(row["seq"]) for row in callback_cancel_rows),
+            "callback_lifecycle_join": (
+                callback_join),
+            "frame_callback_pending_at_entry": entry["facts"][4] if entry else "",
+            "scheduler_source": ":".join(map(str, decision_facts[1:4])) if decision else "",
+            "scheduler_slot": ":".join(map(str, decision_facts[4:6])) if decision else "",
+            "scheduler_pts": struct.unpack("<d", struct.pack("<Q", decision_facts[6]))[0]
+                if decision else "",
+            "scheduler_media_time": struct.unpack("<d", struct.pack("<Q", decision_facts[7]))[0]
+                if decision else "",
+            "scheduler_speed": struct.unpack("<d", struct.pack("<Q", decision_facts[9]))[0]
+                if decision else "",
+            "scheduler_playback_state_generation": decision_facts[10] if decision else "",
+            "scheduler_lifecycle": (context["result"] & 0xff) if context else "",
+            "scheduler_lifecycle_generation": context["facts"][7] if context else "",
+            "scheduler_result": scheduler_decision,
+            "scheduler_reason": decision_facts[11] if decision else "",
+            "scheduler_snapshot_readiness": scheduler_snapshot_readiness,
+            "readiness_during_wait": "UNKNOWN_NOT_RESAMPLED",
+            "scheduler_decision_count_for_iteration": len(decisions),
+            "evidence": ("COMPLETE_BOUNDARIES" if trace_complete and entry else
+                         "INCOMPLETE_OR_MISSING_ENTRY")})
+    for identity, entry in entries.items():
+        if identity not in completed:
+            rows.append({"iteration": identity, "entry_ns": entry["facts"][3],
+                         "evidence": "MISSING_RETURN",
+                         "readiness_during_wait": "UNKNOWN_NOT_RESAMPLED",
+                         "wake_attribution": "MISSING_WAIT_RETURN"})
+    return rows
+
+
+BUFFER_WAIT_RESULTS = {
+    0: "AVAILABLE", 1: "ALREADY_SATISFIED", 2: "TIMEOUT", 3: "INTERRUPTED",
+    4: "STOPPED", 5: "ADMISSION_CLOSED",
+}
+BUFFER_WAIT_BRANCHES = {
+    1: "IMMEDIATE_RESERVATION", 2: "RESERVATION_AFTER_CAPACITY_WAIT",
+    3: "TIMEOUT", 4: "INTERRUPTED", 5: "STOPPED", 6: "ADMISSION_CLOSED",
+    7: "PAUSED_OUTPUT_ALREADY_SATISFIED", 8: "RESERVATION_FAILED_AFTER_CAPACITY",
+}
+
+
+def build_producer_capacity_waits(events, trace_complete):
+    """Pair RenderManager's exact reason-301 attempt spans and capacity observations."""
+    begins = defaultdict(list)
+    states = defaultdict(list)
+    ends = defaultdict(list)
+    for event in events:
+        if event.get("component") != 1 or event.get("reason") != 301:
+            continue
+        facts = event.get("facts", [])
+        if len(facts) < 12 or not facts[0]:
+            continue
+        if event["event"] == 13:
+            begins[facts[0]].append(event)
+        elif event["event"] == 12:
+            states[facts[0]].append(event)
+        elif event["event"] == 14:
+            ends[facts[0]].append(event)
+
+    rows = []
+    for attempt_id in sorted(set(begins) | set(ends)):
+        begin_events = begins.get(attempt_id, [])
+        end_events = ends.get(attempt_id, [])
+        def event_key(event):
+            return (event.get("seq"), event.get("mono_ns"), event.get("event"),
+                    event.get("result"), tuple(event.get("facts", [])))
+        unique_begins = {event_key(event): event for event in begin_events}
+        unique_ends = {event_key(event): event for event in end_events}
+        begin_conflict = len(unique_begins) > 1
+        end_conflict = len(unique_ends) > 1
+        begin = next(iter(unique_begins.values()), None)
+        end = next(iter(unique_ends.values()), None)
+        state_candidates = [state for state in states.get(attempt_id, [])
+                            if begin and state["mono_ns"] >= begin["mono_ns"] and
+                            (not end or state["mono_ns"] <= end["mono_ns"])]
+        state = state_candidates[0] if state_candidates else None
+        bf = begin["facts"] if begin else []
+        ef = end["facts"] if end else []
+        sf = state["facts"] if state else []
+        identity_matches = bool(begin and end and bf[0] == ef[0] and bf[1:4] == ef[1:4])
+        result = ("DUPLICATE_CONFLICT" if begin_conflict or end_conflict else
+                  BUFFER_WAIT_RESULTS.get(end["result"], f"UNKNOWN_RESULT_{end['result']}")) \
+            if end else "MISSING_EXIT"
+        branch = BUFFER_WAIT_BRANCHES.get(ef[11], f"UNKNOWN_BRANCH_{ef[11]}") \
+            if len(ef) > 11 else "UNKNOWN"
+        capacity_state = (
+            "AVAILABLE_NOW" if len(sf) > 8 and sf[8] else
+            "NO_FREE_RENDER_SLOT" if len(sf) > 5 and not sf[5] else
+            "BACKEND_CAPACITY_BLOCKED" if len(sf) > 7 and sf[7] else
+            "UNKNOWN_OR_NOT_SAMPLED")
+        evidence = ("DUPLICATE_IDENTITY_CONFLICT" if begin_conflict or end_conflict else
+                    "MISSING_ENTRY" if not begin else
+                    "MISSING_EXIT" if not end else
+                    "IDENTITY_MISMATCH" if not identity_matches else
+                    "COMPLETE_EXACT_ATTEMPT" if trace_complete and len(ef) > 11 and
+                    ef[11] in BUFFER_WAIT_BRANCHES else "TRACE_INCOMPLETE")
+        rows.append({
+            "attempt_identity": attempt_id,
+            "source": ":".join(map(str, bf[1:4])) if begin else ":".join(map(str, ef[1:4])),
+            "request_type": bf[4] if begin else "", "timeout_ms": bf[5] if begin else "",
+            "application_iteration": bf[6] if begin else "",
+            "entry_ns": begin["mono_ns"] if begin else "",
+            "exit_ns": end["mono_ns"] if end else "",
+            "duration_ns": end["mono_ns"] - begin["mono_ns"] if begin and end else "",
+            "result": result, "branch": branch, "capacity_at_first_check": capacity_state,
+            "free_slots_at_entry": bf[7] if begin else "",
+            "retiring_slots_at_entry": bf[8] if begin else "",
+            "queued_at_entry": bf[9] if begin else "",
+            "admission_open_at_entry": (bf[11] & 0xff) if begin else "",
+            "free_slots_at_capacity_check": sf[1] if state else "",
+            "retiring_slots_at_capacity_check": sf[2] if state else "",
+            "backend_capacity_checked": sf[6] if state else "",
+            "backend_capacity_blocked": sf[7] if state else "",
+            "reservation_slot": ef[5] if end and ef[5] != (1 << 64) - 1 else "",
+            "reservation_generation": ef[6] if end else "",
+            "identity_match": identity_matches,
+            "schema_version": (bf[11] >> 8) if begin else "",
+            "duplicate_begin_count": len(begin_events),
+            "duplicate_exit_count": len(end_events), "evidence": evidence})
+    return rows
 
 
 def build_render_manager_owner_iterations(events):
@@ -6602,9 +7031,237 @@ def build_gui_only_pq_readyoutput_reports(events, outdir=None):
     return summary_rows, attempt_rows
 
 
+RESOURCE_ADMISSION_REASONS = {
+    1: "COMPOSITION_ATTEMPT", 2: "COMPOSITION_TARGET", 3: "PQ_ATTEMPT",
+    4: "PQ_TARGET", 5: "PQ_PUBLICATION", 6: "PQ_EXECUTOR",
+}
+PQ_ADMISSION_BLOCKERS = {
+    0: "GRAPH_UNAVAILABLE", 1: "EXECUTOR_NOT_COMPLETE", 2: "OUTPUT_LEASE_HELD",
+    3: "COMPLETED_RESULT_HELD", 4: "PUBLICATION_OCCUPIED", 5: "INVALID_SOURCE",
+    6: "INVALID_TICKET", 7: "NO_FREE_COMPATIBLE_TARGET",
+}
+PQ_ADMISSION_FAILURES = {
+    1: "OUTPUT_EXECUTION_CAPACITY_UNAVAILABLE", 2: "PENDING_TARGET_INVALID",
+    3: "SOURCE_MODE_MISMATCH", 4: "EXECUTION_CONTEXT_MISMATCH",
+    5: "SOURCE_LEASE_IDENTITY_MISMATCH", 6: "RUNTIME_GENERATION_MISMATCH",
+    7: "EXECUTION_GENERATION_MISMATCH", 8: "TRANSFORM_INVALID",
+    9: "TRANSFORM_INPUT_TARGET_MISMATCH", 10: "TRANSFORM_INPUT_MODE_MISMATCH",
+    11: "TRANSFORM_INPUT_LAYOUT_MISMATCH", 12: "SURFACE_ENCODING_MISMATCH",
+    13: "TRANSFER_MISMATCH", 14: "PRIMARIES_MISMATCH",
+    15: "OUTPUT_ENCODING_MISMATCH", 16: "CHANNEL_DEPTH_MISMATCH",
+    17: "OUTPUT_TRANSFORM_GENERATION_MISSING", 18: "DESCRIPTOR_UNAVAILABLE",
+    19: "SOURCE_READ_LEASE_UNAVAILABLE",
+    101: "GRAPH_UNAVAILABLE", 102: "EXECUTOR_NOT_COMPLETE",
+    103: "OUTPUT_LEASE_HELD", 104: "COMPLETED_RESULT_HELD",
+    105: "PUBLICATION_OCCUPIED", 106: "NO_FREE_TARGET",
+    107: "CAPACITY_STATE_UNKNOWN",
+}
+DIRECT_PQ_ADMISSION_FAILURES = {
+    20: "DIRECT_INPUT_INVALID_OR_TRANSFORM_REJECTED",
+    21: "DIRECT_DESCRIPTOR_UNAVAILABLE",
+}
+PENDING_PQ_ADMISSION_FAILURES = {20: "UNKNOWN_PENDING_PREDICATE"}
+COMPOSITION_POOL_RESULTS = {
+    0: "ACQUIRED", 1: "NO_SLOT_AVAILABLE", 2: "INVALID_POOL",
+    3: "INVALID_LEASE", 4: "PENDING", 5: "COMPLETE", 6: "CONTAINED",
+}
+
+
+def build_resource_admission_reports(events, outdir):
+    """Build exact-attempt rows from owner-local snapshots; never infer absent slots as free."""
+    attempts = {}
+    slots = defaultdict(list)
+    owner_states = []
+    for event in events:
+        if event.get("component") != 26:
+            continue
+        facts = event.get("facts", [])
+        if len(facts) < 12:
+            continue
+        reason = event.get("reason")
+        if reason in (1, 3):
+            attempt_id = facts[0]
+            if not attempt_id:
+                continue
+            owner = "COMPOSITION" if reason == 1 else "PQ"
+            if owner == "COMPOSITION":
+                mode, source, ticket_auth, ticket = facts[1], facts[2:5], facts[5], facts[6]
+                runtime, execution = facts[7], facts[8]
+                blocker_mask, capacity, available = 0, facts[9], facts[10]
+                first_code = facts[11]
+                result_name = COMPOSITION_POOL_RESULTS.get(
+                    first_code, f"UNKNOWN_POOL_RESULT_{first_code}")
+            else:
+                mode, source, ticket_auth, ticket = facts[8] >> 32, facts[1:4], facts[4], facts[5]
+                runtime, execution = facts[6], facts[7]
+                blocker_mask, capacity, available = facts[9], facts[10], facts[11]
+                first_code = facts[8] & 0xffffffff
+                failure_map = (DIRECT_PQ_ADMISSION_FAILURES if mode == 0 else
+                               PENDING_PQ_ADMISSION_FAILURES)
+                result_name = failure_map.get(
+                    first_code, PQ_ADMISSION_FAILURES.get(
+                        first_code, f"UNKNOWN_{'DIRECT' if mode == 0 else 'PENDING'}_PQ_FAILURE_{first_code}"))
+            attempts[attempt_id] = {
+                "attempt_id": attempt_id, "owner": owner, "owner_path": mode,
+                "event_seq": event.get("seq", ""), "mono_ns": event.get("mono_ns", ""),
+                "event_result": event.get("result", ""), "first_reason_code": first_code,
+                "first_reason": result_name,
+                "source": ":".join(str(value) for value in source) if any(source) else "",
+                "ticket_authority_generation": ticket_auth or "", "ticket": ticket or "",
+                "runtime_generation": runtime or "", "execution_context_generation": execution or "",
+                "blocker_mask": blocker_mask, "blockers": "|".join(
+                    PQ_ADMISSION_BLOCKERS[bit] for bit in range(8)
+                    if blocker_mask & (1 << bit)) if owner == "PQ" else "",
+                "configured_target_capacity": capacity,
+                "observed_compatible_free_targets": available,
+                "observed_target_slots": 0, "snapshot_status": "PENDING_SLOT_JOIN",
+                "downstream_join": "NOT_JOINED_BY_ATTEMPT_ID",
+                "deadline_impact": "UNKNOWN_NO_ATTEMPT_TO_DEADLINE_JOIN",
+            }
+        elif reason in (2, 4):
+            attempt_id = facts[0]
+            if reason == 2:
+                flags = facts[10]
+                slots[attempt_id].append({
+                    "attempt_id": attempt_id, "pool": "COMPOSITION", "slot": facts[1],
+                    "pool_generation": facts[2], "slot_generation": facts[3],
+                    "target_generation": facts[4], "state": facts[5],
+                    "producer_completion_timeline": facts[6],
+                    "producer_completion_generation": facts[7],
+                    "dependent_completion_timeline": facts[8],
+                    "dependent_completion_generation": facts[9],
+                    "obligations_or_validity": flags,
+                    "producer_complete": int(bool(flags & 1)),
+                    "dependent_read_reserved": int(bool(flags & (1 << 1))),
+                    "dependent_read_submitted": int(bool(flags & (1 << 2))),
+                    "dependent_complete": int(bool(flags & (1 << 3))),
+                    "target_present": int(bool(flags & (1 << 4))),
+                    "target_valid": int(bool(flags & (1 << 5))),
+                    "target_exact_current": "", "queue_family": "", "queue_index": "",
+                    "execution_context_generation": facts[11], "image_generation": "",
+                })
+            else:
+                validity = facts[8]
+                queue = facts[9]
+                slots[attempt_id].append({
+                    "attempt_id": attempt_id, "pool": "PQ_OUTPUT", "slot": facts[1],
+                    "pool_generation": facts[2], "slot_generation": facts[3],
+                    "target_generation": facts[4], "state": facts[5],
+                    "producer_completion_timeline": facts[6],
+                    "producer_completion_generation": facts[7],
+                    "dependent_completion_timeline": "",
+                    "dependent_completion_generation": "",
+                    "obligations_or_validity": validity,
+                    "producer_complete": "", "dependent_read_reserved": "",
+                    "dependent_read_submitted": "", "dependent_complete": "",
+                    "target_present": int(bool(validity & 1)),
+                    "target_valid": int(bool(validity & (1 << 1))),
+                    "target_exact_current": int(bool(validity & (1 << 2))),
+                    "queue_family": queue >> 32, "queue_index": queue & 0xffffffff,
+                    "execution_context_generation": facts[10], "image_generation": facts[11],
+                })
+        elif reason == 5:
+            owner_states.append({
+                "attempt_id": facts[0], "state_kind": "PQ_PUBLICATION", "state": facts[1],
+                "occupied": int(bool(facts[1])), "pool_generation": facts[2],
+                "slot": facts[3], "slot_generation": facts[4],
+                "target_generation": facts[5],
+                "source": ":".join(str(value) for value in facts[6:9])
+                    if any(facts[6:9]) else "",
+                "ticket_authority_generation": facts[9] or "", "ticket": facts[10] or "",
+                "image_generation": facts[11], "output_lease": "", "completed_result": "",
+                "pending_source_read": "", "executor_source": "",
+                "executor_ticket_authority_generation": "", "executor_ticket": "",
+                "source_target_generation": "", "completion_timeline": "",
+                "event_result": event.get("result", ""),
+            })
+        elif reason == 6:
+            owner_states.append({
+                "attempt_id": facts[0], "state_kind": "PQ_EXECUTOR", "state": facts[1],
+                "occupied": "", "pool_generation": "", "slot": "",
+                "slot_generation": "", "target_generation": "", "source": "",
+                "ticket_authority_generation": "", "ticket": "", "image_generation": "",
+                "output_lease": facts[2], "completed_result": facts[3],
+                "pending_source_read": facts[4],
+                "executor_source": ":".join(str(value) for value in facts[5:8])
+                    if any(facts[5:8]) else "",
+                "executor_ticket_authority_generation": facts[8] or "",
+                "executor_ticket": facts[9] or "", "source_target_generation": facts[10],
+                "completion_timeline": facts[11], "event_result": event.get("result", ""),
+            })
+
+    attempt_rows = []
+    for attempt_id, row in sorted(attempts.items()):
+        observed = slots.get(attempt_id, [])
+        row["observed_target_slots"] = len(observed)
+        if len(observed) == row["configured_target_capacity"]:
+            row["snapshot_status"] = "OWNER_LOCAL_COMPLETE"
+        elif not row["configured_target_capacity"] and row["owner"] == "PQ":
+            row["snapshot_status"] = "GRAPH_OR_POOL_UNAVAILABLE"
+        else:
+            row["snapshot_status"] = "INCOMPLETE_OR_DROPPED_SLOT_OBSERVATION"
+        row["occupied_slot_count"] = sum(
+            1 for slot in observed if slot["state"] != 0)
+        row["available_compatible_slot_count_from_rows"] = sum(
+            1 for slot in observed if slot["state"] == 0 and slot["target_valid"])
+        row["first_blocker_classification"] = (
+            "POOL_ACQUIRE_REJECTED" if row["owner"] == "COMPOSITION" else
+            "MULTIPLE_OWNER_LOCAL_BLOCKERS" if bin(row["blocker_mask"]).count("1") > 1 else
+            row["blockers"] or "FIRST_FAILURE_OTHER")
+        attempt_rows.append(row)
+
+    slot_rows = [slot for attempt_id in sorted(slots) for slot in slots[attempt_id]]
+    write_csv(outdir / "admission_attempts.csv", attempt_rows,
+              ["attempt_id", "owner", "owner_path", "event_seq", "mono_ns", "event_result",
+               "first_reason_code", "first_reason", "source", "ticket_authority_generation", "ticket",
+               "runtime_generation", "execution_context_generation", "blocker_mask", "blockers",
+               "configured_target_capacity", "observed_compatible_free_targets",
+               "observed_target_slots", "occupied_slot_count",
+               "available_compatible_slot_count_from_rows", "snapshot_status",
+               "first_blocker_classification", "downstream_join", "deadline_impact"])
+    write_csv(outdir / "resource_admission_slots.csv", slot_rows,
+              ["attempt_id", "pool", "slot", "pool_generation", "slot_generation",
+               "target_generation", "state", "producer_completion_timeline",
+               "producer_completion_generation", "dependent_completion_timeline",
+               "dependent_completion_generation", "obligations_or_validity", "producer_complete",
+               "dependent_read_reserved", "dependent_read_submitted", "dependent_complete",
+               "target_present", "target_valid", "target_exact_current", "queue_family",
+               "queue_index", "execution_context_generation", "image_generation"])
+    write_csv(outdir / "resource_admission_owner_state.csv", owner_states,
+              ["attempt_id", "state_kind", "state", "occupied", "pool_generation", "slot",
+               "slot_generation", "target_generation", "source",
+               "ticket_authority_generation", "ticket", "image_generation", "output_lease",
+               "completed_result", "pending_source_read", "executor_source",
+               "executor_ticket_authority_generation", "executor_ticket",
+               "source_target_generation", "completion_timeline", "event_result"])
+    summary = []
+    for owner in ("COMPOSITION", "PQ"):
+        rows = [row for row in attempt_rows if row["owner"] == owner]
+        summary.append({"owner": owner, "attempts": len(rows),
+                        "complete_owner_snapshots": sum(row["snapshot_status"] ==
+                                                         "OWNER_LOCAL_COMPLETE" for row in rows),
+                        "incomplete_owner_snapshots": sum(row["snapshot_status"] !=
+                                                           "OWNER_LOCAL_COMPLETE" for row in rows),
+                        "attempts_with_multiple_blockers": sum(
+                            row["first_blocker_classification"] == "MULTIPLE_OWNER_LOCAL_BLOCKERS"
+                            for row in rows),
+                        "target_exhaustion_attempts": sum(
+                            row["configured_target_capacity"] > 0 and
+                            row["observed_compatible_free_targets"] == 0 for row in rows),
+                        "unknown_deadline_impact": sum(
+                            row["deadline_impact"].startswith("UNKNOWN") for row in rows)})
+    write_csv(outdir / "resource_admission_summary.csv", summary,
+              ["owner", "attempts", "complete_owner_snapshots", "incomplete_owner_snapshots",
+               "attempts_with_multiple_blockers", "target_exhaustion_attempts",
+               "unknown_deadline_impact"])
+    return attempt_rows, slot_rows, summary, owner_states
+
+
 def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None):
     header, events = read_trace(trace)
     outdir.mkdir(parents=True, exist_ok=True)
+    admission_attempt_rows, admission_slot_rows, admission_summary_rows, admission_owner_rows = \
+        build_resource_admission_reports(events, outdir)
     write_pq_pending_composition_reports(events, outdir)
     build_sdr_output_to_present_reports(events, outdir)
     build_gui_only_pq_readyoutput_reports(events, outdir)
@@ -6663,6 +7320,7 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
                 7: "WAYLAND_OWNER_REQUEST", 8: "GUI_RETIREMENT_PROGRESS",
             }.get(e["reason"], "UNKNOWN")
         normalized.append(name)
+
         f = e["facts"]
         if f[0] or f[1] or f[2]:
             frames[(f[0], f[1], f[2])].append(name)
@@ -6682,6 +7340,18 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
                 output_slot_observations[(0, f[8], f[10], f[11])].append(name)
             elif e["reason"] in (201, 205, 206, 207, 209):
                 output_slot_observations[(f[3], f[4], f[5], f[6])].append(name)
+
+    comparison_rows = build_renderer_comparison_timeline(events)
+    write_csv(outdir / "renderer_comparison_timeline.csv", comparison_rows,
+              ["seq", "mono_ns", "thread", "component", "event", "result", "reason",
+               "kind", "source_epoch", "source_sequence", "timeline_generation", "slot_index",
+               "slot_generation", "pts_dvd_time", "ticket_authority_generation", "ticket",
+               "renderer_generation", "application_iteration", "duration_ns", "opportunity_id",
+               "callback_generation", "feedback_id", "rendered", "callback_ready",
+               "physical_allowed", "admission", "surface_generation", "feedback_result",
+               "presented_timestamp_ns", "refresh_interval_ns", "compositor_sequence",
+               "feedback_authority_bound", "feedback_authority_id", "callback_arrival_mono_ns",
+               "raw_facts"])
 
     # Keep queue submissions and each semaphore edge explicit. Source identity is joined
     # only by the immutable command-recording instance, never by nearby timestamps.
@@ -7364,6 +8034,10 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
                                      "wake_generation_changed", "wait_deadline_ns",
                                      "wait_elapsed_ns", "wait_result", "wake_source_join",
                                      "stop_observed", "facts"],
+        "application_process_operations": ["span_identity", "application_iteration",
+            "operation", "parent_process_identity", "owner_thread_identity",
+            "related_identity", "detail", "subject_hash", "start_seq", "end_seq",
+            "start_mono_ns", "end_mono_ns", "duration_ns", "result", "boundary_status"],
         "input_key_release_stages": ["input_identity", "phase", "phase_code",
                                      "ordinal_or_action_id", "handler_or_window",
                                      "key_or_focus", "vkey_or_modifiers", "operation_id",
@@ -7526,6 +8200,38 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
                "feedback_event_seq", "frame_callback_wait_event_seq", "frame_callback_wait_ns",
                "frame_callback_object_id", "later_attempt_before_feedback"])
     owner_iteration_rows = build_render_manager_owner_iterations(events)
+    owner_wait_rows = build_owner_wait_observations(
+        events, row_count_matches_header and all(header.get(key, 0) == 0 for key in
+                                                ("dropped", "overwritten", "uncommitted",
+                                                 "write_failures")))
+    write_csv(outdir / "owner_wait_observations.csv", owner_wait_rows,
+              ["iteration", "entry_ns", "return_ns", "duration_ns", "entry_generation",
+               "return_generation", "timeout_ns", "notified", "stopped_at_return",
+               "signal_closed_at_return", "signal_instance_identity",
+               "return_signal_instance_identity", "matching_notification_count", "wake_sources",
+               "wake_attribution", "wake_candidate_classification", "callback_notification_ids",
+               "pending_callback_identity", "return_callback_identity",
+               "callback_request_event_seqs", "callback_done_event_seqs",
+               "callback_cancel_event_seqs", "callback_lifecycle_join",
+               "frame_callback_pending_at_entry",
+               "scheduler_source", "scheduler_slot", "scheduler_pts", "scheduler_media_time",
+               "scheduler_speed", "scheduler_playback_state_generation", "scheduler_lifecycle",
+               "scheduler_lifecycle_generation", "scheduler_result", "scheduler_reason",
+               "scheduler_snapshot_readiness", "readiness_during_wait",
+               "scheduler_decision_count_for_iteration", "evidence"])
+    producer_capacity_rows = build_producer_capacity_waits(
+        events, row_count_matches_header and all(header.get(key, 0) == 0 for key in
+                                                 ("dropped", "overwritten", "uncommitted",
+                                                  "write_failures")))
+    write_csv(outdir / "producer_capacity_waits.csv", producer_capacity_rows,
+              ["attempt_identity", "source", "request_type", "timeout_ms",
+               "application_iteration", "entry_ns", "exit_ns", "duration_ns", "result",
+               "branch", "capacity_at_first_check", "free_slots_at_entry",
+               "retiring_slots_at_entry", "queued_at_entry", "admission_open_at_entry",
+               "free_slots_at_capacity_check", "retiring_slots_at_capacity_check",
+               "backend_capacity_checked", "backend_capacity_blocked", "reservation_slot",
+               "reservation_generation", "identity_match", "schema_version",
+               "duplicate_begin_count", "duplicate_exit_count", "evidence"])
     write_csv(outdir / "render_manager_owner_iterations.csv", owner_iteration_rows,
               ["seq", "mono_ns", "frame_move_count", "duration_ns", "current_source",
                "queued_count", "queued_front_source", "queued_front_pts", "present_step",
@@ -7919,15 +8625,21 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
     failures = [e for e in normalized if e["event"] in (5, 6)]
     progress = [e for e in normalized if e["event"] in (3, 4)]
     report = {
-        "schema": 2, "session": header.get("session"), "capacity": header.get("capacity"),
+        "schema": 2, "recorder_schema": header.get("schema"),
+        "session": header.get("session"), "capacity": header.get("capacity"),
         "profile": header.get("profile", "FULL"),
         "profile_valid": header.get("profile_valid", True),
         "recorded": header.get("recorded"), "attempted": header.get("attempted"),
         "overwritten": header.get("overwritten"),
+        "uncommitted": header.get("uncommitted", header.get("dropped", 0)),
         "write_failures": header.get("write_failures"), "dropped": header.get("dropped"),
         "trace_complete": (header.get("dropped", 0) == 0 and
                            header.get("overwritten", 0) in (None, 0) and
-                           header.get("profile_valid", True) and row_count_matches_header),
+                           header.get("uncommitted", header.get("dropped", 0)) in (None, 0) and
+                           header.get("write_failures", 0) in (None, 0) and
+                           header.get("profile_valid", True) and row_count_matches_header and
+                           header.get("attempted", header.get("recorded")) ==
+                           header.get("recorded")),
         "row_count_matches_header": row_count_matches_header,
         "ordering": "timeline sorted by source monotonic clock; seq is recorder reservation order",
         "event_count": len(events), "first_reject_or_defer": failures[0] if failures else None,
@@ -7968,6 +8680,16 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
         "frame_pipeline_csv": "frame_pipeline.csv",
         "physical_presentation": physical_summary,
         "physical_presentation_csv": "physical_presentation.csv",
+        "resource_admission": {
+            "attempt_count": len(admission_attempt_rows),
+            "slot_observation_count": len(admission_slot_rows),
+            "owner_state_observation_count": len(admission_owner_rows),
+            "summary": admission_summary_rows,
+            "attempts_csv": "admission_attempts.csv",
+            "slots_csv": "resource_admission_slots.csv",
+            "owner_state_csv": "resource_admission_owner_state.csv",
+            "summary_csv": "resource_admission_summary.csv",
+        },
         "native_present_attempts_csv": "native_present_attempts.csv",
         "gui_application_progression": {
             "input_rows": len(gui_progression["gui_input_to_physical"]),
@@ -8008,6 +8730,21 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
             "temporal_joins_labelled_and_never_promoted_to_identity": True,
         },
         "render_manager_owner_iterations_csv": "render_manager_owner_iterations.csv",
+        "owner_progress": {
+            "wait_observations": len(owner_wait_rows),
+            "producer_capacity_attempts": len(producer_capacity_rows),
+            "wake_classifications": dict(sorted(
+                (name, sum(row.get("wake_attribution") == name for row in owner_wait_rows))
+                for name in sorted({row.get("wake_attribution") for row in owner_wait_rows
+                                    if row.get("wake_attribution")}))),
+            "capacity_results": dict(sorted(
+                (name, sum(row.get("result") == name for row in producer_capacity_rows))
+                for name in sorted({row.get("result") for row in producer_capacity_rows
+                                    if row.get("result")}))),
+            "owner_wait_csv": "owner_wait_observations.csv",
+            "producer_capacity_waits_csv": "producer_capacity_waits.csv",
+            "readiness_during_wait": "UNKNOWN_UNLESS_SAMPLED_AT_OWNER_SNAPSHOT;NEVER_REEVALUATED",
+        },
         "wayland_frame_callback_timeline_csv": "wayland_frame_callback_timeline.csv",
         "current_t_reconciliation": {
             "opportunity_count": len(current_t_reconciliation_rows),
@@ -8229,8 +8966,9 @@ def main():
     result = analyze(args.trace, args.out, args.presentation_start_ns,
                      args.presentation_end_ns)
     print(json.dumps({k: result[k] for k in (
-        "session", "event_count", "profile", "profile_valid", "attempted", "recorded",
-        "overwritten", "write_failures", "dropped", "trace_complete")}, indent=2))
+        "schema", "recorder_schema", "session", "event_count", "profile", "profile_valid",
+        "attempted", "recorded", "overwritten", "uncommitted", "write_failures", "dropped",
+        "trace_complete")}, indent=2))
 
 
 if __name__ == "__main__":

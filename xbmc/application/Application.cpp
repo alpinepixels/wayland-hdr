@@ -7,8 +7,6 @@
  */
 
 #include "Application.h"
-#include "utils/VulkanDiagnosticControl.h"
-#include "utils/FlightRecorder.h"
 
 #include "Autorun.h"
 #include "CompileInfo.h"
@@ -61,6 +59,8 @@
 #include "dialogs/GUIDialogKaiToast.h"
 #include "events/EventLog.h"
 #include "events/NotificationEvent.h"
+#include "utils/FlightRecorder.h"
+#include "utils/VulkanDiagnosticControl.h"
 #ifdef HAVE_LIBBLURAY
 #include "filesystem/BlurayDiscCache.h"
 #endif
@@ -145,6 +145,7 @@
 #include "utils/CharsetConverter.h"
 #include "utils/ContentUtils.h"
 #include "utils/FileExtensionProvider.h"
+#include "utils/FlightRecorder.h"
 #include "utils/LangCodeExpander.h"
 #include "utils/PlayerUtils.h"
 #include "utils/RegExp.h"
@@ -155,7 +156,6 @@
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
-#include "utils/FlightRecorder.h"
 #include "video/PlayerController.h"
 #include "video/VideoLibraryQueue.h"
 #include "video/dialogs/GUIDialogVideoBookmarks.h"
@@ -185,9 +185,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <exception>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -369,7 +369,7 @@ bool CApplication::Create()
   CDirectory::Create(profileManager->GetProfileUserDataFolder());
   profileManager->CreateProfileFolders();
 
-  update_emu_environ();//apply the GUI settings
+  update_emu_environ(); //apply the GUI settings
 
   // application message handling service
   m_pMsgHandling = std::make_shared<CApplicationMessageHandling>(*this);
@@ -435,7 +435,8 @@ bool CApplication::CreateGUI()
   const auto rendererOverride = appParams->GetRendererOverride();
   const auto decodeOverride = appParams->GetDecodeOverride();
   const auto guiOverride = appParams->GetGuiOverride();
-  const auto rendererName = [](StartupRendererOverride value) -> const char* {
+  const auto rendererName = [](StartupRendererOverride value) -> const char*
+  {
     switch (value)
     {
       case StartupRendererOverride::GL:
@@ -446,7 +447,8 @@ bool CApplication::CreateGUI()
         return "AUTO";
     }
   };
-  const auto decodeName = [](StartupDecodeOverride value) -> const char* {
+  const auto decodeName = [](StartupDecodeOverride value) -> const char*
+  {
     switch (value)
     {
       case StartupDecodeOverride::SOFTWARE:
@@ -459,8 +461,9 @@ bool CApplication::CreateGUI()
         return "AUTO";
     }
   };
-  const char* guiName = guiOverride == StartupGuiOverride::SDR ? "SDR" :
-                        guiOverride == StartupGuiOverride::HDR ? "HDR" : "SAVED";
+  const char* guiName = guiOverride == StartupGuiOverride::SDR   ? "SDR"
+                        : guiOverride == StartupGuiOverride::HDR ? "HDR"
+                                                                 : "SAVED";
   CLog::Log(LOGINFO, "STARTUP-OVERRIDE renderer={} decode={} gui={}",
             rendererName(rendererOverride), decodeName(decodeOverride), guiName);
 
@@ -485,11 +488,13 @@ bool CApplication::CreateGUI()
     return false;
   }
 
-  const auto actualRenderer = [](CWinSystemBase* winSystem) {
+  const auto actualRenderer = [](CWinSystemBase* winSystem)
+  {
     auto* renderSystem = winSystem ? winSystem->GetRenderSystem() : nullptr;
     return renderSystem ? renderSystem->GetRenderBackend() : RenderBackend::UNKNOWN;
   };
-  const auto backendName = [](RenderBackend backend) {
+  const auto backendName = [](RenderBackend backend)
+  {
     switch (backend)
     {
       case RenderBackend::OPENGL:
@@ -504,9 +509,8 @@ bool CApplication::CreateGUI()
 
   if (rendererOverride != StartupRendererOverride::AUTO)
   {
-    const auto preInitValidation =
-        ValidateRendererBackend(rendererOverride, RenderBackend::UNKNOWN,
-                                RendererBackendIdentityPhase::BEFORE_WINDOW_INIT);
+    const auto preInitValidation = ValidateRendererBackend(
+        rendererOverride, RenderBackend::UNKNOWN, RendererBackendIdentityPhase::BEFORE_WINDOW_INIT);
     if (preInitValidation != RendererBackendValidation::VALIDATION_DEFERRED)
     {
       CLog::Log(LOGFATAL,
@@ -518,7 +522,7 @@ bool CApplication::CreateGUI()
         rendererOverride, std::vector<std::string>(windowSystems.begin(), windowSystems.end()),
         windowing);
     CLog::Log(LOGINFO,
-                "RENDERER-SELECTION requested={} forced=true state=PENDING_VALIDATION windowing={}",
+              "RENDERER-SELECTION requested={} forced=true state=PENDING_VALIDATION windowing={}",
               rendererName(rendererOverride), selection.windowing.value_or("unavailable"));
   }
 
@@ -533,7 +537,8 @@ bool CApplication::CreateGUI()
       if (rendererOverride != StartupRendererOverride::AUTO)
       {
         CLog::Log(LOGFATAL,
-                  "RENDERER-SELECTION requested={} forced=true result=WINDOW_SYSTEM_UNAVAILABLE windowing={}",
+                  "RENDERER-SELECTION requested={} forced=true result=WINDOW_SYSTEM_UNAVAILABLE "
+                  "windowing={}",
                   rendererName(rendererOverride), windowSystem);
         return false;
       }
@@ -554,9 +559,10 @@ bool CApplication::CreateGUI()
       CServiceBroker::UnregisterWinSystem();
       if (rendererOverride != StartupRendererOverride::AUTO)
       {
-        CLog::Log(LOGFATAL,
-                  "RENDERER-SELECTION requested={} forced=true result=INITIALIZATION_FAILED windowing={}",
-                  rendererName(rendererOverride), windowSystem);
+        CLog::Log(
+            LOGFATAL,
+            "RENDERER-SELECTION requested={} forced=true result=INITIALIZATION_FAILED windowing={}",
+            rendererName(rendererOverride), windowSystem);
         return false;
       }
       continue;
@@ -589,15 +595,16 @@ bool CApplication::CreateGUI()
     return false;
   }
 
-  m_pWinSystem->SetSystemNeutralOutputCompletionLedger(
-      m_systemNeutralOutputCompletionLedger);
+  m_pWinSystem->SetSystemNeutralOutputCompletionLedger(m_systemNeutralOutputCompletionLedger);
 
   // Retrieve the matching resolution based on GUI settings
   bool sav_res = false;
-  CDisplaySettings::GetInstance().SetCurrentResolution(CDisplaySettings::GetInstance().GetDisplayResolution());
+  CDisplaySettings::GetInstance().SetCurrentResolution(
+      CDisplaySettings::GetInstance().GetDisplayResolution());
   CLog::Log(LOGINFO, "Checking resolution {}",
             CDisplaySettings::GetInstance().GetCurrentResolution());
-  if (!CServiceBroker::GetWinSystem()->GetGfxContext().IsValidResolution(CDisplaySettings::GetInstance().GetCurrentResolution()))
+  if (!CServiceBroker::GetWinSystem()->GetGfxContext().IsValidResolution(
+          CDisplaySettings::GetInstance().GetCurrentResolution()))
   {
     CLog::Log(LOGINFO, "Setting safe mode {}", RES_DESKTOP);
     // defer saving resolution after window was created
@@ -607,16 +614,20 @@ bool CApplication::CreateGUI()
 
   // update the window resolution
   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-  CServiceBroker::GetWinSystem()->SetWindowResolution(settings->GetInt(CSettings::SETTING_WINDOW_WIDTH), settings->GetInt(CSettings::SETTING_WINDOW_HEIGHT));
+  CServiceBroker::GetWinSystem()->SetWindowResolution(
+      settings->GetInt(CSettings::SETTING_WINDOW_WIDTH),
+      settings->GetInt(CSettings::SETTING_WINDOW_HEIGHT));
 
-  if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_startFullScreen && CDisplaySettings::GetInstance().GetCurrentResolution() == RES_WINDOW)
+  if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_startFullScreen &&
+      CDisplaySettings::GetInstance().GetCurrentResolution() == RES_WINDOW)
   {
     // defer saving resolution after window was created
     CDisplaySettings::GetInstance().SetCurrentResolution(RES_DESKTOP);
     sav_res = true;
   }
 
-  if (!CServiceBroker::GetWinSystem()->GetGfxContext().IsValidResolution(CDisplaySettings::GetInstance().GetCurrentResolution()))
+  if (!CServiceBroker::GetWinSystem()->GetGfxContext().IsValidResolution(
+          CDisplaySettings::GetInstance().GetCurrentResolution()))
   {
     // Oh uh - doesn't look good for starting in their wanted screenmode
     CLog::Log(LOGERROR, "The screen resolution requested is not valid, resetting to a valid mode");
@@ -632,26 +643,28 @@ bool CApplication::CreateGUI()
   {
     const RenderBackend actual = actualRenderer(m_pWinSystem.get());
     const auto validation = ValidateRendererBackend(
-        rendererOverride, actual,
-        RendererBackendIdentityPhase::RENDER_SYSTEM_INITIALIZED);
+        rendererOverride, actual, RendererBackendIdentityPhase::RENDER_SYSTEM_INITIALIZED);
     if (validation != RendererBackendValidation::ACCEPTED)
     {
       const char* result = validation == RendererBackendValidation::BACKEND_TYPE_MISMATCH
                                ? "BACKEND_TYPE_MISMATCH"
                                : "IDENTITY_UNAVAILABLE";
       CLog::Log(LOGFATAL,
-                "RENDERER-SELECTION requested={} forced=true selected={} result={} source=GetRenderSystem-after-InitRenderSystem windowing={}",
+                "RENDERER-SELECTION requested={} forced=true selected={} result={} "
+                "source=GetRenderSystem-after-InitRenderSystem windowing={}",
                 rendererName(rendererOverride), backendName(actual), result,
                 m_pWinSystem->GetName());
       return false;
     }
     CLog::Log(LOGINFO,
-              "RENDERER-SELECTION requested={} forced=true selected={} result=ACCEPTED source=GetRenderSystem-after-InitRenderSystem windowing={}",
+              "RENDERER-SELECTION requested={} forced=true selected={} result=ACCEPTED "
+              "source=GetRenderSystem-after-InitRenderSystem windowing={}",
               rendererName(rendererOverride), backendName(actual), m_pWinSystem->GetName());
   }
 
   // Set default screen saver mode
-  auto screensaverModeSetting = std::static_pointer_cast<CSettingString>(settings->GetSetting(CSettings::SETTING_SCREENSAVER_MODE));
+  auto screensaverModeSetting = std::static_pointer_cast<CSettingString>(
+      settings->GetSetting(CSettings::SETTING_SCREENSAVER_MODE));
   // Can only set this after windowing has been initialized since it depends on it
   if (CServiceBroker::GetWinSystem()->GetOSScreenSaver())
   {
@@ -690,8 +703,9 @@ bool CApplication::InitWindow(RESOLUTION res)
     res = CDisplaySettings::GetInstance().GetCurrentResolution();
 
   bool bFullScreen = res != RES_WINDOW;
-  if (!CServiceBroker::GetWinSystem()->CreateNewWindow(CSysInfo::GetAppName(),
-                                                      bFullScreen, CDisplaySettings::GetInstance().GetResolutionInfo(res)))
+  if (!CServiceBroker::GetWinSystem()->CreateNewWindow(
+          CSysInfo::GetAppName(), bFullScreen,
+          CDisplaySettings::GetInstance().GetResolutionInfo(res)))
   {
     CLog::Log(LOGFATAL, "CApplication::Create: Unable to create window");
     return false;
@@ -731,7 +745,8 @@ bool CApplication::Initialize()
   // load media manager sources (e.g. root addon type sources depend on language strings to be available)
   CServiceBroker::GetMediaManager().LoadSources();
 
-  const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+  const std::shared_ptr<CProfileManager> profileManager =
+      CServiceBroker::GetSettingsComponent()->GetProfileManager();
 
   profileManager->GetEventLog().Add(EventPtr(new CNotificationEvent(
       StringUtils::Format(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(177),
@@ -743,7 +758,7 @@ bool CApplication::Initialize()
   m_ServiceManager->GetNetwork().WaitForNet();
 
   // initialize (and update as needed) our databases
-  CDatabaseManager &databaseManager = m_ServiceManager->GetDatabaseManager();
+  CDatabaseManager& databaseManager = m_ServiceManager->GetDatabaseManager();
 
   bool allDatabasesInitialized{false};
   CEvent event(true);
@@ -798,10 +813,12 @@ bool CApplication::Initialize()
   //! @todo Move GUIFontManager into service broker and drop the global reference
   event.Reset();
   GUIFontManager& guiFontManager = g_fontManager;
-  CServiceBroker::GetJobManager()->Submit([&guiFontManager, &event]() {
-    guiFontManager.Initialize();
-    event.Set();
-  });
+  CServiceBroker::GetJobManager()->Submit(
+      [&guiFontManager, &event]()
+      {
+        guiFontManager.Initialize();
+        event.Set();
+      });
 
   std::string localizedStr{CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39175)};
   iDots = 1;
@@ -843,7 +860,8 @@ bool CApplication::Initialize()
       if (CAddonSystemSettings::GetInstance().GetAddonAutoUpdateMode() == AUTO_UPDATES_ON)
       {
         CServiceBroker::GetJobManager()->Submit(
-            [&event, &incompatibleAddons]() {
+            [&event, &incompatibleAddons]()
+            {
               if (CServiceBroker::GetRepositoryUpdater().CheckForUpdates())
                 CServiceBroker::GetRepositoryUpdater().Await();
 
@@ -1050,9 +1068,8 @@ void CApplication::Render()
 
 CApplication::RenderIterationResult CApplication::RenderFrame()
 {
-  KODI::UTILS::FlightDiagnosticSpan renderSpan(
-      KODI::UTILS::FlightGuiPathReason::APPLICATION_RENDER,
-      {m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0, 0, 0});
+  KODI::UTILS::FlightDiagnosticSpan renderSpan(KODI::UTILS::FlightGuiPathReason::APPLICATION_RENDER,
+                                               {m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0, 0, 0});
   // do not render if we are stopped or in background
   if (m_bStop)
     return RenderIterationResult::PROGRESSED;
@@ -1085,24 +1102,23 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   }
 
   auto* renderSystem = CServiceBroker::GetRenderSystem();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-FRAME-DISPATCH APP_RENDER_ENTER activeWindow={} renderGUI={} "
-             "playingVideo={} renderingVideo={} videoLayer={} skipGui={}",
-             CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
-             CServiceBroker::GetAppComponents()
-                 .GetComponent<CApplicationPowerHandling>()
-                 ->GetRenderGUI(),
-             appPlayer->IsPlayingVideo(), appPlayer->IsRenderingVideo(),
-             appPlayer->IsRenderingVideoLayer(), m_skipGuiRender);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-FRAME-DISPATCH APP_RENDER_ENTER activeWindow={} renderGUI={} "
+      "playingVideo={} renderingVideo={} videoLayer={} skipGui={}",
+      CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>()->GetRenderGUI(),
+      appPlayer->IsPlayingVideo(), appPlayer->IsRenderingVideo(),
+      appPlayer->IsRenderingVideoLayer(), m_skipGuiRender);
   const bool beginRender = renderSystem->BeginRender();
   renderSpan.SetFact(0, beginRender);
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}", beginRender);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}",
+                              beginRender);
   if (!beginRender)
     return RenderIterationResult::PROGRESSED;
 
   const bool guiEnabled = appPower->GetRenderGUI();
-  const bool forceGuiReconstruction =
-      guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
+  const bool forceGuiReconstruction = guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
   if (forceGuiReconstruction)
   {
     CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
@@ -1118,9 +1134,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
       guiWillRender ? 1 : 0,
       static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_REDRAW_DECISION),
       {KODI::UTILS::NextFlightDiagnosticIdentity(),
-       KODI::UTILS::CurrentFlightApplicationIteration(), guiEnabled,
-       forceGuiReconstruction, m_skipGuiRender,
-       CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions(), beginRender,
+       KODI::UTILS::CurrentFlightApplicationIteration(), guiEnabled, forceGuiReconstruction,
+       m_skipGuiRender, CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions(), beginRender,
        appPlayer->IsRenderingVideoLayer(), appPlayer->IsPlayingVideo(),
        static_cast<uint64_t>(guiCompositeDisposition), 0, 0});
   // A Vulkan successor target may require a full retained-image reconstruction.
@@ -1128,17 +1143,17 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   // GUIWindowManager::Render computes/uses its dirty-region list.
   if (guiEnabled && renderSystem->ConsumeGuiReconstructionRequest())
     CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-FRAME-DISPATCH APP_RENDER_GUI_DECISION enabled={} force={} willRender={} "
-             "disposition={}",
-             guiEnabled, forceGuiReconstruction, guiWillRender,
-             static_cast<int>(guiCompositeDisposition));
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-FRAME-DISPATCH APP_RENDER_GUI_DECISION enabled={} force={} willRender={} "
+      "disposition={}",
+      guiEnabled, forceGuiReconstruction, guiWillRender, static_cast<int>(guiCompositeDisposition));
   const bool compositing = guiCompositeDisposition == GuiCompositeRenderDisposition::COMPOSITED;
   // A modern output contract may be authoritative before its exact GUI
   // resource is ACTIVE. Direct default-framebuffer rendering would apply
   // stale GUI semantics to the new output, so wait for the exact resource.
-  const bool renderGui = guiWillRender &&
-                         guiCompositeDisposition != GuiCompositeRenderDisposition::BLOCKED;
+  const bool renderGui =
+      guiWillRender && guiCompositeDisposition != GuiCompositeRenderDisposition::BLOCKED;
   bool guiRenderExecuted = false;
 
   if (renderGui)
@@ -1169,17 +1184,17 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   }
 
   if (compositing)
-{
+  {
     CServiceBroker::GetWinSystem()->ObserveGuiRenderExecution(guiRenderExecuted);
     CServiceBroker::GetWinSystem()->EndGuiComposite();
-}
+  }
   // render video layer
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-FRAME-DISPATCH APP_RENDER_VIDEO_DISPATCH activeWindow={} "
-             "renderingVideo={} videoLayer={} guiExecuted={}",
-             CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
-             appPlayer->IsRenderingVideo(), appPlayer->IsRenderingVideoLayer(),
-             guiRenderExecuted);
+                              "VULKAN-FRAME-DISPATCH APP_RENDER_VIDEO_DISPATCH activeWindow={} "
+                              "renderingVideo={} videoLayer={} guiExecuted={}",
+                              CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
+                              appPlayer->IsRenderingVideo(), appPlayer->IsRenderingVideoLayer(),
+                              guiRenderExecuted);
   CServiceBroker::GetGUI()->GetWindowManager().RenderEx();
 
   // RenderEx() is outside CGUIWindowManager::Render(), so its writes are not
@@ -1196,9 +1211,9 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   hasRendered |= videoRenderedToMainFramebuffer;
 
   if (compositing)
-{
-  CServiceBroker::GetWinSystem()->CompositeGui();
-}
+  {
+    CServiceBroker::GetWinSystem()->CompositeGui();
+  }
 
   // serve pending requests from the finished frame, then fail any left
   // unserved. Both need a frame that really drew: on a skipped frame nothing
@@ -1215,8 +1230,9 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   renderSpan.SetFact(1, guiWillRender);
   renderSpan.SetFact(2, guiRenderExecuted);
   renderSpan.SetFact(3, hasRendered);
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
-             endRender, hasRendered);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+                              "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
+                              endRender, hasRendered);
   if (renderSystem->ConsumeGuiReconstructionRequest())
     CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
 
@@ -1232,15 +1248,15 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
     infoMgr.GetInfoProviders().GetSystemInfoProvider().UpdateFPS();
   }
 
-  KODI::VIDEO::CPresentationCadenceTrace::RecordApplicationState(
-      appPlayer->IsRenderingVideo(), videoLayer, hasRendered);
+  KODI::VIDEO::CPresentationCadenceTrace::RecordApplicationState(appPlayer->IsRenderingVideo(),
+                                                                 videoLayer, hasRendered);
   CServiceBroker::GetWinSystem()->GetGfxContext().Flip(hasRendered, videoLayer);
 
   CTimeUtils::UpdateFrameTime(hasRendered);
   return RenderIterationResult::PROGRESSED;
 }
 
-bool CApplication::OnAction(const CAction &action)
+bool CApplication::OnAction(const CAction& action)
 {
   // special case for switching between GUI & fullscreen mode.
   if (action.GetID() == ACTION_SHOW_GUI)
@@ -1291,7 +1307,7 @@ bool CApplication::OnAction(const CAction &action)
 
   //if the action would start or stop inertial scrolling
   //by gesture - bypass the normal OnAction handler of current window
-  if( !m_pInertialScrollingHandler->CheckForInertialScrolling(&action) )
+  if (!m_pInertialScrollingHandler->CheckForInertialScrolling(&action))
   {
     // in normal case
     // just pass the action to the current window and let it handle it
@@ -1397,13 +1413,18 @@ bool CApplication::OnAction(const CAction &action)
   // show info : Shows the current video or song information
   if (action.GetID() == ACTION_SHOW_INFO)
   {
-    CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetPlayerInfoProvider().ToggleShowInfo();
+    CServiceBroker::GetGUI()
+        ->GetInfoManager()
+        .GetInfoProviders()
+        .GetPlayerInfoProvider()
+        .ToggleShowInfo();
     return true;
   }
 
   if (action.GetID() == ACTION_SET_RATING && appPlayer->IsPlayingAudio())
   {
-    int userrating = MUSIC_UTILS::ShowSelectRatingDialog(m_itemCurrentFile->GetMusicInfoTag()->GetUserrating());
+    int userrating =
+        MUSIC_UTILS::ShowSelectRatingDialog(m_itemCurrentFile->GetMusicInfoTag()->GetUserrating());
     if (userrating < 0) // Nothing selected, so user rating unchanged
       return true;
     userrating = std::min(userrating, 10);
@@ -1444,7 +1465,8 @@ bool CApplication::OnAction(const CAction &action)
       CServiceBroker::GetGUI()->GetInfoManager().SetCurrentItem(*m_itemCurrentFile);
 
       // Asynchronously update song userrating in music library
-      MUSIC_UTILS::UpdateSongRatingJob(m_itemCurrentFile, m_itemCurrentFile->GetMusicInfoTag()->GetUserrating());
+      MUSIC_UTILS::UpdateSongRatingJob(m_itemCurrentFile,
+                                       m_itemCurrentFile->GetMusicInfoTag()->GetUserrating());
 
       // send a message to all windows to tell them to update the fileitem (eg playlistplayer, media windows)
       CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_ITEM, 0, m_itemCurrentFile);
@@ -1498,18 +1520,22 @@ bool CApplication::OnAction(const CAction &action)
   }
 
   // Now check with the player if action can be handled.
-  bool bIsPlayingPVRChannel = (CServiceBroker::GetPVRManager().IsStarted() &&
-                               CurrentFileItem().IsPVRChannel());
+  bool bIsPlayingPVRChannel =
+      (CServiceBroker::GetPVRManager().IsStarted() && CurrentFileItem().IsPVRChannel());
 
   bool bNotifyPlayer = false;
   if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO)
     bNotifyPlayer = true;
   else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_GAME)
     bNotifyPlayer = true;
-  else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_VISUALISATION && bIsPlayingPVRChannel)
+  else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_VISUALISATION &&
+           bIsPlayingPVRChannel)
     bNotifyPlayer = true;
-  else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_DIALOG_VIDEO_OSD ||
-          (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_DIALOG_MUSIC_OSD && bIsPlayingPVRChannel))
+  else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() ==
+               WINDOW_DIALOG_VIDEO_OSD ||
+           (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() ==
+                WINDOW_DIALOG_MUSIC_OSD &&
+            bIsPlayingPVRChannel))
   {
     switch (action.GetID())
     {
@@ -1554,19 +1580,18 @@ bool CApplication::OnAction(const CAction &action)
 
   if (appPlayer->IsPlaying())
   {
-    const auto recordUserPause = [&](KODI::UTILS::FlightEvent event, bool wasPaused,
-                                     float speedBefore, bool desiredPaused) {
+    const auto recordUserPause =
+        [&](KODI::UTILS::FlightEvent event, bool wasPaused, float speedBefore, bool desiredPaused)
+    {
       std::array<uint64_t, 12> facts{};
       facts[0] = static_cast<uint64_t>(action.GetID());
       facts[1] = wasPaused;
       facts[2] = static_cast<int64_t>(speedBefore * 1000000.0f);
-      facts[3] = event == KODI::UTILS::FlightEvent::ADMIT
-                     ? desiredPaused
-                     : appPlayer->IsPaused();
+      facts[3] = event == KODI::UTILS::FlightEvent::ADMIT ? desiredPaused : appPlayer->IsPaused();
       if (event == KODI::UTILS::FlightEvent::STATE)
         facts[4] = static_cast<int64_t>(appPlayer->GetPlaySpeed() * 1000000.0f);
-      KODI::UTILS::RecordFlightEvent(KODI::UTILS::FlightComponent::PLAYBACK_CONTROL,
-                                     event, facts[3], action.GetID(), facts);
+      KODI::UTILS::RecordFlightEvent(KODI::UTILS::FlightComponent::PLAYBACK_CONTROL, event,
+                                     facts[3], action.GetID(), facts);
     };
 
     // forward channel switches to the player - he knows what to do
@@ -1587,7 +1612,7 @@ bool CApplication::OnAction(const CAction &action)
       if (!appPlayer->IsPaused() && appPlayer->GetPlaySpeed() != 1)
         appPlayer->SetPlaySpeed(1);
 
-      CGUIComponent *gui = CServiceBroker::GetGUI();
+      CGUIComponent* gui = CServiceBroker::GetGUI();
       if (gui)
         gui->GetAudioManager().Enable(appPlayer->IsPaused());
       recordUserPause(KODI::UTILS::FlightEvent::STATE, wasPaused, speedBefore, !wasPaused);
@@ -1612,14 +1637,17 @@ bool CApplication::OnAction(const CAction &action)
 
         if (action.GetID() == ACTION_PLAYER_REWIND && (playSpeed == 1)) // Enables Rewinding
           playSpeed *= -2;
-        else if (action.GetID() == ACTION_PLAYER_REWIND && playSpeed > 1) //goes down a notch if you're FFing
+        else if (action.GetID() == ACTION_PLAYER_REWIND &&
+                 playSpeed > 1) //goes down a notch if you're FFing
           playSpeed /= 2;
-        else if (action.GetID() == ACTION_PLAYER_FORWARD && playSpeed < 1) //goes up a notch if you're RWing
+        else if (action.GetID() == ACTION_PLAYER_FORWARD &&
+                 playSpeed < 1) //goes up a notch if you're RWing
           playSpeed /= 2;
         else
           playSpeed *= 2;
 
-        if (action.GetID() == ACTION_PLAYER_FORWARD && playSpeed == -1) //sets iSpeed back to 1 if -1 (didn't plan for a -1)
+        if (action.GetID() == ACTION_PLAYER_FORWARD &&
+            playSpeed == -1) //sets iSpeed back to 1 if -1 (didn't plan for a -1)
           playSpeed = 1;
         if (playSpeed > 32 || playSpeed < -32)
           playSpeed = 1;
@@ -1640,7 +1668,7 @@ bool CApplication::OnAction(const CAction &action)
           iSpeed = -iSpeed;
         appPlayer->SetPlaySpeed(static_cast<float>(iSpeed));
         if (iSpeed == 1)
-          CLog::Log(LOGDEBUG,"Resetting playspeed");
+          CLog::Log(LOGDEBUG, "Resetting playspeed");
         return true;
       }
       else if (action.GetID() == ACTION_PLAYER_INCREASE_TEMPO)
@@ -1665,7 +1693,7 @@ bool CApplication::OnAction(const CAction &action)
         recordUserPause(KODI::UTILS::FlightEvent::ADMIT, wasPaused, speedBefore, false);
         appPlayer->Pause();
 
-        CGUIComponent *gui = CServiceBroker::GetGUI();
+        CGUIComponent* gui = CServiceBroker::GetGUI();
         if (gui)
           gui->GetAudioManager().Enable(appPlayer->IsPaused());
 
@@ -1676,10 +1704,9 @@ bool CApplication::OnAction(const CAction &action)
     }
   }
 
-
   if (action.GetID() == ACTION_SWITCH_PLAYER)
   {
-    const CPlayerCoreFactory &playerCoreFactory = m_ServiceManager->GetPlayerCoreFactory();
+    const CPlayerCoreFactory& playerCoreFactory = m_ServiceManager->GetPlayerCoreFactory();
 
     if (appPlayer->IsPlaying())
     {
@@ -1718,20 +1745,24 @@ bool CApplication::OnAction(const CAction &action)
 
   if (action.GetID() == ACTION_TOGGLE_DIGITAL_ANALOG)
   {
-    const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    const std::shared_ptr<CSettings> settings =
+        CServiceBroker::GetSettingsComponent()->GetSettings();
     bool passthrough = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH);
     settings->SetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH, !passthrough);
 
     if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_SETTINGS_SYSTEM)
     {
-      CGUIMessage msg(GUI_MSG_WINDOW_INIT, 0,0,WINDOW_INVALID,CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow());
+      CGUIMessage msg(GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_INVALID,
+                      CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow());
       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg);
     }
     return true;
   }
 
   // Check for global volume control
-  if ((action.GetAmount() && (action.GetID() == ACTION_VOLUME_UP || action.GetID() == ACTION_VOLUME_DOWN)) || action.GetID() == ACTION_VOLUME_SET)
+  if ((action.GetAmount() &&
+       (action.GetID() == ACTION_VOLUME_UP || action.GetID() == ACTION_VOLUME_DOWN)) ||
+      action.GetID() == ACTION_VOLUME_SET)
   {
     const auto appVolume = GetComponent<CApplicationVolumeHandling>();
     if (!appPlayer->IsPassthrough())
@@ -1739,7 +1770,8 @@ bool CApplication::OnAction(const CAction &action)
       if (appVolume->IsMuted())
         appVolume->UnMute();
       float volume = appVolume->GetVolumeRatio();
-      int volumesteps = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_AUDIOOUTPUT_VOLUMESTEPS);
+      int volumesteps = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+          CSettings::SETTING_AUDIOOUTPUT_VOLUMESTEPS);
       // sanity check
       if (volumesteps == 0)
         volumesteps = 90;
@@ -1773,7 +1805,8 @@ bool CApplication::OnAction(const CAction &action)
 
   if (action.GetID() == ACTION_GUIPROFILE_BEGIN)
   {
-    CGUIControlProfiler::Instance().SetOutputFile(CSpecialProtocol::TranslatePath("special://home/guiprofiler.xml"));
+    CGUIControlProfiler::Instance().SetOutputFile(
+        CSpecialProtocol::TranslatePath("special://home/guiprofiler.xml"));
     CGUIControlProfiler::Instance().Start();
     return true;
   }
@@ -1846,7 +1879,9 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
     {
       std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
       // check if there are notifications to display
-      CGUIDialogKaiToast *toast = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogKaiToast>(WINDOW_DIALOG_KAI_TOAST);
+      CGUIDialogKaiToast* toast =
+          CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogKaiToast>(
+              WINDOW_DIALOG_KAI_TOAST);
       if (toast && toast->DoWork())
       {
         if (!toast->IsDialogRunning())
@@ -1857,7 +1892,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
     }
 
     m_pMsgHandling->HandleEvents();
-    CServiceBroker::GetInputManager().Process(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindowOrDialog(), frameTime);
+    CServiceBroker::GetInputManager().Process(
+        CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindowOrDialog(), frameTime);
 
     if (processGUI && renderGUI)
     {
@@ -1877,7 +1913,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
       unsigned int max_sleep = 10;
       if (!appPlayer->IsPlayingVideo() || appPlayer->IsPausedPlayback())
         max_sleep = 80;
-      unsigned int sleepTime = std::max(static_cast<unsigned int>(2), std::min(m_ProcessedExternalCalls >> 2, max_sleep));
+      unsigned int sleepTime = std::max(static_cast<unsigned int>(2),
+                                        std::min(m_ProcessedExternalCalls >> 2, max_sleep));
       KODI::TIME::Sleep(std::chrono::milliseconds(sleepTime));
       m_frameMoveGuard.lock();
       m_ProcessedExternalDecay = 5;
@@ -1911,7 +1948,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
       m_skipGuiRender = true;
     */
 
-    if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw && m_guiRefreshTimer.IsTimePast())
+    if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw &&
+        m_guiRefreshTimer.IsTimePast())
     {
       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(GUI_MSG_REFRESH_TIMER, 0, 0);
       m_guiRefreshTimer.Set(500ms);
@@ -1922,8 +1960,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
       KODI::UTILS::FlightDiagnosticSpan guiProcessSpan(
           KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_PROCESS,
           {CTimeUtils::GetFrameTime(),
-           static_cast<uint64_t>(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow()),
-           0, 0, 0, 0, 0, 0, 0});
+           static_cast<uint64_t>(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow()), 0,
+           0, 0, 0, 0, 0, 0});
       CServiceBroker::GetGUI()->GetWindowManager().Process(CTimeUtils::GetFrameTime());
     }
 
@@ -1936,8 +1974,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
     {
       KODI::UTILS::FlightDiagnosticSpan guiFrameMoveSpan(
           KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_FRAME_MOVE,
-          {static_cast<uint64_t>(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow()),
-           0, 0, 0, 0, 0, 0, 0, 0});
+          {static_cast<uint64_t>(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow()), 0,
+           0, 0, 0, 0, 0, 0, 0});
       CServiceBroker::GetGUI()->GetWindowManager().FrameMove();
     }
   }
@@ -1947,7 +1985,6 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
   // this will go away when render systems gets its own thread
   CServiceBroker::GetWinSystem()->DriveRenderLoop();
 }
-
 
 void CApplication::ResetCurrentItem()
 {
@@ -1970,7 +2007,34 @@ int CApplication::Run()
   {
     CServiceBroker::GetPlaylistPlayer().Add(PLAYLIST::Id::TYPE_MUSIC, playlist);
     CServiceBroker::GetPlaylistPlayer().SetCurrentPlaylist(PLAYLIST::Id::TYPE_MUSIC);
-    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_PLAYLISTPLAYER_PLAY, -1);
+    const auto* const winSystem = CServiceBroker::GetWinSystem();
+    const bool startupVideo = playlist[0] && VIDEO::IsVideo(*playlist[0]);
+    const auto readiness = startupVideo && winSystem
+                               ? winSystem->GetInitialVideoPlaybackReadiness()
+                               : CWinSystemBase::InitialVideoPlaybackReadiness::READY;
+    if (startupVideo && readiness ==
+                            CWinSystemBase::InitialVideoPlaybackReadiness::
+                                WAITING_FOR_PHYSICAL_PRESENTATION)
+    {
+      // Keep the original item and its options in the existing playlist. The request is
+      // consumed only after the platform reports exact physical activation; no failed player
+      // instance or PREPARING-target video transaction is created here.
+      m_deferredStartupVideoPlayback = true;
+      CLog::Log(LOGINFO,
+                "STARTUP-PLAYBACK state=DEFERRED reason=PHYSICAL_PRESENTATION_PENDING path={}",
+                playlist[0]->GetPath());
+    }
+    else if (startupVideo &&
+             readiness == CWinSystemBase::InitialVideoPlaybackReadiness::UNAVAILABLE)
+    {
+      // There is no exact active or preparing Vulkan owner to wait for. Do not create a player
+      // that is guaranteed to fail renderer preparation; terminally report this startup request.
+      CLog::Log(LOGERROR,
+                "STARTUP-PLAYBACK state=ABANDONED reason=PHYSICAL_OWNER_UNAVAILABLE path={}",
+                playlist[0]->GetPath());
+    }
+    else
+      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_PLAYLISTPLAYER_PLAY, -1);
   }
 
   // Run the app
@@ -2001,10 +2065,15 @@ int CApplication::Run()
     }
 
     bool frameCallbackPending = false;
+    uint64_t pendingFrameCallbackIdentity = 0;
     if (renderGUI && !m_bStop)
     {
-      frameCallbackPending =
-          RenderFrame() == RenderIterationResult::FRAME_CALLBACK_PENDING;
+      frameCallbackPending = RenderFrame() == RenderIterationResult::FRAME_CALLBACK_PENDING;
+      if (frameCallbackPending)
+      {
+        if (const auto* const winSystem = CServiceBroker::GetWinSystem())
+          pendingFrameCallbackIdentity = winSystem->PendingFrameCallbackDiagnosticIdentity();
+      }
     }
     else if (!renderGUI)
     {
@@ -2022,24 +2091,42 @@ int CApplication::Run()
       constexpr float PROCESS_SLOW_DEADLINE_MS = 501.0f;
       const float remainingMs =
           std::max(0.0f, PROCESS_SLOW_DEADLINE_MS - m_slowTimer.GetElapsedMilliseconds());
-      const uint64_t waitStartNs = KODI::UTILS::FlightRecorderIsEnabled()
-                                       ? KODI::UTILS::FlightRecorderMonotonicNowNs()
-                                       : 0;
-      const bool workNotified = appWakePort->WorkAvailable().WaitForChangeFor(
+      const uint64_t waitStartNs =
+          KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+      if (waitStartNs != 0)
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_BEGIN, 0,
+            static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::OWNER_WAIT_BOUNDARY),
+            {appIteration, wakeGeneration, static_cast<uint64_t>(remainingMs * 1'000'000.0f),
+             waitStartNs, static_cast<uint64_t>(frameCallbackPending),
+             static_cast<uint64_t>(m_bStop), 1,
+             appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
+             pendingFrameCallbackIdentity});
+      const auto wakeResult = appWakePort->WorkAvailable().WaitForChangeForDetailed(
           wakeGeneration, std::chrono::duration<float, std::milli>{remainingMs});
+      const bool workNotified = wakeResult.notified;
       if (waitStartNs != 0)
       {
         const uint64_t waitEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+        const auto returnedGeneration = wakeResult.generationAtReturn;
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_END,
+            static_cast<uint16_t>(workNotified),
+            static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::OWNER_WAIT_BOUNDARY),
+            {appIteration, wakeGeneration, returnedGeneration, waitStartNs, waitEndNs,
+             static_cast<uint64_t>(workNotified), static_cast<uint64_t>(m_bStop),
+             static_cast<uint64_t>(remainingMs * 1'000'000.0f),
+             appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
+             static_cast<uint64_t>(wakeResult.closedAtReturn), pendingFrameCallbackIdentity});
         KODI::UTILS::RecordFlightEvent(
             KODI::UTILS::FlightComponent::GUI_APPLICATION,
             workNotified ? KODI::UTILS::FlightEvent::TRANSFER : KODI::UTILS::FlightEvent::DEFER,
             static_cast<uint16_t>(workNotified),
-            static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
-                                      APPLICATION_WAIT_FOR_RENDER_PERMIT),
-            {appIteration, wakeGeneration, appWakePort->WorkAvailable().Snapshot(),
+            static_cast<uint16_t>(
+                KODI::UTILS::FlightGuiPathReason::APPLICATION_WAIT_FOR_RENDER_PERMIT),
+            {appIteration, wakeGeneration, returnedGeneration,
              static_cast<uint64_t>(remainingMs * 1'000'000.0f), waitEndNs - waitStartNs,
-             static_cast<uint64_t>(workNotified), static_cast<uint64_t>(m_bStop),
-             0, 0, 0, 0, 0});
+             static_cast<uint64_t>(workNotified), static_cast<uint64_t>(m_bStop), 0, 0, 0, 0, 0});
       }
     }
     iterationSpan.SetResult(m_bStop ? 0 : 1);
@@ -2050,7 +2137,8 @@ int CApplication::Run()
     // A window-system quiescence failure leaves it as the last owner able to
     // reconcile accepted physical work. Returning to ordinary process
     // teardown would destroy that owner despite its fail-closed result.
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGFATAL, "APPLICATION-QUIESCENCE refusing destructive teardown after cleanup failure");
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGFATAL, "APPLICATION-QUIESCENCE refusing destructive teardown after cleanup failure");
     std::terminate();
   }
 
@@ -2096,11 +2184,11 @@ bool CApplication::Cleanup()
     if (m_pGUI)
       m_pGUI->GetWindowManager().DestroyWindows();
 
-    CRenderSystemBase *renderSystem = CServiceBroker::GetRenderSystem();
+    CRenderSystemBase* renderSystem = CServiceBroker::GetRenderSystem();
     if (renderSystem)
       renderSystem->DestroyRenderSystem();
 
-    CWinSystemBase *winSystem = CServiceBroker::GetWinSystem();
+    CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
     if (winSystem)
     {
       // Context-affine terminal work must retire while the native graphics
@@ -2109,8 +2197,9 @@ bool CApplication::Cleanup()
       // before that execution authority disappears.
       if (!winSystem->PrepareWindowSystemDestruction())
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
-                  "APPLICATION-QUIESCENCE window-system preparation left unresolved physical work");
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGERROR,
+            "APPLICATION-QUIESCENCE window-system preparation left unresolved physical work");
         return false;
       }
 
@@ -2122,8 +2211,8 @@ bool CApplication::Cleanup()
 
       if (!winSystem->DestroyWindow())
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
-                  "APPLICATION-QUIESCENCE window destruction left unresolved physical work");
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGERROR, "APPLICATION-QUIESCENCE window destruction left unresolved physical work");
         return false;
       }
     }
@@ -2157,7 +2246,8 @@ bool CApplication::Cleanup()
 #endif
 #ifdef _CRTDBG_MAP_ALLOC
     _CrtDumpMemoryLeaks();
-    while(1); // execution ends
+    while (1)
+      ; // execution ends
 #endif
 
     if (m_pGUI)
@@ -2170,8 +2260,9 @@ bool CApplication::Cleanup()
     {
       if (!winSystem->DestroyWindowSystem())
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
-                  "APPLICATION-QUIESCENCE window-system destruction left unresolved physical work");
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGERROR,
+            "APPLICATION-QUIESCENCE window-system destruction left unresolved physical work");
         return false;
       }
       CServiceBroker::UnregisterWinSystem();
@@ -2222,6 +2313,7 @@ bool CApplication::Stop(int exitCode)
 #endif
 
   CLog::Log(LOGINFO, "Stopping the application...");
+  m_deferredStartupVideoPlayback = false;
 
   bool success = true;
 
@@ -2259,10 +2351,12 @@ bool CApplication::Stop(int exitCode)
     g_alarmClock.StopThread();
 
     CLog::Log(LOGINFO, "Storing total System Uptime");
-    g_sysinfo.SetTotalUptime(g_sysinfo.GetTotalUptime() + (int)(CTimeUtils::GetFrameTime() / 60000));
+    g_sysinfo.SetTotalUptime(g_sysinfo.GetTotalUptime() +
+                             (int)(CTimeUtils::GetFrameTime() / 60000));
 
     // Update the settings information (volume, uptime etc. need saving)
-    if (CFile::Exists(CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetSettingsFile()))
+    if (CFile::Exists(
+            CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetSettingsFile()))
     {
       CLog::Log(LOGINFO, "Saving settings");
       CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
@@ -2302,7 +2396,7 @@ bool CApplication::Stop(int exitCode)
     m_ServiceManager->GetNetwork().NetworkMessage(CNetworkBase::SERVICES_DOWN, 0);
 
 #ifdef HAS_ZEROCONF
-    if(CZeroconfBrowser::IsInstantiated())
+    if (CZeroconfBrowser::IsInstantiated())
     {
       CLog::Log(LOGINFO, "Stopping zeroconf browser");
       CZeroconfBrowser::GetInstance()->Stop();
@@ -2429,7 +2523,7 @@ bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIS
 
       if (playlistId != PLAYLIST::Id::TYPE_NONE)
       {
-        int track=0;
+        int track = 0;
         if (item.HasProperty("playlist_starting_track"))
           track = (int)item.GetProperty("playlist_starting_track").asInteger();
         return ProcessAndStartPlaylist(item.GetPath(), *playlist, playlistId, track);
@@ -2530,7 +2624,7 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   appPlayer->SetMute(appVolume->IsMuted());
 
 #if !defined(TARGET_POSIX)
-  if (CGUIComponent * gui{CServiceBroker::GetGUI()}; gui)
+  if (CGUIComponent* gui{CServiceBroker::GetGUI()}; gui)
     gui->GetAudioManager().Enable(false);
 #endif
 
@@ -2547,7 +2641,7 @@ void CApplication::PlaybackCleanup()
 
   if (!appPlayer->IsPlaying())
   {
-    CGUIComponent *gui = CServiceBroker::GetGUI();
+    CGUIComponent* gui = CServiceBroker::GetGUI();
     if (gui)
       CServiceBroker::GetGUI()->GetAudioManager().Enable(true);
     appPlayer->OpenNext(m_ServiceManager->GetPlayerCoreFactory());
@@ -2555,8 +2649,8 @@ void CApplication::PlaybackCleanup()
 
   if (!appPlayer->IsPlayingVideo())
   {
-    if(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO ||
-       CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_GAME)
+    if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO ||
+        CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_GAME)
     {
       CServiceBroker::GetGUI()->GetWindowManager().PreviousWindow();
     }
@@ -2576,7 +2670,7 @@ void CApplication::PlaybackCleanup()
       CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist() == PLAYLIST::Id::TYPE_NONE &&
       CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_VISUALISATION)
   {
-    CServiceBroker::GetSettingsComponent()->GetSettings()->Save();  // save vis settings
+    CServiceBroker::GetSettingsComponent()->GetSettings()->Save(); // save vis settings
     appPower->WakeUpScreenSaverAndDPMS();
     CServiceBroker::GetGUI()->GetWindowManager().PreviousWindow();
   }
@@ -2588,7 +2682,7 @@ void CApplication::PlaybackCleanup()
       CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_VISUALISATION)
   {
     // yes, disable vis
-    CServiceBroker::GetSettingsComponent()->GetSettings()->Save();    // save vis settings
+    CServiceBroker::GetSettingsComponent()->GetSettings()->Save(); // save vis settings
     appPower->WakeUpScreenSaverAndDPMS();
     CServiceBroker::GetGUI()->GetWindowManager().PreviousWindow();
   }
@@ -2613,13 +2707,13 @@ bool CApplication::IsPlayingFullScreenVideo() const
 bool CApplication::IsFullScreen()
 {
   return IsPlayingFullScreenVideo() ||
-        (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_VISUALISATION) ||
+         (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_VISUALISATION) ||
          CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_SLIDESHOW;
 }
 
 void CApplication::StopPlaying()
 {
-  CGUIComponent *gui = CServiceBroker::GetGUI();
+  CGUIComponent* gui = CServiceBroker::GetGUI();
 
   if (gui)
   {
@@ -2636,10 +2730,9 @@ void CApplication::StopPlaying()
       const int iWin = gui->GetWindowManager().GetActiveWindow();
 
       // turn off visualisation window when stopping
-      if ((iWin == WINDOW_VISUALISATION ||
-           iWin == WINDOW_FULLSCREEN_VIDEO ||
+      if ((iWin == WINDOW_VISUALISATION || iWin == WINDOW_FULLSCREEN_VIDEO ||
            iWin == WINDOW_FULLSCREEN_GAME) &&
-           !m_bStop)
+          !m_bStop)
         gui->GetWindowManager().PreviousWindow();
 
       g_partyModeManager.Disable();
@@ -2787,6 +2880,42 @@ void CApplication::ConfigureAndEnableAddons()
   }
 }
 
+void CApplication::StartDeferredStartupVideoPlaybackIfReady()
+{
+  if (!m_deferredStartupVideoPlayback)
+    return;
+  if (m_bStop)
+  {
+    m_deferredStartupVideoPlayback = false;
+    return;
+  }
+
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem)
+  {
+    m_deferredStartupVideoPlayback = false;
+    CLog::Log(LOGERROR,
+              "STARTUP-PLAYBACK state=ABANDONED reason=WINDOW_SYSTEM_UNAVAILABLE");
+    return;
+  }
+  const auto readiness = winSystem->GetInitialVideoPlaybackReadiness();
+  if (readiness ==
+      CWinSystemBase::InitialVideoPlaybackReadiness::WAITING_FOR_PHYSICAL_PRESENTATION)
+    return;
+
+  m_deferredStartupVideoPlayback = false;
+  if (readiness != CWinSystemBase::InitialVideoPlaybackReadiness::READY)
+  {
+    CLog::Log(LOGERROR,
+              "STARTUP-PLAYBACK state=ABANDONED reason=PHYSICAL_OWNER_UNAVAILABLE");
+    return;
+  }
+
+  CLog::Log(LOGINFO,
+            "STARTUP-PLAYBACK state=RESUMED reason=EXACT_PHYSICAL_OWNER_ACTIVE");
+  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_PLAYLISTPLAYER_PLAY, -1);
+}
+
 void CApplication::Process()
 {
   using KODI::APPLICATION::ApplicationProcessTrace;
@@ -2873,10 +3002,12 @@ void CApplication::ProcessSlow()
 
   // Check if we need to shutdown (if enabled).
 #if defined(TARGET_DARWIN)
-  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_POWERMANAGEMENT_SHUTDOWNTIME) &&
+  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+          CSettings::SETTING_POWERMANAGEMENT_SHUTDOWNTIME) &&
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_fullScreen)
 #else
-  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_POWERMANAGEMENT_SHUTDOWNTIME))
+  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+          CSettings::SETTING_POWERMANAGEMENT_SHUTDOWNTIME))
 #endif
   {
     appPower->CheckShutdown();
@@ -2918,7 +3049,9 @@ void CApplication::ProcessSlow()
 
   // update upnp server/renderer states
 #ifdef HAS_UPNP
-  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_SERVICES_UPNP) && UPNP::CUPnP::IsInstantiated())
+  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+          CSettings::SETTING_SERVICES_UPNP) &&
+      UPNP::CUPnP::IsInstantiated())
     UPNP::CUPnP::GetInstance()->UpdateState();
 #endif
 
@@ -2970,17 +3103,17 @@ void CApplication::Restart(bool bSamePosition)
     return;
 
   if (!appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingAudio())
-    return ;
+    return;
 
   if (!appPlayer->HasPlayer())
-    return ;
+    return;
 
   // do we want to return to the current position in the file
   if (!bSamePosition)
   {
     // no, then just reopen the file and start at the beginning
     PlayFile(*m_itemCurrentFile, "", true);
-    return ;
+    return;
   }
 
   // else get current position
@@ -3074,7 +3207,7 @@ double CApplication::GetTime() const
 // time is the time offset from the beginning of the file as opposed to a
 // delta from the current position.  This method accepts a double to be
 // consistent with GetTime() and GetTotalTime().
-void CApplication::SeekTime( double dTime )
+void CApplication::SeekTime(double dTime)
 {
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   const auto stackHelper = GetComponent<CApplicationStackHelper>();
@@ -3152,7 +3285,7 @@ float CApplication::GetCachePercentage() const
     // Note that the player returns a relative cache percentage and we want an absolute percentage
     if (stackHelper->IsPlayingRegularStack())
     {
-      float stackedTotalTime = (float) GetTotalTime();
+      float stackedTotalTime = (float)GetTotalTime();
       // We need to take into account the stack's total time vs. currently playing file's total time
       if (stackedTotalTime > 0.0f)
         return std::min(100.0f,
@@ -3263,13 +3396,15 @@ bool CApplication::GetRenderGUI() const
   return GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
 }
 
-bool CApplication::SetLanguage(const std::string &strLanguage)
+bool CApplication::SetLanguage(const std::string& strLanguage)
 {
   // nothing to be done if the language hasn't changed
-  if (strLanguage == CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_LOCALE_LANGUAGE))
+  if (strLanguage == CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
+                         CSettings::SETTING_LOCALE_LANGUAGE))
     return true;
 
-  return CServiceBroker::GetSettingsComponent()->GetSettings()->SetString(CSettings::SETTING_LOCALE_LANGUAGE, strLanguage);
+  return CServiceBroker::GetSettingsComponent()->GetSettings()->SetString(
+      CSettings::SETTING_LOCALE_LANGUAGE, strLanguage);
 }
 
 bool CApplication::LoadLanguage(bool reload)
@@ -3385,7 +3520,7 @@ void CApplication::PrintStartupLog()
 
 void CApplication::CloseNetworkShares()
 {
-  CLog::Log(LOGDEBUG,"CApplication::CloseNetworkShares: Closing all network shares");
+  CLog::Log(LOGDEBUG, "CApplication::CloseNetworkShares: Closing all network shares");
 
 #if defined(HAS_FILESYSTEM_SMB) && !defined(TARGET_WINDOWS)
   smb.Deinit();

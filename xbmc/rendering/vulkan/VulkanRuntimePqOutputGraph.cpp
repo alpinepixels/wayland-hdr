@@ -3,10 +3,32 @@
 #include "utils/FlightRecorder.h"
 #include "utils/log.h"
 
+#include <array>
+
 namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
+uint16_t PqAdmissionFailureCode(std::string_view reason) noexcept
+{
+  constexpr std::array<std::string_view, 20> reasons{
+      "OUTPUT_EXECUTION_CAPACITY_UNAVAILABLE", "PENDING_TARGET_INVALID",
+      "SOURCE_MODE_MISMATCH", "EXECUTION_CONTEXT_MISMATCH",
+      "SOURCE_LEASE_IDENTITY_MISMATCH", "RUNTIME_GENERATION_MISMATCH",
+      "EXECUTION_GENERATION_MISMATCH", "TRANSFORM_INVALID",
+      "TRANSFORM_INPUT_TARGET_MISMATCH", "TRANSFORM_INPUT_MODE_MISMATCH",
+      "TRANSFORM_INPUT_LAYOUT_MISMATCH", "SURFACE_ENCODING_MISMATCH",
+      "TRANSFER_MISMATCH", "PRIMARIES_MISMATCH", "OUTPUT_ENCODING_MISMATCH",
+      "CHANNEL_DEPTH_MISMATCH", "OUTPUT_TRANSFORM_GENERATION_MISSING",
+      "DESCRIPTOR_UNAVAILABLE", "SOURCE_READ_LEASE_UNAVAILABLE", "UNKNOWN"};
+  for (std::size_t index = 0; index < reasons.size(); ++index)
+  {
+    if (reason == reasons[index])
+      return static_cast<uint16_t>(index + 1);
+  }
+  return 0;
+}
+
 bool IsPackedTenBit(VkFormat format) noexcept
 {
   return format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
@@ -131,6 +153,130 @@ std::unique_ptr<VulkanRuntimePqOutputDescriptor> VulkanRuntimePqOutputGraph::Cre
     return nullptr;
   return VulkanRuntimePqOutputDescriptor::Create(*m_device, m_descriptorLayout,
                                                  source, m_descriptorApi);
+}
+
+void VulkanRuntimePqOutputGraph::RecordAdmissionObservation(
+    const std::optional<VideoPictureIdentity>& source,
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket,
+    uint16_t path,
+    uint16_t decision,
+    uint16_t firstFailureCode) const noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+
+  uint64_t blockers = 0;
+  if (!m_executor || !m_targets)
+    blockers |= 1ULL;
+  if (m_executor && m_executor->State() != VulkanPqOutputExecutorStatus::COMPLETE)
+    blockers |= 1ULL << 1;
+  if (m_executor && m_executor->HasOutputLease())
+    blockers |= 1ULL << 2;
+  if (m_executor && m_executor->HasCompletedResult())
+    blockers |= 1ULL << 3;
+  const auto* const published = m_publication.Current() ? &*m_publication.Current() : nullptr;
+  if (published)
+    blockers |= 1ULL << 4;
+  if (source && !source->IsPresentationAdmissible())
+    blockers |= 1ULL << 5;
+  if (source && (!ticket || !ticket->IsValid() || ticket->source != *source))
+    blockers |= 1ULL << 6;
+
+  const std::size_t capacity = m_targets ? m_targets->TargetCount() : 0;
+  std::size_t available = 0;
+  if (m_targets)
+  {
+    for (std::size_t slot = 0; slot < capacity; ++slot)
+    {
+      const auto observation = m_targets->ObserveSlot(slot);
+      if (observation && observation->state == VulkanOutputTargetState::FREE &&
+          observation->targetValid && observation->handle.executionContext == m_identity &&
+          observation->handle.poolGeneration != 0)
+        ++available;
+    }
+  }
+  if (m_targets && available == 0)
+    blockers |= 1ULL << 7;
+
+  const uint64_t attempt = KODI::UTILS::NextFlightDiagnosticIdentity();
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::RESOURCE_ADMISSION, KODI::UTILS::FlightEvent::DEFER,
+      decision,
+      static_cast<uint16_t>(KODI::UTILS::FlightResourceAdmissionReason::PQ_ATTEMPT),
+      {attempt, source ? source->epoch : 0, source ? source->sequence : 0,
+       source ? source->timelineGeneration : 0,
+       ticket ? ticket->identity.authorityGeneration : 0,
+       ticket ? ticket->identity.value : 0, m_runtimeGeneration,
+       m_identity.contextGeneration,
+       (static_cast<uint64_t>(path) << 32) | firstFailureCode,
+       blockers, capacity, available});
+
+  if (m_executor)
+  {
+    const auto& activeSource = m_executor->CurrentSourceIdentity();
+    const auto& activeTicket = m_executor->CurrentWorkTicket();
+    const auto activeTarget = m_executor->CurrentSourceTargetIdentity();
+    const auto& token = m_executor->CompletionToken();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RESOURCE_ADMISSION, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(m_executor->State()),
+        static_cast<uint16_t>(KODI::UTILS::FlightResourceAdmissionReason::PQ_EXECUTOR),
+        {attempt, static_cast<uint64_t>(m_executor->State()), m_executor->HasOutputLease(),
+         m_executor->HasCompletedResult(), m_executor->HasPendingSourceRead(),
+         activeSource ? activeSource->epoch : 0,
+         activeSource ? activeSource->sequence : 0,
+         activeSource ? activeSource->timelineGeneration : 0,
+         activeTicket ? activeTicket->identity.authorityGeneration : 0,
+         activeTicket ? activeTicket->identity.value : 0,
+         activeTarget.targetGeneration, token.timelineValue});
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RESOURCE_ADMISSION, KODI::UTILS::FlightEvent::STATE,
+        published ? 1 : 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightResourceAdmissionReason::PQ_PUBLICATION),
+        {attempt, published != nullptr,
+         published ? published->view.handle.poolGeneration : 0,
+         published ? published->view.handle.slot : 0,
+         published ? published->view.handle.slotGeneration : 0,
+         published ? published->view.handle.targetGeneration : 0,
+         published && published->videoSourceIdentity ? published->videoSourceIdentity->epoch : 0,
+         published && published->videoSourceIdentity ? published->videoSourceIdentity->sequence : 0,
+         published && published->videoSourceIdentity
+             ? published->videoSourceIdentity->timelineGeneration
+             : 0,
+         published && published->workTicket
+             ? published->workTicket->identity.authorityGeneration
+             : 0,
+         published && published->workTicket ? published->workTicket->identity.value : 0,
+         published ? published->view.handle.imageGeneration : 0});
+  }
+
+  if (m_targets)
+  {
+    for (std::size_t slot = 0; slot < capacity; ++slot)
+    {
+      const auto observation = m_targets->ObserveSlot(slot);
+      if (!observation)
+        continue;
+      const auto& token = observation->completion;
+      const uint64_t validity = (observation->targetPresent ? 1ULL : 0ULL) |
+                                (observation->targetValid ? 1ULL << 1 : 0ULL) |
+                                (m_targets->IsExactHandleCurrent(observation->handle)
+                                     ? 1ULL << 2
+                                     : 0ULL);
+      const uint64_t queue = (static_cast<uint64_t>(token.queue.family) << 32) |
+                             static_cast<uint64_t>(token.queue.index);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::RESOURCE_ADMISSION, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(observation->state),
+          static_cast<uint16_t>(KODI::UTILS::FlightResourceAdmissionReason::PQ_TARGET),
+          {attempt, slot, observation->handle.poolGeneration,
+           observation->handle.slotGeneration, observation->handle.targetGeneration,
+           static_cast<uint64_t>(observation->state), token.timelineValue,
+           token.presentationGeneration, validity, queue,
+           m_targets->ExecutionContext().contextGeneration,
+           observation->handle.imageGeneration});
+    }
+  }
 }
 
 bool VulkanRuntimePqOutputGraph::CanAcceptComposition() const noexcept
@@ -258,6 +404,9 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecuteCompositi
            handle.slot, reason, handle.slotGeneration, handle.targetGeneration});
       m_lastBlockedInputDiagnostic = state;
     }
+    RecordAdmissionObservation(source.videoSourceIdentity, source.workTicket, 0,
+                               static_cast<uint16_t>(VulkanRuntimePqOutputProgressStatus::NO_TARGET),
+                               static_cast<uint16_t>(100 + reason));
     return published ? VulkanRuntimePqOutputProgressStatus::PUBLICATION_OCCUPIED
                       : VulkanRuntimePqOutputProgressStatus::NO_TARGET;
   }
@@ -269,11 +418,21 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecuteCompositi
       transform.primaries != KODI::VIDEO::OutputColorPrimaries::BT2020 ||
       transform.encoding != KODI::VIDEO::OutputEncoding::PQ_BT2020 ||
       transform.channelDepth != 10 || outputTransformGeneration == 0)
+  {
+    RecordAdmissionObservation(source.videoSourceIdentity, source.workTicket, 0,
+                               static_cast<uint16_t>(VulkanRuntimePqOutputProgressStatus::INVALID_INPUT),
+                               20);
     return VulkanRuntimePqOutputProgressStatus::INVALID_INPUT;
+  }
 
   auto descriptor = CreateDescriptor(source.view);
   if (!descriptor)
+  {
+    RecordAdmissionObservation(source.videoSourceIdentity, source.workTicket, 0,
+                               static_cast<uint16_t>(VulkanRuntimePqOutputProgressStatus::DESCRIPTOR_UNAVAILABLE),
+                               21);
     return VulkanRuntimePqOutputProgressStatus::INVALID_INPUT;
+  }
 
   VulkanPqOutputRequest request{std::move(source.lease), source.view, source.signalEnvelope,
                                transform, outputTransformGeneration, descriptor->Binding(),
@@ -376,6 +535,9 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
         m_executor && m_executor->HasOutputLease(),
         m_executor && m_executor->HasCompletedResult(),
         m_targets && m_targets->HasFreeTarget(), source.IsValid());
+    RecordAdmissionObservation(source.videoSourceIdentity, source.workTicket, 1,
+                               static_cast<uint16_t>(VulkanRuntimePqOutputProgressStatus::INVALID_INPUT),
+                               PqAdmissionFailureCode(rejection));
     return VulkanRuntimePqOutputProgressStatus::INVALID_INPUT;
   }
 
@@ -391,6 +553,9 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
         source.videoSourceIdentity->timelineGeneration, source.workTicket->identity.value,
         source.view.identity.poolGeneration, source.view.identity.slot,
         source.view.identity.slotGeneration, source.view.identity.targetGeneration);
+    RecordAdmissionObservation(source.videoSourceIdentity, source.workTicket, 1,
+                               static_cast<uint16_t>(VulkanRuntimePqOutputProgressStatus::DESCRIPTOR_UNAVAILABLE),
+                               PqAdmissionFailureCode("DESCRIPTOR_UNAVAILABLE"));
     return VulkanRuntimePqOutputProgressStatus::DESCRIPTOR_UNAVAILABLE;
   }
 
@@ -408,6 +573,9 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
         source.view.identity.poolGeneration, source.view.identity.slot,
         source.view.identity.slotGeneration, source.view.identity.targetGeneration,
         source.producerCompletion.timelineValue, source.producerDependency.Token().timelineValue);
+    RecordAdmissionObservation(source.videoSourceIdentity, source.workTicket, 1,
+                               static_cast<uint16_t>(VulkanRuntimePqOutputProgressStatus::SOURCE_READ_LEASE_UNAVAILABLE),
+                               PqAdmissionFailureCode("SOURCE_READ_LEASE_UNAVAILABLE"));
     return VulkanRuntimePqOutputProgressStatus::SOURCE_READ_LEASE_UNAVAILABLE;
   }
 

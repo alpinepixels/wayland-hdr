@@ -2297,11 +2297,94 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       !m_stagedSuccessor->preparationIntent &&
       m_stagedSuccessor->outputRequest->participants ==
           KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY;
+  // RuntimeMatchesDesiredRecipe() describes the native realization and output policy. A new
+  // GUI_ONLY request can still require its own target-qualified candidate even when those
+  // physical fields are unchanged: the active runtime's transform must carry that exact request
+  // (SDR), or its target/policy must already realize the requested PQ domain (HDR). Do not let
+  // the ACTIVE fast path swallow that request before the candidate admission below.
+  const auto outputTargets = m_host.ObservePresentationTargets();
+  const auto outputRequestMatchesTarget = [&](
+      const std::optional<KODI::VIDEO::PresentationTargetInstance>& target) {
+    if (!target || !m_recipe.runtimeOutputRequest)
+      return false;
+    const bool hdr = m_recipe.runtimeOutputRequest->domain ==
+                     KODI::WINDOWING::RuntimeOutputDomain::HDR;
+    return target->identity.output.surfaceEncoding ==
+               (hdr ? KODI::VIDEO::OutputSurfaceEncoding::PQ
+                    : KODI::VIDEO::OutputSurfaceEncoding::SDR) &&
+           target->identity.output.primaries ==
+               (hdr ? KODI::VIDEO::OutputColorPrimaries::BT2020
+                    : KODI::VIDEO::OutputColorPrimaries::BT709) &&
+           target->identity.output.transfer ==
+               (hdr ? KODI::VIDEO::OutputColorTransfer::PQ
+                    : KODI::VIDEO::OutputColorTransfer::SDR) &&
+           target->identity.output.targetEncoding ==
+               (hdr ? KODI::VIDEO::OutputEncoding::PQ_BT2020
+                    : KODI::VIDEO::OutputEncoding::SDR_BT709);
+  };
+  const bool preparingOutputRequestTarget =
+      m_recipe.runtimeOutputRequest && m_recipe.runtimeOutputRequest->IsValid() &&
+      m_recipe.runtimeOutputRequest->participants ==
+          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+      outputRequestMatchesTarget(outputTargets.preparing) &&
+      (m_currentRuntime->OutputPresentationTargetGeneration() !=
+           outputTargets.preparing->generation.value ||
+       m_currentRuntime->OutputPresentationTargetIdentity() != outputTargets.preparing->identity);
+  const bool guiOnlyOutputRequestNeedsCandidate =
+      m_recipe.runtimeOutputRequest && m_recipe.runtimeOutputRequest->IsValid() &&
+      m_recipe.runtimeOutputRequest->participants ==
+          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+      (preparingOutputRequestTarget ||
+       (m_recipe.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+        m_currentRuntime->OutputTransform().runtimeOutputRequest !=
+            m_recipe.runtimeOutputRequest) ||
+       (m_recipe.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+        (m_currentRuntime->OutputPresentationTargetIdentity().output.surfaceEncoding !=
+             KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+         m_currentRuntime->OutputPresentationTargetIdentity().output.primaries !=
+             KODI::VIDEO::OutputColorPrimaries::BT2020 ||
+         !m_currentRuntime->OutputPolicy() ||
+         m_currentRuntime->OutputPolicy()->encoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+         m_currentRuntime->OutputPolicy()->outputPrimaries !=
+             KODI::VIDEO::OutputColorPrimaries::BT2020)));
+  // Before the first physical promotion there is no ACTIVE or RETIRING target whose output
+  // contract must be preserved while a GUI_ONLY candidate is prepared. If the exact current PTA
+  // PREPARING target matches this drawable, a non-stageable D1 runtime may be quiesced and
+  // rebuilt for that target. Holding the request for a beside-active candidate here deadlocks
+  // initial drawable supersession: no physical predecessor exists to retain.
+  const bool exactUnpresentedGuiOnlyDrawableSuccessor =
+      guiOnlyOutputRequestNeedsCandidate && !outputTargets.active && !outputTargets.retiring &&
+      outputTargets.preparing &&
+      outputTargets.preparing->lifecycle ==
+          KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
+      outputTargets.preparing->identity.surface == snapshot.surfaceIdentity &&
+      outputTargets.preparing->identity.drawable == snapshot.drawableGeneration &&
+      outputRequestMatchesTarget(outputTargets.preparing);
+  // A quiescent predecessor can retain a RETIRING GUI_COMPOSITE binding until the output
+  // coordinator sees the exact GUI-only successor candidate. Permit only that candidate to be
+  // constructed when the retained runtime is no longer required by physical presentation
+  // authority. The staged-successor path below continues to wait for exact predecessor
+  // retirement before activation; a PTA-required runtime remains an absolute staging barrier.
+  const bool guiOnlyOutputCanReconcileUnrequiredPredecessor =
+      guiOnlyOutputRequestNeedsCandidate && m_retainedPredecessor &&
+      !m_host.RuntimeRequiredByPresentationAuthority(*m_retainedPredecessor);
+  // A physically promoted output runtime keeps the immutable transition correlation that
+  // qualified its candidate-owned resources. Once this exact runtime is the published active
+  // execution route and its target is still required by presentation authority, that correlation
+  // is completed provenance rather than a new desired-state difference. Accept it only for the
+  // active fast path: a later recipe correlation must still match exactly, and output policy,
+  // environment, realization and GUI-only request checks below remain authoritative.
+  const auto committedActiveCorrelation =
+      m_currentRuntime->OutputTransitionProvenance() && activeExecutionRouteCanRender() &&
+              m_host.RuntimeRequiredByPresentationAuthority(*m_currentRuntime)
+          ? m_currentRuntime->OutputTransitionProvenance()
+          : std::nullopt;
   if (SnapshotMatchesRuntime(snapshot, *m_currentRuntime) &&
-      RuntimeMatchesDesiredRecipe(*m_currentRuntime, m_recipe) &&
-      !hasArmedGuiOutputSuccessor)
+      RuntimeMatchesDesiredRecipe(*m_currentRuntime, m_recipe, committedActiveCorrelation) &&
+      !hasArmedGuiOutputSuccessor && !guiOnlyOutputRequestNeedsCandidate)
   {
     m_stagedPreparationFailure.reset();
+    m_lastProgressFailureReason = "ACTIVE_RUNTIME_ALREADY_SATISFIES_DESIRED_RECIPE";
     return VulkanRuntimeGenerationProgress::CURRENT;
   }
 
@@ -2309,9 +2392,26 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     return HostCanStageBesideActive(m_recipe, snapshot);
   };
   const auto canStage = [&]() noexcept {
-    return !m_retainedPredecessor && hostCanStage();
+    return (!m_retainedPredecessor || guiOnlyOutputCanReconcileUnrequiredPredecessor) &&
+           hostCanStage();
   };
   const auto presentationTargets = m_host.ObservePresentationTargets();
+  const auto stageFailureKey = [&]() {
+    StagedPreparationFailureKey key;
+    key.activeKey = m_currentRuntime->RealizationKey();
+    key.recipeRevision = m_recipeRevision;
+    key.outputRequestGeneration = m_recipe.runtimeOutputRequest
+                                      ? m_recipe.runtimeOutputRequest->generation
+                                      : 0;
+    if (presentationTargets.preparing)
+    {
+      key.preparingTargetGeneration = presentationTargets.preparing->generation.value;
+      key.preparingSurfaceGeneration =
+          presentationTargets.preparing->identity.surface.generation;
+      key.preparingDrawable = presentationTargets.preparing->identity.drawable.value;
+    }
+    return key;
+  };
   const auto appendTarget = [](std::vector<uint64_t>& key,
                                const std::optional<KODI::VIDEO::PresentationTargetInstance>& target)
   {
@@ -2664,8 +2764,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
           return VulkanRuntimeGenerationProgress::WAITING;
         if (publication == CandidatePublicationReadiness::FAILED)
         {
-          m_stagedPreparationFailure =
-              StagedPreparationFailureKey{m_currentRuntime->RealizationKey(), m_recipeRevision};
+          m_stagedPreparationFailure = stageFailureKey();
           RevokeStagedSuccessor();
           if (!ProgressStagedSuccessorRetirement())
             return VulkanRuntimeGenerationProgress::WAITING;
@@ -2770,8 +2869,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       {
         RevokeStagedSuccessor();
         static_cast<void>(ProgressStagedSuccessorRetirement());
-        m_stagedPreparationFailure =
-            StagedPreparationFailureKey{m_currentRuntime->RealizationKey(), m_recipeRevision};
+        m_stagedPreparationFailure = stageFailureKey();
         return VulkanRuntimeGenerationProgress::CURRENT;
       }
     }
@@ -2787,8 +2885,10 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
   // realization is still exact and the host can prepare the semantic/environment successor,
   // an unrelated retained predecessor only delays staging; it does not make the active route
   // stale or justify quiescing it. Progress() retries after ReapRetainedPredecessor().
-  if (m_retainedPredecessor && hostCanStage())
+  if (m_retainedPredecessor && hostCanStage() &&
+      !guiOnlyOutputCanReconcileUnrequiredPredecessor)
   {
+    m_lastProgressFailureReason = "RETAINED_PREDECESSOR_BLOCKS_SUCCESSOR_STAGE";
     reportStageGate("BLOCKED", "RETAINED_PREDECESSOR", false,
                     CandidateBuildReadiness::WAITING,
                     VulkanRuntimePresentationEligibility::BLOCKED, nullptr);
@@ -2805,23 +2905,8 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
   // successor owns the requested target. SDR requests are represented in the SDR transform;
   // HDR requests instead carry their authority in the candidate PQ contract and exact PTA
   // target, so test the requested domain against the active runtime's physical target.
-  const bool guiOnlyOutputRequestNeedsCandidate =
-      m_recipe.runtimeOutputRequest && m_recipe.runtimeOutputRequest->IsValid() &&
-      m_recipe.runtimeOutputRequest->participants ==
-          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
-      ((m_recipe.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
-        m_currentRuntime->OutputTransform().runtimeOutputRequest !=
-            m_recipe.runtimeOutputRequest) ||
-       (m_recipe.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
-        (m_currentRuntime->OutputPresentationTargetIdentity().output.surfaceEncoding !=
-             KODI::VIDEO::OutputSurfaceEncoding::PQ ||
-         m_currentRuntime->OutputPresentationTargetIdentity().output.primaries !=
-             KODI::VIDEO::OutputColorPrimaries::BT2020 ||
-         !m_currentRuntime->OutputPolicy() ||
-         m_currentRuntime->OutputPolicy()->encoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
-         m_currentRuntime->OutputPolicy()->outputPrimaries !=
-             KODI::VIDEO::OutputColorPrimaries::BT2020)));
-  if (guiOnlyOutputRequestNeedsCandidate && !canStage())
+  if (guiOnlyOutputRequestNeedsCandidate && !canStage() &&
+      !exactUnpresentedGuiOnlyDrawableSuccessor)
   {
     reportStageGate("HELD", "EXACT_OUTPUT_REQUEST_REQUIRES_CANDIDATE", false,
                     CandidateBuildReadiness::WAITING,
@@ -2831,9 +2916,12 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
 
   if (canStage())
   {
-    const StagedPreparationFailureKey failureKey{m_currentRuntime->RealizationKey(), m_recipeRevision};
+    const StagedPreparationFailureKey failureKey = stageFailureKey();
     if (m_stagedPreparationFailure && *m_stagedPreparationFailure == failureKey)
+    {
+      m_lastProgressFailureReason = "STAGED_PREPARATION_FAILURE_STILL_CURRENT";
       return VulkanRuntimeGenerationProgress::CURRENT;
+    }
 
     const auto buildReadiness =
         m_host.EvaluateCandidateBuildReadiness(*m_currentRuntime, m_recipe, snapshot);
@@ -2846,7 +2934,10 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                     VulkanRuntimePresentationEligibility::NOT_PREPARED, nullptr);
 
     if (buildReadiness == CandidateBuildReadiness::WAITING)
+    {
+      m_lastProgressFailureReason = "CANDIDATE_BUILD_READINESS_WAITING";
       return VulkanRuntimeGenerationProgress::CURRENT;
+    }
 
     if (buildReadiness == CandidateBuildReadiness::FAILED)
     {
@@ -2866,6 +2957,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     if (!result.Succeeded() || !result.bundle ||
         !result.bundle->IsPreparedWithoutPresentation())
     {
+      m_lastProgressFailureReason = "CANDIDATE_BUILD_REJECTED";
       reportStageGate("BLOCKED", "CANDIDATE_BUILD_REJECTED", true, buildReadiness,
                       VulkanRuntimePresentationEligibility::NOT_PREPARED,
                       result.bundle.get());
@@ -2881,6 +2973,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     auto candidate = ShareCandidate(std::move(result.bundle));
     if (!candidate)
     {
+      m_lastProgressFailureReason = "CANDIDATE_OWNERSHIP_SHARE_REJECTED";
       m_stagedPreparationFailure = failureKey;
       return VulkanRuntimeGenerationProgress::CURRENT;
     }
@@ -2888,6 +2981,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     auto executionRecord = m_executionAuthority->CreateRecord(candidate);
     if (!executionRecord)
     {
+      m_lastProgressFailureReason = "CANDIDATE_EXECUTION_RECORD_REJECTED";
       m_stagedPreparationFailure = failureKey;
       return VulkanRuntimeGenerationProgress::CURRENT;
     }
@@ -2896,7 +2990,10 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
         !SnapshotMatchesRuntime(*latest, *candidate) ||
         !RuntimeMatchesDesiredRecipe(*candidate, m_recipe) ||
         !canStage())
+    {
+      m_lastProgressFailureReason = "CANDIDATE_BECAME_STALE_BEFORE_STAGING";
       return VulkanRuntimeGenerationProgress::WAITING;
+    }
 
     StagedSuccessor staged;
     staged.realizationKey = candidate->RealizationKey();

@@ -12,6 +12,8 @@
 #include <type_traits>
 #include <vector>
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
+#include "application/Application.h"
 #include "cores/IPlayerCallback.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMEFlush.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
@@ -27,7 +29,10 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushTransaction.h"
 #include "windowing/WinSystem.h"
 #include "windowing/GraphicContext.h"
+#include "windowing/wayland/WinSystemWayland.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
+#include "windowing/wayland/ColorManager.h"
+#include "windowing/wayland/QualifiedOutputSurfaceTransition.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 #include "jobs/JobManager.h"
 #include "settings/DisplaySettings.h"
@@ -84,6 +89,16 @@ public:
   void Register(IDispResource*) override {}
   void Unregister(IDispResource*) override {}
   DisplayCapabilityQuery QueryDisplayCapabilities() const override { return displayQuery; }
+  KODI::VIDEO::OutputSurfacePreparationProducerSnapshot
+  GetOutputPreparationSurfaceSnapshot() const override
+  {
+    return outputPreparationSurfaceSnapshot;
+  }
+  KODI::VIDEO::GuiCompositePreparationProducerSnapshot
+  GetOutputPreparationGuiSnapshot() const override
+  {
+    return outputPreparationGuiSnapshot;
+  }
   bool UsesPlatformPresentationActivation() const noexcept override
   {
     return platformPresentationActivation;
@@ -94,6 +109,8 @@ public:
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override
   {
     commands.push_back(command);
+    if (onOutputCommandDispatch)
+      onOutputCommandDispatch(command);
     if (deliveryStatusIndex < deliveryStatusSequence.size())
       return deliveryStatusSequence[deliveryStatusIndex++];
     return accept ? deliveryStatus
@@ -150,10 +167,13 @@ public:
   }
   void EmitOutputAuthorityInvalidation(OutputAuthorityInvalidation event)
   {
-    outputAuthorityInvalidationHandlers.Invoke(event);
+    outputAuthorityInvalidationHandlers.Invoke(
+        CWinSystemBase::OutputAuthorityInvalidationEvent{event, 0});
   }
 
   DisplayCapabilityQuery displayQuery{};
+  KODI::VIDEO::OutputSurfacePreparationProducerSnapshot outputPreparationSurfaceSnapshot;
+  KODI::VIDEO::GuiCompositePreparationProducerSnapshot outputPreparationGuiSnapshot;
   HDR_STATUS osHdrStatus{HDR_STATUS::HDR_UNSUPPORTED};
   bool platformPresentationActivation{false};
   bool accept{true};
@@ -164,6 +184,8 @@ public:
       deliveryStatusSequence;
   size_t deliveryStatusIndex{0};
   std::vector<KODI::VIDEO::CurrentOutputAuthorizationCommand> commands;
+  std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&)>
+      onOutputCommandDispatch;
   std::vector<KODI::VIDEO::VideoOutputPreparationRequest> preparationRequests;
   std::vector<KODI::WINDOWING::RuntimeContentRequirementPublication>
       contentRequirementPublications;
@@ -17545,6 +17567,88 @@ TEST(TestRenderManagerResources, AuthoritativeCompletionWakesBlockedProducer)
   EXPECT_FALSE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, retiring));
 }
 
+// S0-F characterization: joins the real scheduler/slot transitions, application wake
+// signal and Wayland render gate. It deliberately does not run CApplication::Run or
+// claim physical GPU completion; CompleteRetirement supplies the fixture's exact
+// terminal-release evidence, as in AuthoritativeCompletionWakesBlockedProducer.
+TEST(TestRenderManagerResources, DueSourceMaintenanceDoesNotRequireCallbackPermission)
+{
+  using Access = CTestRenderManagerFlushAccess;
+  using WaylandAccess = KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+  struct AppPortScope
+  {
+    std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+    std::shared_ptr<CAppInboundProtocol> port{
+        std::make_shared<CAppInboundProtocol>(g_application)};
+    AppPortScope() { CServiceBroker::RegisterAppPort(port); }
+    ~AppPortScope()
+    {
+      CServiceBroker::RegisterAppPort(previous);
+      port->Close();
+    }
+  } app;
+  KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+  WaylandAccess::SetFrameCallbackGateForTesting(system, [](uint64_t& generation)
+  {
+    generation = 0;
+    return false;
+  });
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 3);
+  const auto current = Access::MakeFrame(2, 1559, -33366.0);
+  const auto queued = Access::MakeFrame(1, 1560, -16683.0);
+  Access::SetCurrent(manager, current);
+  Access::SetSubmitting(manager, queued);
+  const auto wakeGeneration = app.port->WorkAvailable().Snapshot();
+  ASSERT_EQ(Access::CommitQueued(manager, queued), Access::TransitionSuccess());
+  ASSERT_FALSE(system.PrepareRenderFrame());
+
+  const auto snapshot = Access::SchedulerSnapshot(manager, 16683.0);
+  ASSERT_TRUE(snapshot);
+  const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  ASSERT_TRUE(decision.selected);
+  ASSERT_EQ(decision.selected->handle, queued.handle);
+  EXPECT_FALSE(app.port->WorkAvailable().WaitForChangeFor(wakeGeneration, 0ms));
+  EXPECT_TRUE(Access::IsCurrent(manager, current.handle));
+
+  volatile std::atomic_bool stop{false};
+  std::promise<void> entered;
+  std::atomic_bool announced{false};
+  auto producer = std::async(std::launch::async, [&]
+  {
+    return manager.WaitForBuffer(stop, 5s, [&]
+    {
+      if (!announced.exchange(true))
+        entered.set_value();
+      return false;
+    }, VideoPictureIdentity{1, 1561, 1}, CRenderManager::PresentationRequestType::NORMAL);
+  });
+  entered.get_future().wait();
+  manager.NotifyWaitForBuffer();
+  EXPECT_EQ(producer.wait_for(0ms), std::future_status::timeout);
+  EXPECT_FALSE(app.port->WorkAvailable().WaitForChangeFor(wakeGeneration, 0ms));
+
+  // Explicit owner service can apply the already qualified decision without a
+  // callback or presentation grant. Selection alone must not release the old lease.
+  EXPECT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, decision), Access::Applied());
+  EXPECT_TRUE(Access::IsCurrent(manager, queued.handle));
+  EXPECT_TRUE(Access::IsRetiring(manager, current.handle));
+  EXPECT_EQ(producer.wait_for(0ms), std::future_status::timeout);
+  EXPECT_FALSE(system.PrepareRenderFrame());
+
+  EXPECT_TRUE(Access::CompleteRetirement(manager, current));
+  const auto outcome = producer.get();
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::AVAILABLE);
+  EXPECT_EQ(outcome.reservation.handle.index, current.handle.index);
+  EXPECT_NE(outcome.reservation.handle.generation, current.handle.generation);
+  EXPECT_FALSE(Access::CompleteRetirement(manager, current));
+  EXPECT_FALSE(system.PrepareRenderFrame());
+  EXPECT_TRUE(manager.CancelPresentation(outcome.reservation));
+}
+
 TEST(TestRenderManagerSubmission, TimelineZeroIdentityCannotReserveSubmitOrConsumeGeneration)
 {
   CDVDClock clock;
@@ -19535,6 +19639,64 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
             CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager));
   EXPECT_NE(command.transitionGeneration, 0U);
   EXPECT_NE(command.requestGeneration, 0U);
+
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerOutputImageDescriptionPreparation,
+     ProducerSnapshotBatchStartsExactHdrPreparationBeforeAdapterTupleIsComplete)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager, 88011);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
+
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+  const auto producer = MakeStage6ProducerSnapshots();
+
+  // This is the same joined surface/target/GUI producer batch used after an
+  // owner render. The adapter tuple is intentionally incomplete because the
+  // image-description resource has not yet been prepared.
+  CTestRenderManagerFlushAccess::PublishOutputPreparationProducerSnapshotsAfterRender(
+      manager, frame, producer.surface, producer.target, producer.gui);
+
+  ASSERT_EQ(platform->commands.size(), 1U);
+  const auto& command = platform->commands.front();
+  ASSERT_TRUE(command.IsValid());
+  EXPECT_EQ(command.authorization.identity.epoch, frame.identity.epoch);
+  EXPECT_EQ(command.authorization.identity.sequence, frame.identity.sequence);
+  EXPECT_EQ(command.authorization.identity.timelineGeneration,
+            frame.identity.timelineGeneration);
+  EXPECT_EQ(command.authorization.handle, frame.handle);
+  EXPECT_EQ(command.authorization.rendererGeneration, frame.colorPolicy.rendererGeneration);
+  const auto outputAuthorization =
+      CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  ASSERT_TRUE(outputAuthorization);
+  EXPECT_EQ(command.outputCommandMailboxGeneration, outputAuthorization->mailboxGeneration);
+  EXPECT_EQ(command.qualificationMode,
+            OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET);
+  EXPECT_EQ(command.executionContextGeneration, producer.target.facts.executionContextGeneration);
+  EXPECT_EQ(command.parameters.encoding, OutputSurfaceEncoding::PQ);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+
+  // Repeated owner collection and the next exact source do not duplicate the
+  // same preparation request or let the old frame authorize a successor.
+  CTestRenderManagerFlushAccess::PublishOutputPreparationProducerSnapshotsAfterRender(
+      manager, frame, producer.surface, producer.target, producer.gui);
+  EXPECT_EQ(platform->commands.size(), 1U);
+
+  auto nextFrame = CTestRenderManagerFlushAccess::MakeFrame(
+      0, frame.identity.sequence + 1, 1.0 / 60.0, FS_NONE,
+      CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), frame.colorPolicy);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, nextFrame);
+  CTestRenderManagerFlushAccess::PublishOutputPreparationProducerSnapshotsAfterRender(
+      manager, frame, producer.surface, producer.target, producer.gui);
+  EXPECT_EQ(platform->commands.size(), 1U);
 
   manager.SetOutputImageDescriptionPreparationPlatform({});
 }

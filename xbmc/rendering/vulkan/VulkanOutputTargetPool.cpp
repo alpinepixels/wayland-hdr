@@ -424,6 +424,23 @@ VulkanOutputTargetState VulkanOutputTargetPool::State(std::size_t slot) const no
   return slot < m_targets.size() ? m_targets[slot].state : VulkanOutputTargetState::RETIRING;
 }
 
+std::optional<VulkanOutputTargetSlotObservation> VulkanOutputTargetPool::ObserveSlot(
+    std::size_t slotIndex) const noexcept
+{
+  if (slotIndex >= m_targets.size())
+    return std::nullopt;
+  const auto& target = m_targets[slotIndex];
+  const bool targetPresent = target.target != nullptr;
+  const auto* resource = targetPresent ? target.target->Resource() : nullptr;
+  const auto* image = resource ? resource->Image() : nullptr;
+  return VulkanOutputTargetSlotObservation{
+      target.handle, target.state, target.token, targetPresent,
+      target.target && target.target->IsValid() && image && image->IsValid() &&
+          target.handle.poolGeneration == m_poolGeneration &&
+          target.handle.executionContext == m_executionContext &&
+          target.view.handle == target.handle};
+}
+
 bool VulkanOutputTargetPool::IsExactHandleCurrent(
     const VulkanOutputTargetHandle& handle) const noexcept
 {

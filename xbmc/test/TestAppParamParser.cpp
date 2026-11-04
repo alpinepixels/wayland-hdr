@@ -5,11 +5,15 @@
 
 #include "application/AppParamParser.h"
 
+#include "CompileInfo.h"
 #include "application/AppParams.h"
 #include "application/ApplicationRendererSelection.h"
 #include "rendering/gl/RenderSystemGL.h"
 #include "rendering/vulkan/CRenderSystemVulkan.h"
+#include "windowing/WindowSystemFactory.h"
+#include "windowing/wayland/WinSystemWaylandVulkan.h"
 
+#include <algorithm>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -26,6 +30,31 @@ protected:
 };
 
 } // namespace
+
+TEST(TestAppParamParser, CompiledLinuxWaylandBuildAdvertisesVulkanWindowSystem)
+{
+#if defined(TARGET_LINUX) && defined(HAVE_WAYLAND)
+  const auto windowSystems = CCompileInfo::GetAvailableWindowSystems();
+  EXPECT_NE(std::find(windowSystems.begin(), windowSystems.end(), "wayland-vulkan"),
+            windowSystems.end());
+#endif
+}
+
+TEST(TestAppParamParser, VulkanWaylandFactoryRegistersAndCreatesExactBackend)
+{
+  using KODI::WINDOWING::CWindowSystemFactory;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+
+  CWinSystemWaylandVulkan::Register();
+  const auto systems = CWindowSystemFactory::GetWindowSystems();
+  ASSERT_NE(std::find(systems.begin(), systems.end(), "wayland-vulkan"), systems.end());
+
+  auto windowSystem = CWindowSystemFactory::CreateWindowSystem("wayland-vulkan");
+  ASSERT_NE(windowSystem, nullptr);
+  EXPECT_EQ(windowSystem->GetName(), "wayland-vulkan");
+  ASSERT_NE(windowSystem->GetRenderSystem(), nullptr);
+  EXPECT_EQ(windowSystem->GetRenderSystem()->GetRenderBackend(), RenderBackend::VULKAN);
+}
 
 TEST(TestAppParamParser, ParsesProcessLocalBackendAndGuiOverrides)
 {

@@ -477,6 +477,57 @@ TEST(TestWaylandFrameCallback, CompletionCannotCrossRequestOrSurfaceLifetime)
   EXPECT_FALSE(IsWaylandFrameCallbackCompletionCurrent(0, 0, 7, 7));
 }
 
+TEST(TestWaylandFrameCallback, NativeFeedbackInboxDoesNotWakeCallbackGatedOwner)
+{
+  using TEST::WaylandVulkanOutputRealizationTestAccess;
+  struct AppPortScope
+  {
+    std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+    std::shared_ptr<CAppInboundProtocol> port{
+        std::make_shared<CAppInboundProtocol>(g_application)};
+    AppPortScope() { CServiceBroker::RegisterAppPort(port); }
+    ~AppPortScope()
+    {
+      CServiceBroker::RegisterAppPort(previous);
+      port->Close();
+    }
+  } app;
+  CWinSystemWaylandVulkan system;
+  WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+      system, [](uint64_t& generation)
+      {
+        generation = 0;
+        return false;
+      });
+  ASSERT_FALSE(system.PrepareRenderFrame());
+  const auto before = app.port->WorkAvailable().Snapshot();
+
+  // Exercise the actual inbox boundary, independently of native issue and GPU/WSI
+  // release. No runtime controller is installed, so this is not feedback-consumption
+  // or promotion qualification and the identities below grant no presentation authority.
+  for (const auto result : {CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED,
+                            CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED})
+  {
+    CWinSystemWayland::NativePresentationFeedback feedback{};
+    feedback.feedbackId = result == CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED
+                              ? 27776 : 27777;
+    feedback.result = result;
+    WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(system, feedback);
+    EXPECT_EQ(app.port->WorkAvailable().Snapshot(), before);
+    EXPECT_FALSE(app.port->WorkAvailable().WaitForChangeFor(before, std::chrono::milliseconds{0}));
+    EXPECT_FALSE(system.PrepareRenderFrame());
+  }
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingNativePresentationFeedbackCount(system),
+            2U);
+
+  // The real cancellation path wakes maintenance, without turning the queued
+  // presentation feedback into a frame callback or authorizing native issue.
+  WaylandVulkanOutputRealizationTestAccess::InvalidateFrameCallback(system);
+  EXPECT_TRUE(app.port->WorkAvailable().WaitForChangeFor(before, std::chrono::milliseconds{0}));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingNativePresentationFeedbackCount(system),
+            2U);
+}
+
 TEST(TestWaylandFrameCallback, SharedEglRenderGateDefersAndConsumesOneExactReadyPermit)
 {
   using TEST::WaylandVulkanOutputRealizationTestAccess;

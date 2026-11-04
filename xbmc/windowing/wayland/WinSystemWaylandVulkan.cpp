@@ -11,6 +11,7 @@
 #include "rendering/vulkan/VulkanOutputTransformContract.h"
 #include "rendering/vulkan/VulkanVideoDiagnosticMode.h"
 #include "ServiceBroker.h"
+#include "messaging/ApplicationMessenger.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
@@ -2469,7 +2470,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   KODI::UTILS::FlightDiagnosticSpan presentRenderSpan(
       KODI::UTILS::FlightGuiPathReason::PRESENT_RENDER,
       {rendered, videoLayer, static_cast<uint64_t>(m_pqSurfaceActivation.Phase()),
-       FrameCallbackTraceGeneration(), 0, 0, 0, 0, 0});
+       FrameCallbackTraceGeneration(), presentOpportunityIdentity, 0, 0, 0, 0});
   if (!CheckRuntimeOwnerThread())
   {
     if (genericSdrDiagnostics)
@@ -3622,6 +3623,16 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // create presentation feedback or call the native presenter until the held output exists.
   const bool retryFirstCandidateAfterFrameCallback =
       frameCallbackReady && firstCandidateSdrOutputPending;
+  const bool frameCallbackCanBeArmed = runtime && presentationTarget &&
+                                       (!m_prepareFramePresentationForTesting ||
+                                        m_armFrameCallbackForTesting) &&
+                                       GetPresentationSurfaceIdentity().has_value();
+  // The initial candidate is the only source of the first compositor callback. If no callback
+  // is outstanding yet, schedule one callback-only commit so Wayland can grant readiness. This
+  // does not authorize feedback creation or native submission; those remain gated by the exact
+  // callback permission consumed above.
+  const bool bootstrapFirstCandidateFrameCallback = firstCandidatePresentation &&
+      !frameCallbackReady && !HasFrameCallbackTraceRequest() && frameCallbackCanBeArmed;
   if (KODI::UTILS::FlightRecorderIsEnabled() && (pqSelected || firstCandidatePresentation))
   {
     const auto descriptionOwner = runtime
@@ -3734,10 +3745,9 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // callback is requested only for a real presentation opportunity, just before the native
   // presenter can commit its surface. If the attempt is deferred without a commit, cancel
   // this exact request below instead of waiting forever for a nonexistent wl_surface.commit.
-  const bool armNativeFrameCallback = frameCallbackReady && runtime && presentationTarget &&
-                                      (!m_prepareFramePresentationForTesting ||
-                                       m_armFrameCallbackForTesting) &&
-                                      GetPresentationSurfaceIdentity().has_value();
+  const bool armNativeFrameCallback =
+      (frameCallbackReady || bootstrapFirstCandidateFrameCallback) &&
+      frameCallbackCanBeArmed;
   if (armNativeFrameCallback)
   {
     if (m_armFrameCallbackForTesting)
@@ -3870,7 +3880,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
               selectedOutput->candidate.value, selectedOutput->runtimeGeneration,
               selectedOutput->executionContext.contextGeneration,
               selectedOutput->completion.timelineValue, presentationFeedbackId};
-          KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::RecordFlightEventDeduplicated(
+              m_pqOutputSelectionFlightDiagnostics, 0,
               KODI::UTILS::FlightComponent::OUTPUT_SLOT,
               KODI::UTILS::FlightEvent::SELECT, 1, 208, selectedPqOutput.facts);
           if (selectedOutput->videoSourceIdentity && selectedOutput->workTicket &&
@@ -4287,6 +4298,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
           ? runtime->WaylandTarget()->Target().Identity().swapchainGeneration
           : 0;
   const char* presenterReason =
+      bootstrapFirstCandidateFrameCallback ? "BOOTSTRAPPING_INITIAL_FRAME_CALLBACK" :
       retryFirstCandidateAfterFrameCallback ? "WAITING_FOR_FIRST_CANDIDATE_OUTPUT" :
       retryAfterFrameCallback ? "WAITING_FOR_WSI_IMAGE_FRAME_CALLBACK" :
       !runtime ? "EXACT_RUNTIME_NOT_RESOLVED" :
@@ -4315,6 +4327,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     Decision decision = Decision::OTHER;
     if (!runtime && presentation.active)
       decision = Decision::ACTIVE_RUNTIME_MISSING;
+    else if (bootstrapFirstCandidateFrameCallback)
+      decision = Decision::FIRST_CANDIDATE_CALLBACK_BOOTSTRAP;
     else if (retryFirstCandidateAfterFrameCallback)
       decision = Decision::FIRST_CANDIDATE_OUTPUT_CALLBACK_RETRY;
     else if (retryAfterFrameCallback)
@@ -4480,6 +4494,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // Never replace native presentation feedback or WSI-release ownership with this hint.
   if (armNativeFrameCallback &&
       disposition != VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+      !bootstrapFirstCandidateFrameCallback &&
       !retryAfterFrameCallback && !retryFirstCandidateAfterFrameCallback)
   {
     if (m_cancelFrameCallbackForTesting)
@@ -4489,7 +4504,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   }
 
   if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE ||
-      retryAfterFrameCallback || retryFirstCandidateAfterFrameCallback)
+      retryAfterFrameCallback || retryFirstCandidateAfterFrameCallback ||
+      bootstrapFirstCandidateFrameCallback)
   {
     if (m_commitMainSurfaceForTesting)
       m_commitMainSurfaceForTesting();
@@ -5873,6 +5889,11 @@ void CWinSystemWaylandVulkan::ProgressRuntimeStateBeforeRender() noexcept
   RefreshOutputEnvironmentOnOwnerThread();
   ConsumeRuntimeOutputRequest();
   ReconcileReadyStagedVideoCandidatePreparation();
+  ProgressTerminalVideoProducerBaseline();
+  // Publish the exact terminal physical baseline while its committed runtime identity is still
+  // available to resolve. This operation grants only GUI-only logical baseline facts; it does
+  // not release or replace the VideoGraph's outstanding GPU/producer ownership. The following
+  // detach progression remains responsible for that exact lifetime.
   ProgressPendingVideoGraphDetach();
 }
 
@@ -5983,6 +6004,72 @@ void CWinSystemWaylandVulkan::ProgressPendingVideoGraphDetach() noexcept
         runtime->Generation());
     m_pendingVideoGraphDetach.reset();
   }
+}
+
+void CWinSystemWaylandVulkan::ProgressTerminalVideoProducerBaseline() noexcept
+{
+  if (!CheckRuntimeOwnerThread() || !m_terminalVideoProducerBaselineHandoff ||
+      !m_runtimeController || m_renderManager)
+    return;
+
+  const auto handoff = *m_terminalVideoProducerBaselineHandoff;
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  if (!presentation.active || !presentation.active->AdmitsNewUse() ||
+      presentation.active->generation != handoff.target.targetGeneration ||
+      presentation.active->identity != handoff.target.targetIdentity)
+  {
+    // The terminal proof names one physical target only. It cannot follow a replacement target.
+    m_terminalVideoProducerBaselineHandoff.reset();
+    return;
+  }
+
+  auto* const runtime = m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+      handoff.target.targetGeneration, handoff.target.targetIdentity);
+  if (!runtime)
+    return;
+  if (runtime->OwnerInstanceIdentity() != handoff.runtimeOwner ||
+      runtime->Generation() != handoff.runtimeGeneration)
+  {
+    m_terminalVideoProducerBaselineHandoff.reset();
+    return;
+  }
+
+  // This terminal handoff may coexist with an exact GPU reader that still owns the old producer
+  // target. The runtime and graph remain alive under their existing retirement owner; only the
+  // GUI-only logical baseline is adopted. A producer transaction, pending submission, live frame,
+  // or open graph admission is still an unconditional blocker.
+  if (const auto* video = runtime->VideoGraph();
+      video && (video->RuntimeGeneration() != handoff.runtimeGeneration ||
+                video->IsAcceptingNewWork() || video->HasPendingSubmission() ||
+                video->Producer().HasActiveTransaction() || runtime->IsVideoFrameExpected() ||
+                runtime->PresentedVideoSourceIdentity()))
+    return;
+
+  const auto status = PublishActiveOutputPreparationFacts(*runtime);
+  if (status == OutputPreparationFactsStatus::WAITING_FOR_ACTIVE_PRESENTATION_RUNTIME)
+    return;
+
+  if (status == OutputPreparationFactsStatus::READY)
+  {
+    m_terminalVideoProducerBaselineHandoff.reset();
+    CLog::Log(LOGINFO,
+              "VIDEO-PRODUCER-PHYSICAL-BASELINE result=ADOPTED targetGeneration={} "
+              "runtimeOwner={} runtimeGeneration={} qualification={} outstandingVideoGraph={} "
+              "presentationAuthority=UNCHANGED",
+              handoff.target.targetGeneration.value, handoff.runtimeOwner.value,
+              handoff.runtimeGeneration, handoff.producerQualificationGeneration,
+              runtime->VideoGraph() && runtime->VideoGraph()->HasOutstandingOwnership());
+    return;
+  }
+
+  // Rejected physical identity/contract is terminal for this exact handoff. Retrying it could
+  // only turn stale teardown evidence into authority for a later output.
+  m_terminalVideoProducerBaselineHandoff.reset();
+  CLog::Log(LOGWARNING,
+            "VIDEO-PRODUCER-PHYSICAL-BASELINE result=REJECTED targetGeneration={} "
+            "runtimeOwner={} runtimeGeneration={} reason={}",
+            handoff.target.targetGeneration.value, handoff.runtimeOwner.value,
+            handoff.runtimeGeneration, m_outputPreparationFactsDiagnostic.reason);
 }
 
 void CWinSystemWaylandVulkan::ConsumeRuntimeContentRequirement() noexcept
@@ -9967,6 +10054,8 @@ bool CWinSystemWaylandVulkan::CommitPresentedInitialOutputActivation(
       "outputFacts={}",
       hostTicket.presentation->generation.value, candidate.Generation(),
       facts == OutputPreparationFactsStatus::READY ? "READY" : "UNAVAILABLE_FAIL_CLOSED");
+  if (facts == OutputPreparationFactsStatus::READY)
+    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_OUTPUT_PREPARATION_READY);
   return true;
 }
 
@@ -10228,8 +10317,12 @@ bool CWinSystemWaylandVulkan::RetiredRuntimeResourcesTerminal(
     {
       if (runtime.HasOutputOwnerBindingsPublished())
         return false;
-      return IsGuiCompositeResourceTerminal(
-          {runtime.Generation(), runtime.OwnerInstanceIdentity()});
+      const KODI::VIDEO::GuiCompositeResourceIdentity guiResource{
+          runtime.Generation(), runtime.OwnerInstanceIdentity()};
+      const bool guiResourceTerminal = m_guiCompositeResourceTerminalForTesting
+                                           ? m_guiCompositeResourceTerminalForTesting(guiResource)
+                                           : IsGuiCompositeResourceTerminal(guiResource);
+      return guiResourceTerminal;
     }
     return std::all_of(bindings.begin(), bindings.end(),
                        [this, &runtime, &correlation](const auto& binding)
@@ -10584,8 +10677,10 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
              static_cast<uint64_t>(KODI::UTILS::FlightGuiRetirementRejectReason::
                                       PARTICIPANT_SNAPSHOT_UNAVAILABLE)});
       }
-      return IsGuiCompositeResourceTerminal(guiResource) ? Progress::COMPLETE
-                                                         : Progress::PENDING;
+      const bool guiResourceTerminal = m_guiCompositeResourceTerminalForTesting
+                                           ? m_guiCompositeResourceTerminalForTesting(guiResource)
+                                           : IsGuiCompositeResourceTerminal(guiResource);
+      return guiResourceTerminal ? Progress::COMPLETE : Progress::PENDING;
     }
 
     if (terminalAuthority && !runtime.IsLocallyQuiescent() &&
@@ -11083,6 +11178,24 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
   using namespace KODI::VIDEO;
 
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  ++m_outputPreparationFactsDiagnostic.calls;
+  m_outputPreparationFactsDiagnostic.runtimeOwner = runtime.OwnerInstanceIdentity().value;
+  m_outputPreparationFactsDiagnostic.runtimeGeneration = runtime.Generation();
+  m_outputPreparationFactsDiagnostic.activeTargetGeneration =
+      presentation.active ? presentation.active->generation.value : 0;
+  m_outputPreparationFactsDiagnostic.preparingTargetGeneration =
+      presentation.preparing ? presentation.preparing->generation.value : 0;
+  m_outputPreparationFactsDiagnostic.status = -1;
+  m_outputPreparationFactsDiagnostic.transitionStatus = -1;
+  m_outputPreparationFactsDiagnostic.reason = "IN_PROGRESS";
+  const auto finish = [&](OutputPreparationFactsStatus status, const char* reason,
+                          int transitionStatus = -1)
+  {
+    m_outputPreparationFactsDiagnostic.status = static_cast<int>(status);
+    m_outputPreparationFactsDiagnostic.transitionStatus = transitionStatus;
+    m_outputPreparationFactsDiagnostic.reason = reason;
+    return status;
+  };
   const auto roleGeneration = [](const auto& role)
   { return role ? role->generation.value : uint64_t{0}; };
   const auto roleDrawable = [](const auto& role)
@@ -11150,7 +11263,8 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
   {
     CLog::Log(LOGINFO,
               "BASELINE-ADOPT stage=WAIT reason=ACTIVE_PRESENTATION_RUNTIME_NOT_AVAILABLE");
-    return OutputPreparationFactsStatus::WAITING_FOR_ACTIVE_PRESENTATION_RUNTIME;
+    return finish(OutputPreparationFactsStatus::WAITING_FOR_ACTIVE_PRESENTATION_RUNTIME,
+                  "ACTIVE_PRESENTATION_RUNTIME_NOT_AVAILABLE");
   }
 
   const auto* wayland = baselineRuntime->WaylandTarget();
@@ -11170,7 +11284,7 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
   {
     CLog::Log(LOGWARNING,
               "BASELINE-ADOPT stage=REJECT reason=ACTIVE_PRESENTATION_RUNTIME_INCOMPLETE");
-    return OutputPreparationFactsStatus::REJECTED;
+    return finish(OutputPreparationFactsStatus::REJECTED, "ACTIVE_PRESENTATION_RUNTIME_INCOMPLETE");
   }
 
   const auto& target = wayland->Target();
@@ -11185,7 +11299,8 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
               "BASELINE-ADOPT stage=WAIT reason=ACTIVE_PRESENTATION_IDENTITY_UNMATCHED "
               "activeGeneration={} runtimePresentationGeneration={}",
               presentation.active->generation.value, identity.presentationGeneration);
-    return OutputPreparationFactsStatus::WAITING_FOR_ACTIVE_PRESENTATION_RUNTIME;
+    return finish(OutputPreparationFactsStatus::WAITING_FOR_ACTIVE_PRESENTATION_RUNTIME,
+                  "ACTIVE_PRESENTATION_IDENTITY_UNMATCHED");
   }
 
   const auto policy = baselineRuntime->OutputPolicy();
@@ -11244,7 +11359,7 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
   {
     CLog::Log(LOGWARNING,
               "BASELINE-ADOPT stage=REJECT reason=ACTIVE_PRESENTATION_REALIZATION_INVALID");
-    return OutputPreparationFactsStatus::REJECTED;
+    return finish(OutputPreparationFactsStatus::REJECTED, "ACTIVE_PRESENTATION_REALIZATION_INVALID");
   }
 
   const uint64_t physicalGeneration = identity.swapchainGeneration;
@@ -11281,7 +11396,8 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
           LOGERROR,
           "WAYLAND-VULKAN failed to begin active output "
           "output-preparation producer lifetime");
-      return OutputPreparationFactsStatus::REJECTED;
+      return finish(OutputPreparationFactsStatus::REJECTED,
+                    "OUTPUT_PREPARATION_LIFETIME_BEGIN_FAILED");
     }
   }
 
@@ -11308,7 +11424,8 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
           LOGERROR,
           "WAYLAND-VULKAN failed to publish active output "
           "output-preparation facts");
-    return OutputPreparationFactsStatus::REJECTED;
+    return finish(OutputPreparationFactsStatus::REJECTED,
+                  "OUTPUT_PREPARATION_FACT_PUBLICATION_FAILED");
   }
 
   m_outputPreparationRuntimeOwner = baselineRuntime->OwnerInstanceIdentity();
@@ -11320,6 +11437,7 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
       m_outputPreparationGuiOwner.GetSnapshot();
 
   bool baselineAvailable{false};
+  int baselineTransitionStatus{-1};
   if (supportedRoute && identity.IsValid())
   {
     const auto geometry = target.Geometry().drawableExtent;
@@ -11328,7 +11446,8 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
         guiSnapshot.facts.availability != OutputPreparationAvailability::AVAILABLE ||
         guiSnapshot.facts.encoding != activeGuiEncoding ||
         !guiSnapshot.facts.range)
-      return OutputPreparationFactsStatus::REJECTED;
+      return finish(OutputPreparationFactsStatus::REJECTED,
+                    "GUI_PREPARATION_FACTS_UNAVAILABLE");
 
     VideoOutputContracts contracts;
     contracts.surface = {realization.surfaceEncoding, realization.channelDepth,
@@ -11344,33 +11463,64 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
                      guiSnapshot.facts.sdrReferenceWhiteNits, *guiSnapshot.facts.range};
     const auto& activeCoordinator =
         GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+    const auto exactPhysicalTarget = PresentationTargetUseCorrelation{
+        presentation.active->generation, presentation.active->identity};
+    const bool exactActiveVideoGuiCoordinator =
+        activeCoordinator && activeCoordinator->targetUse &&
+        activeCoordinator->targetUse == exactPhysicalTarget &&
+        activeCoordinator->contracts.participants == OutputParticipantComposition::VIDEO_GUI &&
+        activeCoordinator->contracts.videoRenderTargetRequired;
+    const auto& terminalHandoff = m_terminalVideoProducerBaselineHandoff;
+    const bool terminalProducerBaseline =
+        terminalHandoff && terminalHandoff->IsValid() && !m_renderManager &&
+        terminalHandoff->target == exactPhysicalTarget &&
+        terminalHandoff->runtimeOwner == baselineRuntime->OwnerInstanceIdentity() &&
+        terminalHandoff->runtimeGeneration == baselineRuntime->Generation() &&
+        (!baselineRuntime->VideoGraph() ||
+         (!baselineRuntime->VideoGraph()->IsAcceptingNewWork() &&
+          !baselineRuntime->VideoGraph()->HasPendingSubmission() &&
+          !baselineRuntime->VideoGraph()->Producer().HasActiveTransaction() &&
+          !baselineRuntime->IsVideoFrameExpected() &&
+          !baselineRuntime->PresentedVideoSourceIdentity()));
     if (baselineRuntime->VideoGraph())
     {
-      // The output coordinator already owns the exact VIDEO_GUI contract that was admitted and
-      // promoted with this physical target. Requalification must compare that route, not project
-      // it into a GUI_ONLY startup baseline (which necessarily differs in participants and T).
-      // Retain its exact T identity while deriving surface/metadata/GUI facts afresh from the
-      // committed runtime and its output environment.
-      if (!activeCoordinator || !activeCoordinator->targetUse ||
-          activeCoordinator->targetUse->targetGeneration != presentation.active->generation ||
-          activeCoordinator->targetUse->targetIdentity != presentation.active->identity ||
-          activeCoordinator->contracts.participants != OutputParticipantComposition::VIDEO_GUI ||
-          !activeCoordinator->contracts.videoRenderTargetRequired)
-        return OutputPreparationFactsStatus::REJECTED;
-
-      contracts.target = activeCoordinator->contracts.target;
-      const auto& targetContract = contracts.target;
-      if (targetContract.encoding != presentation.active->identity.output.targetEncoding ||
-          targetContract.primaries != realization.primaries ||
-          targetContract.transfer != realization.transfer ||
-          targetContract.range != realization.range || targetContract.width == 0 ||
-          targetContract.height == 0 ||
-          targetContract.executionContextGeneration != identity.executionContext.contextGeneration)
-        return OutputPreparationFactsStatus::REJECTED;
-      contracts.participants = OutputParticipantComposition::VIDEO_GUI;
-      contracts.videoRenderTargetRequired = true;
-      contracts.outputWidth = targetContract.width;
-      contracts.outputHeight = targetContract.height;
+      if (exactActiveVideoGuiCoordinator)
+      {
+        // A still-active VIDEO_GUI record is requalified only against its exact committed
+        // coordinator contract and T identity.
+        contracts.target = activeCoordinator->contracts.target;
+        const auto& targetContract = contracts.target;
+        if (targetContract.encoding != presentation.active->identity.output.targetEncoding ||
+            targetContract.primaries != realization.primaries ||
+            targetContract.transfer != realization.transfer ||
+            targetContract.range != realization.range || targetContract.width == 0 ||
+            targetContract.height == 0 ||
+            targetContract.executionContextGeneration !=
+                identity.executionContext.contextGeneration)
+          return finish(OutputPreparationFactsStatus::REJECTED,
+                        "ACTIVE_VIDEO_TARGET_CONTRACT_MISMATCH");
+        contracts.participants = OutputParticipantComposition::VIDEO_GUI;
+        contracts.videoRenderTargetRequired = true;
+        contracts.outputWidth = targetContract.width;
+        contracts.outputHeight = targetContract.height;
+      }
+      else if (terminalProducerBaseline)
+      {
+        // The exact RenderManager terminal handoff proves video submission authority was
+        // revoked and drained. A structurally retained graph may still own an asynchronous read;
+        // its runtime remains alive and the reader continues to block destruction/retirement.
+        // Adopt only the already-ACTIVE physical output as GUI_ONLY; do not recreate VIDEO_GUI
+        // coordinator authority from the graph pointer.
+        contracts.participants = OutputParticipantComposition::GUI_ONLY;
+        contracts.videoRenderTargetRequired = false;
+        contracts.outputWidth = static_cast<uint32_t>(geometry.Width());
+        contracts.outputHeight = static_cast<uint32_t>(geometry.Height());
+      }
+      else
+      {
+        return finish(OutputPreparationFactsStatus::REJECTED,
+                      "ACTIVE_VIDEO_GUI_COORDINATOR_MISMATCH");
+      }
     }
     else
     {
@@ -11400,6 +11550,7 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
               guiSnapshot.IsValid(), pqRoute ? "EXACT_ACTIVE_PQ_DESCRIPTION" : "NATIVE_SDR");
     const auto adopted = GetVideoOutputTransitionService().AdoptExistingPhysicalBaseline(
         baselineFacts, contracts);
+    baselineTransitionStatus = static_cast<int>(adopted.code);
     baselineAvailable = adopted.code == OutputCoordinatorResultCode::ADOPTED_BASELINE;
     if (baselineAvailable)
     {
@@ -11431,8 +11582,9 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
       surfaceSnapshot.publicationGeneration,
       guiSnapshot.IsValid(),
       guiSnapshot.publicationGeneration);
-  return baselineAvailable ? OutputPreparationFactsStatus::READY
-                           : OutputPreparationFactsStatus::REJECTED;
+  return baselineAvailable ? finish(OutputPreparationFactsStatus::READY, "BASELINE_ADOPTED")
+                           : finish(OutputPreparationFactsStatus::REJECTED,
+                                    "TRANSITION_SERVICE_REJECTED", baselineTransitionStatus);
 }
 
 void CWinSystemWaylandVulkan::RetireActiveOutputPreparationFacts(
@@ -11758,6 +11910,40 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
   return true;
 }
 
+CWinSystemBase::InitialVideoPlaybackReadiness
+CWinSystemWaylandVulkan::GetInitialVideoPlaybackReadiness() const
+{
+  if (!m_runtimeController)
+    return InitialVideoPlaybackReadiness::UNAVAILABLE;
+
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  if (presentation.active)
+  {
+    if (presentation.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
+        presentation.active->useAdmission !=
+            KODI::VIDEO::PresentationTargetUseAdmission::OPEN)
+      return InitialVideoPlaybackReadiness::UNAVAILABLE;
+
+    auto* const runtime = m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+        presentation.active->generation, presentation.active->identity);
+    if (!runtime || !runtime->IsActive() || !runtime->CanAcceptNewWork() ||
+        runtime->OutputPresentationTargetGeneration() != presentation.active->generation.value ||
+        runtime->OutputPresentationTargetIdentity() != presentation.active->identity ||
+        !runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady())
+      return InitialVideoPlaybackReadiness::UNAVAILABLE;
+    return InitialVideoPlaybackReadiness::READY;
+  }
+
+  if (presentation.preparing &&
+      presentation.preparing->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
+      presentation.preparing->useAdmission ==
+          KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::UNAVAILABLE)
+    return InitialVideoPlaybackReadiness::WAITING_FOR_PHYSICAL_PRESENTATION;
+
+  return InitialVideoPlaybackReadiness::UNAVAILABLE;
+}
+
 bool CWinSystemWaylandVulkan::RequestSystemNeutralOutputPolicy(
     KODI::VIDEO::OutputSurfaceEncoding encoding,
     KODI::VIDEO::OutputColorPrimaries outputPrimaries) noexcept
@@ -11771,6 +11957,7 @@ bool CWinSystemWaylandVulkan::RequestSystemNeutralOutputPolicy(
 
 void CWinSystemWaylandVulkan::DetachVideoRenderManager(CRenderManager& renderManager)
 {
+  m_terminalVideoProducerBaselineHandoff.reset();
   // The RenderManager publication is a non-owning borrow. Only the exact
   // manager that established the publication may revoke it.
   if (m_renderManager != &renderManager)
@@ -11782,6 +11969,36 @@ void CWinSystemWaylandVulkan::DetachVideoRenderManager(CRenderManager& renderMan
         static_cast<void*>(m_renderManager),
         static_cast<void*>(&renderManager));
     return;
+  }
+
+  // RenderManager's shutdown invalidation has already revoked the old logical output
+  // transaction, but PTA can still name the exact physically ACTIVE predecessor. Preserve that
+  // tuple in its shadow observer before the canonical idle-SDR command is drained. This is only
+  // a requalification seed: the exact target/surface generations are rechecked by RenderManager
+  // and it grants no presentation authority by itself.
+  const auto physical = GetPresentationTargetAuthority().Snapshot();
+  if (physical.active && m_runtimeController)
+  {
+    auto* const owner = m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+        physical.active->generation, physical.active->identity);
+    const auto* const wayland = owner ? owner->WaylandTarget() : nullptr;
+    if (owner && wayland && wayland->Target().IsReady() &&
+        wayland->Target().Identity().presentationGeneration == physical.active->generation.value &&
+        wayland->Target().Identity().surface == physical.active->identity.surface &&
+        wayland->Target().Identity().drawable == physical.active->identity.drawable)
+    {
+      const auto& realization = wayland->Realization();
+      const KODI::VIDEO::OutputSurfacePreparationProducerFacts surfaceFacts{
+          KODI::VIDEO::OutputPreparationAvailability::AVAILABLE,
+          realization.surfaceEncoding, realization.channelDepth, realization.range,
+          KODI::VIDEO::OutputPreparationSupport::UNSUPPORTED};
+      static_cast<void>(renderManager.StageVulkanExistingOutputBaseline(
+          owner->OwnerInstanceIdentity(), owner->Generation(),
+          wayland->Target().Identity().surface, wayland->Target().Identity().drawable,
+          wayland->Target().Identity().presentationGeneration,
+          wayland->Target().Identity().swapchainGeneration,
+          wayland->Target().Identity().executionContext.contextGeneration, surfaceFacts));
+    }
   }
 
   KODI_VULKAN_DIAGNOSTIC_LOG(
@@ -11838,6 +12055,45 @@ void CWinSystemWaylandVulkan::DetachVideoRenderManager(CRenderManager& renderMan
   // refreshes are system-neutral GUI successors, not permanently gated video
   // environment successors.
   ClearVideoRuntimeIntentAfterRendererShutdown();
+
+  // Transfer exact terminal producer evidence to the surviving platform owner. The RenderManager
+  // query succeeds only after renderer destruction, physical slot reconciliation, mailbox drain,
+  // and removal of its current output authorization. The physical/runtime identities keep this
+  // evidence scoped to the exact still-active output; it grants no video or presentation authority.
+  const auto terminalQualification =
+      renderManager.TerminalVideoProducerHandoffQualification();
+  const auto terminalPresentation = GetPresentationTargetAuthority().Snapshot();
+  if (terminalQualification && terminalPresentation.active &&
+      terminalPresentation.active->AdmitsNewUse() && m_runtimeController)
+  {
+    auto* const terminalRuntime = m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+        terminalPresentation.active->generation, terminalPresentation.active->identity);
+    const auto* const terminalVideo = terminalRuntime ? terminalRuntime->VideoGraph() : nullptr;
+    const bool producerClosed =
+        terminalRuntime && !terminalRuntime->IsVideoFrameExpected() &&
+        !terminalRuntime->PresentedVideoSourceIdentity() &&
+        (!terminalVideo ||
+         (!terminalVideo->IsAcceptingNewWork() && !terminalVideo->HasPendingSubmission() &&
+          !terminalVideo->Producer().HasActiveTransaction()));
+    if (producerClosed)
+    {
+      m_terminalVideoProducerBaselineHandoff = TerminalVideoProducerBaselineHandoff{
+          {terminalPresentation.active->generation, terminalPresentation.active->identity},
+          terminalRuntime->OwnerInstanceIdentity(), terminalRuntime->Generation(),
+          *terminalQualification};
+      CLog::Log(LOGINFO,
+                "VIDEO-PRODUCER-PHYSICAL-BASELINE state=OBLIGATION_RETAINED "
+                "targetGeneration={} surfaceGeneration={} drawable={} runtimeOwner={} "
+                "runtimeGeneration={} qualification={} graphPresent={} graphOutstanding={} "
+                "videoExpected=0 currentSource=NONE",
+                terminalPresentation.active->generation.value,
+                terminalPresentation.active->identity.surface.generation,
+                terminalPresentation.active->identity.drawable.value,
+                terminalRuntime->OwnerInstanceIdentity().value, terminalRuntime->Generation(),
+                *terminalQualification, terminalVideo != nullptr,
+                terminalVideo && terminalVideo->HasOutstandingOwnership());
+    }
+  }
 
   // RenderManager is only a participant in the application-lifetime
   // color-policy authority. Its shutdown correctly revokes renderer-qualified

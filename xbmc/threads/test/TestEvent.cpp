@@ -791,6 +791,22 @@ TEST(TestApplicationWakeSignal, UnchangedGenerationCannotGrantWake)
   EXPECT_FALSE(signal.WaitForChangeFor(current, 0ms));
 }
 
+TEST(TestApplicationWakeSignal, CoalescedNotificationsPreserveAnEarlierOwnerSnapshot)
+{
+  CApplicationWakeSignal signal;
+  const auto beforeIteration = signal.Snapshot();
+  signal.Notify();
+  signal.Notify();
+  signal.Notify();
+  EXPECT_TRUE(signal.WaitForChangeFor(beforeIteration, 0ms));
+  EXPECT_TRUE(signal.WaitForChangeFor(beforeIteration, 0ms))
+      << "observing a notification does not consume another owner's generation";
+  const auto afterService = signal.Snapshot();
+  EXPECT_FALSE(signal.WaitForChangeFor(afterService, 0ms));
+  signal.Notify();
+  EXPECT_TRUE(signal.WaitForChangeFor(afterService, 0ms));
+}
+
 TEST(TestApplicationWakeSignal, CloseIsTerminalAndReleasesWaiter)
 {
   CApplicationWakeSignal signal;
@@ -802,6 +818,29 @@ TEST(TestApplicationWakeSignal, CloseIsTerminalAndReleasesWaiter)
   EXPECT_TRUE(released);
   EXPECT_TRUE(signal.IsClosed());
   EXPECT_TRUE(signal.WaitForChangeFor(observed, 0ms));
+}
+
+TEST(TestApplicationWakeSignal, DetailedWaitReturnsExactGenerationAndClosureSnapshot)
+{
+  CApplicationWakeSignal signal;
+  const auto instanceIdentity = signal.DiagnosticInstanceIdentity();
+  const auto observed = signal.Snapshot();
+  const auto timeout = signal.WaitForChangeForDetailed(observed, 0ms);
+  EXPECT_FALSE(timeout.notified);
+  EXPECT_FALSE(timeout.closedAtReturn);
+  EXPECT_EQ(timeout.generationAtReturn, observed);
+
+  signal.Notify(ApplicationWakeReason::FRAME_CALLBACK, 77);
+  const auto notified = signal.WaitForChangeForDetailed(observed, 0ms);
+  EXPECT_TRUE(notified.notified);
+  EXPECT_FALSE(notified.closedAtReturn);
+  EXPECT_EQ(notified.generationAtReturn, observed + 1);
+
+  signal.Close();
+  const auto closed = signal.WaitForChangeForDetailed(notified.generationAtReturn, 0ms);
+  EXPECT_TRUE(closed.closedAtReturn);
+  EXPECT_EQ(closed.generationAtReturn, notified.generationAtReturn + 1);
+  EXPECT_EQ(signal.DiagnosticInstanceIdentity(), instanceIdentity);
 }
 
 TEST(TestApplicationWakeSignal, ClosedPortCannotAccumulateNewNotifications)

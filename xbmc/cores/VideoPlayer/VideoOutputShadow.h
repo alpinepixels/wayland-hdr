@@ -755,6 +755,11 @@ public:
       OutputCoordinatorActivationTicket& ticket);
   [[nodiscard]] bool StageExistingPhysicalBaseline(
       OutputExistingPhysicalBaselineFacts facts) noexcept;
+  [[nodiscard]] const std::optional<OutputExistingPhysicalBaselineFacts>&
+  ExistingPhysicalBaseline() const noexcept
+  {
+    return m_existingPhysicalBaseline;
+  }
   [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
       const OutputExistingPhysicalBaselineFacts& facts,
       const VideoOutputContracts& contracts) noexcept;

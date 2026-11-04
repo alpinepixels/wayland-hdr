@@ -7,6 +7,7 @@
  */
 
 #include "WinSystemWaylandEGLContext.h"
+#include "utils/FlightRecorder.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include <algorithm>
@@ -870,12 +871,16 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
   // it does not own or gate the platform cadence transaction.
   bool frameCallbackReady{};
   uint64_t callbackGeneration{};
+  const uint64_t comparisonOpportunity = KODI::UTILS::FlightRecorderIsEnabled()
+                                            ? KODI::UTILS::NextFlightDiagnosticIdentity()
+                                            : 0;
+  uint64_t feedbackId{};
   if (!ConsumeRenderFrameCallbackPermission(frameCallbackReady, callbackGeneration))
     frameCallbackReady = PrepareFrameCallbackNonBlocking(&callbackGeneration);
   // The callback remains the presentation permission, but it no longer blocks Kodi's owner.
   // Do not create presentation feedback for an EGL swap that is not going to happen.
   if (frameCallbackReady)
-    PrepareFramePresentation(true, false);
+    feedbackId = PrepareFramePresentation(true, false);
 
   {
     // The physical lock covers the EGL present operation itself. It must end
@@ -888,6 +893,26 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
     const auto admission = m_outputPresentationAdmission.load(std::memory_order_acquire);
     const bool physicalPresentationAllowed =
         AllowsPhysicalSurfacePresentation(admission, m_qualifiedPhysicalSurfaceLifetime);
+    const bool eglSwapWillBeAttempted =
+        physicalPresentationAllowed && rendered && frameCallbackReady;
+    const auto comparisonSurface = GetPresentationSurfaceIdentity();
+    const auto recordComparison = [&](KODI::UTILS::FlightEvent event, uint16_t result) {
+      const auto& draw = qualifiedDraw;
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, event, result,
+          static_cast<uint16_t>(event == KODI::UTILS::FlightEvent::ADMIT
+                                    ? KODI::UTILS::FlightRendererComparisonReason::EGL_PRESENT_DECISION
+                                    : KODI::UTILS::FlightRendererComparisonReason::EGL_PRESENT_RESULT),
+          {comparisonOpportunity, KODI::UTILS::CurrentFlightApplicationIteration(),
+           callbackGeneration, feedbackId, rendered, frameCallbackReady,
+           physicalPresentationAllowed, static_cast<uint64_t>(admission),
+           comparisonSurface ? comparisonSurface->generation : 0,
+           draw ? draw->identity.epoch : 0, draw ? draw->identity.sequence : 0,
+           draw ? draw->identity.timelineGeneration : 0});
+    };
+    recordComparison(eglSwapWillBeAttempted ? KODI::UTILS::FlightEvent::ADMIT
+                                            : KODI::UTILS::FlightEvent::DEFER,
+                     static_cast<uint16_t>(eglSwapWillBeAttempted));
     if (!physicalPresentationAllowed && !AllowsGuiPresentation(admission))
     {
       CLog::Log(LOGERROR,
@@ -975,12 +1000,14 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
         const bool swapResult = m_eglContext.TrySwapBuffers();
         if (!swapResult)
         {
+          recordComparison(KODI::UTILS::FlightEvent::REJECT, 0);
           // For now we just hard fail if this fails
           // Theoretically, EGL_CONTEXT_LOST could be handled, but it needs to be checked
           // whether egl implementations actually use it (mesa does not)
           CEGLUtils::Log(LOGERROR, "eglSwapBuffers failed");
           throw std::runtime_error("eglSwapBuffers failed");
         }
+        recordComparison(KODI::UTILS::FlightEvent::COMPLETE, 1);
         KODI::VIDEO::CPresentationCadenceTrace::FinishSwap();
         if (qualifiedCandidate)
         {
@@ -1013,6 +1040,7 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
       // With no rendered swap this is also Kodi's normal pacing commit.
       GetMainSurface().commit();
       GetConnection()->GetDisplay().flush();
+      recordComparison(KODI::UTILS::FlightEvent::COMPLETE, 2);
     }
   }
 

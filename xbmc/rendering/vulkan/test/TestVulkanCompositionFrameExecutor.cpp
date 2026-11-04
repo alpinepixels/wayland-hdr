@@ -588,28 +588,31 @@ protected:
     return acquired == VulkanCompletedVideoTargetReadStatus::ACQUIRED;
   }
 
-  bool BuildOutputFixture(bool hdr)
+  bool BuildOutputFixture(bool hdr, std::size_t targetCount = 1)
   {
-    auto image = CreateVulkanOwnedImage(ImageApi(), Physical, Device,
-                                        {Context(), VulkanGuiWorkingTargetContract::FORMAT, {4, 4},
-                                         VulkanGuiWorkingTargetContract::USAGE});
-    if (!image.image)
-      return false;
-    auto offscreenApi = OffscreenApi();
-    offscreenApi.cmdPipelineBarrier = CompositionOutputBarrier;
-    auto target = std::make_unique<VulkanOffscreenTarget>(std::move(image.image), *commands, *completion,
-                                                          Context(), offscreenApi);
-    if (target->State() != VulkanOffscreenTargetState::READY || !target->Image() ||
-        target->Image()->Layout() != VK_IMAGE_LAYOUT_UNDEFINED)
-      return false;
     std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
-    targets.emplace_back(std::move(target));
+    for (std::size_t i = 0; i < targetCount; ++i)
+    {
+      auto image = CreateVulkanOwnedImage(ImageApi(), Physical, Device,
+                                          {Context(), VulkanGuiWorkingTargetContract::FORMAT, {4, 4},
+                                           VulkanGuiWorkingTargetContract::USAGE});
+      if (!image.image)
+        return false;
+      auto offscreenApi = OffscreenApi();
+      offscreenApi.cmdPipelineBarrier = CompositionOutputBarrier;
+      auto target = std::make_unique<VulkanOffscreenTarget>(std::move(image.image), *commands,
+                                                            *completion, Context(), offscreenApi);
+      if (target->State() != VulkanOffscreenTargetState::READY || !target->Image() ||
+          target->Image()->Layout() != VK_IMAGE_LAYOUT_UNDEFINED)
+        return false;
+      targets.emplace_back(std::move(target));
+    }
     outputPool = std::make_unique<VulkanCompositionTargetPool>(std::move(targets), *completion,
                                                                 Context(), VkExtent2D{4, 4},
                                                                 hdr ? VulkanCompositionWorkingMode::HDR_LINEAR_BT2020
                                                                     : VulkanCompositionWorkingMode::SDR_LINEAR_BT709,
                                                                 hdr ? 22 : 21);
-    return outputPool->SlotCount() == 1;
+    return outputPool->SlotCount() == targetCount;
   }
 
   bool ProduceGuiLease(std::optional<VulkanGuiCompletedTargetLease>& lease,
@@ -627,6 +630,44 @@ protected:
                VulkanGuiTargetPoolStatus::ACQUIRED;
   }
 };
+}
+
+TEST_F(VulkanCompositionFrameExecutorFixture,
+       CompositionPoolSnapshotEnumeratesOccupiedSlotsWithoutPollingOrAcquiring)
+{
+  ASSERT_TRUE(BuildOutputFixture(false, 2));
+  std::array<VulkanCompositionTargetLease, 2> leases;
+  std::array<VulkanCompletionToken, 2> tokens;
+  // BuildGuiFixture leaves the fake counter at UINT64_MAX to observe its
+  // completion. Restore the actual last-issued value before issuing new work.
+  state.counter = completion->LastAllocatedValue();
+  for (std::size_t index = 0; index < leases.size(); ++index)
+  {
+    auto& lease = leases[index];
+    ASSERT_EQ(outputPool->Acquire(lease), VulkanCompositionTargetPoolStatus::ACQUIRED);
+    ASSERT_EQ(completion->IssueMarker(tokens[index]), VulkanCompletionIssueStatus::SUCCESS);
+    ASSERT_EQ(lease.MarkPending(tokens[index]), VulkanCompositionTargetPoolStatus::PENDING);
+  }
+  const auto beforePolls = state.counterQueries;
+  for (std::size_t slot = 0; slot < leases.size(); ++slot)
+  {
+    const auto observation = outputPool->ObserveSlot(slot);
+    ASSERT_TRUE(observation);
+    EXPECT_EQ(observation->state, VulkanCompositionTargetSlotState::PENDING);
+    EXPECT_EQ(observation->identity, leases[slot].Identity());
+    EXPECT_EQ(observation->producerCompletion, tokens[slot]);
+    EXPECT_TRUE(observation->targetValid);
+  }
+  EXPECT_EQ(state.counterQueries, beforePolls);
+  VulkanCompositionTargetLease rejected;
+  EXPECT_EQ(outputPool->Acquire(rejected), VulkanCompositionTargetPoolStatus::NO_SLOT_AVAILABLE);
+  EXPECT_FALSE(rejected.IsValid());
+  for (std::size_t slot = 0; slot < leases.size(); ++slot)
+    EXPECT_EQ(outputPool->State(slot), VulkanCompositionTargetSlotState::PENDING);
+
+  auto stale = leases[0].Identity();
+  ++stale.targetGeneration;
+  EXPECT_FALSE(outputPool->DependentReadCount(stale).has_value());
 }
 
 TEST(VulkanCompositionFrameExecutorTest, InvalidInputIsRejectedBeforeAcquisition)

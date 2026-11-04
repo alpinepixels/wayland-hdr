@@ -223,6 +223,26 @@ TEST_F(VulkanOutputTargetPoolTest, AcquireReturnsExactHandleAndUndefinedLayout)
   EXPECT_EQ(lease.View().format, VK_FORMAT_R8G8B8A8_UNORM);
 }
 
+TEST_F(VulkanOutputTargetPoolTest, OwnerLocalSlotObservationDoesNotPollOrChangeOwnership)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto token = Marker();
+  ASSERT_EQ(lease.MarkSubmitted(token), VulkanOutputTargetPoolStatus::PENDING);
+  state.counterQueries = 0;
+
+  const auto observation = pool->ObserveSlot(0);
+  ASSERT_TRUE(observation);
+  EXPECT_EQ(observation->handle, lease.Handle());
+  EXPECT_EQ(observation->state, VulkanOutputTargetState::PENDING);
+  EXPECT_TRUE(observation->targetPresent);
+  EXPECT_TRUE(observation->targetValid);
+  EXPECT_EQ(observation->completion, token);
+  EXPECT_EQ(state.counterQueries, 0U);
+  EXPECT_EQ(pool->State(0), VulkanOutputTargetState::PENDING);
+}
+
 TEST_F(VulkanOutputTargetPoolTest, ExhaustionIsNonblocking)
 {
   auto pool = MakePool();

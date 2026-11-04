@@ -105,6 +105,7 @@ public:
   bool InitRenderSystem() override;
   [[nodiscard]] bool PrepareRenderFrame() override;
   bool PrepareVideoRenderer(CRenderManager& renderManager) override;
+  InitialVideoPlaybackReadiness GetInitialVideoPlaybackReadiness() const override;
   void DetachVideoRenderManager(CRenderManager& renderManager) override;
   bool SetVideoOutput(const VideoPicture* videoPicture) override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimePresentationEligibility
@@ -379,6 +380,7 @@ private:
   void AdmitStagedRuntimeOutputCandidate() noexcept;
   void ProgressPresentationTargetRetirement() noexcept;
   void ProgressPendingVideoGraphDetach() noexcept;
+  void ProgressTerminalVideoProducerBaseline() noexcept;
   //! Retire presentation roles only after terminal native-surface destruction succeeded.
   void RetirePresentationTargetsAfterSurfaceDestruction() noexcept;
   [[nodiscard]] bool UpdateRuntimeRecipeForVideoOutputTransition(
@@ -392,6 +394,30 @@ private:
     READY,
     WAITING_FOR_ACTIVE_PRESENTATION_RUNTIME,
     REJECTED,
+  };
+  struct OutputPreparationFactsDiagnostic
+  {
+    uint64_t calls{};
+    uint64_t runtimeOwner{};
+    uint64_t runtimeGeneration{};
+    uint64_t activeTargetGeneration{};
+    uint64_t preparingTargetGeneration{};
+    int status{-1};
+    int transitionStatus{-1};
+    const char* reason{"NOT_CALLED"};
+  };
+  struct TerminalVideoProducerBaselineHandoff
+  {
+    KODI::VIDEO::PresentationTargetUseCorrelation target;
+    KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner;
+    uint64_t runtimeGeneration{};
+    uint64_t producerQualificationGeneration{};
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+      return target.IsValid() && runtimeOwner.IsValid() && runtimeGeneration != 0 &&
+             producerQualificationGeneration != 0;
+    }
   };
   [[nodiscard]] OutputPreparationFactsStatus PublishActiveOutputPreparationFacts(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
@@ -456,11 +482,14 @@ private:
   };
   std::optional<VideoGeometryConsumeDiagnosticKey> m_lastVideoGeometryConsumeDiagnosticKey;
   KODI::UTILS::FlightRecorderTransitionDeduplicator m_queuedPreparationFlightDiagnostics;
+  KODI::UTILS::FlightRecorderTransitionDeduplicator m_pqOutputSelectionFlightDiagnostics;
 
   KODI::VIDEO::OutputSurfacePreparationProducerOwner m_outputPreparationSurfaceOwner;
   KODI::VIDEO::GuiCompositePreparationProducerOwner m_outputPreparationGuiOwner;
   KODI::VIDEO::OutputOwnerInstanceIdentity m_outputPreparationRuntimeOwner;
   uint64_t m_outputPreparationSwapchainGeneration{};
+  OutputPreparationFactsDiagnostic m_outputPreparationFactsDiagnostic;
+  std::optional<TerminalVideoProducerBaselineHandoff> m_terminalVideoProducerBaselineHandoff;
 
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
   std::mutex m_firstPresentationFeedbackMutex;
@@ -571,6 +600,8 @@ private:
       m_prepareGuiCompositeForTesting;
   std::function<std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>()>
       m_guiCompositeSnapshotForTesting;
+  std::function<bool(const KODI::VIDEO::GuiCompositeResourceIdentity&)>
+      m_guiCompositeResourceTerminalForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
       m_setCandidatePqAttachmentAuthorityForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>

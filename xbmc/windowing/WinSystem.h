@@ -294,6 +294,18 @@ public:
     static_cast<void>(renderManager);
     return true;
   }
+  enum class InitialVideoPlaybackReadiness
+  {
+    READY,
+    WAITING_FOR_PHYSICAL_PRESENTATION,
+    UNAVAILABLE
+  };
+  //! Startup media may be held in the existing playlist until its exact physical output owner
+  //! is ACTIVE. Backends without a deferred physical activation contract are ready by default.
+  virtual InitialVideoPlaybackReadiness GetInitialVideoPlaybackReadiness() const
+  {
+    return InitialVideoPlaybackReadiness::READY;
+  }
   virtual int GetBufferAge() { return 2; }
   //! \brief Bits per color channel of the presented output.
   virtual int GetOutputBitDepth() const { return 8; }

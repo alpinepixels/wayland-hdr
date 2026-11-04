@@ -103,7 +103,14 @@ std::vector<ADDON::RepoInfo> CCompileInfo::LoadOfficialRepoInfos()
 
 std::vector<std::string> CCompileInfo::GetAvailableWindowSystems()
 {
-  return StringUtils::Split("@CORE_PLATFORM_NAME_LC@", ' ');
+  auto windowSystems = StringUtils::Split("@CORE_PLATFORM_NAME_LC@", ' ');
+#if @HAS_WAYLAND_VULKAN_WINDOW_SYSTEM@
+  // This is a renderer-specific factory alias, not a separate Kodi platform port.
+  // Include it in the pre-startup selector list so --windowing validation agrees with
+  // the Vulkan Wayland window system registered during Linux platform initialization.
+  windowSystems.emplace_back("wayland-vulkan");
+#endif
+  return windowSystems;
 }
 
 std::vector<std::string> CCompileInfo::GetAvailableAudioBackends()

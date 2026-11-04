@@ -83,6 +83,15 @@ public:
   {
     return m_request.videoSourceIdentity;
   }
+  [[nodiscard]] const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>&
+  CurrentWorkTicket() const noexcept
+  {
+    return m_request.workTicket;
+  }
+  [[nodiscard]] VulkanCompositionTargetIdentity CurrentSourceTargetIdentity() const noexcept
+  {
+    return m_request.sourceView.identity;
+  }
   [[nodiscard]] VulkanOutputTargetHandle OutputHandle() const noexcept
   {
     return m_outputLease.Handle();

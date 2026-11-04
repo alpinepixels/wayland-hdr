@@ -378,6 +378,19 @@ VulkanRuntimeFrameCoordinatorStatus
 VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparation(
     CRenderManager& renderManager) noexcept
 {
+  return ProgressQueuedVideoGuiPreparationImpl(&renderManager, false);
+}
+
+VulkanRuntimeFrameCoordinatorStatus
+VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparationForDetach() noexcept
+{
+  return ProgressQueuedVideoGuiPreparationImpl(nullptr, true);
+}
+
+VulkanRuntimeFrameCoordinatorStatus
+VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparationImpl(
+    CRenderManager* renderManager, bool videoDetach) noexcept
+{
   if (!m_preparedVideoGui)
     return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
 
@@ -389,7 +402,7 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparation(
     if (state == VulkanCompositionFrameStatus::PENDING)
       return VulkanRuntimeFrameCoordinatorStatus::PENDING;
     if (state != VulkanCompositionFrameStatus::COMPLETE)
-      return state == VulkanCompositionFrameStatus::CONTAINED
+      return state == VulkanCompositionFrameStatus::CONTAINED || videoDetach
                  ? VulkanRuntimeFrameCoordinatorStatus::PENDING
                  : VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
     m_preparedVideoGui->completed = executor.TakeCompleted();
@@ -418,9 +431,10 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparation(
                 std::optional{m_preparedVideoGui->guiContent}
           : executor.HasGuiLeaseFor(m_preparedVideoGui->guiContent);
   const bool stillAuthoritative =
-      renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) ==
+      !videoDetach && renderManager &&
+      renderManager->GetVideoPresentationWorkTicketState(snapshot.workTicket) ==
           KODI::VIDEO::VideoPresentationWorkTicketState::VALID &&
-      renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot) &&
+      renderManager->ValidateVideoPresentationPreparationSnapshot(snapshot) &&
       guiRuntimeStillExact && guiSnapshotStillExact;
 
   if (!stillAuthoritative)
@@ -438,8 +452,9 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparation(
         LOGINFO,
         "VULKAN-VIDEO-PREPARATION phase=CANCELLED result=RETIRED reason={} "
         "source={}:{}:{} ticket={} gpuWorkTerminal=true",
-        guiRuntimeStillExact && guiSnapshotStillExact ? "LIVE_TICKET_REVOKED_OR_SNAPSHOT_STALE"
-                                                       : "GUI_SNAPSHOT_AUTHORITY_INVALID",
+        videoDetach ? "VIDEO_GRAPH_DETACH_AUTHORITY_REVOKED"
+        : guiRuntimeStillExact && guiSnapshotStillExact ? "LIVE_TICKET_REVOKED_OR_SNAPSHOT_STALE"
+                                                        : "GUI_SNAPSHOT_AUTHORITY_INVALID",
         source.epoch, source.sequence, source.timelineGeneration, ticket);
     return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
   }

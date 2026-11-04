@@ -7,8 +7,9 @@ BIN=${KODI_BIN:-$BUILD/kodi.bin}
 DESKTOP=${XDG_DESKTOP_DIR:-$HOME/Desktop}
 VIDEO_MODE=${KODI_VULKAN_VIDEO_MODE:-NORMAL}
 FLIGHT_PROFILE=${KODI_VULKAN_FLIGHT_PROFILE:-FULL}
+SCENARIO=${KODI_FLIGHT_SCENARIO:-unspecified}
 case "$FLIGHT_PROFILE" in
-  FULL|CLOCK_CADENCE|VULKAN_PRESENTATION|SHUTDOWN_OWNERSHIP) ;;
+  FULL|CLOCK_CADENCE|VULKAN_PRESENTATION|SHUTDOWN_OWNERSHIP|SLOT_ADMISSION|OWNER_PROGRESS|RENDERER_COMPARISON) ;;
   *)
     printf 'Unsupported KODI_VULKAN_FLIGHT_PROFILE: %s\n' "$FLIGHT_PROFILE" >&2
     exit 2
@@ -19,7 +20,74 @@ if [[ "$VIDEO_MODE" != NORMAL && "$VIDEO_MODE" != VIDEO_ONLY ]]; then
   # selection explicitly so an archive never mislabels a flight from its requested string.
   VIDEO_MODE=NORMAL
 fi
+if [[ ! "$SCENARIO" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  printf 'KODI_FLIGHT_SCENARIO must contain only letters, digits, _ or -\n' >&2
+  exit 2
+fi
 export KODI_VULKAN_VIDEO_MODE="$VIDEO_MODE"
+if [[ ! -x "$BIN" ]]; then
+  printf 'Preflight failed: Kodi binary is not executable: %s\n' "$BIN" >&2
+  exit 2
+fi
+KODI_HELP=$("$BIN" --help 2>&1) || {
+  printf 'Preflight failed: installed Kodi --help probe failed.\n' >&2
+  exit 2
+}
+AVAILABLE_WINDOW_SYSTEMS=$(sed -n 's/.*Available window systems are: //p' <<<"$KODI_HELP" | head -n 1)
+if [[ -z "$AVAILABLE_WINDOW_SYSTEMS" ]]; then
+  printf 'Preflight failed: executable does not advertise its available window systems.\n' >&2
+  exit 2
+fi
+requested_windowing=
+requested_renderer=auto
+for argument in "$@"; do
+  case "$argument" in
+    --windowing=*) requested_windowing=${argument#--windowing=} ;;
+    --renderer=*) requested_renderer=${argument#--renderer=} ;;
+  esac
+done
+if [[ -n "$requested_windowing" ]] &&
+   ! tr ', ' '\n\n' <<<"$AVAILABLE_WINDOW_SYSTEMS" | grep -Fxq -- "$requested_windowing"; then
+  printf 'Preflight failed: installed Kodi does not expose requested window system %s (available: %s).\n' \
+    "$requested_windowing" "$AVAILABLE_WINDOW_SYSTEMS" >&2
+  exit 2
+fi
+if [[ -n "$requested_windowing" ]]; then
+  case "$requested_renderer:$requested_windowing" in
+    vulkan:wayland-vulkan|gl:wayland|auto:*) ;;
+    *)
+      printf 'Preflight failed: renderer/window-system combination is incompatible: renderer=%s windowing=%s.\n' \
+        "$requested_renderer" "$requested_windowing" >&2
+      exit 2
+      ;;
+  esac
+fi
+if [[ ${KODI_FLIGHT_DRY_RUN:-0} == 1 ]]; then
+  if [[ ! -r "$SRC/AGENTS.md" || ! -r "$(dirname "$0")/analyze.py" ]]; then
+    printf 'Preflight failed: source or analyzer path is unavailable.\n' >&2
+    exit 2
+  fi
+  if [[ ! -d "$DESKTOP" || ! -w "$DESKTOP" ]]; then
+    printf 'Preflight failed: evidence destination is not writable: %s\n' "$DESKTOP" >&2
+    exit 2
+  fi
+  for argument in "$@"; do
+    if [[ "$argument" != -* ]]; then
+      if [[ ! -f "$argument" || ! -r "$argument" ]]; then
+        printf 'Preflight failed: media argument is missing or unreadable: %s\n' \
+          "$argument" >&2
+        exit 2
+      fi
+    fi
+  done
+  printf 'Preflight OK (no capture files created; Kodi not launched)\n'
+  printf 'source=%s\nhead=%s\nprofile=%s\nscenario=%s\nbinary=%s\n' \
+    "$SRC" "$(git -C "$SRC" rev-parse HEAD)" "$FLIGHT_PROFILE" "$SCENARIO" "$BIN"
+  printf 'command='
+  printf '%q ' "$BIN" "$@"
+  printf '\n'
+  exit 0
+fi
 mkdir -p "$DESKTOP"
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 OUT=$(mktemp -d "$DESKTOP/kodi-vulkan-flight-$STAMP-XXXXXX")
@@ -45,6 +113,7 @@ git -C "$SRC" ls-files -z --others --exclude-standard |
 printf 'selected_mode=%s\nselector=KODI_VULKAN_VIDEO_MODE\n' "$VIDEO_MODE" \
   > "$OUT/kodi/video-diagnostic-config.txt"
 printf 'flight_profile=%s\n' "$FLIGHT_PROFILE" >> "$OUT/kodi/video-diagnostic-config.txt"
+printf 'scenario=%s\n' "$SCENARIO" >> "$OUT/kodi/video-diagnostic-config.txt"
 uname -a > "$OUT/system/uname.txt"
 cat /etc/fedora-release > "$OUT/system/fedora-release.txt" 2>&1 || true
 env | sort | rg '^(WAYLAND|XDG_SESSION|DISPLAY|VK_|AMD|DRI|KODI_)' > "$OUT/system/runtime-env.txt" || true
@@ -110,6 +179,11 @@ export KODI_VULKAN_FLIGHT_PROFILE="$FLIGHT_PROFILE"
   printf 'recorder_path=%s\n' "$KODI_VULKAN_FLIGHT_RECORDER"
   printf 'event_capacity=%s\n' "$KODI_VULKAN_FLIGHT_RECORDER_EVENTS"
   printf 'profile=%s\n' "$FLIGHT_PROFILE"
+  printf 'profile_data_root=%s\n' "${KODI_DATA:-$HOME/.kodi}"
+  printf 'recording_window=KODI_PROCESS_LIFETIME\n'
+  printf 'recording_activation=recorder_init_before_first_event;profile_filter_before_reservation\n'
+  printf 'recording_deactivation=normal_process_exit_after_owner_shutdown\n'
+  printf 'mid_session_arm=UNAVAILABLE;use_direct_media_launch_to_avoid_menu_preamble\n'
   printf 'opt_in=KODI_VULKAN_FLIGHT_RECORDER absolute JSONL path\n'
   printf 'durable_sidecar=%s.flightbin\n' "$KODI_VULKAN_FLIGHT_RECORDER"
 } > "$OUT/kodi/flight-recorder-config.txt"
@@ -118,6 +192,7 @@ printf '%q ' "$BIN" "$@" >> "$OUT/kodi/command.txt"
 printf '\n' >> "$OUT/kodi/command.txt"
 date --iso-8601=ns > "$OUT/kodi/launch-time.txt"
 date +%s > "$OUT/kodi/launch-epoch.txt"
+date +%s%N > "$OUT/kodi/launch-epoch-ns.txt"
 "$(dirname "$0")/capture-drm-link-snapshots.sh" "$OUT/system/drm-link-snapshots.txt" &
 DRM_SNAPSHOT_PID=$!
 stop_drm_snapshotter()
@@ -137,12 +212,31 @@ stop_drm_snapshotter
 trap - EXIT INT TERM
 printf '%s\n' "$KODI_STATUS" > "$OUT/kodi/exit-status.txt"
 date --iso-8601=ns > "$OUT/kodi/exit-time.txt"
-cp "$HOME/.kodi/temp/kodi.log" "$OUT/kodi/kodi.log" 2>/dev/null || true
+KODI_PROFILE_DATA=${KODI_DATA:-"$HOME/.kodi"}
+PROFILE_LOG="$KODI_PROFILE_DATA/temp/kodi.log"
+if [[ -f "$PROFILE_LOG" ]] && python3 - "$PROFILE_LOG" \
+   "$(cat "$OUT/kodi/launch-epoch-ns.txt")" <<'PY'
+import os, sys
+try:
+    current = os.stat(sys.argv[1]).st_mtime_ns >= int(sys.argv[2])
+except (OSError, ValueError):
+    current = False
+raise SystemExit(0 if current else 1)
+PY
+then
+  cp "$PROFILE_LOG" "$OUT/kodi/kodi.log"
+  printf 'CURRENT_RUN copied=%s mtime=%s launch_epoch=%s\n' "$PROFILE_LOG" \
+    "$(stat -c %Y "$PROFILE_LOG")" "$(cat "$OUT/kodi/launch-epoch.txt")" \
+    > "$OUT/kodi/kodi-log-status.txt"
+else
+  printf 'STALE_OR_MISSING_PROFILE_LOG excluded=%s launch_epoch=%s\n' "$PROFILE_LOG" \
+    "$(cat "$OUT/kodi/launch-epoch.txt")" > "$OUT/kodi/kodi-log-status.txt"
+fi
 {
   printf 'Requested command: '
   cat "$OUT/kodi/command.txt"
   printf '\nSelected runtime evidence (verbatim Kodi log lines; not inferred):\n'
-  rg -n -i 'RENDERER-SELECTION .*selected=.*result=ACCEPTED|VIDEO-DECODE .*selected=|GUI-OUTPUT .*resolved=|WAYLAND-VULKAN render-system active|AV_PIX_FMT_(VULKAN|.*)' \
+  rg -n -i 'Starting Kodi \(|RENDERER-SELECTION .*selected=.*result=ACCEPTED|VIDEO-DECODE .*selected=|GUI-OUTPUT .*resolved=|WAYLAND-VULKAN render-system active|AV_PIX_FMT_(VULKAN|.*)' \
     "$OUT/kodi/kodi.log" "$OUT/kodi/console.log" 2>/dev/null || true
 } > "$OUT/kodi/runtime-selection-evidence.txt"
 SINCE="@$(cat "$OUT/kodi/launch-epoch.txt")"
@@ -151,8 +245,44 @@ journalctl --user -u pipewire --since "$SINCE" \
   > "$OUT/system/pipewire-journal.txt" 2>&1 || true
 coredumpctl info --since "$SINCE" > "$OUT/system/coredumps.txt" 2>&1 || true
 
+mkdir -p "$OUT/analysis"
+set +e
 python3 "$(dirname "$0")/analyze.py" "$OUT/kodi/vulkan-flight.jsonl" \
-  --out "$OUT/analysis" > "$OUT/analysis-summary.txt" 2>&1 || true
+  --out "$OUT/analysis" > "$OUT/analysis-summary.txt" 2>&1
+ANALYSIS_STATUS=$?
+set -e
+printf '%s\n' "$ANALYSIS_STATUS" > "$OUT/analysis/exit-status.txt"
 tar --zstd -cf "$ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")"
 printf 'Kodi exit=%s; evidence archive=%s\n' "$KODI_STATUS" "$ARCHIVE"
-exit "$KODI_STATUS"
+if (( KODI_STATUS != 0 )); then exit "$KODI_STATUS"; fi
+if (( ANALYSIS_STATUS != 0 )); then
+  printf 'Flight analysis failed; normal Kodi process exit is not qualified startup/playback.\n' >&2
+  exit 1
+fi
+if [[ ! -s "$OUT/kodi/kodi.log" ]] ||
+   ! rg -q 'Starting Kodi \(' "$OUT/kodi/runtime-selection-evidence.txt" ||
+   ! rg -q 'RENDERER-SELECTION .*result=ACCEPTED' "$OUT/kodi/runtime-selection-evidence.txt" ||
+   ! rg -q 'VIDEO-DECODE .*selected=' "$OUT/kodi/runtime-selection-evidence.txt" ||
+   ! rg -q 'GUI-OUTPUT .*result=ACCEPTED' "$OUT/kodi/runtime-selection-evidence.txt"; then
+  printf 'Flight lacks current-run Kodi startup and renderer/decode/GUI selection evidence.\n' >&2
+  exit 1
+fi
+if ! python3 - "$OUT/kodi/vulkan-flight.jsonl" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        header = json.loads(next(stream))
+        events = [json.loads(line) for line in stream if line.strip()]
+except (OSError, StopIteration, json.JSONDecodeError):
+    raise SystemExit(1)
+# Decoder and video-producer events are emitted only by real video-path work.
+if header.get("schema") not in (1, 2) or not any(
+        event.get("component") in (10, 15) for event in events):
+    raise SystemExit(1)
+PY
+then
+  printf 'No valid flight trace containing actual decoder/video-producer events; process exit alone is not success.\n' >&2
+  exit 1
+fi
+printf 'Qualified startup and video trace; evidence archive=%s\n' "$ARCHIVE"
+exit 0

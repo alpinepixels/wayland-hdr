@@ -244,6 +244,8 @@ public:
   bool m_AppFocused{true};
 
 private:
+  void StartDeferredStartupVideoPlaybackIfReady();
+
   enum class RenderIterationResult
   {
     FRAME_CALLBACK_PENDING,
@@ -263,6 +265,7 @@ private:
   int m_ExitCode{EXITCODE_QUIT};
   std::shared_ptr<CFileItem> m_itemCurrentFile; //!< Currently playing file
   CEvent m_playerEvent;
+  bool m_deferredStartupVideoPlayback{};
 };
 
 XBMC_GLOBAL_REF(CApplication,g_application);

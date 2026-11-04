@@ -141,6 +141,15 @@ TEST(TestFlightRecorder, FocusedProfilesAreStableAndKeepRejectEvidence)
   EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::CLOCK_CADENCE,
                                           FlightComponent::RENDER_MANAGER,
                                           FlightEvent::SELECT, 10));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::CLOCK_CADENCE,
+                                          FlightComponent::SDR_OUTPUT_LIFECYCLE,
+                                          FlightEvent::COMPLETE, 1));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::CLOCK_CADENCE,
+                                          FlightComponent::PQ_GUI_COORDINATOR,
+                                          FlightEvent::STATE, 13));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::CLOCK_CADENCE,
+                                          FlightComponent::RESOURCE_ADMISSION,
+                                          FlightEvent::DEFER, 3));
   EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::CLOCK_CADENCE,
                                            FlightComponent::GUI_APPLICATION,
                                            FlightEvent::SPAN_BEGIN, 4));
@@ -153,9 +162,307 @@ TEST(TestFlightRecorder, FocusedProfilesAreStableAndKeepRejectEvidence)
   EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::VULKAN_PRESENTATION,
                                           FlightComponent::WAYLAND_PRESENT,
                                           FlightEvent::STATE, 271));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::VULKAN_PRESENTATION,
+                                          FlightComponent::SDR_OUTPUT_LIFECYCLE,
+                                          FlightEvent::COMPLETE, 1));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::VULKAN_PRESENTATION,
+                                          FlightComponent::PQ_GUI_COORDINATOR,
+                                          FlightEvent::STATE, 13));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::VULKAN_PRESENTATION,
+                                          FlightComponent::RESOURCE_ADMISSION,
+                                          FlightEvent::DEFER, 3));
   EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::FULL,
                                           FlightComponent::GUI_APPLICATION,
                                           FlightEvent::SPAN_BEGIN, 4));
+}
+
+TEST(TestFlightRecorder, RendererComparisonProfileKeepsCommonAndBackendBoundaries)
+{
+  using namespace KODI::UTILS;
+  bool valid = false;
+  EXPECT_EQ(FlightRecorderProfile::RENDERER_COMPARISON,
+            ParseFlightRecorderProfile("renderer_comparison", valid));
+  EXPECT_TRUE(valid);
+  EXPECT_STREQ("RENDERER_COMPARISON",
+               FlightRecorderProfileName(FlightRecorderProfile::RENDERER_COMPARISON));
+  const auto allows = [](FlightComponent c, FlightEvent e, uint16_t r)
+  { return FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON, c, e, r); };
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_BEGIN, 360));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END, 361));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::STATE, 269));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::STATE, 300));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_BEGIN, 301));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END, 301));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::STATE, 302));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 2));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 41));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_END, 41));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::ADMIT, 362));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 364));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::REJECT, 365));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_COMMAND, FlightEvent::COMPLETE, 4));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::SELECT, 0));
+  EXPECT_FALSE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 4));
+
+  // A 40-second, 144-Hz comparison budget with sixteen common/backend events per
+  // refresh remains far below the recorder's existing four-million-event cap.
+  constexpr std::array<std::pair<FlightComponent, FlightEvent>, 16> eventMix{{
+      {FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN},
+      {FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_END},
+      {FlightComponent::RENDER_MANAGER, FlightEvent::STATE},
+      {FlightComponent::RENDER_MANAGER, FlightEvent::STATE},
+      {FlightComponent::RENDER_MANAGER, FlightEvent::STATE},
+      {FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_BEGIN},
+      {FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END},
+      {FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_BEGIN},
+      {FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END},
+      {FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE},
+      {FlightComponent::WAYLAND_PRESENT, FlightEvent::ADMIT},
+      {FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE},
+      {FlightComponent::OUTPUT_SLOT, FlightEvent::SUBMIT},
+      {FlightComponent::VULKAN_COMMAND, FlightEvent::SUBMIT},
+      {FlightComponent::VULKAN_COMMAND, FlightEvent::COMPLETE},
+      {FlightComponent::PQ_GUI_COORDINATOR, FlightEvent::TRANSFER},
+  }};
+  constexpr std::array<uint16_t, 16> reasons{2, 2, 269, 300, 302, 360, 361, 301, 301,
+                                             333, 362, 364, 201, 1, 2, 1};
+  std::size_t retained{};
+  for (unsigned int refresh = 0; refresh < 40 * 144; ++refresh)
+  {
+    for (std::size_t i = 0; i < eventMix.size(); ++i)
+      retained += allows(eventMix[i].first, eventMix[i].second, reasons[i]);
+  }
+  EXPECT_EQ(40U * 144U * eventMix.size(), retained);
+  EXPECT_LT(retained, 1000000U);
+}
+
+TEST(TestFlightRecorder, OwnerProgressProfileKeepsWaitAndFiltersPermitPolls)
+{
+  using namespace KODI::UTILS;
+  bool valid = false;
+  EXPECT_EQ(FlightRecorderProfile::OWNER_PROGRESS,
+            ParseFlightRecorderProfile("owner_progress", valid));
+  EXPECT_TRUE(valid);
+  EXPECT_STREQ("OWNER_PROGRESS", FlightRecorderProfileName(FlightRecorderProfile::OWNER_PROGRESS));
+  const auto allows = [](FlightComponent c, FlightEvent e, uint16_t r)
+  { return FlightRecorderProfileAllows(FlightRecorderProfile::OWNER_PROGRESS, c, e, r); };
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 39));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_END, 39));
+  for (const uint16_t reason : {3, 18, 19, 20})
+  {
+    EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, reason));
+    EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_END, reason));
+  }
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 41));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_END, 41));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 40));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::STATE, 300));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_BEGIN, 301));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END, 301));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::STATE, 301));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::STATE, 302));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 114));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::ADMIT, 101));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::ADMIT, 115));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::SPAN_BEGIN, 274));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::SPAN_END, 275));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::SUBMIT, 308));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 309));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::RETIRE, 116));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::ADMIT, 116));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::DEFER, 113));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 0));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::SELECT, 0));
+  EXPECT_TRUE(allows(FlightComponent::PQ_GUI_COORDINATOR, FlightEvent::STATE, 7));
+  EXPECT_TRUE(allows(FlightComponent::PQ_GUI_COORDINATOR, FlightEvent::STATE, 8));
+  EXPECT_TRUE(allows(FlightComponent::PQ_GUI_COORDINATOR, FlightEvent::STATE, 9));
+  EXPECT_FALSE(allows(FlightComponent::PQ_GUI_COORDINATOR, FlightEvent::STATE, 3));
+  EXPECT_FALSE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END, 11));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 297));
+  EXPECT_FALSE(allows(FlightComponent::GUI_OUTPUT_LIFECYCLE, FlightEvent::STATE, 343));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 93));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 94));
+  EXPECT_FALSE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 92));
+}
+
+TEST(TestFlightRecorder, OwnerProgressDeduplicatesOnlyUnchangedExactPqSelection)
+{
+  using namespace KODI::UTILS;
+  FlightRecorderTransitionDeduplicator deduplicator;
+  std::array<uint64_t, 12> facts{2, 500, 3, 9, 1, 7, 11, 13, 17, 19, 23, 101};
+  EXPECT_TRUE(FlightRecorderProfileAllowsTransition(
+      FlightRecorderProfile::OWNER_PROGRESS, FlightComponent::OUTPUT_SLOT,
+      FlightEvent::SELECT, 208, facts, deduplicator, 0));
+
+  // Feedback identity changes per opportunity, but the immutable output/source/completion tuple
+  // has not. OWNER_PROGRESS keeps one exact selection observation for that tuple.
+  facts[11] = 102;
+  EXPECT_FALSE(FlightRecorderProfileAllowsTransition(
+      FlightRecorderProfile::OWNER_PROGRESS, FlightComponent::OUTPUT_SLOT,
+      FlightEvent::SELECT, 208, facts, deduplicator, 0));
+  facts[10]++;
+  EXPECT_TRUE(FlightRecorderProfileAllowsTransition(
+      FlightRecorderProfile::OWNER_PROGRESS, FlightComponent::OUTPUT_SLOT,
+      FlightEvent::SELECT, 208, facts, deduplicator, 0));
+
+  // The same production helper preserves repeated records for all pre-existing profiles.
+  EXPECT_TRUE(FlightRecorderProfileAllowsTransition(
+      FlightRecorderProfile::FULL, FlightComponent::OUTPUT_SLOT, FlightEvent::SELECT,
+      208, facts, deduplicator, 1));
+  EXPECT_TRUE(FlightRecorderProfileAllowsTransition(
+      FlightRecorderProfile::FULL, FlightComponent::OUTPUT_SLOT, FlightEvent::SELECT,
+      208, facts, deduplicator, 1));
+}
+
+TEST(TestFlightRecorder, OwnerProgressMeasuredBurstFitsFourMillionWithDiagnosticAllowance)
+{
+  using namespace KODI::UTILS;
+  constexpr uint64_t kCapacity = 4'000'000;
+  constexpr uint64_t kObservedPeakSecondEvents = 52'191;
+  constexpr uint64_t kRenderManagerFrameMoveSnapshots = 11'145;
+  constexpr uint64_t kOutputSelectionSnapshots = 1'689;
+  constexpr uint64_t kDistinctOutputIdentitiesInPeakSecond = 102;
+  constexpr uint64_t kNewDiagnosticAllowancePerSecond = 2'000;
+  constexpr uint64_t kCaptureSeconds = 70;
+
+  FlightRecorderBudget budget;
+  budget.Configure(kCapacity);
+  FlightRecorderTransitionDeduplicator deduplicator;
+  uint64_t rawEvents = 0;
+  uint64_t reservationFailures = 0;
+
+  const auto emit = [&](FlightComponent component, FlightEvent event, uint16_t reason,
+                        uint64_t identity)
+  {
+    std::array<uint64_t, 12> facts{};
+    facts[0] = identity;
+    ++rawEvents;
+    if (FlightRecorderProfileAllowsTransition(FlightRecorderProfile::OWNER_PROGRESS,
+                                              component, event, reason, facts, deduplicator, 0))
+    {
+      uint64_t index{};
+      reservationFailures += !budget.Reserve(index);
+    }
+  };
+
+  for (uint64_t second = 0; second < kCaptureSeconds; ++second)
+  {
+    const uint64_t base = second * 1'000'000;
+    // Dominant exact family counts from the highest retained one-second interval.
+    for (uint64_t i = 0; i < kRenderManagerFrameMoveSnapshots; ++i)
+      emit(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END, 11, base + 5 + i);
+    for (uint64_t i = 0; i < 10'537; ++i)
+      emit(FlightComponent::VIDEO_RENDERER, FlightEvent::COMPLETE, 0, base + 20'001 + i);
+    for (uint64_t i = 0; i < 11'061; ++i)
+      emit(FlightComponent::WAYLAND_PRESENT, FlightEvent::ADMIT, 115, base + 37'000 + i);
+    for (uint64_t i = 0; i < 10'976; ++i)
+      emit(FlightComponent::WAYLAND_PRESENT, FlightEvent::RETIRE, 116, base + 49'000 + i);
+    for (uint64_t i = 0; i < 1'689; ++i)
+    {
+      const uint64_t identityIndex =
+          i * kDistinctOutputIdentitiesInPeakSecond / kOutputSelectionSnapshots;
+      std::array<uint64_t, 12> facts{};
+      facts[0] = base + identityIndex + 1; // source sequence: stable for repeated selections
+      facts[3] = 1;                        // pool generation
+      facts[4] = identityIndex % 2;        // target slot
+      facts[5] = identityIndex + 1;        // slot generation
+      facts[6] = identityIndex + 1;        // target generation
+      facts[7] = 3;                        // candidate
+      facts[8] = 7;                        // runtime generation
+      facts[9] = 9;                        // execution context generation
+      facts[10] = identityIndex + 100;     // exact producer completion token
+      facts[11] = i + 1;                   // new presentation feedback identity
+      ++rawEvents;
+      if (FlightRecorderProfileAllowsTransition(
+              FlightRecorderProfile::OWNER_PROGRESS, FlightComponent::OUTPUT_SLOT,
+              FlightEvent::SELECT, 208, facts, deduplicator, 0))
+      {
+        uint64_t index{};
+        reservationFailures += !budget.Reserve(index);
+      }
+    }
+    // Remaining observed family volume is conservatively represented by a currently accepted
+    // composition state event. The additional allowance covers application call-boundary spans
+    // retained by OWNER_PROGRESS, plus app wait/wake and PQ lifecycle transitions.
+    for (uint64_t i = 0; i < 6'783 + kNewDiagnosticAllowancePerSecond; ++i)
+      emit(FlightComponent::COMPOSITION, FlightEvent::STATE, 311, base + 70'000 + i);
+  }
+
+  const uint64_t expectedPerSecond = kObservedPeakSecondEvents -
+      kRenderManagerFrameMoveSnapshots -
+      (kOutputSelectionSnapshots - kDistinctOutputIdentitiesInPeakSecond) +
+      kNewDiagnosticAllowancePerSecond;
+  const uint64_t expectedRetained = expectedPerSecond * kCaptureSeconds;
+  EXPECT_EQ(expectedRetained, budget.Reserved());
+  EXPECT_LT(expectedRetained, kCapacity);
+  EXPECT_GT(kCapacity - expectedRetained, kCapacity / 4);
+  EXPECT_EQ(0U, budget.Dropped());
+  EXPECT_EQ(0U, reservationFailures);
+  EXPECT_GT(rawEvents, budget.Reserved());
+}
+
+TEST(TestFlightRecorder, SlotAdmissionProfileKeepsLineageAndSuppressesOnlyNamedPolls)
+{
+  using namespace KODI::UTILS;
+  bool valid{};
+  EXPECT_EQ(FlightRecorderProfile::SLOT_ADMISSION,
+            ParseFlightRecorderProfile("slot_admission", valid));
+  EXPECT_TRUE(valid);
+  EXPECT_STREQ("SLOT_ADMISSION", FlightRecorderProfileName(FlightRecorderProfile::SLOT_ADMISSION));
+
+  const auto allows = [](FlightComponent component, FlightEvent event, uint16_t reason)
+  {
+    return FlightRecorderProfileAllows(FlightRecorderProfile::SLOT_ADMISSION, component, event,
+                                       reason);
+  };
+  // Exact source, admission, GPU, output, feedback, and resource-lifetime lineage.
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SELECT, 10));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SUPERSEDE, 10));
+  EXPECT_TRUE(allows(FlightComponent::DECODER, FlightEvent::SUBMIT, 0));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_RENDERER, FlightEvent::SUBMIT, 0));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_OUTPUT_AUTHORITY, FlightEvent::TRANSFER, 0));
+  EXPECT_TRUE(allows(FlightComponent::RUNTIME, FlightEvent::STATE, 0));
+  EXPECT_TRUE(allows(FlightComponent::PLAYBACK_CONTROL, FlightEvent::STATE, 0));
+  EXPECT_TRUE(allows(FlightComponent::OUTPUT_ENVIRONMENT, FlightEvent::STATE, 0));
+  EXPECT_TRUE(allows(FlightComponent::RESOURCE_ADMISSION, FlightEvent::DEFER, 1));
+  EXPECT_TRUE(allows(FlightComponent::OUTPUT_SLOT, FlightEvent::FREE, 0));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_COMMAND, FlightEvent::COMPLETE, 0));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::SUBMIT, 0));
+  EXPECT_TRUE(allows(FlightComponent::PQ_GUI_COORDINATOR, FlightEvent::STATE, 13));
+  EXPECT_TRUE(allows(FlightComponent::SDR_OUTPUT_LIFECYCLE, FlightEvent::STATE, 101));
+  EXPECT_TRUE(allows(FlightComponent::GUI_ONLY_PQ_HANDOFF, FlightEvent::TRANSFER, 1));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::SELECT, 112));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 114));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 271));
+
+  // High-volume detail is removed without changing other profiles' historical decisions.
+  EXPECT_FALSE(allows(FlightComponent::GUI_OUTPUT_LIFECYCLE, FlightEvent::STATE, 343));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 344));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 270));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::REJECT, 283));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::DEFER, 348));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 349));
+  EXPECT_FALSE(allows(FlightComponent::VIDEO_DIAGNOSTIC, FlightEvent::STATE, 242));
+  EXPECT_FALSE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 93));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 324));
+
+  // Safety events remain retained except reason 283's per-predicate failures, which are
+  // represented by the exact call-level reason-271 decision in this profile.
+  EXPECT_TRUE(allows(FlightComponent::RUNTIME, FlightEvent::REJECT, 1));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_DIAGNOSTIC, FlightEvent::REJECT, 242));
+  EXPECT_TRUE(allows(FlightComponent::OUTPUT_SLOT, FlightEvent::REVOKE, 0));
+
+  // Existing profiles are intentionally unchanged: notably VULKAN_PRESENTATION continues to
+  // retain reason-283 REJECT records through the common safety-event rule.
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::VULKAN_PRESENTATION,
+                                          FlightComponent::WAYLAND_PRESENT,
+                                          FlightEvent::REJECT, 283));
+  EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::VULKAN_PRESENTATION,
+                                           FlightComponent::WAYLAND_PRESENT,
+                                           FlightEvent::STATE, 283));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::FULL,
+                                          FlightComponent::GUI_OUTPUT_LIFECYCLE,
+                                          FlightEvent::STATE, 343));
 }
 
 TEST(TestFlightRecorder, GuiNavigationProvenanceCrossesOwnersAndOnlyExactMaterializationClearsIt)

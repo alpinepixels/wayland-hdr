@@ -5,11 +5,14 @@
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 namespace KODI::WINDOWING::WAYLAND::TEST
 {
@@ -61,6 +64,19 @@ public:
       const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeRecipe;
+  }
+
+  static bool RuntimeRecipeUpdatePending(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeRecipeUpdatePending;
+  }
+
+  static bool RuntimeCandidateCanStageBesideActive(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController &&
+           KODI::RENDERING::VULKAN::TEST::
+               VulkanRuntimeGenerationControllerTestAccess::CanStageBesideActive(
+                   *system.m_runtimeController);
   }
 
   static OutputActivationDiagnosticSnapshot OutputActivationDiagnostics(
@@ -176,6 +192,20 @@ public:
     return system.m_pendingRuntimeOutputRequest;
   }
 
+  static std::array<uint64_t, 3> AbandonedVideoPreparationTarget(
+      const CWinSystemWaylandVulkan& system)
+  {
+    if (!system.m_abandonedVideoPreparationTarget)
+      return {};
+    const auto& target = *system.m_abandonedVideoPreparationTarget;
+    const bool cancellable =
+        system.m_runtimeController &&
+        system.m_runtimeController->CanCancelPreparingPresentationTarget(target.generation,
+                                                                          target.identity);
+    return {target.generation.value, target.identity.surface.generation,
+            static_cast<uint64_t>(cancellable)};
+  }
+
   static std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
   PendingRuntimeContentRequirement(CWinSystemWaylandVulkan& system)
   {
@@ -256,6 +286,31 @@ public:
     system.m_guiCompositeSnapshotForTesting = std::move(snapshot);
   }
 
+  static void SetGuiCompositeResourceTerminalForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::function<bool(const KODI::VIDEO::GuiCompositeResourceIdentity&)> isTerminal)
+  {
+    system.m_guiCompositeResourceTerminalForTesting = std::move(isTerminal);
+  }
+
+  static void SetGuiCompositeRetirementCoordinatorForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator)
+  {
+    system.m_guiCompositeSnapshotForTesting = [coordinator]
+    { return coordinator->GetGuiParticipantSnapshot(); };
+    system.m_guiCompositeResourceTerminalForTesting =
+        [coordinator](const KODI::VIDEO::GuiCompositeResourceIdentity& resource)
+    { return coordinator->IsGuiResourceTerminal(resource); };
+  }
+
+  static bool IsGuiCompositeResourceTerminal(
+      const CWinSystemWaylandVulkan& system,
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource)
+  {
+    return system.IsGuiCompositeResourceTerminal(resource);
+  }
+
   static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedOutputRequestObservation>
   StagedOutputRequestObservation(const CWinSystemWaylandVulkan& system)
   {
@@ -302,6 +357,43 @@ public:
     return system.m_runtimeController &&
            KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
                RetainedPredecessorRuntime(*system.m_runtimeController) != nullptr;
+  }
+
+  static std::array<uint64_t, 13> RetainedPredecessorOwnership(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::RetainedPredecessorOwnership(
+                         *system.m_runtimeController)
+               : std::array<uint64_t, 13>{};
+  }
+
+  static std::vector<std::array<uint64_t, 6>> RetainedPredecessorBindings(
+      const CWinSystemWaylandVulkan& system)
+  {
+    std::vector<std::array<uint64_t, 6>> result;
+    if (!system.m_runtimeController)
+      return result;
+    const auto* const runtime = KODI::RENDERING::VULKAN::TEST::
+        VulkanRuntimeGenerationControllerTestAccess::RetainedPredecessorRuntime(
+            *system.m_runtimeController);
+    if (!runtime)
+      return result;
+    const auto bindings = runtime->OutputTransitionProvenance()
+                              ? system.GetVideoOutputTransitionService().OwnerBindingsFor(
+                                    *runtime->OutputTransitionProvenance())
+                              : system.GetVideoOutputTransitionService().OwnerBindingsForRuntimeOwner(
+                                    runtime->OwnerInstanceIdentity());
+    for (const auto& binding : bindings)
+      result.push_back(std::array<uint64_t, 6>{
+          static_cast<uint64_t>(binding.kind),
+          static_cast<uint64_t>(binding.lifecycle),
+          binding.requirement.token ? binding.requirement.token->generation : 0,
+          binding.ownerInstanceIdentity ? binding.ownerInstanceIdentity->value : 0,
+          binding.currentOwner.value,
+          binding.ownerResourceGeneration.value_or(0)});
+    return result;
   }
 
   static std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
@@ -478,6 +570,15 @@ public:
                : 0;
   }
 
+  static uint64_t ActiveExecutionOutstandingLeases(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::
+                         ActiveExecutionOutstandingLeases(*system.m_runtimeController)
+               : 0;
+  }
+
   static bool HasClaimedFirstPresentationAuthority(const CWinSystemWaylandVulkan& system)
   {
     return system.m_claimedFirstPresentationAuthority.has_value();
@@ -531,6 +632,16 @@ public:
     return system.m_runtimeController
                ? std::optional{system.m_runtimeController->CurrentState()}
                : std::nullopt;
+  }
+
+  static uint64_t RuntimeControllerOutputRequestGeneration(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::RuntimeOutputRequestGeneration(
+                         *system.m_runtimeController)
+               : 0;
   }
 
   static uint64_t RuntimeControllerAdmittedGeneration(
@@ -791,6 +902,19 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime)
   {
     return static_cast<int>(system.PublishActiveOutputPreparationFacts(runtime));
+  }
+
+  static void ResetOutputPreparationFactsDiagnostic(CWinSystemWaylandVulkan& system)
+  {
+    system.m_outputPreparationFactsDiagnostic = {};
+  }
+
+  static auto OutputPreparationFactsDiagnostic(const CWinSystemWaylandVulkan& system)
+  {
+    const auto& trace = system.m_outputPreparationFactsDiagnostic;
+    return std::tuple{trace.calls, trace.runtimeOwner, trace.runtimeGeneration,
+                      trace.activeTargetGeneration, trace.preparingTargetGeneration,
+                      trace.status, trace.transitionStatus, std::string{trace.reason}};
   }
 
   static bool RefreshRequested(const CWinSystemWaylandVulkan& system)

@@ -167,6 +167,13 @@ private:
   //! VulkanRuntimeBundle invokes this only while QUIESCING with no presentation executor owner;
   //! the target lease enforces exact GPU/consumer completion.
   [[nodiscard]] bool RetireUnpresentedCompletedOutputForQuiesce() noexcept;
+  //! Samples only this graph's owner-local state; it never polls or acquires resources.
+  void RecordAdmissionObservation(
+      const std::optional<VideoPictureIdentity>& source,
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket,
+      uint16_t path,
+      uint16_t decision,
+      uint16_t firstFailureCode) const noexcept;
 
   VulkanRuntimePqOutputGraph(VulkanDevice& device,
                              VulkanCommandPool& commands,

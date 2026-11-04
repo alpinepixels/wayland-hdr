@@ -4,11 +4,26 @@ This is opt-in diagnostic instrumentation, not an output-lifecycle or recovery m
 With `KODI_VULKAN_FLIGHT_RECORDER` unset, event recording is disabled. Set it to an absolute
 JSONL output path to enable recording; `KODI_VULKAN_FLIGHT_RECORDER_EVENTS` selects capacity
 (default 500,000, maximum 4,000,000). `KODI_VULKAN_FLIGHT_PROFILE` selects `FULL` (default),
-`CLOCK_CADENCE`, `VULKAN_PRESENTATION`, or `SHUTDOWN_OWNERSHIP`; focused profiles filter before
+`CLOCK_CADENCE`, `VULKAN_PRESENTATION`, `SHUTDOWN_OWNERSHIP`, `SLOT_ADMISSION`, or
+`OWNER_PROGRESS`, or `RENDERER_COMPARISON`; focused profiles filter before
 timestamping and recorder reservation. The fixed-size records use a bounded prefix plus rolling
 tail. Schema-2 headers distinguish intentionally overwritten tail history from uncommitted
 events and writer failures. Any overwrite, uncommitted event, invalid profile, or row-count mismatch
 makes the analyzer report the trace as incomplete; an overwrite is never described as lossless.
+Both `CLOCK_CADENCE` and `VULKAN_PRESENTATION` include the existing
+`SDR_OUTPUT_LIFECYCLE` and `PQ_GUI_COORDINATOR` events so selected-source traces retain the
+downstream SDR/PQ output and publication transitions.
+The supervised collector also records `KODI_FLIGHT_SCENARIO` in its diagnostic configuration
+file; it is a capture label only and does not affect Kodi behavior.
+Resource-admission events use owner-local attempt IDs and slot observations. The analyzer emits
+`admission_attempts.csv`, `resource_admission_slots.csv`,
+`resource_admission_owner_state.csv`, and `resource_admission_summary.csv`; a missing slot record
+makes that attempt's occupancy snapshot incomplete rather than implying free capacity. Composition
+and PQ slot records use their emitter-specific `facts[]` layouts. Their observations are not an
+atomic cross-owner snapshot and are not joined by timestamp alone.
+The Desktop capture wrapper requires an independently supplied executable SHA for `--run` and
+uses `validate_capture.py` to reject missing/malformed schema or integrity counters, incomplete
+archives, and mismatched source/binary provenance. Incomplete archives are retained for diagnosis.
 The supervised Fedora collector defaults to the recorder's bounded 4,000,000-event maximum
 (environment override supported). Set `KODI_VULKAN_FLIGHT_PROFILE` explicitly for focused
 captures. `KODI_FLIGHT_BUILD_TARGETS` accepts a space-separated subset of the four supported
@@ -16,9 +31,58 @@ targets (`rendering_vulkan_test`, `rendering_vulkan`, `kodi-test`, `kodi`); abse
 the collector builds all four and streams progress to the terminal while retaining the full log.
 The analyzer reports profile, attempted, recorded, overwritten, write-failure, and uncommitted
 counts; require zero overwrites/uncommitted events and matching rows for a complete capture.
-The `VULKAN_PRESENTATION` profile omits the repeated per-predicate Wayland `CanPresent` detail
-(reason 283) while retaining the per-opportunity summary/failure decision; use `FULL` only when
-that exhaustive gate breakdown is specifically required.
+The `VULKAN_PRESENTATION` profile omits routine per-predicate Wayland `CanPresent` STATE records
+(reason 283), but its cross-profile safety rule still retains REJECT/REVOKE events for that reason.
+The incomplete Track-B flight therefore contains reason-283 REJECT rows. `SLOT_ADMISSION` filters
+reason 283 explicitly because its call-level reason-271 decision preserves the ordered result and
+first-failed predicate.
+
+`OWNER_PROGRESS` keeps scheduler decisions, exact RenderManager capacity-attempt spans, owner wait
+boundaries, wake-signal generations, relevant callback request/done/cancel events, source/target
+ownership and GPU/output/native lifetime transitions. Its repeated Wayland reason-0 `SELECT`
+event is excluded in this profile only: that event is a per-`PresentRender` PQ-readiness snapshot,
+not a transition; the profile's exact scheduler, admission, publication, callback, native-feedback
+and lifetime records remain enabled. Reason-0 feedback COMPLETE/REJECT events are retained.
+
+The OWNER_PROGRESS analyzer emits `owner_wait_observations.csv` and
+`producer_capacity_waits.csv`. Reason 301 uses a diagnostic attempt identity and exact source
+identity. Its SPAN_BEGIN/STATE/SPAN_END records cover immediate availability as well as every
+existing timeout, interruption, stop, closure, paused-satisfied, and reservation outcome. A
+capacity snapshot not emitted because paused output was already satisfied remains explicitly
+`UNKNOWN_OR_NOT_SAMPLED`. The wait report correlates generation notifications only when signal
+instance and generation match. It preserves multiple possible notifiers and labels readiness
+during the wait UNKNOWN; an earlier scheduler decision describes only its exact snapshot. The
+signal's process-local address is a diagnostic correlation key, not an ownership identity.
+
+`SLOT_ADMISSION` is a separate opt-in profile for exact source/slot/admission/GPU/output/native
+presentation joins. It records from recorder initialization through normal process shutdown; a
+safe mid-session arm/disarm API does not exist because the recorder has no authoritative
+snapshot/reset contract for outstanding work. A supervised direct-media Kodi launch can avoid a
+long menu preamble while still recording before the first picture transaction. The strict
+validator rejects overwritten or otherwise incomplete captures. The profile filters repeated GUI
+GUI-output and PresentRender owner snapshots (reasons 343–347), per-predicate CanPresent detail
+(reason 283), callback-gate polling, selected
+owner-entry snapshots, video detail records, and queue-lock timing; it retains source selection,
+resource-admission events, target ownership, submissions/completions, output lifecycles,
+publication, native WSI/feedback, revocation, and terminal events. See the Desktop S0-D.1 coverage
+matrix and physical runbook for per-group policy and bounded capture guidance.
+
+`RENDERER_COMPARISON` retains renderer-independent application/RenderManager source progression,
+source-bound backend `RenderUpdate` spans, callback-gate and Wayland feedback milestones, and a
+bounded set of backend output/submission lifecycle events. Backend-specific records remain tagged
+by component; this profile does not reinterpret an OpenGL draw as a Vulkan output publication.
+RenderManager reasons 300/302 retain the exact shared scheduler clock/resource snapshot, 301 retains
+the exact source-slot producer-admission span, and 360/361 bracket the same selected-frame backend
+call under either renderer.
+Wayland reasons 362/363 describe EGL swap versus callback-only commit; reasons 364/365 preserve the
+protocol feedback ID and reported presentation clock facts. Capacity must still be validated from
+the actual capture header; no fixed event-count guarantee is implied.
+The analyzer writes `renderer_comparison_timeline.csv` with exact within-run RenderManager
+backend spans, EGL opportunity/result rows and Wayland feedback rows. EGL opportunity and protocol
+feedback join by feedback ID; Vulkan source/native joins remain in the existing presenter reports.
+Independent runs must be compared by media PTS/order and within-run intervals, not raw host-clock
+origins or process-local source counters. `pts_dvd_time` is the source PTS as Kodi's DVD-time
+double (normally microseconds), not seconds or a host timestamp. No GPU/host conversion is implied.
 
 On POSIX, a sibling `<path>.flightbin` is a preallocated `MAP_SHARED` sidecar. The recorder
 persists its format header at initialization and then uses ordinary mapped stores and atomic

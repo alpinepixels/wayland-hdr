@@ -1944,9 +1944,20 @@ bool VulkanRuntimeBundle::CancelFirstCandidateGuiOnlySdr(
 
 void VulkanRuntimeBundle::ProgressNativeVideoGraphDetach() noexcept
 {
-  if (m_state == VulkanRuntimeState::ACTIVE && m_native.video)
-    ProgressNativeFrameWork(NativeFrameProgressMode::VIDEO_GRAPH_DETACH_DRAIN,
-                            VulkanNativeProgressOrigin::VIDEO_GRAPH_DETACH);
+  if (m_state != VulkanRuntimeState::ACTIVE || !m_native.video)
+    return;
+
+  // A queued VIDEO_GUI preparation belongs to the exact producer/ticket that is being detached.
+  // Once RenderManager has revoked that authority, its immutable transaction must still be
+  // reconciled through GPU completion and its leases released before the graph can detach. This
+  // path intentionally needs no RenderManager pointer: detachment itself is the revocation edge.
+  if (m_frameCoordinator &&
+      m_frameCoordinator->ProgressQueuedVideoGuiPreparationForDetach() !=
+          VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+    return;
+
+  ProgressNativeFrameWork(NativeFrameProgressMode::VIDEO_GRAPH_DETACH_DRAIN,
+                          VulkanNativeProgressOrigin::VIDEO_GRAPH_DETACH);
 }
 
 bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,

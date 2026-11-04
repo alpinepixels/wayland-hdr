@@ -64,7 +64,7 @@ bool CAppInboundProtocol::OnEvent(const XBMC_Event& newEvent)
          keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.unicode) : 0,
          keyboardEvent ? static_cast<uint64_t>(newEvent.key.keysym.mod) : 0, repeatOrdinal, 0, 0});
   lock.unlock();
-  NotifyWorkAvailable();
+  NotifyWorkAvailable(ApplicationWakeReason::APP_INPUT, inputIdentity);
   return true;
 }
 
@@ -82,7 +82,7 @@ void CAppInboundProtocol::SetRenderGUI(bool renderGUI)
   auto& components = CServiceBroker::GetAppComponents();
   const auto appPower = components.GetComponent<CApplicationPowerHandling>();
   appPower->SetRenderGUI(renderGUI);
-  NotifyWorkAvailable();
+  NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 void CAppInboundProtocol::HandleEvents()

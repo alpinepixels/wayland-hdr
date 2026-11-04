@@ -377,7 +377,8 @@ add_custom_command(OUTPUT ${CORE_BUILD_DIR}/xbmc/CompileInfo.cpp
                                             -DKODI_WEBSERVER_EXTRA_WHITELIST="${KODI_WEBSERVER_EXTRA_WHITELIST}"
                                             -P ${CMAKE_SOURCE_DIR}/cmake/scripts/common/GenerateCompileInfo.cmake
                    DEPENDS ${CMAKE_SOURCE_DIR}/version.txt
-                           ${CMAKE_SOURCE_DIR}/xbmc/CompileInfo.cpp.in)
+                           ${CMAKE_SOURCE_DIR}/xbmc/CompileInfo.cpp.in
+                           ${CMAKE_SOURCE_DIR}/cmake/scripts/common/GenerateCompileInfo.cmake)
 list(APPEND install_data ${ADDON_INSTALL_DATA})
 add_library(compileinfo OBJECT ${CORE_BUILD_DIR}/xbmc/CompileInfo.cpp)
 set_target_properties(compileinfo PROPERTIES FOLDER "Build Utilities")

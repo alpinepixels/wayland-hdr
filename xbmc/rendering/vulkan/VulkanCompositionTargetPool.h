@@ -104,6 +104,22 @@ enum class VulkanCompositionTargetSlotState
   CONTAINED,
 };
 
+// Read-only owner-local slot facts for admission diagnostics. This is not a lease and does not
+// poll completion. The containing pool remains the sole owner of every state transition.
+struct VulkanCompositionTargetSlotObservation
+{
+  VulkanCompositionTargetIdentity identity;
+  VulkanCompositionTargetSlotState state{VulkanCompositionTargetSlotState::CONTAINED};
+  VulkanCompletionToken producerCompletion;
+  VulkanCompletionToken dependentCompletion;
+  bool targetPresent{};
+  bool targetValid{};
+  bool producerComplete{};
+  bool dependentReadReserved{};
+  bool dependentReadSubmitted{};
+  bool dependentComplete{};
+};
+
 class VulkanCompositionTargetPool;
 class VulkanCompositionTargetReadLease;
 
@@ -247,6 +263,9 @@ public:
                                   VkImageLayout newLayout) noexcept;
 
   [[nodiscard]] VulkanCompositionTargetSlotState State(std::size_t slot) const noexcept;
+  //! Read-only snapshot of one slot, valid only as an observation by the pool's owner.
+  [[nodiscard]] std::optional<VulkanCompositionTargetSlotObservation> ObserveSlot(
+      std::size_t slot) const noexcept;
   //! Read-only exact-slot observation for diagnostics; does not poll or advance ownership.
   [[nodiscard]] std::optional<uint8_t> DependentReadCount(
       const VulkanCompositionTargetIdentity& identity) const noexcept;

@@ -153,6 +153,7 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
     case TMSG_OUTPUT_PREPARATION_READY:
       if (auto* const winSystem = CServiceBroker::GetWinSystem())
         winSystem->OnOutputPreparationReady();
+      m_app.StartDeferredStartupVideoPlaybackIfReady();
       break;
 
     case TMSG_HIBERNATE:

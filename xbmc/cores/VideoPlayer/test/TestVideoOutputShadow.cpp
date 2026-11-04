@@ -690,6 +690,30 @@ TEST(TestVideoOutputShadow, PhysicalStartupBaselineAdoptionIsIdempotentAndFailCl
   EXPECT_EQ(service.Observer().Coordinator().GetActive()->targetUse, facts.targetUse);
 }
 
+TEST(TestVideoOutputShadow, TerminalBaselineRejectsMismatchedPhysicalTargetIdentity)
+{
+  VideoOutputTransitionService service;
+  const auto exactFacts = PhysicalBaseline();
+  const auto contracts = RuntimeContracts(false);
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(exactFacts, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto activeBefore = service.Observer().Coordinator().GetActive();
+  ASSERT_TRUE(activeBefore);
+
+  auto staleFacts = exactFacts;
+  staleFacts.targetUse.targetIdentity = RuntimeTarget(21, 31, false);
+  ASSERT_NE(staleFacts.targetUse, exactFacts.targetUse);
+  const auto result = service.AdoptExistingPhysicalBaseline(staleFacts, contracts);
+  EXPECT_EQ(result.code, OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS)
+      << "terminal-baseline facts for another physical target cannot replace the exact ACTIVE "
+         "target";
+  const auto activeAfter = service.Observer().Coordinator().GetActive();
+  ASSERT_TRUE(activeAfter);
+  EXPECT_EQ(activeAfter->ownerIdentity, activeBefore->ownerIdentity);
+  EXPECT_EQ(activeAfter->targetUse, exactFacts.targetUse);
+  EXPECT_FALSE(service.Observer().Coordinator().GetPending());
+}
+
 TEST(TestVideoOutputShadow, PhysicalBaselineRevalidationAllowsExactActiveWithSuccessorPending)
 {
   VideoOutputTransitionService service;

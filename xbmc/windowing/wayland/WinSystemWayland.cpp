@@ -7,6 +7,7 @@
  */
 
 #include "WinSystemWayland.h"
+#include "utils/FlightRecorder.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
@@ -2113,8 +2114,12 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       uint64_t correlatedFeedbackId{};
       uint64_t authorityIdentity{};
       uint64_t diagnosticOpportunityIdentity{};
+      uint64_t protocolFeedbackId{};
+      bool nativeAuthorityBound{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
+        protocolFeedbackId = iter->feedbackId;
+        nativeAuthorityBound = iter->nativePresentationAuthorityBound;
         if (iter->nativePresentationAuthorityBound)
         {
           correlatedFeedbackId = iter->feedbackId;
@@ -2123,6 +2128,20 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
           iter->nativePresentationFeedbackTerminal = true;
         }
       }
+      const auto feedbackSurface = GetPresentationSurfaceIdentity();
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+          KODI::UTILS::FlightEvent::COMPLETE,
+          static_cast<uint16_t>(NativePresentationFeedback::Result::PRESENTED),
+          static_cast<uint16_t>(KODI::UTILS::FlightRendererComparisonReason::
+                                    WAYLAND_FEEDBACK_PRESENTED),
+          {protocolFeedbackId, nativeAuthorityBound, authorityIdentity,
+           static_cast<uint64_t>(tv.tv_sec) * 1000000000ULL +
+               static_cast<uint64_t>(tv.tv_nsec),
+           refresh, msc, static_cast<uint32_t>(flags),
+           static_cast<uint32_t>(m_presentationClock), m_presentationClockKnown,
+           callbackArrivalMonotonicNs,
+           feedbackSurface ? feedbackSurface->generation : 0, diagnosticOpportunityIdentity});
       if (correlatedFeedbackId != 0)
       {
         const auto timestampNs = static_cast<uint64_t>(tv.tv_sec) * 1000000000ULL +
@@ -2168,8 +2187,12 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       uint64_t correlatedFeedbackId{};
       uint64_t authorityIdentity{};
       uint64_t diagnosticOpportunityIdentity{};
+      uint64_t protocolFeedbackId{};
+      bool nativeAuthorityBound{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
+        protocolFeedbackId = iter->feedbackId;
+        nativeAuthorityBound = iter->nativePresentationAuthorityBound;
         if (iter->nativePresentationAuthorityBound)
         {
           correlatedFeedbackId = iter->feedbackId;
@@ -2179,6 +2202,18 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
         }
         m_surfaceSubmissions.erase(iter);
       }
+      const auto feedbackSurface = GetPresentationSurfaceIdentity();
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+          KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(NativePresentationFeedback::Result::DISCARDED),
+          static_cast<uint16_t>(KODI::UTILS::FlightRendererComparisonReason::
+                                    WAYLAND_FEEDBACK_DISCARDED),
+          {protocolFeedbackId, nativeAuthorityBound, authorityIdentity,
+           callbackArrivalMonotonicNs, 0, 0, 0,
+           static_cast<uint32_t>(m_presentationClock), m_presentationClockKnown,
+           feedbackSurface ? feedbackSurface->generation : 0,
+           diagnosticOpportunityIdentity, 0});
       if (correlatedFeedbackId != 0)
       {
         KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
@@ -2321,7 +2356,8 @@ void CWinSystemWayland::RequestFrameCallback()
     {
       m_frameCallbackEvent.Set();
       if (const auto port = appPort.lock())
-        port->NotifyWorkAvailable();
+        port->NotifyWorkAvailable(ApplicationWakeReason::FRAME_CALLBACK,
+                                  frameCallbackTraceGeneration);
     }
   };
 }
@@ -2350,7 +2386,7 @@ void CWinSystemWayland::InvalidateFrameCallback(uint64_t reason)
   // The application may be waiting for work after a nonblocking render defer.
   // Cancellation/replacement is a state change that must wake that owner too.
   if (const auto appPort = CServiceBroker::GetAppPort())
-    appPort->NotifyWorkAvailable();
+    appPort->NotifyWorkAvailable(ApplicationWakeReason::CALLBACK_INVALIDATED, oldGeneration);
 }
 
 bool CWinSystemWayland::PrepareFrameCallbackNonBlocking(uint64_t* completedCallbackGeneration)
@@ -2474,7 +2510,7 @@ bool CWinSystemWayland::CancelUncommittedPresentationFeedback(uint64_t feedbackI
 
 void CWinSystemWayland::FinishFramePresentation()
 {
-  ProcessMessages();
+  ProcessRuntimeWaylandState();
 
   m_frameStartTime = std::chrono::steady_clock::now();
 }
@@ -2664,6 +2700,7 @@ void CWinSystemWayland::SetSystemNeutralOutputCompletionLedger(
             static_cast<void>(locked->Complete(command, physicalSuccess));
         });
   }
+  OnOutputEnvironmentMayHaveChanged();
 }
 
 KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus

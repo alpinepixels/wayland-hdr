@@ -122,35 +122,31 @@ void WriteAtExit() noexcept
     firstSequence = std::min(firstSequence, e.sequence);
     lastSequence = std::max(lastSequence, e.sequence);
   }
-  const uint64_t overwritten = state.durableHeader
-                                   ? state.durableHeader->overwritten.load(std::memory_order_acquire)
-                                   : state.overwritten.load(std::memory_order_acquire);
-  const uint64_t writeFailures = state.durableHeader
-                                    ? state.durableHeader->writeFailures.load(
-                                          std::memory_order_acquire)
-                                    : state.writeFailures.load(std::memory_order_acquire);
+  const uint64_t overwritten =
+      state.durableHeader ? state.durableHeader->overwritten.load(std::memory_order_acquire)
+                          : state.overwritten.load(std::memory_order_acquire);
+  const uint64_t writeFailures =
+      state.durableHeader ? state.durableHeader->writeFailures.load(std::memory_order_acquire)
+                          : state.writeFailures.load(std::memory_order_acquire);
   // A bounded prefix/tail recorder intentionally replaces older tail records. Report that
   // separately from records which could not be committed; otherwise a rolling trace looks
   // like writer loss even when every selected event was successfully written.
-  const uint64_t uncommitted = attempted > recorded + overwritten
-                                   ? attempted - recorded - overwritten
-                                   : 0;
-  std::fprintf(file,
-               "{\"schema\":2,\"session\":%llu,\"capacity\":%llu,\"profile\":\"%s\","
-               "\"recorded\":%llu,\"attempted\":%llu,\"overwritten\":%llu,"
-               "\"write_failures\":%llu,\"profile_valid\":%s,\"dropped\":%llu,"
-               "\"first_sequence\":%llu,"
-               "\"last_sequence\":%llu}\n",
-               static_cast<unsigned long long>(state.session),
-               static_cast<unsigned long long>(state.capacity),
-               FlightRecorderProfileName(state.profile), static_cast<unsigned long long>(recorded),
-               static_cast<unsigned long long>(attempted),
-               static_cast<unsigned long long>(overwritten),
-               static_cast<unsigned long long>(writeFailures),
-               state.profileValid ? "true" : "false",
-               static_cast<unsigned long long>(uncommitted),
-               static_cast<unsigned long long>(firstSequence),
-               static_cast<unsigned long long>(lastSequence));
+  const uint64_t uncommitted =
+      attempted > recorded + overwritten ? attempted - recorded - overwritten : 0;
+  std::fprintf(
+      file,
+      "{\"schema\":2,\"session\":%llu,\"capacity\":%llu,\"profile\":\"%s\","
+      "\"recorded\":%llu,\"attempted\":%llu,\"overwritten\":%llu,"
+      "\"write_failures\":%llu,\"profile_valid\":%s,\"dropped\":%llu,"
+      "\"first_sequence\":%llu,"
+      "\"last_sequence\":%llu}\n",
+      static_cast<unsigned long long>(state.session),
+      static_cast<unsigned long long>(state.capacity), FlightRecorderProfileName(state.profile),
+      static_cast<unsigned long long>(recorded), static_cast<unsigned long long>(attempted),
+      static_cast<unsigned long long>(overwritten), static_cast<unsigned long long>(writeFailures),
+      state.profileValid ? "true" : "false", static_cast<unsigned long long>(uncommitted),
+      static_cast<unsigned long long>(firstSequence),
+      static_cast<unsigned long long>(lastSequence));
   for (uint64_t i = 0; i < state.capacity; ++i)
   {
     const auto& e = state.records[i];
@@ -186,8 +182,8 @@ void Initialize(Recorder& state) noexcept
     return;
   state.path = path;
   const char* profile = std::getenv("KODI_VULKAN_FLIGHT_PROFILE");
-  state.profile = ParseFlightRecorderProfile(profile ? std::string_view{profile} : "FULL",
-                                             state.profileValid);
+  state.profile =
+      ParseFlightRecorderProfile(profile ? std::string_view{profile} : "FULL", state.profileValid);
   uint64_t capacity = 500'000;
   if (const char* value = std::getenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS"))
   {
@@ -205,7 +201,7 @@ void Initialize(Recorder& state) noexcept
   state.durableFd = open(durablePath.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0600);
   if (state.durableFd >= 0)
   {
-      state.durableMappingBytes = sizeof(DurableHeader) + capacity * sizeof(EventRecord);
+    state.durableMappingBytes = sizeof(DurableHeader) + capacity * sizeof(EventRecord);
     if (ftruncate(state.durableFd, static_cast<off_t>(state.durableMappingBytes)) == 0)
       state.durableMapping = mmap(nullptr, state.durableMappingBytes, PROT_READ | PROT_WRITE,
                                   MAP_SHARED, state.durableFd, 0);
@@ -278,6 +274,12 @@ FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value, bool& v
     return FlightRecorderProfile::VULKAN_PRESENTATION;
   if (equals("SHUTDOWN_OWNERSHIP"))
     return FlightRecorderProfile::SHUTDOWN_OWNERSHIP;
+  if (equals("SLOT_ADMISSION"))
+    return FlightRecorderProfile::SLOT_ADMISSION;
+  if (equals("OWNER_PROGRESS"))
+    return FlightRecorderProfile::OWNER_PROGRESS;
+  if (equals("RENDERER_COMPARISON"))
+    return FlightRecorderProfile::RENDERER_COMPARISON;
   valid = false;
   return FlightRecorderProfile::FULL;
 }
@@ -286,10 +288,20 @@ const char* FlightRecorderProfileName(FlightRecorderProfile profile) noexcept
 {
   switch (profile)
   {
-    case FlightRecorderProfile::FULL: return "FULL";
-    case FlightRecorderProfile::CLOCK_CADENCE: return "CLOCK_CADENCE";
-    case FlightRecorderProfile::VULKAN_PRESENTATION: return "VULKAN_PRESENTATION";
-    case FlightRecorderProfile::SHUTDOWN_OWNERSHIP: return "SHUTDOWN_OWNERSHIP";
+    case FlightRecorderProfile::FULL:
+      return "FULL";
+    case FlightRecorderProfile::CLOCK_CADENCE:
+      return "CLOCK_CADENCE";
+    case FlightRecorderProfile::VULKAN_PRESENTATION:
+      return "VULKAN_PRESENTATION";
+    case FlightRecorderProfile::SHUTDOWN_OWNERSHIP:
+      return "SHUTDOWN_OWNERSHIP";
+    case FlightRecorderProfile::SLOT_ADMISSION:
+      return "SLOT_ADMISSION";
+    case FlightRecorderProfile::OWNER_PROGRESS:
+      return "OWNER_PROGRESS";
+    case FlightRecorderProfile::RENDERER_COMPARISON:
+      return "RENDERER_COMPARISON";
   }
   return "FULL";
 }
@@ -302,15 +314,133 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
   if (profile == FlightRecorderProfile::FULL)
     return true;
 
+  // Explicit allowlist: filter before reserving a recorder slot. Do not inherit
+  // cross-profile rejection or repeated per-predicate/owner polling events.
+  if (profile == FlightRecorderProfile::OWNER_PROGRESS)
+  {
+    if (component == FlightComponent::GUI_APPLICATION)
+      // Keep the existing owner/render/presentation call boundaries in addition to the
+      // application loop and wait spans. They let OWNER_PROGRESS distinguish time spent in
+      // Process(), RenderFrame(), PresentRender(), or native progression without retaining the
+      // much noisier per-predicate polling snapshots.
+      return reason == 1 || reason == 2 || reason == 3 || reason == 18 || reason == 19 ||
+             reason == 20 || reason == 39 || reason == 40 || reason == 41;
+    if (component == FlightComponent::RENDER_MANAGER)
+      // reason 11 is a per-RenderManager::FrameMove inventory. The actual application owner
+      // FrameMove span is GUI_APPLICATION reason 2, scheduler decisions/resource context are
+      // reasons 300/302, and slot lifecycle is retained as transitions.
+      return reason == 10 || reason == 269 || reason == 300 || reason == 301 || reason == 302 ||
+             (reason == 0 && (event == FlightEvent::ADMIT || event == FlightEvent::SELECT ||
+                              event == FlightEvent::RETIRE || event == FlightEvent::FREE));
+    if (component == FlightComponent::WAYLAND_PRESENT)
+    {
+      // Reason 0 SELECT is the repeated per-PresentRender PQ-readiness snapshot. It is not a
+      // transition and its source/output readiness is covered by the exact scheduler, PQ
+      // admission, publication, and presenter lifecycle records retained by this profile. Keep
+      // reason-0 feedback COMPLETE/REJECT and all exact callback request/done/cancel events.
+      // reason 116 ADMIT repeats the wait-entry snapshot; reason 113 carries that exact wait's
+      // callback generation, result, and duration. Keep callback request, done/reject, and
+      // retirement/cancellation transitions.
+      if (reason == 116)
+        return event == FlightEvent::RETIRE;
+      // Retain the exact WSI acquire result and the already-paired vkQueuePresentKHR call
+      // boundaries. These are sparse call-boundary evidence, not per-frame readiness polls.
+      return (reason == 0 && event != FlightEvent::SELECT) || reason == 100 || reason == 101 ||
+             reason == 114 || reason == 113 || reason == 115 || reason == 209 || reason == 274 ||
+             reason == 275 || reason == 308 || reason == 309;
+    }
+    if (component == FlightComponent::VIDEO_PRODUCER)
+      // QueueAuthority already brackets the potentially blocking graphics-queue mutex acquire.
+      return reason == 93 || reason == 94;
+    if (component == FlightComponent::PQ_GUI_COORDINATOR)
+      return reason == 7 || reason == 8 || reason == 9;
+    return component == FlightComponent::VIDEO_RENDERER ||
+           component == FlightComponent::OUTPUT_SLOT || component == FlightComponent::COMPOSITION ||
+           component == FlightComponent::RESOURCE_ADMISSION ||
+           (component == FlightComponent::VULKAN_COMMAND &&
+            (event == FlightEvent::SUBMIT || event == FlightEvent::COMPLETE ||
+             event == FlightEvent::RETIRE || event == FlightEvent::FREE)) ||
+           component == FlightComponent::PLAYBACK_CONTROL;
+  }
+
+  if (profile == FlightRecorderProfile::RENDERER_COMPARISON)
+  {
+    if (event == FlightEvent::REJECT || event == FlightEvent::REVOKE)
+      return true;
+    if (component == FlightComponent::GUI_APPLICATION)
+      return reason == 1 || reason == 2 || reason == 3 || reason == 18 || reason == 19 ||
+             reason == 20 || reason == 39 || reason == 40 || reason == 41;
+    if (component == FlightComponent::RENDER_MANAGER)
+      return reason == 10 || reason == 269 || reason == 300 || reason == 301 || reason == 302 ||
+             reason == static_cast<uint16_t>(
+                           FlightRendererComparisonReason::RENDER_MANAGER_BACKEND_BEGIN) ||
+             reason == static_cast<uint16_t>(
+                           FlightRendererComparisonReason::RENDER_MANAGER_BACKEND_END) ||
+             (reason == 0 && (event == FlightEvent::ADMIT || event == FlightEvent::SELECT ||
+                              event == FlightEvent::RETIRE || event == FlightEvent::FREE));
+    if (component == FlightComponent::WAYLAND_PRESENT)
+      return (reason == 0 && (event == FlightEvent::COMPLETE || event == FlightEvent::REJECT)) ||
+             (reason >= 112 && reason <= 122) || reason == 333 ||
+             (reason >=
+                  static_cast<uint16_t>(FlightRendererComparisonReason::EGL_PRESENT_DECISION) &&
+              reason <= static_cast<uint16_t>(
+                            FlightRendererComparisonReason::WAYLAND_FEEDBACK_DISCARDED)) ||
+             reason == 100 || reason == 101 || reason == 274 || reason == 275 || reason == 308 ||
+             reason == 309;
+    if (component == FlightComponent::DECODER)
+      return event == FlightEvent::ADMIT || event == FlightEvent::REJECT;
+    if (component == FlightComponent::SDR_OUTPUT_LIFECYCLE ||
+        component == FlightComponent::PQ_GUI_COORDINATOR ||
+        component == FlightComponent::OUTPUT_SLOT || component == FlightComponent::COMPOSITION ||
+        component == FlightComponent::VULKAN_OUTPUT)
+      return event != FlightEvent::STATE || reason == 207;
+    if (component == FlightComponent::VIDEO_RENDERER ||
+        component == FlightComponent::VIDEO_PRODUCER ||
+        component == FlightComponent::PLAYBACK_CONTROL)
+      return event != FlightEvent::STATE;
+    if (component == FlightComponent::VULKAN_COMMAND)
+      return event == FlightEvent::SUBMIT || event == FlightEvent::COMPLETE ||
+             event == FlightEvent::RETIRE || event == FlightEvent::FREE;
+    return false;
+  }
+
+  // SLOT_ADMISSION keeps the exact source/slot/execution/presentation lineage from the
+  // Vulkan-presentation profile while excluding recurring diagnostic polls which dominated
+  // the incomplete Track-B capture. These are profile-local exclusions; existing profiles keep
+  // their historical behavior, including their cross-profile REJECT/REVOKE retention.
+  if (profile == FlightRecorderProfile::SLOT_ADMISSION)
+  {
+    if (component == FlightComponent::WAYLAND_PRESENT && reason == 283)
+      return false; // Per-predicate CanPresent detail; reason 271 retains the ordered decision.
+    if (component == FlightComponent::GUI_OUTPUT_LIFECYCLE && reason >= 343 && reason <= 347 &&
+        event == FlightEvent::STATE)
+      return false; // Repeated SDR/VIDEO_GUI owner snapshots; lifecycle transitions remain.
+    if (component == FlightComponent::WAYLAND_PRESENT && reason >= 343 && reason <= 347 &&
+        event == FlightEvent::STATE)
+      return false; // Same numeric range, separate PresentRender owner snapshots.
+    if (component == FlightComponent::WAYLAND_PRESENT &&
+        ((reason == 270 && event == FlightEvent::STATE) ||
+         ((reason == 348 || reason == 349) &&
+          (event == FlightEvent::STATE || event == FlightEvent::DEFER))))
+      return false; // Predicate/gate polling; callback lifecycle and owner decisions remain.
+    if (component == FlightComponent::VIDEO_DIAGNOSTIC && reason >= 240 && reason <= 249 &&
+        event != FlightEvent::REJECT && event != FlightEvent::REVOKE)
+      return false; // Detailed per-frame video diagnostics; source/readiness owners remain.
+    if (component == FlightComponent::VIDEO_PRODUCER && (reason == 93 || reason == 94) &&
+        event == FlightEvent::STATE)
+      return false; // Queue-mutex timing is not slot ownership evidence.
+    if (component == FlightComponent::WAYLAND_PRESENT && event == FlightEvent::STATE &&
+        (reason == 322 || reason == 323 || reason == 324 || reason == 327 || reason == 330 ||
+         reason == 334))
+      return false; // Repeated owner-entry/environment/poll snapshots.
+  }
+
   // Containment and explicit revocation are cross-profile safety evidence.
   if (event == FlightEvent::REJECT || event == FlightEvent::REVOKE)
     return true;
 
-  const auto is = [component, event, reason](FlightComponent c, FlightEvent e,
-                                            uint16_t r = 0)
-  {
-    return component == c && event == e && (r == 0 || reason == r);
-  };
+  const auto is = [component, event, reason](FlightComponent c, FlightEvent e, uint16_t r = 0)
+  { return component == c && event == e && (r == 0 || reason == r); };
   switch (profile)
   {
     case FlightRecorderProfile::FULL:
@@ -319,11 +449,13 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
       return is(FlightComponent::RENDER_MANAGER, FlightEvent::SELECT, 10) ||
              is(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END, 11) ||
              component == FlightComponent::VIDEO_RENDERER ||
-             component == FlightComponent::DECODER ||
-             component == FlightComponent::AUDIO_CLOCK ||
+             component == FlightComponent::DECODER || component == FlightComponent::AUDIO_CLOCK ||
              component == FlightComponent::VIDEO_OUTPUT_AUTHORITY ||
              component == FlightComponent::OUTPUT_SLOT ||
+             component == FlightComponent::PQ_GUI_COORDINATOR ||
+             component == FlightComponent::SDR_OUTPUT_LIFECYCLE ||
              component == FlightComponent::COMPOSITION ||
+             component == FlightComponent::RESOURCE_ADMISSION ||
              component == FlightComponent::PLAYBACK_CONTROL ||
              component == FlightComponent::VIDEO_PRODUCER ||
              (component == FlightComponent::VIDEO_DIAGNOSTIC && reason >= 240 && reason <= 249) ||
@@ -349,12 +481,14 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
              component == FlightComponent::OUTPUT_SLOT ||
              component == FlightComponent::COMPOSITION ||
              component == FlightComponent::VIDEO_PRODUCER ||
-             (component == FlightComponent::VIDEO_DIAGNOSTIC && reason >= 240 &&
-              reason <= 249) ||
+             (component == FlightComponent::VIDEO_DIAGNOSTIC && reason >= 240 && reason <= 249) ||
              component == FlightComponent::VULKAN_SUBMISSION ||
              component == FlightComponent::LIBPLACEBO_SUBMISSION ||
              component == FlightComponent::PRESENTATION_OWNERSHIP ||
              component == FlightComponent::GUI_OUTPUT_LIFECYCLE ||
+             component == FlightComponent::PQ_GUI_COORDINATOR ||
+             component == FlightComponent::SDR_OUTPUT_LIFECYCLE ||
+             component == FlightComponent::RESOURCE_ADMISSION ||
              (component == FlightComponent::WAYLAND_PRESENT &&
               (reason == 0 || reason == 100 || reason == 101 || reason == 102 || reason == 103 ||
                reason == 104 || reason == 105 || reason == 106 || reason == 110 || reason == 111 ||
@@ -373,6 +507,20 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
              (component == FlightComponent::WAYLAND_PRESENT &&
               (reason == 0 || (reason >= 100 && reason <= 122) ||
                (reason >= 270 && reason <= 289)));
+    case FlightRecorderProfile::SLOT_ADMISSION:
+      return FlightRecorderProfileAllows(FlightRecorderProfile::VULKAN_PRESENTATION, component,
+                                         event, reason) ||
+             component == FlightComponent::GUI_ONLY_PQ_HANDOFF ||
+             component == FlightComponent::RUNTIME ||
+             component == FlightComponent::VIDEO_OUTPUT_AUTHORITY ||
+             component == FlightComponent::DECODER ||
+             component == FlightComponent::PLAYBACK_CONTROL ||
+             component == FlightComponent::OUTPUT_ENVIRONMENT ||
+             component == FlightComponent::RENDER_MANAGER;
+    case FlightRecorderProfile::OWNER_PROGRESS:
+      return false; // Handled before the other profiles' common reject retention.
+    case FlightRecorderProfile::RENDERER_COMPARISON:
+      return false; // Handled by the bounded common/backend allowlist above.
   }
   return false;
 }
@@ -455,11 +603,9 @@ void SetCurrentFlightGuiNavigationMutationIdentity(uint64_t identity,
   if (previous.mutationIdentity)
   {
     g_guiNavigationProvenance.coalescedFromMutationIdentity =
-        previous.coalescedFromMutationIdentity
-            ? previous.coalescedFromMutationIdentity
-            : previous.mutationIdentity;
-    g_guiNavigationProvenance.coalescedMutationCount =
-        previous.coalescedMutationCount + 1;
+        previous.coalescedFromMutationIdentity ? previous.coalescedFromMutationIdentity
+                                               : previous.mutationIdentity;
+    g_guiNavigationProvenance.coalescedMutationCount = previous.coalescedMutationCount + 1;
   }
   else
   {
@@ -516,7 +662,8 @@ FlightApplicationIterationScope::~FlightApplicationIterationScope()
 }
 
 FlightInputEventScope::FlightInputEventScope(uint64_t identity, uint64_t repeatOrdinal) noexcept
-  : m_previous(g_inputEventIdentity), m_previousRepeatOrdinal(g_keyRepeatOrdinal)
+  : m_previous(g_inputEventIdentity),
+    m_previousRepeatOrdinal(g_keyRepeatOrdinal)
 {
   g_inputEventIdentity = identity;
   g_keyRepeatOrdinal = repeatOrdinal;
@@ -530,7 +677,8 @@ FlightInputEventScope::~FlightInputEventScope()
 
 FlightDiagnosticSpan::FlightDiagnosticSpan(FlightGuiPathReason reason,
                                            const std::array<uint64_t, 9>& facts) noexcept
-  : m_reason(reason), m_active(FlightRecorderIsEnabled())
+  : m_reason(reason),
+    m_active(FlightRecorderIsEnabled())
 {
   if (!m_active)
     return;
@@ -622,6 +770,45 @@ void RecordFlightEvent(FlightComponent component,
   record.reason = reason;
   record.facts = facts;
   record.stamp.store(index * 2 + 2, std::memory_order_release);
+}
+
+bool FlightRecorderProfileAllowsTransition(FlightRecorderProfile profile,
+                                           FlightComponent component,
+                                           FlightEvent event,
+                                           uint16_t reason,
+                                           const std::array<uint64_t, 12>& facts,
+                                           FlightRecorderTransitionDeduplicator& deduplicator,
+                                           std::size_t deduplicationSlot) noexcept
+{
+  if (!FlightRecorderProfileAllows(profile, component, event, reason))
+    return false;
+
+  if (profile != FlightRecorderProfile::OWNER_PROGRESS ||
+      component != FlightComponent::OUTPUT_SLOT || event != FlightEvent::SELECT || reason != 208)
+    return true;
+
+  // facts[11] is the per-opportunity feedback ID. The other eleven values form the exact
+  // source, physical target, candidate/runtime/context, and producer completion identity.
+  FlightRecorderTransitionDeduplicator::Key key{};
+  std::copy_n(facts.begin(), 11, key.begin());
+  return deduplicator.ShouldRecord(deduplicationSlot, key);
+}
+
+void RecordFlightEventDeduplicated(FlightRecorderTransitionDeduplicator& deduplicator,
+                                   std::size_t deduplicationSlot,
+                                   FlightComponent component,
+                                   FlightEvent event,
+                                   uint16_t result,
+                                   uint16_t reason,
+                                   const std::array<uint64_t, 12>& facts) noexcept
+{
+  InitializeFlightRecorder();
+  auto& state = State();
+  if (!state.enabled ||
+      !FlightRecorderProfileAllowsTransition(state.profile, component, event, reason, facts,
+                                             deduplicator, deduplicationSlot))
+    return;
+  RecordFlightEvent(component, event, result, reason, facts);
 }
 
 FlightVideoSpan::FlightVideoSpan(FlightVideoStage stage, FlightVideoWorkIdentity identity) noexcept

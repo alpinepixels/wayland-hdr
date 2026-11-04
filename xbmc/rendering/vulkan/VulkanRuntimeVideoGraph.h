@@ -75,6 +75,10 @@ public:
   Create(const VulkanRuntimeVideoGraphInput& input);
 
   [[nodiscard]] VulkanLibplaceboProducerBundle& Producer() noexcept { return *m_producer; }
+  [[nodiscard]] const VulkanLibplaceboProducerBundle& Producer() const noexcept
+  {
+    return *m_producer;
+  }
   [[nodiscard]] std::shared_ptr<std::atomic_bool> RuntimeValidityToken() const noexcept
   {
     return m_runtimeValid;

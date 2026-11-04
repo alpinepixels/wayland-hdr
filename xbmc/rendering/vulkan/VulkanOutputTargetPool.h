@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace KODI::RENDERING::VULKAN
@@ -114,6 +115,17 @@ enum class VulkanOutputTargetState
   RETIRING,
 };
 
+// Read-only owner-local facts for one physical output slot. No polling, acquisition, or
+// retirement is performed by this observation.
+struct VulkanOutputTargetSlotObservation
+{
+  VulkanOutputTargetHandle handle;
+  VulkanOutputTargetState state{VulkanOutputTargetState::RETIRING};
+  VulkanCompletionToken completion;
+  bool targetPresent{};
+  bool targetValid{};
+};
+
 class VulkanOutputTargetPool;
 
 class VulkanOutputTargetLease final
@@ -211,6 +223,8 @@ public:
                                                 VkImageLayout newLayout) noexcept;
 
   [[nodiscard]] VulkanOutputTargetState State(std::size_t slot) const noexcept;
+  [[nodiscard]] std::optional<VulkanOutputTargetSlotObservation> ObserveSlot(
+      std::size_t slot) const noexcept;
   [[nodiscard]] bool IsExactHandleCurrent(const VulkanOutputTargetHandle& handle) const noexcept;
   [[nodiscard]] std::size_t TargetCount() const noexcept { return m_targets.size(); }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
