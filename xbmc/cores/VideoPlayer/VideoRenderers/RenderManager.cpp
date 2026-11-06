@@ -1213,6 +1213,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.handle = current.handle;
   info.workTicket = current.workTicket;
   info.presentationPermit = current.presentationPermit;
+  info.candidateFrameExecutionAuthorization = current.candidateFrameExecutionAuthorization;
   info.sourcePacketSequence = current.sourcePacketSequence;
   info.source = MakeQualifiedVideoSource(
       current.identity, current.sourceColorState, current.sourceCodedFormat, current.sourceScanState,

@@ -5837,26 +5837,27 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
     if (staged->VideoGraph())
       stagedFrame = resolveForRuntime(presentation, *staged);
     const auto stagedPreparation = m_runtimeController->StagedPreparationObservation();
-    if (stagedFrame && staged->RequiresCandidateVideoExecution() && stagedPreparation &&
-        stagedPreparation->intent.sourceIdentity != presentation.identity)
-    {
-      // Candidate output qualification is sealed to its exact preparation source. A newer
-      // scheduler CURRENT may still be valid for the ACTIVE runtime, but it cannot be silently
-      // composed into a candidate whose immutable activation intent names another source. A
-      // newer preparation request must refresh/rebuild that candidate through the ordinary
-      // recipe path before candidate VIDEO_GUI work resumes.
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
-          "VULKAN-VIDEO-CANDIDATE frame=WITHHELD reason=PREPARATION_SOURCE_MISMATCH "
-          "candidateOwner={} runtimeGeneration={} intentSource={}:{}:{} currentSource={}:{}:{}",
-          staged->OwnerInstanceIdentity().value, staged->Generation(),
-          stagedPreparation->intent.sourceIdentity.epoch,
-          stagedPreparation->intent.sourceIdentity.sequence,
-          stagedPreparation->intent.sourceIdentity.timelineGeneration,
-          presentation.identity.epoch, presentation.identity.sequence,
-          presentation.identity.timelineGeneration);
+    const bool sourceMismatch = stagedFrame && staged->RequiresCandidateVideoExecution() &&
+                                stagedPreparation &&
+                                stagedPreparation->intent.sourceIdentity != presentation.identity;
+    const auto& candidateFrameAuthorization =
+        presentation.candidateFrameExecutionAuthorization;
+    const bool admittedFrameStillQualified =
+        sourceMismatch && candidateFrameAuthorization && presentation.workTicket &&
+        candidateFrameAuthorization->frameIdentity == presentation.identity &&
+        candidateFrameAuthorization->frameHandle == presentation.handle &&
+        candidateFrameAuthorization->executionBinding.owner == staged->OwnerInstanceIdentity() &&
+        candidateFrameAuthorization->executionBinding.runtimeGeneration == staged->Generation() &&
+        candidateFrameAuthorization->executionBinding.presentationIdentity ==
+            staged->OutputPresentationTargetIdentity() &&
+        candidateFrameAuthorization->executionBinding.presentationGeneration.value ==
+            staged->OutputPresentationTargetGeneration() &&
+        m_renderManager->ValidateVideoPresentationWorkTicket(*presentation.workTicket) &&
+        m_renderManager->GetVideoPresentationWorkTicketState(*presentation.workTicket) ==
+            KODI::VIDEO::VideoPresentationWorkTicketState::VALID &&
+        IsOutputPreparationCandidateFrameCurrent(*candidateFrameAuthorization);
+    if (sourceMismatch && !admittedFrameStillQualified)
       stagedFrame.reset();
-    }
     if (!staged->SetPresentedVideoFrame(true, std::move(stagedFrame)))
     {
       KODI_VULKAN_DIAGNOSTIC_LOG(

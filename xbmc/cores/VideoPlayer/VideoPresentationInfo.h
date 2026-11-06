@@ -15,6 +15,7 @@
 #include "VideoScaleRelationship.h"
 #include "VideoRealizedOutputObservation.h"
 #include "VideoOutputShadow.h"
+#include "VideoOutputPreparationCollector.h"
 #include "VideoSourceQualification.h"
 #include "PresentationTargetCoordinator.h"
 #include "cores/IPlayer.h"
@@ -152,6 +153,9 @@ struct VideoPresentationInfo
   // Qualified output remains a separate owner domain from renderer
   // execution and platform realization.
   std::optional<CurrentOutputAuthorizationCommand> qualifiedOutput;
+  // Exact candidate execution route captured when this frame was admitted. A newer preparation
+  // intent may advance the candidate scope while this already-admitted frame remains valid.
+  std::optional<CandidateFrameExecutionAuthorization> candidateFrameExecutionAuthorization;
   std::optional<PresentationTargetUseCorrelation> targetUse;
   std::optional<PresentationTargetCoordinatorSnapshot> presentationTarget;
   std::optional<PresentationTargetRealizationParticipantObservation> targetRealization;
@@ -179,7 +183,11 @@ struct VideoPresentationInfo
                             workTicket->handle == handle)) &&
            (!presentationPermit || (presentationPermit->IsValid() &&
                                     presentationPermit->source == identity &&
-                                    presentationPermit->handle == handle));
+                                    presentationPermit->handle == handle)) &&
+           (!candidateFrameExecutionAuthorization ||
+            (candidateFrameExecutionAuthorization->IsValid() &&
+             candidateFrameExecutionAuthorization->frameIdentity == identity &&
+             candidateFrameExecutionAuthorization->frameHandle == handle));
   }
 
   [[nodiscard]] bool IsCurrent() const noexcept { return current && IsValid(); }
