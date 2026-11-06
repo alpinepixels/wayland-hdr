@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -189,6 +190,9 @@ TEST(TestFlightRecorder, RendererComparisonProfileKeepsCommonAndBackendBoundarie
   { return FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON, c, e, r); };
   EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_BEGIN, 360));
   EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END, 361));
+  EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::STATE, 31));
+  EXPECT_FALSE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_BEGIN, 31));
+  EXPECT_FALSE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::STATE, 366));
   EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::STATE, 269));
   EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::STATE, 300));
   EXPECT_TRUE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_BEGIN, 301));
@@ -463,6 +467,69 @@ TEST(TestFlightRecorder, SlotAdmissionProfileKeepsLineageAndSuppressesOnlyNamedP
   EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::FULL,
                                           FlightComponent::GUI_OUTPUT_LIFECYCLE,
                                           FlightEvent::STATE, 343));
+}
+
+TEST(TestFlightRecorder, RendererComparisonAdmissionUsesExactEventReasonPairs)
+{
+  using namespace KODI::UTILS;
+  const auto allows = [](FlightComponent component, FlightEvent event, uint16_t reason)
+  {
+    return FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON, component, event,
+                                       reason);
+  };
+  // Preserve the established VideoPlayer admissions and rejection observations.
+  EXPECT_TRUE(allows(FlightComponent::DECODER, FlightEvent::ADMIT, 0));
+  EXPECT_TRUE(allows(FlightComponent::DECODER, FlightEvent::REJECT, 99));
+  EXPECT_FALSE(allows(FlightComponent::DECODER, FlightEvent::STATE, 0));
+  EXPECT_FALSE(allows(FlightComponent::DECODER, FlightEvent::TRANSFER, 1));
+
+  EXPECT_TRUE(allows(FlightComponent::RESOURCE_ADMISSION, FlightEvent::DEFER,
+                     static_cast<uint16_t>(FlightResourceAdmissionReason::COMPOSITION_ATTEMPT)));
+  EXPECT_TRUE(allows(FlightComponent::RESOURCE_ADMISSION, FlightEvent::DEFER,
+                     static_cast<uint16_t>(FlightResourceAdmissionReason::PQ_ATTEMPT)));
+  for (uint16_t reason = static_cast<uint16_t>(FlightResourceAdmissionReason::COMPOSITION_TARGET);
+       reason <= static_cast<uint16_t>(FlightResourceAdmissionReason::PQ_EXECUTOR); ++reason)
+    EXPECT_TRUE(allows(FlightComponent::RESOURCE_ADMISSION, FlightEvent::STATE, reason));
+  EXPECT_FALSE(allows(FlightComponent::RESOURCE_ADMISSION, FlightEvent::DEFER, 99));
+  EXPECT_FALSE(allows(FlightComponent::RESOURCE_ADMISSION, FlightEvent::STATE, 1));
+  EXPECT_FALSE(allows(FlightComponent::RESOURCE_ADMISSION, FlightEvent::SUBMIT, 2));
+
+  // The source-to-command binding and the producer-target lifecycle are useful to the
+  // unresolved Vulkan cadence/backlog analysis, but only at their emitted event boundaries.
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 3));
+  EXPECT_FALSE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 4));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      FlightRecorderProfile::RENDERER_COMPARISON, FlightComponent::VIDEO_PRODUCER,
+      FlightEvent::STATE, static_cast<uint16_t>(FlightProducerTargetReason::RECLAIM_FREE)));
+}
+
+TEST(TestFlightRecorder, ComparisonAdmissionCoverageFitsTenSecondFrameBudget)
+{
+  using namespace KODI::UTILS;
+  // Model 60 pictures/s, three admission attempts, two target observations per attempt,
+  // and eleven producer-capacity observations per attempt. Existing profile traffic is not
+  // included; this is a bounded incremental-corridor estimate, not a whole-flight guarantee.
+  std::size_t retained = 0;
+  for (unsigned int frame = 0; frame < 10 * 60; ++frame)
+  {
+    for (unsigned int attempt = 0; attempt < 3; ++attempt)
+    {
+      for (uint16_t reason = 40; reason <= 50; ++reason)
+        retained += FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON,
+                                                FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE,
+                                                reason);
+      retained += FlightRecorderProfileAllows(
+          FlightRecorderProfile::RENDERER_COMPARISON, FlightComponent::RESOURCE_ADMISSION,
+          FlightEvent::DEFER,
+          static_cast<uint16_t>(FlightResourceAdmissionReason::COMPOSITION_ATTEMPT));
+      for (uint16_t reason = 2; reason <= 6; ++reason)
+        retained += 2 * FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON,
+                                                    FlightComponent::RESOURCE_ADMISSION,
+                                                    FlightEvent::STATE, reason);
+    }
+  }
+  EXPECT_EQ(retained, 39600U);
+  EXPECT_LT(retained, 4000000U / 50);
 }
 
 TEST(TestFlightRecorder, GuiNavigationProvenanceCrossesOwnersAndOnlyExactMaterializationClearsIt)
@@ -749,4 +816,16 @@ TEST(TestFlightRecorder, RendererComparisonGpuTimestampFilterIsExact)
   EXPECT_FALSE(allows(FlightComponent::LIBPLACEBO_SUBMISSION, FlightEvent::STATE, 1));
   // One capability record per command pool and one result per exact completed command.
   EXPECT_LT(600U * 2U, 4000000U / 40U);
+}
+
+TEST(TestFlightRecorder, ComparisonRetainsOnlyEmittedRuntimeOwnershipSnapshots)
+{
+  using namespace KODI::UTILS;
+  for (uint16_t reason = 250; reason <= 256; ++reason)
+    EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON,
+                                            FlightComponent::RUNTIME, FlightEvent::STATE, reason));
+  EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON,
+                                           FlightComponent::RUNTIME, FlightEvent::STATE, 257));
+  EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON,
+                                           FlightComponent::RUNTIME, FlightEvent::STATE, 263));
 }

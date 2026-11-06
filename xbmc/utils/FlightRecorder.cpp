@@ -367,6 +367,10 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
   {
     if (event == FlightEvent::REJECT || event == FlightEvent::REVOKE)
       return true;
+    // Ownership snapshots are emitted by runtime quiescence only when its state changes.
+    // Preserve them without enabling high-volume per-attempt GUI lifecycle records.
+    if (component == FlightComponent::RUNTIME && event == FlightEvent::STATE)
+      return reason >= 250 && reason <= 256;
     // Keep only the bounded query capability and exact GPU timestamp result here.
     // Full queue/source submission correlation is a separate recorder qualification.
     if (component == FlightComponent::VULKAN_SUBMISSION)
@@ -376,11 +380,14 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
               event == FlightEvent::STATE);
     if (component == FlightComponent::LIBPLACEBO_SUBMISSION)
       return false; // Source-to-GPU correlation remains outside this bounded timestamp profile.
+    if (component == FlightComponent::COMPOSITION && event == FlightEvent::STATE && reason == 3)
+      return true; // exact source/ticket -> command instance and target binding
     if (component == FlightComponent::GUI_APPLICATION)
       return reason == 1 || reason == 2 || reason == 3 || reason == 18 || reason == 19 ||
              reason == 20 || reason == 39 || reason == 40 || reason == 41;
     if (component == FlightComponent::RENDER_MANAGER)
-      return reason == 10 || reason == 269 || reason == 300 || reason == 301 || reason == 302 ||
+      return reason == 10 || (reason == 31 && event == FlightEvent::STATE) || reason == 269 ||
+             reason == 300 || reason == 301 || reason == 302 ||
              reason == static_cast<uint16_t>(
                            FlightRendererComparisonReason::RENDER_MANAGER_BACKEND_BEGIN) ||
              reason == static_cast<uint16_t>(
@@ -398,6 +405,18 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
              reason == 309;
     if (component == FlightComponent::DECODER)
       return event == FlightEvent::ADMIT || event == FlightEvent::REJECT;
+    if (component == FlightComponent::RESOURCE_ADMISSION)
+      return (event == FlightEvent::DEFER &&
+              (reason ==
+                   static_cast<uint16_t>(FlightResourceAdmissionReason::COMPOSITION_ATTEMPT) ||
+               reason == static_cast<uint16_t>(FlightResourceAdmissionReason::PQ_ATTEMPT))) ||
+             (event == FlightEvent::STATE &&
+              reason >= static_cast<uint16_t>(FlightResourceAdmissionReason::COMPOSITION_TARGET) &&
+              reason <= static_cast<uint16_t>(FlightResourceAdmissionReason::PQ_EXECUTOR));
+    if (component == FlightComponent::VIDEO_PRODUCER && event == FlightEvent::STATE &&
+        reason >= static_cast<uint16_t>(FlightProducerTargetReason::CAPACITY_SNAPSHOT) &&
+        reason <= static_cast<uint16_t>(FlightProducerTargetReason::PRESENTATION_USE))
+      return true;
     if (component == FlightComponent::SDR_OUTPUT_LIFECYCLE ||
         component == FlightComponent::PQ_GUI_COORDINATOR ||
         component == FlightComponent::OUTPUT_SLOT || component == FlightComponent::COMPOSITION ||
@@ -408,8 +427,9 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
         component == FlightComponent::PLAYBACK_CONTROL)
       return event != FlightEvent::STATE;
     if (component == FlightComponent::VULKAN_COMMAND)
-      return event == FlightEvent::SUBMIT || event == FlightEvent::COMPLETE ||
-             event == FlightEvent::RETIRE || event == FlightEvent::FREE;
+      return (event == FlightEvent::STATE && reason <= 1) || event == FlightEvent::SUBMIT ||
+             event == FlightEvent::COMPLETE || event == FlightEvent::RETIRE ||
+             event == FlightEvent::FREE;
     return false;
   }
 
