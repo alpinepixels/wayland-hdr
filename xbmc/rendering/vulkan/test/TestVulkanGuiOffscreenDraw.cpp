@@ -2858,3 +2858,36 @@ TEST_F(VulkanGuiOffscreenDrawTest, RetireReadySourceLeavesOutstandingLeaseValid)
   EXPECT_TRUE(lease.IsValid());
 }
 */
+
+TEST_F(VulkanGuiOffscreenDrawTest, UnpresentedDiscardCannotReleaseAnotherGuiOwner)
+{
+  auto pool = MakeTwoSlotPool(81);
+  auto foreignPool = MakeTwoSlotPool(82);
+  ASSERT_TRUE(pool);
+  ASSERT_TRUE(foreignPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*pool, lease, transaction));
+  const auto identity = pool->ObserveRetainableCurrentContent(*lease);
+  ASSERT_TRUE(identity);
+  auto wrongGeneration = *identity;
+  ++wrongGeneration.content.target.slotGeneration;
+  EXPECT_EQ(pool->ReleaseRetainedCurrentContent(*lease, wrongGeneration),
+            VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  EXPECT_EQ(foreignPool->ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  EXPECT_TRUE(lease->IsValid());
+
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken consumer;
+  ASSERT_EQ(completion->IssueMarker(consumer), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(pool->RecordConsumerUse(*lease, consumer), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(pool->ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  ASSERT_EQ(pool->FinishConsumerUse(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  const auto slot = identity->content.target.slot;
+  EXPECT_EQ(pool->State(slot), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  ASSERT_EQ(pool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(pool->State(slot), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  state->command.counter = consumer.timelineValue;
+  ASSERT_EQ(pool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(pool->State(slot), VulkanGuiTargetSlotState::FREE);
+}
