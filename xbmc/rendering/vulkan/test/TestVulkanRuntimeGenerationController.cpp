@@ -1313,7 +1313,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
-       HeldVideoCandidateRefreshesToNewExactPreparationSource)
+       HeldVideoCandidateCoalescesSupersedingSourcesToLatestExactPreparation)
 {
   auto* const predecessor = controller.CurrentExecutionRuntime();
   auto* const candidate = StageHeldPqVideoCandidate();
@@ -1324,19 +1324,39 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   ASSERT_EQ(initial->armState, VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
   ASSERT_EQ(initial->intent.sourceIdentity.sequence, 41u);
 
-  auto refreshedRecipe = host.recipe;
-  ASSERT_TRUE(refreshedRecipe.videoOutputPreparationIntent);
-  refreshedRecipe.videoOutputPreparationIntent->sourceIdentity.sequence = 42;
-  host.recipe = refreshedRecipe;
-  ASSERT_TRUE(controller.SetRecipe(refreshedRecipe));
+  // Model the owner coalescing B, C and D while the first physical transition remains held.
+  // The staged runtime and its physical transaction stay immutable; only the latest desired
+  // exact source advances through the controller's existing recipe path.
+  for (const uint64_t sequence : {42u, 43u, 44u})
+  {
+    auto refreshedRecipe = host.recipe;
+    ASSERT_TRUE(refreshedRecipe.videoOutputPreparationIntent);
+    refreshedRecipe.videoOutputPreparationIntent->sourceIdentity.sequence = sequence;
+    host.recipe = refreshedRecipe;
+    ASSERT_TRUE(controller.SetRecipe(refreshedRecipe));
+
+    const auto refreshed = controller.StagedPreparationObservation();
+    ASSERT_TRUE(refreshed);
+    EXPECT_EQ(controller.StagedExecutionRuntime(), candidate);
+    EXPECT_EQ(refreshed->candidateOwner, initial->candidateOwner);
+    EXPECT_EQ(refreshed->candidateRuntimeGeneration, initial->candidateRuntimeGeneration);
+    EXPECT_EQ(refreshed->intent.sourceIdentity.sequence, sequence);
+    EXPECT_EQ(refreshed->armState, VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
+    EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+    EXPECT_TRUE(predecessor->IsActive());
+  }
 
   const auto refreshed = controller.StagedPreparationObservation();
   ASSERT_TRUE(refreshed);
+  EXPECT_EQ(refreshed->intent.sourceIdentity.sequence, 44u);
+  auto staleRecipe = host.recipe;
+  ASSERT_TRUE(staleRecipe.videoOutputPreparationIntent);
+  staleRecipe.videoOutputPreparationIntent->sourceIdentity.sequence = 43;
+  EXPECT_FALSE(controller.SetRecipe(staleRecipe));
+  const auto stillLatest = controller.StagedPreparationObservation();
+  ASSERT_TRUE(stillLatest);
+  EXPECT_EQ(stillLatest->intent.sourceIdentity.sequence, 44u);
   EXPECT_EQ(controller.StagedExecutionRuntime(), candidate);
-  EXPECT_EQ(refreshed->candidateOwner, initial->candidateOwner);
-  EXPECT_EQ(refreshed->candidateRuntimeGeneration, initial->candidateRuntimeGeneration);
-  EXPECT_EQ(refreshed->intent.sourceIdentity.sequence, 42u);
-  EXPECT_EQ(refreshed->armState, VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
   EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
   EXPECT_TRUE(predecessor->IsActive());
 }
@@ -1457,6 +1477,9 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   auto* const candidate = StageHeldPqVideoCandidate();
   ASSERT_NE(candidate, nullptr);
   ASSERT_NE(candidate, predecessor);
+  const auto candidateOwner = candidate->OwnerInstanceIdentity();
+  const auto candidateLifetime =
+      TEST::VulkanRuntimeGenerationControllerTestAccess::StagedCandidate(controller);
   auto& candidateState = *host.states.back();
 
   ASSERT_TRUE(candidate->GuiGraph()->Frame().HasDefinedContent());
@@ -1477,7 +1500,13 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
   EXPECT_TRUE(predecessor->IsActive());
   auto* const remainingCandidate = controller.StagedExecutionRuntime();
-  EXPECT_EQ(remainingCandidate, nullptr);
+  // Progress may immediately stage the replacement in storage reused by the retired bundle.
+  // Verify the original owner is gone by lifetime/identity, not by comparing a raw address.
+  EXPECT_TRUE(candidateLifetime.expired());
+  if (remainingCandidate)
+  {
+    EXPECT_NE(remainingCandidate->OwnerInstanceIdentity(), candidateOwner);
+  }
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
