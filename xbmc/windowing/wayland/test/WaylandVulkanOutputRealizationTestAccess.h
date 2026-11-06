@@ -998,6 +998,19 @@ public:
     system.ConsumeVideoOutputPreparationRequest();
   }
 
+  static bool IsRoutineSuccessorOfArmedVideoCandidate(
+      const KODI::VIDEO::VideoOutputPreparationRequest& request,
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& armedIntent,
+      KODI::RENDERING::VULKAN::VulkanRuntimePresentationArmState armState,
+      std::optional<KODI::VIDEO::OutputTransitionCorrelation> candidateCorrelation,
+      std::optional<KODI::VIDEO::OutputTransitionCorrelation> currentCorrelation,
+      bool transitionStillPending) noexcept
+  {
+    return CWinSystemWaylandVulkan::IsRoutineSuccessorOfArmedVideoCandidate(
+        request, armedIntent, armState, candidateCorrelation, currentCorrelation,
+        transitionStillPending);
+  }
+
   static void RefreshOutputEnvironmentForTesting(CWinSystemWaylandVulkan& system)
   {
     system.RefreshOutputEnvironmentOnOwnerThread();

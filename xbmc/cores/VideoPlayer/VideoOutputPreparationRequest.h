@@ -113,6 +113,29 @@ struct VideoOutputPreparationRequest
            outputProcessingIntent == other.outputProcessingIntent;
   }
 
+  // Preparation equivalence is not exact request identity.
+  // A new picture/publication may share the same physical output
+  // preparation, while retaining its own exact source provenance.
+  [[nodiscard]] bool SamePreparationContract(
+      const VideoOutputPreparationRequest& other) const
+  {
+    if (!outputProcessingIntent || !other.outputProcessingIntent)
+      return SameIntent(other);
+
+    auto comparison = *this;
+
+    // These fields identify an individual publication, picture and preparation request,
+    // not a change to the HDR execution or output contract.
+    comparison.outputProcessingIntent->sourceRequirement.publicationGeneration =
+        other.outputProcessingIntent->sourceRequirement.publicationGeneration;
+    comparison.outputProcessingIntent->sourceRequirement.sourceSequence =
+        other.outputProcessingIntent->sourceRequirement.sourceSequence;
+    comparison.outputProcessingIntent->preparationIntentGeneration =
+        other.outputProcessingIntent->preparationIntentGeneration;
+
+    return comparison.SameIntent(other);
+  }
+
   friend bool operator==(const VideoOutputPreparationRequest& left,
                          const VideoOutputPreparationRequest& right)
   {

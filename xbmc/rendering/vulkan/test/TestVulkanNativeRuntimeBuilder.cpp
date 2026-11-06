@@ -24133,7 +24133,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
      SameGenerationHdrCandidateRefreshReachesExactVideoGeometryConsumption)
 {
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true, false, false,
-                                                                        true, false, true, true,
+                                                                        true, false, false, true,
                                                                         false, true);
 }
 
@@ -24176,10 +24176,22 @@ TEST(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
+     ArmedVideoCandidateSurvivesThreeRoutineSourcesThroughPromotionAndRetirement)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      0, true, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, VK_SUCCESS, false,
+      false, false, false, false, 0, 0, false, false,
+      false, false, false, false, false, false, false, false,
+      3);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
      AsyncCandidateImageDescriptionReadinessPublishesExactMetadataAndCompletesHdrOutput)
 {
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, true, false, true, true, false, true, true);
+      0, true, false, false, true, false, false, true, false, true, true);
 }
 
 

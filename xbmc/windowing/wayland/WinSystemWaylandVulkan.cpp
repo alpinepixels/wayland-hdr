@@ -6671,6 +6671,41 @@ void CWinSystemWaylandVulkan::OnVideoOutputPreparationRequested(
   recordRequest(1);
 }
 
+bool CWinSystemWaylandVulkan::IsRoutineSuccessorOfArmedVideoCandidate(
+    const KODI::VIDEO::VideoOutputPreparationRequest& request,
+    const VulkanVideoOutputPreparationIntent& armedIntent,
+    VulkanRuntimePresentationArmState armState,
+    std::optional<KODI::VIDEO::OutputTransitionCorrelation> candidateCorrelation,
+    std::optional<KODI::VIDEO::OutputTransitionCorrelation> currentCorrelation,
+    bool transitionStillPending) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!request.IsValid() || !armedIntent.IsValid() ||
+      armState != VulkanRuntimePresentationArmState::ARMED || !candidateCorrelation ||
+      !currentCorrelation || *candidateCorrelation != *currentCorrelation ||
+      !transitionStillPending ||
+      request.sourceIdentity.epoch != armedIntent.sourceIdentity.epoch ||
+      request.sourceIdentity.timelineGeneration != armedIntent.sourceIdentity.timelineGeneration ||
+      request.sourceIdentity.sequence <= armedIntent.sourceIdentity.sequence)
+    return false;
+
+  VideoOutputPreparationRequest armedRequest;
+  armedRequest.sourceIdentity = armedIntent.sourceIdentity;
+  armedRequest.intentGeneration = armedIntent.intentGeneration;
+  armedRequest.rendererLifecycleGeneration = armedIntent.rendererLifecycleGeneration;
+  armedRequest.rendererExecutionGeneration = armedIntent.rendererExecutionGeneration;
+  armedRequest.rendererPolicyGeneration = armedIntent.rendererPolicyGeneration;
+  armedRequest.displayPolicyGeneration = armedIntent.displayPolicyGeneration;
+  armedRequest.settingsPolicyGeneration = armedIntent.settingsPolicyGeneration;
+  armedRequest.desiredOutputState = armedIntent.desiredOutputState;
+  armedRequest.desiredEncoding = armedIntent.desiredEncoding;
+  armedRequest.desiredMode = armedIntent.desiredMode;
+  armedRequest.outputImageDescription = armedIntent.outputImageDescription;
+  armedRequest.outputProcessingIntent = armedIntent.outputProcessingIntent;
+  return request.SamePreparationContract(armedRequest);
+}
+
+
 void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
 {
   using namespace KODI::VIDEO;
@@ -6680,12 +6715,30 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
 
   std::optional<VideoOutputPreparationRequest> request;
   {
-    std::unique_lock lock(m_videoOutputPreparationMutex);
-    request = std::exchange(m_pendingVideoOutputPreparation, std::nullopt);
+    std::lock_guard lock(m_videoOutputPreparationMutex);
+    request = m_pendingVideoOutputPreparation;
   }
-  if (!request || !request->IsValid() || !m_runtimeController || !m_renderManager ||
-      !m_runtimeRecipe.videoRequest)
+  if (!request)
     return;
+  const auto consumeExactPendingRequest = [this, &request]()
+  {
+    std::lock_guard lock(m_videoOutputPreparationMutex);
+    if (m_pendingVideoOutputPreparation && request &&
+        m_pendingVideoOutputPreparation->sourceIdentity == request->sourceIdentity &&
+        m_pendingVideoOutputPreparation->intentGeneration == request->intentGeneration &&
+        *m_pendingVideoOutputPreparation == *request)
+      m_pendingVideoOutputPreparation.reset();
+  };
+  if (!request->IsValid())
+  {
+    consumeExactPendingRequest();
+    return;
+  }
+  if (!m_runtimeController || !m_renderManager || !m_runtimeRecipe.videoRequest)
+  {
+    consumeExactPendingRequest();
+    return;
+  }
 
   if (!m_renderManager->IsVideoOutputPreparationRequestCurrent(*request))
   {
@@ -6696,7 +6749,58 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
         request->intentGeneration, request->sourceIdentity.epoch,
         request->sourceIdentity.sequence, request->sourceIdentity.timelineGeneration,
         request->rendererLifecycleGeneration, request->rendererExecutionGeneration);
+    consumeExactPendingRequest();
     return;
+  }
+
+  // Routine frames advance the exact source identity while keeping the same preparation
+  // contract. Once a candidate has armed a physical output transition, do not feed those frames
+  // back through SetRecipe(): that would clear the sealed correlation and revoke the candidate.
+  // Keep the mailbox as a bounded latest-wins successor slot until the exact transition finishes,
+  // fails, or is revoked. The physical transaction and its candidate remain immutable.
+  const auto armedPreparation = m_runtimeController->StagedPreparationObservation();
+  const auto armedOutput = m_runtimeController->StagedOutputRequestObservation();
+  const auto currentCorrelation = m_runtimeRecipe.outputTransitionCorrelation;
+  const auto* const armedRuntime = m_runtimeController->StagedExecutionRuntime();
+  if (armedPreparation && armedOutput && armedRuntime && currentCorrelation &&
+      armedRuntime->OutputTransitionProvenance() == currentCorrelation)
+  {
+    bool transitionStillPending = false;
+    PendingOutputState pendingState{PendingOutputState::REQUESTED};
+    auto& transitionService = GetVideoOutputTransitionService();
+    {
+      std::lock_guard lock(transitionService.Mutex());
+      const auto& coordinator = transitionService.Observer().Coordinator();
+      const auto& pending = coordinator.GetPending();
+      if (pending)
+      {
+        pendingState = pending->state;
+        transitionStillPending =
+            coordinator.Correlate(pending->transitionGeneration) == currentCorrelation &&
+            pendingState != PendingOutputState::ACTIVATION_FAILED_PRESERVED;
+      }
+    }
+    if (IsRoutineSuccessorOfArmedVideoCandidate(
+            *request, armedPreparation->intent, armedPreparation->armState,
+            armedOutput->presentationCorrelation, currentCorrelation, transitionStillPending))
+    {
+      // The request was only observed above; leave the mailbox intact so the latest source
+      // survives until this exact physical transaction reaches a terminal owner state.
+      return;
+    }
+  }
+
+  // This request is no longer deferred behind the armed transaction. Claim only the exact
+  // mailbox value inspected above: a newer source arriving concurrently remains for the next
+  // owner pass instead of being cleared by this older reconciliation.
+  {
+    std::lock_guard lock(m_videoOutputPreparationMutex);
+    if (!m_pendingVideoOutputPreparation ||
+        m_pendingVideoOutputPreparation->sourceIdentity != request->sourceIdentity ||
+        m_pendingVideoOutputPreparation->intentGeneration != request->intentGeneration ||
+        *m_pendingVideoOutputPreparation != *request)
+      return;
+    m_pendingVideoOutputPreparation.reset();
   }
 
   const auto policySnapshots = GetVideoColorPolicyAuthority().GetPublished();
@@ -6729,7 +6833,7 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
         activeOutputPolicy->outputPrimaries == OutputColorPrimaries::BT709) ||
        (activeOutputPolicy->encoding == OutputSurfaceEncoding::PQ &&
         activeOutputPolicy->outputPrimaries == OutputColorPrimaries::BT2020));
-  if (!activeOutputSupportsPqVideoSuccessor || m_runtimeRecipe.outputTransitionCorrelation)
+  if (!activeOutputSupportsPqVideoSuccessor)
     return;
 
   const auto policy = m_outputPolicyAuthority.RequestSystemNeutral(
@@ -6851,26 +6955,11 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
            sameProcessingEnvironment && sameDescription() && sameTarget();
   };
 
-  // Once the exact candidate has crossed into its presentation attempt, frame refreshes are
-  // still individually qualified by RenderManager, but must not replace that physical-output
-  // transaction or its correlation. A genuinely changed environment/target continues below as
-  // a new recipe and follows the ordinary supersession path.
+  // A newer exact source must reach SetRecipe even while the old recipe carries a transition
+  // correlation. The controller keeps a COMMITTING activation transaction immutable and records
+  // the new recipe as its successor; before that edge, it revokes the exact staged candidate
+  // through its normal quiescence and retirement path. Returning here would discard the request.
   const auto staged = m_runtimeController->StagedPreparationObservation();
-  auto* const stagedRuntime = staged ? m_runtimeController->StagedExecutionRuntime() : nullptr;
-  const auto stagedEnvironment = stagedRuntime ? stagedRuntime->OutputEnvironment() : std::nullopt;
-  const auto stagedPolicy = stagedRuntime ? stagedRuntime->OutputPolicy() : std::nullopt;
-  if (staged && staged->armState != VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION &&
-      sameStablePreparationEnvironment(staged->intent, intent) && stagedEnvironment &&
-      stagedEnvironment->Identity() == policySnapshots->outputEnvironment.Identity() &&
-      stagedPolicy && *stagedPolicy == policy.snapshot)
-  {
-    // Once a coherent candidate output has armed its presentation transaction, its source is
-    // sealed. Ordinary later video frames must not rewrite the desired recipe and cancel that
-    // in-flight physical attempt. If exact CURRENT freshness rejects the attempt, the existing
-    // stale-candidate recovery opens a new preparation window and the latest queued source intent
-    // can then be consumed there.
-    return;
-  }
 
   const auto presentationNow = GetPresentationTargetAuthority().Snapshot();
   auto* const activeOwner = presentationNow.active

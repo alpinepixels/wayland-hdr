@@ -347,6 +347,13 @@ private:
   void ClearVideoRuntimeIntentAfterRendererShutdown() noexcept;
   [[nodiscard]] bool CompleteAbandonedVideoPreparationCancellation() noexcept;
   void ConsumeVideoOutputPreparationRequest() noexcept;
+  [[nodiscard]] static bool IsRoutineSuccessorOfArmedVideoCandidate(
+      const KODI::VIDEO::VideoOutputPreparationRequest& request,
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& armedIntent,
+      KODI::RENDERING::VULKAN::VulkanRuntimePresentationArmState armState,
+      std::optional<KODI::VIDEO::OutputTransitionCorrelation> candidateCorrelation,
+      std::optional<KODI::VIDEO::OutputTransitionCorrelation> currentCorrelation,
+      bool transitionStillPending) noexcept;
   void ReconcileReadyStagedVideoCandidatePreparation() noexcept;
   void ReportCandidateImageDescriptionPreparationState(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,

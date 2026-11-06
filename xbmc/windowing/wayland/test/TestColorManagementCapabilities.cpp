@@ -499,12 +499,97 @@ TEST(TestWaylandVideoOutputPreparation, RequestMailboxKeepsOnlyNewestExactIntent
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
             latest);
 
-  auto malformed = latest;
+  auto newest = latest;
+  newest.sourceIdentity.sequence = 13;
+  system.OnVideoOutputPreparationRequested(newest);
+  system.OnVideoOutputPreparationRequested(latest);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
+            newest);
+
+  auto malformed = newest;
   malformed.intentGeneration = 6;
   malformed.desiredMode = VideoOutputMode::SDR;
   system.OnVideoOutputPreparationRequested(malformed);
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
+            newest);
+}
+
+TEST(TestWaylandVideoOutputPreparation,
+     ArmedCandidateDefersOnlyRoutineSuccessorsAndLeavesLatestForTerminalProgression)
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::RENDERING::VULKAN;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  CWinSystemWaylandVulkan system;
+  WaylandVulkanOutputRealizationTestAccess::SetVideoRuntimeIntent(system);
+  auto armedIntent = *WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+                          .videoOutputPreparationIntent;
+  ASSERT_TRUE(armedIntent.IsValid());
+  armedIntent.sourceIdentity = {2, 22, 3};
+
+  VideoOutputPreparationRequest request;
+  request.sourceIdentity = armedIntent.sourceIdentity;
+  request.intentGeneration = armedIntent.intentGeneration;
+  request.rendererLifecycleGeneration = armedIntent.rendererLifecycleGeneration;
+  request.rendererExecutionGeneration = armedIntent.rendererExecutionGeneration;
+  request.rendererPolicyGeneration = armedIntent.rendererPolicyGeneration;
+  request.displayPolicyGeneration = armedIntent.displayPolicyGeneration;
+  request.settingsPolicyGeneration = armedIntent.settingsPolicyGeneration;
+  request.desiredOutputState = armedIntent.desiredOutputState;
+  request.desiredEncoding = armedIntent.desiredEncoding;
+  request.desiredMode = armedIntent.desiredMode;
+  request.outputImageDescription = armedIntent.outputImageDescription;
+  request.outputProcessingIntent = armedIntent.outputProcessingIntent;
+  ASSERT_TRUE(request.IsValid());
+
+  const OutputTransitionCorrelation correlation{{7}, 9};
+  auto successor = request;
+  successor.sourceIdentity.sequence = 23;
+  auto latest = successor;
+  latest.sourceIdentity.sequence = 24;
+  const auto defer = [&](const auto& candidate, auto arm, auto candidateCorrelation,
+                         auto currentCorrelation, bool pending) {
+    return WaylandVulkanOutputRealizationTestAccess::IsRoutineSuccessorOfArmedVideoCandidate(
+        candidate, armedIntent, arm, candidateCorrelation, currentCorrelation, pending);
+  };
+
+  // The flight's 2:22:3 -> 2:23:3 source advance is routine: preserve the armed immutable
+  // transition and retain only the latest successor in the existing bounded mailbox.
+  EXPECT_TRUE(defer(successor, VulkanRuntimePresentationArmState::ARMED, correlation,
+                    correlation, true));
+  EXPECT_TRUE(defer(latest, VulkanRuntimePresentationArmState::ARMED, correlation,
+                    correlation, true));
+  system.OnVideoOutputPreparationRequested(successor);
+  system.OnVideoOutputPreparationRequested(latest);
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
             latest);
+
+  auto changedTimeline = latest;
+  ++changedTimeline.sourceIdentity.timelineGeneration;
+  EXPECT_FALSE(defer(changedTimeline, VulkanRuntimePresentationArmState::ARMED, correlation,
+                     correlation, true));
+  auto changedIntent = latest;
+  ++changedIntent.intentGeneration;
+  EXPECT_TRUE(defer(changedIntent, VulkanRuntimePresentationArmState::ARMED, correlation,
+                    correlation, true));
+  auto nextPreparation = latest;
+  ++nextPreparation.intentGeneration;
+  if (nextPreparation.outputProcessingIntent)
+    nextPreparation.outputProcessingIntent->preparationIntentGeneration =
+        nextPreparation.intentGeneration;
+  ASSERT_TRUE(nextPreparation.IsValid());
+  EXPECT_TRUE(defer(nextPreparation, VulkanRuntimePresentationArmState::ARMED, correlation,
+                    correlation, true));
+  EXPECT_FALSE(defer(latest, VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION,
+                     correlation, correlation, true));
+  EXPECT_FALSE(defer(latest, VulkanRuntimePresentationArmState::ARMED,
+                     OutputTransitionCorrelation{{7}, 10}, correlation, true));
+
+  // Once the exact physical transaction has completed, the request is no longer deferred and
+  // can flow through normal validation and SetRecipe from this owner pass.
+  EXPECT_FALSE(defer(latest, VulkanRuntimePresentationArmState::ARMED, correlation,
+                     correlation, false));
 }
 
 TEST(TestWaylandRuntimeContentRequirement, MailboxKeepsNewestQualifiedSourcePublication)
