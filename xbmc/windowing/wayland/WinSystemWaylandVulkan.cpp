@@ -6743,12 +6743,12 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   if (!m_renderManager->IsVideoOutputPreparationRequestCurrent(*request))
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
+        LOGDEBUG,
         "VULKAN-VIDEO-PREPARE-INTENT result=STALE reason=RENDERER_OR_TIMELINE_AUTHORITY_CHANGED "
         "intent={} source={}:{}:{} lifecycle={} execution={}",
-        request->intentGeneration, request->sourceIdentity.epoch,
-        request->sourceIdentity.sequence, request->sourceIdentity.timelineGeneration,
-        request->rendererLifecycleGeneration, request->rendererExecutionGeneration);
+        request->intentGeneration, request->sourceIdentity.epoch, request->sourceIdentity.sequence,
+        request->sourceIdentity.timelineGeneration, request->rendererLifecycleGeneration,
+        request->rendererExecutionGeneration);
     consumeExactPendingRequest();
     return;
   }
@@ -6809,7 +6809,7 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
       request->settingsPolicyGeneration != policySnapshots->settings.generation)
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
+        LOGDEBUG,
         "VULKAN-VIDEO-PREPARE-INTENT result=STALE reason=POLICY_GENERATION_MISMATCH "
         "intent={} policy={}/{}/{} current={}/{}/{}",
         request->intentGeneration, request->rendererPolicyGeneration,
@@ -7060,20 +7060,18 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
       static_cast<void>(PublishVideoCandidatePreparationFacts(*retryRuntime, intent));
   }
   KODI_VULKAN_DIAGNOSTIC_LOG(
-      published ? LOGINFO : LOGWARNING,
+      LOGDEBUG,
       "VULKAN-VIDEO-PREPARE-INTENT result={} source={}:{}:{} intent={} policy={}/{} "
       "lifecycle={} execution={} recipeVideoRequest={} presentation=HELD_FOR_CORRELATION "
       "ptaActive={} ptaPreparing={} ptaSurface={} ptaDrawable={} intentTarget={}/{}",
       published ? "PUBLISHED" : "RETRY_PENDING", request->sourceIdentity.epoch,
       request->sourceIdentity.sequence, request->sourceIdentity.timelineGeneration,
-      request->intentGeneration, policy.snapshot.authorityIdentity,
-      policy.snapshot.generation, request->rendererLifecycleGeneration,
-      request->rendererExecutionGeneration, m_runtimeRecipe.videoRequest.has_value(),
+      request->intentGeneration, policy.snapshot.authorityIdentity, policy.snapshot.generation,
+      request->rendererLifecycleGeneration, request->rendererExecutionGeneration,
+      m_runtimeRecipe.videoRequest.has_value(),
       presentation.active ? presentation.active->generation.value : 0,
-      presentation.preparing->generation.value,
-      presentation.preparing->identity.surface.generation,
-      presentation.preparing->identity.drawable.value,
-      intent.presentationTargetGeneration.value,
+      presentation.preparing->generation.value, presentation.preparing->identity.surface.generation,
+      presentation.preparing->identity.drawable.value, intent.presentationTargetGeneration.value,
       intent.presentationTargetIdentity.surface.generation);
 }
 
