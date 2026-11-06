@@ -188,7 +188,43 @@ the active task explicitly authorizes them.
 Never conceal missing events or missing prerequisites
 by waiting and hoping that state becomes valid.
 
-## 9. Enforce diagnostic severity
+Do not convert a missing event into a retry poll;
+report capacity truthfully and wake on the
+authoritative event.
+
+## 9. Separate GPU ordering from completion authority
+
+Ordering between GPU stages is expressed as GPU
+dependencies: same-queue submission order, pipeline
+barriers, and timeline-semaphore waits on exact
+completion tokens.
+
+CPU observation of completion is reserved for:
+- Reuse of a resource that may still be referenced.
+- Publication, promotion and retirement when that transition claims
+  completion or releases ownership.
+- Reporting what was actually presented.
+
+Publishing a qualified pending transaction is permitted before CPU
+completion observation when its exact GPU dependencies and ownership
+are retained. Such publication does not claim that execution completed,
+that the output is ready, or that it was presented. Completion, promotion
+and retirement still require their exact authoritative observations.
+
+Do not introduce a CPU completion gate to order GPU
+work. Any change that adds one must state which of the
+three purposes above it serves.
+
+In-flight work is permitted when every unit is
+identified, generation-qualified, bounded and
+revocable. Revocation after submission discards the
+result at publication; it never publishes stale work.
+
+When converting an ordering gate to a GPU dependency,
+delete the gate in the same change. Do not keep a
+parallel CPU-observed path.
+
+## 10. Enforce diagnostic severity
 
 Expected playback events are not warnings or errors.
 
@@ -202,7 +238,7 @@ ordinary events.
 Reserve WARNING and ERROR for genuinely unexpected,
 actionable faults. Preserve fail-closed validation.
 
-## 10. Qualify results honestly
+## 11. Qualify results honestly
 
 Distinguish these outcomes:
 
@@ -223,7 +259,7 @@ Do not report untested recovery paths as qualified.
 
 A passing test proves only what that test covers.
 
-## 11. Keep investigations efficient
+## 12. Keep investigations efficient
 
 Read sufficient source to establish actual authority
 and lifetime relationships before making changes.
@@ -238,7 +274,7 @@ is a new hypothesis or new evidence to collect.
 
 Do not weaken tests to make a failed contract pass.
 
-## 12. Protect the working tree
+## 13. Protect the working tree
 
 Assume uncommitted work is valuable.
 
@@ -253,7 +289,7 @@ Do not modify unrelated files without task justification.
 Terminal scripts must return to the normal shell
 prompt when complete. Never append exec bash.
 
-## 13. Report evidence, not confidence
+## 14. Report evidence, not confidence
 
 For substantial work, report:
 - Root cause and supporting evidence.
@@ -266,7 +302,7 @@ For substantial work, report:
 Separate observations from assumptions.
 Do not claim success based solely on compilation.
 
-## 14. Instruction hierarchy
+## 15. Instruction hierarchy
 
 These rules apply repository-wide.
 
