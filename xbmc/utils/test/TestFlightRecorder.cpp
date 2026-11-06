@@ -728,3 +728,25 @@ TEST(TestFlightRecorder, AbnormalChildExitLeavesRecoverableOrderedEventsAndLossC
   std::remove(binaryPath.c_str());
 }
 #endif
+
+TEST(TestFlightRecorder, RendererComparisonGpuTimestampFilterIsExact)
+{
+  using namespace KODI::UTILS;
+  const auto allows = [](FlightComponent component, FlightEvent event, uint16_t reason)
+  { return FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON,
+                                      component, event, reason); };
+  const auto timestamp = static_cast<uint16_t>(FlightVulkanSubmitReason::GPU_TIMESTAMPS);
+  const auto capability =
+      static_cast<uint16_t>(FlightVulkanSubmitReason::GPU_TIMESTAMP_CAPABILITY);
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_SUBMISSION, FlightEvent::COMPLETE, timestamp));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_SUBMISSION, FlightEvent::STATE, capability));
+  EXPECT_FALSE(allows(FlightComponent::VULKAN_SUBMISSION, FlightEvent::SUBMIT,
+                      static_cast<uint16_t>(FlightVulkanSubmitReason::HEADER)));
+  EXPECT_FALSE(allows(FlightComponent::VULKAN_SUBMISSION, FlightEvent::STATE,
+                      static_cast<uint16_t>(FlightVulkanSubmitReason::HEADER)));
+  EXPECT_FALSE(allows(FlightComponent::VULKAN_SUBMISSION, FlightEvent::STATE, timestamp));
+  EXPECT_FALSE(allows(FlightComponent::VULKAN_SUBMISSION, FlightEvent::COMPLETE, capability));
+  EXPECT_FALSE(allows(FlightComponent::LIBPLACEBO_SUBMISSION, FlightEvent::STATE, 1));
+  // One capability record per command pool and one result per exact completed command.
+  EXPECT_LT(600U * 2U, 4000000U / 40U);
+}

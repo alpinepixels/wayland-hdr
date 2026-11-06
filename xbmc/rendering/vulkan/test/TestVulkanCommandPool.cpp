@@ -1,6 +1,7 @@
 #include "rendering/vulkan/VulkanCommandPool.h"
 
 #include <memory>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -53,6 +54,11 @@ struct CommandState
   int beginCalls{};
   int endCalls{};
   int submitCalls{};
+  int queryCreates{}, queryDestroys{}, queryResets{}, timestampWrites{}, queryReads{};
+  VkResult queryCreateResult{VK_SUCCESS}, queryReadResult{VK_SUCCESS};
+  VkQueryResultFlags queryReadFlags{};
+  std::vector<uint32_t> queryIndices;
+  std::vector<VkPipelineStageFlagBits> timestampStages;
 };
 
 struct CompletionState
@@ -155,9 +161,52 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice, const VkSemaphoreWaitInf
   return g_completion->waitResult;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL CreateQuery(VkDevice device, const VkQueryPoolCreateInfo* info,
+    const VkAllocationCallbacks*, VkQueryPool* pool)
+{
+  EXPECT_EQ(device, Device);
+  EXPECT_EQ(info->queryType, VK_QUERY_TYPE_TIMESTAMP);
+  ++g_command->queryCreates;
+  if (g_command->queryCreateResult == VK_SUCCESS)
+    *pool = reinterpret_cast<VkQueryPool>(0x81);
+  return g_command->queryCreateResult;
+}
+VKAPI_ATTR void VKAPI_CALL DestroyQuery(VkDevice device, VkQueryPool, const VkAllocationCallbacks*)
+{
+  EXPECT_EQ(device, Device);
+  ++g_command->queryDestroys;
+}
+VKAPI_ATTR void VKAPI_CALL ResetQuery(VkCommandBuffer, VkQueryPool, uint32_t first, uint32_t count)
+{
+  EXPECT_EQ(count, 2U);
+  g_command->queryIndices.push_back(first);
+  ++g_command->queryResets;
+}
+VKAPI_ATTR void VKAPI_CALL WriteTimestamp(VkCommandBuffer, VkPipelineStageFlagBits stage,
+    VkQueryPool, uint32_t)
+{
+  g_command->timestampStages.push_back(stage);
+  ++g_command->timestampWrites;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ReadQueries(VkDevice device, VkQueryPool, uint32_t, uint32_t count,
+    size_t size, void* data, VkDeviceSize stride, VkQueryResultFlags flags)
+{
+  EXPECT_EQ(device, Device);
+  EXPECT_EQ(count, 2U);
+  EXPECT_EQ(size, 2 * sizeof(uint64_t));
+  EXPECT_EQ(stride, sizeof(uint64_t));
+  EXPECT_EQ(flags & VK_QUERY_RESULT_WAIT_BIT, 0U);
+  g_command->queryReadFlags = flags;
+  ++g_command->queryReads;
+  auto* ticks = static_cast<uint64_t*>(data);
+  ticks[0] = 100; ticks[1] = 200;
+  return g_command->queryReadResult;
+}
+
 VulkanCommandNativeApi CommandApi()
 {
-  return {CreatePool, DestroyPool, Allocate, ResetBuffer, BeginBuffer, EndBuffer, SubmitCommand};
+  return {CreatePool, DestroyPool, Allocate, ResetBuffer, BeginBuffer, EndBuffer, SubmitCommand,
+          CreateQuery, DestroyQuery, ResetQuery, WriteTimestamp, ReadQueries};
 }
 VulkanCompletionApi CompletionApi()
 {
@@ -188,6 +237,16 @@ protected:
     queues.reset();
     g_command = nullptr;
     g_completion = nullptr;
+  }
+
+  void TimestampQueue(uint32_t bits = 48, float period = 2.5F)
+  {
+    completion.reset();
+    queues = std::make_unique<VulkanQueueAuthority>(
+        Identity(), std::vector<VulkanQueueAuthority::QueueBinding>{{{3, 0}, Queue, bits}}, period);
+    completion = std::make_unique<VulkanCompletionAuthority>(
+        Device, *queues, Identity(), VulkanQueueCoordinate{3, 0}, UINT64_MAX, CompletionApi());
+    ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
   }
 
   std::unique_ptr<VulkanCommandPool> Make(std::size_t capacity = 2,
@@ -825,4 +884,118 @@ TEST_F(VulkanCommandPoolTest, MovePreservesPoolAndIdentity)
   VulkanCommandRecording recording;
   EXPECT_EQ(moved.Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
   EXPECT_EQ(moved.State(0), VulkanCommandSlotState::RECORDING);
+}
+
+TEST_F(VulkanCommandPoolTest, TimestampReadRequiresExactCompletionAndCannotReadRecycledCommand)
+{
+  TimestampQueue();
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  ASSERT_TRUE(pool->EnableGpuTimestampsForDiagnostics());
+  EXPECT_TRUE(pool->EnableGpuTimestampsForDiagnostics());
+  EXPECT_EQ(command.queryCreates, 1);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_FALSE(pool->EnableGpuTimestampsForDiagnostics());
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_EQ(command.timestampStages, (std::vector<VkPipelineStageFlagBits>{
+      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT}));
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  EXPECT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::PENDING);
+  EXPECT_EQ(command.queryReads, 0);
+  completionState.counter = 1;
+  ASSERT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_EQ(command.queryReads, 1);
+  EXPECT_EQ(completionState.waitCalls, 0);
+  VulkanCommandRecording next;
+  ASSERT_EQ(pool->Begin(next, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_NE(next.instance.value, recording.instance.value);
+  EXPECT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::INVALID_COMMAND);
+  EXPECT_EQ(command.queryReads, 1);
+  EXPECT_EQ(command.queryResets, 2);
+  EXPECT_EQ(command.queryIndices, (std::vector<uint32_t>{0, 0}));
+  ASSERT_EQ(pool->Abort(next, Identity()), VulkanCommandAbortStatus::SUCCESS);
+  pool.reset();
+  EXPECT_EQ(command.queryReads, 1);
+  EXPECT_EQ(command.queryDestroys, 1);
+}
+
+TEST_F(VulkanCommandPoolTest, TimestampUnavailableReadDoesNotDelayAuthoritativeCompletion)
+{
+  TimestampQueue();
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  ASSERT_TRUE(pool->EnableGpuTimestampsForDiagnostics());
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  command.queryReadResult = VK_NOT_READY;
+  completionState.counter = 1;
+  EXPECT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_TRUE(pool->IsQuiescent());
+  EXPECT_EQ(command.queryReads, 1);
+  EXPECT_EQ(completionState.waitCalls, 0);
+  pool.reset();
+  EXPECT_EQ(command.queryDestroys, 1);
+}
+
+TEST_F(VulkanCommandPoolTest, UnsupportedTimestampsLeaveNormalCommandLifecycleAvailable)
+{
+  for (const auto& [bits, period] : std::vector<std::pair<uint32_t, float>>{
+      {0, 1.0F}, {65, 1.0F}, {48, 0.0F}, {48, std::numeric_limits<float>::infinity()}})
+  {
+    TimestampQueue(bits, period);
+    auto pool = Make(1);
+    ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+    EXPECT_FALSE(pool->EnableGpuTimestampsForDiagnostics());
+    VulkanCommandRecording recording;
+    ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+    ASSERT_EQ(pool->Abort(recording, Identity()), VulkanCommandAbortStatus::SUCCESS);
+  }
+  EXPECT_EQ(command.queryCreates, 0);
+  EXPECT_EQ(command.timestampWrites, 0);
+}
+
+TEST_F(VulkanCommandPoolTest, TimestampAllocationFailureDoesNotChangeCommandAdmission)
+{
+  TimestampQueue();
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  command.queryCreateResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+  EXPECT_FALSE(pool->EnableGpuTimestampsForDiagnostics());
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  completionState.counter = 1;
+  ASSERT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_EQ(command.timestampWrites, 0);
+  EXPECT_EQ(command.queryReads, 0);
+  EXPECT_EQ(command.queryDestroys, 0);
+}
+
+TEST_F(VulkanCommandPoolTest, IndependentTimestampSlotsRetainQueriesUntilTheirOwnExactCompletion)
+{
+  TimestampQueue();
+  auto pool = Make(2);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  ASSERT_TRUE(pool->EnableGpuTimestampsForDiagnostics());
+  VulkanCommandRecording a, b;
+  ASSERT_EQ(pool->Begin(a, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(a, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(a, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(b, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(b, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(b, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  EXPECT_EQ(command.queryIndices, (std::vector<uint32_t>{0, 2}));
+  completionState.counter = 1;
+  EXPECT_EQ(pool->Poll(a, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_EQ(pool->Poll(b, Identity()), VulkanCommandPollStatus::PENDING);
+  EXPECT_EQ(command.queryReads, 1);
+  EXPECT_EQ(pool->State(b.slot), VulkanCommandSlotState::SUBMITTED_PENDING);
+  completionState.counter = 2;
+  EXPECT_EQ(pool->Poll(b, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_EQ(command.queryReads, 2);
+  EXPECT_EQ(completionState.waitCalls, 0);
 }

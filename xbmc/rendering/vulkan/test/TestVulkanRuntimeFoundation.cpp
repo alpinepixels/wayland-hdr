@@ -59,6 +59,8 @@ struct FakeState
   int queueSubmitCalls{};
   int markerSubmitCalls{};
   int abandonedItems{};
+  bool deviceAlive{true}, queryAlive{false}, trackTimestampDeviceLifetime{false};
+  int queryReads{};
   std::vector<std::string> events;
 };
 
@@ -71,6 +73,12 @@ VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance, const VkAllocationCallbac
 
 VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice, const VkAllocationCallbacks*)
 {
+  if (g_state->trackTimestampDeviceLifetime)
+  {
+    EXPECT_TRUE(g_state->deviceAlive);
+    EXPECT_FALSE(g_state->queryAlive);
+  }
+  g_state->deviceAlive = false;
   g_state->events.emplace_back("device");
 }
 
@@ -176,10 +184,32 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice,
   return VK_SUCCESS;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL CreateQueries(VkDevice device, const VkQueryPoolCreateInfo*,
+    const VkAllocationCallbacks*, VkQueryPool* pool)
+{
+  EXPECT_EQ(device, Device); EXPECT_TRUE(g_state->deviceAlive);
+  EXPECT_FALSE(g_state->queryAlive); g_state->queryAlive = true;
+  g_state->trackTimestampDeviceLifetime = true;
+  *pool = reinterpret_cast<VkQueryPool>(0x81); return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL DestroyQueries(VkDevice device, VkQueryPool, const VkAllocationCallbacks*)
+{
+  EXPECT_EQ(device, Device); EXPECT_TRUE(g_state->deviceAlive); EXPECT_TRUE(g_state->queryAlive);
+  g_state->queryAlive = false; g_state->events.emplace_back("query_pool");
+}
+VKAPI_ATTR void VKAPI_CALL ResetQueries(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t)
+{ EXPECT_TRUE(g_state->deviceAlive); EXPECT_TRUE(g_state->queryAlive); }
+VKAPI_ATTR void VKAPI_CALL Timestamp(VkCommandBuffer, VkPipelineStageFlagBits, VkQueryPool, uint32_t)
+{ EXPECT_TRUE(g_state->deviceAlive); EXPECT_TRUE(g_state->queryAlive); }
+VKAPI_ATTR VkResult VKAPI_CALL ReadQueries(VkDevice, VkQueryPool, uint32_t, uint32_t,
+    size_t, void*, VkDeviceSize, VkQueryResultFlags)
+{ ++g_state->queryReads; EXPECT_TRUE(g_state->deviceAlive); return VK_NOT_READY; }
+
 VulkanCommandNativeApi CommandApi()
 {
   return {CreateCommandPool, DestroyCommandPool, AllocateCommandBuffers, ResetCommandBuffer,
-          BeginCommandBuffer, EndCommandBuffer, SubmitCommand};
+          BeginCommandBuffer, EndCommandBuffer, SubmitCommand,
+          CreateQueries, DestroyQueries, ResetQueries, Timestamp, ReadQueries};
 }
 
 VulkanCompletionApi CompletionApi()
@@ -202,7 +232,7 @@ struct FoundationFixture
 };
 
 FoundationFixture MakeFoundation(FakeState& state, std::size_t commandCapacity = 1,
-                                 uint64_t generation = 19)
+                                 uint64_t generation = 19, bool gpuTiming = false)
 {
   g_state = &state;
   FoundationFixture fixture;
@@ -210,10 +240,19 @@ FoundationFixture MakeFoundation(FakeState& state, std::size_t commandCapacity =
   fixture.foundation = std::make_unique<VulkanRuntimeFoundation>();
 
   auto instance = std::make_unique<VulkanInstance>(Instance, DestroyInstance);
+  std::vector<VulkanDeviceQueueFamily> families;
+  if (gpuTiming)
+  {
+    VulkanDeviceQueueFamily family{};
+    family.familyIndex = 3; family.createdQueueCount = 1;
+    family.queueFlags = VK_QUEUE_GRAPHICS_BIT; family.createdQueues = {Queue};
+    family.timestampValidBits = 48;
+    families.push_back(family);
+  }
   auto device = std::make_unique<VulkanDevice>(
       Instance, PhysicalDevice, Device, DestroyDevice, 3, 3, Queue, Queue, fixture.identity,
       std::vector<std::string>{}, UINT64_MAX, VulkanDynamicRenderingCommands{}, VK_API_VERSION_1_3,
-      WaitIdle);
+      WaitIdle, std::shared_ptr<const VulkanEnabledFeatureChain>{}, families, gpuTiming ? 2.5F : 0.0F);
   auto completion = std::make_unique<VulkanCompletionAuthority>(
       Device, device->QueueAuthority(), fixture.identity, VulkanQueueCoordinate{3, 0}, UINT64_MAX,
       CompletionApi());
@@ -472,4 +511,35 @@ TEST(VulkanRuntimeFoundationTest, MixedSlotsResolveHealthyObligationsBeforeTermi
   EXPECT_EQ(state.events, (std::vector<std::string>{"command_pool", "semaphore", "device",
                                                     "instance"}));
   g_state = nullptr;
+}
+
+TEST(VulkanRuntimeFoundationTest, TimestampPoolTerminalRetirementPrecedesDeviceWithoutFakeCompletion)
+{
+  for (const auto idleResult : {VK_SUCCESS, VK_ERROR_DEVICE_LOST})
+  {
+    FakeState state; g_state = &state;
+    auto fixture = MakeFoundation(state, 1, 19, true);
+    ASSERT_TRUE(fixture.foundation->Commands().EnableGpuTimestampsForDiagnostics());
+    VulkanCommandRecording recording;
+    ASSERT_EQ(fixture.foundation->Commands().Begin(recording, fixture.identity),
+              VulkanCommandBeginStatus::SUCCESS);
+    ASSERT_EQ(fixture.foundation->Commands().End(recording, fixture.identity),
+              VulkanCommandEndStatus::SUCCESS);
+    ASSERT_EQ(fixture.foundation->Commands().Submit(recording, fixture.identity,
+        fixture.foundation->Completion()), VulkanCommandSubmitStatus::SUCCESS);
+    ASSERT_EQ(fixture.foundation->Commands().Poll(recording, fixture.identity),
+              VulkanCommandPollStatus::PENDING);
+    EXPECT_EQ(state.queryReads, 0);
+    state.waitIdleResult = idleResult;
+    auto authority = fixture.foundation->Device().EstablishTerminalTeardownAuthority();
+    ASSERT_TRUE(authority.authority);
+    ASSERT_TRUE(fixture.foundation->ConsumeTerminalTeardownAuthority(*authority.authority));
+    EXPECT_FALSE(fixture.foundation->Commands().IsQuiescent());
+    EXPECT_EQ(state.queryReads, 0);
+    EXPECT_EQ(state.events, (std::vector<std::string>{"query_pool", "command_pool"}));
+    fixture.foundation.reset();
+    EXPECT_EQ(state.events, (std::vector<std::string>{
+        "query_pool", "command_pool", "semaphore", "device", "instance"}));
+    EXPECT_FALSE(state.deviceAlive); g_state = nullptr;
+  }
 }

@@ -367,6 +367,15 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
   {
     if (event == FlightEvent::REJECT || event == FlightEvent::REVOKE)
       return true;
+    // Keep only the bounded query capability and exact GPU timestamp result here.
+    // Full queue/source submission correlation is a separate recorder qualification.
+    if (component == FlightComponent::VULKAN_SUBMISSION)
+      return (reason == static_cast<uint16_t>(FlightVulkanSubmitReason::GPU_TIMESTAMPS) &&
+              event == FlightEvent::COMPLETE) ||
+             (reason == static_cast<uint16_t>(FlightVulkanSubmitReason::GPU_TIMESTAMP_CAPABILITY) &&
+              event == FlightEvent::STATE);
+    if (component == FlightComponent::LIBPLACEBO_SUBMISSION)
+      return false; // Source-to-GPU correlation remains outside this bounded timestamp profile.
     if (component == FlightComponent::GUI_APPLICATION)
       return reason == 1 || reason == 2 || reason == 3 || reason == 18 || reason == 19 ||
              reason == 20 || reason == 39 || reason == 40 || reason == 41;

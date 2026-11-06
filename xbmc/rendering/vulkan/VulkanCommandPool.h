@@ -90,6 +90,11 @@ struct VulkanCommandNativeApi
   PFN_vkBeginCommandBuffer beginCommandBuffer{vkBeginCommandBuffer};
   PFN_vkEndCommandBuffer endCommandBuffer{vkEndCommandBuffer};
   PFN_vkQueueSubmit queueSubmit{vkQueueSubmit};
+  PFN_vkCreateQueryPool createQueryPool{vkCreateQueryPool};
+  PFN_vkDestroyQueryPool destroyQueryPool{vkDestroyQueryPool};
+  PFN_vkCmdResetQueryPool cmdResetQueryPool{vkCmdResetQueryPool};
+  PFN_vkCmdWriteTimestamp cmdWriteTimestamp{vkCmdWriteTimestamp};
+  PFN_vkGetQueryPoolResults getQueryPoolResults{vkGetQueryPoolResults};
 };
 
 struct VulkanCommandRecordingIdentity
@@ -287,6 +292,9 @@ public:
   VulkanCommandPool& operator=(VulkanCommandPool&& other) noexcept;
 
   [[nodiscard]] VulkanCommandPoolCreateStatus Initialize() noexcept;
+  //! Diagnostic only; may be enabled on the owner while the initialized pool is quiescent.
+  //! Unsupported/failed queries never change command admission or completion authority.
+  [[nodiscard]] bool EnableGpuTimestampsForDiagnostics() noexcept;
   [[nodiscard]] VulkanCommandBeginStatus Begin(
       VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity) noexcept;

@@ -176,6 +176,9 @@ enum class FlightVulkanSubmitReason : uint16_t
   SIGNAL_TIMELINE = 5,
   COMPLETION_MARKER = 6,
   SOURCE_BINDING = 7,
+  // SOURCE_BINDING result: 0 legacy/unknown, 1 PQ output command, 2 native copy command.
+  // GPU_TIMESTAMPS brackets the whole command (including barriers/dependency stalls),
+  // uses the queue's raw timestamp domain, and is emitted only after exact completion.
   GPU_TIMESTAMPS = 8,
   GPU_TIMESTAMP_CAPABILITY = 9,
   COMMAND_MARKER_BINDING = 10,

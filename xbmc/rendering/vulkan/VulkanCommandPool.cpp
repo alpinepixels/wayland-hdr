@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -206,16 +207,8 @@ VulkanCommandPoolCreateStatus VulkanCommandPool::Initialize() noexcept
     m_slots[i].commandBuffer = buffers[i];
   m_timestampValidBits = m_queueAuthority->TimestampValidBits(m_queue);
   m_timestampPeriod = m_queueAuthority->TimestampPeriod();
-  if (KODI::UTILS::FlightRecorderIsEnabled() && m_timestampValidBits != 0 &&
-      m_timestampPeriod > 0.0F && m_slots.size() <= UINT32_MAX / 2)
-  {
-    VkQueryPoolCreateInfo queryInfo{};
-    queryInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-    queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    queryInfo.queryCount = static_cast<uint32_t>(m_slots.size() * 2);
-    if (vkCreateQueryPool(m_device, &queryInfo, nullptr, &m_timestampQueryPool) == VK_SUCCESS)
-      m_gpuTimestampCapture = true;
-  }
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    static_cast<void>(EnableGpuTimestampsForDiagnostics());
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
@@ -225,6 +218,31 @@ VulkanCommandPoolCreateStatus VulkanCommandPool::Initialize() noexcept
          std::bit_cast<uint32_t>(m_timestampPeriod),
          static_cast<uint64_t>(m_timestampQueryPool != VK_NULL_HANDLE), m_slots.size()});
   return VulkanCommandPoolCreateStatus::SUCCESS;
+}
+
+bool VulkanCommandPool::EnableGpuTimestampsForDiagnostics() noexcept
+{
+  if (m_pool == VK_NULL_HANDLE || !IsQuiescent())
+    return false;
+  if (m_gpuTimestampCapture)
+    return true;
+  if (m_timestampValidBits == 0 || m_timestampValidBits > 64 ||
+      !std::isfinite(m_timestampPeriod) || m_timestampPeriod <= 0.0F ||
+      m_slots.size() > UINT32_MAX / 2 || !m_api.createQueryPool ||
+      !m_api.destroyQueryPool || !m_api.cmdResetQueryPool ||
+      !m_api.cmdWriteTimestamp || !m_api.getQueryPoolResults)
+    return false;
+  VkQueryPoolCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+  info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+  info.queryCount = static_cast<uint32_t>(m_slots.size() * 2);
+  VkQueryPool queries{VK_NULL_HANDLE};
+  if (m_api.createQueryPool(m_device, &info, nullptr, &queries) != VK_SUCCESS ||
+      queries == VK_NULL_HANDLE)
+    return false;
+  m_timestampQueryPool = queries;
+  m_gpuTimestampCapture = true;
+  return true;
 }
 
 VulkanCommandBeginStatus VulkanCommandPool::Begin(
@@ -262,8 +280,8 @@ VulkanCommandBeginStatus VulkanCommandPool::Begin(
   if (m_gpuTimestampCapture)
   {
     const uint32_t firstQuery = static_cast<uint32_t>(slotIndex * 2);
-    vkCmdResetQueryPool(it->commandBuffer, m_timestampQueryPool, firstQuery, 2);
-    vkCmdWriteTimestamp(it->commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    m_api.cmdResetQueryPool(it->commandBuffer, m_timestampQueryPool, firstQuery, 2);
+    m_api.cmdWriteTimestamp(it->commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                         m_timestampQueryPool, firstQuery);
   }
   it->state = VulkanCommandSlotState::RECORDING;
@@ -299,7 +317,7 @@ VulkanCommandEndStatus VulkanCommandPool::End(
   if (m_gpuTimestampCapture)
   {
     const uint32_t firstQuery = static_cast<uint32_t>(recording.slot * 2);
-    vkCmdWriteTimestamp(recording.commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+    m_api.cmdWriteTimestamp(recording.commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                         m_timestampQueryPool, firstQuery + 1);
   }
   if (m_api.endCommandBuffer(slot->commandBuffer) != VK_SUCCESS)
@@ -841,7 +859,7 @@ VulkanCommandPollStatus VulkanCommandPool::ApplyCompletion(
     {
       std::array<uint64_t, 2> timestamps{};
       const auto index = static_cast<uint32_t>(&slot - m_slots.data());
-      const VkResult queryStatus = vkGetQueryPoolResults(
+      const VkResult queryStatus = m_api.getQueryPoolResults(
           m_device, m_timestampQueryPool, index * 2, 2, sizeof(timestamps), timestamps.data(),
           sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
       KODI::UTILS::RecordFlightEvent(
@@ -852,7 +870,7 @@ VulkanCommandPollStatus VulkanCommandPool::ApplyCompletion(
           static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::GPU_TIMESTAMPS),
           {slot.instance.value, timestamps[0], timestamps[1], m_timestampValidBits,
            std::bit_cast<uint32_t>(m_timestampPeriod), m_queue.family, m_queue.index, index,
-           slot.completion.timelineValue, slot.origin.executionContext.contextGeneration});
+           slot.completion.timelineValue, m_identity.contextGeneration});
     }
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::VULKAN_COMMAND,
@@ -988,7 +1006,7 @@ void VulkanCommandPool::Reset() noexcept
     return;
   }
   if (m_timestampQueryPool != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE)
-    vkDestroyQueryPool(m_device, m_timestampQueryPool, nullptr);
+    m_api.destroyQueryPool(m_device, m_timestampQueryPool, nullptr);
   m_timestampQueryPool = VK_NULL_HANDLE;
   m_gpuTimestampCapture = false;
   if (m_pool != VK_NULL_HANDLE && m_api.destroyCommandPool != nullptr)
@@ -1008,7 +1026,7 @@ bool VulkanCommandPool::CanConsumeTerminalAuthority(
 void VulkanCommandPool::DestroyAfterTerminalAuthority() noexcept
 {
   if (m_timestampQueryPool != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE)
-    vkDestroyQueryPool(m_device, m_timestampQueryPool, nullptr);
+    m_api.destroyQueryPool(m_device, m_timestampQueryPool, nullptr);
   m_timestampQueryPool = VK_NULL_HANDLE;
   m_gpuTimestampCapture = false;
   if (m_pool != VK_NULL_HANDLE && m_api.destroyCommandPool != nullptr &&
