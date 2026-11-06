@@ -22,6 +22,13 @@
 #include "utils/StringUtils.h"
 #include "windowing/WindowSystemFactory.h"
 
+#if defined(HAVE_LIBVA)
+#include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -214,6 +221,67 @@ VulkanNativeRuntimeRecipe MakeRuntimeRecipe(const VulkanNativeRuntimeAdmissionFa
 }
 } // namespace
 
+#if defined(HAVE_LIBVA)
+class CVulkanVaapiProxy final : public VAAPI::IVaapiWinSystem
+{
+public:
+  CVulkanVaapiProxy(KODI::RENDERING::GraphicsPhysicalDeviceIdentity identity,
+                    std::string renderNode)
+    : m_identity(identity), m_renderNode(std::move(renderNode))
+  {
+  }
+
+  VADisplay GetVADisplay() override { return nullptr; }
+  std::string GetRenderNodePath() override { return m_renderNode; }
+  KODI::RENDERING::GraphicsPhysicalDeviceIdentity GetGraphicsDeviceIdentity() const override
+  {
+    return m_identity;
+  }
+
+private:
+  KODI::RENDERING::GraphicsPhysicalDeviceIdentity m_identity;
+  std::string m_renderNode;
+};
+
+namespace
+{
+std::optional<std::string> FindExactRenderNode(
+    KODI::RENDERING::GraphicsPhysicalDeviceIdentity expected)
+{
+  if (!expected.IsValid())
+    return std::nullopt;
+  DIR* const directory = opendir("/dev/dri");
+  if (directory == nullptr)
+    return std::nullopt;
+
+  std::vector<DrmRenderNodeCandidate> candidates;
+  while (auto* entry = readdir(directory))
+  {
+    if (std::strncmp(entry->d_name, "renderD", 7) != 0)
+      continue;
+    const std::string path = std::string("/dev/dri/") + entry->d_name;
+    struct stat node{};
+    if (stat(path.c_str(), &node) != 0 || !S_ISCHR(node.st_mode))
+      continue;
+    const auto identity = KODI::RENDERING::GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(
+        static_cast<uint64_t>(major(node.st_rdev)),
+        static_cast<uint64_t>(minor(node.st_rdev)));
+    candidates.push_back({path, identity});
+  }
+  closedir(directory);
+  return SelectExactRenderNodePath(expected, candidates);
+}
+} // namespace
+#endif
+
+#if !defined(HAVE_LIBVA)
+class CVulkanVaapiProxy
+{
+};
+#endif
+
+CWinSystemWaylandVulkan::CWinSystemWaylandVulkan() = default;
+
 void CWinSystemWaylandVulkan::Register()
 {
   CWindowSystemFactory::RegisterWindowSystem(CreateWinSystem, "wayland-vulkan");
@@ -226,6 +294,10 @@ std::unique_ptr<CWinSystemBase> CWinSystemWaylandVulkan::CreateWinSystem()
 
 CWinSystemWaylandVulkan::~CWinSystemWaylandVulkan() noexcept
 {
+#if defined(HAVE_LIBVA)
+  if (m_vaapiProxy)
+    VAAPI::CDecoder::Unregister(m_vaapiProxy.get());
+#endif
   // Unregister synchronizes with an in-flight signal invocation before the callback inbox and
   // runtime controller begin destruction.
   m_nativePresentationFeedbackRegistration.Unregister();
@@ -1129,9 +1201,69 @@ bool CWinSystemWaylandVulkan::InitRenderSystem()
   if (m_runtimeController->Progress() != VulkanRuntimeGenerationProgress::CURRENT ||
       !m_runtimeController->IsActive())
     return false;
+#if defined(HAVE_LIBVA)
+  RegisterVulkanVaapiForCurrentDevice();
+#endif
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "WAYLAND-VULKAN render-system active");
   return true;
 }
+
+#if defined(HAVE_LIBVA)
+void CWinSystemWaylandVulkan::RegisterVulkanVaapiForCurrentDevice() noexcept
+{
+  if (!CheckRuntimeOwnerThread() || !m_runtimeController)
+    return;
+  auto* const runtime = m_runtimeController->CurrentExecutionRuntime();
+  const auto* const foundation = runtime ? runtime->Foundation() : nullptr;
+  if (foundation == nullptr || !foundation->HasDevice())
+    return;
+  const auto identity = foundation->Device().ExecutionContext().physicalDevice;
+  if (!identity.IsValid())
+  {
+    CLog::Log(LOGERROR,
+              "VAAPI Vulkan registration unavailable: selected Vulkan device has no proven DRM identity");
+    m_vaapiRegistrationAttempted = true;
+    return;
+  }
+
+  if (m_vaapiProxy && m_vaapiDeviceIdentity && *m_vaapiDeviceIdentity != identity)
+  {
+    // VAAPI owns a process-wide display/context today. Do not carry that
+    // decoder-device identity across a Vulkan device replacement.
+    VAAPI::CDecoder::Unregister(m_vaapiProxy.get());
+    m_vaapiProxy.reset();
+    m_vaapiDeviceIdentity.reset();
+    m_vaapiRegistrationAttempted = true;
+    CLog::Log(LOGERROR,
+              "VAAPI Vulkan disabled after graphics-device replacement; decoder context cannot be rebound safely");
+    return;
+  }
+  if (m_vaapiRegistrationAttempted)
+    return;
+  m_vaapiRegistrationAttempted = true;
+
+  const auto renderNode = FindExactRenderNode(identity);
+  if (!renderNode)
+  {
+    CLog::Log(LOGERROR,
+              "VAAPI Vulkan registration unavailable: no unique /dev/dri render node matches identity={}",
+              identity.value);
+    return;
+  }
+
+  auto proxy = std::make_unique<CVulkanVaapiProxy>(identity, *renderNode);
+  if (!VAAPI::CDecoder::RegisterVulkan(proxy.get()))
+  {
+    VAAPI::CDecoder::Unregister(proxy.get());
+    CLog::Log(LOGERROR,
+              "VAAPI Vulkan registration rejected for exact device={} renderNode={}",
+              identity.value, *renderNode);
+    return;
+  }
+  m_vaapiDeviceIdentity = identity;
+  m_vaapiProxy = std::move(proxy);
+}
+#endif
 
 bool CWinSystemWaylandVulkan::PrepareInitialRuntimeOutputRequest(
     const WaylandNativeSurfaceSnapshot& snapshot,

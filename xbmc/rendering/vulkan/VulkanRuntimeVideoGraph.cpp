@@ -4,14 +4,49 @@
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/SoftwareFrameImporter.h"
-#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
+#if defined(HAVE_LIBVA)
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
+#endif
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboDmaBufImporter.h"
 #include "utils/FlightRecorder.h"
 #include "utils/log.h"
 
 namespace
 {
+#if !defined(HAVE_LIBVA)
+class CUnavailableVaapiImporter final
+  : public KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter
+{
+public:
+  KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind Kind() const override
+  {
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::VAAPI;
+  }
+
+  KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission CanImport(
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest&) const override
+  {
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  }
+
+  KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportResult Import(
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest&) override
+  {
+    KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportResult result;
+    result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
+    return result;
+  }
+
+  KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus Retire(
+      KODI::VIDEO::LIBPLACEBO::LibplaceboImportedResourceBundle&,
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot&) override
+  {
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
+  }
+};
+#endif
+
 const char* ProducerStatusName(
     KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundleStatus status) noexcept
 {
@@ -621,22 +656,34 @@ VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
 
   const auto identity = input.foundation.Device().ExecutionContext();
   auto contextObserver = std::make_unique<VulkanRuntimeVideoContextObserver>(identity);
-  auto vaapiExporter = std::make_unique<KODI::VIDEO::LIBPLACEBO::CVaapiDmaBufExportAdapter>();
   auto softwareImporter = std::make_unique<KODI::VIDEO::LIBPLACEBO::CSoftwareFrameImporter>(2);
   const auto backend = result.bundle->Backend().Snapshot();
+#if defined(HAVE_LIBVA)
+  auto vaapiExporter = std::make_unique<KODI::VIDEO::LIBPLACEBO::CVaapiDmaBufExportAdapter>();
   auto vaapiImporter = std::make_unique<KODI::VIDEO::LIBPLACEBO::CVaapiDmaBufFrameImporter>(
       result.bundle->Backend(), result.bundle->Backend(), *vaapiExporter,
       std::make_unique<KODI::VIDEO::LIBPLACEBO::CVulkanLibplaceboDmaBufImporter>(
           backend.gpu, identity, result.bundle->Backend().DeviceDomain(),
           backend.capabilities.dmaBufTextureImport),
       *contextObserver);
+#else
+  auto vaapiImporter = std::make_unique<CUnavailableVaapiImporter>();
+#endif
   auto vulkanImporter = std::make_unique<KODI::VIDEO::LIBPLACEBO::CVulkanLibplaceboFrameImporter>(
       result.bundle->Backend(), backend.gpu, identity);
 
+#if defined(HAVE_LIBVA)
   return {VulkanRuntimeVideoGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimeVideoGraph>(new VulkanRuntimeVideoGraph(
               input.foundation, std::move(result.bundle), std::move(contextObserver),
               std::move(softwareImporter), std::move(vaapiImporter), std::move(vulkanImporter),
               std::move(vaapiExporter), identity, input.runtimeGeneration, input.outputPolicy))};
+#else
+  return {VulkanRuntimeVideoGraphStatus::SUCCESS,
+          std::unique_ptr<VulkanRuntimeVideoGraph>(new VulkanRuntimeVideoGraph(
+              input.foundation, std::move(result.bundle), std::move(contextObserver),
+              std::move(softwareImporter), std::move(vaapiImporter), std::move(vulkanImporter),
+              identity, input.runtimeGeneration, input.outputPolicy))};
+#endif
 }
 } // namespace KODI::RENDERING::VULKAN

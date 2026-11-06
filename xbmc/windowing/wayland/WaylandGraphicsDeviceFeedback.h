@@ -28,6 +28,17 @@ struct WaylandGraphicsDeviceTranche
   uint32_t flags{};
 };
 
+struct DrmRenderNodeCandidate
+{
+  std::string path;
+  KODI::RENDERING::GraphicsPhysicalDeviceIdentity identity;
+};
+
+//! Resolve only one exact canonical render-node identity; enumeration order is never authority.
+[[nodiscard]] std::optional<std::string> SelectExactRenderNodePath(
+    KODI::RENDERING::GraphicsPhysicalDeviceIdentity expected,
+    const std::vector<DrmRenderNodeCandidate>& candidates);
+
 [[nodiscard]] std::pair<std::optional<dev_t>, const char*> SelectPreferredDrmDevice(
     uint32_t protocolVersion,
     std::optional<dev_t> mainDevice,

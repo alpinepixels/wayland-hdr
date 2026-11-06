@@ -28,6 +28,7 @@ class CRenderManager;
 
 namespace KODI::WINDOWING::WAYLAND
 {
+class CVulkanVaapiProxy;
 enum class OutputActivationDiagnosticStage
 {
   NONE,
@@ -82,7 +83,7 @@ public:
   static void Register();
   static std::unique_ptr<CWinSystemBase> CreateWinSystem();
 
-  CWinSystemWaylandVulkan() = default;
+  CWinSystemWaylandVulkan();
   ~CWinSystemWaylandVulkan() noexcept override;
 
   const std::string GetName() override { return "wayland-vulkan"; }
@@ -358,6 +359,9 @@ private:
       const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent) noexcept;
   void ConsumeRuntimeOutputRequest() noexcept;
   void ConsumeRuntimeContentRequirement() noexcept;
+#if defined(HAVE_LIBVA)
+  void RegisterVulkanVaapiForCurrentDevice() noexcept;
+#endif
   [[nodiscard]] bool PrepareInitialRuntimeOutputRequest(
       const WaylandNativeSurfaceSnapshot& snapshot,
       KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe) noexcept;
@@ -492,6 +496,11 @@ private:
   std::optional<TerminalVideoProducerBaselineHandoff> m_terminalVideoProducerBaselineHandoff;
 
   std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> m_runtimeController;
+#if defined(HAVE_LIBVA)
+  std::unique_ptr<CVulkanVaapiProxy> m_vaapiProxy;
+  std::optional<KODI::RENDERING::GraphicsPhysicalDeviceIdentity> m_vaapiDeviceIdentity;
+  bool m_vaapiRegistrationAttempted{};
+#endif
   std::mutex m_firstPresentationFeedbackMutex;
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
   KODI::CSignalRegistration m_nativePresentationFeedbackRegistration;

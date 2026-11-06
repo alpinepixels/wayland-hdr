@@ -50,6 +50,26 @@ TEST(WaylandGraphicsDeviceFeedbackTest, RejectsUnusableEvidence)
   EXPECT_FALSE(NormalizeDrmDeviceIdentity(0x3001, Resolver()).has_value());
 }
 
+TEST(WaylandGraphicsDeviceFeedbackTest, SelectsOnlyExactVulkanRenderNodeIdentity)
+{
+  const auto expected = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
+  const auto other = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 129);
+  const std::vector<DrmRenderNodeCandidate> candidates{{"/dev/dri/renderD129", other},
+                                                        {"/dev/dri/renderD128", expected}};
+  EXPECT_EQ(SelectExactRenderNodePath(expected, candidates),
+            std::optional<std::string>{"/dev/dri/renderD128"});
+  EXPECT_FALSE(SelectExactRenderNodePath(other, {}).has_value());
+  EXPECT_FALSE(SelectExactRenderNodePath({}, candidates).has_value());
+}
+
+TEST(WaylandGraphicsDeviceFeedbackTest, RejectsAmbiguousAliasesForExactIdentity)
+{
+  const auto expected = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
+  const std::vector<DrmRenderNodeCandidate> candidates{{"/dev/dri/renderD128", expected},
+                                                        {"/dev/dri/renderD200", expected}};
+  EXPECT_FALSE(SelectExactRenderNodePath(expected, candidates).has_value());
+}
+
 TEST(WaylandGraphicsDeviceFeedbackTest, V4UsesMainDevice)
 {
   const auto [device, source] = SelectPreferredDrmDevice(5, PrimaryA, {});

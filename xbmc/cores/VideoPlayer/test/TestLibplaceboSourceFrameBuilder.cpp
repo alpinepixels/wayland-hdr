@@ -1317,6 +1317,49 @@ TEST(LibplaceboSourceFrameBuilderTest,
   EXPECT_EQ(importedDescription->planes[1].componentMapping[1], PL_CHANNEL_CR);
 }
 
+TEST(LibplaceboSourceFrameBuilderTest,
+     HardwareP010CodedPaddingPreservesVisibleCropAndRejectsUndersizedStorage)
+{
+  auto request = MakeRequest(AV_PIX_FMT_P010LE);
+  request.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  request.source.layout.pixelStructure = *DescribeVideoSourcePixelStructure(AV_PIX_FMT_P010LE);
+  request.source.layout.codedHeight = 16; // Decoded/visible height remains eight.
+  ASSERT_TRUE(request.source.IsStructurallyValid());
+  const auto decoded = DescribeDecodedImage(request.source.layout);
+  ASSERT_TRUE(decoded.has_value());
+  auto imported = DescribeLibplaceboImportedResourceLayout(*decoded);
+  ASSERT_TRUE(imported.has_value());
+  ASSERT_EQ(imported->planes.size(), 2U);
+
+  // Physical mapped Vulkan allocation is 16 high, with a 4:2:0 chroma plane.
+  imported->decodedHeight = 16;
+  imported->planes[0].height = 16;
+  imported->planes[1].height = 8;
+  ASSERT_TRUE(imported->IsStructurallyValid());
+
+  pl_frame frame{};
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(request, *imported, frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_FLOAT_EQ(frame.crop.x0, 1.0F);
+  EXPECT_FLOAT_EQ(frame.crop.x1, 15.0F);
+  EXPECT_FLOAT_EQ(frame.crop.y0, 0.0F);
+  EXPECT_FLOAT_EQ(frame.crop.y1, 8.0F); // Never expose the coded padding.
+
+  auto undersized = *imported;
+  undersized.decodedHeight = 12; // Below the documented coded allocation.
+  undersized.planes[0].height = 12;
+  undersized.planes[1].height = 6;
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(request, undersized, frame),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+
+  auto software = request;
+  software.source.layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  auto softwareImported = *imported;
+  softwareImported.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(software, softwareImported, frame),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+}
+
 TEST(LibplaceboSourceFrameBuilderTest, OrdinaryHdr10AndSdrDirectDescriptionsRemainUnchanged)
 {
   for (const auto format : {AV_PIX_FMT_P010LE, AV_PIX_FMT_NV12})

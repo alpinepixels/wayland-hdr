@@ -385,13 +385,28 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
     }
     return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
   }
-  if (request.source.layout.kind != importedLayout.sourceLayoutKind ||
-      request.source.layout.decodedWidth != importedLayout.decodedWidth ||
-      request.source.layout.decodedHeight != importedLayout.decodedHeight ||
-      request.source.layout.packing.sampleDepth != importedLayout.sampleDepth ||
-      request.source.layout.packing.storageDepth != importedLayout.storageDepth ||
-      request.source.layout.packing.bitShift != importedLayout.bitShift)
+  const auto& sourceLayout = request.source.layout;
+  const bool exactDecodedExtent =
+      sourceLayout.decodedWidth == importedLayout.decodedWidth &&
+      sourceLayout.decodedHeight == importedLayout.decodedHeight;
+  // Vulkan/libplacebo may map the full allocation (coded/padded storage) while
+  // the qualified decoded extent denotes the visible AVFrame coordinate space.
+  // Accept padding only with explicit hardware allocation and coded extent
+  // evidence; software paths retain exact decoded-dimension matching.
+  const bool qualifiedHardwarePadding =
+      sourceLayout.kind == KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES &&
+      importedLayout.decodedWidth >= sourceLayout.decodedWidth &&
+      importedLayout.decodedHeight >= sourceLayout.decodedHeight &&
+      importedLayout.decodedWidth >= sourceLayout.codedWidth &&
+      importedLayout.decodedHeight >= sourceLayout.codedHeight;
+  if (sourceLayout.kind != importedLayout.sourceLayoutKind ||
+      !(exactDecodedExtent || qualifiedHardwarePadding) ||
+      sourceLayout.packing.sampleDepth != importedLayout.sampleDepth ||
+      sourceLayout.packing.storageDepth != importedLayout.storageDepth ||
+      sourceLayout.packing.bitShift != importedLayout.bitShift)
+  {
     return LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT;
+  }
 
   // A qualified Dolby Vision reshape constructs the authoritative libplacebo
   // representation below. In particular, Profile 5 commonly carries no

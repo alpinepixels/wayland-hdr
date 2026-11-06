@@ -5,6 +5,9 @@
 #include "VulkanRuntimeFoundation.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
+#if defined(HAVE_LIBVA)
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
+#endif
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "rendering/GraphicsExecutionContext.h"
 
@@ -277,8 +280,10 @@ private:
                               vaapiImporter,
                           std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter>
                               vulkanImporter,
+#if defined(HAVE_LIBVA)
                           std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter>
                               vaapiExporter,
+#endif
                           GraphicsExecutionContextIdentity identity,
                           uint64_t runtimeGeneration,
                           std::optional<VulkanNativeOutputPolicySnapshot> outputPolicy) noexcept
@@ -288,7 +293,9 @@ private:
       m_softwareImporter(std::move(softwareImporter)),
       m_vaapiImporter(std::move(vaapiImporter)),
       m_vulkanImporter(std::move(vulkanImporter)),
+#if defined(HAVE_LIBVA)
       m_vaapiExporter(std::move(vaapiExporter)),
+#endif
       m_identity(identity),
       m_runtimeGeneration(runtimeGeneration),
       m_outputPolicy(std::move(outputPolicy))
@@ -301,7 +308,9 @@ private:
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_softwareImporter;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_vaapiImporter;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_vulkanImporter;
+#if defined(HAVE_LIBVA)
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter> m_vaapiExporter;
+#endif
   GraphicsExecutionContextIdentity m_identity;
   const uint64_t m_runtimeGeneration{};
   const std::optional<VulkanNativeOutputPolicySnapshot> m_outputPolicy;

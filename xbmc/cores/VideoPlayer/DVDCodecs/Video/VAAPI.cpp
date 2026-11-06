@@ -24,8 +24,10 @@
 #include "windowing/WinSystem.h"
 
 #include <array>
+#include <algorithm>
 #include <mutex>
 #include <optional>
+#include <unistd.h>
 
 #include <drm_fourcc.h>
 #include <sys/stat.h>
@@ -154,6 +156,21 @@ void CVAAPIContext::SetValidDRMVaDisplayFromRenderNode(const std::string& render
       return false;
     }
 
+    const auto actualIdentity = KODI::RENDERING::GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(
+        static_cast<uint64_t>(major(nodeStat.st_rdev)),
+        static_cast<uint64_t>(minor(nodeStat.st_rdev)));
+    const auto expectedIdentity = CDecoder::m_pWinSystem
+                                      ? CDecoder::m_pWinSystem->GetGraphicsDeviceIdentity()
+                                      : KODI::RENDERING::GraphicsPhysicalDeviceIdentity{};
+    if (expectedIdentity.IsValid() && actualIdentity != expectedIdentity)
+    {
+      CLog::Log(LOGERROR,
+                "VAAPI - refusing render node '{}' identity={} expected={}", name,
+                actualIdentity.value, expectedIdentity.value);
+      close(fd);
+      return false;
+    }
+
     auto display = vaGetDisplayDRM(fd);
     if (display == nullptr)
     {
@@ -204,7 +221,28 @@ void CVAAPIContext::SetValidDRMVaDisplayFromRenderNode(const std::string& render
 
 void CVAAPIContext::SetVaDisplayForSystem()
 {
+  if (CDecoder::m_pWinSystem == nullptr)
+  {
+    CLog::Log(LOGERROR, "VAAPI - no registered window-system device authority");
+    return;
+  }
+  const auto expectedIdentity = CDecoder::m_pWinSystem->GetGraphicsDeviceIdentity();
   const std::string renderNode = CDecoder::m_pWinSystem->GetRenderNodePath();
+
+  // Vulkan selection is bound to a proven DRM render-node identity. Do not
+  // fall back to EGL or an arbitrary render node if its exact node is absent.
+  if (expectedIdentity.IsValid())
+  {
+    if (renderNode.empty())
+    {
+      CLog::Log(LOGERROR,
+                "VAAPI - exact Vulkan DRM render node unavailable for identity={}",
+                expectedIdentity.value);
+      return;
+    }
+    SetValidDRMVaDisplayFromRenderNode(renderNode);
+    return;
+  }
 
   if (!renderNode.empty())
   {
@@ -337,6 +375,107 @@ KODI::RENDERING::GraphicsPhysicalDeviceIdentity CVAAPIContext::GetRenderNodeDevi
   return KODI::RENDERING::GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(
       static_cast<uint64_t>(major(nodeStat.st_rdev)),
       static_cast<uint64_t>(minor(nodeStat.st_rdev)));
+}
+
+bool CVAAPIContext::SupportsDecoderOutputFormat(unsigned int rtFormat) const
+{
+  if (m_display == nullptr || m_profiles == nullptr || m_profileCount <= 0 || rtFormat == 0)
+    return false;
+
+  const int maxEntrypoints = vaMaxNumEntrypoints(m_display);
+  if (maxEntrypoints <= 0)
+    return false;
+  std::vector<VAEntrypoint> entrypoints(static_cast<size_t>(maxEntrypoints));
+  for (int i = 0; i < m_profileCount; ++i)
+  {
+    int entrypointCount{};
+    if (vaQueryConfigEntrypoints(m_display, m_profiles[i], entrypoints.data(),
+                                 &entrypointCount) != VA_STATUS_SUCCESS ||
+        entrypointCount <= 0 || entrypointCount > maxEntrypoints ||
+        std::find(entrypoints.begin(), entrypoints.begin() + entrypointCount,
+                  VAEntrypointVLD) == entrypoints.begin() + entrypointCount)
+      continue;
+
+    VAConfigAttrib attribute{};
+    attribute.type = VAConfigAttribRTFormat;
+    attribute.value = VA_ATTRIB_NOT_SUPPORTED;
+    if (vaGetConfigAttributes(m_display, m_profiles[i], VAEntrypointVLD, &attribute, 1) ==
+            VA_STATUS_SUCCESS &&
+        attribute.value != VA_ATTRIB_NOT_SUPPORTED && (attribute.value & rtFormat) == rtFormat)
+      return true;
+  }
+  return false;
+}
+
+bool CVAAPIContext::CanExportSeparatedDmaBufFormat(unsigned int rtFormat,
+                                                    uint32_t expectedFourcc) const
+{
+  if (m_display == nullptr || !SupportsDecoderOutputFormat(rtFormat))
+    return false;
+
+  VASurfaceAttrib pixelFormat{};
+  pixelFormat.flags = VA_SURFACE_ATTRIB_SETTABLE;
+  pixelFormat.type = VASurfaceAttribPixelFormat;
+  pixelFormat.value.type = VAGenericValueTypeInteger;
+  pixelFormat.value.value.i = static_cast<int>(expectedFourcc);
+  VASurfaceID surface{VA_INVALID_ID};
+  if (vaCreateSurfaces(m_display, rtFormat, 64, 64, &surface, 1, &pixelFormat, 1) !=
+      VA_STATUS_SUCCESS)
+    return false;
+
+  VADRMPRIMESurfaceDescriptor descriptor{};
+  for (auto& object : descriptor.objects)
+    object.fd = -1;
+  for (auto& object : descriptor.objects)
+    object.drm_format_modifier = DRM_FORMAT_MOD_INVALID;
+  const auto exportStatus = vaExportSurfaceHandle(
+      m_display, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+      VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &descriptor);
+
+  bool qualified = exportStatus == VA_STATUS_SUCCESS && descriptor.width >= 64 &&
+                   descriptor.height >= 64 && descriptor.fourcc == expectedFourcc &&
+                   descriptor.num_objects > 0 &&
+                   descriptor.num_objects <= std::size(descriptor.objects) &&
+                   descriptor.num_layers == 2 &&
+                   descriptor.num_layers <= std::size(descriptor.layers);
+  const uint32_t yFormat = expectedFourcc == VA_FOURCC_P010 ? DRM_FORMAT_R16 : DRM_FORMAT_R8;
+  const uint32_t uvFormat = expectedFourcc == VA_FOURCC_P010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88;
+  bool hasY{};
+  bool hasUv{};
+  if (qualified)
+  {
+    for (uint32_t i = 0; i < descriptor.num_objects; ++i)
+    {
+      const auto& object = descriptor.objects[i];
+      if (object.fd < 0 || object.drm_format_modifier == DRM_FORMAT_MOD_INVALID)
+        qualified = false;
+    }
+    for (uint32_t i = 0; i < descriptor.num_layers; ++i)
+    {
+      const auto& layer = descriptor.layers[i];
+      if (layer.num_planes != 1 || layer.object_index[0] >= descriptor.num_objects)
+      {
+        qualified = false;
+        continue;
+      }
+      hasY = hasY || layer.drm_format == yFormat;
+      hasUv = hasUv || layer.drm_format == uvFormat;
+    }
+    qualified = qualified && hasY && hasUv;
+  }
+
+  for (const auto& object : descriptor.objects)
+  {
+    if (object.fd >= 0)
+      close(object.fd);
+  }
+  const auto destroyStatus = vaDestroySurfaces(m_display, &surface, 1);
+  if (destroyStatus != VA_STATUS_SUCCESS)
+  {
+    CLog::Log(LOGERROR, "VAAPI Vulkan capability probe failed to destroy its temporary surface");
+    return false;
+  }
+  return qualified;
 }
 
 bool CVAAPIContext::IsValidDecoder(CDecoder *decoder)
@@ -1539,6 +1678,63 @@ void CDecoder::Register(IVaapiWinSystem* winSystem, bool /*deepColor*/)
 
     setting->SetVisible(true);
   }
+}
+
+bool CDecoder::RegisterVulkan(IVaapiWinSystem* winSystem)
+{
+  m_pWinSystem = winSystem;
+  m_capFormats.Clear();
+  if (winSystem == nullptr || !winSystem->GetGraphicsDeviceIdentity().IsValid() ||
+      winSystem->GetRenderNodePath().empty())
+  {
+    CLog::Log(LOGERROR,
+              "VAAPI Vulkan registration rejected: exact Vulkan DRM render-node identity absent");
+    return false;
+  }
+
+  CVaapiConfig config;
+  if (!CVAAPIContext::EnsureContext(&config.context, nullptr))
+  {
+    CLog::Log(LOGERROR, "VAAPI Vulkan registration failed: exact-device VAAPI initialization failed");
+    return false;
+  }
+
+  const auto expectedIdentity = winSystem->GetGraphicsDeviceIdentity();
+  const auto actualIdentity = config.context->GetRenderNodeDeviceIdentity();
+  CCapabilities formats;
+  if (actualIdentity == expectedIdentity &&
+      config.context->CanExportSeparatedDmaBufFormat(VA_RT_FORMAT_YUV420, VA_FOURCC_NV12))
+    formats.Add(AV_PIX_FMT_NV12);
+  if (actualIdentity == expectedIdentity &&
+      config.context->CanExportSeparatedDmaBufFormat(VA_RT_FORMAT_YUV420_10BPP,
+                                                     VA_FOURCC_P010))
+    formats.Add(AV_PIX_FMT_P010);
+  config.context->Release(nullptr);
+
+  if (actualIdentity != expectedIdentity || !formats.Supports(AV_PIX_FMT_NV12))
+  {
+    CLog::Log(LOGERROR,
+              "VAAPI Vulkan registration rejected: device={} expected={} NV12Exportable={} P010Exportable={}",
+              actualIdentity.value, expectedIdentity.value, formats.Supports(AV_PIX_FMT_NV12),
+              formats.Supports(AV_PIX_FMT_P010));
+    return false;
+  }
+
+  m_capFormats = formats;
+  Register(winSystem, formats.Supports(AV_PIX_FMT_P010));
+  CLog::Log(LOGDEBUG,
+            "VAAPI Vulkan decoder registered device={} decoderOutputAndDmaBufFormats={}; "
+            "live Vulkan format/modifier import remains per-frame qualified",
+            actualIdentity.value, m_capFormats.ToString());
+  return true;
+}
+
+void CDecoder::Unregister(IVaapiWinSystem* winSystem) noexcept
+{
+  if (m_pWinSystem != winSystem)
+    return;
+  m_pWinSystem = nullptr;
+  m_capFormats.Clear();
 }
 
 void CDecoder::AVBufferRefDeleter::operator()(AVBufferRef* p) const

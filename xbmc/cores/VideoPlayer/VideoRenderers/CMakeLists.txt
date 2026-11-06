@@ -112,6 +112,16 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND CORE_SYSTEM_NAME STREQUAL linux)
   endif()
 endif()
 
+if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::VAAPI AND
+   CORE_SYSTEM_NAME STREQUAL linux)
+  # VAAPI DMA-BUF transport is shared by the Vulkan/libplacebo video graph and
+  # the optional OpenGL/libplacebo backend. It must not depend on OpenGL being
+  # enabled in a standalone Vulkan build.
+  list(APPEND SOURCES LibPlacebo/VaapiDmaBufFrameImporter.cpp)
+  list(APPEND HEADERS LibPlacebo/VaapiDmaBufExportAdapter.h
+                      LibPlacebo/VaapiDmaBufFrameImporter.h)
+endif()
+
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
   list(APPEND SOURCES LibPlacebo/OpenGLLibplaceboBackend.cpp
                       LibPlacebo/OpenGLLibplaceboBackendFactory.cpp
@@ -131,11 +141,6 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
                       LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h
                       LibPlacebo/OpenGLLibplaceboPresenter.h
                       LibPlacebo/WaylandOpenGLLibplaceboContextAdapter.h)
-  if(ENABLE_VAAPI)
-    list(APPEND SOURCES LibPlacebo/VaapiDmaBufFrameImporter.cpp)
-    list(APPEND HEADERS LibPlacebo/VaapiDmaBufExportAdapter.h
-                        LibPlacebo/VaapiDmaBufFrameImporter.h)
-  endif()
 endif()
 
 if(CORE_SYSTEM_NAME STREQUAL windows OR CORE_SYSTEM_NAME STREQUAL windowsstore)

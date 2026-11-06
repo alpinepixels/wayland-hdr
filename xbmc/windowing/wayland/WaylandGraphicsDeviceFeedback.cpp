@@ -52,6 +52,24 @@ std::string FormatGraphicsPhysicalDeviceIdentity(
          std::to_string((identity.value & 0xffffffffU) - 1U);
 }
 
+std::optional<std::string> SelectExactRenderNodePath(
+    KODI::RENDERING::GraphicsPhysicalDeviceIdentity expected,
+    const std::vector<DrmRenderNodeCandidate>& candidates)
+{
+  if (!expected.IsValid())
+    return std::nullopt;
+  std::optional<std::string> selected;
+  for (const auto& candidate : candidates)
+  {
+    if (candidate.path.empty() || candidate.identity != expected)
+      continue;
+    if (selected)
+      return std::nullopt;
+    selected = candidate.path;
+  }
+  return selected;
+}
+
 std::optional<KODI::RENDERING::GraphicsPhysicalDeviceIdentity> NormalizeDrmDeviceIdentity(
     dev_t compositorDevice, const DrmRenderNodeResolver& resolveRenderNode)
 {

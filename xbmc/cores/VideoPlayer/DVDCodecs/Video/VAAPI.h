@@ -438,6 +438,9 @@ public:
   [[nodiscard]] KODI::RENDERING::GraphicsPhysicalDeviceIdentity
   GetRenderNodeDeviceIdentity() const;
   bool SupportsProfile(VAProfile profile);
+  [[nodiscard]] bool SupportsDecoderOutputFormat(unsigned int rtFormat) const;
+  [[nodiscard]] bool CanExportSeparatedDmaBufFormat(unsigned int rtFormat,
+                                                     uint32_t expectedFourcc) const;
   VAConfigAttrib GetAttrib(VAProfile profile);
   VAConfigID CreateConfig(VAProfile profile, VAConfigAttrib attrib);
   static void FFReleaseBuffer(void *opaque, uint8_t *data);
@@ -462,7 +465,7 @@ private:
 };
 
 //-----------------------------------------------------------------------------
-// Importable surface formats
+// Surface formats admitted by the active VAAPI route
 //-----------------------------------------------------------------------------
 
 // Pairing of a VA fourcc, its VA_RT_FORMAT_* (used for surface-creation probe),
@@ -502,20 +505,22 @@ inline constexpr VaFormatEntry kVaFormatTable[] = {
  * vocabulary used elsewhere in Kodi's codec and renderer code. Internally
  * the AVPixelFormat is mapped to its VA fourcc via kVaFormatTable.
  *
- * Populated at startup by the probe layer (CVaapi2Texture::TestInteropFormats),
- * which iterates kVaFormatTable and Adds each fourcc that passes a round-trip
- * import test. Queried by the decoder when picking a VA profile.
+ * OpenGL routes populate this from their EGL import probe. The Vulkan route
+ * populates it from the exact VA display's decode-output and separated DMA-BUF
+ * export probes. Vulkan import support is intentionally checked per exported
+ * frame by the active libplacebo GPU, including its exact modifier.
  */
 class CCapabilities
 {
 public:
   /*!
-   * \brief Mark the given pixel format as importable on this system.
+   * \brief Mark a pixel format as admitted by the selected VAAPI route.
    * \param pixFmt ffmpeg pixel format whose corresponding VA fourcc the
-   *               EGL interop layer was able to import.
+   *               active route has qualified for decoder output.
    * \note Silently ignores formats not present in kVaFormatTable.
    */
   void Add(AVPixelFormat pixFmt);
+  void Clear() { m_pixFmts.clear(); }
 
   /*!
    * \brief Test whether a pixel format is importable on this system.
@@ -555,6 +560,11 @@ public:
    * path without inventing a decoder-device identity.
    */
   virtual std::string GetRenderNodePath() { return {}; }
+  //! Exact render-node identity selected by a native graphics backend, if known.
+  virtual KODI::RENDERING::GraphicsPhysicalDeviceIdentity GetGraphicsDeviceIdentity() const
+  {
+    return {};
+  }
 };
 
 //-----------------------------------------------------------------------------
@@ -597,6 +607,9 @@ public:
 
   static IHardwareDecoder* Create(CDVDStreamInfo &hint, CProcessInfo &processInfo, AVPixelFormat fmt);
   static void Register(IVaapiWinSystem *winSystem, bool deepColor);
+  //! Register the decoder only after the exact native VA display qualifies NV12 export.
+  static bool RegisterVulkan(IVaapiWinSystem* winSystem);
+  static void Unregister(IVaapiWinSystem* winSystem) noexcept;
 
   // Importable surface caps. Populated by the renderer probe before
   // CDecoder::Register runs; read by CDecoder::Open profile dispatch.
