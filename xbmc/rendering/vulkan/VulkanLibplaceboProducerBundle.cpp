@@ -662,7 +662,12 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     m_coreRuntimeGeneration = 0;
     m_execution.reset();
     m_targetPool->Cancel(targetReservation);
-    return render;
+    // No valid render-work identity was returned. Reconcile the exact imported
+    // resource using the existing same-context pre-issue rollback contract.
+    // If retirement fails, report a backend error and leave ownership contained.
+    const bool rolledBack = RollbackImportedResource(
+        staged.handle, resources.primary, snapshot, importer);
+    return rolledBack ? render : invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
   if (!m_targetPool->Commit(targetReservation, render.work))
   {

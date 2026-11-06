@@ -34,6 +34,7 @@ struct State
   int destroyCalls{};
   int importAdmissionCalls{};
   int sourceImportCalls{};
+  int sourceRetireCalls{};
   int vulkanUnmapCalls{};
   int renderCalls{};
   int rendererCreateCalls{};
@@ -210,6 +211,8 @@ class SourceImporter final : public ILibplaceboFrameImporter
 {
 public:
   bool admit{true};
+  uint32_t overrideImportedHeight{};
+  bool qualifyOverriddenHeight{false};
   LibplaceboFrameImporterKind kind{LibplaceboFrameImporterKind::SOFTWARE};
   LibplaceboFrameImporterKind Kind() const override { return kind; }
   LibplaceboFrameImportAdmission CanImport(const LibplaceboFrameImportRequest&) const override
@@ -221,6 +224,7 @@ public:
   LibplaceboFrameImportResult Import(const LibplaceboFrameImportRequest& request) override
   {
     ++g_state->sourceImportCalls;
+    lastImportedPictureIdentity = request.picture->identity;
     const auto decoded = DescribeDecodedImage(request.picture->sourceColorState.layout);
     LibplaceboImportedResourceLayout layout;
     if (decoded)
@@ -250,6 +254,21 @@ public:
         layout.planes.push_back({2, 8, 4, 1, {PL_CHANNEL_CR}});
       }
     }
+    if (overrideImportedHeight != 0)
+    {
+      layout.decodedHeight = overrideImportedHeight;
+      if (qualifyOverriddenHeight)
+      {
+        const uint32_t sourceHeight = request.picture->sourceColorState.layout.decodedHeight;
+        for (auto& plane : layout.planes)
+        {
+          uint8_t shift{};
+          while (shift < 2 && plane.height != ((sourceHeight + (1U << shift) - 1U) >> shift))
+            ++shift;
+          plane.height = (layout.decodedHeight + (1U << shift) - 1U) >> shift;
+        }
+      }
+    }
     std::vector<LibplaceboImportedImageDescriptor> images;
     for (const auto& planeLayout : layout.planes)
       images.push_back({planeLayout.planeIndex, planeLayout.width, planeLayout.height});
@@ -273,10 +292,16 @@ public:
   LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
                                    const LibplaceboBackendSnapshot&) override
   {
+    ++g_state->sourceRetireCalls;
+    lastRetiredResource = imported.resource;
+    lastRetiredImporterKind = imported.importer;
     imported.planes.clear();
     imported.images.clear();
     return LibplaceboOperationStatus::SUCCESS;
   }
+  PresentationResourceLease lastRetiredResource;
+  VideoPictureIdentity lastImportedPictureIdentity;
+  LibplaceboFrameImporterKind lastRetiredImporterKind{LibplaceboFrameImporterKind::UNKNOWN};
   int releases{};
 };
 
@@ -1846,6 +1871,145 @@ TEST(VulkanLibplaceboProducerBundleTest, PublicationFailureDoesNotReleaseActiveT
       *bundle, picture.identity, GuiCompositionColorDomain::Unknown());
   EXPECT_EQ(repeat.status, RendererCompletionReconcileStatus::INVALID_RESULT);
   EXPECT_NE(bundle->Target(), nullptr);
+  bundle.reset();
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     PreIssueSourceLayoutFailureRetiresImportAndReusesProducerSlot)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto created = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_TRUE(created.Succeeded());
+  auto bundle = std::move(created.bundle);
+  SourceImporter importer;
+  importer.overrideImportedHeight = 7; // The source request says 8: exact mismatch.
+  const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL,
+                                                RendererFieldPass::FRAME};
+  for (int attempt = 0; attempt < 3; ++attempt)
+  {
+    auto color = Request();
+    color.identity.sequence += attempt;
+    VideoPicture picture;
+    picture.identity = color.identity;
+    picture.sourceColorState = color.source;
+    const auto execution = QualifiedVideoExecution::Process(color);
+    const auto result = bundle->ExecuteProduction(picture, execution, field, color, importer,
+                                                   320, 180);
+    EXPECT_EQ(result.status, LibplaceboOperationStatus::INVALID_REQUEST);
+    EXPECT_FALSE(result.work.IsValid());
+    EXPECT_TRUE(bundle->Slots().Snapshots().empty())
+        << "failed pre-issue render must not consume a producer slot";
+    EXPECT_EQ(importer.releases, attempt + 1)
+        << "failed pre-issue render must release exactly its imported source";
+  }
+  EXPECT_EQ(state.renderCalls, 0);
+  EXPECT_EQ(state.submittedMarker, 0U);
+
+  importer.overrideImportedHeight = 0;
+  auto color = Request();
+  color.identity.sequence = 20;
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  const auto execution = QualifiedVideoExecution::Process(color);
+  const auto recovered = bundle->ExecuteProduction(picture, execution, field, color, importer,
+                                                    320, 180);
+  EXPECT_EQ(recovered.status, LibplaceboOperationStatus::SUCCESS)
+      << "capacity must still be usable after three rejected sources";
+  EXPECT_EQ(state.renderCalls, 1);
+  bundle.reset();
+  EXPECT_EQ(importer.releases, 4);
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     VaapiImportExecutePrimaryRejectionRetiresExactResourceAndReusesSlot)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto created = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_TRUE(created.Succeeded());
+  auto bundle = std::move(created.bundle);
+  SourceImporter importer;
+  importer.kind = LibplaceboFrameImporterKind::VAAPI;
+  importer.overrideImportedHeight = 7;
+  importer.qualifyOverriddenHeight = true;
+
+  const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL,
+                                                RendererFieldPass::FRAME};
+  auto color = Request();
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                                          VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  color.source = BuildUnknownVideoSourceColorState(16, 8, 16, 8, AV_PIX_FMT_NV12, encoding);
+  color.source.classification = VideoSourceClassification::SDR;
+  color.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  auto picture = VideoPicture{};
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  auto failed = bundle->ExecuteProduction(picture, QualifiedVideoExecution::Process(color), field,
+                                          color, importer, 320, 180);
+
+  ASSERT_EQ(state.sourceImportCalls, 1);
+  EXPECT_EQ(state.sourceRetireCalls, 1)
+      << "successful VAAPI import must be retired after exact source-layout rejection in "
+         "ExecutePrimary";
+  EXPECT_EQ(importer.lastRetiredImporterKind, LibplaceboFrameImporterKind::VAAPI);
+  ASSERT_TRUE(importer.lastRetiredResource.primaryHandle);
+  EXPECT_EQ(*importer.lastRetiredResource.primaryHandle, color.handle);
+  EXPECT_EQ(importer.lastImportedPictureIdentity, color.identity);
+  EXPECT_EQ(importer.releases, 1);
+  EXPECT_FALSE(failed.work.IsValid());
+  EXPECT_EQ(failed.status, LibplaceboOperationStatus::INVALID_REQUEST);
+  EXPECT_TRUE(bundle->Slots().Snapshots().empty());
+  EXPECT_EQ(state.submittedMarker, 0U);
+  EXPECT_FALSE(bundle->HasActiveTransaction());
+
+  importer.overrideImportedHeight = 0;
+  importer.qualifyOverriddenHeight = false;
+  auto successor = color;
+  successor.identity.sequence = color.identity.sequence + 1;
+  successor.handle = {color.handle.index, color.handle.generation + 1};
+  VideoPicture successorPicture;
+  successorPicture.identity = successor.identity;
+  successorPicture.sourceColorState = successor.source;
+  const auto recovered = bundle->ExecuteProduction(
+      successorPicture, QualifiedVideoExecution::Process(successor), field, successor, importer,
+      320, 180);
+  ASSERT_EQ(recovered.status, LibplaceboOperationStatus::SUCCESS)
+      << "status=" << static_cast<int>(recovered.status)
+      << " imports=" << state.sourceImportCalls << " retires=" << state.sourceRetireCalls
+      << " sourceKind=" << static_cast<int>(successor.source.layout.kind)
+      << " importerKind=" << static_cast<int>(importer.Kind())
+      << " handle=" << successor.handle.ToString();
+  ASSERT_TRUE(recovered.work.IsValid());
+  EXPECT_EQ(state.sourceImportCalls, 2);
+  EXPECT_EQ(state.sourceRetireCalls, 1);
+  EXPECT_EQ(importer.releases, 1);
+  EXPECT_EQ(state.submittedMarker, 1U)
+      << "the rejected imported source must not allocate a GPU submission signal";
+  ASSERT_TRUE(recovered.work.resource.primaryHandle);
+  EXPECT_EQ(recovered.work.resource.primaryHandle->index, color.handle.index);
+  EXPECT_GT(recovered.work.resource.primaryHandle->generation,
+            importer.lastRetiredResource.primaryHandle->generation);
+
+  const GuiCompositionColorDomain colorDomain{GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                              GuiColorTransfer::LINEAR,
+                                              GuiColorDomainQualification::QUALIFIED};
+  state.completionCounter = state.submittedMarker;
+  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, successor.identity, colorDomain).status,
+            RendererCompletionReconcileStatus::SUCCESS);
+  ASSERT_EQ(bundle->RetireRendererFrame(*recovered.work.resource.primaryHandle,
+                                         RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  ASSERT_EQ(bundle->ReleaseRendererFrame(*recovered.work.resource.primaryHandle, importer,
+                                          importer),
+            RendererReleaseStatus::RELEASED);
+  EXPECT_EQ(state.sourceRetireCalls, 2);
+  EXPECT_EQ(importer.releases, 2);
   bundle.reset();
   g_state = nullptr;
 }
