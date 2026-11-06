@@ -468,7 +468,8 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmissionForPreparation(
     return {RendererCompletionReconcileStatus::STALE_IDENTITY, result.completed,
             result.pending, result.contained};
   }
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
       result.status == RendererCompletionReconcileStatus::SUCCESS ? LOGINFO : LOGDEBUG,
       "VULKAN-VIDEO-PREPARATION queued_completion source={}:{}:{} ticket={} current={}:{}:{} "
       "result={} completed={} pending={} contained={} currentPublicationUnchanged=true",
@@ -549,8 +550,9 @@ void VulkanRuntimeVideoGraph::ProgressPreparedRead(CRenderManager& renderManager
     m_preparationRead.reset();
   const bool candidateRevoked = release == VulkanCompletedVideoTargetReadStatus::ACQUIRED &&
                                 RevokePreparedCandidate(workTicket);
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
-      candidateRevoked ? LOGINFO : LOGWARNING,
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
+      candidateRevoked ? LOGDEBUG : LOGWARNING,
       "VULKAN-VIDEO-PREPARATION queued_read_revoked source={}:{}:{} ticket={} "
       "result={} candidateRetired={} targetRetainedByOtherOwners={}",
       source.epoch, source.sequence, source.timelineGeneration, ticket,
@@ -595,7 +597,8 @@ VulkanCompletedVideoTargetPublicationStatus VulkanRuntimeVideoGraph::AdoptPrepar
     if (released == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
       m_preparationRead.reset();
     else
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
           LOGWARNING,
           "VULKAN-VIDEO-PREPARATION selected_read_release_pending source={}:{}:{} ticket={} "
           "status={}",

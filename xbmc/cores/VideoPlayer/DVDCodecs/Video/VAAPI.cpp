@@ -18,6 +18,7 @@
 #include "settings/lib/Setting.h"
 #include "utils/MemUtils.h"
 #include "utils/StringUtils.h"
+#include "utils/VulkanDiagnosticControl.h"
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
@@ -1191,8 +1192,8 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
     CVaapiDecodedPicture *pic = new CVaapiDecodedPicture();
     static_cast<ICallbackHWAccel*>(avctx->opaque)->GetPictureCommon(&(pic->DVDPic));
 
-    CLog::Log(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
         "Q2A3-SCAN VAAPI-INGRESS pts={:f} iFlags=0x{:x} sourceScan={} sourceField={} "
         "scanOrigin={} fieldOrigin={}",
         pic->DVDPic.pts,
@@ -1384,8 +1385,8 @@ bool CDecoder::GetPicture(AVCodecContext* avctx, VideoPicture* picture)
 
   picture->SetParams(m_presentPicture->DVDPic);
 
-  CLog::Log(
-      LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
       "Q2A3-SCAN VAAPI-EGRESS pts={:f} iFlags=0x{:x} sourceScan={} sourceField={} "
       "scanOrigin={} fieldOrigin={}",
       picture->pts,
@@ -2670,8 +2671,8 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
   CVaapiRenderPicture *retPic;
   retPic = m_bufferPool->GetVaapi();
 
-  CLog::Log(
-      LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
       "Q2A3-SCAN VAAPI-PROCESSED pts={:f} iFlags=0x{:x} sourceScan={} sourceField={} "
       "scanOrigin={} fieldOrigin={}",
       pic.DVDPic.pts,

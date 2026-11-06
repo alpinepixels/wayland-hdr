@@ -2065,8 +2065,8 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     av_frame_unref(m_pFrame);
     av_frame_move_ref(m_pFrame, m_pDecodedFrame);
 
-    CLog::Log(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
         "Q2A3-SCAN RAW-FFMPEG pts={} flags=0x{:x} interlaced={} topFirst={} repeatPict={}",
         m_pFrame->best_effort_timestamp,
         static_cast<unsigned int>(m_pFrame->flags),

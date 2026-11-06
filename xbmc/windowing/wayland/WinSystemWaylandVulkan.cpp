@@ -416,8 +416,8 @@ CWinSystemWaylandVulkan::PublishGuiPresentationTarget(
     if (superseded != PresentationTargetCoordinatorResult::ACCEPTED)
       return superseded;
 
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGINFO,
         "PRESENTATION-TARGET-SUPERSESSION result=COMPLETE reason=AUTHORITATIVE_DRAWABLE_ADVANCE "
         "oldTargetGeneration={} oldDrawable={} newDrawable={}",
         before.preparing->generation.value, before.preparing->identity.drawable.value,
@@ -530,15 +530,15 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
   {
     // Allocation failure is fail-closed: retain already queued evidence and never authorize
     // promotion from an event that could not be durably handed to the owner thread.
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGERROR,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGERROR,
         "PRESENTATION_FEEDBACK handoff=REJECTED reason=QUEUE_ALLOCATION_FAILURE "
         "incomingId={} incomingAuthority={}",
         feedback.feedbackId, feedback.authorityIdentity);
     return;
   }
-  KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGDEBUG,
       "PRESENTATION_FEEDBACK handoff=QUEUED depth={} feedbackId={} authority={} outcome={}",
       m_pendingNativePresentationFeedback.size(),
       feedback.feedbackId, feedback.authorityIdentity,
@@ -576,8 +576,8 @@ void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
                                 : KODI::UTILS::FlightEvent::REJECT,
           static_cast<uint16_t>(permitFeedbackMatched), 209,
           {feedback.feedbackId, 0, static_cast<uint64_t>(feedback.result), 0, 0, 0, 0, 0});
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGDEBUG,
           "PRESENTATION_FEEDBACK ownerThread=CONSUMED feedbackId={} outcome={} "
           "videoPermitMatched={} "
           "authority=NONE physicalPromotion=NOT_AUTHORIZED",
@@ -622,8 +622,9 @@ void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
         static_cast<uint16_t>(feedback.result), accepted ? 0 : 1,
         {feedback.feedbackId, feedback.authorityIdentity, index, feedbacks.size(),
          static_cast<uint64_t>(permitFeedbackMatched), 0, 0, 0});
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        accepted ? LOGINFO : LOGWARNING,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION,
+        accepted ? LOGDEBUG : LOGWARNING,
         "PRESENTATION_FEEDBACK ownerThread=CONSUMED index={} count={} feedbackId={} authority={} "
         "outcome={} accepted={} videoPermitMatched={}",
         index++, feedbacks.size(), feedback.feedbackId, feedback.authorityIdentity,
@@ -5448,11 +5449,8 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
                     KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetPublicationStatus::SUCCESS
                 ? KODI::UTILS::FlightQueuedPreparationReason::PREPARED_RESULT_ADOPTED
                 : KODI::UTILS::FlightQueuedPreparationReason::AUTHORITY_INVALIDATED);
-        KODI_VULKAN_DIAGNOSTIC_LOGF(
-            adopted ==
-                    KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetPublicationStatus::SUCCESS
-                ? LOGINFO
-                : LOGDEBUG,
+        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
             "VULKAN-VIDEO-PREPARATION selected_target_adoption source={}:{}:{} ticket={} "
             "status={} currentSelection=true presentationPermit=false",
             preparedTicket->source.epoch, preparedTicket->source.sequence,

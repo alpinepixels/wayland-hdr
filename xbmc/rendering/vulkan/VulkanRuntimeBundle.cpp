@@ -785,8 +785,8 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
     if (diagnostic != m_lastQuiescenceProgressDiagnostic)
     {
       m_lastQuiescenceProgressDiagnostic = diagnostic;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGWARNING,
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::ALWAYS, LOGWARNING,
           "VULKAN-RUNTIME-QUIESCE result=WAITING reason=FOUNDATION_OBSERVATION_UNAVAILABLE "
           "owner={} runtimeGeneration={}",
           m_ownerInstanceIdentity.value, m_generation);
@@ -920,8 +920,8 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
       }
       if (pqPresentation && pqPresentation->HasOutstandingOwnership())
         pqPresentation->RecordShutdownOwnership(m_ownerInstanceIdentity.value, m_generation);
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::ALWAYS, LOGINFO,
           "VULKAN-RUNTIME-QUIESCE result=WAITING reason={} owner={} runtimeGeneration={} "
           "graphOwnership={}/{}/{}/{}/{} foundationStatus={} commandPoolAvailable={} "
           "commands={} sameOwner={} unknownOrigin={} foreignUnqualified={} foreignQualified={} "
@@ -952,21 +952,18 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
           certificate->retainedGuiContent
               ? certificate->retainedGuiContent->content.target.poolGeneration
               : 0,
-          certificate->retainedGuiContent
-              ? certificate->retainedGuiContent->content.target.slot
-              : 0,
+          certificate->retainedGuiContent ? certificate->retainedGuiContent->content.target.slot
+                                          : 0,
           certificate->retainedGuiContent
               ? certificate->retainedGuiContent->content.target.slotGeneration
               : 0,
           certificate->retainedGuiContent
               ? certificate->retainedGuiContent->content.contentGeneration
               : 0,
-          certificate->retainedGuiContent
-              ? certificate->retainedGuiContent->content.imageGeneration
-              : 0,
-          certificate->retainedGuiContent
-              ? certificate->retainedGuiContent->consumerLeaseIdentity
-              : 0,
+          certificate->retainedGuiContent ? certificate->retainedGuiContent->content.imageGeneration
+                                          : 0,
+          certificate->retainedGuiContent ? certificate->retainedGuiContent->consumerLeaseIdentity
+                                          : 0,
           composition ? static_cast<int>(composition->Executor().State()) : -1,
           composition && composition->Executor().HasOutputLease(),
           composition ? composition->Executor().PendingCompletionValue() : 0,
@@ -982,8 +979,8 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
     return false;
   }
   m_lastQuiescenceProgressDiagnostic.clear();
-  KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::ALWAYS, LOGINFO,
       "VULKAN-RUNTIME-QUIESCE result=COMPLETE owner={} runtimeGeneration={} "
       "graphOwnership={}/{}/{}/{}/{} retainedGuiContent={} retainedGuiPool={} "
       "retainedGuiSlot={} retainedGuiSlotGeneration={} retainedGuiContentGeneration={} "
@@ -999,15 +996,11 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
       certificate->retainedGuiContent
           ? certificate->retainedGuiContent->content.target.slotGeneration
           : 0,
-      certificate->retainedGuiContent
-          ? certificate->retainedGuiContent->content.contentGeneration
-          : 0,
-      certificate->retainedGuiContent
-          ? certificate->retainedGuiContent->content.imageGeneration
-          : 0,
-      certificate->retainedGuiContent
-          ? certificate->retainedGuiContent->consumerLeaseIdentity
-          : 0,
+      certificate->retainedGuiContent ? certificate->retainedGuiContent->content.contentGeneration
+                                      : 0,
+      certificate->retainedGuiContent ? certificate->retainedGuiContent->content.imageGeneration
+                                      : 0,
+      certificate->retainedGuiContent ? certificate->retainedGuiContent->consumerLeaseIdentity : 0,
       certificate->foundationCommands.obligations.size());
   if (m_native.gui)
     m_native.gui->RecordOwnershipFlightEvents(m_ownerInstanceIdentity.value, m_generation,
@@ -2786,7 +2779,8 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     const auto* const exactTarget =
         m_native.video->Producer().Publication().FindExact(input.videoFrame->source);
     const auto& geometry = *input.videoFrame->geometry;
-    const bool exactTargetReady = exactTarget && exactTarget->IsStructurallyValid() &&
+    const bool exactTargetReady =
+        exactTarget && exactTarget->IsStructurallyValid() &&
         exactTarget->executionContext == m_native.composition->ExecutionContext() &&
         exactTarget->extent.width == geometry.compositionResourceExtent.width &&
         exactTarget->extent.height == geometry.compositionResourceExtent.height &&
@@ -2801,8 +2795,8 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     if (exactTargetReady && published && !published->videoSourceIdentity &&
         m_native.pqOutput->RetireCompletedGuiOnlyOutputForVideoComposition())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGDEBUG,
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
           "VULKAN-PQ-OUTPUT-SUPERSESSION result=RETIRED "
           "reason=EXACT_VIDEO_COMPOSITION_INPUT_READY runtimeOwner={} runtimeGeneration={} "
           "source={}:{}:{}",
@@ -2817,8 +2811,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   // earlier GUI_ONLY result already occupies that slot, retire only that exact candidate-local
   // result after an exact, newly available VIDEO_GUI input has been resolved.
   if (candidateExecution && input.videoExpected && input.videoFrame &&
-      input.videoFrame->IsValid() && m_native.video && m_native.composition &&
-      m_native.pqOutput &&
+      input.videoFrame->IsValid() && m_native.video && m_native.composition && m_native.pqOutput &&
       m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE &&
       m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input))
   {
@@ -2999,20 +2992,20 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   // dependent PQ transaction. Only after that exact transition may a completed
   // publication whose exact RenderManager disposition is permanently
   // ineligible be retired and its capacity admitted to the next source.
-  const auto* const publishedPq =
-      m_native.pqOutput && m_native.pqOutput->Publication().Current()
-          ? &*m_native.pqOutput->Publication().Current()
-          : nullptr;
-  const bool exactPqDisposition = publishedPq && publishedPq->workTicket &&
-      m_videoPresentationOutputDisposition &&
+  const auto* const publishedPq = m_native.pqOutput && m_native.pqOutput->Publication().Current()
+                                      ? &*m_native.pqOutput->Publication().Current()
+                                      : nullptr;
+  const bool exactPqDisposition =
+      publishedPq && publishedPq->workTicket && m_videoPresentationOutputDisposition &&
       m_videoPresentationOutputDisposition->state ==
           KODI::VIDEO::VideoPresentationEligibilityState::PERMANENTLY_INELIGIBLE;
   if (mode == NativeFrameProgressMode::NORMAL && IsActive() && m_native.pqOutput &&
-      exactPqDisposition && m_native.pqOutput->RetireCompletedVideoOutputForDisposition(
+      exactPqDisposition &&
+      m_native.pqOutput->RetireCompletedVideoOutputForDisposition(
           *m_videoPresentationOutputDisposition))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGDEBUG,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
         "VULKAN-PQ-OUTPUT-SUPERSESSION result=RETIRED reason=RENDERMANAGER_DISPOSITION "
         "eligibilityReason={} runtimeOwner={} runtimeGeneration={} outputSource={}:{}:{} "
         "ticket={} publication={} slotGeneration={}",

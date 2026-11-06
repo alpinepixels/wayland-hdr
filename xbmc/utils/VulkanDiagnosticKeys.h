@@ -14,9 +14,20 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace KODI::UTILS
 {
+template<typename Key>
+[[nodiscard]] inline bool ShouldEmitImageQualityDiagnostic(std::optional<Key>& previous,
+                                                            const Key& current)
+{
+  if (previous && *previous == current)
+    return false;
+  previous = current;
+  return true;
+}
+
 struct VideoGeometryDiagnosticKey
 {
   uint64_t runtimeOwner{};

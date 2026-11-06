@@ -3929,25 +3929,24 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
         if (diagnosticKey != m_lastCandidateOutputJoinDiagnostic)
         {
           m_lastCandidateOutputJoinDiagnostic = diagnosticKey;
-          CLog::Log(candidateTargetJoinReady ? LOGINFO : LOGWARNING,
-                    "R1-CANDIDATE-T-JOIN result={} reason={} owner={} runtime={} target={} "
-                    "scopeSource={}:{}:{} frame={}:{}:{} handle={} frameAuthPresent={} "
-                    "frameAuthValid={} exactFrame={} candidateCurrent={} frameCurrent={} "
-                    "intentCurrent={} rendererCurrent={} environmentCurrent={} desiredPq={} "
-                    "targetEncoding={} targetPq={}",
-                    candidateTargetJoinReady ? "READY" : "BLOCKED", reason,
-                    candidateScope->runtimeCandidateOwner.value,
-                    candidateScope->runtimeGeneration,
-                    candidateScope->presentationGeneration.value,
-                    candidateScope->sourceIdentity.epoch,
-                    candidateScope->sourceIdentity.sequence,
-                    candidateScope->sourceIdentity.timelineGeneration,
-                    renderedFrame.identity.epoch, renderedFrame.identity.sequence,
-                    renderedFrame.identity.timelineGeneration, renderedFrame.handle.ToString(),
-                    frameAuthorization.has_value(), frameAuthorizationValid, exactFrame,
-                    candidateCurrent, frameCurrent, intentCurrent, rendererCurrent,
-                    environmentCurrent, desiredPq, static_cast<int>(targetSnapshot.facts.encoding),
-                    targetPq);
+          KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+              KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
+              candidateTargetJoinReady ? LOGDEBUG : LOGWARNING,
+              "R1-CANDIDATE-T-JOIN result={} reason={} owner={} runtime={} target={} "
+              "scopeSource={}:{}:{} frame={}:{}:{} handle={} frameAuthPresent={} "
+              "frameAuthValid={} exactFrame={} candidateCurrent={} frameCurrent={} "
+              "intentCurrent={} rendererCurrent={} environmentCurrent={} desiredPq={} "
+              "targetEncoding={} targetPq={}",
+              candidateTargetJoinReady ? "READY" : "BLOCKED", reason,
+              candidateScope->runtimeCandidateOwner.value, candidateScope->runtimeGeneration,
+              candidateScope->presentationGeneration.value, candidateScope->sourceIdentity.epoch,
+              candidateScope->sourceIdentity.sequence,
+              candidateScope->sourceIdentity.timelineGeneration, renderedFrame.identity.epoch,
+              renderedFrame.identity.sequence, renderedFrame.identity.timelineGeneration,
+              renderedFrame.handle.ToString(), frameAuthorization.has_value(),
+              frameAuthorizationValid, exactFrame, candidateCurrent, frameCurrent, intentCurrent,
+              rendererCurrent, environmentCurrent, desiredPq,
+              static_cast<int>(targetSnapshot.facts.encoding), targetPq);
         }
       }
 
@@ -3969,16 +3968,19 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
         if (targetStatusKey != m_lastCandidateOutputJoinDiagnostic)
         {
           m_lastCandidateOutputJoinDiagnostic = targetStatusKey;
-          CLog::Log(LOGINFO,
-                    "R1-CANDIDATE-T-PUBLISH status={} owner={} runtime={} target={} "
-                    "frame={}:{}:{} handle={} generation={}",
-                    static_cast<int>(targetPublished.status),
-                    candidateScope->runtimeCandidateOwner.value,
-                    candidateScope->runtimeGeneration,
-                    candidateScope->presentationGeneration.value,
-                    renderedFrame.identity.epoch, renderedFrame.identity.sequence,
-                    renderedFrame.identity.timelineGeneration, renderedFrame.handle.ToString(),
-                    targetPublished.publicationGeneration);
+          const bool candidateTargetPublicationAccepted =
+              targetPublished.status == OutputPreparationPublicationStatus::PUBLISHED ||
+              targetPublished.status == OutputPreparationPublicationStatus::UNCHANGED;
+          KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+              KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
+              candidateTargetPublicationAccepted ? LOGDEBUG : LOGWARNING,
+              "R1-CANDIDATE-T-PUBLISH status={} owner={} runtime={} target={} "
+              "frame={}:{}:{} handle={} generation={}",
+              static_cast<int>(targetPublished.status), candidateScope->runtimeCandidateOwner.value,
+              candidateScope->runtimeGeneration, candidateScope->presentationGeneration.value,
+              renderedFrame.identity.epoch, renderedFrame.identity.sequence,
+              renderedFrame.identity.timelineGeneration, renderedFrame.handle.ToString(),
+              targetPublished.publicationGeneration);
         }
         if (targetPublished.status == OutputPreparationPublicationStatus::PUBLISHED ||
             targetPublished.status == OutputPreparationPublicationStatus::UNCHANGED)
@@ -9102,24 +9104,27 @@ void CRenderManager::LogOutputPreparationTransitionLocked(
   }
   m_outputPreparationDiagnosticState = state;
 
-  CLog::Log(LOGDEBUG,
-            "OUTPUT-PREPARATION state=EVALUATE stableMailbox={} stableQualification={} "
-            "currentIdentity={}:{}:{} currentHandle={} components={}",
-            stableMailboxGeneration, stableQualificationGeneration, current.authorization.identity.epoch,
-            current.authorization.identity.sequence, current.authorization.identity.timelineGeneration,
-            current.authorization.handle.ToString(), ToString(components));
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
+      "OUTPUT-PREPARATION state=EVALUATE stableMailbox={} stableQualification={} "
+      "currentIdentity={}:{}:{} currentHandle={} components={}",
+      stableMailboxGeneration, stableQualificationGeneration, current.authorization.identity.epoch,
+      current.authorization.identity.sequence, current.authorization.identity.timelineGeneration,
+      current.authorization.handle.ToString(), ToString(components));
   if (imageDescriptionRequested)
   {
-    CLog::Log(LOGINFO,
-              "OUTPUT-PREPARATION state=IMAGE_DESCRIPTION_REQUESTED stableMailbox={} "
-              "stableQualification={} components={}",
-              stableMailboxGeneration, stableQualificationGeneration, ToString(components));
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::ALWAYS, LOGINFO,
+        "OUTPUT-PREPARATION state=IMAGE_DESCRIPTION_REQUESTED stableMailbox={} "
+        "stableQualification={} components={}",
+        stableMailboxGeneration, stableQualificationGeneration, ToString(components));
   }
   else if (status == VideoOutputPreparationStatus::VALID)
   {
-    CLog::Log(LOGINFO, "OUTPUT-PREPARATION state=ACCEPTED stableMailbox={} "
-                       "stableQualification={} components={}",
-              stableMailboxGeneration, stableQualificationGeneration, ToString(components));
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
+        "OUTPUT-PREPARATION state=ACCEPTED stableMailbox={} stableQualification={} components={}",
+        stableMailboxGeneration, stableQualificationGeneration, ToString(components));
   }
   else if (status == VideoOutputPreparationStatus::INVALID_AUTHORIZATION ||
            status == VideoOutputPreparationStatus::INVALID_OUTPUT_STATE ||
@@ -9128,17 +9133,21 @@ void CRenderManager::LogOutputPreparationTransitionLocked(
            status == VideoOutputPreparationStatus::STATIC_METADATA_UNSUPPORTED ||
            status == VideoOutputPreparationStatus::NATIVE_HLG_UNSUPPORTED)
   {
-    CLog::Log(LOGWARNING, "OUTPUT-PREPARATION state=REJECTED reason={} stableMailbox={} "
-                          "stableQualification={} components={}",
-              ToString(status), stableMailboxGeneration, stableQualificationGeneration,
-              ToString(components));
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGWARNING,
+        "OUTPUT-PREPARATION state=REJECTED reason={} stableMailbox={} stableQualification={} "
+        "components={}",
+        ToString(status), stableMailboxGeneration, stableQualificationGeneration,
+        ToString(components));
   }
   else
   {
-    CLog::Log(LOGDEBUG, "OUTPUT-PREPARATION state=WAITING missing={} stableMailbox={} "
-                       "stableQualification={} components={}",
-              ToString(status), stableMailboxGeneration, stableQualificationGeneration,
-              ToString(components));
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
+        "OUTPUT-PREPARATION state=WAITING missing={} stableMailbox={} stableQualification={} "
+        "components={}",
+        ToString(status), stableMailboxGeneration, stableQualificationGeneration,
+        ToString(components));
   }
 }
 

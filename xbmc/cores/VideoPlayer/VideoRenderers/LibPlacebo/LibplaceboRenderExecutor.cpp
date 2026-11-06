@@ -42,16 +42,6 @@ bool ShouldEmitImageQualityDiagnostic(std::string& lastKey, const std::string& k
   return true;
 }
 
-template<typename Key>
-bool ShouldEmitImageQualityDiagnostic(std::optional<Key>& lastKey, const Key& key)
-{
-  std::lock_guard lock(g_imageQualityDiagnosticMutex);
-  if (lastKey && *lastKey == key)
-    return false;
-  lastKey = key;
-  return true;
-}
-
 const char* PlChannelName(int channel)
 {
   switch (channel)
@@ -523,7 +513,13 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
           static_cast<int32_t>(color->desiredOutput.encoding),
           static_cast<int32_t>(color->desiredOutput.mode)};
       const auto configKey = KODI::UTILS::MakeHdr10ContainmentConfigurationKey(configuration);
-      if (ShouldEmitImageQualityDiagnostic(g_lastHdr10ContainmentConfigDiagnosticKey, configKey))
+      bool emitConfiguration{};
+      {
+        std::lock_guard lock(g_imageQualityDiagnosticMutex);
+        emitConfiguration = KODI::UTILS::ShouldEmitImageQualityDiagnostic(
+            g_lastHdr10ContainmentConfigDiagnosticKey, configKey);
+      }
+      if (emitConfiguration)
       {
         KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
             KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG,

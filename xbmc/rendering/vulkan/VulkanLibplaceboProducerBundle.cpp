@@ -694,11 +694,13 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   m_signalEnvelope = policy.envelope;
   if (picture.sourceColorState.classification == VideoSourceClassification::HDR10 &&
       render.completion &&
+      KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(
+          KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG) &&
       !g_hdr10ContainmentExecutionDiagnosticEmitted.test_and_set(std::memory_order_relaxed))
   {
     const auto& evidence = render.hdr10Containment;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG,
         "VULKAN-HDR10-CONTAINMENT phase=EXECUTION source={}:{}:{} configured={} "
         "routeAdmitted={} rgbContainmentExecuted={} outputContainmentExecuted={} "
         "evidenceValid={} evidenceIdentityMatches={} evidenceTargetGeneration={} "
@@ -715,14 +717,16 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         KODI::VIDEO::VideoSignalEnvelopeQualificationFailureName(policy.diagnostics.failure));
   }
   if (render.completion &&
+      KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(
+          KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG) &&
       !g_signalEnvelopeProducerDiagnosticEmitted.test_and_set(std::memory_order_relaxed))
   {
     const auto& diagnostic = policy.diagnostics;
     const bool requestSemanticValid = diagnostic.requestGenerationQualified &&
                                       diagnostic.sourceSemanticValid;
     const auto* outputEnvironment = color.outputEnvironment ? &*color.outputEnvironment : nullptr;
-    CLog::LogF(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG,
         "VKSIGNAL-ENVELOPE-DIAG POLICY source={}:{}:{} packingPolicyVersion={} "
         "requestGenerationEvaluated={} requestGenerationQualified={} "
         "requestSemanticValid={} sourceSemanticEvaluated={} sourceSemanticValid={} "
@@ -820,8 +824,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         diagnostic.targetDomainQualified, diagnostic.finalIntervalValid,
         diagnostic.linearTarget.minimum, diagnostic.linearTarget.maximum, policy.IsQualified(),
         KODI::VIDEO::VideoSignalEnvelopeQualificationFailureName(diagnostic.failure));
-    CLog::LogF(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG,
         "VKSIGNAL-ENVELOPE-DIAG FLOW source={}:{}:{} "
         "requestGenerationEvaluated={} requestGenerationQualified={} "
         "sourceSemanticEvaluated={} sourceSemanticValid={} "
@@ -849,12 +853,12 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         diagnostic.sourceTransferPrimariesEvaluated, diagnostic.sourcePrimariesBt709Evaluated,
         diagnostic.sourcePrimariesBt709, diagnostic.sourceTransferBt709Evaluated,
         diagnostic.sourceTransferBt709, diagnostic.reconstructionGainEvaluated,
-        diagnostic.reconstructionGainValid,
-        diagnostic.sourceComponentGateEvaluated, diagnostic.matrixRangeIntervalEvaluated,
-        diagnostic.transferIntervalEvaluated, diagnostic.finalIntervalEvaluated,
+        diagnostic.reconstructionGainValid, diagnostic.sourceComponentGateEvaluated,
+        diagnostic.matrixRangeIntervalEvaluated, diagnostic.transferIntervalEvaluated,
+        diagnostic.finalIntervalEvaluated,
         KODI::VIDEO::VideoSignalEnvelopeQualificationFailureName(diagnostic.failure));
-    CLog::LogF(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG,
         "VKSIGNAL-ENVELOPE-DIAG TARGET source={}:{}:{} targetGeneration={} "
         "outputEncoding={} outputMode={} renderTargetMode={} "
         "outputContractEvaluated={} outputContractValid={} "
@@ -878,31 +882,27 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         "failure={} targetDomainQualified={}",
         picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
         targetReservation.target->Descriptor().identity.targetGeneration,
-        static_cast<int>(color.desiredOutput.encoding),
-        static_cast<int>(color.desiredOutput.mode),
+        static_cast<int>(color.desiredOutput.encoding), static_cast<int>(color.desiredOutput.mode),
         static_cast<int>(color.desiredOutput.renderTarget.mode),
         diagnostic.targetOutputContractEvaluated, diagnostic.targetOutputContractValid,
         diagnostic.targetOutputEncodingEvaluated, diagnostic.targetOutputEncodingSdrBt709,
         diagnostic.targetOutputModeEvaluated, diagnostic.targetOutputModeSdr,
-        diagnostic.targetRenderTargetModeEvaluated,
-        diagnostic.targetRenderTargetLinearComposition,
+        diagnostic.targetRenderTargetModeEvaluated, diagnostic.targetRenderTargetLinearComposition,
         diagnostic.targetEnvironmentPresenceEvaluated, diagnostic.targetEnvironmentPresent,
         diagnostic.targetEnvironmentFactsEvaluated,
         outputEnvironment ? static_cast<int>(outputEnvironment->rangeStatus) : -1,
         diagnostic.targetRangeStatusAvailable, diagnostic.targetRangeValuePresent,
-        outputEnvironment && outputEnvironment->range
-            ? static_cast<int>(*outputEnvironment->range)
-            : -1,
+        outputEnvironment && outputEnvironment->range ? static_cast<int>(*outputEnvironment->range)
+                                                      : -1,
         outputEnvironment ? static_cast<int>(outputEnvironment->guiReferenceWhiteStatus) : -1,
-        diagnostic.targetReferenceWhiteStatusAvailable,
-        diagnostic.targetReferenceWhiteValuePresent,
+        diagnostic.targetReferenceWhiteStatusAvailable, diagnostic.targetReferenceWhiteValuePresent,
         outputEnvironment ? outputEnvironment->guiReferenceWhiteNits.value_or(-1.0F) : -1.0F,
         diagnostic.targetReferenceWhiteValuePositive,
         outputEnvironment ? static_cast<int>(outputEnvironment->guiReferenceWhiteProvenance) : -1,
         diagnostic.targetEnvironmentHasAuthoritativeFacts,
         diagnostic.targetEnvironmentCurrentEvaluated,
-        outputEnvironment ? outputEnvironment->displayGeneration : 0,
-        color.displayGeneration, diagnostic.targetEnvironmentDisplayGenerationNonzero,
+        outputEnvironment ? outputEnvironment->displayGeneration : 0, color.displayGeneration,
+        diagnostic.targetEnvironmentDisplayGenerationNonzero,
         diagnostic.targetEnvironmentDisplayGenerationMatches,
         outputEnvironment ? outputEnvironment->settingsGeneration : 0,
         color.settingsGeneration, diagnostic.targetEnvironmentSettingsGenerationNonzero,
@@ -1239,8 +1239,8 @@ bool VulkanLibplaceboProducerBundle::RevokePreparedCandidate(
     return false;
   ReclaimTargets();
   const bool targetStillOwned = m_targetPool->Find(*work) != nullptr;
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
-      LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
       "VULKAN-VIDEO-PREPARATION candidate_revoked source={}:{}:{} ticket={} "
       "workGeneration={} stableOwnershipRevoked={} targetStillOwned={} "
       "inFlightOwnershipPreserved=true",
@@ -1303,15 +1303,13 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileInter
       m_backend->ExecutionContext().contextGeneration,
       currentTarget ? currentTarget->Descriptor().identity.targetGeneration : 0,
       m_work ? m_work->workGeneration : 0};
-  const auto observer = [this, &presentationSource, &currentLifetime, &color, workTicket,
-                        referenceWhiteIsSdr, alphaOpaque,
-                        sourceLifetimeCurrent, renderedSource, preparationAuthority,
-                        preparationSnapshot, &published, &preparationRetained,
-                        &preparationRevoked, &publicationStatus](
-                            const RendererCompletionReservation& reservation,
-                            LibplaceboRenderTargetResource& target,
-                            const TargetRenderUseRecord& use,
-                            const RendererCompletionToken& completion)
+  const auto observer =
+      [this, &presentationSource, &currentLifetime, &color, workTicket, referenceWhiteIsSdr,
+       alphaOpaque, sourceLifetimeCurrent, renderedSource, preparationAuthority,
+       preparationSnapshot, &published, &preparationRetained, &preparationRevoked,
+       &publicationStatus](const RendererCompletionReservation& reservation,
+                           LibplaceboRenderTargetResource& target, const TargetRenderUseRecord& use,
+                           const RendererCompletionToken& completion)
   {
     if (reservation.key.kind != RendererCompletionWorkKind::RENDER || !m_completionProvider ||
         !m_work || !m_source || reservation.key.renderWork != *m_work)
@@ -1368,22 +1366,24 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileInter
       publicationStatus = m_publication.Publish(*m_targetPool, target, candidate, currentLifetime);
       published = publicationStatus == VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
     }
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-COMPLETION PUBLICATION_RESULT status={} published={} "
-               "source={}:{}:{} presentationSource={}:{}:{} canonicalLifetime={}:{} "
-               "sourceLifetimeCurrent={}",
-               static_cast<int>(publicationStatus), published, renderedSource->epoch,
-               renderedSource->sequence, renderedSource->timelineGeneration,
-               presentationSource.epoch, presentationSource.sequence,
-               presentationSource.timelineGeneration, currentLifetime.epoch,
-               currentLifetime.timelineGeneration, sourceLifetimeCurrent);
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::COMPLETION, LOGDEBUG,
+        "VULKAN-VIDEO-COMPLETION PUBLICATION_RESULT status={} published={} "
+        "source={}:{}:{} presentationSource={}:{}:{} canonicalLifetime={}:{} "
+        "sourceLifetimeCurrent={}",
+        static_cast<int>(publicationStatus), published, renderedSource->epoch,
+        renderedSource->sequence, renderedSource->timelineGeneration, presentationSource.epoch,
+        presentationSource.sequence, presentationSource.timelineGeneration, currentLifetime.epoch,
+        currentLifetime.timelineGeneration, sourceLifetimeCurrent);
     if (published && candidate.signalEnvelope.IsKnown() &&
         candidate.signalEnvelopePolicy.kind ==
             KODI::VIDEO::LinearSignalEnvelopePolicyKind::HDR10_YUV_PRE_PQ_CONTAINED &&
+        KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(
+            KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG) &&
         !g_hdr10ContainmentPublicationDiagnosticEmitted.test_and_set(std::memory_order_relaxed))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
-          LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG,
           "VULKAN-HDR10-CONTAINMENT phase=PUBLICATION source={}:{}:{} targetGeneration={} "
           "imageGeneration={} envelopeKnown={} minimum={} maximum={} publicationStatus={}",
           candidate.source.epoch, candidate.source.sequence, candidate.source.timelineGeneration,

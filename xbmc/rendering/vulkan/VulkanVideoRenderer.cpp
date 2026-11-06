@@ -374,8 +374,8 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorO
     if (!executionLease)
     {
       const auto routes = m_executionAuthority->ObserveExecutionForOutput(output);
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
-          LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGWARNING,
           "VULKAN-VIDEO EXECUTION_ROUTE result=UNAVAILABLE outputEncoding={} outputMode={} "
           "activePublished={} activeMatches={} activeExecutable={} activeBlock={} activeOwner={} "
           "activeRuntime={} candidatePublished={} candidateMatches={} candidateExecutable={} "
@@ -402,8 +402,8 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorO
     failure = "EXECUTION_AUTHORITY_STALE";
   if (failure)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGWARNING,
         "VULKAN-VIDEO OUTPUT_SIGNAL_ACK result=REJECTED reason={} encoding={} mode={} "
         "runtimeGeneration={} rendererExecutionGeneration={} physicalActivation=UNCHANGED",
         failure, static_cast<int>(output.encoding), static_cast<int>(output.mode),
@@ -416,8 +416,8 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorO
       imageDescription ? std::optional{*imageDescription} : std::nullopt,
       graph, runtimeValid, graph->OutputPolicy(), graph->RuntimeGeneration(),
       rendererExecutionGeneration, std::move(executionLease)};
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
-      LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
       "VULKAN-VIDEO OUTPUT_SIGNAL_ACK result=ACCEPTED encoding={} mode={} "
       "policyGeneration={} runtimeGeneration={} rendererExecutionGeneration={} "
       "physicalActivation=UNCHANGED",
@@ -433,8 +433,8 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
 {
   using namespace KODI::VIDEO;
   const auto reject = [&](RendererQualifiedExecutionRejection reason, const char* reasonName) {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGWARNING,
         "VULKAN-VIDEO QUALIFIED_EXECUTION_ADMISSION result=REJECTED reason={} "
         "identity={}:{}:{} handle={} rendererGeneration={} rendererExecutionGeneration={}",
         reasonName, request.identity.epoch, request.identity.sequence,
@@ -499,8 +499,8 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
                       ? "SDR_TO_PQ_REFERENCE_WHITE_ROUTE_UNSUPPORTED"
                       : "HDR10_PQ_ROUTE_UNSUPPORTED");
 
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
-      LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
       "VULKAN-VIDEO QUALIFIED_EXECUTION_ADMISSION result=ACCEPTED reason=EXACT_OUTPUT_ACK "
       "identity={}:{}:{} handle={} rendererGeneration={} rendererExecutionGeneration={} "
       "runtimeGeneration={} policyGeneration={}",
@@ -919,8 +919,8 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
       graph ? graph->ExecutionContext().physicalDevice.value : 0,
       graph ? graph->ExecutionContext().contextGeneration : 0, picture.identity.epoch,
       picture.identity.sequence, picture.identity.timelineGeneration, handle.ToString());
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
-      LOGINFO,
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
       "VULKAN-VIDEO SUBMIT_VIDEO_PICTURE called=true ackPresent={} identity={}:{}:{} "
       "handle={} rendererExecutionGeneration={}",
       acknowledgement.has_value(), picture.identity.epoch, picture.identity.sequence,
@@ -944,8 +944,8 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
       execution.RendererExecutionGeneration() != GetRendererExecutionGeneration() ||
       !SameOutputState(*desiredOutput, acknowledgement->output))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGWARNING,
         "VULKAN-VIDEO SUBMIT_VIDEO_PICTURE result=REJECTED "
         "reason=ACKNOWLEDGEMENT_MISMATCH");
     return {RendererSubmissionStatus::STALE_HANDLE,

@@ -9,6 +9,10 @@
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/VulkanDiagnosticKeys.h"
 
+#include <functional>
+#include <optional>
+#include <vector>
+
 #include <gtest/gtest.h>
 
 using KODI::UTILS::VulkanDiagnosticCategory;
@@ -111,6 +115,10 @@ TEST(VulkanDiagnosticControlTest, LifecycleAndFailuresRemainAlwaysVisible)
       VulkanDiagnosticControl::ShouldLog(disabled, LOGINFO, "WAYLAND-VULKAN render-system active"));
   EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(
       disabled, LOGINFO, "PHYSICAL_PROMOTION phase=COMMIT result=COMPLETE"));
+  EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(
+      disabled, LOGINFO, "VULKAN-RUNTIME-QUIESCE result=WAITING reason=GUI_GRAPH_OWNERSHIP"));
+  EXPECT_TRUE(VulkanDiagnosticControl::ShouldLogCategory(disabled, VulkanDiagnosticCategory::ALWAYS,
+                                                         LOGINFO));
   EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(disabled, LOGINFO,
                                                  "VULKAN-RUNTIME-ACTIVATION result=ACTIVE"));
   EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(
@@ -250,6 +258,50 @@ TEST(VulkanDiagnosticControlTest, HighFrequencyFamiliesRequireTheirExplicitCateg
       VulkanDiagnosticControl::Parse("video"), VulkanDiagnosticCategory::VIDEO, LOGDEBUG));
 }
 
+TEST(VulkanDiagnosticControlTest, CorrectiveEmitterFamiliesUseTheirExistingCategories)
+{
+  using Family = std::pair<VulkanDiagnosticCategory, const char*>;
+  const std::array families{
+      Family{VulkanDiagnosticCategory::VIDEO, "VULKAN-VIDEO-PREPARATION queued_completion"},
+      Family{VulkanDiagnosticCategory::VIDEO, "VULKAN-VIDEO OUTPUT_SIGNAL_ACK"},
+      Family{VulkanDiagnosticCategory::VIDEO, "Q2A3-SCAN VAAPI-INGRESS"},
+      Family{VulkanDiagnosticCategory::VIDEO, "R1-CANDIDATE-T-JOIN result=READY"},
+      Family{VulkanDiagnosticCategory::PRESENTATION, "PRESENTATION_FEEDBACK handoff=QUEUED"},
+      Family{VulkanDiagnosticCategory::OWNERSHIP, "VULKAN-VIDEO-PUBLICATION retire_source"},
+      Family{VulkanDiagnosticCategory::OUTPUT, "VULKAN-PQ-OUTPUT-SUPERSESSION result=RETIRED"},
+      Family{VulkanDiagnosticCategory::OUTPUT, "OUTPUT-PREPARATION state=ACCEPTED"},
+      Family{VulkanDiagnosticCategory::COLOR, "VULKAN-HDR10-CONTAINMENT phase=EXECUTION"},
+      Family{VulkanDiagnosticCategory::COLOR, "VKSIGNAL-ENVELOPE-DIAG POLICY"},
+  };
+
+  const auto disabled = VulkanDiagnosticControl::Parse("");
+  for (const auto& [category, message] : families)
+  {
+    EXPECT_FALSE(VulkanDiagnosticControl::ShouldLogCategory(disabled, category, LOGDEBUG))
+        << message;
+    const auto enabled = VulkanDiagnosticControl::Parse(
+        [&]
+        {
+          switch (category)
+          {
+            case VulkanDiagnosticCategory::VIDEO:
+              return "video";
+            case VulkanDiagnosticCategory::PRESENTATION:
+              return "presentation";
+            case VulkanDiagnosticCategory::OWNERSHIP:
+              return "ownership";
+            case VulkanDiagnosticCategory::OUTPUT:
+              return "output";
+            case VulkanDiagnosticCategory::COLOR:
+              return "color";
+            default:
+              return "";
+          }
+        }());
+    EXPECT_TRUE(VulkanDiagnosticControl::ShouldLogCategory(enabled, category, LOGDEBUG)) << message;
+  }
+}
+
 TEST(VulkanDiagnosticControlTest, QualificationDebugOutputIsVisibleWithoutKodiDebugMode)
 {
   const auto disabled = VulkanDiagnosticControl::Parse("");
@@ -295,47 +347,52 @@ TEST(VulkanDiagnosticControlTest, VideoGeometryKeyIgnoresReusedCompositionResour
   resolved.sample = {0.0, 0.0, 1.0, 1.0};
   resolved.destination = {0.0, 0.0, 1920.0, 1080.0};
   resolved.coverage = {0, 0, 1920, 1080};
+  resolved.visible = true;
 
+  std::optional<KODI::UTILS::VideoGeometryDiagnosticKey> previous;
   const auto first = KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved);
+  ASSERT_TRUE(KODI::UTILS::ShouldEmitImageQualityDiagnostic(previous, first));
   resolved.compositionResourceIdentity.targetGeneration = 100;
   resolved.compositionResourceIdentity.imageGeneration = 201;
   const auto reusedTarget =
       KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved);
+  EXPECT_FALSE(KODI::UTILS::ShouldEmitImageQualityDiagnostic(previous, reusedTarget));
   resolved.compositionResourceIdentity.targetGeneration = 101;
   resolved.compositionResourceIdentity.imageGeneration = 202;
-  EXPECT_EQ(first, reusedTarget);
-  EXPECT_EQ(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
+  const auto reusedSecondTarget =
+      KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved);
+  EXPECT_FALSE(KODI::UTILS::ShouldEmitImageQualityDiagnostic(previous, reusedSecondTarget));
 
-  publication.source.layout.cropLeft = 2;
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
-  publication.source.layout.cropLeft = 0;
-  publication.source.sampleAspectRatio.numerator = 2;
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
-  publication.source.sampleAspectRatio.numerator = 1;
-  publication.source.orientationDegrees = 90;
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
-  publication.source.orientationDegrees = 0;
-  publication.semantic.rotation = VideoQuarterTurn::DEG_90;
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
-  publication.semantic.rotation = VideoQuarterTurn::DEG_0;
-  publication.semantic.warp = VideoSpatialWarp::KODI_NONLINEAR_HORIZONTAL;
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
-  publication.semantic.warp = VideoSpatialWarp::LINEAR;
-  publication.semantic.view.x2 = 1800.0;
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
-  publication.semantic.view.x2 = 1920.0;
-  resolved.targetExtent.width = 1280;
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
-  resolved.targetExtent.width = 1920;
-  resolved.targetIdentity.surface.generation = 6;
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
-  resolved.targetIdentity.surface.generation = 3;
-  resolved.targetIdentity.drawable.value = 5;
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
-  resolved.targetIdentity.drawable.value = 4;
-  resolved.targetGeneration.value = 6;
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(11, 12, publication, resolved));
-  EXPECT_NE(first, KODI::UTILS::MakeVideoGeometryDiagnosticKey(12, 12, publication, resolved));
+  using Mutation = std::pair<const char*, std::function<void(VideoPresentationGeometryPublication&,
+                                                             ResolvedPresentationGeometry&)>>;
+  const std::vector<Mutation> changes{
+      {"crop", [](auto& p, auto&) { p.source.layout.cropLeft = 2; }},
+      {"sample-aspect", [](auto& p, auto&) { p.source.sampleAspectRatio.numerator = 2; }},
+      {"source-orientation", [](auto& p, auto&) { p.source.orientationDegrees = 90; }},
+      {"rotation", [](auto& p, auto&) { p.semantic.rotation = VideoQuarterTurn::DEG_90; }},
+      {"warp",
+       [](auto& p, auto&) { p.semantic.warp = VideoSpatialWarp::KODI_NONLINEAR_HORIZONTAL; }},
+      {"semantic-identity", [](auto& p, auto&) { ++p.semantic.identity.value; }},
+      {"viewport", [](auto& p, auto&) { p.semantic.view.x2 = 1800.0; }},
+      {"extent", [](auto&, auto& r) { r.targetExtent.width = 1280; }},
+      {"coverage", [](auto&, auto& r) { r.coverage.right = 1800; }},
+      {"visibility", [](auto&, auto& r) { r.visible = false; }},
+      {"surface", [](auto&, auto& r) { r.targetIdentity.surface.generation = 6; }},
+      {"drawable", [](auto&, auto& r) { r.targetIdentity.drawable.value = 5; }},
+      {"target", [](auto&, auto& r) { r.targetGeneration.value = 6; }},
+      {"runtime-owner", [](auto&, auto&) {}},
+  };
+  for (const auto& [name, mutate] : changes)
+  {
+    auto changedPublication = publication;
+    auto changedResolved = resolved;
+    mutate(changedPublication, changedResolved);
+    std::optional<KODI::UTILS::VideoGeometryDiagnosticKey> previousKey{first};
+    const uint64_t changedOwner = std::string_view{name} == "runtime-owner" ? 12 : 11;
+    const auto changed = KODI::UTILS::MakeVideoGeometryDiagnosticKey(
+        changedOwner, 12, changedPublication, changedResolved);
+    EXPECT_TRUE(KODI::UTILS::ShouldEmitImageQualityDiagnostic(previousKey, changed)) << name;
+  }
 }
 
 TEST(VulkanDiagnosticControlTest, Hdr10ConfigurationKeyIgnoresTargetButTracksConfiguration)
@@ -355,30 +412,45 @@ TEST(VulkanDiagnosticControlTest, Hdr10ConfigurationKeyIgnoresTargetButTracksCon
   values.hookStages = 3;
   values.hookSignature = 88;
   const auto first = MakeHdr10ContainmentConfigurationKey(values);
+  std::optional<Hdr10ContainmentConfigurationKey> previous;
+  ASSERT_TRUE(ShouldEmitImageQualityDiagnostic(previous, first));
   values.targetGeneration = 11;
-  EXPECT_EQ(first, MakeHdr10ContainmentConfigurationKey(values));
+  EXPECT_FALSE(
+      ShouldEmitImageQualityDiagnostic(previous, MakeHdr10ContainmentConfigurationKey(values)));
 
-  values.containmentConfigured = false;
-  EXPECT_NE(first, MakeHdr10ContainmentConfigurationKey(values));
-  values.containmentConfigured = true;
-  values.hookStages = 1;
-  EXPECT_NE(first, MakeHdr10ContainmentConfigurationKey(values));
-  values.hookStages = 3;
-  values.toneMap = 1;
-  EXPECT_NE(first, MakeHdr10ContainmentConfigurationKey(values));
-  values.toneMap = 0;
-  values.executionGeneration++;
-  EXPECT_NE(first, MakeHdr10ContainmentConfigurationKey(values));
-  values.executionGeneration--;
-  values.rendererGeneration++;
-  EXPECT_NE(first, MakeHdr10ContainmentConfigurationKey(values));
-  values.rendererGeneration--;
-  values.displayGeneration++;
-  EXPECT_NE(first, MakeHdr10ContainmentConfigurationKey(values));
-  values.displayGeneration--;
-  values.settingsGeneration++;
-  EXPECT_NE(first, MakeHdr10ContainmentConfigurationKey(values));
-  values.settingsGeneration--;
-  values.outputMode = 3;
-  EXPECT_NE(first, MakeHdr10ContainmentConfigurationKey(values));
+  using Mutation =
+      std::pair<const char*, std::function<void(Hdr10ContainmentConfigurationValues&)>>;
+  const std::vector<Mutation> changes{
+      {"one-to-one", [](auto& v) { v.oneToOneFullFrame = false; }},
+      {"candidate", [](auto& v) { v.containmentCandidate = false; }},
+      {"configured", [](auto& v) { v.containmentConfigured = false; }},
+      {"hook-count", [](auto& v) { v.hookCount = 2; }},
+      {"hook-stages", [](auto& v) { v.hookStages = 1; }},
+      {"hook-signature", [](auto& v) { v.hookSignature++; }},
+      {"execution", [](auto& v) { v.execution++; }},
+      {"disposition", [](auto& v) { v.disposition++; }},
+      {"fallback", [](auto& v) { v.safeFallbackExecution++; }},
+      {"path", [](auto& v) { v.processingPath++; }},
+      {"reshape", [](auto& v) { v.reshape++; }},
+      {"tone-map", [](auto& v) { v.toneMap++; }},
+      {"dynamic-metadata", [](auto& v) { v.dynamicMetadata++; }},
+      {"color-map", [](auto& v) { v.colorMapMode++; }},
+      {"encoding", [](auto& v) { v.outputEncoding++; }},
+      {"mode", [](auto& v) { v.outputMode++; }},
+      {"api-version", [](auto& v) { v.libplaceboApiVersion++; }},
+      {"renderer-generation", [](auto& v) { v.rendererGeneration++; }},
+      {"execution-generation", [](auto& v) { v.executionGeneration++; }},
+      {"display-generation", [](auto& v) { v.displayGeneration++; }},
+      {"settings-generation", [](auto& v) { v.settingsGeneration++; }},
+  };
+  for (const auto& [name, mutate] : changes)
+  {
+    auto changedValues = values;
+    changedValues.targetGeneration = 10;
+    mutate(changedValues);
+    std::optional<Hdr10ContainmentConfigurationKey> previousKey{first};
+    EXPECT_TRUE(ShouldEmitImageQualityDiagnostic(
+        previousKey, MakeHdr10ContainmentConfigurationKey(changedValues)))
+        << name;
+  }
 }

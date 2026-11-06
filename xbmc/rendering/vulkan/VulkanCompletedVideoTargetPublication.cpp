@@ -396,8 +396,8 @@ void VulkanCompletedVideoTargetPublication::Invalidate()
 bool VulkanCompletedVideoTargetPublication::RetireSource(
     const VideoPictureIdentity& source)
 {
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
-      LOGDEBUG,
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::OWNERSHIP, LOGDEBUG,
       "VULKAN-VIDEO-PUBLICATION retire_source requested={}:{}:{} prepared={}:{}:{} ticket={} "
       "retainedCount={} current={}:{}:{}",
       source.epoch, source.sequence, source.timelineGeneration,
