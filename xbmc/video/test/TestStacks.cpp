@@ -255,7 +255,7 @@ TEST_F(TestStacks, TestMovieFilesStackFolderFilesDiscPart)
   EXPECT_EQ(items.Size(), 2);
   // stack the items and make sure we end up with a single movie
   items.Stack();
-  EXPECT_EQ(items.Size(), 1);
+  ASSERT_EQ(items.Size(), 1);
 
   // check the single item in the stack is a stack://
   std::shared_ptr<CFileItem> item{items.Get(0)};
