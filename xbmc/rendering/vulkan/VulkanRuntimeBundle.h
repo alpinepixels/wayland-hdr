@@ -925,7 +925,6 @@ private:
   bool m_obsoleteCompositionSuppressedLogged{};
   bool m_obsoleteGuiContentReleased{};
   bool m_unpresentedCandidateRetirementAuthorized{};
-  bool m_unpresentedCandidateGuiContentReleased{};
   std::optional<KODI::VIDEO::PresentationTargetGeneration> m_supersededTargetGeneration;
   std::optional<KODI::VIDEO::PresentationTargetIdentity> m_supersededTargetIdentity;
   uint64_t m_supersededGuiPoolGeneration{};

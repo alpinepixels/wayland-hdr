@@ -204,6 +204,9 @@ public:
       const VulkanRuntimeFrameInput& input) const noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Reconcile(
       uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Reconcile only accepted work after the runtime owner revokes an unpresented candidate.
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileRevokedCandidate(
+      uint64_t diagnosticOpportunityIdentity) noexcept;
   //! Exact, derived gate for the one-shot NORMAL SDR GUI PresentRender observation.
   //! The exact SDR output transaction can remain owned by the output executor
   //! after the composition executor has lawfully rearmed. This is NOT native
@@ -419,7 +422,8 @@ private:
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileImpl(
       uint64_t diagnosticOpportunityIdentity) noexcept;
-  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileComposition() noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileComposition(
+      bool allowOutputSubmission = true) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileOutput(
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingVideoGui(

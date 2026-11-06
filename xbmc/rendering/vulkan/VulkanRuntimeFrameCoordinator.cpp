@@ -2744,7 +2744,43 @@ bool VulkanRuntimeFrameCoordinator::DetachActiveVideoGraph(VulkanRuntimeVideoGra
   return true;
 }
 
-VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComposition() noexcept
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileRevokedCandidate(
+    uint64_t diagnosticOpportunityIdentity) noexcept
+{
+  // Already-submitted consumers still own their exact producer dependencies.
+  if (m_pendingPqSubmitted || m_pendingGuiOnlyPqSubmitted || m_pendingSdrSubmitted)
+    return Reconcile(diagnosticOpportunityIdentity);
+  if (m_sdrOutputFlight)
+  {
+    const auto outputStatus = ReconcileOutput(diagnosticOpportunityIdentity);
+    if (outputStatus == VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED)
+      return outputStatus;
+  }
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING)
+    return m_state;
+  if (!m_pendingCompositionTarget)
+    return ReconcileComposition(false);
+
+  // The transferred producer lease has no submitted downstream consumer.
+  // Keep it until the executor observes completion and the pool accepts release.
+  auto& executor = m_composition->Executor();
+  const auto status = executor.Reconcile();
+  if (status == VulkanCompositionFrameStatus::PENDING)
+    return m_state;
+  if (status != VulkanCompositionFrameStatus::COMPLETE)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  if (m_pendingCompositionTarget->lease.ReleaseCompleted() !=
+      VulkanCompositionTargetPoolStatus::ACQUIRED)
+    return m_state;
+  m_pendingCompositionTarget.reset();
+  if (!executor.RearmForNextFrame())
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  ResetTransient();
+  return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComposition(
+    bool allowOutputSubmission) noexcept
 {
   if (!m_compositionTarget)
   {
@@ -2776,7 +2812,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComp
 
   const bool videoGui = IsVideoCompositionMode(m_input.compositionMode);
   const bool hasFreeOutputTarget = m_output && m_output->Targets().HasFreeTarget();
-  const char* outputAction = !m_output              ? "RETURN_COMPOSITION_COMPLETE"
+  const char* outputAction = (!allowOutputSubmission || !m_output)              ? "RETURN_COMPOSITION_COMPLETE"
                              : !hasFreeOutputTarget ? "RETURN_PENDING_NO_OUTPUT_TARGET"
                                                     : "OUTPUT_EXECUTE";
   if (videoGui)
@@ -2803,7 +2839,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComp
         m_output && m_output->Executor().HasOutputLease(),
         static_cast<int>(m_input.compositionMode), outputAction);
   }
-  if (!m_output)
+  if (!allowOutputSubmission || !m_output)
   {
     m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE;
     return m_state;

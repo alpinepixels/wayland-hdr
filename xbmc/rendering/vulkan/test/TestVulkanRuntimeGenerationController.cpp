@@ -11,6 +11,7 @@
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 
+#include <sstream>
 #include <algorithm>
 #include <cmath>
 #include <deque>
@@ -5235,4 +5236,180 @@ TEST_F(VulkanNativeGraphGenerationControllerTest, ShutdownDuringRealGuiDrainNeve
   EXPECT_EQ(host.builtDrawableGenerations, (std::vector<uint64_t>{1}));
   EXPECT_EQ(host.retired.size(), 1u);
   EXPECT_EQ(host.detached.size(), 1u);
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       RevokedHdrCandidateDrainsLocalGuiBeforeForeignCommandsComplete)
+{
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  auto* const candidate = StageHeldPqVideoCandidate();
+  ASSERT_NE(candidate, nullptr);
+  const auto owner = candidate->OwnerInstanceIdentity();
+  const auto weak = TEST::VulkanRuntimeGenerationControllerTestAccess::StagedCandidate(controller);
+  ASSERT_TRUE(candidate->GuiGraph()->Frame().HasDefinedContent());
+  auto& predecessorState = *host.states.front();
+  predecessorState.autoComplete = false;
+  ASSERT_TRUE(AcceptGuiFrame(*predecessor));
+  ASSERT_GT(predecessor->ObserveRuntimeCommands().runtimeOutstanding, 0U);
+  // Finish only the candidate's already accepted initial composition/output.
+  for (unsigned pass = 0; pass < 4 &&
+       candidate->FrameCoordinator()->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+       ++pass)
+  {
+    auto& state = *host.states.back();
+    state.completedValue = state.lastTimelineSignalValue;
+    static_cast<void>(candidate->ProgressCandidateVideoExecution());
+  }
+  // A selected input can be installed while its exact producer target is not ready.
+  // This is a selection description, not a target lease or accepted GPU operation.
+  VulkanRuntimeFrameInput::VideoFrame selected;
+  selected.source = {9, 42, 3};
+  selected.rendererExecutionGeneration = 12;
+  selected.runtimeGeneration = candidate->Generation();
+  const auto extent = candidate->CompositionGraph()->Targets().Extent();
+  selected.geometry = KODI::VIDEO::ResolvedPresentationGeometry{
+      selected.source, {1}, candidate->OutputPresentationTargetIdentity(),
+      {candidate->OutputPresentationTargetGeneration()}, {1, 1},
+      {extent.width, extent.height}, {extent.width, extent.height},
+      {0, 0, double(extent.width), double(extent.height)},
+      {0, 0, double(extent.width), double(extent.height)},
+      {0, 0, double(extent.width), double(extent.height)},
+      KODI::VIDEO::VideoQuarterTurn::DEG_0, KODI::VIDEO::VideoSpatialWarp::LINEAR,
+      {0, 0, extent.width, extent.height}, true};
+  const auto placement = MakeVulkanCompositionVideoPlacement(*selected.geometry, extent);
+  ASSERT_TRUE(placement);
+  selected.placement = *placement;
+  ASSERT_TRUE(selected.IsValid());
+  ASSERT_TRUE(candidate->SetPresentedVideoFrame(true, selected));
+  ASSERT_EQ(candidate->FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  auto replacement = host.recipe;
+  replacement.outputEnvironment = TEST::OutputEnvironment(1, 2, 250.0F);
+  host.recipe = replacement;
+  ASSERT_TRUE(controller.SetRecipe(replacement));
+  ASSERT_EQ(candidate->State(), VulkanRuntimeState::QUIESCING);
+  EXPECT_FALSE(candidate->CanAcceptNewWork());
+  host.descriptionOwnerExecutor->nextEnqueueResult.reset();
+  static_cast<void>(candidate->ProgressQuiesce());
+  std::vector<uint64_t> key;
+  candidate->GuiGraph()->AppendOwnershipDiagnosticKey(key);
+  std::ostringstream details;
+  for (auto value : key) details << value << ':';
+  SCOPED_TRACE(::testing::Message() << "owner=" << owner.value
+      << " coordinator=" << static_cast<int>(candidate->FrameCoordinator()->State())
+      << " guiState=" << static_cast<int>(candidate->GuiGraph()->Frame().State())
+      << " guiContent=" << candidate->GuiGraph()->Frame().HasDefinedContent()
+      << " ownershipKey=" << details.str());
+  EXPECT_FALSE(candidate->ObserveOutstandingOwnership().gui);
+  EXPECT_TRUE(candidate->IsLocallyQuiescent());
+  EXPECT_GT(predecessor->ObserveRuntimeCommands().runtimeOutstanding, 0U);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  static_cast<void>(controller.Progress());
+  static_cast<void>(controller.Progress());
+  EXPECT_TRUE(weak.expired());
+  ASSERT_NE(controller.StagedExecutionRuntime(), nullptr);
+  EXPECT_NE(controller.StagedExecutionRuntime()->OwnerInstanceIdentity(), owner);
+  EXPECT_TRUE(predecessor->IsActive());
+  predecessorState.completedValue = predecessorState.lastTimelineSignalValue;
+  static_cast<void>(predecessor->GuiGraph()->Frame().Poll());
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       RevokedHdrCandidateRetiresCompletedGuiWithUnconsumedVideoSelection)
+{
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  EXPECT_FALSE(predecessor->AuthorizeUnpresentedCandidateRetirement());
+  auto* const candidate = StageHeldPqVideoCandidate();
+  ASSERT_NE(candidate, nullptr);
+  ASSERT_EQ(candidate->State(), VulkanRuntimeState::PREPARING);
+  const auto owner = candidate->OwnerInstanceIdentity();
+  const auto target = candidate->OutputPresentationTargetIdentity();
+  const auto generation = candidate->OutputPresentationTargetGeneration();
+  const auto description = candidate->CandidateImageDescription()->GetPhysicalCompletionRecord();
+  const auto weak = TEST::VulkanRuntimeGenerationControllerTestAccess::StagedCandidate(controller);
+  auto& state = *host.states.back();
+  for (unsigned pass = 0; pass < 4 &&
+       candidate->FrameCoordinator()->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+       ++pass)
+  {
+    state.completedValue = state.lastTimelineSignalValue;
+    static_cast<void>(candidate->ProgressCandidateVideoExecution());
+  }
+  ASSERT_EQ(candidate->FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+
+  VulkanRuntimeFrameInput::VideoFrame selected;
+  selected.source = {9, 42, 3};
+  selected.rendererExecutionGeneration = 12;
+  selected.runtimeGeneration = candidate->Generation();
+  const auto extent = candidate->CompositionGraph()->Targets().Extent();
+  selected.geometry = KODI::VIDEO::ResolvedPresentationGeometry{
+      selected.source, {1}, target, {generation}, {1, 1},
+      {extent.width, extent.height}, {extent.width, extent.height},
+      {0, 0, double(extent.width), double(extent.height)},
+      {0, 0, double(extent.width), double(extent.height)},
+      {0, 0, double(extent.width), double(extent.height)},
+      KODI::VIDEO::VideoQuarterTurn::DEG_0, KODI::VIDEO::VideoSpatialWarp::LINEAR,
+      {0, 0, extent.width, extent.height}, true};
+  const auto placement = MakeVulkanCompositionVideoPlacement(*selected.geometry, extent);
+  ASSERT_TRUE(placement);
+  selected.placement = *placement;
+  ASSERT_TRUE(candidate->SetPresentedVideoFrame(true, selected));
+  VulkanRuntimeFrameInput input;
+  input.videoExpected = true;
+  input.videoFrame = selected;
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  ASSERT_TRUE(candidate->FrameCoordinator()->HasUnconsumedAcceptedVideoInput(input));
+
+  auto authority = TEST::VulkanRuntimeGenerationControllerTestAccess::ExecutionAuthority(controller);
+  auto execution = authority->AcquireCandidate();
+  ASSERT_EQ(execution.Runtime(), candidate);
+  state.autoComplete = false;
+  ASSERT_TRUE(AcceptGuiFrame(*candidate));
+  const auto acceptedCompletion = state.lastTimelineSignalValue;
+  ASSERT_GT(acceptedCompletion, state.completedValue);
+  auto replacement = host.recipe;
+  ++replacement.videoOutputPreparationIntent->intentGeneration;
+  ++replacement.videoOutputPreparationIntent->sourceIdentity.epoch;
+  ++replacement.videoOutputPreparationIntent->sourceIdentity.timelineGeneration;
+  host.recipe = replacement;
+  ASSERT_TRUE(controller.SetRecipe(replacement));
+  ASSERT_EQ(candidate->State(), VulkanRuntimeState::QUIESCING);
+  EXPECT_FALSE(authority->AcquireCandidate());
+  EXPECT_FALSE(candidate->CanAcceptNewWork());
+  EXPECT_EQ(candidate->OutputPresentationTargetIdentity(), target);
+  EXPECT_EQ(candidate->OutputPresentationTargetGeneration(), generation);
+  static_cast<void>(controller.Progress());
+  EXPECT_FALSE(weak.expired());
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+
+  execution = {};
+  EXPECT_FALSE(candidate->ProgressQuiesce());
+  EXPECT_TRUE(candidate->ObserveOutstandingOwnership().gui);
+  EXPECT_EQ(state.lastTimelineSignalValue, acceptedCompletion);
+  state.completedValue = acceptedCompletion;
+  static_cast<void>(candidate->GuiGraph()->Frame().Poll());
+  ASSERT_TRUE(candidate->GuiGraph()->Frame().HasUnconsumedCompletedLease());
+  const auto gui = candidate->GuiGraph()->Targets().CurrentContentIdentity();
+  ASSERT_TRUE(gui);
+  EXPECT_EQ(gui->target.poolGeneration, candidate->GuiGraph()->Targets().PoolGeneration());
+  EXPECT_TRUE(candidate->FrameCoordinator()->HasUnconsumedAcceptedVideoInput(input));
+
+  EXPECT_TRUE(candidate->ProgressQuiesce());
+  EXPECT_FALSE(candidate->ObserveOutstandingOwnership().gui);
+  EXPECT_EQ(candidate->GuiGraph()->Targets().State(gui->target.slot),
+            VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(candidate->State(), VulkanRuntimeState::QUIESCENT);
+  EXPECT_EQ(state.lastTimelineSignalValue, acceptedCompletion);
+
+  host.descriptionOwnerExecutor->nextEnqueueResult.reset();
+  static_cast<void>(controller.Progress());
+  static_cast<void>(controller.Progress());
+  EXPECT_TRUE(weak.expired());
+  EXPECT_TRUE(description->GetSnapshot().complete);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_TRUE(predecessor->IsActive());
+  const auto staged = controller.StagedPreparationObservation();
+  ASSERT_TRUE(staged);
+  EXPECT_NE(staged->candidateOwner, owner);
+  EXPECT_EQ(staged->intent.sourceIdentity, replacement.videoOutputPreparationIntent->sourceIdentity);
 }

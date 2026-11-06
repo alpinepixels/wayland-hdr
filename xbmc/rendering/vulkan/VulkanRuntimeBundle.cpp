@@ -472,7 +472,6 @@ bool VulkanRuntimeBundle::AuthorizeUnpresentedCandidateRetirement() noexcept
     return false;
 
   m_unpresentedCandidateRetirementAuthorized = true;
-  m_unpresentedCandidateGuiContentReleased = false;
   KODI_VULKAN_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-CANDIDATE-RETIREMENT authorization=UNPRESENTED_GUI_DISCARD owner={} "
@@ -2339,8 +2338,9 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   const bool noPresentationInFlight =
       (!m_native.presentation || !m_native.presentation->Coordinator().IsPending()) &&
       (!m_native.pqPresentation || !m_native.pqPresentation->HasOutstandingOwnership());
-  if (mode == NativeFrameProgressMode::DRAIN &&
-      m_unpresentedCandidateRetirementAuthorized && noPresentationInFlight &&
+  const bool retiringUnpresentedCandidate =
+      mode == NativeFrameProgressMode::DRAIN && m_unpresentedCandidateRetirementAuthorized;
+  if (retiringUnpresentedCandidate && noPresentationInFlight &&
       m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE &&
       m_native.composition)
   {
@@ -2384,12 +2384,11 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     return false;
   }
 
-  if (mode == NativeFrameProgressMode::DRAIN &&
-      m_unpresentedCandidateRetirementAuthorized &&
-      !m_unpresentedCandidateGuiContentReleased &&
+  // A revoked selection cannot admit a consumer. Retire the bridge's exact
+  // completed lease even if the last selected video input was never consumed.
+  if (retiringUnpresentedCandidate && noPresentationInFlight &&
       m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE &&
-      !m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input) && noPresentationInFlight &&
-      m_native.gui->Frame().HasDefinedContent())
+      m_native.gui->Frame().HasUnconsumedCompletedLease())
   {
     VulkanGuiTargetSlotIdentity releasedIdentity;
     const auto status =
@@ -2400,15 +2399,15 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
         "owner={} runtimeGeneration={} drawableGeneration={} poolGeneration={} "
         "targetGeneration={} slot={} slotGeneration={} executionGeneration={} "
         "coordinatorState={} "
-        "videoInputUnconsumed=false presentationInFlight=false poolStatus={}",
+        "videoInputUnconsumed={} presentationInFlight=false poolStatus={}",
         status == VulkanGuiTargetPoolStatus::ACQUIRED ? "RELEASED" : "WAITING",
         m_ownerInstanceIdentity.value, m_generation, m_presentationTargetIdentity.drawable.value,
         releasedIdentity.poolGeneration, releasedIdentity.targetGeneration, releasedIdentity.slot,
         releasedIdentity.slotGeneration, releasedIdentity.executionContext.contextGeneration,
-        static_cast<int>(m_frameCoordinator->State()), static_cast<int>(status));
+        static_cast<int>(m_frameCoordinator->State()),
+        m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input), static_cast<int>(status));
     if (status != VulkanGuiTargetPoolStatus::ACQUIRED)
       return false;
-    m_unpresentedCandidateGuiContentReleased = true;
   }
 
   // A canceled, never-presented GUI-only candidate can own a completed GUI lease even after
@@ -2932,7 +2931,10 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
               static_cast<int>(m_native.composition->Executor().State()),
               m_native.composition->Executor().HasPendingCompletionToken(),
               m_native.composition->Executor().PendingCompletionValue());
-    const auto status = m_frameCoordinator->Reconcile(diagnosticOpportunityIdentity);
+    const auto status = retiringUnpresentedCandidate
+                            ? m_frameCoordinator->ReconcileRevokedCandidate(
+                                  diagnosticOpportunityIdentity)
+                            : m_frameCoordinator->Reconcile(diagnosticOpportunityIdentity);
     if (mode == NativeFrameProgressMode::DRAIN &&
         m_frameCoordinator->RetainedGuiOnlySdrHandleForDiagnostics())
       static_cast<void>(m_frameCoordinator->CancelRetainedGuiOnlySdr());
@@ -3023,6 +3025,11 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
         m_videoPresentationOutputDisposition->output.publicationGeneration,
         m_videoPresentationOutputDisposition->output.slotGeneration);
   }
+
+  // An output or composition that becomes complete during this pass may
+  // require exact retirement on the next pass. Never admit a new consumer.
+  if (retiringUnpresentedCandidate)
+    return false;
 
   if (m_frameCoordinator->State() ==
           VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE &&
