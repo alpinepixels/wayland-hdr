@@ -142,8 +142,9 @@ public:
       return configuration.IsEnabled(*category);
     }
 
-    if (IsFailureDiagnostic(message))
-      return true;
+    // Unclassified Kodi messages retain their existing logging behaviour. Known Vulkan
+    // diagnostic families are decided by their explicit category above, so a format string
+    // containing a possible outcome such as REJECTED or UNAVAILABLE cannot bypass its gate.
     return true;
   }
 
@@ -170,11 +171,37 @@ public:
     return configuration.IsEnabled(category);
   }
 
-  static int EffectiveLevel(int level) noexcept
+  static int EffectiveLevel(int level) noexcept { return level; }
+
+  static int EffectiveLevel(const VulkanDiagnosticParseResult& configuration,
+                            int level,
+                            std::string_view message)
   {
-    // Kodi's debug log can be disabled in ordinary runs. Explicit qualification
-    // must still be usable from its environment switch alone.
-    return level == LOGDEBUG ? LOGINFO : level;
+    if (level != LOGDEBUG)
+      return level;
+    const auto category = CategoryForMessage(message);
+    return category && *category != VulkanDiagnosticCategory::ALWAYS &&
+                   *category != VulkanDiagnosticCategory::SPECIAL_PROBE &&
+                   configuration.IsEnabled(*category)
+               ? LOGINFO
+               : level;
+  }
+
+  static int EffectiveLevel(int level, std::string_view message)
+  {
+    return EffectiveLevel(Configuration(), level, message);
+  }
+
+  static int EffectiveLevel(const VulkanDiagnosticParseResult& configuration,
+                            int level,
+                            VulkanDiagnosticCategory category) noexcept
+  {
+    return level == LOGDEBUG && configuration.IsEnabled(category) ? LOGINFO : level;
+  }
+
+  static int EffectiveLevel(int level, VulkanDiagnosticCategory category)
+  {
+    return EffectiveLevel(Configuration(), level, category);
   }
 
 private:
@@ -206,37 +233,40 @@ private:
     return value.size() >= prefix.size() && value.substr(0, prefix.size()) == prefix;
   }
 
-  static bool Contains(std::string_view value, std::string_view needle) noexcept
+  static bool Contains(std::string_view value, std::string_view part) noexcept
   {
-    return value.find(needle) != std::string_view::npos;
+    return value.find(part) != std::string_view::npos;
   }
 
   static bool IsAlwaysMessage(std::string_view message) noexcept
   {
     return StartsWith(message, "VIDEO-LIFETIME-AUTHORITY") ||
            StartsWith(message, "VIDEOTIMELINE") || StartsWith(message, "DECODERGEN") ||
-           StartsWith(message, "APPLICATION-QUIESCENCE") ||
-           StartsWith(message, "VULKAN-VIDEO-PREPARE") ||
-           StartsWith(message, "VULKAN-VIDEO-ATTACH") || StartsWith(message, "WAYLAND-VULKAN") ||
-           StartsWith(message, "STAGE5-RUNTIME") || StartsWith(message, "STAGE5-STARTUP-CONFIG");
-  }
-
-  static bool IsFailureDiagnostic(std::string_view message) noexcept
-  {
-    constexpr std::array markers{
-        "FAILED",        "REJECTED",    "UNSUPPORTED",  "CAPACITY_EXHAUSTED",
-        "STALE_TARGET",  "DEVICE_LOST", "QUERY_FAILED", "WAIT_FAILED",
-        "INVALID_INPUT", "CONTAINED",   "UNAVAILABLE"};
-    return std::any_of(markers.begin(), markers.end(),
-                       [&](std::string_view marker) { return Contains(message, marker); });
+           StartsWith(message, "APPLICATION-QUIESCENCE") || StartsWith(message, "STAGE5-RUNTIME") ||
+           StartsWith(message, "STAGE5-STARTUP-CONFIG") ||
+           StartsWith(message, "WAYLAND-VULKAN render-system active") ||
+           StartsWith(message, "WAYLAND-VULKAN core admission begin") ||
+           StartsWith(message, "WAYLAND-VULKAN expected physical identity:") ||
+           StartsWith(message, "WAYLAND-VULKAN output execution published ") ||
+           StartsWith(message, "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT ") ||
+           StartsWith(message, "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT ") ||
+           StartsWith(message, "VULKAN-VIDEO-PREPARE phase=ATTACH_RESULT ") ||
+           StartsWith(message, "VULKAN-VIDEO-ATTACH state=ACTIVE activation=TRANSACTION_REARM ");
   }
 
   static std::optional<VulkanDiagnosticCategory> CategoryForMessage(std::string_view message)
   {
+    if (StartsWith(message, "PQ_READY_OUTPUT"))
+      return VulkanDiagnosticCategory::OUTPUT;
+    if (StartsWith(message, "PRESENT_RENDER state=DECISION"))
+      return VulkanDiagnosticCategory::PRESENTATION;
+    if (StartsWith(message, "FRAME_PRESENT_SCHEDULER"))
+      return VulkanDiagnosticCategory::VIDEO;
+    if (StartsWith(message, "VULKAN-HDR10-CONTAINMENT phase=CONFIGURATION"))
+      return VulkanDiagnosticCategory::COLOR;
     if (StartsWith(message, "R1-T-") || StartsWith(message, "R1-OUTPUT-") ||
         StartsWith(message, "R1-CURRENT-AUTHORIZATION") ||
-        StartsWith(message, "R1-NATIVE-T-PREP") ||
-        StartsWith(message, "VIDEO-GEOMETRY-"))
+        StartsWith(message, "R1-NATIVE-T-PREP") || StartsWith(message, "VIDEO-GEOMETRY-"))
       return VulkanDiagnosticCategory::VIDEO;
     if (StartsWith(message, "VIDEO_GUI_COMPOSITION") ||
         StartsWith(message, "VULKAN-SDR-PENDING-COMPOSITION") ||
@@ -250,6 +280,8 @@ private:
     if (StartsWith(message, "VULKAN-VIDEO-FRAME-SOURCE-CHANGE") ||
         StartsWith(message, "VIDEO-FRAME-SOURCE-DECISION"))
       return VulkanDiagnosticCategory::VIDEO;
+    if (StartsWith(message, "VULKAN-VIDEO-PREPARE phase=EXECUTOR_BIND_PUBLICATION"))
+      return VulkanDiagnosticCategory::COMPOSITION;
     if (StartsWith(message, "VULKAN-FRAME-DISPATCH"))
     {
       if (Contains(message, "PRESENT"))
@@ -263,8 +295,7 @@ private:
     if (StartsWith(message, "VIDEORECOVERY reject stale frame"))
       return VulkanDiagnosticCategory::VIDEO;
     if (StartsWith(message, "VULKAN-VIDEO-SUBMIT") || StartsWith(message, "VULKAN-VIDEO-TARGET") ||
-        StartsWith(message, "VULKAN-VIDEO-FRAME-BRIDGE") ||
-        StartsWith(message, "VD5-") ||
+        StartsWith(message, "VULKAN-VIDEO-FRAME-BRIDGE") || StartsWith(message, "VD5-") ||
         StartsWith(message, "STAGE5-CODEC-LOOP") || StartsWith(message, "STAGE5-P7") ||
         StartsWith(message, "STANDALONE-LIBPLACEBO") || StartsWith(message, "SUBMISSION-DIAG"))
       return VulkanDiagnosticCategory::VIDEO;
@@ -333,20 +364,20 @@ private:
   do \
   { \
     if (::KODI::UTILS::VulkanDiagnosticControl::ShouldLogFormat((level), (format))) \
-      CLog::Log(::KODI::UTILS::VulkanDiagnosticControl::EffectiveLevel((level)), \
+      CLog::Log(::KODI::UTILS::VulkanDiagnosticControl::EffectiveLevel((level), (format)), \
                 (format)__VA_OPT__(, ) __VA_ARGS__); \
   } while (false)
 #define KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(category, level, format, ...) \
   do \
   { \
     if (::KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory((category), (level))) \
-      CLog::Log(::KODI::UTILS::VulkanDiagnosticControl::EffectiveLevel((level)), \
+      CLog::Log(::KODI::UTILS::VulkanDiagnosticControl::EffectiveLevel((level), (category)), \
                 (format)__VA_OPT__(, ) __VA_ARGS__); \
   } while (false)
 #define KODI_VULKAN_DIAGNOSTIC_LOGF(level, format, ...) \
   do \
   { \
     if (::KODI::UTILS::VulkanDiagnosticControl::ShouldLog((level), format)) \
-      CLog::LogF(::KODI::UTILS::VulkanDiagnosticControl::EffectiveLevel((level)), \
+      CLog::LogF(::KODI::UTILS::VulkanDiagnosticControl::EffectiveLevel((level), (format)), \
                  format __VA_OPT__(, ) __VA_ARGS__); \
   } while (false)

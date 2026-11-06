@@ -15,6 +15,11 @@ Both `CLOCK_CADENCE` and `VULKAN_PRESENTATION` include the existing
 downstream SDR/PQ output and publication transitions.
 The supervised collector also records `KODI_FLIGHT_SCENARIO` in its diagnostic configuration
 file; it is a capture label only and does not affect Kodi behavior.
+Text diagnostics are independent and disabled by default. For an engineering flight that needs
+per-frame text records, pass `--diagnostics=video,color` (or a comma-separated set of supported
+categories) to `collect-fedora-wayland.sh`; `--diagnostics=all` enables all ordinary categories.
+The selected value is recorded with the flight configuration and is not required for FlightRecorder
+capture. Do not set this option for ordinary playback.
 Resource-admission events use owner-local attempt IDs and slot observations. The analyzer emits
 `admission_attempts.csv`, `resource_admission_slots.csv`,
 `resource_admission_owner_state.csv`, and `resource_admission_summary.csv`; a missing slot record

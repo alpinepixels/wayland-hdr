@@ -10,6 +10,7 @@
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "windowing/wayland/WinSystemWayland.h"
 #include "settings/lib/ISettingCallback.h"
+#include "utils/VulkanDiagnosticKeys.h"
 #include "utils/FlightRecorder.h"
 
 #include <atomic>
@@ -450,34 +451,7 @@ protected:
   void OnOutputEnvironmentMayHaveChanged() override;
 
 private:
-  struct VideoGeometryDiagnosticKey
-  {
-    uint64_t runtimeOwner{};
-    uint64_t runtimeGeneration{};
-    uint64_t resourceTargetGeneration{};
-    uint64_t resourceImageGeneration{};
-    uint64_t semanticIdentity{};
-    uint64_t surfaceGeneration{};
-    uint64_t drawableGeneration{};
-    uint64_t targetGeneration{};
-    uint32_t targetWidth{};
-    uint32_t targetHeight{};
-    uint8_t rotation{};
-    uint8_t warp{};
-    uint32_t decodedWidth{};
-    uint32_t decodedHeight{};
-    uint32_t visibleWidth{};
-    uint32_t visibleHeight{};
-    uint32_t cropLeft{};
-    uint32_t cropTop{};
-    uint32_t cropRight{};
-    uint32_t cropBottom{};
-    int32_t sampleAspectNumerator{};
-    int32_t sampleAspectDenominator{};
-    int orientationDegrees{};
-    bool operator==(const VideoGeometryDiagnosticKey&) const = default;
-  };
-  std::optional<VideoGeometryDiagnosticKey> m_lastVideoGeometryDiagnosticKey;
+  std::optional<KODI::UTILS::VideoGeometryDiagnosticKey> m_lastVideoGeometryDiagnosticKey;
   std::string m_lastVideoGeometryResolutionDiagnostic;
   int m_lastVideoGeometryRejectReason{-1};
   struct VideoGeometryConsumeDiagnosticKey

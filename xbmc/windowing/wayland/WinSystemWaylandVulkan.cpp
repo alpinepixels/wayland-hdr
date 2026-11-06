@@ -4553,56 +4553,71 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
          FrameCallbackTraceGeneration(),
          KODI::UTILS::CurrentFlightApplicationIteration()});
   }
-  std::string presenterKey = std::to_string(videoPresentation.valid) + ":" +
+  std::string presenterKey =
+      std::to_string(videoPresentation.valid) + ":" +
       std::to_string(videoPresentation.identity.epoch) + ":" +
       std::to_string(videoPresentation.identity.sequence) + ":" +
       std::to_string(videoPresentation.identity.timelineGeneration) + ":" +
       videoPresentation.handle.ToString() + ":" +
       std::to_string(runtime ? runtime->OwnerInstanceIdentity().value : 0) + ":" +
-      std::to_string(runtime ? runtime->Generation() : 0) + ":" +
-      std::to_string(targetGeneration) + ":" + std::to_string(target.drawable.value) + ":" +
-      std::to_string(swapchainGeneration) + ":" + std::to_string(static_cast<int>(pqReadiness)) + ":" +
+      std::to_string(runtime ? runtime->Generation() : 0) + ":" + std::to_string(targetGeneration) +
+      ":" + std::to_string(target.drawable.value) + ":" + std::to_string(swapchainGeneration) +
+      ":" + std::to_string(static_cast<int>(pqReadiness)) + ":" +
       std::to_string(static_cast<int>(disposition)) + ":" +
-      std::to_string(selectedPqOutput.facts[6]) + ":" +
-      std::to_string(selectedPqOutput.facts[1]);
-  if (presenterKey != m_lastPresentRenderDiagnostic)
+      std::to_string(selectedPqOutput.facts[6]) + ":" + std::to_string(selectedPqOutput.facts[1]);
+  if (KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(
+          KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGDEBUG))
   {
-    const bool activePhysicalTarget = presentation.active && selectedTarget &&
-        presentation.active->identity == selectedTarget->identity &&
-        presentation.active->generation == selectedTarget->generation;
-    CLog::Log(LOGINFO,
-              "PRESENT_RENDER state=DECISION rendered={} videoLayer={} frame={}:{}:{} handle={} "
-              "considered={} selectedMode={} runtimeOwner={} runtimeGeneration={} "
-              "executionExact={} activePhysicalTarget={} ptaActive={} ptaPreparing={} "
-              "surface={} drawable={} targetGeneration={} swapchainGeneration={} "
-              "videoGraph={} guiGraph={} outputAvailable={} outputFrame={}:{}:{} "
-              "outputTargetGeneration={} pqPresentationPending={} FPA={} feedbackId={} "
-              "feedbackAuthority={} result={} firstReason={}",
-              rendered, videoLayer, videoPresentation.identity.epoch,
-              videoPresentation.identity.sequence, videoPresentation.identity.timelineGeneration,
-              videoPresentation.handle.ToString(), runtime != nullptr,
-              firstCandidatePresentation ? "FIRST_PRESENTATION" : "STEADY_STATE",
-              runtime ? runtime->OwnerInstanceIdentity().value : 0,
-              runtime ? runtime->Generation() : 0, exactExecution, activePhysicalTarget,
-              presentation.active ? presentation.active->generation.value : 0,
-              presentation.preparing ? presentation.preparing->generation.value : 0,
-              target.surface.generation, target.drawable.value, targetGeneration,
-              swapchainGeneration, runtime && runtime->VideoGraphForExecution(),
-              runtime && runtime->GuiGraph(), selectedPqOutput.available,
-              selectedPqOutput.facts[0], selectedPqOutput.facts[1],
-              selectedPqOutput.facts[2], selectedPqOutput.facts[6],
-              pqPresentation && pqPresentation->IsPending(), hasPendingFpa,
-              presentationFeedbackId,
-              firstCandidatePresentation ? "EXACT_FPA" : "NONE",
-              static_cast<int>(disposition), presenterReason);
-    m_lastPresentRenderDiagnostic = std::move(presenterKey);
+    std::string presenterKey =
+        std::to_string(videoPresentation.valid) + ":" +
+        std::to_string(videoPresentation.identity.epoch) + ":" +
+        std::to_string(videoPresentation.identity.sequence) + ":" +
+        std::to_string(videoPresentation.identity.timelineGeneration) + ":" +
+        videoPresentation.handle.ToString() + ":" +
+        std::to_string(runtime ? runtime->OwnerInstanceIdentity().value : 0) + ":" +
+        std::to_string(runtime ? runtime->Generation() : 0) + ":" +
+        std::to_string(targetGeneration) + ":" + std::to_string(target.drawable.value) + ":" +
+        std::to_string(swapchainGeneration) + ":" + std::to_string(static_cast<int>(pqReadiness)) +
+        ":" + std::to_string(static_cast<int>(disposition)) + ":" +
+        std::to_string(selectedPqOutput.facts[6]) + ":" + std::to_string(selectedPqOutput.facts[1]);
+    if (presenterKey != m_lastPresentRenderDiagnostic)
+    {
+      const bool activePhysicalTarget =
+          presentation.active && selectedTarget &&
+          presentation.active->identity == selectedTarget->identity &&
+          presentation.active->generation == selectedTarget->generation;
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGDEBUG,
+          "PRESENT_RENDER state=DECISION rendered={} videoLayer={} frame={}:{}:{} handle={} "
+          "considered={} selectedMode={} runtimeOwner={} runtimeGeneration={} "
+          "executionExact={} activePhysicalTarget={} ptaActive={} ptaPreparing={} "
+          "surface={} drawable={} targetGeneration={} swapchainGeneration={} "
+          "videoGraph={} guiGraph={} outputAvailable={} outputFrame={}:{}:{} "
+          "outputTargetGeneration={} pqPresentationPending={} FPA={} feedbackId={} "
+          "feedbackAuthority={} result={} firstReason={}",
+          rendered, videoLayer, videoPresentation.identity.epoch,
+          videoPresentation.identity.sequence, videoPresentation.identity.timelineGeneration,
+          videoPresentation.handle.ToString(), runtime != nullptr,
+          firstCandidatePresentation ? "FIRST_PRESENTATION" : "STEADY_STATE",
+          runtime ? runtime->OwnerInstanceIdentity().value : 0, runtime ? runtime->Generation() : 0,
+          exactExecution, activePhysicalTarget,
+          presentation.active ? presentation.active->generation.value : 0,
+          presentation.preparing ? presentation.preparing->generation.value : 0,
+          target.surface.generation, target.drawable.value, targetGeneration, swapchainGeneration,
+          runtime && runtime->VideoGraphForExecution(), runtime && runtime->GuiGraph(),
+          selectedPqOutput.available, selectedPqOutput.facts[0], selectedPqOutput.facts[1],
+          selectedPqOutput.facts[2], selectedPqOutput.facts[6],
+          pqPresentation && pqPresentation->IsPending(), hasPendingFpa, presentationFeedbackId,
+          firstCandidatePresentation ? "EXACT_FPA" : "NONE", static_cast<int>(disposition),
+          presenterReason);
+      m_lastPresentRenderDiagnostic = std::move(presenterKey);
+    }
   }
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_DISPOSITION status={} "
-            "presentationFeedbackId={} feedbackAvailable={}",
-            static_cast<int>(disposition), presentationFeedbackId,
-            presentationFeedbackId != 0);
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_DISPOSITION status={} "
+                                     "presentationFeedbackId={} feedbackAvailable={}",
+                             static_cast<int>(disposition), presentationFeedbackId,
+                             presentationFeedbackId != 0);
 
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
@@ -5621,17 +5636,17 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
         if (key != m_lastVideoGeometryResolutionDiagnostic)
         {
           KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-              KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGINFO,
-                  "VIDEO-GEOMETRY-RESOLUTION result=ACCEPTED frame={}:{}:{} "
-                  "runtimeOwner={} runtimeGeneration={} resourceTargetGeneration={} "
-                  "resourceImageGeneration={} presentationTargetGeneration={} surface={} drawable={}",
-                  resolved->source.epoch, resolved->source.sequence,
-                  resolved->source.timelineGeneration, owner.OwnerInstanceIdentity().value,
-                  owner.Generation(), resolved->geometry->compositionResourceIdentity.targetGeneration,
-                  resolved->geometry->compositionResourceIdentity.imageGeneration,
-                  resolved->geometry->targetGeneration.value,
-                  resolved->geometry->targetIdentity.surface.generation,
-                  resolved->geometry->targetIdentity.drawable.value);
+              KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+              "VIDEO-GEOMETRY-RESOLUTION result=ACCEPTED frame={}:{}:{} "
+              "runtimeOwner={} runtimeGeneration={} resourceTargetGeneration={} "
+              "resourceImageGeneration={} presentationTargetGeneration={} surface={} drawable={}",
+              resolved->source.epoch, resolved->source.sequence,
+              resolved->source.timelineGeneration, owner.OwnerInstanceIdentity().value,
+              owner.Generation(), resolved->geometry->compositionResourceIdentity.targetGeneration,
+              resolved->geometry->compositionResourceIdentity.imageGeneration,
+              resolved->geometry->targetGeneration.value,
+              resolved->geometry->targetIdentity.surface.generation,
+              resolved->geometry->targetIdentity.drawable.value);
           m_lastVideoGeometryResolutionDiagnostic = key;
         }
       }
@@ -5697,77 +5712,63 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
     resolvedGeometry = currentFrame->geometry;
   }
 
-  if (resolvedGeometry && presentation.geometryPublication)
+  if (resolvedGeometry && presentation.geometryPublication &&
+      KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG))
   {
     const auto& source = presentation.geometryPublication->source;
     const auto& layout = source.layout;
     const auto& semantic = presentation.geometryPublication->semantic;
-    const VideoGeometryDiagnosticKey key{runtime->OwnerInstanceIdentity().value,
-                                         runtime->Generation(),
-                                         resolvedGeometry->compositionResourceIdentity.targetGeneration,
-                                         resolvedGeometry->compositionResourceIdentity.imageGeneration,
-                                         semantic.identity.value,
-                                         resolvedGeometry->targetIdentity.surface.generation,
-                                         resolvedGeometry->targetIdentity.drawable.value,
-                                         resolvedGeometry->targetGeneration.value,
-                                         resolvedGeometry->targetExtent.width,
-                                         resolvedGeometry->targetExtent.height,
-                                         static_cast<uint8_t>(semantic.rotation),
-                                         static_cast<uint8_t>(semantic.warp),
-                                         layout.decodedWidth,
-                                         layout.decodedHeight,
-                                         layout.visibleWidth,
-                                         layout.visibleHeight,
-                                         layout.cropLeft,
-                                         layout.cropTop,
-                                         layout.cropRight,
-                                         layout.cropBottom,
-                                         source.sampleAspectRatio.numerator,
-                                         source.sampleAspectRatio.denominator,
-                                         source.orientationDegrees};
+    const auto key = KODI::UTILS::MakeVideoGeometryDiagnosticKey(
+        runtime->OwnerInstanceIdentity().value, runtime->Generation(),
+        *presentation.geometryPublication, *resolvedGeometry);
     if (!m_lastVideoGeometryDiagnosticKey || *m_lastVideoGeometryDiagnosticKey != key)
     {
-      CLog::Log(LOGINFO,
-                "VIDEO-GEOMETRY-SOURCE frame={}:{}:{} decoded={}x{} visible={}x{} "
-                "coded={}x{} crop={},{},{},{} sar={}/{} orientation={} origin={}",
-                presentation.identity.epoch, presentation.identity.sequence,
-                presentation.identity.timelineGeneration, layout.decodedWidth, layout.decodedHeight,
-                layout.visibleWidth, layout.visibleHeight, layout.codedWidth, layout.codedHeight,
-                layout.cropLeft, layout.cropTop, layout.cropRight, layout.cropBottom,
-                source.sampleAspectRatio.numerator, source.sampleAspectRatio.denominator,
-                source.orientationDegrees, static_cast<int>(source.orientationOrigin));
-      CLog::Log(LOGINFO,
-                "VIDEO-GEOMETRY-SEMANTIC identity={} source=({},{},{},{}) "
-                "destination=({},{},{},{}) view=({},{},{},{}) rotation={} warp={}",
-                semantic.identity.value, semantic.source.x1, semantic.source.y1, semantic.source.x2,
-                semantic.source.y2, semantic.destination.x1, semantic.destination.y1,
-                semantic.destination.x2, semantic.destination.y2, semantic.view.x1,
-                semantic.view.y1, semantic.view.x2, semantic.view.y2,
-                static_cast<int>(semantic.rotation), static_cast<int>(semantic.warp));
-      CLog::Log(LOGINFO,
-                "VIDEO-GEOMETRY-TARGET surface={} drawable={} targetGeneration={} "
-                "physical={}x{} logical=UNAVAILABLE platformScale=UNUSED",
-                key.surfaceGeneration, key.drawableGeneration, key.targetGeneration,
-                key.targetWidth, key.targetHeight);
-      CLog::Log(LOGINFO,
-                "VIDEO-GEOMETRY-RESOURCE runtimeOwner={} runtimeGeneration={} frame={}:{}:{} "
-                "resourceTargetGeneration={} resourceImageGeneration={} expectedExtent={}x{} "
-                "actualExtent={}x{} decodedSample=({},{},{},{}) compositionSample=({},{},{},{})",
-                key.runtimeOwner, key.runtimeGeneration, presentation.identity.epoch,
-                presentation.identity.sequence, presentation.identity.timelineGeneration,
-                key.resourceTargetGeneration, key.resourceImageGeneration,
-                KODI::VIDEO::ExpectedCompositionResourceExtent(source).width,
-                KODI::VIDEO::ExpectedCompositionResourceExtent(source).height,
-                resolvedGeometry->compositionResourceExtent.width,
-                resolvedGeometry->compositionResourceExtent.height,
-                resolvedGeometry->decodedSampleProvenance.x1,
-                resolvedGeometry->decodedSampleProvenance.y1,
-                resolvedGeometry->decodedSampleProvenance.x2,
-                resolvedGeometry->decodedSampleProvenance.y2, resolvedGeometry->sample.x1,
-                resolvedGeometry->sample.y1, resolvedGeometry->sample.x2,
-                resolvedGeometry->sample.y2);
-      CLog::Log(
-          LOGINFO,
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+          "VIDEO-GEOMETRY-SOURCE frame={}:{}:{} decoded={}x{} visible={}x{} "
+          "coded={}x{} crop={},{},{},{} sar={}/{} orientation={} origin={}",
+          presentation.identity.epoch, presentation.identity.sequence,
+          presentation.identity.timelineGeneration, layout.decodedWidth, layout.decodedHeight,
+          layout.visibleWidth, layout.visibleHeight, layout.codedWidth, layout.codedHeight,
+          layout.cropLeft, layout.cropTop, layout.cropRight, layout.cropBottom,
+          source.sampleAspectRatio.numerator, source.sampleAspectRatio.denominator,
+          source.orientationDegrees, static_cast<int>(source.orientationOrigin));
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+          "VIDEO-GEOMETRY-SEMANTIC identity={} source=({},{},{},{}) "
+          "destination=({},{},{},{}) view=({},{},{},{}) rotation={} warp={}",
+          semantic.identity.value, semantic.source.x1, semantic.source.y1, semantic.source.x2,
+          semantic.source.y2, semantic.destination.x1, semantic.destination.y1,
+          semantic.destination.x2, semantic.destination.y2, semantic.view.x1, semantic.view.y1,
+          semantic.view.x2, semantic.view.y2, static_cast<int>(semantic.rotation),
+          static_cast<int>(semantic.warp));
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+          "VIDEO-GEOMETRY-TARGET surface={} drawable={} targetGeneration={} "
+          "physical={}x{} logical=UNAVAILABLE platformScale=UNUSED",
+          key.surfaceGeneration, key.drawableGeneration, key.targetGeneration, key.targetWidth,
+          key.targetHeight);
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+          "VIDEO-GEOMETRY-RESOURCE runtimeOwner={} runtimeGeneration={} frame={}:{}:{} "
+          "resourceTargetGeneration={} resourceImageGeneration={} expectedExtent={}x{} "
+          "actualExtent={}x{} decodedSample=({},{},{},{}) compositionSample=({},{},{},{})",
+          key.runtimeOwner, key.runtimeGeneration, presentation.identity.epoch,
+          presentation.identity.sequence, presentation.identity.timelineGeneration,
+          resolvedGeometry->compositionResourceIdentity.targetGeneration,
+          resolvedGeometry->compositionResourceIdentity.imageGeneration,
+          KODI::VIDEO::ExpectedCompositionResourceExtent(source).width,
+          KODI::VIDEO::ExpectedCompositionResourceExtent(source).height,
+          resolvedGeometry->compositionResourceExtent.width,
+          resolvedGeometry->compositionResourceExtent.height,
+          resolvedGeometry->decodedSampleProvenance.x1,
+          resolvedGeometry->decodedSampleProvenance.y1,
+          resolvedGeometry->decodedSampleProvenance.x2,
+          resolvedGeometry->decodedSampleProvenance.y2, resolvedGeometry->sample.x1,
+          resolvedGeometry->sample.y1, resolvedGeometry->sample.x2, resolvedGeometry->sample.y2);
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
           "VIDEO-GEOMETRY-RESOLVE frame={}:{}:{} semantic={} surface={} drawable={} "
           "targetGeneration={} sample=({},{},{},{}) destination=({},{},{},{}) "
           "coverage=({},{},{},{}) visibility={} execution={}",
@@ -5934,26 +5935,35 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
   }
   if (resolvedGeometry)
   {
-    const uint8_t disposition =
-        !placement ? 3 : frameAccepted ? 1 : 2;
-    const VideoGeometryConsumeDiagnosticKey key{
-        resolvedGeometry->frameIdentity.epoch, resolvedGeometry->frameIdentity.sequence,
-        resolvedGeometry->frameIdentity.timelineGeneration,
-        resolvedGeometry->semanticIdentity.value,
-        resolvedGeometry->targetIdentity, resolvedGeometry->targetGeneration, disposition};
-    if (!m_lastVideoGeometryConsumeDiagnosticKey ||
-        *m_lastVideoGeometryConsumeDiagnosticKey != key)
+    const uint8_t disposition = !placement ? 3 : frameAccepted ? 1 : 2;
+    const int diagnosticLevel = disposition == 1 ? LOGDEBUG : LOGWARNING;
+    if (KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(
+            KODI::UTILS::VulkanDiagnosticCategory::VIDEO, diagnosticLevel))
     {
-      CLog::Log(disposition == 1 ? LOGINFO : LOGWARNING,
-                "VIDEO-GEOMETRY-{} frame={}:{}:{} semantic={} surface={} drawable={} "
-                "targetGeneration={} backend=VULKAN result={} reason={}",
-                disposition == 1 ? "CONSUME" : "REJECT", key.frameEpoch,
-                key.frameSequence, key.frameTimelineGeneration, key.semanticIdentity,
-                key.target.surface.generation, key.target.drawable.value,
-                key.targetGeneration.value, disposition == 1 ? "ACCEPTED" : "REJECTED",
-                disposition == 2 ? "RUNTIME_FRAME_CONTRACT" :
-                disposition == 3 ? "UNSUPPORTED_NONLINEAR_WARP" : "NONE");
-      m_lastVideoGeometryConsumeDiagnosticKey = key;
+      const VideoGeometryConsumeDiagnosticKey key{
+          resolvedGeometry->frameIdentity.epoch,
+          resolvedGeometry->frameIdentity.sequence,
+          resolvedGeometry->frameIdentity.timelineGeneration,
+          resolvedGeometry->semanticIdentity.value,
+          resolvedGeometry->targetIdentity,
+          resolvedGeometry->targetGeneration,
+          disposition};
+      if (!m_lastVideoGeometryConsumeDiagnosticKey ||
+          *m_lastVideoGeometryConsumeDiagnosticKey != key)
+      {
+        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VulkanDiagnosticCategory::VIDEO, diagnosticLevel,
+            "VIDEO-GEOMETRY-{} frame={}:{}:{} semantic={} surface={} drawable={} "
+            "targetGeneration={} backend=VULKAN result={} reason={}",
+            disposition == 1 ? "CONSUME" : "REJECT", key.frameEpoch, key.frameSequence,
+            key.frameTimelineGeneration, key.semanticIdentity, key.target.surface.generation,
+            key.target.drawable.value, key.targetGeneration.value,
+            disposition == 1 ? "ACCEPTED" : "REJECTED",
+            disposition == 2   ? "RUNTIME_FRAME_CONTRACT"
+            : disposition == 3 ? "UNSUPPORTED_NONLINEAR_WARP"
+                               : "NONE");
+        m_lastVideoGeometryConsumeDiagnosticKey = key;
+      }
     }
   }
   if (!frameAccepted)

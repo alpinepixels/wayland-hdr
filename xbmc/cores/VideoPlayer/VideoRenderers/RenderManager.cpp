@@ -11321,8 +11321,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     const auto currentSnapshots = m_colorPolicySnapshotOwner.GetPublished();
     const uint64_t currentTimelineGeneration = m_dvdClock.GetTimelineGeneration();
     const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
+    const int diagnosticLevel =
+        result == PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED ? LOGDEBUG : LOGWARNING;
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGWARNING,
+        diagnosticLevel,
         "SUBMISSION-DIAG result={} handle={} identity={}:{} timeline={} "
         "transport=direct:{}/qualified:{}/status:{} policySupplied={}/{}/{} "
         "policyCurrent={}/{}/{} output={}/{} rendererObserved={} rendererPresent={} signalCalled={} "
@@ -13865,25 +13867,28 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
        static_cast<uint64_t>(decision.reason)});
   const auto* const schedulerAuthorization =
       publishedOutputCommand && *publishedOutputCommand ? &**publishedOutputCommand : nullptr;
-  CLog::LogF(LOGINFO,
-             "FRAME_PRESENT_SCHEDULER state=SELECTED source={}:{}:{} handle={} timeline={} "
-             "policyGeneration={} decisionReason={} lifecycleGeneration={} presentStep={} "
-             "show={} outputAuthorization={} mailbox={} qualification={} targetUse={} "
-             "outputPreparation={} preparationExecutionGeneration={} targetGeneration={} result=QUEUED_TO_CURRENT",
-             selected->identity.epoch, selected->identity.sequence,
-             selected->identity.timelineGeneration, selected->handle.ToString(),
-             currentTiming.timelineGeneration, selected->colorPolicy.settingsGeneration,
-             static_cast<int>(decision.reason), m_schedulerLifecycleGeneration,
-             static_cast<int>(m_presentstep), m_showVideo,
-             schedulerAuthorization != nullptr,
-             schedulerAuthorization ? schedulerAuthorization->mailboxGeneration : 0,
-             schedulerAuthorization ? schedulerAuthorization->qualificationGeneration : 0,
-             schedulerAuthorization && schedulerAuthorization->authorization.targetUse.has_value(),
-             schedulerAuthorization && schedulerAuthorization->preparation.has_value(),
-             schedulerAuthorization && schedulerAuthorization->preparation
-                 ? schedulerAuthorization->preparation->target.executionContextGeneration : 0,
-             schedulerAuthorization && schedulerAuthorization->preparation
-                 ? schedulerAuthorization->preparation->target.generation : 0);
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+      "FRAME_PRESENT_SCHEDULER state=SELECTED source={}:{}:{} handle={} timeline={} "
+      "policyGeneration={} decisionReason={} lifecycleGeneration={} presentStep={} "
+      "show={} outputAuthorization={} mailbox={} qualification={} targetUse={} "
+      "outputPreparation={} preparationExecutionGeneration={} targetGeneration={} "
+      "result=QUEUED_TO_CURRENT",
+      selected->identity.epoch, selected->identity.sequence, selected->identity.timelineGeneration,
+      selected->handle.ToString(), currentTiming.timelineGeneration,
+      selected->colorPolicy.settingsGeneration, static_cast<int>(decision.reason),
+      m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep), m_showVideo,
+      schedulerAuthorization != nullptr,
+      schedulerAuthorization ? schedulerAuthorization->mailboxGeneration : 0,
+      schedulerAuthorization ? schedulerAuthorization->qualificationGeneration : 0,
+      schedulerAuthorization && schedulerAuthorization->authorization.targetUse.has_value(),
+      schedulerAuthorization && schedulerAuthorization->preparation.has_value(),
+      schedulerAuthorization && schedulerAuthorization->preparation
+          ? schedulerAuthorization->preparation->target.executionContextGeneration
+          : 0,
+      schedulerAuthorization && schedulerAuthorization->preparation
+          ? schedulerAuthorization->preparation->target.generation
+          : 0);
 
   if (!ValidateOwnershipState("scheduler presentation transition", &revocation))
 

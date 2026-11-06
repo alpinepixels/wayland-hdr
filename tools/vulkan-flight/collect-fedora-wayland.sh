@@ -25,6 +25,41 @@ if [[ ! "$SCENARIO" =~ ^[A-Za-z0-9_-]+$ ]]; then
   exit 2
 fi
 export KODI_VULKAN_VIDEO_MODE="$VIDEO_MODE"
+DIAGNOSTIC_CATEGORIES=${KODI_VULKAN_DIAGNOSTICS:-}
+KODI_ARGS=()
+diagnostics_argument_seen=0
+for argument in "$@"; do
+  case "$argument" in
+    --diagnostics=*)
+      if (( diagnostics_argument_seen )); then
+        printf 'Specify --diagnostics only once.\n' >&2
+        exit 2
+      fi
+      if [[ -n ${KODI_VULKAN_DIAGNOSTICS:-} ]]; then
+        printf 'Use either --diagnostics=... or KODI_VULKAN_DIAGNOSTICS, not both.\n' >&2
+        exit 2
+      fi
+      diagnostics_argument_seen=1
+      DIAGNOSTIC_CATEGORIES=${argument#--diagnostics=}
+      ;;
+    *) KODI_ARGS+=("$argument") ;;
+  esac
+done
+if [[ -n "$DIAGNOSTIC_CATEGORIES" ]]; then
+  normalized_categories=$(tr -d '[:space:]' <<<"$DIAGNOSTIC_CATEGORIES" | tr '[:upper:]' '[:lower:]')
+  if [[ "$normalized_categories" != all ]]; then
+    IFS=',' read -r -a diagnostic_category_list <<<"$normalized_categories"
+    for category in "${diagnostic_category_list[@]}"; do
+      case "$category" in
+        video|ownership|completion|composition|output|presentation|gui|color|runtime) ;;
+        *) printf 'Unsupported Vulkan diagnostic category: %s\n' "$category" >&2; exit 2 ;;
+      esac
+    done
+  fi
+  export KODI_VULKAN_DIAGNOSTICS="$DIAGNOSTIC_CATEGORIES"
+else
+  unset KODI_VULKAN_DIAGNOSTICS || true
+fi
 if [[ ! -x "$BIN" ]]; then
   printf 'Preflight failed: Kodi binary is not executable: %s\n' "$BIN" >&2
   exit 2
@@ -40,7 +75,7 @@ if [[ -z "$AVAILABLE_WINDOW_SYSTEMS" ]]; then
 fi
 requested_windowing=
 requested_renderer=auto
-for argument in "$@"; do
+for argument in "${KODI_ARGS[@]}"; do
   case "$argument" in
     --windowing=*) requested_windowing=${argument#--windowing=} ;;
     --renderer=*) requested_renderer=${argument#--renderer=} ;;
@@ -71,7 +106,7 @@ if [[ ${KODI_FLIGHT_DRY_RUN:-0} == 1 ]]; then
     printf 'Preflight failed: evidence destination is not writable: %s\n' "$DESKTOP" >&2
     exit 2
   fi
-  for argument in "$@"; do
+  for argument in "${KODI_ARGS[@]}"; do
     if [[ "$argument" != -* ]]; then
       if [[ ! -f "$argument" || ! -r "$argument" ]]; then
         printf 'Preflight failed: media argument is missing or unreadable: %s\n' \
@@ -84,8 +119,9 @@ if [[ ${KODI_FLIGHT_DRY_RUN:-0} == 1 ]]; then
   printf 'source=%s\nhead=%s\nprofile=%s\nscenario=%s\nbinary=%s\n' \
     "$SRC" "$(git -C "$SRC" rev-parse HEAD)" "$FLIGHT_PROFILE" "$SCENARIO" "$BIN"
   printf 'command='
-  printf '%q ' "$BIN" "$@"
+  printf '%q ' "$BIN" "${KODI_ARGS[@]}"
   printf '\n'
+  printf 'diagnostic_categories=%s\n' "${DIAGNOSTIC_CATEGORIES:-disabled}"
   exit 0
 fi
 mkdir -p "$DESKTOP"
@@ -112,6 +148,8 @@ git -C "$SRC" ls-files -z --others --exclude-standard |
 } > "$OUT/source-tree-provenance.txt"
 printf 'selected_mode=%s\nselector=KODI_VULKAN_VIDEO_MODE\n' "$VIDEO_MODE" \
   > "$OUT/kodi/video-diagnostic-config.txt"
+printf 'diagnostic_categories=%s\n' "${DIAGNOSTIC_CATEGORIES:-disabled}" \
+  >> "$OUT/kodi/video-diagnostic-config.txt"
 printf 'flight_profile=%s\n' "$FLIGHT_PROFILE" >> "$OUT/kodi/video-diagnostic-config.txt"
 printf 'scenario=%s\n' "$SCENARIO" >> "$OUT/kodi/video-diagnostic-config.txt"
 uname -a > "$OUT/system/uname.txt"
@@ -182,13 +220,14 @@ export KODI_VULKAN_FLIGHT_PROFILE="$FLIGHT_PROFILE"
   printf 'profile_data_root=%s\n' "${KODI_DATA:-$HOME/.kodi}"
   printf 'recording_window=KODI_PROCESS_LIFETIME\n'
   printf 'recording_activation=recorder_init_before_first_event;profile_filter_before_reservation\n'
+printf 'text_diagnostics=%s\n' "${DIAGNOSTIC_CATEGORIES:-disabled}"
   printf 'recording_deactivation=normal_process_exit_after_owner_shutdown\n'
   printf 'mid_session_arm=UNAVAILABLE;use_direct_media_launch_to_avoid_menu_preamble\n'
   printf 'opt_in=KODI_VULKAN_FLIGHT_RECORDER absolute JSONL path\n'
   printf 'durable_sidecar=%s.flightbin\n' "$KODI_VULKAN_FLIGHT_RECORDER"
 } > "$OUT/kodi/flight-recorder-config.txt"
 printf 'KODI_VULKAN_VIDEO_MODE=%q ' "$VIDEO_MODE" > "$OUT/kodi/command.txt"
-printf '%q ' "$BIN" "$@" >> "$OUT/kodi/command.txt"
+printf '%q ' "$BIN" "${KODI_ARGS[@]}" >> "$OUT/kodi/command.txt"
 printf '\n' >> "$OUT/kodi/command.txt"
 date --iso-8601=ns > "$OUT/kodi/launch-time.txt"
 date +%s > "$OUT/kodi/launch-epoch.txt"
@@ -205,7 +244,7 @@ stop_drm_snapshotter()
 }
 trap stop_drm_snapshotter EXIT INT TERM
 set +e
-"$BIN" "$@" > "$OUT/kodi/console.log" 2>&1
+"$BIN" "${KODI_ARGS[@]}" > "$OUT/kodi/console.log" 2>&1
 KODI_STATUS=$?
 set -e
 stop_drm_snapshotter

@@ -2,6 +2,7 @@
 
 #include "utils/log.h"
 #include "utils/FlightRecorder.h"
+#include "utils/VulkanDiagnosticControl.h"
 
 #include <atomic>
 
@@ -307,13 +308,14 @@ const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() c
                                             "CANDIDATE_OWNER_MISMATCH", "RUNTIME_GENERATION_MISMATCH",
                                             "EXECUTION_CONTEXT_MISMATCH", "WAYLAND_TARGET_NOT_READY",
                                             "SWAPCHAIN_ABSENT", "PRESENTATION_CONTRACT_MISMATCH"};
-    CLog::Log(LOGINFO,
-      "PQ_READY_OUTPUT result={} qualification={} candidate={} runtimeGeneration={} "
-              "frame={}:{}:{} targetGeneration={} executorState={} releasePending={}",
-              available ? "AVAILABLE" : "BLOCKED", reasons[reason], state.owner,
-              state.runtimeGeneration, state.frameEpoch, state.frameSequence, state.frameTimeline,
-              state.targetGeneration, m_executor ? static_cast<int>(m_executor->State()) : -1,
-              m_executor && m_executor->IsWaitingForPresentRelease());
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
+        "PQ_READY_OUTPUT result={} qualification={} candidate={} runtimeGeneration={} "
+        "frame={}:{}:{} targetGeneration={} executorState={} releasePending={}",
+        available ? "AVAILABLE" : "BLOCKED", reasons[reason], state.owner, state.runtimeGeneration,
+        state.frameEpoch, state.frameSequence, state.frameTimeline, state.targetGeneration,
+        m_executor ? static_cast<int>(m_executor->State()) : -1,
+        m_executor && m_executor->IsWaitingForPresentRelease());
     m_lastReadyOutputDiagnostic = state;
   }
   return available ? output : nullptr;
