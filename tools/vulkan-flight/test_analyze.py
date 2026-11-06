@@ -21,7 +21,7 @@ from analyze import (analyze, build_frame_pipeline, build_invariants, build_play
                      build_wayland_render_callback_gate,
                      build_wayland_callback_commit_liveness,
                      build_first_presentation_liveness, read_trace)
-from analyze import build_queue_gap_analysis, build_shutdown_presentation_ownership
+from analyze import build_queue_gap_analysis, build_shutdown_presentation_ownership, build_source_gpu_timing
 from analyze import build_owner_wait_observations, build_producer_capacity_waits
 from analyze import build_sdr_output_to_present_reports
 from analyze import build_gui_only_pq_readyoutput_reports
@@ -2070,7 +2070,7 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertEqual([event["seq"] for event in events], [0, 1])
             report = analyze(trace, root / "out")
             self.assertTrue(report["trace_complete"])
-            self.assertEqual(len(list((root / "out").glob("*.csv"))), 88)
+            self.assertEqual(len(list((root / "out").glob("*.csv"))), 92)
             self.assertEqual(report["queue_gap_analysis"]["csv"], "queue_gap_analysis.csv")
             self.assertEqual(report["shutdown_presentation_ownership"]["csv"],
                              "shutdown_presentation_ownership.csv")
@@ -2387,14 +2387,126 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual(row["wsi_release_state"], "PRESENT_ENQUEUED_RELEASE_UNKNOWN")
         self.assertEqual(row["terminal_state"], "OWNED_AT_QUIESCENCE_SNAPSHOT")
 
+    @staticmethod
+    def gpu_timing_fixture(command=42, sequence=1, source=99, stage=0,
+                           start=100, end=120, bits=64, period=1.0):
+        def event(seq, t, c, v, r, f, result=0):
+            return {'seq': seq, 'mono_ns': t, 'thread': 1, 'component': c, 'event': v,
+                    'reason': r, 'result': result, 'facts': (f + [0] * 12)[:12]}
+        values = [
+            event(sequence*10, 1, 4, 12, 1, [command, 3, 1, 5, 0, 2], 1),
+            event(sequence*10+1, 30, 17, 3, 1, [sequence, 0xAA, 2, 0, command, 3, 1, 5, 0, 0, 1, 88]),
+            event(sequence*10+2, 95, 17, 4, 8,
+                  [command, start, end, bits, struct.unpack('<I', struct.pack('<f', period))[0],
+                   2, 0, 0, 88, 5]),
+        ]
+        if stage == 0:
+            values.append(event(sequence*10+3, 35, 13, 12, 3,
+                [2, source, 3, 7, 123, 88, command, 11, 0, 4, 19, 5]))
+        else:
+            values.append(event(sequence*10+3, 35, 17, 12, 7,
+                [command, 2, source, 3, 7, 123, 11, 0, 4, 19, 88, 5], stage))
+        return values
+
+    def test_gpu_timing_joins_composition_payload_without_cpu_gpu_subtraction(self):
+        events = self.gpu_timing_fixture(start=250, end=4, bits=8, period=0.5)
+        row = build_source_gpu_timing(events)[0]
+        self.assertEqual(row['gpu_command_duration_ns'], 5)
+        self.assertEqual(row['gpu_timing_status'], 'GPU_LOCAL_INTERVAL_VALID')
+        self.assertEqual(row['measurement_scope'], 'FP16_COMPOSITION_COMMAND')
+        self.assertEqual((row['source_sequence'], row['ticket'], row['target_generation']), (99, 123, 19))
+        self.assertEqual(row['context_generation'], 5)
+        self.assertEqual(row['cpu_submit_to_gpu_start_ns'], '')
+        self.assertEqual(row['gpu_end_to_host_observation_ns'], '')
+        self.assertEqual(row['clock_correlation'], 'UNCALIBRATED_GPU_DOMAIN_ONLY')
+
+    def test_gpu_timing_rejects_wrong_context_token_slot_and_unobserved_submission(self):
+        for field, value, status in [(9, 6, 'CONTEXT_MISMATCH'),
+                                     (8, 99, 'COMPLETION_TOKEN_MISMATCH'),
+                                     (7, 1, 'QUEUE_OR_SLOT_MISMATCH')]:
+            events = self.gpu_timing_fixture()
+            events[2]['facts'][field] = value
+            row = build_source_gpu_timing(events)[0]
+            self.assertEqual(row['gpu_timing_status'], status)
+            self.assertEqual(row['gpu_command_duration_ns'], '')
+        events = self.gpu_timing_fixture()
+        events = [e for e in events if not (e['component'] == 17 and e['reason'] == 1)]
+        self.assertEqual(build_source_gpu_timing(events)[0]['gpu_timing_status'], 'SUBMISSION_NOT_OBSERVED')
+        self.assertEqual(build_source_gpu_timing(events[:1]), [])
+
+    def test_gpu_timing_marks_conflicting_source_bindings_unjoined(self):
+        events = self.gpu_timing_fixture()
+        events.append({'seq': 20, 'mono_ns': 40, 'thread': 1, 'component': 13,
+                       'event': 12, 'result': 0, 'reason': 3,
+                       'facts': [2, 100, 3, 7, 123, 88, 42, 11, 0, 4, 19, 6]})
+        row = build_source_gpu_timing(events)[0]
+        self.assertEqual(row['gpu_timing_status'], 'GPU_LOCAL_INTERVAL_VALID')
+        self.assertEqual(row['source_join_status'], 'CONFLICTING_BINDINGS')
+        self.assertEqual(row['measurement_scope'], 'UNKNOWN_COMMAND')
+        self.assertEqual(row['source_sequence'], '')
+
+    def test_gpu_timing_uses_exact_separate_marker_for_unsynchronized_submission(self):
+        events = self.gpu_timing_fixture()
+        events[1]['facts'][10:12] = [0, 0]  # real unsynchronized HEADER
+        marker = {'seq': 12, 'mono_ns': 31, 'thread': 1, 'component': 17,
+                  'event': 9, 'result': 0, 'reason': 10,
+                  'facts': [1, 2, 42, 0xBB, 88, 0xAA, 2, 0, 5, 3, 1, 0]}
+        events.append(marker)
+        self.assertEqual(build_source_gpu_timing(events)[0]['gpu_timing_status'],
+                         'GPU_LOCAL_INTERVAL_VALID')
+        for index in (0, 2, 4, 5, 6, 7, 8, 9, 10):
+            original = marker['facts'][index]
+            marker['facts'][index] += 1
+            self.assertEqual(build_source_gpu_timing(events)[0]['gpu_timing_status'],
+                             'COMPLETION_TOKEN_MISMATCH')
+            marker['facts'][index] = original
+        marker['event'] = 5
+        self.assertEqual(build_source_gpu_timing(events)[0]['gpu_timing_status'],
+                         'COMPLETION_TOKEN_MISMATCH')
+
+    def test_gpu_timing_unavailable_invalid_clock_and_multiple_wraps_are_not_samples(self):
+        for period, bits in [(0.0, 64), (float('nan'), 64), (1.0, 0), (1.0, 65)]:
+            row = build_source_gpu_timing(self.gpu_timing_fixture(period=period, bits=bits))[0]
+            self.assertEqual(row['gpu_timing_status'], 'INVALID_CLOCK_METADATA')
+            self.assertEqual(row['gpu_command_duration_ns'], '')
+        events = self.gpu_timing_fixture(bits=8)
+        events[2]['mono_ns'] = 1000
+        self.assertEqual(build_source_gpu_timing(events)[0]['gpu_timing_status'], 'WRAP_COUNT_AMBIGUOUS')
+        events = self.gpu_timing_fixture()
+        events[2]['event'], events[2]['result'] = 5, 1
+        self.assertEqual(build_source_gpu_timing(events)[0]['gpu_timing_status'], 'QUERY_UNAVAILABLE')
+
+    def test_gpu_timing_overlap_does_not_become_huge_idle_gap(self):
+        events = self.gpu_timing_fixture(start=100, end=120)
+        events += self.gpu_timing_fixture(command=43, sequence=2, source=100, stage=1, start=110, end=130)
+        rows = build_source_gpu_timing(events)
+        self.assertEqual(rows[1]['previous_end_to_start_ns'], '')
+        self.assertEqual(rows[1]['previous_gap_status'], 'OVERLAP_OR_WRAP_AMBIGUOUS')
+        self.assertEqual(rows[1]['measurement_scope'], 'PQ_OUTPUT_COMMAND')
+
+    def test_gpu_timing_disposition_requires_exact_output_handle(self):
+        events = self.gpu_timing_fixture(stage=1)
+        reject = {'seq': 99, 'mono_ns': 100, 'thread': 1, 'component': 1, 'event': 5,
+                  'result': 6, 'reason': 282, 'facts': [2, 99, 3, 7, 123, 44, 11, 0, 4, 19, 3, 1]}
+        events.append(reject)
+        row = build_source_gpu_timing(events)[0]
+        self.assertEqual(row['first_exact_output_rejection_ns'], 100)
+        reject['facts'][8] = 5
+        row = build_source_gpu_timing(events)[0]
+        self.assertEqual(row['first_exact_output_rejection_ns'], '')
+        self.assertEqual(row['output_disposition_join'], 'NO_EXACT_OUTPUT_JOIN')
+
     def test_vulkan_submission_dependencies_join_exact_command_source(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             trace = root / "events.jsonl"
             events = [
+                {"seq": 0, "mono_ns": 0, "thread": 1, "component": 4,
+                 "event": 12, "result": 1, "reason": 1,
+                 "facts": [42, 3, 9, 5, 4, 5, 0, 0, 0, 0, 0, 0]},
                 {"seq": 1, "mono_ns": 10, "thread": 1, "component": 17,
                  "event": 3, "result": 0, "reason": 1,
-                 "facts": [7, 0xAA, 0, 0, 42, 3, 9, 5, 2, 1, 2, 88]},
+                 "facts": [7, 0xAA, 5, 0, 42, 3, 9, 5, 4, 1, 2, 88]},
                 {"seq": 2, "mono_ns": 11, "thread": 1, "component": 17,
                  "event": 3, "result": 0, "reason": 3,
                  "facts": [7, 0xAA, 42, 88, 0, 0xBB, 91, 0x100, 0, 0, 5, 0]},

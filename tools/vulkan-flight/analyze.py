@@ -903,6 +903,133 @@ def _percentiles(values):
             "p99": percentile(.99), "max": values[-1]}
 
 
+def build_source_gpu_timing(events):
+    """Exact command joins. GPU-local intervals never imply a CPU/GPU clock mapping."""
+    headers, begins, observed, bindings, conflicts, markers = {}, {}, {}, {}, set(), {}
+    dispositions = defaultdict(list)
+    def bind(command, identity):
+        if command in bindings and bindings[command] != identity:
+            conflicts.add(command)
+        else:
+            bindings[command] = identity
+    for e in events:
+        c, v, r, f = e['component'], e['event'], e['reason'], e['facts']
+        if c == 1 and r == 282:
+            dispositions[tuple(f[:5]) + tuple(f[6:10])].append(e)
+        if c == 4 and v == 12 and e['result'] == 1:
+            begins[f[0]] = e
+        if c == 4 and v == 4:
+            observed.setdefault(f[0], e)
+        if c == 17 and r == 13:
+            observed[f[0]] = e
+        if c == 17 and r == 1 and v == 3 and e['result'] == 0:
+            headers[f[4]] = e
+        if c == 17 and r == 10 and v == 9 and e['result'] == 0:
+            markers[f[2]] = e
+        if c == 17 and r == 7:
+            bind(f[0], (f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[11],
+                        {1: 'PQ_OUTPUT_COMMAND', 2: 'NATIVE_COPY_COMMAND'}.get(e['result'], 'UNKNOWN_NATIVE_COMMAND')))
+        if c == 13 and r == 3 and v == 12:
+            bind(f[6], (f[0], f[1], f[2], f[3], f[4], f[7], f[8], f[9], f[10], f[11],
+                        'FP16_COMPOSITION_COMMAND'))
+    rows = []
+    for e in events:
+        if e['component'] != 17 or e['reason'] != 8:
+            continue
+        f = e['facts']; command = f[0]; bits = f[3]
+        period = struct.unpack('<f', struct.pack('<I', f[4] & 0xffffffff))[0]
+        h, b, o = headers.get(command), begins.get(command), observed.get(command)
+        binding = None if command in conflicts else bindings.get(command)
+        status, elapsed, modulo = 'QUERY_UNAVAILABLE', '', ''
+        if e['event'] == 4 and e['result'] == 0:
+            status = 'INVALID_CLOCK_METADATA'
+            if 0 < bits <= 64 and math.isfinite(period) and period > 0:
+                mask = (1 << bits) - 1
+                modulo = ((f[2] - f[1]) & mask) * period
+                status = 'NO_RECORDING_LIFETIME_BOUND'
+                if b:
+                    lifetime = e['mono_ns'] - b['mono_ns']
+                    if lifetime < 0 or lifetime >= (1 << bits) * period:
+                        status = 'WRAP_COUNT_AMBIGUOUS'
+                    else:
+                        status, elapsed = 'GPU_LOCAL_INTERVAL_VALID', modulo
+                if (h and h['facts'][7] != f[9]) or (b and b['facts'][3] != f[9]) or \
+                        (binding and binding[9] != f[9]):
+                    status, elapsed = 'CONTEXT_MISMATCH', ''
+                if h and (h['facts'][2:4] != f[5:7] or h['facts'][8] != f[7]):
+                    status, elapsed = 'QUEUE_OR_SLOT_MISMATCH', ''
+                if not h:
+                    status, elapsed = 'SUBMISSION_NOT_OBSERVED', ''
+                if h and f[8] != h['facts'][11]:
+                    # The unsynchronized Submit overload issues a separate queue marker.
+                    # HEADER has token zero; COMMAND_MARKER_BINDING is the exact authority.
+                    marker = markers.get(command)
+                    mf = marker['facts'] if marker else None
+                    exact_marker = (h['facts'][11] == 0 and mf and
+                        mf[0] == h['facts'][0] and mf[2] == command and
+                        mf[4] == f[8] and mf[5] == h['facts'][1] and
+                        mf[6:9] == [f[5], f[6], f[9]] and
+                        mf[9:11] == h['facts'][5:7])
+                    if not exact_marker:
+                        status, elapsed = 'COMPLETION_TOKEN_MISMATCH', ''
+        row = {
+            'seq': e['seq'], 'mono_ns': e['mono_ns'], 'command_instance': command,
+            'queue_sequence': h['facts'][0] if h else '',
+            'queue_handle': h['facts'][1] if h else '', 'queue_family': f[5], 'queue_index': f[6],
+            'command_slot': f[7], 'completion_value': f[8], 'context_generation': f[9],
+            'timestamp_start': f[1], 'timestamp_end': f[2], 'timestamp_valid_bits': bits,
+            'timestamp_period_ns': period, 'gpu_modulo_interval_ns': modulo,
+            'gpu_command_duration_ns': elapsed, 'query_result': e['result'],
+            'gpu_timing_status': status,
+            'measurement_scope': binding[10] if binding else 'UNKNOWN_COMMAND',
+            'source_join_status': 'CONFLICTING_BINDINGS' if command in conflicts else
+                                  'EXACT_COMMAND_BINDING' if binding else 'UNBOUND',
+            'host_recording_observation_ns': b['mono_ns'] if b else '',
+            'host_submit_observation_ns': h['mono_ns'] if h else '',
+            'host_completion_observation_ns': o['mono_ns'] if o else '',
+            'host_last_pending_poll_ns': o['facts'][9] if o and o['component'] == 17 else '',
+            'runtime_owner': h['facts'][5] if h else '',
+            'runtime_generation': h['facts'][6] if h else '',
+            'clock_correlation': 'UNCALIBRATED_GPU_DOMAIN_ONLY',
+            'cpu_submit_to_gpu_start_ns': '', 'gpu_end_to_host_observation_ns': '',
+            'interval_contents': 'WHOLE_COMMAND_INCLUDING_BARRIERS_AND_DEPENDENCY_STALLS',
+        }
+        for i, field in enumerate(('source_epoch', 'source_sequence', 'timeline', 'ticket_authority',
+                                    'ticket', 'target_pool', 'target_slot', 'target_slot_generation',
+                                    'target_generation')):
+            row[field] = binding[i] if binding else ''
+        exact_dispositions = dispositions.get(tuple(binding[:9]), []) if binding else []
+        row['first_exact_output_rejection_ns'] = min((e['mono_ns'] for e in exact_dispositions), default='')
+        row['exact_output_rejection_reasons'] = '|'.join(str(v) for v in
+                                                        sorted({e['result'] for e in exact_dispositions}))
+        row['output_disposition_join'] = 'EXACT_OUTPUT_HANDLE_AND_TICKET' if exact_dispositions else 'NO_EXACT_OUTPUT_JOIN'
+        row['previous_traced_command'] = ''; row['previous_end_to_start_ns'] = ''
+        row['previous_gap_status'] = 'NOT_COMPARABLE'
+        rows.append(row)
+    queues = defaultdict(list)
+    for row in rows:
+        if row['queue_sequence'] != '':
+            queues[(row['queue_handle'], row['queue_family'], row['queue_index'],
+                    row['context_generation'])].append(row)
+    for items in queues.values():
+        previous = None
+        for row in sorted(items, key=lambda r: int(r['queue_sequence'])):
+            if previous and row['gpu_timing_status'] == previous['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID' and \
+                    row['timestamp_valid_bits'] == previous['timestamp_valid_bits'] and \
+                    row['timestamp_period_ns'] == previous['timestamp_period_ns']:
+                row['previous_traced_command'] = previous['command_instance']
+                bits = row['timestamp_valid_bits']
+                ticks = (row['timestamp_start'] - previous['timestamp_end']) & ((1 << bits) - 1)
+                if ticks < (1 << (bits - 1)):
+                    row['previous_end_to_start_ns'] = ticks * row['timestamp_period_ns']
+                    row['previous_gap_status'] = 'RAW_GPU_DOMAIN_GAP_NOT_PROOF_OF_IDLE'
+                else:
+                    row['previous_gap_status'] = 'OVERLAP_OR_WRAP_AMBIGUOUS'
+            if row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID':
+                previous = row
+    return rows
+
+
 def build_queue_gap_analysis(events, gpu_timestamp_rows, submission_rows,
                              suspicious_gap_ns=1_000_000):
     """Join long same-queue command gaps to exact submissions and owner opportunities.
@@ -7460,6 +7587,12 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
         submission_rows.append(row)
 
     for event in normalized:
+        if event['component'] == 13 and event['event'] == 12 and event['reason'] == 3:
+            f = event['facts']
+            submission_bindings[f[6]] = {'source_epoch': f[0], 'source_sequence': f[1],
+                'timeline': f[2], 'ticket_authority': f[3], 'ticket': f[4]}
+
+    for event in normalized:
         if event["component"] != 17:
             continue
         f = event["facts"]
@@ -7543,69 +7676,47 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
     write_csv(outdir / "libplacebo_execution_contexts.csv", lp_context_rows,
               ["seq", "mono_ns", "execution_id", "physical_device_identity",
                "context_generation", "device", "queue", "queue_family", "queue_index"])
-    gpu_timestamp_rows = []
-    command_submit_identity = {}
-    for event in normalized:
-        if event["component"] == 17 and event["reason"] in (1, 6):
-            f = event["facts"]
-            if f[4]:
-                command_submit_identity[f[4]] = {"queue_sequence": f[0],
-                                                 "queue_handle": f[1],
-                                                 "queue_family": f[2], "queue_index": f[3]}
-    for event in normalized:
-        if event["component"] != 17 or event["reason"] != 8:
-            continue
-        f = event["facts"]
-        bits = f[3]
-        period_ns = struct.unpack("<f", struct.pack("<I", f[4] & 0xffffffff))[0]
-        elapsed_ns = ""
-        if event["result"] == 0 and 0 < bits <= 64 and period_ns > 0:
-            mask = (1 << bits) - 1 if bits < 64 else (1 << 64) - 1
-            elapsed_ns = ((f[2] - f[1]) & mask) * period_ns
-        binding = submission_bindings.get(f[0], {})
-        submit_identity = command_submit_identity.get(f[0], {})
-        gpu_timestamp_rows.append({
-            "seq": event["seq"], "mono_ns": event["mono_ns"],
-            "command_instance": f[0], "queue_sequence": submit_identity.get("queue_sequence", ""),
-            "queue_handle": submit_identity.get("queue_handle", ""),
-            "queue_family": f[5], "queue_index": f[6],
-            "command_slot": f[7], "completion_value": f[8],
-            "timestamp_start": f[1], "timestamp_end": f[2],
-            "timestamp_valid_bits": bits, "timestamp_period_ns": period_ns,
-            "gpu_command_duration_ns": elapsed_ns, "query_result": event["result"],
-            "source_epoch": binding.get("source_epoch", ""),
-            "source_sequence": binding.get("source_sequence", ""),
-            "timeline": binding.get("timeline", ""),
-            "ticket_authority": binding.get("ticket_authority", ""),
-            "ticket": binding.get("ticket", ""),
-        })
-    by_timestamp_queue = defaultdict(list)
-    for row in gpu_timestamp_rows:
-        if row["queue_sequence"] != "":
-            by_timestamp_queue[(row["queue_handle"], row["queue_family"],
-                                row["queue_index"])].append(row)
-    for queue_rows in by_timestamp_queue.values():
-        queue_rows.sort(key=lambda row: int(row["queue_sequence"]))
-        previous = None
-        for row in queue_rows:
-            row["previous_traced_command"] = previous["command_instance"] if previous else ""
-            row["previous_end_to_start_ns"] = ""
-            if previous and row["query_result"] == 0 and previous["query_result"] == 0 and \
-                    row["timestamp_valid_bits"] == previous["timestamp_valid_bits"]:
-                valid_bits = int(row["timestamp_valid_bits"])
-                mask = (1 << valid_bits) - 1 if valid_bits < 64 else (1 << 64) - 1
-                ticks = (int(row["timestamp_start"]) - int(previous["timestamp_end"])) & mask
-                row["previous_end_to_start_ns"] = ticks * float(row["timestamp_period_ns"])
-            if row["query_result"] == 0:
-                previous = row
-    write_csv(outdir / "vulkan_gpu_timestamps.csv", gpu_timestamp_rows,
-              ["seq", "mono_ns", "command_instance", "queue_sequence", "queue_handle",
-               "queue_family", "queue_index",
-               "command_slot", "completion_value", "timestamp_start", "timestamp_end",
-               "timestamp_valid_bits", "timestamp_period_ns", "gpu_command_duration_ns",
-               "previous_traced_command", "previous_end_to_start_ns", "query_result",
-               "source_epoch", "source_sequence", "timeline",
-               "ticket_authority", "ticket"])
+    gpu_timestamp_rows = build_source_gpu_timing(normalized)
+    timestamp_fields = list(gpu_timestamp_rows[0]) if gpu_timestamp_rows else [
+        "command_instance", "measurement_scope", "gpu_timing_status", "gpu_command_duration_ns"]
+    write_csv(outdir / "vulkan_gpu_timestamps.csv", gpu_timestamp_rows, timestamp_fields)
+    write_csv(outdir / "source_gpu_timing.csv", gpu_timestamp_rows, timestamp_fields)
+    coverage = [{"stage": stage,
+                 "samples": sum(row["measurement_scope"] == stage for row in gpu_timestamp_rows),
+                 "valid_gpu_intervals": sum(row["measurement_scope"] == stage and
+                     row["gpu_timing_status"] == "GPU_LOCAL_INTERVAL_VALID" for row in gpu_timestamp_rows),
+                 "clock_correlation": "UNCALIBRATED_GPU_DOMAIN_ONLY"}
+                for stage in ("FP16_COMPOSITION_COMMAND", "PQ_OUTPUT_COMMAND", "NATIVE_COPY_COMMAND")]
+    coverage.append({"stage": "LIBPLACEBO_PRODUCER",
+                     "samples": 0, "valid_gpu_intervals": 0,
+                     "clock_correlation": "UNSUPPORTED_INTERNAL_COMMAND_BOUNDARIES"})
+    write_csv(outdir / "gpu_timing_coverage.csv", coverage,
+              ["stage", "samples", "valid_gpu_intervals", "clock_correlation"])
+    capability_rows = []
+    for e in normalized:
+        if e['component'] == 17 and e['reason'] == 9:
+            f = e['facts']
+            capability_rows.append({'seq': e['seq'], 'context_generation': f[0],
+                'queue_family': f[1], 'queue_index': f[2], 'timestamp_valid_bits': f[3],
+                'timestamp_period_ns': struct.unpack('<f', struct.pack('<I', f[4] & 0xffffffff))[0],
+                'query_capture_enabled': bool(f[5]), 'command_slot_capacity': f[6]})
+    write_csv(outdir / 'gpu_timestamp_capabilities.csv', capability_rows,
+        ['seq', 'context_generation', 'queue_family', 'queue_index', 'timestamp_valid_bits',
+         'timestamp_period_ns', 'query_capture_enabled', 'command_slot_capacity'])
+    stage_summary = []
+    for stage in ('FP16_COMPOSITION_COMMAND', 'PQ_OUTPUT_COMMAND', 'NATIVE_COPY_COMMAND'):
+        values = sorted(row['gpu_command_duration_ns'] for row in gpu_timestamp_rows
+                        if row['measurement_scope'] == stage and
+                        row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID' and
+                        row['source_join_status'] == 'EXACT_COMMAND_BINDING')
+        stage_summary.append({'stage': stage, 'valid_exact_source_samples': len(values),
+            'median_ns': _percentiles(values)['p50'] if values else '',
+            'p95_ns': _percentiles(values)['p95'] if values else '',
+            'p99_ns': _percentiles(values)['p99'] if values else '',
+            'maximum_ns': max(values) if values else '',
+            'scope': 'WHOLE_COMMAND_NOT_EXCLUSIVE_SHADER_TIME'})
+    write_csv(outdir / 'gpu_stage_timing_summary.csv', stage_summary,
+        ['stage', 'valid_exact_source_samples', 'median_ns', 'p95_ns', 'p99_ns', 'maximum_ns', 'scope'])
 
     queue_gap_rows = build_queue_gap_analysis(
         normalized, gpu_timestamp_rows, submission_rows)
