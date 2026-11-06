@@ -1088,7 +1088,7 @@ RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
       continue;
 
     if (resource.state == RendererResourceLifecycleState::NOT_IMPORTED ||
-        !resource.importerKind)
+        !resource.retirementImporterKind)
     {
       const auto terminalized =
           m_slots->TerminalizeResource(*slot, resource.lease, backend.executionContext);
@@ -1105,7 +1105,10 @@ RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
     }
 
     ILibplaceboFrameImporter* importer{};
-    switch (*resource.importerKind)
+    // Dispatch retirement through the importer that attached and owns the
+    // complete source lifetime. The imported bundle's importerKind describes
+    // its inner realization (for example EXTERNAL_IMAGE for VAAPI DMA-BUF).
+    switch (*resource.retirementImporterKind)
     {
       case LibplaceboFrameImporterKind::SOFTWARE:
         importer = &softwareImporter;
@@ -1125,7 +1128,7 @@ RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
 
     const auto retired =
         m_slots->RetireImportedResource(*slot, resource.lease, backend, *importer);
-    if (resource.importerKind == LibplaceboFrameImporterKind::VULKAN_FRAME)
+    if (resource.retirementImporterKind == LibplaceboFrameImporterKind::VULKAN_FRAME)
     {
       const bool terminal = retired == RendererSlotTransitionStatus::ACCEPTED ||
                             retired == RendererSlotTransitionStatus::ALREADY_TERMINAL;

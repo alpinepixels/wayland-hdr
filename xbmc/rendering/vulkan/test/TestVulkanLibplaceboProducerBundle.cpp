@@ -304,6 +304,37 @@ public:
   int retireCalls{};
 };
 
+class VaapiExternalImageImporter final : public ILibplaceboFrameImporter
+{
+public:
+  LibplaceboFrameImporterKind Kind() const override
+  {
+    return LibplaceboFrameImporterKind::VAAPI;
+  }
+  LibplaceboFrameImportAdmission CanImport(const LibplaceboFrameImportRequest&) const override
+  {
+    return LibplaceboFrameImportAdmission::ACCEPTED;
+  }
+  LibplaceboFrameImportResult Import(const LibplaceboFrameImportRequest&) override { return {}; }
+  LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
+                                   const LibplaceboBackendSnapshot& backend) override
+  {
+    ++retireCalls;
+    lastInnerRealizerKind = imported.importer;
+    lastExecutionContext = backend.executionContext;
+    imported.planes.clear();
+    imported.images.clear();
+    imported.retirement = LibplaceboImportedResourceRetirementObligation::NONE;
+    return backend.IsReady() && imported.importer == LibplaceboFrameImporterKind::EXTERNAL_IMAGE
+               ? LibplaceboOperationStatus::SUCCESS
+               : LibplaceboOperationStatus::BACKEND_ERROR;
+  }
+
+  int retireCalls{};
+  LibplaceboFrameImporterKind lastInnerRealizerKind{LibplaceboFrameImporterKind::UNKNOWN};
+  GraphicsExecutionContextIdentity lastExecutionContext;
+};
+
 void UnmapVulkanFrame(pl_gpu, pl_frame*)
 {
   ++g_state->vulkanUnmapCalls;
@@ -337,6 +368,37 @@ LibplaceboImportedResourceBundle VulkanImported(const PresentationResourceLease&
   plane.components = 1;
   plane.component_mapping[0] = PL_CHANNEL_Y;
   imported.planes.push_back({{0, 16, 16}, plane, texture});
+  return imported;
+}
+
+LibplaceboImportedResourceBundle VaapiExternalImageImported(
+    const PresentationResourceLease& resource,
+    GraphicsExecutionContextIdentity context,
+    pl_tex texture,
+    int& sourceReleases)
+{
+  LibplaceboImportedResourceLayout layout{
+      VideoSourceLayoutKind::HARDWARE_PLANES,
+      16,
+      16,
+      8,
+      8,
+      0,
+      {{0, 16, 16, 1, {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}}}};
+  LibplaceboImportedResourceBundle imported{
+      resource,
+      context,
+      LibplaceboFrameImporterKind::EXTERNAL_IMAGE,
+      {{0, 16, 16}},
+      LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
+      std::move(layout),
+      std::nullopt,
+      std::make_unique<SourceLifetime>(sourceReleases)};
+  LibplaceboImportedPlane plane{imported.images.front(), {}, texture};
+  plane.plane.texture = texture;
+  plane.plane.components = 1;
+  plane.plane.component_mapping[0] = PL_CHANNEL_Y;
+  imported.planes.push_back(std::move(plane));
   return imported;
 }
 
@@ -616,6 +678,115 @@ TEST(VulkanLibplaceboProducerBundleTest,
                                          &vulkanImporter),
             RendererReleaseStatus::STALE_HANDLE);
   EXPECT_EQ(state.vulkanUnmapCalls, 1);
+  bundle.reset();
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     VaapiExternalImageRetiresThroughItsOwnerAfterExactCompletion)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto created = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_EQ(created.status, VulkanLibplaceboProducerBundleStatus::SUCCESS);
+  auto bundle = std::move(created.bundle);
+  const auto backend = bundle->Backend().Snapshot();
+  DispatchCountingImporter softwareImporter{LibplaceboFrameImporterKind::SOFTWARE};
+  VaapiExternalImageImporter vaapiImporter;
+  int sourceReleases{};
+
+  struct Frame
+  {
+    QualifiedVideoExecution execution;
+    PresentationResourceSet resources;
+    RendererSlotHandle slot;
+    RendererWorkIdentity work;
+  };
+  std::vector<Frame> frames;
+  for (const auto [sequence, renderSlot, texture] :
+       {std::tuple<uint64_t, int, uintptr_t>{19, 1, 0x901}, {20, 2, 0x902}})
+  {
+    auto color = Request();
+    color.identity = {2, sequence, 3};
+    color.handle = {renderSlot, sequence};
+    color.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+    color.source.layout.pixelFormat = AV_PIX_FMT_NV12;
+    color.source.layout.planeCount = 2;
+    color.source.layout.sampleDepth = 8;
+    color.source.layout.storageDepth = 8;
+    const auto execution = QualifiedVideoExecution::Process(color);
+    ASSERT_TRUE(execution.Handle());
+    auto resources = PresentationResourceSet::SinglePrimary(color.identity, *execution.Handle());
+    const auto reservation =
+        bundle->Slots().ReserveCurrentExecution(resources, backend.executionContext);
+    ASSERT_TRUE(reservation.IsAccepted());
+    auto imported = VaapiExternalImageImported(
+        resources.primary, backend.executionContext, reinterpret_cast<pl_tex>(texture),
+        sourceReleases);
+    ASSERT_EQ(bundle->Slots().AttachImportedResource(
+                  reservation.handle, resources.primary, backend.executionContext, imported,
+                  vaapiImporter, backend),
+              RendererSlotImportStatus::ACCEPTED);
+    EXPECT_EQ(imported.importer, LibplaceboFrameImporterKind::EXTERNAL_IMAGE);
+
+    RendererWorkIdentity work{reservation.handle, resources.primary, sequence, {}};
+    ASSERT_EQ(bundle->Slots().RegisterWorkForStructuralOwnership(work, backend.executionContext),
+              RendererWorkTransitionStatus::ACCEPTED);
+    ASSERT_EQ(bundle->RetireRendererFrame(*execution.Handle(),
+                                          RendererRetirementReason::PRESENTATION_SUPERSEDED),
+              RendererRetirementNotificationStatus::ACCEPTED);
+    EXPECT_EQ(bundle->ReleaseRendererFrame(*execution.Handle(), softwareImporter, vaapiImporter),
+              RendererReleaseStatus::PENDING);
+    frames.push_back({execution, std::move(resources), reservation.handle, work});
+  }
+
+  ASSERT_EQ(frames.size(), 2U);
+  EXPECT_EQ(vaapiImporter.retireCalls, 0);
+  EXPECT_EQ(sourceReleases, 0);
+
+  const auto completeWork = [&](const Frame& frame)
+  {
+    const auto snapshot = bundle->Slots().Snapshot(frame.slot);
+    EXPECT_TRUE(snapshot);
+    ASSERT_EQ(snapshot->resourceStates.size(), 1U);
+    ASSERT_EQ(snapshot->resourceStates.front().outstandingWork.size(), 1U);
+    EXPECT_EQ(snapshot->resourceStates.front().importerKind,
+              LibplaceboFrameImporterKind::EXTERNAL_IMAGE);
+    EXPECT_EQ(snapshot->resourceStates.front().retirementImporterKind,
+              LibplaceboFrameImporterKind::VAAPI);
+    auto completed = snapshot->resourceStates.front().outstandingWork.front();
+    EXPECT_EQ(completed.state, RendererCompletionState::PENDING);
+    completed.state = RendererCompletionState::COMPLETE;
+    EXPECT_EQ(bundle->Slots().ReconcileWorkCompletion(completed),
+              RendererWorkTransitionStatus::ACCEPTED);
+  };
+
+  completeWork(frames.front());
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*frames.front().execution.Handle(), softwareImporter,
+                                         vaapiImporter),
+            RendererReleaseStatus::RELEASED);
+  EXPECT_EQ(vaapiImporter.retireCalls, 1);
+  EXPECT_EQ(vaapiImporter.lastInnerRealizerKind, LibplaceboFrameImporterKind::EXTERNAL_IMAGE);
+  EXPECT_EQ(vaapiImporter.lastExecutionContext, backend.executionContext);
+  EXPECT_EQ(sourceReleases, 1);
+
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*frames.back().execution.Handle(), softwareImporter,
+                                         vaapiImporter),
+            RendererReleaseStatus::PENDING);
+  EXPECT_EQ(vaapiImporter.retireCalls, 1);
+  completeWork(frames.back());
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*frames.back().execution.Handle(), softwareImporter,
+                                         vaapiImporter),
+            RendererReleaseStatus::RELEASED);
+  EXPECT_EQ(vaapiImporter.retireCalls, 2);
+  EXPECT_EQ(sourceReleases, 2);
+  EXPECT_FALSE(bundle->Slots().Snapshot(frames.front().slot));
+  EXPECT_FALSE(bundle->Slots().Snapshot(frames.back().slot));
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*frames.front().execution.Handle(), softwareImporter,
+                                         vaapiImporter),
+            RendererReleaseStatus::STALE_HANDLE);
+
   bundle.reset();
   g_state = nullptr;
 }

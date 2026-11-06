@@ -69,6 +69,10 @@ struct RendererSlotResourceState
   // deliberately not renderer-work authorization.
   uint32_t activeBorrows{};
   bool retirementRequested{};
+  // The top-level importer that owns the attached bundle's retirement path.
+  // This can differ from imported->importer when a source importer (for
+  // example VAAPI) delegates image realization to EXTERNAL_IMAGE.
+  std::optional<LibplaceboFrameImporterKind> retirementImporterKind;
 };
 
 struct RendererSlotResourceSnapshot
@@ -78,9 +82,12 @@ struct RendererSlotResourceSnapshot
   std::vector<RendererCompletionToken> outstandingWork;
   std::vector<RendererSlotResourceState::RenderWorkRecord> renderWork;
   std::vector<LibplaceboImportedImageDescriptor> importedImages;
+  // Realizer that created the imported image bundle.
   std::optional<LibplaceboFrameImporterKind> importerKind;
   uint32_t activeBorrows{};
   bool retirementRequested{};
+  // Source importer that owns bundle retirement; distinct from importerKind.
+  std::optional<LibplaceboFrameImporterKind> retirementImporterKind;
 };
 
 /*!\brief One slot-owned submission held until the exact GL execution point.

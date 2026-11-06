@@ -144,10 +144,12 @@ RendererSlotAcquireResult CLibplaceboRendererSlots::Reserve(
                       {},
                       nullptr,
                       0,
-                      false});
+                      false,
+                      std::nullopt});
     for (const auto& resource : resources.auxiliaryResources)
       states.push_back(
-          {resource, RendererResourceLifecycleState::NOT_IMPORTED, {}, {}, nullptr, 0, false});
+          {resource, RendererResourceLifecycleState::NOT_IMPORTED, {}, {}, nullptr, 0, false,
+           std::nullopt});
     record.state = RendererSlotLifecycleState::OCCUPIED;
     record.occupancy.emplace(RendererSlotRecord::RendererSlotOccupancy{
         handle, RendererSlotLifecycleState::OCCUPIED, resources.presentationIdentity, resources,
@@ -221,6 +223,7 @@ RendererSlotImportStatus CLibplaceboRendererSlots::AttachImportedResource(
     return reject(RendererSlotImportStatus::STALE_RESOURCE);
   if (it->state != RendererResourceLifecycleState::NOT_IMPORTED || it->imported)
     return reject(RendererSlotImportStatus::INVALID_STATE);
+  it->retirementImporterKind = importer.Kind();
   it->imported = std::make_unique<LibplaceboImportedResourceBundle>(std::move(imported));
   it->state = RendererResourceLifecycleState::IMPORTED;
   return RendererSlotImportStatus::ACCEPTED;
@@ -875,7 +878,8 @@ RendererSlotSnapshot CLibplaceboRendererSlots::MakeSnapshot(
                            : std::vector<LibplaceboImportedImageDescriptor>{},
          resource.imported ? std::optional<LibplaceboFrameImporterKind>{resource.imported->importer}
                            : std::nullopt,
-         resource.activeBorrows, resource.retirementRequested});
+         resource.activeBorrows, resource.retirementRequested,
+         resource.retirementImporterKind});
   }
   return snapshot;
 }
