@@ -76,6 +76,9 @@ private:
     m_executor = std::make_unique<VulkanSdrOutputExecutor>(
         composition.Targets(), *m_targets, foundation.Commands(), foundation.Completion(),
         *m_pipeline, identity, outputApi);
+    m_descriptorRecycler = std::make_unique<VulkanDescriptorSetRecycler>(
+        foundation.Device().Get(), descriptorLayout, &foundation.Completion(),
+        VulkanDescriptorSetRecyclerConfig{1, 4, 4}, descriptorApi);
   }
   VulkanRuntimeFoundation* m_foundation{};
   VulkanRuntimeCompositionGraph* m_composition{};
@@ -84,6 +87,8 @@ private:
   VkDescriptorSetLayout m_descriptorLayout{};
   VulkanSdrOutputNativeApi m_api;
   VulkanDescriptorNativeApi m_descriptorApi;
+  //! Graph-lifetime output descriptors; reuse is gated by the foundation completion authority.
+  std::unique_ptr<VulkanDescriptorSetRecycler> m_descriptorRecycler;
   VulkanWaylandOutputRealization m_realization;
   VulkanCompletedSdrOutputPublication m_publication;
   std::unique_ptr<VulkanSdrOutputExecutor> m_executor;

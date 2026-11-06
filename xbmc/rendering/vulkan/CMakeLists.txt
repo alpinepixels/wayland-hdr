@@ -55,6 +55,7 @@ list(APPEND SOURCES VulkanRuntimePresentationGraph.cpp)
 list(APPEND SOURCES VulkanSdrOutputPipeline.cpp)
 list(APPEND SOURCES VulkanPqOutputPipeline.cpp)
 list(APPEND SOURCES VulkanRuntimeSdrOutputDescriptor.cpp)
+list(APPEND SOURCES VulkanDescriptorSetRecycler.cpp)
 list(APPEND SOURCES VulkanCompletedSdrOutput.cpp)
 list(APPEND SOURCES VulkanSdrOutputExecutor.cpp)
 list(APPEND SOURCES VulkanPqOutputExecutor.cpp)
@@ -120,6 +121,7 @@ set(HEADERS VulkanDevice.h
             VulkanVideoDiagnosticMode.h
             VulkanDescriptorNativeApi.h
             VulkanCompositionPipeline.h
+            VulkanDescriptorSetRecycler.h
             VulkanCompositionFrameExecutor.h
             VulkanOutputTransformContract.h
             VulkanOutputNumericalPolicy.h

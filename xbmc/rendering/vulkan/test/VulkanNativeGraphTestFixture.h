@@ -16,6 +16,8 @@ struct NativeGraphSubmission
 {
   uint32_t commandBufferCount{};
   std::vector<uint64_t> waitValues;
+  std::vector<VkSemaphore> waitSemaphores;
+  std::vector<VkSemaphore> signalSemaphores;
   std::vector<VkPipelineStageFlags> waitStages;
   std::vector<uint64_t> signalValues;
 };
@@ -279,6 +281,7 @@ inline VKAPI_ATTR VkResult VKAPI_CALL NativeGraphQueueSubmit(VkQueue, uint32_t,
     const auto* timeline = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(submits->pNext);
     for (uint32_t i = 0; i < submits->waitSemaphoreCount; ++i)
     {
+      submission.waitSemaphores.emplace_back(submits->pWaitSemaphores[i]);
       submission.waitStages.emplace_back(submits->pWaitDstStageMask[i]);
       submission.waitValues.emplace_back(
           timeline && i < timeline->waitSemaphoreValueCount
@@ -287,6 +290,7 @@ inline VKAPI_ATTR VkResult VKAPI_CALL NativeGraphQueueSubmit(VkQueue, uint32_t,
     }
     for (uint32_t s = 0; s < submits->signalSemaphoreCount; ++s)
     {
+      submission.signalSemaphores.emplace_back(submits->pSignalSemaphores[s]);
       if (timeline && s < timeline->signalSemaphoreValueCount)
       {
         const auto value = timeline->pSignalSemaphoreValues[s];

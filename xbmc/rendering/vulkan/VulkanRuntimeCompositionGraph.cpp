@@ -67,6 +67,11 @@ VulkanRuntimeCompositionGraph::~VulkanRuntimeCompositionGraph()
   m_pipeline.reset();
   m_guiOnlyPipeline.reset();
   m_videoOnlyPipeline.reset();
+  // Close reuse before the completion authority's owner can go away. Pools without
+  // outstanding leases are destroyed here, while the device is still alive.
+  m_descriptorRecycler.reset();
+  m_guiOnlyDescriptorRecycler.reset();
+  m_videoOnlyDescriptorRecycler.reset();
   if (m_foundation && m_foundation->Device().Get())
   {
     if (m_descriptorLayout != VK_NULL_HANDLE)
@@ -196,6 +201,11 @@ VulkanRuntimeCompositionGraph::CreateDescriptorSet(
                       : images.mode == VulkanCompositionMode::VIDEO_ONLY
                           ? m_videoOnlyDescriptorLayout
                           : m_descriptorLayout;
+  auto* recycler = images.mode == VulkanCompositionMode::GUI_ONLY
+                       ? m_guiOnlyDescriptorRecycler.get()
+                   : images.mode == VulkanCompositionMode::VIDEO_ONLY
+                       ? m_videoOnlyDescriptorRecycler.get()
+                       : m_descriptorRecycler.get();
   const char* rejectionReason = nullptr;
   if (!m_foundation)
     rejectionReason = "FOUNDATION_MISSING";
@@ -203,6 +213,8 @@ VulkanRuntimeCompositionGraph::CreateDescriptorSet(
     rejectionReason = "PIPELINE_MISSING";
   else if (layout == VK_NULL_HANDLE)
     rejectionReason = "DESCRIPTOR_LAYOUT_MISSING";
+  else if (!recycler || !recycler->IsValid() || recycler->Layout() != layout)
+    rejectionReason = "DESCRIPTOR_RECYCLER_MISSING";
   else if (images.mode != VulkanCompositionMode::VIDEO_ONLY &&
            images.guiImageView == VK_NULL_HANDLE)
     rejectionReason = "GUI_IMAGE_VIEW_MISSING";
@@ -229,7 +241,7 @@ VulkanRuntimeCompositionGraph::CreateDescriptorSet(
     return nullptr;
   }
   auto result = CreateVulkanCompositionDescriptorSet(
-      m_foundation->Device(), layout, images, m_descriptorApi);
+      m_foundation->Device(), *recycler, images, m_descriptorApi);
   return std::move(result.descriptorSet);
 }
 } // namespace KODI::RENDERING::VULKAN

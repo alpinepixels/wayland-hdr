@@ -2,6 +2,7 @@
 
 #include "VulkanCompositionFrameExecutor.h"
 #include "VulkanCompositionPipeline.h"
+#include "VulkanDescriptorSetRecycler.h"
 #include "VulkanRuntimeFoundation.h"
 #include "VulkanRuntimeGuiGraph.h"
 #include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
@@ -154,7 +155,25 @@ private:
         *m_pipeline, m_guiOnlyPipeline.get(), identity, compositionApi);
     m_executor->SetVideoOnlyPipeline(m_videoOnlyPipeline.get());
     m_preparationExecutor->SetVideoOnlyPipeline(m_videoOnlyPipeline.get());
+    // Graph-lifetime descriptor recycling. Reuse is gated only by this graph's completion
+    // authority; a replaced graph (device, runtime or renderer generation change) closes its
+    // recyclers and outstanding sets drain with their holders.
+    const auto makeRecycler = [&](VkDescriptorSetLayout layout, VulkanCompositionMode mode)
+    {
+      return std::make_unique<VulkanDescriptorSetRecycler>(
+          foundation.Device().Get(), layout, &foundation.Completion(),
+          VulkanDescriptorSetRecyclerConfig{VulkanCompositionDescriptorSamplersPerSet(mode),
+                                            DESCRIPTOR_SETS_PER_CHUNK, DESCRIPTOR_MAX_CHUNKS},
+          descriptorApi);
+    };
+    m_descriptorRecycler = makeRecycler(m_descriptorLayout, VulkanCompositionMode::VIDEO_GUI);
+    m_guiOnlyDescriptorRecycler =
+        makeRecycler(m_guiOnlyDescriptorLayout, VulkanCompositionMode::GUI_ONLY);
+    m_videoOnlyDescriptorRecycler =
+        makeRecycler(m_videoOnlyDescriptorLayout, VulkanCompositionMode::VIDEO_ONLY);
   }
+  static constexpr uint32_t DESCRIPTOR_SETS_PER_CHUNK = 8;
+  static constexpr uint32_t DESCRIPTOR_MAX_CHUNKS = 8;
   VulkanRuntimeFoundation* m_foundation{};
   std::unique_ptr<VulkanCompositionTargetPool> m_targets;
   VulkanGuiTargetPool* m_guiPool{};
@@ -165,6 +184,9 @@ private:
   VkDescriptorSetLayout m_guiOnlyDescriptorLayout{};
   VkDescriptorSetLayout m_videoOnlyDescriptorLayout{};
   VulkanDescriptorNativeApi m_descriptorApi;
+  std::unique_ptr<VulkanDescriptorSetRecycler> m_descriptorRecycler;
+  std::unique_ptr<VulkanDescriptorSetRecycler> m_guiOnlyDescriptorRecycler;
+  std::unique_ptr<VulkanDescriptorSetRecycler> m_videoOnlyDescriptorRecycler;
   VulkanCompletedVideoTargetPublication m_publication;
   std::unique_ptr<VulkanCompositionFrameExecutor> m_executor;
   std::unique_ptr<VulkanCompositionFrameExecutor> m_preparationExecutor;

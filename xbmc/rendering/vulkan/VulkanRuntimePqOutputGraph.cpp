@@ -64,12 +64,18 @@ VulkanRuntimePqOutputGraph::VulkanRuntimePqOutputGraph(
   m_executor = std::make_unique<VulkanPqOutputExecutor>(
       sourceTargets, *m_targets, commands, completion, *m_pipeline,
       identity, candidate, runtimeGeneration, outputApi);
+  m_descriptorRecycler = std::make_unique<VulkanDescriptorSetRecycler>(
+      device.Get(), descriptorLayout, &completion, VulkanDescriptorSetRecyclerConfig{1, 4, 4},
+      descriptorApi);
 }
 
 VulkanRuntimePqOutputGraph::~VulkanRuntimePqOutputGraph()
 {
   m_executor.reset();
   m_pipeline.reset();
+  // Close reuse while the completion authority is alive; a still-held source descriptor
+  // keeps its pool until it is released.
+  m_descriptorRecycler.reset();
   if (m_descriptorLayout != VK_NULL_HANDLE && m_device && m_device->Get())
     m_descriptorApi.destroyDescriptorSetLayout(m_device->Get(), m_descriptorLayout,
                                                nullptr);
@@ -149,10 +155,11 @@ std::unique_ptr<VulkanRuntimePqOutputDescriptor> VulkanRuntimePqOutputGraph::Cre
 {
   if (!m_device || !m_pipeline || m_descriptorLayout == VK_NULL_HANDLE ||
       source.identity.executionContext != m_identity ||
-      source.mode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020)
+      source.mode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 || !m_descriptorRecycler ||
+      !m_descriptorRecycler->IsValid())
     return nullptr;
-  return VulkanRuntimePqOutputDescriptor::Create(*m_device, m_descriptorLayout,
-                                                 source, m_descriptorApi);
+  return VulkanRuntimePqOutputDescriptor::Create(*m_device, *m_descriptorRecycler, source,
+                                                 m_descriptorApi);
 }
 
 void VulkanRuntimePqOutputGraph::RecordAdmissionObservation(

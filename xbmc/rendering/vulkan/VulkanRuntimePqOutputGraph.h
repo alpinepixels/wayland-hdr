@@ -197,6 +197,8 @@ private:
   VkDescriptorSetLayout m_descriptorLayout{};
   VulkanPqOutputNativeApi m_outputApi;
   VulkanDescriptorNativeApi m_descriptorApi;
+  //! Graph-lifetime source descriptors; reuse is gated by m_completion.
+  std::unique_ptr<VulkanDescriptorSetRecycler> m_descriptorRecycler;
   std::unique_ptr<VulkanPqOutputExecutor> m_executor;
   std::unique_ptr<VulkanRuntimePqOutputDescriptor> m_sourceDescriptor;
   VulkanCompletedPqOutputPublication m_publication;

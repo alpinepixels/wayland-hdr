@@ -6,6 +6,7 @@ VulkanRuntimeSdrOutputGraph::~VulkanRuntimeSdrOutputGraph()
 {
   m_executor.reset();
   m_pipeline.reset();
+  m_descriptorRecycler.reset();
   if (m_descriptorLayout != VK_NULL_HANDLE && m_foundation && m_foundation->Device().Get())
     m_descriptorApi.destroyDescriptorSetLayout(m_foundation->Device().Get(), m_descriptorLayout, nullptr);
 }
@@ -62,10 +63,11 @@ VulkanRuntimeSdrOutputGraph::CreateDescriptorSet(
     VkImageView imageView, VkImageLayout imageLayout, uint64_t sourceGeneration) const noexcept
 {
   if (!m_foundation || !m_pipeline || m_descriptorLayout == VK_NULL_HANDLE ||
-      m_realization.executionContext != m_identity)
+      m_realization.executionContext != m_identity || !m_descriptorRecycler ||
+      !m_descriptorRecycler->IsValid())
     return nullptr;
   return VulkanRuntimeSdrOutputDescriptor::Create(
-      m_foundation->Device(), m_descriptorLayout, imageView, imageLayout, sourceGeneration,
+      m_foundation->Device(), *m_descriptorRecycler, imageView, imageLayout, sourceGeneration,
       m_descriptorApi);
 }
 } // namespace KODI::RENDERING::VULKAN

@@ -24,6 +24,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanVideoRenderer.cpp)
   list(APPEND SOURCES TestVulkanQueueAuthority.cpp)
   list(APPEND SOURCES TestVulkanCompletionAuthority.cpp)
+  list(APPEND SOURCES TestVulkanDescriptorSetRecycler.cpp)
   list(APPEND SOURCES TestVulkanCommandPool.cpp)
   list(APPEND SOURCES TestVulkanOwnedImage.cpp)
   list(APPEND SOURCES TestVulkanOffscreenTarget.cpp)
@@ -227,6 +228,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanPqOutputPipeline.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueAuthority.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueSelection.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDescriptorSetRecycler.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanRuntimePqOutputDescriptor.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanRuntimePqOutputGraph.cpp)
   target_include_directories(vulkan-pq-output-host-qualification PRIVATE ${CMAKE_SOURCE_DIR}/xbmc)
@@ -431,6 +433,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                  ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/SoftwareFrameImporter.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboCompletionProvider.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboRenderExecution.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDescriptorSetRecycler.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompositionPipeline.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCommandPool.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompletedVideoTargetPublication.cpp

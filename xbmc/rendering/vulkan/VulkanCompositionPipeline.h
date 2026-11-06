@@ -2,6 +2,7 @@
 
 #include "VulkanCompositionPrimitive.h"
 #include "VulkanDescriptorNativeApi.h"
+#include "VulkanDescriptorSetRecycler.h"
 #include "VulkanGraphicsPipeline.h"
 
 #include <memory>
@@ -24,6 +25,13 @@ struct VulkanCompositionDescriptorImages
 
 struct VulkanCompositionDescriptorSetResult;
 
+//! Combined image samplers consumed by one composition descriptor set of the given mode.
+[[nodiscard]] constexpr uint32_t VulkanCompositionDescriptorSamplersPerSet(
+    VulkanCompositionMode mode) noexcept
+{
+  return mode == VulkanCompositionMode::VIDEO_GUI ? 2U : 1U;
+}
+
 class VulkanCompositionDescriptorSet final
 {
 public:
@@ -31,37 +39,32 @@ public:
   VulkanCompositionDescriptorSet(const VulkanCompositionDescriptorSet&) = delete;
   VulkanCompositionDescriptorSet& operator=(const VulkanCompositionDescriptorSet&) = delete;
 
-  [[nodiscard]] VkDescriptorSet Set() const noexcept { return m_set; }
+  [[nodiscard]] VkDescriptorSet Set() const noexcept { return m_lease.Set(); }
   [[nodiscard]] VkDescriptorSetLayout Layout() const noexcept { return m_layout; }
   [[nodiscard]] VkSampler VideoSampler() const noexcept { return m_videoSampler; }
   [[nodiscard]] VkSampler GuiSampler() const noexcept { return m_guiSampler; }
   [[nodiscard]] VulkanCompositionDescriptorBinding Binding() const noexcept;
 
 private:
-  friend struct VulkanCompositionDescriptorSetResult;
   friend VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
-      const VulkanDevice& device, VkDescriptorSetLayout layout,
+      const VulkanDevice& device, VulkanDescriptorSetRecycler& recycler,
       const VulkanCompositionDescriptorImages& images,
       const VulkanDescriptorNativeApi& descriptorApi) noexcept;
-  VulkanCompositionDescriptorSet(VkDevice device,
-                                 VkDescriptorSetLayout layout,
-                                 VkDescriptorPool pool,
-                                 VkDescriptorSet set,
+  VulkanCompositionDescriptorSet(VkDescriptorSetLayout layout,
+                                 VulkanDescriptorSetLease lease,
                                  VkSampler videoSampler,
                                  VkSampler guiSampler,
                                  GraphicsExecutionContextIdentity identity,
-                                 VulkanCompositionDescriptorImages images,
-                                 VulkanDescriptorNativeApi api) noexcept;
+                                 VulkanCompositionDescriptorImages images) noexcept;
 
-  VkDevice m_device{};
   VkDescriptorSetLayout m_layout{};
-  VkDescriptorPool m_pool{};
-  VkDescriptorSet m_set{};
+  //! In-flight ownership of the set. Destroying this object is the retirement point; the
+  //! recycler reuses the set only after the completion authority proves it idle.
+  VulkanDescriptorSetLease m_lease;
   VkSampler m_videoSampler{};
   VkSampler m_guiSampler{};
   GraphicsExecutionContextIdentity m_identity;
   VulkanCompositionDescriptorImages m_images;
-  VulkanDescriptorNativeApi m_api;
 };
 
 struct VulkanCompositionDescriptorSetResult
@@ -73,6 +76,12 @@ struct VulkanCompositionDescriptorSetResult
     const VulkanDevice& device, VkDescriptorSetLayout layout,
     const VulkanCompositionDescriptorImages& images,
     const VulkanDescriptorNativeApi& descriptorApi = {}) noexcept;
+
+//! Allocates from an owner-scoped recycler; samplers are the recycler's cached samplers.
+[[nodiscard]] VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
+    const VulkanDevice& device, VulkanDescriptorSetRecycler& recycler,
+    const VulkanCompositionDescriptorImages& images,
+    const VulkanDescriptorNativeApi& descriptorApi) noexcept;
 
 struct VulkanCompositionPipelineResult
 {

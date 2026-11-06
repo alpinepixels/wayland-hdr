@@ -7,6 +7,7 @@
 #include "VideoOnlyCompositionShaderSet.h"
 
 #include <array>
+#include <utility>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -22,40 +23,28 @@ constexpr std::array<VkDescriptorSetLayoutBinding, 2> DescriptorBindings{
 }
 
 VulkanCompositionDescriptorSet::VulkanCompositionDescriptorSet(
-    VkDevice device,
     VkDescriptorSetLayout layout,
-    VkDescriptorPool pool,
-    VkDescriptorSet set,
+    VulkanDescriptorSetLease lease,
     VkSampler videoSampler,
     VkSampler guiSampler,
     GraphicsExecutionContextIdentity identity,
-    VulkanCompositionDescriptorImages images,
-    VulkanDescriptorNativeApi api) noexcept
-  : m_device(device),
-    m_layout(layout),
-    m_pool(pool),
-    m_set(set),
+    VulkanCompositionDescriptorImages images) noexcept
+  : m_layout(layout),
+    m_lease(std::move(lease)),
     m_videoSampler(videoSampler),
     m_guiSampler(guiSampler),
     m_identity(identity),
-    m_images(images),
-    m_api(api)
+    m_images(images)
 {
 }
 
-VulkanCompositionDescriptorSet::~VulkanCompositionDescriptorSet()
-{
-  if (m_videoSampler != VK_NULL_HANDLE)
-    m_api.destroySampler(m_device, m_videoSampler, nullptr);
-  if (m_guiSampler != VK_NULL_HANDLE)
-    m_api.destroySampler(m_device, m_guiSampler, nullptr);
-  if (m_pool != VK_NULL_HANDLE)
-    m_api.destroyDescriptorPool(m_device, m_pool, nullptr);
-}
+// Samplers are owned by the recycler state and the set returns to it through the lease;
+// neither is destroyed per descriptor instance.
+VulkanCompositionDescriptorSet::~VulkanCompositionDescriptorSet() = default;
 
 VulkanCompositionDescriptorBinding VulkanCompositionDescriptorSet::Binding() const noexcept
 {
-  return {m_set,
+  return {m_lease.Set(),
           m_images.videoImageView,
           m_images.guiImageView,
           m_images.videoLayout,
@@ -70,61 +59,53 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
     const VulkanCompositionDescriptorImages& images,
     const VulkanDescriptorNativeApi& api) noexcept
 {
+  // Standalone construction keeps the historical one-pool-per-set lifetime: the private
+  // recycler has no completion authority, so its pool and samplers are destroyed with the
+  // returned descriptor.
+  VulkanDescriptorSetRecycler recycler(
+      device.Get(), layout, nullptr,
+      VulkanDescriptorSetRecycler::StandaloneConfig(
+          VulkanCompositionDescriptorSamplersPerSet(images.mode)),
+      api);
+  return CreateVulkanCompositionDescriptorSet(device, recycler, images, api);
+}
+
+VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
+    const VulkanDevice& device, VulkanDescriptorSetRecycler& recycler,
+    const VulkanCompositionDescriptorImages& images,
+    const VulkanDescriptorNativeApi& api) noexcept
+{
   VulkanCompositionDescriptorSetResult result;
   const bool guiMode = images.mode != VulkanCompositionMode::VIDEO_ONLY;
   const bool videoMode = images.mode != VulkanCompositionMode::GUI_ONLY;
+  const VkDescriptorSetLayout layout = recycler.Layout();
   if (device.Get() == VK_NULL_HANDLE || layout == VK_NULL_HANDLE ||
+      recycler.Device() != device.Get() ||
       (guiMode && (images.guiImageView == VK_NULL_HANDLE ||
                    images.guiLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) ||
       (videoMode && (images.videoImageView == VK_NULL_HANDLE ||
                      images.videoLayout != VK_IMAGE_LAYOUT_GENERAL)))
     return result;
-
-  const uint32_t bindingCount = images.mode == VulkanCompositionMode::VIDEO_GUI ? 2 : 1;
-  VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, bindingCount};
-  VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
-                                      1, 1, &poolSize};
-  VkDescriptorPool pool{};
+  if (videoMode &&
+      images.videoSampling != VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP)
+    return result;
   if (!api.createDescriptorPool || !api.destroyDescriptorPool || !api.allocateDescriptorSets ||
-      !api.createSampler || !api.destroySampler || !api.updateDescriptorSets ||
-      api.createDescriptorPool(device.Get(), &poolInfo, nullptr, &pool) != VK_SUCCESS)
+      !api.createSampler || !api.destroySampler || !api.updateDescriptorSets)
     return result;
-  VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
-                                       pool, 1, &layout};
-  VkDescriptorSet set{};
-  if (api.allocateDescriptorSets(device.Get(), &allocate, &set) != VK_SUCCESS)
-  {
-    api.destroyDescriptorPool(device.Get(), pool, nullptr);
+
+  auto lease = recycler.Acquire();
+  if (!lease.IsValid())
     return result;
-  }
-  VkSamplerCreateInfo guiSamplerInfo{};
-  guiSamplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-  guiSamplerInfo.magFilter = VK_FILTER_NEAREST;
-  guiSamplerInfo.minFilter = VK_FILTER_NEAREST;
-  guiSamplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-  guiSamplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-  guiSamplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-  guiSamplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-  VkSampler guiSampler{};
-  if (guiMode && api.createSampler(device.Get(), &guiSamplerInfo, nullptr, &guiSampler) != VK_SUCCESS)
-  {
-    api.destroyDescriptorPool(device.Get(), pool, nullptr);
+  const VkSampler guiSampler =
+      guiMode ? recycler.Sampler(VulkanDescriptorSamplerKind::NEAREST_CLAMP) : VK_NULL_HANDLE;
+  if (guiMode && guiSampler == VK_NULL_HANDLE)
     return result;
-  }
-  VkSampler videoSampler{};
-  if (videoMode)
-  {
-    VkSamplerCreateInfo videoSamplerInfo = guiSamplerInfo;
-    videoSamplerInfo.magFilter = VK_FILTER_LINEAR;
-    videoSamplerInfo.minFilter = VK_FILTER_LINEAR;
-    if (images.videoSampling != VulkanCompositionVideoPlacement::SamplingPolicy::LINEAR_CLAMP ||
-        api.createSampler(device.Get(), &videoSamplerInfo, nullptr, &videoSampler) != VK_SUCCESS)
-    {
-      api.destroySampler(device.Get(), guiSampler, nullptr);
-      api.destroyDescriptorPool(device.Get(), pool, nullptr);
-      return result;
-    }
-  }
+  const VkSampler videoSampler =
+      videoMode ? recycler.Sampler(VulkanDescriptorSamplerKind::LINEAR_CLAMP) : VK_NULL_HANDLE;
+  if (videoMode && videoSampler == VK_NULL_HANDLE)
+    return result;
+
+  const VkDescriptorSet set = lease.Set();
   std::array<VkDescriptorImageInfo, 2> imagesInfo{
       VkDescriptorImageInfo{videoSampler, images.videoImageView, images.videoLayout},
       VkDescriptorImageInfo{guiSampler, images.guiImageView, images.guiLayout}};
@@ -153,9 +134,16 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imagesInfo[1], nullptr, nullptr};
     api.updateDescriptorSets(device.Get(), 1, writes.data(), 0, nullptr);
   }
-  result.descriptorSet = std::unique_ptr<VulkanCompositionDescriptorSet>(
-      new VulkanCompositionDescriptorSet(device.Get(), layout, pool, set, videoSampler, guiSampler,
-                                         device.ExecutionContext(), images, api));
+  try
+  {
+    result.descriptorSet = std::unique_ptr<VulkanCompositionDescriptorSet>(
+        new VulkanCompositionDescriptorSet(layout, std::move(lease), videoSampler, guiSampler,
+                                           device.ExecutionContext(), images));
+  }
+  catch (...)
+  {
+    result.descriptorSet.reset();
+  }
   return result;
 }
 

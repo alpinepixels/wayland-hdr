@@ -1635,6 +1635,57 @@ bool SubmitFreshTexturedGuiFrame(VulkanRuntimeBundle& bundle,
   const auto pendingEnd = firstBegin == VulkanGuiFrameStatus::SUCCESS
                               ? frame.EndFrame()
                               : VulkanGuiFrameStatus::INVALID_STATE;
+  if (firstBegin == VulkanGuiFrameStatus::SUCCESS &&
+      pendingConsume == VulkanGuiConsumerStatus::RECORDED &&
+      pendingEnd == VulkanGuiFrameStatus::SUCCESS)
+  {
+    if (state.submissions.size() != uploadSubmissionsBefore + 3)
+    {
+      ADD_FAILURE() << "pending-dependent GUI frame must submit upload, marker and draw";
+      return false;
+    }
+    const auto& upload = state.submissions[uploadSubmissionsBefore];
+    const auto& marker = state.submissions[uploadSubmissionsBefore + 1];
+    const auto& draw = state.submissions[uploadSubmissionsBefore + 2];
+    if (upload.commandBufferCount != 1 || marker.commandBufferCount != 0 ||
+        marker.signalValues.size() != 1 || marker.signalSemaphores.size() != 1 ||
+        marker.signalValues[0] == 0 || draw.commandBufferCount != 1 ||
+        draw.waitValues.size() != 1 || draw.waitSemaphores.size() != 1 ||
+        draw.waitStages.size() != 1 || draw.signalValues.size() != 1 ||
+        draw.signalSemaphores.size() != 1 ||
+        draw.waitValues[0] != marker.signalValues[0] ||
+        draw.waitSemaphores[0] != marker.signalSemaphores[0] ||
+        draw.waitStages[0] != VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT ||
+        draw.signalSemaphores[0] != marker.signalSemaphores[0] ||
+        draw.signalValues[0] <= marker.signalValues[0] ||
+        (!state.autoComplete && state.completedValue >= marker.signalValues[0]))
+    {
+      ADD_FAILURE() << "pending GUI upload must be ordered by its exact timeline and fragment wait";
+      return false;
+    }
+    if (!state.autoComplete)
+    {
+      if (frame.Poll() != VulkanGuiConsumerStatus::PENDING)
+      {
+        ADD_FAILURE() << "GUI draw completed before its dependent submission";
+        return false;
+      }
+      state.completedValue = marker.signalValues[0];
+      if (frame.Poll() != VulkanGuiConsumerStatus::PENDING)
+      {
+        ADD_FAILURE() << "upload completion alone cannot retire the dependent GUI draw";
+        return false;
+      }
+      state.completedValue = draw.signalValues[0];
+    }
+    if (frame.Poll() != VulkanGuiConsumerStatus::RECORDED ||
+        !frame.MaterializationComplete() || !frame.HasCurrentContent())
+    {
+      ADD_FAILURE() << "the exact completed dependent draw did not publish GUI content";
+      return false;
+    }
+    return true;
+  }
   if (firstBegin != VulkanGuiFrameStatus::SUCCESS ||
       pendingConsume != VulkanGuiConsumerStatus::PENDING ||
       pendingEnd != VulkanGuiFrameStatus::NO_WORK)
@@ -1847,7 +1898,7 @@ VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
     VideoGraphAttachState* videoAttachState = nullptr,
     std::size_t pqOutputTargetCount = 0,
     VulkanGuiTextureUploadNativeApi textureUploadApi = {},
-    VulkanGuiOffscreenDrawNativeApi guiDrawApi = {})
+    VulkanGuiOffscreenDrawNativeApi guiDrawApi = NativeGuiDrawApi())
 {
   using KODI::VIDEO::OutputColorPrimaries;
   using KODI::WINDOWING::WAYLAND::WaylandNativeSurfaceSnapshot;
@@ -4060,8 +4111,8 @@ TEST(VulkanNativeRuntimeBuilderTest,
 
   KODI::RENDERING::VULKAN::TEST::ScopedVulkanGuiTextureTestServices guiServices;
   NativeRuntimeGuiTexture guiTexture{0x2d};
-  ASSERT_TRUE(SubmitFreshTexturedGuiFrame(bundle, state, guiTexture));
   state.autoComplete = false;
+  ASSERT_TRUE(SubmitFreshTexturedGuiFrame(bundle, state, guiTexture));
 
   auto input = GuiOnlyFrameInput();
   input.outputTransform = bundle.OutputTransform();
