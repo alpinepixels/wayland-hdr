@@ -20,6 +20,19 @@ per-frame text records, pass `--diagnostics=video,color` (or a comma-separated s
 categories) to `collect-fedora-wayland.sh`; `--diagnostics=all` enables all ordinary categories.
 The selected value is recorded with the flight configuration and is not required for FlightRecorder
 capture. Do not set this option for ordinary playback.
+
+The supervised collector defaults to capture first and does not run the potentially expensive
+analyzer unless `--analyze-after-capture` or `KODI_FLIGHT_ANALYZE=1` is supplied. The raw
+`.tar.zst` archive is created before optional analysis, so analysis failure or cancellation cannot
+prevent evidence preservation. Analysis writes beside the immutable flight directory; it can be
+repeated later with `collect-fedora-wayland.sh --analyze-only FLIGHT_DIRECTORY
+[ANALYSIS_DIRECTORY]`. A sibling status file distinguishes `COMPLETED`, `FAILED`, `INTERRUPTED`
+and `SKIPPED`. `--capture-only` launches the supervised capture but skips all Kodi/helper builds and
+post-capture analysis; `KODI_FLIGHT_SKIP_BUILD=1` remains available when using a selected existing
+binary. Before a `kodi` build target, the wrapper refuses to overwrite an existing runtime binary
+unless `KODI_FLIGHT_ALLOW_BINARY_REBUILD=1` is explicitly set. Capture records the selected binary
+SHA-256/build ID and exact launch command. A normal Kodi exit is not evidence of successful physical
+playback; the wrapper records that playback observation separately for operator review.
 Resource-admission events use owner-local attempt IDs and slot observations. The analyzer emits
 `admission_attempts.csv`, `resource_admission_slots.csv`,
 `resource_admission_owner_state.csv`, and `resource_admission_summary.csv`; a missing slot record

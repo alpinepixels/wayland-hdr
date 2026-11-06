@@ -1,13 +1,76 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ANALYZER=${KODI_FLIGHT_ANALYZER:-$SCRIPT_DIR/analyze.py}
+
+# Analysis can be repeated independently from an extracted raw flight directory. It writes
+# outside that directory, so the immutable capture archive is never changed or lost.
+if [[ ${1:-} == --analyze-only ]]; then
+  shift
+  if (($# < 1 || $# > 2)); then
+    printf 'Usage: %s --analyze-only FLIGHT_DIRECTORY [ANALYSIS_DIRECTORY]\n' "$0" >&2
+    exit 2
+  fi
+  FLIGHT_DIR=$1
+  if [[ ! -d "$FLIGHT_DIR" || ! -s "$FLIGHT_DIR/kodi/vulkan-flight.jsonl" ]]; then
+    printf 'Analysis input must be an extracted flight directory with kodi/vulkan-flight.jsonl.\n' >&2
+    exit 2
+  fi
+  ANALYSIS_OUT=${2:-"$FLIGHT_DIR.analysis-$(date -u +%Y%m%dT%H%M%SZ)"}
+  ANALYSIS_STATUS_FILE="$ANALYSIS_OUT.status.txt"
+  mkdir -p "$ANALYSIS_OUT"
+  ANALYSIS_LOG="$ANALYSIS_OUT/analyze.log"
+  ANALYSIS_COMMAND=(python3 "$ANALYZER" "$FLIGHT_DIR/kodi/vulkan-flight.jsonl" --out "$ANALYSIS_OUT")
+  printf 'analysis_status=RUNNING\ncommand=' > "$ANALYSIS_STATUS_FILE"
+  printf '%q ' "${ANALYSIS_COMMAND[@]}" >> "$ANALYSIS_STATUS_FILE"
+  printf '\ninput=%s\noutput=%s\n' "$FLIGHT_DIR" "$ANALYSIS_OUT" >> "$ANALYSIS_STATUS_FILE"
+  printf 'Starting independent flight analysis. Log: %s\n' "$ANALYSIS_LOG"
+  printf 'command='; printf '%q ' "${ANALYSIS_COMMAND[@]}"; printf '\n'
+  ANALYZER_PID=
+  stop_analysis_only()
+  {
+    local signal_name=$1 exit_code=$2
+    trap - INT TERM HUP
+    if [[ -n "${ANALYZER_PID:-}" ]]; then
+      kill -TERM "$ANALYZER_PID" 2>/dev/null || true
+      wait "$ANALYZER_PID" 2>/dev/null || true
+    fi
+    printf 'analysis_status=INTERRUPTED\nsignal=%s\nexit_status=%s\n' \
+      "$signal_name" "$exit_code" >> "$ANALYSIS_STATUS_FILE"
+    exit "$exit_code"
+  }
+  trap 'stop_analysis_only INT 130' INT
+  trap 'stop_analysis_only TERM 143' TERM
+  trap 'stop_analysis_only HUP 129' HUP
+  set +e
+  "${ANALYSIS_COMMAND[@]}" > "$ANALYSIS_LOG" 2>&1 &
+  ANALYZER_PID=$!
+  wait "$ANALYZER_PID"
+  ANALYSIS_STATUS=$?
+  ANALYZER_PID=
+  set -e
+  trap - INT TERM HUP
+  if (( ANALYSIS_STATUS == 0 )); then
+    printf 'analysis_status=COMPLETED\nexit_status=0\n' >> "$ANALYSIS_STATUS_FILE"
+  else
+    printf 'analysis_status=FAILED\nexit_status=%s\n' "$ANALYSIS_STATUS" >> "$ANALYSIS_STATUS_FILE"
+  fi
+  tail -n 30 "$ANALYSIS_LOG"
+  exit "$ANALYSIS_STATUS"
+fi
+
 SRC=${KODI_SOURCE:-/home/dana/kodi-wayland-hdr}
 BUILD=${KODI_BUILD:-/home/dana/kodi-wayland-hdr-build}
+KODI_BIN_EXPLICIT=${KODI_BIN+x}
 BIN=${KODI_BIN:-$BUILD/kodi.bin}
 DESKTOP=${XDG_DESKTOP_DIR:-$HOME/Desktop}
 VIDEO_MODE=${KODI_VULKAN_VIDEO_MODE:-NORMAL}
 FLIGHT_PROFILE=${KODI_VULKAN_FLIGHT_PROFILE:-FULL}
 SCENARIO=${KODI_FLIGHT_SCENARIO:-unspecified}
+CAPTURE_ONLY=${KODI_FLIGHT_CAPTURE_ONLY:-0}
+RUN_ANALYSIS=${KODI_FLIGHT_ANALYZE:-0}
+if [[ $CAPTURE_ONLY == 1 ]]; then RUN_ANALYSIS=0; fi
 case "$FLIGHT_PROFILE" in
   FULL|CLOCK_CADENCE|VULKAN_PRESENTATION|SHUTDOWN_OWNERSHIP|SLOT_ADMISSION|OWNER_PROGRESS|RENDERER_COMPARISON) ;;
   *)
@@ -30,6 +93,8 @@ KODI_ARGS=()
 diagnostics_argument_seen=0
 for argument in "$@"; do
   case "$argument" in
+    --capture-only) CAPTURE_ONLY=1; RUN_ANALYSIS=0 ;;
+    --analyze-after-capture) RUN_ANALYSIS=1 ;;
     --diagnostics=*)
       if (( diagnostics_argument_seen )); then
         printf 'Specify --diagnostics only once.\n' >&2
@@ -59,6 +124,15 @@ if [[ -n "$DIAGNOSTIC_CATEGORIES" ]]; then
   export KODI_VULKAN_DIAGNOSTICS="$DIAGNOSTIC_CATEGORIES"
 else
   unset KODI_VULKAN_DIAGNOSTICS || true
+fi
+if [[ "$CAPTURE_ONLY" == 1 && "$RUN_ANALYSIS" == 1 ]]; then
+  printf 'Capture-only mode cannot run post-capture analysis.\n' >&2
+  exit 2
+fi
+if [[ "$CAPTURE_ONLY" != 0 && "$CAPTURE_ONLY" != 1 ]] ||
+   [[ "$RUN_ANALYSIS" != 0 && "$RUN_ANALYSIS" != 1 ]]; then
+  printf 'KODI_FLIGHT_CAPTURE_ONLY and KODI_FLIGHT_ANALYZE must be 0 or 1.\n' >&2
+  exit 2
 fi
 if [[ ! -x "$BIN" ]]; then
   printf 'Preflight failed: Kodi binary is not executable: %s\n' "$BIN" >&2
@@ -98,7 +172,7 @@ if [[ -n "$requested_windowing" ]]; then
   esac
 fi
 if [[ ${KODI_FLIGHT_DRY_RUN:-0} == 1 ]]; then
-  if [[ ! -r "$SRC/AGENTS.md" || ! -r "$(dirname "$0")/analyze.py" ]]; then
+  if [[ ! -r "$SRC/AGENTS.md" || ! -r "$ANALYZER" ]]; then
     printf 'Preflight failed: source or analyzer path is unavailable.\n' >&2
     exit 2
   fi
@@ -122,6 +196,7 @@ if [[ ${KODI_FLIGHT_DRY_RUN:-0} == 1 ]]; then
   printf '%q ' "$BIN" "${KODI_ARGS[@]}"
   printf '\n'
   printf 'diagnostic_categories=%s\n' "${DIAGNOSTIC_CATEGORIES:-disabled}"
+  printf 'capture_only=%s\nanalysis=%s\n' "$CAPTURE_ONLY" "$RUN_ANALYSIS"
   exit 0
 fi
 mkdir -p "$DESKTOP"
@@ -134,6 +209,47 @@ printf 'Evidence directory: %s\n' "$OUT"
 printf 'Source: %s\nBuild: %s\nBinary: %s\n' "$SRC" "$BUILD" "$BIN"
 date --iso-8601=ns > "$OUT/start-wallclock.txt"
 date -u --iso-8601=ns > "$OUT/start-utc.txt"
+
+KODI_PID=
+DRM_SNAPSHOT_PID=
+RAW_ARCHIVE_CREATED=0
+stop_drm_snapshotter()
+{
+  if [[ -n "${DRM_SNAPSHOT_PID:-}" ]]; then
+    kill "$DRM_SNAPSHOT_PID" 2>/dev/null || true
+    wait "$DRM_SNAPSHOT_PID" 2>/dev/null || true
+    DRM_SNAPSHOT_PID=
+  fi
+}
+preserve_interrupted_capture()
+{
+  local signal_name=$1 exit_code=$2
+  trap - INT TERM HUP
+  stop_drm_snapshotter
+  if [[ -n "${KODI_PID:-}" ]]; then
+    kill -TERM "$KODI_PID" 2>/dev/null || true
+    wait "$KODI_PID" 2>/dev/null || true
+    KODI_PID=
+  fi
+  printf 'capture_status=INTERRUPTED\nsignal=%s\nexit_status=%s\n' \
+    "$signal_name" "$exit_code" > "$OUT/capture-status.txt"
+  date --iso-8601=ns > "$OUT/interrupt-time.txt"
+  local profile_data=${KODI_DATA:-"$HOME/.kodi"}
+  if [[ -f "$profile_data/temp/kodi.log" ]]; then
+    cp "$profile_data/temp/kodi.log" "$OUT/kodi/kodi.log" || true
+    printf 'COPIED_DURING_INTERRUPTION source=%s\n' \
+      "$profile_data/temp/kodi.log" > "$OUT/kodi/kodi-log-status.txt"
+  fi
+  if (( RAW_ARCHIVE_CREATED == 0 )); then
+    tar --zstd -cf "$ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")" || true
+  fi
+  printf 'Interrupted capture preserved at %s\n' "$ARCHIVE" >&2
+  exit "$exit_code"
+}
+trap 'preserve_interrupted_capture INT 130' INT
+trap 'preserve_interrupted_capture TERM 143' TERM
+trap 'preserve_interrupted_capture HUP 129' HUP
+
 git -C "$SRC" rev-parse HEAD > "$OUT/source-head.txt"
 git -C "$SRC" branch --show-current > "$OUT/source-branch.txt"
 git -C "$SRC" status --porcelain=v2 --branch > "$OUT/source-status.txt"
@@ -161,7 +277,11 @@ kscreen-doctor -o > "$OUT/system/kscreen-output.txt" 2>&1 || true
 vulkaninfo --summary > "$OUT/system/vulkan-summary.txt" 2>&1 || true
 pw-cli info 0 > "$OUT/system/pipewire-info.txt" 2>&1 || true
 
-if [[ ${KODI_FLIGHT_SKIP_BUILD:-0} == 1 ]]; then
+if [[ "$CAPTURE_ONLY" == 1 ]]; then
+  BUILD_STATUS=0
+  printf 'SKIPPED (capture-only mode; no Kodi or helper compilation requested)\n' \
+    > "$OUT/build/build.log"
+elif [[ ${KODI_FLIGHT_SKIP_BUILD:-0} == 1 ]]; then
   if [[ ! -x "$BIN" ]]; then
     printf 'Requested existing binary is not executable: %s\n' "$BIN" >&2
     exit 2
@@ -183,6 +303,18 @@ else
       *) printf 'Unsupported flight build target: %s\n' "$target" >&2; exit 2 ;;
     esac
   done
+  if [[ " ${BUILD_TARGETS[*]} " == *" kodi "* ]]; then
+    if [[ "${KODI_BIN_EXPLICIT:-}" == x && "$(readlink -m "$BIN")" != "$(readlink -m "$BUILD/kodi.bin")" ]]; then
+      printf 'Refusing to build kodi in %s while KODI_BIN selects a different executable: %s\n' \
+        "$BUILD" "$BIN" >&2
+      exit 2
+    fi
+    if [[ -x "$BIN" && ${KODI_FLIGHT_ALLOW_BINARY_REBUILD:-0} != 1 ]]; then
+      printf 'Refusing to overwrite existing runtime executable %s; use KODI_FLIGHT_SKIP_BUILD=1 or explicitly authorize with KODI_FLIGHT_ALLOW_BINARY_REBUILD=1.\n' \
+        "$BIN" >&2
+      exit 2
+    fi
+  fi
   printf '\nBuilding targets: %s (live output and full log: %s/build/build.log).\n' \
     "${BUILD_TARGETS[*]}" "$OUT"
   set +e
@@ -197,6 +329,17 @@ if (( BUILD_STATUS != 0 )); then
   exit "$BUILD_STATUS"
 fi
 sha256sum "$BIN" > "$OUT/binary-sha256.txt"
+BIN_SHA256=$(awk '{print $1}' "$OUT/binary-sha256.txt")
+if [[ -n ${KODI_FLIGHT_EXPECTED_BINARY_SHA256:-} &&
+      "$BIN_SHA256" != "$KODI_FLIGHT_EXPECTED_BINARY_SHA256" ]]; then
+  printf 'Executable SHA-256 does not match KODI_FLIGHT_EXPECTED_BINARY_SHA256.\n' >&2
+  exit 2
+fi
+printf 'sha256=%s\npath=%s\n' "$BIN_SHA256" "$BIN" > "$OUT/binary-identity.txt"
+if command -v readelf >/dev/null 2>&1; then
+  BUILD_ID=$(readelf -n "$BIN" 2>/dev/null | sed -n 's/.*Build ID: //p' | head -n 1 || true)
+  printf 'build_id=%s\n' "${BUILD_ID:-unavailable}" >> "$OUT/binary-identity.txt"
+fi
 ldd "$BIN" > "$OUT/system/binary-libraries.txt" 2>&1 || true
 pkg-config --modversion libplacebo libavcodec libavutil > "$OUT/system/media-library-versions.txt" 2>&1 || true
 
@@ -213,6 +356,10 @@ export KODI_VULKAN_FLIGHT_RECORDER="$OUT/kodi/vulkan-flight.jsonl"
 # bounded maximum to leave headroom for a zero-loss capture; callers may lower/override it.
 export KODI_VULKAN_FLIGHT_RECORDER_EVENTS=${KODI_VULKAN_FLIGHT_RECORDER_EVENTS:-4000000}
 export KODI_VULKAN_FLIGHT_PROFILE="$FLIGHT_PROFILE"
+if [[ "$(sha256sum "$BIN" | awk '{print $1}')" != "$BIN_SHA256" ]]; then
+  printf 'Executable changed after identity capture; refusing to launch.\n' >&2
+  exit 2
+fi
 {
   printf 'recorder_path=%s\n' "$KODI_VULKAN_FLIGHT_RECORDER"
   printf 'event_capacity=%s\n' "$KODI_VULKAN_FLIGHT_RECORDER_EVENTS"
@@ -232,23 +379,19 @@ printf '\n' >> "$OUT/kodi/command.txt"
 date --iso-8601=ns > "$OUT/kodi/launch-time.txt"
 date +%s > "$OUT/kodi/launch-epoch.txt"
 date +%s%N > "$OUT/kodi/launch-epoch-ns.txt"
-"$(dirname "$0")/capture-drm-link-snapshots.sh" "$OUT/system/drm-link-snapshots.txt" &
-DRM_SNAPSHOT_PID=$!
-stop_drm_snapshotter()
-{
-  if [[ -n "${DRM_SNAPSHOT_PID:-}" ]]; then
-    kill "$DRM_SNAPSHOT_PID" 2>/dev/null || true
-    wait "$DRM_SNAPSHOT_PID" 2>/dev/null || true
-    DRM_SNAPSHOT_PID=
-  fi
-}
-trap stop_drm_snapshotter EXIT INT TERM
+if [[ ${KODI_FLIGHT_SKIP_DRM_SNAPSHOT:-0} != 1 ]]; then
+  "$SCRIPT_DIR/capture-drm-link-snapshots.sh" "$OUT/system/drm-link-snapshots.txt" &
+  DRM_SNAPSHOT_PID=$!
+fi
 set +e
-"$BIN" "${KODI_ARGS[@]}" > "$OUT/kodi/console.log" 2>&1
+"$BIN" "${KODI_ARGS[@]}" > "$OUT/kodi/console.log" 2>&1 &
+KODI_PID=$!
+wait "$KODI_PID"
 KODI_STATUS=$?
+KODI_PID=
 set -e
 stop_drm_snapshotter
-trap - EXIT INT TERM
+trap - INT TERM HUP
 printf '%s\n' "$KODI_STATUS" > "$OUT/kodi/exit-status.txt"
 date --iso-8601=ns > "$OUT/kodi/exit-time.txt"
 KODI_PROFILE_DATA=${KODI_DATA:-"$HOME/.kodi"}
@@ -284,26 +427,24 @@ journalctl --user -u pipewire --since "$SINCE" \
   > "$OUT/system/pipewire-journal.txt" 2>&1 || true
 coredumpctl info --since "$SINCE" > "$OUT/system/coredumps.txt" 2>&1 || true
 
-mkdir -p "$OUT/analysis"
-set +e
-python3 "$(dirname "$0")/analyze.py" "$OUT/kodi/vulkan-flight.jsonl" \
-  --out "$OUT/analysis" > "$OUT/analysis-summary.txt" 2>&1
-ANALYSIS_STATUS=$?
-set -e
-printf '%s\n' "$ANALYSIS_STATUS" > "$OUT/analysis/exit-status.txt"
+printf 'capture_status=CAPTURED\nkodi_exit_status=%s\n' "$KODI_STATUS" \
+  > "$OUT/capture-status.txt"
+printf 'operator_observation=NOT_RECORDED\nphysical_playback_qualification=NOT_ESTABLISHED\n' \
+  > "$OUT/kodi/playback-observation.txt"
+# Package the raw evidence before optional analysis. Analysis output can be very large and
+# must never delay or prevent preservation of the original capture.
 tar --zstd -cf "$ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")"
-printf 'Kodi exit=%s; evidence archive=%s\n' "$KODI_STATUS" "$ARCHIVE"
+RAW_ARCHIVE_CREATED=1
+printf 'Kodi exit=%s; raw evidence archive=%s\n' "$KODI_STATUS" "$ARCHIVE"
 if (( KODI_STATUS != 0 )); then exit "$KODI_STATUS"; fi
-if (( ANALYSIS_STATUS != 0 )); then
-  printf 'Flight analysis failed; normal Kodi process exit is not qualified startup/playback.\n' >&2
-  exit 1
-fi
 if [[ ! -s "$OUT/kodi/kodi.log" ]] ||
    ! rg -q 'Starting Kodi \(' "$OUT/kodi/runtime-selection-evidence.txt" ||
    ! rg -q 'RENDERER-SELECTION .*result=ACCEPTED' "$OUT/kodi/runtime-selection-evidence.txt" ||
    ! rg -q 'VIDEO-DECODE .*selected=' "$OUT/kodi/runtime-selection-evidence.txt" ||
    ! rg -q 'GUI-OUTPUT .*result=ACCEPTED' "$OUT/kodi/runtime-selection-evidence.txt"; then
   printf 'Flight lacks current-run Kodi startup and renderer/decode/GUI selection evidence.\n' >&2
+  printf 'capture_qualification=FAILED reason=STARTUP_SELECTION_EVIDENCE\n' \
+    > "$OUT.qualification.txt"
   exit 1
 fi
 if ! python3 - "$OUT/kodi/vulkan-flight.jsonl" <<'PY'
@@ -321,7 +462,62 @@ if header.get("schema") not in (1, 2) or not any(
 PY
 then
   printf 'No valid flight trace containing actual decoder/video-producer events; process exit alone is not success.\n' >&2
+  printf 'capture_qualification=FAILED reason=NO_VALID_VIDEO_FLIGHT_EVENTS\n' \
+    > "$OUT.qualification.txt"
   exit 1
 fi
-printf 'Qualified startup and video trace; evidence archive=%s\n' "$ARCHIVE"
+printf 'capture_evidence=STARTUP_AND_VIDEO_TRACE_PRESENT\nphysical_playback=NOT_ASSESSED\n' \
+  > "$OUT.qualification.txt"
+if [[ "$RUN_ANALYSIS" == 1 ]]; then
+  ANALYSIS_OUT="$OUT.analysis"
+  ANALYSIS_STATUS_FILE="$OUT.analysis-status.txt"
+  ANALYSIS_LOG="$ANALYSIS_OUT/analyze.log"
+  mkdir -p "$ANALYSIS_OUT"
+  ANALYSIS_COMMAND=(python3 "$ANALYZER" "$OUT/kodi/vulkan-flight.jsonl" --out "$ANALYSIS_OUT")
+  printf 'analysis_status=RUNNING\ncommand=' > "$ANALYSIS_STATUS_FILE"
+  printf '%q ' "${ANALYSIS_COMMAND[@]}" >> "$ANALYSIS_STATUS_FILE"
+  printf '\ninput_archive=%s\noutput=%s\n' "$ARCHIVE" "$ANALYSIS_OUT" \
+    >> "$ANALYSIS_STATUS_FILE"
+  printf 'Starting optional analysis after raw archive is safe. Log: %s\n' "$ANALYSIS_LOG"
+  ANALYZER_PID=
+  preserve_interrupted_analysis()
+  {
+    local signal_name=$1 exit_code=$2
+    trap - INT TERM HUP
+    if [[ -n "${ANALYZER_PID:-}" ]]; then
+      kill -TERM "$ANALYZER_PID" 2>/dev/null || true
+      wait "$ANALYZER_PID" 2>/dev/null || true
+      ANALYZER_PID=
+    fi
+    printf 'analysis_status=INTERRUPTED\nsignal=%s\nexit_status=%s\nraw_archive=%s\n' \
+      "$signal_name" "$exit_code" "$ARCHIVE" > "$ANALYSIS_STATUS_FILE"
+    printf 'Analysis interrupted; raw archive remains at %s\n' "$ARCHIVE" >&2
+    exit "$exit_code"
+  }
+  trap 'preserve_interrupted_analysis INT 130' INT
+  trap 'preserve_interrupted_analysis TERM 143' TERM
+  trap 'preserve_interrupted_analysis HUP 129' HUP
+  set +e
+  "${ANALYSIS_COMMAND[@]}" > "$ANALYSIS_LOG" 2>&1 &
+  ANALYZER_PID=$!
+  wait "$ANALYZER_PID"
+  ANALYSIS_STATUS=$?
+  ANALYZER_PID=
+  set -e
+  trap - INT TERM HUP
+  if (( ANALYSIS_STATUS == 0 )); then
+    printf 'analysis_status=COMPLETED\nexit_status=0\n' >> "$ANALYSIS_STATUS_FILE"
+  else
+    printf 'analysis_status=FAILED\nexit_status=%s\n' "$ANALYSIS_STATUS" >> \
+      "$ANALYSIS_STATUS_FILE"
+    printf 'Analysis failed; the raw archive remains available.\n' >&2
+    exit 1
+  fi
+else
+  printf 'analysis_status=SKIPPED\nreason=OPT_IN_ONLY\nraw_archive=%s\n' \
+    "$ARCHIVE" > "$OUT.analysis-status.txt"
+fi
+printf 'Capture integrity checks passed (startup selection and video-path trace events).\n'
+printf 'Physical playback observation is not assessed by this wrapper.\n'
+printf 'Raw evidence archive=%s\n' "$ARCHIVE"
 exit 0
