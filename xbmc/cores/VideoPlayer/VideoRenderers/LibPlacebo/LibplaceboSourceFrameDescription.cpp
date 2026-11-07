@@ -157,8 +157,19 @@ bool CopyDolbyVisionReshape(const KODI::VIDEO::DolbyVisionReshapeState& source,
       return false;
     }
     destinationComponent.num_pivots = sourceComponent.pivots.size();
-    std::copy(sourceComponent.pivots.begin(), sourceComponent.pivots.end(),
-              destinationComponent.pivots);
+    for (std::size_t pivot = 0; pivot < sourceComponent.pivots.size(); ++pivot)
+    {
+#if PL_API_VER >= 387
+      // Kodi stores FFmpeg's pivot codes normalized by (2^BL_bit_depth - 1).
+      // libplacebo 7.387 changed this field to pivot_code / 2^BL_bit_depth.
+      const double pivotScale =
+          1.0 - std::ldexp(1.0, -static_cast<int>(source.baseLayerBitDepth));
+      destinationComponent.pivots[pivot] =
+          static_cast<float>(sourceComponent.pivots[pivot] * pivotScale);
+#else
+      destinationComponent.pivots[pivot] = static_cast<float>(sourceComponent.pivots[pivot]);
+#endif
+    }
     for (std::size_t piece = 0; piece < sourceComponent.pieces.size(); ++piece)
     {
       const auto& sourcePiece = sourceComponent.pieces[piece];
@@ -195,6 +206,11 @@ bool CopyDolbyVisionReshape(const KODI::VIDEO::DolbyVisionReshapeState& source,
       output.deadzone_threshold = static_cast<float>(
           coefficientScale * (static_cast<double>(input.linearDeadzoneThreshold) -
                               0.5 * static_cast<double>(input.linearDeadzoneSlope)));
+#if PL_API_VER >= 387
+      // 7.387 uses this bound when composing FEL residuals. Kodi's owned
+      // inputMaximum is the unscaled VDR code value from the parsed RPU.
+      output.hdr_in_max = static_cast<float>(coefficientScale * input.inputMaximum);
+#endif
     }
   }
 #else

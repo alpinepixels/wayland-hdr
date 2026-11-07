@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 
+#include <libplacebo/config.h>
+
 extern "C"
 {
 #include <libavutil/hdr_dynamic_metadata.h>
@@ -197,6 +199,8 @@ VideoColorRenderRequest DolbyVisionRequest(VideoSourceClassification classificat
   auto request = SourceRequest(classification, transfer);
   const uint8_t profile = classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5
                               ? 5
+                              : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7
+                                  ? 7
                               : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10
                                   ? 10
                               : 8;
@@ -999,6 +1003,52 @@ TEST_F(LibplaceboStaticColorExecutionTest,
     EXPECT_FLOAT_EQ(frame.repr.dovi->comp[1].poly_coeffs[0][0], 1.01F);
   }
 }
+
+#if PL_API_VER >= 387 && defined(PL_HAVE_DOVI)
+TEST_F(LibplaceboStaticColorExecutionTest,
+       Libplacebo387UsesCodeDepthPivotsAndFELInputMaximum)
+{
+  auto request = DolbyVisionRequest(VideoSourceClassification::DOLBY_VISION_PROFILE_7,
+                                    DolbyVisionReshapeMode::REQUIRED);
+  auto& reshape = request.source.dolbyVisionReshape;
+  reshape.components[0].pivots = {0.0, 512.0 / 1023.0, 1.0};
+
+  pl_frame frame{};
+  LibplaceboFrameDescriptionBacking backing;
+  ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(request, ImportedSourceLayout(), frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  ASSERT_EQ(PopulateLibplaceboDolbyVisionDescription(request, backing, frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  ASSERT_TRUE(backing.dolbyVision.has_value());
+  EXPECT_FLOAT_EQ(backing.dolbyVision->comp[0].pivots[0], 0.0F);
+  EXPECT_FLOAT_EQ(backing.dolbyVision->comp[0].pivots[1], 512.0F / 1024.0F);
+  EXPECT_FLOAT_EQ(backing.dolbyVision->comp[0].pivots[2], 1023.0F / 1024.0F);
+
+  request.source.dolbyVision->enhancementLayerPresent = true;
+  request.source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  reshape.residualDisabled = false;
+  reshape.hasNlq = true;
+  reshape.horizontalPartitions = 1;
+  reshape.verticalPartitions = 1;
+  reshape.nlqPivots = {1, 2};
+  reshape.coefficientLog2Denominator = 12;
+  reshape.nlq[0] = {32, 2048, 128, 64};
+  reshape.nlq[1].inputMaximum = 4096;
+  reshape.nlq[2].inputMaximum = 4096;
+  ASSERT_TRUE(IsS084DolbyVisionFelProcessingAdmitted(request));
+
+  frame = {};
+  backing = {};
+  ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(request, ImportedSourceLayout(), frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  ASSERT_EQ(PopulateLibplaceboDolbyVisionDescription(request, backing, frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  ASSERT_TRUE(backing.dolbyVision.has_value());
+  ASSERT_TRUE(backing.dolbyVision->nlq_active);
+  EXPECT_FLOAT_EQ(backing.dolbyVision->nlq[0].hdr_in_max, 0.5F);
+  EXPECT_FLOAT_EQ(backing.dolbyVision->nlq[1].hdr_in_max, 1.0F);
+}
+#endif
 
 TEST_F(LibplaceboStaticColorExecutionTest, DolbyVisionNlqOrResidualNeverReachesLibplacebo)
 {
