@@ -6175,6 +6175,50 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_NE(WaylandVulkanOutputRealizationTestAccess::LastSuccessorGateDiagnosticKey(system),
             repeatedBlockedDiagnostic);
 
+  // An SDR picture executed on the active SDR runtime commits its own GUI_ONLY -> VIDEO_GUI
+  // contract change. The SDR environment successor carrying that exact correlation owns it and
+  // may stage; a foreign correlation, or the same request after activation reservation, may not.
+  OutputPresentationAuthorization sdrVideoAuthorization{
+      OutputAuthorizationOwner::PRESENTATION, {9, 50, 3}, RenderFrameHandle{1, 2}, 1, 1, 1,
+      std::nullopt};
+  auto sdrVideoContracts = promotedContracts;
+  sdrVideoContracts.videoRenderTargetRequired = true;
+  ASSERT_TRUE(active.OutputEnvironment()->range);
+  sdrVideoContracts.surface.range = *active.OutputEnvironment()->range;
+  KODI::VIDEO::OutputCoordinatorResult sdrPending;
+  {
+    auto& transitionService = system.GetVideoOutputTransitionService();
+    std::scoped_lock serviceLock(transitionService.Mutex());
+    sdrPending = transitionService.Observer().Coordinator().Request(
+        sdrVideoAuthorization, sdrVideoContracts, 100, true);
+  }
+  ASSERT_EQ(sdrPending.code, OutputCoordinatorResultCode::REQUESTED);
+  ASSERT_TRUE(sdrPending.correlation);
+  auto sdrVideoSuccessor = desired;
+  sdrVideoSuccessor.outputTransitionCorrelation = sdrPending.correlation;
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
+      system, active, sdrVideoSuccessor, TEST::GuiOnlySnapshot(sdrVideoSuccessor, 1)));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::LastSuccessorGateReason(system),
+            "QUALIFIED_COEXISTENCE");
+
+  auto foreignSdrVideoSuccessor = sdrVideoSuccessor;
+  ++foreignSdrVideoSuccessor.outputTransitionCorrelation->transitionGeneration;
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
+      system, active, foreignSdrVideoSuccessor,
+      TEST::GuiOnlySnapshot(foreignSdrVideoSuccessor, 1)));
+
+  // Without the environment change there is no SDR successor route to own the transition.
+  auto unchangedSdrVideoSuccessor = sdrVideoSuccessor;
+  unchangedSdrVideoSuccessor.outputEnvironment = *active.OutputEnvironment();
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
+      system, active, unchangedSdrVideoSuccessor,
+      TEST::GuiOnlySnapshot(unchangedSdrVideoSuccessor, 1)));
+  {
+    auto& transitionService = system.GetVideoOutputTransitionService();
+    std::scoped_lock serviceLock(transitionService.Mutex());
+    EXPECT_TRUE(transitionService.Observer().Coordinator().RequalifyActive());
+  }
+
   ASSERT_TRUE(active.BeginQuiesce());
   EXPECT_TRUE(DrainBundle(active, state));
   ASSERT_TRUE(active.DetachVideoGraph());

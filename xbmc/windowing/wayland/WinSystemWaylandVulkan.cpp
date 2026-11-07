@@ -8872,6 +8872,35 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
       desired.outputEnvironment.guiReferenceWhiteNits ==
           activeEnvironment->guiReferenceWhiteNits;
 
+  // The SDR counterpart of ownsPendingVideoTransition. An SDR video picture executed on the
+  // active SDR runtime commits the GUI_ONLY -> VIDEO_GUI contract change, and that exact
+  // correlation is carried by the desired recipe of the SDR environment successor it requires.
+  // SDR has no S/I/G preparation intent, so ownership is proven by the exact pending correlation,
+  // the presentation-owned authorization and an SDR VIDEO_GUI contract in the same SDR domain as
+  // the active output. Any activation reservation or destructive attempt still blocks staging.
+  const bool ownsPendingSdrVideoTransition = [&]() {
+    if (!sdrEnvironmentVideoSuccessor || !coordinatorPending || !coordinatorPendingCorrelation ||
+        !desired.outputTransitionCorrelation ||
+        *desired.outputTransitionCorrelation != *coordinatorPendingCorrelation ||
+        (coordinatorPending->state != PendingOutputState::REQUESTED &&
+         coordinatorPending->state != PendingOutputState::READY) ||
+        coordinatorPending->destructiveActivation || coordinatorHasPreparedActivation ||
+        coordinatorPending->authorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+        !coordinatorPending->authorization.IsValid() || desired.videoOutputPreparationIntent)
+      return false;
+    const auto& contracts = coordinatorPending->contracts;
+    return contracts.participants == OutputParticipantComposition::VIDEO_GUI &&
+           contracts.videoRenderTargetRequired &&
+           contracts.surface.encoding == OutputSurfaceEncoding::SDR &&
+           contracts.metadata.encoding == OutputSurfaceEncoding::SDR &&
+           contracts.metadata.transfer == OutputColorTransfer::SDR &&
+           contracts.target.encoding == OutputEncoding::SDR_BT709 &&
+           contracts.target.primaries == OutputColorPrimaries::BT709 &&
+           contracts.target.transfer == OutputColorTransfer::SDR &&
+           contracts.gui.encoding == GuiCompositeEncoding::SDR_DIRECT &&
+           contracts.surface.range == activeEnvironment->range;
+  }();
+
   // A GUI-only RuntimeOutputRequest is an exact output transition even when its predecessor
   // runtime itself carries the provenance of an earlier transition. Keep that predecessor
   // usable while the new SDR/PQ candidate is staged and admitted through the coordinator; do
@@ -8936,7 +8965,8 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
     return false;
   }
   if (outputTransitionPending && !guiOnlyRuntimeOutputSuccessor &&
-      !pqVideoParticipantSuccessor && !ownsPendingVideoTransition)
+      !pqVideoParticipantSuccessor && !ownsPendingVideoTransition &&
+      !ownsPendingSdrVideoTransition)
   {
     reportGate("BLOCKED", ownsPendingVideoTransition ? "OUTPUT_TRANSITION_PENDING" :
                                                          pendingTransitionBlockReason,
@@ -8962,10 +8992,9 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-STAGING route=SDR_ENVIRONMENT_SUCCESSOR "
-        "activeGeneration={} policy={}/{} environmentChanged=true",
-        active.Generation(),
-        static_cast<int>(activePolicy->encoding),
-        static_cast<int>(activePolicy->outputPrimaries));
+        "activeGeneration={} policy={}/{} environmentChanged=true ownsPendingTransition={}",
+        active.Generation(), static_cast<int>(activePolicy->encoding),
+        static_cast<int>(activePolicy->outputPrimaries), ownsPendingSdrVideoTransition);
   }
 
   const auto physicalDevice = active.Foundation()->Device().ExecutionContext().physicalDevice;
