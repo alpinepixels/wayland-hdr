@@ -230,6 +230,49 @@ struct VideoOutputPreparationCandidateScope
   }
 };
 
+//! Shared VIDEO_GUI output-domain expectations. This is a contract for validating prepared
+//! facts; it grants neither target ownership nor frame execution/presentation authority.
+struct VideoGuiOutputDomainContract
+{
+  OutputEncoding targetEncoding{OutputEncoding::INVALID};
+  VideoOutputMode outputMode{VideoOutputMode::INVALID};
+  OutputSurfaceEncoding surfaceEncoding{OutputSurfaceEncoding::SDR};
+  uint8_t surfaceChannelDepth{0};
+  OutputMetadataPreparationKind metadataKind{OutputMetadataPreparationKind::PREPARED_RESOURCE};
+  OutputColorPrimaries primaries{OutputColorPrimaries::BT709};
+  OutputColorTransfer transfer{OutputColorTransfer::SDR};
+  GuiCompositeEncoding guiEncoding{GuiCompositeEncoding::SDR_DIRECT};
+  bool imageDescriptionResourceRequired{false};
+};
+
+//! Returns the only VIDEO_GUI preparation domains currently supported. HLG and Dolby Vision
+//! remain outside this contract until they have their own qualified preparation paths.
+[[nodiscard]] constexpr std::optional<VideoGuiOutputDomainContract>
+ExpectedVideoGuiDomainContract(OutputEncoding encoding, VideoOutputMode mode) noexcept
+{
+  if (encoding == OutputEncoding::PQ_BT2020 && mode == VideoOutputMode::HDR_PQ)
+    return VideoGuiOutputDomainContract{OutputEncoding::PQ_BT2020,
+                                        VideoOutputMode::HDR_PQ,
+                                        OutputSurfaceEncoding::PQ,
+                                        10,
+                                        OutputMetadataPreparationKind::PREPARED_RESOURCE,
+                                        OutputColorPrimaries::BT2020,
+                                        OutputColorTransfer::PQ,
+                                        GuiCompositeEncoding::SDR_IN_PQ,
+                                        true};
+  if (encoding == OutputEncoding::SDR_BT709 && mode == VideoOutputMode::SDR)
+    return VideoGuiOutputDomainContract{OutputEncoding::SDR_BT709,
+                                        VideoOutputMode::SDR,
+                                        OutputSurfaceEncoding::SDR,
+                                        8,
+                                        OutputMetadataPreparationKind::NATIVE_SDR,
+                                        OutputColorPrimaries::BT709,
+                                        OutputColorTransfer::SDR,
+                                        GuiCompositeEncoding::SDR_DIRECT,
+                                        false};
+  return std::nullopt;
+}
+
 // Immutable proof that one exact frame was admitted on this candidate route. The frame handle
 // owns its lifetime; this value is copied with that frame, not registered in an independent map.
 struct CandidateFrameExecutionAuthorization

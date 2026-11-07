@@ -31,6 +31,45 @@ OutputPresentationAuthorization Authorization(uint64_t sequence = 2, uint64_t ha
           8, std::nullopt};
 }
 
+TEST(VideoOutputPreparationDomainContract, MapsQualifiedPqAndNativeSdrVideoGuiDomains)
+{
+  const auto pq = ExpectedVideoGuiDomainContract(OutputEncoding::PQ_BT2020,
+                                                 VideoOutputMode::HDR_PQ);
+  ASSERT_TRUE(pq);
+  EXPECT_EQ(pq->surfaceEncoding, OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(pq->surfaceChannelDepth, 10);
+  EXPECT_EQ(pq->metadataKind, OutputMetadataPreparationKind::PREPARED_RESOURCE);
+  EXPECT_EQ(pq->primaries, OutputColorPrimaries::BT2020);
+  EXPECT_EQ(pq->transfer, OutputColorTransfer::PQ);
+  EXPECT_EQ(pq->targetEncoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(pq->guiEncoding, GuiCompositeEncoding::SDR_IN_PQ);
+  EXPECT_TRUE(pq->imageDescriptionResourceRequired);
+
+  const auto sdr = ExpectedVideoGuiDomainContract(OutputEncoding::SDR_BT709,
+                                                 VideoOutputMode::SDR);
+  ASSERT_TRUE(sdr);
+  EXPECT_EQ(sdr->surfaceEncoding, OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(sdr->surfaceChannelDepth, 8);
+  EXPECT_EQ(sdr->metadataKind, OutputMetadataPreparationKind::NATIVE_SDR);
+  EXPECT_EQ(sdr->primaries, OutputColorPrimaries::BT709);
+  EXPECT_EQ(sdr->transfer, OutputColorTransfer::SDR);
+  EXPECT_EQ(sdr->targetEncoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(sdr->guiEncoding, GuiCompositeEncoding::SDR_DIRECT);
+  EXPECT_FALSE(sdr->imageDescriptionResourceRequired);
+}
+
+TEST(VideoOutputPreparationDomainContract, RejectsUnsupportedOrMismatchedDomains)
+{
+  EXPECT_FALSE(ExpectedVideoGuiDomainContract(OutputEncoding::HLG_BT2020,
+                                             VideoOutputMode::HDR_HLG));
+  EXPECT_FALSE(ExpectedVideoGuiDomainContract(OutputEncoding::NATIVE_DOLBY_VISION,
+                                             VideoOutputMode::NATIVE_DOLBY_VISION));
+  EXPECT_FALSE(ExpectedVideoGuiDomainContract(OutputEncoding::SDR_BT709,
+                                             VideoOutputMode::HDR_PQ));
+  EXPECT_FALSE(ExpectedVideoGuiDomainContract(OutputEncoding::PQ_BT2020,
+                                             VideoOutputMode::SDR));
+}
+
 VideoOutputColorState PqOutput()
 {
   VideoOutputColorState output;
