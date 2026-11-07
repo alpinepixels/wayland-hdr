@@ -11975,14 +11975,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
               KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
       if (!qualifiedExecutionRejected && (signalAccepted || legacyDirectCompatibility))
       {
-        const bool pqVideoCandidateOutput =
-            submittingFrame.colorPolicy.desiredOutput.encoding ==
-                KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
-            submittingFrame.colorPolicy.desiredOutput.mode ==
-                KODI::VIDEO::VideoOutputMode::HDR_PQ;
-        const auto candidateScopeAtAdmission =
-            pqVideoCandidateOutput ? m_outputPreparationAuthority.CandidateScope()
-                                   : std::nullopt;
+        const bool supportedVideoGuiCandidateOutput =
+            KODI::VIDEO::ExpectedVideoGuiDomainContract(
+                submittingFrame.colorPolicy.desiredOutput.encoding,
+                submittingFrame.colorPolicy.desiredOutput.mode)
+                .has_value();
+        const auto candidateScopeAtAdmission = supportedVideoGuiCandidateOutput
+                                                   ? m_outputPreparationAuthority.CandidateScope()
+                                                   : std::nullopt;
         qualifiedExecutionAdmission = renderer->AdmitQualifiedExecution(*qualifiedExecution);
         const auto& admission = *qualifiedExecutionAdmission;
         const auto* executionIdentity = qualifiedExecution->Identity();
@@ -12063,7 +12063,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                           RendererSubmissionDisposition::CALLER_RETAINED};
           }
 
-          if (pqVideoCandidateOutput && candidateScopeAtAdmission && admission.outputBinding &&
+          if (supportedVideoGuiCandidateOutput && candidateScopeAtAdmission &&
+              admission.outputBinding &&
               candidateScopeAtAdmission->sourceIdentity.epoch == submittingFrame.identity.epoch &&
               candidateScopeAtAdmission->sourceIdentity.timelineGeneration ==
                   submittingFrame.identity.timelineGeneration &&

@@ -680,8 +680,11 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandi
   std::scoped_lock lock(m_mutex);
   if (!scope.IsValid() || !m_candidate || m_candidate->scope != scope)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
+  const auto contract = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
+                                                       scope.desiredOutputState.mode);
   if (publication.availability == OutputPreparationAvailability::AVAILABLE &&
-      (publication.encoding != OutputSurfaceEncoding::PQ || publication.channelDepth != 10 ||
+      (!contract || publication.encoding != contract->surfaceEncoding ||
+       publication.channelDepth != contract->surfaceChannelDepth ||
        publication.range != scope.presentationIdentity.output.range))
     return {OutputPreparationPublicationStatus::INVALID, 0, publication.publicationGeneration};
   return m_candidate->collector.PublishSurface(publication);
@@ -695,12 +698,18 @@ VideoOutputPreparationAuthority::PublishCandidateImageDescription(
   std::scoped_lock lock(m_mutex);
   if (!scope.IsValid() || !m_candidate || m_candidate->scope != scope)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
+  const auto contract = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
+                                                       scope.desiredOutputState.mode);
   if (publication.availability == OutputPreparationAvailability::AVAILABLE &&
-      (publication.kind != OutputMetadataPreparationKind::PREPARED_RESOURCE ||
+      (!contract || publication.kind != contract->metadataKind ||
        publication.preparedResourceGeneration != scope.imageDescriptionResourceGeneration ||
-       publication.encoding != OutputSurfaceEncoding::PQ ||
-       publication.primaries != OutputColorPrimaries::BT2020 ||
-       publication.transfer != OutputColorTransfer::PQ ||
+       publication.encoding != contract->surfaceEncoding ||
+       publication.primaries != contract->primaries ||
+       publication.transfer != contract->transfer ||
+       (!contract->imageDescriptionResourceRequired &&
+        (publication.staticMetadata != OutputPreparationSupport::UNSUPPORTED ||
+         publication.nativeHlg != OutputPreparationSupport::UNSUPPORTED)) ||
+       publication.nativeHlg != OutputPreparationSupport::UNSUPPORTED ||
        publication.range != scope.presentationIdentity.output.range))
     return {OutputPreparationPublicationStatus::INVALID, 0, publication.publicationGeneration};
   return m_candidate->collector.PublishImageDescription(publication);
@@ -731,8 +740,11 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandi
       m_candidate->correlation || m_candidate->prepared)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
 
+  const auto contract = ExpectedVideoGuiDomainContract(
+      authorization.candidateScope.desiredOutputState.encoding,
+      authorization.candidateScope.desiredOutputState.mode);
   if (publication.availability == OutputPreparationAvailability::AVAILABLE &&
-      (publication.encoding != OutputEncoding::PQ_BT2020 ||
+      (!contract || publication.encoding != contract->targetEncoding ||
        publication.identity != authorization.frameIdentity ||
        publication.handle != authorization.frameHandle ||
        publication.rendererGeneration != authorization.rendererGeneration ||
@@ -765,8 +777,10 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandi
   std::scoped_lock lock(m_mutex);
   if (!scope.IsValid() || !m_candidate || m_candidate->scope != scope)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
+  const auto contract = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
+                                                       scope.desiredOutputState.mode);
   if (publication.availability == OutputPreparationAvailability::AVAILABLE &&
-      (publication.encoding != GuiCompositeEncoding::SDR_IN_PQ ||
+      (!contract || publication.encoding != contract->guiEncoding ||
        publication.preparedResourceGeneration != scope.runtimeGeneration ||
        publication.range != scope.presentationIdentity.output.range))
     return {OutputPreparationPublicationStatus::INVALID, 0, publication.publicationGeneration};
@@ -800,8 +814,7 @@ VideoOutputPreparationResult VideoOutputPreparationAuthority::PrepareCandidate(
       m_candidate->targetFrameAuthorization->frameIdentity != authorization.identity ||
       m_candidate->targetFrameAuthorization->frameHandle != authorization.handle ||
       !IsVideoColorOutputStateValid(desiredOutput) ||
-      desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
-      desiredOutput.mode != VideoOutputMode::HDR_PQ ||
+      !ExpectedVideoGuiDomainContract(desiredOutput.encoding, desiredOutput.mode) ||
       desiredOutput.encoding != scope.desiredOutputState.encoding ||
       desiredOutput.mode != scope.desiredOutputState.mode ||
       desiredOutput.renderTarget.mode != scope.desiredOutputState.renderTarget.mode ||

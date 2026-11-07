@@ -178,21 +178,7 @@ struct VideoOutputPreparationCandidateScope
   uint64_t imageDescriptionResourceGeneration{0};
   VideoOutputColorState desiredOutputState;
 
-  [[nodiscard]] bool IsValid() const
-  {
-    return sourceIdentity.IsPresentationAdmissible() && intentGeneration != 0 &&
-           rendererGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0 &&
-           presentationGeneration.IsValid() && presentationIdentity.IsValid() &&
-           runtimeCandidateOwner.IsValid() && runtimeGeneration != 0 && outputPolicy.IsValid() &&
-           outputEnvironment.IsValid() && executionContextGeneration != 0 &&
-           imageDescriptionResourceGeneration != 0 &&
-           presentationIdentity.output.surfaceEncoding == OutputSurfaceEncoding::PQ &&
-           presentationIdentity.output.primaries == OutputColorPrimaries::BT2020 &&
-           presentationIdentity.output.transfer == OutputColorTransfer::PQ &&
-           IsVideoColorOutputStateValid(desiredOutputState) &&
-           desiredOutputState.encoding == OutputEncoding::PQ_BT2020 &&
-           desiredOutputState.mode == VideoOutputMode::HDR_PQ;
-  }
+  [[nodiscard]] bool IsValid() const noexcept;
   friend bool operator==(const VideoOutputPreparationCandidateScope& left,
                          const VideoOutputPreparationCandidateScope& right)
   {
@@ -271,6 +257,31 @@ ExpectedVideoGuiDomainContract(OutputEncoding encoding, VideoOutputMode mode) no
                                         GuiCompositeEncoding::SDR_DIRECT,
                                         false};
   return std::nullopt;
+}
+
+inline bool VideoOutputPreparationCandidateScope::IsValid() const noexcept
+{
+  const auto contract = ExpectedVideoGuiDomainContract(desiredOutputState.encoding,
+                                                       desiredOutputState.mode);
+  return contract && sourceIdentity.IsPresentationAdmissible() && intentGeneration != 0 &&
+         rendererGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0 &&
+         presentationGeneration.IsValid() && presentationIdentity.IsValid() &&
+         runtimeCandidateOwner.IsValid() && runtimeGeneration != 0 && outputPolicy.IsValid() &&
+         outputEnvironment.IsValid() && executionContextGeneration != 0 &&
+         ((contract->imageDescriptionResourceRequired &&
+           imageDescriptionResourceGeneration != 0) ||
+          (!contract->imageDescriptionResourceRequired &&
+           imageDescriptionResourceGeneration == 0)) &&
+         presentationIdentity.output.surfaceEncoding == contract->surfaceEncoding &&
+         presentationIdentity.output.primaries == contract->primaries &&
+         presentationIdentity.output.transfer == contract->transfer &&
+         presentationIdentity.output.targetEncoding == contract->targetEncoding &&
+         IsVideoColorOutputStateValid(desiredOutputState) &&
+         desiredOutputState.encoding == contract->targetEncoding &&
+         desiredOutputState.mode == contract->outputMode &&
+         (contract->imageDescriptionResourceRequired ||
+          (!desiredOutputState.outputSignal.staticMetadata.masteringDisplay &&
+           !desiredOutputState.outputSignal.staticMetadata.contentLight));
 }
 
 // Immutable proof that one exact frame was admitted on this candidate route. The frame handle

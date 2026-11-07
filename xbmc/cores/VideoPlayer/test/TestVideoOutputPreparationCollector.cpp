@@ -186,9 +186,11 @@ OutputImageDescriptionPreparationPublication ResourceSdrMetadata(uint64_t genera
   return value;
 }
 
-VideoRenderTargetPreparationPublication SdrTarget(uint64_t generation = 1)
+VideoRenderTargetPreparationPublication SdrTarget(uint64_t generation = 1,
+                                                  uint64_t sequence = 2,
+                                                  uint64_t handleGeneration = 3)
 {
-  auto value = Target(generation);
+  auto value = Target(generation, sequence, handleGeneration);
   value.encoding = OutputEncoding::SDR_BT709;
   return value;
 }
@@ -218,6 +220,27 @@ VideoOutputPreparationCandidateScope PqCandidateScope(uint64_t intent = 3,
       {1, 2, 4}, intent, 6, 7, 8, {ptaGeneration}, *identity, {runtimeOwner},
       runtimeGeneration, {7, 9}, {7, 8}, 9, 101, {}};
   scope.desiredOutputState = PqOutput();
+  return scope;
+}
+
+VideoOutputPreparationCandidateScope SdrCandidateScope(uint64_t intent = 3,
+                                                        uint64_t runtimeOwner = 30,
+                                                        uint64_t runtimeGeneration = 4,
+                                                        uint64_t ptaGeneration = 12)
+{
+  auto scope = PqCandidateScope(intent, runtimeOwner, runtimeGeneration, ptaGeneration);
+  const PresentationTargetOutputProjection projection{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  const auto identity = BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{8},
+      KODI::WINDOWING::PresentationDrawableGeneration{20}, projection,
+      {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN});
+  EXPECT_TRUE(identity);
+  scope.presentationIdentity = *identity;
+  scope.imageDescriptionResourceGeneration = 0;
+  scope.desiredOutputState = SdrOutput();
   return scope;
 }
 
@@ -260,6 +283,21 @@ void PublishCompleteCandidate(VideoOutputPreparationAuthority& authority,
   EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(scope), Target()).status,
             OutputPreparationPublicationStatus::PUBLISHED);
   auto gui = Gui();
+  gui.preparedResourceGeneration = scope.runtimeGeneration;
+  EXPECT_EQ(authority.PublishCandidateGui(scope, gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+}
+
+void PublishCompleteSdrCandidate(VideoOutputPreparationAuthority& authority,
+                                 const VideoOutputPreparationCandidateScope& scope)
+{
+  EXPECT_EQ(authority.PublishCandidateSurface(scope, SdrSurface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(scope, NativeSdrMetadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(scope), SdrTarget()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto gui = SdrGui();
   gui.preparedResourceGeneration = scope.runtimeGeneration;
   EXPECT_EQ(authority.PublishCandidateGui(scope, gui).status,
             OutputPreparationPublicationStatus::PUBLISHED);
@@ -385,6 +423,84 @@ TEST(TestVideoOutputPreparationCollector, CandidateFrameRefreshRetainsEnvironmen
   ++wrongTarget.presentationGeneration.value;
   ++wrongTarget.intentGeneration;
   EXPECT_FALSE(authority.RefreshCandidateFrameScope(next, wrongTarget));
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     NativeSdrCandidatePreparesWithoutDescriptionResourceAndRetargetsExactFrames)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto first = SdrCandidateScope();
+  ASSERT_TRUE(first.IsValid());
+  ASSERT_TRUE(authority.BeginCandidate(first));
+  PublishCompleteSdrCandidate(authority, first);
+
+  const auto prepared = authority.PrepareCandidate(
+      first, CandidateAuthorization(first), SdrOutput(), first.executionContextGeneration,
+      CandidateEnvironment());
+  ASSERT_TRUE(prepared.IsValid());
+  EXPECT_EQ(prepared.preparation.metadata.kind, OutputMetadataPreparationKind::NATIVE_SDR);
+  EXPECT_EQ(prepared.preparation.metadata.preparedResourceGeneration, 0);
+  EXPECT_EQ(prepared.preparation.target.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(prepared.preparation.gui.encoding, GuiCompositeEncoding::SDR_DIRECT);
+
+  // A new picture can use the same prepared environment, but receives a fresh exact T.
+  VideoOutputPreparationAuthority advancingAuthority;
+  ASSERT_TRUE(advancingAuthority.BeginCandidate(first));
+  PublishCompleteSdrCandidate(advancingAuthority, first);
+  auto advanced = first;
+  ++advanced.sourceIdentity.sequence;
+  ASSERT_TRUE(advancingAuthority.RefreshCandidateFrameScope(first, advanced));
+  auto nextTarget = SdrTarget(2, 3, 4);
+  EXPECT_EQ(advancingAuthority
+                .PublishCandidateRenderTarget(FrameAuthorization(advanced), nextTarget)
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  const auto advancedPrepared = advancingAuthority.PrepareCandidate(
+      advanced, CandidateAuthorization(advanced), SdrOutput(),
+      advanced.executionContextGeneration, CandidateEnvironment());
+  EXPECT_TRUE(advancedPrepared.IsValid());
+  EXPECT_EQ(advancingAuthority.PreparedCandidateFrameAuthorization(),
+            std::optional<CandidateFrameExecutionAuthorization>{FrameAuthorization(advanced)});
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     NativeSdrCandidateRejectsForeignTargetOwnerAndColourDomain)
+{
+  const auto scope = SdrCandidateScope();
+  ASSERT_TRUE(scope.IsValid());
+
+  VideoOutputPreparationAuthority wrongTargetAuthority;
+  ASSERT_TRUE(wrongTargetAuthority.BeginCandidate(scope));
+  auto wrongTarget = SdrTarget();
+  wrongTarget.identity.epoch++;
+  EXPECT_EQ(wrongTargetAuthority
+                .PublishCandidateRenderTarget(FrameAuthorization(scope), wrongTarget)
+                .status,
+            OutputPreparationPublicationStatus::INVALID);
+
+  VideoOutputPreparationAuthority wrongOwnerAuthority;
+  ASSERT_TRUE(wrongOwnerAuthority.BeginCandidate(scope));
+  auto foreignOwner = FrameAuthorization(scope);
+  ++foreignOwner.executionBinding.owner.value;
+  EXPECT_EQ(wrongOwnerAuthority
+                .PublishCandidateRenderTarget(foreignOwner, SdrTarget())
+                .status,
+            OutputPreparationPublicationStatus::STALE);
+
+  VideoOutputPreparationAuthority wrongDomainAuthority;
+  ASSERT_TRUE(wrongDomainAuthority.BeginCandidate(scope));
+  EXPECT_EQ(wrongDomainAuthority.PublishCandidateSurface(scope, Surface()).status,
+            OutputPreparationPublicationStatus::INVALID);
+  EXPECT_EQ(wrongDomainAuthority.PublishCandidateImageDescription(scope, Metadata()).status,
+            OutputPreparationPublicationStatus::INVALID);
+  auto pqGui = Gui();
+  pqGui.preparedResourceGeneration = scope.runtimeGeneration;
+  EXPECT_EQ(wrongDomainAuthority.PublishCandidateGui(scope, pqGui).status,
+            OutputPreparationPublicationStatus::INVALID);
+
+  auto fabricatedDescription = scope;
+  fabricatedDescription.imageDescriptionResourceGeneration = 1;
+  EXPECT_FALSE(fabricatedDescription.IsValid());
 }
 
 TEST(TestVideoOutputPreparationCollector,
