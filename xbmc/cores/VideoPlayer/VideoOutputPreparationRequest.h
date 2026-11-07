@@ -8,6 +8,7 @@
 #include "DVDCodecs/Video/VideoFrameIdentity.h"
 #include "VideoColorPolicy.h"
 #include "VideoColorRenderExecution.h"
+#include "VideoOutputPreparationCollector.h"
 #include "VideoOutputCoordinator.h"
 
 #include <cstdint>
@@ -30,26 +31,45 @@ struct VideoOutputPreparationRequest
   VideoOutputColorState desiredOutputState;
   OutputEncoding desiredEncoding{OutputEncoding::INVALID};
   VideoOutputMode desiredMode{VideoOutputMode::INVALID};
+  // Native SDR preparation is valid only for this exact application VIDEO_GUI request. PQ
+  // processing requests continue to carry their stronger VideoOutputProcessingIntent below.
+  std::optional<KODI::WINDOWING::RuntimeOutputRequest> applicationOutputRequest;
   std::optional<OutputImageDescriptionContract> outputImageDescription;
   std::optional<VideoOutputProcessingIntent> outputProcessingIntent;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return sourceIdentity.IsPresentationAdmissible() && intentGeneration != 0 &&
+    const auto domain = ExpectedVideoGuiDomainContract(desiredEncoding, desiredMode);
+    const bool common = domain && sourceIdentity.IsPresentationAdmissible() && intentGeneration != 0 &&
            rendererLifecycleGeneration != 0 && rendererExecutionGeneration != 0 &&
            rendererPolicyGeneration != 0 && displayPolicyGeneration != 0 &&
-           settingsPolicyGeneration != 0 && desiredEncoding == OutputEncoding::PQ_BT2020 &&
-           desiredMode == VideoOutputMode::HDR_PQ && outputImageDescription &&
+           settingsPolicyGeneration != 0 && outputImageDescription &&
            IsVideoColorOutputStateValid(desiredOutputState) &&
            desiredOutputState.encoding == desiredEncoding && desiredOutputState.mode == desiredMode &&
-           outputImageDescription->encoding == OutputSurfaceEncoding::PQ &&
-           outputImageDescription->primaries == OutputColorPrimaries::BT2020 &&
-           outputImageDescription->transfer == OutputColorTransfer::PQ &&
+           outputImageDescription->encoding == domain->surfaceEncoding &&
+           outputImageDescription->primaries == domain->primaries &&
+           outputImageDescription->transfer == domain->transfer &&
            (outputImageDescription->range == OutputColorRange::FULL ||
-            outputImageDescription->range == OutputColorRange::LIMITED) &&
-           HasSameStaticHdrMetadata(desiredOutputState.outputSignal.staticMetadata,
-                                    outputImageDescription->staticMetadata) &&
-           outputImageDescription->staticMetadata.IsStructurallyValid() &&
+            outputImageDescription->range == OutputColorRange::LIMITED);
+    if (!common)
+      return false;
+
+    const bool pqMetadata =
+        domain->imageDescriptionResourceRequired &&
+        HasSameStaticHdrMetadata(desiredOutputState.outputSignal.staticMetadata,
+                                 outputImageDescription->staticMetadata) &&
+        outputImageDescription->staticMetadata.IsStructurallyValid();
+    const bool nativeSdrMetadata =
+        !domain->imageDescriptionResourceRequired &&
+        !outputImageDescription->staticMetadata.masteringDisplay &&
+        !outputImageDescription->staticMetadata.contentLight &&
+        applicationOutputRequest && applicationOutputRequest->IsValid() &&
+        applicationOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+        applicationOutputRequest->participants ==
+            KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI;
+
+    return (pqMetadata || nativeSdrMetadata) &&
+           (domain->imageDescriptionResourceRequired || !outputProcessingIntent) &&
            (!outputProcessingIntent ||
             (outputProcessingIntent->IsValid() &&
              outputProcessingIntent->preparationIntentGeneration == intentGeneration &&
@@ -69,8 +89,8 @@ struct VideoOutputPreparationRequest
              outputProcessingIntent->sourceRequirement.settingsPolicyGeneration ==
                  settingsPolicyGeneration &&
              outputProcessingIntent->outputEnvironment.displayGeneration ==
-                 displayPolicyGeneration && outputProcessingIntent->outputRange ==
-                 outputImageDescription->range &&
+                 displayPolicyGeneration &&
+             outputProcessingIntent->outputRange == outputImageDescription->range &&
              desiredOutputState.renderTarget.mode ==
                  VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT &&
              desiredOutputState.renderTarget.peakLuminanceNits &&
@@ -106,6 +126,7 @@ struct VideoOutputPreparationRequest
            HasSameStaticHdrMetadata(desiredOutputState.outputSignal.staticMetadata,
                                     other.desiredOutputState.outputSignal.staticMetadata) &&
            desiredEncoding == other.desiredEncoding && desiredMode == other.desiredMode &&
+           applicationOutputRequest == other.applicationOutputRequest &&
            outputImageDescription.has_value() == other.outputImageDescription.has_value() &&
            (!outputImageDescription ||
             HasSameOutputImageDescriptionContract(*outputImageDescription,

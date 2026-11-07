@@ -11052,6 +11052,13 @@ bool CRenderManager::IsVideoOutputPreparationRequestCurrent(
 {
   if (!request.IsValid())
     return false;
+  if (request.applicationOutputRequest)
+  {
+    const auto applicationPolicy =
+        CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
+    if (!applicationPolicy || applicationPolicy->CurrentRequest() != request.applicationOutputRequest)
+      return false;
+  }
 
   // Match the exact three authorities carried by the request while preventing renderer detach or
   // policy/lifecycle publication from interleaving with the check.
@@ -11083,28 +11090,40 @@ CRenderManager::CreateVideoOutputPreparationRequestForOutput(
   using namespace KODI::VIDEO;
   using KODI::WINDOWING::RuntimeContentRequirement;
 
-  // This owner-thread bridge is only for the case where an SDR source participates in an
-  // application-requested HDR composite. The source qualification remains SDR; the target
-  // output description comes independently from output policy/display authority.
+  // An SDR source may either request native SDR VIDEO_GUI output, or participate in the
+  // existing application-requested HDR composite. The source qualification remains SDR; the
+  // output description comes from the exact application/output policy contract.
   if (!publication.IsValid() || publication.requirement != RuntimeContentRequirement::SDR ||
       !applicationRequest.IsValid() ||
-      applicationRequest.domain != KODI::WINDOWING::RuntimeOutputDomain::HDR ||
       applicationRequest.participants !=
           KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI ||
       !outputEnvironment.HasAuthoritativeGuiFacts() ||
       !outputEnvironment.IsValidForDisplay(publication.displayPolicyGeneration) ||
       !IsVideoColorOutputStateValid(desiredOutputState) ||
-      desiredOutputState.encoding != OutputEncoding::PQ_BT2020 ||
-      desiredOutputState.mode != VideoOutputMode::HDR_PQ ||
-      outputImageDescription.encoding != OutputSurfaceEncoding::PQ ||
-      outputImageDescription.primaries != OutputColorPrimaries::BT2020 ||
-      outputImageDescription.transfer != OutputColorTransfer::PQ ||
-      outputImageDescription.range != *outputEnvironment.range ||
-      desiredOutputState.renderTarget.mode !=
-          VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT ||
-      !outputImageDescription.staticMetadata.IsStructurallyValid() ||
-      !HasSameStaticHdrMetadata(desiredOutputState.outputSignal.staticMetadata,
-                                outputImageDescription.staticMetadata))
+      outputImageDescription.range != *outputEnvironment.range)
+    return std::nullopt;
+
+  const auto domain =
+      ExpectedVideoGuiDomainContract(desiredOutputState.encoding, desiredOutputState.mode);
+  if (!domain ||
+      (applicationRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+       (!domain->imageDescriptionResourceRequired ||
+        desiredOutputState.renderTarget.mode !=
+            VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT ||
+        !outputImageDescription.staticMetadata.IsStructurallyValid() ||
+        !HasSameStaticHdrMetadata(desiredOutputState.outputSignal.staticMetadata,
+                                  outputImageDescription.staticMetadata))) ||
+      (applicationRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+       (domain->imageDescriptionResourceRequired ||
+        outputImageDescription.staticMetadata.masteringDisplay ||
+        outputImageDescription.staticMetadata.contentLight ||
+        desiredOutputState.outputSignal.staticMetadata.masteringDisplay ||
+        desiredOutputState.outputSignal.staticMetadata.contentLight)) ||
+      (applicationRequest.domain != KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+       applicationRequest.domain != KODI::WINDOWING::RuntimeOutputDomain::SDR) ||
+      outputImageDescription.encoding != domain->surfaceEncoding ||
+      outputImageDescription.primaries != domain->primaries ||
+      outputImageDescription.transfer != domain->transfer)
     return std::nullopt;
 
   std::scoped_lock lock(m_rendererLifecycleMutex, m_statelock, m_presentlock);
@@ -11132,11 +11151,13 @@ CRenderManager::CreateVideoOutputPreparationRequestForOutput(
           outputEnvironment.guiReferenceWhiteNits ||
       snapshots->outputEnvironment.guiReferenceWhiteProvenance !=
           outputEnvironment.guiReferenceWhiteProvenance ||
-      !snapshots->display.hdrEnabled || !snapshots->display.pqBt2020 ||
-      snapshots->display.peakLuminanceNits !=
-          desiredOutputState.renderTarget.peakLuminanceNits ||
       snapshots->renderer.renderTargetMode !=
           desiredOutputState.renderTarget.mode)
+    return std::nullopt;
+  if (domain->imageDescriptionResourceRequired &&
+      (!snapshots->display.hdrEnabled || !snapshots->display.pqBt2020 ||
+       snapshots->display.peakLuminanceNits !=
+           desiredOutputState.renderTarget.peakLuminanceNits))
     return std::nullopt;
 
   VideoOutputPreparationRequest request;
@@ -11151,23 +11172,24 @@ CRenderManager::CreateVideoOutputPreparationRequestForOutput(
   request.desiredEncoding = request.desiredOutputState.encoding;
   request.desiredMode = request.desiredOutputState.mode;
   request.outputImageDescription = std::move(outputImageDescription);
-  request.outputProcessingIntent = VideoOutputProcessingIntent{
-      applicationRequest, publication, outputEnvironment.Identity(), *outputEnvironment.range,
-      *outputEnvironment.guiReferenceWhiteNits, outputEnvironment.guiReferenceWhiteProvenance, 0};
+  if (domain->imageDescriptionResourceRequired)
+    request.outputProcessingIntent = VideoOutputProcessingIntent{
+        applicationRequest, publication, outputEnvironment.Identity(), *outputEnvironment.range,
+        *outputEnvironment.guiReferenceWhiteNits, outputEnvironment.guiReferenceWhiteProvenance, 0};
+  else
+    request.applicationOutputRequest = applicationRequest;
 
   if (m_lastVideoOutputPreparationRequest &&
-      m_lastVideoOutputPreparationRequest->outputProcessingIntent)
-  {
+      request.SamePreparationContract(*m_lastVideoOutputPreparationRequest))
     request.intentGeneration = m_lastVideoOutputPreparationRequest->intentGeneration;
-    request.outputProcessingIntent->preparationIntentGeneration = request.intentGeneration;
-    if (request.SameIntent(*m_lastVideoOutputPreparationRequest))
-      return m_lastVideoOutputPreparationRequest;
+  else
+  {
+    if (m_videoOutputPreparationIntentGeneration == std::numeric_limits<uint64_t>::max())
+      return std::nullopt;
+    request.intentGeneration = ++m_videoOutputPreparationIntentGeneration;
   }
-
-  if (m_videoOutputPreparationIntentGeneration == std::numeric_limits<uint64_t>::max())
-    return std::nullopt;
-  request.intentGeneration = ++m_videoOutputPreparationIntentGeneration;
-  request.outputProcessingIntent->preparationIntentGeneration = request.intentGeneration;
+  if (request.outputProcessingIntent)
+    request.outputProcessingIntent->preparationIntentGeneration = request.intentGeneration;
   if (!request.IsValid())
     return std::nullopt;
   m_lastVideoOutputPreparationRequest = request;
@@ -11844,11 +11866,29 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             *submittingFrame.colorPolicy.outputEnvironment->range);
       }
 
+      const auto preparationDomain = KODI::VIDEO::ExpectedVideoGuiDomainContract(
+          submittingFrame.colorPolicy.desiredOutput.encoding,
+          submittingFrame.colorPolicy.desiredOutput.mode);
+      std::optional<KODI::WINDOWING::RuntimeOutputRequest> currentApplicationRequest;
+      if (preparationDomain && !preparationDomain->imageDescriptionResourceRequired)
+      {
+        const auto applicationPolicy = CServiceBroker::GetAppComponents().GetComponent<
+            CApplicationPresentationPolicy>();
+        currentApplicationRequest =
+            applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
+      }
+      const bool nativeSdrVideoRequest = preparationDomain &&
+                                         !preparationDomain->imageDescriptionResourceRequired &&
+                                         currentApplicationRequest &&
+                                         currentApplicationRequest->IsValid() &&
+                                         currentApplicationRequest->domain ==
+                                             KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+                                         currentApplicationRequest->participants ==
+                                             KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI;
+      const bool pqVideoRequest =
+          preparationDomain && preparationDomain->imageDescriptionResourceRequired;
       if (!qualifiedExecutionRejected && qualifiedExecution &&
-          submittingFrame.colorPolicy.desiredOutput.encoding ==
-              KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
-          submittingFrame.colorPolicy.desiredOutput.mode ==
-              KODI::VIDEO::VideoOutputMode::HDR_PQ &&
+          (pqVideoRequest || nativeSdrVideoRequest) &&
           qualifiedExecution->Identity() &&
           qualifiedExecution->Identity()->epoch == submittingFrame.identity.epoch &&
           qualifiedExecution->Identity()->sequence == submittingFrame.identity.sequence &&
@@ -11891,6 +11931,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           preparation.desiredEncoding = submittingFrame.colorPolicy.desiredOutput.encoding;
           preparation.desiredMode = submittingFrame.colorPolicy.desiredOutput.mode;
           preparation.outputImageDescription = outputImageDescription;
+          if (nativeSdrVideoRequest)
+            preparation.applicationOutputRequest = currentApplicationRequest;
 
           if (!m_lastVideoOutputPreparationRequest ||
               !preparation.SameIntent(*m_lastVideoOutputPreparationRequest))

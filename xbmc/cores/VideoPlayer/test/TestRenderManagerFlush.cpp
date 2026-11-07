@@ -8468,6 +8468,57 @@ TEST(TestRenderManagerColorTransport,
             successorPublication);
   EXPECT_TRUE(manager.IsVideoOutputPreparationRequestCurrent(*successorPreparation));
 
+  // The same exact SDR source may instead request native SDR VIDEO_GUI output. This request has
+  // no prepared image-description resource and carries the exact application request separately
+  // from the SDR-to-PQ processing intent above.
+  auto nativeSdrState = sourcePolicy.desiredOutput;
+  nativeSdrState.renderTarget.mode = publishedSnapshots.renderer.renderTargetMode;
+  const auto nativeSdrDescription = KODI::VIDEO::BuildOutputImageDescriptionPreparationContract(
+      nativeSdrState, *outputEnvironment.range);
+  ASSERT_TRUE(nativeSdrDescription);
+  const KODI::WINDOWING::RuntimeOutputRequest nativeSdrApplicationRequest{
+      18, KODI::WINDOWING::RuntimeOutputDomain::SDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  const auto nativeSdrPreparation = manager.CreateVideoOutputPreparationRequestForOutput(
+      successorPublication, nativeSdrApplicationRequest, outputEnvironment, nativeSdrState,
+      *nativeSdrDescription);
+  ASSERT_TRUE(nativeSdrPreparation);
+  ASSERT_TRUE(nativeSdrPreparation->IsValid());
+  EXPECT_EQ(nativeSdrPreparation->desiredEncoding,
+            KODI::VIDEO::OutputEncoding::SDR_BT709);
+  EXPECT_EQ(nativeSdrPreparation->desiredMode, KODI::VIDEO::VideoOutputMode::SDR);
+  EXPECT_EQ(nativeSdrPreparation->applicationOutputRequest,
+            nativeSdrApplicationRequest);
+  EXPECT_FALSE(nativeSdrPreparation->outputProcessingIntent);
+  EXPECT_EQ(nativeSdrPreparation->outputImageDescription->encoding,
+            KODI::VIDEO::OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(nativeSdrPreparation->outputImageDescription->primaries,
+            KODI::VIDEO::OutputColorPrimaries::BT709);
+  EXPECT_FALSE(nativeSdrPreparation->outputImageDescription->staticMetadata.masteringDisplay);
+  EXPECT_FALSE(nativeSdrPreparation->outputImageDescription->staticMetadata.contentLight);
+
+  ++picture.identity.sequence;
+  manager.PublishQualifiedRuntimeContentRequirement(picture, sourcePolicy);
+  const auto advancingPublication = winSystem.contentRequirementPublications.back();
+  const auto advancingNativeSdrPreparation = manager.CreateVideoOutputPreparationRequestForOutput(
+      advancingPublication, nativeSdrApplicationRequest, outputEnvironment, nativeSdrState,
+      *nativeSdrDescription);
+  ASSERT_TRUE(advancingNativeSdrPreparation);
+  EXPECT_EQ(advancingNativeSdrPreparation->intentGeneration,
+            nativeSdrPreparation->intentGeneration);
+  EXPECT_TRUE(advancingNativeSdrPreparation->SameIntent(*nativeSdrPreparation));
+  EXPECT_EQ(advancingNativeSdrPreparation->sourceIdentity, picture.identity);
+  EXPECT_TRUE(advancingNativeSdrPreparation->IsValid());
+
+  auto wrongApplicationDomain = *nativeSdrPreparation;
+  wrongApplicationDomain.applicationOutputRequest->domain =
+      KODI::WINDOWING::RuntimeOutputDomain::HDR;
+  EXPECT_FALSE(wrongApplicationDomain.IsValid());
+  auto wrongNativeDescription = *nativeSdrPreparation;
+  wrongNativeDescription.outputImageDescription->encoding =
+      KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  EXPECT_FALSE(wrongNativeDescription.IsValid());
+
   auto stale = publication;
   ++stale.settingsPolicyGeneration;
   EXPECT_FALSE(manager.CreateVideoOutputPreparationRequestForOutput(
