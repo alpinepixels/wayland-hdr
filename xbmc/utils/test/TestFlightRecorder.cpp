@@ -700,6 +700,74 @@ TEST(TestFlightRecorder, FocusedProfileFiltersBeforeReservationAndPreservesCriti
   std::remove((path + ".flightbin").c_str());
 }
 
+TEST(TestFlightRecorder, ExplicitSidecarPathIsUsedAndCanBeRecovered)
+{
+  const std::string basePath = "/tmp/kodi-flight-recorder-sidecar-" +
+                               std::to_string(static_cast<unsigned long long>(getpid())) + ".jsonl";
+  const std::string sidecarPath = basePath + ".private.flightbin";
+  std::remove(basePath.c_str());
+  std::remove(sidecarPath.c_str());
+
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0)
+  {
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER", basePath.c_str(), 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_SIDECAR", sidecarPath.c_str(), 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR", "1", 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "4", 1));
+    execl("/proc/self/exe", "kodi-test", "--flight-recorder-sidecar-test-child",
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+
+  int childStatus{};
+  ASSERT_EQ(child, waitpid(child, &childStatus, 0));
+  ASSERT_TRUE(WIFEXITED(childStatus));
+  ASSERT_EQ(0, WEXITSTATUS(childStatus));
+  EXPECT_TRUE(std::ifstream(basePath).good());
+  std::ifstream input(sidecarPath, std::ios::binary);
+  ASSERT_TRUE(input.good());
+  std::array<char, 64 + 4 * 136> bytes{};
+  input.read(bytes.data(), bytes.size());
+  ASSERT_EQ(static_cast<std::streamsize>(bytes.size()), input.gcount());
+  EXPECT_EQ(std::string_view("KODIFLT1", 8), std::string_view(bytes.data(), 8));
+  uint64_t capacity{}, attempted{};
+  std::memcpy(&capacity, bytes.data() + 16, sizeof(capacity));
+  std::memcpy(&attempted, bytes.data() + 32, sizeof(attempted));
+  EXPECT_EQ(4u, capacity);
+  EXPECT_EQ(1u, attempted);
+
+  std::remove(basePath.c_str());
+  std::remove(sidecarPath.c_str());
+  std::remove((basePath + ".flightbin").c_str());
+}
+
+TEST(TestFlightRecorder, RequiredSidecarFailureDoesNotSilentlyUseHeapFallback)
+{
+  const std::string basePath = "/tmp/kodi-flight-recorder-required-sidecar-" +
+                               std::to_string(static_cast<unsigned long long>(getpid())) + ".jsonl";
+  const std::string sidecarPath = basePath + ".missing/sidecar.flightbin";
+  std::remove(basePath.c_str());
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0)
+  {
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER", basePath.c_str(), 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_SIDECAR", sidecarPath.c_str(), 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR", "1", 1));
+    execl("/proc/self/exe", "kodi-test", "--flight-recorder-required-sidecar-failure-child",
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  int childStatus{};
+  ASSERT_EQ(child, waitpid(child, &childStatus, 0));
+  ASSERT_TRUE(WIFEXITED(childStatus));
+  EXPECT_EQ(0, WEXITSTATUS(childStatus));
+  EXPECT_FALSE(std::ifstream(basePath).good());
+  EXPECT_FALSE(std::ifstream(sidecarPath, std::ios::binary).good());
+}
+
 TEST(TestFlightRecorder, AbnormalChildExitLeavesRecoverableOrderedEventsAndLossCount)
 {
   const std::string basePath = "/tmp/kodi-flight-recorder-crash-" +

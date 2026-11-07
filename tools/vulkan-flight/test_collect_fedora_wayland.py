@@ -29,16 +29,26 @@ class CollectorTest(unittest.TestCase):
         self.bin = self.root / "kodi-stub"
         self.bin.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, os, pathlib, sys\n"
+            "import json, os, pathlib, struct, sys, time\n"
             "if '--help' in sys.argv:\n"
             " print('Available window systems are: wayland-vulkan, wayland, x11'); sys.exit(0)\n"
             "profile=pathlib.Path(os.environ['KODI_DATA'])\n"
             "(profile/'temp').mkdir(parents=True, exist_ok=True)\n"
             "(profile/'temp/kodi.log').write_text('Starting Kodi (stub)\\nRENDERER-SELECTION selected=VULKAN result=ACCEPTED\\nVIDEO-DECODE selected=VULKAN\\nGUI-OUTPUT resolved=SDR result=ACCEPTED\\n')\n"
+            "overwritten=int(os.environ.get('KODI_STUB_OVERWRITTEN','0'))\n"
             "with open(os.environ['KODI_VULKAN_FLIGHT_RECORDER'], 'w') as f:\n"
-            " f.write(json.dumps({'schema':1})+'\\n')\n"
+            " f.write(json.dumps({'schema':2,'session':1,'capacity':int(os.environ['KODI_VULKAN_FLIGHT_RECORDER_EVENTS']),'profile':'RENDERER_COMPARISON','recorded':1,'attempted':1+overwritten,'overwritten':overwritten,'write_failures':0,'profile_valid':True,'dropped':0})+'\\n')\n"
             " f.write(json.dumps({'component':10,'event':1})+'\\n')\n"
+            "capacity=int(os.environ['KODI_VULKAN_FLIGHT_RECORDER_EVENTS'])\n"
+            "sidecar=pathlib.Path(os.environ['KODI_VULKAN_FLIGHT_RECORDER_SIDECAR'])\n"
+            "session=int(os.environ.get('KODI_STUB_SIDECAR_SESSION','1'))\n"
+            "sidecar.write_bytes(struct.pack('<8sIIQQQQQII', b'KODIFLT1', 2, 136, capacity, session, 1+overwritten, overwritten, 0, 6, 1))\n"
+            "with sidecar.open('r+b') as f: f.truncate(64+capacity*136)\n"
+            "sidecar.chmod(0o600)\n"
+            "marker=os.environ.get('KODI_STUB_STARTED')\n"
+            "if marker: pathlib.Path(marker).touch()\n"
             "print('stub Kodi launched')\n"
+            "if os.environ.get('KODI_STUB_SLEEP'): time.sleep(float(os.environ['KODI_STUB_SLEEP']))\n"
         )
         self.bin.chmod(0o755)
         self.tools = self.root / "tools"
@@ -66,6 +76,8 @@ class CollectorTest(unittest.TestCase):
                 "KODI_FLIGHT_SKIP_BUILD": "1",
                 "KODI_FLIGHT_SKIP_DRM_SNAPSHOT": "1",
                 "KODI_VULKAN_FLIGHT_PROFILE": "RENDERER_COMPARISON",
+                "KODI_FLIGHT_RECORDER_STORAGE": "disk",
+                "KODI_VULKAN_FLIGHT_RECORDER_EVENTS": "4",
             }
         )
         env.update(extra)
@@ -90,7 +102,8 @@ class CollectorTest(unittest.TestCase):
         analyzer.write_text("import sys\nprint('intentional-test-failure')\nsys.exit(7)\n")
         analyzer.chmod(0o755)
         result = self.run_capture(
-            "--analyze-after-capture", KODI_FLIGHT_ANALYZER=str(analyzer)
+            "--analyze-after-capture", KODI_FLIGHT_ANALYZER=str(analyzer),
+            KODI_STUB_SLEEP="0.2"
         )
         self.assertNotEqual(result.returncode, 0)
         evidence = self.evidence_dir(result.stdout)
@@ -102,6 +115,9 @@ class CollectorTest(unittest.TestCase):
         # as well to verify the raw files exist before analysis.
         self.assertTrue((evidence / "kodi/console.log").is_file())
         self.assertTrue((evidence / "kodi/vulkan-flight.jsonl").is_file())
+        self.assertTrue((evidence / "kodi/vulkan-flight.jsonl.flightbin").is_file())
+        self.assertIn("storage_mode=disk", (evidence / "kodi/flight-recorder-storage.txt").read_text())
+        self.assertTrue((evidence / "system/recorder-metrics.jsonl").is_file())
         self.assertIn("SKIPPED (KODI_FLIGHT_SKIP_BUILD=1", (evidence / "build/build.log").read_text())
         binary_identity = dict(
             line.split("=", 1) for line in (evidence / "binary-identity.txt").read_text().splitlines()
@@ -194,6 +210,65 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         evidence = self.evidence_dir(result.stdout)
         self.assertIn("SKIPPED (capture-only mode", (evidence / "build/build.log").read_text())
+
+    def test_tmpfs_is_default_and_unavailable_storage_fails_before_launch(self) -> None:
+        result = self.run_capture(KODI_FLIGHT_RECORDER_STORAGE="tmpfs", XDG_RUNTIME_DIR="")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        evidence = self.evidence_dir(result.stdout)
+        self.assertTrue(Path(str(evidence) + ".tar.zst").is_file())
+        self.assertIn("TMPFS_UNAVAILABLE_OR_INSUFFICIENT",
+                      (evidence / "capture-status.txt").read_text())
+        self.assertNotIn("stub Kodi launched", result.stdout + result.stderr)
+
+    def test_disk_fallback_must_be_explicit_and_is_labelled(self) -> None:
+        result = self.run_capture("--recorder-storage=disk")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        evidence = self.evidence_dir(result.stdout)
+        storage = (evidence / "kodi/flight-recorder-storage.txt").read_text()
+        self.assertIn("fallback=EXPLICIT_DISK_BACKED_NOT_TMPFS_ISOLATED", storage)
+
+    def test_overwritten_capture_is_archived_but_rejected_as_incomplete(self) -> None:
+        result = self.run_capture(KODI_STUB_OVERWRITTEN="1")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        evidence = self.evidence_dir(result.stdout)
+        self.assertTrue(Path(str(evidence) + ".tar.zst").is_file())
+        integrity = (evidence / "kodi/recorder-integrity.txt").read_text()
+        self.assertIn("capture_qualification=FAILED", integrity)
+        self.assertIn("OVERWRITTEN", integrity)
+
+    def test_sidecar_session_mismatch_is_archived_but_rejected(self) -> None:
+        result = self.run_capture(KODI_STUB_SIDECAR_SESSION="2")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        evidence = self.evidence_dir(result.stdout)
+        self.assertTrue(Path(str(evidence) + ".tar.zst").is_file())
+        integrity = (evidence / "kodi/recorder-integrity.txt").read_text()
+        self.assertIn("SIDECAR_SESSION_MISMATCH", integrity)
+
+    def test_interrupted_kodi_capture_archives_sidecar_and_status(self) -> None:
+        marker = self.root / "kodi-started"
+        process = subprocess.Popen(
+            [str(RUNNER), "--windowing=wayland-vulkan", "--renderer=vulkan", "--decode=vulkan",
+             "--gui=sdr"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=self.env(KODI_STUB_STARTED=str(marker), KODI_STUB_SLEEP="1"),
+        )
+        assert process.stdin
+        process.stdin.write("y\n")
+        process.stdin.flush()
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not marker.exists():
+            if process.poll() is not None:
+                stdout, stderr = process.communicate()
+                self.fail(f"collector exited before Kodi stub start: {stdout}\n{stderr}")
+            time.sleep(0.02)
+        self.assertTrue(marker.exists())
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 143, stderr)
+        evidence = self.evidence_dir(stdout)
+        self.assertTrue(Path(str(evidence) + ".tar.zst").is_file())
+        self.assertIn("capture_status=INTERRUPTED", (evidence / "capture-status.txt").read_text())
+        self.assertTrue((evidence / "kodi/vulkan-flight.jsonl.flightbin").is_file())
 
 
 if __name__ == "__main__":

@@ -111,6 +111,45 @@ kernel failure, storage failure, or torn in-progress events. A dedicated abortin
 test checks event identities/order, prefix/tail recovery, last sequence, and explicit loss. The
 analyzer never calls such a partial capture complete. Normal exit additionally writes JSONL.
 
+The supervised collector now defaults to a private sidecar directory under `XDG_RUNTIME_DIR`.
+It requires that the directory is owned by the current user, has private permissions, is on a
+`tmpfs` mount, and has space for `64 + capacity * 136` bytes plus a 128 MiB reserve. The total
+sidecar-plus-reserve budget is capped at 1 GiB; an optional perf trace reserves another 256 MiB.
+The collector exports `KODI_VULKAN_FLIGHT_RECORDER_SIDECAR` and
+`KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR=1`; the recorder fails closed to disabled recording
+instead of silently using heap storage if that required mapping cannot be opened. Completed or
+recoverable sidecar and metric files are copied into the evidence directory and archived before
+the private tmpfs directory is removed. If copy or archive preservation fails, the runtime
+directory is retained and its path is recorded for recovery. Tmpfs preflight failure stops before
+Kodi starts. The documented explicit fallback is `--recorder-storage=disk`; its manifest labels
+the run disk-backed and never calls it tmpfs-isolated.
+
+The JSONL file remains at the evidence path. Source inspection shows that it is serialized only
+from the process `atexit` handler, after runtime shutdown, rather than during playback. The active
+record path is the mapped sidecar; its writes are ordinary shared-memory stores. The collector
+records both paths and filesystems. This bounds tmpfs use to the fixed sidecar and low-rate
+metrics rather than duplicating the much larger JSONL serialization in memory.
+
+`record_capture_metrics.py` samples once per second with monotonic timestamps: dirty/writeback
+pages, I/O PSI totals/averages, Kodi process I/O counters, recorder attempted/overwritten/failure
+counters from the sidecar header, Kodi `VmRSS`/`VmHWM`, and remaining space on the recorder
+filesystem. Metrics are small and are written to the private runtime directory during tmpfs
+capture, then copied into the raw archive. Optional `--perf-kernel[=SECONDS]` captures
+`block_rq_issue`, `sched_switch`,
+`sched_wakeup`, and `sched_waking` for at most 60 seconds, with a 256 MiB file-size limit. It
+records available tracepoint schemas, the Kodi PID/TID set at attach, perf permissions/status and
+raw perf data. Scheduler events are filtered to the enumerated Kodi TIDs; block issue is global
+because writeback may execute in a worker context. The scheduler filter covers only threads
+present when perf attaches; threads created later are not guaranteed to be included. Missing
+perf, tracepoints or permissions are recorded as unavailable/failed and do not invalidate the
+basic flight. A perf trace is optional and can itself perturb scheduling; it is not enabled for
+ordinary flights.
+
+The collector validates the JSONL row count against the recorder header, checks sidecar layout
+and counter agreement, requires a present video-path trace, and rejects overwrites, uncommitted
+events, writer failures, malformed headers and missing sidecars. The raw archive is still created
+before this qualification failure is returned.
+
 The offline analyzer accepts JSONL and prefers the sidecar when present. Outputs include a
 chronological raw timeline, exact-source `frame_pipeline.csv`, human-readable `report.md`, frame
 lifecycle, `scheduler_timing.csv`, source/ticket-linked `gpu_command_timing.csv`, command ownership, PQ output-slot lifecycle,

@@ -57,6 +57,8 @@ struct Recorder
   std::atomic<uint64_t> fallbackAttempted{0};
   uint64_t capacity{}, session{};
   std::string path;
+  std::string sidecarPath;
+  bool sidecarRequired{};
   FlightRecorderProfile profile{FlightRecorderProfile::FULL};
   bool profileValid{true};
   std::atomic<uint64_t> overwritten{0};
@@ -181,6 +183,8 @@ void Initialize(Recorder& state) noexcept
   if (!path || !*path)
     return;
   state.path = path;
+  const char* requireSidecar = std::getenv("KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR");
+  state.sidecarRequired = requireSidecar && std::strcmp(requireSidecar, "1") == 0;
   const char* profile = std::getenv("KODI_VULKAN_FLIGHT_PROFILE");
   state.profile =
       ParseFlightRecorderProfile(profile ? std::string_view{profile} : "FULL", state.profileValid);
@@ -197,7 +201,11 @@ void Initialize(Recorder& state) noexcept
   state.capacity = capacity;
   state.session = MonotonicNs() ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&state));
 #if defined(__unix__) || defined(__APPLE__)
-  const std::string durablePath = state.path + ".flightbin";
+  state.sidecarPath = state.path + ".flightbin";
+  if (const char* sidecarPath = std::getenv("KODI_VULKAN_FLIGHT_RECORDER_SIDECAR");
+      sidecarPath && *sidecarPath)
+    state.sidecarPath = sidecarPath;
+  const std::string& durablePath = state.sidecarPath;
   state.durableFd = open(durablePath.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0600);
   if (state.durableFd >= 0)
   {
@@ -231,6 +239,13 @@ void Initialize(Recorder& state) noexcept
     }
   }
 #endif
+  if (state.sidecarRequired && !state.durableHeader)
+  {
+    std::fprintf(stderr, "FlightRecorder disabled: required shared sidecar unavailable (%s)\n",
+                 state.sidecarPath.c_str());
+    state.path.clear();
+    return;
+  }
   if (!state.records)
   {
     state.fallbackRecords.reset(new (std::nothrow) EventRecord[capacity]);
