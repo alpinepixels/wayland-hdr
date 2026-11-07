@@ -5656,7 +5656,74 @@ TEST(VulkanNativeRuntimeBuilderTest,
   VideoGraphAttachState attachState;
   g_videoGraphAttachState = &attachState;
 
-  auto build = TEST::BuildGuiOnlyRuntime(state);
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+  auto& transitionService = system.GetVideoOutputTransitionService();
+  KODI::VIDEO::OutputPresentationAuthorization authorization{
+      OutputAuthorizationOwner::SYSTEM_NEUTRAL,
+      {},
+      RenderFrameHandle::ReservedPresentation(),
+      1,
+      1,
+      1,
+      std::nullopt};
+  VideoOutputContracts promotedContracts;
+  promotedContracts.surface = {OutputSurfaceEncoding::SDR, 8, OutputColorRange::FULL};
+  promotedContracts.metadata = {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                                OutputColorTransfer::SDR, OutputColorRange::FULL, {}};
+  promotedContracts.target.encoding = OutputEncoding::SDR_BT709;
+  promotedContracts.target.primaries = OutputColorPrimaries::BT709;
+  promotedContracts.target.transfer = OutputColorTransfer::SDR;
+  promotedContracts.target.width = 64;
+  promotedContracts.target.height = 36;
+  promotedContracts.target.executionContextGeneration = 1;
+  promotedContracts.gui = {GuiCompositeEncoding::SDR_DIRECT, 203.0F,
+                           OutputColorRange::FULL};
+  promotedContracts.participants = OutputParticipantComposition::VIDEO_GUI;
+  promotedContracts.outputWidth = 64;
+  promotedContracts.outputHeight = 36;
+  promotedContracts.executionContextGeneration = 1;
+  KODI::VIDEO::OutputCoordinatorResult promotedRequest;
+  {
+    std::scoped_lock serviceLock(transitionService.Mutex());
+    auto& coordinator = transitionService.Observer().Coordinator();
+    promotedRequest = coordinator.Request(authorization, promotedContracts, 100);
+    ASSERT_EQ(promotedRequest.code, OutputCoordinatorResultCode::REQUESTED);
+    ASSERT_TRUE(promotedRequest.correlation);
+    KODI::VIDEO::OutputResourceTokens prerequisites;
+    prerequisites.metadata = KODI::VIDEO::OutputResourceRequirement::Ready(
+        KODI::VIDEO::OutputResourceToken{11});
+    prerequisites.target = KODI::VIDEO::OutputResourceRequirement::Ready(
+        KODI::VIDEO::OutputResourceToken{12});
+    prerequisites.gui = KODI::VIDEO::OutputResourceRequirement::Ready(
+        KODI::VIDEO::OutputResourceToken{13});
+    ASSERT_EQ(coordinator.MarkReady(promotedRequest.transitionGeneration, prerequisites).code,
+              OutputCoordinatorResultCode::READY);
+    const auto attempt = coordinator.BeginDestructiveActivation(
+        promotedRequest.transitionGeneration);
+    ASSERT_EQ(attempt.code, OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED);
+    ASSERT_TRUE(attempt.activationAttemptGeneration);
+    ASSERT_EQ(coordinator
+                  .RecordPreviousSurfaceDisposition(
+                      promotedRequest.transitionGeneration,
+                      *attempt.activationAttemptGeneration,
+                      PreviousSurfaceDisposition::NOT_PRESENT)
+                  .code,
+              OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED);
+    ASSERT_EQ(coordinator
+                  .Activate(promotedRequest.transitionGeneration,
+                            KODI::VIDEO::OutputResourceToken{14},
+                            *attempt.activationAttemptGeneration)
+                  .code,
+              OutputCoordinatorResultCode::ACTIVATED);
+    ASSERT_TRUE(coordinator.GetActive());
+    EXPECT_EQ(coordinator.GetActive()->transitionProvenance, promotedRequest.correlation);
+    EXPECT_FALSE(coordinator.GetPending());
+  }
+
+  auto historicalRecipe = TEST::GuiOnlyRecipe();
+  historicalRecipe.outputTransitionCorrelation = promotedRequest.correlation;
+  auto build = TEST::BuildGuiOnlyRuntime(state, 1, historicalRecipe);
   ASSERT_TRUE(build.Succeeded());
 
   auto activeOwner =
@@ -5664,6 +5731,9 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_NE(activeOwner, nullptr);
 
   auto& active = *activeOwner;
+
+  ASSERT_TRUE(active.OutputTransitionProvenance());
+  EXPECT_EQ(active.OutputTransitionProvenance(), historicalRecipe.outputTransitionCorrelation);
 
   ASSERT_TRUE(active.CommitPresentation(nullptr).Succeeded());
   ASSERT_TRUE(active.Activate());
@@ -5683,9 +5753,6 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_EQ(active.OutputPolicy()->outputPrimaries,
             KODI::VIDEO::OutputColorPrimaries::BT709);
 
-  CWinSystemWaylandVulkan system;
-  ASSERT_TRUE(
-      WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
   auto& presentationAuthority = system.GetPresentationTargetAuthority();
   const auto activeTargetGeneration =
       presentationAuthority.BeginPreparing(active.OutputPresentationTargetIdentity());
@@ -5805,6 +5872,52 @@ TEST(VulkanNativeRuntimeBuilderTest,
       WaylandVulkanOutputRealizationTestAccess::
           CanPrepareSuccessorWhileActive(
               system, active, noVideoRequest, noVideoSnapshot));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::LastSuccessorGateReason(system),
+            "QUALIFIED_COEXISTENCE");
+
+  // A genuinely pending coordinator transaction still blocks an unrelated semantic
+  // successor. The runtime's provenance above is historical; the live REQUESTED record below
+  // is the authority for this refusal.
+  OutputPresentationAuthorization pendingAuthorization{
+      OutputAuthorizationOwner::SYSTEM_NEUTRAL,
+      {},
+      RenderFrameHandle::ReservedPresentation(),
+      1,
+      1,
+      1,
+      std::nullopt};
+  VideoOutputContracts pendingContracts;
+  pendingContracts.surface = {OutputSurfaceEncoding::SDR, 8, OutputColorRange::FULL};
+  pendingContracts.metadata = {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                               OutputColorTransfer::SDR, OutputColorRange::FULL, {}};
+  pendingContracts.gui = {GuiCompositeEncoding::SDR_DIRECT, 203.0F,
+                           OutputColorRange::FULL};
+  pendingContracts.participants = OutputParticipantComposition::GUI_ONLY;
+  pendingContracts.videoRenderTargetRequired = false;
+  pendingContracts.outputWidth = 64;
+  pendingContracts.outputHeight = 36;
+  pendingContracts.executionContextGeneration = 1;
+  KODI::VIDEO::OutputCoordinatorResult pendingResult;
+  {
+    auto& transitionService = system.GetVideoOutputTransitionService();
+    std::scoped_lock serviceLock(transitionService.Mutex());
+    pendingResult = transitionService.Observer().Coordinator().Request(
+        pendingAuthorization, pendingContracts, 100);
+  }
+  ASSERT_EQ(pendingResult.code, OutputCoordinatorResultCode::REQUESTED);
+  std::optional<PendingOutputRecord> coordinatorPending;
+  {
+    auto& transitionService = system.GetVideoOutputTransitionService();
+    std::scoped_lock serviceLock(transitionService.Mutex());
+    coordinatorPending =
+        transitionService.Observer().Coordinator().GetPending();
+  }
+  ASSERT_TRUE(coordinatorPending);
+  EXPECT_EQ(coordinatorPending->state, PendingOutputState::REQUESTED);
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
+      system, active, noVideoRequest, noVideoSnapshot));
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::LastSuccessorGateReason(system),
+            "OUTPUT_TRANSITION_PENDING");
 
   ASSERT_TRUE(active.BeginQuiesce());
   EXPECT_TRUE(DrainBundle(active, state));

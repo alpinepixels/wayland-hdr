@@ -8563,6 +8563,19 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
   const auto& activePolicy = active.OutputPolicy();
   const auto& activeEnvironment = active.OutputEnvironment();
 
+  // Bundle provenance is immutable history: a promoted runtime keeps the correlation that
+  // qualified its physical resources for its entire lifetime. Only the output coordinator can
+  // say whether that transition is still live. Read its transaction state under the existing
+  // service lock; do not infer an unfinished transition from the runtime's historical token.
+  const auto& transitionService = GetVideoOutputTransitionService();
+  bool outputTransitionPending{false};
+  {
+    std::scoped_lock serviceLock(transitionService.Mutex());
+    const auto& coordinator = transitionService.Observer().Coordinator();
+    outputTransitionPending = coordinator.GetPending().has_value() ||
+                              coordinator.HasPreparedActivation();
+  }
+
   const bool pqVideoSuccessor = desired.outputTransitionCorrelation &&
                                 desired.outputTransitionCorrelation->IsValid() &&
                                 desired.videoRequest && activePolicy &&
@@ -8573,7 +8586,7 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
                                     KODI::VIDEO::OutputSurfaceEncoding::PQ &&
                                 desired.outputPolicy.outputPrimaries ==
                                     KODI::VIDEO::OutputColorPrimaries::BT2020 &&
-                                !active.OutputTransitionProvenance();
+                                !outputTransitionPending;
 
   const bool pqVideoPreparationSuccessor =
       desired.videoOutputPreparationIntent &&
@@ -8592,7 +8605,7 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
           desired.outputPolicy.authorityIdentity &&
       desired.videoOutputPreparationIntent->outputPolicyGeneration ==
           desired.outputPolicy.generation &&
-      !active.OutputTransitionProvenance();
+      !outputTransitionPending;
 
   const auto applicationPolicy =
       CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
@@ -8758,10 +8771,10 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
                existingNonVideoSuccessor);
     return false;
   }
-  if (active.OutputTransitionProvenance() && !guiOnlyRuntimeOutputSuccessor &&
+  if (outputTransitionPending && !guiOnlyRuntimeOutputSuccessor &&
       !pqVideoParticipantSuccessor)
   {
-    reportGate("BLOCKED", "ACTIVE_TRANSITION_PROVENANCE_PRESENT", true, pqVideoSuccessor,
+    reportGate("BLOCKED", "OUTPUT_TRANSITION_PENDING", true, pqVideoSuccessor,
                pqVideoPreparationSuccessor, pqVideoParticipantSuccessor,
                sdrEnvironmentVideoSuccessor,
                existingNonVideoSuccessor);
