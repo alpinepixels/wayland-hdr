@@ -1256,7 +1256,8 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
     OutputTransitionCorrelation correlation,
     OutputCoordinatorActivationTicket activation,
     OutputOwnerBindingPromotionTicket& ticket,
-    OutputOwnerBindingPromotionDiagnostics* diagnostics) const noexcept
+    OutputOwnerBindingPromotionDiagnostics* diagnostics,
+    std::optional<uint64_t> successorSurfaceResourceGeneration) const noexcept
 {
   ticket = {};
   if (diagnostics)
@@ -1572,6 +1573,22 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::PrepareOwnerBindingPromotion
   for (const size_t index : prepared.terminalize)
     seal(index);
 
+  const bool transfersSurface = std::any_of(
+      prepared.transfer.begin(), prepared.transfer.end(), [&](size_t index)
+      {
+        return index < m_ownerBindings.size() &&
+               m_ownerBindings[index].kind == OutputResourceKind::SURFACE;
+      });
+  if (successorSurfaceResourceGeneration)
+  {
+    if (*successorSurfaceResourceGeneration == 0 || !transfersSurface ||
+        !prepared.successorOwnerInstanceIdentity)
+      return invalid(OutputOwnerBindingPromotionFailure::SUCCESSOR_SURFACE_GENERATION,
+                     OutputResourceKind::SURFACE);
+    prepared.successorSurfaceResourceGeneration = successorSurfaceResourceGeneration;
+    prepared.sealedSuccessorSurfaceResourceGeneration = successorSurfaceResourceGeneration;
+  }
+
   ticket = std::move(prepared);
   return OutputOwnerBindingStatus::BOUND;
 }
@@ -1655,7 +1672,11 @@ void VideoOutputShadowObserver::CommitOwnerBindingPromotion(
       binding.currentOwner = ticket.activation.successorOwnerIdentity;
       if (binding.kind == OutputResourceKind::SURFACE &&
           ticket.successorOwnerInstanceIdentity)
+      {
         binding.ownerInstanceIdentity = ticket.successorOwnerInstanceIdentity;
+        if (ticket.successorSurfaceResourceGeneration)
+          binding.ownerResourceGeneration = ticket.successorSurfaceResourceGeneration;
+      }
     }
   }
   BumpOwnerBindingRevision();
@@ -1685,7 +1706,11 @@ void VideoOutputShadowObserver::CommitOwnerBindingPromotionAfterValidation(
     auto& binding = m_ownerBindings[index];
     binding.currentOwner = ticket.activation.successorOwnerIdentity;
     if (binding.kind == OutputResourceKind::SURFACE && ticket.successorOwnerInstanceIdentity)
+    {
       binding.ownerInstanceIdentity = ticket.successorOwnerInstanceIdentity;
+      if (ticket.successorSurfaceResourceGeneration)
+        binding.ownerResourceGeneration = ticket.successorSurfaceResourceGeneration;
+    }
   }
   BumpOwnerBindingRevision();
 }
@@ -3400,7 +3425,8 @@ OutputOwnerBindingStatus VideoOutputTransitionService::PrepareOutputActivation(
     std::optional<OutputResourceToken> surfaceToken,
     std::optional<uint64_t> activationAttemptGeneration,
     OutputCoordinatorActivationReservation& reservation,
-    OutputActivationReservationPreparationDiagnostics* diagnostics)
+    OutputActivationReservationPreparationDiagnostics* diagnostics,
+    std::optional<uint64_t> successorSurfaceResourceGeneration)
 {
   reservation = {};
   if (diagnostics)
@@ -3434,7 +3460,8 @@ OutputOwnerBindingStatus VideoOutputTransitionService::PrepareOutputActivation(
   OutputOwnerBindingPromotionTicket ownerBindings;
   OutputOwnerBindingPromotionDiagnostics ownerBindingDiagnostics;
   const auto status = m_observer.PrepareOwnerBindingPromotion(
-      plan.correlation, coordinatorTicket, ownerBindings, &ownerBindingDiagnostics);
+      plan.correlation, coordinatorTicket, ownerBindings, &ownerBindingDiagnostics,
+      successorSurfaceResourceGeneration);
   if (diagnostics)
   {
     diagnostics->stage = OutputActivationReservationPreparationStage::OWNER_BINDING_PROMOTION;

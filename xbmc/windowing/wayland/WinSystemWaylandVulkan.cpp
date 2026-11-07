@@ -9500,9 +9500,39 @@ CWinSystemWaylandVulkan::PrepareOutputActivation(
       preparation.candidateSurfaceToken ? preparation.candidateSurfaceToken->generation : 0;
   m_lastOutputActivationDiagnostic.activationAttemptGeneration =
       preparation.activationAttemptGeneration.value_or(0);
+  std::optional<uint64_t> successorSurfaceResourceGeneration;
+  if (!preparation.physicalActivationPlan.destructiveActivationRequired)
+  {
+    const auto* const predecessorWayland = predecessor ? predecessor->WaylandTarget() : nullptr;
+    const auto* const candidateWayland = candidate.WaylandTarget();
+    const auto predecessorDomain =
+        predecessorWayland ? predecessorWayland->SurfaceDomain() : nullptr;
+    const auto candidateDomain = candidateWayland ? candidateWayland->SurfaceDomain() : nullptr;
+    const auto* const predecessorTarget =
+        predecessorWayland && predecessorWayland->Target().IsReady()
+            ? &predecessorWayland->Target().Identity()
+            : nullptr;
+    if (!predecessorTarget || !predecessorDomain || !candidateDomain ||
+        !preparation.physicalActivationPlan.candidateTargetUse ||
+        predecessorDomain != candidateDomain ||
+        predecessorDomain->SurfaceIdentity() !=
+            preparation.physicalActivationPlan.candidateTargetUse->targetIdentity.surface ||
+        predecessorTarget->surface != predecessorDomain->SurfaceIdentity() ||
+        predecessorTarget->swapchainGeneration == std::numeric_limits<uint64_t>::max())
+    {
+      m_lastOutputActivationDiagnostic.failureReason =
+          "PRESERVED_SURFACE_SUCCESSOR_SWAPCHAIN_LINEAGE_UNAVAILABLE";
+      return OutputActivationPreparation::FAILED;
+    }
+    // VulkanRuntimeBundle::RealizeOutput creates a new swapchain on the same shared surface
+    // domain at exactly predecessor.swapchainGeneration + 1. The candidate target is not ready
+    // until after this reservation, so seal that source-defined successor generation here.
+    successorSurfaceResourceGeneration = predecessorTarget->swapchainGeneration + 1;
+  }
   const auto status = GetVideoOutputTransitionService().PrepareOutputActivation(
       preparation.physicalActivationPlan, preparation.candidateSurfaceToken,
-      preparation.activationAttemptGeneration, reservation, &reservationDiagnostics);
+      preparation.activationAttemptGeneration, reservation, &reservationDiagnostics,
+      successorSurfaceResourceGeneration);
   m_lastOutputActivationDiagnostic.coordinatorResult =
       static_cast<int>(reservationDiagnostics.coordinatorResult);
   m_lastOutputActivationDiagnostic.ownerBindingStatus =

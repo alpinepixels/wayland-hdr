@@ -14599,9 +14599,15 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               exactOwnerBeforeAdmission->OwnerInstanceIdentity())
         << "the joined path must retain the predecessor creation provenance on a legally "
            "transferred ACTIVE surface";
-    EXPECT_FALSE(surfaceBindingBeforeAdmission->ownerResourceGeneration)
-        << "candidate SURFACE registration carries the exact coordinator token but no separate "
-           "resource-generation field";
+    ASSERT_TRUE(exactOwnerBeforeAdmission->WaylandTarget());
+    ASSERT_TRUE(exactOwnerBeforeAdmission->WaylandTarget()->Target().IsReady());
+    EXPECT_EQ(surfaceBindingBeforeAdmission->ownerResourceGeneration,
+              std::optional{exactOwnerBeforeAdmission->WaylandTarget()
+                                ->Target()
+                                .Identity()
+                                .swapchainGeneration})
+        << "a preserved physical SURFACE binding follows the exact committed successor "
+           "swapchain generation";
     ASSERT_NE(runtimeTargetBindingBeforeAdmission, activeBindingsBeforeAdmission.end());
     EXPECT_EQ(runtimeTargetBindingBeforeAdmission->ownerInstanceIdentity,
               exactOwnerBeforeAdmission->OwnerInstanceIdentity());
@@ -20252,6 +20258,29 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_EQ(promotedSuccessor.active->identity,
                         stopSuccessorAuthority->candidateTarget.identity)
                   << "only matching PRESENTED feedback may promote the GUI successor";
+
+              if (qualifyStablePromotedGuiRuntime)
+              {
+                const auto& promotedCoordinator =
+                    system.GetVideoOutputTransitionService().Observer().Coordinator();
+                ASSERT_TRUE(promotedCoordinator.GetActive());
+                EXPECT_FALSE(promotedCoordinator.GetPending())
+                    << "the exact activation must terminalize its correlated coordinator "
+                       "transition at physical promotion";
+                EXPECT_FALSE(promotedCoordinator.HasPreparedActivation());
+                EXPECT_FALSE(promotedCoordinator.GetPhysicalActivationPlan());
+                const auto factsStatus =
+                    WaylandVulkanOutputRealizationTestAccess::RevalidateActiveOutputPreparationFacts(
+                        system, *WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(
+                                    system));
+                EXPECT_EQ(factsStatus, 0)
+                    << "the promoted physical baseline must remain exactly revalidatable";
+                const auto factsTrace =
+                    WaylandVulkanOutputRealizationTestAccess::OutputPreparationFactsDiagnostic(
+                        system);
+                EXPECT_EQ(std::get<5>(factsTrace), 0);
+                EXPECT_EQ(std::get<7>(factsTrace), "BASELINE_ADOPTED");
+              }
 
               auto* const promotedRuntime =
                   WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);

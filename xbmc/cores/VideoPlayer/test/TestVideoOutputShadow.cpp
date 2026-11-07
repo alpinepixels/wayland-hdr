@@ -365,6 +365,127 @@ TEST(TestVideoOutputShadow, RuntimeGuiOnlySdrCandidateUsesNoImageDescriptionReso
 }
 
 TEST(TestVideoOutputShadow,
+     PreservedSurfacePromotionTransfersExactSuccessorSwapchainGeneration)
+{
+  VideoOutputTransitionService service;
+  auto facts = PhysicalBaseline();
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(facts, RuntimeContracts(false)).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+
+  const auto commitPhysicalPromotion = [](void* context) noexcept
+  {
+    ++*static_cast<unsigned int*>(context);
+    return true;
+  };
+  unsigned int physicalCommits{};
+  auto predecessorOwner = facts.runtimeOwner;
+  auto predecessorRuntime = facts.runtimeGeneration;
+  auto nextTargetGeneration = facts.targetUse.targetGeneration.value + 1;
+  auto nextSwapchainGeneration = facts.swapchainGeneration + 1;
+
+  // Repeated SDR GUI successors model successive SDR playback-stop ownership transfers. Each
+  // physical surface remains the same, while the successor runtime owns a new swapchain.
+  for (uint64_t cycle = 0; cycle < 4; ++cycle)
+  {
+    const OutputOwnerInstanceIdentity candidateOwner{102 + cycle};
+    const uint64_t candidateRuntime = predecessorRuntime + 1;
+    const uint64_t candidatePresentationGeneration = nextTargetGeneration;
+    const uint64_t candidateSwapchainGeneration = nextSwapchainGeneration;
+    auto command = RuntimeOutputCommand(11 + cycle, candidateOwner, candidateRuntime, 20, 30,
+                                        candidatePresentationGeneration, 51 + cycle, 61, 0,
+                                        81 + cycle, false);
+    const auto admitted = service.AdmitRuntimeOutputCandidate(std::move(command));
+    ASSERT_EQ(admitted.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+    ASSERT_TRUE(admitted.correlation);
+    ASSERT_EQ(service.BeginActivationDeferral(*admitted.correlation),
+              OutputActivationDeferralResult::BEGUN);
+
+    PhysicalActivationPlan plan;
+    const PhysicalActivationPlanContext context{
+        PhysicalActivationRuntimeIdentity{predecessorOwner, predecessorRuntime},
+        PhysicalActivationRuntimeIdentity{candidateOwner, candidateRuntime}};
+    ASSERT_EQ(service.PreparePhysicalActivationPlan(*admitted.correlation, plan, context).code,
+              OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED);
+    ASSERT_TRUE(plan.IsValid());
+    ASSERT_FALSE(plan.destructiveActivationRequired);
+    ASSERT_EQ(plan.expectedDisposition, PreviousSurfaceDisposition::PRESERVED);
+
+    OutputCoordinatorActivationReservation reservation;
+    ASSERT_EQ(service.PrepareOutputActivation(plan, std::nullopt, std::nullopt, reservation,
+                                               nullptr, candidateSwapchainGeneration),
+              OutputOwnerBindingStatus::BOUND);
+    ASSERT_TRUE(service.IsOutputActivationCurrent(reservation));
+
+    auto staleSuccessorGeneration = reservation;
+    staleSuccessorGeneration.ownerBindings.successorSurfaceResourceGeneration =
+        candidateSwapchainGeneration + 1;
+    EXPECT_FALSE(service.IsOutputActivationCurrent(staleSuccessorGeneration));
+    EXPECT_EQ(service.CommitOutputActivation(staleSuccessorGeneration,
+                                              commitPhysicalPromotion, &physicalCommits),
+              OutputActivationCommitGateResult::STALE);
+    EXPECT_EQ(physicalCommits, cycle)
+        << "a changed successor generation cannot reach the physical promotion callback";
+
+    const auto& coordinator = service.Observer().Coordinator();
+    ASSERT_TRUE(coordinator.GetActive());
+    ASSERT_TRUE(coordinator.GetPending());
+    const auto oldActiveOwner = coordinator.GetActive()->ownerIdentity;
+    const auto oldSurface = coordinator.GetActive()->resources.surface;
+
+    // A failed host/physical promotion cannot consume the correlated transition or transfer its
+    // surface lease. The same still-current reservation remains available for its real commit.
+    auto failPhysicalPromotion = [](void*) noexcept { return false; };
+    EXPECT_EQ(service.CommitOutputActivation(reservation, failPhysicalPromotion, nullptr),
+              OutputActivationCommitGateResult::STALE);
+    EXPECT_EQ(coordinator.GetActive()->ownerIdentity, oldActiveOwner);
+    ASSERT_TRUE(coordinator.GetPending());
+    EXPECT_EQ(coordinator.GetPending()->transitionGeneration,
+              admitted.correlation->transitionGeneration);
+    EXPECT_TRUE(service.IsOutputActivationCurrent(reservation));
+
+    EXPECT_EQ(service.CommitOutputActivation(reservation, commitPhysicalPromotion,
+                                              &physicalCommits),
+              OutputActivationCommitGateResult::COMMITTED);
+    ASSERT_TRUE(service.EndActivationDeferral(*admitted.correlation));
+    EXPECT_EQ(physicalCommits, cycle + 1);
+    ASSERT_TRUE(coordinator.GetActive());
+    EXPECT_FALSE(coordinator.GetPending());
+    EXPECT_FALSE(coordinator.HasPreparedActivation());
+    EXPECT_FALSE(coordinator.GetPhysicalActivationPlan());
+    EXPECT_NE(coordinator.GetActive()->ownerIdentity, oldActiveOwner);
+    EXPECT_EQ(coordinator.GetActive()->resources.surface, oldSurface);
+
+    const auto activeBindings =
+        service.Observer().OwnerBindingsFor(coordinator.GetActive()->ownerIdentity);
+    const auto surfaceBinding = std::find_if(
+        activeBindings.begin(), activeBindings.end(), [](const auto& binding)
+        {
+          return binding.kind == OutputResourceKind::SURFACE &&
+                 binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+        });
+    ASSERT_NE(surfaceBinding, activeBindings.end());
+    EXPECT_EQ(surfaceBinding->currentOwner, coordinator.GetActive()->ownerIdentity);
+    EXPECT_EQ(surfaceBinding->ownerInstanceIdentity, candidateOwner);
+    EXPECT_EQ(surfaceBinding->ownerResourceGeneration, candidateSwapchainGeneration);
+
+    ASSERT_TRUE(coordinator.GetActive()->targetUse);
+    facts.targetUse = *coordinator.GetActive()->targetUse;
+    facts.runtimeOwner = candidateOwner;
+    facts.runtimeGeneration = candidateRuntime;
+    facts.swapchainGeneration = candidateSwapchainGeneration;
+    EXPECT_EQ(service.AdoptExistingPhysicalBaseline(facts, RuntimeContracts(false)).code,
+              OutputCoordinatorResultCode::ADOPTED_BASELINE)
+        << "the exact promoted same-surface baseline must be revalidatable for the next owner "
+           "request";
+
+    predecessorOwner = candidateOwner;
+    predecessorRuntime = candidateRuntime;
+    nextTargetGeneration = candidatePresentationGeneration + 1;
+    nextSwapchainGeneration = candidateSwapchainGeneration + 1;
+  }
+}
+
+TEST(TestVideoOutputShadow,
      RuntimeScopedGuiCompositeIsReplacedWhenSemanticsMatchButCandidateOwnerChanges)
 {
   VideoOutputTransitionService service;

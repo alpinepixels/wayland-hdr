@@ -543,6 +543,7 @@ enum class OutputOwnerBindingPromotionFailure
 {
   NONE,
   ACTIVATION_SURFACE_TOKEN,
+  SUCCESSOR_SURFACE_GENERATION,
   READY_REQUIREMENT_WITHOUT_TOKEN,
   NOT_REQUIRED_REQUIREMENT_WITH_TOKEN,
   CHANGED_BINDING_REQUIREMENT,
@@ -654,10 +655,15 @@ struct OutputOwnerBindingPromotionTicket
   std::vector<size_t> retire;
   std::vector<size_t> terminalize;
   std::optional<OutputOwnerInstanceIdentity> successorOwnerInstanceIdentity;
+  // For a transferred physical surface, bind the successor's exact Wayland swapchain
+  // generation at the same sealed promotion boundary as the owner transfer.
+  std::optional<uint64_t> successorSurfaceResourceGeneration;
+  std::optional<uint64_t> sealedSuccessorSurfaceResourceGeneration;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return correlation.IsValid() && activation.IsValid() && bindingRevision != 0;
+    return correlation.IsValid() && activation.IsValid() && bindingRevision != 0 &&
+           successorSurfaceResourceGeneration == sealedSuccessorSurfaceResourceGeneration;
   }
 };
 
@@ -834,7 +840,8 @@ public:
       OutputTransitionCorrelation correlation,
       OutputCoordinatorActivationTicket activation,
       OutputOwnerBindingPromotionTicket& ticket,
-      OutputOwnerBindingPromotionDiagnostics* diagnostics = nullptr) const noexcept;
+      OutputOwnerBindingPromotionDiagnostics* diagnostics = nullptr,
+      std::optional<uint64_t> successorSurfaceResourceGeneration = std::nullopt) const noexcept;
   [[nodiscard]] bool IsOwnerBindingPromotionCurrent(
       const OutputOwnerBindingPromotionTicket& ticket) const noexcept;
   void CommitOwnerBindingPromotion(const OutputOwnerBindingPromotionTicket& ticket) noexcept;
@@ -984,7 +991,8 @@ public:
       std::optional<OutputResourceToken> surfaceToken,
       std::optional<uint64_t> activationAttemptGeneration,
       OutputCoordinatorActivationReservation& reservation,
-      OutputActivationReservationPreparationDiagnostics* diagnostics = nullptr);
+      OutputActivationReservationPreparationDiagnostics* diagnostics = nullptr,
+      std::optional<uint64_t> successorSurfaceResourceGeneration = std::nullopt);
   [[nodiscard]] bool IsOutputActivationCurrent(
       const OutputCoordinatorActivationReservation& reservation) const;
   [[nodiscard]] OutputActivationCommitGateResult CommitOutputActivation(
