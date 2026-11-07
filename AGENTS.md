@@ -5,6 +5,16 @@ Preserve existing architecture and authoritative contracts.
 Prefer evidence, exact identities, and bounded corrections
 over speculative changes or extensive code generation.
 
+## 0. Preserve the assigned objective
+
+Before substantial work, record each assigned problem, its observable acceptance
+check, the known-working behaviours to preserve, and the permitted change scope.
+Keep those objectives authoritative; supporting tests or cleanup are not substitutes.
+Before entering another production subsystem, restate how it serves an objective.
+If it does not, stop and report instead of silently expanding the assignment.
+Report each original objective as RESOLVED, UNRESOLVED, or NOT TESTED.
+Do not claim task completion while an original acceptance check remains unmet.
+
 ## 1. Establish authority first
 
 Before changing stateful behaviour, determine:
@@ -159,6 +169,13 @@ what remains hypothetical, and the first unresolved boundary.
 
 Do not advance a stage merely because its local tests pass.
 
+Every new blocking predicate needs both a negative authority test and a positive
+forward-progress test with legitimate asynchronous picture/source advancement.
+Every reversible hold needs an independently progressable settle/cancel path.
+A distinct fail-closed rejection must expose the failed predicate and exact owner,
+generation, and transaction correlation in a bounded default-visible diagnostic;
+log entry and resolution, not every unchanged per-frame recurrence.
+
 ## 7. Prevent unproductive investigation loops
 
 Before patching, identify the hypothesis and the
@@ -172,6 +189,10 @@ After two materially unsuccessful attempts:
 
 Do not interpret activity, runtime, or volume of edits
 as evidence of progress.
+
+Before widening work into another production subsystem, revisit the original
+acceptance checks; if the new investigation is not necessary to meet them,
+stop and report the proposed scope change.
 
 Continue when a new, evidence-supported approach exists.
 Otherwise report the blocker and remaining uncertainty.
@@ -235,6 +256,13 @@ A running-player flush revokes frame execution and supersedes the previous desir
 it must preserve committed physical output authority. These authorities are related by exact
 transactions, but none is evidence of another.
 
+For each identity comparison, state its namespace and scope: exact frame,
+stream/preparation intent, source lifetime, runtime owner, or physical output.
+Owner-local generations from different owners never establish resource identity
+by equality alone. Intent equivalence never grants frame-execution authority.
+Revocation and reversible deferral must retain progressable completion,
+cancellation, and retirement routes; safe indefinite blocking is not success.
+
 ## 10. Enforce diagnostic severity
 
 Expected playback events are not warnings or errors.
@@ -270,6 +298,13 @@ Do not report untested recovery paths as qualified.
 
 A passing test proves only what that test covers.
 
+A runtime qualification must cite the exact tested executable SHA256 or build ID
+and the observed scenario. Source-test success never qualifies an unrun binary.
+For changes to output, transition, presentation, or event dispatch, report the
+physical smoke-check status of: HDR and SDR startup; HDR→HDR, HDR→SDR and SDR→HDR
+live switches; seek; stop and SDR GUI colour; GUI navigation over video; exit 0.
+Mark unavailable checks NOT TESTED and provide reproducible operator steps.
+
 ## 12. Keep investigations efficient
 
 Read sufficient source to establish actual authority
@@ -300,9 +335,13 @@ Do not modify unrelated files without task justification.
 Terminal scripts must return to the normal shell
 prompt when complete. Never append exec bash.
 
-## 14. Report evidence, not confidence
+## 14. Report outcomes before evidence counts
 
-For substantial work, report:
+For substantial work, report original objectives first in an outcome table:
+objective | RESOLVED / UNRESOLVED / NOT TESTED | acceptance evidence.
+Next report preserved behaviour as VERIFIED / REGRESSED / NOT TESTED, including
+runtime binary identity for any live claims. List introduced regressions first.
+Only then report:
 - Root cause and supporting evidence.
 - Authoritative contract affected.
 - Relevant files and changes.
