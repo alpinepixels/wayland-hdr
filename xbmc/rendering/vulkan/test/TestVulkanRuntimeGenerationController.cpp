@@ -593,6 +593,27 @@ public:
   using DescriptionFactory =
       KODI::WINDOWING::WAYLAND::CWaylandImageDescriptionPreparationFactory;
 
+  enum class TestOutputOwnerLifecycle
+  {
+    PREPARED,
+    PUBLISHED,
+    RETIRING,
+    TERMINAL,
+    CANCELLED,
+  };
+
+  struct TestOutputOwnerBinding
+  {
+    VulkanRuntimeBundle* runtime{};
+    KODI::VIDEO::OutputTransitionCorrelation correlation;
+    KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner;
+    uint64_t runtimeGeneration{};
+    KODI::VIDEO::OutputActiveOwnerIdentity activeOwner;
+    TestOutputOwnerLifecycle lifecycle{TestOutputOwnerLifecycle::PREPARED};
+    bool holdRetirementCompletion{};
+    bool retirementCompletionDelivered{};
+  };
+
   NativeGraphRuntimeHost()
     : descriptionOwnerExecutor(
           std::make_shared<StagedPqDescriptionOwnerExecutor>()),
@@ -646,6 +667,10 @@ public:
   uint64_t activePresentationOwnerGeneration{};
   KODI::VIDEO::PresentationTargetIdentity activePresentationOwnerIdentity;
   unsigned int retiredResourceProgressCalls{};
+  std::vector<TestOutputOwnerBinding> outputOwnerBindings;
+  bool holdNextOutputOwnerRetirement{};
+  bool outputOwnerPublicationContractValid{true};
+  std::string outputOwnerPublicationFailureReason;
   VulkanRuntimeGenerationController* controller{};
   unsigned int baseRenderCalls{};
   uint64_t hostTicketGeneration{};
@@ -663,7 +688,6 @@ public:
   bool failNextSwapchainCreate{};
   bool shutdownDuringNextSwapchainCreate{};
   bool shutdownRequestedFromSwapchainCreate{};
-  bool retiredOutputResourcesTerminal{};
   CandidatePublicationReadiness candidatePublicationReadiness{
       CandidatePublicationReadiness::READY};
   VulkanRuntimeBundle* publicationCandidate{};
@@ -890,6 +914,14 @@ public:
   {
     ++candidatePublicationPrepareCalls;
     publicationCandidate = &candidate;
+    if (candidatePublicationReadiness != CandidatePublicationReadiness::READY)
+      return candidatePublicationReadiness;
+
+    const auto correlation = candidate.OutputTransitionProvenance();
+    if (!correlation)
+      return candidatePublicationReadiness;
+    if (!RegisterOutputOwnerBinding(candidate, *correlation))
+      return CandidatePublicationReadiness::FAILED;
     return candidatePublicationReadiness;
   }
 
@@ -897,7 +929,19 @@ public:
   {
     ++candidatePublicationCancelCalls;
     candidatePublicationCancelled.emplace_back(&candidate);
-    retiredOutputResourcesTerminal = true;
+    auto* binding = FindOutputOwnerBinding(candidate);
+    // PrepareCandidatePublication may have deferred before registering a binding. If that
+    // exact correlated candidate is then cancelled, record the cancellation against its
+    // production-issued provenance so retirement can distinguish "never published" from
+    // an unaccounted-for owner obligation.
+    if (!binding)
+    {
+      const auto correlation = candidate.OutputTransitionProvenance();
+      if (correlation && RegisterOutputOwnerBinding(candidate, *correlation))
+        binding = FindOutputOwnerBinding(candidate);
+    }
+    if (binding && binding->lifecycle == TestOutputOwnerLifecycle::PREPARED)
+      binding->lifecycle = TestOutputOwnerLifecycle::CANCELLED;
   }
 
   std::optional<HostActivationTicket> PrepareHostActivation(
@@ -946,11 +990,14 @@ public:
 
   bool RetiredRuntimeResourcesTerminal(const VulkanRuntimeBundle& runtime) const noexcept override
   {
-    return runtime.IsCandidateImageDescriptionRetirementTerminal() &&
-           (retiredOutputResourcesTerminal ||
-            !runtime.OutputTransitionProvenance().has_value() ||
-            std::find(candidatePublicationCancelled.begin(), candidatePublicationCancelled.end(),
-                      &runtime) != candidatePublicationCancelled.end());
+    if (!runtime.IsCandidateImageDescriptionRetirementTerminal())
+      return false;
+    const auto correlation = runtime.OutputTransitionProvenance();
+    if (!correlation)
+      return true;
+    const auto binding = FindOutputOwnerBinding(runtime);
+    return binding && (binding->lifecycle == TestOutputOwnerLifecycle::TERMINAL ||
+                       binding->lifecycle == TestOutputOwnerLifecycle::CANCELLED);
   }
 
   bool RuntimeRequiredByPresentationAuthority(
@@ -1010,14 +1057,49 @@ public:
     const bool candidateTerminal =
         candidateStatus == VulkanRuntimeCandidateImageDescriptionRetirementStatus::NOT_REQUIRED ||
         candidateStatus == VulkanRuntimeCandidateImageDescriptionRetirementStatus::COMPLETE;
-    return candidateTerminal &&
-                   (retiredOutputResourcesTerminal ||
-                    !runtime.OutputTransitionProvenance().has_value() ||
-                    std::find(candidatePublicationCancelled.begin(),
-                              candidatePublicationCancelled.end(), &runtime) !=
-                        candidatePublicationCancelled.end())
-               ? Progress::COMPLETE
-               : Progress::PENDING;
+    if (!candidateTerminal)
+      return Progress::PENDING;
+
+    const auto correlation = runtime.OutputTransitionProvenance();
+    if (!correlation)
+      return Progress::COMPLETE;
+    auto* binding = FindOutputOwnerBinding(runtime);
+    if (!binding)
+      return runtime.HasOutputOwnerBindingsPublished() ? Progress::FAILED : Progress::COMPLETE;
+    if (binding->lifecycle == TestOutputOwnerLifecycle::CANCELLED ||
+        binding->lifecycle == TestOutputOwnerLifecycle::TERMINAL)
+      return Progress::COMPLETE;
+    if (binding->correlation != *correlation ||
+        binding->runtimeOwner != runtime.OwnerInstanceIdentity() ||
+        binding->runtimeGeneration != runtime.Generation())
+      return Progress::FAILED;
+
+    if (binding->lifecycle == TestOutputOwnerLifecycle::PUBLISHED)
+    {
+      binding->lifecycle = TestOutputOwnerLifecycle::RETIRING;
+      binding->holdRetirementCompletion = holdNextOutputOwnerRetirement;
+      holdNextOutputOwnerRetirement = false;
+      // There is no independent Wayland/WSI owner in this fake. With no injected pending
+      // owner completion, this same owner opportunity completes the local retirement after
+      // the exact GPU/resource and image-description prerequisites above are terminal.
+      if (!binding->holdRetirementCompletion)
+      {
+        binding->lifecycle = TestOutputOwnerLifecycle::TERMINAL;
+        return Progress::COMPLETE;
+      }
+      return Progress::PENDING;
+    }
+    if (binding->lifecycle != TestOutputOwnerLifecycle::RETIRING)
+      return Progress::PENDING;
+
+    // This fake owner has no independent Wayland/WSI object. Its binding represents the
+    // correlated runtime publication and can complete only after the exact runtime's local
+    // GPU/resource drain and image-description cleanup above have completed. A held binding
+    // requires its own owner completion event; GPU or presentation completion is never inferred.
+    if (binding->holdRetirementCompletion && !binding->retirementCompletionDelivered)
+      return Progress::PENDING;
+    binding->lifecycle = TestOutputOwnerLifecycle::TERMINAL;
+    return Progress::COMPLETE;
   }
 
   bool AuthorizeFinalShutdownRuntime(VulkanRuntimeBundle& runtime) noexcept override
@@ -1078,11 +1160,101 @@ public:
 
   void OutputActivationCommitted(
       VulkanRuntimeBundle*,
-      VulkanRuntimeBundle&,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation&,
-      const VulkanRuntimeGenerationHost::HostActivationTicket&) noexcept override
+      VulkanRuntimeBundle& candidate,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket) noexcept override
   {
     ++outputActivationCommittedCalls;
+    if (!candidate.OutputTransitionProvenance() && !reservation.IsValid())
+      return; // Initial activation has no correlated output-owner publication.
+    auto* binding = FindOutputOwnerBinding(candidate);
+    if (!binding)
+      outputOwnerPublicationFailureReason = "NO_PREPARED_BINDING";
+    else if (!reservation.IsValid())
+      outputOwnerPublicationFailureReason = "INVALID_RESERVATION";
+    else if (reservation.correlation != binding->correlation)
+      outputOwnerPublicationFailureReason = "RESERVATION_CORRELATION_MISMATCH";
+    else if (!hostTicket.IsValid() || hostTicket.candidate != &candidate)
+      outputOwnerPublicationFailureReason = "HOST_TICKET_MISMATCH";
+    else if (binding->runtimeOwner != candidate.OwnerInstanceIdentity())
+      outputOwnerPublicationFailureReason = "RUNTIME_OWNER_MISMATCH";
+    else if (binding->runtimeGeneration != candidate.Generation())
+      outputOwnerPublicationFailureReason = "RUNTIME_GENERATION_MISMATCH";
+    if (!outputOwnerPublicationFailureReason.empty())
+    {
+      outputOwnerPublicationContractValid = false;
+      return;
+    }
+    binding->activeOwner = reservation.coordinator.successorOwnerIdentity;
+    binding->lifecycle = TestOutputOwnerLifecycle::PUBLISHED;
+  }
+
+  bool CompleteExactOutputOwnerRetirement(VulkanRuntimeBundle& runtime) noexcept
+  {
+    auto* binding = FindOutputOwnerBinding(runtime);
+    if (!binding || binding->lifecycle != TestOutputOwnerLifecycle::RETIRING ||
+        !binding->holdRetirementCompletion || !runtime.IsLocallyQuiescent() ||
+        !runtime.IsCandidateImageDescriptionRetirementTerminal() ||
+        binding->runtimeOwner != runtime.OwnerInstanceIdentity() ||
+        binding->runtimeGeneration != runtime.Generation() ||
+        binding->correlation != runtime.OutputTransitionProvenance())
+      return false;
+    binding->retirementCompletionDelivered = true;
+    return true;
+  }
+
+  const TestOutputOwnerBinding* FindOutputOwnerBinding(
+      const VulkanRuntimeBundle& runtime) const noexcept
+  {
+    const auto correlation = runtime.OutputTransitionProvenance();
+    if (!correlation)
+      return nullptr;
+    const auto found = std::find_if(outputOwnerBindings.begin(), outputOwnerBindings.end(),
+                                    [&runtime, &correlation](const auto& binding)
+    {
+      return binding.runtime == &runtime && binding.correlation == *correlation &&
+             binding.runtimeOwner == runtime.OwnerInstanceIdentity() &&
+             binding.runtimeGeneration == runtime.Generation();
+    });
+    return found == outputOwnerBindings.end() ? nullptr : &*found;
+  }
+
+  TestOutputOwnerBinding* FindOutputOwnerBinding(VulkanRuntimeBundle& runtime) noexcept
+  {
+    return const_cast<TestOutputOwnerBinding*>(
+        std::as_const(*this).FindOutputOwnerBinding(runtime));
+  }
+
+  bool RegisterOutputOwnerBinding(
+      VulkanRuntimeBundle& runtime,
+      KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept
+  {
+    const auto owner = runtime.OwnerInstanceIdentity();
+    const uint64_t generation = runtime.Generation();
+    if (!correlation.IsValid() || !owner.IsValid() || generation == 0)
+      return false;
+    const auto existing = std::find_if(outputOwnerBindings.begin(), outputOwnerBindings.end(),
+                                       [&runtime](const auto& binding)
+    {
+      return binding.runtime == &runtime && binding.correlation == runtime.OutputTransitionProvenance() &&
+             binding.runtimeOwner == runtime.OwnerInstanceIdentity() &&
+             binding.runtimeGeneration == runtime.Generation();
+    });
+    if (existing != outputOwnerBindings.end())
+      return existing->correlation == correlation && existing->runtimeOwner == owner &&
+             existing->runtimeGeneration == generation;
+    const auto pointerReuse = std::find_if(outputOwnerBindings.begin(), outputOwnerBindings.end(),
+                                           [&runtime](const auto& binding)
+    {
+      return binding.runtime == &runtime &&
+             binding.lifecycle != TestOutputOwnerLifecycle::TERMINAL &&
+             binding.lifecycle != TestOutputOwnerLifecycle::CANCELLED;
+    });
+    if (pointerReuse != outputOwnerBindings.end())
+      return false;
+    outputOwnerBindings.push_back({&runtime, correlation, owner, generation, {},
+                                   TestOutputOwnerLifecycle::PREPARED});
+    return true;
   }
 
   bool PreparePhysicalActivationPlan(
@@ -1115,6 +1287,8 @@ public:
 
     preparation.correlation = *correlation;
     preparation.deferralBegun = true;
+    if (!RegisterOutputOwnerBinding(candidate, *correlation))
+      return OutputActivationPreparation::FAILED;
     KODI::VIDEO::OutputCoordinatorActivationTicket activation;
     activation.value = ++outputActivationTicketGeneration;
     activation.transitionGeneration = correlation->transitionGeneration;
@@ -1652,7 +1826,9 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
       << " signal=" << host.states.back()->lastTimelineSignalValue
       << " completed=" << host.states.back()->completedValue
       << " coordinator=" << static_cast<int>(candidate->FrameCoordinator()->State());
-  EXPECT_EQ(candidate->PqOutputGraph()->Targets().HasOutstandingOwnership(), false);
+  EXPECT_TRUE(candidate->PqOutputGraph()->Targets().HasOutstandingOwnership());
+  EXPECT_EQ(candidate->PqOutputGraph()->Executor().State(),
+            VulkanPqOutputExecutorStatus::PENDING);
 
   const auto staged = controller.StagedPreparationObservation();
   ASSERT_TRUE(staged);
@@ -1714,28 +1890,22 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   candidateFrame.realizationGeneration = candidate->SwapchainGeneration();
   candidateFrame.compositionMode = VulkanCompositionMode::GUI_ONLY;
   const auto candidateComposition = candidate->FrameCoordinator()->Advance(candidateFrame);
-  ASSERT_TRUE(candidateComposition == VulkanRuntimeFrameCoordinatorStatus::PENDING ||
-              candidateComposition == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE);
-  candidateState.completedValue =
-      std::max(candidateState.completedValue, candidateState.lastTimelineSignalValue);
-  ASSERT_EQ(candidate->FrameCoordinator()->Reconcile(),
-            VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE);
-  auto completedComposition = candidate->FrameCoordinator()->TakeCompletedComposition();
-  ASSERT_TRUE(completedComposition);
-  ASSERT_EQ(candidate->PqOutputGraph()->ExecuteComposition(
-                std::move(*completedComposition), candidate->OutputTransform(),
-                candidate->OutputTransformGeneration()),
-            VulkanRuntimePqOutputProgressStatus::SUBMITTED);
-  candidateState.completedValue =
-      std::max(candidateState.completedValue, candidateState.lastTimelineSignalValue);
-  ASSERT_EQ(candidate->PqOutputGraph()->Reconcile(),
-            VulkanRuntimePqOutputProgressStatus::COMPLETE);
+  // The candidate already owns an accepted GUI_ONLY PQ transaction from its execution-ready
+  // owner pass. The first Advance here consumes that exact pending completion; it does not admit
+  // candidateFrame until a later owner opportunity. Keep the completed output in its publication
+  // and verify it remains presentation-held until exact frame binding.
+  ASSERT_EQ(candidateComposition, VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   ASSERT_TRUE(candidate->HasCompletedPqOutputForPresentation());
   ASSERT_TRUE(candidate->PqOutputGraph()->Publication().Current());
-  EXPECT_EQ(candidate->PqOutputGraph()->Publication().Current()->candidate,
-            candidate->OwnerInstanceIdentity());
-  EXPECT_EQ(candidate->PqOutputGraph()->Publication().Current()->runtimeGeneration,
-            candidate->Generation());
+  const auto& heldPqOutput = *candidate->PqOutputGraph()->Publication().Current();
+  ASSERT_TRUE(heldPqOutput.IsValid());
+  EXPECT_EQ(heldPqOutput.candidate, candidate->OwnerInstanceIdentity());
+  EXPECT_EQ(heldPqOutput.runtimeGeneration, candidate->Generation());
+  EXPECT_FALSE(heldPqOutput.videoSourceIdentity);
+  EXPECT_FALSE(heldPqOutput.workTicket);
+  EXPECT_FALSE(candidate->PqPresentationGraph()->HasSubmittedPresentationWork());
+  EXPECT_FALSE(candidate->PqPresentationGraph()->ActivePermit());
+  EXPECT_TRUE(candidate->PqOutputGraph()->Targets().HasOutstandingOwnership());
 
   // PQ output completion does not relax the presentation hold.
   EXPECT_EQ(host.PresentationEligibility(*candidate),
@@ -2263,6 +2433,10 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   using namespace KODI::WINDOWING::WAYLAND;
 
   CWinSystemWaylandVulkan waylandHost;
+  auto guiRetirementCoordinator =
+      std::make_shared<CWaylandActiveOutputTransactionCoordinator>();
+  KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess::
+      SetGuiCompositeRetirementCoordinatorForTesting(waylandHost, guiRetirementCoordinator);
   ASSERT_TRUE(KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess::
                   EstablishOwnerThread(waylandHost));
   auto* const runtime = controller.CurrentExecutionRuntime();
@@ -4493,11 +4667,54 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(host.outputActivationCommittedCalls, initialOutputCommits + 1U);
   ASSERT_EQ(host.retired.size(), 1U);
   EXPECT_EQ(host.retired.front(), predecessor);
+  ASSERT_TRUE(host.outputOwnerPublicationContractValid)
+      << host.outputOwnerPublicationFailureReason;
+  const auto* publishedOwnerBinding = host.FindOutputOwnerBinding(*candidate);
+  ASSERT_NE(publishedOwnerBinding, nullptr);
+  ASSERT_EQ(publishedOwnerBinding->lifecycle,
+            NativeGraphRuntimeHost::TestOutputOwnerLifecycle::PUBLISHED);
 
+  // Keep the candidate's independently published output-owner binding outstanding while the
+  // shutdown owner drains runtime work. Shutdown must remain pending until that exact binding
+  // reports its own completion; no GPU, WSI-release, or compositor-PRESENTED event is fabricated.
+  host.holdNextOutputOwnerRetirement = true;
   VulkanRuntimeGenerationProgress progress = VulkanRuntimeGenerationProgress::WAITING;
   for (unsigned int i = 0; i < 16 && progress == VulkanRuntimeGenerationProgress::WAITING; ++i)
     progress = controller.Progress();
-  EXPECT_EQ(progress, VulkanRuntimeGenerationProgress::SHUTDOWN);
+  ASSERT_EQ(progress, VulkanRuntimeGenerationProgress::WAITING);
+  const auto* retiringOwnerBinding = host.FindOutputOwnerBinding(*candidate);
+  ASSERT_NE(retiringOwnerBinding, nullptr);
+  EXPECT_EQ(retiringOwnerBinding->lifecycle,
+            NativeGraphRuntimeHost::TestOutputOwnerLifecycle::RETIRING);
+  EXPECT_FALSE(retiringOwnerBinding->retirementCompletionDelivered);
+  EXPECT_TRUE(host.CompleteExactOutputOwnerRetirement(*candidate));
+  const auto shutdownOwnership = candidate->ObserveOutstandingOwnership();
+  const auto candidateStateBeforeTerminalProgress = candidate->State();
+  const bool candidateLocallyQuiescentBeforeTerminalProgress = candidate->IsLocallyQuiescent();
+  const bool candidateDescriptionTerminalBeforeTerminalProgress =
+      candidate->IsCandidateImageDescriptionRetirementTerminal();
+  const bool candidateCommandsQuiescentBeforeTerminalProgress =
+      candidate->Foundation()->Commands().IsQuiescent();
+  const bool candidateOutputBindingsPublished = candidate->HasOutputOwnerBindingsPublished();
+  const int candidateOutputOwnerLifecycle = static_cast<int>(
+      host.FindOutputOwnerBinding(*candidate)->lifecycle);
+  const auto candidateShutdownSnapshot = candidate->ShutdownProgressSnapshot();
+  const auto ownerProgressCallsBeforeTerminalProgress = host.retiredResourceProgressCalls;
+  progress = VulkanRuntimeGenerationProgress::WAITING;
+  for (unsigned int i = 0; i < 16 && progress == VulkanRuntimeGenerationProgress::WAITING; ++i)
+    progress = controller.Progress();
+  EXPECT_EQ(progress, VulkanRuntimeGenerationProgress::SHUTDOWN)
+      << "candidateState=" << static_cast<int>(candidateStateBeforeTerminalProgress)
+      << " locallyQuiescent=" << candidateLocallyQuiescentBeforeTerminalProgress
+      << " ownership(gui/composition/output/presentation/video)=" << shutdownOwnership.gui << '/'
+      << shutdownOwnership.composition << '/' << shutdownOwnership.output << '/'
+      << shutdownOwnership.presentation << '/' << shutdownOwnership.video
+      << " commandsQuiescent=" << candidateCommandsQuiescentBeforeTerminalProgress
+      << " descriptionTerminal=" << candidateDescriptionTerminalBeforeTerminalProgress
+      << " outputBindingsPublished=" << candidateOutputBindingsPublished
+      << " outputOwnerLifecycle=" << candidateOutputOwnerLifecycle
+      << " ownerProgressCalls=" << ownerProgressCallsBeforeTerminalProgress
+      << " shutdownSnapshot=" << ::testing::PrintToString(candidateShutdownSnapshot);
   EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::NO_RUNTIME);
   EXPECT_EQ(controller.CurrentExecutionRuntime(), nullptr);
   ASSERT_EQ(host.retired.size(), 2U);
@@ -4511,7 +4728,6 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
 TEST_F(VulkanNativeGraphGenerationControllerTest,
        CommittedBusyTransactionFinishesThenConvergesToLatestDesiredRecipe)
 {
-  host.retiredOutputResourcesTerminal = true;
   const auto* original = controller.CurrentExecutionRuntime();
   ASSERT_NE(original, nullptr);
   const auto initialHostCommits = host.hostActivationCommits;
@@ -4603,7 +4819,16 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
             (std::vector<std::optional<KODI::VIDEO::OutputTransitionCorrelation>>{
                 std::nullopt, e2.outputTransitionCorrelation,
                 host.recipe.outputTransitionCorrelation}));
-  EXPECT_EQ(std::count(host.retired.begin(), host.retired.end(), committedCandidate), 1);
+  const auto* committedOwnerBinding = host.FindOutputOwnerBinding(*committedCandidate);
+  EXPECT_EQ(std::count(host.retired.begin(), host.retired.end(), committedCandidate), 1)
+      << "active=" << controller.IsActive()
+      << " runtimeState=" << static_cast<int>(committedCandidate->State())
+      << " localQuiescent=" << committedCandidate->IsLocallyQuiescent()
+      << " candidateDescriptionTerminal="
+      << committedCandidate->IsCandidateImageDescriptionRetirementTerminal()
+      << " ownerLifecycle="
+      << (committedOwnerBinding ? static_cast<int>(committedOwnerBinding->lifecycle) : -1)
+      << " ownerProgressCalls=" << host.retiredResourceProgressCalls;
   EXPECT_EQ(host.retired.size(), 2u);
   EXPECT_TRUE(std::all_of(host.retiredAfterQuiescence.begin(),
                           host.retiredAfterQuiescence.end(), [](bool quiescent) {
@@ -4653,7 +4878,11 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
             (KODI::VIDEO::OutputEnvironmentIdentity{1, 1}));
   EXPECT_FLOAT_EQ(*predecessorEnvironment.guiReferenceWhiteNits, 203.0F);
 
-  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  const auto replacementProgress = controller.Progress();
+  EXPECT_EQ(replacementProgress, VulkanRuntimeGenerationProgress::CURRENT)
+      << "ownerBindings=" << host.outputOwnerBindings.size()
+      << " canceledPublications=" << host.candidatePublicationCancelled.size()
+      << " failedOwnerPublication=" << host.outputOwnerPublicationFailureReason;
   ASSERT_TRUE(controller.IsActive());
   ASSERT_NE(controller.CurrentExecutionRuntime(), nullptr);
   EXPECT_EQ(controller.CurrentExecutionRuntime()->OutputEnvironment()->Identity(),
@@ -4664,7 +4893,25 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
             (std::vector<KODI::VIDEO::OutputEnvironmentIdentity>{{1, 1}, {1, 2}, {1, 3}}));
 }
 
-TEST_F(VulkanNativeGraphGenerationControllerTest,
+// Present-fence support is a device/Foundation capability, so it must be enabled before the
+// initial runtime is created and remains shared by each drawable-generation successor.
+struct VulkanNativeGraphGenerationControllerPresentReleaseTest
+  : VulkanNativeGraphGenerationControllerTest
+{
+  void SetUp() override
+  {
+    host.controller = &controller;
+    host.enableSwapchainMaintenance1ForBuild = true;
+    ASSERT_TRUE(controller.SetRecipe(host.recipe));
+    ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+    ASSERT_TRUE(controller.IsActive());
+    ASSERT_TRUE(controller.CurrentExecutionRuntime()->HasNativeGraph());
+    ASSERT_TRUE(controller.CurrentExecutionRuntime()->FoundationDomain()->Device()
+                    .Capabilities().SwapchainPresentFenceEnabled());
+  }
+};
+
+TEST_F(VulkanNativeGraphGenerationControllerPresentReleaseTest,
        TwoCompleteNativeReplacementCyclesDrainGuiAndReconstructOnBackTarget)
 {
   for (uint64_t generation : {2u, 3u})
@@ -4682,12 +4929,32 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
     ASSERT_EQ(host.attached.size(), 1u);
     EXPECT_EQ(host.attached.front(), oldRuntime);
     EXPECT_EQ(controller.RuntimeInstanceGeneration(), generation - 1);
+    const auto* oldLifecycle = oldRuntime->WaylandTarget()->Target().Lifecycle();
+    std::ostringstream wsiState;
+    for (uint32_t image = 0; image < oldRuntime->WaylandTarget()->Target().Swapchain()->ImageCount();
+         ++image)
+    {
+      const auto* record = oldLifecycle->Record(image);
+      wsiState << " image=" << image << ":state="
+               << static_cast<int>(oldLifecycle->State(image))
+               << ":presentOp=" << (record && record->presentOperation.has_value())
+               << ":releaseFence="
+               << (record && record->presentOperation &&
+                   record->presentOperation->releaseFenceRequired);
+    }
     ASSERT_TRUE(DrainUntilGeneration(generation))
         << "state=" << static_cast<int>(controller.CurrentState())
         << " admitted=" << controller.AdmittedGeneration()
         << " requested=" << controller.LatestRequestedGeneration()
         << " runtimes=" << host.states.size()
-        << " attached=" << host.attached.size();
+        << " attached=" << host.attached.size()
+        << " oldRuntimeState=" << static_cast<int>(oldRuntime->State())
+        << " locallyQuiescent=" << oldRuntime->IsLocallyQuiescent()
+        << " ownership=" << ::testing::PrintToString(oldRuntime->ObserveOutstandingOwnership())
+        << " ownerProgressCalls=" << host.retiredResourceProgressCalls
+        << " snapshot=" << ::testing::PrintToString(oldRuntime->ShutdownProgressSnapshot())
+        << " wsi=" << wsiState.str()
+        << " presentFenceRecords=" << host.states.back()->presentFences.size();
     EXPECT_EQ(host.states.size(), generation);
     EXPECT_EQ(controller.AdmittedGeneration(), generation);
     EXPECT_EQ(controller.RuntimeInstanceGeneration(), generation);
@@ -4700,7 +4967,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
     {
       auto* replacement = controller.CurrentExecutionRuntime();
       auto& replacementState = *host.states.back();
-      const auto completeGuiFrameToRetirement = [replacement]() {
+      const auto completeGuiFrameToRetirement = [replacement, &replacementState]() {
         if (!replacement || !replacement->IsActive() || !replacement->FrameCoordinator() ||
             !replacement->OutputGraph() || !replacement->PresentationGraph())
           return false;
@@ -4709,8 +4976,8 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
         // Re-entering normal native progression after completion would legitimately admit another
         // frame from retained GUI content, so it cannot be used as a "wait until globally empty"
         // loop for an active runtime.
-        replacement->ProgressNativeFrameWork();
         auto& frameCoordinator = *replacement->FrameCoordinator();
+        static_cast<void>(replacement->ProgressNativeFrameWork());
         for (unsigned int i = 0;
              i < 8 && frameCoordinator.State() == VulkanRuntimeFrameCoordinatorStatus::PENDING;
              ++i)
@@ -4719,19 +4986,31 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
             !replacement->OutputGraph()->Publication().Current())
           return false;
 
+        if (replacement->Generation() == 2)
+          replacementState.nextPresentFenceStatus = VK_NOT_READY;
         const auto submission = replacement->PresentCompletedNativeFrame();
         if (submission.presentation !=
             VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
           return false;
+        // The mock Vulkan queue does not complete submissions automatically in this scenario.
+        // Deliver completion for the exact presentation submission before checking that its
+        // publication reader and command ownership have retired.
+        replacementState.completedValue = replacementState.lastTimelineSignalValue;
         auto& presentation = replacement->PresentationGraph()->Coordinator();
         for (unsigned int i = 0; i < 8 && presentation.IsPending(); ++i)
           static_cast<void>(presentation.Reconcile());
-        if (presentation.IsPending() ||
-            (replacement->OutputGraph()->Publication().Current() &&
-             !replacement->OutputGraph()->Publication().Retire()))
+        const bool pendingAfterPresentation = presentation.IsPending();
+        const bool publicationRetired =
+            !replacement->OutputGraph()->Publication().Current() ||
+            replacement->OutputGraph()->Publication().Retire();
+        if (pendingAfterPresentation || !publicationRetired)
           return false;
-        return replacement->ObserveOutstandingOwnership().Empty() &&
-               replacement->Foundation()->Commands().IsQuiescent();
+        const auto ownership = replacement->ObserveOutstandingOwnership();
+        // A successful native present intentionally retains WSI image ownership until the
+        // exact present-fence release is consumed by owner/quiesce progression. All GPU and
+        // output readers for this GUI frame must already be retired here.
+        return !ownership.gui && !ownership.composition && !ownership.output &&
+               ownership.presentation && replacement->Foundation()->Commands().IsQuiescent();
       };
 
       auto& gui = replacement->GuiGraph()->Frame();
@@ -4739,20 +5018,19 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
       EXPECT_EQ(replacementState.draw.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
       ASSERT_EQ(gui.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
       ASSERT_TRUE(completeGuiFrameToRetirement())
-          << "coordinator="
-          << static_cast<int>(replacement->FrameCoordinator()->State())
-          << " composition="
-          << static_cast<int>(replacement->CompositionGraph()->Executor().State())
-          << " output=" << static_cast<int>(replacement->OutputGraph()->Executor().State())
-          << " presentationPending="
-          << replacement->PresentationGraph()->Coordinator().IsPending()
-          << " commandFree=" << replacement->Foundation()->Commands().FreeSlots()
-          << " completed=" << replacementState.completedValue
-          << " signaled=" << replacementState.lastTimelineSignalValue;
+          << "active GUI frame did not progress through its exact output/presentation retirement";
       ASSERT_EQ(gui.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
       EXPECT_EQ(replacementState.draw.attachment.loadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
       ASSERT_EQ(gui.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
       ASSERT_TRUE(completeGuiFrameToRetirement());
+      if (generation == 2)
+      {
+        ASSERT_EQ(replacementState.presentFences.size(), 2U);
+        // Model the later status of each exact WSI present fence. The controller's next
+        // owner/quiesce progression must consume these identities before retiring generation 2.
+        for (const auto& present : replacementState.presentFences)
+          replacementState.presentFenceStatusByFence.emplace_back(present.fence, VK_SUCCESS);
+      }
       EXPECT_FALSE(replacement->ObserveOutstandingOwnership().gui);
       EXPECT_FALSE(replacement->CompositionGraph()->Targets().HasOutstandingOwnership());
       EXPECT_FALSE(replacement->OutputGraph()->Targets().HasOutstandingOwnership());
@@ -5079,7 +5357,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(host.baseRenderCalls, 0u);
 }
 
-TEST_F(VulkanNativeGraphGenerationControllerTest,
+TEST_F(VulkanNativeGraphGenerationControllerPresentReleaseTest,
        PresentationInFlightBlocksReplacementUntilRealDrainCompletes)
 {
   auto* oldRuntime = controller.CurrentExecutionRuntime();
@@ -5109,25 +5387,6 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(host.detached.size(), 1u);
   EXPECT_EQ(controller.AdmittedGeneration(), 2u);
 }
-
-// This test performs an accepted VkQueuePresentKHR. GPU reconciliation alone does not
-// release that WSI image; the replacement requires an exact present-fence witness.
-// Qualify the maintenance1 path with a fixture that enables it BEFORE runtime build.
-struct VulkanNativeGraphGenerationControllerPresentReleaseTest
-  : VulkanNativeGraphGenerationControllerTest
-{
-  void SetUp() override
-  {
-    host.controller = &controller;
-    host.enableSwapchainMaintenance1ForBuild = true;
-    ASSERT_TRUE(controller.SetRecipe(host.recipe));
-    ASSERT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
-    ASSERT_TRUE(controller.IsActive());
-    ASSERT_TRUE(controller.CurrentExecutionRuntime()->HasNativeGraph());
-    ASSERT_TRUE(controller.CurrentExecutionRuntime()->FoundationDomain()->Device()
-                    .Capabilities().SwapchainPresentFenceEnabled());
-  }
-};
 
 TEST_F(VulkanNativeGraphGenerationControllerPresentReleaseTest,
        OutputBackpressureDrainsBeforeControllerReplacement)

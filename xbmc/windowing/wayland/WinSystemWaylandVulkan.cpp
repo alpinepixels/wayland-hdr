@@ -282,6 +282,17 @@ class CVulkanVaapiProxy
 
 CWinSystemWaylandVulkan::CWinSystemWaylandVulkan() = default;
 
+bool CWinSystemWaylandVulkan::MessagePump()
+{
+  // Finish dispatching compositor/runtime events before asking RenderManager to consume any
+  // activation-deferred mailbox head. In particular, do not drain from an invalidation or
+  // activation callback while its platform transaction is still on the stack.
+  const bool result = CWinSystemWayland::MessagePump();
+  if (m_renderManager && CheckRuntimeOwnerThread())
+    m_renderManager->ServiceOutputShadowMailbox();
+  return result;
+}
+
 void CWinSystemWaylandVulkan::Register()
 {
   CWindowSystemFactory::RegisterWindowSystem(CreateWinSystem, "wayland-vulkan");
@@ -8392,6 +8403,21 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
   using namespace KODI::VIDEO;
   using namespace KODI::WINDOWING;
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  std::optional<PendingOutputRecord> coordinatorPending;
+  std::optional<OutputTransitionCorrelation> coordinatorPendingCorrelation;
+  bool coordinatorHasPreparedActivation{false};
+  {
+    const auto& transitionService = GetVideoOutputTransitionService();
+    std::scoped_lock serviceLock(transitionService.Mutex());
+    const auto& coordinator = transitionService.Observer().Coordinator();
+    coordinatorPending = coordinator.GetPending();
+    if (coordinatorPending)
+      coordinatorPendingCorrelation =
+          coordinator.Correlate(coordinatorPending->transitionGeneration);
+    coordinatorHasPreparedActivation = coordinator.HasPreparedActivation();
+  }
+  const bool outputTransitionPending =
+      coordinatorPending.has_value() || coordinatorHasPreparedActivation;
   const auto reportGate = [&](const char* result, const char* reason, bool routesEvaluated,
                               bool routePqTransition,
                               bool routePqPreparation, bool routePqParticipant,
@@ -8418,6 +8444,53 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
     appendTarget(presentation.active);
     appendTarget(presentation.preparing);
     appendTarget(presentation.retiring);
+    key.push_back(coordinatorPendingCorrelation
+                      ? coordinatorPendingCorrelation->coordinatorLifetimeIdentity.value
+                      : 0);
+    key.push_back(coordinatorPendingCorrelation
+                      ? coordinatorPendingCorrelation->transitionGeneration
+                      : 0);
+    key.push_back(coordinatorPending
+                      ? static_cast<uint64_t>(coordinatorPending->state) + 1
+                      : 0);
+    key.push_back(coordinatorPending && coordinatorPending->destructiveActivation.has_value());
+    key.push_back(coordinatorHasPreparedActivation);
+    key.push_back(coordinatorPending
+                      ? coordinatorPending->authorization.identity.epoch
+                      : 0);
+    key.push_back(coordinatorPending
+                      ? coordinatorPending->authorization.identity.sequence
+                      : 0);
+    key.push_back(coordinatorPending
+                      ? coordinatorPending->authorization.identity.timelineGeneration
+                      : 0);
+    key.push_back(coordinatorPending
+                      ? coordinatorPending->authorization.targetUse.has_value()
+                      : 0);
+    if (coordinatorPending && coordinatorPending->authorization.targetUse)
+    {
+      key.push_back(coordinatorPending->authorization.targetUse->targetGeneration.value);
+      key.push_back(coordinatorPending->authorization.targetUse->targetIdentity.surface.generation);
+      key.push_back(coordinatorPending->authorization.targetUse->targetIdentity.drawable.value);
+    }
+    if (coordinatorPending)
+    {
+      const auto& contracts = coordinatorPending->contracts;
+      key.push_back(static_cast<uint64_t>(coordinatorPending->authorization.owner));
+      key.push_back(static_cast<uint64_t>(contracts.participants));
+      key.push_back(contracts.videoRenderTargetRequired);
+      key.push_back(static_cast<uint64_t>(contracts.surface.encoding));
+      key.push_back(contracts.surface.channelDepth);
+      key.push_back(static_cast<uint64_t>(contracts.surface.range));
+      key.push_back(static_cast<uint64_t>(contracts.metadata.primaries));
+      key.push_back(static_cast<uint64_t>(contracts.metadata.transfer));
+      key.push_back(static_cast<uint64_t>(contracts.metadata.range));
+      key.push_back(static_cast<uint64_t>(contracts.gui.encoding));
+      key.push_back(static_cast<uint64_t>(contracts.target.encoding));
+      key.push_back(contracts.target.executionContextGeneration);
+      key.push_back(contracts.outputWidth);
+      key.push_back(contracts.outputHeight);
+    }
     key.push_back(active.OwnerInstanceIdentity().value);
     key.push_back(active.Generation());
     key.push_back(active.OutputPresentationTargetGeneration());
@@ -8425,32 +8498,18 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
     key.push_back(active.OutputPresentationTargetIdentity().drawable.value);
     key.push_back(active.IsActive());
     key.push_back(active.CanAcceptNewWork());
-    key.push_back(desired.outputPolicy.authorityIdentity);
-    key.push_back(desired.outputPolicy.generation);
-    key.push_back(static_cast<uint64_t>(desired.outputPolicy.encoding));
-    key.push_back(static_cast<uint64_t>(desired.outputPolicy.outputPrimaries));
-    key.push_back(desired.videoRequest.has_value());
-    key.push_back(desired.videoOutputPreparationIntent.has_value());
-    if (desired.videoOutputPreparationIntent)
-    {
-      const auto& intent = *desired.videoOutputPreparationIntent;
-      key.push_back(intent.sourceIdentity.epoch);
-      key.push_back(intent.sourceIdentity.timelineGeneration);
-      key.push_back(intent.rendererLifecycleGeneration);
-      key.push_back(intent.rendererExecutionGeneration);
-      key.push_back(intent.rendererPolicyGeneration);
-      key.push_back(intent.displayPolicyGeneration);
-      key.push_back(intent.settingsPolicyGeneration);
-      key.push_back(intent.presentationTargetGeneration.value);
-      key.push_back(intent.presentationTargetIdentity.surface.generation);
-      key.push_back(intent.presentationTargetIdentity.drawable.value);
-    }
-    key.push_back(routePqTransition);
-    key.push_back(routePqPreparation);
-    key.push_back(routePqParticipant);
-    key.push_back(routeSdrEnvironment);
-    key.push_back(routeNonVideo);
-    key.push_back(routesEvaluated);
+    // Coalesce on the blocked transition, not on each incoming frame recipe. The diagnostic
+    // payload still records the first observed desired source and intent; changes in those
+    // frame-local identities do not create a warning/log event storm while the same coordinator
+    // correlation remains blocked for the same reason. Coordinator state, exact pending output
+    // contract, physical targets, result and blocker remain part of the key, so real owner
+    // progression emits a new state and the eventual ALLOWED result emits the resolution.
+    static_cast<void>(routesEvaluated);
+    static_cast<void>(routePqTransition);
+    static_cast<void>(routePqPreparation);
+    static_cast<void>(routePqParticipant);
+    static_cast<void>(routeSdrEnvironment);
+    static_cast<void>(routeNonVideo);
     for (const char* cursor = result; *cursor != '\0'; ++cursor)
       key.push_back(static_cast<uint64_t>(*cursor));
     for (const char* cursor = reason; *cursor != '\0'; ++cursor)
@@ -8459,39 +8518,70 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
       return;
     m_lastSuccessorGateDiagnostic = std::move(key);
 
-    const auto generation = [](const auto& target) {
-      return target ? target->generation.value : uint64_t{0};
-    };
-    const auto surfaceGeneration = [](const auto& target) {
-      return target ? target->identity.surface.generation : uint64_t{0};
-    };
-    const auto drawable = [](const auto& target) {
-      return target ? target->identity.drawable.value : uint64_t{0};
-    };
+    const auto activeGeneration =
+        presentation.active ? presentation.active->generation.value : uint64_t{0};
+    const auto pendingTargetGeneration =
+        coordinatorPending && coordinatorPending->authorization.targetUse
+            ? coordinatorPending->authorization.targetUse->targetGeneration.value
+            : uint64_t{0};
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
-        "VULKAN-RUNTIME-SUCCESSOR-GATE result={} reason={} runtimeOwner={} runtimeGeneration={} "
-        "runtimePta={}/{}:{} ptaActive={}/{}:{} ptaPreparing={}/{}:{} ptaRetiring={}/{}:{} "
-        "desiredPolicy={}/{}/{} videoRequest={} preparation={} prepSource={}:{} prepTarget={}/{}:{} "
-        "routesEvaluated={} routes={}/{}/{}/{}/{} "
-        "ptaActiveOutput={}/{}/{}/{}/{} ptaPreparingOutput={}/{}/{}/{}/{} "
-        "ptaRetiringOutput={}/{}/{}/{}/{}",
-        result, reason, active.OwnerInstanceIdentity().value, active.Generation(),
-        active.OutputPresentationTargetGeneration(),
-        active.OutputPresentationTargetIdentity().surface.generation,
-        active.OutputPresentationTargetIdentity().drawable.value, generation(presentation.active),
-        surfaceGeneration(presentation.active), drawable(presentation.active),
-        generation(presentation.preparing), surfaceGeneration(presentation.preparing),
-        drawable(presentation.preparing), generation(presentation.retiring),
-        surfaceGeneration(presentation.retiring), drawable(presentation.retiring),
-        static_cast<int>(desired.outputPolicy.encoding),
-        static_cast<int>(desired.outputPolicy.outputPrimaries), desired.outputPolicy.generation,
-        desired.videoRequest.has_value(), desired.videoOutputPreparationIntent.has_value(),
+        "VULKAN-RUNTIME-SUCCESSOR-GATE result={} reason={} owner={} runtime={} activeTarget={} "
+        "pending={}:{}:{} pendingOwner={} pendingSource={}:{}:{} pendingTarget={} "
+        "pendingContract={}/{}/{}/{}/{} pendingExtent={}/{} pendingVideoTarget={} "
+        "desiredCorrelation={}:{} desiredSource={}:{}:{} intent={} rendererGen={}/{}/{} "
+        "displayGen={} settingsGen={} target={}/{}:{} desiredPolicy={}/{} activation={}/{}",
+        result, reason, active.OwnerInstanceIdentity().value, active.Generation(), activeGeneration,
+        coordinatorPendingCorrelation
+            ? coordinatorPendingCorrelation->coordinatorLifetimeIdentity.value
+            : 0,
+        coordinatorPendingCorrelation ? coordinatorPendingCorrelation->transitionGeneration : 0,
+        coordinatorPending ? static_cast<int>(coordinatorPending->state) : -1,
+        coordinatorPending ? static_cast<int>(coordinatorPending->authorization.owner) : -1,
+        coordinatorPending ? coordinatorPending->authorization.identity.epoch : 0,
+        coordinatorPending ? coordinatorPending->authorization.identity.sequence : 0,
+        coordinatorPending ? coordinatorPending->authorization.identity.timelineGeneration : 0,
+        pendingTargetGeneration,
+        coordinatorPending ? static_cast<int>(coordinatorPending->contracts.participants) : -1,
+        coordinatorPending ? static_cast<int>(coordinatorPending->contracts.surface.encoding) : -1,
+        coordinatorPending ? static_cast<int>(coordinatorPending->contracts.metadata.transfer) : -1,
+        coordinatorPending ? static_cast<int>(coordinatorPending->contracts.gui.encoding) : -1,
+        coordinatorPending ? static_cast<int>(coordinatorPending->contracts.target.encoding) : -1,
+        coordinatorPending ? static_cast<int>(coordinatorPending->contracts.target.width) : 0,
+        coordinatorPending ? static_cast<int>(coordinatorPending->contracts.target.height) : 0,
+        coordinatorPending && coordinatorPending->contracts.videoRenderTargetRequired,
+        desired.outputTransitionCorrelation
+            ? desired.outputTransitionCorrelation->coordinatorLifetimeIdentity.value
+            : 0,
+        desired.outputTransitionCorrelation
+            ? desired.outputTransitionCorrelation->transitionGeneration
+            : 0,
         desired.videoOutputPreparationIntent
             ? desired.videoOutputPreparationIntent->sourceIdentity.epoch
             : 0,
         desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->sourceIdentity.sequence
+            : 0,
+        desired.videoOutputPreparationIntent
             ? desired.videoOutputPreparationIntent->sourceIdentity.timelineGeneration
+            : 0,
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->intentGeneration
+            : 0,
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->rendererLifecycleGeneration
+            : 0,
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->rendererExecutionGeneration
+            : 0,
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->rendererPolicyGeneration
+            : 0,
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->displayPolicyGeneration
+            : 0,
+        desired.videoOutputPreparationIntent
+            ? desired.videoOutputPreparationIntent->settingsPolicyGeneration
             : 0,
         desired.videoOutputPreparationIntent
             ? desired.videoOutputPreparationIntent->presentationTargetGeneration.value
@@ -8502,36 +8592,9 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
         desired.videoOutputPreparationIntent
             ? desired.videoOutputPreparationIntent->presentationTargetIdentity.drawable.value
             : 0,
-        routesEvaluated, routePqTransition, routePqPreparation, routePqParticipant,
-        routeSdrEnvironment, routeNonVideo,
-        presentation.active ? static_cast<int>(presentation.active->identity.output.surfaceEncoding)
-                            : -1,
-        presentation.active ? static_cast<int>(presentation.active->identity.output.primaries) : -1,
-        presentation.active ? static_cast<int>(presentation.active->identity.output.transfer) : -1,
-        presentation.active ? static_cast<int>(presentation.active->identity.output.range) : -1,
-        presentation.active ? static_cast<int>(presentation.active->identity.output.targetEncoding)
-                            : -1,
-        presentation.preparing
-            ? static_cast<int>(presentation.preparing->identity.output.surfaceEncoding)
-            : -1,
-        presentation.preparing ? static_cast<int>(presentation.preparing->identity.output.primaries)
-                               : -1,
-        presentation.preparing ? static_cast<int>(presentation.preparing->identity.output.transfer)
-                               : -1,
-        presentation.preparing ? static_cast<int>(presentation.preparing->identity.output.range) : -1,
-        presentation.preparing
-            ? static_cast<int>(presentation.preparing->identity.output.targetEncoding)
-            : -1,
-        presentation.retiring ? static_cast<int>(presentation.retiring->identity.output.surfaceEncoding)
-                              : -1,
-        presentation.retiring ? static_cast<int>(presentation.retiring->identity.output.primaries)
-                              : -1,
-        presentation.retiring ? static_cast<int>(presentation.retiring->identity.output.transfer)
-                              : -1,
-        presentation.retiring ? static_cast<int>(presentation.retiring->identity.output.range) : -1,
-        presentation.retiring
-            ? static_cast<int>(presentation.retiring->identity.output.targetEncoding)
-            : -1);
+        static_cast<int>(desired.outputPolicy.encoding), desired.outputPolicy.generation,
+        coordinatorPending && coordinatorPending->destructiveActivation.has_value(),
+        coordinatorHasPreparedActivation);
   };
   const auto reject = [&](const char* reason) {
     reportGate("BLOCKED", reason, false, false, false, false, false, false);
@@ -8562,48 +8625,15 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
   const auto* surface = active.WaylandTarget()->SurfaceOwner();
   const auto& activePolicy = active.OutputPolicy();
   const auto& activeEnvironment = active.OutputEnvironment();
+  const auto applicationPolicy =
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
+  const auto currentApplicationRequest =
+      applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
 
   // Bundle provenance is immutable history: a promoted runtime keeps the correlation that
   // qualified its physical resources for its entire lifetime. Only the output coordinator can
   // say whether that transition is still live. Do not infer an unfinished transition from the
   // runtime's historical token.
-  const bool outputTransitionPending = HasPendingOutputTransition();
-
-  const bool pqVideoSuccessor = desired.outputTransitionCorrelation &&
-                                desired.outputTransitionCorrelation->IsValid() &&
-                                desired.videoRequest && activePolicy &&
-                                activePolicy->encoding ==
-                                    KODI::VIDEO::OutputSurfaceEncoding::SDR &&
-                                desired.outputPolicy.IsValid() &&
-                                desired.outputPolicy.encoding ==
-                                    KODI::VIDEO::OutputSurfaceEncoding::PQ &&
-                                desired.outputPolicy.outputPrimaries ==
-                                    KODI::VIDEO::OutputColorPrimaries::BT2020 &&
-                                !outputTransitionPending;
-
-  const bool pqVideoPreparationSuccessor =
-      desired.videoOutputPreparationIntent &&
-      desired.videoOutputPreparationIntent->IsValid() && !desired.outputTransitionCorrelation &&
-      presentation.preparing &&
-      desired.videoOutputPreparationIntent->presentationTargetGeneration ==
-          presentation.preparing->generation &&
-      desired.videoOutputPreparationIntent->presentationTargetIdentity ==
-          presentation.preparing->identity &&
-      desired.videoRequest && activePolicy &&
-      activePolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
-      desired.outputPolicy.IsValid() &&
-      desired.outputPolicy.encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
-      desired.outputPolicy.outputPrimaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
-      desired.videoOutputPreparationIntent->outputPolicyAuthorityIdentity ==
-          desired.outputPolicy.authorityIdentity &&
-      desired.videoOutputPreparationIntent->outputPolicyGeneration ==
-          desired.outputPolicy.generation &&
-      !outputTransitionPending;
-
-  const auto applicationPolicy =
-      CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
-  const auto currentApplicationRequest =
-      applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
   const auto& preparationIntent = desired.videoOutputPreparationIntent;
   bool preparationRequestCurrent{false};
   if (preparationIntent && m_renderManager)
@@ -8628,9 +8658,150 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
              *currentApplicationRequest &&
          m_renderManager->IsRuntimeContentRequirementPublicationCurrent(
              preparationIntent->outputProcessingIntent->sourceRequirement));
+    // The successor gate qualifies the stream-scoped S/I/G preparation. Per-picture admission
+    // is the candidate T publication's job; requiring the exact latest picture here can never
+    // converge while this gate itself parks the controller's intent refresh.
     preparationRequestCurrent = processingIntentCurrent &&
-                                m_renderManager->IsVideoOutputPreparationRequestCurrent(request);
+                                m_renderManager->IsVideoOutputPreparationIntentCurrent(request);
   }
+
+  // A correlated video successor may stage beside its own pending transition only while that
+  // exact presentation authorization is still REQUESTED/READY and no activation reservation or
+  // destructive surface attempt has started. This single predicate is shared with the runtime
+  // controller in effect: canStage() accepts this gate result; every rejection is parked behind
+  // the coordinator's exact progress identity by the controller.
+  const char* pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_NO_EXACT_OWNER";
+  if (!coordinatorPending)
+    pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_RECORD_MISSING";
+  else if (!coordinatorPendingCorrelation || !desired.outputTransitionCorrelation)
+    pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_CORRELATION_MISSING";
+  else if (*desired.outputTransitionCorrelation != *coordinatorPendingCorrelation)
+    pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_FOREIGN_CORRELATION";
+  else if (coordinatorPending->state != PendingOutputState::REQUESTED &&
+           coordinatorPending->state != PendingOutputState::READY)
+    pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_STATE_NOT_STAGEABLE";
+  else if (coordinatorPending->destructiveActivation || coordinatorHasPreparedActivation)
+    pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_ACTIVATION_RESERVED";
+  else if (coordinatorPending->authorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+           !coordinatorPending->authorization.IsValid())
+    pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_PRESENTATION_AUTHORITY_MISMATCH";
+  else if (!preparationIntent || !preparationIntent->IsValid())
+    pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_PREPARATION_INTENT_INVALID";
+  else if (!preparationRequestCurrent)
+    pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_SOURCE_EXECUTION_NOT_CURRENT";
+  else if (!presentation.preparing ||
+           presentation.preparing->lifecycle != PresentationTargetLifecycle::PREPARING ||
+           presentation.preparing->useAdmission != PresentationTargetUseAdmission::CLOSED)
+    pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_TARGET_NOT_PREPARING";
+  else
+    pendingTransitionBlockReason = "OUTPUT_TRANSITION_PENDING_EXACT_CONTRACT_MISMATCH";
+
+  bool ownsPendingVideoTransition{false};
+  if (coordinatorPending && coordinatorPendingCorrelation &&
+      desired.outputTransitionCorrelation &&
+      *desired.outputTransitionCorrelation == *coordinatorPendingCorrelation &&
+      (coordinatorPending->state == PendingOutputState::REQUESTED ||
+       coordinatorPending->state == PendingOutputState::READY) &&
+      !coordinatorPending->destructiveActivation && !coordinatorHasPreparedActivation &&
+      coordinatorPending->authorization.owner == OutputAuthorizationOwner::PRESENTATION &&
+      coordinatorPending->authorization.IsValid() && preparationIntent &&
+      preparationIntent->IsValid() && preparationRequestCurrent && desired.videoRequest &&
+      desired.runtimeOutputRequest && desired.runtimeOutputRequest->IsValid() &&
+      currentApplicationRequest == desired.runtimeOutputRequest &&
+      desired.runtimeOutputRequest->participants == RuntimeOutputParticipants::VIDEO_GUI &&
+      desired.videoOutputPreparationIntent && presentation.preparing &&
+      presentation.preparing->lifecycle == PresentationTargetLifecycle::PREPARING &&
+      presentation.preparing->useAdmission == PresentationTargetUseAdmission::CLOSED)
+  {
+    const auto& intent = *preparationIntent;
+    const auto& authorization = coordinatorPending->authorization;
+    const PresentationTargetUseCorrelation expectedTarget{
+        intent.presentationTargetGeneration, intent.presentationTargetIdentity};
+    const auto& contracts = coordinatorPending->contracts;
+    const auto& requestedTarget = intent.desiredOutputState.renderTarget;
+    const auto& preparing = *presentation.preparing;
+    const auto expectedGuiEncoding = [&]() -> std::optional<GuiCompositeEncoding> {
+      switch (preparing.identity.output.transfer)
+      {
+        case OutputColorTransfer::SDR:
+          return GuiCompositeEncoding::SDR_DIRECT;
+        case OutputColorTransfer::PQ:
+          return GuiCompositeEncoding::SDR_IN_PQ;
+        case OutputColorTransfer::HLG:
+          return GuiCompositeEncoding::SDR_IN_HLG;
+      }
+      return std::nullopt;
+    }();
+    ownsPendingVideoTransition =
+        authorization.identity == intent.sourceIdentity &&
+        authorization.rendererGeneration == intent.rendererPolicyGeneration &&
+        authorization.displayGeneration == intent.displayPolicyGeneration &&
+        authorization.settingsGeneration == intent.settingsPolicyGeneration &&
+        authorization.targetUse == expectedTarget &&
+        expectedTarget.targetGeneration == preparing.generation &&
+        expectedTarget.targetIdentity == preparing.identity &&
+        expectedTarget.targetIdentity.surface == snapshot.surfaceIdentity &&
+        snapshot.geometry.drawableGeneration &&
+        expectedTarget.targetIdentity.drawable == *snapshot.geometry.drawableGeneration &&
+        desired.outputPolicy.IsValid() &&
+        intent.outputPolicyAuthorityIdentity == desired.outputPolicy.authorityIdentity &&
+        intent.outputPolicyGeneration == desired.outputPolicy.generation &&
+        desired.outputPolicy.encoding == preparing.identity.output.surfaceEncoding &&
+        desired.outputPolicy.outputPrimaries == preparing.identity.output.primaries &&
+        contracts.participants == OutputParticipantComposition::VIDEO_GUI &&
+        contracts.videoRenderTargetRequired &&
+        contracts.surface.encoding == preparing.identity.output.surfaceEncoding &&
+        contracts.surface.range == preparing.identity.output.range &&
+        HasSameOutputImageDescriptionContract(contracts.metadata,
+                                              *intent.outputImageDescription) &&
+        contracts.target.encoding == intent.desiredEncoding &&
+        contracts.target.primaries == preparing.identity.output.primaries &&
+        contracts.target.transfer == preparing.identity.output.transfer &&
+        contracts.target.range == preparing.identity.output.range &&
+        contracts.target.minimumLuminanceNits == requestedTarget.minimumLuminanceNits &&
+        contracts.target.peakLuminanceNits == requestedTarget.peakLuminanceNits &&
+        contracts.target.luminanceSource == requestedTarget.luminanceSource &&
+        contracts.target.width != 0 && contracts.target.height != 0 &&
+        contracts.target.executionContextGeneration == contracts.executionContextGeneration &&
+        expectedGuiEncoding && contracts.gui.encoding == *expectedGuiEncoding &&
+        contracts.gui.range == contracts.surface.range &&
+        contracts.outputWidth == contracts.target.width &&
+        contracts.outputHeight == contracts.target.height &&
+        contracts.executionContextGeneration != 0 &&
+        contracts.outputWidth == snapshot.guiExtent.width &&
+        contracts.outputHeight == snapshot.guiExtent.height;
+  }
+
+  const bool pqVideoSuccessor = desired.outputTransitionCorrelation &&
+                                desired.outputTransitionCorrelation->IsValid() &&
+                                desired.videoRequest && activePolicy &&
+                                activePolicy->encoding ==
+                                    KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+                                desired.outputPolicy.IsValid() &&
+                                desired.outputPolicy.encoding ==
+                                    KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+                                desired.outputPolicy.outputPrimaries ==
+                                    KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+                                (!outputTransitionPending || ownsPendingVideoTransition);
+
+  const bool pqVideoPreparationSuccessor =
+      desired.videoOutputPreparationIntent &&
+      desired.videoOutputPreparationIntent->IsValid() && !desired.outputTransitionCorrelation &&
+      presentation.preparing &&
+      desired.videoOutputPreparationIntent->presentationTargetGeneration ==
+          presentation.preparing->generation &&
+      desired.videoOutputPreparationIntent->presentationTargetIdentity ==
+          presentation.preparing->identity &&
+      desired.videoRequest && activePolicy &&
+      activePolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      desired.outputPolicy.IsValid() &&
+      desired.outputPolicy.encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      desired.outputPolicy.outputPrimaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+      desired.videoOutputPreparationIntent->outputPolicyAuthorityIdentity ==
+          desired.outputPolicy.authorityIdentity &&
+      desired.videoOutputPreparationIntent->outputPolicyGeneration ==
+          desired.outputPolicy.generation &&
+      !outputTransitionPending;
 
   // A video participant can join an already-PQ GUI without changing the physical output
   // encoding. Keep this separate from the SDR-predecessor PQ route above: the exact application
@@ -8765,16 +8936,19 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
     return false;
   }
   if (outputTransitionPending && !guiOnlyRuntimeOutputSuccessor &&
-      !pqVideoParticipantSuccessor)
+      !pqVideoParticipantSuccessor && !ownsPendingVideoTransition)
   {
-    reportGate("BLOCKED", "OUTPUT_TRANSITION_PENDING", true, pqVideoSuccessor,
+    reportGate("BLOCKED", ownsPendingVideoTransition ? "OUTPUT_TRANSITION_PENDING" :
+                                                         pendingTransitionBlockReason,
+               true, pqVideoSuccessor,
                pqVideoPreparationSuccessor, pqVideoParticipantSuccessor,
                sdrEnvironmentVideoSuccessor,
                existingNonVideoSuccessor);
     return false;
   }
   if (!pqVideoSuccessor && !pqVideoPreparationSuccessor && !pqVideoParticipantSuccessor &&
-      !sdrEnvironmentVideoSuccessor && !existingNonVideoSuccessor)
+      !sdrEnvironmentVideoSuccessor && !existingNonVideoSuccessor &&
+      !ownsPendingVideoTransition)
   {
     reportGate("BLOCKED", "NO_QUALIFIED_SUCCESSOR_ROUTE", true, pqVideoSuccessor,
                pqVideoPreparationSuccessor, pqVideoParticipantSuccessor,
@@ -9103,6 +9277,44 @@ bool CWinSystemWaylandVulkan::IsHostActivationCurrent(
 
 VulkanRuntimeGenerationHost::OutputActivationPreparation
 CWinSystemWaylandVulkan::PrepareOutputActivation(
+    VulkanRuntimeBundle& candidate,
+    VulkanRuntimeBundle* predecessor,
+    VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
+    KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+{
+  // Diagnostic only: m_lastOutputActivationDiagnostic was recorded but never emitted, so a FAILED
+  // preparation was indistinguishable in the log. Behaviour is unchanged.
+  const auto result =
+      PrepareOutputActivationUnreported(candidate, predecessor, preparation, reservation);
+  if (result == OutputActivationPreparation::FAILED)
+  {
+    const auto& d = m_lastOutputActivationDiagnostic;
+    const auto& correlation = candidate.OutputTransitionProvenance();
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGERROR,
+        "R1-OUTPUT-ACT-PREPARATION result=FAILED stage={} reason={} coordinatorResult={} "
+        "ownerBindingStatus={} ownerBindingFailure={} ownerBindingKind={} ownerBindingMatches={} "
+        "reservationValid={} reservationCorrelation={} reservationPlan={} planGeneration={} "
+        "surfaceToken={} attempt={} candidateOwner={} candidateRuntime={} correlation={}:{} "
+        "ticketCorrelation={}:{} deferralBegun={} predecessor={}",
+        static_cast<int>(d.stage), d.failureReason ? d.failureReason : "UNRECORDED",
+        d.coordinatorResult, d.ownerBindingStatus, d.ownerBindingFailure,
+        d.ownerBindingResourceKind, d.ownerBindingMatchCount, d.reservationValid,
+        d.reservationCorrelationMatches, d.reservationPhysicalPlanMatches,
+        d.coordinatorPhysicalActivationPlanGeneration, d.candidateSurfaceTokenGeneration,
+        d.activationAttemptGeneration, candidate.OwnerInstanceIdentity().value,
+        candidate.Generation(),
+        correlation ? correlation->coordinatorLifetimeIdentity.value : 0,
+        correlation ? correlation->transitionGeneration : 0,
+        preparation.correlation.coordinatorLifetimeIdentity.value,
+        preparation.correlation.transitionGeneration, preparation.deferralBegun,
+        predecessor ? predecessor->OwnerInstanceIdentity().value : 0);
+  }
+  return result;
+}
+
+VulkanRuntimeGenerationHost::OutputActivationPreparation
+CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
     VulkanRuntimeBundle& candidate,
     VulkanRuntimeBundle* predecessor,
     VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,

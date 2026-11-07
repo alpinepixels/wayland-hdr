@@ -1474,6 +1474,28 @@ public:
     return manager.m_outputAuthorizationMailbox.PendingCount();
   }
 
+  static uint64_t OutputShadowObserverQualification(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_outputShadowMutex);
+    return manager.m_outputShadowObserver.m_qualificationGeneration;
+  }
+
+  static uint64_t OutputShadowObserverGeneration(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_outputShadowMutex);
+    return manager.m_outputShadowObserver.m_observationGeneration;
+  }
+
+  static bool EndOutputTransitionServiceDeferral(
+      CRenderManager& manager,
+      KODI::VIDEO::OutputTransitionCorrelation correlation)
+  {
+    // This is the same persistent service operation used by Wayland after its activation
+    // transaction settles. Unlike the RenderManager wrapper, it does not recursively drain
+    // while the platform activation call is still on the stack.
+    return manager.m_outputTransitionService.EndActivationDeferral(correlation);
+  }
+
   static bool PublishOutputAuthorization(CRenderManager& manager,
                                          const CRenderManager::PresentationFrame& frame,
                                          uint64_t timelineGeneration)
@@ -1753,6 +1775,34 @@ public:
     const RevocationFacts facts = Facts(*snapshot);
     manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
     return facts;
+  }
+
+  struct RendererFlushMailboxObservation
+  {
+    std::optional<KODI::VIDEO::CurrentOutputMailboxEvent> event;
+    std::optional<AuthorityExecution> execution;
+  };
+
+  static RendererFlushMailboxObservation PrepareRendererFlushAndCaptureMailboxEvent(
+      CRenderManager& manager, RenderFlushReason reason)
+  {
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> snapshot;
+    {
+      std::unique_lock lock(manager.m_presentlock);
+      snapshot = manager.PrepareRendererFlushLocked({reason});
+    }
+    if (!snapshot)
+      return {};
+
+    // Capture the precise invalidation at the point where production has enqueued
+    // it, before the ordinary owner fan-out drains that event.
+    RendererFlushMailboxObservation observation;
+    {
+      std::unique_lock lock(manager.m_outputShadowMutex);
+      observation.event = manager.m_outputAuthorizationMailbox.Peek();
+    }
+    observation.execution = manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
+    return observation;
   }
 
   static std::optional<RevocationFacts> ContainOwnership(CRenderManager& manager)
@@ -9305,6 +9355,66 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
   EXPECT_FALSE(CTestRenderManagerFlushAccess::AdmissionOpen(manager));
 }
 
+TEST(TestRenderManagerFlush, VulkanTimelineFlushRequalifiesOutputAndShutdownAloneDiscards)
+{
+  using KODI::VIDEO::CurrentOutputInvalidationMode;
+
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.platformPresentationActivation = true;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+
+  CDVDClock timelineClock;
+  CRenderManager timelineManager(timelineClock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(timelineManager, 3);
+  KODI::VIDEO::VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.rangeStatus =
+      KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = KODI::VIDEO::OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus =
+      KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(timelineManager, snapshots)
+                  .outputEnvironment.HasAuthoritativeGuiFacts());
+  const auto timelineCommand =
+      CTestRenderManagerFlushAccess::IdleSdrAuthorization(timelineManager);
+  ASSERT_TRUE(timelineCommand);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(timelineManager,
+                                                                  *timelineCommand));
+  const auto timelineFlush =
+      CTestRenderManagerFlushAccess::PrepareRendererFlushAndCaptureMailboxEvent(
+          timelineManager, RenderFlushReason::TIMELINE_INVALIDATION);
+  ASSERT_TRUE(timelineFlush.execution);
+  const auto timelineEvent = timelineFlush.event;
+  ASSERT_TRUE(timelineEvent);
+  EXPECT_EQ(timelineEvent->type, KODI::VIDEO::CurrentOutputMailboxEventType::INVALIDATION);
+  EXPECT_EQ(timelineEvent->invalidationMode,
+            CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputMailboxEvent(timelineManager));
+
+  CDVDClock shutdownClock;
+  CRenderManager shutdownManager(shutdownClock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(shutdownManager, 3);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(shutdownManager, snapshots)
+                  .outputEnvironment.HasAuthoritativeGuiFacts());
+  const auto shutdownCommand =
+      CTestRenderManagerFlushAccess::IdleSdrAuthorization(shutdownManager);
+  ASSERT_TRUE(shutdownCommand);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(shutdownManager,
+                                                                  *shutdownCommand));
+  const auto shutdownFlush =
+      CTestRenderManagerFlushAccess::PrepareRendererFlushAndCaptureMailboxEvent(
+          shutdownManager, RenderFlushReason::SHUTDOWN);
+  ASSERT_TRUE(shutdownFlush.execution);
+  const auto shutdownEvent = shutdownFlush.event;
+  ASSERT_TRUE(shutdownEvent);
+  EXPECT_EQ(shutdownEvent->type, KODI::VIDEO::CurrentOutputMailboxEventType::INVALIDATION);
+  EXPECT_EQ(shutdownEvent->invalidationMode, CurrentOutputInvalidationMode::DISCARD_COORDINATOR);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputMailboxEvent(shutdownManager));
+}
+
 TEST(TestRenderManagerPolicyInputRevocation, DirectReconfigureAndShutdownPathsReturnTypedResults)
 {
   CDVDClock clock;
@@ -14042,6 +14152,123 @@ TEST(TestRenderManagerOutputShadow,
   CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
   EXPECT_EQ(winSystem.commands.size(), 2U)
       << "a consumed stale command must not be delivered again on a later mailbox drain";
+}
+
+TEST(TestRenderManagerOutputShadow,
+     DeferredInvalidationDrainsAfterActivationProgressWithoutOvertakingSuccessor)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.platformPresentationActivation = true;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 714);
+  const auto correlation = CTestRenderManagerFlushAccess::ShadowPendingCorrelation(manager);
+  ASSERT_TRUE(correlation);
+
+  // Begin the exact mailbox deferral through the test seam to isolate drain ordering from Vulkan
+  // setup. This does not qualify physical output activation; it exercises the production mailbox
+  // and observer after the activation owner has established the deferral state.
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::BeginOutputActivationDeferral(manager, *correlation));
+  const auto observerQualificationBefore =
+      CTestRenderManagerFlushAccess::OutputShadowObserverQualification(manager);
+  const auto observerGenerationBefore =
+      CTestRenderManagerFlushAccess::OutputShadowObserverGeneration(manager);
+
+  manager.NotifySurfaceReplacement();
+  const auto heldInvalidation = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
+  ASSERT_TRUE(heldInvalidation);
+  ASSERT_EQ(heldInvalidation->type, CurrentOutputMailboxEventType::INVALIDATION);
+  const uint64_t heldQualification = heldInvalidation->qualificationGeneration;
+  ASSERT_GE(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 2U)
+      << "the exact invalidation and its newer video-intent successor remain FIFO queued";
+
+  // An owner pass while activation is still unresolved neither consumes the head nor loops on
+  // it. The command behind the invalidation cannot overtake it or serve as its release event.
+  manager.ServiceOutputShadowMailbox();
+  const auto stillHeld = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
+  ASSERT_TRUE(stillHeld);
+  EXPECT_EQ(stillHeld->type, CurrentOutputMailboxEventType::INVALIDATION);
+  EXPECT_EQ(stillHeld->qualificationGeneration, heldQualification);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverQualification(manager),
+            observerQualificationBefore);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverGeneration(manager),
+            observerGenerationBefore)
+      << "a held entry must not call CommitPrepared during the same owner pass";
+  EXPECT_TRUE(winSystem.commands.empty());
+
+  // Activation settlement is performed by the independent persistent transition service. It
+  // succeeds even though the successor command is behind the invalidation; the service does not
+  // consume the event or dispatch recursively. The next normal owner pass drains it.
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::EndOutputTransitionServiceDeferral(manager,
+                                                                                *correlation));
+  const auto headAfterSettlement = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
+  ASSERT_TRUE(headAfterSettlement);
+  EXPECT_EQ(headAfterSettlement->type, CurrentOutputMailboxEventType::INVALIDATION);
+  EXPECT_EQ(headAfterSettlement->qualificationGeneration, heldQualification);
+  manager.ServiceOutputShadowMailbox();
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverQualification(manager),
+            heldQualification);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverGeneration(manager),
+            observerGenerationBefore + 2)
+      << "the held invalidation and its FIFO successor command are each committed once";
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_EQ(winSystem.commands.front().authorization.identity.epoch,
+            frame.identity.epoch);
+  EXPECT_EQ(winSystem.commands.front().qualificationGeneration, heldQualification);
+
+  manager.ServiceOutputShadowMailbox();
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverQualification(manager),
+            heldQualification);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverGeneration(manager),
+            observerGenerationBefore + 2);
+  EXPECT_EQ(winSystem.commands.size(), 1U)
+      << "the committed invalidation and successor must not be repeated on later owner passes";
+}
+
+TEST(TestRenderManagerOutputShadow,
+     HeldInvalidationCannotWaitForMailboxSuccessorToSettleActivation)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.platformPresentationActivation = true;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  static_cast<void>(AuthorizeCurrentOutputForRevocationTest(manager, 715));
+  const auto correlation = CTestRenderManagerFlushAccess::ShadowPendingCorrelation(manager);
+  ASSERT_TRUE(correlation);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::BeginOutputActivationDeferral(manager, *correlation));
+
+  manager.NotifySurfaceReplacement();
+  const auto heldInvalidation = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
+  ASSERT_TRUE(heldInvalidation);
+  ASSERT_EQ(heldInvalidation->type, CurrentOutputMailboxEventType::INVALIDATION);
+  ASSERT_GE(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 2U);
+
+  // The successor command is behind the invalidation and cannot serve as the activation
+  // completion that releases it. If settlement depended on draining that FIFO item, this
+  // ordering would deadlock. The production transition service settles the correlation directly.
+  manager.ServiceOutputShadowMailbox();
+  auto head = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
+  ASSERT_TRUE(head);
+  EXPECT_EQ(head->qualificationGeneration, heldInvalidation->qualificationGeneration);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::EndOutputTransitionServiceDeferral(manager,
+                                                                                *correlation));
+  head = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
+  ASSERT_TRUE(head);
+  EXPECT_EQ(head->qualificationGeneration, heldInvalidation->qualificationGeneration);
+
+  manager.ServiceOutputShadowMailbox();
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_EQ(winSystem.commands.front().qualificationGeneration,
+            heldInvalidation->qualificationGeneration);
 }
 
 TEST(TestRenderManagerOutputShadow, SurfaceReplacementDoesNotCreateShadowSuccessBeforeHandoff)

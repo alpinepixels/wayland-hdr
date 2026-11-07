@@ -224,6 +224,17 @@ When converting an ordering gate to a GPU dependency,
 delete the gate in the same change. Do not keep a
 parallel CPU-observed path.
 
+## 9A. Separate physical, desired, and frame authority
+
+Physical output authority belongs to the output coordinator's active physical record, the exact
+presentation target, and the committed runtime. Desired output intent belongs to the latest
+qualified output request and its correlated pending transition. Frame-execution authority belongs
+to the admitted generation, frame identity, and slot-handle generations.
+
+A running-player flush revokes frame execution and supersedes the previous desired video intent;
+it must preserve committed physical output authority. These authorities are related by exact
+transactions, but none is evidence of another.
+
 ## 10. Enforce diagnostic severity
 
 Expected playback events are not warnings or errors.

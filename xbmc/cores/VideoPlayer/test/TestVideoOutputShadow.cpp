@@ -993,6 +993,7 @@ TEST(TestVideoOutputShadow, RequalificationRejectsCoordinatorForDifferentPhysica
   ASSERT_EQ(VideoOutputShadowTestAccess::AdoptBaseline(service.Observer(), PhysicalBaseline(),
                                                        baseline).code,
             OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto activeOwner = service.Observer().Coordinator().GetActive()->ownerIdentity;
   ASSERT_EQ(service.Mailbox().Invalidate(
                 CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT),
             CurrentOutputMailboxResult::INVALIDATED);
@@ -1004,8 +1005,9 @@ TEST(TestVideoOutputShadow, RequalificationRejectsCoordinatorForDifferentPhysica
       *invalidation, service.Mailbox().QualificationGeneration(), wrongTarget);
   ASSERT_TRUE(service.Mailbox().Consume(*invalidation));
   EXPECT_EQ(observed.classification, VideoOutputShadowClassification::STALE_INVALIDATION);
-  EXPECT_FALSE(service.Observer().Coordinator().GetActive())
-      << "a coordinator record that does not match current PTA ACTIVE must not be retained";
+  ASSERT_TRUE(service.Observer().Coordinator().GetActive())
+      << "failed exact requalification must preserve committed ownership";
+  EXPECT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, activeOwner);
 }
 
 TEST(TestVideoOutputShadow, RuntimeGuiCandidateRejectsMixedRequestAndCandidateIdentity)

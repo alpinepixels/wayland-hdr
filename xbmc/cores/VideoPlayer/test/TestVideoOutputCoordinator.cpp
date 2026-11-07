@@ -1406,6 +1406,17 @@ TEST(TestVideoOutputCoordinator, ContractChangesClassifyIndependently)
   EXPECT_EQ(plan.target, OutputContractAction::NONE);
   EXPECT_EQ(plan.gui, OutputContractAction::UPDATE_GUI_COMPOSITE);
 
+  // A same-colour SDR GUI-only runtime has no video render target. Joining VIDEO_GUI therefore
+  // requires a fresh T even though the physical SDR surface and GUI encoding stay unchanged.
+  auto sdrGuiOnly = SdrGuiOnly();
+  auto sdrVideoGui = Sdr();
+  sdrVideoGui.gui = sdrGuiOnly.gui;
+  const auto sdrVideoJoin = ClassifyVideoOutputContractChange(sdrGuiOnly, sdrVideoGui);
+  EXPECT_EQ(sdrVideoJoin.surface, OutputContractAction::NONE);
+  EXPECT_EQ(sdrVideoJoin.metadata, OutputContractAction::NONE);
+  EXPECT_EQ(sdrVideoJoin.target, OutputContractAction::REBUILD_RENDER_TARGET);
+  EXPECT_EQ(sdrVideoJoin.gui, OutputContractAction::NONE);
+
   changed = Hlg();
   plan = ClassifyVideoOutputContractChange(active, changed);
   EXPECT_EQ(plan.surface, OutputContractAction::TRANSITION_SURFACE);

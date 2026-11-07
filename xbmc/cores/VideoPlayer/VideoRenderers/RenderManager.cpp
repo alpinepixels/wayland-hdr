@@ -8334,6 +8334,21 @@ CRenderManager::BeginAuthorityRevocationLocked(
     return std::nullopt;
   }
 
+  // On platform-activated outputs, a video timeline change revokes frame execution but does
+  // not revoke the already committed physical output. Only the explicit SHUTDOWN event may
+  // request coordinator destruction; shutdown subsequently adopts the surviving physical
+  // baseline through the platform owner. Keep this policy at the common revocation boundary so
+  // DiscardBuffer() and every flush entry point cannot disagree.
+  if (request.event != KODI::VIDEO::VideoAuthorityRevocationEvent::SHUTDOWN &&
+      KODI::VIDEO::HasVideoAuthorityRevocationScopes(
+          request.scopes, KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW))
+  {
+    const auto* winSystem = CServiceBroker::GetWinSystem();
+    if (winSystem && winSystem->UsesPlatformPresentationActivation())
+      outputShadowInvalidationMode =
+          KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT;
+  }
+
   const auto* rules =
       KODI::VIDEO::GetVideoAuthorityRevocationTargetRules(request.event);
   if (!rules)
@@ -9543,6 +9558,43 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
                  static_cast<int>(observation.reason));
     }
   }
+}
+
+void CRenderManager::ServiceOutputShadowMailbox()
+{
+  DrainOutputShadowMailbox();
+}
+
+bool CRenderManager::IsVideoOutputPreparationIntentCurrent(
+    const KODI::VIDEO::VideoOutputPreparationRequest& request) const
+{
+  if (!request.IsValid())
+    return false;
+
+  // Same authorities as IsVideoOutputPreparationRequestCurrent(), but scoped to the preparation
+  // intent rather than the individual decoded picture: m_lastVideoOutputPreparationRequest
+  // advances on every submitted picture while the runtime preparation it names is shared by
+  // consecutive pictures (see VideoOutputPreparationRequest::SameIntent).
+  std::scoped_lock lock(m_rendererLifecycleMutex, m_statelock, m_presentlock);
+  const auto& last = m_lastVideoOutputPreparationRequest;
+  if (!last || !last->SameIntent(request) || last->intentGeneration != request.intentGeneration ||
+      last->sourceIdentity.sequence < request.sourceIdentity.sequence ||
+      !m_pRenderer ||
+      m_pRenderer->GetRendererExecutionGeneration() != request.rendererExecutionGeneration ||
+      m_schedulerLifecycleGeneration != request.rendererLifecycleGeneration ||
+      !m_acceptingPresentations || m_terminalShutdownPending ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+      m_dvdClock.GetTimelineGeneration() != request.sourceIdentity.timelineGeneration ||
+      m_sourceLifetimeAuthority !=
+          ::VideoSourceLifetimeIdentity{request.sourceIdentity.epoch,
+                                        request.sourceIdentity.timelineGeneration})
+    return false;
+
+  const auto snapshots = m_colorPolicySnapshotOwner.GetPublished();
+  return snapshots && snapshots->HasValidGenerations() &&
+         snapshots->renderer.generation == request.rendererPolicyGeneration &&
+         snapshots->display.generation == request.displayPolicyGeneration &&
+         snapshots->settings.generation == request.settingsPolicyGeneration;
 }
 
 CRenderManager::PresentationSnapshot CRenderManager::GetPresentationSnapshot() const

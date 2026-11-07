@@ -324,6 +324,9 @@ public:
   float GetAspectRatio() const;
   unsigned int GetOrientation() const;
   void FrameMove();
+  // Called by the platform application owner after its event dispatch unwinds. This services
+  // retained output-shadow mailbox work without requiring a configured video renderer or frame.
+  void ServiceOutputShadowMailbox();
   // Read-only Phase-9 observation API. It never polls a backend, changes
   // authority, or completes a retiring frame.
   [[nodiscard]] RetirementLivenessSnapshot GetRetirementLivenessSnapshot(
@@ -456,6 +459,12 @@ public:
   [[nodiscard]] bool IsRuntimeContentRequirementPublicationCurrent(
       const KODI::WINDOWING::RuntimeContentRequirementPublication& publication) const;
   [[nodiscard]] bool IsVideoOutputPreparationRequestCurrent(
+      const KODI::VIDEO::VideoOutputPreparationRequest& request) const;
+  //! Stream-scoped variant: the request's preparation intent (VideoOutputPreparationRequest::
+  //! SameIntent + intentGeneration) is still the one being submitted, and the latest submitted
+  //! picture is the request's picture or a later picture of the same epoch/timeline. Frame-exact
+  //! admission remains with the candidate T publication; this never admits a frame.
+  [[nodiscard]] bool IsVideoOutputPreparationIntentCurrent(
       const KODI::VIDEO::VideoOutputPreparationRequest& request) const;
   [[nodiscard]] std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
   CreateVideoOutputPreparationRequestForOutput(

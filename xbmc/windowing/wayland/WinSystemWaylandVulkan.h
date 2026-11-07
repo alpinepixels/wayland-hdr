@@ -87,6 +87,8 @@ public:
   CWinSystemWaylandVulkan();
   ~CWinSystemWaylandVulkan() noexcept override;
 
+  bool MessagePump() override;
+
   const std::string GetName() override { return "wayland-vulkan"; }
   CRenderSystemBase* GetRenderSystem() override { return this; }
 
@@ -223,6 +225,12 @@ public:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
       KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
       KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparation
+  PrepareOutputActivationUnreported(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
+      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
   [[nodiscard]] bool PreparePhysicalActivationPlan(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,

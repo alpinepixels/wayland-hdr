@@ -104,6 +104,33 @@ bool SameSealedOwnerBinding(const OutputOwnerResourceBinding& left,
          left.creationOwnerInstanceIdentity == right.creationOwnerInstanceIdentity &&
          left.lifecycle == right.lifecycle;
 }
+
+// A forced VIDEO_GUI successor can be opened by the first picture after a flush/requalification,
+// before any picture has been admitted on the successor runtime. That record's authorization then
+// names a picture the candidate never executed, while activation preparation requires the pending
+// authorization to be the exact frame whose T qualified the candidate. The first exact
+// candidate-frame command therefore takes the transition over through ordinary coordinator
+// replacement (CANCELLED_OLDER_PENDING + MarkCorrelationBindingsRetiring). Later candidate
+// pictures join the candidate-owned transition unchanged.
+bool CandidateFrameSupersedesPendingAuthorization(
+    const PendingOutputRecord& pending,
+    const CurrentOutputAuthorizationCommand& incoming,
+    const std::optional<CurrentOutputAuthorizationCommand>& current) noexcept
+{
+  if (!incoming.candidateFrameAuthorization || !incoming.candidatePreparationScope ||
+      (current && current->candidateFrameAuthorization) ||
+      !pending.contracts.videoRenderTargetRequired || pending.destructiveActivation ||
+      (pending.state != PendingOutputState::REQUESTED &&
+       pending.state != PendingOutputState::READY) ||
+      pending.authorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+      incoming.authorization.owner != OutputAuthorizationOwner::PRESENTATION)
+    return false;
+  const auto& pendingPicture = pending.authorization.identity;
+  const auto& incomingPicture = incoming.authorization.identity;
+  return pendingPicture.epoch == incomingPicture.epoch &&
+         pendingPicture.timelineGeneration == incomingPicture.timelineGeneration &&
+         pendingPicture.sequence < incomingPicture.sequence;
+}
 } // namespace
 
 SystemNeutralOutputCompletionLedger::Entry* SystemNeutralOutputCompletionLedger::FindExact(
@@ -964,6 +991,14 @@ bool VideoOutputShadowObserver::RequiresMetadataOwnerReplacement(
     return true;
 
   if (desiredHasNoResource)
+    return true;
+
+  // Runtime-scoped image-description resource generations are allocated per runtime owner, so
+  // equal generations from two different runtime candidates are not the same physical resource.
+  // A successor candidate's description always replaces the predecessor runtime's description.
+  if (activeBinding.ownerInstanceIdentity && m_currentCommand->candidatePreparationScope &&
+      m_currentCommand->candidatePreparationScope->runtimeCandidateOwner !=
+          *activeBinding.ownerInstanceIdentity)
     return true;
 
   // A promoted image-description is transferable only when the exact external physical
@@ -2514,7 +2549,10 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
         }
       }
 
-      if (!requalified)
+      const bool preserveCommittedAuthority =
+          event.invalidationMode ==
+          CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT;
+      if (!requalified && !preserveCommittedAuthority)
       {
         // Generic invalidation retains its existing teardown semantics. Native
         // owners may still report terminal events carrying tokens from this
@@ -2564,6 +2602,26 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
                   pendingBefore ? static_cast<int>(pendingBefore->state) : -1);
         m_coordinator = VideoOutputCoordinator{m_coordinator.GenerationState()};
         m_requiresRequalification = false;
+      }
+      else if (preserveCommittedAuthority)
+      {
+        // Requalification can be temporarily unavailable when the committed physical target
+        // is not currently admissible. Preserve the exact coordinator and owner-binding records
+        // rather than falling through to generic discard. A later exact video command is forced
+        // through the successor path; frame execution authority has already been revoked by
+        // RenderManager independently of this deferred output reconciliation.
+        m_requiresRequalification = true;
+        CLog::LogF(LOGINFO,
+                   "AUTH_INVALIDATION state=REQUALIFICATION_PENDING qualification={} "
+                   "coordinatorLifetime={} transition={} output={} activeOwner={} "
+                   "drawable={} exactTarget={}",
+                   event.qualificationGeneration,
+                   m_coordinator.LifetimeIdentity().value,
+                   m_coordinator.GenerationState().transitionGeneration,
+                   m_coordinator.GenerationState().outputGeneration,
+                   activeBefore ? activeBefore->ownerIdentity.value : 0,
+                   activeBefore && activeBefore->IsDrawable(),
+                   requalification);
       }
 
       m_authorization.reset();
@@ -2899,7 +2957,9 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
                                             built.contracts);
       }
       else if (m_coordinator.GetPending() &&
-               HasSameVideoOutputContracts(m_coordinator.GetPending()->contracts, built.contracts))
+               HasSameVideoOutputContracts(m_coordinator.GetPending()->contracts, built.contracts) &&
+               !CandidateFrameSupersedesPendingAuthorization(*m_coordinator.GetPending(),
+                                                             *event.command, m_currentCommand))
       {
         observation.classification = VideoOutputShadowClassification::UNCHANGED;
         m_authorization = event.command->authorization;
@@ -2929,7 +2989,14 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
         const bool metadataPhysicalReplacement =
             sameSemanticContracts &&
             !MetadataPhysicalPreparationMatchesActive(event.command->preparation->metadata);
-        const bool forceSuccessor = m_requiresRequalification || metadataPhysicalReplacement;
+        // Replacing a pending successor with its exact candidate frame keeps it a successor; it must
+        // not fall into the active-equivalence rebind path.
+        const bool candidateTakeover =
+            previousPending &&
+            CandidateFrameSupersedesPendingAuthorization(*previousPending, *event.command,
+                                                         m_currentCommand);
+        const bool forceSuccessor =
+            m_requiresRequalification || metadataPhysicalReplacement || candidateTakeover;
         const auto pendingRoleBefore = previousPending ? static_cast<int>(previousPending->state) : -1;
         const auto requested =
             m_coordinator.Request(event.command->authorization, built.contracts, 0, forceSuccessor);

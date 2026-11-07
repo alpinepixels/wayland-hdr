@@ -71,6 +71,17 @@ public:
     return system.m_runtimeRecipeUpdatePending;
   }
 
+  static KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::RecipeIdentity
+  RuntimeControllerRecipeIdentity(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::CurrentRecipeIdentity(
+                         *system.m_runtimeController)
+               : KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
+                     RecipeIdentity{};
+  }
+
   static bool RuntimeCandidateCanStageBesideActive(const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeController &&
@@ -415,7 +426,18 @@ public:
         "FOUNDATION_UNAVAILABLE", "DEVICE_UNAVAILABLE", "PRESENTATION_GRAPH_UNAVAILABLE",
         "WAYLAND_TARGET_NOT_READY", "SURFACE_DOMAIN_UNAVAILABLE", "REALIZATION_KEY_UNAVAILABLE",
         "ACTIVE_SURFACE_MISMATCH", "DESIRED_SURFACE_MISMATCH",
-        "OUTPUT_TRANSITION_PENDING", "ACTIVE_TRANSITION_PROVENANCE_PRESENT",
+        "OUTPUT_TRANSITION_PENDING", "OUTPUT_TRANSITION_PENDING_NO_EXACT_OWNER",
+        "OUTPUT_TRANSITION_PENDING_RECORD_MISSING",
+        "OUTPUT_TRANSITION_PENDING_CORRELATION_MISSING",
+        "OUTPUT_TRANSITION_PENDING_FOREIGN_CORRELATION",
+        "OUTPUT_TRANSITION_PENDING_STATE_NOT_STAGEABLE",
+        "OUTPUT_TRANSITION_PENDING_ACTIVATION_RESERVED",
+        "OUTPUT_TRANSITION_PENDING_PRESENTATION_AUTHORITY_MISMATCH",
+        "OUTPUT_TRANSITION_PENDING_PREPARATION_INTENT_INVALID",
+        "OUTPUT_TRANSITION_PENDING_SOURCE_EXECUTION_NOT_CURRENT",
+        "OUTPUT_TRANSITION_PENDING_TARGET_NOT_PREPARING",
+        "OUTPUT_TRANSITION_PENDING_EXACT_CONTRACT_MISMATCH",
+        "ACTIVE_TRANSITION_PROVENANCE_PRESENT",
         "NO_QUALIFIED_SUCCESSOR_ROUTE",
         "PHYSICAL_DEVICE_IDENTITY_MISMATCH", "ACTIVE_REALIZATION_STALE",
         "QUALIFIED_COEXISTENCE"};
@@ -431,6 +453,12 @@ public:
         return reason;
     }
     return {};
+  }
+
+  static std::vector<uint64_t> LastSuccessorGateDiagnosticKey(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_lastSuccessorGateDiagnostic;
   }
 
   static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* CurrentExecutionRuntime(

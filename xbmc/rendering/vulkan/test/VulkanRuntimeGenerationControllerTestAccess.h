@@ -10,6 +10,79 @@ namespace KODI::RENDERING::VULKAN::TEST
 class VulkanRuntimeGenerationControllerTestAccess final
 {
 public:
+  struct RecipeIdentity
+  {
+    bool requestPresent{};
+    uint64_t requestGeneration{};
+    int requestDomain{-1};
+    int requestParticipants{-1};
+    int outputEncoding{-1};
+    uint64_t outputPolicyGeneration{};
+    bool correlationPresent{};
+    uint64_t correlationLifetime{};
+    uint64_t correlationGeneration{};
+    bool preparationPresent{};
+    uint32_t sourceEpoch{};
+    uint64_t sourceSequence{};
+    uint64_t sourceTimeline{};
+    uint64_t intentGeneration{};
+    int desiredEncoding{-1};
+    uint64_t activeRuntimeGeneration{};
+    int activeOutputEncoding{-1};
+    bool activeCorrelationPresent{};
+    uint64_t activeCorrelationLifetime{};
+    uint64_t activeCorrelationGeneration{};
+  };
+
+  static RecipeIdentity CurrentRecipeIdentity(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    RecipeIdentity identity;
+    const auto& recipe = controller.m_recipe;
+    if (recipe.runtimeOutputRequest)
+    {
+      identity.requestPresent = true;
+      identity.requestGeneration = recipe.runtimeOutputRequest->generation;
+      identity.requestDomain = static_cast<int>(recipe.runtimeOutputRequest->domain);
+      identity.requestParticipants =
+          static_cast<int>(recipe.runtimeOutputRequest->participants);
+    }
+    identity.outputEncoding = static_cast<int>(recipe.outputPolicy.encoding);
+    identity.outputPolicyGeneration = recipe.outputPolicy.generation;
+    if (recipe.outputTransitionCorrelation)
+    {
+      identity.correlationPresent = true;
+      identity.correlationLifetime =
+          recipe.outputTransitionCorrelation->coordinatorLifetimeIdentity.value;
+      identity.correlationGeneration = recipe.outputTransitionCorrelation->transitionGeneration;
+    }
+    if (recipe.videoOutputPreparationIntent)
+    {
+      const auto& intent = *recipe.videoOutputPreparationIntent;
+      identity.preparationPresent = true;
+      identity.sourceEpoch = intent.sourceIdentity.epoch;
+      identity.sourceSequence = intent.sourceIdentity.sequence;
+      identity.sourceTimeline = intent.sourceIdentity.timelineGeneration;
+      identity.intentGeneration = intent.intentGeneration;
+      identity.desiredEncoding = static_cast<int>(intent.desiredEncoding);
+    }
+    if (controller.m_currentRuntime)
+    {
+      identity.activeRuntimeGeneration = controller.m_currentRuntime->Generation();
+      if (controller.m_currentRuntime->OutputPolicy())
+        identity.activeOutputEncoding =
+            static_cast<int>(controller.m_currentRuntime->OutputPolicy()->encoding);
+      const auto correlation = controller.m_currentRuntime->OutputTransitionProvenance();
+      if (correlation)
+      {
+        identity.activeCorrelationPresent = true;
+        identity.activeCorrelationLifetime = correlation->coordinatorLifetimeIdentity.value;
+        identity.activeCorrelationGeneration = correlation->transitionGeneration;
+      }
+    }
+    return identity;
+  }
+
   struct ActivationTransactionDiagnostics
   {
     bool present{};
