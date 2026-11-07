@@ -230,6 +230,7 @@ public:
       noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationProgressIdentity
   OutputActivationProgressState() const noexcept override;
+  [[nodiscard]] bool HasPendingOutputTransition() const noexcept override;
   [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult CommitOutputActivation(
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,

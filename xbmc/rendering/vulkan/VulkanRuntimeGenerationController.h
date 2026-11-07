@@ -445,6 +445,9 @@ public:
   {
     return {};
   }
+  //! True while the existing physical-output coordinator has a live transaction that can
+  //! legitimately prevent an otherwise desired successor from being staged.
+  [[nodiscard]] virtual bool HasPendingOutputTransition() const noexcept { return false; }
   [[nodiscard]] virtual KODI::VIDEO::OutputActivationCommitGateResult CommitOutputActivation(
       const KODI::VIDEO::OutputCoordinatorActivationReservation&,
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
@@ -1173,6 +1176,12 @@ private:
     uint64_t repetitions{};
   };
 
+  struct DeferredSuccessorAdmission
+  {
+    uint64_t recipeRevision{};
+    VulkanRuntimeGenerationHost::OutputActivationProgressIdentity coordinatorState{};
+  };
+
   VulkanRuntimeGenerationHost& m_host;
   std::shared_ptr<VulkanRuntimeExecutionAuthority> m_executionAuthority;
   VulkanRuntimeGenerationState m_state;
@@ -1191,6 +1200,7 @@ private:
   uint64_t m_firstPresentationFeedbackId{};
   std::optional<StagedSuccessor> m_stagedSuccessor;
   std::optional<StagedPreparationFailureKey> m_stagedPreparationFailure;
+  std::optional<DeferredSuccessorAdmission> m_deferredSuccessorAdmission;
   std::optional<RecipeWaitDiagnostic> m_recipeWaitDiagnostic;
   const char* m_lastProgressFailureReason{};
   int m_lastProgressFailureCode{-1};

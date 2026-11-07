@@ -8565,16 +8565,9 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
 
   // Bundle provenance is immutable history: a promoted runtime keeps the correlation that
   // qualified its physical resources for its entire lifetime. Only the output coordinator can
-  // say whether that transition is still live. Read its transaction state under the existing
-  // service lock; do not infer an unfinished transition from the runtime's historical token.
-  const auto& transitionService = GetVideoOutputTransitionService();
-  bool outputTransitionPending{false};
-  {
-    std::scoped_lock serviceLock(transitionService.Mutex());
-    const auto& coordinator = transitionService.Observer().Coordinator();
-    outputTransitionPending = coordinator.GetPending().has_value() ||
-                              coordinator.HasPreparedActivation();
-  }
+  // say whether that transition is still live. Do not infer an unfinished transition from the
+  // runtime's historical token.
+  const bool outputTransitionPending = HasPendingOutputTransition();
 
   const bool pqVideoSuccessor = desired.outputTransitionCorrelation &&
                                 desired.outputTransitionCorrelation->IsValid() &&
@@ -9701,6 +9694,14 @@ CWinSystemWaylandVulkan::OutputActivationProgressState() const noexcept
           presentation.preparing ? presentation.preparing->generation.value : 0,
           activationDeferral ? activationDeferral->coordinatorLifetimeIdentity.value : 0,
           activationDeferral ? activationDeferral->transitionGeneration : 0};
+}
+
+bool CWinSystemWaylandVulkan::HasPendingOutputTransition() const noexcept
+{
+  const auto& transitionService = GetVideoOutputTransitionService();
+  std::scoped_lock serviceLock(transitionService.Mutex());
+  const auto& coordinator = transitionService.Observer().Coordinator();
+  return coordinator.GetPending().has_value() || coordinator.HasPreparedActivation();
 }
 
 KODI::VIDEO::OutputActivationCommitGateResult CWinSystemWaylandVulkan::CommitOutputActivation(

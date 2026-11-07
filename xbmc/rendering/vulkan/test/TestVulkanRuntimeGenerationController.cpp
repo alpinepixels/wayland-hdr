@@ -353,6 +353,9 @@ public:
   bool shutdownDuringNextHostCommit{};
   bool holdRetiredResources{};
   bool ownerTaskPending{};
+  bool outputTransitionPending{};
+  bool allowActiveSuccessorPreparation{};
+  uint64_t outputProgressRevision{1};
   unsigned int finalOwnerWaitCalls{};
   std::vector<std::string> retiredCapabilityIds;
   std::optional<KODI::VIDEO::OutputEnvironmentIdentity>
@@ -373,6 +376,29 @@ public:
                                              : KODI::VIDEO::OutputEnvironmentIdentity{};
     current = Snapshot(generation);
     current->outputEnvironmentIdentity = environmentIdentity;
+  }
+
+  bool HasPendingOutputTransition() const noexcept override
+  {
+    return outputTransitionPending;
+  }
+
+  bool CanPrepareSuccessorWhileActive(const VulkanRuntimeBundle& active,
+                                      const VulkanNativeRuntimeRecipe&,
+                                      const VulkanNativeRuntimeSnapshot& snapshot) noexcept override
+  {
+    if (!allowActiveSuccessorPreparation || outputTransitionPending || !active.IsActive())
+      return false;
+    const auto key = MakeVulkanRuntimeRealizationKey(
+        snapshot,
+        active.Foundation() ? active.Foundation()->Device().ExecutionContext().physicalDevice
+                           : KODI::RENDERING::GraphicsPhysicalDeviceIdentity::UNKNOWN);
+    return key && active.RealizationKey() && *key == *active.RealizationKey();
+  }
+
+  OutputActivationProgressIdentity OutputActivationProgressState() const noexcept override
+  {
+    return {outputProgressRevision, static_cast<uint64_t>(outputTransitionPending)};
   }
 
   VulkanNativeRuntimeBuilderResult BuildCandidate(const VulkanNativeRuntimeRecipe& recipe,
@@ -3217,6 +3243,59 @@ TEST_F(VulkanRuntimeGenerationControllerTest, InitialPublicationUsesRealBundleAn
             (KODI::VIDEO::OutputEnvironmentIdentity{1, 1}));
   EXPECT_FLOAT_EQ(*controller.CurrentExecutionRuntime()->OutputEnvironment()->guiReferenceWhiteNits,
                   203.0F);
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest,
+       PendingOutputTransitionDefersLatestSuccessorWithoutQuiescingActiveRuntime)
+{
+  PublishInitial();
+  auto* const active = controller.CurrentExecutionRuntime();
+  ASSERT_NE(active, nullptr);
+  ASSERT_TRUE(active->CanAcceptNewWork());
+  host.allowActiveSuccessorPreparation = true;
+  host.outputTransitionPending = true;
+
+  auto firstSuccessor = host.builtRecipes.back();
+  firstSuccessor.outputEnvironment = TEST::OutputEnvironment(1, 2, 240.0F);
+  ASSERT_TRUE(controller.SetRecipe(firstSuccessor));
+  const auto buildsBeforeWait = host.builds.size();
+
+  for (unsigned int ownerPass = 0; ownerPass < 8; ++ownerPass)
+  {
+    EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+    EXPECT_EQ(controller.CurrentExecutionRuntime(), active);
+    EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::ACTIVE);
+    EXPECT_EQ(active->State(), VulkanRuntimeState::ACTIVE);
+    EXPECT_TRUE(active->CanAcceptNewWork());
+    EXPECT_TRUE(controller.CanBeginRender(controller.AdmittedGeneration()));
+    EXPECT_EQ(host.builds.size(), buildsBeforeWait)
+        << "unchanged coordinator authority must park, not repeatedly construct candidates";
+  }
+
+  auto newestSuccessor = firstSuccessor;
+  newestSuccessor.outputEnvironment = TEST::OutputEnvironment(1, 3, 260.0F);
+  ASSERT_TRUE(controller.SetRecipe(newestSuccessor));
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), active);
+  EXPECT_EQ(host.builds.size(), buildsBeforeWait)
+      << "the newer recipe supersedes the parked request without staging stale work";
+
+  // The coordinator's existing progress identity changes when its pending transition reaches a
+  // terminal/eligible state. The controller then retries the latest recipe once.
+  host.outputTransitionPending = false;
+  ++host.outputProgressRevision;
+  static_cast<void>(controller.Progress());
+  ASSERT_EQ(host.builds.size(), buildsBeforeWait + 1);
+  EXPECT_EQ(host.builtRecipes.back().outputEnvironment.Identity(),
+            newestSuccessor.outputEnvironment.Identity());
+
+  controller.RequestShutdown();
+  VulkanRuntimeGenerationProgress shutdown = VulkanRuntimeGenerationProgress::WAITING;
+  for (unsigned int ownerPass = 0; ownerPass < 16 &&
+                                  shutdown != VulkanRuntimeGenerationProgress::SHUTDOWN;
+       ++ownerPass)
+    shutdown = controller.ProgressFinalShutdown();
+  EXPECT_EQ(shutdown, VulkanRuntimeGenerationProgress::SHUTDOWN);
 }
 
 TEST_F(VulkanRuntimeGenerationControllerTest,

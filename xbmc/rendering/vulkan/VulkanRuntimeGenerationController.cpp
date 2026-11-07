@@ -472,6 +472,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     ++m_recipeRevision;
     m_recipe = std::move(recipe);
     m_hasRecipe = true;
+    m_deferredSuccessorAdmission.reset();
     m_stagedPreparationFailure.reset();
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
@@ -660,6 +661,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   ++m_recipeRevision;
   m_recipe = std::move(recipe);
   m_hasRecipe = true;
+  m_deferredSuccessorAdmission.reset();
   if (retainVideoExecutionCandidate)
   {
     m_stagedSuccessor->recipeRevision = m_recipeRevision;
@@ -1116,6 +1118,7 @@ void VulkanRuntimeGenerationController::RequestShutdown() noexcept
   }
   RevokeStagedSuccessor();
   m_stagedPreparationFailure.reset();
+  m_deferredSuccessorAdmission.reset();
   ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
                                      "REQUEST_SHUTDOWN");
   CancelActivationTransaction();
@@ -2913,6 +2916,30 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                     VulkanRuntimePresentationEligibility::BLOCKED, nullptr);
     return VulkanRuntimeGenerationProgress::CURRENT;
   }
+
+  // A live physical-output transition can make the successor gate temporarily non-stageable
+  // while its coordinator work still needs application/GUI owner progress. Keep the current
+  // runtime and its execution route intact; generic semantic replacement would close that route
+  // and wait for the very owner work that the main loop must continue servicing. Park the exact
+  // latest recipe against the coordinator's existing progress identity and retry only when that
+  // identity changes. This is a scheduling suppression key, not another transition authority.
+  if (!canStage() && m_host.HasPendingOutputTransition())
+  {
+    const auto coordinatorState = m_host.OutputActivationProgressState();
+    if (m_deferredSuccessorAdmission &&
+        m_deferredSuccessorAdmission->recipeRevision == m_recipeRevision &&
+        m_deferredSuccessorAdmission->coordinatorState == coordinatorState)
+      return VulkanRuntimeGenerationProgress::CURRENT;
+
+    m_deferredSuccessorAdmission =
+        DeferredSuccessorAdmission{m_recipeRevision, coordinatorState};
+    m_lastProgressFailureReason = "SUCCESSOR_WAITING_FOR_OUTPUT_TRANSITION";
+    reportStageGate("HELD", "OUTPUT_TRANSITION_PENDING", false,
+                    CandidateBuildReadiness::WAITING,
+                    VulkanRuntimePresentationEligibility::BLOCKED, nullptr);
+    return VulkanRuntimeGenerationProgress::CURRENT;
+  }
+  m_deferredSuccessorAdmission.reset();
 
   if (canStage())
   {
