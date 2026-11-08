@@ -10612,7 +10612,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             break;
           state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
           if (system.BeginRender())
+          {
             ASSERT_TRUE(system.EndRender());
+          }
         }
         ASSERT_NE(candidate->RealizationGeneration(), 0U)
             << "physical promotion must have installed the real candidate swapchain generation";
