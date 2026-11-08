@@ -5,6 +5,7 @@
 #include "VulkanWaylandSurfaceOwner.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -224,7 +225,8 @@ public:
       VkQueue presentQueue,
       uint32_t imageIndex,
       VkSemaphore renderFinishedSemaphore,
-      VulkanWaylandPresentOperation& operation) noexcept;
+      VulkanWaylandPresentOperation& operation,
+      const std::function<bool()>& beforeNativePresent = {}) noexcept;
   [[nodiscard]] VulkanWaylandPresentReleaseStatus PollPresentRelease(
       const VulkanWaylandPresentOperationIdentity& operation) noexcept;
   //! Block only on the exact present fence identified by this operation.

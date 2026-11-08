@@ -342,7 +342,8 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
   }
   m_executor->SetDiagnosticOpportunityIdentity(request.diagnosticOpportunityIdentity);
   executeCalled = true;
-  const auto status = m_executor->Execute(request.semaphoreIndex);
+  const auto status = m_executor->Execute(request.semaphoreIndex, 0,
+                                          request.beforeNativePresent);
   m_lastReceipt.executorStatus = status;
   m_lastReceipt.executorInvalidInput = m_executor->InvalidInputReason();
   m_lastReceipt.executorStatusValid = true;

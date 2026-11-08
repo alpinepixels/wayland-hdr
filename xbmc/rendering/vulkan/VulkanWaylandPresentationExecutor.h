@@ -4,6 +4,8 @@
 #include "VulkanCommandPool.h"
 #include "VulkanWaylandFrameLifecycle.h"
 
+#include <functional>
+
 namespace KODI::RENDERING::VULKAN
 {
 
@@ -89,7 +91,8 @@ public:
   ~VulkanWaylandPresentationExecutor();
 
   [[nodiscard]] VulkanWaylandPresentationStatus Execute(uint32_t semaphoreIndex,
-                                                        uint64_t timeout = 0) noexcept;
+                                                        uint64_t timeout = 0,
+      const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent = {}) noexcept;
   [[nodiscard]] VulkanWaylandPresentationStatus Reconcile() noexcept;
   [[nodiscard]] bool IsPending() const noexcept
   {

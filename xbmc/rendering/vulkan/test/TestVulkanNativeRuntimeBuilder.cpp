@@ -27758,6 +27758,67 @@ TEST(VulkanPqSurfaceActivationTest,
   EXPECT_FALSE(activation.CanArm(identity, true, true)); // Steady-state frame: no reattachment.
 }
 
+TEST(VulkanPqSurfaceActivationTest, SdrSuccessorUnsetsCommittedPqDescriptionExactlyOnce)
+{
+  VulkanPqSurfaceActivation activation;
+  const auto identity = MakePqSurfaceActivationIdentity();
+  const VulkanSdrDescriptionSettlementIdentity settlement{
+      identity.description.runtimeCandidate, identity.description.runtimeGeneration,
+      identity.target.surface, identity.target.drawable,
+      identity.target.presentationGeneration, identity.target.swapchainGeneration, 44, 55};
+  const auto otherSurface =
+      KODI::WINDOWING::PresentationSurfaceIdentity{identity.target.surface.generation + 1};
+
+  // Nothing has been committed yet: an SDR runtime has no description to retire.
+  EXPECT_FALSE(activation.SurfaceCarriesCommittedDescription(identity.target.surface));
+  EXPECT_FALSE(activation.RecordDescriptionUnsetIssued(settlement));
+  EXPECT_FALSE(activation.MarkDescriptionUnset(settlement));
+
+  ASSERT_TRUE(activation.Arm(identity));
+  // A pending attachment owns the next commit; an SDR unset must not race it.
+  EXPECT_FALSE(activation.SurfaceCarriesCommittedDescription(identity.target.surface));
+  EXPECT_FALSE(activation.RecordDescriptionUnsetIssued(settlement));
+  ASSERT_TRUE(activation.MarkDescriptionMarshalled(identity));
+  ASSERT_TRUE(activation.MarkFirstPresentationSubmitted(identity));
+
+  EXPECT_TRUE(activation.SurfaceCarriesCommittedDescription(identity.target.surface));
+  EXPECT_FALSE(activation.SurfaceCarriesCommittedDescription(otherSurface));
+  auto wrongSurfaceSettlement = settlement;
+  wrongSurfaceSettlement.surface = otherSurface;
+  EXPECT_FALSE(activation.RecordDescriptionUnsetIssued(wrongSurfaceSettlement));
+
+  ASSERT_TRUE(activation.RecordDescriptionUnsetIssued(settlement));
+  EXPECT_TRUE(activation.SurfaceCarriesCommittedDescription(identity.target.surface));
+  EXPECT_TRUE(activation.HasOpenSdrDescriptionSettlement(identity.target.surface));
+  EXPECT_FALSE(activation.MarkDescriptionUnset(wrongSurfaceSettlement));
+  ASSERT_TRUE(activation.MarkDescriptionUnset(settlement));
+  EXPECT_EQ(activation.Phase(), VulkanPqSurfaceActivationPhase::IDLE);
+  EXPECT_FALSE(activation.SurfaceCarriesCommittedDescription(identity.target.surface));
+  EXPECT_FALSE(activation.MarkDescriptionUnset(settlement)); // once only
+  EXPECT_FALSE(activation.ShouldDeferSurfaceCommit(identity.target.surface));
+
+  // The untagged surface needs a fresh attachment before PQ is presented again.
+  EXPECT_FALSE(activation.HasFirstPresentation(identity));
+  EXPECT_TRUE(activation.CanArm(identity, true, true));
+}
+
+TEST(VulkanPqSurfaceActivationTest, PoisonedSurfaceIsNeverUnsetBySdrSuccessor)
+{
+  VulkanPqSurfaceActivation activation;
+  const auto identity = MakePqSurfaceActivationIdentity();
+  const VulkanSdrDescriptionSettlementIdentity settlement{
+      identity.description.runtimeCandidate, identity.description.runtimeGeneration,
+      identity.target.surface, identity.target.drawable,
+      identity.target.presentationGeneration, identity.target.swapchainGeneration, 44, 55};
+  ASSERT_TRUE(activation.Arm(identity));
+  ASSERT_TRUE(activation.MarkDescriptionMarshalled(identity));
+  ASSERT_TRUE(activation.MarkFirstPresentationSubmitted(identity));
+  activation.PoisonSurface(identity.target.surface);
+  EXPECT_FALSE(activation.RecordDescriptionUnsetIssued(settlement));
+  EXPECT_FALSE(activation.MarkDescriptionUnset(settlement));
+  EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(identity.target.surface));
+}
+
 TEST(VulkanPqSurfaceActivationTest, StaleCandidateBeforeMarshalCanBeCanceledAndReplaced)
 {
   VulkanPqSurfaceActivation activation;

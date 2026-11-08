@@ -113,7 +113,8 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
     VulkanQueueCoordinate presentQueue,
     const VulkanWaylandAcquiredImage& acquired,
     VulkanWaylandPresentOperation& operation,
-    uint64_t diagnosticOpportunityIdentity) noexcept
+    uint64_t diagnosticOpportunityIdentity,
+    const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent) noexcept
 {
   bool nativePresentCalled{};
   VulkanWaylandPresentStatus nativePresentResult{VulkanWaylandPresentStatus::FAILED};
@@ -152,8 +153,11 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
          acquired.imageGeneration, presentQueue.family, presentQueue.index,
          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(record->renderFinishedSemaphore)),
          0, 0, 0, 0, 0});
-  const auto status = swapchain.Present(*queue, acquired.index, record->renderFinishedSemaphore,
-                                        operation);
+  const auto status = swapchain.Present(
+      *queue, acquired.index, record->renderFinishedSemaphore, operation,
+      beforeNativePresent ? std::function<bool()>{[&beforeNativePresent, &acquired]
+                                                { return beforeNativePresent(acquired); }}
+                          : std::function<bool()>{});
   nativePresentResult = status;
   record->presentEnqueue = operation.enqueue;
   record->presentOperation = operation;

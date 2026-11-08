@@ -482,6 +482,7 @@ bool CWinSystemWaylandVulkan::InitWindowSystem()
   }
   if (CWinSystemWayland::InitWindowSystem())
   {
+    SetVulkanRuntimeOwnsSurfaceTransaction(true);
     m_nativePresentationFeedbackRegistration = RegisterOnNativePresentationFeedback(
         [this](const NativePresentationFeedback& feedback)
         { HandleNativePresentationFeedback(feedback); });
@@ -576,6 +577,42 @@ void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
   };
   for (const auto& feedback : feedbacks)
   {
+    if (feedback.sdrPresentationBinding)
+    {
+      const auto& sdrBinding = *feedback.sdrPresentationBinding;
+      const bool exactSubmission = feedback.feedbackId == sdrBinding.feedbackId &&
+                                   feedback.surfaceIdentityAtSubmission == sdrBinding.surface;
+      const bool presented = exactSubmission &&
+          feedback.result == NativePresentationFeedback::Result::PRESENTED;
+      const bool reconciled = exactSubmission &&
+          ReconcileVulkanOwnedSdrPresentation(sdrBinding, presented);
+      if (presented && reconciled)
+      {
+        const VulkanSdrDescriptionSettlementIdentity settlement{
+            sdrBinding.runtimeOwner, sdrBinding.runtimeGeneration, sdrBinding.surface,
+            sdrBinding.targetIdentity.drawable, sdrBinding.targetGeneration.value,
+            sdrBinding.swapchainGeneration, sdrBinding.feedbackId, sdrBinding.imageGeneration};
+        if (!m_pqSurfaceActivation.MarkDescriptionUnset(settlement))
+        {
+          m_pqSurfaceActivation.PoisonSurface(sdrBinding.surface);
+          CLog::LogF(LOGERROR,
+                     "VULKAN-SDR-SURFACE-DESCRIPTION exact PRESENTED settlement rejected "
+                     "feedback={} surface={} runtimeOwner={} runtimeGeneration={}",
+                     sdrBinding.feedbackId, sdrBinding.surface.generation,
+                     sdrBinding.runtimeOwner.value, sdrBinding.runtimeGeneration);
+        }
+      }
+      else if (!reconciled)
+      {
+        CLog::LogF(LOGWARNING,
+                   "VULKAN-SDR-SURFACE-DESCRIPTION feedback reconciliation rejected "
+                   "feedback={} capturedSurface={} expectedSurface={} result={}",
+                   feedback.feedbackId, feedback.surfaceIdentityAtSubmission.generation,
+                   sdrBinding.surface.generation,
+                   feedback.result == NativePresentationFeedback::Result::PRESENTED
+                       ? "PRESENTED" : "DISCARDED");
+      }
+    }
     if (feedback.authorityIdentity == 0)
     {
       const bool permitFeedbackMatched =
@@ -1631,7 +1668,9 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
   }
 
   if (!pqSelected)
+  {
     return PqFrameReadiness::NOT_PQ;
+  }
 
   // This state machine records only PQ attachment/first-present protocol progress. Physical
   // currentness comes exclusively from PresentationTargetAuthority and the exact runtime owner
@@ -4136,6 +4175,73 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                 KODI::UTILS::FlightRecorderIsEnabled() ? 1 : 0;
                             const uint64_t decisionIdentity = m_wsiEligibilityTraceIdentity;
                             m_wsiEligibilityPqReadiness = static_cast<uint16_t>(pqReadiness);
+                            const auto nativeTarget = runtime->WaylandTarget() &&
+                                                              runtime->WaylandTarget()->Target().IsReady()
+                                                          ? std::optional{
+                                                                runtime->WaylandTarget()->Target().Identity()}
+                                                          : std::nullopt;
+                            std::optional<WaylandSdrPresentationBinding> sdrPresentationBinding;
+                            const auto beforeNativePresent =
+                                [this, runtime, presentationTarget = *presentationTarget,
+                                 nativeTarget, presentationFeedbackId,
+                                 &sdrPresentationBinding](
+                                    const KODI::RENDERING::VULKAN::VulkanWaylandAcquiredImage& acquired)
+                                {
+                                  const auto surface = presentationTarget.identity.surface;
+                                  if (!HasOpenVulkanSdrReservation(surface))
+                                    return true;
+                                  const auto failUnissuedReservation = [this, surface]()
+                                  {
+                                    static_cast<void>(FailVulkanOwnedSdrReservation(surface));
+                                    return false;
+                                  };
+                                  if (!nativeTarget || presentationFeedbackId == 0)
+                                    return failUnissuedReservation();
+                                  const WaylandSdrPresentationBinding binding{
+                                      presentationFeedbackId,
+                                      surface,
+                                      runtime->OwnerInstanceIdentity(),
+                                      runtime->Generation(),
+                                      presentationTarget.generation,
+                                      presentationTarget.identity,
+                                      nativeTarget->swapchainGeneration,
+                                      acquired.imageGeneration};
+                                  if (!binding.IsValid())
+                                    return failUnissuedReservation();
+                                  if (!AssociateVulkanSdrPresentationFeedback(
+                                          presentationFeedbackId, binding))
+                                    return failUnissuedReservation();
+                                  const VulkanSdrDescriptionSettlementIdentity settlement{
+                                      runtime->OwnerInstanceIdentity(), runtime->Generation(),
+                                      nativeTarget->surface, nativeTarget->drawable,
+                                      nativeTarget->presentationGeneration,
+                                      nativeTarget->swapchainGeneration, presentationFeedbackId,
+                                      acquired.imageGeneration};
+                                  if (!m_pqSurfaceActivation.CanRecordDescriptionUnsetIssued(
+                                          settlement))
+                                  {
+                                    static_cast<void>(CancelVulkanSdrPresentationFeedback(
+                                        presentationFeedbackId, binding));
+                                    return failUnissuedReservation();
+                                  }
+                                  if (!IssueVulkanOwnedSdrUnset(binding))
+                                  {
+                                    static_cast<void>(CancelVulkanSdrPresentationFeedback(
+                                        presentationFeedbackId, binding));
+                                    return failUnissuedReservation();
+                                  }
+                                  const auto prior = m_pqSurfaceActivation.SdrDescriptionSettlement();
+                                  const bool recorded = prior
+                                      ? m_pqSurfaceActivation.RebindDescriptionUnsetFeedback(settlement)
+                                      : m_pqSurfaceActivation.RecordDescriptionUnsetIssued(settlement);
+                                  if (!recorded)
+                                  {
+                                    m_pqSurfaceActivation.PoisonSurface(settlement.surface);
+                                    return false;
+                                  }
+                                  sdrPresentationBinding = binding;
+                                  return true;
+                                };
                             auto outcome = runtime->PresentCompletedOutputForPresentationTarget(
                               presentationTarget->generation, presentationTarget->identity,
                               presentationFeedbackId, videoPermit,
@@ -4147,7 +4253,29 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                               presentOpportunityIdentity,
                               firstCandidatePresentation && firstCandidateSdrBinding
                                   ? &*firstCandidateSdrBinding
-                                  : nullptr);
+                                  : nullptr,
+                              beforeNativePresent);
+                            if (sdrPresentationBinding &&
+                                outcome.presentation !=
+                                    VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
+                            {
+                              static_cast<void>(CancelVulkanSdrPresentationFeedback(
+                                  sdrPresentationBinding->feedbackId, *sdrPresentationBinding));
+                              static_cast<void>(ReconcileVulkanOwnedSdrPresentation(
+                                  *sdrPresentationBinding, false));
+                            }
+                            else if (!sdrPresentationBinding &&
+                                     outcome.presentation !=
+                                         VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+                                     HasOpenVulkanSdrReservation(
+                                         presentationTarget->identity.surface))
+                            {
+                              // The native-present hook did not issue an unset for this attempt.
+                              // Retire only the unissued reservation; if it is already in flight,
+                              // FailVulkanOwnedSdrReservation deliberately leaves it intact.
+                              static_cast<void>(FailVulkanOwnedSdrReservation(
+                                  presentationTarget->identity.surface));
+                            }
                             if (outcome.presentation ==
                                     VulkanRuntimeBundle::VulkanNativePresentationDisposition::
                                         SUBMITTED &&
@@ -4666,22 +4794,33 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       retryAfterFrameCallback || retryFirstCandidateAfterFrameCallback ||
       bootstrapFirstCandidateFrameCallback)
   {
-    if (m_commitMainSurfaceForTesting)
-      m_commitMainSurfaceForTesting();
+    const auto commitSurface = GetPresentationSurfaceIdentity();
+    if (commitSurface && HasOpenVulkanSdrReservation(*commitSurface))
+    {
+      // The reservation protects the next surface commit for the exact SDR WSI submission.
+      // A callback-only/retry commit here could consume a buffered unset without that frame.
+      static_cast<void>(FailVulkanOwnedSdrReservation(*commitSurface));
+      disposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
+    }
     else
     {
-      GetMainSurface().commit();
-      GetConnection()->GetDisplay().flush();
-      if (KODI::UTILS::FlightRecorderIsEnabled())
+      if (m_commitMainSurfaceForTesting)
+        m_commitMainSurfaceForTesting();
+      else
       {
-        const auto surface = GetPresentationSurfaceIdentity();
-        KODI::UTILS::RecordFlightEvent(
-            KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::SUBMIT,
-            retryFirstCandidateAfterFrameCallback ? 4 : retryAfterFrameCallback ? 3 : 1,
-            118, {NextSurfaceCommitTraceIdentity(), surface ? surface->generation : 0,
-                  FrameCallbackTraceGeneration(), HasFrameCallbackTraceRequest(),
-                  KODI::UTILS::CurrentFlightApplicationIteration(),
-                  presentOpportunityIdentity});
+        GetMainSurface().commit();
+        GetConnection()->GetDisplay().flush();
+        if (KODI::UTILS::FlightRecorderIsEnabled())
+        {
+          const auto surface = GetPresentationSurfaceIdentity();
+          KODI::UTILS::RecordFlightEvent(
+              KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::SUBMIT,
+              retryFirstCandidateAfterFrameCallback ? 4 : retryAfterFrameCallback ? 3 : 1,
+              118, {NextSurfaceCommitTraceIdentity(), surface ? surface->generation : 0,
+                    FrameCallbackTraceGeneration(), HasFrameCallbackTraceRequest(),
+                    KODI::UTILS::CurrentFlightApplicationIteration(),
+                    presentOpportunityIdentity});
+        }
       }
     }
   }

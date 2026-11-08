@@ -7,6 +7,7 @@
 #include "cores/VideoPlayer/PresentationTargetIdentity.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace KODI::RENDERING::VULKAN
@@ -116,6 +117,7 @@ struct VulkanSdrWaylandPresentationRequest
   uint64_t realizationGeneration{};
   uint32_t semaphoreIndex{};
   uint64_t diagnosticOpportunityIdentity{};
+  std::function<bool(const VulkanWaylandAcquiredImage&)> beforeNativePresent;
 
   [[nodiscard]] bool IsValid() const noexcept
   {

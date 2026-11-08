@@ -4,6 +4,7 @@
 #include "VulkanWaylandSwapchain.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -81,7 +82,8 @@ public:
       VulkanQueueCoordinate presentQueue,
       const VulkanWaylandAcquiredImage& acquired,
       VulkanWaylandPresentOperation& operation,
-      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      uint64_t diagnosticOpportunityIdentity = 0,
+      const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent = {}) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus PollPresentRelease(
       VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandPresentOperationIdentity& operation) noexcept;

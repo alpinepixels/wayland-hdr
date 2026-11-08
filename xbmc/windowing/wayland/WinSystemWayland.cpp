@@ -1080,6 +1080,43 @@ bool CWinSystemWayland::ClearCandidatePqAttachmentAuthority(
   return m_colorManager && m_colorManager->ClearCandidatePqAttachmentAuthority(identity);
 }
 
+bool CWinSystemWayland::UnsetRuntimeSurfaceImageDescription(
+    PresentationSurfaceIdentity surface,
+    KODI::WINDOWING::PresentationDrawableGeneration drawable)
+{
+  return m_colorManager &&
+         m_colorManager->UnsetRuntimeSurfaceImageDescription(surface, drawable);
+}
+
+void CWinSystemWayland::SetVulkanRuntimeOwnsSurfaceTransaction(bool ownsSurface)
+{
+  if (m_colorManager)
+    m_colorManager->SetVulkanRuntimeOwnsSurfaceTransaction(ownsSurface);
+}
+
+bool CWinSystemWayland::IssueVulkanOwnedSdrUnset(
+    const WaylandSdrPresentationBinding& binding)
+{
+  return m_colorManager && m_colorManager->IssueVulkanOwnedSdrUnset(binding);
+}
+
+bool CWinSystemWayland::ReconcileVulkanOwnedSdrPresentation(
+    const WaylandSdrPresentationBinding& binding, bool presented)
+{
+  return m_colorManager &&
+         m_colorManager->ReconcileVulkanOwnedSdrPresentation(binding, presented);
+}
+
+bool CWinSystemWayland::FailVulkanOwnedSdrReservation(PresentationSurfaceIdentity surface)
+{
+  return m_colorManager && m_colorManager->FailVulkanOwnedSdrReservation(surface);
+}
+
+bool CWinSystemWayland::HasOpenVulkanSdrReservation(PresentationSurfaceIdentity surface) const
+{
+  return m_colorManager && m_colorManager->HasOpenVulkanSdrReservation(surface);
+}
+
 std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
 CWinSystemWayland::GetVideoRealizedOutputObservation() const
 {
@@ -2027,8 +2064,12 @@ void CWinSystemWayland::UpdateTouchDpi()
 CWinSystemWayland::SurfaceSubmission::SurfaceSubmission(
     uint64_t feedbackId,
     timespec const& submissionTime,
-    wayland::presentation_feedback_t const& feedback)
-: feedbackId{feedbackId}, submissionTime{submissionTime}, feedback{feedback}
+    wayland::presentation_feedback_t const& feedback,
+    PresentationSurfaceIdentity surfaceIdentityAtSubmission)
+: feedbackId{feedbackId},
+  surfaceIdentityAtSubmission{surfaceIdentityAtSubmission},
+  submissionTime{submissionTime},
+  feedback{feedback}
 {
 }
 
@@ -2083,7 +2124,9 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
     decltype(m_surfaceSubmissions)::iterator iter;
     {
       std::unique_lock lock(m_surfaceSubmissionsMutex);
-      iter = m_surfaceSubmissions.emplace(m_surfaceSubmissions.end(), feedbackId, tStart, feedback);
+      iter = m_surfaceSubmissions.emplace(
+          m_surfaceSubmissions.end(), feedbackId, tStart, feedback,
+          GetPresentationSurfaceIdentity().value_or(PresentationSurfaceIdentity{}));
     }
 
     feedback.on_sync_output() = [this](const wayland::output_t& wloutput) {
@@ -2116,9 +2159,13 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       uint64_t diagnosticOpportunityIdentity{};
       uint64_t protocolFeedbackId{};
       bool nativeAuthorityBound{};
+      PresentationSurfaceIdentity surfaceIdentityAtSubmission;
+      std::optional<WaylandSdrPresentationBinding> sdrPresentationBinding;
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
         protocolFeedbackId = iter->feedbackId;
+        surfaceIdentityAtSubmission = iter->surfaceIdentityAtSubmission;
+        sdrPresentationBinding = iter->sdrPresentationBinding;
         nativeAuthorityBound = iter->nativePresentationAuthorityBound;
         if (iter->nativePresentationAuthorityBound)
         {
@@ -2128,7 +2175,6 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
           iter->nativePresentationFeedbackTerminal = true;
         }
       }
-      const auto feedbackSurface = GetPresentationSurfaceIdentity();
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
           KODI::UTILS::FlightEvent::COMPLETE,
@@ -2140,8 +2186,8 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
                static_cast<uint64_t>(tv.tv_nsec),
            refresh, msc, static_cast<uint32_t>(flags),
            static_cast<uint32_t>(m_presentationClock), m_presentationClockKnown,
-           callbackArrivalMonotonicNs,
-           feedbackSurface ? feedbackSurface->generation : 0, diagnosticOpportunityIdentity});
+           callbackArrivalMonotonicNs, surfaceIdentityAtSubmission.generation,
+           diagnosticOpportunityIdentity});
       if (correlatedFeedbackId != 0)
       {
         const auto timestampNs = static_cast<uint64_t>(tv.tv_sec) * 1000000000ULL +
@@ -2160,7 +2206,8 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
             NativePresentationFeedback::Result::PRESENTED, tv, refresh, msc,
             static_cast<uint32_t>(flags), static_cast<uint32_t>(m_presentationClock),
             m_presentationClockKnown, callbackArrivalMonotonicNs,
-            diagnosticOpportunityIdentity});
+            diagnosticOpportunityIdentity, surfaceIdentityAtSubmission,
+            sdrPresentationBinding});
       }
 
       iter->latency = latency / 1e9f; // nanoseconds to seconds
@@ -2189,9 +2236,13 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       uint64_t diagnosticOpportunityIdentity{};
       uint64_t protocolFeedbackId{};
       bool nativeAuthorityBound{};
+      PresentationSurfaceIdentity surfaceIdentityAtSubmission;
+      std::optional<WaylandSdrPresentationBinding> sdrPresentationBinding;
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
         protocolFeedbackId = iter->feedbackId;
+        surfaceIdentityAtSubmission = iter->surfaceIdentityAtSubmission;
+        sdrPresentationBinding = iter->sdrPresentationBinding;
         nativeAuthorityBound = iter->nativePresentationAuthorityBound;
         if (iter->nativePresentationAuthorityBound)
         {
@@ -2202,7 +2253,6 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
         }
         m_surfaceSubmissions.erase(iter);
       }
-      const auto feedbackSurface = GetPresentationSurfaceIdentity();
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
           KODI::UTILS::FlightEvent::REJECT,
@@ -2212,7 +2262,7 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
           {protocolFeedbackId, nativeAuthorityBound, authorityIdentity,
            callbackArrivalMonotonicNs, 0, 0, 0,
            static_cast<uint32_t>(m_presentationClock), m_presentationClockKnown,
-           feedbackSurface ? feedbackSurface->generation : 0,
+           surfaceIdentityAtSubmission.generation,
            diagnosticOpportunityIdentity, 0});
       if (correlatedFeedbackId != 0)
       {
@@ -2227,7 +2277,8 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
             correlatedFeedbackId, authorityIdentity,
             NativePresentationFeedback::Result::DISCARDED, {}, 0, 0, 0,
             static_cast<uint32_t>(m_presentationClock), m_presentationClockKnown,
-            callbackArrivalMonotonicNs, diagnosticOpportunityIdentity});
+            callbackArrivalMonotonicNs, diagnosticOpportunityIdentity,
+            surfaceIdentityAtSubmission, sdrPresentationBinding});
       }
       CLog::Log(LOGDEBUG, "Presentation: Frame was discarded by compositor");
     };
@@ -2469,6 +2520,37 @@ bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId,
   if (feedbackId == 0 || authorityIdentity == 0)
     return false;
   return AssociateNativePresentationFeedback(feedbackId, authorityIdentity, 0);
+}
+
+bool CWinSystemWayland::AssociateVulkanSdrPresentationFeedback(
+    uint64_t feedbackId, const WaylandSdrPresentationBinding& binding)
+{
+  if (feedbackId == 0 || !binding.IsValid() || binding.feedbackId != feedbackId)
+    return false;
+  std::unique_lock lock(m_surfaceSubmissionsMutex);
+  const auto submission = std::find_if(
+      m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
+      [feedbackId](const SurfaceSubmission& candidate) { return candidate.feedbackId == feedbackId; });
+  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationFeedbackTerminal ||
+      submission->surfaceIdentityAtSubmission != binding.surface ||
+      submission->sdrPresentationBinding)
+    return false;
+  submission->sdrPresentationBinding = binding;
+  return true;
+}
+
+bool CWinSystemWayland::CancelVulkanSdrPresentationFeedback(
+    uint64_t feedbackId, const WaylandSdrPresentationBinding& binding) noexcept
+{
+  std::unique_lock lock(m_surfaceSubmissionsMutex);
+  const auto submission = std::find_if(
+      m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
+      [feedbackId](const SurfaceSubmission& candidate) { return candidate.feedbackId == feedbackId; });
+  if (submission == m_surfaceSubmissions.end() || !submission->sdrPresentationBinding ||
+      *submission->sdrPresentationBinding != binding || submission->nativePresentationFeedbackTerminal)
+    return false;
+  submission->sdrPresentationBinding.reset();
+  return true;
 }
 
 bool CWinSystemWayland::CancelNativePresentationFeedback(uint64_t feedbackId,

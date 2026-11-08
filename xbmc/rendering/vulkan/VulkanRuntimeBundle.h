@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <atomic>
 #include <cmath>
 #include <memory>
@@ -772,7 +773,8 @@ public:
       std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
       KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {},
       uint64_t diagnosticOpportunityIdentity = 0,
-      const VulkanFirstCandidateSdrBinding* firstCandidateSdrBinding = nullptr) noexcept;
+      const VulkanFirstCandidateSdrBinding* firstCandidateSdrBinding = nullptr,
+      const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent = {}) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
@@ -892,7 +894,8 @@ private:
       std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
       KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {},
       uint64_t diagnosticOpportunityIdentity = 0,
-      VulkanCompletedSdrOutputPublication* candidateSdrPublication = nullptr) noexcept;
+      VulkanCompletedSdrOutputPublication* candidateSdrPublication = nullptr,
+      const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent = {}) noexcept;
   VulkanNativeFrameProgressResult ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
   bool m_quiescenceReached{};

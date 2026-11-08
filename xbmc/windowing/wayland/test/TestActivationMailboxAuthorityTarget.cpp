@@ -89,6 +89,8 @@ WaylandSdrUnsetOutputQualification SdrQualification()
   qualification.surfaceLifetimeToken = 301;
   qualification.outputLifetimeGeneration = 401;
   qualification.bindingGeneration = 501;
+  qualification.surfaceIdentity = {601};
+  qualification.drawable = {701};
   qualification.authorization = Authorization();
   return qualification;
 }

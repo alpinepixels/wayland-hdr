@@ -3443,7 +3443,8 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
     std::optional<KODI::VIDEO::VideoPresentationPermit> permit,
     KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks,
     uint64_t diagnosticOpportunityIdentity,
-    const VulkanFirstCandidateSdrBinding* firstCandidateSdrBinding) noexcept
+    const VulkanFirstCandidateSdrBinding* firstCandidateSdrBinding,
+    const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent) noexcept
 {
   const auto recordTargetGate = [this, generation, identity, presentationFeedbackId,
                                  diagnosticOpportunityIdentity](
@@ -3543,7 +3544,8 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
 
   return PresentCompletedNativeFrame(NativeFrameProgressMode::PRESENTATION_OWNER,
                                      presentationFeedbackId, std::move(permit), permitCallbacks,
-                                     diagnosticOpportunityIdentity, candidateSdrPublication);
+                                     diagnosticOpportunityIdentity, candidateSdrPublication,
+                                     beforeNativePresent);
 }
 
 VulkanRuntimeBundle::VulkanNativeFrameProgressResult
@@ -3553,7 +3555,8 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
     std::optional<KODI::VIDEO::VideoPresentationPermit> permit,
     KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks,
     uint64_t diagnosticOpportunityIdentity,
-    VulkanCompletedSdrOutputPublication* candidateSdrPublication) noexcept
+    VulkanCompletedSdrOutputPublication* candidateSdrPublication,
+    const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent) noexcept
 {
   VulkanNativeFrameProgressResult result;
   const auto recordOwnerGate = [this, mode, presentationFeedbackId,
@@ -3831,6 +3834,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
   request.realizationGeneration = m_realizationGeneration;
   request.semaphoreIndex = 0;
   request.diagnosticOpportunityIdentity = diagnosticOpportunityIdentity;
+  request.beforeNativePresent = beforeNativePresent;
   const auto sdrOutputHandle = output.view.handle;
   const auto sdrOutputTransformGeneration = output.outputTransformGeneration;
   const auto receipt = presentation->Present(request);

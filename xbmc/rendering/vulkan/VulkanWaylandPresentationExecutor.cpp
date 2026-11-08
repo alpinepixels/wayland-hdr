@@ -104,7 +104,8 @@ void VulkanWaylandPresentationExecutor::Contain(bool submitted) noexcept
 }
 
 VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
-    uint32_t semaphoreIndex, uint64_t timeout) noexcept
+    uint32_t semaphoreIndex, uint64_t timeout,
+    const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent) noexcept
 {
   m_acquireAttempted = false;
   const ExecutorFlightResult flightResult(*this, 304);
@@ -340,7 +341,8 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
   VulkanWaylandPresentOperation presentOperation{};
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
                                             m_acquired, presentOperation,
-                                            m_diagnosticOpportunityIdentity);
+                                            m_diagnosticOpportunityIdentity,
+                                            beforeNativePresent);
   if (present != VulkanWaylandFrameStatus::SUCCESS &&
       present != VulkanWaylandFrameStatus::SUBOPTIMAL)
   {

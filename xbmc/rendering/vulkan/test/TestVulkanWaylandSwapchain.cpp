@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
 #include <vector>
 
 using namespace KODI::RENDERING;
@@ -44,6 +45,8 @@ unsigned int fenceCreates{};
 unsigned int fenceDestroys{};
 unsigned int fenceResets{};
 unsigned int releaseCalls{};
+unsigned int queuePresentCalls{};
+std::vector<std::string> presentOrder;
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchain(VkDevice, const VkSwapchainCreateInfoKHR* info,
                                                 const VkAllocationCallbacks*, VkSwapchainKHR* out)
@@ -106,6 +109,8 @@ VKAPI_ATTR VkResult VKAPI_CALL Acquire(VkDevice, VkSwapchainKHR, uint64_t, VkSem
 }
 VKAPI_ATTR VkResult VKAPI_CALL Present(VkQueue, const VkPresentInfoKHR* info)
 {
+  ++queuePresentCalls;
+  presentOrder.emplace_back("queue-present");
   observedPresentFence = VK_NULL_HANDLE;
   if (info->pNext)
   {
@@ -341,6 +346,54 @@ TEST(TestVulkanWaylandSwapchain, PresentResultSeparatesEnqueueFromStatus)
               test.enqueue != VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED);
   }
   queuePresentResult = VK_SUCCESS;
+}
+
+TEST(TestVulkanWaylandSwapchain, PrePresentHookRunsImmediatelyBeforeNativeSubmission)
+{
+  queuePresentCalls = 0;
+  presentOrder.clear();
+  auto request = Request();
+  VulkanWaylandSwapchain swapchain;
+  ASSERT_EQ(swapchain.Create(request, NativeApi()), VulkanWaylandSwapchainStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(swapchain.Acquire(0, VK_NULL_HANDLE, 0, acquired),
+            VulkanWaylandAcquireStatus::ACQUIRED);
+
+  VulkanWaylandPresentOperation operation{};
+  EXPECT_EQ(swapchain.Present(reinterpret_cast<VkQueue>(0x41), acquired.index, Sem1, operation,
+                              [&]
+                              {
+                                presentOrder.emplace_back("unset");
+                                return true;
+                              }),
+            VulkanWaylandPresentStatus::SUCCESS);
+  EXPECT_EQ(presentOrder, (std::vector<std::string>{"unset", "queue-present"}));
+  EXPECT_EQ(queuePresentCalls, 1U);
+  EXPECT_EQ(operation.enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+}
+
+TEST(TestVulkanWaylandSwapchain, FailedPrePresentHookPreventsNativeSubmission)
+{
+  queuePresentCalls = 0;
+  presentOrder.clear();
+  auto request = Request();
+  VulkanWaylandSwapchain swapchain;
+  ASSERT_EQ(swapchain.Create(request, NativeApi()), VulkanWaylandSwapchainStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(swapchain.Acquire(0, VK_NULL_HANDLE, 0, acquired),
+            VulkanWaylandAcquireStatus::ACQUIRED);
+
+  VulkanWaylandPresentOperation operation{};
+  EXPECT_EQ(swapchain.Present(reinterpret_cast<VkQueue>(0x41), acquired.index, Sem1, operation,
+                              [&]
+                              {
+                                presentOrder.emplace_back("reservation-failed");
+                                return false;
+                              }),
+            VulkanWaylandPresentStatus::FAILED);
+  EXPECT_EQ(presentOrder, (std::vector<std::string>{"reservation-failed"}));
+  EXPECT_EQ(queuePresentCalls, 0U);
+  EXPECT_EQ(operation.enqueue, VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED);
 }
 
 TEST(TestVulkanWaylandSwapchain, CreatesExactPackedTenBitPqRepresentation)

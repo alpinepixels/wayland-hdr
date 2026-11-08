@@ -331,6 +331,22 @@ public:
   [[nodiscard]] bool ClearCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity);
   void UnsetSurface();
+  //! Marshals unset_image_description() on the current color-managed surface for an SDR runtime
+  //! successor. Rejected while a candidate PQ attachment owns the next commit. Does not commit.
+  [[nodiscard]] bool UnsetRuntimeSurfaceImageDescription(
+      PresentationSurfaceIdentity surface,
+      KODI::WINDOWING::PresentationDrawableGeneration drawable);
+  void SetVulkanRuntimeOwnsSurfaceTransaction(bool ownsSurface);
+  [[nodiscard]] bool IssueVulkanOwnedSdrUnset(
+      const WaylandSdrPresentationBinding& binding);
+  [[nodiscard]] bool ReconcileVulkanOwnedSdrPresentation(
+      const WaylandSdrPresentationBinding& binding, bool presented);
+  [[nodiscard]] bool FailVulkanOwnedSdrReservation(PresentationSurfaceIdentity surface);
+  [[nodiscard]] bool HasOpenVulkanSdrReservation(
+      PresentationSurfaceIdentity surface) const;
+  [[nodiscard]] std::optional<std::pair<PresentationSurfaceIdentity,
+                                        KODI::WINDOWING::PresentationDrawableGeneration>>
+  GetSurfacePresentationTarget() const;
 
   bool SetOutput(uint32_t outputGlobalName, const wayland::output_t& output);
   bool UnsetOutput(uint32_t outputGlobalName = 0);
@@ -458,6 +474,18 @@ private:
   // Serializes command admission. SDR surface authority is installed only after this eligibility
   // check; HDR authority remains unarmed until the committed READY router installs its pair.
   std::mutex m_currentOutputCommandMutex;
+  mutable std::mutex m_vulkanSdrTransitionMutex;
+  bool m_vulkanRuntimeOwnsSurfaceTransaction{false};
+  struct VulkanOwnedSdrTransition
+  {
+    WaylandSdrTransitionLease lease;
+    std::function<WaylandSdrTransitionQualification()> currentQualification;
+    uint64_t ticketId{0};
+    bool unsetInProgress{false};
+    bool unsetIssued{false};
+    std::optional<WaylandSdrPresentationBinding> binding;
+  };
+  std::optional<VulkanOwnedSdrTransition> m_vulkanOwnedSdrTransition;
   // Exact system-neutral successor and replacement qualification retained for
   // later platform-owner service; this is scheduling state, not output authority.
   CWaylandIdleSdrRecoveryState m_idleSdrRecovery;

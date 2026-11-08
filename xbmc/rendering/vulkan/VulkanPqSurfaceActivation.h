@@ -35,6 +35,27 @@ enum class VulkanPqSurfaceActivationPhase
   POISONED,
 };
 
+struct VulkanSdrDescriptionSettlementIdentity
+{
+  KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner;
+  uint64_t runtimeGeneration{0};
+  KODI::WINDOWING::PresentationSurfaceIdentity surface;
+  KODI::WINDOWING::PresentationDrawableGeneration drawable;
+  uint64_t targetGeneration{0};
+  uint64_t swapchainGeneration{0};
+  uint64_t feedbackId{0};
+  uint64_t imageGeneration{0};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return runtimeOwner.value != 0 && runtimeGeneration != 0 && surface.IsValid() &&
+           drawable.IsValid() && targetGeneration != 0 && swapchainGeneration != 0 &&
+           feedbackId != 0 && imageGeneration != 0;
+  }
+  friend bool operator==(const VulkanSdrDescriptionSettlementIdentity&,
+                         const VulkanSdrDescriptionSettlementIdentity&) = default;
+};
+
 //! Small state authority for the irreversible first PQ surface transition. Owner-task acceptance
 //! is only ATTACHMENT_QUEUED; only exact owner-thread marshal evidence permits the first present.
 class VulkanPqSurfaceActivation final
@@ -238,6 +259,8 @@ public:
       m_transition.reset();
     if (m_firstPresentSubmitted && m_firstPresentSubmitted->target.surface == surface)
       m_firstPresentSubmitted.reset();
+    if (m_sdrDescriptionSettlement && m_sdrDescriptionSettlement->surface == surface)
+      m_sdrDescriptionSettlement.reset();
     if (!m_transition)
       m_phase = !m_poisonedSurfaces.empty()
                     ? VulkanPqSurfaceActivationPhase::POISONED
@@ -246,7 +269,95 @@ public:
                            : VulkanPqSurfaceActivationPhase::IDLE);
   }
 
+  //! True while the last committed first-present on this exact wl_surface attached a PQ image
+  //! description that no SDR successor has unset yet. Wayland keeps surface description state
+  //! until it is replaced or unset; destroying the description object does not untag the surface.
+  [[nodiscard]] bool SurfaceCarriesCommittedDescription(
+      KODI::WINDOWING::PresentationSurfaceIdentity surface) const noexcept
+  {
+    return surface.IsValid() && m_firstPresentSubmitted &&
+           m_firstPresentSubmitted->target.surface == surface;
+  }
+
+  //! Records the one authorized unset immediately before the exact SDR WSI submission. The
+  //! committed PQ fact remains live until matching compositor PRESENTED feedback arrives.
+  [[nodiscard]] bool RecordDescriptionUnsetIssued(
+      const VulkanSdrDescriptionSettlementIdentity& identity) noexcept
+  {
+    if (!CanRecordDescriptionUnsetIssued(identity))
+      return false;
+    if (m_sdrDescriptionSettlement)
+      return *m_sdrDescriptionSettlement == identity;
+    m_sdrDescriptionSettlement = identity;
+    return true;
+  }
+
+  [[nodiscard]] bool CanRecordDescriptionUnsetIssued(
+      const VulkanSdrDescriptionSettlementIdentity& identity) const noexcept
+  {
+    if (!identity.IsValid() || m_transition || IsPoisonedSurface(identity.surface))
+      return false;
+    if (m_sdrDescriptionSettlement)
+      return m_sdrDescriptionSettlement->runtimeOwner == identity.runtimeOwner &&
+             m_sdrDescriptionSettlement->runtimeGeneration == identity.runtimeGeneration &&
+             m_sdrDescriptionSettlement->surface == identity.surface &&
+             m_sdrDescriptionSettlement->drawable == identity.drawable &&
+             m_sdrDescriptionSettlement->targetGeneration == identity.targetGeneration &&
+             m_sdrDescriptionSettlement->swapchainGeneration == identity.swapchainGeneration;
+    return SurfaceCarriesCommittedDescription(identity.surface);
+  }
+
+  //! A discarded or failed feedback attempt can be rebound to a later exact SDR image without
+  //! issuing a second unset for the same PQ-to-SDR surface transition.
+  [[nodiscard]] bool RebindDescriptionUnsetFeedback(
+      const VulkanSdrDescriptionSettlementIdentity& identity) noexcept
+  {
+    if (!identity.IsValid() || !m_sdrDescriptionSettlement ||
+        m_sdrDescriptionSettlement->runtimeOwner != identity.runtimeOwner ||
+        m_sdrDescriptionSettlement->runtimeGeneration != identity.runtimeGeneration ||
+        m_sdrDescriptionSettlement->surface != identity.surface ||
+        m_sdrDescriptionSettlement->drawable != identity.drawable ||
+        m_sdrDescriptionSettlement->targetGeneration != identity.targetGeneration ||
+        m_sdrDescriptionSettlement->swapchainGeneration != identity.swapchainGeneration ||
+        IsPoisonedSurface(identity.surface))
+      return false;
+    m_sdrDescriptionSettlement = identity;
+    return true;
+  }
+
+  //! Records that an SDR successor marshalled unset_image_description() for this exact surface.
+  //! Like an attachment, it is double-buffered state carried by that successor's next commit.
+  //! A later PQ candidate on the same surface must therefore arm and attach again.
+  [[nodiscard]] bool MarkDescriptionUnset(
+      const VulkanSdrDescriptionSettlementIdentity& identity) noexcept
+  {
+    if (!identity.IsValid() || m_transition || !m_sdrDescriptionSettlement ||
+        *m_sdrDescriptionSettlement != identity || IsPoisonedSurface(identity.surface) ||
+        !SurfaceCarriesCommittedDescription(identity.surface))
+      return false;
+    const auto oldPhase = m_phase;
+    const auto previous = *m_firstPresentSubmitted;
+    m_firstPresentSubmitted.reset();
+    m_sdrDescriptionSettlement.reset();
+    m_phase = m_poisonedSurfaces.empty() ? VulkanPqSurfaceActivationPhase::IDLE
+                                         : VulkanPqSurfaceActivationPhase::POISONED;
+    RecordTransition(KODI::UTILS::FlightEvent::REVOKE, previous, oldPhase, m_phase);
+    return true;
+  }
+
   [[nodiscard]] bool HasTransition() const noexcept { return m_transition.has_value(); }
+
+  [[nodiscard]] bool HasOpenSdrDescriptionSettlement(
+      KODI::WINDOWING::PresentationSurfaceIdentity surface) const noexcept
+  {
+    return m_sdrDescriptionSettlement && m_sdrDescriptionSettlement->surface == surface;
+  }
+
+  [[nodiscard]] std::optional<VulkanSdrDescriptionSettlementIdentity>
+  SdrDescriptionSettlement() const noexcept
+  {
+    return m_sdrDescriptionSettlement;
+  }
 
   [[nodiscard]] VulkanPqSurfaceActivationPhase Phase() const noexcept { return m_phase; }
   [[nodiscard]] const std::optional<VulkanPqSurfaceActivationIdentity>& Transition() const noexcept
@@ -302,6 +413,7 @@ private:
   VulkanPqSurfaceActivationPhase m_phase{VulkanPqSurfaceActivationPhase::IDLE};
   std::optional<VulkanPqSurfaceActivationIdentity> m_transition;
   std::optional<VulkanPqSurfaceActivationIdentity> m_firstPresentSubmitted;
+  std::optional<VulkanSdrDescriptionSettlementIdentity> m_sdrDescriptionSettlement;
   std::vector<KODI::WINDOWING::PresentationSurfaceIdentity> m_poisonedSurfaces;
   bool m_globalCommitPoisoned{false};
 };

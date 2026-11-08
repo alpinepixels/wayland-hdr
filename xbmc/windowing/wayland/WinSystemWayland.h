@@ -36,6 +36,7 @@
 #include <set>
 #include <thread>
 #include <time.h>
+#include <utility>
 
 #include <wayland-client.hpp>
 #include <wayland-cursor.hpp>
@@ -150,6 +151,9 @@ public:
       const WaylandCandidateImageDescriptionIdentity& identity);
   [[nodiscard]] bool ClearCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity);
+  [[nodiscard]] bool UnsetRuntimeSurfaceImageDescription(
+      PresentationSurfaceIdentity surface,
+      KODI::WINDOWING::PresentationDrawableGeneration drawable);
   [[nodiscard]] static ZeroSizeConfigureResolution ResolveZeroSizeConfigure(
       CSizeInt configuredSize,
       CSizeInt windowedBufferSize,
@@ -194,6 +198,41 @@ public:
     bool presentationClockKnown{};
     uint64_t callbackArrivalMonotonicNs{};
     uint64_t diagnosticOpportunityIdentity{};
+    // Captured with the protocol feedback request at submission time. The surface can be
+    // replaced before the compositor sends this callback.
+    PresentationSurfaceIdentity surfaceIdentityAtSubmission;
+    std::optional<WaylandSdrPresentationBinding> sdrPresentationBinding;
+
+    NativePresentationFeedback() = default;
+    NativePresentationFeedback(uint64_t feedbackId_,
+                               uint64_t authorityIdentity_,
+                               Result result_,
+                               timespec timestamp_,
+                               uint32_t refreshInterval_,
+                               uint64_t compositorSequence_,
+                               uint32_t presentationFlags_ = 0,
+                               uint32_t presentationClockId_ = 0,
+                               bool presentationClockKnown_ = false,
+                               uint64_t callbackArrivalMonotonicNs_ = 0,
+                               uint64_t diagnosticOpportunityIdentity_ = 0,
+                               PresentationSurfaceIdentity surfaceIdentityAtSubmission_ = {},
+                               std::optional<WaylandSdrPresentationBinding>
+                                   sdrPresentationBinding_ = std::nullopt)
+      : feedbackId{feedbackId_},
+        authorityIdentity{authorityIdentity_},
+        result{result_},
+        timestamp{timestamp_},
+        refreshInterval{refreshInterval_},
+        compositorSequence{compositorSequence_},
+        presentationFlags{presentationFlags_},
+        presentationClockId{presentationClockId_},
+        presentationClockKnown{presentationClockKnown_},
+        callbackArrivalMonotonicNs{callbackArrivalMonotonicNs_},
+        diagnosticOpportunityIdentity{diagnosticOpportunityIdentity_},
+        surfaceIdentityAtSubmission{surfaceIdentityAtSubmission_},
+        sdrPresentationBinding{std::move(sdrPresentationBinding_)}
+    {
+    }
   };
   using NativePresentationFeedbackHandler =
       std::function<void(const NativePresentationFeedback&)>;
@@ -270,6 +309,13 @@ protected:
   void ArmFrameCallbackForNativePresentation() { RequestFrameCallback(); }
   void CancelUncommittedNativeFrameCallback() { InvalidateFrameCallback(4); }
   void CancelSupersededDrawableFrameCallback() { InvalidateFrameCallback(5); }
+  void SetVulkanRuntimeOwnsSurfaceTransaction(bool ownsSurface);
+  [[nodiscard]] bool IssueVulkanOwnedSdrUnset(
+      const WaylandSdrPresentationBinding& binding);
+  [[nodiscard]] bool ReconcileVulkanOwnedSdrPresentation(
+      const WaylandSdrPresentationBinding& binding, bool presented);
+  [[nodiscard]] bool FailVulkanOwnedSdrReservation(PresentationSurfaceIdentity surface);
+  [[nodiscard]] bool HasOpenVulkanSdrReservation(PresentationSurfaceIdentity surface) const;
   std::unique_ptr<CConnection> const& GetConnection()
   {
     return m_connection;
@@ -315,6 +361,10 @@ protected:
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId,
                                                          uint64_t authorityIdentity,
                                                          uint64_t diagnosticOpportunityIdentity);
+  [[nodiscard]] bool AssociateVulkanSdrPresentationFeedback(
+      uint64_t feedbackId, const WaylandSdrPresentationBinding& binding);
+  [[nodiscard]] bool CancelVulkanSdrPresentationFeedback(
+      uint64_t feedbackId, const WaylandSdrPresentationBinding& binding) noexcept;
   //! Cancel a pre-associated first-present feedback authority when no native present was accepted.
   [[nodiscard]] bool CancelNativePresentationFeedback(uint64_t feedbackId,
                                                       uint64_t authorityIdentity) noexcept;
@@ -520,6 +570,8 @@ private:
   struct SurfaceSubmission
   {
     uint64_t feedbackId{};
+    PresentationSurfaceIdentity surfaceIdentityAtSubmission;
+    std::optional<WaylandSdrPresentationBinding> sdrPresentationBinding;
     bool nativePresentationAuthorityBound{};
     uint64_t nativePresentationAuthorityIdentity{};
     uint64_t diagnosticOpportunityIdentity{};
@@ -529,7 +581,8 @@ private:
     wayland::presentation_feedback_t feedback;
     SurfaceSubmission(uint64_t feedbackId,
                       timespec const& submissionTime,
-                      wayland::presentation_feedback_t const& feedback);
+                      wayland::presentation_feedback_t const& feedback,
+                      PresentationSurfaceIdentity surfaceIdentityAtSubmission);
   };
   std::list<SurfaceSubmission> m_surfaceSubmissions;
   mutable CCriticalSection m_surfaceSubmissionsMutex;

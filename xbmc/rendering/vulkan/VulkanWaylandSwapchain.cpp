@@ -519,7 +519,8 @@ VulkanWaylandPresentStatus VulkanWaylandSwapchain::Present(
     VkQueue presentQueue,
     uint32_t imageIndex,
     VkSemaphore renderFinishedSemaphore,
-    VulkanWaylandPresentOperation& operation) noexcept
+    VulkanWaylandPresentOperation& operation,
+    const std::function<bool()>& beforeNativePresent) noexcept
 {
   operation = {};
   operation.enqueue = VulkanWaylandPresentEnqueueDisposition::UNKNOWN;
@@ -562,6 +563,15 @@ VulkanWaylandPresentStatus VulkanWaylandSwapchain::Present(
          m_executionContext.contextGeneration, HandleValue(presentQueue),
          HandleValue(renderFinishedSemaphore), HandleValue(presentFence), m_presentFenceEnabled,
          static_cast<uint64_t>(m_colorSpace), static_cast<uint64_t>(m_format)});
+  if (beforeNativePresent && !beforeNativePresent())
+  {
+    operation.status = VulkanWaylandPresentStatus::FAILED;
+    operation.enqueue = VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED;
+    operation.result = VK_NOT_READY;
+    operation.identity = attemptedIdentity;
+    operation.releaseFenceRequired = false;
+    return operation.status;
+  }
   const VkResult result = m_api.queuePresent(presentQueue, &presentInfo);
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(

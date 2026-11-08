@@ -111,13 +111,16 @@ struct WaylandSdrUnsetOutputQualification
   uint64_t surfaceLifetimeToken{0};
   uint64_t outputLifetimeGeneration{0};
   uint64_t bindingGeneration{0};
+  PresentationSurfaceIdentity surfaceIdentity;
+  KODI::WINDOWING::PresentationDrawableGeneration drawable;
   KODI::VIDEO::OutputPresentationAuthorization authorization;
   bool revoked{false};
 
   [[nodiscard]] bool IsValid() const
   {
     return surfaceMailboxRequestGeneration != 0 && surfaceLifetimeToken != 0 &&
-           outputLifetimeGeneration != 0 && bindingGeneration != 0 && authorization.IsValid();
+           outputLifetimeGeneration != 0 && bindingGeneration != 0 && surfaceIdentity.IsValid() &&
+           drawable.IsValid() && authorization.IsValid();
   }
 };
 
@@ -401,6 +404,30 @@ struct WaylandSdrTransitionQualification
   }
 };
 
+// Exact Vulkan presentation that may settle a reserved SDR unset. This binds the existing
+// coordinator lease to the candidate runtime, logical presentation target, WSI image and the
+// wp_presentation feedback request created for that submission.
+struct WaylandSdrPresentationBinding
+{
+  uint64_t feedbackId{0};
+  PresentationSurfaceIdentity surface;
+  KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner;
+  uint64_t runtimeGeneration{0};
+  KODI::VIDEO::PresentationTargetGeneration targetGeneration;
+  KODI::VIDEO::PresentationTargetIdentity targetIdentity;
+  uint64_t swapchainGeneration{0};
+  uint64_t imageGeneration{0};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return feedbackId != 0 && surface.IsValid() && runtimeOwner.value != 0 &&
+           runtimeGeneration != 0 && targetGeneration.IsValid() && targetIdentity.IsValid() &&
+           targetIdentity.surface == surface && swapchainGeneration != 0 && imageGeneration != 0;
+  }
+  friend bool operator==(const WaylandSdrPresentationBinding&,
+                         const WaylandSdrPresentationBinding&) = default;
+};
+
 [[nodiscard]] inline bool SameWaylandSdrTransitionQualification(
     const WaylandSdrTransitionQualification& left,
     const WaylandSdrTransitionQualification& right)
@@ -420,6 +447,8 @@ struct WaylandSdrTransitionQualification
       left.desired.surfaceLifetimeToken == right.desired.surfaceLifetimeToken &&
       left.desired.outputLifetimeGeneration == right.desired.outputLifetimeGeneration &&
       left.desired.bindingGeneration == right.desired.bindingGeneration &&
+      left.desired.surfaceIdentity == right.desired.surfaceIdentity &&
+      left.desired.drawable == right.desired.drawable &&
       SameActivationAuthorization(left.desired.authorization, right.desired.authorization);
   return sameCommand && sameDesired &&
          SameWaylandSdrTransitionPredecessor(left.predecessor, right.predecessor);
@@ -902,6 +931,7 @@ public:
       return false;
     m_sdrTransition.reset();
     m_sdrTransitionTicketId.reset();
+    m_sdrPresentationBinding.reset();
     return true;
   }
 
@@ -921,6 +951,45 @@ public:
     if (m_sdrTransitionTicketId)
       return *m_sdrTransitionTicketId == ticketId;
     m_sdrTransitionTicketId = ticketId;
+    return true;
+  }
+
+  [[nodiscard]] bool BindSdrTransitionPresentation(
+      const WaylandSdrTransitionLease& lease,
+      const WaylandSdrTransitionQualification& currentQualification,
+      const WaylandSdrPresentationBinding& binding)
+  {
+    if (!binding.IsValid() || !ValidateSdrTransitionLease(lease, currentQualification))
+      return false;
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || !m_sdrTransition ||
+        !SameWaylandSdrTransitionQualification(m_sdrTransition->qualification,
+                                               lease.qualification))
+      return false;
+    if (m_sdrPresentationBinding)
+      return *m_sdrPresentationBinding == binding;
+    m_sdrPresentationBinding = binding;
+    return true;
+  }
+
+  [[nodiscard]] std::optional<WaylandSdrPresentationBinding>
+  GetSdrTransitionPresentationBinding() const
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_sdrPresentationBinding;
+  }
+
+  [[nodiscard]] bool ClearSdrTransitionPresentationBinding(
+      const WaylandSdrTransitionLease& lease,
+      const WaylandSdrPresentationBinding& expected)
+  {
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || !m_sdrTransition || !m_sdrPresentationBinding ||
+        !SameWaylandSdrTransitionQualification(m_sdrTransition->qualification,
+                                               lease.qualification) ||
+        *m_sdrPresentationBinding != expected)
+      return false;
+    m_sdrPresentationBinding.reset();
     return true;
   }
 
@@ -974,6 +1043,7 @@ public:
     divergence.transitionPredecessor = lease.qualification.predecessor;
     m_sdrTransition.reset();
     m_sdrTransitionTicketId.reset();
+    m_sdrPresentationBinding.reset();
     m_supersessionDivergence = divergence;
     return true;
   }
@@ -984,7 +1054,8 @@ public:
   [[nodiscard]] WaylandSdrTransitionCommitResult CommitSdrTransition(
       const WaylandSdrTransitionLease& lease,
       const WaylandSdrTransitionQualification& currentQualification,
-      const WaylandSdrTransitionPhysicalCompletionEvidence& evidence)
+      const WaylandSdrTransitionPhysicalCompletionEvidence& evidence,
+      const WaylandSdrPresentationBinding* presented = nullptr)
   {
     if (!lease.IsValid() || !currentQualification.IsValid() || !evidence.IsValid() ||
         evidence.outcome != WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS ||
@@ -1003,6 +1074,10 @@ public:
     {
       return {WaylandSdrTransitionCommitStatus::STALE, false};
     }
+    if ((m_sdrPresentationBinding &&
+         (!presented || *m_sdrPresentationBinding != *presented || !presented->IsValid())) ||
+        (!m_sdrPresentationBinding && presented))
+      return {WaylandSdrTransitionCommitStatus::STALE, false};
     const bool resolvingDivergence = m_supersessionDivergence.has_value();
     if (resolvingDivergence &&
         (!IsExactConvergenceSuccessorLocked(
@@ -1036,6 +1111,7 @@ public:
         m_supersessionDivergence = std::move(divergence);
         m_sdrTransition.reset();
         m_sdrTransitionTicketId.reset();
+        m_sdrPresentationBinding.reset();
         return {WaylandSdrTransitionCommitStatus::DIVERGED, false};
       }
       return {WaylandSdrTransitionCommitStatus::STALE, false};
@@ -1076,6 +1152,7 @@ public:
     m_current = sdrSnapshot;
     m_sdrTransition.reset();
     m_sdrTransitionTicketId.reset();
+    m_sdrPresentationBinding.reset();
     if (MatchesPendingOutputSuccessorLocked(lease.qualification.command))
       m_pendingOutputSuccessor.reset();
     if (resolvingDivergence)
@@ -1563,6 +1640,7 @@ public:
     m_restorationLease.reset();
     m_sdrTransition.reset();
     m_sdrTransitionTicketId.reset();
+    m_sdrPresentationBinding.reset();
     m_pendingOutputSuccessor.reset();
     m_supersessionDivergence.reset();
     m_guiParticipant.RevokeAll();
@@ -1607,6 +1685,7 @@ public:
     m_restorationLease.reset();
     m_sdrTransition.reset();
     m_sdrTransitionTicketId.reset();
+    m_sdrPresentationBinding.reset();
     m_pendingOutputSuccessor.reset();
     m_supersessionDivergence.reset();
     m_guiParticipant.RevokeAll();
@@ -2244,6 +2323,7 @@ private:
   std::optional<WaylandActiveOutputRestorationLease> m_restorationLease;
   std::optional<WaylandSdrTransitionLease> m_sdrTransition;
   std::optional<uint64_t> m_sdrTransitionTicketId;
+  std::optional<WaylandSdrPresentationBinding> m_sdrPresentationBinding;
   std::optional<WaylandPendingOutputSuccessor> m_pendingOutputSuccessor;
   std::optional<WaylandOutputSupersessionDivergence> m_supersessionDivergence;
   uint64_t m_cleanupOwnerIdentity{0};
