@@ -707,12 +707,17 @@ public:
   [[nodiscard]] bool RequiresCandidateVideoExecution() const noexcept
   {
     return m_state == VulkanRuntimeState::PREPARING && m_nativeReady && m_native.video &&
-           m_native.pqOutput && m_native.pqPresentation && m_outputPolicy &&
-           m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
+           m_outputPolicy &&
+           ((m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+             m_native.pqOutput && m_native.pqPresentation) ||
+            (m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+             m_native.output && m_native.presentation));
   }
   void ProgressCandidateVideoExecution() noexcept;
   [[nodiscard]] bool HasCompletedPqOutputForPresentation() const noexcept;
   [[nodiscard]] bool HasCompletedVideoPqOutputForPresentation() const noexcept;
+  [[nodiscard]] bool HasCompletedSdrOutputForPresentation() const noexcept;
+  [[nodiscard]] bool HasCompletedVideoSdrOutputForPresentation() const noexcept;
 
   void SetCallbacks(Callbacks callbacks) noexcept { m_callbacks = callbacks; }
   [[nodiscard]] bool MarkReady(VulkanRuntimeCapabilities capabilities) noexcept;

@@ -151,6 +151,8 @@ struct VulkanVideoOutputCandidatePreparation
   [[nodiscard]] bool IsValid() const noexcept
   {
     using namespace KODI::VIDEO;
+    const auto domain = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
+                                                       scope.desiredOutputState.mode);
     const bool exactFrameAuthorization =
         frameAuthorization && frameAuthorization->IsValid() &&
         HasSameCandidateOutputEnvironment(frameAuthorization->candidateScope, scope) &&
@@ -168,32 +170,43 @@ struct VulkanVideoOutputCandidatePreparation
             scope.sourceIdentity.timelineGeneration &&
         frameAuthorization->candidateScope.sourceIdentity.sequence <=
             scope.sourceIdentity.sequence;
+    const bool exactSurface =
+        domain && preparation.surface.generation != 0 &&
+        preparation.surface.encoding == domain->surfaceEncoding &&
+        preparation.surface.channelDepth == domain->surfaceChannelDepth &&
+        preparation.surface.range == scope.presentationIdentity.output.range;
+    const bool exactMetadata =
+        domain && preparation.metadata.generation != 0 &&
+        preparation.metadata.encoding == domain->surfaceEncoding &&
+        preparation.metadata.primaries == domain->primaries &&
+        preparation.metadata.transfer == domain->transfer &&
+        preparation.metadata.range == scope.presentationIdentity.output.range &&
+        preparation.metadata.preparedResourceGeneration ==
+            scope.imageDescriptionResourceGeneration &&
+        preparation.metadata.kind == domain->metadataKind &&
+        (domain->imageDescriptionResourceRequired ||
+         (preparation.metadata.staticMetadata == OutputPreparationSupport::UNSUPPORTED &&
+          preparation.metadata.nativeHlg == OutputPreparationSupport::UNSUPPORTED));
+    const bool exactTarget =
+        domain && preparation.target.generation != 0 &&
+        preparation.target.executionContextGeneration == scope.executionContextGeneration &&
+        preparation.target.encoding == domain->targetEncoding &&
+        preparation.target.range == scope.presentationIdentity.output.range &&
+        preparation.target.allocationWidth != 0 && preparation.target.allocationHeight != 0 &&
+        (domain->imageDescriptionResourceRequired
+             ? (preparation.target.format == VideoRenderTargetFormat::RGBA16_FLOAT ||
+                preparation.target.format == VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER)
+             : (preparation.target.format == VideoRenderTargetFormat::RGBA8 ||
+                preparation.target.format == VideoRenderTargetFormat::RGBA16_FLOAT ||
+                preparation.target.format == VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER));
+    const bool exactGui =
+        domain && preparation.gui.generation != 0 &&
+        preparation.gui.encoding == domain->guiEncoding &&
+        preparation.gui.sdrReferenceWhiteNits > 0.0F &&
+        preparation.gui.range == scope.presentationIdentity.output.range &&
+        preparation.gui.preparedResourceGeneration != 0;
     return scope.IsValid() && correlation.IsValid() && exactFrameAuthorization &&
-           exactComposedSource &&
-           preparation.surface.generation != 0 &&
-           preparation.surface.encoding == OutputSurfaceEncoding::PQ &&
-           preparation.surface.channelDepth == 10 &&
-           preparation.surface.range == scope.presentationIdentity.output.range &&
-           preparation.metadata.generation != 0 &&
-           preparation.metadata.encoding == OutputSurfaceEncoding::PQ &&
-           preparation.metadata.primaries == OutputColorPrimaries::BT2020 &&
-           preparation.metadata.transfer == OutputColorTransfer::PQ &&
-           preparation.metadata.range == scope.presentationIdentity.output.range &&
-           preparation.metadata.preparedResourceGeneration ==
-               scope.imageDescriptionResourceGeneration &&
-           preparation.metadata.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE &&
-           preparation.target.generation != 0 &&
-           preparation.target.executionContextGeneration == scope.executionContextGeneration &&
-           preparation.target.encoding == OutputEncoding::PQ_BT2020 &&
-           preparation.target.range == scope.presentationIdentity.output.range &&
-           preparation.target.allocationWidth != 0 && preparation.target.allocationHeight != 0 &&
-           (preparation.target.format == VideoRenderTargetFormat::RGBA16_FLOAT ||
-            preparation.target.format == VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER) &&
-           preparation.gui.generation != 0 &&
-           preparation.gui.encoding == GuiCompositeEncoding::SDR_IN_PQ &&
-           preparation.gui.sdrReferenceWhiteNits > 0.0F &&
-           preparation.gui.range == scope.presentationIdentity.output.range &&
-           preparation.gui.preparedResourceGeneration != 0;
+           exactComposedSource && exactSurface && exactMetadata && exactTarget && exactGui;
   }
 
   friend bool operator==(const VulkanVideoOutputCandidatePreparation& left,
@@ -238,6 +251,8 @@ struct VulkanVideoOutputActivationAuthority
   {
     using namespace KODI::VIDEO;
     const auto& scope = candidatePreparation.scope;
+    const auto domain = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
+                                                       scope.desiredOutputState.mode);
     if (!intent.IsValid() || !candidatePreparation.IsValid() ||
         scope.sourceIdentity.epoch != intent.sourceIdentity.epoch ||
         scope.sourceIdentity.sequence != intent.sourceIdentity.sequence ||
@@ -257,7 +272,7 @@ struct VulkanVideoOutputActivationAuthority
             intent.desiredOutputState.renderTarget.peakLuminanceNits ||
         scope.desiredOutputState.renderTarget.luminanceSource !=
             intent.desiredOutputState.renderTarget.luminanceSource ||
-        !intent.outputImageDescription ||
+        !domain || !intent.outputImageDescription ||
         intent.outputImageDescription->encoding != scope.presentationIdentity.output.surfaceEncoding ||
         intent.outputImageDescription->primaries != scope.presentationIdentity.output.primaries ||
         intent.outputImageDescription->transfer != scope.presentationIdentity.output.transfer ||
@@ -276,8 +291,12 @@ struct VulkanVideoOutputActivationAuthority
 
     const auto& processing = *intent.outputProcessingIntent;
     const auto& requirement = processing.sourceRequirement;
+    const auto expectedDomain =
+        domain->surfaceEncoding == OutputSurfaceEncoding::PQ
+            ? KODI::WINDOWING::RuntimeOutputDomain::HDR
+            : KODI::WINDOWING::RuntimeOutputDomain::SDR;
     return processing.IsValid() && processing.applicationRequest.IsValid() &&
-           processing.applicationRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+           processing.applicationRequest.domain == expectedDomain &&
            processing.applicationRequest.participants ==
                KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
            requirement.sourceEpoch == intent.sourceIdentity.epoch &&

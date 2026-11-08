@@ -2765,7 +2765,8 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
       (mode == NativeFrameProgressMode::CANDIDATE_EXECUTION &&
        m_state == VulkanRuntimeState::PREPARING);
   if (outputOwnerCanRetireGuiOnlyForVideo && m_native.video &&
-      m_native.composition && m_native.pqOutput && input.videoExpected && input.videoFrame &&
+      m_native.composition && (m_native.pqOutput || m_native.output) &&
+      input.videoExpected && input.videoFrame &&
       input.videoFrame->IsValid() &&
       IsVideoCompositionMode(input.compositionMode) &&
       (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
@@ -2789,15 +2790,21 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
         exactTarget->IsCurrentFor(m_native.composition->ExecutionContext(),
                                   input.videoFrame->source, exactTarget->targetGeneration,
                                   exactTarget->imageGeneration);
-    const auto* const published = m_native.pqOutput->Publication().Current()
-                                      ? &*m_native.pqOutput->Publication().Current()
-                                      : nullptr;
-    if (exactTargetReady && published && !published->videoSourceIdentity &&
-        m_native.pqOutput->RetireCompletedGuiOnlyOutputForVideoComposition())
+    const bool guiOnlyOutputPendingRetirement =
+        m_native.pqOutput
+            ? m_native.pqOutput->Publication().Current() &&
+                  !m_native.pqOutput->Publication().Current()->videoSourceIdentity
+            : m_native.output->Publication().Current() &&
+                  !m_native.output->Publication().Current()->videoSourceIdentity;
+    const bool retiredGuiOnlyOutput = exactTargetReady && guiOnlyOutputPendingRetirement &&
+        (m_native.pqOutput
+             ? m_native.pqOutput->RetireCompletedGuiOnlyOutputForVideoComposition()
+             : m_native.output->Publication().Retire());
+    if (retiredGuiOnlyOutput)
     {
       KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
           KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
-          "VULKAN-PQ-OUTPUT-SUPERSESSION result=RETIRED "
+      "VULKAN-VIDEO-GUI-OUTPUT-SUPERSESSION result=RETIRED "
           "reason=EXACT_VIDEO_COMPOSITION_INPUT_READY runtimeOwner={} runtimeGeneration={} "
           "source={}:{}:{}",
           m_ownerInstanceIdentity.value, m_generation, input.videoFrame->source.epoch,
@@ -2811,7 +2818,8 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   // earlier GUI_ONLY result already occupies that slot, retire only that exact candidate-local
   // result after an exact, newly available VIDEO_GUI input has been resolved.
   if (candidateExecution && input.videoExpected && input.videoFrame &&
-      input.videoFrame->IsValid() && m_native.video && m_native.composition && m_native.pqOutput &&
+      input.videoFrame->IsValid() && m_native.video && m_native.composition &&
+      (m_native.pqOutput || m_native.output) &&
       m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE &&
       m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input))
   {
@@ -2827,38 +2835,63 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
         exactTarget->IsCurrentFor(m_native.composition->ExecutionContext(),
                                   input.videoFrame->source, exactTarget->targetGeneration,
                                   exactTarget->imageGeneration);
-    const auto& currentOutput = m_native.pqOutput->Publication().Current();
-    if (exactTargetReady && currentOutput && !currentOutput->videoSourceIdentity)
-      static_cast<void>(m_native.pqOutput->RetireCompletedGuiOnlyOutputForVideoComposition());
+    const bool guiOnlyOutputPendingRetirement =
+        m_native.pqOutput
+            ? m_native.pqOutput->Publication().Current() &&
+                  !m_native.pqOutput->Publication().Current()->videoSourceIdentity
+            : m_native.output->Publication().Current() &&
+                  !m_native.output->Publication().Current()->videoSourceIdentity;
+    if (exactTargetReady && guiOnlyOutputPendingRetirement)
+    {
+      if (m_native.pqOutput)
+        static_cast<void>(m_native.pqOutput->RetireCompletedGuiOnlyOutputForVideoComposition());
+      else
+        static_cast<void>(m_native.output->Publication().Retire());
+    }
   }
 
-  // The candidate's first completed PQ publication is the execution-readiness boundary.
-  // Stop candidate-side frame admission here; presentation remains owned by the predecessor
-  // until the generation controller enters its existing presentation activation transaction.
+  // The candidate's first completed output in its exact VIDEO_GUI domain is the execution-
+  // readiness boundary. Stop candidate-side frame admission here; presentation remains owned by
+  // the predecessor until the generation controller enters its existing activation transaction.
   const auto* const completedPqOutput =
       m_native.pqOutput && m_native.pqOutput->Publication().Current()
           ? &*m_native.pqOutput->Publication().Current()
           : nullptr;
+  const auto* const completedSdrOutput =
+      m_native.output && m_native.output->Publication().Current()
+          ? &*m_native.output->Publication().Current()
+          : nullptr;
+  const auto* const completedVideoSource =
+      completedPqOutput ? (completedPqOutput->videoSourceIdentity
+                               ? &*completedPqOutput->videoSourceIdentity
+                               : nullptr)
+                        : completedSdrOutput && completedSdrOutput->videoSourceIdentity
+                              ? &*completedSdrOutput->videoSourceIdentity
+                              : nullptr;
   const bool candidateVideoOutputComplete =
       !m_native.video ||
       (IsVideoCompositionMode(m_frameCoordinator->LastAcceptedCompositionMode()) &&
-       completedPqOutput && completedPqOutput->videoSourceIdentity.has_value());
+       completedVideoSource);
+  const bool candidateOutputQualified =
+      m_outputPolicy &&
+      (m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ
+           ? HasCompletedVideoPqOutputForPresentation()
+           : m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+                 HasCompletedVideoSdrOutputForPresentation());
   if (candidateExecution && candidateVideoOutputComplete &&
-      HasCompletedPqOutputForPresentation())
+      candidateOutputQualified)
   {
     LogVideoGuiCompositionState(3);
-    const auto* const videoSource = completedPqOutput
-                                        ? completedPqOutput->videoSourceIdentity
-                                                  ? &*completedPqOutput->videoSourceIdentity
-                                                  : nullptr
-                                        : nullptr;
+    const auto targetGeneration = completedPqOutput
+                                      ? completedPqOutput->view.handle.targetGeneration
+                                      : completedSdrOutput->view.handle.targetGeneration;
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
-        "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} readiness=PQ_OUTPUT_COMPLETE "
+        "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} readiness=VIDEO_OUTPUT_COMPLETE "
         "outputKind={} compositionMode={} videoExpected={} videoSource={}:{}:{} "
-        "outputCandidate={} outputRuntime={} targetGeneration={} presentation=UNCHANGED",
+        "outputDomain={} targetGeneration={} presentation=UNCHANGED",
         m_ownerInstanceIdentity.value, m_generation,
-        videoSource ? (m_frameCoordinator->LastAcceptedCompositionMode() ==
+        completedVideoSource ? (m_frameCoordinator->LastAcceptedCompositionMode() ==
                                VulkanCompositionMode::VIDEO_ONLY
                            ? "VIDEO_ONLY"
                            : "VIDEO_GUI")
@@ -2866,12 +2899,11 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
         m_frameCoordinator
             ? static_cast<int>(m_frameCoordinator->LastAcceptedCompositionMode())
             : -1,
-        m_videoFrameExpected, videoSource ? videoSource->epoch : 0,
-        videoSource ? videoSource->sequence : 0,
-        videoSource ? videoSource->timelineGeneration : 0,
-        completedPqOutput ? completedPqOutput->candidate.value : 0,
-        completedPqOutput ? completedPqOutput->runtimeGeneration : 0,
-        completedPqOutput ? completedPqOutput->view.handle.targetGeneration : 0);
+        m_videoFrameExpected, completedVideoSource ? completedVideoSource->epoch : 0,
+        completedVideoSource ? completedVideoSource->sequence : 0,
+        completedVideoSource ? completedVideoSource->timelineGeneration : 0,
+        m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ ? "PQ" : "SDR",
+        targetGeneration);
     return false;
   }
 
@@ -3425,6 +3457,44 @@ bool VulkanRuntimeBundle::HasCompletedVideoPqOutputForPresentation() const noexc
     return false;
 
   const auto& current = m_native.pqOutput->Publication().Current();
+  return current && current->videoSourceIdentity &&
+         current->videoSourceIdentity->IsPresentationAdmissible();
+}
+
+bool VulkanRuntimeBundle::HasCompletedSdrOutputForPresentation() const noexcept
+{
+  if (!m_native.output || !m_outputTransform.IsValid() || m_outputTransformGeneration == 0 ||
+      !m_outputPolicy || m_outputPolicy->encoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      m_outputPolicy->outputPrimaries != KODI::VIDEO::OutputColorPrimaries::BT709 ||
+      !m_frameCoordinator ||
+      m_frameCoordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      m_native.output->Executor().State() != VulkanSdrOutputExecutorStatus::COMPLETE ||
+      m_native.output->Executor().HasOutputLease() ||
+      m_native.output->Executor().HasCompletedResult())
+    return false;
+
+  const auto& realization = m_native.output->Realization();
+  const auto& current = m_native.output->Publication().Current();
+  return current && current->IsValid() &&
+         current->executionContext == m_native.output->ExecutionContext() &&
+         current->realizationGeneration == m_realizationGeneration &&
+         current->outputTransformGeneration == m_outputTransformGeneration &&
+         current->realizationGeneration != 0 &&
+         realization.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+         realization.primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+         realization.transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
+         m_outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+         m_outputTransform.primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+         m_outputTransform.transfer == KODI::VIDEO::OutputColorTransfer::SDR;
+}
+
+bool VulkanRuntimeBundle::HasCompletedVideoSdrOutputForPresentation() const noexcept
+{
+  if (!HasCompletedSdrOutputForPresentation() || !m_frameCoordinator || !m_native.video ||
+      !IsVideoCompositionMode(m_frameCoordinator->LastAcceptedCompositionMode()))
+    return false;
+
+  const auto& current = m_native.output->Publication().Current();
   return current && current->videoSourceIdentity &&
          current->videoSourceIdentity->IsPresentationAdmissible();
 }

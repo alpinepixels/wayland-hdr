@@ -262,6 +262,106 @@ TEST(VulkanNativeOutputPolicyTest,
   EXPECT_EQ(sdrRecipe.outputPolicy.generation, initial.generation + 2);
 }
 
+TEST(VulkanNativeOutputPolicyTest,
+     NativeSdrVideoActivationAuthorityRequiresExactSdrDomainFacts)
+{
+  using namespace KODI::VIDEO;
+
+  TEST::NativeGraphState state;
+  auto built = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(built.Succeeded());
+  auto& runtime = *built.bundle;
+  ASSERT_TRUE(runtime.OutputPolicy());
+  ASSERT_TRUE(runtime.OutputEnvironment());
+  ASSERT_TRUE(runtime.CompositionGraph());
+  ASSERT_EQ(runtime.OutputPolicy()->encoding, OutputSurfaceEncoding::SDR);
+
+  VulkanVideoOutputPreparationIntent intent;
+  intent.sourceIdentity = {9, 41, 3};
+  intent.intentGeneration = 7;
+  intent.rendererLifecycleGeneration = 11;
+  intent.rendererExecutionGeneration = 12;
+  intent.rendererPolicyGeneration = 13;
+  intent.displayPolicyGeneration = runtime.OutputEnvironment()->displayGeneration;
+  intent.settingsPolicyGeneration = runtime.OutputEnvironment()->settingsGeneration;
+  intent.outputPolicyAuthorityIdentity = runtime.OutputPolicy()->authorityIdentity;
+  intent.outputPolicyGeneration = runtime.OutputPolicy()->generation;
+  intent.presentationTargetGeneration =
+      PresentationTargetGeneration{runtime.OutputPresentationTargetGeneration()};
+  intent.presentationTargetIdentity = runtime.OutputPresentationTargetIdentity();
+  intent.desiredEncoding = OutputEncoding::SDR_BT709;
+  intent.desiredMode = VideoOutputMode::SDR;
+  intent.desiredOutputState.encoding = intent.desiredEncoding;
+  intent.desiredOutputState.mode = intent.desiredMode;
+  intent.desiredOutputState.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  intent.outputImageDescription = OutputImageDescriptionContract{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      intent.presentationTargetIdentity.output.range, {}};
+  ASSERT_TRUE(intent.IsValid());
+
+  const VideoOutputPreparationCandidateScope scope{
+      intent.sourceIdentity,
+      intent.intentGeneration,
+      intent.rendererPolicyGeneration,
+      intent.displayPolicyGeneration,
+      intent.settingsPolicyGeneration,
+      intent.presentationTargetGeneration,
+      intent.presentationTargetIdentity,
+      runtime.OwnerInstanceIdentity(),
+      runtime.Generation(),
+      {runtime.OutputPolicy()->authorityIdentity, runtime.OutputPolicy()->generation},
+      runtime.OutputEnvironment()->Identity(),
+      runtime.CompositionGraph()->ExecutionContext().contextGeneration,
+      0,
+      intent.desiredOutputState};
+  ASSERT_TRUE(scope.IsValid());
+
+  RendererOutputExecutionBinding executionBinding{
+      scope.runtimeCandidateOwner, scope.runtimeGeneration, scope.outputPolicy,
+      scope.outputEnvironment, scope.executionContextGeneration, scope.presentationGeneration,
+      scope.presentationIdentity, scope.imageDescriptionResourceGeneration};
+  const CandidateFrameExecutionAuthorization frameAuthorization{
+      scope, executionBinding, intent.sourceIdentity, {2, 1},
+      intent.rendererLifecycleGeneration, intent.rendererPolicyGeneration,
+      intent.rendererExecutionGeneration, std::nullopt};
+  ASSERT_TRUE(frameAuthorization.IsValid());
+
+  VideoOutputAdapterPreparation preparation;
+  preparation.surface = {1, OutputSurfaceEncoding::SDR, 8,
+                         intent.presentationTargetIdentity.output.range};
+  preparation.metadata = {1, OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                          OutputColorTransfer::SDR,
+                          intent.presentationTargetIdentity.output.range,
+                          OutputPreparationSupport::UNSUPPORTED,
+                          OutputPreparationSupport::UNSUPPORTED, 0,
+                          OutputMetadataPreparationKind::NATIVE_SDR};
+  preparation.target = {1, scope.executionContextGeneration, OutputEncoding::SDR_BT709,
+                        intent.presentationTargetIdentity.output.range, 64, 36,
+                        VideoRenderTargetFormat::RGBA8,
+                        OutputPreparationSupport::UNSUPPORTED};
+  preparation.gui = {1, GuiCompositeEncoding::SDR_DIRECT,
+                     *runtime.OutputEnvironment()->guiReferenceWhiteNits,
+                     intent.presentationTargetIdentity.output.range,
+                     OutputPreparationSupport::UNSUPPORTED, runtime.Generation()};
+
+  const OutputTransitionCorrelation correlation{{7}, 9};
+  const VulkanVideoOutputCandidatePreparation candidate{
+      scope, preparation, correlation, frameAuthorization, intent.sourceIdentity};
+  ASSERT_TRUE(candidate.IsValid());
+  const VulkanVideoOutputActivationAuthority authority{intent, candidate};
+  EXPECT_TRUE(authority.IsValid());
+
+  auto wrongGuiDomain = candidate;
+  wrongGuiDomain.preparation.gui.encoding = GuiCompositeEncoding::SDR_IN_PQ;
+  EXPECT_FALSE(wrongGuiDomain.IsValid());
+  auto fabricatedDescriptionResource = candidate;
+  fabricatedDescriptionResource.preparation.metadata.preparedResourceGeneration = 1;
+  EXPECT_FALSE(fabricatedDescriptionResource.IsValid());
+  auto wrongTargetDomain = candidate;
+  wrongTargetDomain.preparation.target.encoding = OutputEncoding::PQ_BT2020;
+  EXPECT_FALSE(wrongTargetDomain.IsValid());
+}
+
 TEST(VulkanNativeOutputPolicyTest, UnqualifiedOutputTransitionDoesNotInventPolicy)
 {
   using KODI::VIDEO::OutputTransitionCorrelation;

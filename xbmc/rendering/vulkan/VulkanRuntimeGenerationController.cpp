@@ -2739,8 +2739,17 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       // A video preparation intent must complete its exact output before it can cross the
       // physical boundary. GUI-only output candidates instead use domain-specific qualification
       // and exact presentation authority below.
-      if (staged.preparationIntent &&
-          !staged.candidate->HasCompletedVideoPqOutputForPresentation())
+      const auto stagedVideoDomain = staged.preparationIntent
+                                         ? KODI::VIDEO::ExpectedVideoGuiDomainContract(
+                                               staged.preparationIntent->desiredEncoding,
+                                               staged.preparationIntent->desiredMode)
+                                         : std::nullopt;
+      const bool stagedVideoOutputReady =
+          stagedVideoDomain &&
+          (stagedVideoDomain->imageDescriptionResourceRequired
+               ? staged.candidate->HasCompletedVideoPqOutputForPresentation()
+               : staged.candidate->HasCompletedVideoSdrOutputForPresentation());
+      if (staged.preparationIntent && !stagedVideoOutputReady)
         return VulkanRuntimeGenerationProgress::CURRENT;
 
       const auto eligibility = m_host.PresentationEligibility(*staged.candidate);
@@ -3207,8 +3216,18 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
       staged.candidate->RequiresCandidateVideoExecution();
   const bool candidateExecutionReady =
       staged.candidate->IsCandidateVideoExecutionReady();
+  const auto stagedVideoDomain = staged.preparationIntent
+                                     ? KODI::VIDEO::ExpectedVideoGuiDomainContract(
+                                           staged.preparationIntent->desiredEncoding,
+                                           staged.preparationIntent->desiredMode)
+                                     : std::nullopt;
   const bool pqOutputReady = staged.preparationIntent
-                                 ? staged.candidate->HasCompletedVideoPqOutputForPresentation()
+                                 ? stagedVideoDomain &&
+                                       (stagedVideoDomain->imageDescriptionResourceRequired
+                                            ? staged.candidate
+                                                  ->HasCompletedVideoPqOutputForPresentation()
+                                            : staged.candidate
+                                                  ->HasCompletedVideoSdrOutputForPresentation())
                                  : staged.candidate->HasCompletedPqOutputForPresentation();
   const bool candidateExecutionSatisfied =
       !requiresCandidateExecution ||
