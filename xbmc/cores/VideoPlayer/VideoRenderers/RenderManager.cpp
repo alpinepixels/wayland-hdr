@@ -9575,10 +9575,9 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
               *observation.correlation,
               KODI::VIDEO::GuiCompositeResourceIdentity{scope.runtimeGeneration,
                                                         scope.runtimeCandidateOwner});
-          CLog::Log(LOGINFO,
-                    "OUTPUT-SHADOW-OWNER kind=GUI_DIRECT_CANDIDATE status={} owner={} runtime={}",
-                    static_cast<int>(status), scope.runtimeCandidateOwner.value,
-                    scope.runtimeGeneration);
+          KODI_OUTPUT_TRANSITION_DIAG_LOG(
+              LOGINFO, "OUTPUT-SHADOW-OWNER kind=GUI_DIRECT_CANDIDATE status={} owner={} runtime={}",
+              static_cast<int>(status), scope.runtimeCandidateOwner.value, scope.runtimeGeneration);
         }
       }
     }
