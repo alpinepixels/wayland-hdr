@@ -138,6 +138,30 @@ KODI::VIDEO::PresentationTargetAuthority& LegacyTestPresentationTargetAuthority(
 #include <vector>
 #include <cstdlib>
 
+// Output-transition diagnostic probes (added during the Nov 2026 HDR<->SDR live-switch
+// investigation, review item 5e). Each logs the first failing predicate on a path that
+// otherwise fails silently, so one flight identifies the blocker. Compiled out by default;
+// configure with -DKODI_OUTPUT_TRANSITION_DIAGNOSTICS to enable them for a diagnostic flight.
+// Probes in this file:
+//   OUTPUT-SHADOW-OWNER-PROBE      candidate shadow-mailbox commit: whether the transition was
+//                                  committed/correlated and which metadata/GUI preparation it
+//                                  carried (diagnosed owner bindings never reaching mark-ready).
+//   OUTPUT-SHADOW-OWNER kind=METADATA  status returned by ReportMetadataOwnerReady for a
+//                                  candidate (OutputOwnerBindingStatus).
+#if defined(KODI_OUTPUT_TRANSITION_DIAGNOSTICS)
+#define KODI_OUTPUT_TRANSITION_DIAG_LOG(...) CLog::Log(__VA_ARGS__)
+#else
+// Disabled form still type-checks the arguments (so the probes cannot rot) but never
+// evaluates them.
+#define KODI_OUTPUT_TRANSITION_DIAG_LOG(...) \
+  do \
+  { \
+    if (false) \
+      CLog::Log(__VA_ARGS__); \
+  } while (false)
+#endif
+
+
 using namespace std::chrono_literals;
 
 namespace
@@ -9453,6 +9477,20 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
       }
     }
 
+    if (event->command && event->command->candidatePreparationScope)
+    {
+      const auto* prep = event->command->preparation ? &*event->command->preparation : nullptr;
+      KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
+                "OUTPUT-SHADOW-OWNER-PROBE committed={} correlation={} candidateBound={} "
+                "preparation={} metadataKind={} metadataGen={} guiEncoding={} guiGen={} "
+                "transitionRequest={}",
+                committed, observation.correlation.has_value(), candidateCorrelationBound,
+                prep != nullptr, prep ? static_cast<int>(prep->metadata.kind) : -1,
+                prep ? prep->metadata.preparedResourceGeneration : 0,
+                prep ? static_cast<int>(prep->gui.encoding) : -1,
+                prep ? prep->gui.preparedResourceGeneration : 0,
+                observation.coordinatorRequest.has_value());
+    }
     if (committed && event->command && event->command->preparation && observation.correlation)
     {
       const auto& command = *event->command;
@@ -9515,6 +9553,9 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
         {
           const auto metadataStatus = m_outputShadowObserver.ReportMetadataOwnerReady(
               *observation.correlation, metadataOwnerGeneration);
+          if (command.candidatePreparationScope)
+            KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING, "OUTPUT-SHADOW-OWNER kind=METADATA status={}",
+                      static_cast<int>(metadataStatus));
         }
         // A candidate-scoped SDR_DIRECT composition graph is the GUI owner itself. The
         // platform transition callback registers that exact runtime owner before this generic

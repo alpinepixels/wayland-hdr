@@ -8,6 +8,30 @@
 #include <limits>
 #include <map>
 
+// Output-transition diagnostic probes (added during the Nov 2026 HDR<->SDR live-switch
+// investigation, review item 5e). Each logs the first failing predicate on a path that
+// otherwise fails silently, so one flight identifies the blocker. Compiled out by default;
+// configure with -DKODI_OUTPUT_TRANSITION_DIAGNOSTICS to enable them for a diagnostic flight.
+// Probes in this file:
+//   R1-ACTIVATION-EXACT-PLAN-PROBE first failing check in stagedPhysicalReplacementPlanCurrent():
+//                                  preflight not complete / host plan not current, or which plan
+//                                  identity (predecessor/candidate runtime or target use) differs
+//                                  from the live runtimes. Found PREDECESSOR_TARGET_USE_ABSENT
+//                                  behind the SDR->HDR ACTIVATION_PHYSICAL_PLAN_STALE stall.
+#if defined(KODI_OUTPUT_TRANSITION_DIAGNOSTICS)
+#define KODI_OUTPUT_TRANSITION_DIAG_LOG(...) CLog::Log(__VA_ARGS__)
+#else
+// Disabled form still type-checks the arguments (so the probes cannot rot) but never
+// evaluates them.
+#define KODI_OUTPUT_TRANSITION_DIAG_LOG(...) \
+  do \
+  { \
+    if (false) \
+      CLog::Log(__VA_ARGS__); \
+  } while (false)
+#endif
+
+
 namespace KODI::RENDERING::VULKAN
 {
 namespace
@@ -2578,7 +2602,25 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     if (!m_currentRuntime || !staged.candidate || !staged.outputPlanPreflightComplete ||
         !m_host.PreparePhysicalActivationPlan(*staged.candidate, m_currentRuntime.get(),
                                               staged.outputPreparation))
+    {
+      const char* reason = !m_currentRuntime ? "NO_CURRENT_RUNTIME"
+                           : !staged.candidate ? "NO_CANDIDATE"
+                           : !staged.outputPlanPreflightComplete ? "PREFLIGHT_NOT_COMPLETE"
+                                                                 : "HOST_PLAN_NOT_CURRENT";
+      static std::string lastEarlyReason;
+      if (lastEarlyReason != reason)
+      {
+        lastEarlyReason = reason;
+        KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
+                  "R1-ACTIVATION-EXACT-PLAN-PROBE reason={} planValid={} preflightResult={} "
+                  "rejection={} deferralBegun={}",
+                  reason, staged.outputPreparation.physicalActivationPlan.IsValid(),
+                  staged.outputPreparation.physicalPlanPreflightResult,
+                  staged.outputPreparation.physicalPlanPreflightRejection,
+                  staged.outputPreparation.deferralBegun);
+      }
       return false;
+    }
     const auto& plan = staged.outputPreparation.physicalActivationPlan;
     const KODI::VIDEO::PhysicalActivationRuntimeIdentity predecessorIdentity{
         m_currentRuntime->OwnerInstanceIdentity(), m_currentRuntime->Generation()};
@@ -2597,6 +2639,46 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                                staged.candidate->OutputPresentationTargetGeneration() &&
                            plan.candidateTargetUse->targetIdentity ==
                                staged.candidate->OutputPresentationTargetIdentity();
+    if (!exactPlan)
+    {
+      const char* reason =
+          !plan.IsValid() ? "PLAN_INVALID"
+          : plan.correlation != *staged.presentationCorrelation ? "CORRELATION"
+          : plan.predecessorRuntimeIdentity != predecessorIdentity ? "PREDECESSOR_RUNTIME_IDENTITY"
+          : plan.candidateRuntimeIdentity != candidateIdentity ? "CANDIDATE_RUNTIME_IDENTITY"
+          : !plan.predecessorTargetUse || !plan.predecessorTargetUse->IsValid()
+              ? "PREDECESSOR_TARGET_USE_ABSENT"
+          : plan.predecessorTargetUse->targetGeneration.value !=
+                    m_currentRuntime->OutputPresentationTargetGeneration()
+              ? "PREDECESSOR_TARGET_GENERATION"
+          : plan.predecessorTargetUse->targetIdentity !=
+                    m_currentRuntime->OutputPresentationTargetIdentity()
+              ? "PREDECESSOR_TARGET_IDENTITY"
+          : !plan.candidateTargetUse || !plan.candidateTargetUse->IsValid()
+              ? "CANDIDATE_TARGET_USE_ABSENT"
+          : plan.candidateTargetUse->targetGeneration.value !=
+                    staged.candidate->OutputPresentationTargetGeneration()
+              ? "CANDIDATE_TARGET_GENERATION"
+              : "CANDIDATE_TARGET_IDENTITY";
+      static std::string lastReason;
+      if (lastReason != reason)
+      {
+        lastReason = reason;
+        KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
+                  "R1-ACTIVATION-EXACT-PLAN-PROBE reason={} planPredecessor={}:{} current={}:{} "
+                  "planPredTarget={} currentTarget={} planCandTarget={} candidateTarget={}",
+                  reason,
+                  plan.predecessorRuntimeIdentity ? plan.predecessorRuntimeIdentity->owner.value : 0,
+                  plan.predecessorRuntimeIdentity
+                      ? plan.predecessorRuntimeIdentity->runtimeGeneration
+                      : 0,
+                  predecessorIdentity.owner.value, predecessorIdentity.runtimeGeneration,
+                  plan.predecessorTargetUse ? plan.predecessorTargetUse->targetGeneration.value : 0,
+                  m_currentRuntime->OutputPresentationTargetGeneration(),
+                  plan.candidateTargetUse ? plan.candidateTargetUse->targetGeneration.value : 0,
+                  staged.candidate->OutputPresentationTargetGeneration());
+      }
+    }
     return exactPlan;
   };
   const auto beginStagedPredecessorQuiescence = [this](StagedSuccessor& staged) noexcept {

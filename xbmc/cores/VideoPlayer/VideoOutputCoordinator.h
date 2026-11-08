@@ -670,6 +670,9 @@ public:
       PhysicalActivationPlanContext context = {});
   [[nodiscard]] bool IsPhysicalActivationPlanCurrent(
       const PhysicalActivationPlan& plan) const noexcept;
+  // Diagnostic mirror of IsPhysicalActivationPlanCurrent(): first failing predicate, or "CURRENT".
+  [[nodiscard]] const char* PhysicalActivationPlanStaleReason(
+      const PhysicalActivationPlan& plan) const noexcept;
   [[nodiscard]] bool RevokePhysicalActivationPlan(
       const PhysicalActivationPlan& plan) noexcept;
   [[nodiscard]] OutputCoordinatorResult BeginDestructiveActivation(

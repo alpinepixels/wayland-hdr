@@ -845,6 +845,64 @@ bool VideoOutputCoordinator::IsPhysicalActivationPlanCurrent(
   return false;
 }
 
+const char* VideoOutputCoordinator::PhysicalActivationPlanStaleReason(
+    const PhysicalActivationPlan& plan) const noexcept
+{
+  if (!plan.IsValid()) return "PLAN_INVALID";
+  if (!m_physicalActivationPlan) return "COORDINATOR_PLAN_ABSENT";
+  if (!SamePlanValue(plan, *m_physicalActivationPlan)) return "PLAN_VALUE_MISMATCH";
+  if (m_preparedActivation) return "PREPARED_ACTIVATION_PRESENT";
+  if (!m_pending) return "PENDING_ABSENT";
+  if (plan.correlation !=
+      Correlate(m_pending->transitionGeneration).value_or(OutputTransitionCorrelation{}))
+    return "CORRELATION_MISMATCH";
+  if (m_pending->state == PendingOutputState::ACTIVATION_FAILED_PRESERVED)
+    return "PENDING_ACTIVATION_FAILED";
+  const bool surfaceChanges =
+      !m_active || !HasSamePhysicalOutputSurfaceContract(m_active->contracts.surface,
+                                                         m_pending->contracts.surface);
+  if (surfaceChanges != plan.destructiveActivationRequired) return "DESTRUCTIVE_CLASS_CHANGED";
+  if (plan.requestGeneration != RequestGeneration(m_pending->authorization))
+    return "REQUEST_GENERATION_CHANGED";
+  if (plan.candidateTargetUse != m_pending->authorization.targetUse)
+    return "CANDIDATE_TARGET_USE_CHANGED";
+  if (plan.candidateRuntimeGeneration != m_pending->contracts.executionContextGeneration)
+    return "CANDIDATE_RUNTIME_GENERATION_CHANGED";
+  if (!SameRequirement(plan.candidateRuntimeOutputTarget,
+                       m_pending->preparedResources.runtimeOutputTarget))
+    return "CANDIDATE_RUNTIME_OUTPUT_TARGET_CHANGED";
+  if (!HasSameVideoOutputContracts(plan.candidateContracts, m_pending->contracts))
+    return "CANDIDATE_CONTRACTS_CHANGED";
+  if (m_active)
+  {
+    const bool surfaceMatches =
+        m_active->resources.surface == plan.predecessorSurfaceToken ||
+        (m_pending->destructiveActivation &&
+         m_pending->destructiveActivation->terminalPreviousSurfaceToken ==
+             plan.predecessorSurfaceToken);
+    if (!surfaceMatches) return "PREDECESSOR_SURFACE_TOKEN_CHANGED";
+    if (m_active->outputGeneration != plan.predecessorOutputGeneration)
+      return "PREDECESSOR_OUTPUT_GENERATION_CHANGED";
+    if (m_active->ownerIdentity != plan.predecessorOwnerIdentity)
+      return "PREDECESSOR_OWNER_CHANGED";
+    if (m_active->targetUse != plan.predecessorTargetUse) return "PREDECESSOR_TARGET_USE_CHANGED";
+    if (m_active->contracts.executionContextGeneration != plan.predecessorRuntimeGeneration)
+      return "PREDECESSOR_RUNTIME_GENERATION_CHANGED";
+    if (!HasSameVideoOutputContracts(plan.predecessorContracts, m_active->contracts))
+      return "PREDECESSOR_CONTRACTS_CHANGED";
+  }
+  else if (plan.predecessorOutputGeneration != 0 || plan.predecessorOwnerIdentity.IsValid() ||
+           plan.predecessorSurfaceToken || plan.predecessorTargetUse ||
+           plan.predecessorRuntimeGeneration != 0)
+    return "PREDECESSOR_EXPECTED_BUT_NO_ACTIVE";
+  if (m_pending->state == PendingOutputState::READY)
+    return m_pending->destructiveActivation ? "READY_WITH_DESTRUCTIVE_RECORD" : "CURRENT";
+  if (m_pending->state == PendingOutputState::ACTIVATING) return "ACTIVATING_STATE_CHECK";
+  if (m_pending->state == PendingOutputState::PREVIOUS_SURFACE_DESTROYED)
+    return "PREVIOUS_SURFACE_DESTROYED_STATE_CHECK";
+  return "PENDING_STATE_NOT_ACTIVATABLE";
+}
+
 bool VideoOutputCoordinator::RevokePhysicalActivationPlan(
     const PhysicalActivationPlan& plan) noexcept
 {

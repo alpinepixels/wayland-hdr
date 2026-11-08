@@ -916,6 +916,10 @@ public:
   {
     return m_state.CanBeginRender(currentGeneration);
   }
+  [[nodiscard]] const char* LastProgressFailureReason() const noexcept
+  {
+    return m_lastProgressFailureReason ? m_lastProgressFailureReason : "NONE";
+  }
   [[nodiscard]] VulkanRuntimeGenerationState::State CurrentState() const noexcept
   {
     return m_state.CurrentState();

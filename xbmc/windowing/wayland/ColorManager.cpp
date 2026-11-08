@@ -29,6 +29,30 @@
 #include <mutex>
 #include <optional>
 
+// Output-transition diagnostic probes (added during the Nov 2026 HDR<->SDR live-switch
+// investigation, review item 5e). Each logs the first failing predicate on a path that
+// otherwise fails silently, so one flight identifies the blocker. Compiled out by default;
+// configure with -DKODI_OUTPUT_TRANSITION_DIAGNOSTICS to enable them for a diagnostic flight.
+// Probes in this file:
+//   WAYLAND-SDR-RESERVATION-PROBE  outcome of ScheduleQualifiedSdrTransition: why a Vulkan-owned
+//                                  SDR unset reservation was or was not created (missing executor,
+//                                  same command, qualification mismatch, predecessor unknown,
+//                                  reserve rejected, reserved). Diagnosed stop-to-menu colour and
+//                                  SDR-after-HDR description unset.
+#if defined(KODI_OUTPUT_TRANSITION_DIAGNOSTICS)
+#define KODI_OUTPUT_TRANSITION_DIAG_LOG(...) CLog::Log(__VA_ARGS__)
+#else
+// Disabled form still type-checks the arguments (so the probes cannot rot) but never
+// evaluates them.
+#define KODI_OUTPUT_TRANSITION_DIAG_LOG(...) \
+  do \
+  { \
+    if (false) \
+      CLog::Log(__VA_ARGS__); \
+  } while (false)
+#endif
+
+
 using namespace KODI::WINDOWING::WAYLAND;
 
 bool CWaylandIdleSdrRecoveryState::Retain(
@@ -2146,7 +2170,7 @@ void CColorManager::ScheduleQualifiedSdrTransition(
   {
     if (ClassifyWaylandPendingOutputSuccessor(command) ==
         WaylandPendingOutputSuccessorKind::SDR_UNSET)
-      CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=EXECUTOR_MISSING owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
+      KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=EXECUTOR_MISSING owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
     return;
   }
 
@@ -2161,7 +2185,7 @@ void CColorManager::ScheduleQualifiedSdrTransition(
           SameActivationAuthorization(prior.authorization, command.authorization);
       if (sameCommand)
       {
-        CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=SAME_COMMAND owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
+        KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=SAME_COMMAND owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
         return;
       }
       // A not-yet-issued reservation has no native side effect and can be retired exactly.
@@ -2170,7 +2194,7 @@ void CColorManager::ScheduleQualifiedSdrTransition(
       if (m_vulkanOwnedSdrTransition->unsetInProgress ||
           m_vulkanOwnedSdrTransition->unsetIssued)
       {
-        CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=ISSUED_RESERVATION_RETAINED owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
+        KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=ISSUED_RESERVATION_RETAINED owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
         return;
       }
       static_cast<void>(m_activeOutputTransactionCoordinator->ReleaseSdrTransitionLease(
@@ -2184,7 +2208,7 @@ void CColorManager::ScheduleQualifiedSdrTransition(
   if (!surfaceMailbox || !m_preparationOwner || !m_currentOutputCapabilityQueryState ||
       !m_currentActivationAuthorizationState)
   {
-    CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=DEPENDENCY_MISSING owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
+    KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=DEPENDENCY_MISSING owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
     return;
   }
 
@@ -2202,7 +2226,7 @@ void CColorManager::ScheduleQualifiedSdrTransition(
       owner.bindingGeneration != surface.currentRequest->bindingGeneration ||
       output.outputLifetimeGeneration != surface.currentRequest->outputLifetimeGeneration)
   {
-    CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=QUALIFICATION_MISMATCH owner={} mailbox={} surfaceRequest={} authorization={} target={} authMatch={} mailboxAuthMatch={} mailboxCurrent={} lifetime={} binding={} outputLifetime={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration,
+    KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=QUALIFICATION_MISMATCH owner={} mailbox={} surfaceRequest={} authorization={} target={} authMatch={} mailboxAuthMatch={} mailboxCurrent={} lifetime={} binding={} outputLifetime={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration,
               surface.currentRequest.has_value(), authorization.has_value(),
               presentationTarget.has_value(),
               authorization && SameActivationAuthorization(*authorization, command.authorization),
@@ -2242,7 +2266,7 @@ void CColorManager::ScheduleQualifiedSdrTransition(
   }
   else
   {
-    CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=PREDECESSOR_UNKNOWN owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
+    KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=PREDECESSOR_UNKNOWN owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
     return;
   }
 
@@ -2252,7 +2276,7 @@ void CColorManager::ScheduleQualifiedSdrTransition(
       m_activeOutputTransactionCoordinator->ReserveSdrTransition(qualification, lease);
   if (reserveStatus != WaylandSdrTransitionReservationStatus::RESERVED)
   {
-    CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=RESERVE_REJECTED owner={} mailbox={} status={} predecessor={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration,
+    KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=RESERVE_REJECTED owner={} mailbox={} status={} predecessor={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration,
               static_cast<int>(reserveStatus), static_cast<int>(predecessor.kind));
     return;
   }
@@ -2296,7 +2320,7 @@ void CColorManager::ScheduleQualifiedSdrTransition(
     {
       m_vulkanOwnedSdrTransition = VulkanOwnedSdrTransition{
           lease, currentQualification, 0, false, false, std::nullopt};
-      CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=RESERVED_VULKAN_OWNED owner={} mailbox={} surface={} predecessor={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration,
+      KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=RESERVED_VULKAN_OWNED owner={} mailbox={} surface={} predecessor={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration,
                 desired.surfaceIdentity.generation, static_cast<int>(predecessor.kind));
       return;
     }

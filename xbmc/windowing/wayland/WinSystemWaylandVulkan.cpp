@@ -25,6 +25,7 @@
 
 #if defined(HAVE_LIBVA)
 #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+#include <chrono>
 #include <atomic>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -41,6 +42,35 @@
 #include <thread>
 #include <utility>
 #include <string_view>
+
+// Output-transition diagnostic probes (added during the Nov 2026 HDR<->SDR live-switch
+// investigation, review item 5e). Each logs the first failing predicate on a path that
+// otherwise fails silently, so one flight identifies the blocker. Compiled out by default;
+// configure with -DKODI_OUTPUT_TRANSITION_DIAGNOSTICS to enable them for a diagnostic flight.
+// Probes in this file:
+//   VULKAN-SDR-UNSET-PROBE         per-present SDR image-description unset hook: no reservation,
+//                                  reservation failed (and why), unset issued, reservation kept.
+//   OUTPUT-TRANSITION-STALL        a pending output transition older than 250 ms: arm state,
+//                                  candidate owner, controller state, LastProgressFailureReason
+//                                  and candidate execution/output readiness (first look for any
+//                                  live switch that never completes).
+//   R1-ACTIVATION-PLAN-STALE-PROBE first failing predicate of IsPhysicalActivationPlanCurrent()
+//                                  (via PhysicalActivationPlanStaleReason).
+//   R1-ACTIVATION-PLAN-PREPARE-PROBE  coordinator result/rejection when a physical activation
+//                                  plan cannot be prepared.
+#if defined(KODI_OUTPUT_TRANSITION_DIAGNOSTICS)
+#define KODI_OUTPUT_TRANSITION_DIAG_LOG(...) CLog::Log(__VA_ARGS__)
+#else
+// Disabled form still type-checks the arguments (so the probes cannot rot) but never
+// evaluates them.
+#define KODI_OUTPUT_TRANSITION_DIAG_LOG(...) \
+  do \
+  { \
+    if (false) \
+      CLog::Log(__VA_ARGS__); \
+  } while (false)
+#endif
+
 
 using namespace KODI::RENDERING::VULKAN;
 
@@ -4214,7 +4244,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                       static std::atomic<uint64_t> loggedSurface{0};
                                       if (loggedSurface.exchange(surface.generation + 1) !=
                                           surface.generation + 1)
-                                        CLog::Log(LOGWARNING,
+                                        KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
                                                   "VULKAN-SDR-UNSET-PROBE result=NO_RESERVATION "
                                                   "surface={} feedback={}",
                                                   surface.generation, presentationFeedbackId);
@@ -4235,7 +4265,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                   const auto failUnissuedReservation = [this, surface](
                                                                            const char* reason)
                                   {
-                                    CLog::Log(LOGWARNING,
+                                    KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
                                               "VULKAN-SDR-UNSET-PROBE result=RESERVATION_FAILED "
                                               "reason={} surface={}",
                                               reason, surface.generation);
@@ -4296,7 +4326,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                     return false;
                                   }
                                   sdrPresentationBinding = binding;
-                                  CLog::Log(LOGINFO,
+                                  KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO,
                                             "VULKAN-SDR-UNSET-PROBE result=ISSUED surface={} "
                                             "feedback={} rebind={}",
                                             surface.generation, presentationFeedbackId,
@@ -4335,7 +4365,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                               // An unissued reservation has no native side effect, so keep it
                               // for the next SDR submission; supersession and surface teardown
                               // remain its terminal boundaries.
-                              CLog::Log(LOGINFO,
+                              KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO,
                                         "VULKAN-SDR-UNSET-PROBE result=RESERVATION_KEPT "
                                         "reason=PRESENT_NOT_SUBMITTED disposition={} surface={}",
                                         static_cast<int>(outcome.presentation),
@@ -6250,6 +6280,59 @@ void CWinSystemWaylandVulkan::ProgressRuntimeStateBeforeRender() noexcept
   // wp_presentation callbacks run on CWinEventsWaylandThread. Preserve their exact feedback
   // identity in the inbox and mutate runtime/output authority only here, on the runtime owner.
   ConsumeNativePresentationFeedback();
+#if defined(KODI_OUTPUT_TRANSITION_DIAGNOSTICS)
+  {
+    // Stall diagnostic: one line when an output transition stays pending for >250 ms.
+    static std::optional<uint64_t> stallTransition;
+    static std::chrono::steady_clock::time_point stallStart;
+    static int stallLogged{0};
+    std::optional<KODI::VIDEO::PendingOutputRecord> stallPending;
+    {
+      auto& service = GetVideoOutputTransitionService();
+      std::scoped_lock lock(service.Mutex());
+      stallPending = service.Observer().Coordinator().GetPending();
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!stallPending)
+    {
+      stallTransition.reset();
+      stallLogged = 0;
+    }
+    else if (stallTransition != stallPending->transitionGeneration)
+    {
+      stallTransition = stallPending->transitionGeneration;
+      stallStart = now;
+      stallLogged = 0;
+    }
+    else if (stallLogged < 3 &&
+             now - stallStart > std::chrono::milliseconds(250 + 1000 * stallLogged))
+    {
+      ++stallLogged;
+      const auto staged =
+          m_runtimeController ? m_runtimeController->StagedPreparationObservation() : std::nullopt;
+      const auto* stagedRuntime =
+          m_runtimeController ? m_runtimeController->StagedExecutionRuntime() : nullptr;
+      KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
+                "OUTPUT-TRANSITION-STALL transition={} state={} destructive={} staged={} arm={} "
+                "candidateOwner={} stagedRuntime={} preparedForActivation={} controllerState={} "
+                "lastFailure={} elapsedMs={} requiresVideoExec={} videoExecReady={} "
+                "sdrOutput={} videoSdrOutput={} videoPqOutput={}",
+                stallPending->transitionGeneration, static_cast<int>(stallPending->state),
+                stallPending->destructiveActivation.has_value(), staged.has_value(),
+                staged ? static_cast<int>(staged->armState) : -1,
+                staged ? staged->candidateOwner.value : 0, stagedRuntime != nullptr,
+                stagedRuntime && stagedRuntime->IsPreparedForActivation(),
+                m_runtimeController ? static_cast<int>(m_runtimeController->CurrentState()) : -1,
+                m_runtimeController ? m_runtimeController->LastProgressFailureReason() : "NONE",
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - stallStart).count(),
+                stagedRuntime && stagedRuntime->RequiresCandidateVideoExecution(),
+                stagedRuntime && stagedRuntime->IsCandidateVideoExecutionReady(),
+                stagedRuntime && stagedRuntime->HasCompletedSdrOutputForPresentation(),
+                stagedRuntime && stagedRuntime->HasCompletedVideoSdrOutputForPresentation(),
+                stagedRuntime && stagedRuntime->HasCompletedVideoPqOutputForPresentation());
+    }
+  }
+#endif
   ConsumeRuntimeContentRequirement();
   ConsumeVideoOutputPreparationRequest();
   RefreshOutputEnvironmentOnOwnerThread();
@@ -10333,8 +10416,31 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
   if (preparation.correlation != *correlation)
     return false;
   if (preparation.physicalActivationPlan.IsValid())
-    return GetVideoOutputTransitionService().Observer().Coordinator()
-        .IsPhysicalActivationPlanCurrent(preparation.physicalActivationPlan);
+  {
+    const auto& planCoordinator = GetVideoOutputTransitionService().Observer().Coordinator();
+    const bool planCurrent =
+        planCoordinator.IsPhysicalActivationPlanCurrent(preparation.physicalActivationPlan);
+    if (!planCurrent)
+    {
+      static std::string lastStaleReason;
+      const std::string reason =
+          planCoordinator.PhysicalActivationPlanStaleReason(preparation.physicalActivationPlan);
+      if (reason != lastStaleReason)
+      {
+        lastStaleReason = reason;
+        KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
+                  "R1-ACTIVATION-PLAN-STALE-PROBE reason={} candidateOwner={} candidateRuntime={} "
+                  "predecessorOwner={} correlation={}:{} planGeneration={} destructive={}",
+                  reason, candidate.OwnerInstanceIdentity().value, candidate.Generation(),
+                  predecessor ? predecessor->OwnerInstanceIdentity().value : 0,
+                  correlation->coordinatorLifetimeIdentity.value,
+                  correlation->transitionGeneration,
+                  preparation.physicalActivationPlan.generation,
+                  preparation.physicalActivationPlan.destructiveActivationRequired);
+      }
+    }
+    return planCurrent;
+  }
 
   // The coordinator's plan API is intentionally reachable only inside the exact mailbox
   // activation deferral. Establish that reversible, correlation-scoped gate here, before the
@@ -10376,6 +10482,27 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
                             context.candidateRuntime &&
                         preparation.physicalActivationPlan.predecessorRuntimeIdentity ==
                             context.predecessorRuntime;
+  if (!prepared)
+  {
+    static std::string lastPrepareRejection;
+    const std::string key = std::to_string(static_cast<int>(result.code)) + ":" +
+                            std::to_string(static_cast<int>(result.physicalActivationPlanRejection));
+    if (key != lastPrepareRejection)
+    {
+      lastPrepareRejection = key;
+      KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
+                "R1-ACTIVATION-PLAN-PREPARE-PROBE result=REJECTED coordinatorCode={} rejection={} "
+                "candidateOwner={} predecessorOwner={} pendingState={} activePresent={} "
+                "preparedActivation={} planValid={}",
+                static_cast<int>(result.code),
+                static_cast<int>(result.physicalActivationPlanRejection),
+                candidate.OwnerInstanceIdentity().value,
+                predecessor ? predecessor->OwnerInstanceIdentity().value : 0,
+                pending ? static_cast<int>(pending->state) : -1,
+                coordinator.GetActive().has_value(), coordinator.HasPreparedActivation(),
+                preparation.physicalActivationPlan.IsValid());
+    }
+  }
   KODI_VULKAN_DIAGNOSTIC_LOG(
       prepared ? LOGINFO : LOGWARNING,
       "R1-ACTIVATION-PREFLIGHT stage=PHYSICAL_PLAN result={} coordinatorCode={} "
