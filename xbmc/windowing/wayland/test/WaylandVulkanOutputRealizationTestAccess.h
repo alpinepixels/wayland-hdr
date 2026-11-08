@@ -1027,6 +1027,14 @@ public:
     system.ConsumeVideoOutputPreparationRequest();
   }
 
+  static bool PublishVideoCandidatePreparationFactsForTesting(
+      CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent)
+  {
+    return system.PublishVideoCandidatePreparationFacts(runtime, intent);
+  }
+
   static bool IsRoutineSuccessorOfArmedVideoCandidate(
       const KODI::VIDEO::VideoOutputPreparationRequest& request,
       const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& armedIntent,

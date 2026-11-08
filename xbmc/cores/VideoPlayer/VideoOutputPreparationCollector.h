@@ -259,6 +259,50 @@ ExpectedVideoGuiDomainContract(OutputEncoding encoding, VideoOutputMode mode) no
   return std::nullopt;
 }
 
+enum class VideoGuiTargetNomination
+{
+  REJECT,
+  REUSE_ACTIVE_DOMAIN,
+  NOMINATE_SUCCESSOR,
+};
+
+//! Classifies whether a qualified VIDEO_GUI preparation request needs a fresh physical target.
+//! This is route selection only; it grants no target, execution or presentation authority.
+[[nodiscard]] inline VideoGuiTargetNomination ClassifyVideoGuiTargetNomination(
+    const VideoGuiOutputDomainContract& desired,
+    const KODI::WINDOWING::RuntimeOutputRequest& applicationRequest,
+    OutputSurfaceEncoding activeEncoding,
+    OutputColorPrimaries activePrimaries) noexcept
+{
+  using KODI::WINDOWING::RuntimeOutputDomain;
+  using KODI::WINDOWING::RuntimeOutputParticipants;
+  if (!applicationRequest.IsValid() ||
+      applicationRequest.participants != RuntimeOutputParticipants::VIDEO_GUI)
+    return VideoGuiTargetNomination::REJECT;
+
+  if (!desired.imageDescriptionResourceRequired)
+  {
+    if (applicationRequest.domain != RuntimeOutputDomain::SDR)
+      return VideoGuiTargetNomination::REJECT;
+    if (activeEncoding == OutputSurfaceEncoding::SDR &&
+        activePrimaries == OutputColorPrimaries::BT709)
+      return VideoGuiTargetNomination::REUSE_ACTIVE_DOMAIN;
+    if (activeEncoding == OutputSurfaceEncoding::PQ &&
+        activePrimaries == OutputColorPrimaries::BT2020)
+      return VideoGuiTargetNomination::NOMINATE_SUCCESSOR;
+    return VideoGuiTargetNomination::REJECT;
+  }
+
+  if (applicationRequest.domain != RuntimeOutputDomain::HDR)
+    return VideoGuiTargetNomination::REJECT;
+  if ((activeEncoding == OutputSurfaceEncoding::SDR &&
+       activePrimaries == OutputColorPrimaries::BT709) ||
+      (activeEncoding == OutputSurfaceEncoding::PQ &&
+       activePrimaries == OutputColorPrimaries::BT2020))
+    return VideoGuiTargetNomination::NOMINATE_SUCCESSOR;
+  return VideoGuiTargetNomination::REJECT;
+}
+
 inline bool VideoOutputPreparationCandidateScope::IsValid() const noexcept
 {
   const auto contract = ExpectedVideoGuiDomainContract(desiredOutputState.encoding,

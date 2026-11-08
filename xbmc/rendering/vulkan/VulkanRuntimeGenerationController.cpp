@@ -399,12 +399,18 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     recordWait(1);
     return false;
   }
+  const auto preparationDomain =
+      recipe.videoOutputPreparationIntent
+          ? KODI::VIDEO::ExpectedVideoGuiDomainContract(
+                recipe.videoOutputPreparationIntent->desiredEncoding,
+                recipe.videoOutputPreparationIntent->desiredMode)
+          : std::nullopt;
   if (recipe.videoOutputPreparationIntent &&
       (!recipe.videoOutputPreparationIntent->IsValid() || !recipe.videoRequest ||
        recipe.outputTransitionCorrelation ||
-       !recipe.outputPolicy.IsValid() ||
-       recipe.outputPolicy.encoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
-       recipe.outputPolicy.outputPrimaries != KODI::VIDEO::OutputColorPrimaries::BT2020 ||
+       !recipe.outputPolicy.IsValid() || !preparationDomain ||
+       recipe.outputPolicy.encoding != preparationDomain->surfaceEncoding ||
+       recipe.outputPolicy.outputPrimaries != preparationDomain->primaries ||
        recipe.videoOutputPreparationIntent->outputPolicyAuthorityIdentity !=
            recipe.outputPolicy.authorityIdentity ||
        recipe.videoOutputPreparationIntent->outputPolicyGeneration !=

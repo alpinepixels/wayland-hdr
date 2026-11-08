@@ -5,6 +5,7 @@
 #include "VulkanNativeOutputPolicy.h"
 #include "cores/VideoPlayer/VideoOutputCoordinator.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/PresentationTargetIdentity.h"
 #include "windowing/RuntimeOutputRequest.h"
@@ -54,29 +55,40 @@ struct VulkanVideoOutputPreparationIntent
 
   [[nodiscard]] bool IsValid() const noexcept
   {
+    using namespace KODI::VIDEO;
+    const auto domain = ExpectedVideoGuiDomainContract(desiredEncoding, desiredMode);
+    const bool descriptionMatches =
+        domain && outputImageDescription &&
+        outputImageDescription->encoding == domain->surfaceEncoding &&
+        outputImageDescription->primaries == domain->primaries &&
+        outputImageDescription->transfer == domain->transfer &&
+        outputImageDescription->range == presentationTargetIdentity.output.range &&
+        (outputImageDescription->range == OutputColorRange::FULL ||
+         outputImageDescription->range == OutputColorRange::LIMITED);
+    const bool pqMetadata =
+        domain && domain->imageDescriptionResourceRequired && descriptionMatches &&
+        HasSameStaticHdrMetadata(desiredOutputState.outputSignal.staticMetadata,
+                                 outputImageDescription->staticMetadata) &&
+        outputImageDescription->staticMetadata.IsStructurallyValid();
+    const bool nativeSdrMetadata =
+        domain && !domain->imageDescriptionResourceRequired && descriptionMatches &&
+        !outputImageDescription->staticMetadata.masteringDisplay &&
+        !outputImageDescription->staticMetadata.contentLight && !outputProcessingIntent;
     return sourceIdentity.IsPresentationAdmissible() && intentGeneration != 0 &&
            rendererLifecycleGeneration != 0 && rendererExecutionGeneration != 0 &&
            rendererPolicyGeneration != 0 && displayPolicyGeneration != 0 &&
            settingsPolicyGeneration != 0 && outputPolicyAuthorityIdentity != 0 &&
            outputPolicyGeneration != 0 && presentationTargetGeneration.IsValid() &&
-           presentationTargetIdentity.IsValid() &&
-           desiredEncoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
-           desiredMode == KODI::VIDEO::VideoOutputMode::HDR_PQ && outputImageDescription &&
-           outputImageDescription->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
-           outputImageDescription->primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
-           outputImageDescription->transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
-           outputImageDescription->range == presentationTargetIdentity.output.range &&
-           (outputImageDescription->range == KODI::VIDEO::OutputColorRange::FULL ||
-            outputImageDescription->range == KODI::VIDEO::OutputColorRange::LIMITED) &&
-           KODI::VIDEO::IsVideoColorOutputStateValid(desiredOutputState) &&
+           presentationTargetIdentity.IsValid() && domain &&
+           presentationTargetIdentity.output.surfaceEncoding == domain->surfaceEncoding &&
+           presentationTargetIdentity.output.primaries == domain->primaries &&
+           presentationTargetIdentity.output.transfer == domain->transfer &&
+           presentationTargetIdentity.output.targetEncoding == domain->targetEncoding &&
+           (pqMetadata || nativeSdrMetadata) && IsVideoColorOutputStateValid(desiredOutputState) &&
            desiredOutputState.encoding == desiredEncoding && desiredOutputState.mode == desiredMode &&
-           desiredOutputState.renderTarget.peakLuminanceNits.has_value() &&
-           desiredOutputState.renderTarget.luminanceSource !=
-               KODI::VIDEO::HdrOutputLuminanceSource::NONE &&
-           KODI::VIDEO::HasSameStaticHdrMetadata(
-               desiredOutputState.outputSignal.staticMetadata,
-               outputImageDescription->staticMetadata) &&
-           outputImageDescription->staticMetadata.IsStructurallyValid() &&
+           (!domain->imageDescriptionResourceRequired ||
+            (desiredOutputState.renderTarget.peakLuminanceNits.has_value() &&
+             desiredOutputState.renderTarget.luminanceSource != HdrOutputLuminanceSource::NONE)) &&
            (!outputProcessingIntent ||
             (outputProcessingIntent->IsValid() &&
              outputProcessingIntent->preparationIntentGeneration == intentGeneration &&

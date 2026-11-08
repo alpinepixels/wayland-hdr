@@ -48,6 +48,7 @@ using namespace KODI::RENDERING::VULKAN;
 namespace
 {
 bool g_qualifyOwnPendingVideoTransitionAdmission{false};
+bool g_qualifyNativeSdrVideoPreparationBesidePq{false};
 
 VulkanRuntimeFrameInput::VideoFrame MakeCanonicalVideoFrameFromPublishedResource(
     VulkanRuntimeBundle& bundle,
@@ -6230,6 +6231,85 @@ TEST(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
+     NativeSdrCandidatePublishesSemanticMetadataWithoutPqResource)
+{
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  TEST::NativeGraphState state;
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+  auto recipe = TEST::GuiOnlyRecipe();
+  recipe.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+      21, KODI::WINDOWING::RuntimeOutputDomain::SDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  auto built = TEST::BuildGuiOnlyRuntime(state, 1, recipe);
+  ASSERT_TRUE(built.Succeeded());
+  ASSERT_TRUE(built.bundle);
+  auto& runtime = *built.bundle;
+  ASSERT_TRUE(runtime.WaylandTarget());
+  ASSERT_TRUE(runtime.CompositionGraph());
+  ASSERT_FALSE(runtime.CandidateImageDescription());
+  ASSERT_FALSE(runtime.PqOutputContract());
+  ASSERT_TRUE(runtime.OutputPolicy());
+  ASSERT_TRUE(runtime.OutputEnvironment());
+  ASSERT_EQ(runtime.OutputPolicy()->encoding, OutputSurfaceEncoding::SDR);
+
+  VulkanVideoOutputPreparationIntent intent;
+  intent.sourceIdentity = {9, 41, 3};
+  intent.intentGeneration = 7;
+  intent.rendererLifecycleGeneration = 11;
+  intent.rendererExecutionGeneration = 12;
+  intent.rendererPolicyGeneration = 13;
+  intent.displayPolicyGeneration = runtime.OutputEnvironment()->displayGeneration;
+  intent.settingsPolicyGeneration = runtime.OutputEnvironment()->settingsGeneration;
+  intent.outputPolicyAuthorityIdentity = runtime.OutputPolicy()->authorityIdentity;
+  intent.outputPolicyGeneration = runtime.OutputPolicy()->generation;
+  intent.presentationTargetGeneration =
+      PresentationTargetGeneration{runtime.OutputPresentationTargetGeneration()};
+  intent.presentationTargetIdentity = runtime.OutputPresentationTargetIdentity();
+  intent.desiredEncoding = OutputEncoding::SDR_BT709;
+  intent.desiredMode = VideoOutputMode::SDR;
+  intent.desiredOutputState.encoding = intent.desiredEncoding;
+  intent.desiredOutputState.mode = intent.desiredMode;
+  intent.outputImageDescription = OutputImageDescriptionContract{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      intent.presentationTargetIdentity.output.range, {}};
+  ASSERT_TRUE(intent.IsValid());
+
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::PublishVideoCandidatePreparationFactsForTesting(
+      system, runtime, intent));
+  const VideoOutputPreparationCandidateScope expectedScope{
+      intent.sourceIdentity,
+      intent.intentGeneration,
+      intent.rendererPolicyGeneration,
+      intent.displayPolicyGeneration,
+      intent.settingsPolicyGeneration,
+      intent.presentationTargetGeneration,
+      intent.presentationTargetIdentity,
+      runtime.OwnerInstanceIdentity(),
+      runtime.Generation(),
+      {runtime.OutputPolicy()->authorityIdentity, runtime.OutputPolicy()->generation},
+      runtime.OutputEnvironment()->Identity(),
+      runtime.CompositionGraph()->ExecutionContext().contextGeneration,
+      0,
+      intent.desiredOutputState};
+  ASSERT_TRUE(expectedScope.IsValid());
+  const auto mask = system.GetVideoOutputPreparationAuthority().CandidateStoredComponentMask(
+      expectedScope);
+  ASSERT_TRUE(mask);
+  EXPECT_EQ(*mask,
+            static_cast<OutputPreparationComponentMask>(
+                static_cast<uint8_t>(OutputPreparationComponentMask::SURFACE) |
+                static_cast<uint8_t>(OutputPreparationComponentMask::OUTPUT_METADATA) |
+                static_cast<uint8_t>(OutputPreparationComponentMask::GUI)));
+  EXPECT_EQ(system.GetVideoOutputPreparationAuthority().CandidateScope(), expectedScope);
+  EXPECT_FALSE(system.GetVideoOutputPreparationAuthority()
+                   .PreparedCandidateFrameAuthorization());
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
      ActiveSdrCapacityIsNotBlockedByStagedRuntimeWithoutVideoGraph)
 {
   TEST::NativeGraphState state;
@@ -9569,6 +9649,229 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     ASSERT_EQ(admittedOwner, ownerBefore);
     ASSERT_TRUE(admittedOwner->VideoGraph());
     EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system).videoRequest);
+
+    if (g_qualifyNativeSdrVideoPreparationBesidePq)
+    {
+      ASSERT_TRUE(initialPqStartup);
+      ASSERT_TRUE(ptaAfter.active->identity.output.surfaceEncoding == OutputSurfaceEncoding::PQ);
+      ASSERT_TRUE(admittedOwner->VideoGraph());
+
+      const auto guiUpdate = applicationPolicy.SetGuiOutputMode(
+          GuiOutputMode::SDR, system.SupportsHDRGuiOutput());
+      const auto videoUpdate = applicationPolicy.SetContentRequirement(
+          RuntimeContentRequirement::SDR);
+      ASSERT_TRUE(guiUpdate.changed);
+      ASSERT_TRUE(videoUpdate.changed);
+      ASSERT_EQ(videoUpdate.request.domain, RuntimeOutputDomain::SDR);
+      ASSERT_EQ(videoUpdate.request.participants, RuntimeOutputParticipants::VIDEO_GUI);
+      system.OnRuntimeOutputRequestChanged(videoUpdate.request);
+
+      auto executionAuthority =
+          WaylandVulkanOutputRealizationTestAccess::RuntimeExecutionAuthority(system);
+      ASSERT_NE(executionAuthority, nullptr);
+      auto* const admittedRuntime = const_cast<VulkanRuntimeBundle*>(admittedOwner);
+      auto renderer = std::make_unique<VulkanVideoRenderer>(
+          *admittedRuntime->VideoGraph(), admittedRuntime->VideoGraph()->RuntimeValidityToken(),
+          std::move(executionAuthority));
+      struct DetachNativeSdrPreparationManager
+      {
+        CWinSystemWaylandVulkan& system;
+        CRenderManager& manager;
+        std::unique_ptr<VulkanVideoRenderer>& renderer;
+        ~DetachNativeSdrPreparationManager()
+        {
+          static_cast<void>(CTestVulkanNativeTransportAccess::BindRenderer(manager, nullptr));
+          system.DetachVideoRenderManager(manager);
+          if (renderer)
+            renderer->UnInit();
+        }
+      } detach{system, renderManager, renderer};
+
+      VideoPicture sdrPicture;
+      sdrPicture.identity = {92, 1, 1};
+      sdrPicture.sourcePacketSequence = sdrPicture.identity.sequence;
+      sdrPicture.sourceContributorIdentity = {sdrPicture.identity.sequence,
+                                              sdrPicture.identity.timelineGeneration};
+      sdrPicture.sourceDisplayGeometry = MakeVideoSourceDisplayGeometryState(
+          1, 1, 0, 0, 0.0, false, 0);
+      sdrPicture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+      sdrPicture.executionScanState =
+          KODI::VIDEO::MakeVideoExecutionScanStateFromSource(sdrPicture.sourceScanState);
+      sdrPicture.sourceColorState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
+          64, 36, 64, 36, AV_PIX_FMT_YUV420P,
+          {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+           KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT});
+      sdrPicture.sourceColorState.classification =
+          KODI::VIDEO::VideoSourceClassification::SDR;
+      sdrPicture.iWidth = 64;
+      sdrPicture.iHeight = 36;
+      sdrPicture.iDisplayWidth = 64;
+      sdrPicture.iDisplayHeight = 36;
+      sdrPicture.pts = 0.0;
+      ASSERT_TRUE(renderer->Configure(sdrPicture, 59.94F, 0));
+      ASSERT_TRUE(CTestVulkanNativeTransportAccess::BindRenderer(renderManager, renderer.get()));
+      const auto renderInfo = renderer->GetRenderInfo();
+      ASSERT_GT(renderInfo.max_buffer_size, 1);
+      CTestVulkanNativeTransportAccess::ConfigurePresentationPool(renderManager,
+                                                                   renderInfo.max_buffer_size);
+      ASSERT_TRUE(system.AdmitNativeVideo(VideoGraphAttachRequest(), renderManager));
+
+      const auto sourcePolicy = renderManager.ResolveColorPolicy(sdrPicture);
+      ASSERT_EQ(sourcePolicy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+      ASSERT_EQ(sourcePolicy.desiredOutput.mode, VideoOutputMode::SDR);
+      renderManager.UpdateSourceLifetimeEpoch(sdrPicture.identity.epoch,
+                                              "B5_NATIVE_SDR_SUCCESSOR");
+      renderManager.PublishQualifiedRuntimeContentRequirement(sdrPicture, sourcePolicy);
+      const auto content =
+          WaylandVulkanOutputRealizationTestAccess::PendingRuntimeContentRequirement(system);
+      ASSERT_TRUE(content);
+      ASSERT_EQ(content->requirement, RuntimeContentRequirement::SDR);
+      ASSERT_EQ(content->sourceSequence, sdrPicture.identity.sequence);
+      ASSERT_TRUE(renderManager.IsRuntimeContentRequirementPublicationCurrent(*content));
+      WaylandVulkanOutputRealizationTestAccess::ConsumeRuntimeContentRequirementForTesting(system);
+
+      const auto sourceReservation = renderManager.ReservePresentation(sdrPicture.identity);
+      ASSERT_TRUE(sourceReservation);
+      CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(renderManager,
+                                                                         sdrPicture, 59.94F);
+      renderManager.ShowVideo(true);
+      volatile std::atomic_bool stop{false};
+      const auto sourceSubmission = renderManager.AddVideoPicture(
+          sdrPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+          CRenderManager::PresentationRequestType::NORMAL, *sourceReservation, sourcePolicy);
+      ASSERT_EQ(sourceSubmission.result, CRenderManager::PictureSubmissionResult::BACKEND_REJECTED)
+          << "the active PQ runtime must not acquire native-SDR execution authority";
+
+      const auto nativeSdrRequest =
+          WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
+      ASSERT_TRUE(nativeSdrRequest);
+      ASSERT_TRUE(renderManager.IsVideoOutputPreparationRequestCurrent(*nativeSdrRequest));
+      EXPECT_EQ(nativeSdrRequest->sourceIdentity, sdrPicture.identity);
+      EXPECT_EQ(nativeSdrRequest->applicationOutputRequest, videoUpdate.request);
+      EXPECT_EQ(nativeSdrRequest->desiredEncoding, OutputEncoding::SDR_BT709);
+      EXPECT_EQ(nativeSdrRequest->desiredMode, VideoOutputMode::SDR);
+      EXPECT_FALSE(nativeSdrRequest->outputProcessingIntent);
+
+      system.ProgressRuntimeStateBeforeRender();
+      const auto nominated = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(nominated.active);
+      ASSERT_TRUE(nominated.preparing);
+      EXPECT_EQ(nominated.active->generation, ptaAfter.active->generation);
+      EXPECT_EQ(nominated.active->identity, ptaAfter.active->identity);
+      EXPECT_EQ(nominated.active->identity.output.surfaceEncoding, OutputSurfaceEncoding::PQ);
+      EXPECT_EQ(nominated.preparing->lifecycle, PresentationTargetLifecycle::PREPARING);
+      EXPECT_EQ(nominated.preparing->identity.surface, nativeSnapshot.surfaceIdentity);
+      EXPECT_EQ(nominated.preparing->identity.output.surfaceEncoding, OutputSurfaceEncoding::SDR);
+      EXPECT_EQ(nominated.preparing->identity.output.primaries, OutputColorPrimaries::BT709);
+      EXPECT_EQ(nominated.preparing->identity.output.transfer, OutputColorTransfer::SDR);
+      EXPECT_EQ(nominated.preparing->identity.output.targetEncoding, OutputEncoding::SDR_BT709);
+
+      const auto desired = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+      ASSERT_TRUE(desired.videoOutputPreparationIntent);
+      EXPECT_EQ(desired.videoOutputPreparationIntent->sourceIdentity, sdrPicture.identity);
+      EXPECT_EQ(desired.videoOutputPreparationIntent->presentationTargetGeneration,
+                nominated.preparing->generation);
+      EXPECT_EQ(desired.videoOutputPreparationIntent->presentationTargetIdentity,
+                nominated.preparing->identity);
+      EXPECT_EQ(desired.videoOutputPreparationIntent->desiredEncoding, OutputEncoding::SDR_BT709);
+      EXPECT_FALSE(desired.videoOutputPreparationIntent->outputProcessingIntent);
+
+      std::optional<VulkanRuntimeStagedOutputRequestObservation> stagedSdr;
+      for (unsigned int pass = 0; pass < 48 && !stagedSdr; ++pass)
+      {
+        state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+        if (system.BeginRender())
+        {
+          ASSERT_TRUE(system.EndRender());
+        }
+        const auto observation =
+            WaylandVulkanOutputRealizationTestAccess::StagedOutputRequestObservation(system);
+        if (observation && observation->request == videoUpdate.request)
+          stagedSdr = observation;
+      }
+      ASSERT_TRUE(stagedSdr)
+          << "native SDR successor must stage while the exact PQ predecessor remains ACTIVE; gate="
+          << WaylandVulkanOutputRealizationTestAccess::LastSuccessorGateReason(system);
+      const auto* candidate = WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+      ASSERT_NE(candidate, nullptr);
+      EXPECT_EQ(candidate->State(), VulkanRuntimeState::PREPARING);
+      EXPECT_EQ(candidate->OutputPolicy()->encoding, OutputSurfaceEncoding::SDR);
+      EXPECT_FALSE(candidate->CandidateImageDescription());
+      EXPECT_FALSE(candidate->PqOutputContract());
+      EXPECT_EQ(nominated.active->lifecycle, PresentationTargetLifecycle::ACTIVE)
+          << "B1–B5 stage the successor only; C1/C2 own colour settlement and physical promotion";
+
+      VideoPicture nextPicture;
+      nextPicture.SetParams(sdrPicture);
+      ++nextPicture.identity.sequence;
+      nextPicture.sourcePacketSequence = nextPicture.identity.sequence;
+      nextPicture.sourceContributorIdentity = {nextPicture.identity.sequence,
+                                               nextPicture.identity.timelineGeneration};
+      const auto nextPolicy = renderManager.ResolveColorPolicy(nextPicture);
+      ASSERT_EQ(nextPolicy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+      renderManager.PublishQualifiedRuntimeContentRequirement(nextPicture, nextPolicy);
+      const auto nextContent =
+          WaylandVulkanOutputRealizationTestAccess::PendingRuntimeContentRequirement(system);
+      ASSERT_TRUE(nextContent);
+      ASSERT_EQ(nextContent->sourceSequence, nextPicture.identity.sequence);
+      ASSERT_TRUE(renderManager.IsRuntimeContentRequirementPublicationCurrent(*nextContent));
+      const auto nextReservation = renderManager.ReservePresentation(nextPicture.identity);
+      ASSERT_TRUE(nextReservation);
+      CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(renderManager,
+                                                                         nextPicture, 59.94F);
+      const auto nextSubmission = renderManager.AddVideoPicture(
+          nextPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+          CRenderManager::PresentationRequestType::NORMAL, *nextReservation, nextPolicy);
+      EXPECT_EQ(nextSubmission.result, CRenderManager::PictureSubmissionResult::BACKEND_REJECTED)
+          << "the still-active PQ predecessor cannot execute the advancing SDR source";
+      const auto advancedRequest =
+          WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
+      ASSERT_TRUE(advancedRequest);
+      EXPECT_EQ(advancedRequest->sourceIdentity, nextPicture.identity);
+      EXPECT_EQ(advancedRequest->intentGeneration, nativeSdrRequest->intentGeneration);
+      ASSERT_TRUE(renderManager.IsVideoOutputPreparationRequestCurrent(*advancedRequest));
+
+      system.ProgressRuntimeStateBeforeRender();
+      std::optional<VulkanRuntimeStagedOutputRequestObservation> advancedStage;
+      for (unsigned int pass = 0; pass < 8 && !advancedStage; ++pass)
+      {
+        state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+        if (system.BeginRender())
+        {
+          ASSERT_TRUE(system.EndRender());
+        }
+        const auto observation =
+            WaylandVulkanOutputRealizationTestAccess::StagedOutputRequestObservation(system);
+        if (observation && observation->request == videoUpdate.request)
+          advancedStage = observation;
+      }
+      ASSERT_TRUE(advancedStage)
+          << "ordinary source advancement must not revoke the valid SDR preparation candidate";
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system), candidate)
+          << "stable domain and target preparation retains the same candidate runtime";
+      const auto advancedIntent =
+          WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
+              .videoOutputPreparationIntent;
+      ASSERT_TRUE(advancedIntent);
+      EXPECT_EQ(advancedIntent->sourceIdentity, nextPicture.identity);
+      EXPECT_EQ(advancedIntent->presentationTargetGeneration,
+                nominated.preparing->generation);
+
+      auto foreignCorrelation = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+      foreignCorrelation.outputTransitionCorrelation.emplace();
+      foreignCorrelation.outputTransitionCorrelation->coordinatorLifetimeIdentity.value = 99;
+      foreignCorrelation.outputTransitionCorrelation->transitionGeneration = 1;
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
+          system, *activeRuntime, foreignCorrelation,
+          KODI::RENDERING::VULKAN::TEST::GuiOnlySnapshot(foreignCorrelation, 1)));
+      auto staleTarget = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+      ++staleTarget.videoOutputPreparationIntent->presentationTargetGeneration.value;
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
+          system, *activeRuntime, staleTarget,
+          KODI::RENDERING::VULKAN::TEST::GuiOnlySnapshot(staleTarget, 1)));
+
+      return;
+    }
 
     if (qualifyHdr10IntentAfterStartupAdmission)
     {
@@ -24901,6 +25204,25 @@ TEST(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActivePqGuiBas
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       0, false, true, true, false, false, false, false, false, false, false, false, false,
       false, false, false, true);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     NativeSdrVideoIntentNominatesAndStagesSuccessorBesideActivePqRuntime)
+{
+  struct ResetQualificationFlags
+  {
+    ~ResetQualificationFlags()
+    {
+      g_qualifyOwnPendingVideoTransitionAdmission = false;
+      g_qualifyNativeSdrVideoPreparationBesidePq = false;
+    }
+  } reset;
+  g_qualifyOwnPendingVideoTransitionAdmission = true;
+  g_qualifyNativeSdrVideoPreparationBesidePq = true;
+
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      0, false, true, true, false, false, false, false, false, false, false, false, false,
+      false, false, false, false, true, false);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest, ActiveSdrGuiAdmitsQualifiedHdr10SourceIntent)
