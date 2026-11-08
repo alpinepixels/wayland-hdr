@@ -2144,6 +2144,9 @@ void CColorManager::ScheduleQualifiedSdrTransition(
           WaylandPendingOutputSuccessorKind::SDR_UNSET ||
       !m_preparationOwnerExecutor || !m_restorationTaskBarrier || !m_restorationSurfaceTarget)
   {
+    if (ClassifyWaylandPendingOutputSuccessor(command) ==
+        WaylandPendingOutputSuccessorKind::SDR_UNSET)
+      CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=EXECUTOR_MISSING owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
     return;
   }
 
@@ -2157,13 +2160,19 @@ void CColorManager::ScheduleQualifiedSdrTransition(
           prior.qualificationGeneration == command.qualificationGeneration &&
           SameActivationAuthorization(prior.authorization, command.authorization);
       if (sameCommand)
+      {
+        CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=SAME_COMMAND owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
         return;
+      }
       // A not-yet-issued reservation has no native side effect and can be retired exactly.
       // Once unset is marshalled, retain the obligation until its associated SDR present is
       // reconciled; replacing it here would orphan double-buffered Wayland state.
       if (m_vulkanOwnedSdrTransition->unsetInProgress ||
           m_vulkanOwnedSdrTransition->unsetIssued)
+      {
+        CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=ISSUED_RESERVATION_RETAINED owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
         return;
+      }
       static_cast<void>(m_activeOutputTransactionCoordinator->ReleaseSdrTransitionLease(
           m_vulkanOwnedSdrTransition->lease));
       m_vulkanOwnedSdrTransition.reset();
@@ -2175,6 +2184,7 @@ void CColorManager::ScheduleQualifiedSdrTransition(
   if (!surfaceMailbox || !m_preparationOwner || !m_currentOutputCapabilityQueryState ||
       !m_currentActivationAuthorizationState)
   {
+    CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=DEPENDENCY_MISSING owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
     return;
   }
 
@@ -2192,6 +2202,23 @@ void CColorManager::ScheduleQualifiedSdrTransition(
       owner.bindingGeneration != surface.currentRequest->bindingGeneration ||
       output.outputLifetimeGeneration != surface.currentRequest->outputLifetimeGeneration)
   {
+    CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=QUALIFICATION_MISMATCH owner={} mailbox={} surfaceRequest={} authorization={} target={} authMatch={} mailboxAuthMatch={} mailboxCurrent={} lifetime={} binding={} outputLifetime={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration,
+              surface.currentRequest.has_value(), authorization.has_value(),
+              presentationTarget.has_value(),
+              authorization && SameActivationAuthorization(*authorization, command.authorization),
+              surface.currentRequest &&
+                  SameActivationAuthorization(surface.currentRequest->authorization,
+                                              command.authorization),
+              surface.currentRequest &&
+                  surface.currentRequest->mailboxRequestGeneration ==
+                      surface.lastMailboxRequestGeneration,
+              surface.currentRequest &&
+                  owner.surfaceLifetimeToken == surface.currentRequest->surfaceLifetimeToken,
+              surface.currentRequest &&
+                  owner.bindingGeneration == surface.currentRequest->bindingGeneration,
+              surface.currentRequest &&
+                  output.outputLifetimeGeneration ==
+                      surface.currentRequest->outputLifetimeGeneration);
     return;
   }
 
@@ -2215,14 +2242,18 @@ void CColorManager::ScheduleQualifiedSdrTransition(
   }
   else
   {
+    CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=PREDECESSOR_UNKNOWN owner={} mailbox={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration);
     return;
   }
 
   const WaylandSdrTransitionQualification qualification{command, desired, predecessor};
   WaylandSdrTransitionLease lease;
-  if (m_activeOutputTransactionCoordinator->ReserveSdrTransition(qualification, lease) !=
-      WaylandSdrTransitionReservationStatus::RESERVED)
+  const auto reserveStatus =
+      m_activeOutputTransactionCoordinator->ReserveSdrTransition(qualification, lease);
+  if (reserveStatus != WaylandSdrTransitionReservationStatus::RESERVED)
   {
+    CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=RESERVE_REJECTED owner={} mailbox={} status={} predecessor={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration,
+              static_cast<int>(reserveStatus), static_cast<int>(predecessor.kind));
     return;
   }
 
@@ -2265,6 +2296,8 @@ void CColorManager::ScheduleQualifiedSdrTransition(
     {
       m_vulkanOwnedSdrTransition = VulkanOwnedSdrTransition{
           lease, currentQualification, 0, false, false, std::nullopt};
+      CLog::Log(LOGINFO, "WAYLAND-SDR-RESERVATION-PROBE result=RESERVED_VULKAN_OWNED owner={} mailbox={} surface={} predecessor={}", static_cast<int>(command.authorization.owner), command.mailboxGeneration,
+                desired.surfaceIdentity.generation, static_cast<int>(predecessor.kind));
       return;
     }
   }

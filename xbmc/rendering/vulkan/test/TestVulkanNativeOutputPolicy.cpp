@@ -340,6 +340,43 @@ TEST(VulkanNativeOutputPolicyTest, StalePolicyGenerationCannotEnterCandidateReal
   EXPECT_NE(current.generation, stale.generation);
 }
 
+TEST(VulkanNativeOutputPolicyTest, SdrUnsetIsCarriedOnlyByAnSdrFrame)
+{
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  CWinSystemWaylandVulkan system;
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ShouldIssueSdrUnsetForTest(system, true))
+      << "a PQ predecessor frame must leave the unissued reservation for the SDR successor";
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::ShouldIssueSdrUnsetForTest(system, false));
+}
+
+TEST(VulkanNativeOutputPolicyTest, UnsentSdrReservationAllowsRetryCommitButIssuedOneBlocksIt)
+{
+  using KODI::RENDERING::VULKAN::VulkanSdrDescriptionSettlementIdentity;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+  using KODI::WINDOWING::PresentationSurfaceIdentity;
+
+  const PresentationSurfaceIdentity surface{51};
+  const PresentationSurfaceIdentity otherSurface{52};
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ShouldDeferSdrRetryCommitForTest(
+      false, surface, std::nullopt));
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ShouldDeferSdrRetryCommitForTest(
+      true, surface, std::nullopt))
+      << "an unsent reservation has not changed buffered surface state and must not block retry "
+         "or shutdown commits";
+
+  const VulkanSdrDescriptionSettlementIdentity issued{{1}, 2, surface, {3}, 4, 5, 6, 7};
+  ASSERT_TRUE(issued.IsValid());
+  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::ShouldDeferSdrRetryCommitForTest(
+      true, surface, issued));
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ShouldDeferSdrRetryCommitForTest(
+      true, otherSurface, issued))
+      << "an issued unset only blocks a commit for its exact surface generation";
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ShouldDeferSdrRetryCommitForTest(
+      false, surface, issued));
+}
+
 TEST(VulkanNativeOutputPolicyTest, SystemNeutralGuiOnlyPathDoesNotRequireVideoPolicyOwner)
 {
   const auto recipe = TEST::GuiOnlyRecipe();

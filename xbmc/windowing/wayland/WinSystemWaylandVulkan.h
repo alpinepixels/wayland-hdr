@@ -328,6 +328,13 @@ private:
     FAILED_CLOSED,
   };
 
+  [[nodiscard]] static bool ShouldIssueVulkanSdrUnset(PqFrameReadiness readiness) noexcept;
+  [[nodiscard]] static bool ShouldDeferSdrNonSubmissionCommit(
+      bool reservationOpen,
+      KODI::WINDOWING::PresentationSurfaceIdentity commitSurface,
+      const std::optional<KODI::RENDERING::VULKAN::VulkanSdrDescriptionSettlementIdentity>&
+          settlement) noexcept;
+
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
   [[nodiscard]] bool IsExactTransferredSurfaceBindingForActiveSuccessor(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& predecessor,

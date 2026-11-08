@@ -94,6 +94,19 @@ bool RequestIdleOutputTransition(CRenderManager& renderManager)
               request ? request->generation : 0,
               request ? static_cast<int>(request->domain) : -1,
               request ? static_cast<int>(request->participants) : -1);
+    // The retained application request describes the SDR GUI the runtime successor renders,
+    // but only the canonical idle SDR_UNSET command opens the surface-level SDR reservation
+    // that removes a committed PQ image description. Without it the PQ description survives
+    // under SDR GUI frames. ColorManager stands down for Vulkan-owned surfaces and the
+    // Vulkan present hook performs the single unset, settled on PRESENTED.
+    if (accepted && guiMode == GuiOutputMode::SDR)
+    {
+      const bool idleSdr = renderManager.RequestCanonicalIdleSdrSuccessor();
+      CLog::Log(idleSdr ? LOGINFO : LOGWARNING,
+                "OUTPUT-IDLE-TRANSITION state=SURFACE_SDR_UNSET_REQUESTED result={} "
+                "authority=SYSTEM_NEUTRAL",
+                idleSdr ? "PUBLISHED" : "REJECTED");
+    }
     return accepted;
   }
 

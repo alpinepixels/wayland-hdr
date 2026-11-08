@@ -19,6 +19,23 @@ namespace KODI::WINDOWING::WAYLAND::TEST
 class WaylandVulkanOutputRealizationTestAccess
 {
 public:
+  static bool ShouldIssueSdrUnsetForTest(CWinSystemWaylandVulkan& system, bool isPqFrame)
+  {
+    return system.ShouldIssueVulkanSdrUnset(
+        isPqFrame ? CWinSystemWaylandVulkan::PqFrameReadiness::STEADY_STATE
+                  : CWinSystemWaylandVulkan::PqFrameReadiness::NOT_PQ);
+  }
+
+  static bool ShouldDeferSdrRetryCommitForTest(
+      bool reservationOpen,
+      PresentationSurfaceIdentity commitSurface,
+      const std::optional<KODI::RENDERING::VULKAN::VulkanSdrDescriptionSettlementIdentity>&
+          settlement)
+  {
+    return CWinSystemWaylandVulkan::ShouldDeferSdrNonSubmissionCommit(
+        reservationOpen, commitSurface, settlement);
+  }
+
   static bool RecordFrameCallbackRenderPermission(CWinSystemWayland& system, bool ready,
                                                  uint64_t generation)
   {

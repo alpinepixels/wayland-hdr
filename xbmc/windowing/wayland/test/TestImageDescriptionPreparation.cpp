@@ -452,6 +452,27 @@ public:
     return claim.ticketId;
   }
 
+  static bool InstallUnissuedReservation(
+      CColorManager& manager,
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      const WaylandSdrUnsetOutputQualification& desired,
+      const WaylandSdrTransitionPredecessor& predecessor)
+  {
+    auto& coordinator = *manager.m_activeOutputTransactionCoordinator;
+    if (coordinator.SubmitPendingOutputSuccessor(command) !=
+        WaylandPendingOutputSuccessorStatus::ACCEPTED)
+      return false;
+    const WaylandSdrTransitionQualification qualification{command, desired, predecessor};
+    WaylandSdrTransitionLease lease;
+    if (coordinator.ReserveSdrTransition(qualification, lease) !=
+        WaylandSdrTransitionReservationStatus::RESERVED)
+      return false;
+    manager.m_vulkanRuntimeOwnsSurfaceTransaction = true;
+    manager.m_vulkanOwnedSdrTransition = CColorManager::VulkanOwnedSdrTransition{
+        lease, [qualification] { return qualification; }, 0, false, false, std::nullopt};
+    return true;
+  }
+
   static void TerminateForSurface(CColorManager& manager, PresentationSurfaceIdentity surface)
   {
     manager.UnsetSurfaceForIdentity(surface);
@@ -567,6 +588,34 @@ TEST(TestWaylandImageDescriptionPreparation,
 
   CColorManagerTestAccess::TerminateForSurface(*manager, replacementSurface);
   EXPECT_FALSE(manager->HasOpenVulkanSdrReservation(replacementSurface));
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     VulkanOwnedUnissuedSdrReservationSurvivesUntilSupersessionOrSurfaceTeardown)
+{
+  CConnection connection;
+  auto manager = CColorManagerTestAccess::Create(connection);
+  const auto desired = SdrQualification();
+  const auto command = SdrCommand(desired.authorization, 191, 51);
+  const WaylandSdrTransitionPredecessor predecessor{
+      WaylandSdrTransitionPredecessorKind::ABSENT, std::nullopt};
+  ASSERT_TRUE(CColorManagerTestAccess::InstallUnissuedReservation(
+      *manager, command, desired, predecessor));
+
+  EXPECT_TRUE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+  EXPECT_FALSE(manager->GetActiveOutputSnapshot())
+      << "opening an unsent reservation does not publish physical colour authority";
+
+  auto otherSurface = desired.surfaceIdentity;
+  ++otherSurface.generation;
+  CColorManagerTestAccess::TerminateForSurface(*manager, otherSurface);
+  EXPECT_TRUE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity))
+      << "an unrelated surface teardown cannot consume the reservation";
+
+  CColorManagerTestAccess::TerminateForSurface(*manager, desired.surfaceIdentity);
+  EXPECT_FALSE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+  EXPECT_FALSE(manager->GetActiveOutputSnapshot())
+      << "surface teardown retires the unissued obligation without claiming SDR was presented";
 }
 #endif // HAS_WAYLAND_COLOR_MANAGEMENT
 

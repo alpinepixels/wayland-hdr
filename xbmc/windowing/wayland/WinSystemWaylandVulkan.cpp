@@ -24,6 +24,7 @@
 
 #if defined(HAVE_LIBVA)
 #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+#include <atomic>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -2600,6 +2601,20 @@ void CWinSystemWaylandVulkan::EndGuiComposite()
   m_guiRenderExecuted = false;
 }
 
+bool CWinSystemWaylandVulkan::ShouldIssueVulkanSdrUnset(PqFrameReadiness readiness) noexcept
+{
+  return readiness == PqFrameReadiness::NOT_PQ;
+}
+
+bool CWinSystemWaylandVulkan::ShouldDeferSdrNonSubmissionCommit(
+    bool reservationOpen,
+    KODI::WINDOWING::PresentationSurfaceIdentity commitSurface,
+    const std::optional<VulkanSdrDescriptionSettlementIdentity>& settlement) noexcept
+{
+  return reservationOpen && commitSurface.IsValid() && settlement && settlement->IsValid() &&
+         settlement->surface == commitSurface;
+}
+
 void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
 {
   const bool genericSdrDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
@@ -4183,20 +4198,43 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                             std::optional<WaylandSdrPresentationBinding> sdrPresentationBinding;
                             const auto beforeNativePresent =
                                 [this, runtime, presentationTarget = *presentationTarget,
-                                 nativeTarget, presentationFeedbackId,
+                                 nativeTarget, presentationFeedbackId, pqReadiness,
                                  &sdrPresentationBinding](
                                     const KODI::RENDERING::VULKAN::VulkanWaylandAcquiredImage& acquired)
                                 {
                                   const auto surface = presentationTarget.identity.surface;
                                   if (!HasOpenVulkanSdrReservation(surface))
-                                    return true;
-                                  const auto failUnissuedReservation = [this, surface]()
                                   {
+                                    if (m_pqSurfaceActivation.SurfaceCarriesCommittedDescription(
+                                            surface))
+                                    {
+                                      static std::atomic<uint64_t> loggedSurface{0};
+                                      if (loggedSurface.exchange(surface.generation + 1) !=
+                                          surface.generation + 1)
+                                        CLog::Log(LOGWARNING,
+                                                  "VULKAN-SDR-UNSET-PROBE result=NO_RESERVATION "
+                                                  "surface={} feedback={}",
+                                                  surface.generation, presentationFeedbackId);
+                                    }
+                                    return true;
+                                  }
+                                  // Only an SDR frame may carry the unset. A PQ predecessor
+                                  // still presenting leaves the unissued reservation for the
+                                  // SDR successor's first present.
+                                  if (!ShouldIssueVulkanSdrUnset(pqReadiness))
+                                    return true;
+                                  const auto failUnissuedReservation = [this, surface](
+                                                                           const char* reason)
+                                  {
+                                    CLog::Log(LOGWARNING,
+                                              "VULKAN-SDR-UNSET-PROBE result=RESERVATION_FAILED "
+                                              "reason={} surface={}",
+                                              reason, surface.generation);
                                     static_cast<void>(FailVulkanOwnedSdrReservation(surface));
                                     return false;
                                   };
                                   if (!nativeTarget || presentationFeedbackId == 0)
-                                    return failUnissuedReservation();
+                                    return failUnissuedReservation("NO_TARGET_OR_FEEDBACK");
                                   const WaylandSdrPresentationBinding binding{
                                       presentationFeedbackId,
                                       surface,
@@ -4207,10 +4245,10 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                       nativeTarget->swapchainGeneration,
                                       acquired.imageGeneration};
                                   if (!binding.IsValid())
-                                    return failUnissuedReservation();
+                                    return failUnissuedReservation("BINDING_INVALID");
                                   if (!AssociateVulkanSdrPresentationFeedback(
                                           presentationFeedbackId, binding))
-                                    return failUnissuedReservation();
+                                    return failUnissuedReservation("FEEDBACK_ASSOCIATION_REJECTED");
                                   const VulkanSdrDescriptionSettlementIdentity settlement{
                                       runtime->OwnerInstanceIdentity(), runtime->Generation(),
                                       nativeTarget->surface, nativeTarget->drawable,
@@ -4222,13 +4260,13 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                   {
                                     static_cast<void>(CancelVulkanSdrPresentationFeedback(
                                         presentationFeedbackId, binding));
-                                    return failUnissuedReservation();
+                                    return failUnissuedReservation("CANNOT_RECORD_UNSET");
                                   }
                                   if (!IssueVulkanOwnedSdrUnset(binding))
                                   {
                                     static_cast<void>(CancelVulkanSdrPresentationFeedback(
                                         presentationFeedbackId, binding));
-                                    return failUnissuedReservation();
+                                    return failUnissuedReservation("ISSUE_REJECTED");
                                   }
                                   const auto prior = m_pqSurfaceActivation.SdrDescriptionSettlement();
                                   const bool recorded = prior
@@ -4240,6 +4278,11 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                     return false;
                                   }
                                   sdrPresentationBinding = binding;
+                                  CLog::Log(LOGINFO,
+                                            "VULKAN-SDR-UNSET-PROBE result=ISSUED surface={} "
+                                            "feedback={} rebind={}",
+                                            surface.generation, presentationFeedbackId,
+                                            prior.has_value());
                                   return true;
                                 };
                             auto outcome = runtime->PresentCompletedOutputForPresentationTarget(
@@ -4271,10 +4314,14 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                          presentationTarget->identity.surface))
                             {
                               // The native-present hook did not issue an unset for this attempt.
-                              // Retire only the unissued reservation; if it is already in flight,
-                              // FailVulkanOwnedSdrReservation deliberately leaves it intact.
-                              static_cast<void>(FailVulkanOwnedSdrReservation(
-                                  presentationTarget->identity.surface));
+                              // An unissued reservation has no native side effect, so keep it
+                              // for the next SDR submission; supersession and surface teardown
+                              // remain its terminal boundaries.
+                              CLog::Log(LOGINFO,
+                                        "VULKAN-SDR-UNSET-PROBE result=RESERVATION_KEPT "
+                                        "reason=PRESENT_NOT_SUBMITTED disposition={} surface={}",
+                                        static_cast<int>(outcome.presentation),
+                                        presentationTarget->identity.surface.generation);
                             }
                             if (outcome.presentation ==
                                     VulkanRuntimeBundle::VulkanNativePresentationDisposition::
@@ -4795,11 +4842,14 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       bootstrapFirstCandidateFrameCallback)
   {
     const auto commitSurface = GetPresentationSurfaceIdentity();
-    if (commitSurface && HasOpenVulkanSdrReservation(*commitSurface))
+    const auto issuedUnset = m_pqSurfaceActivation.SdrDescriptionSettlement();
+    if (ShouldDeferSdrNonSubmissionCommit(
+            commitSurface && HasOpenVulkanSdrReservation(*commitSurface),
+            commitSurface.value_or(PresentationSurfaceIdentity{}), issuedUnset))
     {
-      // The reservation protects the next surface commit for the exact SDR WSI submission.
-      // A callback-only/retry commit here could consume a buffered unset without that frame.
-      static_cast<void>(FailVulkanOwnedSdrReservation(*commitSurface));
+      // Only an issued, unsettled unset is buffered surface state. A callback-only/retry commit
+      // here could consume it without its SDR frame, so skip the commit. An unissued
+      // reservation buffers nothing and must not block retry commits (shutdown drains on them).
       disposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
     }
     else
