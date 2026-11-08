@@ -163,6 +163,60 @@ TEST(VulkanOutputTransformContractTest, CandidateGuiOnlySdrHasExactNonVideoAutho
                    .IsValid());
 }
 
+TEST(VulkanOutputTransformContractTest, NativeSdrVideoCandidateUsesExactPreparationIdentity)
+{
+  OutputEnvironmentSnapshot environment;
+  environment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = 203.0F;
+  environment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  environment.displayGeneration = 4;
+  environment.settingsGeneration = 7;
+  const OutputRealizationIntent intent{{9, 3}, OutputColorTransfer::SDR,
+                                       OutputColorPrimaries::BT709, 203.0F};
+  const KODI::WINDOWING::RuntimeOutputRequest request{
+      13, KODI::WINDOWING::RuntimeOutputDomain::SDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  const PresentationTargetOutputProjection projection{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  const auto format = BuildPresentationTargetFormatAlphaRequirements(projection);
+  ASSERT_TRUE(format);
+  const auto identity = BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{5},
+      KODI::WINDOWING::PresentationDrawableGeneration{6}, projection, *format);
+  ASSERT_TRUE(identity);
+  const VulkanNativeSdrVideoPreparationIdentity preparation{
+      {8, 21, 3}, 17, {9, 3}, {22}, *identity};
+
+  const auto resolved = ResolveVulkanNativeSdrVideoOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), intent, OutputColorRange::FULL,
+      environment, request, preparation);
+  ASSERT_TRUE(resolved.IsValid());
+  EXPECT_EQ(resolved.contract->runtimeOutputRequest, request);
+  EXPECT_EQ(resolved.contract->nativeSdrVideoPreparation, preparation);
+  EXPECT_FALSE(resolved.contract->videoProvenance);
+  EXPECT_EQ(resolved.contract->encoding, OutputEncoding::SDR_BT709);
+
+  auto missingRequest = *resolved.contract;
+  missingRequest.runtimeOutputRequest.reset();
+  EXPECT_FALSE(missingRequest.IsValid());
+
+  auto wrongRequest = request;
+  wrongRequest.participants = KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY;
+  EXPECT_FALSE(ResolveVulkanNativeSdrVideoOutputTransformContract(
+                   Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), intent,
+                   OutputColorRange::FULL, environment, wrongRequest, preparation)
+                   .IsValid());
+  auto stalePreparation = preparation;
+  stalePreparation.intentGeneration = 0;
+  EXPECT_FALSE(ResolveVulkanNativeSdrVideoOutputTransformContract(
+                   Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), intent,
+                   OutputColorRange::FULL, environment, request, stalePreparation)
+                   .IsValid());
+}
+
 TEST(VulkanOutputTransformContractTest, PreservesOutputFactsAndGenerations)
 {
   const auto result = ResolveVulkanOutputTransformContract(

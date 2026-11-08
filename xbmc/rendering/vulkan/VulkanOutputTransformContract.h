@@ -2,6 +2,8 @@
 
 #include "VulkanCompositionTargetPool.h"
 #include "cores/VideoPlayer/VideoOutputContractBuilder.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "cores/VideoPlayer/PresentationTargetIdentity.h"
 #include "windowing/RuntimeOutputRequest.h"
 
 #include <optional>
@@ -14,6 +16,26 @@ struct OutputEnvironmentSnapshot;
 namespace KODI::RENDERING::VULKAN
 {
 struct VulkanRuntimePqOutputContract;
+
+//! Exact source-preparation identity for an SDR VIDEO_GUI candidate. It grants no execution or
+//! presentation authority; it binds candidate-owned output facts to their validated source intent.
+struct VulkanNativeSdrVideoPreparationIdentity
+{
+  ::VideoPictureIdentity source;
+  uint64_t intentGeneration{};
+  KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy;
+  KODI::VIDEO::PresentationTargetGeneration presentationGeneration;
+  KODI::VIDEO::PresentationTargetIdentity presentationIdentity;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return source.IsPresentationAdmissible() && intentGeneration != 0 &&
+           outputPolicy.IsValid() && presentationGeneration.IsValid() &&
+           presentationIdentity.IsValid();
+  }
+  friend bool operator==(const VulkanNativeSdrVideoPreparationIdentity&,
+                         const VulkanNativeSdrVideoPreparationIdentity&) = default;
+};
 
 struct VulkanOutputTransformInput
 {
@@ -56,6 +78,7 @@ struct VulkanOutputTransformContract
   // transforms have no VideoOutputContractGenerations and leave this absent.
   std::optional<KODI::VIDEO::VideoOutputContractGenerations> videoProvenance;
   std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
+  std::optional<VulkanNativeSdrVideoPreparationIdentity> nativeSdrVideoPreparation;
 
   [[nodiscard]] bool IsValid() const noexcept;
   [[nodiscard]] bool HasValidVideoProvenance() const noexcept;
@@ -108,4 +131,14 @@ struct VulkanOutputTransformResolveResult
     KODI::VIDEO::OutputColorRange range,
     const KODI::VIDEO::OutputEnvironmentSnapshot& environment,
     const KODI::WINDOWING::RuntimeOutputRequest& request) noexcept;
+
+//! Builds an SDR output transform from immutable candidate facts for a native VIDEO_GUI
+//! successor. Source preparation, output policy and nominated PTA target remain exactly bound.
+[[nodiscard]] VulkanOutputTransformResolveResult ResolveVulkanNativeSdrVideoOutputTransformContract(
+    const VulkanOutputTransformInput& input,
+    const KODI::VIDEO::OutputRealizationIntent& intent,
+    KODI::VIDEO::OutputColorRange range,
+    const KODI::VIDEO::OutputEnvironmentSnapshot& environment,
+    const KODI::WINDOWING::RuntimeOutputRequest& request,
+    const VulkanNativeSdrVideoPreparationIdentity& preparation) noexcept;
 } // namespace KODI::RENDERING::VULKAN

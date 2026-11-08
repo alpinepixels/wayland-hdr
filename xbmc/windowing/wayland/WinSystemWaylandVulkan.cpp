@@ -593,7 +593,9 @@ void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
             sdrBinding.runtimeOwner, sdrBinding.runtimeGeneration, sdrBinding.surface,
             sdrBinding.targetIdentity.drawable, sdrBinding.targetGeneration.value,
             sdrBinding.swapchainGeneration, sdrBinding.feedbackId, sdrBinding.imageGeneration};
-        if (!m_pqSurfaceActivation.MarkDescriptionUnset(settlement))
+        // Nothing to clear when the unset was issued over an already-untagged surface.
+        const bool trackedUnset = m_pqSurfaceActivation.SdrDescriptionSettlement().has_value();
+        if (trackedUnset && !m_pqSurfaceActivation.MarkDescriptionUnset(settlement))
         {
           m_pqSurfaceActivation.PoisonSurface(sdrBinding.surface);
           CLog::LogF(LOGERROR,
@@ -4255,7 +4257,14 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                       nativeTarget->presentationGeneration,
                                       nativeTarget->swapchainGeneration, presentationFeedbackId,
                                       acquired.imageGeneration};
-                                  if (!m_pqSurfaceActivation.CanRecordDescriptionUnsetIssued(
+                                  // A surface without a committed PQ description is already
+                                  // untagged: the unset is a protocol no-op, but the reservation
+                                  // still needs this exact SDR present to settle on PRESENTED.
+                                  const bool carriesDescription =
+                                      m_pqSurfaceActivation.SurfaceCarriesCommittedDescription(
+                                          surface);
+                                  if (carriesDescription &&
+                                      !m_pqSurfaceActivation.CanRecordDescriptionUnsetIssued(
                                           settlement))
                                   {
                                     static_cast<void>(CancelVulkanSdrPresentationFeedback(
@@ -4269,7 +4278,9 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                     return failUnissuedReservation("ISSUE_REJECTED");
                                   }
                                   const auto prior = m_pqSurfaceActivation.SdrDescriptionSettlement();
-                                  const bool recorded = prior
+                                  const bool recorded = !carriesDescription && !prior
+                                      ? true
+                                      : prior
                                       ? m_pqSurfaceActivation.RebindDescriptionUnsetFeedback(settlement)
                                       : m_pqSurfaceActivation.RecordDescriptionUnsetIssued(settlement);
                                   if (!recorded)
@@ -6480,6 +6491,57 @@ void CWinSystemWaylandVulkan::ConsumeRuntimeContentRequirement() noexcept
         publication, *currentRequest, snapshots->outputEnvironment, outputState, *outputDescription);
     if (preparation)
       OnVideoOutputPreparationRequested(*preparation);
+    return;
+  }
+
+  // Native SDR VIDEO_GUI over a committed PQ surface (HDR -> SDR live switch). The SDR source's
+  // first pictures are refused by the active PQ runtime, so AddVideoPicture() cannot be relied on
+  // to emit the native SDR preparation request before this changed application request reaches
+  // runtime replacement. Publish it here, on the same owner pass and before
+  // ConsumeVideoOutputPreparationRequest(), from the exact publication and application request,
+  // so the successor gate sees an SDR preparation intent instead of a non-stageable change.
+  const auto surface = GetPresentationSurfaceIdentity();
+  if (publication.requirement == KODI::WINDOWING::RuntimeContentRequirement::SDR &&
+      currentRequest && currentRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+      currentRequest->participants == KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+      m_renderManager && surface && m_pqSurfaceActivation.SurfaceCarriesCommittedDescription(*surface))
+  {
+    const auto snapshots = GetVideoColorPolicyAuthority().GetPublished();
+    if (!snapshots || !snapshots->HasValidGenerations() ||
+        snapshots->display.generation != publication.displayPolicyGeneration ||
+        !snapshots->outputEnvironment.IsValidForDisplay(publication.displayPolicyGeneration) ||
+        !snapshots->outputEnvironment.HasAuthoritativeGuiFacts() ||
+        !snapshots->outputEnvironment.range)
+    {
+      CLog::Log(LOGWARNING, "NATIVE-SDR-PREPARATION result=SNAPSHOT_UNAVAILABLE");
+      return;
+    }
+
+    KODI::VIDEO::VideoOutputColorState outputState;
+    outputState.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+    outputState.mode = KODI::VIDEO::VideoOutputMode::SDR;
+    outputState.renderTarget.mode = snapshots->renderer.renderTargetMode;
+    outputState.outputSignal.decision = KODI::VIDEO::OutputStaticMetadataDecision::OMIT;
+    if (!KODI::VIDEO::IsVideoColorOutputStateValid(outputState))
+    {
+      CLog::Log(LOGWARNING, "NATIVE-SDR-PREPARATION result=OUTPUT_STATE_INVALID");
+      return;
+    }
+    const auto outputDescription = KODI::VIDEO::BuildOutputImageDescriptionPreparationContract(
+        outputState, *snapshots->outputEnvironment.range);
+    if (!outputDescription)
+    {
+      CLog::Log(LOGWARNING, "NATIVE-SDR-PREPARATION result=DESCRIPTION_UNAVAILABLE");
+      return;
+    }
+    const auto preparation = m_renderManager->CreateVideoOutputPreparationRequestForOutput(
+        publication, *currentRequest, snapshots->outputEnvironment, outputState, *outputDescription);
+    CLog::Log(preparation ? LOGDEBUG : LOGWARNING,
+              "NATIVE-SDR-PREPARATION result={} requestGeneration={} source={}:{}",
+              preparation ? "REQUESTED" : "REJECTED", currentRequest->generation,
+              publication.sourceEpoch, publication.sourceSequence);
+    if (preparation)
+      OnVideoOutputPreparationRequested(*preparation);
   }
 }
 
@@ -6553,6 +6615,26 @@ void CWinSystemWaylandVulkan::ConsumeRuntimeOutputRequest() noexcept
     }
     if (request->domain != RuntimeOutputDomain::SDR)
       return;
+
+    // A native SDR VIDEO_GUI preparation intent (HDR -> SDR live switch) owns this request in the
+    // same way the PQ intent owns an HDR request above: it was published for this exact
+    // application request together with its SDR PREPARING target. Do not treat it as an
+    // abandoned PQ preparation and cancel the target it just nominated.
+    {
+      const auto& intent = m_runtimeRecipe.videoOutputPreparationIntent;
+      if (m_runtimeRecipe.runtimeOutputRequest == request && intent && intent->IsValid() &&
+          intent->desiredEncoding == OutputEncoding::SDR_BT709 &&
+          intent->desiredMode == VideoOutputMode::SDR &&
+          m_runtimeRecipe.outputPolicy.encoding == OutputSurfaceEncoding::SDR &&
+          m_runtimeRecipe.outputPolicy.outputPrimaries == OutputColorPrimaries::BT709)
+      {
+        CLog::Log(LOGINFO,
+                  "RUNTIME-OUTPUT-REQUEST result=OWNED_BY_NATIVE_SDR_INTENT generation={} intent={}",
+                  request->generation, intent->intentGeneration);
+        clearRequest();
+        return;
+      }
+    }
 
     const auto policy = m_outputPolicyAuthority.RequestSystemNeutral(OutputSurfaceEncoding::SDR,
                                                                      OutputColorPrimaries::BT709);
@@ -6832,8 +6914,25 @@ void CWinSystemWaylandVulkan::AdmitStagedRuntimeOutputCandidate() noexcept
 void CWinSystemWaylandVulkan::OnVideoOutputPreparationRequested(
     const KODI::VIDEO::VideoOutputPreparationRequest& request)
 {
-  const auto recordRequest = [&request](uint16_t result) noexcept
+  const auto recordRequest = [this, &request](uint16_t result) noexcept
   {
+    if (request.desiredEncoding == KODI::VIDEO::OutputEncoding::SDR_BT709)
+      CLog::Log(LOGDEBUG,
+                "VULKAN-VIDEO-PREPARE-MAILBOX result={} intent={} source={}:{}:{} pending={} "
+                "pendingIntent={} pendingSource={}:{}:{} pendingEncoding={}",
+                result, request.intentGeneration, request.sourceIdentity.epoch,
+                request.sourceIdentity.sequence, request.sourceIdentity.timelineGeneration,
+                m_pendingVideoOutputPreparation.has_value(),
+                m_pendingVideoOutputPreparation ? m_pendingVideoOutputPreparation->intentGeneration
+                                                : 0,
+                m_pendingVideoOutputPreparation
+                    ? m_pendingVideoOutputPreparation->sourceIdentity.epoch : 0,
+                m_pendingVideoOutputPreparation
+                    ? m_pendingVideoOutputPreparation->sourceIdentity.sequence : 0,
+                m_pendingVideoOutputPreparation
+                    ? m_pendingVideoOutputPreparation->sourceIdentity.timelineGeneration : 0,
+                m_pendingVideoOutputPreparation
+                    ? static_cast<int>(m_pendingVideoOutputPreparation->desiredEncoding) : -1);
     if (!KODI::UTILS::FlightRecorderIsEnabled())
       return;
     KODI::UTILS::RecordFlightEvent(
@@ -7223,6 +7322,13 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   desiredRecipe.outputTransitionCorrelation.reset();
   const auto oldScope = GetVideoOutputPreparationAuthority().CandidateScope();
   const bool published = m_runtimeController->SetRecipe(desiredRecipe);
+  CLog::Log(published ? LOGDEBUG : LOGWARNING,
+            "VULKAN-VIDEO-PREPARE-INTENT result=SET_RECIPE published={} intent={} desired={}/{} "
+            "target={} request={}/{}/{} oldScope={}",
+            published, intent.intentGeneration, static_cast<int>(intent.desiredEncoding),
+            static_cast<int>(intent.desiredMode), intent.presentationTargetGeneration.value,
+            runtimeOutputRequest->generation, static_cast<int>(runtimeOutputRequest->domain),
+            static_cast<int>(runtimeOutputRequest->participants), oldScope.has_value());
   if (published && oldScope)
   {
     const auto updated = m_runtimeController->StagedPreparationObservation();
@@ -7876,6 +7982,99 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
               runtimeOutputRequest->generation, runtime.Generation(),
               output.presentationGeneration, surfaceOwner->SurfaceGeneration(),
               environment->displayGeneration, environment->settingsGeneration);
+    return output;
+  }
+
+  // Native SDR VIDEO_GUI is a video candidate, but its output transform is a candidate-owned
+  // fact. The legacy collector below belongs to the currently active video runtime; during
+  // HDR->SDR that is the PQ predecessor and it correctly has no SDR surface preparation. Keep
+  // the active collector route for ordinary same-domain SDR, and resolve only this exact
+  // pre-nominated SDR candidate from its sealed preparation intent and candidate-local facts.
+  if (runtimeOutputRequest &&
+      runtimeOutputRequest->participants == RuntimeOutputParticipants::VIDEO_GUI &&
+      runtimeOutputRequest->domain == RuntimeOutputDomain::SDR && preparationIntent)
+  {
+    using namespace KODI::VIDEO;
+    const auto& environment = runtime.OutputEnvironment();
+    const auto* const surfaceOwner = runtime.WaylandTarget()
+                                         ? runtime.WaylandTarget()->SurfaceOwner()
+                                         : nullptr;
+    const auto& intent = *preparationIntent;
+    const auto& target = presentation.preparing;
+    const OutputPolicyGenerationIdentity candidatePolicy{outputPolicy->authorityIdentity,
+                                                          outputPolicy->generation};
+    const bool exactCandidate =
+        intent.IsValid() && intent.desiredEncoding == OutputEncoding::SDR_BT709 &&
+        intent.desiredMode == VideoOutputMode::SDR &&
+        !intent.outputProcessingIntent && intent.outputPolicyAuthorityIdentity ==
+                                                outputPolicy->authorityIdentity &&
+        intent.outputPolicyGeneration == outputPolicy->generation &&
+        intent.presentationTargetGeneration.IsValid() && target &&
+        target->generation.IsValid() && target->identity.IsValid() &&
+        intent.presentationTargetGeneration == target->generation &&
+        intent.presentationTargetIdentity == target->identity &&
+        target->identity.surface == snapshot.surfaceIdentity &&
+        target->identity.drawable.value == drawableGeneration &&
+        target->identity.output.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+        target->identity.output.primaries == OutputColorPrimaries::BT709 &&
+        target->identity.output.transfer == OutputColorTransfer::SDR &&
+        target->identity.output.targetEncoding == OutputEncoding::SDR_BT709 &&
+        outputPolicy->encoding == OutputSurfaceEncoding::SDR &&
+        outputPolicy->outputPrimaries == OutputColorPrimaries::BT709 && environment &&
+        environment->HasAuthoritativeGuiFacts() && environment->range &&
+        environment->guiReferenceWhiteNits &&
+        environment->displayGeneration == intent.displayPolicyGeneration &&
+        environment->settingsGeneration == intent.settingsPolicyGeneration &&
+        surfaceOwner && surfaceOwner->SurfaceIdentity() == snapshot.surfaceIdentity &&
+        runtime.VideoGraph();
+    if (!exactCandidate)
+      return fail("native_sdr_video_candidate_facts_invalid");
+
+    const auto domainContract =
+        ExpectedVideoGuiDomainContract(intent.desiredEncoding, intent.desiredMode);
+    if (!domainContract || domainContract->imageDescriptionResourceRequired ||
+        !intent.outputImageDescription ||
+        intent.outputImageDescription->encoding != OutputSurfaceEncoding::SDR ||
+        intent.outputImageDescription->primaries != OutputColorPrimaries::BT709 ||
+        intent.outputImageDescription->transfer != OutputColorTransfer::SDR ||
+        intent.outputImageDescription->range != *environment->range ||
+        intent.outputImageDescription->staticMetadata.masteringDisplay ||
+        intent.outputImageDescription->staticMetadata.contentLight)
+      return fail("native_sdr_video_preparation_contract_invalid");
+
+    const auto candidateIntent =
+        outputPolicy->MakeRealizationIntent(*environment->guiReferenceWhiteNits);
+    const VulkanOutputTransformInput transformInput{
+        preparation->target, preparation->executionContext, preparation->extent,
+        preparation->format, preparation->producedLayout, preparation->mode, true, true};
+    if (!candidateIntent)
+      return fail("native_sdr_video_candidate_intent_invalid");
+    const VulkanNativeSdrVideoPreparationIdentity sourcePreparation{
+        intent.sourceIdentity, intent.intentGeneration, candidatePolicy,
+        intent.presentationTargetGeneration, intent.presentationTargetIdentity};
+    const auto transform = ResolveVulkanNativeSdrVideoOutputTransformContract(
+        transformInput, *candidateIntent, *environment->range, *environment,
+        *runtimeOutputRequest, sourcePreparation);
+    if (!transform.IsValid())
+      return fail("native_sdr_video_candidate_transform_invalid",
+                  static_cast<int>(transform.status));
+
+    output.intent = *candidateIntent;
+    output.contract = *transform.contract;
+    output.runtimeOutputRequest = *runtimeOutputRequest;
+    output.presentationGeneration = target->generation.value;
+    output.presentationTargetIdentity = target->identity;
+    output.outputPipelineApi = m_runtimeRecipe.outputPipelineApi;
+    output.outputImageApi = m_runtimeRecipe.outputImageApi;
+    output.outputOffscreenApi = m_runtimeRecipe.outputOffscreenApi;
+    CLog::Log(LOGDEBUG,
+              "VULKAN_OUTPUT_RESOLVE stage=NATIVE_SDR_VIDEO_CANDIDATE status=SUCCESS "
+              "requestGeneration={} intent={} source={}:{}:{} runtimeGeneration={} "
+              "presentationGeneration={} surfaceGeneration={}",
+              runtimeOutputRequest->generation, intent.intentGeneration,
+              intent.sourceIdentity.epoch, intent.sourceIdentity.sequence,
+              intent.sourceIdentity.timelineGeneration, runtime.Generation(),
+              output.presentationGeneration, surfaceOwner->SurfaceGeneration());
     return output;
   }
 

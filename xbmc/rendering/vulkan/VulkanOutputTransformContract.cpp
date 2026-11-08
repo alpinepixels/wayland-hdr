@@ -57,15 +57,22 @@ bool AdmitsMode(VulkanCompositionWorkingMode mode, const VideoOutputContracts& c
 
 bool VulkanOutputTransformContract::IsValid() const noexcept
 {
-  const bool requestAndVideoAuthorityDisjoint =
-      !runtimeOutputRequest ||
-      (runtimeOutputRequest->IsValid() &&
+  const bool sdrOutput = encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+                         surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+                         primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+                         transfer == KODI::VIDEO::OutputColorTransfer::SDR;
+  const bool guiOnlyRequest =
+      (!runtimeOutputRequest && !nativeSdrVideoPreparation) ||
+      (runtimeOutputRequest && runtimeOutputRequest->IsValid() &&
        runtimeOutputRequest->participants == KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
        runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
-       !videoProvenance && encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
-       surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
-       primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
-       transfer == KODI::VIDEO::OutputColorTransfer::SDR);
+       !videoProvenance && !nativeSdrVideoPreparation && sdrOutput);
+  const bool nativeSdrVideoRequest =
+      runtimeOutputRequest && runtimeOutputRequest->IsValid() &&
+      runtimeOutputRequest->participants == KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+      runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+      !videoProvenance && nativeSdrVideoPreparation && nativeSdrVideoPreparation->IsValid() &&
+      sdrOutput;
   return inputTarget.IsValid() && inputExecutionContext.IsValid() &&
          inputTarget.executionContext == inputExecutionContext && inputExtent.width != 0 &&
          inputExtent.height != 0 && inputFormat == VulkanGuiWorkingTargetContract::FORMAT &&
@@ -73,7 +80,7 @@ bool VulkanOutputTransformContract::IsValid() const noexcept
          inputPremultipliedAlpha && outputWidth != 0 && outputHeight != 0 && channelDepth != 0 &&
          encoding != KODI::VIDEO::OutputEncoding::INVALID &&
          targetFormat != KODI::VIDEO::VideoRenderTargetFormat::RGBA8 &&
-         requestAndVideoAuthorityDisjoint &&
+         (guiOnlyRequest || nativeSdrVideoRequest) &&
          std::isfinite(sdrReferenceWhiteNits) && sdrReferenceWhiteNits > 0.0F &&
          (!videoProvenance || ValidGenerations(*videoProvenance));
 }
@@ -283,6 +290,76 @@ VulkanOutputTransformResolveResult ResolveVulkanGuiOnlySdrOutputTransformContrac
   contract.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
   contract.sdrReferenceWhiteNits = *intent.referenceWhiteNits;
   contract.runtimeOutputRequest = request;
+  if (!contract.IsValid())
+  {
+    result.status = VulkanOutputTransformResolveStatus::INVALID_OUTPUT_CONTRACT;
+    return result;
+  }
+  result.status = VulkanOutputTransformResolveStatus::VALID;
+  result.contract = std::move(contract);
+  return result;
+}
+
+VulkanOutputTransformResolveResult ResolveVulkanNativeSdrVideoOutputTransformContract(
+    const VulkanOutputTransformInput& input,
+    const KODI::VIDEO::OutputRealizationIntent& intent,
+    KODI::VIDEO::OutputColorRange range,
+    const KODI::VIDEO::OutputEnvironmentSnapshot& environment,
+    const KODI::WINDOWING::RuntimeOutputRequest& request,
+    const VulkanNativeSdrVideoPreparationIdentity& preparation) noexcept
+{
+  using namespace KODI::VIDEO;
+  VulkanOutputTransformResolveResult result;
+  if (!input.target.IsValid() || !input.executionContext.IsValid() ||
+      input.target.executionContext != input.executionContext || input.extent.width == 0 ||
+      input.extent.height == 0 || input.format != VulkanGuiWorkingTargetContract::FORMAT ||
+      input.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+      input.mode != VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
+      !input.referenceWhiteIsSdr || !input.premultipliedAlpha)
+  {
+    result.status = VulkanOutputTransformResolveStatus::INVALID_COMPOSITION_TARGET;
+    return result;
+  }
+  if (!request.IsValid() || request.domain != KODI::WINDOWING::RuntimeOutputDomain::SDR ||
+      request.participants != KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI ||
+      !preparation.IsValid() || !intent.IsValid() ||
+      intent.transfer != OutputColorTransfer::SDR ||
+      intent.outputPrimaries != OutputColorPrimaries::BT709 || !intent.referenceWhiteNits ||
+      !std::isfinite(*intent.referenceWhiteNits) || *intent.referenceWhiteNits <= 0.0F ||
+      !environment.Identity().IsValid() || !environment.HasAuthoritativeGuiFacts() ||
+      !environment.range || *environment.range != range || !environment.guiReferenceWhiteNits ||
+      *environment.guiReferenceWhiteNits != *intent.referenceWhiteNits ||
+      preparation.presentationIdentity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      preparation.presentationIdentity.output.primaries != OutputColorPrimaries::BT709 ||
+      preparation.presentationIdentity.output.transfer != OutputColorTransfer::SDR ||
+      preparation.presentationIdentity.output.range != range ||
+      preparation.presentationIdentity.output.targetEncoding != OutputEncoding::SDR_BT709)
+  {
+    result.status = VulkanOutputTransformResolveStatus::REFERENCE_WHITE_UNQUALIFIED;
+    return result;
+  }
+
+  VulkanOutputTransformContract contract;
+  contract.inputTarget = input.target;
+  contract.inputExecutionContext = input.executionContext;
+  contract.inputExtent = input.extent;
+  contract.inputFormat = input.format;
+  contract.inputLayout = input.layout;
+  contract.inputMode = input.mode;
+  contract.inputReferenceWhiteIsSdr = true;
+  contract.inputPremultipliedAlpha = true;
+  contract.surfaceEncoding = OutputSurfaceEncoding::SDR;
+  contract.primaries = OutputColorPrimaries::BT709;
+  contract.transfer = OutputColorTransfer::SDR;
+  contract.range = range;
+  contract.channelDepth = 8;
+  contract.encoding = OutputEncoding::SDR_BT709;
+  contract.outputWidth = input.extent.width;
+  contract.outputHeight = input.extent.height;
+  contract.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  contract.sdrReferenceWhiteNits = *intent.referenceWhiteNits;
+  contract.runtimeOutputRequest = request;
+  contract.nativeSdrVideoPreparation = preparation;
   if (!contract.IsValid())
   {
     result.status = VulkanOutputTransformResolveStatus::INVALID_OUTPUT_CONTRACT;

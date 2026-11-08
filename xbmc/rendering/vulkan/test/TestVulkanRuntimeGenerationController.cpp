@@ -3473,6 +3473,92 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
 }
 
 TEST_F(VulkanRuntimeGenerationControllerTest,
+       NativeSdrCandidateBuildFailureRetainsPredecessorAndCoalescesRoutineSourceRefresh)
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+
+  PublishInitial();
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_TRUE(predecessor->IsActive());
+  host.allowActiveSuccessorPreparation = true;
+
+  auto recipe = host.builtRecipes.back();
+  recipe.outputEnvironment = TEST::OutputEnvironment(1, 2, 203.0F);
+  recipe.runtimeOutputRequest = RuntimeOutputRequest{81, RuntimeOutputDomain::SDR,
+                                                      RuntimeOutputParticipants::VIDEO_GUI};
+  recipe.videoRequest = VideoPreparationVideoRequest();
+  const auto snapshot = host.AcquireSnapshot();
+  ASSERT_TRUE(snapshot);
+  const auto range = recipe.outputEnvironment.range.value_or(OutputColorRange::FULL);
+  const PresentationTargetOutputProjection projection{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      range, OutputEncoding::SDR_BT709};
+  const auto format = BuildPresentationTargetFormatAlphaRequirements(projection);
+  ASSERT_TRUE(format);
+  const auto target = BuildPresentationTargetIdentity(snapshot->surfaceIdentity,
+                                                        snapshot->drawableGeneration,
+                                                        projection, *format);
+  ASSERT_TRUE(target);
+
+  VulkanVideoOutputPreparationIntent intent;
+  intent.sourceIdentity = {9, 1, 1};
+  intent.intentGeneration = 17;
+  intent.rendererLifecycleGeneration = 11;
+  intent.rendererExecutionGeneration = 12;
+  intent.rendererPolicyGeneration = 13;
+  intent.displayPolicyGeneration = recipe.outputEnvironment.displayGeneration;
+  intent.settingsPolicyGeneration = recipe.outputEnvironment.settingsGeneration;
+  intent.outputPolicyAuthorityIdentity = recipe.outputPolicy.authorityIdentity;
+  intent.outputPolicyGeneration = recipe.outputPolicy.generation;
+  intent.presentationTargetGeneration = {2};
+  intent.presentationTargetIdentity = *target;
+  intent.desiredEncoding = OutputEncoding::SDR_BT709;
+  intent.desiredMode = VideoOutputMode::SDR;
+  intent.outputImageDescription = OutputImageDescriptionContract{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR, range,
+      {}};
+  intent.desiredOutputState.encoding = OutputEncoding::SDR_BT709;
+  intent.desiredOutputState.mode = VideoOutputMode::SDR;
+  intent.desiredOutputState.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  intent.desiredOutputState.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  ASSERT_TRUE(intent.IsValid());
+  recipe.videoOutputPreparationIntent = intent;
+  ASSERT_TRUE(controller.SetRecipe(recipe));
+
+  host.failBuild = true;
+  const auto buildsBeforeFailure = host.builds.size();
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(host.builds.size(), buildsBeforeFailure + 1)
+      << "progress reason="
+      << TEST::VulkanRuntimeGenerationControllerTestAccess::LastProgressFailureReason(controller);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::ACTIVE);
+  EXPECT_TRUE(predecessor->CanAcceptNewWork());
+  EXPECT_TRUE(controller.CanBeginRender(controller.AdmittedGeneration()));
+
+  auto nextFrameRecipe = recipe;
+  ++nextFrameRecipe.videoOutputPreparationIntent->sourceIdentity.sequence;
+  ASSERT_TRUE(controller.SetRecipe(nextFrameRecipe));
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(host.builds.size(), buildsBeforeFailure + 1)
+      << "a routine source identity refresh does not retry the same failed native-SDR output "
+         "route once per frame";
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_TRUE(predecessor->CanAcceptNewWork());
+
+  // A newer application request is an explicit authority change and may retry the candidate.
+  nextFrameRecipe.runtimeOutputRequest->generation++;
+  ASSERT_TRUE(controller.SetRecipe(nextFrameRecipe));
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(host.builds.size(), buildsBeforeFailure + 2);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_TRUE(predecessor->CanAcceptNewWork());
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest,
        EnvironmentChangeReplacesCandidateWithoutChangingDrawable)
 {
   PublishInitial();

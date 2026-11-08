@@ -664,6 +664,75 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     }
   }
 
+  // A native SDR VIDEO_GUI source may advance while candidate construction is failing. Its
+  // source sequence does not change the candidate-owned SDR output graph requirements. Keep the
+  // exact failure latch for that same preparation contract so a new decoded frame cannot turn a
+  // missing route into one full candidate build per frame. A changed application request,
+  // target, policy, environment, or preparation contract remains the explicit retry event.
+  const auto sameNativeSdrPreparationFailureContract = [&]() noexcept {
+    if (!m_stagedPreparationFailure ||
+        m_stagedPreparationFailure->recipeRevision != m_recipeRevision || !m_hasRecipe ||
+        !m_recipe.videoOutputPreparationIntent || !recipe.videoOutputPreparationIntent ||
+        !m_recipe.runtimeOutputRequest ||
+        m_recipe.runtimeOutputRequest->domain != KODI::WINDOWING::RuntimeOutputDomain::SDR ||
+        m_recipe.runtimeOutputRequest->participants !=
+            KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI ||
+        m_recipe.runtimeOutputRequest != recipe.runtimeOutputRequest ||
+        m_recipe.outputPolicy != recipe.outputPolicy ||
+        m_recipe.outputEnvironment.Identity() != recipe.outputEnvironment.Identity() ||
+        m_recipe.surfaceIdentity != recipe.surfaceIdentity ||
+        m_recipe.videoRequest.has_value() != recipe.videoRequest.has_value())
+      return false;
+
+    const auto& previous = *m_recipe.videoOutputPreparationIntent;
+    const auto& next = *recipe.videoOutputPreparationIntent;
+    const auto nativeSdr = [](const VulkanVideoOutputPreparationIntent& intent) {
+      const auto domain = KODI::VIDEO::ExpectedVideoGuiDomainContract(intent.desiredEncoding,
+                                                                       intent.desiredMode);
+      return intent.IsValid() && domain && !domain->imageDescriptionResourceRequired &&
+             intent.desiredEncoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+             intent.desiredMode == KODI::VIDEO::VideoOutputMode::SDR &&
+             !intent.outputProcessingIntent;
+    };
+    const auto sameOutputState = [](const KODI::VIDEO::VideoOutputColorState& left,
+                                    const KODI::VIDEO::VideoOutputColorState& right) {
+      return left.encoding == right.encoding && left.mode == right.mode &&
+             left.renderTarget.minimumLuminanceNits == right.renderTarget.minimumLuminanceNits &&
+             left.renderTarget.peakLuminanceNits == right.renderTarget.peakLuminanceNits &&
+             left.renderTarget.luminanceSource == right.renderTarget.luminanceSource &&
+             left.outputSignal.decision == right.outputSignal.decision &&
+             left.outputSignal.equivalence == right.outputSignal.equivalence &&
+             KODI::VIDEO::HasSameStaticHdrMetadata(left.outputSignal.staticMetadata,
+                                                   right.outputSignal.staticMetadata);
+    };
+    const auto sameDescription = [](const auto& left, const auto& right) {
+      return left.has_value() == right.has_value() &&
+             (!left || (left->encoding == right->encoding && left->primaries == right->primaries &&
+                        left->transfer == right->transfer && left->range == right->range &&
+                        KODI::VIDEO::HasSameStaticHdrMetadata(left->staticMetadata,
+                                                             right->staticMetadata)));
+    };
+    return nativeSdr(previous) && nativeSdr(next) &&
+           previous.sourceIdentity.epoch == next.sourceIdentity.epoch &&
+           previous.sourceIdentity.timelineGeneration == next.sourceIdentity.timelineGeneration &&
+           next.sourceIdentity.sequence >= previous.sourceIdentity.sequence &&
+           previous.intentGeneration == next.intentGeneration &&
+           previous.rendererLifecycleGeneration == next.rendererLifecycleGeneration &&
+           previous.rendererExecutionGeneration == next.rendererExecutionGeneration &&
+           previous.rendererPolicyGeneration == next.rendererPolicyGeneration &&
+           previous.displayPolicyGeneration == next.displayPolicyGeneration &&
+           previous.settingsPolicyGeneration == next.settingsPolicyGeneration &&
+           previous.outputPolicyAuthorityIdentity == next.outputPolicyAuthorityIdentity &&
+           previous.outputPolicyGeneration == next.outputPolicyGeneration &&
+           previous.presentationTargetGeneration == next.presentationTargetGeneration &&
+           previous.presentationTargetIdentity == next.presentationTargetIdentity &&
+           previous.desiredEncoding == next.desiredEncoding &&
+           previous.desiredMode == next.desiredMode &&
+           sameOutputState(previous.desiredOutputState, next.desiredOutputState) &&
+           sameDescription(previous.outputImageDescription, next.outputImageDescription);
+  };
+  const bool retainNativeSdrPreparationFailure = sameNativeSdrPreparationFailureContract();
+
   ++m_recipeRevision;
   m_recipe = std::move(recipe);
   m_hasRecipe = true;
@@ -690,7 +759,10 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   }
   else
     RevokeStagedSuccessor("RECIPE_REPLACEMENT_NOT_EXECUTION_COMPATIBLE");
-  m_stagedPreparationFailure.reset();
+  if (retainNativeSdrPreparationFailure)
+    m_stagedPreparationFailure->recipeRevision = m_recipeRevision;
+  else
+    m_stagedPreparationFailure.reset();
   closeWait(KODI::UTILS::FlightEvent::COMPLETE);
   return true;
 }

@@ -9800,6 +9800,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(candidate->OutputPolicy()->encoding, OutputSurfaceEncoding::SDR);
       EXPECT_FALSE(candidate->CandidateImageDescription());
       EXPECT_FALSE(candidate->PqOutputContract());
+      ASSERT_TRUE(candidate->OutputTransform().nativeSdrVideoPreparation);
+      EXPECT_EQ(candidate->OutputTransform().nativeSdrVideoPreparation->source,
+                sdrPicture.identity);
+      EXPECT_EQ(candidate->OutputTransform().nativeSdrVideoPreparation->presentationGeneration,
+                nominated.preparing->generation);
+      EXPECT_EQ(candidate->OutputTransform().nativeSdrVideoPreparation->presentationIdentity,
+                nominated.preparing->identity);
+      EXPECT_EQ(candidate->OutputTransform().runtimeOutputRequest, videoUpdate.request);
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system))
+          << "the exact SDR VIDEO_GUI request is consumed by its valid preparation intent";
       EXPECT_EQ(nominated.active->lifecycle, PresentationTargetLifecycle::ACTIVE)
           << "B1–B5 stage the successor only; C1/C2 own colour settlement and physical promotion";
 

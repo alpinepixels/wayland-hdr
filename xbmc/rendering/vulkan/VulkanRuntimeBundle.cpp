@@ -1233,7 +1233,26 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
       input.runtimeOutputRequest->participants ==
           KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
       input.contract->runtimeOutputRequest == input.runtimeOutputRequest &&
-      !input.contract->videoProvenance && input.contract->IsValid() &&
+      !input.contract->videoProvenance && !input.contract->nativeSdrVideoPreparation &&
+      input.contract->IsValid() &&
+      input.contract->surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      input.contract->primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+      input.contract->transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
+      input.contract->encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+      input.contract->channelDepth == 8 &&
+      input.contract->inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+      input.contract->targetFormat == KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER &&
+      !input.contract->minimumLuminanceNits && !input.contract->peakLuminanceNits &&
+      input.contract->luminanceSource == KODI::VIDEO::HdrOutputLuminanceSource::NONE;
+  const bool nativeSdrVideoRequest =
+      input.contract && input.runtimeOutputRequest && input.runtimeOutputRequest->IsValid() &&
+      input.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+      input.runtimeOutputRequest->participants ==
+          KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+      input.contract->runtimeOutputRequest == input.runtimeOutputRequest &&
+      input.contract->nativeSdrVideoPreparation &&
+      input.contract->nativeSdrVideoPreparation->IsValid() && !input.contract->videoProvenance &&
+      input.contract->IsValid() &&
       input.contract->surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
       input.contract->primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
       input.contract->transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
@@ -1244,7 +1263,8 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
       !input.contract->minimumLuminanceNits && !input.contract->peakLuminanceNits &&
       input.contract->luminanceSource == KODI::VIDEO::HdrOutputLuminanceSource::NONE;
   if (!input.contract || !input.contract->IsValid() ||
-      (!input.contract->HasValidVideoProvenance() && !guiOnlySdrRequest))
+      (!input.contract->HasValidVideoProvenance() && !guiOnlySdrRequest &&
+       !nativeSdrVideoRequest))
   {
     result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
     return result;
@@ -1286,6 +1306,31 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
         identity.output.targetEncoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
         !m_native.video && !input.candidateImageDescription;
     if (!exactSdrTarget)
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_PRESENTATION_GENERATION;
+      return result;
+    }
+  }
+  if (nativeSdrVideoRequest)
+  {
+    const auto& source = *transform.nativeSdrVideoPreparation;
+    const auto* const surfaceOwner = m_native.wayland->SurfaceOwner();
+    const auto& identity = input.presentationTargetIdentity;
+    const bool exactSdrVideoTarget =
+        m_native.video && source.IsValid() && m_outputPolicy &&
+        source.outputPolicy ==
+            KODI::VIDEO::OutputPolicyGenerationIdentity{m_outputPolicy->authorityIdentity,
+                                                        m_outputPolicy->generation} &&
+        source.presentationGeneration.value == input.presentationGeneration &&
+        source.presentationIdentity == identity && identity.IsValid() && surfaceOwner &&
+        surfaceOwner->SurfaceIdentity() == identity.surface && m_realizationKey &&
+        m_realizationKey->surface == identity.surface &&
+        m_realizationKey->drawable == identity.drawable &&
+        identity.output.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+        identity.output.primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+        identity.output.transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
+        identity.output.targetEncoding == KODI::VIDEO::OutputEncoding::SDR_BT709;
+    if (!exactSdrVideoTarget)
     {
       result.status = VulkanRuntimeOutputRealizationStatus::INVALID_PRESENTATION_GENERATION;
       return result;
