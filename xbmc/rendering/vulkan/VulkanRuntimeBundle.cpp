@@ -2233,13 +2233,19 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   if (Foundation())
     Foundation()->Retirement().Poll();
   const bool candidateExecution = mode == NativeFrameProgressMode::CANDIDATE_EXECUTION;
+  const bool candidateExecutionOutputReady =
+      m_outputPolicy &&
+      ((m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+        m_native.pqOutput && m_native.pqPresentation) ||
+       (m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+        HasQualifiedPrePresentationSdrVideoOutput()));
   if ((mode == NativeFrameProgressMode::NORMAL && !IsActive()) ||
       (mode == NativeFrameProgressMode::DRAIN && m_state != VulkanRuntimeState::QUIESCING) ||
       (mode == NativeFrameProgressMode::VIDEO_GRAPH_DETACH_DRAIN && !IsActive()) ||
       mode == NativeFrameProgressMode::PRESENTATION_OWNER ||
       (candidateExecution &&
-       (m_state != VulkanRuntimeState::PREPARING || !m_native.video || !m_native.pqOutput ||
-        !m_native.pqPresentation)) ||
+       (m_state != VulkanRuntimeState::PREPARING || !m_native.video ||
+        !candidateExecutionOutputReady)) ||
       !m_native.gui || !m_frameCoordinator)
   {
     if (progressFlightEnabled)
@@ -2256,8 +2262,11 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
       fail(3, mode == NativeFrameProgressMode::PRESENTATION_OWNER);
       fail(4, candidateExecution && m_state != VulkanRuntimeState::PREPARING);
       fail(5, candidateExecution && !m_native.video);
-      fail(6, candidateExecution && !m_native.pqOutput);
-      fail(7, candidateExecution && !m_native.pqPresentation);
+      fail(6, candidateExecution && !candidateExecutionOutputReady);
+      fail(7, candidateExecution &&
+                  m_outputPolicy &&
+                  m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+                  !HasQualifiedPrePresentationSdrVideoOutput());
       fail(8, !m_native.gui);
       fail(9, !m_frameCoordinator);
       KODI::UTILS::RecordFlightEvent(
@@ -3470,6 +3479,128 @@ void VulkanRuntimeBundle::ProgressCandidateVideoExecution() noexcept
 {
   ProgressNativeFrameWork(NativeFrameProgressMode::CANDIDATE_EXECUTION,
                           VulkanNativeProgressOrigin::CANDIDATE_EXECUTION);
+}
+
+void VulkanRuntimeBundle::LogPrePresentationSdrVideoOutputBlocker(
+    uint64_t recipeRevision,
+    uint64_t stagedRecipeRevision,
+    bool stale,
+    bool executionPublished) const noexcept
+{
+  const auto* const wayland = m_native.wayland.get();
+  const auto* const output = m_native.output.get();
+  const auto* const composition = m_native.composition.get();
+  const auto* const owner = wayland ? wayland->SurfaceOwner() : nullptr;
+  const auto* const preparation = m_outputTransform.nativeSdrVideoPreparation
+                                     ? &*m_outputTransform.nativeSdrVideoPreparation
+                                     : nullptr;
+  const auto* const request = m_outputTransform.runtimeOutputRequest
+                                  ? &*m_outputTransform.runtimeOutputRequest
+                                  : nullptr;
+  const auto* const waylandRealization = wayland ? &wayland->Realization() : nullptr;
+  const auto* const outputRealization = output ? &output->Realization() : nullptr;
+  const auto* const waylandGeometry = wayland ? &wayland->Geometry() : nullptr;
+  const auto* const surfaceFacts = wayland ? &wayland->SurfaceFacts() : nullptr;
+  const auto* const formatContract =
+      wayland && wayland->PresentationFormatContract()
+          ? &*wayland->PresentationFormatContract()
+          : nullptr;
+  const auto& wid = waylandRealization ? waylandRealization->generations
+                                       : KODI::VIDEO::VideoOutputContractGenerations{};
+  const auto& oid = outputRealization ? outputRealization->generations
+                                      : KODI::VIDEO::VideoOutputContractGenerations{};
+  const auto& prepIdentity = m_presentationTargetIdentity;
+  const auto& key = m_realizationKey;
+  const auto& policy = m_outputPolicy;
+  const auto& environment = m_outputEnvironment;
+  const auto& outputEncoding = m_outputTransform;
+  const int waylandFormat = waylandRealization ? static_cast<int>(waylandRealization->format) : -1;
+  const int outputFormat = outputRealization ? static_cast<int>(outputRealization->format) : -1;
+  const int waylandColorSpace =
+      waylandRealization ? static_cast<int>(waylandRealization->colorSpace) : -1;
+  const int outputColorSpace =
+      outputRealization ? static_cast<int>(outputRealization->colorSpace) : -1;
+  const int formatContractValid = formatContract && waylandRealization
+                                      ? formatContract->IsValidFor(waylandRealization->format,
+                                                                   waylandRealization->colorSpace)
+                                      : 0;
+
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-CANDIDATE-EXECUTION-GATE result=SKIPPED controllerCurrent=true "
+      "firstFailure={} candidateOwner={} runtimeGeneration={} state={} stale={} "
+      "recipeRevision={}/{} executionPublished={} nativeReady={} outputPrepared={} "
+      "graphs(video,sdrOutput,composition,wayland,waylandCore)={}/{}/{}/{}/{} "
+      "physicalTargetReady={} presentationGraph={} presentationCommitEntered={} "
+      "policy(present,valid,encoding,primaries,authority,generation)={}/{}/{}/{}/{}/{} "
+      "environment(present,valid,authoritative,display,settings)={}/{}/{}/{}/{} "
+      "request(present,valid,generation,domain,participants)={}/{}/{}/{}/{} "
+      "prep(present,valid,source,intent,policy,generation,surface,drawable)={}/{}/{}:{}:{}/"
+      "{}:{}/{}/{}/{} candidateTarget(generation,surface,drawable)={}/{}/{} "
+      "key(present,valid,surface,presentation,drawable)={}/{}/{}/{}/{} "
+      "surfaceOwner(present,generation)={}/{} geometry(valid,surfaceGeneration,drawable)={}/{}/{} "
+      "surfaceFacts(valid,generation)={}/{} realizations(format,colorSpace,encoding,primaries,transfer)="
+      "{},{},{},{},{} vs {},{},{},{},{} realizationPolicyGeneration(renderer,display,settings)="
+      "{}/{}/{} vs {}/{}/{} realizationAdapterGeneration(surface,metadata,metadataResource,"
+      "renderTarget,execution,gui,guiResource)={}/{}/{}/{}/{}/{}/{} vs {}/{}/{}/{}/{}/{}/{} "
+      "transform(encoding,primaries,transfer)={}/{}/{} executionContextsMatch={} "
+      "formatContract(present,validForRealization)={}/{}",
+      PrePresentationSdrVideoOutputBlocker(), m_ownerInstanceIdentity.value, m_generation,
+      static_cast<int>(m_state), stale, stagedRecipeRevision, recipeRevision, executionPublished,
+      m_nativeReady, m_outputPrepared, static_cast<bool>(m_native.video),
+      static_cast<bool>(m_native.output), static_cast<bool>(m_native.composition),
+      static_cast<bool>(wayland), wayland && wayland->IsCoreReady(),
+      wayland && wayland->Target().IsReady(), static_cast<bool>(m_native.presentation),
+      m_presentationCommitEntered, static_cast<bool>(policy), policy && policy->IsValid(),
+      policy ? static_cast<int>(policy->encoding) : -1,
+      policy ? static_cast<int>(policy->outputPrimaries) : -1,
+      policy ? policy->authorityIdentity : 0, policy ? policy->generation : 0,
+      static_cast<bool>(environment), environment && environment->Identity().IsValid(),
+      environment && environment->HasAuthoritativeGuiFacts(),
+      environment ? environment->displayGeneration : 0,
+      environment ? environment->settingsGeneration : 0, static_cast<bool>(request),
+      request && request->IsValid(), request ? request->generation : 0,
+      request ? static_cast<int>(request->domain) : -1,
+      request ? static_cast<int>(request->participants) : -1,
+      preparation != nullptr, preparation && preparation->IsValid(),
+      preparation ? preparation->source.epoch : 0,
+      preparation ? preparation->source.sequence : 0,
+      preparation ? preparation->source.timelineGeneration : 0,
+      preparation ? preparation->intentGeneration : 0,
+      preparation ? preparation->outputPolicy.authorityIdentity : 0,
+      preparation ? preparation->outputPolicy.generation : 0,
+      preparation ? preparation->presentationGeneration.value : 0,
+      preparation ? preparation->presentationIdentity.surface.generation : 0,
+      preparation ? preparation->presentationIdentity.drawable.value : 0,
+      prepIdentity.surface.generation, prepIdentity.drawable.value,
+      key.has_value(), key && key->IsValid(), key ? key->surface.generation : 0,
+      key ? key->presentation.value : 0, key ? key->drawable.value : 0, owner != nullptr,
+      owner ? owner->SurfaceGeneration() : 0, waylandGeometry && waylandGeometry->IsValid(),
+      waylandGeometry && waylandGeometry->generation ? waylandGeometry->generation->value : 0,
+      waylandGeometry && waylandGeometry->drawableGeneration
+          ? waylandGeometry->drawableGeneration->value
+          : 0,
+      surfaceFacts && surfaceFacts->IsValid(), surfaceFacts ? surfaceFacts->generation : 0,
+      waylandFormat, waylandColorSpace,
+      waylandRealization ? static_cast<int>(waylandRealization->surfaceEncoding) : -1,
+      waylandRealization ? static_cast<int>(waylandRealization->primaries) : -1,
+      waylandRealization ? static_cast<int>(waylandRealization->transfer) : -1,
+      outputFormat, outputColorSpace,
+      outputRealization ? static_cast<int>(outputRealization->surfaceEncoding) : -1,
+      outputRealization ? static_cast<int>(outputRealization->primaries) : -1,
+      outputRealization ? static_cast<int>(outputRealization->transfer) : -1,
+      wid.policyRendererGeneration, wid.policyDisplayGeneration, wid.policySettingsGeneration,
+      oid.policyRendererGeneration, oid.policyDisplayGeneration, oid.policySettingsGeneration,
+      wid.surfaceAdapterGeneration, wid.metadataAdapterGeneration,
+      wid.metadataPreparedResourceGeneration, wid.renderTargetAdapterGeneration,
+      wid.executionContextGeneration, wid.guiAdapterGeneration, wid.guiPreparedResourceGeneration,
+      oid.surfaceAdapterGeneration, oid.metadataAdapterGeneration,
+      oid.metadataPreparedResourceGeneration, oid.renderTargetAdapterGeneration,
+      oid.executionContextGeneration, oid.guiAdapterGeneration, oid.guiPreparedResourceGeneration,
+      static_cast<int>(outputEncoding.encoding), static_cast<int>(outputEncoding.primaries),
+      static_cast<int>(outputEncoding.transfer),
+      output && composition && output->ExecutionContext() == composition->ExecutionContext(),
+      formatContract != nullptr, formatContractValid);
 }
 
 bool VulkanRuntimeBundle::HasCompletedPqOutputForPresentation() const noexcept

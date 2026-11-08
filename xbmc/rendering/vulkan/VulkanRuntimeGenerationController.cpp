@@ -524,17 +524,100 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   // generation is draining. Keep the newest exact recipe; activation transactions themselves
   // are immutable and cannot be retargeted.
   bool retainVideoExecutionCandidate{false};
-  if (m_stagedSuccessor && !m_stagedSuccessor->stale && m_stagedSuccessor->candidate &&
+  const bool hasStagedCandidate = m_stagedSuccessor && m_stagedSuccessor->candidate;
+  const bool candidateRequiresVideoExecution =
+      hasStagedCandidate && m_stagedSuccessor->candidate->RequiresCandidateVideoExecution();
+  // A HELD successor is retained before presentation activation. In particular, an SDR
+  // candidate's Vulkan presentation graph is created only by CommitPresentation(), after its
+  // exact correlation has been authorised. Do not use the execution-readiness predicate as a
+  // prerequisite for retaining a still-valid preparation while source pictures advance.
+  const bool candidateHasRetainableVideoPreparation = [&]() noexcept {
+    if (!hasStagedCandidate)
+      return false;
+    const auto& candidate = *m_stagedSuccessor->candidate;
+    const auto& policy = candidate.OutputPolicy();
+    if (!candidate.HasNativeGraph() || !candidate.VideoGraph() || !policy)
+      return false;
+    switch (policy->encoding)
+    {
+      case KODI::VIDEO::OutputSurfaceEncoding::SDR:
+        return candidate.OutputGraph() != nullptr;
+      case KODI::VIDEO::OutputSurfaceEncoding::PQ:
+        return candidate.PqOutputGraph() != nullptr;
+      default:
+        return false;
+    }
+  }();
+  const bool outerRecipeCandidateEligible =
+      candidateHasRetainableVideoPreparation && !m_stagedSuccessor->stale &&
       m_stagedSuccessor->preparationIntent && recipe.videoOutputPreparationIntent &&
       m_stagedSuccessor->presentationArm ==
           VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION &&
-      m_stagedSuccessor->candidate->RequiresCandidateVideoExecution() &&
       m_stagedSuccessor->candidate->State() == VulkanRuntimeState::PREPARING &&
       m_stagedSuccessor->recipeRevision == m_recipeRevision && m_recipe.videoRequest &&
       recipe.videoRequest && m_recipe.runtimeOutputRequest == recipe.runtimeOutputRequest &&
       !m_recipe.outputTransitionCorrelation && !recipe.outputTransitionCorrelation &&
       m_recipe.outputPolicy == recipe.outputPolicy &&
-      m_recipe.outputEnvironment.Identity() == recipe.outputEnvironment.Identity())
+      m_recipe.outputEnvironment.Identity() == recipe.outputEnvironment.Identity();
+  if (hasStagedCandidate && !outerRecipeCandidateEligible)
+  {
+    const auto previousRequest = m_recipe.runtimeOutputRequest;
+    const auto incomingRequest = recipe.runtimeOutputRequest;
+    const auto previousCorrelation = m_recipe.outputTransitionCorrelation;
+    const auto incomingCorrelation = recipe.outputTransitionCorrelation;
+    const auto previousEnvironment = m_recipe.outputEnvironment.Identity();
+    const auto incomingEnvironment = recipe.outputEnvironment.Identity();
+    const auto& previousPolicy = m_recipe.outputPolicy;
+    const auto& incomingPolicy = recipe.outputPolicy;
+    const auto& candidate = *m_stagedSuccessor->candidate;
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-CANDIDATE-RECIPE-COMPATIBILITY result=REVOKE_OUTER "
+        "reason=RECIPE_REPLACEMENT_NOT_EXECUTION_COMPATIBLE candidateOwner={} "
+        "runtimeGeneration={} candidateState={} candidateRequiresVideoExecution={} "
+        "candidateHasRetainableVideoPreparation={} stale={} "
+        "arm={} stagedRecipeRevision={} "
+        "currentRecipeRevision={} candidateRevisionCurrent={} videoRequestPreviousPresent={} "
+        "videoRequestIncomingPresent={} outputRequestPreviousPresent={} "
+        "outputRequestPrevious={}/{}/{} outputRequestIncomingPresent={} "
+        "outputRequestIncoming={}/{}/{} "
+        "outputRequestEqual={} correlationPrevious={}/{}/{} correlationIncoming={}/{}/{} "
+        "correlationBothAbsent={} policyPrevious={}/{}/{}/{} policyIncoming={}/{}/{}/{} "
+        "policyEqual={} environmentPrevious={}/{} environmentIncoming={}/{} "
+        "environmentEqual={}",
+        candidate.OwnerInstanceIdentity().value, candidate.Generation(),
+        RuntimeBundleStateName(candidate.State()), candidateRequiresVideoExecution,
+        candidateHasRetainableVideoPreparation, m_stagedSuccessor->stale,
+        static_cast<int>(m_stagedSuccessor->presentationArm),
+        m_stagedSuccessor->recipeRevision, m_recipeRevision,
+        m_stagedSuccessor->recipeRevision == m_recipeRevision, m_recipe.videoRequest.has_value(),
+        recipe.videoRequest.has_value(), previousRequest.has_value(),
+        previousRequest ? previousRequest->generation : 0,
+        previousRequest ? static_cast<int>(previousRequest->domain) : -1,
+        previousRequest ? static_cast<int>(previousRequest->participants) : -1,
+        incomingRequest.has_value(), incomingRequest ? incomingRequest->generation : 0,
+        incomingRequest ? static_cast<int>(incomingRequest->domain) : -1,
+        incomingRequest ? static_cast<int>(incomingRequest->participants) : -1,
+        previousRequest == incomingRequest,
+        previousCorrelation ? previousCorrelation->coordinatorLifetimeIdentity.value : 0,
+        previousCorrelation ? previousCorrelation->transitionGeneration : 0,
+        previousCorrelation ? 1 : 0,
+        incomingCorrelation ? incomingCorrelation->coordinatorLifetimeIdentity.value : 0,
+        incomingCorrelation ? incomingCorrelation->transitionGeneration : 0,
+        incomingCorrelation ? 1 : 0,
+        !previousCorrelation && !incomingCorrelation,
+        previousPolicy.authorityIdentity, previousPolicy.generation,
+        static_cast<int>(previousPolicy.encoding), static_cast<int>(previousPolicy.outputPrimaries),
+        incomingPolicy.authorityIdentity, incomingPolicy.generation,
+        static_cast<int>(incomingPolicy.encoding), static_cast<int>(incomingPolicy.outputPrimaries),
+        previousPolicy == incomingPolicy, previousEnvironment.displayGeneration,
+        previousEnvironment.settingsGeneration, incomingEnvironment.displayGeneration,
+        incomingEnvironment.settingsGeneration, previousEnvironment == incomingEnvironment);
+  }
+  if (outerRecipeCandidateEligible && m_stagedSuccessor->candidate &&
+      m_stagedSuccessor->preparationIntent && recipe.videoOutputPreparationIntent &&
+      m_stagedSuccessor->presentationArm ==
+          VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION)
   {
     const auto& previous = *m_stagedSuccessor->preparationIntent;
     const auto& next = *recipe.videoOutputPreparationIntent;
@@ -622,7 +705,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     const bool candidateEligibleForRetention =
         m_stagedSuccessor->presentationArm ==
             VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION &&
-        candidate.RequiresCandidateVideoExecution() &&
+        candidateHasRetainableVideoPreparation &&
         candidate.State() == VulkanRuntimeState::PREPARING &&
         m_stagedSuccessor->recipeRevision == m_recipeRevision;
     retainVideoExecutionCandidate =
@@ -636,9 +719,97 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
         desiredRecipeMatches;
     if (!retainVideoExecutionCandidate)
     {
+      const auto describeRational = [](const KODI::VIDEO::VideoColorRational& value)
+      { return fmt::format("{}/{}", value.numerator, value.denominator); };
+      const auto describeStaticMetadata = [&](const KODI::VIDEO::VideoStaticHdrMetadata& metadata)
+      {
+        std::string mastering{"absent"};
+        if (metadata.masteringDisplay)
+        {
+          const auto& display = *metadata.masteringDisplay;
+          std::string primaries{"absent"};
+          if (display.primaries)
+          {
+            const auto& p = *display.primaries;
+            primaries = fmt::format(
+                "r({},{})g({},{})b({},{})w({},{})", describeRational(p.red.x),
+                describeRational(p.red.y), describeRational(p.green.x),
+                describeRational(p.green.y), describeRational(p.blue.x),
+                describeRational(p.blue.y), describeRational(p.whitePoint.x),
+                describeRational(p.whitePoint.y));
+          }
+          std::string luminance{"absent"};
+          if (display.luminance)
+            luminance = fmt::format("min={}max={}",
+                                    describeRational(display.luminance->minimum),
+                                    describeRational(display.luminance->maximum));
+          mastering = fmt::format("present(primaries={},luminance={})", primaries, luminance);
+        }
+        const auto contentLight = metadata.contentLight
+                                      ? fmt::format("present(maxCLL={},maxFALL={})",
+                                                    metadata.contentLight->maxCll,
+                                                    metadata.contentLight->maxFall)
+                                      : std::string{"absent"};
+        return fmt::format("mastering={},contentLight={}", mastering, contentLight);
+      };
+      const auto describeDescription = [&](const auto& description)
+      {
+        if (!description)
+          return std::string{"absent"};
+        return fmt::format(
+            "present(enc={},prim={},transfer={},range={},staticMetadata={})",
+            static_cast<int>(description->encoding), static_cast<int>(description->primaries),
+            static_cast<int>(description->transfer), static_cast<int>(description->range),
+            describeStaticMetadata(description->staticMetadata));
+      };
+      const auto describeOutputState = [&](const KODI::VIDEO::VideoOutputColorState& output)
+      {
+        return fmt::format(
+            "encoding={},mode={},targetMode={},minimumNits={},peakNits={},luminanceSource={},"
+            "signalDecision={},signalEquivalence={},staticMetadata={}",
+            static_cast<int>(output.encoding), static_cast<int>(output.mode),
+            static_cast<int>(output.renderTarget.mode),
+            output.renderTarget.minimumLuminanceNits.value_or(-1.0F),
+            output.renderTarget.peakLuminanceNits.value_or(-1.0F),
+            static_cast<int>(output.renderTarget.luminanceSource),
+            static_cast<int>(output.outputSignal.decision),
+            static_cast<int>(output.outputSignal.equivalence),
+            describeStaticMetadata(output.outputSignal.staticMetadata));
+      };
+      const auto describeProcessing = [](const auto& processing)
+      {
+        if (!processing)
+          return std::string{"absent"};
+        return fmt::format(
+            "present(request={}/{}/{},source={}:{}:{}/{},environment={}/{},range={},"
+            "guiWhiteNits={},guiWhiteProvenance={},intent={})",
+            processing->applicationRequest.generation,
+            static_cast<int>(processing->applicationRequest.domain),
+            static_cast<int>(processing->applicationRequest.participants),
+            processing->sourceRequirement.sourceEpoch,
+            processing->sourceRequirement.sourceSequence,
+            processing->sourceRequirement.timelineGeneration,
+            processing->sourceRequirement.publicationGeneration,
+            processing->outputEnvironment.displayGeneration,
+            processing->outputEnvironment.settingsGeneration,
+            static_cast<int>(processing->outputRange), processing->guiReferenceWhiteNits,
+            static_cast<int>(processing->guiReferenceWhiteProvenance),
+            processing->preparationIntentGeneration);
+      };
+      const auto& next = *recipe.videoOutputPreparationIntent;
+      const auto candidateKey = candidate.RealizationKey();
+      const auto previousRuntimeEnvironment = candidate.OutputEnvironment();
+      const auto candidatePolicy = candidate.OutputPolicy();
+      const auto& candidateDescriptionOwner = candidate.CandidateImageDescription();
+      const auto candidateDescription =
+          candidateDescriptionOwner ? std::optional{candidateDescriptionOwner->GetSnapshot()}
+                                   : std::nullopt;
+      const auto incomingTarget = next.presentationTargetIdentity;
+      const auto snapshot = latest;
       KODI_VULKAN_DIAGNOSTIC_LOG(
           LOGINFO,
-          "VULKAN-CANDIDATE-RECIPE-COMPATIBILITY result=REVOKE candidateOwner={} "
+          "VULKAN-CANDIDATE-RECIPE-COMPATIBILITY result=REVOKE "
+          "reason=RECIPE_REPLACEMENT_NOT_EXECUTION_COMPATIBLE candidateOwner={} "
           "runtimeGeneration={} candidateState={} presentationArm={} candidateEligible={} "
           "recipeRevisionCurrent={} videoRequestPresent={} noTransitionCorrelation={} "
           "sameRuntimeOutputRequest={} sameRecipePolicyAndEnvironment={} intentsValid={} "
@@ -648,7 +819,21 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
           "sameOutputPolicyIdentity={} samePresentationTarget={} outputDescriptionMatches={} "
           "targetContractMatches={} sameProcessingEnvironment={} candidatePolicyMatches={} "
           "candidateTargetMatches={} candidateHasRealization={} snapshotMatches={} "
-          "desiredRecipeMatches={}",
+          "desiredRecipeMatches={} sourcePrevious={}:{}:{} sourceIncoming={}:{}:{} "
+          "intentPrevious={} intentIncoming={} rendererPrevious={}/{}/{} rendererIncoming={}/{}/{} "
+          "displaySettingsPrevious={}/{} displaySettingsIncoming={}/{} "
+          "policyAuthorityPrevious={}/{} policyAuthorityIncoming={}/{} "
+          "targetPrevious={}/{}/{} targetIncoming={}/{}/{} "
+          "descriptionPrevious={} descriptionIncoming={} outputStatePrevious={} outputStateIncoming={} "
+          "targetOutputPrevious={}/{}/{}/{}/{} targetOutputIncoming={}/{}/{}/{}/{} "
+          "processingPrevious={} processingIncoming={} candidateRealization={} "
+          "candidateDescriptionOwnerPresent={} candidateDescriptionState={} "
+          "candidateDescriptionResourceGeneration={} candidateDescriptionParameters={} "
+          "candidateRuntimeEnvironment={}/{} incomingEnvironment={}/{} "
+          "candidatePolicy={}/{}/{}/{} incomingPolicy={}/{}/{}/{} "
+          "snapshot={}/{}/{}/{}/{}/{}/{} desiredRecipeRequestPresent={} "
+          "desiredRecipeRequest={}/{}/{} desiredRecipeCorrelation={}/{}/{} "
+          "desiredRecipeEnvironment={}/{} desiredRecipeSurface={} desiredRecipeGuiTarget={}",
           candidate.OwnerInstanceIdentity().value, candidate.Generation(),
           RuntimeBundleStateName(candidate.State()),
           static_cast<int>(m_stagedSuccessor->presentationArm), candidateEligibleForRetention,
@@ -660,7 +845,83 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
           sourceSequenceNondecreasing, sameRendererGenerations, sameDisplaySettingsGenerations,
           sameOutputPolicyIdentity, samePresentationTarget, outputDescriptionMatches,
           targetContractMatches, sameProcessingEnvironment, candidatePolicyMatches,
-          candidateTargetMatches, candidateHasRealization, snapshotMatches, desiredRecipeMatches);
+          candidateTargetMatches, candidateHasRealization, snapshotMatches, desiredRecipeMatches,
+          previous.sourceIdentity.epoch, previous.sourceIdentity.sequence,
+          previous.sourceIdentity.timelineGeneration, next.sourceIdentity.epoch,
+          next.sourceIdentity.sequence, next.sourceIdentity.timelineGeneration,
+          previous.intentGeneration, next.intentGeneration,
+          previous.rendererLifecycleGeneration, previous.rendererExecutionGeneration,
+          previous.rendererPolicyGeneration, next.rendererLifecycleGeneration,
+          next.rendererExecutionGeneration, next.rendererPolicyGeneration,
+          previous.displayPolicyGeneration, previous.settingsPolicyGeneration,
+          next.displayPolicyGeneration, next.settingsPolicyGeneration,
+          previous.outputPolicyAuthorityIdentity, previous.outputPolicyGeneration,
+          next.outputPolicyAuthorityIdentity, next.outputPolicyGeneration,
+          previous.presentationTargetGeneration.value,
+          previous.presentationTargetIdentity.surface.generation,
+          previous.presentationTargetIdentity.drawable.value,
+          next.presentationTargetGeneration.value, incomingTarget.surface.generation,
+          incomingTarget.drawable.value, describeDescription(previous.outputImageDescription),
+          describeDescription(next.outputImageDescription), describeOutputState(previous.desiredOutputState),
+          describeOutputState(next.desiredOutputState),
+          static_cast<int>(previous.presentationTargetIdentity.output.surfaceEncoding),
+          static_cast<int>(previous.presentationTargetIdentity.output.primaries),
+          static_cast<int>(previous.presentationTargetIdentity.output.transfer),
+          static_cast<int>(previous.presentationTargetIdentity.output.targetEncoding),
+          static_cast<int>(previous.presentationTargetIdentity.output.range),
+          static_cast<int>(next.presentationTargetIdentity.output.surfaceEncoding),
+          static_cast<int>(next.presentationTargetIdentity.output.primaries),
+          static_cast<int>(next.presentationTargetIdentity.output.transfer),
+          static_cast<int>(next.presentationTargetIdentity.output.targetEncoding),
+          static_cast<int>(next.presentationTargetIdentity.output.range),
+          describeProcessing(previous.outputProcessingIntent),
+          describeProcessing(next.outputProcessingIntent),
+          candidateKey ? fmt::format("present(surface={},presentation={},drawable={},device={})",
+                                     candidateKey->surface.generation,
+                                     candidateKey->presentation.value,
+                                     candidateKey->drawable.value,
+                                     candidateKey->physicalDevice.value)
+                       : std::string{"absent"},
+          static_cast<bool>(candidateDescriptionOwner),
+          candidateDescription ? static_cast<int>(candidateDescription->state) : -1,
+          candidateDescription ? candidateDescription->preparedResourceGeneration : 0,
+          candidateDescription ? describeDescription(candidateDescription->parameters)
+                               : std::string{"absent"},
+          previousRuntimeEnvironment ? previousRuntimeEnvironment->Identity().displayGeneration : 0,
+          previousRuntimeEnvironment ? previousRuntimeEnvironment->Identity().settingsGeneration : 0,
+          recipe.outputEnvironment.Identity().displayGeneration,
+          recipe.outputEnvironment.Identity().settingsGeneration,
+          candidatePolicy ? candidatePolicy->authorityIdentity : 0,
+          candidatePolicy ? candidatePolicy->generation : 0,
+          candidatePolicy ? static_cast<int>(candidatePolicy->encoding) : -1,
+          candidatePolicy ? static_cast<int>(candidatePolicy->outputPrimaries) : -1,
+          recipe.outputPolicy.authorityIdentity, recipe.outputPolicy.generation,
+          static_cast<int>(recipe.outputPolicy.encoding),
+          static_cast<int>(recipe.outputPolicy.outputPrimaries),
+          snapshot ? snapshot->surfaceIdentity.generation : 0,
+          snapshot ? snapshot->drawableGeneration.value : 0,
+          snapshot && snapshot->physicalDeviceIdentity ? snapshot->physicalDeviceIdentity->value : 0,
+          snapshot ? snapshot->outputEnvironmentIdentity.displayGeneration : 0,
+          snapshot ? snapshot->outputEnvironmentIdentity.settingsGeneration : 0,
+          snapshot ? snapshot->guiExtent.width : 0,
+          snapshot ? snapshot->guiExtent.height : 0,
+          recipe.runtimeOutputRequest.has_value(),
+          recipe.runtimeOutputRequest ? recipe.runtimeOutputRequest->generation : 0,
+          recipe.runtimeOutputRequest ? static_cast<int>(recipe.runtimeOutputRequest->domain) : -1,
+          recipe.runtimeOutputRequest
+              ? static_cast<int>(recipe.runtimeOutputRequest->participants)
+              : -1,
+          recipe.outputTransitionCorrelation
+              ? recipe.outputTransitionCorrelation->coordinatorLifetimeIdentity.value
+              : 0,
+          recipe.outputTransitionCorrelation
+              ? recipe.outputTransitionCorrelation->transitionGeneration
+              : 0,
+          recipe.outputTransitionCorrelation.has_value(),
+          recipe.outputEnvironment.Identity().displayGeneration,
+          recipe.outputEnvironment.Identity().settingsGeneration,
+          recipe.surfaceIdentity.generation,
+          recipe.guiTargetGeneration);
     }
   }
 
@@ -2493,6 +2754,26 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     }
     return key;
   };
+  const auto releaseFailedPreparationTarget = [&]() noexcept {
+    if (m_failedPreparationTargetCancellationComplete || !m_recipe.videoOutputPreparationIntent)
+    {
+      m_failedPreparationTargetCancellationComplete = true;
+      return true;
+    }
+    m_failedPreparationTargetCancellationComplete =
+        m_host.CancelFailedVideoOutputPreparation(*m_recipe.videoOutputPreparationIntent);
+    if (m_failedPreparationTargetCancellationComplete)
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-CANDIDATE-PREPARATION result=PARKED targetCancelled=true "
+          "intent={} targetGeneration={} source={}:{}:{}",
+          m_recipe.videoOutputPreparationIntent->intentGeneration,
+          m_recipe.videoOutputPreparationIntent->presentationTargetGeneration.value,
+          m_recipe.videoOutputPreparationIntent->sourceIdentity.epoch,
+          m_recipe.videoOutputPreparationIntent->sourceIdentity.sequence,
+          m_recipe.videoOutputPreparationIntent->sourceIdentity.timelineGeneration);
+    return m_failedPreparationTargetCancellationComplete;
+  };
   const auto appendTarget = [](std::vector<uint64_t>& key,
                                const std::optional<KODI::VIDEO::PresentationTargetInstance>& target)
   {
@@ -2621,7 +2902,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
               "retainedResourcesTerminal={} hostCanStage={} eligible={} buildReadiness={} "
               "candidateAttempted={} candidateGeneration={} result={} reason={}",
               m_recipeRevision,
-              m_recipe.videoOutputPreparationIntent ? "PQ_VIDEO_SUCCESSOR" : "RUNTIME_SUCCESSOR",
+              m_recipe.videoOutputPreparationIntent ? "VIDEO_GUI_SUCCESSOR" : "RUNTIME_SUCCESSOR",
               static_cast<int>(m_recipe.outputPolicy.encoding),
               static_cast<int>(m_recipe.outputPolicy.outputPrimaries),
               m_recipe.videoOutputPreparationIntent.has_value(),
@@ -2766,7 +3047,19 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                           HostCanStageBesideActive(m_recipe, *latest));
     if (current)
     {
-      if (staged.candidate->RequiresCandidateVideoExecution())
+      const bool requiresCandidateExecution =
+          staged.candidate->RequiresCandidateVideoExecution();
+      if (!requiresCandidateExecution && staged.preparationIntent &&
+          staged.candidate->OutputPolicy() &&
+          staged.candidate->OutputPolicy()->encoding ==
+              KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+          !staged.executionReadinessDiagnosticEmitted)
+      {
+        staged.executionReadinessDiagnosticEmitted = true;
+        staged.candidate->LogPrePresentationSdrVideoOutputBlocker(
+            m_recipeRevision, staged.recipeRevision, staged.stale, staged.executionPublished);
+      }
+      if (requiresCandidateExecution)
       {
         staged.candidate->ProgressCandidateVideoExecution();
         if (staged.candidate->IsCandidateVideoExecutionReady() &&
@@ -2886,8 +3179,13 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                                                     staged.outputPreparation))
           {
             staged.blockedOutputPlanState = m_host.OutputActivationProgressState();
-          KODI_VULKAN_DIAGNOSTIC_LOG(
-              LOGWARNING,
+            if (staged.outputPreparation.deferralBegun)
+            {
+              m_host.FinishOutputActivationCancellation(staged.outputPreparation);
+              staged.outputPreparation.deferralBegun = false;
+            }
+            KODI_VULKAN_DIAGNOSTIC_LOG(
+                LOGWARNING,
                 "R1-ACTIVATION-PREFLIGHT result=WAITING candidateOwner={} candidateRuntime={} "
                 "predecessorOwner={} predecessorRuntime={} correlation={}:{} "
                 "planValid={} coordinatorCode={} rejection={} retry=ON_AUTHORITY_STATE_CHANGE",
@@ -2899,7 +3197,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                 staged.presentationCorrelation->transitionGeneration,
                 staged.outputPreparation.physicalActivationPlan.IsValid(),
                 staged.outputPreparation.physicalPlanPreflightResult,
-              staged.outputPreparation.physicalPlanPreflightRejection);
+                staged.outputPreparation.physicalPlanPreflightRejection);
             // No execution handoff or predecessor quiescence has occurred at this point. Keep
             // the physically active predecessor as the usable GUI route while this exact
             // candidate waits for an authoritative plan prerequisite change.
@@ -3033,6 +3331,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     const StagedPreparationFailureKey failureKey = stageFailureKey();
     if (m_stagedPreparationFailure && *m_stagedPreparationFailure == failureKey)
     {
+      static_cast<void>(releaseFailedPreparationTarget());
       m_lastProgressFailureReason = "STAGED_PREPARATION_FAILURE_STILL_CURRENT";
       return VulkanRuntimeGenerationProgress::CURRENT;
     }
@@ -3056,6 +3355,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     if (buildReadiness == CandidateBuildReadiness::FAILED)
     {
       m_stagedPreparationFailure = failureKey;
+      m_failedPreparationTargetCancellationComplete = false;
       CLog::Log(LOGERROR,
                 "VULKAN_RUNTIME_STAGE status=BUILD_PREREQUISITE_FAILED "
                 "drawable_generation={} recipe_revision={}",
@@ -3076,11 +3376,13 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                       VulkanRuntimePresentationEligibility::NOT_PREPARED,
                       result.bundle.get());
       m_stagedPreparationFailure = failureKey;
+      m_failedPreparationTargetCancellationComplete = false;
       CLog::Log(LOGERROR,
                 "VULKAN_RUNTIME_STAGE status=PREPARATION_FAILED drawable_generation={} "
                 "recipe_revision={} builder_status={}",
                 snapshot.drawableGeneration.value, m_recipeRevision,
                 static_cast<int>(result.status));
+      static_cast<void>(releaseFailedPreparationTarget());
       return VulkanRuntimeGenerationProgress::CURRENT;
     }
 
@@ -3089,6 +3391,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     {
       m_lastProgressFailureReason = "CANDIDATE_OWNERSHIP_SHARE_REJECTED";
       m_stagedPreparationFailure = failureKey;
+      m_failedPreparationTargetCancellationComplete = false;
       return VulkanRuntimeGenerationProgress::CURRENT;
     }
     candidate->SetExecutionAuthority(m_executionAuthority);
@@ -3097,6 +3400,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     {
       m_lastProgressFailureReason = "CANDIDATE_EXECUTION_RECORD_REJECTED";
       m_stagedPreparationFailure = failureKey;
+      m_failedPreparationTargetCancellationComplete = false;
       return VulkanRuntimeGenerationProgress::CURRENT;
     }
     const auto latest = m_host.AcquireSnapshot();
@@ -3189,11 +3493,29 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       RevokeStagedSuccessor();
       static_cast<void>(ProgressStagedSuccessorRetirement());
       m_stagedPreparationFailure = failureKey;
+      m_failedPreparationTargetCancellationComplete = false;
     }
     return VulkanRuntimeGenerationProgress::CURRENT;
   }
 
+  // A semantic successor can be temporarily unstageable even though the active runtime still
+  // exactly matches the native realization. Keep that predecessor's execution authority and
+  // allow owner progress (including stop/shutdown) instead of entering destructive quiescence
+  // without a prepared successor.
+  const auto& activeEnvironment = m_currentRuntime->OutputEnvironment();
+  const bool publishedEnvironmentSuccessor =
+      activeEnvironment && m_recipe.outputEnvironment.Identity().IsValid() &&
+      activeEnvironment->Identity() != m_recipe.outputEnvironment.Identity() &&
+      snapshot.outputEnvironmentIdentity == m_recipe.outputEnvironment.Identity();
+  if (NativeSnapshotMatchesRuntime(snapshot, *m_currentRuntime) &&
+      !publishedEnvironmentSuccessor && activeExecutionRouteCanRender())
+  {
+    m_lastProgressFailureReason = "NO_STAGEABLE_SUCCESSOR_ACTIVE_PREDECESSOR_RETAINED";
+    return VulkanRuntimeGenerationProgress::CURRENT;
+  }
+
   m_stagedPreparationFailure.reset();
+  m_failedPreparationTargetCancellationComplete = false;
   if (m_stagedSuccessor)
   {
     RevokeStagedSuccessor();
@@ -3692,6 +4014,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
                                               transaction.outputPreparation))
     {
       transaction.blockedOutputPlanState = m_host.OutputActivationProgressState();
+      if (transaction.outputPreparation.deferralBegun)
+      {
+        m_host.FinishOutputActivationCancellation(transaction.outputPreparation);
+        transaction.outputPreparation.deferralBegun = false;
+      }
       KODI_VULKAN_DIAGNOSTIC_LOG(
           LOGWARNING,
           "R1-ACTIVATION-PREFLIGHT result=WAITING candidateOwner={} candidateRuntime={} "

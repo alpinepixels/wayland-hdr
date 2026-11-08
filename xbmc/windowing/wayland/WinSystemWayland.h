@@ -316,6 +316,8 @@ protected:
       const WaylandSdrPresentationBinding& binding, bool presented);
   [[nodiscard]] bool FailVulkanOwnedSdrReservation(PresentationSurfaceIdentity surface);
   [[nodiscard]] bool HasOpenVulkanSdrReservation(PresentationSurfaceIdentity surface) const;
+  [[nodiscard]] bool HasPendingVulkanOwnedSdrPresentation(
+      PresentationSurfaceIdentity surface) const;
   std::unique_ptr<CConnection> const& GetConnection()
   {
     return m_connection;

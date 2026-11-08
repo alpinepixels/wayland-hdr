@@ -205,6 +205,8 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept override;
+  [[nodiscard]] bool CancelFailedVideoOutputPreparation(
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent) noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::CandidatePublicationReadiness PrepareCandidatePublication(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   void CancelCandidatePublication(
@@ -553,6 +555,15 @@ private:
   std::atomic<bool> m_outputEnvironmentRefreshRequested{false};
   mutable std::mutex m_videoOutputPreparationMutex;
   std::optional<KODI::VIDEO::VideoOutputPreparationRequest> m_pendingVideoOutputPreparation;
+  std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
+      m_currentNativeSdrVideoPreparationRequest;
+  struct ParkedNativeSdrVideoPreparation
+  {
+    KODI::VIDEO::VideoOutputPreparationRequest request;
+    KODI::WINDOWING::PresentationSurfaceIdentity surface;
+    KODI::WINDOWING::PresentationDrawableGeneration drawable;
+  };
+  std::optional<ParkedNativeSdrVideoPreparation> m_parkedNativeSdrVideoPreparation;
   mutable std::mutex m_runtimeOutputRequestMutex;
   std::optional<KODI::WINDOWING::RuntimeOutputRequest> m_pendingRuntimeOutputRequest;
   mutable std::mutex m_runtimeContentRequirementMutex;

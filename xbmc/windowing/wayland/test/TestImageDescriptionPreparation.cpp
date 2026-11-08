@@ -543,6 +543,29 @@ TEST(TestWaylandImageDescriptionPreparation,
 }
 
 TEST(TestWaylandImageDescriptionPreparation,
+     VulkanOwnedSdrPendingFeedbackIdentityCannotBeReplacedByLaterFrame)
+{
+  CConnection connection;
+  auto manager = CColorManagerTestAccess::Create(connection);
+  const auto desired = SdrQualification();
+  const auto command = SdrCommand(desired.authorization, 172, 32);
+  const WaylandSdrTransitionPredecessor predecessor{
+      WaylandSdrTransitionPredecessorKind::ABSENT, std::nullopt};
+  const auto first = SdrPresentationBinding(desired, 1101, 2101);
+  const auto ticket = CColorManagerTestAccess::InstallIssuedReservation(
+      *manager, command, desired, predecessor, first);
+  ASSERT_NE(ticket, 0U);
+  ASSERT_TRUE(manager->HasPendingVulkanOwnedSdrPresentation(desired.surfaceIdentity));
+
+  const auto later = SdrPresentationBinding(desired, 1102, 2102);
+  EXPECT_FALSE(manager->IssueVulkanOwnedSdrUnset(later));
+  EXPECT_TRUE(manager->HasPendingVulkanOwnedSdrPresentation(desired.surfaceIdentity));
+  ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(first, true));
+  EXPECT_FALSE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+  EXPECT_FALSE(manager->ReconcileVulkanOwnedSdrPresentation(later, true));
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
      VulkanOwnedSdrSurfaceTerminationReleasesOnlyExactGenerationReservation)
 {
   CConnection connection;

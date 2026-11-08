@@ -520,10 +520,70 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
   using namespace KODI::VIDEO;
   auto admission = CBaseRenderer::AdmitQualifiedExecution(execution);
   const auto* const request = execution.ProcessRequest();
-  if (!admission.IsAccepted() || !request || !m_outputSignalAcknowledgement)
+  const auto* const direct = execution.DirectAuthorization();
+  if (!admission.IsAccepted() || (!request && !direct) || !m_outputSignalAcknowledgement)
     return admission;
 
   const auto& acknowledgement = *m_outputSignalAcknowledgement;
+  if (direct)
+  {
+    // Ordinary direct execution on the active runtime retains the base renderer contract. A
+    // binding (and therefore a RenderManager work ticket) is needed only when this exact
+    // acknowledged output is being executed by a staged successor to produce its first-frame
+    // output qualification.
+    if (!acknowledgement.executionLease ||
+        acknowledgement.executionLease.SelectedRoute() !=
+            VulkanRuntimeExecutionAuthority::Route::STAGED_CANDIDATE)
+      return admission;
+
+    auto* const runtime = acknowledgement.executionLease.Runtime();
+    auto* const graph = acknowledgement.graph;
+    const auto domain = ExpectedVideoGuiDomainContract(direct->desiredOutput.encoding,
+                                                        direct->desiredOutput.mode);
+    const auto* const runtimeEnvironment =
+        runtime && runtime->OutputEnvironment() ? &*runtime->OutputEnvironment() : nullptr;
+    if (!domain || direct->identity != admission.identity || direct->handle != admission.handle ||
+        direct->rendererGeneration != admission.rendererGeneration ||
+        direct->rendererExecutionGeneration != admission.rendererExecutionGeneration ||
+        direct->rendererExecutionGeneration != GetRendererExecutionGeneration() ||
+        !SameOutputState(direct->desiredOutput, acknowledgement.output) || !runtime || !graph ||
+        !runtimeEnvironment || !direct->outputEnvironment ||
+        direct->outputEnvironment->Identity() != runtimeEnvironment->Identity() ||
+        !acknowledgement.runtimeValidity ||
+        !acknowledgement.runtimeValidity->load(std::memory_order_acquire) ||
+        graph->RuntimeValidityToken() != acknowledgement.runtimeValidity ||
+        graph->RuntimeGeneration() != acknowledgement.runtimeGeneration ||
+        runtime->Generation() != acknowledgement.runtimeGeneration ||
+        graph->OutputPolicy() != acknowledgement.outputPolicy || !acknowledgement.outputPolicy ||
+        !acknowledgement.outputPolicy->IsValid() ||
+        acknowledgement.outputPolicy->encoding != domain->surfaceEncoding ||
+        acknowledgement.outputPolicy->outputPrimaries != domain->primaries ||
+        !m_executionAuthority ||
+        !m_executionAuthority->IsCurrent(acknowledgement.executionLease,
+                                         direct->desiredOutput))
+      return RejectQualifiedVideoExecution(
+          execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+
+    RendererOutputExecutionBinding binding;
+    binding.owner = runtime->OwnerInstanceIdentity();
+    binding.runtimeGeneration = runtime->Generation();
+    binding.outputPolicy = {acknowledgement.outputPolicy->authorityIdentity,
+                            acknowledgement.outputPolicy->generation};
+    binding.outputEnvironment = runtimeEnvironment->Identity();
+    binding.executionContextGeneration = graph->ExecutionContext().contextGeneration;
+    binding.presentationGeneration =
+        PresentationTargetGeneration{runtime->OutputPresentationTargetGeneration()};
+    binding.presentationIdentity = runtime->OutputPresentationTargetIdentity();
+    if (const auto& description = runtime->CandidateImageDescription(); description)
+      binding.imageDescriptionResourceGeneration =
+          description->GetSnapshot().preparedResourceGeneration;
+    if (!binding.IsValid())
+      return RejectQualifiedVideoExecution(
+          execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+    admission.outputBinding = std::move(binding);
+    return admission;
+  }
+
   if (!acknowledgement.executionLease || !acknowledgement.graph ||
       request->identity != admission.identity || request->handle != admission.handle ||
       request->rendererExecutionGeneration != acknowledgement.rendererExecutionGeneration ||
@@ -797,7 +857,7 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
 
     if (!accepted(begin))
     {
-      RetireOutputPreparationTarget();
+    RetireOutputPreparationTarget();
 
       KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGERROR,
@@ -857,7 +917,6 @@ void VulkanVideoRenderer::PrepareQualifiedOutputRenderTarget(
     uint32_t fieldFlags)
 {
   auto* graph = FrameGraphForOutputPreparation(handle);
-
   if (!graph)
   {
     RetireOutputPreparationTarget();

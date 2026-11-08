@@ -28,6 +28,15 @@ enum class VulkanRuntimeFrameCoordinatorStatus
   WAITING_FOR_REALIZATION,
 };
 
+[[nodiscard]] constexpr bool IsVideoCompositionExpected(bool renderManagerConfigured,
+                                                       bool playerPlayingVideo) noexcept
+{
+  // Renderer configuration is the normal producer signal. Keep video a composition participant
+  // while a video is actively playing even when its render manager is between configurations;
+  // exact current-frame authority remains a separate admission requirement in the coordinator.
+  return renderManagerConfigured || playerPlayingVideo;
+}
+
 enum class VulkanRuntimeVideoGraphAttachDisposition
 {
   IMMEDIATE_ACTIVE,

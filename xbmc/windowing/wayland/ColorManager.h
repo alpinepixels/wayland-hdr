@@ -344,6 +344,8 @@ public:
   [[nodiscard]] bool FailVulkanOwnedSdrReservation(PresentationSurfaceIdentity surface);
   [[nodiscard]] bool HasOpenVulkanSdrReservation(
       PresentationSurfaceIdentity surface) const;
+  [[nodiscard]] bool HasPendingVulkanOwnedSdrPresentation(
+      PresentationSurfaceIdentity surface) const;
   [[nodiscard]] std::optional<std::pair<PresentationSurfaceIdentity,
                                         KODI::WINDOWING::PresentationDrawableGeneration>>
   GetSurfacePresentationTarget() const;

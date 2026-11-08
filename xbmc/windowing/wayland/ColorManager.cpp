@@ -3458,6 +3458,12 @@ bool CColorManager::IssueVulkanOwnedSdrUnset(const WaylandSdrPresentationBinding
       !m_activeOutputTransactionCoordinator->ValidateSdrTransitionLease(pending.lease, current))
     return false;
 
+  // Once the unset has been issued, its first associated presentation remains the sole
+  // settlement witness until PRESENTED or DISCARDED feedback arrives. Do not move that authority
+  // to every newer SDR frame while the compositor is still resolving the original submission.
+  if (pending.unsetIssued && pending.binding && *pending.binding != binding)
+    return false;
+
   if (pending.binding && *pending.binding != binding)
   {
     if (!pending.unsetIssued ||
@@ -3598,6 +3604,15 @@ bool CColorManager::HasOpenVulkanSdrReservation(PresentationSurfaceIdentity surf
   std::scoped_lock lock(m_vulkanSdrTransitionMutex);
   return m_vulkanRuntimeOwnsSurfaceTransaction && m_vulkanOwnedSdrTransition &&
          m_vulkanOwnedSdrTransition->lease.qualification.desired.surfaceIdentity == surface;
+}
+
+bool CColorManager::HasPendingVulkanOwnedSdrPresentation(
+    PresentationSurfaceIdentity surface) const
+{
+  std::scoped_lock lock(m_vulkanSdrTransitionMutex);
+  return m_vulkanRuntimeOwnsSurfaceTransaction && m_vulkanOwnedSdrTransition &&
+         m_vulkanOwnedSdrTransition->lease.qualification.desired.surfaceIdentity == surface &&
+         m_vulkanOwnedSdrTransition->unsetIssued && m_vulkanOwnedSdrTransition->binding.has_value();
 }
 
 bool CColorManager::FailVulkanOwnedSdrReservation(PresentationSurfaceIdentity surface)

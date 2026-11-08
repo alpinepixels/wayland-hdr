@@ -248,6 +248,7 @@ private:
            StartsWith(message, "WAYLAND-VULKAN core admission begin") ||
            StartsWith(message, "WAYLAND-VULKAN expected physical identity:") ||
            StartsWith(message, "WAYLAND-VULKAN output execution published ") ||
+           StartsWith(message, "VULKAN-CANDIDATE-RECIPE-COMPATIBILITY") ||
            StartsWith(message, "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT ") ||
            StartsWith(message, "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT ") ||
            StartsWith(message, "VULKAN-VIDEO-PREPARE phase=ATTACH_RESULT ") ||

@@ -85,6 +85,25 @@ TEST(VulkanRuntimeFrameInputTest, MissingExpectedVideoFrameIsNotGuiOnly)
   EXPECT_FALSE(input.videoFrame.has_value());
 }
 
+TEST(VulkanRuntimeFrameInputTest,
+     GuiDrivenPlaybackRemainsVideoGuiParticipantOutsideFullscreenVideoWindow)
+{
+  // The active GUI window and separate-video-plane flag do not define Vulkan composition
+  // participation. A live video playback state keeps VIDEO_GUI requested even if its render
+  // manager is between configurations; the coordinator still requires an exact current frame
+  // before it can submit video composition.
+  EXPECT_TRUE(IsVideoCompositionExpected(false, true));
+  EXPECT_TRUE(IsVideoCompositionExpected(true, false));
+  EXPECT_FALSE(IsVideoCompositionExpected(false, false));
+
+  VulkanRuntimeFrameInput input;
+  input.videoExpected = IsVideoCompositionExpected(false, true);
+  input.compositionMode = input.videoExpected ? VulkanCompositionMode::VIDEO_GUI
+                                              : VulkanCompositionMode::GUI_ONLY;
+  EXPECT_TRUE(input.videoExpected);
+  EXPECT_EQ(input.compositionMode, VulkanCompositionMode::VIDEO_GUI);
+}
+
 TEST(VulkanRuntimeFrameInputTest, GuiOnlyInputHasNoVideoExpectation)
 {
   VulkanRuntimeFrameInput input;

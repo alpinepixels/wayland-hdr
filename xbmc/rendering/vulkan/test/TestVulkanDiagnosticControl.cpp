@@ -127,6 +127,10 @@ TEST(VulkanDiagnosticControlTest, LifecycleAndFailuresRemainAlwaysVisible)
       VulkanDiagnosticControl::ShouldLog(disabled, LOGERROR, "VULKAN-VIDEO-SUBMIT status=FAILED"));
   EXPECT_TRUE(
       VulkanDiagnosticControl::ShouldLog(disabled, LOGWARNING, "SUBMISSION-DIAG result=REJECTED"));
+  EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(
+      disabled, LOGINFO,
+      "VULKAN-CANDIDATE-RECIPE-COMPATIBILITY result=REVOKE_OUTER "
+      "outputRequestEqual=false environmentEqual=true"));
 }
 
 TEST(VulkanDiagnosticControlTest, QualificationMessagesFollowTheirCategory)

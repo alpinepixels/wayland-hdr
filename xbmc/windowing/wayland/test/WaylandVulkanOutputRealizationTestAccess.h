@@ -178,6 +178,20 @@ public:
           snapshot.surfaceIdentity, *snapshot.geometry.drawableGeneration);
   }
 
+  static void SetSurfaceFormatQueryForTesting(
+      CWinSystemWaylandVulkan& system,
+      PFN_vkGetPhysicalDeviceSurfaceFormatsKHR query)
+  {
+    if (system.m_nativeRuntimeApisForTesting)
+      system.m_nativeRuntimeApisForTesting->surfaceFacts.getFormats = query;
+  }
+
+  static bool NativeSdrPreparationIsParkedForTesting(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_parkedNativeSdrVideoPreparation.has_value();
+  }
+
   static void SetCompositionPoolGenerationForTesting(CWinSystemWaylandVulkan& system,
                                                       uint64_t generation)
   {

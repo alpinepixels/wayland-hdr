@@ -58,6 +58,27 @@ VulkanOutputTransformContract GuiOnlySdrContract()
   return value;
 }
 
+VulkanOutputTransformContract NativeSdrVideoContract()
+{
+  auto value = Contract();
+  value.videoProvenance.reset();
+  value.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+      18, KODI::WINDOWING::RuntimeOutputDomain::SDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  KODI::VIDEO::PresentationTargetIdentity target;
+  target.surface = {4};
+  target.drawable = {5};
+  target.output = {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                   OutputColorTransfer::SDR, OutputColorRange::FULL,
+                   OutputEncoding::SDR_BT709};
+  target.formatAlpha = {KODI::VIDEO::PresentationTargetComponentModel::RGB,
+                        KODI::VIDEO::PresentationTargetPrecisionRequirement::UNKNOWN,
+                        KODI::VIDEO::PresentationTargetAlphaRequirement::UNKNOWN};
+  value.nativeSdrVideoPreparation = VulkanNativeSdrVideoPreparationIdentity{
+      {2, 3, 4}, 9, {10, 11}, {12}, target};
+  return value;
+}
+
 VulkanWaylandSurfaceSnapshot Surface(std::initializer_list<VkSurfaceFormatKHR> formats)
 {
   VulkanWaylandSurfaceSnapshot value;
@@ -113,6 +134,33 @@ TEST(VulkanWaylandOutputRealizationTest, GuiOnlySdrUsesExactRequestWithoutVideoG
   wrong.runtimeOutputRequest->domain = KODI::WINDOWING::RuntimeOutputDomain::HDR;
   EXPECT_EQ(ResolveVulkanWaylandOutputRealization(
                 wrong, Surface({Format(VK_FORMAT_R8G8B8A8_UNORM)})).status,
+            VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT);
+}
+
+TEST(VulkanWaylandOutputRealizationTest,
+     NativeSdrVideoGuiUsesExactCandidatePreparationWithoutVideoProvenance)
+{
+  const auto surface = Surface({Format(VK_FORMAT_B8G8R8A8_UNORM)});
+  auto contract = NativeSdrVideoContract();
+  const auto result = ResolveVulkanWaylandOutputRealization(contract, surface);
+  ASSERT_TRUE(result.IsValid()) << static_cast<int>(result.status);
+  EXPECT_EQ(result.realization->surfaceEncoding, OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(result.realization->primaries, OutputColorPrimaries::BT709);
+  EXPECT_EQ(result.realization->transfer, OutputColorTransfer::SDR);
+  EXPECT_EQ(result.realization->generations.policyRendererGeneration, 0U);
+
+  contract.runtimeOutputRequest->domain = KODI::WINDOWING::RuntimeOutputDomain::HDR;
+  EXPECT_EQ(ResolveVulkanWaylandOutputRealization(contract, surface).status,
+            VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT);
+  contract = NativeSdrVideoContract();
+  contract.runtimeOutputRequest->participants =
+      KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY;
+  EXPECT_EQ(ResolveVulkanWaylandOutputRealization(contract, surface).status,
+            VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT);
+  contract = NativeSdrVideoContract();
+  contract.nativeSdrVideoPreparation->presentationIdentity.output.targetEncoding =
+      OutputEncoding::PQ_BT2020;
+  EXPECT_EQ(ResolveVulkanWaylandOutputRealization(contract, surface).status,
             VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT);
 }
 

@@ -6,6 +6,7 @@
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#include "utils/VulkanDiagnosticControl.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "windowing/wayland/WaylandRuntimeStateProtocol.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
@@ -355,6 +356,9 @@ public:
   bool ownerTaskPending{};
   bool outputTransitionPending{};
   bool allowActiveSuccessorPreparation{};
+  unsigned int failedPreparationCancellationCalls{};
+  bool failedPreparationCancellationReady{true};
+  std::optional<VulkanVideoOutputPreparationIntent> failedPreparationCancellationIntent;
   uint64_t outputProgressRevision{1};
   unsigned int finalOwnerWaitCalls{};
   std::vector<std::string> retiredCapabilityIds;
@@ -446,6 +450,14 @@ public:
   void CancelCandidatePublication(VulkanRuntimeBundle&) noexcept override
   {
     candidatePublicationEvents.emplace_back("cancel");
+  }
+
+  bool CancelFailedVideoOutputPreparation(
+      const VulkanVideoOutputPreparationIntent& intent) noexcept override
+  {
+    ++failedPreparationCancellationCalls;
+    failedPreparationCancellationIntent = intent;
+    return failedPreparationCancellationReady;
   }
 
   std::optional<HostActivationTicket> PrepareHostActivation(
@@ -1508,6 +1520,40 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_TRUE(predecessor->IsActive());
 
   static_cast<void>(controller.Progress());
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_TRUE(predecessor->IsActive());
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       OuterRecipeCompatibilityRevocationEmitsDefaultVisibleOperandDiagnostic)
+{
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  auto* const candidate = StageHeldPqVideoCandidate();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_NE(candidate, nullptr);
+  ASSERT_TRUE(host.recipe.videoRequest);
+  ASSERT_FALSE(host.recipe.runtimeOutputRequest);
+
+  constexpr std::string_view compatibilityDiagnostic{
+      "VULKAN-CANDIDATE-RECIPE-COMPATIBILITY result=REVOKE_OUTER "
+      "reason=RECIPE_REPLACEMENT_NOT_EXECUTION_COMPATIBLE "
+      "candidateRequiresVideoExecution=true "
+      "candidateHasRetainableVideoPreparation=true "
+      "videoRequestPreviousPresent=true videoRequestIncomingPresent=true "
+      "outputRequestPreviousPresent=false outputRequestIncomingPresent=true "
+      "outputRequestEqual=false correlationBothAbsent=true policyEqual=true environmentEqual=true"};
+  EXPECT_TRUE(KODI::UTILS::VulkanDiagnosticControl::ShouldLogFormat(
+      LOGINFO, compatibilityDiagnostic))
+      << "outer-gate evidence must be visible without opt-in diagnostic filtering";
+
+  auto incoming = host.recipe;
+  incoming.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+      91, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  host.recipe = incoming;
+  ASSERT_TRUE(controller.SetRecipe(incoming));
+
+  EXPECT_EQ(candidate->State(), VulkanRuntimeState::QUIESCING);
   EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
   EXPECT_TRUE(predecessor->IsActive());
 }
@@ -3529,6 +3575,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
   ASSERT_TRUE(controller.SetRecipe(recipe));
 
   host.failBuild = true;
+  host.failedPreparationCancellationReady = false;
   const auto buildsBeforeFailure = host.builds.size();
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
   EXPECT_EQ(host.builds.size(), buildsBeforeFailure + 1)
@@ -3538,6 +3585,12 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
   EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::ACTIVE);
   EXPECT_TRUE(predecessor->CanAcceptNewWork());
   EXPECT_TRUE(controller.CanBeginRender(controller.AdmittedGeneration()));
+  EXPECT_EQ(host.failedPreparationCancellationCalls, 1U);
+  ASSERT_TRUE(host.failedPreparationCancellationIntent);
+  EXPECT_EQ(host.failedPreparationCancellationIntent->presentationTargetGeneration,
+            intent.presentationTargetGeneration);
+  EXPECT_EQ(host.failedPreparationCancellationIntent->presentationTargetIdentity,
+            intent.presentationTargetIdentity);
 
   auto nextFrameRecipe = recipe;
   ++nextFrameRecipe.videoOutputPreparationIntent->sourceIdentity.sequence;
@@ -3548,6 +3601,14 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
          "route once per frame";
   EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
   EXPECT_TRUE(predecessor->CanAcceptNewWork());
+  EXPECT_EQ(host.failedPreparationCancellationCalls, 2U)
+      << "a deferred exact-target cancellation is rechecked without rebuilding";
+
+  host.failedPreparationCancellationReady = true;
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(host.builds.size(), buildsBeforeFailure + 1);
+  EXPECT_EQ(host.failedPreparationCancellationCalls, 3U);
+  EXPECT_EQ(host.failedPreparationCancellationIntent->presentationTargetIdentity, *target);
 
   // A newer application request is an explicit authority change and may retry the candidate.
   nextFrameRecipe.runtimeOutputRequest->generation++;
@@ -3556,6 +3617,46 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
   EXPECT_EQ(host.builds.size(), buildsBeforeFailure + 2);
   EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
   EXPECT_TRUE(predecessor->CanAcceptNewWork());
+
+  controller.RequestShutdown();
+  VulkanRuntimeGenerationProgress shutdown = VulkanRuntimeGenerationProgress::WAITING;
+  for (unsigned int ownerPass = 0; ownerPass < 16 &&
+                                  shutdown != VulkanRuntimeGenerationProgress::SHUTDOWN;
+       ++ownerPass)
+    shutdown = controller.ProgressFinalShutdown();
+  EXPECT_EQ(shutdown, VulkanRuntimeGenerationProgress::SHUTDOWN)
+      << "a parked preparation failure must not strand the predecessor at shutdown";
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest,
+       UnqualifiedSameRealizationSuccessorKeepsActivePredecessorAndAllowsShutdown)
+{
+  PublishInitial();
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_TRUE(predecessor->IsActive());
+
+  auto unqualified = host.builtRecipes.back();
+  unqualified.outputEnvironment = TEST::OutputEnvironment(1, 2, 230.0F);
+  host.SetDrawableSnapshot(1);
+  ASSERT_TRUE(controller.SetRecipe(unqualified));
+
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::ACTIVE);
+  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
+  EXPECT_TRUE(predecessor->CanAcceptNewWork());
+  EXPECT_TRUE(controller.CanBeginRender(controller.AdmittedGeneration()));
+  EXPECT_EQ(host.builds.size(), 1U)
+      << "an unavailable successor route must not quiesce the still-compatible predecessor";
+
+  controller.RequestShutdown();
+  VulkanRuntimeGenerationProgress shutdown = VulkanRuntimeGenerationProgress::WAITING;
+  for (unsigned int ownerPass = 0; ownerPass < 16 &&
+                                  shutdown != VulkanRuntimeGenerationProgress::SHUTDOWN;
+       ++ownerPass)
+    shutdown = controller.ProgressFinalShutdown();
+  EXPECT_EQ(shutdown, VulkanRuntimeGenerationProgress::SHUTDOWN);
 }
 
 TEST_F(VulkanRuntimeGenerationControllerTest,

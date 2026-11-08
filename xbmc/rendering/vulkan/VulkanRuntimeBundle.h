@@ -25,6 +25,7 @@
 #include "utils/FlightRecorder.h"
 #include "VulkanNativeOutputPolicy.h"
 #include <string>
+#include <string_view>
 #include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "cores/VideoPlayer/PresentationTargetCoordinator.h"
@@ -704,6 +705,174 @@ public:
   {
     return m_candidateVideoExecutionReady;
   }
+  //! Candidate execution may prepare exact offscreen video output before WSI activation.
+  //! This validates the prospective surface contract without granting presentation authority.
+  [[nodiscard]] std::string_view PrePresentationSdrVideoOutputBlocker() const noexcept
+  {
+    if (m_state != VulkanRuntimeState::PREPARING) return "candidate_state_not_preparing";
+    if (!m_nativeReady) return "native_graph_not_ready";
+    if (!m_outputPrepared) return "output_not_prepared";
+    if (!m_native.video) return "video_graph_absent";
+    if (!m_native.output) return "sdr_output_graph_absent";
+    if (!m_native.composition) return "composition_graph_absent";
+    if (!m_native.wayland) return "wayland_graph_absent";
+    if (!m_native.wayland->IsCoreReady()) return "wayland_core_not_ready";
+    if (m_native.wayland->Target().IsReady()) return "physical_wayland_target_already_ready";
+    if (m_native.presentation) return "presentation_graph_already_created";
+    if (m_presentationCommitEntered) return "presentation_commit_already_entered";
+    if (!m_outputPolicy) return "output_policy_absent";
+    if (!m_outputPolicy->IsValid()) return "output_policy_invalid";
+    if (m_outputPolicy->encoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
+      return "output_policy_encoding_not_sdr";
+    if (m_outputPolicy->outputPrimaries != KODI::VIDEO::OutputColorPrimaries::BT709)
+      return "output_policy_primaries_not_bt709";
+    if (!m_outputEnvironment) return "output_environment_absent";
+    if (!m_outputEnvironment->Identity().IsValid()) return "output_environment_identity_invalid";
+    if (!m_outputEnvironment->HasAuthoritativeGuiFacts())
+      return "output_environment_gui_facts_not_authoritative";
+    if (!m_presentationTargetIdentity.IsValid()) return "prospective_target_identity_invalid";
+    if (m_pendingPresentationGeneration == 0) return "pending_presentation_generation_zero";
+    if (!m_realizationKey) return "realization_key_absent";
+    if (!m_realizationKey->IsValid()) return "realization_key_invalid";
+    if (!m_outputTransform.IsValid()) return "output_transform_invalid";
+    if (!m_outputTransform.nativeSdrVideoPreparation)
+      return "native_sdr_preparation_absent";
+    if (!m_outputTransform.runtimeOutputRequest) return "runtime_output_request_absent";
+    if (!m_outputTransform.runtimeOutputRequest->IsValid())
+      return "runtime_output_request_invalid";
+
+    const auto& preparation = *m_outputTransform.nativeSdrVideoPreparation;
+    const auto& request = *m_outputTransform.runtimeOutputRequest;
+    const auto& geometry = m_native.wayland->Geometry();
+    const auto& surfaceFacts = m_native.wayland->SurfaceFacts();
+    const auto* const surfaceOwner = m_native.wayland->SurfaceOwner();
+    const auto& wayland = m_native.wayland->Realization();
+    const auto& output = m_native.output->Realization();
+    const auto& wg = wayland.generations;
+    const auto& og = output.generations;
+    const KODI::VIDEO::OutputPolicyGenerationIdentity policyIdentity{
+        m_outputPolicy->authorityIdentity, m_outputPolicy->generation};
+
+    if (!preparation.IsValid()) return "native_sdr_preparation_invalid";
+    if (preparation.outputPolicy != policyIdentity) return "preparation_policy_identity_mismatch";
+    if (preparation.presentationGeneration.value != m_pendingPresentationGeneration)
+      return "preparation_target_generation_mismatch";
+    if (preparation.presentationIdentity != m_presentationTargetIdentity)
+      return "preparation_target_identity_mismatch";
+    if (preparation.presentationIdentity.surface != m_presentationTargetIdentity.surface)
+      return "preparation_surface_identity_mismatch";
+    if (preparation.presentationIdentity.drawable != m_presentationTargetIdentity.drawable)
+      return "preparation_drawable_identity_mismatch";
+    if (request.domain != KODI::WINDOWING::RuntimeOutputDomain::SDR)
+      return "runtime_request_domain_not_sdr";
+    if (request.participants != KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI)
+      return "runtime_request_participants_not_video_gui";
+    if (m_realizationKey->surface != m_presentationTargetIdentity.surface)
+      return "realization_surface_identity_mismatch";
+    // RealizationKey::presentation is the native Wayland geometry generation. The pending
+    // generation is a VIDEO presentation-target generation nominated by PTA; these authorities
+    // advance independently. SnapshotMatchesRuntime validates the former against the native
+    // snapshot, while the preparation contract below validates the latter against the candidate.
+    if (m_realizationKey->drawable != m_presentationTargetIdentity.drawable)
+      return "realization_drawable_identity_mismatch";
+    if (!surfaceOwner) return "surface_owner_absent";
+    if (surfaceOwner->SurfaceIdentity() != m_presentationTargetIdentity.surface)
+      return "surface_owner_identity_mismatch";
+    if (!geometry.IsValid()) return "surface_geometry_invalid";
+    if (!geometry.generation) return "surface_generation_absent";
+    if (!geometry.drawableGeneration) return "drawable_generation_absent";
+    if (*geometry.drawableGeneration != m_presentationTargetIdentity.drawable)
+      return "drawable_generation_mismatch";
+    if (!surfaceFacts.IsValid()) return "surface_facts_invalid";
+    if (surfaceFacts.generation != geometry.generation->value)
+      return "surface_facts_generation_mismatch";
+
+    if (wayland.format != output.format) return "wayland_output_format_mismatch";
+    if (wayland.colorSpace != output.colorSpace) return "wayland_output_colorspace_mismatch";
+    if (wayland.storagePrecision != output.storagePrecision)
+      return "wayland_output_storage_precision_mismatch";
+    if (wayland.channelDepth != output.channelDepth) return "wayland_output_channel_depth_mismatch";
+    if (wayland.surfaceEncoding != output.surfaceEncoding)
+      return "wayland_output_surface_encoding_mismatch";
+    if (wayland.primaries != output.primaries) return "wayland_output_primaries_mismatch";
+    if (wayland.transfer != output.transfer) return "wayland_output_transfer_mismatch";
+    if (wayland.range != output.range) return "wayland_output_range_mismatch";
+    if (wayland.sdrReferenceWhiteNits != output.sdrReferenceWhiteNits)
+      return "wayland_output_sdr_white_mismatch";
+    if (wayland.minimumLuminanceNits != output.minimumLuminanceNits)
+      return "wayland_output_minimum_luminance_mismatch";
+    if (wayland.peakLuminanceNits != output.peakLuminanceNits)
+      return "wayland_output_peak_luminance_mismatch";
+    if (wayland.luminanceSource != output.luminanceSource)
+      return "wayland_output_luminance_source_mismatch";
+    if (wayland.executionContext != output.executionContext)
+      return "wayland_output_execution_context_mismatch";
+    if (wayland.transferOwner != output.transferOwner)
+      return "wayland_output_transfer_owner_mismatch";
+    if (wayland.rangeOwner != output.rangeOwner) return "wayland_output_range_owner_mismatch";
+    if (wayland.quantisationOwner != output.quantisationOwner)
+      return "wayland_output_quantisation_owner_mismatch";
+    if (wayland.ditherPolicy != output.ditherPolicy) return "wayland_output_dither_policy_mismatch";
+    if (wayland.semanticAuthority != output.semanticAuthority)
+      return "wayland_output_semantic_authority_mismatch";
+    if (wayland.wsiColorAuthority != output.wsiColorAuthority)
+      return "wayland_output_wsi_color_authority_mismatch";
+    if (wayland.explicitTransfer != output.explicitTransfer)
+      return "wayland_output_explicit_transfer_mismatch";
+    if (wayland.explicitRange != output.explicitRange)
+      return "wayland_output_explicit_range_mismatch";
+    if (wayland.opaqueAlpha != output.opaqueAlpha) return "wayland_output_alpha_contract_mismatch";
+    if (wg.policyRendererGeneration != og.policyRendererGeneration)
+      return "policy_renderer_generation_mismatch";
+    if (wg.policyDisplayGeneration != og.policyDisplayGeneration)
+      return "policy_display_generation_mismatch";
+    if (wg.policySettingsGeneration != og.policySettingsGeneration)
+      return "policy_settings_generation_mismatch";
+    if (wg.surfaceAdapterGeneration != og.surfaceAdapterGeneration)
+      return "surface_adapter_generation_mismatch";
+    if (wg.metadataAdapterGeneration != og.metadataAdapterGeneration)
+      return "metadata_adapter_generation_mismatch";
+    if (wg.metadataPreparedResourceGeneration != og.metadataPreparedResourceGeneration)
+      return "metadata_resource_generation_mismatch";
+    if (wg.renderTargetAdapterGeneration != og.renderTargetAdapterGeneration)
+      return "render_target_adapter_generation_mismatch";
+    if (wg.executionContextGeneration != og.executionContextGeneration)
+      return "execution_context_generation_mismatch";
+    if (wg.guiAdapterGeneration != og.guiAdapterGeneration)
+      return "gui_adapter_generation_mismatch";
+    if (wg.guiPreparedResourceGeneration != og.guiPreparedResourceGeneration)
+      return "gui_resource_generation_mismatch";
+    if (wayland.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
+      return "wayland_surface_encoding_not_sdr";
+    if (wayland.primaries != KODI::VIDEO::OutputColorPrimaries::BT709)
+      return "wayland_primaries_not_bt709";
+    if (wayland.transfer != KODI::VIDEO::OutputColorTransfer::SDR)
+      return "wayland_transfer_not_sdr";
+    if (m_outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
+      return "transform_surface_encoding_not_sdr";
+    if (m_outputTransform.primaries != KODI::VIDEO::OutputColorPrimaries::BT709)
+      return "transform_primaries_not_bt709";
+    if (m_outputTransform.transfer != KODI::VIDEO::OutputColorTransfer::SDR)
+      return "transform_transfer_not_sdr";
+    if (m_outputTransform.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709)
+      return "transform_encoding_not_sdr_bt709";
+    if (m_native.output->ExecutionContext() != m_native.composition->ExecutionContext())
+      return "output_composition_execution_context_mismatch";
+    if (!m_native.wayland->PresentationFormatContract())
+      return "presentation_format_contract_absent";
+    if (!m_native.wayland->PresentationFormatContract()->IsValidFor(wayland.format,
+                                                                     wayland.colorSpace))
+      return "presentation_format_contract_mismatch";
+    return {};
+  }
+  [[nodiscard]] bool HasQualifiedPrePresentationSdrVideoOutput() const noexcept
+  {
+    return PrePresentationSdrVideoOutputBlocker().empty();
+  }
+  void LogPrePresentationSdrVideoOutputBlocker(uint64_t recipeRevision,
+                                               uint64_t stagedRecipeRevision,
+                                               bool stale,
+                                               bool executionPublished) const noexcept;
   [[nodiscard]] bool RequiresCandidateVideoExecution() const noexcept
   {
     return m_state == VulkanRuntimeState::PREPARING && m_nativeReady && m_native.video &&
@@ -711,7 +880,7 @@ public:
            ((m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
              m_native.pqOutput && m_native.pqPresentation) ||
             (m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
-             m_native.output && m_native.presentation));
+             HasQualifiedPrePresentationSdrVideoOutput()));
   }
   void ProgressCandidateVideoExecution() noexcept;
   [[nodiscard]] bool HasCompletedPqOutputForPresentation() const noexcept;

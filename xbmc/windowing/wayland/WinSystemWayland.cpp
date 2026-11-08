@@ -1117,6 +1117,12 @@ bool CWinSystemWayland::HasOpenVulkanSdrReservation(PresentationSurfaceIdentity 
   return m_colorManager && m_colorManager->HasOpenVulkanSdrReservation(surface);
 }
 
+bool CWinSystemWayland::HasPendingVulkanOwnedSdrPresentation(
+    PresentationSurfaceIdentity surface) const
+{
+  return m_colorManager && m_colorManager->HasPendingVulkanOwnedSdrPresentation(surface);
+}
+
 std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
 CWinSystemWayland::GetVideoRealizedOutputObservation() const
 {

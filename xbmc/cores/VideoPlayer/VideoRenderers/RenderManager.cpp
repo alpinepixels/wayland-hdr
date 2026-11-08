@@ -3896,17 +3896,28 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
                                      current->policy.outputEnvironment &&
                                      current->policy.outputEnvironment->Identity() ==
                                          candidateScope->outputEnvironment;
-      const bool desiredPq = candidateScope &&
-                             candidateScope->desiredOutputState.encoding ==
-                                 OutputEncoding::PQ_BT2020 &&
-                             candidateScope->desiredOutputState.mode == VideoOutputMode::HDR_PQ;
-      const bool targetPq = candidateScope &&
-                            targetSnapshot.facts.encoding ==
-                                candidateScope->desiredOutputState.encoding &&
-                            targetSnapshot.facts.encoding == OutputEncoding::PQ_BT2020;
+      const auto candidateDomain = candidateScope
+                                       ? ExpectedVideoGuiDomainContract(
+                                             candidateScope->desiredOutputState.encoding,
+                                             candidateScope->desiredOutputState.mode)
+                                       : std::nullopt;
+      const bool desiredDomain = candidateScope && candidateDomain &&
+                                 candidateDomain->targetEncoding ==
+                                     candidateScope->desiredOutputState.encoding &&
+                                 candidateDomain->outputMode ==
+                                     candidateScope->desiredOutputState.mode &&
+                                 candidateScope->presentationIdentity.output.surfaceEncoding ==
+                                     candidateDomain->surfaceEncoding &&
+                                 candidateScope->presentationIdentity.output.primaries ==
+                                     candidateDomain->primaries &&
+                                 candidateScope->presentationIdentity.output.transfer ==
+                                     candidateDomain->transfer;
+      const bool targetMatchesDomain = candidateDomain &&
+                                      targetSnapshot.facts.encoding ==
+                                          candidateDomain->targetEncoding;
       const bool candidateTargetJoinReady = candidateCurrent && frameCurrent && intentCurrent &&
-                                            rendererCurrent && environmentCurrent && desiredPq &&
-                                            targetPq;
+                                            rendererCurrent && environmentCurrent && desiredDomain &&
+                                            targetMatchesDomain;
       if (candidateScope)
       {
         const char* reason = !winSystem                 ? "NO_WINDOW_SYSTEM"
@@ -3918,8 +3929,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
                              : !intentCurrent            ? "INTENT_SCOPE_MISMATCH"
                              : !rendererCurrent          ? "RENDERER_POLICY_MISMATCH"
                              : !environmentCurrent       ? "OUTPUT_ENVIRONMENT_MISMATCH"
-                             : !desiredPq                ? "CANDIDATE_NOT_PQ"
-                             : !targetPq                 ? "TARGET_NOT_PQ"
+                             : !desiredDomain            ? "CANDIDATE_DOMAIN_MISMATCH"
+                             : !targetMatchesDomain      ? "TARGET_DOMAIN_MISMATCH"
                                                         : "CANDIDATE_T_JOIN_READY";
         const std::string diagnosticKey =
             std::to_string(candidateScope->runtimeCandidateOwner.value) + ":" +
@@ -3935,8 +3946,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               "R1-CANDIDATE-T-JOIN result={} reason={} owner={} runtime={} target={} "
               "scopeSource={}:{}:{} frame={}:{}:{} handle={} frameAuthPresent={} "
               "frameAuthValid={} exactFrame={} candidateCurrent={} frameCurrent={} "
-              "intentCurrent={} rendererCurrent={} environmentCurrent={} desiredPq={} "
-              "targetEncoding={} targetPq={}",
+              "intentCurrent={} rendererCurrent={} environmentCurrent={} desiredDomain={} "
+              "targetEncoding={} targetMatchesDomain={} expectedEncoding={} expectedSurface={}",
               candidateTargetJoinReady ? "READY" : "BLOCKED", reason,
               candidateScope->runtimeCandidateOwner.value, candidateScope->runtimeGeneration,
               candidateScope->presentationGeneration.value, candidateScope->sourceIdentity.epoch,
@@ -3945,8 +3956,10 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               renderedFrame.identity.sequence, renderedFrame.identity.timelineGeneration,
               renderedFrame.handle.ToString(), frameAuthorization.has_value(),
               frameAuthorizationValid, exactFrame, candidateCurrent, frameCurrent, intentCurrent,
-              rendererCurrent, environmentCurrent, desiredPq,
-              static_cast<int>(targetSnapshot.facts.encoding), targetPq);
+              rendererCurrent, environmentCurrent, desiredDomain,
+              static_cast<int>(targetSnapshot.facts.encoding), targetMatchesDomain,
+              candidateDomain ? static_cast<int>(candidateDomain->targetEncoding) : -1,
+              candidateDomain ? static_cast<int>(candidateDomain->surfaceEncoding) : -1);
         }
       }
 

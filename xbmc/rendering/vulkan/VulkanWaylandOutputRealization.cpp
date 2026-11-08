@@ -55,6 +55,30 @@ bool IsGuiOnlySdrContract(const VulkanOutputTransformContract& contract) noexcep
          contract.luminanceSource == HdrOutputLuminanceSource::NONE;
 }
 
+bool IsNativeSdrVideoContract(const VulkanOutputTransformContract& contract) noexcept
+{
+  if (!contract.nativeSdrVideoPreparation)
+    return false;
+  const auto& output = contract.nativeSdrVideoPreparation->presentationIdentity.output;
+  return contract.runtimeOutputRequest && contract.runtimeOutputRequest->IsValid() &&
+         contract.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+         contract.runtimeOutputRequest->participants ==
+             KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+         !contract.videoProvenance && contract.nativeSdrVideoPreparation &&
+         contract.nativeSdrVideoPreparation->IsValid() && contract.IsValid() &&
+         output.surfaceEncoding == contract.surfaceEncoding &&
+         output.primaries == contract.primaries && output.transfer == contract.transfer &&
+         output.range == contract.range && output.targetEncoding == contract.encoding &&
+         contract.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+         contract.primaries == OutputColorPrimaries::BT709 &&
+         contract.transfer == OutputColorTransfer::SDR &&
+         contract.encoding == OutputEncoding::SDR_BT709 && contract.channelDepth == 8 &&
+         contract.inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+         contract.targetFormat == VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER &&
+         !contract.minimumLuminanceNits && !contract.peakLuminanceNits &&
+         contract.luminanceSource == HdrOutputLuminanceSource::NONE;
+}
+
 std::optional<VkFormat> SelectFormat(const VulkanWaylandSurfaceSnapshot& surface,
                                      std::span<const VkFormat> preferences,
                                      bool& passThroughMissing)
@@ -77,7 +101,9 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
 {
   VulkanWaylandOutputRealizationResult result;
   const bool guiOnlySdr = IsGuiOnlySdrContract(contract);
-  if (!contract.IsValid() || (!contract.HasValidVideoProvenance() && !guiOnlySdr))
+  const bool nativeSdrVideo = IsNativeSdrVideoContract(contract);
+  if (!contract.IsValid() ||
+      (!contract.HasValidVideoProvenance() && !guiOnlySdr && !nativeSdrVideo))
   {
     result.status = VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT;
     return result;
@@ -107,7 +133,7 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
 
   const bool pq = contract.encoding == OutputEncoding::PQ_BT2020 ||
                   contract.transfer == OutputColorTransfer::PQ;
-  if (!pq && !contract.HasValidVideoProvenance() && !guiOnlySdr)
+  if (!pq && !contract.HasValidVideoProvenance() && !guiOnlySdr && !nativeSdrVideo)
   {
     result.status = VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT;
     return result;

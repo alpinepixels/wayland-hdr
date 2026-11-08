@@ -414,6 +414,13 @@ public:
   {
     return CandidateBuildReadiness::READY;
   }
+  //! Retire only the exact PREPARING target owned by a failed candidate intent. A false result
+  //! means an existing activation owner still prevents cancellation and must be rechecked later.
+  [[nodiscard]] virtual bool CancelFailedVideoOutputPreparation(
+      const VulkanVideoOutputPreparationIntent&) noexcept
+  {
+    return true;
+  }
 
   //! Test/platform seam for presentation capability changes. Production defaults to the
   //! immutable candidate's own preparation facts.
@@ -1161,6 +1168,7 @@ private:
     bool stale{};
     bool executionPublished{};
     bool executionClosed{};
+    bool executionReadinessDiagnosticEmitted{};
     bool executionHandedOff{};
     VulkanRuntimeExecutionAuthority::RecordHandle executionPredecessorRecord;
     bool candidatePublicationAttempted{};
@@ -1219,6 +1227,7 @@ private:
   uint64_t m_firstPresentationFeedbackId{};
   std::optional<StagedSuccessor> m_stagedSuccessor;
   std::optional<StagedPreparationFailureKey> m_stagedPreparationFailure;
+  bool m_failedPreparationTargetCancellationComplete{};
   std::optional<DeferredSuccessorAdmission> m_deferredSuccessorAdmission;
   std::optional<RecipeWaitDiagnostic> m_recipeWaitDiagnostic;
   const char* m_lastProgressFailureReason{};
