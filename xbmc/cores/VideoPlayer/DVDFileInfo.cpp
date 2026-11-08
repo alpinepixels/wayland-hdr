@@ -7,6 +7,7 @@
  */
 
 #include "DVDFileInfo.h"
+#include "DVThumbnailConvert.h"
 
 #include "DVDInputStreams/DVDInputStream.h"
 #include "DVDStreamInfo.h"
@@ -162,7 +163,20 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
 
   bool converted = false;
 
+  // Apply the libplacebo thumbnail path to the Dolby Vision formats that
+  // benefit most from it here: P5 (required reshape) and P8.1 (better SDR
+  // thumbnail conversion from its HDR10-compatible base).
+  if (picture.sourceColorState.classification ==
+          KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_5 ||
+      picture.sourceColorState.classification ==
+          KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_8_1)
+  {
+    converted = ConvertDVThumbnailToBGRA(picture, nWidth, nHeight,
+                                         result->GetPixels(), result->GetPitch());
+  }
+
 #if LIBSWSCALE_BUILD >= AV_VERSION_INT(9, 0, 100)
+  if (!converted)
   {
     AVFrame* srcFrame = av_frame_alloc();
     AVFrame* dstFrame = av_frame_alloc();
@@ -335,7 +349,14 @@ std::unique_ptr<CTexture> CDVDFileInfo::ExtractThumbToTexture(const CFileItem& f
       VideoPicture picture = {};
       if (SeekAndDecodeFirstPicture(*demuxer, *pVideoCodec, nVideoStream, nSeekTo, picture,
                                     packetsTried))
+      {
+        CLog::LogF(LOGINFO,
+                   "DV THUMB FILE: {} hdrType={} doviMetadata={} blobBytes={} rpuBytes={}",
+                   redactPath, static_cast<int>(picture.hdrType),
+                   picture.hasDoviMetadata, picture.doviMetadataBlob.size(),
+                   picture.doviRpuData.size());
         result = PictureToTexture(picture, hint);
+      }
       else
         CLog::LogF(LOGDEBUG, "decode failed in {} after {} packets.", redactPath, packetsTried);
     }

@@ -44,6 +44,12 @@ float CScrollInfo::GetPixelsPerFrame()
     return 0; // not scrolling
 
   unsigned int currentTime = CTimeUtils::GetFrameTime();
+
+  // Do not advance scrolling when GUI processing repeats
+  // without the animation clock advancing.
+  if (m_lastFrameTime && currentTime == m_lastFrameTime)
+    return 0.0f;
+
   float delta =
       m_lastFrameTime ? static_cast<float>(currentTime - m_lastFrameTime) : m_averageFrameTime;
   if (delta > 100)
