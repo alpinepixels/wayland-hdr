@@ -10427,31 +10427,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_EQ(candidateFrameAuthorization->executionBinding.outputPolicy.authorityIdentity,
                   candidate->OutputPolicy()->authorityIdentity);
 
-        GuiCompositeParticipant sdrGuiParticipant;
-        WaylandVulkanOutputRealizationTestAccess::SetGuiCompositePreparationForTesting(
-            system,
-            [&sdrGuiParticipant, &switchPicture, candidate](
-                const GuiCompositePreparationRequest& request,
-                GuiCompositeResourceIdentity resource) {
-              if (!request.IsValid() || request.authorization.identity != switchPicture.identity ||
-                  resource.generation != candidate->Generation() ||
-                  resource.ownerInstanceIdentity != candidate->OwnerInstanceIdentity())
-                return false;
-              const auto requested = sdrGuiParticipant.Request(request);
-              if (requested != GuiCompositeParticipantStatus::ACCEPTED &&
-                  requested != GuiCompositeParticipantStatus::DUPLICATE &&
-                  requested != GuiCompositeParticipantStatus::REQUALIFIED)
-                return false;
-              const auto ready = sdrGuiParticipant.ReportPreparation(
-                  request, GuiCompositeBackendPreparationResult::READY, resource);
-              const auto snapshot = sdrGuiParticipant.GetSnapshot();
-              return (ready == GuiCompositeParticipantStatus::READY ||
-                      ready == GuiCompositeParticipantStatus::DUPLICATE) &&
-                     snapshot.ready && snapshot.ready->resource == resource &&
-                     SameGuiCompositePreparationRequest(snapshot.ready->request, request);
-            },
-            [&sdrGuiParticipant]() { return std::optional{sdrGuiParticipant.GetSnapshot()}; });
-
         ASSERT_TRUE(system.BeginRender());
         CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
             renderManager);
@@ -10474,9 +10449,24 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_EQ(correlatedPending->state, PendingOutputState::READY)
             << "the exact SDR candidate must own the runtime-output-target prerequisite before "
                "activation preflight; REQUESTED alone cannot progress to activation";
+        const auto& correlatedCommand = transitionService.Observer().CurrentCommand();
+        ASSERT_TRUE(correlatedCommand);
+        ASSERT_TRUE(correlatedCommand->candidatePreparationScope);
+        EXPECT_EQ(correlatedCommand->candidatePreparationScope->runtimeCandidateOwner,
+                  candidate->OwnerInstanceIdentity());
+        EXPECT_EQ(correlatedCommand->candidatePreparationScope->runtimeGeneration,
+                  candidate->Generation());
         ASSERT_TRUE(correlatedPending->preparedResources.runtimeOutputTarget);
         EXPECT_EQ(correlatedPending->preparedResources.runtimeOutputTarget->state,
                   OutputResourceRequirementState::READY);
+        EXPECT_EQ(correlatedPending->preparedResources.metadata.state,
+                  OutputResourceRequirementState::NOT_REQUIRED)
+            << "native SDR must record the exact candidate-scoped absence of a physical image "
+               "description";
+        ASSERT_TRUE(correlatedPending->preparedResources.gui);
+        EXPECT_EQ(correlatedPending->preparedResources.gui.state,
+                  OutputResourceRequirementState::READY)
+            << "the candidate's ready SDR_DIRECT graph is its correlated GUI owner";
         const auto candidateOwnerBindings = transitionService.Observer().OwnerBindingsFor(
             *correlatedStage->presentationCorrelation);
         const auto runtimeTargetBinding = std::find_if(
@@ -10487,6 +10477,35 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             });
         ASSERT_NE(runtimeTargetBinding, candidateOwnerBindings.end());
         EXPECT_EQ(runtimeTargetBinding->ownerInstanceIdentity,
+                  std::optional{candidate->OwnerInstanceIdentity()});
+        const auto surfaceBinding = std::find_if(
+            candidateOwnerBindings.begin(), candidateOwnerBindings.end(),
+            [](const auto& ownerBinding) {
+              return ownerBinding.kind == OutputResourceKind::SURFACE &&
+                     ownerBinding.lifecycle == OutputOwnerBindingLifecycle::PREPARED;
+            });
+        ASSERT_NE(surfaceBinding, candidateOwnerBindings.end());
+        EXPECT_EQ(surfaceBinding->ownerInstanceIdentity,
+                  std::optional{candidate->OwnerInstanceIdentity()});
+        const auto metadataBinding = std::find_if(
+            candidateOwnerBindings.begin(), candidateOwnerBindings.end(), [](const auto& binding) {
+              return binding.kind == OutputResourceKind::METADATA &&
+                     binding.lifecycle == OutputOwnerBindingLifecycle::TERMINAL;
+            });
+        ASSERT_NE(metadataBinding, candidateOwnerBindings.end());
+        EXPECT_EQ(metadataBinding->requirement.state,
+                  OutputResourceRequirementState::NOT_REQUIRED);
+        EXPECT_EQ(metadataBinding->ownerInstanceIdentity,
+                  std::optional{candidate->OwnerInstanceIdentity()});
+        const auto guiOwnerBinding = std::find_if(
+            candidateOwnerBindings.begin(), candidateOwnerBindings.end(), [](const auto& binding) {
+              return binding.kind == OutputResourceKind::GUI_COMPOSITE &&
+                     binding.lifecycle == OutputOwnerBindingLifecycle::PENDING;
+            });
+        ASSERT_NE(guiOwnerBinding, candidateOwnerBindings.end());
+        EXPECT_EQ(guiOwnerBinding->ownerResourceGeneration,
+                  std::optional{candidate->Generation()});
+        EXPECT_EQ(guiOwnerBinding->ownerInstanceIdentity,
                   std::optional{candidate->OwnerInstanceIdentity()});
         EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
                   activeRuntime)
@@ -10504,6 +10523,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         }
         ASSERT_TRUE(candidate->HasCompletedVideoSdrOutputForPresentation())
             << "the armed exact SDR source must complete candidate SDR output before first present";
+        ASSERT_EQ(candidate->RealizationGeneration(), 0U)
+            << "this candidate must qualify its first SDR output before swapchain realization";
+        ASSERT_EQ(candidate->OutputRealizationGenerationForExecution(),
+                  VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION);
+        EXPECT_TRUE(candidate->IsPreparedForActivation());
+        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                  activeRuntime)
+            << "pre-presentation SDR work cannot replace the active PQ execution owner";
         const auto* const completedSdr =
             candidate->OutputGraph()->Publication().Current()
                 ? &*candidate->OutputGraph()->Publication().Current()
@@ -10512,7 +10539,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         ASSERT_EQ(completedSdr->videoSourceIdentity,
                   std::optional<VideoPictureIdentity>{switchPicture.identity});
         EXPECT_EQ(completedSdr->realizationGeneration,
-                  candidate->WaylandTarget()->Target().Identity().swapchainGeneration);
+                  VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION);
 
         const auto firstPresentation =
             WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
@@ -10574,6 +10601,30 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   VulkanRuntimeGenerationController::FirstPresentationAttemptState::PRESENTED);
         EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system),
                   VulkanRuntimeGenerationController::FirstPresentationOutcome::PRESENTED);
+
+        for (unsigned int pass = 0; pass < 32; ++pass)
+        {
+          const auto* output = candidate->OutputGraph()->Publication().Current()
+                                   ? &*candidate->OutputGraph()->Publication().Current()
+                                   : nullptr;
+          if (output && output->realizationGeneration !=
+                            VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION)
+            break;
+          state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+          if (system.BeginRender())
+            ASSERT_TRUE(system.EndRender());
+        }
+        ASSERT_NE(candidate->RealizationGeneration(), 0U)
+            << "physical promotion must have installed the real candidate swapchain generation";
+        const auto* const realizedSdr = candidate->OutputGraph()->Publication().Current()
+                                           ? &*candidate->OutputGraph()->Publication().Current()
+                                           : nullptr;
+        ASSERT_NE(realizedSdr, nullptr)
+            << "candidate output publication must resume after the pre-presentation publication "
+               "is retired";
+        EXPECT_EQ(realizedSdr->realizationGeneration, candidate->RealizationGeneration());
+        EXPECT_NE(realizedSdr->realizationGeneration,
+                  VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION);
 
         // Owner progression retires the PQ predecessor only after its exact outstanding owner
         // work is terminal. Keep the currently promoted SDR runtime live through this check.

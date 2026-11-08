@@ -1518,6 +1518,20 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
     m_native.presentation = std::move(presentationResult.second);
   }
   m_realizationGeneration = m_native.wayland->Target().Identity().swapchainGeneration;
+  // The candidate's pre-presentation SDR output proved exact execution before the commit. It is
+  // not an output of the swapchain realized here; retire it so the realized route composes its
+  // first presentable output normally instead of holding the single publication slot.
+  if (!pqRoute && m_native.output && m_native.output->Publication().Current() &&
+      m_native.output->Publication().Current()->realizationGeneration ==
+          PRE_PRESENTATION_SDR_REALIZATION_GENERATION)
+  {
+    const bool retired = m_native.output->Publication().Retire();
+    CLog::Log(retired ? LOGINFO : LOGWARNING,
+              "VULKAN-SDR-PRE-PRESENTATION-OUTPUT result={} owner={} runtimeGeneration={} "
+              "realizationGeneration={}",
+              retired ? "RETIRED_AT_REALIZATION" : "RETIRE_DEFERRED",
+              m_ownerInstanceIdentity.value, m_generation, m_realizationGeneration);
+  }
   m_lastPresentedOutput.reset();
   m_state = VulkanRuntimeState::READY;
   m_pendingOldSwapchain = VK_NULL_HANDLE;
@@ -2367,6 +2381,8 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   input.realizationGeneration = m_realizationGeneration;
   input.videoExpected = m_videoFrameExpected;
   input.videoFrame = m_presentedVideoFrame;
+  if (mode == NativeFrameProgressMode::CANDIDATE_EXECUTION && m_realizationGeneration == 0)
+    input.realizationGeneration = OutputRealizationGenerationForExecution();
   input.compositionMode = !m_videoFrameExpected ? VulkanCompositionMode::GUI_ONLY
                             : videoOnly ? VulkanCompositionMode::VIDEO_ONLY
                                         : VulkanCompositionMode::VIDEO_GUI;
@@ -3653,7 +3669,7 @@ bool VulkanRuntimeBundle::HasCompletedSdrOutputForPresentation() const noexcept
   const auto& current = m_native.output->Publication().Current();
   return current && current->IsValid() &&
          current->executionContext == m_native.output->ExecutionContext() &&
-         current->realizationGeneration == m_realizationGeneration &&
+         current->realizationGeneration == OutputRealizationGenerationForExecution() &&
          current->outputTransformGeneration == m_outputTransformGeneration &&
          current->realizationGeneration != 0 &&
          realization.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&

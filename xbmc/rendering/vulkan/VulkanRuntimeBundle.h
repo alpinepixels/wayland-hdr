@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -868,6 +869,20 @@ public:
   [[nodiscard]] bool HasQualifiedPrePresentationSdrVideoOutput() const noexcept
   {
     return PrePresentationSdrVideoOutputBlocker().empty();
+  }
+  // A native SDR successor composes its first exact output into its own output pool before the
+  // irreversible presentation commit. No swapchain exists yet, so that output carries a reserved
+  // pre-presentation realization identity which can never equal a realized swapchain generation
+  // (realized generations fail closed before reaching the maximum).
+  static constexpr uint64_t PRE_PRESENTATION_SDR_REALIZATION_GENERATION =
+      std::numeric_limits<uint64_t>::max();
+  [[nodiscard]] uint64_t OutputRealizationGenerationForExecution() const noexcept
+  {
+    if (m_realizationGeneration != 0)
+      return m_realizationGeneration;
+    return HasQualifiedPrePresentationSdrVideoOutput()
+               ? PRE_PRESENTATION_SDR_REALIZATION_GENERATION
+               : 0;
   }
   void LogPrePresentationSdrVideoOutputBlocker(uint64_t recipeRevision,
                                                uint64_t stagedRecipeRevision,

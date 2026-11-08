@@ -502,7 +502,8 @@ public:
       const KODI::VIDEO::VideoOutputAdapterPreparation& preparation);
   [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus RegisterVulkanRuntimeOutputOwnersCandidate(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
-      KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);
+      KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity,
+      std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> directGuiOwner = std::nullopt);
   [[nodiscard]] bool StageVulkanExistingOutputBaseline(
       KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner,
       uint64_t runtimeGeneration,

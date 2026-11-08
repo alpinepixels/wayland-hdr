@@ -814,7 +814,8 @@ public:
       std::optional<GuiCompositeResourceIdentity> resource);
   [[nodiscard]] OutputOwnerBindingStatus RegisterRuntimeOutputOwnersCandidate(
       OutputTransitionCorrelation correlation,
-      OutputOwnerInstanceIdentity ownerIdentity);
+      OutputOwnerInstanceIdentity ownerIdentity,
+      std::optional<GuiCompositeResourceIdentity> directGuiOwner = std::nullopt);
   [[nodiscard]] OutputOwnerBindingStatus CancelRuntimeOutputOwnersCandidate(
       OutputTransitionCorrelation correlation,
       OutputOwnerInstanceIdentity ownerIdentity) noexcept;
@@ -948,7 +949,8 @@ public:
       CurrentOutputAuthorizationCommand command);
   [[nodiscard]] OutputOwnerBindingStatus RegisterRuntimeOutputOwnersCandidate(
       OutputTransitionCorrelation correlation,
-      OutputOwnerInstanceIdentity ownerIdentity);
+      OutputOwnerInstanceIdentity ownerIdentity,
+      std::optional<GuiCompositeResourceIdentity> directGuiOwner = std::nullopt);
   [[nodiscard]] OutputOwnerBindingStatus CancelRuntimeOutputOwnersCandidate(
       OutputTransitionCorrelation correlation,
       OutputOwnerInstanceIdentity ownerIdentity) noexcept;

@@ -488,12 +488,32 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportGuiOwnerReady(
 
 OutputOwnerBindingStatus VideoOutputShadowObserver::RegisterRuntimeOutputOwnersCandidate(
     OutputTransitionCorrelation correlation,
-    OutputOwnerInstanceIdentity ownerIdentity)
+    OutputOwnerInstanceIdentity ownerIdentity,
+    std::optional<GuiCompositeResourceIdentity> directGuiOwner)
 {
   const auto& pending = m_coordinator.GetPending();
   if (!correlation.IsValid() || !ownerIdentity.IsValid() || !pending ||
       m_coordinator.Correlate(pending->transitionGeneration) != correlation)
     return OutputOwnerBindingStatus::INVALID;
+  if (directGuiOwner &&
+      (!directGuiOwner->IsValid() || directGuiOwner->ownerInstanceIdentity != ownerIdentity))
+    return OutputOwnerBindingStatus::INVALID;
+  if (directGuiOwner)
+  {
+    if (!m_currentCommand || !m_currentCommand->candidatePreparationScope ||
+        !m_currentCommand->preparation)
+      return OutputOwnerBindingStatus::INVALID;
+    const auto& scope = *m_currentCommand->candidatePreparationScope;
+    const auto& gui = m_currentCommand->preparation->gui;
+    if (!scope.IsValid() || gui.encoding != GuiCompositeEncoding::SDR_DIRECT ||
+        gui.preparedResourceGeneration != 0 ||
+        scope.runtimeCandidateOwner != ownerIdentity ||
+        scope.runtimeCandidateOwner != directGuiOwner->ownerInstanceIdentity ||
+        scope.runtimeGeneration != directGuiOwner->generation ||
+        scope.desiredOutputState.encoding != OutputEncoding::SDR_BT709 ||
+        scope.desiredOutputState.mode != VideoOutputMode::SDR)
+      return OutputOwnerBindingStatus::INVALID;
+  }
 
   const auto changes = m_coordinator.GetActive()
                            ? ClassifyVideoOutputContractChange(m_coordinator.GetActive()->contracts,
@@ -510,13 +530,21 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::RegisterRuntimeOutputOwnersC
   const auto* outputTargetBinding = FindOwnerBinding(
       correlation, OutputResourceKind::RUNTIME_OUTPUT_TARGET,
       OutputOwnerBindingLifecycle::PREPARED);
-  if (surfaceBinding || outputTargetBinding)
-  {
-    if ((!surfaceRequired || (surfaceBinding &&
-                              surfaceBinding->ownerInstanceIdentity == ownerIdentity)) &&
-        outputTargetBinding && outputTargetBinding->ownerInstanceIdentity == ownerIdentity)
-      return OutputOwnerBindingStatus::DUPLICATE;
+  const auto* guiBinding = FindOwnerBinding(correlation, OutputResourceKind::GUI_COMPOSITE,
+                                            OutputOwnerBindingLifecycle::PENDING);
+  if ((surfaceBinding && surfaceBinding->ownerInstanceIdentity != ownerIdentity) ||
+      (outputTargetBinding && outputTargetBinding->ownerInstanceIdentity != ownerIdentity) ||
+      (directGuiOwner && guiBinding &&
+       (guiBinding->ownerResourceGeneration != directGuiOwner->generation ||
+        guiBinding->ownerInstanceIdentity != ownerIdentity)))
     return OutputOwnerBindingStatus::CONFLICT;
+
+  const bool surfaceAndTargetAlreadyBound = outputTargetBinding &&
+                                            (!surfaceRequired || surfaceBinding);
+  const bool guiAlreadyBound = !directGuiOwner || guiBinding;
+  if (surfaceAndTargetAlreadyBound && guiAlreadyBound)
+  {
+    return OutputOwnerBindingStatus::DUPLICATE;
   }
   const bool requestable = pending->state == PendingOutputState::REQUESTED ||
                            pending->state == PendingOutputState::READY;
@@ -529,15 +557,18 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::RegisterRuntimeOutputOwnersC
 
   std::optional<OutputResourceToken> surfaceToken;
   std::optional<OutputResourceToken> targetToken;
-  if (surfaceRequired)
+  if (surfaceRequired && !surfaceBinding)
   {
     surfaceToken = m_coordinator.AllocateResourceToken();
     if (!surfaceToken)
       return OutputOwnerBindingStatus::TOKEN_EXHAUSTED;
   }
-  targetToken = m_coordinator.AllocateResourceToken();
-  if (!targetToken)
-    return OutputOwnerBindingStatus::TOKEN_EXHAUSTED;
+  if (!outputTargetBinding)
+  {
+    targetToken = m_coordinator.AllocateResourceToken();
+    if (!targetToken)
+      return OutputOwnerBindingStatus::TOKEN_EXHAUSTED;
+  }
   m_ownerBindings.reserve(m_ownerBindings.size() + static_cast<size_t>(surfaceToken.has_value()) +
                           static_cast<size_t>(targetToken.has_value()));
   if (targetToken)
@@ -562,6 +593,17 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::RegisterRuntimeOutputOwnersC
   }
   if (surfaceToken || targetToken)
     BumpOwnerBindingRevision();
+  if (directGuiOwner && !guiAlreadyBound)
+  {
+    const auto status = ReportGuiOwnerReady(correlation, directGuiOwner);
+    if (status == OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE ||
+        status == OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET ||
+        status == OutputOwnerBindingStatus::INVALID ||
+        status == OutputOwnerBindingStatus::TOKEN_EXHAUSTED ||
+        status == OutputOwnerBindingStatus::STALE_TRANSITION ||
+        status == OutputOwnerBindingStatus::CONFLICT)
+      return status;
+  }
   // The native owner is concrete and retained by this staged candidate now; host/runtime
   // authority publication is deliberately not part of resource readiness.
   const auto readiness = TryMarkCoordinatorReady();
@@ -725,11 +767,21 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
       if (!m_currentCommand->preparation)
         return OutputOwnerBindingStatus::INVALID;
       const auto& preparation = *m_currentCommand->preparation;
+      const auto& candidateScope = m_currentCommand->candidatePreparationScope;
       if (kind == OutputResourceKind::METADATA)
       {
         const bool noResource =
             preparation.metadata.kind == OutputMetadataPreparationKind::NATIVE_SDR &&
             preparation.metadata.preparedResourceGeneration == 0 && !ownerResourceGeneration;
+        const bool exactNativeSdrScope =
+            noResource && candidateScope && candidateScope->IsValid() &&
+            candidateScope->imageDescriptionResourceGeneration == 0 &&
+            candidateScope->desiredOutputState.encoding == OutputEncoding::SDR_BT709 &&
+            candidateScope->desiredOutputState.mode == VideoOutputMode::SDR &&
+            candidateScope->presentationIdentity.output.surfaceEncoding ==
+                OutputSurfaceEncoding::SDR &&
+            candidateScope->presentationIdentity.output.primaries == OutputColorPrimaries::BT709 &&
+            candidateScope->presentationIdentity.output.transfer == OutputColorTransfer::SDR;
         const bool exactResource =
             preparation.metadata.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE &&
             preparation.metadata.preparedResourceGeneration != 0 && ownerResourceGeneration &&
@@ -739,14 +791,17 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
         if (m_currentCommand->candidatePreparationScope)
         {
           const auto& scope = *m_currentCommand->candidatePreparationScope;
-          if (!scope.IsValid() || !exactResource ||
-              preparation.metadata.preparedResourceGeneration !=
-                  scope.imageDescriptionResourceGeneration ||
-              ownerResourceGeneration != scope.imageDescriptionResourceGeneration)
+          if (!scope.IsValid() ||
+              (!exactNativeSdrScope &&
+               (!exactResource || preparation.metadata.preparedResourceGeneration !=
+                                      scope.imageDescriptionResourceGeneration ||
+                ownerResourceGeneration != scope.imageDescriptionResourceGeneration)))
             return OutputOwnerBindingStatus::INVALID;
           // A candidate-scoped image-description publication names the exact physical
           // preparation resource used by this runtime candidate. Preserve that owner identity;
           // a matching generation number alone is not enough to transfer/retire it elsewhere.
+          // Native SDR is the explicit exception: its exact scope proves that no image-description
+          // resource exists, so retain the candidate owner as provenance on a NOT_REQUIRED fact.
           ownerInstanceIdentity = scope.runtimeCandidateOwner;
         }
       }
@@ -759,16 +814,27 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
                                    ownerResourceGeneration &&
                                    *ownerResourceGeneration ==
                                        preparation.gui.preparedResourceGeneration;
-        if (!noResource && !exactResource)
+        const bool exactDirectRuntimeGraph =
+            preparation.gui.encoding == GuiCompositeEncoding::SDR_DIRECT && candidateScope &&
+            candidateScope->IsValid() &&
+            (preparation.gui.preparedResourceGeneration == 0 ||
+             preparation.gui.preparedResourceGeneration == candidateScope->runtimeGeneration) &&
+            candidateScope->desiredOutputState.encoding == OutputEncoding::SDR_BT709 &&
+            candidateScope->desiredOutputState.mode == VideoOutputMode::SDR &&
+            ownerResourceGeneration && *ownerResourceGeneration == candidateScope->runtimeGeneration &&
+            ownerInstanceIdentity == candidateScope->runtimeCandidateOwner;
+        if (!noResource && !exactResource && !exactDirectRuntimeGraph)
           return OutputOwnerBindingStatus::INVALID;
         if (kind == OutputResourceKind::GUI_COMPOSITE &&
             m_currentCommand->candidatePreparationScope)
         {
           const auto& scope = *m_currentCommand->candidatePreparationScope;
-          if (!scope.IsValid() || !exactResource ||
-              preparation.gui.preparedResourceGeneration != scope.runtimeGeneration ||
-              ownerResourceGeneration != scope.runtimeGeneration ||
-              ownerInstanceIdentity != scope.runtimeCandidateOwner)
+          if (!scope.IsValid() ||
+              (!exactDirectRuntimeGraph &&
+               (!exactResource || preparation.gui.preparedResourceGeneration !=
+                                      scope.runtimeGeneration ||
+                ownerResourceGeneration != scope.runtimeGeneration ||
+                ownerInstanceIdentity != scope.runtimeCandidateOwner)))
             return OutputOwnerBindingStatus::INVALID;
           ownerInstanceIdentity = scope.runtimeCandidateOwner;
         }
@@ -3313,10 +3379,12 @@ VideoOutputShadowObservation VideoOutputTransitionService::AdmitRuntimeOutputCan
 
 OutputOwnerBindingStatus VideoOutputTransitionService::RegisterRuntimeOutputOwnersCandidate(
     OutputTransitionCorrelation correlation,
-    OutputOwnerInstanceIdentity ownerIdentity)
+    OutputOwnerInstanceIdentity ownerIdentity,
+    std::optional<GuiCompositeResourceIdentity> directGuiOwner)
 {
   std::lock_guard lock(m_mutex);
-  return m_observer.RegisterRuntimeOutputOwnersCandidate(correlation, ownerIdentity);
+  return m_observer.RegisterRuntimeOutputOwnersCandidate(correlation, ownerIdentity,
+                                                        std::move(directGuiOwner));
 }
 
 OutputOwnerBindingStatus VideoOutputTransitionService::CancelRuntimeOutputOwnersCandidate(

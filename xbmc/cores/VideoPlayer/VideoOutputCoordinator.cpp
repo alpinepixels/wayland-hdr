@@ -942,7 +942,17 @@ OutputCoordinatorResult VideoOutputCoordinator::Request(
       CancelPendingForReplacement();
     }
     m_active->authorization = authorization;
-    m_active->targetUse = authorization.targetUse;
+    // The active record's target use is the physical PTA correlation established by its
+    // activation. A same-contract rebind that carries no target use is not evidence that the
+    // physical target changed; keep the exact correlation the next physical activation plan
+    // must name as its predecessor. A rebind that does carry a target use replaces it.
+    if (authorization.targetUse)
+      m_active->targetUse = authorization.targetUse;
+    else if (m_active->targetUse)
+      CLog::Log(LOGINFO,
+                "OUTPUT-COORDINATOR REBOUND_ACTIVE targetUse=RETAINED reason=REQUEST_WITHOUT_TARGET_USE "
+                "targetGeneration={} outputGeneration={}",
+                m_active->targetUse->targetGeneration.value, m_active->outputGeneration);
     OutputCoordinatorResult result{
         cancelled ? OutputCoordinatorResultCode::CANCELLED_OLDER_PENDING
                   : OutputCoordinatorResultCode::REBOUND_ACTIVE,

@@ -9976,7 +9976,7 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
             : completedSdrOutput && completedSdrOutput->IsValid() &&
                   completedSdrOutput->executionContext == videoGraph->ExecutionContext() &&
                   completedSdrOutput->realizationGeneration ==
-                      candidate.WaylandTarget()->Target().Identity().swapchainGeneration &&
+                      candidate.OutputRealizationGenerationForExecution() &&
                   completedSdrOutput->outputTransformGeneration ==
                       candidate.OutputTransformGeneration();
     if (!exactPreparation.IsValid() ||
@@ -13463,14 +13463,18 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
           KODI::VIDEO::OutputOwnerBindingStatus::INVALID};
       if (armRequested)
       {
+        // The SDR_DIRECT candidate graph's GUI owner is reported by RenderManager while it
+        // drains the exact candidate command (DrainOutputShadowMailbox). At this callback the
+        // shadow's current command is not yet that candidate command, so validating a direct GUI
+        // owner here is refused and would block arming. Register runtime output owners only.
+        const std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> directGuiOwner;
         // A prepared video candidate's adapter command can open the exact coordinator
         // transition without going through CommitRuntimeOutputCandidate(). Publish the
-        // candidate's already-realized runtime output owner after its exact correlation has
-        // been bound and before RenderManager reports metadata/GUI readiness. This supplies
-        // RUNTIME_OUTPUT_TARGET; it does not publish physical authority or settle the SDR
-        // surface-description reservation.
+        // candidate's already-realized runtime output and direct GUI owners after exact
+        // correlation has been bound and before RenderManager reports metadata readiness. These
+        // resource facts do not publish physical authority or settle the SDR surface reservation.
         ownerBinding = renderManager.RegisterVulkanRuntimeOutputOwnersCandidate(
-            correlation, staged->candidateOwner);
+            correlation, staged->candidateOwner, directGuiOwner);
       }
       const bool ownerBindingAccepted =
           ownerBinding == KODI::VIDEO::OutputOwnerBindingStatus::BOUND ||

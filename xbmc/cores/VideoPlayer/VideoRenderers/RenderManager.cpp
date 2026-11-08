@@ -2848,10 +2848,12 @@ bool CRenderManager::PromoteVulkanCandidateOutputPreparation(
 
 KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::RegisterVulkanRuntimeOutputOwnersCandidate(
     KODI::VIDEO::OutputTransitionCorrelation correlation,
-    KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity)
+    KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity,
+    std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> directGuiOwner)
 {
   return m_outputTransitionService.RegisterRuntimeOutputOwnersCandidate(correlation,
-                                                                         ownerIdentity);
+                                                                         ownerIdentity,
+                                                                         std::move(directGuiOwner));
 }
 
 bool CRenderManager::StageVulkanExistingOutputBaseline(
@@ -9475,8 +9477,17 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
 
       std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> guiOwnerResource;
       bool guiReadyEvidence{false};
-      if (preparation.gui.encoding == KODI::VIDEO::GuiCompositeEncoding::SDR_DIRECT &&
-          preparation.gui.preparedResourceGeneration == 0)
+      // A candidate-scoped SDR_DIRECT GUI is the candidate's own composition graph, published
+      // with that runtime's generation rather than 0; it has no separate participant snapshot.
+      const bool directCandidateGraphGui =
+          command.candidatePreparationScope && command.candidatePreparationScope->IsValid() &&
+          preparation.gui.encoding == KODI::VIDEO::GuiCompositeEncoding::SDR_DIRECT &&
+          (preparation.gui.preparedResourceGeneration == 0 ||
+           preparation.gui.preparedResourceGeneration ==
+               command.candidatePreparationScope->runtimeGeneration);
+      if (directCandidateGraphGui ||
+          (preparation.gui.encoding == KODI::VIDEO::GuiCompositeEncoding::SDR_DIRECT &&
+           preparation.gui.preparedResourceGeneration == 0))
       {
         guiReadyEvidence = true;
       }
@@ -9501,11 +9512,33 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
       {
         std::unique_lock shadowLock(m_outputShadowMutex);
         if (metadataReadyEvidence)
-          static_cast<void>(m_outputShadowObserver.ReportMetadataOwnerReady(
-              *observation.correlation, metadataOwnerGeneration));
-        if (guiReadyEvidence)
+        {
+          const auto metadataStatus = m_outputShadowObserver.ReportMetadataOwnerReady(
+              *observation.correlation, metadataOwnerGeneration);
+        }
+        // A candidate-scoped SDR_DIRECT composition graph is the GUI owner itself. The
+        // platform transition callback registers that exact runtime owner before this generic
+        // adapter evidence runs; reporting a resource-less GUI fact here would conflict with
+        // the concrete candidate graph binding.
+        const bool directCandidateGraphOwner = directCandidateGraphGui;
+        if (guiReadyEvidence && !directCandidateGraphOwner)
           static_cast<void>(m_outputShadowObserver.ReportGuiOwnerReady(
               *observation.correlation, guiOwnerResource));
+        else if (guiReadyEvidence && directCandidateGraphOwner &&
+                 command.candidatePreparationScope->IsValid())
+        {
+          // Report the candidate's own composition graph as the exact GUI owner while this
+          // command is current, so the shadow's candidate-scoped validation can qualify it.
+          const auto& scope = *command.candidatePreparationScope;
+          const auto status = m_outputShadowObserver.ReportGuiOwnerReady(
+              *observation.correlation,
+              KODI::VIDEO::GuiCompositeResourceIdentity{scope.runtimeGeneration,
+                                                        scope.runtimeCandidateOwner});
+          CLog::Log(LOGINFO,
+                    "OUTPUT-SHADOW-OWNER kind=GUI_DIRECT_CANDIDATE status={} owner={} runtime={}",
+                    static_cast<int>(status), scope.runtimeCandidateOwner.value,
+                    scope.runtimeGeneration);
+        }
       }
     }
 
