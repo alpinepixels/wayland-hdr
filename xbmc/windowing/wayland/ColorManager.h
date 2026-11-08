@@ -453,6 +453,20 @@ public:
   [[nodiscard]] bool PrepareForOwnerAdmissionClose();
 
 private:
+#ifdef HAS_WAYLAND_COLOR_MANAGEMENT
+  friend class CColorManagerTestAccess;
+
+  struct TestHarnessTag
+  {
+  };
+  CColorManager(CConnection& connection, TestHarnessTag);
+
+  void UnsetSurfaceForIdentity(PresentationSurfaceIdentity surface);
+  //! Terminate only a reservation owned by the exact surface lifetime being removed.
+  //! This releases its mutation ticket/lease without publishing an SDR transition.
+  void TerminateVulkanOwnedSdrReservationForSurface(PresentationSurfaceIdentity surface);
+#endif
+
   // Phase-12 uses Phase-9 liveness only to describe an exact unresolved
   // preparation when its ownership barrier fails. It is not an authority,
   // retry, or completion path.

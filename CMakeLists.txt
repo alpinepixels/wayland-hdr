@@ -625,6 +625,21 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
 
   add_dependencies(${APP_NAME_LC}-test LIBRARY::Gtest)
 
+  # These test archives compile sources independently of kodi-test's linked-library usage
+  # requirements. Keep their ColorManager.h layout aligned with windowing_WAYLAND as well.
+  if(TARGET windowing_WAYLAND)
+    get_target_property(_wayland_public_definitions windowing_WAYLAND
+                        INTERFACE_COMPILE_DEFINITIONS)
+    if("HAS_WAYLAND_COLOR_MANAGEMENT" IN_LIST _wayland_public_definitions)
+      foreach(_test_archive IN ITEMS xbmc_test videoplayer_test rendering_vulkan_test)
+        if(TARGET ${_test_archive})
+          target_compile_definitions(${_test_archive}
+                                     PRIVATE HAS_WAYLAND_COLOR_MANAGEMENT)
+        endif()
+      endforeach()
+    endif()
+  endif()
+
   set_target_properties(PROPERTIES ENABLE_EXPORTS ON)
 
   whole_archive(_TEST_LIBRARIES ${core_DEPENDS} LIBRARY::Gtest)

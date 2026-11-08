@@ -112,5 +112,7 @@ core_add_library(windowing_WAYLAND)
 add_dependencies(windowing_WAYLAND generate-wayland-extra-protocols)
 
 if(PC_WAYLAND_PROTOCOLS_VERSION VERSION_GREATER_EQUAL 1.41)
-  target_compile_definitions(windowing_WAYLAND PRIVATE HAS_WAYLAND_COLOR_MANAGEMENT)
+  # ColorManager.h changes CColorManager's class layout with this feature. Consumers that compile
+  # the header (including kodi-test sources) must see the same define as this library.
+  target_compile_definitions(windowing_WAYLAND PUBLIC HAS_WAYLAND_COLOR_MANAGEMENT)
 endif()

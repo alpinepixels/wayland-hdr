@@ -1299,6 +1299,10 @@ CColorManager::CColorManager(CConnection& connection,
   }
 }
 
+CColorManager::CColorManager(CConnection& connection, TestHarnessTag) : m_connection(connection)
+{
+}
+
 void CColorManager::OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy)
 {
   m_colorManager = wayland::color_manager_v1_t(proxy);
@@ -1627,6 +1631,19 @@ CColorManager::GetSurfacePresentationTarget() const
 
 void CColorManager::UnsetSurface()
 {
+  const auto surface = GetSurfacePresentationTarget();
+  UnsetSurfaceForIdentity(surface ? surface->first : PresentationSurfaceIdentity{});
+}
+
+void CColorManager::UnsetSurfaceForIdentity(PresentationSurfaceIdentity surface)
+{
+  // A Vulkan-owned SDR unset is settled only by PRESENTED feedback while its exact surface is
+  // alive. Surface teardown is the other terminal boundary: once this surface lifetime is
+  // removed, its buffered state and any feedback request for it can no longer authorize a
+  // transition. Retire that exact reservation before clearing the endpoint. A reservation for a
+  // different surface generation is deliberately left untouched.
+  TerminateVulkanOwnedSdrReservationForSurface(surface);
+
   m_currentActivationAuthorizationState->Clear();
   if (m_restorationSurfaceTarget)
     m_restorationSurfaceTarget->ClearSurface();
@@ -1637,6 +1654,60 @@ void CColorManager::UnsetSurface()
     m_colorManagementSurface.unset_image_description();
 
   m_colorManagementSurface = {};
+}
+
+void CColorManager::TerminateVulkanOwnedSdrReservationForSurface(
+    PresentationSurfaceIdentity surface)
+{
+  if (!surface.IsValid())
+    return;
+
+  std::unique_lock lock(m_vulkanSdrTransitionMutex);
+  if (!m_vulkanOwnedSdrTransition ||
+      m_vulkanOwnedSdrTransition->lease.qualification.desired.surfaceIdentity != surface)
+    return;
+
+  const auto lease = m_vulkanOwnedSdrTransition->lease;
+  const auto command = lease.qualification.command;
+  const uint64_t ticketId = m_vulkanOwnedSdrTransition->ticketId;
+
+  // If the native unset was issued, or was in its synchronous native call when teardown began,
+  // close the already-begun mutation as failed. Surface destruction is not evidence that the
+  // output transition committed. For an unissued reservation there is no ticket to complete.
+  if (ticketId != 0)
+  {
+    const auto completion = m_activationMutationTicketTracker->Complete(ticketId, false);
+    if (completion.outcome != WaylandActivationMutationOutcome::MUTATION_FAILED)
+    {
+      CLog::LogF(LOGERROR,
+                 "WAYLAND-SDR-TRANSITION surface termination could not complete exact mutation "
+                 "ticket={} surface={} outcome={}",
+                 ticketId, surface.generation, static_cast<int>(completion.outcome));
+      return;
+    }
+  }
+
+  if (!m_activeOutputTransactionCoordinator->ReleaseSdrTransitionLease(lease))
+  {
+    CLog::LogF(LOGERROR,
+               "WAYLAND-SDR-TRANSITION surface termination could not release exact lease "
+               "surface={} mailbox={} qualification={}",
+               surface.generation, command.mailboxGeneration,
+               command.qualificationGeneration);
+    return;
+  }
+
+  m_vulkanOwnedSdrTransition.reset();
+  std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> idleCompletion;
+  {
+    std::scoped_lock callbackLock(m_idleSdrCompletionMutex);
+    idleCompletion = m_idleSdrCompletionHandler;
+  }
+  lock.unlock();
+
+  if (command.authorization.owner == KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL &&
+      idleCompletion)
+    idleCompletion(command, false);
 }
 
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>

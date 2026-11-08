@@ -5,6 +5,8 @@
 
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "windowing/wayland/ActiveOutputAuthorityTarget.h"
+#include "windowing/wayland/ColorManager.h"
+#include "windowing/wayland/Connection.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 
 #include <chrono>
@@ -407,6 +409,166 @@ KODI::VIDEO::VideoAuthorityDeferredTargetRequest RevocationRequest(
                KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION}};
 }
 } // namespace
+
+#ifdef HAS_WAYLAND_COLOR_MANAGEMENT
+class CColorManagerTestAccess
+{
+public:
+  static std::unique_ptr<CColorManager> Create(CConnection& connection)
+  {
+    return std::unique_ptr<CColorManager>(
+        new CColorManager(connection, CColorManager::TestHarnessTag{}));
+  }
+
+  static uint64_t InstallIssuedReservation(
+      CColorManager& manager,
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      const WaylandSdrUnsetOutputQualification& desired,
+      const WaylandSdrTransitionPredecessor& predecessor,
+      const WaylandSdrPresentationBinding& binding)
+  {
+    auto& coordinator = *manager.m_activeOutputTransactionCoordinator;
+    if (coordinator.SubmitPendingOutputSuccessor(command) !=
+        WaylandPendingOutputSuccessorStatus::ACCEPTED)
+      return 0;
+    const WaylandSdrTransitionQualification qualification{command, desired, predecessor};
+    WaylandSdrTransitionLease lease;
+    if (coordinator.ReserveSdrTransition(qualification, lease) !=
+            WaylandSdrTransitionReservationStatus::RESERVED ||
+        !coordinator.BindSdrTransitionPresentation(lease, qualification, binding))
+      return 0;
+
+    const auto claim = manager.m_activationMutationTicketTracker->ClaimOutputMutation(
+        WaylandActivationMutationOperation::SDR_UNSET_TRANSITION);
+    if (claim.outcome != WaylandActivationMutationOutcome::CLAIMED || claim.ticketId == 0 ||
+        !coordinator.BindSdrTransitionTicket(lease, claim.ticketId) ||
+        manager.m_activationMutationTicketTracker->BeginMutation(claim.ticketId).outcome !=
+            WaylandActivationMutationOutcome::MUTATION_BEGUN)
+      return 0;
+
+    manager.m_vulkanRuntimeOwnsSurfaceTransaction = true;
+    manager.m_vulkanOwnedSdrTransition = CColorManager::VulkanOwnedSdrTransition{
+        lease, [qualification] { return qualification; }, claim.ticketId, false, true, binding};
+    return claim.ticketId;
+  }
+
+  static void TerminateForSurface(CColorManager& manager, PresentationSurfaceIdentity surface)
+  {
+    manager.UnsetSurfaceForIdentity(surface);
+  }
+
+  static std::optional<WaylandActivationMutationTicketSnapshot> Ticket(
+      const CColorManager& manager, uint64_t ticketId)
+  {
+    return manager.m_activationMutationTicketTracker->GetSnapshot(ticketId);
+  }
+};
+
+namespace
+{
+WaylandSdrPresentationBinding SdrPresentationBinding(
+    const WaylandSdrUnsetOutputQualification& desired, uint64_t feedbackId,
+    uint64_t imageGeneration)
+{
+  const KODI::VIDEO::PresentationTargetIdentity target{
+      desired.surfaceIdentity,
+      desired.drawable,
+      {KODI::VIDEO::OutputSurfaceEncoding::SDR,
+       KODI::VIDEO::OutputColorPrimaries::BT709,
+       KODI::VIDEO::OutputColorTransfer::SDR,
+       KODI::VIDEO::OutputColorRange::FULL,
+       KODI::VIDEO::OutputEncoding::SDR_BT709},
+      {KODI::VIDEO::PresentationTargetComponentModel::RGB,
+       KODI::VIDEO::PresentationTargetPrecisionRequirement::UNKNOWN,
+       KODI::VIDEO::PresentationTargetAlphaRequirement::UNKNOWN}};
+  return {feedbackId, desired.surfaceIdentity, {903}, 904, {905}, target, 907,
+          imageGeneration};
+}
+} // namespace
+
+TEST(TestWaylandImageDescriptionPreparation,
+     VulkanOwnedSdrDiscardedFeedbackCanRebindAndSettleExactLaterPresentation)
+{
+  CConnection connection;
+  auto manager = CColorManagerTestAccess::Create(connection);
+  const auto desired = SdrQualification();
+  const auto command = SdrCommand(desired.authorization, 171, 31);
+  const WaylandSdrTransitionPredecessor predecessor{
+      WaylandSdrTransitionPredecessorKind::ABSENT, std::nullopt};
+  const auto discarded = SdrPresentationBinding(desired, 1001, 2001);
+  const auto ticket = CColorManagerTestAccess::InstallIssuedReservation(
+      *manager, command, desired, predecessor, discarded);
+  ASSERT_NE(ticket, 0U);
+
+  ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(discarded, false));
+  EXPECT_TRUE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+  EXPECT_FALSE(manager->GetActiveOutputSnapshot());
+  ASSERT_TRUE(CColorManagerTestAccess::Ticket(*manager, ticket));
+  EXPECT_EQ(CColorManagerTestAccess::Ticket(*manager, ticket)->state,
+            WaylandActivationMutationTicketState::MUTATION_BEGUN);
+
+  const auto presented = SdrPresentationBinding(desired, 1002, 2002);
+  ASSERT_TRUE(manager->IssueVulkanOwnedSdrUnset(presented));
+  ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(presented, true));
+  EXPECT_FALSE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+  const auto active = manager->GetActiveOutputSnapshot();
+  ASSERT_TRUE(active);
+  EXPECT_TRUE(active->identity.IsSdrUnset());
+  EXPECT_EQ(active->identity.surfaceMailboxRequestGeneration,
+            desired.surfaceMailboxRequestGeneration);
+  ASSERT_TRUE(CColorManagerTestAccess::Ticket(*manager, ticket));
+  EXPECT_EQ(CColorManagerTestAccess::Ticket(*manager, ticket)->terminalOutcome,
+            WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     VulkanOwnedSdrSurfaceTerminationReleasesOnlyExactGenerationReservation)
+{
+  CConnection connection;
+  auto manager = CColorManagerTestAccess::Create(connection);
+  auto oldDesired = SdrQualification();
+  const auto oldCommand = SdrCommand(oldDesired.authorization, 181, 41);
+  const WaylandSdrTransitionPredecessor predecessor{
+      WaylandSdrTransitionPredecessorKind::ABSENT, std::nullopt};
+  const auto oldBinding = SdrPresentationBinding(oldDesired, 1101, 2101);
+  const auto oldTicket = CColorManagerTestAccess::InstallIssuedReservation(
+      *manager, oldCommand, oldDesired, predecessor, oldBinding);
+  ASSERT_NE(oldTicket, 0U);
+
+  auto replacementSurface = oldDesired.surfaceIdentity;
+  ++replacementSurface.generation;
+  CColorManagerTestAccess::TerminateForSurface(*manager, replacementSurface);
+  EXPECT_TRUE(manager->HasOpenVulkanSdrReservation(oldDesired.surfaceIdentity));
+
+  CColorManagerTestAccess::TerminateForSurface(*manager, oldDesired.surfaceIdentity);
+  EXPECT_FALSE(manager->HasOpenVulkanSdrReservation(oldDesired.surfaceIdentity));
+  EXPECT_FALSE(manager->GetActiveOutputSnapshot())
+      << "surface termination releases the pending reservation without committing it";
+  ASSERT_TRUE(CColorManagerTestAccess::Ticket(*manager, oldTicket));
+  EXPECT_EQ(CColorManagerTestAccess::Ticket(*manager, oldTicket)->terminalOutcome,
+            WaylandActivationMutationOutcome::MUTATION_FAILED);
+
+  auto newDesired = oldDesired;
+  newDesired.surfaceIdentity = replacementSurface;
+  ++newDesired.surfaceMailboxRequestGeneration;
+  ++newDesired.surfaceLifetimeToken;
+  ++newDesired.drawable.value;
+  const auto newCommand = SdrCommand(newDesired.authorization, 182, 42);
+  const auto newBinding = SdrPresentationBinding(newDesired, 1102, 2102);
+  ASSERT_NE(CColorManagerTestAccess::InstallIssuedReservation(
+                *manager, newCommand, newDesired, predecessor, newBinding),
+            0U);
+
+  // A late teardown notification for the old surface cannot consume or block the new generation.
+  CColorManagerTestAccess::TerminateForSurface(*manager, oldDesired.surfaceIdentity);
+  EXPECT_FALSE(manager->ReconcileVulkanOwnedSdrPresentation(oldBinding, true));
+  EXPECT_TRUE(manager->HasOpenVulkanSdrReservation(replacementSurface));
+  EXPECT_FALSE(manager->HasOpenVulkanSdrReservation(oldDesired.surfaceIdentity));
+
+  CColorManagerTestAccess::TerminateForSurface(*manager, replacementSurface);
+  EXPECT_FALSE(manager->HasOpenVulkanSdrReservation(replacementSurface));
+}
+#endif // HAS_WAYLAND_COLOR_MANAGEMENT
 
 TEST(TestWaylandImageDescriptionPreparation, CreationAllocatesOnePhysicalLifetimeAndPrepares)
 {
