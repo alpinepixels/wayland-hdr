@@ -1,5 +1,8 @@
 #include "GUIFontTTFVulkan.h"
 
+#include "ServiceBroker.h"
+#include "windowing/WinSystem.h"
+
 #include "GUITextureVulkan.h"
 #include "Texture.h"
 
@@ -93,7 +96,9 @@ void CGUIFontTTFVulkan::LastEnd()
                                                         translated.m_clip);
     item.hasClip = translated.m_clip.x2 > translated.m_clip.x1 &&
                    translated.m_clip.y2 > translated.m_clip.y1;
-    item.blendPolicy = GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER;
+    const auto* winSystem = CServiceBroker::GetWinSystem();
+    item.blendPolicy = ResolveGUITextureBlendPolicy(
+        true, winSystem && winSystem->IsHdrComposite());
 
     for (size_t offset = 0; offset + 3 < vertices.size(); offset += 4)
     {

@@ -47,6 +47,8 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
 
   const auto& pipeline = request.blendPolicy == GUITextureBlendPolicy::OPAQUE
                              ? pipelines.Opaque()
+                         : request.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER
+                             ? pipelines.HdrAccumulator()
                              : pipelines.Accumulator();
   api.bindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Pipeline());
   const VkViewport viewport{0.0F, static_cast<float>(extent.height), static_cast<float>(extent.width),
@@ -98,7 +100,10 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDrawDescriptor(
     scissor = {{x1, y1}, {static_cast<uint32_t>(x2 - x1), static_cast<uint32_t>(y2 - y1)}};
   }
   const auto& pipeline = request.blendPolicy == GUITextureBlendPolicy::OPAQUE
-                             ? pipelines.Opaque() : pipelines.Accumulator();
+                             ? pipelines.Opaque()
+                         : request.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER
+                             ? pipelines.HdrAccumulator()
+                             : pipelines.Accumulator();
   api.bindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Pipeline());
   const VkViewport viewport{0.0F, static_cast<float>(extent.height), static_cast<float>(extent.width),
                             -static_cast<float>(extent.height), 0.0F, 1.0F};

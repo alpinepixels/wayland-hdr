@@ -54,8 +54,6 @@ VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
     return VulkanGuiOffscreenDrawStatus::TARGET_NOT_READY;
   if (m_target->ExecutionContext() != m_identity || lease.ExecutionContext() != m_identity)
     return VulkanGuiOffscreenDrawStatus::INVALID_EXECUTION_DOMAIN;
-  if (request.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER)
-    return VulkanGuiOffscreenDrawStatus::UNSUPPORTED_BLEND_POLICY;
   if (request.hasClip && (request.clip.x2 <= request.clip.x1 || request.clip.y2 <= request.clip.y1))
     return VulkanGuiOffscreenDrawStatus::EMPTY_CLIP;
   if (!m_api.beginRendering || !m_api.endRendering || !m_api.bindPipeline || !m_api.setViewport ||
@@ -113,6 +111,8 @@ VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
   m_api.beginRendering(recording.commandBuffer, &rendering);
   const auto& pipeline = request.blendPolicy == GUITextureBlendPolicy::OPAQUE
                              ? m_pipelines->Opaque()
+                         : request.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER
+                             ? m_pipelines->HdrAccumulator()
                              : m_pipelines->Accumulator();
   m_api.bindPipeline(recording.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Pipeline());
   VkViewport viewport{0.0F, static_cast<float>(extent.height), static_cast<float>(extent.width),

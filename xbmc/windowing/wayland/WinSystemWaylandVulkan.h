@@ -95,6 +95,14 @@ public:
   bool InitWindowSystem() override;
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
   [[nodiscard]] bool SupportsHDRGuiOutput() override;
+  [[nodiscard]] bool IsHdrComposite() const override
+  {
+    const auto* runtime = RuntimeBundle();
+    if (!runtime || !runtime->IsActive())
+      return false;
+    const auto& request = runtime->OutputTransform().runtimeOutputRequest;
+    return request && request->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR;
+  }
   [[nodiscard]] KODI::WINDOWING::HDRGuiOutputCapability GetHDRGuiOutputCapability()
       override;
   [[nodiscard]] bool IsRuntimeOutputCandidateCurrent(

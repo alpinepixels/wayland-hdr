@@ -256,15 +256,6 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDrawImpl(
                             leaseContext.contextGeneration, 5, 0, false);
     return VulkanGuiFrameStatus::INVALID_EXECUTION_DOMAIN;
   }
-  if (request.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER)
-  {
-    RecordGuiExecutorReturn(202, static_cast<uint64_t>(VulkanGuiFrameStatus::UNSUPPORTED_BLEND_POLICY),
-                            stateBefore, m_state, targetGeneration, m_sequence, 0, 202,
-                            static_cast<uint64_t>(GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER),
-                            static_cast<uint64_t>(request.blendPolicy), 5, 2, false);
-    return VulkanGuiFrameStatus::UNSUPPORTED_BLEND_POLICY;
-  }
-
   VulkanGuiGeometryRequest geometryRequest{m_identity};
   for (std::size_t i = 0; i < request.vertices.size(); ++i)
     geometryRequest.vertices[i] = {request.vertices[i].x, request.vertices[i].y,

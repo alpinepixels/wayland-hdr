@@ -401,9 +401,6 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
     return finish(VulkanGuiConsumerStatus::RECORDED);
   if (item.diffuse)
     return finish(VulkanGuiConsumerStatus::UNSUPPORTED, "diffuse_texture_unsupported");
-  if (item.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER)
-    return finish(VulkanGuiConsumerStatus::UNSUPPORTED, "hdr_source_over_unsupported");
-
   for (const auto& quad : item.quads)
   {
     for (const auto& vertex : quad.vertices)

@@ -20,6 +20,7 @@ enum class VulkanGuiPipelineSetStatus
   INVALID_REQUEST,
   OPAQUE_PIPELINE_FAILED,
   ACCUMULATOR_PIPELINE_FAILED,
+  HDR_ACCUMULATOR_PIPELINE_FAILED,
 };
 
 class VulkanGuiPipelineSet
@@ -31,9 +32,16 @@ public:
   VulkanGuiPipelineSet(VulkanGuiPipelineSet&&) noexcept = default;
   VulkanGuiPipelineSet& operator=(VulkanGuiPipelineSet&&) noexcept = default;
 
-  [[nodiscard]] bool IsValid() const noexcept { return m_opaque && m_accumulator; }
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return m_opaque && m_accumulator && m_hdrAccumulator;
+  }
   [[nodiscard]] const VulkanGraphicsPipeline& Opaque() const noexcept { return *m_opaque; }
   [[nodiscard]] const VulkanGraphicsPipeline& Accumulator() const noexcept { return *m_accumulator; }
+  [[nodiscard]] const VulkanGraphicsPipeline& HdrAccumulator() const noexcept
+  {
+    return *m_hdrAccumulator;
+  }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_identity;
@@ -45,11 +53,18 @@ private:
       const VulkanDevice&, const VulkanGuiPipelineSetRequest&, std::unique_ptr<VulkanGuiPipelineSet>&) noexcept;
   VulkanGuiPipelineSet(GraphicsExecutionContextIdentity identity,
                        std::unique_ptr<VulkanGraphicsPipeline> opaque,
-                       std::unique_ptr<VulkanGraphicsPipeline> accumulator) noexcept
-    : m_identity(identity), m_opaque(std::move(opaque)), m_accumulator(std::move(accumulator)) {}
+                       std::unique_ptr<VulkanGraphicsPipeline> accumulator,
+                       std::unique_ptr<VulkanGraphicsPipeline> hdrAccumulator) noexcept
+    : m_identity(identity),
+      m_opaque(std::move(opaque)),
+      m_accumulator(std::move(accumulator)),
+      m_hdrAccumulator(std::move(hdrAccumulator))
+  {
+  }
   GraphicsExecutionContextIdentity m_identity;
   std::unique_ptr<VulkanGraphicsPipeline> m_opaque;
   std::unique_ptr<VulkanGraphicsPipeline> m_accumulator;
+  std::unique_ptr<VulkanGraphicsPipeline> m_hdrAccumulator;
 };
 
 [[nodiscard]] VulkanGuiPipelineSetStatus CreateProductionVulkanGuiPipelineSet(

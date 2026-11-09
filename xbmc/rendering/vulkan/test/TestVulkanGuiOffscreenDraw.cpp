@@ -65,6 +65,7 @@ struct State
   VkPipeline accumulator{reinterpret_cast<VkPipeline>(0xc2)};
   VkPipeline expectedOpaque{};
   VkPipeline expectedAccumulator{};
+  VkPipeline expectedHdrAccumulator{};
   int descriptorFrees{};
   int descriptorAllocates{};
   std::vector<VkImageMemoryBarrier> layoutBarriers;
@@ -513,6 +514,7 @@ protected:
               VulkanGuiPipelineSetStatus::SUCCESS);
     state->expectedOpaque = pipelines->Opaque().Pipeline();
     state->expectedAccumulator = pipelines->Accumulator().Pipeline();
+    state->expectedHdrAccumulator = pipelines->HdrAccumulator().Pipeline();
     draw = std::make_unique<VulkanGuiOffscreenDraw>(
         std::move(target), std::move(pipelines), reinterpret_cast<VkPhysicalDevice>(0x11), Device,
         *pool, *completion, Identity(), GeometryApi(), GuiDrawApi());
@@ -1241,6 +1243,128 @@ TEST_F(VulkanGuiOffscreenDrawTest, RenderSystemClearOnlyFrameReachesBridgeSubmis
   renderSystem.DetachGuiFrameBridge();
 }
 
+TEST_F(VulkanGuiOffscreenDrawTest, VideoGuiWindowClearLeavesVideoVisibleThroughUncoveredPixels)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  VulkanRuntimeBundle bundle;
+  VulkanRuntimeCapabilities capabilities;
+  capabilities.vendor = "test-vendor";
+  capabilities.renderer = "test-renderer";
+  capabilities.version = "1.3-test";
+  capabilities.versionMajor = 1;
+  capabilities.versionMinor = 3;
+  capabilities.maxTextureSize = 8192;
+  ASSERT_TRUE(bundle.MarkReady(capabilities));
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, std::nullopt));
+
+  CRenderSystemVulkan renderSystem;
+  ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
+  ASSERT_TRUE(renderSystem.InitRenderSystem());
+  ASSERT_TRUE(renderSystem.AttachGuiFrameBridge(*bridge));
+  renderSystem.SetGuiAdmissionDeferred(true);
+  ASSERT_TRUE(renderSystem.BeginRender());
+  ASSERT_EQ(renderSystem.BeginGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.ClearBuffers(0xff000000));
+
+  ASSERT_EQ(state->clearCalls, 1u);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[0], 0.0F);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[1], 0.0F);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[2], 0.0F);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[3], 0.0F);
+  ASSERT_EQ(renderSystem.EndGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.EndRender());
+  renderSystem.DetachGuiFrameBridge();
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, GuiOnlyWindowClearRetainsItsOpaqueBackground)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  VulkanRuntimeBundle bundle;
+  VulkanRuntimeCapabilities capabilities;
+  capabilities.vendor = "test-vendor";
+  capabilities.renderer = "test-renderer";
+  capabilities.version = "1.3-test";
+  capabilities.versionMajor = 1;
+  capabilities.versionMinor = 3;
+  capabilities.maxTextureSize = 8192;
+  ASSERT_TRUE(bundle.MarkReady(capabilities));
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(false, std::nullopt));
+
+  CRenderSystemVulkan renderSystem;
+  ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
+  ASSERT_TRUE(renderSystem.InitRenderSystem());
+  ASSERT_TRUE(renderSystem.AttachGuiFrameBridge(*bridge));
+  renderSystem.SetGuiAdmissionDeferred(true);
+  ASSERT_TRUE(renderSystem.BeginRender());
+  ASSERT_EQ(renderSystem.BeginGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.ClearBuffers(0xff000000));
+
+  ASSERT_EQ(state->clearCalls, 1u);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[3], 1.0F);
+  ASSERT_EQ(renderSystem.EndGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.EndRender());
+  renderSystem.DetachGuiFrameBridge();
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, DeferredClearUsesCompositionModeWhenRecorded)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  VulkanRuntimeBundle bundle;
+  VulkanRuntimeCapabilities capabilities;
+  capabilities.vendor = "test-vendor";
+  capabilities.renderer = "test-renderer";
+  capabilities.version = "1.3-test";
+  capabilities.versionMajor = 1;
+  capabilities.versionMinor = 3;
+  capabilities.maxTextureSize = 8192;
+  ASSERT_TRUE(bundle.MarkReady(capabilities));
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(false, std::nullopt));
+
+  CRenderSystemVulkan renderSystem;
+  ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
+  ASSERT_TRUE(renderSystem.InitRenderSystem());
+  ASSERT_TRUE(renderSystem.AttachGuiFrameBridge(*bridge));
+  renderSystem.SetGuiAdmissionDeferred(true);
+  ASSERT_TRUE(renderSystem.BeginRender());
+  ASSERT_TRUE(renderSystem.ClearBuffers(0xff000000));
+  EXPECT_EQ(state->clearCalls, 0u);
+
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, std::nullopt));
+  ASSERT_EQ(renderSystem.BeginGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(state->clearCalls, 1u);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[3], 0.0F);
+  ASSERT_EQ(renderSystem.EndGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.EndRender());
+  renderSystem.DetachGuiFrameBridge();
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, TransparentVideoGuiClearReplacesRetainedOpaqueTargetContent)
+{
+  frame->SetAbortEmptyFrame(true);
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordClear(0xff000000), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction opaqueFrame;
+  ASSERT_EQ(frame->EndFrame(opaqueFrame), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(opaqueFrame), VulkanGuiOffscreenPollStatus::COMPLETE);
+  auto opaqueTarget = frame->TakeCompletedTarget();
+  ASSERT_TRUE(opaqueTarget.has_value());
+  auto retainedTarget = std::move(opaqueTarget->target);
+  ASSERT_TRUE(frame->InstallTarget(retainedTarget, true, opaqueTarget->drawSequence));
+
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(frame->LoadedExistingContent());
+  ASSERT_EQ(frame->RecordClear(0x00000000), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_FLOAT_EQ(state->lastClearAttachment.clearValue.color.float32[3], 0.0F);
+  EXPECT_EQ(state->lastClearRect.rect.extent.width, 64u);
+  EXPECT_EQ(state->lastClearRect.rect.extent.height, 32u);
+  VulkanGuiFrameTransaction transparentFrame;
+  ASSERT_EQ(frame->EndFrame(transparentFrame), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(transparentFrame), VulkanGuiOffscreenPollStatus::COMPLETE);
+}
+
 TEST_F(VulkanGuiOffscreenDrawTest, ClearQueuedBeforeGuiAdmissionSurvivesBeginRender)
 {
   ScopedVulkanGuiTextureTestServices services;
@@ -1889,6 +2013,8 @@ TEST_F(VulkanGuiOffscreenDrawTest, FrameExecutorComposesMultipleDrawsInOneSubmis
   request.hasClip = true;
   request.clip = {2.0F, 3.0F, 20.0F, 21.0F};
   ASSERT_EQ(frame->RecordDraw(request, Lease(nearestBinding)), VulkanGuiFrameStatus::SUCCESS);
+  request.blendPolicy = GUITextureBlendPolicy::HDR_SOURCE_OVER;
+  ASSERT_EQ(frame->RecordDraw(request, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(state->bufferCreates - bufferCreatesBefore, 1);
   EXPECT_EQ(state->memoryAllocations - memoryAllocationsBefore, 1);
   EXPECT_EQ(state->mapCalls - mapCallsBefore, 1);
@@ -1901,7 +2027,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, FrameExecutorComposesMultipleDrawsInOneSubmis
       std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit"),
       1);
   EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"),
-            2);
+            3);
   EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::FRAME_PENDING);
   EXPECT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::PENDING);
   state->command.counter = UINT64_MAX;
@@ -2481,6 +2607,16 @@ TEST_F(VulkanGuiOffscreenDrawTest, AccumulatorSelectsDistinctPipelineAndBindings
   EXPECT_EQ(state->command.pipeline, state->expectedAccumulator);
 }
 
+TEST_F(VulkanGuiOffscreenDrawTest, HdrSourceOverUsesSupportedHdrAccumulatorPipeline)
+{
+  VulkanGuiDrawRequest request;
+  request.blendPolicy = GUITextureBlendPolicy::HDR_SOURCE_OVER;
+  VulkanGuiOffscreenDrawTransaction transaction;
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction),
+            VulkanGuiOffscreenDrawStatus::SUCCESS);
+  EXPECT_EQ(state->command.pipeline, state->expectedHdrAccumulator);
+}
+
 TEST_F(VulkanGuiOffscreenDrawTest, NearestBindingUsesExactDescriptorWithoutPipelineChange)
 {
   VulkanGuiDrawRequest request;
@@ -2521,7 +2657,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, NearestBindingUsesExactDescriptorWithoutPipel
   EXPECT_EQ(state->draw[0], 6U);
 }
 
-TEST_F(VulkanGuiOffscreenDrawTest, EmptyClipAndHdrAreRejectedBeforeSubmission)
+TEST_F(VulkanGuiOffscreenDrawTest, EmptyClipIsRejectedAndHdrBlendIsSupported)
 {
   state->command.events.clear();
   VulkanGuiDrawRequest empty;
@@ -2534,8 +2670,8 @@ TEST_F(VulkanGuiOffscreenDrawTest, EmptyClipAndHdrAreRejectedBeforeSubmission)
   VulkanGuiDrawRequest hdr;
   hdr.blendPolicy = GUITextureBlendPolicy::HDR_SOURCE_OVER;
   EXPECT_EQ(draw->Draw(hdr, Lease(binding), transaction),
-            VulkanGuiOffscreenDrawStatus::UNSUPPORTED_BLEND_POLICY);
-  EXPECT_TRUE(state->command.events.empty());
+            VulkanGuiOffscreenDrawStatus::SUCCESS);
+  EXPECT_EQ(state->command.pipeline, state->expectedHdrAccumulator);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, ClipUsesTopLeftRoundedAndClampedScissor)

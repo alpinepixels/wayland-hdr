@@ -28,6 +28,14 @@ enum class GUITextureBlendPolicy
   HDR_SOURCE_OVER,
 };
 
+[[nodiscard]] constexpr GUITextureBlendPolicy ResolveGUITextureBlendPolicy(
+    bool blending, bool hdrComposite) noexcept
+{
+  return !blending ? GUITextureBlendPolicy::OPAQUE
+                   : (hdrComposite ? GUITextureBlendPolicy::HDR_SOURCE_OVER
+                                   : GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER);
+}
+
 struct GUITextureDrawDiagnosticOrigin
 {
   int windowId{-1};

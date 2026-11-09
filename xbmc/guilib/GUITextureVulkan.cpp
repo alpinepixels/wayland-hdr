@@ -36,8 +36,9 @@ CGUITextureVulkan::Registration CGUITextureVulkan::PrepareRegistration()
                                        : GUITextureDrawDiagnosticPrimitive::SOLID_COLOR_GEOMETRY;
     item.color = color;
     item.depth = depth;
-    item.blendPolicy = blending ? GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER
-                                : GUITextureBlendPolicy::OPAQUE;
+    const auto* winSystem = CServiceBroker::GetWinSystem();
+    item.blendPolicy = ResolveGUITextureBlendPolicy(
+        blending, winSystem && winSystem->IsHdrComposite());
     GUITextureDrawQuad quad;
     quad.textureRect = texCoords ? *texCoords : CRect(0.0f, 0.0f, 1.0f, 1.0f);
     quad.diffuseRect = quad.textureRect;

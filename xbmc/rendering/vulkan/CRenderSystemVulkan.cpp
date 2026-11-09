@@ -365,7 +365,15 @@ bool CRenderSystemVulkan::FlushPendingGuiClear() noexcept
     return true;
   if (!m_guiBridge || m_guiBridge->State() != VulkanGuiFrameExecutorState::RECORDING)
     return false;
-  if (m_guiBridge->RecordClear(static_cast<uint32_t>(m_state.clearColor)) !=
+  auto clearColor = static_cast<uint32_t>(m_state.clearColor);
+  // WindowManager clears the active window before drawing it. Ordinary windows
+  // use an opaque background color, while a VIDEO_GUI composition needs the
+  // untouched part of this target to reveal the separately composed video.
+  // Apply the policy when the queued clear is recorded, so deferred GUI work
+  // uses the composition mode current at the point of use.
+  if (m_bundle && m_bundle->IsVideoFrameExpected())
+    clearColor &= 0x00ffffff;
+  if (m_guiBridge->RecordClear(clearColor) !=
       VulkanGuiFrameStatus::SUCCESS)
     return false;
   m_state.clearRequested = false;

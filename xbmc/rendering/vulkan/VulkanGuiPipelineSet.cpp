@@ -59,8 +59,22 @@ VulkanGuiPipelineSetStatus CreateVulkanGuiPipelineSet(
   auto second = MakePipeline(device, request, accumulator);
   if (second.status != VulkanGraphicsPipelineStatus::SUCCESS || !second.pipeline)
     return VulkanGuiPipelineSetStatus::ACCUMULATOR_PIPELINE_FAILED;
+  VkPipelineColorBlendAttachmentState hdrAccumulator = opaque;
+  hdrAccumulator.blendEnable = VK_TRUE;
+  hdrAccumulator.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+  hdrAccumulator.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+  hdrAccumulator.colorBlendOp = VK_BLEND_OP_ADD;
+  // This is OpenGL's HDR-composite GUI alpha contract. Its source alpha is
+  // multiplied by itself while the destination is attenuated by source alpha.
+  hdrAccumulator.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+  hdrAccumulator.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+  hdrAccumulator.alphaBlendOp = VK_BLEND_OP_ADD;
+  auto third = MakePipeline(device, request, hdrAccumulator);
+  if (third.status != VulkanGraphicsPipelineStatus::SUCCESS || !third.pipeline)
+    return VulkanGuiPipelineSetStatus::HDR_ACCUMULATOR_PIPELINE_FAILED;
   result = std::unique_ptr<VulkanGuiPipelineSet>(
-      new VulkanGuiPipelineSet(request.executionContext, std::move(first.pipeline), std::move(second.pipeline)));
+      new VulkanGuiPipelineSet(request.executionContext, std::move(first.pipeline),
+                               std::move(second.pipeline), std::move(third.pipeline)));
   return VulkanGuiPipelineSetStatus::SUCCESS;
 }
 
@@ -82,5 +96,7 @@ void VulkanGuiPipelineSet::AbandonForDeviceTeardown() noexcept
     m_opaque->AbandonForDeviceTeardown();
   if (m_accumulator)
     m_accumulator->AbandonForDeviceTeardown();
+  if (m_hdrAccumulator)
+    m_hdrAccumulator->AbandonForDeviceTeardown();
 }
 } // namespace KODI::RENDERING::VULKAN
