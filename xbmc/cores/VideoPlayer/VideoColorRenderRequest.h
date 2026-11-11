@@ -7,6 +7,7 @@
 
 #include "DVDCodecs/Video/VideoFrameIdentity.h"
 #include "VideoColorPolicy.h"
+#include "VideoFieldProcessingRequirement.h"
 #include "VideoRenderers/RenderFrameHandle.h"
 
 #include <array>
@@ -137,12 +138,14 @@ struct VideoColorRenderRequest
   std::optional<float> displayPeakLuminanceNits;
   std::optional<OutputEnvironmentSnapshot> outputEnvironment;
   std::optional<VideoOutputProcessingIntent> outputProcessingIntent;
+  VideoFieldProcessingRequirement fieldRequirement;
 
   [[nodiscard]] bool IsGenerationQualified() const
   {
     return identity.IsValid() && handle.index >= 0 && handle.HasGeneration() &&
            rendererGeneration != 0 && rendererExecutionGeneration != 0 &&
-           displayGeneration != 0 && settingsGeneration != 0;
+           displayGeneration != 0 && settingsGeneration != 0 &&
+           fieldRequirement.IsStructurallyValidFor(identity, scanMode);
   }
 };
 

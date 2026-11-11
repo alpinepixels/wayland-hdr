@@ -313,6 +313,11 @@ TEST(TestRendererQualifiedExecution,
   request = LinuxQualifiedExecutionRequest();
   request.rendererExecutionGeneration = 31;
   request.scanMode = KODI::VIDEO::SourceScanMode::INTERLACED;
+  const auto sourceScan = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, true);
+  request.fieldRequirement = KODI::VIDEO::MakeVideoFieldProcessingRequirement(
+      sourceScan, KODI::VIDEO::MakeVideoExecutionScanStateFromSource(sourceScan),
+      KODI::VIDEO::MakeVideoSourceTemporalState(25, 1, false, false, 0),
+      KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB);
 
   EXPECT_EQ(
       CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31).rejection,

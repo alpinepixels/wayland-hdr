@@ -53,3 +53,32 @@ Two `TestVideoCodecPictureFormat` tests remain failing: AV1 and H.264 both reach
 ## Consolidation inventory
 
 The pre-commit snapshot and complete original tracked/untracked state are preserved in the external evidence bundle. The orphaned root recorder output files `0` and `0.flightbin` were copied there with SHA-256 values and a manifest before removal; no build binary or physical flight archive was added to this commit. The active ignored in-source build outputs, historical `.codex-overnight` material, and ignored `claude-*.patch`/backup files were left untouched and remain local, outside the committed source inventory.
+
+## FQ-E / FQ-F implementation update
+
+The FQ-E/FQ-F follow-on adds a field-aware requirement value to the canonical direct and
+processed RenderManager requests. It carries source and execution scan facts, field order,
+source cadence and repeat-picture facts, deinterlace intent, and output cadence. Exact
+field-pair identity and per-field timestamps are represented explicitly when supplied; the
+current decoded-picture path reports NOT_PROVIDED where unavailable. This is contract
+transport, not a claim that every backend can realize the operation.
+
+The existing FEL contributor contract remains authoritative: central policy specifies
+mandatory residual reconstruction, qualified resources associate exact BL/EL contributors
+and decoder epoch, and exact-primary picture metadata binds the RPU. An authorized
+compatible-base fallback remains separate from mandatory FEL success. No second contributor
+owner or GPU-retirement path was added.
+
+The offline FQ-F tooling defines versioned operation signatures and produces the Stage 11
+operation-by-backend matrix at docs/fq/STAGE11_OPERATION_MATRIX.md and its JSON companion.
+The signature excludes source labels and runtime identities; those remain associated evidence.
+Evidence levels are independent, and no physical execution, presentation, or visual result is
+created by this source catalog.
+
+Known limits remain: Profile 20 is not represented in the current source classification;
+Vulkan R1 rejects field-qualified output preparation; exact field-pair and per-field timing
+facts are not emitted by the decoded-picture producer; the Profile 8.1 outlier is unresolved;
+and FEL pixel correctness and production target lineage remain unverified. The reported
+moving-image judder remains deferred. See docs/fq/FQ_E_F_COMPLETION.md for source paths,
+contracts, evidence schema and the Stage 11 handover. These changes do not replace any
+physical or pixel-level qualification listed above.

@@ -609,3 +609,22 @@ feedback by feedback ID. The output row's content generation is not inferred fro
 state. Old captures without component-22 records remain historically unjoined; zero semantic
 mutation/input fields on a completed GUI snapshot are classified as missing semantic linkage,
 not as malformed target identity.
+
+## FQ-F operation signatures and Stage 11 matrix
+
+`operation_signature.py` validates strict schema `fqop-v1` descriptors and hashes the canonical
+operation contract. Its allowlist includes processing/fallback/reconstruction, exact contributor
+topology and RPU binding, representation/packing, field realization/cadence, output/envelope
+rule and required backend capabilities. Source labels, decoder/import paths, frame identities
+and generations are associated evidence only; the signature is descriptive and is never used as
+an admission whitelist.
+
+`stage11_operation_matrix.py` reads `stage11_operation_catalog.json` and optional JSONL exact
+evidence. It generates deterministic JSON and Markdown. Evidence levels SOURCE, REGRESSION,
+EXECUTION, PRESENTATION and VISUAL remain separate. Execution records require exact source,
+decoder epoch, runtime owner, renderer generation, ticket and target identities. Presentation
+requires the exact output and a matching PRESENTED feedback identity; visual evidence requires
+an explicit observation reference and method. Missing evidence stays NOT_ESTABLISHED. Current
+source-path notes and operator-reported playback observations are not promoted into pixel or
+presentation qualification. See docs/fq/FQ_E_F_COMPLETION.md for the catalog meaning and known
+Profile 20 / Vulkan field gaps.

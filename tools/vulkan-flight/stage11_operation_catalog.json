@@ -1,0 +1,2252 @@
+{
+  "backends": [
+    {
+      "decoder": "vaapi",
+      "id": "standalone-libplacebo-opengl+vaapi",
+      "renderer": "standalone-libplacebo-opengl"
+    },
+    {
+      "decoder": "software",
+      "id": "standalone-libplacebo-opengl+software",
+      "renderer": "standalone-libplacebo-opengl"
+    },
+    {
+      "decoder": "vulkan-video",
+      "id": "vulkan+vulkan-video",
+      "renderer": "vulkan"
+    },
+    {
+      "decoder": "vaapi",
+      "id": "vulkan+vaapi",
+      "renderer": "vulkan"
+    },
+    {
+      "decoder": "software",
+      "id": "vulkan+software",
+      "renderer": "vulkan"
+    }
+  ],
+  "operations": [
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "SDR_BT709",
+          "envelope_rule": "SDR_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DIRECT",
+          "dynamic_metadata": "NONE",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [],
+        "schema_version": 1
+      },
+      "id": "SDR_DIRECT",
+      "label": "SDR direct presentation",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "STATIC_COLOR_TRANSFORM",
+          "dynamic_metadata": "NONE",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "LIBPLACEBO_COLOR_PROCESSOR",
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "SDR_TO_PQ_REFERENCE_WHITE",
+      "label": "SDR to PQ reference-white transform",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorRenderExecution.cpp:IsSdrToPqReferenceWhiteProcessingQualified",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DIRECT",
+          "dynamic_metadata": "NONE",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "HDR10_PQ_DIRECT",
+      "label": "HDR10 direct PQ output",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "SDR_BT709",
+          "envelope_rule": "SDR_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "HDR_TO_SDR",
+          "dynamic_metadata": "NONE",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "LIBPLACEBO_COLOR_PROCESSOR"
+        ],
+        "schema_version": 1
+      },
+      "id": "HDR10_TO_SDR",
+      "label": "HDR10 tone map to SDR",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DIRECT",
+          "dynamic_metadata": "NATIVE_OUTPUT",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "HDR10PLUS_NATIVE",
+      "label": "HDR10+ native metadata output",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:HDR10_PLUS_NATIVE_OUTPUT"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "STATIC_COLOR_TRANSFORM",
+          "dynamic_metadata": "PROCESS",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "HDR10_PLUS_PROCESSING",
+          "LIBPLACEBO_COLOR_PROCESSOR",
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "HDR10PLUS_PROCESS",
+      "label": "HDR10+ dynamic metadata processing",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:HDR10_PLUS_PROCESS",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DIRECT",
+          "dynamic_metadata": "RETAIN_ONLY",
+          "fallback": "STATIC_HDR10",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "HDR10PLUS_STATIC_FALLBACK",
+      "label": "HDR10+ static HDR10 fallback",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:HDR10_PLUS_SAFE_FALLBACK"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "HLG_BT2020",
+          "envelope_rule": "HLG_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DIRECT",
+          "dynamic_metadata": "NONE",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "HLG_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "HLG_NATIVE",
+      "label": "HLG native output",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "SDR_BT709",
+          "envelope_rule": "SDR_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "HLG_TO_SDR",
+          "dynamic_metadata": "NONE",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "HLG_OUTPUT",
+          "LIBPLACEBO_COLOR_PROCESSOR"
+        ],
+        "schema_version": 1
+      },
+      "id": "HLG_TO_SDR",
+      "label": "HLG to SDR conversion",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "HLG_TO_PQ",
+          "dynamic_metadata": "NONE",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "HLG_OUTPUT",
+          "LIBPLACEBO_COLOR_PROCESSOR",
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "HLG_TO_PQ",
+      "label": "HLG to PQ conversion",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "EXACT_PRIMARY_PICTURE",
+          "topology": [
+            "PRIMARY_REQUIRED",
+            "RPU_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DOLBY_VISION_RESHAPE",
+          "dynamic_metadata": "PROCESS",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "REQUIRED"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "DOLBY_VISION_RPU_RESHAPE",
+          "LIBPLACEBO_COLOR_PROCESSOR",
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "DV5_RPU_RESHAPE",
+      "label": "Dolby Vision Profile 5 required RPU reshape",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:DOLBY_VISION_PROFILE_5",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "EXACT_PRIMARY_PICTURE",
+          "topology": [
+            "BL_REQUIRED",
+            "RPU_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DOLBY_VISION_RESHAPE",
+          "dynamic_metadata": "PROCESS",
+          "fallback": "NONE",
+          "reconstruction": "PROFILE7_MEL",
+          "reshape": "REQUIRED"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "DOLBY_VISION_RPU_RESHAPE",
+          "LIBPLACEBO_COLOR_PROCESSOR",
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "DV7_MEL_RESHAPE",
+      "label": "Profile 7 MEL RPU reshape without residual",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:DOLBY_VISION_PROFILE_7 MEL",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Policy requires advertised residual capability and exact BL/EL/RPU; pixel correctness is not established.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:CanExecuteProfile7Fel",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "CONDITIONAL_ON_RENDERER_CAPABILITY_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Policy requires advertised residual capability and exact BL/EL/RPU; pixel correctness is not established.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:CanExecuteProfile7Fel",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "CONDITIONAL_ON_RENDERER_CAPABILITY_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Policy requires advertised residual capability and exact BL/EL/RPU; pixel correctness is not established.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:CanExecuteProfile7Fel",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "CONDITIONAL_ON_RENDERER_CAPABILITY_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Policy requires advertised residual capability and exact BL/EL/RPU; pixel correctness is not established.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:CanExecuteProfile7Fel",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "CONDITIONAL_ON_RENDERER_CAPABILITY_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Policy requires advertised residual capability and exact BL/EL/RPU; pixel correctness is not established.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:CanExecuteProfile7Fel",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "CONDITIONAL_ON_RENDERER_CAPABILITY_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "EXACT_PRIMARY_PICTURE",
+          "topology": [
+            "BL_REQUIRED",
+            "EL_REQUIRED",
+            "RPU_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "PROFILE7_FEL_RECONSTRUCTION",
+          "dynamic_metadata": "PROCESS",
+          "fallback": "NONE",
+          "reconstruction": "PROFILE7_FEL",
+          "reshape": "REQUIRED"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "BL_PLUS_EL_QUALIFIED",
+          "secondary_layout": "FQ_VALIDATED_EL"
+        },
+        "required_capabilities": [
+          "DOLBY_VISION_RPU_RESHAPE",
+          "LIBPLACEBO_COLOR_PROCESSOR",
+          "PQ_OUTPUT",
+          "PROFILE7_RESIDUAL_RECONSTRUCTION"
+        ],
+        "schema_version": 1
+      },
+      "id": "DV7_FEL_REQUIRED",
+      "label": "Profile 7 mandatory FEL residual reconstruction",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:CanExecuteProfile7Fel",
+        "xbmc/cores/VideoPlayer/QualifiedLayeredSourceInputs.h",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "BL_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DIRECT",
+          "dynamic_metadata": "NONE",
+          "fallback": "HDR10_BASE",
+          "reconstruction": "COMPATIBLE_BASE",
+          "reshape": "OPTIONAL_SKIP"
+        },
+        "representation": {
+          "packing": "MSB_ALIGNED_10_IN_16",
+          "primary_layout": "HDR10_COMPATIBLE_P010",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "DV7_COMPATIBLE_BASE",
+      "label": "Profile 7 separately authorized compatible-base fallback",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveBaseLayer",
+        "xbmc/cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "BL_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DIRECT",
+          "dynamic_metadata": "NONE",
+          "fallback": "HDR10_BASE",
+          "reconstruction": "COMPATIBLE_BASE",
+          "reshape": "OPTIONAL_SKIP"
+        },
+        "representation": {
+          "packing": "MSB_ALIGNED_10_IN_16",
+          "primary_layout": "HDR10_COMPATIBLE_P010",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "DV81_COMPATIBLE_BASE",
+      "label": "Profile 8.1 HDR10-compatible base direct PQ",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:DOLBY_VISION_PROFILE_8_1 SKIP",
+        "xbmc/cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "EXACT_PRIMARY_PICTURE",
+          "topology": [
+            "PRIMARY_REQUIRED",
+            "RPU_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DOLBY_VISION_RESHAPE",
+          "dynamic_metadata": "PROCESS",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "OPTIONAL_APPLY"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "DOLBY_VISION_RPU_RESHAPE",
+          "LIBPLACEBO_COLOR_PROCESSOR",
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "DV81_RPU_RESHAPE",
+      "label": "Profile 8.1 exact-RPU reshape",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:DOLBY_VISION_PROFILE_8_1",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "EXACT_PRIMARY_PICTURE",
+          "topology": [
+            "PRIMARY_REQUIRED",
+            "RPU_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DOLBY_VISION_RESHAPE",
+          "dynamic_metadata": "PROCESS",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "REQUIRED"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "DOLBY_VISION_RPU_RESHAPE",
+          "LIBPLACEBO_COLOR_PROCESSOR",
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "DV84_RPU_RESHAPE",
+      "label": "Profile 8.4 exact-RPU reshape",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:DOLBY_VISION_PROFILE_8_4",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "BL_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "HLG_BT2020",
+          "envelope_rule": "HLG_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DIRECT",
+          "dynamic_metadata": "NONE",
+          "fallback": "HLG_BASE",
+          "reconstruction": "COMPATIBLE_BASE",
+          "reshape": "OPTIONAL_SKIP"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "HLG_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "DV84_HLG_BASE",
+      "label": "Profile 8.4 HLG-compatible base route",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:DOLBY_VISION_PROFILE_8_4 HLG base"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "EXACT_PRIMARY_PICTURE",
+          "topology": [
+            "PRIMARY_REQUIRED",
+            "RPU_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DOLBY_VISION_RESHAPE",
+          "dynamic_metadata": "PROCESS",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "REQUIRED"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "DOLBY_VISION_RPU_RESHAPE",
+          "LIBPLACEBO_COLOR_PROCESSOR",
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "DV10_RPU_RESHAPE",
+      "label": "Profile 10 RPU reshape when exact metadata is usable",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:DOLBY_VISION_PROFILE_10",
+        "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "BL_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "PQ_BT2020",
+          "envelope_rule": "PQ_POLICY_ENVELOPE"
+        },
+        "processing": {
+          "color_operation": "DIRECT",
+          "dynamic_metadata": "NONE",
+          "fallback": "HDR10_BASE",
+          "reconstruction": "COMPATIBLE_BASE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "MSB_ALIGNED_10_IN_16",
+          "primary_layout": "HDR10_COMPATIBLE_P010",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "PQ_OUTPUT"
+        ],
+        "schema_version": 1
+      },
+      "id": "DV10_BASE_FALLBACK",
+      "label": "Profile 10 proven HDR10 base fallback",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:DOLBY_VISION_PROFILE_10 base fallback"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source path exists; physical interlaced playback and exact field timing are not qualified.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderParamsBuilder.cpp:PrepareLibplaceboDeinterlaceParams"
+          ],
+          "status": "SOURCE_PATH_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source path exists; physical interlaced playback and exact field timing are not qualified.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderParamsBuilder.cpp:PrepareLibplaceboDeinterlaceParams"
+          ],
+          "status": "SOURCE_PATH_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "R1 explicitly rejects nonzero fieldFlags; no Vulkan field realization is qualified.",
+          "references": [
+            "xbmc/rendering/vulkan/VulkanVideoRenderer.cpp:PublishOutputPreparationTarget"
+          ],
+          "status": "BLOCKED_IN_VULKAN_R1"
+        },
+        "vulkan+vaapi": {
+          "limitation": "R1 explicitly rejects nonzero fieldFlags; no Vulkan field realization is qualified.",
+          "references": [
+            "xbmc/rendering/vulkan/VulkanVideoRenderer.cpp:PublishOutputPreparationTarget"
+          ],
+          "status": "BLOCKED_IN_VULKAN_R1"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "R1 explicitly rejects nonzero fieldFlags; no Vulkan field realization is qualified.",
+          "references": [
+            "xbmc/rendering/vulkan/VulkanVideoRenderer.cpp:PublishOutputPreparationTarget"
+          ],
+          "status": "BLOCKED_IN_VULKAN_R1"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "BLEND",
+          "field_pair_required": true,
+          "field_timestamps_required": false,
+          "scan": "INTERLACED"
+        },
+        "output": {
+          "encoding": "SOURCE_PRESERVED",
+          "envelope_rule": "SOURCE_ENVELOPE_PRESERVED"
+        },
+        "processing": {
+          "color_operation": "FIELD_REALIZATION",
+          "dynamic_metadata": "NONE",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "INTERLACED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "FIELD_BLEND"
+        ],
+        "schema_version": 1
+      },
+      "id": "INTERLACED_BLEND",
+      "label": "Interlaced blend field realization requirement",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoFieldProcessingRequirement.h:VideoFieldProcessingRequirement",
+        "xbmc/cores/VideoPlayer/VideoScanPresentationPolicy.h"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source path exists; physical interlaced playback and exact field timing are not qualified.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderParamsBuilder.cpp:PrepareLibplaceboDeinterlaceParams"
+          ],
+          "status": "SOURCE_PATH_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source path exists; physical interlaced playback and exact field timing are not qualified.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderParamsBuilder.cpp:PrepareLibplaceboDeinterlaceParams"
+          ],
+          "status": "SOURCE_PATH_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "R1 explicitly rejects nonzero fieldFlags; no Vulkan field realization is qualified.",
+          "references": [
+            "xbmc/rendering/vulkan/VulkanVideoRenderer.cpp:PublishOutputPreparationTarget"
+          ],
+          "status": "BLOCKED_IN_VULKAN_R1"
+        },
+        "vulkan+vaapi": {
+          "limitation": "R1 explicitly rejects nonzero fieldFlags; no Vulkan field realization is qualified.",
+          "references": [
+            "xbmc/rendering/vulkan/VulkanVideoRenderer.cpp:PublishOutputPreparationTarget"
+          ],
+          "status": "BLOCKED_IN_VULKAN_R1"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "R1 explicitly rejects nonzero fieldFlags; no Vulkan field realization is qualified.",
+          "references": [
+            "xbmc/rendering/vulkan/VulkanVideoRenderer.cpp:PublishOutputPreparationTarget"
+          ],
+          "status": "BLOCKED_IN_VULKAN_R1"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "FIELD_RATE",
+          "deinterlace": "BOB",
+          "field_pair_required": true,
+          "field_timestamps_required": true,
+          "scan": "INTERLACED"
+        },
+        "output": {
+          "encoding": "SOURCE_PRESERVED",
+          "envelope_rule": "SOURCE_ENVELOPE_PRESERVED"
+        },
+        "processing": {
+          "color_operation": "FIELD_REALIZATION",
+          "dynamic_metadata": "NONE",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "INTERLACED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [
+          "FIELD_BOB"
+        ],
+        "schema_version": 1
+      },
+      "id": "INTERLACED_BOB",
+      "label": "Interlaced bob field-rate realization requirement",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoFieldProcessingRequirement.h:VideoFieldProcessingRequirement",
+        "xbmc/cores/VideoPlayer/VideoScanPresentationPolicy.h"
+      ]
+    },
+    {
+      "backend_assessment": {
+        "standalone-libplacebo-opengl+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "standalone-libplacebo-opengl+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+software": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vaapi": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        },
+        "vulkan+vulkan-video": {
+          "limitation": "Source route is represented; this exact decoder/renderer combination still needs operation-specific evidence.",
+          "references": [
+            "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+            "xbmc/cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h:QualifiedVideoExecution",
+            "xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.cpp:Render"
+          ],
+          "status": "SOURCE_ROUTE_PRESENT_NOT_QUALIFIED"
+        }
+      },
+      "descriptor": {
+        "contributors": {
+          "rpu_binding": "NONE",
+          "topology": [
+            "PRIMARY_REQUIRED"
+          ]
+        },
+        "field": {
+          "cadence": "SOURCE_PICTURE_RATE",
+          "deinterlace": "NONE",
+          "field_pair_required": false,
+          "field_timestamps_required": false,
+          "scan": "ANY_SUPPORTED"
+        },
+        "output": {
+          "encoding": "SOURCE_PRESERVED",
+          "envelope_rule": "SOURCE_ENVELOPE_PRESERVED"
+        },
+        "processing": {
+          "color_operation": "DIRECT",
+          "dynamic_metadata": "NONE",
+          "fallback": "NONE",
+          "reconstruction": "NONE",
+          "reshape": "NONE"
+        },
+        "representation": {
+          "packing": "FQ_VALIDATED_IMPORT",
+          "primary_layout": "FQ_VALIDATED_SOURCE",
+          "secondary_layout": "NONE"
+        },
+        "required_capabilities": [],
+        "schema_version": 1
+      },
+      "id": "HFR_SOURCE_CADENCE",
+      "label": "High-rate source cadence preservation",
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoSourceQualification.h:VideoSourceTemporalState"
+      ]
+    }
+  ],
+  "schema_version": 1,
+  "source_families": [
+    {
+      "id": "SDR",
+      "operation_ids": [
+        "SDR_DIRECT",
+        "SDR_TO_PQ_REFERENCE_WHITE"
+      ],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ],
+      "status": "IMPLEMENTED"
+    },
+    {
+      "id": "HDR10",
+      "operation_ids": [
+        "HDR10_PQ_DIRECT",
+        "HDR10_TO_SDR"
+      ],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ],
+      "status": "IMPLEMENTED"
+    },
+    {
+      "id": "HDR10_PLUS",
+      "operation_ids": [
+        "HDR10PLUS_NATIVE",
+        "HDR10PLUS_PROCESS",
+        "HDR10PLUS_STATIC_FALLBACK"
+      ],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ],
+      "status": "IMPLEMENTED"
+    },
+    {
+      "id": "HLG",
+      "operation_ids": [
+        "HLG_NATIVE",
+        "HLG_TO_SDR",
+        "HLG_TO_PQ"
+      ],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ],
+      "status": "IMPLEMENTED"
+    },
+    {
+      "id": "DOLBY_VISION_PROFILE_5",
+      "operation_ids": [
+        "DV5_RPU_RESHAPE"
+      ],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ],
+      "status": "IMPLEMENTED"
+    },
+    {
+      "id": "DOLBY_VISION_PROFILE_7_MEL",
+      "operation_ids": [
+        "DV7_MEL_RESHAPE"
+      ],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ],
+      "status": "IMPLEMENTED"
+    },
+    {
+      "id": "DOLBY_VISION_PROFILE_7_FEL",
+      "operation_ids": [
+        "DV7_FEL_REQUIRED",
+        "DV7_COMPATIBLE_BASE"
+      ],
+      "playback_observations": [
+        "Operator-reported playback in all five listed backend/decoder combinations; this is not numerical, exact-presentation, or visual-pixel qualification."
+      ],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy",
+        "xbmc/cores/VideoPlayer/QualifiedLayeredSourceInputs.h"
+      ],
+      "status": "IMPLEMENTED"
+    },
+    {
+      "id": "DOLBY_VISION_PROFILE_8_1",
+      "operation_ids": [
+        "DV81_COMPATIBLE_BASE",
+        "DV81_RPU_RESHAPE"
+      ],
+      "playback_observations": [
+        "One reported playback outlier remains; no new Stage 11 qualification is claimed."
+      ],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ],
+      "status": "IMPLEMENTED"
+    },
+    {
+      "id": "DOLBY_VISION_OTHER_IMPLEMENTED_8_X",
+      "operation_ids": [
+        "DV84_RPU_RESHAPE",
+        "DV84_HLG_BASE"
+      ],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ],
+      "status": "IMPLEMENTED"
+    },
+    {
+      "id": "DOLBY_VISION_PROFILE_10",
+      "operation_ids": [
+        "DV10_RPU_RESHAPE",
+        "DV10_BASE_FALLBACK"
+      ],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorPolicy.cpp:ResolveVideoColorPolicy"
+      ],
+      "status": "IMPLEMENTED"
+    },
+    {
+      "id": "PROFILE_20",
+      "operation_ids": [],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoColorState.h:VideoSourceClassification has no Profile 20 entry"
+      ],
+      "status": "NOT_MODELED"
+    },
+    {
+      "id": "INTERLACED_FIELD_AWARE",
+      "operation_ids": [
+        "INTERLACED_BLEND",
+        "INTERLACED_BOB"
+      ],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoFieldProcessingRequirement.h:VideoFieldProcessingRequirement",
+        "xbmc/rendering/vulkan/VulkanVideoRenderer.cpp:PublishOutputPreparationTarget"
+      ],
+      "status": "PARTIALLY_IMPLEMENTED"
+    },
+    {
+      "id": "HIGH_FRAME_RATE_CADENCE",
+      "operation_ids": [
+        "HFR_SOURCE_CADENCE"
+      ],
+      "playback_observations": [],
+      "source_references": [
+        "xbmc/cores/VideoPlayer/VideoSourceQualification.h:VideoSourceTemporalState"
+      ],
+      "status": "IMPLEMENTED"
+    }
+  ]
+}

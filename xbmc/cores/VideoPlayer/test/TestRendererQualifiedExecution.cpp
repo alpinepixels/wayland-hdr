@@ -285,6 +285,41 @@ TEST(TestRendererQualifiedExecution, ProcessTransportRetainsToneMapDolbyAndDynam
   EXPECT_EQ(execution.ProcessRequest()->settingsGeneration, request.settingsGeneration);
 }
 
+TEST(TestRendererQualifiedExecution, FieldRequirementsSurviveDirectAndProcessedTransport)
+{
+  using namespace KODI::VIDEO;
+  const auto sourceScan = MakeVideoSourceScanStateFromFrame(true, false);
+  const auto executionScan = MakeVideoExecutionScanStateFromSource(sourceScan);
+  const auto temporal = MakeVideoSourceTemporalState(30000, 1001, false, false, 1);
+  const auto requirement = MakeVideoFieldProcessingRequirement(
+      sourceScan, executionScan, temporal, VideoScanDeinterlaceIntent::RENDER_BOB);
+
+  auto direct = DirectExecution();
+  auto* authorization = std::get_if<DirectVideoExecutionAuthorization>(&direct.value);
+  ASSERT_NE(authorization, nullptr);
+  authorization->scanMode = SourceScanMode::INTERLACED;
+  authorization->fieldRequirement = requirement;
+  ASSERT_TRUE(direct.IsGenerationQualified());
+  const auto projected = authorization->ToRenderRequest();
+  EXPECT_EQ(projected.fieldRequirement.sourceScan.fieldOrder,
+            VideoSourceFieldOrder::BOTTOM_FIRST);
+  EXPECT_EQ(projected.fieldRequirement.outputCadence, VideoFieldOutputCadence::FIELD_RATE);
+  EXPECT_TRUE(projected.fieldRequirement.fieldTimestampsRequired);
+
+  auto process = QualifiedRequest();
+  process.scanMode = SourceScanMode::INTERLACED;
+  process.fieldRequirement = requirement;
+  auto execution = QualifiedVideoExecution::Process(process);
+  ASSERT_TRUE(execution.IsGenerationQualified());
+  EXPECT_EQ(execution.ProcessRequest()->fieldRequirement.sourceTemporal.frameRepeatPict, 1);
+  EXPECT_EQ(execution.ProcessRequest()->fieldRequirement.fieldSequenceAvailability,
+            VideoFieldFactsAvailability::NOT_PROVIDED);
+
+  auto stale = process;
+  stale.fieldRequirement.executionScan.scanOrigin = VideoSourceFactOrigin::UNRESOLVED;
+  EXPECT_FALSE(QualifiedVideoExecution::Process(stale).IsGenerationQualified());
+}
+
 TEST(TestRendererQualifiedExecution,
      AuthorizedContributorRequirementsFollowOperationAndResidualContract)
 {

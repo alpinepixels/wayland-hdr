@@ -7735,10 +7735,12 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
 
   VideoPicture picture;
   picture.sourceScanState =
-      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, true);
   picture.executionScanState =
       KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
           picture.sourceScanState);
+  picture.sourceTemporalState =
+      KODI::VIDEO::MakeVideoSourceTemporalState(30000, 1001, false, false, 1);
   picture.identity = {1, 7, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -7776,7 +7778,7 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
   policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
   const auto outcome = manager.AddVideoPicture(
-      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
       CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
   ASSERT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
 
@@ -7802,6 +7804,18 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   EXPECT_EQ(renderer.submittedColorRequest->visibleCrop.left, 0U);
   EXPECT_EQ(renderer.submittedColorRequest->source.dynamicMetadata.hdr10Plus.payload,
             (std::vector<uint8_t>{1, 2, 3, 4}));
+  EXPECT_TRUE(renderer.submittedColorRequest->IsGenerationQualified());
+  EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.sourceScan.fieldOrder,
+            KODI::VIDEO::VideoSourceFieldOrder::TOP_FIRST);
+  EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.executionScan.scan,
+            KODI::VIDEO::VideoSourceScanType::INTERLACED);
+  EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.sourceTemporal.frameRepeatPict,
+            1);
+  EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.deinterlace,
+            KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB);
+  EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.outputCadence,
+            KODI::VIDEO::VideoFieldOutputCadence::FIELD_RATE);
+  EXPECT_FALSE(renderer.submittedColorRequest->fieldRequirement.HasCompleteRequiredFieldFacts());
   EXPECT_EQ(renderer.configureCalls, 0);
   EXPECT_EQ(renderer.flushCalls, 0);
 

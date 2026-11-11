@@ -472,6 +472,16 @@ QualifiedVideoExecution Profile7FelExecution(const VideoColorRenderRequest& requ
                               std::nullopt};
   return QualifiedVideoExecution::Process(request, contributors);
 }
+
+void SetInterlacedBobRequirement(VideoColorRenderRequest& request, bool topFirst = true)
+{
+  const auto sourceScan = MakeVideoSourceScanStateFromFrame(true, topFirst);
+  request.scanMode = SourceScanMode::INTERLACED;
+  request.fieldRequirement = MakeVideoFieldProcessingRequirement(
+      sourceScan, MakeVideoExecutionScanStateFromSource(sourceScan),
+      MakeVideoSourceTemporalState(30000, 1001, false, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB);
+}
 } // namespace
 
 TEST(LibplaceboRenderExecutorTest,
@@ -479,7 +489,7 @@ TEST(LibplaceboRenderExecutorTest,
 {
   g_render = {};
   Scene scene;
-  scene.request.scanMode = SourceScanMode::INTERLACED;
+  SetInterlacedBobRequirement(scene.request);
   CompletionProvider completion;
   CLibplaceboRenderExecutor executor;
 
@@ -526,7 +536,7 @@ TEST(LibplaceboRenderExecutorTest,
 {
   g_render = {};
   Scene scene;
-  scene.request.scanMode = SourceScanMode::INTERLACED;
+  SetInterlacedBobRequirement(scene.request, false);
   CompletionProvider completion;
   CLibplaceboRenderExecutor executor;
 
@@ -594,6 +604,7 @@ TEST(LibplaceboRenderExecutorTest,
   direct.displayGeneration = scene.request.displayGeneration;
   direct.settingsGeneration = scene.request.settingsGeneration;
   direct.scanMode = SourceScanMode::INTERLACED;
+  direct.fieldRequirement = scene.request.fieldRequirement;
   direct.visibleCrop = scene.request.visibleCrop;
   direct.displayPeakLuminanceNits =
       scene.request.displayPeakLuminanceNits;
@@ -703,7 +714,7 @@ TEST(LibplaceboRenderExecutorTest,
 {
   g_render = {};
   Scene scene;
-  scene.request.scanMode = SourceScanMode::INTERLACED;
+  SetInterlacedBobRequirement(scene.request);
   CompletionProvider completion;
   CLibplaceboRenderExecutor executor;
 
@@ -734,7 +745,7 @@ TEST(LibplaceboRenderExecutorTest,
 {
   g_render = {};
   Scene scene;
-  scene.request.scanMode = SourceScanMode::INTERLACED;
+  SetInterlacedBobRequirement(scene.request);
   CompletionProvider completion;
   CLibplaceboRenderExecutor executor;
 
@@ -1059,7 +1070,7 @@ TEST(LibplaceboRenderExecutorTest,
 {
   g_render = {};
   Scene scene;
-  scene.request.scanMode = SourceScanMode::INTERLACED;
+  SetInterlacedBobRequirement(scene.request);
 
   VideoPicture picture;
   picture.identity = scene.request.identity;

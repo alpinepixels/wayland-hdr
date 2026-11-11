@@ -11808,6 +11808,18 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       qualifiedResources.auxiliary.requirement ==
       KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED;
 
+  KODI::VIDEO::VideoScanDeinterlaceIntent fieldDeinterlaceIntent{
+      KODI::VIDEO::VideoScanDeinterlaceIntent::OTHER};
+  if (deintMethod == EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE)
+    fieldDeinterlaceIntent = KODI::VIDEO::VideoScanDeinterlaceIntent::NONE;
+  else if (deintMethod == EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BLEND)
+    fieldDeinterlaceIntent = KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BLEND;
+  else if (deintMethod == EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB)
+    fieldDeinterlaceIntent = KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB;
+  const auto fieldRequirement = KODI::VIDEO::MakeVideoFieldProcessingRequirement(
+      picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
+      fieldDeinterlaceIntent);
+
   PresentationFrame submittingFrame = PresentationFrame::Create(
       picture.identity, picture.sourcePacketSequence, handle, picture.sourceColorState,
       picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
@@ -11896,7 +11908,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         {},
         publishedSnapshots->display.peakLuminanceNits,
         submittingFrame.colorPolicy.outputEnvironment,
-        submittingFrame.colorPolicy.outputProcessingIntent},
+        submittingFrame.colorPolicy.outputProcessingIntent,
+        fieldRequirement},
         contributors, qualifiedResources));
   }
   else if (directColorTransport)
@@ -11922,7 +11935,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
              submittingFrame.sourceColorState.layout.cropRight,
              submittingFrame.sourceColorState.layout.cropBottom},
             publishedSnapshots->display.peakLuminanceNits,
-            submittingFrame.colorPolicy.outputEnvironment},
+            submittingFrame.colorPolicy.outputEnvironment,
+            fieldRequirement},
         contributors, qualifiedResources));
   }
 
@@ -11962,7 +11976,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
         const auto* process = qualifiedExecution->ProcessRequest();
         if (!qualifiedExecution->IsGenerationQualified() ||
-            (process && !KODI::VIDEO::ValidateVideoColorRenderRequestTransport(
+            (process && !KODI::VIDEO::ValidateVideoColorRenderRequestTransportFieldAware(
                             *process, submittingFrame.handle, submittingFrame.identity)))
         {
           if (const auto* direct = qualifiedExecution->DirectAuthorization())
@@ -12670,24 +12684,12 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     }
   }
 
-  KODI::VIDEO::VideoScanDeinterlaceIntent scanIntent{
-      KODI::VIDEO::VideoScanDeinterlaceIntent::OTHER};
-
-  if (deintMethod == VS_INTERLACEMETHOD_NONE)
-    scanIntent = KODI::VIDEO::VideoScanDeinterlaceIntent::NONE;
-  else if (deintMethod == VS_INTERLACEMETHOD_RENDER_BLEND)
-    scanIntent =
-        KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BLEND;
-  else if (deintMethod == VS_INTERLACEMETHOD_RENDER_BOB)
-    scanIntent =
-        KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB;
-
   const auto executionScanForPolicy =
       picture.executionScanState.ToPolicyScanState();
 
   const auto scanDecision =
       KODI::VIDEO::ResolveVideoScanPresentationPolicy(
-          executionScanForPolicy, scanIntent, wantsDoublePass);
+          executionScanForPolicy, fieldRequirement.deinterlace, wantsDoublePass);
 
   const auto authoritativeField =
       scanDecision.IsResolved()

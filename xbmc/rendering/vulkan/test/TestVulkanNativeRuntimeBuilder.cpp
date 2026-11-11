@@ -5595,7 +5595,8 @@ TEST(VulkanNativeRuntimeBuilderTest,
       {},
       publishedPolicySnapshots.display.peakLuminanceNits,
       publishedPolicySnapshots.outputEnvironment,
-      std::nullopt};
+      std::nullopt,
+      {}};
   ASSERT_TRUE(p81Request.IsGenerationQualified());
   const auto p81Admission = renderer.AdmitQualifiedExecution(
       KODI::VIDEO::QualifiedVideoExecution::Process(p81Request));

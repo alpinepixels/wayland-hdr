@@ -107,6 +107,11 @@ TEST(TestVideoColorRenderExecution,
 {
   auto request = MakeRequest();
   request.scanMode = SourceScanMode::INTERLACED;
+  const auto scan = MakeVideoSourceScanStateFromFrame(true, true);
+  request.fieldRequirement = MakeVideoFieldProcessingRequirement(
+      scan, MakeVideoExecutionScanStateFromSource(scan),
+      MakeVideoSourceTemporalState(25, 1, false, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB);
 
   EXPECT_FALSE(
       ValidateVideoColorRenderRequestTransport(

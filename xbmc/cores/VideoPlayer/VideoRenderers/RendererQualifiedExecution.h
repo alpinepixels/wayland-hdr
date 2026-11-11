@@ -231,6 +231,7 @@ struct DirectVideoExecutionAuthorization
   VideoVisibleCrop visibleCrop;
   std::optional<float> displayPeakLuminanceNits;
   std::optional<OutputEnvironmentSnapshot> outputEnvironment;
+  VideoFieldProcessingRequirement fieldRequirement;
 
   [[nodiscard]] VideoColorRenderRequest ToRenderRequest() const
   {
@@ -252,6 +253,7 @@ struct DirectVideoExecutionAuthorization
     request.visibleCrop = visibleCrop;
     request.displayPeakLuminanceNits = displayPeakLuminanceNits;
     request.outputEnvironment = outputEnvironment;
+    request.fieldRequirement = fieldRequirement;
     return request;
   }
 
@@ -266,7 +268,8 @@ struct DirectVideoExecutionAuthorization
              execution == ColorExecutionDisposition::SAFE_FALLBACK &&
              safeFallbackExecution == SafeFallbackExecution::DIRECT_PRESENTATION)) &&
            rendererGeneration != 0 &&
-           rendererExecutionGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0;
+           rendererExecutionGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0 &&
+           fieldRequirement.IsStructurallyValidFor(identity, scanMode);
   }
 };
 
