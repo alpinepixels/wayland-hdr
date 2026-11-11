@@ -68,6 +68,7 @@ BIN=${KODI_BIN:-$BUILD/kodi.bin}
 DESKTOP=${XDG_DESKTOP_DIR:-$HOME/Desktop}
 VIDEO_MODE=${KODI_VULKAN_VIDEO_MODE:-NORMAL}
 FLIGHT_PROFILE=${KODI_VULKAN_FLIGHT_PROFILE:-FULL}
+NON_QUALIFICATION=${KODI_FLIGHT_NON_QUALIFICATION:-0}
 SCENARIO=${KODI_FLIGHT_SCENARIO:-unspecified}
 CAPTURE_ONLY=${KODI_FLIGHT_CAPTURE_ONLY:-0}
 RUN_ANALYSIS=${KODI_FLIGHT_ANALYZE:-0}
@@ -76,7 +77,7 @@ PERF_KERNEL=${KODI_FLIGHT_PERF_KERNEL:-0}
 PERF_SECONDS=${KODI_FLIGHT_PERF_SECONDS:-30}
 if [[ $CAPTURE_ONLY == 1 ]]; then RUN_ANALYSIS=0; fi
 case "$FLIGHT_PROFILE" in
-  FULL|CLOCK_CADENCE|VULKAN_PRESENTATION|SHUTDOWN_OWNERSHIP|SLOT_ADMISSION|OWNER_PROGRESS|RENDERER_COMPARISON) ;;
+  FULL|CLOCK_CADENCE|VULKAN_PRESENTATION|SHUTDOWN_OWNERSHIP|SLOT_ADMISSION|OWNER_PROGRESS|RENDERER_COMPARISON|GUI_NAVIGATION|VIDEO_QUALIFICATION|AV_STARTUP_QUALIFICATION) ;;
   *)
     printf 'Unsupported KODI_VULKAN_FLIGHT_PROFILE: %s\n' "$FLIGHT_PROFILE" >&2
     exit 2
@@ -86,6 +87,10 @@ if [[ "$VIDEO_MODE" != NORMAL && "$VIDEO_MODE" != VIDEO_ONLY ]]; then
   # The production parser fails closed to NORMAL for any other value. Record that resolved
   # selection explicitly so an archive never mislabels a flight from its requested string.
   VIDEO_MODE=NORMAL
+fi
+if [[ "$NON_QUALIFICATION" != 0 && "$NON_QUALIFICATION" != 1 ]]; then
+  printf 'KODI_FLIGHT_NON_QUALIFICATION must be 0 or 1.\n' >&2
+  exit 2
 fi
 if [[ ! "$SCENARIO" =~ ^[A-Za-z0-9_-]+$ ]]; then
   printf 'KODI_FLIGHT_SCENARIO must contain only letters, digits, _ or -\n' >&2
@@ -167,6 +172,53 @@ if [[ ! -x "$BIN" ]]; then
   printf 'Preflight failed: Kodi binary is not executable: %s\n' "$BIN" >&2
   exit 2
 fi
+if [[ -n ${KODI_FLIGHT_GUI_NAVIGATION_PERFORMED:-} &&
+      ${KODI_FLIGHT_GUI_NAVIGATION_PERFORMED} != 0 &&
+      ${KODI_FLIGHT_GUI_NAVIGATION_PERFORMED} != 1 ]]; then
+  printf 'KODI_FLIGHT_GUI_NAVIGATION_PERFORMED must be 0 or 1 when supplied.\n' >&2
+  exit 2
+fi
+if [[ "$FLIGHT_PROFILE" == GUI_NAVIGATION || "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION || "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION ]]; then
+  if ! command -v strings >/dev/null 2>&1 || ! strings -a "$BIN" | grep -F "$FLIGHT_PROFILE" >/dev/null; then
+    printf 'Preflight failed: this Kodi binary does not contain the %s recorder profile. Rebuild from the current source before capture.\n' "$FLIGHT_PROFILE" >&2
+    exit 2
+  fi
+fi
+BUILD_PROVENANCE_PATH="$BIN.build-provenance.json"
+SOURCE_PROVENANCE_PREFLIGHT=
+SOURCE_PROVENANCE_PREFLIGHT_STATUS=SOURCE_UNVERIFIED
+SOURCE_PROVENANCE_PREFLIGHT_ERRORS=BUILD_PROVENANCE_NOT_CHECKED
+if [[ ${KODI_FLIGHT_DRY_RUN:-0} == 1 || ${KODI_FLIGHT_CAPTURE_ONLY:-0} == 1 ||
+      ${KODI_FLIGHT_SKIP_BUILD:-0} == 1 ]]; then
+  if [[ -f "$BUILD_PROVENANCE_PATH" ]]; then
+    set +e
+    SOURCE_PROVENANCE_PREFLIGHT=$(python3 "$SCRIPT_DIR/source_provenance.py" verify \
+      --source "$SRC" --binary "$BIN" --sidecar "$BUILD_PROVENANCE_PATH" 2> "$BUILD_PROVENANCE_PATH.verify.stderr")
+    SOURCE_PROVENANCE_PREFLIGHT_EXIT=$?
+    set -e
+    if (( SOURCE_PROVENANCE_PREFLIGHT_EXIT == 0 )); then
+      SOURCE_PROVENANCE_PREFLIGHT_STATUS=VERIFIED
+      SOURCE_PROVENANCE_PREFLIGHT_ERRORS=none
+    else
+      SOURCE_PROVENANCE_PREFLIGHT_ERRORS=$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(",".join(d.get("verification_errors", [])) or "VERIFY_FAILED")' \
+        <<<"$SOURCE_PROVENANCE_PREFLIGHT" 2>/dev/null || cat "$BUILD_PROVENANCE_PATH.verify.stderr")
+      if [[ ("$FLIGHT_PROFILE" == VIDEO_QUALIFICATION || "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION) && "$NON_QUALIFICATION" != 1 ]]; then
+        printf 'Preflight failed: executable/source provenance mismatch (%s). Rebuild from this exact source tree, or use KODI_FLIGHT_NON_QUALIFICATION=1 for a diagnostic-only capture.\n' \
+          "$SOURCE_PROVENANCE_PREFLIGHT_ERRORS" >&2
+        rm -f "$BUILD_PROVENANCE_PATH.verify.stderr"
+        exit 2
+      fi
+    fi
+    rm -f "$BUILD_PROVENANCE_PATH.verify.stderr"
+  elif [[ "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION || "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION ]]; then
+    SOURCE_PROVENANCE_PREFLIGHT_ERRORS=BUILD_PROVENANCE_SIDECAR_MISSING
+    if [[ "$NON_QUALIFICATION" != 1 ]]; then
+      printf 'Preflight failed: executable has no build-time source provenance sidecar: %s. Rebuild for qualification, or set KODI_FLIGHT_NON_QUALIFICATION=1 for a diagnostic-only capture.\n' \
+        "$BUILD_PROVENANCE_PATH" >&2
+      exit 2
+    fi
+  fi
+fi
 KODI_HELP=$("$BIN" --help 2>&1) || {
   printf 'Preflight failed: installed Kodi --help probe failed.\n' >&2
   exit 2
@@ -184,6 +236,11 @@ for argument in "${KODI_ARGS[@]}"; do
     --renderer=*) requested_renderer=${argument#--renderer=} ;;
   esac
 done
+if [[ "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION && "$requested_renderer" == gl &&
+      "$NON_QUALIFICATION" != 1 ]]; then
+  printf 'VIDEO_QUALIFICATION strict validation is not available for GL: the current GL path has no structured FQ operation, contributor/RPU, libplacebo-submit or qualified output-submission recorder producers. Use KODI_FLIGHT_NON_QUALIFICATION=1 to capture existing GL logs/events without claiming qualification.\n' >&2
+  exit 2
+fi
 if [[ -n "$requested_windowing" ]] &&
    ! tr ', ' '\n\n' <<<"$AVAILABLE_WINDOW_SYSTEMS" | grep -Fxq -- "$requested_windowing"; then
   printf 'Preflight failed: installed Kodi does not expose requested window system %s (available: %s).\n' \
@@ -233,6 +290,50 @@ if [[ ${KODI_FLIGHT_DRY_RUN:-0} == 1 ]]; then
   printf 'Preflight OK (no capture files created; Kodi not launched)\n'
   printf 'source=%s\nhead=%s\nprofile=%s\nscenario=%s\nbinary=%s\n' \
     "$SRC" "$(git -C "$SRC" rev-parse HEAD)" "$FLIGHT_PROFILE" "$SCENARIO" "$BIN"
+  printf 'binary_sha256=%s\n' "$(sha256sum "$BIN" | awk '{print $1}')"
+  if command -v readelf >/dev/null 2>&1; then
+    printf 'binary_build_id=%s\n' "$(readelf -n "$BIN" 2>/dev/null | sed -n 's/.*Build ID: //p' | head -n 1)"
+  fi
+  printf 'profile_selector=KODI_VULKAN_FLIGHT_PROFILE\nprofile_environment_value=%s\n' \
+    "${KODI_VULKAN_FLIGHT_PROFILE:-unset; default=FULL}"
+  printf 'capture_mode=%s\nsource_provenance=%s\nsource_provenance_errors=%s\n' \
+    "$([[ "$NON_QUALIFICATION" == 1 ]] && printf NON_QUALIFICATION_DIAGNOSTIC || printf STRICT)" \
+    "$SOURCE_PROVENANCE_PREFLIGHT_STATUS" "$SOURCE_PROVENANCE_PREFLIGHT_ERRORS"
+  printf 'recorder_capacity=%s\ntext_diagnostics=%s\n' \
+    "$RECORDER_CAPACITY" "${DIAGNOSTIC_CATEGORIES:-disabled}"
+  printf 'source_diff_sha256=%s\n' "$(git -C "$SRC" diff --binary HEAD | sha256sum | awk '{print $1}')"
+  printf 'source_untracked_tar_sha256=%s\n' \
+    "$(git -C "$SRC" ls-files -z --others --exclude-standard | \
+       tar --create --file=- --directory="$SRC" --null --files-from=- | sha256sum | awk '{print $1}')"
+  if [[ -n "$SOURCE_PROVENANCE_PREFLIGHT" ]]; then
+    printf 'source_provenance=%s\n' "$SOURCE_PROVENANCE_PREFLIGHT_STATUS"
+    printf 'build_embedded_identity=%s\n' \
+      "$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("embedded_build_identity",""))' <<<"$SOURCE_PROVENANCE_PREFLIGHT")"
+  else
+    printf 'source_provenance=SOURCE_UNVERIFIED\n'
+  fi
+  if [[ "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION && "$requested_renderer" == gl ]]; then
+    printf 'renderer_profile_support=DIAGNOSTIC_ONLY_GL_REQUIRED_FAMILIES_UNAVAILABLE\n'
+    printf 'renderer_profile_limitation=FQ_AUTHORIZED_OPERATION,VIDEO_CONTRIBUTOR,LIBPLACEBO_SUBMISSION,VULKAN_PQ_OUTPUT_SUBMISSION\n'
+  fi
+  if [[ "$FLIGHT_PROFILE" == GUI_NAVIGATION ]]; then
+    for family in GUI_ACTION_DISPATCH GUI_NAVIGATION_KEY_ACTION GUI_NAVIGATION_CONTENT \
+      GUI_NAVIGATION_COMPOSITION GUI_NAVIGATION_GPU_SUBMIT GUI_NAVIGATION_GPU_COMPLETE \
+      GUI_NAVIGATION_OUTPUT_SUBMIT GUI_NAVIGATION_OUTPUT_COMPLETE \
+      GUI_NAVIGATION_WSI_PRESENT WAYLAND_PRESENTED_OR_DISCARDED; do
+      printf 'event_family=%s enabled=yes\n' "$family"
+    done
+    printf 'event_budget_estimate=under_20000_records_for_100_navigation_watermarks_plus_40s_at_144Hz_feedback\n'
+  elif [[ "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION ]]; then
+    while IFS= read -r family; do
+      printf 'event_family=%s enabled=yes\n' "$family"
+    done < <(python3 "$SCRIPT_DIR/qualification_contract.py" VIDEO_QUALIFICATION)
+  elif [[ "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION ]]; then
+    while IFS= read -r family; do
+      printf 'event_family=%s enabled=yes\n' "$family"
+    done < <(python3 "$SCRIPT_DIR/qualification_contract.py" AV_STARTUP_QUALIFICATION)
+    printf 'event_budget_estimate=bounded_video_lineage_plus_packet_scoped_audio_and_state_transitions\n'
+  fi
   printf 'command='
   printf '%q ' "$BIN" "${KODI_ARGS[@]}"
   printf '\n'
@@ -263,6 +364,9 @@ METRICS_ACTIVE=
 PERF_ACTIVE=
 STORAGE_COPY_OK=1
 RAW_ARCHIVE_CREATED=0
+RECORDER_STORAGE_PREPARED=0
+RECORDER_INITIALIZATION_FAILED=0
+COLLECTOR_STAGE=OUTPUT_DIRECTORY_CREATED
 stop_drm_snapshotter()
 {
   if [[ -n "${DRM_SNAPSHOT_PID:-}" ]]; then
@@ -288,7 +392,7 @@ copy_recorder_artifacts()
     STORAGE_COPY_OK=1
     local sidecar_bytes=0
     [[ -f "$RECORDER_SIDECAR_ACTIVE" ]] && sidecar_bytes=$(stat -c %s "$RECORDER_SIDECAR_ACTIVE")
-    local expected_bytes=$((64 + RECORDER_CAPACITY * 136))
+    local expected_bytes=$((80 + RECORDER_CAPACITY * 136))
     local state=VALID
     (( sidecar_bytes == expected_bytes )) || state=INCOMPLETE_OR_INVALID
     {
@@ -325,7 +429,7 @@ copy_recorder_artifacts()
     fi
   done
   local expected_sidecar_bytes actual_sidecar_bytes sidecar_state
-  expected_sidecar_bytes=$((64 + RECORDER_CAPACITY * 136))
+  expected_sidecar_bytes=$((80 + RECORDER_CAPACITY * 136))
   actual_sidecar_bytes=0
   if [[ -f "$OUT/kodi/vulkan-flight.jsonl.flightbin" ]]; then
     actual_sidecar_bytes=$(stat -c %s "$OUT/kodi/vulkan-flight.jsonl.flightbin")
@@ -404,7 +508,7 @@ EOF
     printf 'capacity=%s\n' "$RECORDER_CAPACITY"
     printf 'jsonl_filesystem=%s\n' "$(stat -f -c %T "$OUT")"
     printf 'jsonl_mount=%s\n' "$(findmnt -n -o TARGET -T "$OUT" 2>/dev/null || printf unavailable)"
-    printf 'sidecar_bytes=%s\n' "$((64 + RECORDER_CAPACITY * 136))"
+    printf 'sidecar_bytes=%s\n' "$((80 + RECORDER_CAPACITY * 136))"
     printf 'perf_kernel=%s\nperf_max_seconds=%s\n' "$PERF_KERNEL" "$PERF_SECONDS"
     if [[ "$RECORDER_STORAGE" == tmpfs ]]; then
       python3 - "$OUT/kodi/flight-recorder-storage.json" <<'PY'
@@ -418,7 +522,75 @@ PY
     fi
   } >> "$OUT/kodi/flight-recorder-storage.txt"
   chmod 600 "$OUT/kodi/flight-recorder-storage.txt"
+  RECORDER_STORAGE_PREPARED=1
 }
+record_capture_stage()
+{
+  COLLECTOR_STAGE=$1
+  printf 'stage=%s\nupdated_utc=%s\n' "$COLLECTOR_STAGE" "$(date -u --iso-8601=ns)" \
+    > "$OUT/capture-stage.txt"
+}
+preserve_unexpected_exit()
+{
+  local exit_status=$1
+  trap - EXIT
+  if (( RAW_ARCHIVE_CREATED == 0 )); then
+    stop_drm_snapshotter
+    if [[ -n "${KODI_PID:-}" ]]; then
+      kill -TERM "$KODI_PID" 2>/dev/null || true
+      wait "$KODI_PID" 2>/dev/null || true
+      KODI_PID=
+    fi
+    stop_capture_monitors
+    if (( RECORDER_STORAGE_PREPARED == 1 )); then
+      copy_recorder_artifacts || true
+    fi
+    if [[ ! -s "$OUT/capture-status.txt" ]]; then
+      local outcome=FAILED_BEFORE_RUNTIME
+      [[ -s "$OUT/kodi/launch-time.txt" ]] && outcome=FAILED_AFTER_LAUNCH
+      {
+        printf 'capture_status=%s\n' "$outcome"
+        printf 'exit_status=%s\ncollector_stage=%s\n' "$exit_status" "$COLLECTOR_STAGE"
+        printf 'capture_mode=%s\n' \
+          "$([[ "$NON_QUALIFICATION" == 1 ]] && printf NON_QUALIFICATION_DIAGNOSTIC || printf STRICT)"
+        printf 'qualification_status=NOT_ESTABLISHED\n'
+        printf 'source_provenance=%s\nsource_provenance_errors=%s\n' \
+          "$SOURCE_PROVENANCE_PREFLIGHT_STATUS" "$SOURCE_PROVENANCE_PREFLIGHT_ERRORS"
+      } > "$OUT/capture-status.txt"
+    fi
+    printf 'stage=%s\nexit_status=%s\n' "$COLLECTOR_STAGE" "$exit_status" \
+      > "$OUT/collector-exit.txt"
+    if [[ -s "$OUT/kodi/launch-epoch-ns.txt" ]]; then
+      local profile_data=${KODI_DATA:-"$HOME/.kodi"}
+      local profile_log="$profile_data/temp/kodi.log"
+      if [[ -f "$profile_log" ]] && python3 - "$profile_log" \
+         "$(cat "$OUT/kodi/launch-epoch-ns.txt")" <<'PY'
+import os,sys
+try:
+    current=os.stat(sys.argv[1]).st_mtime_ns >= int(sys.argv[2])
+except (OSError,ValueError):
+    current=False
+raise SystemExit(0 if current else 1)
+PY
+      then
+        cp "$profile_log" "$OUT/kodi/kodi.log" || true
+        printf 'CURRENT_RUN copied=%s\n' "$profile_log" > "$OUT/kodi/kodi-log-status.txt"
+      else
+        printf 'STALE_OR_MISSING_PROFILE_LOG excluded=%s\n' "$profile_log" \
+          > "$OUT/kodi/kodi-log-status.txt"
+      fi
+    fi
+    if tar --zstd -cf "$ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")"; then
+      RAW_ARCHIVE_CREATED=1
+      printf 'Partial flight evidence preserved at %s\n' "$ARCHIVE" >&2
+    else
+      printf 'Could not package partial evidence; files remain at %s\n' "$OUT" >&2
+    fi
+    cleanup_recorder_tmpfs
+  fi
+}
+trap 'preserve_unexpected_exit "$?"' EXIT
+record_capture_stage INITIAL_SNAPSHOTS
 preserve_interrupted_capture()
 {
   local signal_name=$1 exit_code=$2
@@ -469,6 +641,10 @@ printf 'selected_mode=%s\nselector=KODI_VULKAN_VIDEO_MODE\n' "$VIDEO_MODE" \
 printf 'diagnostic_categories=%s\n' "${DIAGNOSTIC_CATEGORIES:-disabled}" \
   >> "$OUT/kodi/video-diagnostic-config.txt"
 printf 'flight_profile=%s\n' "$FLIGHT_PROFILE" >> "$OUT/kodi/video-diagnostic-config.txt"
+printf 'capture_mode=%s\n' \
+  "$([[ "$NON_QUALIFICATION" == 1 ]] && printf NON_QUALIFICATION_DIAGNOSTIC || printf STRICT)" \
+  >> "$OUT/kodi/video-diagnostic-config.txt"
+printf 'renderer=%s\n' "$requested_renderer" >> "$OUT/kodi/video-diagnostic-config.txt"
 printf 'scenario=%s\n' "$SCENARIO" >> "$OUT/kodi/video-diagnostic-config.txt"
 uname -a > "$OUT/system/uname.txt"
 cat /etc/fedora-release > "$OUT/system/fedora-release.txt" 2>&1 || true
@@ -478,12 +654,14 @@ wayland-info > "$OUT/system/wayland-info.txt" 2>&1 || true
 kscreen-doctor -o > "$OUT/system/kscreen-output.txt" 2>&1 || true
 vulkaninfo --summary > "$OUT/system/vulkan-summary.txt" 2>&1 || true
 pw-cli info 0 > "$OUT/system/pipewire-info.txt" 2>&1 || true
+record_capture_stage SYSTEM_SNAPSHOT_COMPLETE
 
 if [[ "$CAPTURE_ONLY" == 1 ]]; then
   BUILD_STATUS=0
   printf 'SKIPPED (capture-only mode; no Kodi or helper compilation requested)\n' \
     > "$OUT/build/build.log"
 elif [[ ${KODI_FLIGHT_SKIP_BUILD:-0} == 1 ]]; then
+  record_capture_stage EXISTING_BINARY_SELECTED
   if [[ ! -x "$BIN" ]]; then
     printf 'Requested existing binary is not executable: %s\n' "$BIN" >&2
     exit 2
@@ -493,6 +671,7 @@ elif [[ ${KODI_FLIGHT_SKIP_BUILD:-0} == 1 ]]; then
   printf 'SKIPPED (KODI_FLIGHT_SKIP_BUILD=1; existing executable verified)\n' \
     > "$OUT/build/build.log"
 else
+  record_capture_stage BUILD_STARTED
   DEFAULT_TARGETS='rendering_vulkan_test rendering_vulkan kodi-test kodi'
   read -r -a BUILD_TARGETS <<< "${KODI_FLIGHT_BUILD_TARGETS:-$DEFAULT_TARGETS}"
   if ((${#BUILD_TARGETS[@]} == 0)); then
@@ -527,21 +706,59 @@ else
 fi
 printf '%s\n' "$BUILD_STATUS" > "$OUT/build/exit-status.txt"
 if (( BUILD_STATUS != 0 )); then
+  record_capture_stage BUILD_FAILED
   printf 'Build failed; no application was launched. See %s\n' "$OUT/build/build.log" >&2
   exit "$BUILD_STATUS"
 fi
+record_capture_stage BUILD_COMPLETE
 sha256sum "$BIN" > "$OUT/binary-sha256.txt"
 BIN_SHA256=$(awk '{print $1}' "$OUT/binary-sha256.txt")
 if [[ -n ${KODI_FLIGHT_EXPECTED_BINARY_SHA256:-} &&
       "$BIN_SHA256" != "$KODI_FLIGHT_EXPECTED_BINARY_SHA256" ]]; then
-  printf 'Executable SHA-256 does not match KODI_FLIGHT_EXPECTED_BINARY_SHA256.\n' >&2
+  printf 'Executable SHA-256 mismatch: expected=%s observed=%s path=%s\n' \
+    "$KODI_FLIGHT_EXPECTED_BINARY_SHA256" "$BIN_SHA256" "$BIN" >&2
   exit 2
 fi
 printf 'sha256=%s\npath=%s\n' "$BIN_SHA256" "$BIN" > "$OUT/binary-identity.txt"
+printf 'launched_path=%s\nresolved_path=%s\n' "$BIN" "$(readlink -f "$BIN")" \
+  >> "$OUT/binary-identity.txt"
 if command -v readelf >/dev/null 2>&1; then
   BUILD_ID=$(readelf -n "$BIN" 2>/dev/null | sed -n 's/.*Build ID: //p' | head -n 1 || true)
   printf 'build_id=%s\n' "${BUILD_ID:-unavailable}" >> "$OUT/binary-identity.txt"
 fi
+if [[ -f "$BUILD_PROVENANCE_PATH" ]]; then
+  cp "$BUILD_PROVENANCE_PATH" "$OUT/build/binary-build-provenance.json"
+  set +e
+  python3 "$SCRIPT_DIR/source_provenance.py" verify --source "$SRC" --binary "$BIN" \
+    --sidecar "$BUILD_PROVENANCE_PATH" > "$OUT/build/source-provenance-verification.json"
+  PROVENANCE_STATUS=$?
+  set -e
+  if (( PROVENANCE_STATUS == 0 )); then
+    SOURCE_PROVENANCE_PREFLIGHT_STATUS=VERIFIED
+    SOURCE_PROVENANCE_PREFLIGHT_ERRORS=none
+    printf 'source_provenance=VERIFIED\n' >> "$OUT/binary-identity.txt"
+  else
+    SOURCE_PROVENANCE_PREFLIGHT_STATUS=SOURCE_UNVERIFIED
+    SOURCE_PROVENANCE_PREFLIGHT_ERRORS=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(",".join(d.get("verification_errors", [])) or "VERIFY_FAILED")' \
+      "$OUT/build/source-provenance-verification.json" 2>/dev/null || printf VERIFY_FAILED)
+    printf 'source_provenance=SOURCE_UNVERIFIED\n' >> "$OUT/binary-identity.txt"
+    if [[ ("$FLIGHT_PROFILE" == VIDEO_QUALIFICATION || "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION) && "$NON_QUALIFICATION" != 1 ]]; then
+      printf 'Qualification capture refused: binary/source provenance mismatch (%s).\n' \
+        "$SOURCE_PROVENANCE_PREFLIGHT_ERRORS" >&2
+      exit 2
+    fi
+  fi
+else
+  SOURCE_PROVENANCE_PREFLIGHT_STATUS=SOURCE_UNVERIFIED
+  SOURCE_PROVENANCE_PREFLIGHT_ERRORS=BUILD_PROVENANCE_SIDECAR_MISSING
+  printf 'source_provenance=SOURCE_UNVERIFIED\n' >> "$OUT/binary-identity.txt"
+  if [[ ("$FLIGHT_PROFILE" == VIDEO_QUALIFICATION || "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION) && "$NON_QUALIFICATION" != 1 ]]; then
+    printf 'Qualification capture refused: no build-time binary provenance sidecar (%s).\n' \
+      "$BUILD_PROVENANCE_PATH" >&2
+    exit 2
+  fi
+fi
+record_capture_stage BINARY_AND_SOURCE_IDENTITY_RECORDED
 ldd "$BIN" > "$OUT/system/binary-libraries.txt" 2>&1 || true
 pkg-config --modversion libplacebo libavcodec libavutil > "$OUT/system/media-library-versions.txt" 2>&1 || true
 
@@ -549,10 +766,16 @@ printf '\nThe package is prepared. Review the build and source identity above.\n
 printf 'Press y then Enter to launch; any other answer stops before Kodi starts: '
 read -r answer
 if [[ "$answer" != y && "$answer" != Y ]]; then
-  printf 'Launch skipped. Build/source evidence retained at %s\n' "$OUT"
+  record_capture_stage OPERATOR_DECLINED_LAUNCH
+  printf 'capture_status=NOT_LAUNCHED\nreason=OPERATOR_DECLINED\ncollector_stage=%s\n' \
+    "$COLLECTOR_STAGE" > "$OUT/capture-status.txt"
+  tar --zstd -cf "$ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")"
+  RAW_ARCHIVE_CREATED=1
+  printf 'Launch skipped. Partial evidence preserved at %s\n' "$ARCHIVE"
   exit 0
 fi
 
+record_capture_stage RECORDER_STORAGE_PREPARATION
 if ! prepare_recorder_storage; then
   exit 2
 fi
@@ -568,10 +791,35 @@ fi
   printf 'recorder_sidecar_path=%s\n' "$KODI_VULKAN_FLIGHT_RECORDER_SIDECAR"
   printf 'recorder_sidecar_required=%s\n' "$KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR"
   printf 'profile=%s\n' "$FLIGHT_PROFILE"
+  printf 'capture_mode=%s\n' \
+    "$([[ "$NON_QUALIFICATION" == 1 ]] && printf NON_QUALIFICATION_DIAGNOSTIC || printf STRICT)"
+  printf 'requested_renderer=%s\nrequested_windowing=%s\n' \
+    "$requested_renderer" "${requested_windowing:-auto}"
+  printf 'profile_selector=KODI_VULKAN_FLIGHT_PROFILE\n'
+  if [[ "$FLIGHT_PROFILE" == GUI_NAVIGATION ]]; then
+    printf 'required_event_families=GUI_ACTION_DISPATCH,GUI_NAVIGATION_KEY_ACTION,GUI_NAVIGATION_CONTENT,GUI_NAVIGATION_COMPOSITION,GUI_NAVIGATION_GPU_SUBMIT,GUI_NAVIGATION_GPU_COMPLETE,GUI_NAVIGATION_OUTPUT_SUBMIT,GUI_NAVIGATION_OUTPUT_COMPLETE,GUI_NAVIGATION_WSI_PRESENT,WAYLAND_PRESENTED_OR_DISCARDED\n'
+  fi
+  if [[ "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION ]]; then
+    printf 'required_event_families=%s;all REJECT/REVOKE retained\n' \
+      "$(python3 "$SCRIPT_DIR/qualification_contract.py" VIDEO_QUALIFICATION --manifest | paste -sd, -)"
+  fi
+  if [[ "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION ]]; then
+    printf 'required_event_families=%s\n' \
+      "$(python3 "$SCRIPT_DIR/qualification_contract.py" AV_STARTUP_QUALIFICATION --manifest)"
+  fi
   printf 'profile_data_root=%s\n' "${KODI_DATA:-$HOME/.kodi}"
   printf 'recording_window=KODI_PROCESS_LIFETIME\n'
   printf 'recording_activation=recorder_init_before_first_event;profile_filter_before_reservation\n'
   printf 'text_diagnostics=%s\n' "${DIAGNOSTIC_CATEGORIES:-disabled}"
+  printf 'source_provenance_status=%s\nsource_provenance_errors=%s\n' \
+    "$SOURCE_PROVENANCE_PREFLIGHT_STATUS" "$SOURCE_PROVENANCE_PREFLIGHT_ERRORS"
+  if [[ "$NON_QUALIFICATION" == 1 ]]; then
+    printf 'qualification_claim=DISABLED_BY_OPERATOR_NON_QUALIFICATION_MODE\n'
+  fi
+  if [[ "$requested_renderer" == gl && "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION ]]; then
+    printf 'backend_evidence_limit=GL_HAS_NO_STRUCTURED_FQ_CONTRIBUTOR_LIBPLACEBO_SUBMIT_OR_VULKAN_OUTPUT_FAMILIES\n'
+    printf 'backend_log_evidence=enable --diagnostics=video,color,ownership,output,presentation\n'
+  fi
   printf 'recording_deactivation=normal_process_exit_after_owner_shutdown\n'
   printf 'mid_session_arm=UNAVAILABLE;use_direct_media_launch_to_avoid_menu_preamble\n'
   printf 'storage_manifest=%s\n' "$OUT/kodi/flight-recorder-storage.txt"
@@ -585,6 +833,7 @@ printf '\n' >> "$OUT/kodi/command.txt"
 date --iso-8601=ns > "$OUT/kodi/launch-time.txt"
 date +%s > "$OUT/kodi/launch-epoch.txt"
 date +%s%N > "$OUT/kodi/launch-epoch-ns.txt"
+record_capture_stage KODI_LAUNCHING
 if [[ ${KODI_FLIGHT_SKIP_DRM_SNAPSHOT:-0} != 1 ]]; then
   "$SCRIPT_DIR/capture-drm-link-snapshots.sh" "$OUT/system/drm-link-snapshots.txt" &
   DRM_SNAPSHOT_PID=$!
@@ -608,12 +857,41 @@ wait "$KODI_PID"
 KODI_STATUS=$?
 KODI_PID=
 set -e
+record_capture_stage KODI_EXITED
 stop_drm_snapshotter
 stop_capture_monitors
 copy_recorder_artifacts
 trap - INT TERM HUP
 printf '%s\n' "$KODI_STATUS" > "$OUT/kodi/exit-status.txt"
 date --iso-8601=ns > "$OUT/kodi/exit-time.txt"
+if [[ ! -s "$OUT/kodi/vulkan-flight.jsonl" ||
+      ! -s "$OUT/kodi/vulkan-flight.jsonl.flightbin" ]]; then
+  RECORDER_INITIALIZATION_STATUS=FAILED
+  RECORDER_INITIALIZATION_FAILED=1
+  printf 'recorder_initialization=FAILED\nmissing_jsonl=%s\nmissing_sidecar=%s\n' \
+    "$([[ -s "$OUT/kodi/vulkan-flight.jsonl" ]] && printf no || printf yes)" \
+    "$([[ -s "$OUT/kodi/vulkan-flight.jsonl.flightbin" ]] && printf no || printf yes)" \
+    > "$OUT/kodi/recorder-initialization-status.txt"
+  printf 'capture_qualification=FAILED reason=RECORDER_INITIALIZATION_FAILED; missing JSONL or required sidecar\n' \
+    > "$OUT/kodi/recorder-integrity.txt"
+  STARTUP_EVIDENCE_STATUS=1
+else
+  RECORDER_INITIALIZATION_STATUS=INITIALIZED
+  printf 'recorder_initialization=INITIALIZED\n' \
+    > "$OUT/kodi/recorder-initialization-status.txt"
+fi
+GUI_NAVIGATION_PERFORMED=${KODI_FLIGHT_GUI_NAVIGATION_PERFORMED:-}
+if [[ "$FLIGHT_PROFILE" == GUI_NAVIGATION && -z "$GUI_NAVIGATION_PERFORMED" ]]; then
+  if [[ -t 0 ]]; then
+    read -r -p 'Did you perform Home-menu navigation during this capture? [y/N] ' answer || true
+    case "${answer:-}" in y|Y|yes|YES) GUI_NAVIGATION_PERFORMED=1 ;; *) GUI_NAVIGATION_PERFORMED=0 ;; esac
+  else
+    GUI_NAVIGATION_PERFORMED=unknown
+  fi
+fi
+printf 'profile=%s\noperator_performed_home_navigation=%s\n' \
+  "$FLIGHT_PROFILE" "${GUI_NAVIGATION_PERFORMED:-not_applicable}" \
+  > "$OUT/kodi/gui-navigation-observation.txt"
 KODI_PROFILE_DATA=${KODI_DATA:-"$HOME/.kodi"}
 PROFILE_LOG="$KODI_PROFILE_DATA/temp/kodi.log"
 if [[ -f "$PROFILE_LOG" ]] && python3 - "$PROFILE_LOG" \
@@ -657,41 +935,94 @@ tar --zstd -cf "$ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")"
 RAW_ARCHIVE_CREATED=1
 cleanup_recorder_tmpfs
 printf 'Kodi exit=%s; raw evidence archive=%s\n' "$KODI_STATUS" "$ARCHIVE"
-if (( KODI_STATUS != 0 )); then exit "$KODI_STATUS"; fi
-if [[ ! -s "$OUT/kodi/kodi.log" ]] ||
+STARTUP_EVIDENCE_STATUS=0
+if (( RECORDER_INITIALIZATION_FAILED == 1 )); then
+  STARTUP_EVIDENCE_STATUS=1
+  printf 'recorder_initialization=FAILED\n' >> "$OUT/capture-status.txt"
+fi
+if (( KODI_STATUS != 0 )); then
+  printf 'capture_qualification=FAILED reason=KODI_EXIT_STATUS_%s\n' "$KODI_STATUS" \
+    > "$OUT/kodi/recorder-integrity.txt"
+  STARTUP_EVIDENCE_STATUS=1
+elif [[ ! -s "$OUT/kodi/kodi.log" ]] ||
    ! rg -q 'Starting Kodi \(' "$OUT/kodi/runtime-selection-evidence.txt" ||
    ! rg -q 'RENDERER-SELECTION .*result=ACCEPTED' "$OUT/kodi/runtime-selection-evidence.txt" ||
    ! rg -q 'VIDEO-DECODE .*selected=' "$OUT/kodi/runtime-selection-evidence.txt" ||
    ! rg -q 'GUI-OUTPUT .*result=ACCEPTED' "$OUT/kodi/runtime-selection-evidence.txt"; then
   printf 'Flight lacks current-run Kodi startup and renderer/decode/GUI selection evidence.\n' >&2
   printf 'capture_qualification=FAILED reason=STARTUP_SELECTION_EVIDENCE\n' \
-    > "$OUT.qualification.txt"
-  exit 1
+    > "$OUT/kodi/recorder-integrity.txt"
+  STARTUP_EVIDENCE_STATUS=1
 fi
+RECORDER_INTEGRITY_STATUS=1
+if (( STARTUP_EVIDENCE_STATUS == 0 )); then
 set +e
-python3 - "$OUT/kodi/vulkan-flight.jsonl" "$OUT/kodi/vulkan-flight.jsonl.flightbin" \
-  "$OUT/kodi/recorder-copy-status.txt" > "$OUT/kodi/recorder-integrity.txt" <<'PY'
+PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 - "$OUT/kodi/vulkan-flight.jsonl" "$OUT/kodi/vulkan-flight.jsonl.flightbin" \
+  "$OUT/kodi/recorder-copy-status.txt" "$FLIGHT_PROFILE" \
+  "${GUI_NAVIGATION_PERFORMED:-not_applicable}" \
+  "$OUT/build/binary-build-provenance.json" \
+  "$OUT/build/source-provenance-verification.json" "$NON_QUALIFICATION" \
+  > "$OUT/kodi/recorder-integrity.txt" <<'PY'
 import json, os, struct, sys
-trace_path, sidecar_path, copy_status_path = sys.argv[1:]
+from qualification_contract import (AV_FAMILIES, AV_REQUIRED_FAMILIES,
+                                    AV_REQUIRED_WHEN_EXERCISED, VIDEO_FAMILIES,
+                                    barrier_status, missing_families)
+trace_path, sidecar_path, copy_status_path, requested_profile, navigation_performed = sys.argv[1:6]
+provenance_path, provenance_verification_path = sys.argv[6:8]
+non_qualification = len(sys.argv) > 8 and sys.argv[8] == "1"
+families = {
+    "GUI_ACTION_DISPATCH": (21, 12, 23),
+    "GUI_NAVIGATION_KEY_ACTION": (21, 12, 42),
+    "GUI_NAVIGATION_CONTENT": (21, 12, 43),
+    "GUI_NAVIGATION_COMPOSITION": (13, 12, 44),
+    "GUI_NAVIGATION_GPU_SUBMIT": (13, 3, 45),
+    "GUI_NAVIGATION_GPU_COMPLETE": (13, 4, 46),
+    "GUI_NAVIGATION_OUTPUT_SUBMIT": (5, 3, 47),
+    "GUI_NAVIGATION_OUTPUT_COMPLETE": (5, 4, 48),
+    "GUI_NAVIGATION_WSI_PRESENT": (6, None, 49),
+    "WAYLAND_PRESENTED_OR_DISCARDED": (6, None, 0),
+}
+video_families = VIDEO_FAMILIES
+av_families = AV_REQUIRED_FAMILIES
 try:
+    barrier_seen = False
+    barrier_admission = False
     with open(trace_path, encoding="utf-8") as stream:
         header = json.loads(next(stream))
         rows = 0
         video_events = 0
+        counts = {name: 0 for name in families}
+        video_counts = {name: 0 for name in video_families}
+        av_counts = {name: 0 for name in av_families}
         for line in stream:
             if not line.strip():
                 continue
             event = json.loads(line)
             rows += 1
+            if event.get("component") == 8 and event.get("reason") == 610:
+                barrier_seen = True
+                barrier_admission |= event.get("event") == 1
             video_events += event.get("component") in (10, 15)
+            for name, (component, event_id, reason) in families.items():
+                if (event.get("component") == component and event.get("reason") == reason and
+                    (event_id is None or event.get("event") == event_id) and
+                    (name != "WAYLAND_PRESENTED_OR_DISCARDED" or
+                     event.get("event") in (4, 5))):
+                    counts[name] += 1
+            for name, predicate in video_families.items():
+                video_counts[name] += bool(predicate(event))
+            for name, predicate in av_families.items():
+                av_counts[name] += bool(predicate(event))
 except (OSError, StopIteration, json.JSONDecodeError):
     print("capture_qualification=FAILED reason=TRACE_MISSING_OR_MALFORMED")
     raise SystemExit(1)
 reasons=[]
-if header.get("schema") != 2 or header.get("profile_valid") is not True:
+if header.get("schema") != 4 or header.get("profile_valid") is not True:
     reasons.append("HEADER_SCHEMA_OR_PROFILE")
+if header.get("profile") != requested_profile:
+    reasons.append("REQUESTED_PROFILE_MISMATCH")
 if not all(type(header.get(key)) is int for key in
-           ("capacity", "recorded", "attempted", "overwritten", "write_failures", "dropped")):
+           ("capacity", "recorded", "attempted", "selected", "overwritten", "write_failures", "filtered", "highest_occupancy", "dropped")):
     reasons.append("COUNTERS_MISSING_OR_INVALID")
 else:
     if header["recorded"] != rows:
@@ -699,27 +1030,35 @@ else:
     for key in ("overwritten", "write_failures", "dropped"):
         if header[key] != 0:
             reasons.append(key.upper())
-if video_events == 0:
+    if header["attempted"] != header["selected"] + header["filtered"]:
+        reasons.append("ATTEMPTED_SELECTED_FILTERED_MISMATCH")
+    if header["selected"] != header["recorded"] + header["overwritten"] + header["dropped"]:
+        reasons.append("SELECTED_RECORDED_OVERWRITTEN_DROPPED_MISMATCH")
+if video_events == 0 and not non_qualification:
     reasons.append("NO_VIDEO_PATH_EVENTS")
 try:
     with open(sidecar_path, "rb") as sidecar:
-        data=sidecar.read(64)
-    magic, version, record_bytes, capacity, session, attempted, overwritten, failures, profile, valid = \
-        struct.unpack("<8sIIQQQQQII", data)
+        data=sidecar.read(80)
+    magic, version, record_bytes, capacity, session, selected, overwritten, failures, filtered, highest_occupancy, profile_code, valid = \
+        struct.unpack("<8sIIQQQQQQQII", data)
+    attempted = selected + filtered
     sidecar_bytes=os.path.getsize(sidecar_path)
     profile_codes={"FULL":0,"CLOCK_CADENCE":1,"VULKAN_PRESENTATION":2,
                    "SHUTDOWN_OWNERSHIP":3,"SLOT_ADMISSION":4,"OWNER_PROGRESS":5,
-                   "RENDERER_COMPARISON":6}
-    if magic != b"KODIFLT1" or version != 2 or record_bytes != 136 or \
-       sidecar_bytes != 64 + capacity * record_bytes or capacity != header.get("capacity"):
+                   "RENDERER_COMPARISON":6,"GUI_NAVIGATION":7,"VIDEO_QUALIFICATION":8,
+                   "AV_STARTUP_QUALIFICATION":9}
+    if magic != b"KODIFLT1" or version != 4 or record_bytes != 136 or \
+       sidecar_bytes != 80 + capacity * record_bytes or capacity != header.get("capacity"):
         reasons.append("SIDECAR_LAYOUT_OR_CAPACITY")
     if valid != 1:
         reasons.append("SIDECAR_PROFILE_INVALID")
     if session != header.get("session"):
         reasons.append("SIDECAR_SESSION_MISMATCH")
-    if profile != profile_codes.get(header.get("profile")):
+    if profile_code != profile_codes.get(header.get("profile")):
         reasons.append("SIDECAR_PROFILE_MISMATCH")
-    if failures != 0 or overwritten != header.get("overwritten") or attempted != header.get("attempted"):
+    if (failures != 0 or overwritten != header.get("overwritten") or
+        attempted != header.get("attempted") or selected != header.get("selected") or
+        filtered != header.get("filtered") or highest_occupancy != header.get("highest_occupancy")):
         reasons.append("SIDECAR_COUNTER_MISMATCH")
 except (OSError, struct.error):
     reasons.append("SIDECAR_MISSING_OR_MALFORMED")
@@ -729,20 +1068,154 @@ try:
         reasons.append("SIDECAR_COPY_INCOMPLETE")
 except OSError:
     reasons.append("SIDECAR_COPY_STATUS_MISSING")
-print(f"schema={header.get('schema')} capacity={header.get('capacity')} attempted={header.get('attempted')} recorded={header.get('recorded')} rows={rows} overwritten={header.get('overwritten')} write_failures={header.get('write_failures')} dropped={header.get('dropped')} video_path_events={video_events}")
+if requested_profile == "GUI_NAVIGATION":
+    if navigation_performed == "1":
+        missing = [name for name, count in counts.items() if count == 0]
+        if missing:
+            reasons.append("GUI_NAVIGATION_FAMILIES_MISSING:" + ",".join(missing))
+    elif navigation_performed == "unknown":
+        reasons.append("GUI_NAVIGATION_OPERATOR_OBSERVATION_MISSING")
+    elif navigation_performed != "0":
+        reasons.append("GUI_NAVIGATION_NOT_RECORDED_AS_EXERCISED")
+        print("gui_navigation_qualification=NOT_EXERCISED")
+    else:
+        print("gui_navigation_qualification=NOT_EXERCISED")
+    for name, count in counts.items():
+        print(f"gui_navigation_family={name} count={count}")
+if requested_profile == "VIDEO_QUALIFICATION":
+    missing = [name for name, count in video_counts.items() if count == 0]
+    if missing and not non_qualification:
+        reasons.append("VIDEO_QUALIFICATION_FAMILIES_MISSING:" + ",".join(missing))
+    elif missing:
+        print("diagnostic_only_family_gap=" + ",".join(missing))
+    for name, count in video_counts.items():
+        print(f"video_qualification_family={name} count={count}")
+if requested_profile == "AV_STARTUP_QUALIFICATION":
+    missing = [name for name in video_families if video_counts[name] == 0]
+    required_av = [name for name in AV_FAMILIES if name not in AV_REQUIRED_WHEN_EXERCISED]
+    missing += [name for name in required_av
+                if av_counts[name] == 0]
+    if missing and not non_qualification:
+        reasons.append("AV_STARTUP_FAMILIES_MISSING:" + ",".join(missing))
+    elif missing:
+        print("diagnostic_only_family_gap=" + ",".join(missing))
+    try:
+        build_provenance = json.load(open(provenance_path, encoding="utf-8"))
+        provenance_verification = json.load(open(provenance_verification_path, encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        build_provenance = {}
+        provenance_verification = {}
+    barrier_state = barrier_status(
+        ({"component": 8, "reason": 610} for _ in range(1 if barrier_seen else 0)),
+        bool(build_provenance.get("barrier_instrumentation_available")) and
+        provenance_verification.get("source_verified") is True)
+    if barrier_state == "SOURCE_UNVERIFIED" and not non_qualification:
+        reasons.append("AUDIO_SYNC_BARRIER_SOURCE_UNVERIFIED")
+    elif barrier_state == "EXERCISED":
+        if not barrier_admission:
+            reasons.append("AUDIO_SYNC_BARRIER_ADMISSION_MISSING")
+        print(f"av_startup_family=AUDIO_SYNC_BARRIER status=EXERCISED count={av_counts['AUDIO_SYNC_BARRIER']}")
+    else:
+        print("av_startup_family=AUDIO_SYNC_BARRIER status=NOT_EXERCISED count=0")
+    for name, count in av_counts.items():
+        print(f"av_startup_family={name} count={count}")
+print(f"schema={header.get('schema')} capacity={header.get('capacity')} attempted={header.get('attempted')} selected={header.get('selected')} recorded={header.get('recorded')} rows={rows} filtered={header.get('filtered')} overwritten={header.get('overwritten')} write_failures={header.get('write_failures')} dropped={header.get('dropped')} highest_occupancy={header.get('highest_occupancy')} video_path_events={video_events}")
 if reasons:
     print("capture_qualification=FAILED reasons=" + ",".join(reasons))
     raise SystemExit(1)
-print("capture_qualification=RECORDER_INTEGRITY_AND_VIDEO_TRACE_VALID")
+if non_qualification:
+    print("capture_qualification=NOT_QUALIFIED_DIAGNOSTIC_ONLY")
+    print("diagnostic_capture_integrity=VALID; renderer-family completeness and source qualification are not claimed")
+elif requested_profile == "AV_STARTUP_QUALIFICATION":
+    print("capture_qualification=RECORDER_INTEGRITY_AND_AV_STARTUP_TRACE_VALID")
+else:
+    print("capture_qualification=RECORDER_INTEGRITY_AND_VIDEO_TRACE_VALID")
 PY
 RECORDER_INTEGRITY_STATUS=$?
 set -e
 if (( RECORDER_INTEGRITY_STATUS != 0 )); then
-  printf 'Recorder integrity or video-path evidence failed; raw evidence has already been archived. See %s/kodi/recorder-integrity.txt.\n' "$OUT" >&2
-  exit 1
+  printf 'Recorder integrity or required %s evidence failed; preserving capture as invalid. See %s/kodi/recorder-integrity.txt.\n' "$FLIGHT_PROFILE" "$OUT" >&2
 fi
-printf 'capture_evidence=STARTUP_AND_VIDEO_TRACE_PRESENT\nphysical_playback=NOT_ASSESSED\n' \
-  > "$OUT.qualification.txt"
+cat "$OUT/kodi/recorder-integrity.txt"
+fi
+[[ -s "$OUT/build/source-provenance-verification.json" ]] || \
+  printf '{"source_verified":false,"verification_errors":["BUILD_PROVENANCE_SIDECAR_MISSING"]}\n' \
+    > "$OUT/build/source-provenance-verification.json"
+[[ -s "$OUT/build/binary-build-provenance.json" ]] || \
+  printf '{"provenance_available":false,"reason":"BUILD_PROVENANCE_SIDECAR_MISSING"}\n' \
+    > "$OUT/build/binary-build-provenance.json"
+set +e
+PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 \
+  "$SCRIPT_DIR/write_qualification_summary.py" \
+  --trace "$OUT/kodi/vulkan-flight.jsonl" \
+  --sidecar "$OUT/kodi/vulkan-flight.jsonl.flightbin" \
+  --binary-identity "$OUT/binary-identity.txt" \
+  --build-provenance "$OUT/build/binary-build-provenance.json" \
+  --source-verification "$OUT/build/source-provenance-verification.json" \
+  --integrity "$OUT/kodi/recorder-integrity.txt" \
+  --kodi-log "$OUT/kodi/kodi.log" \
+  --capture-status "$OUT/capture-status.txt" \
+  --output "$OUT/qualification-summary.json" \
+  --profile "$FLIGHT_PROFILE" --kodi-exit-status "$KODI_STATUS" \
+  --capture-mode "$([[ "$NON_QUALIFICATION" == 1 ]] && printf diagnostic-only || printf strict)" \
+  --renderer "$requested_renderer" \
+  > "$OUT/kodi/qualification-summary.log"
+SUMMARY_STATUS=$?
+set -e
+cat "$OUT/kodi/qualification-summary.log"
+if (( STARTUP_EVIDENCE_STATUS == 0 && RECORDER_INTEGRITY_STATUS == 0 &&
+      SUMMARY_STATUS == 0 )); then
+  printf 'capture_evidence=%s\nphysical_playback=NOT_ASSESSED\n' \
+    "$([[ "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION ]] && printf STARTUP_AV_AND_VIDEO_TRACE_PRESENT || printf STARTUP_AND_VIDEO_TRACE_PRESENT)" \
+    > "$OUT/qualification.txt"
+fi
+# Replace the initial recovery archive atomically with a package containing final validity.
+FINAL_ARCHIVE="$ARCHIVE.partial"
+tar --zstd -cf "$FINAL_ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")"
+mv -f "$FINAL_ARCHIVE" "$ARCHIVE"
+ARCHIVE_VALIDATION_STATUS=0
+if [[ "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION || "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION ]]; then
+  set +e
+  python3 "$SCRIPT_DIR/validate_capture.py" "$ARCHIVE" \
+    --expected-sha "$BIN_SHA256" --expected-head "$(cat "$OUT/source-head.txt")" \
+    --capture-mode "$([[ "$NON_QUALIFICATION" == 1 ]] && printf diagnostic-only || printf strict)" \
+    > "$OUT/archive-validation.txt" 2>&1
+  ARCHIVE_VALIDATION_STATUS=$?
+  set -e
+  if (( ARCHIVE_VALIDATION_STATUS != 0 )); then
+    if [[ "$NON_QUALIFICATION" == 1 ]]; then
+      sed -i 's/diagnostic_status=VALID_DIAGNOSTIC_CAPTURE/diagnostic_status=INCOMPLETE_DIAGNOSTIC_CAPTURE/' \
+        "$OUT/capture-status.txt"
+      printf 'archive_validation=FAILED_DIAGNOSTIC_INTEGRITY\n' >> "$OUT/capture-status.txt"
+    else
+      sed -i 's/qualification_status=VALID_FOR_QUALIFICATION/qualification_status=INVALID_FOR_QUALIFICATION/' \
+        "$OUT/capture-status.txt"
+      printf 'archive_validation=FAILED\n' >> "$OUT/capture-status.txt"
+    fi
+    python3 - "$OUT/qualification-summary.json" "$OUT/archive-validation.txt" <<'PY'
+import json,sys
+summary_path, errors_path = sys.argv[1:]
+try:
+    with open(summary_path, encoding="utf-8") as stream:
+        summary = json.load(stream)
+except (OSError, json.JSONDecodeError):
+    summary = {"schema": 2}
+    if summary.get("capture_mode") == "NON_QUALIFICATION_DIAGNOSTIC":
+        summary["qualification_status"] = "NOT_QUALIFIED_DIAGNOSTIC"
+        summary["diagnostic_status"] = "INCOMPLETE_DIAGNOSTIC_CAPTURE"
+    else:
+        summary["qualification_status"] = "INVALID_FOR_QUALIFICATION"
+summary["standalone_validation_errors"] = open(errors_path, encoding="utf-8").read().splitlines()
+with open(summary_path, "w", encoding="utf-8") as stream:
+    json.dump(summary, stream, sort_keys=True, indent=2)
+    stream.write("\n")
+PY
+    FINAL_ARCHIVE="$ARCHIVE.partial"
+    tar --zstd -cf "$FINAL_ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")"
+    mv -f "$FINAL_ARCHIVE" "$ARCHIVE"
+  fi
+  cat "$OUT/archive-validation.txt"
+fi
 if [[ "$RUN_ANALYSIS" == 1 ]]; then
   ANALYSIS_OUT="$OUT.analysis"
   ANALYSIS_STATUS_FILE="$OUT.analysis-status.txt"
@@ -792,7 +1265,17 @@ else
   printf 'analysis_status=SKIPPED\nreason=OPT_IN_ONLY\nraw_archive=%s\n' \
     "$ARCHIVE" > "$OUT.analysis-status.txt"
 fi
-printf 'Capture integrity checks passed (startup selection and video-path trace events).\n'
+if (( STARTUP_EVIDENCE_STATUS == 0 && RECORDER_INTEGRITY_STATUS == 0 &&
+      SUMMARY_STATUS == 0 && ARCHIVE_VALIDATION_STATUS == 0 )); then
+  printf 'Capture integrity checks passed; capture_status distinguishes capture from qualification.\n'
+else
+  printf 'Capture preserved, but one or more integrity/qualification checks failed.\n' >&2
+fi
 printf 'Physical playback observation is not assessed by this wrapper.\n'
 printf 'Raw evidence archive=%s\n' "$ARCHIVE"
+if (( KODI_STATUS != 0 )); then exit "$KODI_STATUS"; fi
+if (( STARTUP_EVIDENCE_STATUS != 0 || RECORDER_INTEGRITY_STATUS != 0 ||
+      SUMMARY_STATUS != 0 || ARCHIVE_VALIDATION_STATUS != 0 )); then
+  exit 1
+fi
 exit 0

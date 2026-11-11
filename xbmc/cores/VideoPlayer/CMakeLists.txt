@@ -5,6 +5,7 @@ set(SOURCES AudioSinkAE.cpp
             DVDMessage.cpp
             DVDMessageQueue.cpp
             DVDOverlayContainer.cpp
+            FelVideoCapture.cpp
             DVDStreamInfo.cpp
             Edl.cpp
             Edl/EdlParserFactory.cpp
@@ -59,6 +60,7 @@ set(HEADERS AudioSinkAE.h
             DVDMessage.h
             DVDMessageQueue.h
             DVDOverlayContainer.h
+            FelVideoCapture.h
             DVDResource.h
             DVDStreamInfo.h
             Edl.h

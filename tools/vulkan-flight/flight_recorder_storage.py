@@ -11,7 +11,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-HEADER_BYTES = 64
+HEADER_BYTES = 80
 RECORD_BYTES = 136
 MAX_CAPACITY = 4_000_000
 DEFAULT_RESERVE_BYTES = 128 * 1024 * 1024

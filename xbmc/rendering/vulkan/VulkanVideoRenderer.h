@@ -5,6 +5,7 @@
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/VideoOutputCoordinator.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "windowing/RuntimeOutputRequest.h"
 
 #include <map>
 #include <optional>
@@ -55,6 +56,10 @@ public:
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output,
       const KODI::VIDEO::OutputImageDescriptionContract* imageDescription) override;
+  KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignalForRuntimeRequest(
+      const KODI::VIDEO::VideoOutputColorState& output,
+      const KODI::VIDEO::OutputImageDescriptionContract* imageDescription,
+      const KODI::WINDOWING::RuntimeOutputRequest* runtimeOutputRequest) override;
   void SetCurrentSourceLifetimeAuthority(
       const ::VideoSourceLifetimeIdentity& lifetime) noexcept override;
   RendererRetirementNotificationStatus RetireFrame(

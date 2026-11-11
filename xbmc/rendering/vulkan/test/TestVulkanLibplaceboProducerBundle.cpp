@@ -1,14 +1,24 @@
 #define PL_LIBAV_IMPLEMENTATION 0
+#include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
+#include "cores/VideoPlayer/QualifiedLayeredSourceInputs.h"
+#include "cores/VideoPlayer/SecondaryVideoContributor.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 #include "rendering/vulkan/VulkanLibplaceboProducerBundle.h"
 
 #include <cmath>
+#include <limits>
+#include <string>
 
 #include <gtest/gtest.h>
 #include <libplacebo/shaders.h>
+
+extern "C"
+{
+#include <libavutil/frame.h>
+}
 
 using namespace KODI::RENDERING;
 using namespace KODI::RENDERING::VULKAN;
@@ -40,11 +50,17 @@ struct State
   int rendererCreateCalls{};
   int rendererDestroyCalls{};
   int rendererFlushCalls{};
+  bool renderSawDolbyVision{};
+  bool renderSawEnhancementLayer{};
+  pl_dovi_metadata renderedDolbyVision{};
+  pl_color_system renderedSourceSystem{PL_COLOR_SYSTEM_UNKNOWN};
+  pl_color_transfer renderedSourceTransfer{PL_COLOR_TRC_UNKNOWN};
   uint64_t completionCounter{};
   uint64_t submittedMarker{};
   bool invokeContainmentHooks{};
   int missingContainmentStage{-1};
   int failedContainmentStage{-1};
+  std::string outputHookShaderSource;
   VkResult counterResult{VK_SUCCESS};
   pl_fmt_t targetFormat{};
   pl_tex_t targetTexture{};
@@ -75,9 +91,21 @@ pl_renderer CreateRenderer(pl_log, pl_gpu)
 }
 void DestroyRenderer(pl_renderer*) { ++g_state->rendererDestroyCalls; }
 void FlushRendererCache(pl_renderer) { ++g_state->rendererFlushCalls; }
-bool Render(pl_renderer, const pl_frame*, const pl_frame*, const pl_render_params* params)
+bool Render(pl_renderer, const pl_frame* source, const pl_frame* target,
+            const pl_render_params* params)
 {
   ++g_state->renderCalls;
+  if (source)
+  {
+    g_state->renderedSourceSystem = source->repr.sys;
+    g_state->renderedSourceTransfer = source->color.transfer;
+    if (source->repr.dovi)
+    {
+      g_state->renderSawDolbyVision = true;
+      g_state->renderedDolbyVision = *source->repr.dovi;
+    }
+    g_state->renderSawEnhancementLayer = source->enhancement_layer != nullptr;
+  }
   if (g_state->invokeContainmentHooks && params && params->num_hooks > 0 && params->hooks)
   {
     pl_shader_params shaderParameters{};
@@ -99,9 +127,17 @@ bool Render(pl_renderer, const pl_frame*, const pl_frame*, const pl_render_param
         pl_hook_params hookParams{};
         hookParams.stage = static_cast<pl_hook_stage>(stage);
         hookParams.sh = stage == g_state->failedContainmentStage ? nullptr : shader;
+        if (target)
+        {
+          hookParams.repr = target->repr;
+          hookParams.color = target->color;
+          hookParams.components = target->repr.sys == PL_COLOR_SYSTEM_RGB ? 3 : 0;
+        }
         static_cast<void>(hook->hook(hook->priv, &hookParams));
       }
     }
+    if (const auto* const finalized = pl_shader_finalize(shader); finalized && finalized->glsl)
+      g_state->outputHookShaderSource = finalized->glsl;
     pl_shader_free(&shader);
   }
   return true;
@@ -207,10 +243,40 @@ struct SourceLifetime final : IImportedSourceLifetime
   int& releases;
 };
 
+class ContributorLifetime final : public IImportedSourceLifetime
+{
+public:
+  explicit ContributorLifetime(
+      std::shared_ptr<const SecondaryVideoContributorFrame> owner)
+    : contributor(std::move(owner))
+  {
+  }
+
+private:
+  std::shared_ptr<const SecondaryVideoContributorFrame> contributor;
+};
+
+class TestVideoPool final : public IVideoBufferPool
+{
+public:
+  CVideoBuffer* Get() override { return nullptr; }
+  void Return(int) override {}
+};
+
+class TestVideoBuffer final : public CVideoBuffer
+{
+public:
+  explicit TestVideoBuffer(std::shared_ptr<IVideoBufferPool> pool) : CVideoBuffer(1)
+  {
+    Acquire(std::move(pool));
+  }
+};
+
 class SourceImporter final : public ILibplaceboFrameImporter
 {
 public:
   bool admit{true};
+  bool secondaryAdmit{true};
   uint32_t overrideImportedHeight{};
   bool qualifyOverriddenHeight{false};
   LibplaceboFrameImporterKind kind{LibplaceboFrameImporterKind::SOFTWARE};
@@ -289,6 +355,54 @@ public:
     }
     return {LibplaceboOperationStatus::SUCCESS, std::move(imported)};
   }
+  LibplaceboFrameImportAdmission CanImportSecondary(
+      const LibplaceboSecondaryContributorImportRequest& request) const override
+  {
+    ++secondaryImportAdmissionCalls;
+    return request.IsStructurallyValid() && request.contributor->IsValid() && secondaryAdmit
+               ? LibplaceboFrameImportAdmission::ACCEPTED
+               : LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  }
+  LibplaceboFrameImportResult ImportSecondary(
+      const LibplaceboSecondaryContributorImportRequest& request) override
+  {
+    ++secondaryImportCalls;
+    if (CanImportSecondary(request) != LibplaceboFrameImportAdmission::ACCEPTED)
+      return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+
+    const auto& colorState = request.contributor->GetColorState();
+    if (!colorState)
+      return {LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+    const auto decoded = DescribeDecodedImage(colorState->layout);
+    const auto layout = decoded ? DescribeLibplaceboImportedResourceLayout(*decoded) : std::nullopt;
+    if (!layout)
+      return {LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+
+    std::vector<LibplaceboImportedImageDescriptor> images;
+    for (const auto& planeLayout : layout->planes)
+      images.push_back({planeLayout.planeIndex, planeLayout.width, planeLayout.height});
+    LibplaceboImportedResourceBundle imported{
+        request.resource,
+        request.expectedExecutionContext,
+        Kind(),
+        std::move(images),
+        LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
+        *layout,
+        std::nullopt,
+        std::make_unique<ContributorLifetime>(request.contributor)};
+    for (std::size_t index = 0; index < imported.images.size(); ++index)
+    {
+      auto& plane = imported.planes.emplace_back();
+      plane.descriptor = imported.images[index];
+      plane.texture = reinterpret_cast<pl_tex>(0x204 + index);
+      plane.plane.texture = plane.texture;
+      plane.plane.components = imported.layout.planes[index].componentCount;
+      std::copy(imported.layout.planes[index].componentMapping.begin(),
+                imported.layout.planes[index].componentMapping.end(),
+                std::begin(plane.plane.component_mapping));
+    }
+    return {LibplaceboOperationStatus::SUCCESS, std::move(imported)};
+  }
   LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
                                    const LibplaceboBackendSnapshot&) override
   {
@@ -303,6 +417,8 @@ public:
   VideoPictureIdentity lastImportedPictureIdentity;
   LibplaceboFrameImporterKind lastRetiredImporterKind{LibplaceboFrameImporterKind::UNKNOWN};
   int releases{};
+  mutable int secondaryImportAdmissionCalls{};
+  int secondaryImportCalls{};
 };
 
 class DispatchCountingImporter final : public ILibplaceboFrameImporter
@@ -537,6 +653,50 @@ VideoColorRenderRequest Hdr10ContainedPqRequest(RendererColorCapabilities& rende
   request.reason = policy.reason;
   request.processing = policy.processing;
   request.desiredOutput = policy.desiredOutput;
+  return request;
+}
+
+VideoColorRenderRequest Profile81RpuPqRequest()
+{
+  RendererColorCapabilities renderer;
+  DisplayColorCapabilities display;
+  VideoColorPolicySettings settings;
+  auto request = Hdr10ContainedPqRequest(renderer, display, settings);
+  renderer.dolbyVision = DolbyVisionProcessingCapability::RESIDUAL_FEL;
+  request.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+  request.source.dolbyVision = {8, 9, 1, true, false,
+                                DolbyVisionResidualRequirement::NONE,
+                                DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  request.source.dynamicMetadata.dolbyVisionRpu = {
+      DynamicMetadataStatus::VALID, DynamicMetadataRole::PRIMARY, true, {0x19, 0x81, 0x03}};
+  auto& reshape = request.source.dolbyVisionReshape;
+  reshape.status = DolbyVisionReshapeStatus::COMPLETE;
+  reshape.baseLayerBitDepth = 10;
+  reshape.enhancementLayerBitDepth = 10;
+  reshape.outputBitDepth = 12;
+  reshape.residualDisabled = true;
+  for (std::size_t component = 0; component < reshape.components.size(); ++component)
+  {
+    auto& curve = reshape.components[component];
+    curve.pivots = {0.0, 1.0};
+    DolbyVisionReshapePiece piece;
+    piece.polynomial.order = 1;
+    piece.polynomial.coefficients = {0.0, 1.0, 0.0};
+    curve.pieces.emplace_back(piece);
+  }
+  request.source.dolbyVisionLuminance = {true, 7, 3079, 0.75F, 0.25F};
+
+  const auto policy = ResolveVideoColorPolicy({request.source, SourceScanMode::PROGRESSIVE},
+                                              renderer, display, settings);
+  request.disposition = policy.disposition;
+  request.execution = policy.execution;
+  request.safeFallbackExecution = policy.safeFallbackExecution;
+  request.reason = policy.reason;
+  request.processing = policy.processing;
+  request.desiredOutput = policy.desiredOutput;
+  request.rendererGeneration = policy.rendererGeneration;
+  request.displayGeneration = policy.displayGeneration;
+  request.settingsGeneration = policy.settingsGeneration;
   return request;
 }
 
@@ -864,6 +1024,10 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   const auto blocked = bundle->ExecuteProduction(
       picture, execution, field, color, importer, 320, 180);
   EXPECT_EQ(blocked.status, LibplaceboOperationStatus::INVALID_REQUEST);
+  EXPECT_EQ(blocked.rejectionPredicate, "EXECUTION_ALREADY_ACTIVE");
+  EXPECT_EQ(blocked.rejectionBoundary,
+            static_cast<uint16_t>(
+                KODI::UTILS::FlightVideoInvalidRequestBoundary::PRODUCER_INITIAL_GUARD));
 
   state.completionCounter = 1;
   const auto complete = ReconcileAtIdentityLifetime(
@@ -927,6 +1091,345 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
       << "the renderer is destroyed once when its owning producer bundle ends";
   EXPECT_EQ(importer.releases, 2);
   g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     Profile81OptionalApplyReachesLibplaceboForItsExactDecodedPicture)
+{
+  State state;
+  state.invokeContainmentHooks = true;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto created = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_TRUE(created.Succeeded());
+  auto bundle = std::move(created.bundle);
+  SourceImporter importer;
+  const auto color = Profile81RpuPqRequest();
+  ASSERT_TRUE(color.source.IsStructurallyValid());
+  ASSERT_EQ(color.source.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+  ASSERT_EQ(color.source.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::VALID);
+  ASSERT_EQ(color.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  ASSERT_EQ(color.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_APPLY);
+  ASSERT_EQ(color.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  ASSERT_EQ(color.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  ASSERT_EQ(color.desiredOutput.mode, VideoOutputMode::HDR_PQ);
+  ASSERT_TRUE(color.IsGenerationQualified());
+
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                      RendererFieldPass::FRAME};
+
+  auto staleColor = color;
+  ++staleColor.identity.sequence;
+  const auto stale = bundle->ExecuteProduction(
+      picture, QualifiedVideoExecution::Process(staleColor), field, staleColor, importer, 320, 180);
+  EXPECT_EQ(stale.status, LibplaceboOperationStatus::INVALID_REQUEST);
+  EXPECT_EQ(state.renderCalls, 0);
+  EXPECT_EQ(state.sourceImportCalls, 0);
+  EXPECT_FALSE(bundle->HasActiveTransaction());
+
+  const auto render = bundle->ExecuteProduction(
+      picture, QualifiedVideoExecution::Process(color), field, color, importer, 320, 180);
+  ASSERT_EQ(render.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(render.work.IsValid());
+  ASSERT_TRUE(render.completion.has_value());
+  ASSERT_TRUE(render.outputDomainContainmentConfigured);
+  ASSERT_TRUE(render.outputDomainContainment.IsOutputDomainQualified());
+  EXPECT_NE(state.outputHookShaderSource.find("any(isnan(color.rgb))"), std::string::npos);
+  EXPECT_NE(state.outputHookShaderSource.find("any(isinf(color.rgb))"), std::string::npos);
+  EXPECT_NE(state.outputHookShaderSource.find("vec3(kodiPqMax, 0.0, kodiPqMax)"),
+            std::string::npos);
+  EXPECT_NE(state.outputHookShaderSource.find("clamp(color.rgb, vec3(0.0), vec3(kodiPqMax))"),
+            std::string::npos);
+  EXPECT_FALSE(render.outputDomainContainment.preTransferContainmentApplied);
+  EXPECT_TRUE(render.outputDomainContainment.linearTargetContainmentApplied);
+  EXPECT_EQ(render.outputDomainContainment.execution.presentation, color.identity);
+  ASSERT_NE(bundle->Target(), nullptr);
+  const uint64_t targetGeneration =
+      bundle->Target()->Descriptor().identity.targetGeneration;
+  EXPECT_EQ(render.outputDomainContainment.execution.targetGeneration, targetGeneration);
+  EXPECT_EQ(render.outputDomainContainment.execution.operationGeneration,
+            render.work.workGeneration);
+  const auto envelope = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, render.reconstructionGain, 320, 180, true,
+      targetGeneration, render.hdr10Containment, render.work.workGeneration,
+      render.outputDomainContainment);
+  ASSERT_TRUE(envelope.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(envelope.diagnostics.failure);
+  EXPECT_EQ(envelope.identity.kind,
+            LinearSignalEnvelopePolicyKind::LIBPLACEBO_PQ_OUTPUT_DOMAIN_CONTAINED);
+  EXPECT_FALSE(bundle->Publication().Current());
+
+  const auto missingHookEvidence = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, render.reconstructionGain, 320, 180, true,
+      targetGeneration, render.hdr10Containment, render.work.workGeneration);
+  EXPECT_FALSE(missingHookEvidence.IsQualified());
+  EXPECT_EQ(missingHookEvidence.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
+
+  auto staleOutputEvidence = render.outputDomainContainment;
+  ++staleOutputEvidence.execution.targetGeneration;
+  const auto staleOutput = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, render.reconstructionGain, 320, 180, true,
+      targetGeneration, render.hdr10Containment, render.work.workGeneration,
+      staleOutputEvidence);
+  EXPECT_FALSE(staleOutput.IsQualified());
+  EXPECT_FALSE(staleOutput.diagnostics.outputDomainContainmentIdentityMatches);
+
+  auto staleWorkEvidence = render.outputDomainContainment;
+  ++staleWorkEvidence.execution.operationGeneration;
+  const auto staleWork = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, render.reconstructionGain, 320, 180, true,
+      targetGeneration, render.hdr10Containment, render.work.workGeneration,
+      staleWorkEvidence);
+  EXPECT_FALSE(staleWork.IsQualified());
+  EXPECT_FALSE(staleWork.diagnostics.outputDomainContainmentIdentityMatches);
+
+  auto outOfDomainEvidence = render.outputDomainContainment;
+  outOfDomainEvidence.linearTargetMinimum = -0.001;
+  const auto outOfDomain = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, render.reconstructionGain, 320, 180, true,
+      targetGeneration, render.hdr10Containment, render.work.workGeneration,
+      outOfDomainEvidence);
+  EXPECT_FALSE(outOfDomain.IsQualified());
+  EXPECT_FALSE(outOfDomain.diagnostics.outputDomainContainmentRangeValid);
+
+  outOfDomainEvidence = render.outputDomainContainment;
+  outOfDomainEvidence.linearTargetMaximum = std::numeric_limits<double>::infinity();
+  const auto nonFiniteDomain = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, render.reconstructionGain, 320, 180, true,
+      targetGeneration, render.hdr10Containment, render.work.workGeneration,
+      outOfDomainEvidence);
+  EXPECT_FALSE(nonFiniteDomain.IsQualified());
+  EXPECT_FALSE(nonFiniteDomain.diagnostics.outputDomainContainmentRangeValid);
+
+  auto unsupportedReshape = color;
+  unsupportedReshape.source.dolbyVisionReshape.status = DolbyVisionReshapeStatus::INVALID;
+  const auto reshapeRejected = ResolveVideoSignalEnvelopePolicy(
+      unsupportedReshape.source, unsupportedReshape, render.reconstructionGain, 320, 180, true,
+      targetGeneration, render.hdr10Containment, render.work.workGeneration,
+      render.outputDomainContainment);
+  EXPECT_FALSE(reshapeRejected.IsQualified());
+  EXPECT_FALSE(reshapeRejected.diagnostics.routeRequiredReshapeValid);
+
+  auto missingRpuSource = picture.sourceColorState;
+  missingRpuSource.dynamicMetadata.dolbyVisionRpu = {};
+  auto missingRpuRequest = color;
+  missingRpuRequest.source = missingRpuSource;
+  const auto missingRpu = ResolveVideoSignalEnvelopePolicy(
+      missingRpuSource, missingRpuRequest, render.reconstructionGain, 320, 180, true,
+      targetGeneration, render.hdr10Containment, render.work.workGeneration,
+      render.outputDomainContainment);
+  EXPECT_FALSE(missingRpu.IsQualified());
+  EXPECT_FALSE(missingRpu.diagnostics.routeRequiredDynamicMetadataValid);
+
+  auto fallbackRequest = color;
+  fallbackRequest.disposition = PolicyDisposition::SAFE_FALLBACK;
+  fallbackRequest.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  fallbackRequest.safeFallbackExecution = SafeFallbackExecution::DIRECT_PRESENTATION;
+  const auto fallback = ResolveVideoSignalEnvelopePolicy(
+      fallbackRequest.source, fallbackRequest, render.reconstructionGain, 320, 180, true,
+      targetGeneration, render.hdr10Containment, render.work.workGeneration,
+      render.outputDomainContainment);
+  EXPECT_FALSE(fallback.IsQualified());
+  EXPECT_FALSE(fallback.diagnostics.routeAuthorizedProcessingOperation);
+
+  auto mandatoryFel = color;
+  mandatoryFel.source.dolbyVision->enhancementLayerPresent = true;
+  mandatoryFel.source.dolbyVision->residualRequirement =
+      DolbyVisionResidualRequirement::REQUIRED;
+  mandatoryFel.source.dolbyVisionReshape.residualDisabled = false;
+  const auto fel = ResolveVideoSignalEnvelopePolicy(
+      mandatoryFel.source, mandatoryFel, render.reconstructionGain, 320, 180, true,
+      targetGeneration, render.hdr10Containment, render.work.workGeneration,
+      render.outputDomainContainment);
+  EXPECT_FALSE(fel.IsQualified());
+  EXPECT_FALSE(fel.diagnostics.routeNoMandatoryResidual);
+
+  EXPECT_EQ(state.renderCalls, 1);
+  EXPECT_TRUE(state.renderSawDolbyVision);
+  EXPECT_EQ(state.renderedSourceSystem, PL_COLOR_SYSTEM_DOLBYVISION);
+  EXPECT_EQ(state.renderedSourceTransfer, PL_COLOR_TRC_PQ);
+  EXPECT_FLOAT_EQ(state.renderedDolbyVision.comp[0].pivots[0], 0.0F);
+  EXPECT_FLOAT_EQ(state.renderedDolbyVision.comp[0].pivots[1], 1023.0F / 1024.0F);
+  EXPECT_FLOAT_EQ(state.renderedDolbyVision.comp[0].poly_coeffs[0][1], 1.0F);
+  EXPECT_EQ(state.renderedDolbyVision.nlq_active, false);
+  EXPECT_EQ(state.renderedDolbyVision.nonlinear_offset[0], 0.0F);
+
+  state.completionCounter = state.submittedMarker;
+  const GuiCompositionColorDomain hdrDomain{GuiColorModel::RGB, GuiColorPrimaries::BT2020,
+                                            GuiColorTransfer::LINEAR,
+                                            GuiColorDomainQualification::QUALIFIED};
+  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, color.identity, hdrDomain).status,
+            RendererCompletionReconcileStatus::SUCCESS);
+  const auto published = bundle->Publication().Current();
+  ASSERT_TRUE(published);
+  EXPECT_EQ(published->source.epoch, color.identity.epoch);
+  EXPECT_EQ(published->source.sequence, color.identity.sequence);
+  EXPECT_EQ(published->source.timelineGeneration, color.identity.timelineGeneration);
+  EXPECT_TRUE(published->signalEnvelope.IsKnown());
+  EXPECT_TRUE(published->signalEnvelope.IsAssociatedWith(targetGeneration));
+
+  ASSERT_EQ(bundle->RetireRendererFrame(*render.work.resource.primaryHandle,
+                                        RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  ASSERT_EQ(bundle->ReleaseRendererFrame(*render.work.resource.primaryHandle, importer, importer),
+            RendererReleaseStatus::RELEASED);
+  EXPECT_EQ(importer.releases, 1);
+  bundle.reset();
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     Profile7FelImportsExactEnhancementAndRendersOneLayeredPqFrame)
+{
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+  State state;
+  state.invokeContainmentHooks = true;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto created = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_TRUE(created.Succeeded());
+  auto bundle = std::move(created.bundle);
+  SourceImporter importer;
+
+  RendererColorCapabilities rendererCapabilities;
+  DisplayColorCapabilities displayCapabilities;
+  VideoColorPolicySettings settings;
+  auto color = Profile81RpuPqRequest();
+  color.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  color.source.dolbyVision = {7, 9, 1, true, true,
+                              DolbyVisionResidualRequirement::REQUIRED,
+                              DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  color.source.dolbyVisionReshape.residualDisabled = false;
+  color.source.dolbyVisionReshape.hasNlq = true;
+  color.source.dolbyVisionReshape.horizontalPartitions = 1;
+  color.source.dolbyVisionReshape.verticalPartitions = 1;
+  color.source.dolbyVisionReshape.nlqPivots = {1, 2};
+  for (auto& component : color.source.dolbyVisionReshape.nlq)
+    component = {4, 2, 8, 6};
+  color.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  color.processing.dolbyVisionReshape = DolbyVisionReshapeMode::REQUIRED;
+  color.processing.dynamicMetadata = DynamicMetadataMode::PROCESS;
+  color.disposition = PolicyDisposition::SUPPORTED;
+  color.execution = ColorExecutionDisposition::QUALIFIED;
+  color.safeFallbackExecution = SafeFallbackExecution::NONE;
+  color.reason = PolicyReason::DV_RESIDUAL_REQUIRED;
+  ASSERT_TRUE(color.IsGenerationQualified());
+  ASSERT_TRUE(color.source.IsStructurallyValid());
+  ASSERT_TRUE(IsS084DolbyVisionFelProcessingAdmitted(color));
+
+  auto pool = std::make_shared<TestVideoPool>();
+  TestVideoBuffer primaryBuffer{pool};
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceContributorIdentity = {color.identity.sequence,
+                                       color.identity.timelineGeneration};
+  picture.videoBuffer = &primaryBuffer;
+  picture.sourceColorState = color.source;
+
+  OwnedSecondaryVideoContributorFrame decodedEnhancement{av_frame_alloc()};
+  ASSERT_NE(decodedEnhancement, nullptr);
+  decodedEnhancement->format = AV_PIX_FMT_YUV420P10LE;
+  decodedEnhancement->width = static_cast<int>(color.source.layout.decodedWidth);
+  decodedEnhancement->height = static_cast<int>(color.source.layout.decodedHeight);
+  ASSERT_EQ(av_frame_get_buffer(decodedEnhancement.get(), 32), 0);
+  auto enhancement = SecondaryVideoContributorFrame::Create(
+      picture.sourceContributorIdentity, std::move(decodedEnhancement), {}, color.source, 3);
+  ASSERT_TRUE(enhancement.IsCreated());
+  picture.enhancementContributor =
+      std::make_shared<SecondaryVideoContributorFrame>(std::move(*enhancement.contributor));
+
+  QualifiedVideoExecutionContributors contributors;
+  contributors.primary = picture.sourceContributorIdentity;
+  contributors.enhancement = EnhancedVideoContributorExecutionFacts{
+      picture.enhancementContributor->GetIdentity(),
+      picture.enhancementContributor->GetFacts().decoderEpoch,
+      0.0,
+      0.0,
+      picture.enhancementContributor->GetColorState()};
+  const auto execution = QualifiedVideoExecution::Process(color, contributors);
+  ASSERT_TRUE(execution.IsGenerationQualified());
+  ASSERT_EQ(execution.resources.auxiliary.requirement,
+            QualifiedVideoResourceRequirement::REQUIRED);
+
+  const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                      RendererFieldPass::FRAME};
+  importer.secondaryAdmit = false;
+  const auto missingEnhancement = bundle->ExecuteProduction(
+      picture, execution, field, color, importer, 16, 8, 0, &importer);
+  EXPECT_EQ(missingEnhancement.status, LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+  EXPECT_EQ(missingEnhancement.rejectionPredicate, "FEL_SECONDARY_IMPORT_NOT_ADMITTED");
+  EXPECT_EQ(state.renderCalls, 0);
+  EXPECT_EQ(state.sourceRetireCalls, 1)
+      << "the primary import is retired when the exact mandatory EL is rejected";
+  importer.secondaryAdmit = true;
+
+  const auto rendered = bundle->ExecuteProduction(picture, execution, field, color, importer, 16, 8,
+                                                   0, &importer);
+  ASSERT_EQ(rendered.status, LibplaceboOperationStatus::SUCCESS)
+      << rendered.rejectionPredicate;
+  ASSERT_TRUE(rendered.work.IsValid());
+  ASSERT_TRUE(rendered.completion);
+  EXPECT_EQ(state.sourceImportCalls, 2)
+      << "one failed import attempt and one successful exact retry are expected";
+  EXPECT_EQ(importer.secondaryImportCalls, 1);
+  EXPECT_EQ(state.renderCalls, 1);
+  EXPECT_TRUE(state.renderSawDolbyVision);
+  EXPECT_TRUE(state.renderSawEnhancementLayer);
+
+  state.completionCounter = state.submittedMarker;
+  const auto* target = bundle->Target();
+  const auto targetGeneration = target ? target->Descriptor().identity.targetGeneration : 0;
+  const auto envelope = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, rendered.reconstructionGain, 16, 8, true,
+      targetGeneration, rendered.hdr10Containment, rendered.work.workGeneration,
+      rendered.outputDomainContainment);
+  EXPECT_TRUE(envelope.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(envelope.diagnostics.failure)
+      << " routeEvaluated=" << envelope.diagnostics.routeEligibilityEvaluated
+      << " routeAuth=" << envelope.diagnostics.routeAuthorizedProcessingOperation
+      << " metadata=" << envelope.diagnostics.routeRequiredDynamicMetadataValid
+      << " reshape=" << envelope.diagnostics.routeRequiredReshapeValid
+      << " noResidual=" << envelope.diagnostics.routeNoMandatoryResidual
+      << " s084=" << envelope.diagnostics.routeMandatoryResidualFelQualified
+      << " process=" << envelope.diagnostics.routeProcessingPathColorProcessor
+      << " map=" << static_cast<int>(color.processing.colorMap.mode)
+      << " targetMode=" << static_cast<int>(color.desiredOutput.renderTarget.mode);
+  EXPECT_TRUE(envelope.diagnostics.routeMandatoryResidualFelQualified);
+  auto invalidFel = color;
+  invalidFel.source.dynamicMetadata.dolbyVisionRpu = {};
+  const auto rejectedFelEnvelope = ResolveVideoSignalEnvelopePolicy(
+      invalidFel.source, invalidFel, rendered.reconstructionGain, 16, 8, true,
+      targetGeneration, rendered.hdr10Containment, rendered.work.workGeneration,
+      rendered.outputDomainContainment);
+  EXPECT_FALSE(rejectedFelEnvelope.IsQualified());
+  EXPECT_FALSE(rejectedFelEnvelope.diagnostics.routeMandatoryResidualFelQualified);
+  EXPECT_EQ(rejectedFelEnvelope.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
+  const GuiCompositionColorDomain hdrDomain{GuiColorModel::RGB, GuiColorPrimaries::BT2020,
+                                            GuiColorTransfer::LINEAR,
+                                            GuiColorDomainQualification::QUALIFIED};
+  const auto completed = ReconcileAtIdentityLifetime(*bundle, picture.identity, hdrDomain);
+  const auto publication = bundle->Publication().Current();
+  EXPECT_NE(targetGeneration, 0U);
+  ASSERT_EQ(bundle->RetireRendererFrame(*rendered.work.resource.primaryHandle,
+                                        RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  EXPECT_EQ(bundle->ReleaseRendererFrame(*rendered.work.resource.primaryHandle, importer, importer),
+            RendererReleaseStatus::RELEASED);
+  bundle.reset();
+  g_state = nullptr;
+  EXPECT_EQ(completed.status, RendererCompletionReconcileStatus::SUCCESS);
+  ASSERT_TRUE(publication);
+  EXPECT_EQ(publication->source, picture.identity);
+  EXPECT_TRUE(publication->signalEnvelope.IsKnown());
+  EXPECT_TRUE(publication->signalEnvelope.IsAssociatedWith(targetGeneration));
+#else
+  GTEST_SKIP() << "pinned libplacebo lacks the FEL frame API";
+#endif
 }
 
 TEST(VulkanLibplaceboProducerBundleTest,

@@ -164,7 +164,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcep
   m_geometryDrawCount = 0;
   m_clearRecorded = false;
   m_allowEmptyFrame = allowEmpty;
-  const auto navigation = KODI::UTILS::FlightRecorderIsEnabled()
+  const auto navigation = KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled()
                               ? KODI::UTILS::CurrentFlightGuiNavigationProvenance()
                               : KODI::UTILS::FlightGuiNavigationProvenance{};
   m_navigationMutationIdentity = navigation.mutationIdentity;
@@ -174,6 +174,9 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcep
                                : KODI::UTILS::CurrentFlightApplicationIteration();
   m_navigationCoalescedFromMutationIdentity = navigation.coalescedFromMutationIdentity;
   m_navigationCoalescedMutationCount = navigation.coalescedMutationCount;
+  m_navigationEventWatermark = navigation.navigationEventWatermark;
+  m_watermarkInputIdentity = navigation.watermarkInputIdentity;
+  m_watermarkApplicationIteration = navigation.watermarkApplicationIteration;
   for (auto& arena : m_geometryArenas)
     arena->CancelUnsubmitted();
   m_state = VulkanGuiFrameExecutorState::RECORDING;
@@ -418,7 +421,8 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
   m_pending = {m_recording, m_identity, m_target->ImageGeneration(), m_initialLayout, ++m_sequence,
                completionToken, m_navigationMutationIdentity, m_inputIdentity,
                m_applicationIteration, m_navigationCoalescedFromMutationIdentity,
-               m_navigationCoalescedMutationCount};
+               m_navigationCoalescedMutationCount, m_navigationEventWatermark,
+               m_watermarkInputIdentity, m_watermarkApplicationIteration};
   for (auto& arena : m_geometryArenas)
     arena->CommitSubmission(completionToken);
   transaction = m_pending;

@@ -284,7 +284,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
   KODI::UTILS::FlightVideoSpan producerSpan{
       KODI::UTILS::FlightVideoStage::PRODUCER_EXECUTE_PRODUCTION, traceIdentity};
   auto result = m_producer->ExecuteProduction(picture, execution, field, color, *importer, width,
-                                              height, m_runtimeGeneration);
+                                              height, m_runtimeGeneration, m_softwareImporter.get());
   producerSpan.SetResult(static_cast<uint16_t>(result.status));
   producerSpan.Finish();
   if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)

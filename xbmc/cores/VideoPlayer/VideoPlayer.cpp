@@ -7,10 +7,6 @@
  */
 
 #include "VideoPlayer.h"
-#include "utils/VulkanDiagnosticControl.h"
-#include "VideoOutputImageDescriptionPreparation.h"
-#include "application/ApplicationComponents.h"
-#include "application/ApplicationPresentationPolicy.h"
 
 #include "DVDCodecs/DVDCodecUtils.h"
 #include "DVDDemuxers/DVDDemux.h"
@@ -21,7 +17,11 @@
 #include "DVDDemuxers/DVDFactoryDemuxer.h"
 #include "DVDInputStreams/DVDFactoryInputStream.h"
 #include "DVDInputStreams/DVDInputStream.h"
+#include "VideoOutputImageDescriptionPreparation.h"
+#include "application/ApplicationComponents.h"
+#include "application/ApplicationPresentationPolicy.h"
 #include "network/NetworkFileItemClassify.h"
+#include "utils/VulkanDiagnosticControl.h"
 #if defined(HAVE_LIBBLURAY)
 #include "DVDInputStreams/DVDInputStreamBluray.h"
 #endif
@@ -57,6 +57,7 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "threads/SingleLock.h"
+#include "utils/FlightRecorder.h"
 #include "utils/FontUtils.h"
 #include "utils/StreamDetails.h"
 #include "utils/StreamUtils.h"
@@ -75,24 +76,23 @@ namespace
 bool RequestIdleOutputTransition(CRenderManager& renderManager)
 {
   auto* const winSystem = CServiceBroker::GetWinSystem();
-  const auto applicationPolicy = CServiceBroker::GetAppComponents()
-                                     .GetComponent<CApplicationPresentationPolicy>();
-  const auto guiMode = applicationPolicy ? applicationPolicy->GetGuiOutputMode()
-                                         : GuiOutputMode::SDR;
+  const auto applicationPolicy =
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
+  const auto guiMode =
+      applicationPolicy ? applicationPolicy->GetGuiOutputMode() : GuiOutputMode::SDR;
   const auto capability = winSystem ? winSystem->GetHDRGuiOutputCapability()
                                     : KODI::WINDOWING::HDRGuiOutputCapability::UNSUPPORTED;
 
   if (capability == KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED)
   {
     const auto request = applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
-    const bool accepted = applicationPolicy && applicationPolicy->HasCurrentGuiOnlyRequest() &&
-                          request.has_value();
+    const bool accepted =
+        applicationPolicy && applicationPolicy->HasCurrentGuiOnlyRequest() && request.has_value();
     CLog::Log(accepted ? LOGINFO : LOGWARNING,
               "OUTPUT-IDLE-TRANSITION state={} authority=APPLICATION_POLICY guiMode={} "
               "requestGeneration={} domain={} participants={}",
               accepted ? "RETAINED" : "FAILED", static_cast<int>(guiMode),
-              request ? request->generation : 0,
-              request ? static_cast<int>(request->domain) : -1,
+              request ? request->generation : 0, request ? static_cast<int>(request->domain) : -1,
               request ? static_cast<int>(request->participants) : -1);
     // The retained application request describes the SDR GUI the runtime successor renders,
     // but only the canonical idle SDR_UNSET command opens the surface-level SDR reservation
@@ -113,9 +113,8 @@ bool RequestIdleOutputTransition(CRenderManager& renderManager)
   // Unknown capability is not permission to overwrite an HDR GUI preference with SDR.
   if (guiMode == GuiOutputMode::HDR)
   {
-    CLog::Log(LOGWARNING,
-              "OUTPUT-IDLE-TRANSITION state=FAILED authority=APPLICATION_POLICY "
-              "reason=HDR_GUI_CAPABILITY_UNAVAILABLE");
+    CLog::Log(LOGWARNING, "OUTPUT-IDLE-TRANSITION state=FAILED authority=APPLICATION_POLICY "
+                          "reason=HDR_GUI_CAPABILITY_UNAVAILABLE");
     return false;
   }
 
@@ -148,21 +147,20 @@ struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
   KODI::CSignalRegistration registration;
   KODI::CSignalRegistration qualifiedNativePresentationRegistration;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> preparingResourceOwner;
+  std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken> preparingResourceRegistration;
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> surfaceActivationMailboxOwner;
   std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
-      preparingResourceRegistration;
-    std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> surfaceActivationMailboxOwner;
-    std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
-        surfaceActivationMailboxRegistration;
-    std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
-        imageDescriptionActivationMailboxOwner;
-    std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
-        imageDescriptionActivationMailboxRegistration;
-    std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> activeOutputResourceOwner;
-    std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
-        activeOutputResourceRegistration;
-    std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> cleanupObligationReporterOwner;
-    std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
-        cleanupObligationReporterRegistration;
+      surfaceActivationMailboxRegistration;
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+      imageDescriptionActivationMailboxOwner;
+  std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
+      imageDescriptionActivationMailboxRegistration;
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> activeOutputResourceOwner;
+  std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
+      activeOutputResourceRegistration;
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> cleanupObligationReporterOwner;
+  std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
+      cleanupObligationReporterRegistration;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
       imageDescriptionPreparationPlatform;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter>
@@ -171,6 +169,7 @@ struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <iterator>
@@ -190,10 +189,11 @@ using namespace std::chrono_literals;
 //------------------------------------------------------------------------------
 
 #define PREDICATE_RETURN(lh, rh) \
-  do { \
-    if((lh) != (rh)) \
+  do \
+  { \
+    if ((lh) != (rh)) \
       return (lh) > (rh); \
-  } while(0)
+  } while (0)
 
 namespace
 {
@@ -377,8 +377,7 @@ public:
   bool operator()(const SelectionStream& lh, const SelectionStream& rh)
   {
     // A stream remembered from a previous watch outranks everything
-    PREDICATE_RETURN(lh.type_index == currentAudioStream
-                     , rh.type_index == currentAudioStream);
+    PREDICATE_RETURN(lh.type_index == currentAudioStream, rh.type_index == currentAudioStream);
 
     // Everything below this is shared with the library
     return StreamUtils::CompareAudioPreference({.language = lh.language,
@@ -526,17 +525,14 @@ class PredicateVideoFilter
 {
 private:
   int currentVideoStream;
+
 public:
-  explicit PredicateVideoFilter(int videoStream) : currentVideoStream(videoStream)
-  {
-  };
+  explicit PredicateVideoFilter(int videoStream) : currentVideoStream(videoStream) {};
   bool operator()(const SelectionStream& lh, const SelectionStream& rh)
   {
-    PREDICATE_RETURN(lh.type_index == currentVideoStream,
-                     rh.type_index == currentVideoStream);
+    PREDICATE_RETURN(lh.type_index == currentVideoStream, rh.type_index == currentVideoStream);
 
-    PREDICATE_RETURN(lh.flags & StreamFlags::FLAG_DEFAULT,
-                     rh.flags & StreamFlags::FLAG_DEFAULT);
+    PREDICATE_RETURN(lh.flags & StreamFlags::FLAG_DEFAULT, rh.flags & StreamFlags::FLAG_DEFAULT);
     return false;
   }
 };
@@ -581,11 +577,11 @@ std::vector<SelectionStream> CSelectionStreams::Get(StreamType type)
 
 bool CSelectionStreams::Get(StreamType type, StreamFlags flag, SelectionStream& out)
 {
-  for(size_t i=0;i<m_Streams.size();i++)
+  for (size_t i = 0; i < m_Streams.size(); i++)
   {
-    if(m_Streams[i].type != type)
+    if (m_Streams[i].type != type)
       continue;
-    if((m_Streams[i].flags & flag) != flag)
+    if ((m_Streams[i].flags & flag) != flag)
       continue;
     out = m_Streams[i];
     return true;
@@ -612,9 +608,11 @@ int CSelectionStreams::TypeIndexOf(StreamType type, int source, int64_t demuxerI
     return -1;
 
   auto it = std::find_if(m_Streams.begin(), m_Streams.end(),
-    [&](const SelectionStream& stream) {return stream.type == type
-    && stream.source == source && stream.id == id
-    && stream.demuxerId == demuxerId;});
+                         [&](const SelectionStream& stream)
+                         {
+                           return stream.type == type && stream.source == source &&
+                                  stream.id == id && stream.demuxerId == demuxerId;
+                         });
 
   if (it != m_Streams.end())
     return it->type_index;
@@ -625,9 +623,9 @@ int CSelectionStreams::TypeIndexOf(StreamType type, int source, int64_t demuxerI
 int CSelectionStreams::Source(StreamSource source, const std::string& filename)
 {
   int index = source - 1;
-  for (size_t i=0; i<m_Streams.size(); i++)
+  for (size_t i = 0; i < m_Streams.size(); i++)
   {
-    SelectionStream &s = m_Streams[i];
+    SelectionStream& s = m_Streams[i];
     if (STREAM_SOURCE_MASK(s.source) != source)
       continue;
     // if it already exists, return same
@@ -643,7 +641,7 @@ int CSelectionStreams::Source(StreamSource source, const std::string& filename)
 void CSelectionStreams::Update(SelectionStream& s)
 {
   int index = TypeIndexOf(s.type, s.source, s.demuxerId, s.id);
-  if(index >= 0)
+  if (index >= 0)
   {
     SelectionStream& o = Get(s.type, index);
     s.type_index = o.type_index;
@@ -660,9 +658,10 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
                                CDVDDemux* demuxer,
                                const std::string& filename2)
 {
-  if(input && input->IsStreamType(DVDSTREAM_TYPE_DVD))
+  if (input && input->IsStreamType(DVDSTREAM_TYPE_DVD))
   {
-    std::shared_ptr<CDVDInputStreamNavigator> nav = std::static_pointer_cast<CDVDInputStreamNavigator>(input);
+    std::shared_ptr<CDVDInputStreamNavigator> nav =
+        std::static_pointer_cast<CDVDInputStreamNavigator>(input);
     std::string filename = nav->GetFileName();
     int source = Source(STREAM_SOURCE_NAV, filename);
 
@@ -672,7 +671,7 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
 
     int count;
     count = nav->GetAudioStreamCount();
-    for(int i=0;i<count;i++)
+    for (int i = 0; i < count; i++)
     {
       const auto stream =
           std::find_if(demuxStreams.begin(), demuxStreams.end(), [i](const auto& strm)
@@ -681,15 +680,15 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
           (stream != demuxStreams.end()) ? static_cast<CDemuxStreamAudio*>(*stream) : nullptr;
 
       SelectionStream s;
-      s.source   = source;
+      s.source = source;
       s.type = StreamType::AUDIO;
-      s.id       = i;
-      s.flags    = StreamFlags::FLAG_NONE;
+      s.id = i;
+      s.flags = StreamFlags::FLAG_NONE;
       s.filename = filename;
 
       AudioStreamInfo info = nav->GetAudioStreamInfo(i);
-      s.name     = info.name;
-      s.codec    = info.codecName;
+      s.name = info.name;
+      s.codec = info.codecName;
       // additional/more reliable info from ffmpeg than IFO nav data
       if (aStream)
       {
@@ -708,17 +707,17 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
     }
 
     count = nav->GetSubTitleStreamCount();
-    for(int i=0;i<count;i++)
+    for (int i = 0; i < count; i++)
     {
       SelectionStream s;
-      s.source   = source;
+      s.source = source;
       s.type = StreamType::SUBTITLE;
-      s.id       = i;
+      s.id = i;
       s.filename = filename;
       s.channels = 0;
 
       SubtitleStreamInfo info = nav->GetSubtitleStreamInfo(i);
-      s.name     = info.name;
+      s.name = info.name;
       s.codec = info.codecName;
       s.codecDesc = info.codecDesc;
       s.flags = info.flags;
@@ -745,11 +744,11 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
       Update(s);
     }
   }
-  else if(demuxer)
+  else if (demuxer)
   {
     std::string filename = demuxer->GetFileName();
     int source;
-    if(input) /* hack to know this is sub decoder */
+    if (input) /* hack to know this is sub decoder */
       source = Source(STREAM_SOURCE_DEMUX, filename);
     else if (!filename2.empty())
       source = Source(STREAM_SOURCE_DEMUX_SUB, filename);
@@ -765,16 +764,16 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
       stream->source = source;
 
       SelectionStream s;
-      s.source   = source;
-      s.type     = stream->type;
-      s.id       = stream->uniqueId;
+      s.source = source;
+      s.type = stream->type;
+      s.id = stream->uniqueId;
       s.demuxerId = stream->demuxerId;
       s.language = stream->language;
-      s.flags    = stream->flags;
+      s.flags = stream->flags;
       s.filename = demuxer->GetFileName();
       s.filename2 = filename2;
       s.name = stream->GetStreamName();
-      s.codec    = demuxer->GetStreamCodecName(stream->demuxerId, stream->uniqueId);
+      s.codec = demuxer->GetStreamCodecName(stream->demuxerId, stream->uniqueId);
       s.codecId = stream->codec;
       s.profile = stream->profile;
       s.channels = 0; // Default to 0. Overwrite if STREAM_AUDIO below.
@@ -816,8 +815,8 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input, CD
 
 int CSelectionStreams::CountTypeOfSource(StreamType type, StreamSource source) const
 {
-  return std::count_if(m_Streams.begin(), m_Streams.end(),
-    [&](const SelectionStream& stream) {return (stream.type == type) && (stream.source == source);});
+  return std::count_if(m_Streams.begin(), m_Streams.end(), [&](const SelectionStream& stream)
+                       { return (stream.type == type) && (stream.source == source); });
 }
 
 int CSelectionStreams::CountType(StreamType type) const
@@ -835,13 +834,11 @@ void CVideoPlayer::CreatePlayers()
   if (m_players_created)
     return;
 
-  m_VideoPlayerVideo =
-      std::make_unique<CVideoPlayerVideo>(&m_clock, &m_overlayContainer, m_messenger,
-                                          m_renderManager, *m_processInfo, m_messageQueueTimeSize,
-                                          m_outputAdmission);
-  m_VideoPlayerAudio = std::make_unique<CVideoPlayerAudio>(&m_clock, m_messenger, *m_processInfo,
-                                                           m_messageQueueTimeSize,
-                                                           m_outputAdmission);
+  m_VideoPlayerVideo = std::make_unique<CVideoPlayerVideo>(
+      &m_clock, &m_overlayContainer, m_messenger, m_renderManager, *m_processInfo,
+      m_messageQueueTimeSize, m_outputAdmission);
+  m_VideoPlayerAudio = std::make_unique<CVideoPlayerAudio>(
+      &m_clock, m_messenger, *m_processInfo, m_messageQueueTimeSize, m_outputAdmission);
   m_VideoPlayerSubtitle =
       std::make_unique<CVideoPlayerSubtitle>(&m_overlayContainer, *m_processInfo);
   m_VideoPlayerTeletext = std::make_unique<CDVDTeletextData>(*m_processInfo);
@@ -892,7 +889,8 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
     m_pDemuxer(nullptr),
     m_pSubtitleDemuxer(nullptr),
     m_pCCDemuxer(nullptr),
-    m_renderManager(m_clock, this,
+    m_renderManager(m_clock,
+                    this,
                     CServiceBroker::GetWinSystem()->GetPresentationTargetAuthority(),
                     CServiceBroker::GetWinSystem()->GetVideoColorPolicyAuthority(),
                     CServiceBroker::GetWinSystem()->GetVideoOutputPreparationAuthority(),
@@ -904,8 +902,16 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   m_State.Clear();
 
   m_bAbortRequest = false;
+  const uint64_t previousTimelineGeneration = m_timeline.Generation();
   m_timeline.Reset(KODI::VIDEO::VideoLifecycleTransitionReason::OPEN);
   m_clock.SetTimelineGeneration(m_timeline.Generation());
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::PLAYBACK_CONTROL, KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>(KODI::VIDEO::VideoLifecycleTransitionReason::OPEN),
+      static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::TIMELINE_BOUNDARY),
+      {previousTimelineGeneration, m_timeline.Generation(), 0, 0, 0, 0,
+       static_cast<uint64_t>(m_CurrentAudio.id), static_cast<uint64_t>(m_CurrentVideo.id), 0, 0, 0,
+       0});
   m_playSpeed = DVD_PLAYSPEED_NORMAL;
   m_streamPlayerSpeed = DVD_PLAYSPEED_NORMAL;
   m_caching = CACHESTATE_DONE;
@@ -942,7 +948,8 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
             { DispatchOutputAuthorityInvalidation(m_renderManager, event); });
     m_platformAuthorityInvalidationRegistration->qualifiedNativePresentationRegistration =
         system->RegisterOnQualifiedNativePresentationSubmission(
-            [this](const KODI::VIDEO::QualifiedNativePresentationSubmissionObservation& presentation)
+            [this](
+                const KODI::VIDEO::QualifiedNativePresentationSubmissionObservation& presentation)
             { m_renderManager.ObserveQualifiedNativePresentationSubmission(presentation); });
 
     auto preparingResourceOwner = system->GetPreparingResourceAuthorityTarget();
@@ -962,16 +969,12 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
       }
       else
       {
-        CLog::LogF(LOGERROR,
-                   "PLATFORM-AUTHORITY failed to bind PREPARING_RESOURCE_OWNER status={}",
+        CLog::LogF(LOGERROR, "PLATFORM-AUTHORITY failed to bind PREPARING_RESOURCE_OWNER status={}",
                    static_cast<int>(registration.status));
       }
     }
 
-
-
-    auto surfaceActivationMailboxOwner =
-        system->GetSurfaceActivationMailboxAuthorityTarget();
+    auto surfaceActivationMailboxOwner = system->GetSurfaceActivationMailboxAuthorityTarget();
     if (surfaceActivationMailboxOwner)
     {
       const auto registration = m_renderManager.RegisterDeferredAuthorityTarget(
@@ -1012,9 +1015,10 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
       }
       else
       {
-        CLog::LogF(LOGERROR,
-                   "PLATFORM-AUTHORITY failed to bind IMAGE_DESCRIPTION_ACTIVATION_MAILBOX status={}",
-                   static_cast<int>(registration.status));
+        CLog::LogF(
+            LOGERROR,
+            "PLATFORM-AUTHORITY failed to bind IMAGE_DESCRIPTION_ACTIVATION_MAILBOX status={}",
+            static_cast<int>(registration.status));
       }
     }
 
@@ -1047,7 +1051,8 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
       const auto registration = m_renderManager.RegisterDeferredAuthorityTarget(
           KODI::VIDEO::VideoAuthorityRevocationTarget::CLEANUP_OBLIGATION_REPORTER,
           cleanupObligationReporterOwner);
-      if (registration.status == KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED &&
+      if (registration.status ==
+              KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED &&
           registration.registration)
       {
         m_platformAuthorityInvalidationRegistration->cleanupObligationReporterOwner =
@@ -1061,9 +1066,8 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
         system->GetOutputImageDescriptionPreparationPlatform();
     if (imageDescriptionPreparationPlatform)
     {
-      auto committer =
-          std::make_shared<CRenderManagerOutputImageDescriptionPreparationCommitter>(
-              m_renderManager);
+      auto committer = std::make_shared<CRenderManagerOutputImageDescriptionPreparationCommitter>(
+          m_renderManager);
       imageDescriptionPreparationPlatform->SetCommitter(committer);
       m_renderManager.SetOutputImageDescriptionPreparationPlatform(
           imageDescriptionPreparationPlatform);
@@ -1118,8 +1122,7 @@ CVideoPlayer::~CVideoPlayer()
   {
     const auto result = m_renderManager.UnregisterDeferredAuthorityTarget(
         *m_platformAuthorityInvalidationRegistration->activeOutputResourceRegistration);
-    if (result.status !=
-        KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
+    if (result.status != KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
     {
       CLog::LogF(LOGERROR,
                  "PLATFORM-AUTHORITY failed to unbind ACTIVE_OUTPUT_RESOURCE_AUTHORITY status={}",
@@ -1133,15 +1136,17 @@ CVideoPlayer::~CVideoPlayer()
       m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxRegistration)
   {
     const auto result = m_renderManager.UnregisterDeferredAuthorityTarget(
-        *m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxRegistration);
-    if (result.status !=
-        KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
+        *m_platformAuthorityInvalidationRegistration
+             ->imageDescriptionActivationMailboxRegistration);
+    if (result.status != KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
     {
-      CLog::LogF(LOGERROR,
-                 "PLATFORM-AUTHORITY failed to unbind IMAGE_DESCRIPTION_ACTIVATION_MAILBOX status={}",
-                 static_cast<int>(result.status));
+      CLog::LogF(
+          LOGERROR,
+          "PLATFORM-AUTHORITY failed to unbind IMAGE_DESCRIPTION_ACTIVATION_MAILBOX status={}",
+          static_cast<int>(result.status));
     }
-    m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxRegistration.reset();
+    m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxRegistration
+        .reset();
     m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxOwner.reset();
   }
 
@@ -1150,8 +1155,7 @@ CVideoPlayer::~CVideoPlayer()
   {
     const auto result = m_renderManager.UnregisterDeferredAuthorityTarget(
         *m_platformAuthorityInvalidationRegistration->surfaceActivationMailboxRegistration);
-    if (result.status !=
-        KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
+    if (result.status != KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
     {
       CLog::LogF(LOGERROR,
                  "PLATFORM-AUTHORITY failed to unbind SURFACE_ACTIVATION_MAILBOX status={}",
@@ -1166,11 +1170,9 @@ CVideoPlayer::~CVideoPlayer()
   {
     const auto result = m_renderManager.UnregisterDeferredAuthorityTarget(
         *m_platformAuthorityInvalidationRegistration->preparingResourceRegistration);
-    if (result.status !=
-        KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
+    if (result.status != KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
     {
-      CLog::LogF(LOGERROR,
-                 "PLATFORM-AUTHORITY failed to unbind PREPARING_RESOURCE_OWNER status={}",
+      CLog::LogF(LOGERROR, "PLATFORM-AUTHORITY failed to unbind PREPARING_RESOURCE_OWNER status={}",
                  static_cast<int>(result.status));
     }
     m_platformAuthorityInvalidationRegistration->preparingResourceRegistration.reset();
@@ -1179,25 +1181,25 @@ CVideoPlayer::~CVideoPlayer()
   m_platformAuthorityInvalidationRegistration.reset();
 }
 
-bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
+bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options)
 {
   static std::atomic<uint64_t> openAttemptSequence{0};
   const uint64_t attempt = openAttemptSequence.fetch_add(1, std::memory_order_relaxed) + 1;
   const bool threadRunning = IsRunning();
   CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=OPEN_ENTER attempt={} requested={}", attempt,
             CURL::GetRedacted(file.GetPath()));
-  CLog::Log(LOGINFO,
-            "VIDEOPLAYER-BOOTSTRAP phase=OPEN_STATE_CHECK attempt={} threadRunning={} "
-            "currentItemComparable={} currentItemMatches={} abortRequest={} closeRequest={} "
-            "errorState={} inputStreamPresent={} timelineGeneration={} preInitEntered=0 prepareEntered=0 "
-            "createRendererAttempted=0",
-            attempt, threadRunning, !threadRunning,
-            !threadRunning && m_item.GetPath() == file.GetPath(),
-            threadRunning ? -1 : static_cast<int>(m_bAbortRequest),
-            threadRunning ? -1 : static_cast<int>(m_bCloseRequest),
-            threadRunning ? -1 : static_cast<int>(m_error),
-            threadRunning ? -1 : static_cast<int>(m_pInputStream != nullptr),
-            threadRunning ? -1 : m_clock.GetTimelineGeneration());
+  CLog::Log(
+      LOGINFO,
+      "VIDEOPLAYER-BOOTSTRAP phase=OPEN_STATE_CHECK attempt={} threadRunning={} "
+      "currentItemComparable={} currentItemMatches={} abortRequest={} closeRequest={} "
+      "errorState={} inputStreamPresent={} timelineGeneration={} preInitEntered=0 prepareEntered=0 "
+      "createRendererAttempted=0",
+      attempt, threadRunning, !threadRunning, !threadRunning && m_item.GetPath() == file.GetPath(),
+      threadRunning ? -1 : static_cast<int>(m_bAbortRequest),
+      threadRunning ? -1 : static_cast<int>(m_bCloseRequest),
+      threadRunning ? -1 : static_cast<int>(m_error),
+      threadRunning ? -1 : static_cast<int>(m_pInputStream != nullptr),
+      threadRunning ? -1 : m_clock.GetTimelineGeneration());
 
   if (threadRunning)
   {
@@ -1217,7 +1219,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
   m_item = file;
   m_playerOptions = options;
 
-  m_processInfo->SetPlayTimes(0,0,0,0);
+  m_processInfo->SetPlayTimes(0, 0, 0, 0);
   m_bAbortRequest = false;
   m_error = false;
   m_bCloseRequest = false;
@@ -1230,18 +1232,17 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
             preInitSucceeded ? "SUCCESS" : "FAILED");
   if (!preInitSucceeded)
   {
-    m_outputAdmission.Close(
-        [this]() { m_renderManager.ClosePresentationAdmission(); });
-    CLog::Log(LOGINFO,
-              "VIDEOPLAYER-BOOTSTRAP phase=OPEN_RESULT attempt={} reason=RENDER_MANAGER_PREINIT_FAILED "
-              "return=0 preInitEntered=1 prepareEntered=see_render_manager_diagnostic "
-              "createRendererAttempted=see_render_manager_diagnostic threadCreated=0",
-              attempt);
+    m_outputAdmission.Close([this]() { m_renderManager.ClosePresentationAdmission(); });
+    CLog::Log(
+        LOGINFO,
+        "VIDEOPLAYER-BOOTSTRAP phase=OPEN_RESULT attempt={} reason=RENDER_MANAGER_PREINIT_FAILED "
+        "return=0 preInitEntered=1 prepareEntered=see_render_manager_diagnostic "
+        "createRendererAttempted=see_render_manager_diagnostic threadCreated=0",
+        attempt);
     return false;
   }
 
-  CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=THREAD_CREATE attempt={} result=BEGIN",
-            attempt);
+  CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=THREAD_CREATE attempt={} result=BEGIN", attempt);
   Create();
   const bool threadRunningAfterCreate = IsRunning();
   CLog::Log(LOGINFO,
@@ -1273,25 +1274,27 @@ bool CVideoPlayer::CloseFile(bool reopen)
 
   // Terminal control outranks transport capacity. Close() publishes CLOSED
   // before this callback, so wake admitted output before waiting for quiescence.
-  m_outputAdmission.Close([this]() {
-    if (m_VideoPlayerAudio)
-      m_VideoPlayerAudio->AbortOutput();
+  m_outputAdmission.Close(
+      [this]()
+      {
+        if (m_VideoPlayerAudio)
+          m_VideoPlayerAudio->AbortOutput();
 
-    m_renderManager.ClosePresentationAdmission();
-  });
+        m_renderManager.ClosePresentationAdmission();
+      });
 
   // set the abort request so that other threads can finish up
   m_bAbortRequest = true;
   m_bCloseRequest = true;
 
   // tell demuxer to abort
-  if(m_pDemuxer)
+  if (m_pDemuxer)
     m_pDemuxer->Abort();
 
-  if(m_pSubtitleDemuxer)
+  if (m_pSubtitleDemuxer)
     m_pSubtitleDemuxer->Abort();
 
-  if(m_pInputStream)
+  if (m_pInputStream)
     m_pInputStream->Abort();
 
   CLog::Log(LOGINFO, "VideoPlayer: waiting for threads to exit");
@@ -1395,18 +1398,18 @@ bool CVideoPlayer::OpenInputStream()
     for (unsigned s = 1; m_item.HasProperty(key); key = StringUtils::Format("subtitle:{}", ++s))
       filenames.push_back(m_item.GetProperty(key).asString());
 
-    for (unsigned int i=0;i<filenames.size();i++)
+    for (unsigned int i = 0; i < filenames.size(); i++)
     {
       // if vobsub subtitle:
       if (URIUtils::HasExtension(filenames[i], ".idx"))
       {
         std::string strSubFile;
-        if (CUtil::FindVobSubPair( filenames, filenames[i], strSubFile))
+        if (CUtil::FindVobSubPair(filenames, filenames[i], strSubFile))
           AddSubtitleFile(filenames[i], strSubFile);
       }
       else
       {
-        if (!CUtil::IsVobSub(filenames, filenames[i] ))
+        if (!CUtil::IsVobSub(filenames, filenames[i]))
         {
           AddSubtitleFile(filenames[i]);
         }
@@ -1430,11 +1433,11 @@ bool CVideoPlayer::OpenDemuxStream()
   while (!m_bStop && attempts-- > 0)
   {
     m_pDemuxer.reset(CDVDFactoryDemuxer::CreateDemuxer(m_pInputStream));
-    if(!m_pDemuxer && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_PVRMANAGER))
+    if (!m_pDemuxer && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_PVRMANAGER))
     {
       continue;
     }
-    else if(!m_pDemuxer && m_pInputStream->NextStream() != CDVDInputStream::NEXTSTREAM_NONE)
+    else if (!m_pDemuxer && m_pInputStream->NextStream() != CDVDInputStream::NEXTSTREAM_NONE)
     {
       CLog::Log(LOGDEBUG, "{} - New stream available from input, retry open", __FUNCTION__);
       continue;
@@ -1461,8 +1464,16 @@ bool CVideoPlayer::OpenDemuxStream()
   if (len > 0 && tim > 0)
     m_pInputStream->SetReadRate(static_cast<uint32_t>(len * 1000 / tim));
 
+  const uint64_t previousTimelineGeneration = m_timeline.Generation();
   m_timeline.Reset(KODI::VIDEO::VideoLifecycleTransitionReason::STREAM_RECONFIGURE);
   m_clock.SetTimelineGeneration(m_timeline.Generation());
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::PLAYBACK_CONTROL, KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>(KODI::VIDEO::VideoLifecycleTransitionReason::STREAM_RECONFIGURE),
+      static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::TIMELINE_BOUNDARY),
+      {previousTimelineGeneration, m_timeline.Generation(), 0, 0, 0, 0,
+       static_cast<uint64_t>(m_CurrentAudio.id), static_cast<uint64_t>(m_CurrentVideo.id), 0, 0, 0,
+       0});
 
   if (m_updateStreamDetails)
   {
@@ -1510,7 +1521,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   bool valid;
 
   // open video stream
-  valid   = false;
+  valid = false;
 
   PredicateVideoFilter vf(m_processInfo->GetVideoSettings().m_VideoStream);
   for (const auto& stream : m_SelectionStreams.Get(StreamType::VIDEO, vf))
@@ -1531,10 +1542,11 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   valid = false;
   if (!m_playerOptions.videoOnly)
   {
-    PredicateAudioFilter af(m_processInfo->GetVideoSettings().m_AudioStream, m_playerOptions.preferStereo);
+    PredicateAudioFilter af(m_processInfo->GetVideoSettings().m_AudioStream,
+                            m_playerOptions.preferStereo);
     for (const auto& stream : m_SelectionStreams.Get(StreamType::AUDIO, af))
     {
-      if(OpenStream(m_CurrentAudio, stream.demuxerId, stream.id, stream.source, reset))
+      if (OpenStream(m_CurrentAudio, stream.demuxerId, stream.id, stream.source, reset))
       {
         valid = true;
         break;
@@ -1542,7 +1554,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
     }
   }
 
-  if(!valid)
+  if (!valid)
   {
     CloseStream(m_CurrentAudio, true);
     m_processInfo->ResetAudioCodecInfo();
@@ -1607,7 +1619,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   }
 
   // open teletext stream
-  valid   = false;
+  valid = false;
   for (const auto& stream : m_SelectionStreams.Get(StreamType::TELETEXT))
   {
     if (OpenStream(m_CurrentTeletext, stream.demuxerId, stream.id, stream.source))
@@ -1616,11 +1628,11 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
       break;
     }
   }
-  if(!valid)
+  if (!valid)
     CloseStream(m_CurrentTeletext, false);
 
   // open RDS stream
-  valid   = false;
+  valid = false;
   for (const auto& stream : m_SelectionStreams.Get(StreamType::RADIO_RDS))
   {
     if (OpenStream(m_CurrentRadioRDS, stream.demuxerId, stream.id, stream.source))
@@ -1629,7 +1641,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
       break;
     }
   }
-  if(!valid)
+  if (!valid)
     CloseStream(m_CurrentRadioRDS, false);
 
   // open ID3 stream
@@ -1648,7 +1660,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   // disable demux streams
   if (NETWORK::IsRemote(m_item) && m_pDemuxer)
   {
-    for (auto &stream : m_SelectionStreams.m_Streams)
+    for (auto& stream : m_SelectionStreams.m_Streams)
     {
       if (STREAM_SOURCE_MASK(stream.source) == STREAM_SOURCE_DEMUX)
       {
@@ -1674,13 +1686,13 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
   {
     packet = m_pSubtitleDemuxer->Read();
 
-    if(packet)
+    if (packet)
     {
       packet->m_packetSequence = ++m_packetSequence;
       packet->m_sourcePts = packet->pts;
       packet->m_sourceDts = packet->dts;
       m_timeline.Apply(packet);
-      if(packet->iStreamId < 0)
+      if (packet->iStreamId < 0)
         return true;
 
       stream = m_pSubtitleDemuxer->GetStream(packet->demuxerId, packet->iStreamId);
@@ -1729,10 +1741,10 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
     packet->m_sourceDts = packet->dts;
     m_timeline.Apply(packet);
 
-    if(packet->iStreamId < 0)
+    if (packet->iStreamId < 0)
       return true;
 
-    if(m_pDemuxer)
+    if (m_pDemuxer)
     {
       stream = m_pDemuxer->GetStream(packet->demuxerId, packet->iStreamId);
       if (!stream)
@@ -1741,7 +1753,7 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
                   __FUNCTION__);
         return false;
       }
-      if(stream->source == STREAM_SOURCE_NONE)
+      if (stream->source == STREAM_SOURCE_NONE)
       {
         m_SelectionStreams.Clear(StreamType::NONE, STREAM_SOURCE_DEMUX);
         m_SelectionStreams.Update(m_pInputStream, m_pDemuxer.get());
@@ -1755,27 +1767,27 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
 
 bool CVideoPlayer::IsValidStream(const CCurrentStream& stream)
 {
-  if(stream.id<0)
+  if (stream.id < 0)
     return true; // we consider non selected as valid
 
   int source = STREAM_SOURCE_MASK(stream.source);
-  if(source == STREAM_SOURCE_TEXT)
+  if (source == STREAM_SOURCE_TEXT)
     return true;
   if (source == STREAM_SOURCE_DEMUX_SUB)
   {
     CDemuxStream* st = m_pSubtitleDemuxer->GetStream(stream.demuxerId, stream.id);
-    if(st == NULL || st->disabled)
+    if (st == NULL || st->disabled)
       return false;
-    if(st->type != stream.type)
+    if (st->type != stream.type)
       return false;
     return true;
   }
   if (source == STREAM_SOURCE_DEMUX)
   {
     CDemuxStream* st = m_pDemuxer->GetStream(stream.demuxerId, stream.id);
-    if(st == NULL || st->disabled)
+    if (st == NULL || st->disabled)
       return false;
-    if(st->type != stream.type)
+    if (st->type != stream.type)
       return false;
 
     if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
@@ -1807,7 +1819,7 @@ bool CVideoPlayer::IsBetterStream(const CCurrentStream& current, CDemuxStream* s
   if (m_playerOptions.videoOnly && current.type != StreamType::VIDEO)
     return false;
 
-  if(stream->disabled)
+  if (stream->disabled)
     return false;
 
   if (m_pInputStream && (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) ||
@@ -1816,14 +1828,12 @@ bool CVideoPlayer::IsBetterStream(const CCurrentStream& current, CDemuxStream* s
     int source_type;
 
     source_type = STREAM_SOURCE_MASK(current.source);
-    if (source_type != STREAM_SOURCE_DEMUX &&
-        source_type != STREAM_SOURCE_NONE)
+    if (source_type != STREAM_SOURCE_DEMUX && source_type != STREAM_SOURCE_NONE)
       return false;
 
     source_type = STREAM_SOURCE_MASK(stream->source);
-    if(source_type != STREAM_SOURCE_DEMUX ||
-       stream->type != current.type ||
-       stream->uniqueId == current.id)
+    if (source_type != STREAM_SOURCE_DEMUX || stream->type != current.type ||
+        stream->uniqueId == current.id)
       return false;
 
     if (current.type == StreamType::AUDIO && stream->dvdNavId == m_dvd.iSelectedAudioStream)
@@ -1835,18 +1845,17 @@ bool CVideoPlayer::IsBetterStream(const CCurrentStream& current, CDemuxStream* s
   }
   else
   {
-    if(stream->source == current.source &&
-       stream->uniqueId == current.id &&
-       stream->demuxerId == current.demuxerId)
+    if (stream->source == current.source && stream->uniqueId == current.id &&
+        stream->demuxerId == current.demuxerId)
       return false;
 
-    if(stream->type != current.type)
+    if (stream->type != current.type)
       return false;
 
     if (current.type == StreamType::SUBTITLE)
       return false;
 
-    if(current.id < 0)
+    if (current.id < 0)
       return true;
   }
   return false;
@@ -1877,16 +1886,22 @@ void CVideoPlayer::Prepare()
   m_CurrentRadioRDS.hint.Clear();
   m_CurrentAudioID3.hint.Clear();
   m_SpeedState.Reset(DVD_NOPTS_VALUE);
+  const uint64_t previousTimelineGeneration = m_timeline.Generation();
   m_timeline.Reset(KODI::VIDEO::VideoLifecycleTransitionReason::OPEN);
   m_clock.SetTimelineGeneration(m_timeline.Generation());
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::PLAYBACK_CONTROL, KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>(KODI::VIDEO::VideoLifecycleTransitionReason::OPEN),
+      static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::TIMELINE_BOUNDARY),
+      {previousTimelineGeneration, m_timeline.Generation(), 0, 0, 0, 0,
+       static_cast<uint64_t>(m_CurrentAudio.id), static_cast<uint64_t>(m_CurrentVideo.id), 0, 0, 0,
+       0});
   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
 
-  IPlayerCallback *cb = &m_callback;
+  IPlayerCallback* cb = &m_callback;
   CFileItem fileItem = m_item;
-  m_outboundEvents->Submit([=]() {
-    cb->RequestVideoSettings(fileItem);
-  });
+  m_outboundEvents->Submit([=]() { cb->RequestVideoSettings(fileItem); });
 
   if (!OpenInputStream())
   {
@@ -2035,10 +2050,8 @@ void CVideoPlayer::Prepare()
                   starttime.count());
     }
 
-    CLog::Log(LOGINFO,
-              "CLOCKOWNER request reason=startup-position pts={} timeline={}",
-              DVD_MSEC_TO_TIME(starttime.count()),
-              m_clock.GetTimelineGeneration());
+    CLog::Log(LOGINFO, "CLOCKOWNER request reason=startup-position pts={} timeline={}",
+              DVD_MSEC_TO_TIME(starttime.count()), m_clock.GetTimelineGeneration());
     m_clock.Discontinuity(DVD_MSEC_TO_TIME(starttime.count()));
   }
 
@@ -2127,7 +2140,9 @@ void CVideoPlayer::Process()
     UpdatePlayState(200);
 
     // make sure we run subtitle process here
-    m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset);
+    m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset -
+                                       m_VideoPlayerVideo->GetSubtitleDelay(),
+                                   m_State.time_offset);
 
     // tell demuxer if we want to fill buffers
     if (m_demuxerSpeed != DVD_PLAYSPEED_PAUSE)
@@ -2151,8 +2166,7 @@ void CVideoPlayer::Process()
     if ((!m_VideoPlayerAudio->AcceptsData() && m_CurrentAudio.id >= 0) ||
         (!m_VideoPlayerVideo->AcceptsData() && m_CurrentVideo.id >= 0))
     {
-      if (m_playSpeed == DVD_PLAYSPEED_PAUSE &&
-          m_demuxerSpeed != DVD_PLAYSPEED_PAUSE)
+      if (m_playSpeed == DVD_PLAYSPEED_PAUSE && m_demuxerSpeed != DVD_PLAYSPEED_PAUSE)
       {
         if (m_pDemuxer)
           m_pDemuxer->SetSpeed(DVD_PLAYSPEED_PAUSE);
@@ -2164,8 +2178,7 @@ void CVideoPlayer::Process()
 
     // adjust demuxer speed; some rtsp servers wants to know for i.e. ff
     // delay pause until queue is full
-    if (m_playSpeed != DVD_PLAYSPEED_PAUSE &&
-        m_demuxerSpeed != m_playSpeed)
+    if (m_playSpeed != DVD_PLAYSPEED_PAUSE && m_demuxerSpeed != m_playSpeed)
     {
       if (m_pDemuxer)
         m_pDemuxer->SetSpeed(m_playSpeed);
@@ -2173,7 +2186,7 @@ void CVideoPlayer::Process()
     }
 
     DemuxPacket* pPacket = NULL;
-    CDemuxStream *pStream = NULL;
+    CDemuxStream* pStream = NULL;
     ReadPacket(pPacket, pStream);
     if (pPacket && !pStream)
     {
@@ -2196,10 +2209,11 @@ void CVideoPlayer::Process()
         continue;
 
       // check for a still frame state
-      if (std::shared_ptr<CDVDInputStream::IMenus> pStream = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream))
+      if (std::shared_ptr<CDVDInputStream::IMenus> pStream =
+              std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream))
       {
         // stills will be skipped
-        if(m_dvd.state == DVDSTATE_STILL)
+        if (m_dvd.state == DVDSTATE_STILL)
         {
           if (m_dvd.iDVDStillTime > 0ms)
           {
@@ -2220,7 +2234,7 @@ void CVideoPlayer::Process()
 
       // if there is another stream available, reopen demuxer
       CDVDInputStream::ENextStream next = m_pInputStream->NextStream();
-      if(next == CDVDInputStream::NEXTSTREAM_OPEN)
+      if (next == CDVDInputStream::NEXTSTREAM_OPEN)
       {
         CloseDemuxer();
 
@@ -2237,7 +2251,7 @@ void CVideoPlayer::Process()
       }
 
       // input stream asked us to just retry
-      if(next == CDVDInputStream::NEXTSTREAM_RETRY)
+      if (next == CDVDInputStream::NEXTSTREAM_RETRY)
       {
         CThread::Sleep(100ms);
         continue;
@@ -2259,8 +2273,7 @@ void CVideoPlayer::Process()
       SetCaching(CACHESTATE_DONE);
 
       // while players are still playing, keep going to allow seekbacks
-      if (m_VideoPlayerAudio->HasData() ||
-          m_VideoPlayerVideo->HasData())
+      if (m_VideoPlayerAudio->HasData() || m_VideoPlayerVideo->HasData())
       {
         CThread::Sleep(100ms);
         continue;
@@ -2273,22 +2286,24 @@ void CVideoPlayer::Process()
     }
 
     // see if we can find something better to play
-    CheckBetterStream(m_CurrentAudio,    pStream);
-    CheckBetterStream(m_CurrentVideo,    pStream);
+    CheckBetterStream(m_CurrentAudio, pStream);
+    CheckBetterStream(m_CurrentVideo, pStream);
     CheckBetterStream(m_CurrentSubtitle, pStream);
     CheckBetterStream(m_CurrentTeletext, pStream);
     CheckBetterStream(m_CurrentRadioRDS, pStream);
     CheckBetterStream(m_CurrentAudioID3, pStream);
 
     // demux video stream
-    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_SUBTITLES_PARSECAPTIONS) && CheckIsCurrent(m_CurrentVideo, pStream, pPacket))
+    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+            CSettings::SETTING_SUBTITLES_PARSECAPTIONS) &&
+        CheckIsCurrent(m_CurrentVideo, pStream, pPacket))
     {
       if (m_pCCDemuxer)
       {
         bool first = true;
         while (!m_bAbortRequest)
         {
-          DemuxPacket *pkt = m_pCCDemuxer->Read(first ? pPacket : NULL);
+          DemuxPacket* pkt = m_pCCDemuxer->Read(first ? pPacket : NULL);
           if (!pkt)
             break;
 
@@ -2301,8 +2316,9 @@ void CVideoPlayer::Process()
             UpdateContent();
             OpenDefaultStreams(false);
           }
-          CDemuxStream *pSubStream = m_pCCDemuxer->GetStream(pkt->iStreamId);
-          if (pSubStream && m_CurrentSubtitle.id == pkt->iStreamId && m_CurrentSubtitle.source == STREAM_SOURCE_VIDEOMUX)
+          CDemuxStream* pSubStream = m_pCCDemuxer->GetStream(pkt->iStreamId);
+          if (pSubStream && m_CurrentSubtitle.id == pkt->iStreamId &&
+              m_CurrentSubtitle.source == STREAM_SOURCE_VIDEOMUX)
             ProcessSubData(pSubStream, pkt);
           else
             CDVDDemuxUtils::FreeDemuxPacket(pkt);
@@ -2312,7 +2328,8 @@ void CVideoPlayer::Process()
 
     if (IsInMenuInternal())
     {
-      if (std::shared_ptr<CDVDInputStream::IMenus> menu = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream))
+      if (std::shared_ptr<CDVDInputStream::IMenus> menu =
+              std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream))
       {
         double correction = menu->GetTimeStampCorrection();
         if (pPacket->dts != DVD_NOPTS_VALUE && pPacket->dts > correction)
@@ -2322,10 +2339,8 @@ void CVideoPlayer::Process()
       }
       if (m_dvd.syncClock)
       {
-        CLog::Log(LOGINFO,
-                  "CLOCKOWNER request reason=dvd-menu-sync pts={} timeline={}",
-                  pPacket->dts,
-                  m_clock.GetTimelineGeneration());
+        CLog::Log(LOGINFO, "CLOCKOWNER request reason=dvd-menu-sync pts={} timeline={}",
+                  pPacket->dts, m_clock.GetTimelineGeneration());
         m_clock.Discontinuity(pPacket->dts);
         m_dvd.syncClock = false;
       }
@@ -2340,10 +2355,8 @@ bool CVideoPlayer::CheckIsCurrent(const CCurrentStream& current,
                                   CDemuxStream* stream,
                                   DemuxPacket* pkg)
 {
-  if(current.id == pkg->iStreamId &&
-     current.demuxerId == stream->demuxerId &&
-     current.source == stream->source &&
-     current.type == stream->type)
+  if (current.id == pkg->iStreamId && current.demuxerId == stream->demuxerId &&
+      current.source == stream->source && current.type == stream->type)
     return true;
   else
     return false;
@@ -2374,8 +2387,7 @@ void CVideoPlayer::ProcessPacket(CDemuxStream* pStream, DemuxPacket* pPacket)
 
 void CVideoPlayer::CheckStreamChanges(CCurrentStream& current, CDemuxStream* stream)
 {
-  if (current.stream  != (void*)stream
-  ||  current.changes != stream->changes)
+  if (current.stream != (void*)stream || current.changes != stream->changes)
   {
     /* check so that dmuxer hints or extra data hasn't changed */
     /* if they have, reopen stream */
@@ -2432,7 +2444,7 @@ void CVideoPlayer::ProcessVideoData(CDemuxStream* pStream, DemuxPacket* pPacket)
   CheckStreamChanges(m_CurrentVideo, pStream);
   bool checkcont = false;
 
-  if( pPacket->iSize != 4) //don't check the EOF_SEQUENCE of stillframes
+  if (pPacket->iSize != 4) //don't check the EOF_SEQUENCE of stillframes
   {
     checkcont = CheckContinuity(m_CurrentVideo, pPacket);
     UpdateTimestamps(m_CurrentVideo, pPacket);
@@ -2468,8 +2480,10 @@ void CVideoPlayer::ProcessSubData(CDemuxStream* pStream, DemuxPacket* pPacket)
 
   m_VideoPlayerSubtitle->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop));
 
-  if(m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
-    m_VideoPlayerSubtitle->UpdateOverlayInfo(std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream), LIBDVDNAV_BUTTON_NORMAL);
+  if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+    m_VideoPlayerSubtitle->UpdateOverlayInfo(
+        std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream),
+        LIBDVDNAV_BUTTON_NORMAL);
 }
 
 void CVideoPlayer::ProcessTeletextData(CDemuxStream* pStream, DemuxPacket* pPacket)
@@ -2690,9 +2704,11 @@ void CVideoPlayer::HandlePlaySpeed()
       {
         if (m_pInputStream->IsRealtime())
         {
-          if ((m_CurrentAudio.id >= 0 && m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+          if ((m_CurrentAudio.id >= 0 &&
+               m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
                m_VideoPlayerAudio->IsStalled()) ||
-              (m_CurrentVideo.id >= 0 && m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+              (m_CurrentVideo.id >= 0 &&
+               m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
                m_processInfo->GetLevelVQ() == 0))
           {
             CLog::Log(LOGDEBUG, "Stream stalled, start buffering. Audio: {} - Video: {}",
@@ -2701,15 +2717,13 @@ void CVideoPlayer::HandlePlaySpeed()
             if (m_VideoPlayerAudio->AcceptsData() && m_VideoPlayerVideo->AcceptsData())
               SetCaching(CACHESTATE_FULL);
             else
-              FlushBuffers(
-                  DVD_NOPTS_VALUE, false, true, VideoFlushPolicy::PRESERVE);
+              FlushBuffers(DVD_NOPTS_VALUE, false, true, VideoFlushPolicy::PRESERVE);
           }
         }
         else
         {
           // start caching if audio and video have run dry
-          if (m_VideoPlayerAudio->GetLevel() <= 50 &&
-              m_processInfo->GetLevelVQ() <= 50)
+          if (m_VideoPlayerAudio->GetLevel() <= 50 && m_processInfo->GetLevelVQ() <= 50)
           {
             SetCaching(CACHESTATE_FULL);
           }
@@ -2717,9 +2731,9 @@ void CVideoPlayer::HandlePlaySpeed()
                    m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
                    m_VideoPlayerAudio->GetLevel() == 0)
           {
-            CLog::Log(LOGDEBUG,"CVideoPlayer::HandlePlaySpeed - audio stream stalled, triggering re-sync");
-            FlushBuffers(
-                DVD_NOPTS_VALUE, true, true, VideoFlushPolicy::PRESERVE);
+            CLog::Log(LOGDEBUG,
+                      "CVideoPlayer::HandlePlaySpeed - audio stream stalled, triggering re-sync");
+            FlushBuffers(DVD_NOPTS_VALUE, true, true, VideoFlushPolicy::PRESERVE);
             CDVDMsgPlayerSeek::CMode mode;
             mode.time = (int)GetUpdatedTime();
             mode.backward = false;
@@ -2763,10 +2777,12 @@ void CVideoPlayer::HandlePlaySpeed()
     if (m_pInputStream->IsRealtime())
       threshold = 40;
 
-    bool video = m_CurrentVideo.id < 0 || (m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_WAITSYNC) ||
+    bool video = m_CurrentVideo.id < 0 ||
+                 (m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_WAITSYNC) ||
                  (m_CurrentVideo.packets == 0 && m_CurrentAudio.packets > threshold) ||
                  (!m_VideoPlayerAudio->AcceptsData() && m_processInfo->GetLevelVQ() < 10);
-    bool audio = m_CurrentAudio.id < 0 || (m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC) ||
+    bool audio = m_CurrentAudio.id < 0 ||
+                 (m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC) ||
                  (m_CurrentAudio.packets == 0 && m_CurrentVideo.packets > threshold) ||
                  (!m_VideoPlayerVideo->AcceptsData() && m_VideoPlayerAudio->GetLevel() < 10);
 
@@ -2809,28 +2825,23 @@ void CVideoPlayer::HandlePlaySpeed()
       // Presentation timing is derived from material that is actually
       // available for presentation. Allocated capacity is headroom only.
       const bool hasAudioPresentation =
-          m_CurrentAudio.starttime != DVD_NOPTS_VALUE &&
-          m_CurrentAudio.packets > 0;
+          m_CurrentAudio.starttime != DVD_NOPTS_VALUE && m_CurrentAudio.packets > 0;
 
       const bool hasVideoPresentation =
-          m_CurrentVideo.starttime != DVD_NOPTS_VALUE &&
-          m_CurrentVideo.packets > 0;
+          m_CurrentVideo.starttime != DVD_NOPTS_VALUE && m_CurrentVideo.packets > 0;
 
       const double audioPresentationFrontier =
-          hasAudioPresentation
-              ? m_CurrentAudio.starttime - m_CurrentAudio.cachetime
-              : DVD_NOPTS_VALUE;
+          hasAudioPresentation ? m_CurrentAudio.starttime - m_CurrentAudio.cachetime
+                               : DVD_NOPTS_VALUE;
 
       const double videoPresentationFrontier =
-          hasVideoPresentation
-              ? m_CurrentVideo.starttime - m_CurrentVideo.cachetime
-              : DVD_NOPTS_VALUE;
+          hasVideoPresentation ? m_CurrentVideo.starttime - m_CurrentVideo.cachetime
+                               : DVD_NOPTS_VALUE;
 
       double audioCoverageLimit = DVD_NOPTS_VALUE;
       const char* clockBasis = "none";
 
-      if (hasVideoPresentation &&
-          m_playSpeed == DVD_PLAYSPEED_PAUSE)
+      if (hasVideoPresentation && m_playSpeed == DVD_PLAYSPEED_PAUSE)
       {
         // Pause has explicit semantic authority. Hold the exact video
         // presentation timestamp; do not manufacture preroll.
@@ -2851,8 +2862,7 @@ void CVideoPlayer::HandlePlaySpeed()
             clock = videoPresentationFrontier;
             clockBasis = "video-actual-frontier";
           }
-          else if (m_CurrentVideo.starttime >
-                       m_CurrentAudio.starttime &&
+          else if (m_CurrentVideo.starttime > m_CurrentAudio.starttime &&
                    !m_pInputStream->IsRealtime())
           {
             // Preserve the existing stream-start-gap protection.
@@ -2862,21 +2872,13 @@ void CVideoPlayer::HandlePlaySpeed()
             // upstream audio can actually cover.
             //
             // This is timestamp/coverage protection, not prebuffering.
-            const int audioLevel =
-                m_VideoPlayerAudio->GetLevel();
+            const int audioLevel = m_VideoPlayerAudio->GetLevel();
 
-            const double audioTimeMs =
-                m_messageQueueTimeSize *
-                1000.0 *
-                audioLevel /
-                100.0;
+            const double audioTimeMs = m_messageQueueTimeSize * 1000.0 * audioLevel / 100.0;
 
-            audioCoverageLimit =
-                audioPresentationFrontier +
-                DVD_MSEC_TO_TIME(audioTimeMs);
+            audioCoverageLimit = audioPresentationFrontier + DVD_MSEC_TO_TIME(audioTimeMs);
 
-            if (videoPresentationFrontier >
-                audioCoverageLimit)
+            if (videoPresentationFrontier > audioCoverageLimit)
             {
               clock = audioCoverageLimit;
               clockBasis = "audio-gap-coverage";
@@ -2895,43 +2897,43 @@ void CVideoPlayer::HandlePlaySpeed()
         clockBasis = "video-only-actual-frontier";
       }
 
-      CLog::Log(
-          LOGINFO,
-          "CLOCKFRONTIER reason=stream-sync "
-          "timeline={} chosen={} basis={} "
-          "audioFrontier={} videoFrontier={} "
-          "audioCoverageLimit={} "
-          "audioCache={} videoCache={} "
-          "audioCapacity={} videoCapacity={} "
-          "paused={}",
-          m_clock.GetTimelineGeneration(),
-          clock,
-          clockBasis,
-          audioPresentationFrontier,
-          videoPresentationFrontier,
-          audioCoverageLimit,
-          m_CurrentAudio.cachetime,
-          m_CurrentVideo.cachetime,
-          m_CurrentAudio.cachetotal,
-          m_CurrentVideo.cachetotal,
-          m_playSpeed == DVD_PLAYSPEED_PAUSE);
+      CLog::Log(LOGINFO,
+                "CLOCKFRONTIER reason=stream-sync "
+                "timeline={} chosen={} basis={} "
+                "audioFrontier={} videoFrontier={} "
+                "audioCoverageLimit={} "
+                "audioCache={} videoCache={} "
+                "audioCapacity={} videoCapacity={} "
+                "paused={}",
+                m_clock.GetTimelineGeneration(), clock, clockBasis, audioPresentationFrontier,
+                videoPresentationFrontier, audioCoverageLimit, m_CurrentAudio.cachetime,
+                m_CurrentVideo.cachetime, m_CurrentAudio.cachetotal, m_CurrentVideo.cachetotal,
+                m_playSpeed == DVD_PLAYSPEED_PAUSE);
 
-      CLog::Log(
-          LOGINFO,
-          "CLOCKOWNER request reason=stream-sync pts={} timeline={} "
-          "audioStart={} audioCache={} audioTotal={} audioPackets={} "
-          "videoStart={} videoCache={} videoTotal={} videoPackets={} paused={}",
-          clock,
-          m_clock.GetTimelineGeneration(),
-          m_CurrentAudio.starttime,
-          m_CurrentAudio.cachetime,
-          m_CurrentAudio.cachetotal,
-          m_CurrentAudio.packets,
-          m_CurrentVideo.starttime,
-          m_CurrentVideo.cachetime,
-          m_CurrentVideo.cachetotal,
-          m_CurrentVideo.packets,
-          m_playSpeed == DVD_PLAYSPEED_PAUSE);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::PLAYBACK_CONTROL, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(clockBasis == std::string_view{"video-actual-frontier"}   ? 2
+                                : clockBasis == std::string_view{"audio-actual-frontier"} ? 1
+                                                                                          : 3),
+          static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::CLOCK_FRONTIER),
+          {m_clock.GetTimelineGeneration(), std::bit_cast<uint64_t>(clock),
+           std::bit_cast<uint64_t>(audioPresentationFrontier),
+           std::bit_cast<uint64_t>(videoPresentationFrontier),
+           std::bit_cast<uint64_t>(audioCoverageLimit),
+           std::bit_cast<uint64_t>(m_CurrentAudio.starttime),
+           std::bit_cast<uint64_t>(m_CurrentVideo.starttime), m_CurrentAudio.packets,
+           m_CurrentVideo.packets, static_cast<uint64_t>(m_CurrentAudio.syncState),
+           static_cast<uint64_t>(m_CurrentVideo.syncState),
+           static_cast<uint64_t>(m_playSpeed == DVD_PLAYSPEED_PAUSE)});
+
+      CLog::Log(LOGINFO,
+                "CLOCKOWNER request reason=stream-sync pts={} timeline={} "
+                "audioStart={} audioCache={} audioTotal={} audioPackets={} "
+                "videoStart={} videoCache={} videoTotal={} videoPackets={} paused={}",
+                clock, m_clock.GetTimelineGeneration(), m_CurrentAudio.starttime,
+                m_CurrentAudio.cachetime, m_CurrentAudio.cachetotal, m_CurrentAudio.packets,
+                m_CurrentVideo.starttime, m_CurrentVideo.cachetime, m_CurrentVideo.cachetotal,
+                m_CurrentVideo.packets, m_playSpeed == DVD_PLAYSPEED_PAUSE);
       m_syncStartPtsWait.reset();
       m_clock.Discontinuity(clock);
       m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
@@ -2941,6 +2943,12 @@ void CVideoPlayer::HandlePlaySpeed()
       m_CurrentVideo.starttimePending = false;
       m_VideoPlayerAudio->SendMessage(
           std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::PLAYBACK_CONTROL, KODI::UTILS::FlightEvent::SUBMIT, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::CLOCK_RESYNC_SENT),
+          {m_clock.GetTimelineGeneration(), std::bit_cast<uint64_t>(clock), m_CurrentAudio.packets,
+           m_CurrentVideo.packets, static_cast<uint64_t>(m_CurrentAudio.syncState),
+           static_cast<uint64_t>(m_CurrentVideo.syncState), 0, 0, 0, 0, 0, 0});
       m_VideoPlayerVideo->SendMessage(
           std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
       SetCaching(CACHESTATE_DONE);
@@ -2958,11 +2966,9 @@ void CVideoPlayer::HandlePlaySpeed()
           CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SWITCHTOFULLSCREEN);
         }
 
-        IPlayerCallback *cb = &m_callback;
+        IPlayerCallback* cb = &m_callback;
         CFileItem fileItem = m_item;
-        m_outboundEvents->Submit([=]() {
-          cb->OnAVStarted(fileItem);
-        });
+        m_outboundEvents->Submit([=]() { cb->OnAVStarted(fileItem); });
         m_State.streamsReady = true;
       }
     }
@@ -2970,14 +2976,13 @@ void CVideoPlayer::HandlePlaySpeed()
     {
       // exceptions for which stream players won't start properly
       // 1. videoplayer has not detected a keyframe within length of demux buffers
-      if (m_CurrentAudio.id >= 0 && m_CurrentVideo.id >= 0 &&
-          !m_VideoPlayerAudio->AcceptsData() &&
+      if (m_CurrentAudio.id >= 0 && m_CurrentVideo.id >= 0 && !m_VideoPlayerAudio->AcceptsData() &&
           m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_STARTING &&
-          m_VideoPlayerVideo->IsStalled() &&
-          m_CurrentVideo.packets > 10)
+          m_VideoPlayerVideo->IsStalled() && m_CurrentVideo.packets > 10)
       {
         m_VideoPlayerAudio->AcceptsData();
-        CLog::Log(LOGWARNING, "VideoPlayer::Sync - stream player video does not start, flushing buffers");
+        CLog::Log(LOGWARNING,
+                  "VideoPlayer::Sync - stream player video does not start, flushing buffers");
         FlushBuffers(DVD_NOPTS_VALUE, true, true, VideoFlushPolicy::PRESERVE);
       }
     }
@@ -2992,7 +2997,6 @@ void CVideoPlayer::HandlePlaySpeed()
     {
       // this can't be done in menu
       SetPlaySpeed(DVD_PLAYSPEED_NORMAL);
-
     }
     else
     {
@@ -3017,12 +3021,12 @@ void CVideoPlayer::HandlePlaySpeed()
 
       if (check)
       {
-        m_SpeedState.lastpts  = m_VideoPlayerVideo->GetCurrentPts();
+        m_SpeedState.lastpts = m_VideoPlayerVideo->GetCurrentPts();
         m_SpeedState.lasttime = GetTime();
         m_SpeedState.lastabstime = m_clock.GetAbsoluteClock();
 
         double error;
-        error  = m_clock.GetClock() - m_SpeedState.lastpts;
+        error = m_clock.GetClock() - m_SpeedState.lastpts;
         error *= m_playSpeed / abs(m_playSpeed);
 
         // allow a bigger error when going ff, the faster we go
@@ -3037,15 +3041,17 @@ void CVideoPlayer::HandlePlaySpeed()
 
         if (error > DVD_MSEC_TO_TIME(1000))
         {
-          error  = (m_clock.GetClock() - m_SpeedState.lastseekpts) / 1000;
+          error = (m_clock.GetClock() - m_SpeedState.lastseekpts) / 1000;
 
-          if (std::abs(error) > 1000 || (m_VideoPlayerVideo->IsRewindStalled() && std::abs(error) > 100))
+          if (std::abs(error) > 1000 ||
+              (m_VideoPlayerVideo->IsRewindStalled() && std::abs(error) > 100))
           {
             CLog::Log(LOGDEBUG, "CVideoPlayer::Process - Seeking to catch up, error was: {:f}",
                       error);
             m_SpeedState.lastseekpts = m_clock.GetClock();
             int direction = (m_playSpeed > 0) ? 1 : -1;
-            double iTime = (m_clock.GetClock() + m_State.time_offset + 1000000.0 * direction) / 1000;
+            double iTime =
+                (m_clock.GetClock() + m_State.time_offset + 1000000.0 * direction) / 1000;
             CDVDMsgPlayerSeek::CMode mode;
             mode.time = iTime;
             mode.backward = (m_playSpeed < 0);
@@ -3078,7 +3084,7 @@ bool CVideoPlayer::CheckPlayerInit(CCurrentStream& current)
 
   if (current.startpts != DVD_NOPTS_VALUE)
   {
-    if(current.dts == DVD_NOPTS_VALUE)
+    if (current.dts == DVD_NOPTS_VALUE)
     {
       CLog::Log(LOGDEBUG, "{} - dropping packet type:{} dts:{:f} to get to start point at {:f}",
                 __FUNCTION__, current.player, current.dts, current.startpts);
@@ -3088,21 +3094,21 @@ bool CVideoPlayer::CheckPlayerInit(CCurrentStream& current)
     if ((current.startpts - current.dts) > DVD_SEC_TO_TIME(20))
     {
       CLog::Log(LOGDEBUG, "{} - too far to decode before finishing seek", __FUNCTION__);
-      if(m_CurrentAudio.startpts != DVD_NOPTS_VALUE)
+      if (m_CurrentAudio.startpts != DVD_NOPTS_VALUE)
         m_CurrentAudio.startpts = current.dts;
-      if(m_CurrentVideo.startpts != DVD_NOPTS_VALUE)
+      if (m_CurrentVideo.startpts != DVD_NOPTS_VALUE)
         m_CurrentVideo.startpts = current.dts;
-      if(m_CurrentSubtitle.startpts != DVD_NOPTS_VALUE)
+      if (m_CurrentSubtitle.startpts != DVD_NOPTS_VALUE)
         m_CurrentSubtitle.startpts = current.dts;
-      if(m_CurrentTeletext.startpts != DVD_NOPTS_VALUE)
+      if (m_CurrentTeletext.startpts != DVD_NOPTS_VALUE)
         m_CurrentTeletext.startpts = current.dts;
-      if(m_CurrentRadioRDS.startpts != DVD_NOPTS_VALUE)
+      if (m_CurrentRadioRDS.startpts != DVD_NOPTS_VALUE)
         m_CurrentRadioRDS.startpts = current.dts;
       if (m_CurrentAudioID3.startpts != DVD_NOPTS_VALUE)
         m_CurrentAudioID3.startpts = current.dts;
     }
 
-    if(current.dts < current.startpts)
+    if (current.dts < current.startpts)
     {
       CLog::Log(LOGDEBUG, "{} - dropping packet type:{} dts:{:f} to get to start point at {:f}",
                 __FUNCTION__, current.player, current.dts, current.startpts);
@@ -3123,10 +3129,9 @@ void CVideoPlayer::TimelineNormalizer::Reset(KODI::VIDEO::VideoLifecycleTransiti
   const uint64_t previousGeneration = m_generation;
   m_offset = 0.0;
   ++m_generation;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VIDEOTIMELINE transition oldTimeline={} newTimeline={} reason={}",
-            previousGeneration, m_generation,
-            KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO, "VIDEOTIMELINE transition oldTimeline={} newTimeline={} reason={}",
+      previousGeneration, m_generation, KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
 }
 
 void CVideoPlayer::TimelineNormalizer::Apply(DemuxPacket* packet) const
@@ -3161,15 +3166,15 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
 {
   double dts = current.dts;
   /* update stored values */
-  if(pPacket->dts != DVD_NOPTS_VALUE)
+  if (pPacket->dts != DVD_NOPTS_VALUE)
     dts = pPacket->dts;
-  else if(pPacket->pts != DVD_NOPTS_VALUE)
+  else if (pPacket->pts != DVD_NOPTS_VALUE)
     dts = pPacket->pts;
 
   /* calculate some average duration */
-  if(pPacket->duration != DVD_NOPTS_VALUE)
+  if (pPacket->duration != DVD_NOPTS_VALUE)
     current.dur = pPacket->duration;
-  else if(dts != DVD_NOPTS_VALUE && current.dts != DVD_NOPTS_VALUE)
+  else if (dts != DVD_NOPTS_VALUE && current.dts != DVD_NOPTS_VALUE)
     current.dur = 0.1 * (current.dur * 9 + (dts - current.dts));
 
   current.dts = dts;
@@ -3179,10 +3184,12 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
 
 static void UpdateLimits(double& minimum, double& maximum, double dts)
 {
-  if(dts == DVD_NOPTS_VALUE)
+  if (dts == DVD_NOPTS_VALUE)
     return;
-  if(minimum == DVD_NOPTS_VALUE || minimum > dts) minimum = dts;
-  if(maximum == DVD_NOPTS_VALUE || maximum < dts) maximum = dts;
+  if (minimum == DVD_NOPTS_VALUE || minimum > dts)
+    minimum = dts;
+  if (maximum == DVD_NOPTS_VALUE || maximum < dts)
+    maximum = dts;
 }
 
 bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket)
@@ -3190,7 +3197,7 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
   if (m_playSpeed < DVD_PLAYSPEED_PAUSE)
     return false;
 
-  if( pPacket->dts == DVD_NOPTS_VALUE || current.dts == DVD_NOPTS_VALUE)
+  if (pPacket->dts == DVD_NOPTS_VALUE || current.dts == DVD_NOPTS_VALUE)
     return false;
 
   double mindts = DVD_NOPTS_VALUE, maxdts = DVD_NOPTS_VALUE;
@@ -3200,11 +3207,11 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
   UpdateLimits(mindts, maxdts, m_CurrentVideo.dts_end());
 
   /* if we don't have max and min, we can't do anything more */
-  if( mindts == DVD_NOPTS_VALUE || maxdts == DVD_NOPTS_VALUE )
+  if (mindts == DVD_NOPTS_VALUE || maxdts == DVD_NOPTS_VALUE)
     return false;
 
   double correction = 0.0;
-  if( pPacket->dts > maxdts + DVD_MSEC_TO_TIME(1000))
+  if (pPacket->dts > maxdts + DVD_MSEC_TO_TIME(1000))
   {
     CLog::Log(LOGDEBUG,
               "CVideoPlayer::CheckContinuity - resync forward :{}, prev:{:f}, curr:{:f}, diff:{:f}",
@@ -3221,7 +3228,7 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
         current.type, current.dts, pPacket->dts, pPacket->dts - current.dts);
     correction = pPacket->dts - current.dts_end();
   }
-  else if(pPacket->dts < current.dts)
+  else if (pPacket->dts < current.dts)
   {
     CLog::Log(LOGDEBUG,
               "CVideoPlayer::CheckContinuity - wrapback :{}, prev:{:f}, curr:{:f}, diff:{:f}",
@@ -3229,16 +3236,15 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
   }
 
   double lastdts = pPacket->dts;
-  if(correction != 0.0)
+  if (correction != 0.0)
   {
     // we want the dts values of two streams to close, or for one to be invalid (e.g. from a missing audio stream)
     double this_dts = pPacket->dts;
     double that_dts =
         current.type == StreamType::AUDIO ? m_CurrentVideo.lastdts : m_CurrentAudio.lastdts;
 
-    if (m_CurrentAudio.id == -1 || m_CurrentVideo.id == -1 ||
-       current.lastdts == DVD_NOPTS_VALUE ||
-       fabs(this_dts - that_dts) < DVD_MSEC_TO_TIME(1000))
+    if (m_CurrentAudio.id == -1 || m_CurrentVideo.id == -1 || current.lastdts == DVD_NOPTS_VALUE ||
+        fabs(this_dts - that_dts) < DVD_MSEC_TO_TIME(1000))
     {
       m_timeline.AddCorrection(pPacket, correction);
       lastdts = pPacket->dts;
@@ -3305,10 +3311,10 @@ bool CVideoPlayer::CheckSceneSkip(const CCurrentStream& current)
   if (!m_Edl.HasEdits())
     return false;
 
-  if(current.dts == DVD_NOPTS_VALUE)
+  if (current.dts == DVD_NOPTS_VALUE)
     return false;
 
-  if(current.inited == false)
+  if (current.inited == false)
     return false;
 
   const auto hasEdit = m_Edl.InEdit(GetEdlTime(current));
@@ -3357,14 +3363,13 @@ void CVideoPlayer::CheckAutoSceneSkip()
     return;
 
   // Check that there is an audio and video stream.
-  if((m_CurrentAudio.id < 0 || m_CurrentAudio.syncState != IDVDStreamPlayer::SYNC_INSYNC) ||
-     (m_CurrentVideo.id < 0 || m_CurrentVideo.syncState != IDVDStreamPlayer::SYNC_INSYNC))
+  if ((m_CurrentAudio.id < 0 || m_CurrentAudio.syncState != IDVDStreamPlayer::SYNC_INSYNC) ||
+      (m_CurrentVideo.id < 0 || m_CurrentVideo.syncState != IDVDStreamPlayer::SYNC_INSYNC))
     return;
 
   // If there is a startpts defined for either the audio or video stream then VideoPlayer is still
   // still decoding frames to get to the previously requested seek point.
-  if (m_CurrentAudio.inited == false ||
-      m_CurrentVideo.inited == false)
+  if (m_CurrentAudio.inited == false || m_CurrentVideo.inited == false)
     return;
 
   const std::chrono::milliseconds clock{GetTime()};
@@ -3489,27 +3494,34 @@ void CVideoPlayer::CheckAutoSceneSkip()
 
 void CVideoPlayer::SynchronizeDemuxer()
 {
-  if(IsCurrentThread())
+  if (IsCurrentThread())
     return;
-  if(!m_messenger.IsInited())
+  if (!m_messenger.IsInited())
     return;
 
-  auto message = std::make_shared<CDVDMsgGeneralSynchronize>(500ms, SYNCSOURCE_PLAYER);
+  const uint64_t triggerIdentity =
+      KODI::UTILS::FlightRecorderProfileIsEnabled(
+          KODI::UTILS::FlightRecorderProfile::AV_STARTUP_QUALIFICATION)
+          ? KODI::UTILS::NextFlightDiagnosticIdentity()
+          : 0;
+  auto message = std::make_shared<CDVDMsgGeneralSynchronize>(
+      500ms, SYNCSOURCE_PLAYER, m_timeline.Generation(), triggerIdentity,
+      CDVDMsgGeneralSynchronize::TriggerKind::DEMUXER_SYNCHRONIZE);
   m_messenger.Put(message);
   message->Wait(m_bStop, 0);
 }
 
 IDVDStreamPlayer* CVideoPlayer::GetStreamPlayer(unsigned int target)
 {
-  if(target == VideoPlayer_AUDIO)
+  if (target == VideoPlayer_AUDIO)
     return m_VideoPlayerAudio.get();
-  if(target == VideoPlayer_VIDEO)
+  if (target == VideoPlayer_VIDEO)
     return m_VideoPlayerVideo.get();
-  if(target == VideoPlayer_SUBTITLE)
+  if (target == VideoPlayer_SUBTITLE)
     return m_VideoPlayerSubtitle.get();
-  if(target == VideoPlayer_TELETEXT)
+  if (target == VideoPlayer_TELETEXT)
     return m_VideoPlayerTeletext.get();
-  if(target == VideoPlayer_RDS)
+  if (target == VideoPlayer_RDS)
     return m_VideoPlayerRadioRDS.get();
   if (target == VideoPlayer_ID3)
     return m_VideoPlayerAudioID3.get();
@@ -3519,7 +3531,7 @@ IDVDStreamPlayer* CVideoPlayer::GetStreamPlayer(unsigned int target)
 void CVideoPlayer::SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int target)
 {
   IDVDStreamPlayer* player = GetStreamPlayer(target);
-  if(player)
+  if (player)
     player->SendMessage(std::move(pMsg), 0);
 }
 
@@ -3561,22 +3573,20 @@ void CVideoPlayer::OnExit()
 
   CloseStream(m_CurrentAudio, !m_bAbortRequest);
   CloseStream(m_CurrentVideo, !m_bAbortRequest);
-  CloseStream(m_CurrentTeletext,!m_bAbortRequest);
+  CloseStream(m_CurrentTeletext, !m_bAbortRequest);
   CloseStream(m_CurrentRadioRDS, !m_bAbortRequest);
   CloseStream(m_CurrentAudioID3, !m_bAbortRequest);
   // the generalization principle was abused for subtitle player. actually it is not a stream player like
   // video and audio. subtitle player does not run on its own thread, hence waitForBuffers makes
   // no sense here. waitForBuffers is abused to clear overlay container (false clears container)
   // subtitles are added from video player. after video player has finished, overlays have to be cleared.
-  CloseStream(m_CurrentSubtitle, false);  // clear overlay container
+  CloseStream(m_CurrentSubtitle, false); // clear overlay container
 
   CServiceBroker::GetWinSystem()->UnregisterRenderLoop(this);
 
-  IPlayerCallback *cb = &m_callback;
+  IPlayerCallback* cb = &m_callback;
   CVideoSettings vs = m_processInfo->GetVideoSettings();
-  m_outboundEvents->Submit([=]() {
-    cb->StoreVideoSettings(fileItem, vs);
-  });
+  m_outboundEvents->Submit([=]() { cb->StoreVideoSettings(fileItem, vs); });
 
   CBookmark bookmark;
   bookmark.totalTimeInSeconds = 0;
@@ -3588,9 +3598,7 @@ void CVideoPlayer::OnExit()
   }
   bookmark.player = m_name;
   bookmark.playerState = GetPlayerState();
-  m_outboundEvents->Submit([=]() {
-    cb->OnPlayerCloseFile(fileItem, bookmark);
-  });
+  m_outboundEvents->Submit([=]() { cb->OnPlayerCloseFile(fileItem, bookmark); });
 
   // destroy objects
   m_renderManager.Flush(false, {RenderFlushReason::SHUTDOWN});
@@ -3612,14 +3620,16 @@ void CVideoPlayer::OnExit()
 
   bool error = m_error;
   bool close = m_bCloseRequest;
-  m_outboundEvents->Submit([=]() {
-    if (close)
-      cb->OnPlayBackStopped();
-    else if (error)
-      cb->OnPlayBackError();
-    else
-      cb->OnPlayBackEnded();
-  });
+  m_outboundEvents->Submit(
+      [=]()
+      {
+        if (close)
+          cb->OnPlayBackStopped();
+        else if (error)
+          cb->OnPlayBackError();
+        else
+          cb->OnPlayBackEnded();
+      });
 }
 
 void CVideoPlayer::HandleMessages()
@@ -3633,13 +3643,11 @@ void CVideoPlayer::HandleMessages()
     {
       CDVDMsgOpenFile& msg(*std::static_pointer_cast<CDVDMsgOpenFile>(pMsg));
 
-      IPlayerCallback *cb = &m_callback;
+      IPlayerCallback* cb = &m_callback;
       CFileItem fileItem(m_item);
       UpdateFileItemStreamDetails(fileItem, UpdateStreamDetails::UPDATE_IF_FLAGGED);
       CVideoSettings vs = m_processInfo->GetVideoSettings();
-      m_outboundEvents->Submit([=]() {
-        cb->StoreVideoSettings(fileItem, vs);
-      });
+      m_outboundEvents->Submit([=]() { cb->StoreVideoSettings(fileItem, vs); });
 
       CBookmark bookmark;
       bookmark.totalTimeInSeconds = 0;
@@ -3651,18 +3659,14 @@ void CVideoPlayer::HandleMessages()
       }
       bookmark.player = m_name;
       bookmark.playerState = GetPlayerState();
-      m_outboundEvents->Submit([=]() {
-        cb->OnPlayerCloseFile(fileItem, bookmark);
-      });
+      m_outboundEvents->Submit([=]() { cb->OnPlayerCloseFile(fileItem, bookmark); });
 
       m_item = msg.GetItem();
       m_playerOptions = msg.GetOptions();
 
-      m_processInfo->SetPlayTimes(0,0,0,0);
+      m_processInfo->SetPlayTimes(0, 0, 0, 0);
 
-      m_outboundEvents->Submit([this]() {
-        m_callback.OnPlayBackStarted(m_item);
-      });
+      m_outboundEvents->Submit([this]() { m_callback.OnPlayBackStarted(m_item); });
 
       FlushBuffers(DVD_NOPTS_VALUE, true, true);
       m_renderManager.Flush(false, {RenderFlushReason::RECONFIGURE});
@@ -3679,23 +3683,17 @@ void CVideoPlayer::HandleMessages()
       Prepare();
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) &&
-        m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) == 0 &&
-        m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER) == 0)
+             m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) == 0 &&
+             m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER) == 0)
     {
       CDVDMsgPlayerSeek& msg(*std::static_pointer_cast<CDVDMsgPlayerSeek>(pMsg));
 
-      CLog::Log(
-          LOGINFO,
-          "SEEKTRACE request targetMs={} backward={} accurate={} sync={} trickplay={} "
-          "relative={} timeline={} clock={:.3f}",
-          msg.GetTime(),
-          msg.GetBackward(),
-          msg.GetAccurate(),
-          msg.GetSync(),
-          msg.GetTrickPlay(),
-          msg.GetRelative(),
-          m_clock.GetTimelineGeneration(),
-          m_clock.GetClock());
+      CLog::Log(LOGINFO,
+                "SEEKTRACE request targetMs={} backward={} accurate={} sync={} trickplay={} "
+                "relative={} timeline={} clock={:.3f}",
+                msg.GetTime(), msg.GetBackward(), msg.GetAccurate(), msg.GetSync(),
+                msg.GetTrickPlay(), msg.GetRelative(), m_clock.GetTimelineGeneration(),
+                m_clock.GetClock());
 
       if (!m_State.canseek)
       {
@@ -3704,12 +3702,10 @@ void CVideoPlayer::HandleMessages()
       }
 
       // skip seeks if player has not finished the last seek
-      if (m_CurrentVideo.id >= 0 &&
-          m_CurrentVideo.syncState != IDVDStreamPlayer::SYNC_INSYNC)
+      if (m_CurrentVideo.id >= 0 && m_CurrentVideo.syncState != IDVDStreamPlayer::SYNC_INSYNC)
       {
         double now = m_clock.GetAbsoluteClock();
-        if (m_playSpeed == DVD_PLAYSPEED_NORMAL &&
-            (now - m_State.lastSeek)/1000 < 2000 &&
+        if (m_playSpeed == DVD_PLAYSPEED_NORMAL && (now - m_State.lastSeek) / 1000 < 2000 &&
             !msg.GetAccurate())
         {
           m_processInfo->SetStateSeeking(false);
@@ -3741,15 +3737,15 @@ void CVideoPlayer::HandleMessages()
       //! of the desired segment. With the current approach calculated time may point
       //! to nirvana
       if (m_pInputStream->GetIPosTime() == nullptr)
-        time -= m_State.time_offset/1000l;
+        time -= m_State.time_offset / 1000l;
 
       CLog::Log(LOGDEBUG, "demuxer seek to: {:f}", time);
       if (m_pDemuxer && m_pDemuxer->SeekTime(time, msg.GetBackward(), &start))
       {
         CLog::Log(LOGDEBUG, "demuxer seek to: {:f}, success", time);
-        if(m_pSubtitleDemuxer)
+        if (m_pSubtitleDemuxer)
         {
-          if(!m_pSubtitleDemuxer->SeekTime(time, msg.GetBackward()))
+          if (!m_pSubtitleDemuxer->SeekTime(time, msg.GetBackward()))
             CLog::Log(LOGDEBUG, "failed to seek subtitle demuxer: {:f}, success", time);
         }
         // dts after successful seek
@@ -3759,25 +3755,17 @@ void CVideoPlayer::HandleMessages()
         m_State.dts = start;
         m_State.lastSeek = m_clock.GetAbsoluteClock();
 
-        CLog::Log(
-            LOGINFO,
-            "SEEKTRACE demux-complete targetMs={} startPts={:.3f} backward={} "
-            "accurate={} sync={} timelineBeforeFlush={}",
-            time,
-            start,
-            msg.GetBackward(),
-            msg.GetAccurate(),
-            msg.GetSync(),
-            m_clock.GetTimelineGeneration());
+        CLog::Log(LOGINFO,
+                  "SEEKTRACE demux-complete targetMs={} startPts={:.3f} backward={} "
+                  "accurate={} sync={} timelineBeforeFlush={}",
+                  time, start, msg.GetBackward(), msg.GetAccurate(), msg.GetSync(),
+                  m_clock.GetTimelineGeneration());
 
         FlushBuffers(start, msg.GetAccurate(), msg.GetSync(), VideoFlushPolicy::INVALIDATE,
                      KODI::VIDEO::VideoLifecycleTransitionReason::SEEK);
 
-        CLog::Log(LOGINFO,
-                  "SEEKTRACE flush-complete targetMs={} startPts={:.3f} timeline={}",
-                  time,
-                  start,
-                  m_clock.GetTimelineGeneration());
+        CLog::Log(LOGINFO, "SEEKTRACE flush-complete targetMs={} startPts={:.3f} timeline={}", time,
+                  start, m_clock.GetTimelineGeneration());
       }
       else if (m_pDemuxer)
       {
@@ -3788,21 +3776,16 @@ void CVideoPlayer::HandleMessages()
 
         m_State.dts = start;
 
-        CLog::Log(
-            LOGWARNING,
-            "SEEKTRACE demux-fallback targetMs={} startPts={:.3f} timelineBeforeFlush={}",
-            time,
-            start,
-            m_clock.GetTimelineGeneration());
+        CLog::Log(LOGWARNING,
+                  "SEEKTRACE demux-fallback targetMs={} startPts={:.3f} timelineBeforeFlush={}",
+                  time, start, m_clock.GetTimelineGeneration());
 
         FlushBuffers(start, false, true, VideoFlushPolicy::INVALIDATE,
                      KODI::VIDEO::VideoLifecycleTransitionReason::SEEK);
 
         CLog::Log(LOGWARNING,
-                  "SEEKTRACE fallback-flush-complete targetMs={} startPts={:.3f} timeline={}",
-                  time,
-                  start,
-                  m_clock.GetTimelineGeneration());
+                  "SEEKTRACE fallback-flush-complete targetMs={} startPts={:.3f} timeline={}", time,
+                  start, m_clock.GetTimelineGeneration());
 
         if (m_playSpeed != DVD_PLAYSPEED_PAUSE)
         {
@@ -3811,13 +3794,13 @@ void CVideoPlayer::HandleMessages()
       }
 
       // set flag to indicate we have finished a seeking request
-      if(!msg.GetTrickPlay())
+      if (!msg.GetTrickPlay())
       {
         m_processInfo->SeekFinished(0);
       }
 
       // dvd's will issue a HOP_CHANNEL that we need to skip
-      if(m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+      if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
         m_dvd.state = DVDSTATE_SEEK;
 
       m_processInfo->SetStateSeeking(false);
@@ -3911,9 +3894,9 @@ void CVideoPlayer::HandleMessages()
       m_CurrentSubtitle.stream = NULL;
 
       // we need to reset the demuxer, probably because the streams have changed
-      if(m_pDemuxer)
+      if (m_pDemuxer)
         m_pDemuxer->Reset();
-      if(m_pSubtitleDemuxer)
+      if (m_pSubtitleDemuxer)
         m_pSubtitleDemuxer->Reset();
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SET_AUDIOSTREAM))
@@ -3921,12 +3904,14 @@ void CVideoPlayer::HandleMessages()
       auto pMsg2 = std::static_pointer_cast<CDVDMsgPlayerSetAudioStream>(pMsg);
 
       SelectionStream& st = m_SelectionStreams.Get(StreamType::AUDIO, pMsg2->GetStreamId());
-      if(st.source != STREAM_SOURCE_NONE)
+      if (st.source != STREAM_SOURCE_NONE)
       {
-        if(st.source == STREAM_SOURCE_NAV && m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+        if (st.source == STREAM_SOURCE_NAV && m_pInputStream &&
+            m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
         {
-          std::shared_ptr<CDVDInputStreamNavigator> pStream = std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
-          if(pStream->SetActiveAudioStream(st.id))
+          std::shared_ptr<CDVDInputStreamNavigator> pStream =
+              std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
+          if (pStream->SetActiveAudioStream(st.id))
           {
             m_dvd.iSelectedAudioStream = -1;
             CloseStream(m_CurrentAudio, false);
@@ -3962,9 +3947,11 @@ void CVideoPlayer::HandleMessages()
       SelectionStream& st = m_SelectionStreams.Get(StreamType::VIDEO, pMsg2->GetStreamId());
       if (st.source != STREAM_SOURCE_NONE)
       {
-        if (st.source == STREAM_SOURCE_NAV && m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+        if (st.source == STREAM_SOURCE_NAV && m_pInputStream &&
+            m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
         {
-          std::shared_ptr<CDVDInputStreamNavigator> pStream = std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
+          std::shared_ptr<CDVDInputStreamNavigator> pStream =
+              std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
           if (pStream->SetAngle(st.id))
           {
             m_dvd.iSelectedVideoStream = st.id;
@@ -3997,12 +3984,14 @@ void CVideoPlayer::HandleMessages()
       auto pMsg2 = std::static_pointer_cast<CDVDMsgPlayerSetSubtitleStream>(pMsg);
 
       SelectionStream& st = m_SelectionStreams.Get(StreamType::SUBTITLE, pMsg2->GetStreamId());
-      if(st.source != STREAM_SOURCE_NONE)
+      if (st.source != STREAM_SOURCE_NONE)
       {
-        if(st.source == STREAM_SOURCE_NAV && m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+        if (st.source == STREAM_SOURCE_NAV && m_pInputStream &&
+            m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
         {
-          std::shared_ptr<CDVDInputStreamNavigator> pStream = std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
-          if(pStream->SetActiveSubtitleStream(st.id))
+          std::shared_ptr<CDVDInputStreamNavigator> pStream =
+              std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
+          if (pStream->SetActiveSubtitleStream(st.id))
           {
             m_dvd.iSelectedSPUStream = -1;
             CloseStream(m_CurrentSubtitle, false);
@@ -4076,9 +4065,10 @@ void CVideoPlayer::HandleMessages()
 
       auto pMsgPlayerSetState = std::static_pointer_cast<CDVDMsgPlayerSetState>(pMsg);
 
-      if (std::shared_ptr<CDVDInputStream::IMenus> ptr = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream))
+      if (std::shared_ptr<CDVDInputStream::IMenus> ptr =
+              std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream))
       {
-        if(ptr->SetState(pMsgPlayerSetState->GetState()))
+        if (ptr->SetState(pMsgPlayerSetState->GetState()))
         {
           m_dvd.state = DVDSTATE_NORMAL;
           m_dvd.iDVDStillStartTime = {};
@@ -4112,7 +4102,8 @@ void CVideoPlayer::HandleMessages()
         m_State.timestamp = m_clock.GetAbsoluteClock();
       }
 
-      if (speed != DVD_PLAYSPEED_PAUSE && m_playSpeed != DVD_PLAYSPEED_PAUSE && speed != m_playSpeed)
+      if (speed != DVD_PLAYSPEED_PAUSE && m_playSpeed != DVD_PLAYSPEED_PAUSE &&
+          speed != m_playSpeed)
       {
         m_callback.OnPlayBackSpeedChanged(speed / DVD_PLAYSPEED_NORMAL);
         m_processInfo->SeekFinished(0);
@@ -4120,7 +4111,8 @@ void CVideoPlayer::HandleMessages()
 
       if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_PVRMANAGER) && speed != m_playSpeed)
       {
-        std::shared_ptr<CInputStreamPVRBase> pvrinputstream = std::static_pointer_cast<CInputStreamPVRBase>(m_pInputStream);
+        std::shared_ptr<CInputStreamPVRBase> pvrinputstream =
+            std::static_pointer_cast<CInputStreamPVRBase>(m_pInputStream);
         pvrinputstream->Pause(speed == 0);
       }
 
@@ -4143,14 +4135,11 @@ void CVideoPlayer::HandleMessages()
       {
         m_pendingTrickplayRecoveryBackward = m_playSpeed < 0;
 
-        CLog::Log(LOGWARNING,
-                  "TRICKPLAYRECOVERY preserved-through-pause oldSpeed={} backward={}",
-                  m_playSpeed,
-                  *m_pendingTrickplayRecoveryBackward);
+        CLog::Log(LOGWARNING, "TRICKPLAYRECOVERY preserved-through-pause oldSpeed={} backward={}",
+                  m_playSpeed, *m_pendingTrickplayRecoveryBackward);
       }
 
-      const bool hasPendingTrickplayRecovery =
-          m_pendingTrickplayRecoveryBackward.has_value();
+      const bool hasPendingTrickplayRecovery = m_pendingTrickplayRecoveryBackward.has_value();
 
       // Seek when returning to normal 1.0x or tempo play from FF/RW.
       // This includes a recovery obligation preserved across an intervening
@@ -4172,10 +4161,7 @@ void CVideoPlayer::HandleMessages()
         CLog::Log(LOGWARNING,
                   "TRICKPLAYRECOVERY enqueue source={} targetMs={:.3f} backward={} "
                   "oldSpeed={} requested={}",
-                  wasFFRW ? "direct-ffrw" : "paused-ffrw",
-                  iTime,
-                  recoveryBackward,
-                  m_playSpeed,
+                  wasFFRW ? "direct-ffrw" : "paused-ffrw", iTime, recoveryBackward, m_playSpeed,
                   speed);
 
         CDVDMsgPlayerSeek::CMode mode;
@@ -4198,11 +4184,7 @@ void CVideoPlayer::HandleMessages()
       CLog::Log(LOGWARNING,
                 "PLAYSPEED command old={} requested={} tempo={} caching={} "
                 "streamSpeed={} clockPaused={}",
-                m_playSpeed,
-                speed,
-                isTempoSpeed,
-                static_cast<int>(m_caching),
-                m_streamPlayerSpeed,
+                m_playSpeed, speed, isTempoSpeed, static_cast<int>(m_caching), m_streamPlayerSpeed,
                 m_clock.IsPlaybackClockPaused());
 
       m_playSpeed = speed;
@@ -4216,16 +4198,11 @@ void CVideoPlayer::HandleMessages()
       CLog::Log(LOGWARNING,
                 "PLAYSPEED applied current={} caching={} streamSpeed={} "
                 "clockPaused={} clockSpeed={:.6f}",
-                m_playSpeed,
-                static_cast<int>(m_caching),
-                m_streamPlayerSpeed,
-                m_clock.IsPlaybackClockPaused(),
-                m_clock.GetClockSpeed());
+                m_playSpeed, static_cast<int>(m_caching), m_streamPlayerSpeed,
+                m_clock.IsPlaybackClockPaused(), m_clock.GetClockSpeed());
 
-        m_VideoPlayerVideo->LogPresentationState(
-            speed == DVD_PLAYSPEED_PAUSE
-                ? "play-speed paused"
-                : "play-speed resumed");
+      m_VideoPlayerVideo->LogPresentationState(speed == DVD_PLAYSPEED_PAUSE ? "play-speed paused"
+                                                                            : "play-speed resumed");
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_FRAME_ADVANCE))
     {
@@ -4301,10 +4278,8 @@ void CVideoPlayer::HandleMessages()
       CServiceBroker::GetDataCacheCore().SignalAudioInfoChange();
       CServiceBroker::GetDataCacheCore().SignalVideoInfoChange();
       CServiceBroker::GetDataCacheCore().SignalSubtitleInfoChange();
-      IPlayerCallback *cb = &m_callback;
-      m_outboundEvents->Submit([=]() {
-        cb->OnAVChange();
-      });
+      IPlayerCallback* cb = &m_callback;
+      m_outboundEvents->Submit([=]() { cb->OnAVChange(); });
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_ABORT))
     {
@@ -4318,7 +4293,7 @@ void CVideoPlayer::HandleMessages()
 
 void CVideoPlayer::SetCaching(ECacheState state)
 {
-  if(state == CACHESTATE_FLUSH)
+  if (state == CACHESTATE_FLUSH)
   {
     CacheInfo cache = GetCachingTimes();
     if (cache.valid)
@@ -4327,18 +4302,14 @@ void CVideoPlayer::SetCaching(ECacheState state)
       state = CACHESTATE_INIT;
   }
 
-  if(m_caching == state)
+  if (m_caching == state)
     return;
 
   CLog::Log(LOGINFO,
             "CACHESTATE transition old={} new={} playSpeed={} streamSpeed={} clockPaused={}",
-            static_cast<int>(m_caching),
-            static_cast<int>(state),
-            m_playSpeed,
-            m_streamPlayerSpeed,
+            static_cast<int>(m_caching), static_cast<int>(state), m_playSpeed, m_streamPlayerSpeed,
             m_clock.IsPlaybackClockPaused());
-  if (state == CACHESTATE_FULL ||
-      state == CACHESTATE_INIT)
+  if (state == CACHESTATE_FULL || state == CACHESTATE_INIT)
   {
     m_clock.SetSpeed(DVD_PLAYSPEED_PAUSE);
 
@@ -4349,8 +4320,7 @@ void CVideoPlayer::SetCaching(ECacheState state)
     m_cachingTimer.Set(5000ms);
   }
 
-  if (state == CACHESTATE_PLAY ||
-     (state == CACHESTATE_DONE && m_caching != CACHESTATE_PLAY))
+  if (state == CACHESTATE_PLAY || (state == CACHESTATE_DONE && m_caching != CACHESTATE_PLAY))
   {
     m_clock.SetSpeed(m_playSpeed);
     m_VideoPlayerAudio->SetSpeed(m_playSpeed);
@@ -4361,13 +4331,11 @@ void CVideoPlayer::SetCaching(ECacheState state)
 
   m_clock.SetSpeedAdjust(0);
 
-  CLog::Log(LOGINFO,
-            "CACHESTATE applied state={} playSpeed={} streamSpeed={} clockPaused={} clockSpeed={:.6f}",
-            static_cast<int>(m_caching),
-            m_playSpeed,
-            m_streamPlayerSpeed,
-            m_clock.IsPlaybackClockPaused(),
-            m_clock.GetClockSpeed());
+  CLog::Log(
+      LOGINFO,
+      "CACHESTATE applied state={} playSpeed={} streamSpeed={} clockPaused={} clockSpeed={:.6f}",
+      static_cast<int>(m_caching), m_playSpeed, m_streamPlayerSpeed,
+      m_clock.IsPlaybackClockPaused(), m_clock.GetClockSpeed());
 
   if (state == CACHESTATE_PLAY || state == CACHESTATE_DONE)
     m_VideoPlayerVideo->LogPresentationState("cache resumed");
@@ -4377,7 +4345,7 @@ void CVideoPlayer::SetPlaySpeed(int speed)
 {
   if (IsPlaying())
   {
-    CDVDMsgPlayerSetSpeed::SpeedParams params = { speed, false };
+    CDVDMsgPlayerSetSpeed::SpeedParams params = {speed, false};
     m_messenger.Put(std::make_shared<CDVDMsgPlayerSetSpeed>(params));
   }
   else
@@ -4688,7 +4656,7 @@ float CVideoPlayer::GetPercentage()
 float CVideoPlayer::GetCachePercentage() const
 {
   std::unique_lock lock(m_StateSection);
-  return (float) (m_State.cache_offset * 100); // NOTE: Percentage returned is relative
+  return (float)(m_State.cache_offset * 100); // NOTE: Percentage returned is relative
 }
 
 void CVideoPlayer::SetAVDelay(float fValue)
@@ -4710,14 +4678,15 @@ void CVideoPlayer::SetSubTitleDelay(float fValue)
 
 float CVideoPlayer::GetSubTitleDelay()
 {
-  return (float) -m_VideoPlayerVideo->GetSubtitleDelay() / DVD_TIME_BASE;
+  return (float)-m_VideoPlayerVideo->GetSubtitleDelay() / DVD_TIME_BASE;
 }
 
 bool CVideoPlayer::GetSubtitleVisible() const
 {
   if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
   {
-    std::shared_ptr<CDVDInputStreamNavigator> pStream = std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
+    std::shared_ptr<CDVDInputStreamNavigator> pStream =
+        std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
     return pStream->IsSubtitleStreamEnabled();
   }
 
@@ -4755,7 +4724,8 @@ void CVideoPlayer::SetSubtitleVisibleInternal(bool bVisible)
   m_VideoPlayerVideo->EnableSubtitle(bVisible);
 
   if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
-    std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream)->EnableSubtitleStream(bVisible);
+    std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream)
+        ->EnableSubtitleStream(bVisible);
 
   CServiceBroker::GetDataCacheCore().SignalSubtitleInfoChange();
 }
@@ -4782,7 +4752,7 @@ bool CVideoPlayer::HasTeletextCache() const
 void CVideoPlayer::LoadPage(int p, int sp, unsigned char* buffer)
 {
   if (m_CurrentTeletext.id < 0)
-      return;
+    return;
 
   return m_VideoPlayerTeletext->LoadPage(p, sp, buffer);
 }
@@ -4846,10 +4816,7 @@ void CVideoPlayer::SetSpeed(float speed)
   CLog::Log(LOGWARNING,
             "PLAYSPEED request external={} current={} caching={} streamSpeed={} "
             "clockPaused={}",
-            speed,
-            m_playSpeed,
-            static_cast<int>(m_caching),
-            m_streamPlayerSpeed,
+            speed, m_playSpeed, static_cast<int>(m_caching), m_streamPlayerSpeed,
             m_clock.IsPlaybackClockPaused());
 
   // can't rewind in menu as seeking isn't possible
@@ -4896,7 +4863,7 @@ void CVideoPlayer::SetTempo(float tempo)
   if (m_processInfo->IsTempoAllowed(tempo))
   {
     int speed = tempo * DVD_PLAYSPEED_NORMAL;
-    CDVDMsgPlayerSetSpeed::SpeedParams params = { speed, true };
+    CDVDMsgPlayerSetSpeed::SpeedParams params = {speed, true};
     m_messenger.Put(std::make_shared<CDVDMsgPlayerSetSpeed>(params));
 
     m_processInfo->SetNewTempo(tempo);
@@ -4917,14 +4884,15 @@ bool CVideoPlayer::SupportsTempo() const
   return m_State.cantempo;
 }
 
-bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iStream, int source, bool reset /*= true*/)
+bool CVideoPlayer::OpenStream(
+    CCurrentStream& current, int64_t demuxerId, int iStream, int source, bool reset /*= true*/)
 {
   CDemuxStream* stream = NULL;
   CDVDStreamInfo hint;
 
   CLog::Log(LOGINFO, "Opening stream: {} source: {}", iStream, source);
 
-  if(STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX_SUB)
+  if (STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX_SUB)
   {
     int index = m_SelectionStreams.TypeIndexOf(current.type, source, demuxerId, iStream);
     if (index < 0)
@@ -4943,35 +4911,35 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
     m_pSubtitleDemuxer = demux->second;
 
     double pts = m_VideoPlayerVideo->GetCurrentPts();
-    if(pts == DVD_NOPTS_VALUE)
+    if (pts == DVD_NOPTS_VALUE)
       pts = m_CurrentVideo.dts;
-    if(pts == DVD_NOPTS_VALUE)
+    if (pts == DVD_NOPTS_VALUE)
       pts = 0;
     pts = m_timeline.ToSource(pts);
     if (!m_pSubtitleDemuxer->SeekTime((int)(1000.0 * pts / (double)DVD_TIME_BASE)))
       CLog::Log(LOGDEBUG, "{} - failed to start subtitle demuxing from: {:f}", __FUNCTION__, pts);
     stream = m_pSubtitleDemuxer->GetStream(demuxerId, iStream);
-    if(!stream || stream->disabled)
+    if (!stream || stream->disabled)
       return false;
 
     m_pSubtitleDemuxer->EnableStream(demuxerId, iStream, true);
 
     hint.Assign(*stream, true);
   }
-  else if(STREAM_SOURCE_MASK(source) == STREAM_SOURCE_TEXT)
+  else if (STREAM_SOURCE_MASK(source) == STREAM_SOURCE_TEXT)
   {
     int index = m_SelectionStreams.TypeIndexOf(current.type, source, demuxerId, iStream);
-    if(index < 0)
+    if (index < 0)
       return false;
 
     hint.Clear();
     hint.filename = m_SelectionStreams.Get(current.type, index).filename;
     hint.fpsscale = m_CurrentVideo.hint.fpsscale;
-    hint.fpsrate  = m_CurrentVideo.hint.fpsrate;
+    hint.fpsrate = m_CurrentVideo.hint.fpsrate;
   }
-  else if(STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX)
+  else if (STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX)
   {
-    if(!m_pDemuxer)
+    if (!m_pDemuxer)
       return false;
 
     m_pDemuxer->OpenStream(demuxerId, iStream);
@@ -4989,23 +4957,23 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
       hint.sourceCodedFormat.container = m_pDemuxer->GetSourceContainerFormat();
     }
 
-    if(m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+    if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
       hint.filename = "dvd";
   }
-  else if(STREAM_SOURCE_MASK(source) == STREAM_SOURCE_VIDEOMUX)
+  else if (STREAM_SOURCE_MASK(source) == STREAM_SOURCE_VIDEOMUX)
   {
-    if(!m_pCCDemuxer)
+    if (!m_pCCDemuxer)
       return false;
 
     stream = m_pCCDemuxer->GetStream(iStream);
-    if(!stream || stream->disabled)
+    if (!stream || stream->disabled)
       return false;
 
     hint.Assign(*stream, false);
   }
 
   bool res;
-  switch(current.type)
+  switch (current.type)
   {
     case StreamType::AUDIO:
       res = OpenAudioStream(hint, reset);
@@ -5064,12 +5032,12 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
     current.lastdts = DVD_NOPTS_VALUE;
     if (oldId >= 0 && current.avsync != CCurrentStream::AV_SYNC_FORCE)
       current.avsync = CCurrentStream::AV_SYNC_CHECK;
-    if(stream)
+    if (stream)
       current.changes = stream->changes;
   }
   else
   {
-    if(stream)
+    if (stream)
     {
       /* mark stream as disabled, to disallow further attempts*/
       CLog::Log(LOGWARNING, "{} - Unsupported stream {}. Stream disabled.", __FUNCTION__,
@@ -5096,11 +5064,10 @@ bool CVideoPlayer::OpenAudioStream(CDVDStreamInfo& hint, bool reset)
 {
   m_syncStartPtsWait.reset();
   IDVDStreamPlayer* player = GetStreamPlayer(m_CurrentAudio.player);
-  if(player == nullptr)
+  if (player == nullptr)
     return false;
 
-  if(m_CurrentAudio.id < 0 ||
-     m_CurrentAudio.hint != hint)
+  if (m_CurrentAudio.id < 0 || m_CurrentAudio.hint != hint)
   {
     if (!player->OpenStream(hint))
       return false;
@@ -5129,7 +5096,8 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
   if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
   {
     /* set aspect ratio as requested by navigator for dvd's */
-    float aspect = std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream)->GetVideoAspectRatio();
+    float aspect =
+        std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream)->GetVideoAspectRatio();
     if (aspect != 0.0f)
     {
       hint.aspect = static_cast<double>(aspect);
@@ -5142,7 +5110,8 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
     // set framerate if not set by demuxer
     if (hint.fpsrate == 0 || hint.fpsscale == 0)
     {
-      int fpsidx = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_PVRPLAYBACK_FPS);
+      int fpsidx = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+          CSettings::SETTING_PVRPLAYBACK_FPS);
       if (fpsidx == 1)
       {
         hint.fpsscale = 1000;
@@ -5156,16 +5125,17 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
     }
   }
 
-  std::shared_ptr<CDVDInputStream::IMenus> pMenus = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
-  if(pMenus && pMenus->IsInMenu())
+  std::shared_ptr<CDVDInputStream::IMenus> pMenus =
+      std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
+  if (pMenus && pMenus->IsInMenu())
     hint.stills = true;
 
   if (hint.stereo_mode.empty())
   {
-    CGUIComponent *gui = CServiceBroker::GetGUI();
+    CGUIComponent* gui = CServiceBroker::GetGUI();
     if (gui != nullptr)
     {
-      const CStereoscopicsManager &stereoscopicsManager = gui->GetStereoscopicsManager();
+      const CStereoscopicsManager& stereoscopicsManager = gui->GetStereoscopicsManager();
       hint.stereo_mode = stereoscopicsManager.DetectStereoModeByString(m_item.GetPath());
     }
   }
@@ -5178,24 +5148,25 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
       CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenRoot() && hint.fpsrate != 0 &&
       hint.fpsscale != 0)
   {
-    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF)
+    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+            CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF)
     {
       const double framerate = DVD_TIME_BASE / CDVDCodecUtils::NormalizeFrameduration(
                                                    (double)DVD_TIME_BASE * hint.fpsscale /
                                                    (hint.fpsrate * (hint.interlaced ? 2 : 1)));
 
-      RESOLUTION res = CResolutionUtils::ChooseBestResolution(static_cast<float>(framerate), hint.width, hint.height, !hint.stereo_mode.empty());
+      RESOLUTION res = CResolutionUtils::ChooseBestResolution(
+          static_cast<float>(framerate), hint.width, hint.height, !hint.stereo_mode.empty());
       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
       m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode);
     }
   }
 
   IDVDStreamPlayer* player = GetStreamPlayer(m_CurrentVideo.player);
-  if(player == nullptr)
+  if (player == nullptr)
     return false;
 
-  if(m_CurrentVideo.id < 0 ||
-     m_CurrentVideo.hint != hint)
+  if (m_CurrentVideo.id < 0 || m_CurrentVideo.hint != hint)
   {
     if (hint.codec == AV_CODEC_ID_MPEG2VIDEO || hint.codec == AV_CODEC_ID_H264)
       m_pCCDemuxer.reset();
@@ -5209,7 +5180,8 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
     m_Edl.Clear();
     float fFramesPerSecond = 0.0f;
     if (m_CurrentVideo.hint.fpsscale > 0.0f)
-      fFramesPerSecond = static_cast<float>(m_CurrentVideo.hint.fpsrate) / static_cast<float>(m_CurrentVideo.hint.fpsscale);
+      fFramesPerSecond = static_cast<float>(m_CurrentVideo.hint.fpsrate) /
+                         static_cast<float>(m_CurrentVideo.hint.fpsscale);
     m_Edl.ReadEditDecisionLists(m_item, fFramesPerSecond, GetSourceStreamLength());
     CServiceBroker::GetDataCacheCore().SetEditList(m_Edl.GetEditList());
     CServiceBroker::GetDataCacheCore().SetCuts(m_Edl.GetCutMarkers());
@@ -5248,11 +5220,10 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
 bool CVideoPlayer::OpenSubtitleStream(const CDVDStreamInfo& hint)
 {
   IDVDStreamPlayer* player = GetStreamPlayer(m_CurrentSubtitle.player);
-  if(player == nullptr)
+  if (player == nullptr)
     return false;
 
-  if(m_CurrentSubtitle.id < 0 ||
-     m_CurrentSubtitle.hint != hint)
+  if (m_CurrentSubtitle.id < 0 || m_CurrentSubtitle.hint != hint)
   {
     if (!player->OpenStream(hint))
       return false;
@@ -5293,11 +5264,10 @@ bool CVideoPlayer::OpenTeletextStream(CDVDStreamInfo& hint)
     return false;
 
   IDVDStreamPlayer* player = GetStreamPlayer(m_CurrentTeletext.player);
-  if(player == nullptr)
+  if (player == nullptr)
     return false;
 
-  if(m_CurrentTeletext.id < 0 ||
-     m_CurrentTeletext.hint != hint)
+  if (m_CurrentTeletext.id < 0 || m_CurrentTeletext.hint != hint)
   {
     if (!player->OpenStream(hint))
       return false;
@@ -5312,11 +5282,10 @@ bool CVideoPlayer::OpenRadioRDSStream(CDVDStreamInfo& hint)
     return false;
 
   IDVDStreamPlayer* player = GetStreamPlayer(m_CurrentRadioRDS.player);
-  if(player == nullptr)
+  if (player == nullptr)
     return false;
 
-  if(m_CurrentRadioRDS.id < 0 ||
-     m_CurrentRadioRDS.hint != hint)
+  if (m_CurrentRadioRDS.id < 0 || m_CurrentRadioRDS.hint != hint)
   {
     if (!player->OpenStream(hint))
       return false;
@@ -5350,7 +5319,7 @@ bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers)
 
   CLog::Log(LOGINFO, "Closing stream player {}", current.player);
 
-  if(bWaitForBuffers)
+  if (bWaitForBuffers)
     SetCaching(CACHESTATE_DONE);
 
   //! @todo: CloseStream() primarily closes a stream player. SetEnableStream()
@@ -5379,13 +5348,11 @@ void CVideoPlayer::FlushBuffers(double pts,
                                 VideoFlushPolicy videoPolicy,
                                 KODI::VIDEO::VideoLifecycleTransitionReason timelineReason)
 {
+  uint64_t barrierTriggerIdentity{};
   m_syncStartPtsWait.reset();
   CLog::Log(LOGDEBUG, "CVideoPlayer::FlushBuffers - flushing buffers");
-  CLog::Log(LOGWARNING,
-            "VIDEOFLUSH owner=CVideoPlayer pts={:.3f} accurate={} sync={} policy={}",
-            pts,
-            accurate,
-            sync,
+  CLog::Log(LOGWARNING, "VIDEOFLUSH owner=CVideoPlayer pts={:.3f} accurate={} sync={} policy={}",
+            pts, accurate, sync,
             videoPolicy == VideoFlushPolicy::PRESERVE ? "preserve" : "invalidate");
 
   double startpts;
@@ -5405,8 +5372,7 @@ void CVideoPlayer::FlushBuffers(double pts,
     // pending state here rather than when the seek is merely queued.
     if (m_pendingTrickplayRecoveryBackward.has_value())
     {
-      CLog::Log(LOGWARNING,
-                "TRICKPLAYRECOVERY consumed-at-sync-flush backward={}",
+      CLog::Log(LOGWARNING, "TRICKPLAYRECOVERY consumed-at-sync-flush backward={}",
                 *m_pendingTrickplayRecoveryBackward);
       m_pendingTrickplayRecoveryBackward.reset();
     }
@@ -5420,34 +5386,47 @@ void CVideoPlayer::FlushBuffers(double pts,
     m_CurrentVideo.starttimePending = false;
     m_CurrentSubtitle.inited = false;
     m_CurrentTeletext.inited = false;
-    m_CurrentRadioRDS.inited  = false;
+    m_CurrentRadioRDS.inited = false;
     // Reset timeline normalization to prevent timestamp corrections accumulating across seeks.
     // This fixes desync issues with external subtitles after multiple seeks (issue #26647).
+    const uint64_t previousTimelineGeneration = m_timeline.Generation();
     const uint64_t nextTimelineGeneration = m_timeline.NextGeneration();
     m_renderManager.UpdateSourceLifetimeTimeline(
-        nextTimelineGeneration,
-        KODI::VIDEO::VideoLifecycleTransitionReasonName(timelineReason));
+        nextTimelineGeneration, KODI::VIDEO::VideoLifecycleTransitionReasonName(timelineReason));
     m_timeline.Reset(timelineReason);
     m_clock.SetTimelineGeneration(m_timeline.Generation());
+    barrierTriggerIdentity =
+        KODI::UTILS::FlightRecorderProfileIsEnabled(
+            KODI::UTILS::FlightRecorderProfile::AV_STARTUP_QUALIFICATION)
+            ? KODI::UTILS::NextFlightDiagnosticIdentity()
+            : 0;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::PLAYBACK_CONTROL, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(timelineReason),
+        static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::TIMELINE_BOUNDARY),
+        {previousTimelineGeneration, nextTimelineGeneration, std::bit_cast<uint64_t>(pts),
+         static_cast<uint64_t>(sync), static_cast<uint64_t>(accurate),
+         static_cast<uint64_t>(videoPolicy), static_cast<uint64_t>(m_CurrentAudio.id),
+         static_cast<uint64_t>(m_CurrentVideo.id), barrierTriggerIdentity, 0, 0, 0});
   }
 
-  m_CurrentAudio.dts         = DVD_NOPTS_VALUE;
-  m_CurrentAudio.startpts    = startpts;
+  m_CurrentAudio.dts = DVD_NOPTS_VALUE;
+  m_CurrentAudio.startpts = startpts;
   m_CurrentAudio.packets = 0;
 
-  m_CurrentVideo.dts         = DVD_NOPTS_VALUE;
-  m_CurrentVideo.startpts    = startpts;
+  m_CurrentVideo.dts = DVD_NOPTS_VALUE;
+  m_CurrentVideo.startpts = startpts;
   m_CurrentVideo.packets = 0;
 
-  m_CurrentSubtitle.dts      = DVD_NOPTS_VALUE;
+  m_CurrentSubtitle.dts = DVD_NOPTS_VALUE;
   m_CurrentSubtitle.startpts = startpts;
   m_CurrentSubtitle.packets = 0;
 
-  m_CurrentTeletext.dts      = DVD_NOPTS_VALUE;
+  m_CurrentTeletext.dts = DVD_NOPTS_VALUE;
   m_CurrentTeletext.startpts = startpts;
   m_CurrentTeletext.packets = 0;
 
-  m_CurrentRadioRDS.dts      = DVD_NOPTS_VALUE;
+  m_CurrentRadioRDS.dts = DVD_NOPTS_VALUE;
   m_CurrentRadioRDS.startpts = startpts;
   m_CurrentRadioRDS.packets = 0;
 
@@ -5468,7 +5447,9 @@ void CVideoPlayer::FlushBuffers(double pts,
       m_processInfo->IsTempoAllowed(static_cast<float>(m_playSpeed) / DVD_PLAYSPEED_NORMAL))
   {
     // make sure players are properly flushed, should put them in stalled state
-    auto msg = std::make_shared<CDVDMsgGeneralSynchronize>(1s, SYNCSOURCE_AUDIO | SYNCSOURCE_VIDEO);
+    auto msg = std::make_shared<CDVDMsgGeneralSynchronize>(
+        1s, SYNCSOURCE_AUDIO | SYNCSOURCE_VIDEO, m_timeline.Generation(), barrierTriggerIdentity,
+        CDVDMsgGeneralSynchronize::TriggerKind::PLAYBACK_FLUSH);
     m_VideoPlayerAudio->SendMessage(msg, 1);
     m_VideoPlayerVideo->SendMessage(msg, 1);
     msg->Wait(m_bStop, 0);
@@ -5490,9 +5471,7 @@ void CVideoPlayer::FlushBuffers(double pts,
     CLog::Log(LOGINFO,
               "CLOCKOWNER request reason=flush-target pts={} timeline={} accurate={} "
               "policy={}",
-              pts,
-              m_clock.GetTimelineGeneration(),
-              accurate,
+              pts, m_clock.GetTimelineGeneration(), accurate,
               videoPolicy == VideoFlushPolicy::PRESERVE ? "preserve" : "invalidate");
     m_clock.Discontinuity(pts);
   }
@@ -5514,105 +5493,109 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
   {
     switch (iMessage)
     {
-    case BD_EVENT_MENU_OVERLAY:
-      m_overlayContainer.ProcessAndAddOverlayIfValid(
-          *static_cast<std::shared_ptr<CDVDOverlay>*>(pData));
-      break;
-    case BD_EVENT_MENU:
-      // Interactive menu visible?
-      if (*static_cast<uint32_t*>(pData) == false)
-      {
-        m_dvd.state = DVDSTATE_NORMAL;
-        m_dvd.iDVDStillTime = 0ms;
-        CLog::Log(LOGDEBUG, "BD_EVENT_MENU - libbluray leave menu (DVDSTATE_NORMAL)");
-      }
-      break;
-    case BD_EVENT_PLAYLIST_STOP:
-      m_dvd.state = DVDSTATE_NORMAL;
-      m_dvd.iDVDStillTime = 0ms;
-      m_messenger.Put(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_FLUSH));
-      break;
-    case BD_EVENT_AUDIO_STREAM:
-      m_dvd.iSelectedAudioStream = *static_cast<int*>(pData);
-      break;
-
-    case BD_EVENT_PG_TEXTST_STREAM:
-      m_dvd.iSelectedSPUStream = *static_cast<int*>(pData);
-      break;
-    case BD_EVENT_PG_TEXTST:
-    {
-      bool enable = (*static_cast<int*>(pData) != 0);
-      m_VideoPlayerVideo->EnableSubtitle(enable);
-    }
-    break;
-    case BD_EVENT_STILL_TIME:
-    {
-      if (m_dvd.state != DVDSTATE_STILL)
-      {
-        // else notify the player we have received a still frame
-
-        m_dvd.iDVDStillTime = std::chrono::milliseconds(*static_cast<int*>(pData));
-        m_dvd.iDVDStillStartTime = std::chrono::steady_clock::now();
-
-        if (m_dvd.iDVDStillTime > 0ms)
-          m_dvd.iDVDStillTime *= 1000;
-
-        /* adjust for the output delay in the video queue */
-        std::chrono::milliseconds time = 0ms;
-        if (m_CurrentVideo.stream && m_dvd.iDVDStillTime > 0ms)
+      case BD_EVENT_MENU_OVERLAY:
+        m_overlayContainer.ProcessAndAddOverlayIfValid(
+            *static_cast<std::shared_ptr<CDVDOverlay>*>(pData));
+        break;
+      case BD_EVENT_MENU:
+        // Interactive menu visible?
+        if (*static_cast<uint32_t*>(pData) == false)
         {
-          time = std::chrono::milliseconds(
-              static_cast<int>(m_VideoPlayerVideo->GetOutputDelay() / (DVD_TIME_BASE / 1000)));
-          if (time < 10000ms && time > 0ms)
-            m_dvd.iDVDStillTime += time;
+          m_dvd.state = DVDSTATE_NORMAL;
+          m_dvd.iDVDStillTime = 0ms;
+          CLog::Log(LOGDEBUG, "BD_EVENT_MENU - libbluray leave menu (DVDSTATE_NORMAL)");
         }
-        m_dvd.state = DVDSTATE_STILL;
-        CLog::Log(LOGDEBUG, "BD_EVENT_STILL_TIME - waiting {} msec, with delay of {} msec",
-                  m_dvd.iDVDStillTime.count(), time.count());
-      }
-    }
-    break;
-    case BD_EVENT_STILL:
-    {
-      bool on = static_cast<bool>(*static_cast<int*>(pData));
-      if (on && m_dvd.state != DVDSTATE_STILL)
-      {
-        m_dvd.state = DVDSTATE_STILL;
-        m_dvd.iDVDStillStartTime = std::chrono::steady_clock::now();
+        break;
+      case BD_EVENT_PLAYLIST_STOP:
+        m_dvd.state = DVDSTATE_NORMAL;
         m_dvd.iDVDStillTime = 0ms;
-        CLog::Log(LOGDEBUG, "CDVDPlayer::OnDVDNavResult - libbluray DVDSTATE_STILL start");
+        m_messenger.Put(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_FLUSH));
+        break;
+      case BD_EVENT_AUDIO_STREAM:
+        m_dvd.iSelectedAudioStream = *static_cast<int*>(pData);
+        break;
+
+      case BD_EVENT_PG_TEXTST_STREAM:
+        m_dvd.iSelectedSPUStream = *static_cast<int*>(pData);
+        break;
+      case BD_EVENT_PG_TEXTST:
+      {
+        bool enable = (*static_cast<int*>(pData) != 0);
+        m_VideoPlayerVideo->EnableSubtitle(enable);
       }
-      else if (!on && m_dvd.state == DVDSTATE_STILL)
+      break;
+      case BD_EVENT_STILL_TIME:
+      {
+        if (m_dvd.state != DVDSTATE_STILL)
+        {
+          // else notify the player we have received a still frame
+
+          m_dvd.iDVDStillTime = std::chrono::milliseconds(*static_cast<int*>(pData));
+          m_dvd.iDVDStillStartTime = std::chrono::steady_clock::now();
+
+          if (m_dvd.iDVDStillTime > 0ms)
+            m_dvd.iDVDStillTime *= 1000;
+
+          /* adjust for the output delay in the video queue */
+          std::chrono::milliseconds time = 0ms;
+          if (m_CurrentVideo.stream && m_dvd.iDVDStillTime > 0ms)
+          {
+            time = std::chrono::milliseconds(
+                static_cast<int>(m_VideoPlayerVideo->GetOutputDelay() / (DVD_TIME_BASE / 1000)));
+            if (time < 10000ms && time > 0ms)
+              m_dvd.iDVDStillTime += time;
+          }
+          m_dvd.state = DVDSTATE_STILL;
+          CLog::Log(LOGDEBUG, "BD_EVENT_STILL_TIME - waiting {} msec, with delay of {} msec",
+                    m_dvd.iDVDStillTime.count(), time.count());
+        }
+      }
+      break;
+      case BD_EVENT_STILL:
+      {
+        bool on = static_cast<bool>(*static_cast<int*>(pData));
+        if (on && m_dvd.state != DVDSTATE_STILL)
+        {
+          m_dvd.state = DVDSTATE_STILL;
+          m_dvd.iDVDStillStartTime = std::chrono::steady_clock::now();
+          m_dvd.iDVDStillTime = 0ms;
+          CLog::Log(LOGDEBUG, "CDVDPlayer::OnDVDNavResult - libbluray DVDSTATE_STILL start");
+        }
+        else if (!on && m_dvd.state == DVDSTATE_STILL)
+        {
+          m_dvd.state = DVDSTATE_NORMAL;
+          m_dvd.iDVDStillStartTime = {};
+          m_dvd.iDVDStillTime = 0ms;
+          CLog::Log(LOGDEBUG, "CDVDPlayer::OnDVDNavResult - libbluray DVDSTATE_STILL end");
+        }
+      }
+      break;
+      case BD_EVENT_MENU_ERROR:
       {
         m_dvd.state = DVDSTATE_NORMAL;
-        m_dvd.iDVDStillStartTime = {};
-        m_dvd.iDVDStillTime = 0ms;
-        CLog::Log(LOGDEBUG, "CDVDPlayer::OnDVDNavResult - libbluray DVDSTATE_STILL end");
+        CLog::Log(LOGDEBUG,
+                  "CVideoPlayer::OnDiscNavResult - libbluray menu not supported (DVDSTATE_NORMAL)");
+        CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player,
+                                                           "OnBlurayMenuError");
       }
-    }
-    break;
-    case BD_EVENT_MENU_ERROR:
-    {
-      m_dvd.state = DVDSTATE_NORMAL;
-      CLog::Log(LOGDEBUG, "CVideoPlayer::OnDiscNavResult - libbluray menu not supported (DVDSTATE_NORMAL)");
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnBlurayMenuError");
-    }
-    break;
-    case BD_EVENT_ENC_ERROR:
-    {
-      m_dvd.state = DVDSTATE_NORMAL;
-      CLog::Log(LOGDEBUG, "CVideoPlayer::OnDiscNavResult - libbluray the disc/file is encrypted and can't be played (DVDSTATE_NORMAL)");
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player,
-                                                         "OnBlurayEncryptedError");
-    }
-    break;
-    case BD_EVENT_DISCONTINUITY:
-      CLog::Log(LOGDEBUG,
-                "CVideoPlayer::OnDiscNavResult - libbluray discontinuity detected (DEMUXER_RESET)");
-      m_messenger.Put(std::make_shared<CDVDMsg>(CDVDMsg::DEMUXER_RESET));
       break;
-    default:
+      case BD_EVENT_ENC_ERROR:
+      {
+        m_dvd.state = DVDSTATE_NORMAL;
+        CLog::Log(LOGDEBUG, "CVideoPlayer::OnDiscNavResult - libbluray the disc/file is encrypted "
+                            "and can't be played (DVDSTATE_NORMAL)");
+        CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player,
+                                                           "OnBlurayEncryptedError");
+      }
       break;
+      case BD_EVENT_DISCONTINUITY:
+        CLog::Log(
+            LOGDEBUG,
+            "CVideoPlayer::OnDiscNavResult - libbluray discontinuity detected (DEMUXER_RESET)");
+        m_messenger.Put(std::make_shared<CDVDMsg>(CDVDMsg::DEMUXER_RESET));
+        break;
+      default:
+        break;
     }
 
     return 0;
@@ -5621,15 +5604,16 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
 
   if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
   {
-    std::shared_ptr<CDVDInputStreamNavigator> pStream = std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
+    std::shared_ptr<CDVDInputStreamNavigator> pStream =
+        std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
 
     switch (iMessage)
     {
-    case DVDNAV_STILL_FRAME:
+      case DVDNAV_STILL_FRAME:
       {
         //CLog::Log(LOGDEBUG, "DVDNAV_STILL_FRAME");
 
-        dvdnav_still_event_t *still_event = static_cast<dvdnav_still_event_t*>(pData);
+        dvdnav_still_event_t* still_event = static_cast<dvdnav_still_event_t*>(pData);
         // should wait the specified time here while we let the player running
         // after that call dvdnav_still_skip(m_dvdnav);
 
@@ -5637,7 +5621,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
         {
           // else notify the player we have received a still frame
 
-          if(still_event->length < 0xff)
+          if (still_event->length < 0xff)
             m_dvd.iDVDStillTime = std::chrono::seconds(still_event->length);
           else
             m_dvd.iDVDStillTime = 0ms;
@@ -5660,15 +5644,16 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
         return NAVRESULT_HOLD;
       }
       break;
-    case DVDNAV_SPU_CLUT_CHANGE:
+      case DVDNAV_SPU_CLUT_CHANGE:
       {
         m_VideoPlayerSubtitle->SendMessage(
             std::make_shared<CDVDMsgSubtitleClutChange>((uint8_t*)pData));
       }
       break;
-    case DVDNAV_SPU_STREAM_CHANGE:
+      case DVDNAV_SPU_STREAM_CHANGE:
       {
-        dvdnav_spu_stream_change_event_t* event = static_cast<dvdnav_spu_stream_change_event_t*>(pData);
+        dvdnav_spu_stream_change_event_t* event =
+            static_cast<dvdnav_spu_stream_change_event_t*>(pData);
 
         int iStream = event->physical_wide;
         bool visible = !(iStream & 0x80);
@@ -5683,23 +5668,26 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
         m_CurrentSubtitle.stream = NULL;
       }
       break;
-    case DVDNAV_AUDIO_STREAM_CHANGE:
+      case DVDNAV_AUDIO_STREAM_CHANGE:
       {
-        dvdnav_audio_stream_change_event_t* event = static_cast<dvdnav_audio_stream_change_event_t*>(pData);
+        dvdnav_audio_stream_change_event_t* event =
+            static_cast<dvdnav_audio_stream_change_event_t*>(pData);
         // Tell system what audiostream should be opened by default
         m_dvd.iSelectedAudioStream = event->physical;
         m_CurrentAudio.stream = NULL;
       }
       break;
-    case DVDNAV_HIGHLIGHT:
+      case DVDNAV_HIGHLIGHT:
       {
         //dvdnav_highlight_event_t* pInfo = (dvdnav_highlight_event_t*)pData;
         int iButton = pStream->GetCurrentButton();
         CLog::Log(LOGDEBUG, "DVDNAV_HIGHLIGHT: Highlight button {}", iButton);
-        m_VideoPlayerSubtitle->UpdateOverlayInfo(std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream), LIBDVDNAV_BUTTON_NORMAL);
+        m_VideoPlayerSubtitle->UpdateOverlayInfo(
+            std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream),
+            LIBDVDNAV_BUTTON_NORMAL);
       }
       break;
-    case DVDNAV_VTS_CHANGE:
+      case DVDNAV_VTS_CHANGE:
       {
         //dvdnav_vts_change_event_t* vts_change_event = (dvdnav_vts_change_event_t*)pData;
         CLog::Log(LOGDEBUG, "DVDNAV_VTS_CHANGE");
@@ -5709,7 +5697,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
 
         //Force an aspect ratio that is set in the dvdheaders if available
         m_CurrentVideo.hint.aspect = static_cast<double>(pStream->GetVideoAspectRatio());
-        if( m_VideoPlayerVideo->IsInited() )
+        if (m_VideoPlayerVideo->IsInited())
           m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgDouble>(
               CDVDMsg::VIDEO_SET_ASPECT, m_CurrentVideo.hint.aspect));
 
@@ -5720,7 +5708,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
         return NAVRESULT_HOLD;
       }
       break;
-    case DVDNAV_CELL_CHANGE:
+      case DVDNAV_CELL_CHANGE:
       {
         //dvdnav_cell_change_event_t* cell_change_event = (dvdnav_cell_change_event_t*)pData;
         CLog::Log(LOGDEBUG, "DVDNAV_CELL_CHANGE");
@@ -5729,25 +5717,25 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
           m_dvd.state = DVDSTATE_NORMAL;
       }
       break;
-    case DVDNAV_NAV_PACKET:
+      case DVDNAV_NAV_PACKET:
       {
-          //pci_t* pci = (pci_t*)pData;
+        //pci_t* pci = (pci_t*)pData;
 
-          // this should be possible to use to make sure we get
-          // seamless transitions over these boundaries
-          // if we remember the old vobunits boundaries
-          // when a packet comes out of demuxer that has
-          // pts values outside that boundary, it belongs
-          // to the new vobunit, which has new timestamps
-          UpdatePlayState(0);
+        // this should be possible to use to make sure we get
+        // seamless transitions over these boundaries
+        // if we remember the old vobunits boundaries
+        // when a packet comes out of demuxer that has
+        // pts values outside that boundary, it belongs
+        // to the new vobunit, which has new timestamps
+        UpdatePlayState(0);
       }
       break;
-    case DVDNAV_HOP_CHANNEL:
+      case DVDNAV_HOP_CHANNEL:
       {
         // This event is issued whenever a non-seamless operation has been executed.
         // Applications with fifos should drop the fifos content to speed up responsiveness.
         CLog::Log(LOGDEBUG, "DVDNAV_HOP_CHANNEL");
-        if(m_dvd.state == DVDSTATE_SEEK)
+        if (m_dvd.state == DVDSTATE_SEEK)
           m_dvd.state = DVDSTATE_NORMAL;
         else
         {
@@ -5763,13 +5751,13 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
         return NAVRESULT_ERROR;
       }
       break;
-    case DVDNAV_STOP:
+      case DVDNAV_STOP:
       {
         CLog::Log(LOGDEBUG, "DVDNAV_STOP");
         m_dvd.state = DVDSTATE_NORMAL;
       }
       break;
-    case DVDNAV_ERROR:
+      case DVDNAV_ERROR:
       {
         CLog::Log(LOGDEBUG, "DVDNAV_ERROR");
         m_dvd.state = DVDSTATE_NORMAL;
@@ -5777,22 +5765,23 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
                                                            "OnPlaybackFailed");
       }
       break;
-    default:
-    {}
+      default:
+      {
+      }
       break;
     }
   }
   return NAVRESULT_NOP;
 }
 
-void CVideoPlayer::GetVideoResolution(unsigned int &width, unsigned int &height)
+void CVideoPlayer::GetVideoResolution(unsigned int& width, unsigned int& height)
 {
   RESOLUTION_INFO res = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
   width = res.iWidth;
   height = res.iHeight;
 }
 
-bool CVideoPlayer::OnAction(const CAction &action)
+bool CVideoPlayer::OnAction(const CAction& action)
 {
 #define THREAD_ACTION(action) \
   do \
@@ -5805,29 +5794,29 @@ bool CVideoPlayer::OnAction(const CAction &action)
     } \
   } while (false)
 
-  std::shared_ptr<CDVDInputStream::IMenus> pMenus = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
+  std::shared_ptr<CDVDInputStream::IMenus> pMenus =
+      std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
   if (pMenus)
   {
     if (m_dvd.state == DVDSTATE_STILL && m_dvd.iDVDStillTime != 0ms &&
         pMenus->GetTotalButtons() == 0)
     {
-      switch(action.GetID())
+      switch (action.GetID())
       {
         case ACTION_NEXT_ITEM:
         case ACTION_MOVE_RIGHT:
         case ACTION_MOVE_UP:
         case ACTION_SELECT_ITEM:
-          {
-            THREAD_ACTION(action);
-            /* this will force us out of the stillframe */
-            CLog::Log(LOGDEBUG, "{} - User asked to exit stillframe", __FUNCTION__);
-            m_dvd.iDVDStillStartTime = {};
-            m_dvd.iDVDStillTime = 1ms;
-          }
+        {
+          THREAD_ACTION(action);
+          /* this will force us out of the stillframe */
+          CLog::Log(LOGDEBUG, "{} - User asked to exit stillframe", __FUNCTION__);
+          m_dvd.iDVDStillStartTime = {};
+          m_dvd.iDVDStillTime = 1ms;
+        }
           return true;
       }
     }
-
 
     switch (action.GetID())
     {
@@ -5852,7 +5841,7 @@ bool CVideoPlayer::OnAction(const CAction &action)
       }
       break;
 #endif
-    case ACTION_SHOW_VIDEOMENU:   // start button
+      case ACTION_SHOW_VIDEOMENU: // start button
       {
         THREAD_ACTION(action);
         CLog::LogF(LOGDEBUG, "Trying to go to the menu");
@@ -5876,56 +5865,56 @@ bool CVideoPlayer::OnAction(const CAction &action)
     {
       switch (action.GetID())
       {
-      case ACTION_NEXT_ITEM:
-        THREAD_ACTION(action);
-        CLog::Log(LOGDEBUG, " - pushed next in menu, stream will decide");
-        if (pMenus->CanSeek() && GetChapterCount() > 0 && GetChapter() < GetChapterCount())
-          m_messenger.Put(std::make_shared<CDVDMsgPlayerSeekChapter>(GetChapter() + 1));
-        else
-          pMenus->OnNext();
+        case ACTION_NEXT_ITEM:
+          THREAD_ACTION(action);
+          CLog::Log(LOGDEBUG, " - pushed next in menu, stream will decide");
+          if (pMenus->CanSeek() && GetChapterCount() > 0 && GetChapter() < GetChapterCount())
+            m_messenger.Put(std::make_shared<CDVDMsgPlayerSeekChapter>(GetChapter() + 1));
+          else
+            pMenus->OnNext();
 
-        m_processInfo->SeekFinished(0);
-        return true;
-      case ACTION_PREV_ITEM:
-        THREAD_ACTION(action);
-        CLog::Log(LOGDEBUG, " - pushed prev in menu, stream will decide");
-        if (pMenus->CanSeek() && GetChapterCount() > 0 && GetChapter() > 0)
-          m_messenger.Put(std::make_shared<CDVDMsgPlayerSeekChapter>(GetPreviousChapter()));
-        else
-          pMenus->OnPrevious();
+          m_processInfo->SeekFinished(0);
+          return true;
+        case ACTION_PREV_ITEM:
+          THREAD_ACTION(action);
+          CLog::Log(LOGDEBUG, " - pushed prev in menu, stream will decide");
+          if (pMenus->CanSeek() && GetChapterCount() > 0 && GetChapter() > 0)
+            m_messenger.Put(std::make_shared<CDVDMsgPlayerSeekChapter>(GetPreviousChapter()));
+          else
+            pMenus->OnPrevious();
 
-        m_processInfo->SeekFinished(0);
-        return true;
-      case ACTION_PREVIOUS_MENU:
-      case ACTION_NAV_BACK:
+          m_processInfo->SeekFinished(0);
+          return true;
+        case ACTION_PREVIOUS_MENU:
+        case ACTION_NAV_BACK:
         {
           THREAD_ACTION(action);
           CLog::Log(LOGDEBUG, " - menu back");
           pMenus->OnBack();
         }
         break;
-      case ACTION_MOVE_LEFT:
+        case ACTION_MOVE_LEFT:
         {
           THREAD_ACTION(action);
           CLog::Log(LOGDEBUG, " - move left");
           pMenus->OnLeft();
         }
         break;
-      case ACTION_MOVE_RIGHT:
+        case ACTION_MOVE_RIGHT:
         {
           THREAD_ACTION(action);
           CLog::Log(LOGDEBUG, " - move right");
           pMenus->OnRight();
         }
         break;
-      case ACTION_MOVE_UP:
+        case ACTION_MOVE_UP:
         {
           THREAD_ACTION(action);
           CLog::Log(LOGDEBUG, " - move up");
           pMenus->OnUp();
         }
         break;
-      case ACTION_MOVE_DOWN:
+        case ACTION_MOVE_DOWN:
         {
           THREAD_ACTION(action);
           CLog::Log(LOGDEBUG, " - move down");
@@ -5933,8 +5922,8 @@ bool CVideoPlayer::OnAction(const CAction &action)
         }
         break;
 
-      case ACTION_MOUSE_MOVE:
-      case ACTION_MOUSE_LEFT_CLICK:
+        case ACTION_MOUSE_MOVE:
+        case ACTION_MOUSE_LEFT_CLICK:
         {
           CRect rs, rd, rv;
           m_renderManager.GetVideoRect(rs, rd, rv);
@@ -5962,27 +5951,29 @@ bool CVideoPlayer::OnAction(const CAction &action)
           return pMenus->OnMouseMove(pt);
         }
         break;
-      case ACTION_SELECT_ITEM:
+        case ACTION_SELECT_ITEM:
         {
           THREAD_ACTION(action);
           CLog::Log(LOGDEBUG, " - button select");
           // show button pushed overlay
-          if(m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
-            m_VideoPlayerSubtitle->UpdateOverlayInfo(std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream), LIBDVDNAV_BUTTON_CLICKED);
+          if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+            m_VideoPlayerSubtitle->UpdateOverlayInfo(
+                std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream),
+                LIBDVDNAV_BUTTON_CLICKED);
 
           pMenus->ActivateButton();
         }
         break;
-      case REMOTE_0:
-      case REMOTE_1:
-      case REMOTE_2:
-      case REMOTE_3:
-      case REMOTE_4:
-      case REMOTE_5:
-      case REMOTE_6:
-      case REMOTE_7:
-      case REMOTE_8:
-      case REMOTE_9:
+        case REMOTE_0:
+        case REMOTE_1:
+        case REMOTE_2:
+        case REMOTE_3:
+        case REMOTE_4:
+        case REMOTE_5:
+        case REMOTE_6:
+        case REMOTE_7:
+        case REMOTE_8:
+        case REMOTE_9:
         {
           THREAD_ACTION(action);
           // Offset from key codes back to button number
@@ -5990,10 +5981,10 @@ bool CVideoPlayer::OnAction(const CAction &action)
           CLog::Log(LOGDEBUG, " - button pressed {}", button);
           pMenus->SelectButton(button);
         }
-       break;
-      default:
-        return false;
         break;
+        default:
+          return false;
+          break;
       }
       return true; // message is handled
     }
@@ -6049,7 +6040,8 @@ bool CVideoPlayer::OnAction(const CAction &action)
 
 bool CVideoPlayer::IsInMenuInternal() const
 {
-  std::shared_ptr<CDVDInputStream::IMenus> pStream = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
+  std::shared_ptr<CDVDInputStream::IMenus> pStream =
+      std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
   if (pStream)
   {
     if (m_dvd.state == DVDSTATE_STILL)
@@ -6059,7 +6051,6 @@ bool CVideoPlayer::IsInMenuInternal() const
   }
   return false;
 }
-
 
 bool CVideoPlayer::IsInMenu() const
 {
@@ -6100,9 +6091,9 @@ int CVideoPlayer::GetChapter() const
 void CVideoPlayer::GetChapterName(std::string& strChapterName, int chapterIdx) const
 {
   std::unique_lock lock(m_StateSection);
-  if (chapterIdx == -1 && m_State.chapter > 0 && m_State.chapter <= (int) m_State.chapters.size())
+  if (chapterIdx == -1 && m_State.chapter > 0 && m_State.chapter <= (int)m_State.chapters.size())
     strChapterName = m_State.chapters[m_State.chapter - 1].first;
-  else if (chapterIdx > 0 && chapterIdx <= (int) m_State.chapters.size())
+  else if (chapterIdx > 0 && chapterIdx <= (int)m_State.chapters.size())
     strChapterName = m_State.chapters[chapterIdx - 1].first;
 }
 
@@ -6321,7 +6312,7 @@ int CVideoPlayer::AddSubtitleFile(const std::string& filename, const std::string
         pDemux->GetDemuxerId(), 0);
   }
 
-  if(ext == ".sub")
+  if (ext == ".sub")
   {
     // if this looks like vobsub file (i.e. .idx found), add it as such
     std::string vobsubidx = CUtil::GetVobSubIdxFromSub(filename);
@@ -6330,11 +6321,12 @@ int CVideoPlayer::AddSubtitleFile(const std::string& filename, const std::string
   }
 
   SelectionStream s;
-  s.source   = m_SelectionStreams.Source(STREAM_SOURCE_TEXT, filename);
+  s.source = m_SelectionStreams.Source(STREAM_SOURCE_TEXT, filename);
   s.type = StreamType::SUBTITLE;
-  s.id       = 0;
+  s.id = 0;
   s.filename = filename;
-  ExternalStreamInfo info = CUtil::GetExternalStreamDetailsFromFilename(m_item.GetDynPath(), filename);
+  ExternalStreamInfo info =
+      CUtil::GetExternalStreamDetailsFromFilename(m_item.GetDynPath(), filename);
   s.name = info.name;
   s.language = info.language;
   if (static_cast<StreamFlags>(info.flag) != StreamFlags::FLAG_NONE)
@@ -6430,7 +6422,8 @@ void CVideoPlayer::UpdatePlayState(double timeout)
   state.startTime = 0;
   state.timeMin = 0;
 
-  std::shared_ptr<CDVDInputStream::IMenus> pMenu = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
+  std::shared_ptr<CDVDInputStream::IMenus> pMenu =
+      std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
 
   bool chapterNbEnabled{false};
 
@@ -6649,7 +6642,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
   if (m_pInputStream && m_pInputStream->GetCacheStatus(&status))
   {
     state.cache_bytes = status.forward;
-    if(state.timeMax)
+    if (state.timeMax)
       state.cache_bytes += m_pInputStream->GetLength() * (int64_t)(queueTime / state.timeMax);
   }
   else
@@ -6712,8 +6705,7 @@ CVideoSettings CVideoPlayer::GetVideoSettings() const
   return m_processInfo->GetVideoSettings();
 }
 
-KODI::VIDEO::VideoSettingsPlaybackState
-CVideoPlayer::GetVideoSettingsPlaybackState() const
+KODI::VIDEO::VideoSettingsPlaybackState CVideoPlayer::GetVideoSettingsPlaybackState() const
 {
   return m_renderManager.GetVideoSettingsPlaybackState();
 }
@@ -6746,11 +6738,10 @@ void CVideoPlayer::ObserveAsyncOperationLiveness()
   using namespace std::chrono_literals;
   const auto now = std::chrono::steady_clock::now();
   const CRenderManager::RetirementLivenessThresholds retirementThresholds{5s, 15s, 30s};
-  const KODI::VIDEO::OutputImageDescriptionPreparationLivenessThresholds preparationThresholds{
-      5s, 30s};
+  const KODI::VIDEO::OutputImageDescriptionPreparationLivenessThresholds preparationThresholds{5s,
+                                                                                               30s};
 
-  const auto retirement =
-      m_renderManager.GetRetirementLivenessSnapshot(now, retirementThresholds);
+  const auto retirement = m_renderManager.GetRetirementLivenessSnapshot(now, retirementThresholds);
   std::unordered_set<std::string> liveRetirements;
   for (const auto& record : retirement.retiring)
   {
@@ -6764,18 +6755,16 @@ void CVideoPlayer::ObserveAsyncOperationLiveness()
     if (previous == m_retirementLivenessEscalations.cend() || previous->second != escalation)
     {
       m_retirementLivenessEscalations[key] = escalation;
-      CLog::LogF(
-          LOGWARNING,
-          "ASYNC-LIVENESS retirement escalation={} handle={} identity={}:{}:{} ageMs={} "
-          "sinceProgressMs={} polls={} lastReleaseStatus={} physicalPending={}",
-          escalation, key, record.identity.epoch, record.identity.sequence,
-          record.identity.timelineGeneration, record.age.count(), record.sinceLastProgress.count(),
-          record.releasePollCount, static_cast<int>(record.lastReleaseStatus),
-          record.waitingForPhysicalCompletion);
+      CLog::LogF(LOGWARNING,
+                 "ASYNC-LIVENESS retirement escalation={} handle={} identity={}:{}:{} ageMs={} "
+                 "sinceProgressMs={} polls={} lastReleaseStatus={} physicalPending={}",
+                 escalation, key, record.identity.epoch, record.identity.sequence,
+                 record.identity.timelineGeneration, record.age.count(),
+                 record.sinceLastProgress.count(), record.releasePollCount,
+                 static_cast<int>(record.lastReleaseStatus), record.waitingForPhysicalCompletion);
     }
   }
-  std::erase_if(m_retirementLivenessEscalations,
-                [&liveRetirements](const auto& entry)
+  std::erase_if(m_retirementLivenessEscalations, [&liveRetirements](const auto& entry)
                 { return !liveRetirements.contains(entry.first); });
 
   const auto preparation = m_renderManager.GetOutputImageDescriptionPreparationLivenessSnapshot(
@@ -6792,8 +6781,7 @@ void CVideoPlayer::ObserveAsyncOperationLiveness()
     }
 
     const int escalation = static_cast<int>(record.escalation);
-    const auto previous =
-        m_preparationLivenessEscalations.find(record.preparedResourceGeneration);
+    const auto previous = m_preparationLivenessEscalations.find(record.preparedResourceGeneration);
     if (previous == m_preparationLivenessEscalations.cend() || previous->second != escalation)
     {
       m_preparationLivenessEscalations[record.preparedResourceGeneration] = escalation;
@@ -6803,12 +6791,11 @@ void CVideoPlayer::ObserveAsyncOperationLiveness()
           "sinceProgressMs={} progress={} callbacksPending={} physicalPending={}",
           escalation, record.command.requestGeneration, record.preparedResourceGeneration,
           static_cast<int>(record.state), record.age.count(), record.sinceLastProgress.count(),
-          record.progressSequence, preparation.pendingCallbackCount, record.outstandingPhysicalWork);
-
+          record.progressSequence, preparation.pendingCallbackCount,
+          record.outstandingPhysicalWork);
     }
   }
-  std::erase_if(m_preparationLivenessEscalations,
-                [&livePreparations](const auto& entry)
+  std::erase_if(m_preparationLivenessEscalations, [&livePreparations](const auto& entry)
                 { return !livePreparations.contains(entry.first); });
 }
 
@@ -6933,7 +6920,6 @@ bool CVideoPlayer::Supports(ESCALINGMETHOD method) const
   return m_renderManager.Supports(method);
 }
 
-
 int CVideoPlayer::GetActiveRenderMethod() const
 {
   return m_renderManager.GetActiveRenderMethod();
@@ -6979,7 +6965,7 @@ void CVideoPlayer::VideoParamsChange()
   m_messenger.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE));
 }
 
-void CVideoPlayer::GetDebugInfo(std::string &audio, std::string &video, std::string &general)
+void CVideoPlayer::GetDebugInfo(std::string& audio, std::string& video, std::string& general)
 {
   audio = m_VideoPlayerAudio->GetPlayerInfo();
   video = m_VideoPlayerVideo->GetPlayerInfo();
@@ -6991,7 +6977,7 @@ void CVideoPlayer::UpdateClockSync(bool enabled)
   m_processInfo->SetRenderClockSync(enabled);
 }
 
-void CVideoPlayer::UpdateRenderInfo(CRenderInfo &info)
+void CVideoPlayer::UpdateRenderInfo(CRenderInfo& info)
 {
   m_processInfo->UpdateRenderInfo(info);
 }
@@ -7109,7 +7095,7 @@ void CVideoPlayer::UpdateContentState()
       m_content.m_audioIndex == -1)
   {
     std::shared_ptr<CDVDInputStreamNavigator> nav =
-          std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
+        std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
 
     m_content.m_videoIndex = m_SelectionStreams.TypeIndexOf(StreamType::VIDEO, STREAM_SOURCE_NAV,
                                                             -1, nav->GetActiveAngle());

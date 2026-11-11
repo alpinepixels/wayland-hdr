@@ -1,10 +1,16 @@
 #include "VulkanCompositionFrameExecutor.h"
 #include "VulkanCompositionColor.h"
+#include "VulkanGuiNavigationTrace.h"
 #include "utils/VulkanDiagnosticControl.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
 
 #include "utils/FlightRecorder.h"
 
 #include "utils/log.h"
+#include "ServiceBroker.h"
+#include "guilib/GUIWindowManager.h"
+#include "windowing/GraphicContext.h"
+#include "windowing/WinSystem.h"
 
 #include <algorithm>
 #include <utility>
@@ -354,7 +360,9 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
     const auto gui = m_guiLease->View();
     m_guiContentIdentity = VulkanGuiCurrentContentIdentity{
         m_guiIdentity, gui.ContentGeneration(), gui.ImageGeneration(),
-        gui.NavigationMutationIdentity(), gui.InputIdentity(), gui.ApplicationIteration()};
+        gui.NavigationMutationIdentity(), gui.InputIdentity(), gui.ApplicationIteration(),
+        gui.NavigationEventWatermark(), gui.WatermarkInputIdentity(),
+        gui.WatermarkApplicationIteration()};
   }
 
   VulkanCompletedVideoTargetReadLease video;
@@ -678,6 +686,66 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
                                                                     : m_pipeline;
   const auto compositionStatus = RecordVulkanComposition(
       m_recording.commandBuffer, *recordingPipeline, request, m_compositionApi);
+  const auto compositionVideoView =
+      HasVideoReadLease() ? VideoReadView() : VulkanCompletedVideoTargetView{};
+  const bool videoInputAvailable = IsVideoCompositionMode(m_input.compositionMode) &&
+                                   compositionVideoView.IsStructurallyValid();
+  const bool videoDescriptorBound =
+      videoInputAvailable && m_input.descriptors.videoImageView == compositionVideoView.imageView;
+  const bool guiInputAvailable = HasGuiCompositionInput(m_input.compositionMode) &&
+                                 m_guiLease.has_value();
+  auto* const guiManager = CServiceBroker::GetGUI();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (guiManager && winSystem)
+  {
+    const int activeWindow = guiManager->GetWindowManager().GetActiveWindow();
+    const bool fullscreenVideo = winSystem->GetGfxContext().IsFullScreenVideo();
+    if (KODI::UTILS::ShouldTraceVulkanBackgroundVideo(
+            KODI::UTILS::VulkanBackgroundVideoTraceSite::COMPOSITION, activeWindow,
+            fullscreenVideo))
+      CLog::Log(LOGDEBUG,
+                "VULKAN-BACKGROUND-VIDEO stage=COMPOSITION_RECORD window={} fullscreenVideo={} "
+                "mode={} source={}:{}:{} videoInputAvailable={} videoDescriptorBound={} "
+                "guiInputAvailable={} videoSampledByRecordedComposition={} recordStatus={}",
+                activeWindow, fullscreenVideo, static_cast<int>(m_input.compositionMode),
+                m_input.source.epoch, m_input.source.sequence, m_input.source.timelineGeneration,
+                videoInputAvailable, videoDescriptorBound, guiInputAvailable,
+                compositionStatus == VulkanCompositionRecordStatus::SUCCESS &&
+                    videoDescriptorBound,
+                static_cast<int>(compositionStatus));
+  }
+  const auto guiContent = m_guiContentIdentity.value_or(VulkanGuiCurrentContentIdentity{});
+  if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() &&
+      KODI::UTILS::ShouldRecordFlightGuiNavigationSnapshotSample(
+          KODI::UTILS::FlightGuiNavigationTraceStage::COMPOSITION,
+          MakeFlightGuiNavigationSnapshotIdentity(guiContent)))
+  {
+    const uint64_t compositionIdentity = m_recording.instance.value;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(compositionStatus),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_COMPOSITION),
+        {guiContent.navigationEventWatermark, guiContent.watermarkInputIdentity,
+         guiContent.watermarkApplicationIteration, compositionIdentity,
+         static_cast<uint64_t>(m_input.compositionMode), m_input.source.epoch,
+         m_input.source.sequence, m_input.source.timelineGeneration,
+         guiContent.contentGeneration, guiContent.target.poolGeneration,
+         guiContent.target.slot, guiContent.target.slotGeneration});
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(compositionStatus),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_COMPOSITION),
+        {guiContent.navigationEventWatermark, compositionIdentity,
+         guiContent.target.targetGeneration, guiContent.imageGeneration,
+         static_cast<uint64_t>(m_input.guiPremultipliedAlpha),
+         static_cast<uint64_t>(KODI::VIDEO::GuiBlendOperator::SOURCE_OVER),
+         static_cast<uint64_t>(videoInputAvailable),
+         static_cast<uint64_t>(videoDescriptorBound),
+         static_cast<uint64_t>(guiInputAvailable),
+         1, // VIDEO is sampled first; source-over GUI is the top layer in VIDEO_GUI.
+         static_cast<uint64_t>(compositionStatus),
+         static_cast<uint64_t>(m_input.compositionMode)});
+  }
   if (compositionStatus != VulkanCompositionRecordStatus::SUCCESS)
   {
     m_compositionApi.endRendering(m_recording.commandBuffer);
@@ -731,6 +799,44 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
          m_recording.instance.value, outputIdentity.poolGeneration, outputIdentity.slot,
          outputIdentity.slotGeneration, outputIdentity.targetGeneration,
          m_executionContext.contextGeneration});
+  }
+  if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() &&
+      m_guiContentIdentity &&
+      KODI::UTILS::ShouldRecordFlightGuiNavigationSnapshotSample(
+          KODI::UTILS::FlightGuiNavigationTraceStage::COMPOSITION_SUBMIT,
+          MakeFlightGuiNavigationSnapshotIdentity(*m_guiContentIdentity)))
+  {
+    const auto& gui = *m_guiContentIdentity;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::SUBMIT,
+        static_cast<uint16_t>(submit),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_GPU_SUBMIT),
+        {gui.navigationEventWatermark, gui.watermarkInputIdentity,
+         gui.watermarkApplicationIteration, m_recording.instance.value,
+         m_token.timelineValue, outputIdentity.poolGeneration, outputIdentity.slot,
+         outputIdentity.slotGeneration, outputIdentity.targetGeneration,
+         gui.contentGeneration, gui.target.targetGeneration, gui.imageGeneration});
+    if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled())
+    {
+      const auto destination = MakeFlightGuiTargetResourceIdentity(outputIdentity);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(submit),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_NAVIGATION_COMPOSITION_TARGET),
+          KODI::UTILS::MakeFlightGuiCompositionTargetCorrelationFacts(
+              gui.navigationEventWatermark, m_recording.instance.value,
+              m_token.timelineValue, destination,
+              MakeFlightGuiNavigationSnapshotIdentity(gui)));
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(submit),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_NAVIGATION_COMPOSITION_SNAPSHOT),
+          KODI::UTILS::MakeFlightGuiCompositionSnapshotCorrelationFacts(
+              m_recording.instance.value, m_token.timelineValue,
+              MakeFlightGuiNavigationSnapshotIdentity(gui)));
+    }
   }
 
   if (IsVideoCompositionMode(m_input.compositionMode) &&
@@ -899,6 +1005,43 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
        m_outputIdentity.slotGeneration, m_outputIdentity.targetGeneration,
        m_commandOrigin.ownerIdentity, m_commandOrigin.runtimeGeneration,
        m_executionContext.contextGeneration, m_token.timelineValue});
+  if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() && m_guiContentIdentity &&
+      KODI::UTILS::ShouldRecordFlightGuiNavigationSnapshotSample(
+          KODI::UTILS::FlightGuiNavigationTraceStage::COMPOSITION_COMPLETE,
+          MakeFlightGuiNavigationSnapshotIdentity(*m_guiContentIdentity)))
+  {
+    const auto& gui = *m_guiContentIdentity;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::COMPLETE,
+        static_cast<uint16_t>(m_state),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_GPU_COMPLETE),
+        {gui.navigationEventWatermark, gui.watermarkInputIdentity,
+         gui.watermarkApplicationIteration, m_recording.instance.value,
+         m_token.timelineValue, m_outputIdentity.poolGeneration, m_outputIdentity.slot,
+         m_outputIdentity.slotGeneration, m_outputIdentity.targetGeneration,
+         gui.contentGeneration, gui.target.targetGeneration, gui.imageGeneration});
+    if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled())
+    {
+      const auto destination = MakeFlightGuiTargetResourceIdentity(m_outputIdentity);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(m_state),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_NAVIGATION_COMPOSITION_TARGET_COMPLETE),
+          KODI::UTILS::MakeFlightGuiCompositionTargetCorrelationFacts(
+              gui.navigationEventWatermark, m_recording.instance.value,
+              m_token.timelineValue, destination,
+              MakeFlightGuiNavigationSnapshotIdentity(gui)));
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(m_state),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_NAVIGATION_COMPOSITION_SNAPSHOT_COMPLETE),
+          KODI::UTILS::MakeFlightGuiCompositionSnapshotCorrelationFacts(
+              m_recording.instance.value, m_token.timelineValue,
+              MakeFlightGuiNavigationSnapshotIdentity(gui)));
+    }
+  }
   return m_state;
 }
 

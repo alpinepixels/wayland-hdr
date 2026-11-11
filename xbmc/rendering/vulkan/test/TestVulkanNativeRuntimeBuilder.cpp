@@ -28,6 +28,8 @@
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 #include "rendering/vulkan/test/VulkanGuiTextureTestRenderSystem.h"
 #include "guilib/Texture.h"
+#include "guilib/GUIComponent.h"
+#include "guilib/GUIWindowManager.h"
 #include "utils/TimeUtils.h"
 
 #include <algorithm>
@@ -47,6 +49,36 @@ using namespace KODI::RENDERING::VULKAN;
 
 namespace
 {
+class CRuntimeProgressGuiComponent final : public CGUIComponent
+{
+public:
+  CRuntimeProgressGuiComponent() : CGUIComponent(false)
+  {
+    m_pWindowManager = std::make_unique<CGUIWindowManager>();
+  }
+  ~CRuntimeProgressGuiComponent() override { m_pWindowManager.reset(); }
+};
+
+class CScopedRuntimeProgressGuiRegistration
+{
+public:
+  CScopedRuntimeProgressGuiRegistration() : m_previous(CServiceBroker::GetGUI())
+  {
+    CServiceBroker::RegisterGUI(&m_component);
+  }
+  ~CScopedRuntimeProgressGuiRegistration()
+  {
+    if (m_previous)
+      CServiceBroker::RegisterGUI(m_previous);
+    else
+      CServiceBroker::UnregisterGUI();
+  }
+
+private:
+  CGUIComponent* const m_previous;
+  CRuntimeProgressGuiComponent m_component;
+};
+
 bool g_qualifyOwnPendingVideoTransitionAdmission{false};
 bool g_qualifyNativeSdrVideoPreparationBesidePq{false};
 bool g_qualifyNativeSdrVideoPromotion{false};
@@ -803,6 +835,7 @@ public:
     std::unique_lock lock(manager.m_statelock);
     return manager.m_rendererExecutionGeneration;
   }
+
 };
 
 class CTestMonotonicPlaybackTime final
@@ -2018,7 +2051,8 @@ VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
     VideoGraphAttachState* videoAttachState = nullptr,
     std::size_t pqOutputTargetCount = 0,
     VulkanGuiTextureUploadNativeApi textureUploadApi = {},
-    VulkanGuiOffscreenDrawNativeApi guiDrawApi = NativeGuiDrawApi())
+    VulkanGuiOffscreenDrawNativeApi guiDrawApi = NativeGuiDrawApi(),
+    std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest = std::nullopt)
 {
   using KODI::VIDEO::OutputColorPrimaries;
   using KODI::WINDOWING::WAYLAND::WaylandNativeSurfaceSnapshot;
@@ -2032,6 +2066,7 @@ VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
   recipe.guiTextureUploadApi = textureUploadApi;
   recipe.guiDrawApi = guiDrawApi;
   recipe.outputPolicy = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+  recipe.runtimeOutputRequest = runtimeOutputRequest;
   if (!PublishOutputEnvironment(system, recipe))
     return {};
   const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
@@ -5349,6 +5384,10 @@ TEST(VulkanNativeRuntimeBuilderTest,
 TEST(VulkanNativeRuntimeBuilderTest,
      Hdr10VideoGuiEnvelopeReachesPreparedPqPresentationBoundary)
 {
+  // The in-tree background-video diagnostic queries the active window during owner progression.
+  // Supply only the window-manager service that call requires; this test does not initialize or
+  // exercise GUI rendering through it.
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
   using KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner;
   using KODI::WINDOWING::WAYLAND::CWaylandImageDescriptionPreparationFactory;
@@ -5391,6 +5430,8 @@ TEST(VulkanNativeRuntimeBuilderTest,
                                executionAuthority);
   auto rendererCapabilities = renderer.GetColorCapabilities();
   ASSERT_TRUE(rendererCapabilities.hdr10SignalContainment);
+  EXPECT_EQ(rendererCapabilities.dolbyVision,
+            KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionCapability());
   EXPECT_FALSE(rendererCapabilities.pqToneMapping);
   EXPECT_FALSE(rendererCapabilities.peakDetection);
 
@@ -5479,6 +5520,295 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(candidateDescription);
   TEST::VulkanRuntimeBundleTestAccess::SetCandidateImageDescription(bundle,
                                                                     candidateDescription);
+
+  // Exercise the RPU route at the Vulkan renderer's actual output-acknowledgement boundary.
+  // The exact source identity and render handle are retained by the request, while the policy
+  // and target are produced by the normal resolver and current runtime.
+  auto p81Source = sourceState;
+  p81Source.classification = KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+  p81Source.dolbyVision = {8, 9, 1, true, false,
+                           KODI::VIDEO::DolbyVisionResidualRequirement::NONE,
+                           KODI::VIDEO::DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  p81Source.dynamicMetadata.dolbyVisionRpu = {
+      KODI::VIDEO::DynamicMetadataStatus::VALID, KODI::VIDEO::DynamicMetadataRole::PRIMARY,
+      true, {0x19, 0x81, 0x03}};
+  auto& p81Reshape = p81Source.dolbyVisionReshape;
+  p81Reshape.status = KODI::VIDEO::DolbyVisionReshapeStatus::COMPLETE;
+  p81Reshape.baseLayerBitDepth = 10;
+  p81Reshape.enhancementLayerBitDepth = 10;
+  p81Reshape.outputBitDepth = 12;
+  p81Reshape.residualDisabled = true;
+  for (auto& component : p81Reshape.components)
+  {
+    component.pivots = {0.0, 1.0};
+    KODI::VIDEO::DolbyVisionReshapePiece piece;
+    piece.polynomial.order = 1;
+    piece.polynomial.coefficients = {0.0, 1.0, 0.0};
+    component.pieces.emplace_back(piece);
+  }
+  p81Source.dolbyVisionLuminance = {true, 7, 3079, 0.75F, 0.25F};
+  ASSERT_TRUE(p81Source.IsStructurallyValid());
+  const auto p81Policy = KODI::VIDEO::ResolveVideoColorPolicy(
+      {p81Source, KODI::VIDEO::SourceScanMode::PROGRESSIVE}, publishedPolicySnapshots.renderer,
+      publishedPolicySnapshots.display, publishedPolicySnapshots.settings);
+  ASSERT_EQ(p81Policy.disposition, KODI::VIDEO::PolicyDisposition::SUPPORTED);
+  ASSERT_EQ(p81Policy.execution, KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
+  ASSERT_EQ(p81Policy.processing.path, KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR);
+  ASSERT_EQ(p81Policy.processing.dolbyVisionReshape,
+            KODI::VIDEO::DolbyVisionReshapeMode::OPTIONAL_APPLY);
+  ASSERT_EQ(p81Policy.processing.dynamicMetadata, KODI::VIDEO::DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(p81Policy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(p81Policy.desiredOutput.mode, KODI::VIDEO::VideoOutputMode::HDR_PQ);
+  const auto p81ImageDescription =
+      KODI::VIDEO::BuildOutputImageDescriptionPreparationContract(
+          p81Policy.desiredOutput, *publishedPolicySnapshots.outputEnvironment.range);
+  ASSERT_TRUE(p81ImageDescription);
+  auto p81CandidateDescription = CWaylandCandidateImageDescriptionOwner::Prepare(
+      descriptionIdentity, *p81ImageDescription, descriptionFactory);
+  ASSERT_TRUE(p81CandidateDescription);
+  TEST::VulkanRuntimeBundleTestAccess::SetCandidateImageDescription(bundle,
+                                                                    p81CandidateDescription);
+  auto p81Signal = renderer.SubmitColorOutputSignal(p81Policy.desiredOutput,
+                                                     &*p81ImageDescription);
+  ASSERT_EQ(p81Signal, KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
+  const VideoPictureIdentity p81Identity{source.epoch, source.sequence + 50,
+                                         source.timelineGeneration};
+  const auto p81Reservation = renderManager.ReservePresentation(p81Identity);
+  ASSERT_TRUE(p81Reservation);
+  KODI::VIDEO::VideoColorRenderRequest p81Request{
+      p81Identity,
+      p81Reservation->handle,
+      p81Source,
+      p81Policy.processing,
+      p81Policy.desiredOutput,
+      p81Policy.disposition,
+      p81Policy.execution,
+      p81Policy.safeFallbackExecution,
+      p81Policy.reason,
+      p81Policy.rendererGeneration,
+      CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager),
+      p81Policy.displayGeneration,
+      p81Policy.settingsGeneration,
+      KODI::VIDEO::SourceScanMode::PROGRESSIVE,
+      {p81Source.layout.cropLeft, p81Source.layout.cropTop, p81Source.layout.cropRight,
+       p81Source.layout.cropBottom},
+      {},
+      publishedPolicySnapshots.display.peakLuminanceNits,
+      publishedPolicySnapshots.outputEnvironment,
+      std::nullopt};
+  ASSERT_TRUE(p81Request.IsGenerationQualified());
+  const auto p81Admission = renderer.AdmitQualifiedExecution(
+      KODI::VIDEO::QualifiedVideoExecution::Process(p81Request));
+  ASSERT_TRUE(p81Admission.IsAccepted());
+  ASSERT_TRUE(p81Admission.outputBinding);
+  EXPECT_EQ(p81Admission.identity, p81Identity);
+  EXPECT_EQ(p81Admission.handle, p81Reservation->handle);
+  EXPECT_EQ(p81Admission.outputBinding->owner, bundle.OwnerInstanceIdentity());
+  EXPECT_EQ(p81Admission.outputBinding->runtimeGeneration, bundle.Generation());
+  EXPECT_EQ(p81Admission.outputBinding->presentationGeneration.value,
+            bundle.OutputPresentationTargetGeneration());
+  EXPECT_EQ(p81Admission.outputBinding->presentationIdentity,
+            bundle.OutputPresentationTargetIdentity());
+
+  // Profile 7 MEL selects the same single-layer RPU operation through central
+  // VideoColorPolicy. Vulkan must qualify that operation by its contract and
+  // the graph's reshape capability, not by a redundant Profile 8.1 label.
+  auto p7MelSource = p81Source;
+  p7MelSource.classification = KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  p7MelSource.dolbyVision->profile = 7;
+  p7MelSource.dolbyVision->compatibilityId = 0;
+  p7MelSource.dolbyVision->enhancementLayerPresent = true;
+  ASSERT_TRUE(p7MelSource.IsStructurallyValid());
+  const auto p7MelPolicy = KODI::VIDEO::ResolveVideoColorPolicy(
+      {p7MelSource, KODI::VIDEO::SourceScanMode::PROGRESSIVE}, publishedPolicySnapshots.renderer,
+      publishedPolicySnapshots.display, publishedPolicySnapshots.settings);
+  ASSERT_EQ(p7MelPolicy.disposition, KODI::VIDEO::PolicyDisposition::SUPPORTED);
+  ASSERT_EQ(p7MelPolicy.execution, KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
+  ASSERT_EQ(p7MelPolicy.processing.path, KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR);
+  ASSERT_EQ(p7MelPolicy.processing.dolbyVisionReshape,
+            KODI::VIDEO::DolbyVisionReshapeMode::REQUIRED);
+  ASSERT_EQ(p7MelPolicy.processing.dynamicMetadata, KODI::VIDEO::DynamicMetadataMode::PROCESS);
+  ASSERT_EQ(p7MelPolicy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::PQ_BT2020);
+  ASSERT_NE(bundle.VideoGraph()->DolbyVisionCapability(),
+            KODI::VIDEO::DolbyVisionProcessingCapability::NONE);
+  const auto p7MelImageDescription = KODI::VIDEO::BuildOutputImageDescriptionPreparationContract(
+      p7MelPolicy.desiredOutput, *publishedPolicySnapshots.outputEnvironment.range);
+  ASSERT_TRUE(p7MelImageDescription);
+  auto p7MelCandidateDescription = CWaylandCandidateImageDescriptionOwner::Prepare(
+      descriptionIdentity, *p7MelImageDescription, descriptionFactory);
+  ASSERT_TRUE(p7MelCandidateDescription);
+  TEST::VulkanRuntimeBundleTestAccess::SetCandidateImageDescription(bundle,
+                                                                    p7MelCandidateDescription);
+  ASSERT_EQ(renderer.SubmitColorOutputSignal(p7MelPolicy.desiredOutput, &*p7MelImageDescription),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
+  const VideoPictureIdentity p7MelIdentity{source.epoch, source.sequence + 51,
+                                           source.timelineGeneration};
+  const auto p7MelReservation = renderManager.ReservePresentation(p7MelIdentity);
+  ASSERT_TRUE(p7MelReservation);
+  auto p7MelRequest = p81Request;
+  p7MelRequest.identity = p7MelIdentity;
+  p7MelRequest.handle = p7MelReservation->handle;
+  p7MelRequest.source = p7MelSource;
+  p7MelRequest.processing = p7MelPolicy.processing;
+  p7MelRequest.desiredOutput = p7MelPolicy.desiredOutput;
+  p7MelRequest.disposition = p7MelPolicy.disposition;
+  p7MelRequest.execution = p7MelPolicy.execution;
+  p7MelRequest.safeFallbackExecution = p7MelPolicy.safeFallbackExecution;
+  p7MelRequest.reason = p7MelPolicy.reason;
+  ASSERT_TRUE(KODI::VIDEO::LIBPLACEBO::IsS083DolbyVisionProcessingAdmitted(p7MelRequest));
+  const auto p7MelAdmission =
+      renderer.AdmitQualifiedExecution(KODI::VIDEO::QualifiedVideoExecution::Process(p7MelRequest));
+  ASSERT_TRUE(p7MelAdmission.IsAccepted());
+  ASSERT_TRUE(p7MelAdmission.outputBinding);
+  EXPECT_EQ(p7MelAdmission.identity, p7MelIdentity);
+  EXPECT_EQ(p7MelAdmission.handle, p7MelReservation->handle);
+
+  auto unsupportedReshape = p7MelRequest;
+  unsupportedReshape.processing.dolbyVisionReshape = KODI::VIDEO::DolbyVisionReshapeMode::NONE;
+  EXPECT_FALSE(renderer
+                   .AdmitQualifiedExecution(
+                       KODI::VIDEO::QualifiedVideoExecution::Process(unsupportedReshape))
+                   .IsAccepted());
+  auto missingRpuForP7 = p7MelRequest;
+  missingRpuForP7.source.dynamicMetadata.dolbyVisionRpu = {};
+  EXPECT_FALSE(
+      renderer
+          .AdmitQualifiedExecution(KODI::VIDEO::QualifiedVideoExecution::Process(missingRpuForP7))
+          .IsAccepted());
+  auto inconsistentDolbyVisionSource = p7MelRequest;
+  inconsistentDolbyVisionSource.source.classification =
+      KODI::VIDEO::VideoSourceClassification::HDR10_PLUS;
+  EXPECT_FALSE(renderer
+                   .AdmitQualifiedExecution(
+                       KODI::VIDEO::QualifiedVideoExecution::Process(inconsistentDolbyVisionSource))
+                   .IsAccepted());
+  auto unauthorizedFallback = p7MelRequest;
+  unauthorizedFallback.disposition = KODI::VIDEO::PolicyDisposition::SAFE_FALLBACK;
+  unauthorizedFallback.execution = KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK;
+  unauthorizedFallback.safeFallbackExecution =
+      KODI::VIDEO::SafeFallbackExecution::QUALIFIED_PROCESSING;
+  EXPECT_FALSE(renderer
+                   .AdmitQualifiedExecution(
+                       KODI::VIDEO::QualifiedVideoExecution::Process(unauthorizedFallback))
+                   .IsAccepted());
+
+  auto mandatoryFel = p7MelRequest;
+  mandatoryFel.source.dolbyVision->residualRequirement =
+      KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED;
+  auto& felReshape = mandatoryFel.source.dolbyVisionReshape;
+  felReshape.hasNlq = true;
+  felReshape.residualDisabled = false;
+  felReshape.coefficientLog2Denominator = 23;
+  felReshape.horizontalPartitions = 1;
+  felReshape.verticalPartitions = 1;
+  felReshape.nlqPivots = {64, 940};
+  felReshape.nlq[0] = {1, 1023, 2, 3};
+  felReshape.nlq[1] = {4, 1023, 5, 6};
+  felReshape.nlq[2] = {7, 1023, 8, 9};
+  ASSERT_TRUE(mandatoryFel.source.IsStructurallyValid());
+  EXPECT_FALSE(KODI::VIDEO::LIBPLACEBO::IsS083DolbyVisionProcessingAdmitted(mandatoryFel));
+  KODI::VIDEO::QualifiedVideoExecutionContributors felContributors;
+  felContributors.primary = {p7MelIdentity.sequence, p7MelIdentity.timelineGeneration};
+  felContributors.enhancement = {felContributors.primary, 3, 0.0, 0.0, std::nullopt};
+  const auto mandatoryFelExecution = KODI::VIDEO::QualifiedVideoExecution::Process(
+      mandatoryFel, felContributors);
+  ASSERT_EQ(mandatoryFelExecution.resources.auxiliary.requirement,
+            KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED);
+  EXPECT_TRUE(mandatoryFelExecution.IsGenerationQualified());
+  EXPECT_TRUE(renderer.AdmitQualifiedExecution(mandatoryFelExecution).IsAccepted());
+  auto missingFelContributor = felContributors;
+  missingFelContributor.enhancement.reset();
+  EXPECT_FALSE(renderer.AdmitQualifiedExecution(
+                   KODI::VIDEO::QualifiedVideoExecution::Process(mandatoryFel,
+                                                                  missingFelContributor))
+                   .IsAccepted());
+  auto foreignFelContributor = felContributors;
+  foreignFelContributor.enhancement->identity.packetSequence++;
+  EXPECT_FALSE(renderer.AdmitQualifiedExecution(
+                   KODI::VIDEO::QualifiedVideoExecution::Process(mandatoryFel,
+                                                                  foreignFelContributor))
+                   .IsAccepted());
+  EXPECT_TRUE(renderManager.CancelPresentation(*p7MelReservation));
+
+  // Restore the P8.1 acknowledgement and output description before its
+  // distinct direct-base fallback controls below.
+  TEST::VulkanRuntimeBundleTestAccess::SetCandidateImageDescription(bundle,
+                                                                    p81CandidateDescription);
+  ASSERT_EQ(renderer.SubmitColorOutputSignal(p81Policy.desiredOutput, &*p81ImageDescription),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
+
+  // The same P8.1 source also has a distinct, explicit Route A policy when this
+  // renderer cannot reshape Dolby Vision. Keep it direct and bind it to the
+  // same exact candidate/output acknowledgement without attaching RPU processing.
+  auto fallbackRenderer = publishedPolicySnapshots.renderer;
+  fallbackRenderer.dolbyVision = KODI::VIDEO::DolbyVisionProcessingCapability::NONE;
+  const auto fallbackPolicy = KODI::VIDEO::ResolveVideoColorPolicy(
+      {p81Source, KODI::VIDEO::SourceScanMode::PROGRESSIVE}, fallbackRenderer,
+      publishedPolicySnapshots.display, publishedPolicySnapshots.settings);
+  ASSERT_EQ(fallbackPolicy.disposition, KODI::VIDEO::PolicyDisposition::SAFE_FALLBACK);
+  ASSERT_EQ(fallbackPolicy.execution, KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK);
+  ASSERT_EQ(fallbackPolicy.safeFallbackExecution,
+            KODI::VIDEO::SafeFallbackExecution::DIRECT_PRESENTATION);
+  ASSERT_EQ(fallbackPolicy.processing.path, KODI::VIDEO::ProcessingPath::DIRECT);
+  ASSERT_EQ(fallbackPolicy.processing.dolbyVisionReshape,
+            KODI::VIDEO::DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  ASSERT_EQ(fallbackPolicy.processing.dynamicMetadata,
+            KODI::VIDEO::DynamicMetadataMode::NONE);
+  ASSERT_EQ(fallbackPolicy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::PQ_BT2020);
+  KODI::VIDEO::DirectVideoExecutionAuthorization fallbackAuthorization;
+  fallbackAuthorization.identity = p81Identity;
+  fallbackAuthorization.handle = p81Reservation->handle;
+  fallbackAuthorization.source = p81Source;
+  fallbackAuthorization.processing = fallbackPolicy.processing;
+  fallbackAuthorization.desiredOutput = fallbackPolicy.desiredOutput;
+  fallbackAuthorization.disposition = fallbackPolicy.disposition;
+  fallbackAuthorization.execution = fallbackPolicy.execution;
+  fallbackAuthorization.safeFallbackExecution = fallbackPolicy.safeFallbackExecution;
+  fallbackAuthorization.reason = fallbackPolicy.reason;
+  fallbackAuthorization.rendererGeneration = fallbackPolicy.rendererGeneration;
+  fallbackAuthorization.rendererExecutionGeneration =
+      CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager);
+  fallbackAuthorization.displayGeneration = fallbackPolicy.displayGeneration;
+  fallbackAuthorization.settingsGeneration = fallbackPolicy.settingsGeneration;
+  fallbackAuthorization.scanMode = KODI::VIDEO::SourceScanMode::PROGRESSIVE;
+  fallbackAuthorization.visibleCrop = {p81Source.layout.cropLeft, p81Source.layout.cropTop,
+                                         p81Source.layout.cropRight,
+                                         p81Source.layout.cropBottom};
+  fallbackAuthorization.displayPeakLuminanceNits =
+      publishedPolicySnapshots.display.peakLuminanceNits;
+  fallbackAuthorization.outputEnvironment = publishedPolicySnapshots.outputEnvironment;
+  ASSERT_TRUE(fallbackAuthorization.IsGenerationQualified());
+  const auto fallbackAdmission = renderer.AdmitQualifiedExecution(
+      KODI::VIDEO::QualifiedVideoExecution::Direct(fallbackAuthorization));
+  ASSERT_TRUE(fallbackAdmission.IsAccepted());
+  ASSERT_TRUE(fallbackAdmission.outputBinding);
+  EXPECT_EQ(fallbackAdmission.identity, p81Identity);
+  EXPECT_EQ(fallbackAdmission.handle, p81Reservation->handle);
+  EXPECT_EQ(fallbackAdmission.outputBinding->owner, bundle.OwnerInstanceIdentity());
+  EXPECT_EQ(fallbackAdmission.outputBinding->runtimeGeneration, bundle.Generation());
+
+  auto unprovenBase = fallbackAuthorization;
+  unprovenBase.source.dolbyVision->baseLayerCompatibility =
+      KODI::VIDEO::DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  const auto unprovenAdmission = renderer.AdmitQualifiedExecution(
+      KODI::VIDEO::QualifiedVideoExecution::Direct(unprovenBase));
+  EXPECT_FALSE(unprovenAdmission.IsAccepted());
+
+  auto missingRpu = p81Request;
+  missingRpu.source.dynamicMetadata.dolbyVisionRpu = {};
+  const auto missingRpuAdmission = renderer.AdmitQualifiedExecution(
+      KODI::VIDEO::QualifiedVideoExecution::Process(missingRpu));
+  EXPECT_FALSE(missingRpuAdmission.IsAccepted());
+  EXPECT_EQ(missingRpuAdmission.rejection,
+            KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+  ASSERT_TRUE(renderManager.CancelPresentation(*p81Reservation));
+
+  // Restore the original source/output contract before the established HDR10 control continues.
+  TEST::VulkanRuntimeBundleTestAccess::SetCandidateImageDescription(bundle,
+                                                                    candidateDescription);
+  ASSERT_EQ(renderer.SubmitColorOutputSignal(colorPolicy.desiredOutput,
+                                             &*outputImageDescription),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
   {
     auto candidateLease = executionAuthority->AcquireForOutput(colorPolicy.desiredOutput);
     ASSERT_TRUE(candidateLease);
@@ -5796,6 +6126,10 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   ASSERT_EQ(state.pqOutputDrawCalls, 1U);
   ASSERT_EQ(bundle.PqOutputGraph()->Executor().State(), VulkanPqOutputExecutorStatus::COMPLETE);
+  EXPECT_EQ(bundle.PqOutputGraph()->LastPendingExecutorStatus(),
+            std::optional<VulkanPqOutputExecutorStatus>{VulkanPqOutputExecutorStatus::SUCCESS})
+      << "the valid dependent-read route has no completed source lease but must reach the PQ "
+         "executor without being misclassified as missing one";
   const auto* const pqOutput = bundle.PqOutputGraph()->Publication().Current()
                                    ? &*bundle.PqOutputGraph()->Publication().Current()
                                    : nullptr;
@@ -5858,6 +6192,82 @@ TEST(VulkanNativeRuntimeBuilderTest,
   }
   EXPECT_EQ(releaseStatus, RendererReleaseStatus::RELEASED);
 
+  // The first direct-PQ frame used the staged-candidate binding above. After the runtime is
+  // selected as ACTIVE, a later compatible-base frame must still receive a binding so
+  // RenderManager can mint its exact work ticket for the PQ composition chain.
+  auto activePqRecord = executionAuthority->CreateRecord(bundleOwner);
+  executionAuthority->PublishActiveAndClearCandidate(activePqRecord,
+                                                       "TEST_EXACT_PQ_ACTIVATION");
+  {
+    auto activePqLease =
+        executionAuthority->AcquireExecutableForOutput(fallbackPolicy.desiredOutput);
+    ASSERT_TRUE(activePqLease);
+    EXPECT_EQ(activePqLease.SelectedRoute(), VulkanRuntimeExecutionAuthority::Route::ACTIVE);
+    EXPECT_EQ(activePqLease.Runtime(), &bundle);
+  }
+  ASSERT_EQ(renderer.SubmitColorOutputSignal(fallbackPolicy.desiredOutput,
+                                             &*outputImageDescription),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
+
+  const VideoPictureIdentity directBaseIdentity{source.epoch, source.sequence + 51,
+                                                 source.timelineGeneration};
+  const auto directBaseReservation = renderManager.ReservePresentation(directBaseIdentity);
+  ASSERT_TRUE(directBaseReservation);
+  auto activeFallbackAuthorization = fallbackAuthorization;
+  activeFallbackAuthorization.identity = directBaseIdentity;
+  activeFallbackAuthorization.handle = directBaseReservation->handle;
+  activeFallbackAuthorization.rendererExecutionGeneration =
+      CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager);
+  ASSERT_TRUE(activeFallbackAuthorization.IsGenerationQualified());
+  const auto activeFallbackAdmission = renderer.AdmitQualifiedExecution(
+      KODI::VIDEO::QualifiedVideoExecution::Direct(activeFallbackAuthorization));
+  ASSERT_TRUE(activeFallbackAdmission.IsAccepted());
+  ASSERT_TRUE(activeFallbackAdmission.outputBinding)
+      << "an ACTIVE exact PQ direct-execution route must carry the output identity needed by "
+         "RenderManager's work-ticket issuer";
+  EXPECT_EQ(activeFallbackAdmission.identity, directBaseIdentity);
+  EXPECT_EQ(activeFallbackAdmission.handle, directBaseReservation->handle);
+  EXPECT_EQ(activeFallbackAdmission.outputBinding->owner, bundle.OwnerInstanceIdentity());
+  EXPECT_EQ(activeFallbackAdmission.outputBinding->runtimeGeneration, bundle.Generation());
+  EXPECT_EQ(activeFallbackAdmission.outputBinding->executionContextGeneration,
+            bundle.VideoGraph()->ExecutionContext().contextGeneration);
+  EXPECT_EQ(activeFallbackAdmission.outputBinding->presentationGeneration.value,
+            bundle.OutputPresentationTargetGeneration());
+  EXPECT_EQ(activeFallbackAdmission.outputBinding->presentationIdentity,
+            bundle.OutputPresentationTargetIdentity());
+
+  // RenderManager mints its ticket from this exact binding. Exercise the same
+  // field transfer here; the physical P8.1 direct-base fixture is a Vulkan
+  // hardware-plane source, while this software importer fixture deliberately is not.
+  KODI::VIDEO::VideoPresentationWorkTicket activeTicket;
+  activeTicket.identity = {1, 2};
+  activeTicket.source = directBaseIdentity;
+  activeTicket.handle = directBaseReservation->handle;
+  activeTicket.timelineGeneration = directBaseIdentity.timelineGeneration;
+  activeTicket.schedulerLifecycleGeneration = 1;
+  activeTicket.rendererLifecycleGeneration = 1;
+  activeTicket.rendererExecutionGeneration = activeFallbackAdmission.rendererExecutionGeneration;
+  activeTicket.runtimeOwnerIdentity = activeFallbackAdmission.outputBinding->owner.value;
+  activeTicket.runtimeGeneration = activeFallbackAdmission.outputBinding->runtimeGeneration;
+  activeTicket.executionContextGeneration =
+      activeFallbackAdmission.outputBinding->executionContextGeneration;
+  activeTicket.presentationTargetGeneration =
+      activeFallbackAdmission.outputBinding->presentationGeneration.value;
+  activeTicket.presentationTargetIdentity =
+      activeFallbackAdmission.outputBinding->presentationIdentity;
+  activeTicket.outputPolicyAuthorityIdentity =
+      activeFallbackAdmission.outputBinding->outputPolicy.authorityIdentity;
+  activeTicket.outputPolicyGeneration =
+      activeFallbackAdmission.outputBinding->outputPolicy.generation;
+  activeTicket.rendererPolicyGeneration = fallbackPolicy.rendererGeneration;
+  activeTicket.displayPolicyGeneration = fallbackPolicy.displayGeneration;
+  activeTicket.settingsPolicyGeneration = fallbackPolicy.settingsGeneration;
+  EXPECT_TRUE(activeTicket.IsValid());
+  EXPECT_EQ(activeTicket.source, directBaseIdentity);
+  EXPECT_EQ(activeTicket.runtimeOwnerIdentity, bundle.OwnerInstanceIdentity().value);
+  EXPECT_EQ(activeTicket.runtimeGeneration, bundle.Generation());
+  EXPECT_TRUE(renderManager.CancelPresentation(*directBaseReservation));
+
   ASSERT_EQ(renderer.SubmitColorOutputSignal(colorPolicy.desiredOutput,
                                              &*outputImageDescription),
             KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
@@ -5870,6 +6280,8 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(CTestVulkanNativeTransportAccess::ClearCompletedFrameAndDetach(renderManager));
   renderManagerCleanup.Dismiss();
   renderer.UnInit();
+  executionAuthority->ClearActive(activePqRecord, "TEST_CLEANUP");
+  activePqRecord.reset();
   executionAuthority->ClearCandidate({});
   bundleOwner.reset();
   g_videoGraphAttachState = nullptr;
@@ -6464,8 +6876,122 @@ TEST(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
+     MatchingVideoGuiRuntimePendingRetriesExactPqPictureWithoutGrantingExecution)
+{
+  using KODI::WINDOWING::RuntimeOutputDomain;
+  using KODI::WINDOWING::RuntimeOutputParticipants;
+  using KODI::WINDOWING::RuntimeOutputRequest;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+
+  TEST::NativeGraphState state;
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+
+  auto activeBuild = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(activeBuild.Succeeded());
+  auto active = std::shared_ptr<VulkanRuntimeBundle>{std::move(activeBuild.bundle)};
+  ASSERT_NE(active, nullptr);
+  ASSERT_TRUE(active->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(active->Activate());
+  const auto attach = active->AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attach.disposition, VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  ASSERT_NE(active->VideoGraph(), nullptr);
+
+  CWinSystemWaylandVulkan system;
+  const RuntimeOutputRequest request{901, RuntimeOutputDomain::HDR,
+                                     RuntimeOutputParticipants::VIDEO_GUI};
+  auto candidateBuild = BuildGuiOnlyPqRuntime(state, system, nullptr, 0,
+                                               NativeGuiTextureUploadApi(), NativeGuiDrawApi(),
+                                               request);
+  ASSERT_TRUE(candidateBuild.Succeeded());
+  auto candidate = std::shared_ptr<VulkanRuntimeBundle>{std::move(candidateBuild.bundle)};
+  ASSERT_NE(candidate, nullptr);
+  ASSERT_EQ(candidate->VideoGraph(), nullptr);
+  ASSERT_TRUE(candidate->RuntimeOutputRequestProvenance());
+  EXPECT_EQ(candidate->RuntimeOutputRequestProvenance(), request);
+
+  auto authority = std::make_shared<VulkanRuntimeExecutionAuthority>();
+  active->SetExecutionAuthority(authority);
+  candidate->SetExecutionAuthority(authority);
+  const auto activeRecord = authority->CreateRecord(active);
+  const auto candidateRecord = authority->CreateRecord(candidate);
+  ASSERT_NE(activeRecord, nullptr);
+  ASSERT_NE(candidateRecord, nullptr);
+  authority->PublishActive(activeRecord);
+
+  KODI::VIDEO::VideoOutputColorState pqOutput;
+  pqOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  pqOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  pqOutput.renderTarget.mode =
+      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  pqOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  pqOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  ASSERT_TRUE(KODI::VIDEO::IsVideoColorOutputStateValid(pqOutput));
+
+  VulkanVideoRenderer renderer(*active->VideoGraph(),
+                               active->VideoGraph()->RuntimeValidityToken(), authority);
+  auto routes = authority->ObserveExecutionForOutput(pqOutput);
+  EXPECT_FALSE(routes.active.matchesRequestedOutput);
+  EXPECT_FALSE(routes.candidate.published);
+  EXPECT_FALSE(authority->AcquireExecutableForOutput(pqOutput));
+
+  // Picture 1 can precede candidate publication. The renderer alone cannot authorize a wait;
+  // RenderManager separately needs the exact owner-accepted preparation request.
+  EXPECT_EQ(renderer.SubmitColorOutputSignalForRuntimeRequest(pqOutput, nullptr, &request),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED);
+
+  authority->PublishCandidate(candidateRecord);
+  routes = authority->ObserveExecutionForOutput(pqOutput);
+  EXPECT_TRUE(routes.candidate.published);
+  EXPECT_TRUE(routes.candidate.matchesRequestedOutput);
+  EXPECT_EQ(routes.candidate.blockReason,
+            VulkanRuntimeExecutionAuthority::ExecutionBlockReason::VIDEO_GRAPH_UNAVAILABLE);
+  EXPECT_FALSE(authority->AcquireExecutableForOutput(pqOutput));
+
+  // Exact current VIDEO_GUI intent permits RenderManager to retain this decoded picture while
+  // its matching runtime is still being prepared. No execution lease or output acknowledgement
+  // is published by this result.
+  EXPECT_EQ(renderer.SubmitColorOutputSignalForRuntimeRequest(pqOutput, nullptr, &request),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::MATCHING_RUNTIME_PENDING);
+
+  auto staleRequest = request;
+  ++staleRequest.generation;
+  EXPECT_EQ(renderer.SubmitColorOutputSignalForRuntimeRequest(pqOutput, nullptr, &staleRequest),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED);
+  EXPECT_EQ(renderer.SubmitColorOutputSignal(pqOutput, nullptr),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED);
+  authority->ClearCandidate(candidateRecord);
+  EXPECT_EQ(renderer.SubmitColorOutputSignalForRuntimeRequest(pqOutput, nullptr, &request),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED);
+
+  renderer.UnInit();
+  authority->ClearAll();
+  ASSERT_TRUE(candidate->BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(*candidate, state));
+  ASSERT_TRUE(candidate->BeginRetire());
+  ASSERT_TRUE(candidate->FinishRetire());
+  candidate.reset();
+  ASSERT_TRUE(active->BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(*active, state));
+  ASSERT_TRUE(active->DetachVideoGraph());
+  ASSERT_TRUE(active->BeginRetire());
+  ASSERT_TRUE(active->FinishRetire());
+  active.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
      ActiveSdrExecutionPresentsAndReleasesTwoConsecutiveFrames)
 {
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan progressWinSystem;
+  struct RestoreProgressWinSystem
+  {
+    CWinSystemBase* previous{CServiceBroker::GetWinSystem()};
+    ~RestoreProgressWinSystem() { CServiceBroker::RegisterWinSystem(previous); }
+  } restoreProgressWinSystem;
+  CServiceBroker::RegisterWinSystem(&progressWinSystem);
   TEST::NativeGraphState state;
   // Qualify exact WSI present-fence release during local quiescence.
   state.enableSwapchainMaintenance1 = true;
@@ -7642,6 +8168,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   using namespace KODI::WINDOWING;
   using namespace KODI::WINDOWING::WAYLAND;
   using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+  std::optional<CScopedRuntimeProgressGuiRegistration> runtimeProgressGuiRegistration;
+  if (qualifyNativeVideoAdmission)
+    runtimeProgressGuiRegistration.emplace();
   bool futureTCompletedWhileACurrent{};
   bool futureTPublishedAfterBSelection{};
   bool preparedVideoGuiAdoptedByOwner{};
@@ -7679,7 +8208,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   } admissionStateReset;
   state.enableSwapchainMaintenance1 = true;
   state.presentFenceStatus = VK_NOT_READY;
+  struct RestoreProgressWinSystem
+  {
+    CWinSystemBase* previous{CServiceBroker::GetWinSystem()};
+    ~RestoreProgressWinSystem() { CServiceBroker::RegisterWinSystem(previous); }
+  } restoreProgressWinSystem;
   CWinSystemWaylandVulkan system;
+  CServiceBroker::RegisterWinSystem(&system);
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
 
   // Use the production coordinator implementation for exact GUI-composite terminal queries.
@@ -10780,9 +11315,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(preparation->desiredMode, KODI::VIDEO::VideoOutputMode::HDR_PQ);
       EXPECT_FALSE(preparation->outputProcessingIntent)
           << "direct HDR10 signal containment has no SDR-to-PQ processing intent";
-      EXPECT_EQ(submission.result, CRenderManager::PictureSubmissionResult::BACKEND_REJECTED)
-          << "before a matching PQ candidate is staged, the SDR runtime must reject HDR "
-             "execution rather than act as the candidate route";
+      EXPECT_EQ(submission.result,
+                CRenderManager::PictureSubmissionResult::RUNTIME_PREPARATION_PENDING)
+          << "before a matching PQ candidate is staged, HDR execution remains deferred; the "
+             "active SDR runtime must not act as the candidate route";
+      EXPECT_FALSE(submission.Accepted());
 
       system.ProgressRuntimeStateBeforeRender();
       const auto recipeWithHdrIntent =
@@ -11163,12 +11700,34 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   admittedWorkTicket.outputPolicyAuthorityIdentity);
         EXPECT_EQ(liveRecipe.videoOutputPreparationIntent->outputPolicyGeneration,
                   admittedWorkTicket.outputPolicyGeneration);
+        KODI::VIDEO::VideoOutputPreparationRequest gateRequest;
+        const auto& gateIntent = *liveRecipe.videoOutputPreparationIntent;
+        gateRequest.sourceIdentity = gateIntent.sourceIdentity;
+        gateRequest.intentGeneration = gateIntent.intentGeneration;
+        gateRequest.rendererLifecycleGeneration = gateIntent.rendererLifecycleGeneration;
+        gateRequest.rendererExecutionGeneration = gateIntent.rendererExecutionGeneration;
+        gateRequest.rendererPolicyGeneration = gateIntent.rendererPolicyGeneration;
+        gateRequest.displayPolicyGeneration = gateIntent.displayPolicyGeneration;
+        gateRequest.settingsPolicyGeneration = gateIntent.settingsPolicyGeneration;
+        gateRequest.desiredOutputState = gateIntent.desiredOutputState;
+        gateRequest.desiredEncoding = gateIntent.desiredEncoding;
+        gateRequest.desiredMode = gateIntent.desiredMode;
+        gateRequest.outputImageDescription = gateIntent.outputImageDescription;
+        gateRequest.outputProcessingIntent = gateIntent.outputProcessingIntent;
+        const auto gateDomain = ExpectedVideoGuiDomainContract(gateIntent.desiredEncoding,
+                                                               gateIntent.desiredMode);
+        if (gateDomain && !gateIntent.outputProcessingIntent &&
+            liveRecipe.runtimeOutputRequest)
+          gateRequest.applicationOutputRequest = liveRecipe.runtimeOutputRequest;
+        EXPECT_TRUE(renderManager.IsVideoOutputPreparationIntentCurrent(gateRequest))
+            << "the direct execution gate must preserve the exact application output request "
+               "that RenderManager used to publish this preparation intent";
         const auto liveSnapshot = VTEST::GuiOnlySnapshot(
             liveRecipe, nativeSnapshot.drawableGeneration.value);
         const auto pendingState = correlatedPending->state;
-        ASSERT_EQ(pendingState, PendingOutputState::REQUESTED)
-            << "the exact T publication should create the correlated transition before its staged "
-               "runtime-owner binding advances it to READY";
+        ASSERT_EQ(pendingState, PendingOutputState::READY)
+            << "the production mailbox drain registers the staged runtime-owner binding and "
+               "advances the exact correlated transition to READY";
         const auto controllerIdentity =
             WaylandVulkanOutputRealizationTestAccess::RuntimeControllerRecipeIdentity(system);
         GTEST_LOG_(INFO)
@@ -11223,7 +11782,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         // satisfy the production readiness contract.
         const auto ownerBinding = transitionService.RegisterRuntimeOutputOwnersCandidate(
             *exactCandidateCorrelation, stagedHdrCandidate->OwnerInstanceIdentity());
-        EXPECT_EQ(ownerBinding, OutputOwnerBindingStatus::BOUND);
+        EXPECT_EQ(ownerBinding, OutputOwnerBindingStatus::DUPLICATE)
+            << "the production mailbox drain has already registered this exact runtime owner";
         const auto readyPending = transitionService.Observer().Coordinator().GetPending();
         ASSERT_TRUE(readyPending);
         ASSERT_EQ(readyPending->state, PendingOutputState::READY)
@@ -16585,6 +17145,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       // SDR-to-PQ processing intent. Keep RenderManager's exact current request synchronized so
       // the normal owner-thread admission path validates the same optional-absent request.
       preparationRequest->outputProcessingIntent.reset();
+      preparationRequest->applicationOutputRequest = *applicationRequest;
       ASSERT_TRUE(preparationRequest->IsValid());
       ASSERT_TRUE(CTestVulkanNativeTransportAccess::ReplaceCurrentPreparationRequestForTesting(
           renderManager, *preparationRequest));
@@ -16916,7 +17477,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       }
       ASSERT_TRUE(nextPreparationRequest);
       if (omitProcessingIntentForLivenessTest)
+      {
         nextPreparationRequest->outputProcessingIntent.reset();
+        nextPreparationRequest->applicationOutputRequest = *applicationRequest;
+      }
       if (sameIntentGenerationRefresh)
       {
         nextPreparationRequest->intentGeneration = preparationRequest->intentGeneration;
@@ -17029,9 +17593,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(retainedCandidate->VideoGraph() != nullptr, true);
       if (continueAfterIntentRefresh)
       {
-        EXPECT_GT(nextPreparationRequest->intentGeneration,
+        EXPECT_EQ(nextPreparationRequest->intentGeneration,
                   preparationBeforeIntentRefresh->intent.intentGeneration)
-            << "a new exact source publication must produce a newer preparation intent";
+            << "same-contract source advancement retains the output-preparation generation; "
+               "the exact source identity advances independently";
       }
       else
       {
@@ -25734,7 +26299,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
-     CurrentRenderManagerTicketAdmitsItsOwnRequestedAndReadyTransitionSuccessor)
+     CurrentRenderManagerTicketAdmitsItsOwnCorrelatedReadyTransitionSuccessor)
 {
   struct ResetQualificationFlag
   {
@@ -25848,6 +26413,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
 
 TEST(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionUsesQualifiedFakeProducerFixture)
 {
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true);
 }
 
@@ -25986,6 +26552,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
 
 TEST(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActiveSdrGuiBaseline)
 {
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   struct ResetQualificationFlag
   {
     ~ResetQualificationFlag() { g_qualifyActiveSdrDirectAdmissionWithoutTicket = false; }
@@ -25998,6 +26565,7 @@ TEST(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActiveSdrGuiBa
 
 TEST(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActivePqGuiBaseline)
 {
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       0, false, true, true, false, false, false, false, false, false, false, false, false,
       false, false, false, true);
@@ -26006,6 +26574,7 @@ TEST(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActivePqGuiBas
 TEST(VulkanNativeRuntimeBuilderTest,
      NativeSdrVideoIntentNominatesAndStagesSuccessorBesideActivePqRuntime)
 {
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   struct ResetQualificationFlags
   {
     ~ResetQualificationFlags()
@@ -26046,6 +26615,10 @@ TEST(VulkanNativeRuntimeBuilderTest,
 TEST(VulkanNativeRuntimeBuilderTest,
      NativeSdrVideoGuiSuccessorPromotesOnlyAfterExactPresentedAndRetiresPq)
 {
+  // BeginRender() progresses the runtime through the same native-frame entry point as
+  // production, which reads the current Kodi window. This fixture has no application startup,
+  // so provide the minimal registered GUI component required by that path.
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   struct ResetQualificationFlags
   {
     ~ResetQualificationFlags()
@@ -26117,6 +26690,7 @@ TEST(VulkanNativeRuntimeBuilderTest, ActiveSdrGuiAdmitsQualifiedHdr10SourceInten
 TEST(VulkanNativeRuntimeBuilderTest,
      VideoGuiCompositionSubmitsPqWithExactPendingCompositionTimelineWait)
 {
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       0, true, false, false, false, false, false, false, false, false, false, false, false,
       false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, false,
@@ -26126,6 +26700,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
 TEST(VulkanNativeRuntimeBuilderTest,
      ActiveHdrVideoProducesBWhileAFeedbackOutstanding)
 {
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       0, true, false, false, false, false, false, false, false, false, false, false, false,
       false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true);
@@ -26134,6 +26709,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
 TEST(VulkanNativeRuntimeBuilderTest,
      NearDueAsyncVideoOutputRemainsEligibleAfterSchedulerAdvances)
 {
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       0, true, false, false, false, false, false, false, false, false, false, false, false,
       false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
@@ -26200,6 +26776,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
 TEST(VulkanNativeRuntimeBuilderTest,
      SchedulerDroppedVideoOutputRetiresAndAllowsBToReachNativeSubmission)
 {
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       0, true, false, false, false, false, false, false, false, false, false, false, false,
       false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
@@ -26247,6 +26824,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
 TEST(VulkanNativeRuntimeBuilderTest,
      ContinuousSchedulerPqPlaybackRecoversAfterRepeatedExactLateCompletionDrops)
 {
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       0, true, false, false, false, false, false, false, false, false, false, false, false,
       false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,

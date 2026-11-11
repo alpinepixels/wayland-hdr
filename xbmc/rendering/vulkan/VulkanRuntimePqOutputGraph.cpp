@@ -591,8 +591,51 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
                                 source.videoSourceIdentity, source.workTicket,
                                 std::move(readLease), source.guiContentIdentity};
   const auto status = m_executor->Execute(std::move(request));
+  m_lastPendingExecutorStatus = status;
   if (status != VulkanPqOutputExecutorStatus::SUCCESS)
   {
+    const auto& sourceIdentity = source.view.identity;
+    const uint64_t epoch = source.videoSourceIdentity ? source.videoSourceIdentity->epoch : 0;
+    const uint64_t timeline = source.videoSourceIdentity
+                                  ? source.videoSourceIdentity->timelineGeneration
+                                  : 0;
+    const ExecutorFailureDiagnosticState failure{
+        status, epoch, timeline, sourceIdentity.targetGeneration,
+        m_identity.contextGeneration};
+    if (!m_lastExecutorFailureDiagnostic || *m_lastExecutorFailureDiagnostic != failure)
+    {
+      m_lastExecutorFailureDiagnostic = failure;
+      const uint64_t sequence = source.videoSourceIdentity
+                                    ? source.videoSourceIdentity->sequence
+                                    : 0;
+      const uint64_t ticket = source.workTicket ? source.workTicket->identity.value : 0;
+      CLog::Log(LOGERROR,
+                "VULKAN-PQ-EXECUTOR-FAILURE stage=ExecutePendingComposition innerStatus={}({}) "
+                "source={}:{}:{} ticket={} candidate={} runtimeGeneration={} executionContext={} "
+                "sourceTarget={}:{}:{}:{} envelopeKnown={} envelopeDomain={} envelopeGeneration={} "
+                "envelopeMin={} envelopeMax={} outputEncoding={} transformGeneration={} "
+                "executorState={} outputLease={}",
+                static_cast<int>(status), VulkanPqOutputExecutorStatusName(status), epoch,
+                sequence, timeline, ticket, m_candidate.value, m_runtimeGeneration,
+                m_identity.contextGeneration, sourceIdentity.poolGeneration, sourceIdentity.slot,
+                sourceIdentity.slotGeneration, sourceIdentity.targetGeneration,
+                source.signalEnvelope.IsKnown(),
+                static_cast<int>(source.signalEnvelope.domain.transfer),
+                source.signalEnvelope.compositionGeneration,
+                source.signalEnvelope.minimumLinearComponent,
+                source.signalEnvelope.maximumLinearComponent, static_cast<int>(transform.encoding),
+                outputTransformGeneration, static_cast<int>(m_executor->State()),
+                m_executor->HasOutputLease());
+      // OWNER_PROGRESS retains OUTPUT_SLOT events. Reason 280 is a sparse exact inner-result
+      // record, distinct from the high-volume admission observations and outer graph status.
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::OUTPUT_SLOT, KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(status), 280,
+          {epoch, sequence, timeline, ticket, m_candidate.value, m_runtimeGeneration,
+           m_identity.contextGeneration, sourceIdentity.poolGeneration, sourceIdentity.slot,
+           sourceIdentity.slotGeneration, sourceIdentity.targetGeneration,
+           outputTransformGeneration});
+    }
     if (m_executor->State() == VulkanPqOutputExecutorStatus::PENDING ||
         m_executor->State() == VulkanPqOutputExecutorStatus::CONTAINED ||
         m_executor->HasOutputLease())

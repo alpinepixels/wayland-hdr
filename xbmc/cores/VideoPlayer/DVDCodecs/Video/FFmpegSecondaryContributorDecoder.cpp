@@ -6,6 +6,7 @@
  */
 
 #include "FFmpegSecondaryContributorDecoder.h"
+#include "cores/VideoPlayer/FelVideoCapture.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "FFmpegVideoPacketProvenance.h"
@@ -426,6 +427,10 @@ FFmpegSecondaryContributorDecoder::SubmitInFlightFilteredPacket()
   {
     return FailClosed(FFmpegSecondaryContributorDecoderStatus::STALE_TIMELINE);
   }
+
+  KODI::VIDEO::FelVideoCapture::GetInstance().ObservePacket(
+      -1, *m_inFlightPacket->packet, provenance->contributor, provenance->decoderEpoch,
+      KODI::VIDEO::FelCapturePacketStage::EL_ACCESS_UNIT);
 
   for (;;)
   {

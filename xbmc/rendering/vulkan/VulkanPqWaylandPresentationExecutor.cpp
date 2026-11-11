@@ -1,4 +1,5 @@
 #include "VulkanPqWaylandPresentationExecutor.h"
+#include "VulkanGuiNavigationTrace.h"
 
 #include "VulkanImageLayout.h"
 #include "utils/FlightRecorder.h"
@@ -559,6 +560,69 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
          presentOperation.identity.surfaceGeneration,
          presentOperation.identity.swapchainGeneration, m_acquired.index,
          presentOperation.identity.imageGeneration, facts11});
+  }
+  if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() && m_output->guiContentIdentity &&
+      m_presentationFeedbackIdentity != 0 &&
+      KODI::UTILS::ShouldRecordFlightGuiNavigationSnapshotSample(
+          KODI::UTILS::FlightGuiNavigationTraceStage::WSI_PRESENT,
+          MakeFlightGuiNavigationSnapshotIdentity(*m_output->guiContentIdentity)))
+  {
+    const auto& gui = *m_output->guiContentIdentity;
+    const auto& target = m_output->lease.Handle();
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+        presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED
+            ? KODI::UTILS::FlightEvent::SUBMIT
+            : presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED
+                  ? KODI::UTILS::FlightEvent::REJECT
+                  : KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(present),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_WSI_PRESENT),
+        {gui.navigationEventWatermark, gui.watermarkInputIdentity,
+         gui.watermarkApplicationIteration, m_presentationFeedbackIdentity,
+         presentOperation.identity.serial, static_cast<uint64_t>(present),
+         target.poolGeneration, target.slot, target.slotGeneration, target.targetGeneration,
+         gui.contentGeneration, gui.target.targetGeneration});
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+        presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED
+            ? KODI::UTILS::FlightEvent::SUBMIT
+            : presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED
+                  ? KODI::UTILS::FlightEvent::REJECT
+                  : KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(presentOperation.enqueue),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_WSI_PRESENT),
+        {gui.navigationEventWatermark, m_presentationFeedbackIdentity,
+         presentOperation.identity.surfaceGeneration,
+         presentOperation.identity.swapchainGeneration, m_acquired.index,
+         m_acquired.imageGeneration, gui.imageGeneration,
+         static_cast<uint64_t>(m_output->guiContentIdentity.has_value()),
+         static_cast<uint64_t>(presentOperation.releaseFenceRequired),
+         presentOperation.identity.executionContext.contextGeneration,
+         static_cast<uint64_t>(m_candidate.value), m_runtimeGeneration});
+    const auto snapshot =
+        MakeFlightGuiNavigationSnapshotIdentity(*m_output->guiContentIdentity);
+    if (presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED)
+      KODI::UTILS::MarkFlightGuiNavigationWsiSubmitted(snapshot);
+    if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled())
+    {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(presentOperation.enqueue),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_WSI_SNAPSHOT),
+          KODI::UTILS::MakeFlightGuiWsiCorrelationFacts(
+              m_presentationFeedbackIdentity, snapshot,
+              presentOperation.identity.surfaceGeneration));
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(presentOperation.enqueue),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_WSI_OUTPUT),
+          KODI::UTILS::MakeFlightGuiWsiOutputCorrelationFacts(
+              m_presentationFeedbackIdentity, presentOperation.identity.surfaceGeneration,
+              MakeFlightGuiTargetResourceIdentity(target), presentOperation.identity.serial,
+              presentOperation.identity.swapchainGeneration, m_acquired.index,
+              presentOperation.identity.imageGeneration));
+    }
   }
   if (m_permit)
   {

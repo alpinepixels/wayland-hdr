@@ -78,6 +78,8 @@ struct AudioSettings
 
 bool IsPassthroughStreamEnabled(const AudioSettings& settings,
                                 CAEStreamInfo::DataType streamType);
+std::optional<CAEStreamInfo::DataType> ResolveTranscodePassthroughType(
+    const AERawCapability& eac3Capability, const AERawCapability& ac3Capability);
 
 struct SinkOutputContract
 {

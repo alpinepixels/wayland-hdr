@@ -1766,6 +1766,18 @@ void CActiveAESink::OpenSink()
           "CActiveAESink::OpenSink - no sink was returned");
     }
 
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+        KODI::UTILS::FlightEvent::REJECT,
+        static_cast<uint16_t>(m_sinkOpenTransientTopology),
+        static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_SINK_OPEN),
+        {static_cast<uint64_t>(m_requestedFormat.m_dataFormat),
+         static_cast<uint64_t>(m_requestedFormat.m_sampleRate),
+         static_cast<uint64_t>(m_requestedFormat.m_channelLayout.Count()),
+         static_cast<uint64_t>(m_requestedFormat.m_streamInfo.m_type),
+         static_cast<uint64_t>(passthrough),
+         static_cast<uint64_t>(m_sinkOpenTransientTopology),
+         static_cast<uint64_t>(m_extReserved), 0, 0, 0, 0, 0});
     m_extError = true;
     return;
   }
@@ -1828,6 +1840,19 @@ void CActiveAESink::OpenSink()
   }
 
   PublishPhysicalOutputRealization();
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+      KODI::UTILS::FlightEvent::ADMIT, 1,
+      static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_SINK_OPEN),
+      {static_cast<uint64_t>(m_requestedFormat.m_dataFormat),
+       static_cast<uint64_t>(m_sinkFormat.m_dataFormat),
+       static_cast<uint64_t>(m_sinkFormat.m_sampleRate),
+       static_cast<uint64_t>(m_sinkFormat.m_channelLayout.Count()),
+       static_cast<uint64_t>(m_sinkFormat.m_frameSize),
+       static_cast<uint64_t>(m_sinkFormat.m_frames),
+       static_cast<uint64_t>(passthrough), static_cast<uint64_t>(m_needIecPack),
+       m_physicalOutputRealization ? m_physicalOutputRealization->incarnation : 0,
+       static_cast<uint64_t>(m_extReserved), 0, 0});
 }
 
 void CActiveAESink::PublishPhysicalOutputRealization()
@@ -2309,9 +2334,6 @@ void CActiveAESink::ReconcilePreparedPhysicalCursor()
   if (receipts.empty())
     return;
 
-  if (!m_stats)
-    return;
-
   for (const PhysicalAudioReceipt& receipt : receipts)
   {
     // A cursor observation can cross several logical spans.
@@ -2346,6 +2368,21 @@ void CActiveAESink::ReconcilePreparedPhysicalCursor()
                 currentGeneration);
       }
     }
+
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+        KODI::UTILS::FlightEvent::COMPLETE,
+        static_cast<uint16_t>(currentAuthority),
+        static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_PHYSICAL_RECEIPT),
+        {receipt.streamId, receipt.generation, receipt.sequence,
+         static_cast<uint64_t>(receipt.submissionClass), receipt.epoch,
+         receipt.beginFrame, receipt.endFrame, timing.cursor.submittedThroughFrame,
+         currentGeneration, static_cast<uint64_t>(currentAuthority),
+         static_cast<uint64_t>(receipt.IsMedia()),
+         static_cast<uint64_t>(receipt.FrameCount())});
+
+    if (!m_stats)
+      continue;
 
     // Synthetic/sync transport is a physical FIFO contaminant whether or not
     // its logical generation has since been revoked. It can never manufacture

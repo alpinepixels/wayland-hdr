@@ -51,6 +51,10 @@ public:
   }
   [[nodiscard]] const VulkanCommandRecording& Recording() const noexcept { return m_recording; }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
+  void SetPresentationFeedbackIdentity(uint64_t identity) noexcept
+  {
+    m_presentationFeedbackIdentity = identity;
+  }
   [[nodiscard]] VulkanWaylandPresentationStatus State() const noexcept { return m_state; }
   [[nodiscard]] bool IsWaitingForPresentRelease() const noexcept
   {
@@ -102,6 +106,7 @@ private:
   VulkanCompletionToken m_token;
   VulkanCommandRecording m_recording;
   VulkanCommandOrigin m_commandOrigin;
+  uint64_t m_presentationFeedbackIdentity{};
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};

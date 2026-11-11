@@ -159,6 +159,47 @@ struct QualifiedVideoResourceSet
            primary.requirement ==
                QualifiedVideoResourceRequirement::REQUIRED;
   }
+
+  // Contributor requirements follow the already-authorized operation, not a
+  // source-format label. The source residual fact distinguishes FEL from MEL;
+  // policy disposition and operation fields prove that reconstruction was
+  // actually selected. Physical contributor availability is checked later.
+  [[nodiscard]] static QualifiedVideoResourceSet ForAuthorizedProcessing(
+      const VideoSourceColorState& source,
+      const VideoProcessingColorState& processing,
+      PolicyDisposition disposition,
+      ColorExecutionDisposition execution,
+      SafeFallbackExecution fallback,
+      VideoSourceLayoutKind auxiliaryLayout = VideoSourceLayoutKind::UNKNOWN) noexcept
+  {
+    const bool mandatoryResidualReconstruction =
+        source.dolbyVision &&
+        source.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::REQUIRED &&
+        disposition == PolicyDisposition::SUPPORTED &&
+        execution == ColorExecutionDisposition::QUALIFIED &&
+        fallback == SafeFallbackExecution::NONE &&
+        processing.path == ProcessingPath::COLOR_PROCESSOR &&
+        processing.dolbyVisionReshape == DolbyVisionReshapeMode::REQUIRED &&
+        processing.dynamicMetadata == DynamicMetadataMode::PROCESS;
+
+    return {{source.layout.kind, QualifiedVideoResourceRequirement::REQUIRED},
+            {auxiliaryLayout,
+             mandatoryResidualReconstruction ? QualifiedVideoResourceRequirement::REQUIRED
+                                            : QualifiedVideoResourceRequirement::NONE}};
+  }
+
+  [[nodiscard]] bool MatchesAuthorizedProcessing(
+      const VideoSourceColorState& source,
+      const VideoProcessingColorState& processing,
+      PolicyDisposition disposition,
+      ColorExecutionDisposition execution,
+      SafeFallbackExecution fallback) const noexcept
+  {
+    const auto expected = ForAuthorizedProcessing(source, processing, disposition, execution,
+                                                  fallback, auxiliary.sourceLayoutKind);
+    return IsStructurallyValid() && primary.sourceLayoutKind == source.layout.kind &&
+           auxiliary.requirement == expected.auxiliary.requirement;
+  }
 };
 
 
@@ -240,15 +281,32 @@ struct QualifiedVideoExecution
   QualifiedVideoExecutionKind kind{QualifiedVideoExecutionKind::DIRECT};
   std::variant<DirectVideoExecutionAuthorization, VideoColorRenderRequest> value;
   QualifiedVideoExecutionContributors contributors;
+  QualifiedVideoResourceSet resources;
 
   [[nodiscard]] static QualifiedVideoExecution Direct(DirectVideoExecutionAuthorization direct,
-      QualifiedVideoExecutionContributors contributors = {})
+      QualifiedVideoExecutionContributors contributors = {},
+      std::optional<QualifiedVideoResourceSet> resources = std::nullopt)
   {
-    return {QualifiedVideoExecutionKind::DIRECT, std::move(direct), std::move(contributors)};
+    auto resolvedResources = resources.value_or(QualifiedVideoResourceSet{
+        {direct.source.layout.kind, QualifiedVideoResourceRequirement::REQUIRED},
+        {VideoSourceLayoutKind::UNKNOWN, QualifiedVideoResourceRequirement::NONE}});
+    return {QualifiedVideoExecutionKind::DIRECT, std::move(direct), std::move(contributors),
+            std::move(resolvedResources)};
   }
-  [[nodiscard]] static QualifiedVideoExecution Process(VideoColorRenderRequest request, QualifiedVideoExecutionContributors contributors = {})
+  [[nodiscard]] static QualifiedVideoExecution Process(
+      VideoColorRenderRequest request,
+      QualifiedVideoExecutionContributors contributors = {},
+      std::optional<QualifiedVideoResourceSet> resources = std::nullopt)
   {
-    return {QualifiedVideoExecutionKind::PROCESS, std::move(request), std::move(contributors)};
+    const auto auxiliaryLayout =
+        contributors.enhancement && contributors.enhancement->colorState
+            ? contributors.enhancement->colorState->layout.kind
+            : VideoSourceLayoutKind::UNKNOWN;
+    auto resolvedResources = resources.value_or(QualifiedVideoResourceSet::ForAuthorizedProcessing(
+        request.source, request.processing, request.disposition, request.execution,
+        request.safeFallbackExecution, auxiliaryLayout));
+    return {QualifiedVideoExecutionKind::PROCESS, std::move(request), std::move(contributors),
+            std::move(resolvedResources)};
   }
   [[nodiscard]] const DirectVideoExecutionAuthorization* DirectAuthorization() const noexcept
   {
@@ -264,10 +322,12 @@ struct QualifiedVideoExecution
   }
   [[nodiscard]] bool IsGenerationQualified() const noexcept
   {
-    if (!contributors.IsStructurallyValid())
+    if (!contributors.IsStructurallyValid() || !resources.IsStructurallyValid())
       return false;
     if (const auto* direct = DirectAuthorization())
       return direct->IsGenerationQualified() &&
+             resources.primary.sourceLayoutKind == direct->source.layout.kind &&
+             resources.auxiliary.requirement == QualifiedVideoResourceRequirement::NONE &&
              (!contributors.presentationWorkTicket ||
               (contributors.presentationWorkTicket->IsValid() &&
                contributors.presentationWorkTicket->source == direct->identity &&
@@ -276,6 +336,14 @@ struct QualifiedVideoExecution
                    direct->rendererExecutionGeneration));
     if (const auto* process = ProcessRequest())
       return process->IsGenerationQualified() &&
+             resources.MatchesAuthorizedProcessing(
+                 process->source, process->processing, process->disposition,
+                 process->execution, process->safeFallbackExecution) &&
+             (resources.auxiliary.requirement != QualifiedVideoResourceRequirement::REQUIRED ||
+              (contributors.enhancement && contributors.enhancement->decoderEpoch != 0 &&
+               (!contributors.enhancement->colorState ||
+                resources.auxiliary.sourceLayoutKind ==
+                    contributors.enhancement->colorState->layout.kind))) &&
              (!contributors.presentationWorkTicket ||
               (contributors.presentationWorkTicket->IsValid() &&
                contributors.presentationWorkTicket->source == process->identity &&

@@ -2,10 +2,15 @@
 #include "VulkanVideoDiagnosticMode.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "utils/VulkanDiagnosticControl.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
 #include "VulkanVideoRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "utils/log.h"
+#include "ServiceBroker.h"
+#include "guilib/GUIWindowManager.h"
+#include "windowing/GraphicContext.h"
+#include "windowing/WinSystem.h"
 
 #include <cassert>
 #include <limits>
@@ -2387,6 +2392,32 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
                             : videoOnly ? VulkanCompositionMode::VIDEO_ONLY
                                         : VulkanCompositionMode::VIDEO_GUI;
 
+  auto* const gui = CServiceBroker::GetGUI();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (gui && winSystem)
+  {
+    const int activeWindow = gui->GetWindowManager().GetActiveWindow();
+    const bool fullscreenVideo = winSystem->GetGfxContext().IsFullScreenVideo();
+    if (KODI::UTILS::ShouldTraceVulkanBackgroundVideo(
+            KODI::UTILS::VulkanBackgroundVideoTraceSite::RUNTIME_INPUT, activeWindow,
+            fullscreenVideo))
+    {
+      const auto& frame = input.videoFrame;
+      CLog::Log(LOGDEBUG,
+                "VULKAN-BACKGROUND-VIDEO stage=RUNTIME_INPUT owner={} runtimeGeneration={} "
+                "window={} fullscreenVideo={} videoExpected={} compositionMode={} "
+                "videoInputAvailable={} frame={}:{}:{} ticket={} guiContentAvailable={} "
+                "frameCoordinatorState={}",
+                m_ownerInstanceIdentity.value, m_generation, activeWindow, fullscreenVideo,
+                input.videoExpected, static_cast<int>(input.compositionMode), frame.has_value(),
+                frame ? frame->source.epoch : 0, frame ? frame->source.sequence : 0,
+                frame ? frame->source.timelineGeneration : 0,
+                frame && frame->workTicket ? frame->workTicket->identity.value : 0,
+                m_native.gui && m_native.gui->Frame().HasCurrentContent(),
+                m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1);
+    }
+  }
+
   if (progressFlightEnabled && progressEntryCoordinatorState !=
           static_cast<int>(VulkanRuntimeFrameCoordinatorStatus::PENDING) &&
       input.videoFrame)
@@ -3892,7 +3923,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
     const auto outputCompletionBeforePresentation =
         outputBeforePresentation ? outputBeforePresentation->completion.timelineValue : 0;
     const auto status = m_native.pqPresentation->PresentCompletedOutput(
-        0, 0, std::move(permit), permitCallbacks);
+        0, 0, std::move(permit), permitCallbacks, presentationFeedbackId);
     if (KODI::UTILS::FlightRecorderIsEnabled())
     {
       KODI::UTILS::RecordFlightEvent(
@@ -4096,6 +4127,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
   request.realizationGeneration = m_realizationGeneration;
   request.semaphoreIndex = 0;
   request.diagnosticOpportunityIdentity = diagnosticOpportunityIdentity;
+  request.presentationFeedbackId = presentationFeedbackId;
   request.beforeNativePresent = beforeNativePresent;
   const auto sdrOutputHandle = output.view.handle;
   const auto sdrOutputTransformGeneration = output.outputTransformGeneration;

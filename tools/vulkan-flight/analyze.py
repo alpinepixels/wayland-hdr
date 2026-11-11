@@ -437,22 +437,47 @@ def read_trace(path):
             raise ValueError("durable flight recorder header is truncated")
         magic, version, record_bytes, capacity, session, attempted = struct.unpack_from(
             "<8sIIQQQ", data, 0)
-        if magic != b"KODIFLT1" or version not in (1, 2) or record_bytes != 136:
+        if magic != b"KODIFLT1" or version not in (1, 2, 3, 4) or record_bytes != 136:
             raise ValueError("unsupported durable flight recorder format")
-        header_bytes = 40 if version == 1 else 64
+        header_bytes = {1: 40, 2: 64, 3: 72, 4: 80}[version]
         if len(data) != header_bytes + capacity * record_bytes:
             raise ValueError("durable flight recorder file size does not match its header")
         overwritten = None
         write_failures = None
         profile = "FULL"
         profile_valid = True
+        filtered = 0
+        selected = attempted
+        highest_occupancy = None
         if version == 2:
             (magic, version, record_bytes, capacity, session, attempted, overwritten,
              write_failures, profile_code, profile_valid_code) = struct.unpack_from(
                  "<8sIIQQQQQII", data, 0)
             profile = {0: "FULL", 1: "CLOCK_CADENCE", 2: "VULKAN_PRESENTATION",
                        3: "SHUTDOWN_OWNERSHIP", 4: "SLOT_ADMISSION",
-                       5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON"}.get(profile_code, "UNKNOWN")
+                       5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
+                       7: "GUI_NAVIGATION"}.get(profile_code, "UNKNOWN")
+            profile_valid = profile_valid_code == 1
+        elif version == 3:
+            (magic, version, record_bytes, capacity, session, attempted, overwritten,
+             write_failures, filtered, profile_code, profile_valid_code) = struct.unpack_from(
+                 "<8sIIQQQQQQII", data, 0)
+            profile = {0: "FULL", 1: "CLOCK_CADENCE", 2: "VULKAN_PRESENTATION",
+                       3: "SHUTDOWN_OWNERSHIP", 4: "SLOT_ADMISSION",
+                       5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
+                       7: "GUI_NAVIGATION", 8: "VIDEO_QUALIFICATION",
+                       9: "AV_STARTUP_QUALIFICATION"}.get(profile_code, "UNKNOWN")
+            profile_valid = profile_valid_code == 1
+        elif version == 4:
+            (magic, version, record_bytes, capacity, session, selected, overwritten,
+             write_failures, filtered, highest_occupancy, profile_code,
+             profile_valid_code) = struct.unpack_from("<8sIIQQQQQQQII", data, 0)
+            attempted = selected + filtered
+            profile = {0: "FULL", 1: "CLOCK_CADENCE", 2: "VULKAN_PRESENTATION",
+                       3: "SHUTDOWN_OWNERSHIP", 4: "SLOT_ADMISSION",
+                       5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
+                       7: "GUI_NAVIGATION", 8: "VIDEO_QUALIFICATION",
+                       9: "AV_STARTUP_QUALIFICATION"}.get(profile_code, "UNKNOWN")
             profile_valid = profile_valid_code == 1
         events = []
         for slot in range(capacity):
@@ -470,23 +495,26 @@ def read_trace(path):
                            "reason": reason, "facts": facts})
         recorded = len(events)
         dropped = (max(0, attempted - recorded) if version == 1 else
-                   max(0, attempted - recorded - (overwritten or 0)))
+                   max(0, (selected if version == 4 else attempted) - recorded - (overwritten or 0)))
         header = {"schema": version, "session": session, "capacity": capacity,
                   "recorded": recorded, "dropped": dropped,
                   "uncommitted": dropped,
                   "attempted": attempted, "overwritten": overwritten,
-                  "write_failures": write_failures, "profile": profile,
+                  "selected": selected, "highest_occupancy": highest_occupancy,
+                  "write_failures": write_failures, "filtered": filtered, "profile": profile,
                   "profile_valid": profile_valid,
                   "capture_source": "shared_mmap_after_process_exit"}
     else:
         with path.open(encoding="utf-8") as source:
             header = json.loads(next(source))
-            if header.get("schema") not in (1, 2):
+            if header.get("schema") not in (1, 2, 3, 4):
                 raise ValueError(f"unsupported recorder schema: {header.get('schema')}")
             header.setdefault("profile", "FULL")
             header.setdefault("profile_valid", True)
             header.setdefault("overwritten", None)
             header.setdefault("write_failures", None)
+            header.setdefault("filtered", 0)
+            header.setdefault("selected", header.get("attempted", 0))
             header.setdefault("uncommitted", header.get("dropped", 0))
             events = [json.loads(line) for line in source if line.strip()]
     events.sort(key=lambda e: (e["mono_ns"], e["seq"]))
@@ -1475,6 +1503,196 @@ def build_application_process_operations(events):
         })
     return sorted(rows, key=lambda row: (row["start_mono_ns"] or 0,
                                          row["start_seq"] or 0))
+
+
+def build_gui_snapshot_presentation_correlations(events):
+    """Join one immutable GUI snapshot through composition, output, WSI and feedback.
+
+    Command instances are never compared across stages. Composition destination and output
+    source are joined by the full generation-qualified target identity; output target and WSI
+    submission are joined the same way. WSI feedback is joined by feedback ID plus the surface
+    generation captured at submission.
+    """
+    def snapshot_key(watermark, input_id, app_iteration, content, pool, slot, slot_generation,
+                     target_generation, image_generation, execution_generation):
+        return tuple(int(value) for value in
+                     (watermark, input_id, app_iteration, content, pool, slot,
+                      slot_generation, target_generation, image_generation, execution_generation))
+
+    def target_key(values):
+        return tuple(int(value) for value in values[:6])
+
+    selected = {}
+    retired = {}
+    advanced = defaultdict(list)
+    compositions = defaultdict(dict)
+    outputs = defaultdict(dict)
+    output_sources = {}
+    wsi_snapshots = {}
+    wsi_outputs = {}
+    wsi_attempts = {}
+    wsi_attempt_events = []
+    feedback = defaultdict(list)
+
+    for event in events:
+        facts = event["facts"]
+        component, kind, reason = event["component"], event["event"], event["reason"]
+        if component == 21 and reason == 51 and kind == 2 and len(facts) >= 10:
+            key = snapshot_key(*facts[:10])
+            selected[key] = event
+        elif component == 21 and reason == 52 and kind == 12 and len(facts) >= 10:
+            key = snapshot_key(*facts[:10])
+            advanced[facts[0]].append((key, event))
+        elif component == 21 and reason == 55 and kind == 10 and len(facts) >= 10:
+            key = snapshot_key(*facts[:10])
+            retired[key] = event
+        elif component == 13 and reason in (56, 65) and kind == 12 and len(facts) >= 9:
+            command_key = (int(facts[1]), int(facts[2]))
+            compositions[command_key]["target"] = target_key(facts[3:9])
+            compositions[command_key]["target_event"] = event
+        elif component == 13 and reason in (57, 66) and kind == 12 and len(facts) >= 12:
+            command_key = (int(facts[1]), int(facts[2]))
+            key = snapshot_key(facts[0], facts[3], facts[4], facts[5], facts[6], facts[7],
+                               facts[8], facts[9], facts[10], facts[11])
+            compositions[command_key]["snapshot"] = key
+            compositions[command_key]["snapshot_event"] = event
+        elif component == 5 and reason == 58 and kind == 12 and len(facts) >= 8:
+            output_sources[int(facts[1])] = (target_key(facts[2:8]), event)
+        elif component == 5 and reason in (60, 61) and kind == 12 and len(facts) >= 9:
+            command_key = (int(facts[1]), int(facts[2]))
+            outputs[command_key]["target"] = target_key(facts[3:9])
+            outputs[command_key]["target_event"] = event
+        elif component == 5 and reason == 59 and kind == 12 and len(facts) >= 12:
+            command_key = (int(facts[3]), int(facts[11]))
+            key = snapshot_key(facts[0], facts[1], facts[2], facts[4], facts[5], facts[6],
+                               facts[7], facts[8], facts[9], facts[10])
+            outputs[command_key]["snapshot"] = key
+            outputs[command_key]["snapshot_event"] = event
+        elif component == 5 and reason == 64 and kind == 12 and len(facts) >= 12:
+            command_key = (int(facts[1]), int(facts[2]))
+            key = snapshot_key(facts[0], facts[3], facts[4], facts[5], facts[6], facts[7],
+                               facts[8], facts[9], facts[10], facts[11])
+            outputs[command_key]["snapshot"] = key
+            outputs[command_key]["snapshot_event"] = event
+        elif component == 6 and reason == 62 and kind == 12 and len(facts) >= 12:
+            key = snapshot_key(facts[1], facts[2], facts[3], facts[4], facts[5], facts[6],
+                               facts[7], facts[8], facts[9], facts[10])
+            wsi_snapshots[(int(facts[0]), int(facts[11]))] = (key, event)
+        elif component == 6 and reason == 63 and kind == 12 and len(facts) >= 12:
+            wsi_outputs[(int(facts[0]), int(facts[1]))] = {
+                "target": target_key(facts[2:8]), "serial": int(facts[8]),
+                "swapchain_generation": int(facts[9]), "image_index": int(facts[10]),
+                "image_generation": int(facts[11]), "event": event}
+        elif component == 6 and reason == 49 and kind in (3, 5, 6) and len(facts) >= 6:
+            wsi_attempt_events.append(event)
+        elif component == 6 and reason in (364, 365) and kind in (4, 5) and len(facts) >= 11:
+            feedback[(int(facts[0]), int(facts[10]))].append(event)
+
+    # The common SDR presenter stores (feedback, surface-generation) at facts 3 and 5.
+    # The PQ presenter emits a second correlated record with the pair at facts 1 and 2;
+    # its first record has a PRESENT status at facts[5], not a surface generation.
+    known_wsi_pairs = set(wsi_snapshots) | set(wsi_outputs)
+    for event in wsi_attempt_events:
+        facts = event["facts"]
+        for pair in ((int(facts[3]), int(facts[5])), (int(facts[1]), int(facts[2]))):
+            if pair in known_wsi_pairs:
+                wsi_attempts[pair] = event
+
+    for command_key, output in outputs.items():
+        source = output_sources.get(command_key[0])
+        if source:
+            output["source"], output["source_event"] = source
+
+    rows = []
+    for key, selected_event in sorted(selected.items(), key=lambda item: item[1]["seq"]):
+        joined_wsi = []
+        for pair, (snapshot, snapshot_event) in wsi_snapshots.items():
+            if snapshot != key:
+                continue
+            feedback_id, surface_generation = pair
+            output_record = wsi_outputs.get(pair)
+            attempt = wsi_attempts.get(pair)
+            callbacks = feedback.get(pair, [])
+            matching_outputs = []
+            if output_record:
+                for command, output in outputs.items():
+                    if output.get("snapshot") == key and output.get("target") == output_record["target"]:
+                        matching_outputs.append((command, output))
+            for output_command, output in matching_outputs or [(None, {})]:
+                matching_compositions = []
+                if output.get("source"):
+                    for command_key, composition in compositions.items():
+                        if (composition.get("snapshot") == key and
+                                composition.get("target") == output["source"]):
+                            matching_compositions.append((command_key, composition))
+                for composition_key, composition in matching_compositions or [(None, {})]:
+                    callback = callbacks[0] if len(callbacks) == 1 else None
+                    outcome = ("AMBIGUOUS_DUPLICATE_FEEDBACK" if len(callbacks) > 1 else
+                               "PRESENTED" if callback and callback["reason"] == 364 and
+                               callback["event"] == 4 else
+                               "DISCARDED" if callback and callback["reason"] == 365 and
+                               callback["event"] == 5 else
+                               "FEEDBACK_NOT_OBSERVED" if attempt and attempt["event"] == 3 else
+                               "NOT_SUBMITTED" if attempt and attempt["event"] == 5 else
+                               "DEFERRED" if attempt and attempt["event"] == 6 else
+                               "WSI_ATTEMPT_UNRESOLVED" if attempt else "WSI_ATTEMPT_NOT_RECORDED")
+                    rows.append({
+                        "snapshot_sequence": selected_event["seq"],
+                        "snapshot_identity": ":".join(map(str, key)),
+                        "navigation_watermark": key[0], "content_generation": key[3],
+                        "composition_command_identity": composition_key[0]
+                            if composition_key else "",
+                        "composition_completion_token": composition_key[1]
+                            if composition_key else "",
+                        "composition_destination_identity": ":".join(
+                            map(str, composition.get("target", ()))),
+                        "composition_submit_seq": composition.get("snapshot_event", {}).get("seq", ""),
+                        "composition_complete_seq": composition.get("target_event", {}).get("seq", ""),
+                        "output_command_identity": output_command[0] if output_command else "",
+                        "output_completion_token": output_command[1] if output_command else "",
+                        "output_source_identity": ":".join(map(str, output.get("source", ()))),
+                        "output_target_identity": ":".join(map(str, output.get("target", ()))),
+                        "output_submit_seq": output.get("source_event", {}).get("seq", ""),
+                        "output_complete_seq": output.get("target_event", {}).get("seq", ""),
+                        "feedback_id": feedback_id, "surface_generation": surface_generation,
+                        "wsi_submit_seq": attempt["seq"] if attempt else "",
+                        "wsi_serial": output_record["serial"] if output_record else "",
+                        "swapchain_generation": output_record["swapchain_generation"]
+                            if output_record else "",
+                        "wsi_image_index": output_record["image_index"] if output_record else "",
+                        "wsi_image_generation": output_record["image_generation"]
+                            if output_record else "",
+                        "feedback_seq": callback["seq"] if callback else "",
+                        "feedback_result": outcome,
+                        "source_lease_matches_composition": int(bool(composition_key)),
+                        "output_target_matches_wsi": int(bool(output_record and output_command)),
+                        "snapshot_retired": int(key in retired),
+                        "output_observed_at_retirement": (retired[key]["result"] & 1)
+                            if key in retired else "",
+                        "wsi_observed_at_retirement": (retired[key]["result"] & 2) >> 1
+                            if key in retired else "",
+                    })
+                    joined_wsi.append((feedback_id, surface_generation))
+        if not joined_wsi:
+            retirement = retired.get(key)
+            advances = advanced.get(key[0], [])
+            rows.append({
+                "snapshot_sequence": selected_event["seq"],
+                "snapshot_identity": ":".join(map(str, key)),
+                "navigation_watermark": key[0], "content_generation": key[3],
+                "feedback_result": ("TARGET_RETIRED_WITHOUT_WSI" if retirement else
+                                    "NO_TERMINAL_WSI_OBSERVATION"),
+                "snapshot_retired": int(retirement is not None),
+                "output_observed_at_retirement": (retirement["result"] & 1)
+                    if retirement else "",
+                "wsi_observed_at_retirement": ((retirement["result"] & 2) >> 1)
+                    if retirement else "",
+                "later_same_watermark_snapshot_count": sum(1 for advanced_key, _ in advances
+                    if advanced_key != key),
+                "source_lease_matches_composition": 0,
+                "output_target_matches_wsi": 0,
+            })
+    return rows
 
 
 def build_gui_progression_reports(events, native_attempts):
@@ -8068,6 +8286,8 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
         events, presentation_start_ns, presentation_end_ns)
     native_attempt_rows = build_native_present_attempts(events)
     gui_progression = build_gui_progression_reports(events, native_attempt_rows)
+    gui_progression["gui_snapshot_presentation_correlations"] = (
+        build_gui_snapshot_presentation_correlations(events))
     gui_progression["generic_sdr_publication_lifecycle"] = build_generic_sdr_publication_lifecycle(events)
     gui_report_columns = {
         "gui_input_to_physical": ["input_identity", "event_type", "input_arrival_ns",
@@ -8120,6 +8340,19 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
             "completion_token", "submission_seq", "command_instance", "submission_join",
             "completion_seq", "completion_join", "content_generation",
             "content_materialization_seq", "materialization_join"],
+        "gui_snapshot_presentation_correlations": [
+            "snapshot_sequence", "snapshot_identity", "navigation_watermark",
+            "content_generation", "composition_command_identity",
+            "composition_completion_token", "composition_destination_identity",
+            "composition_submit_seq", "composition_complete_seq",
+            "output_command_identity", "output_completion_token",
+            "output_source_identity", "output_target_identity", "output_submit_seq",
+            "output_complete_seq", "feedback_id", "surface_generation", "wsi_submit_seq",
+            "wsi_serial", "swapchain_generation", "wsi_image_index",
+            "wsi_image_generation", "feedback_seq", "feedback_result",
+            "source_lease_matches_composition", "output_target_matches_wsi",
+            "snapshot_retired", "output_observed_at_retirement",
+            "wsi_observed_at_retirement", "later_same_watermark_snapshot_count"],
         "gui_semantic_presentation": ["mutation_identity", "input_identity",
             "application_iteration", "mutation_seq", "mutation_mono_ns", "selected_before",
             "selected_after", "classification", "coalesced_into_mutation_identity",
@@ -8741,16 +8974,21 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
         "profile": header.get("profile", "FULL"),
         "profile_valid": header.get("profile_valid", True),
         "recorded": header.get("recorded"), "attempted": header.get("attempted"),
+        "selected": header.get("selected", header.get("attempted")),
+        "highest_occupancy": header.get("highest_occupancy"),
         "overwritten": header.get("overwritten"),
         "uncommitted": header.get("uncommitted", header.get("dropped", 0)),
-        "write_failures": header.get("write_failures"), "dropped": header.get("dropped"),
+        "write_failures": header.get("write_failures"), "filtered": header.get("filtered", 0),
+        "dropped": header.get("dropped"),
         "trace_complete": (header.get("dropped", 0) == 0 and
                            header.get("overwritten", 0) in (None, 0) and
                            header.get("uncommitted", header.get("dropped", 0)) in (None, 0) and
                            header.get("write_failures", 0) in (None, 0) and
                            header.get("profile_valid", True) and row_count_matches_header and
-                           header.get("attempted", header.get("recorded")) ==
-                           header.get("recorded")),
+                           (header.get("selected", header.get("attempted")) ==
+                            header.get("recorded") if header.get("schema", 0) >= 4 else
+                            header.get("attempted", header.get("recorded")) ==
+                            header.get("recorded"))),
         "row_count_matches_header": row_count_matches_header,
         "ordering": "timeline sorted by source monotonic clock; seq is recorder reservation order",
         "event_count": len(events), "first_reject_or_defer": failures[0] if failures else None,
@@ -8819,6 +9057,8 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
             "resolver_pending_binding_attempts": len(
                 gui_progression["gui_resolver_pending_binding"]),
             "wayland_commit_rows": len(gui_progression["wayland_gui_presentation"]),
+            "snapshot_presentation_correlation_rows": len(
+                gui_progression["gui_snapshot_presentation_correlations"]),
             "candidate_rows": len(gui_progression["candidate_lifecycle"]),
             "preparation_intent_rows": len(gui_progression["preparation_intent_lifecycle"]),
             "blocked_work_rows": len(gui_progression["blocked_work"]),
@@ -8827,6 +9067,8 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
             "navigation_mutations_csv": "gui_navigation_mutations.csv",
             "navigation_target_chain_csv": "gui_navigation_target_chain.csv",
             "semantic_presentation_csv": "gui_semantic_presentation.csv",
+            "snapshot_presentation_correlations_csv":
+                "gui_snapshot_presentation_correlations.csv",
             "owner_pacing_csv": "owner_pacing.csv",
             "owner_pacing_summary_csv": "owner_pacing_summary.csv",
             "application_render_waits_csv": "application_render_waits.csv",
@@ -8975,7 +9217,7 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
         "# Vulkan flight analysis",
         "",
         f"- Capture session: `{header.get('session')}`",
-        f"- Recorded events: {len(events):,} / attempted: {header.get('attempted', header.get('recorded')):,}",
+        f"- Recorded events: {len(events):,} / selected: {header.get('selected', header.get('attempted', header.get('recorded'))):,} / attempted: {header.get('attempted', header.get('recorded')):,}",
         f"- Uncommitted event loss: {header.get('dropped', 0):,}",
         f"- Rolling-tail overwrites: {header.get('overwritten', 0) or 0:,}",
         f"- Recorder write failures: {header.get('write_failures', 0) or 0:,}",
@@ -9078,7 +9320,7 @@ def main():
                      args.presentation_end_ns)
     print(json.dumps({k: result[k] for k in (
         "schema", "recorder_schema", "session", "event_count", "profile", "profile_valid",
-        "attempted", "recorded", "overwritten", "uncommitted", "write_failures", "dropped",
+        "attempted", "selected", "recorded", "overwritten", "uncommitted", "write_failures", "filtered", "highest_occupancy", "dropped",
         "trace_complete")}, indent=2))
 
 

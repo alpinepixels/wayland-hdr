@@ -73,21 +73,38 @@ def read_memory_status(path: Path) -> dict[str, int]:
 def read_sidecar_counters(path: Path) -> dict:
     try:
         with path.open("rb") as source:
-            header = source.read(64)
+            header = source.read(80)
     except OSError:
         return {"sidecar_state": "MISSING"}
-    if len(header) < 64 or header[:8] != b"KODIFLT1":
+    if len(header) < 12 or header[:8] != b"KODIFLT1":
         return {"sidecar_state": "INVALID_HEADER"}
-    version, record_bytes, capacity, session, attempted, overwritten, failures = \
-        struct.unpack_from("<IIQQQQQ", header, 8)
+    version = struct.unpack_from("<I", header, 8)[0]
+    if version not in (2, 3, 4):
+        return {"sidecar_state": "UNSUPPORTED_VERSION", "sidecar_version": version}
+    expected_header = {2: 64, 3: 72, 4: 80}[version]
+    if len(header) < expected_header:
+        return {"sidecar_state": "INVALID_HEADER", "sidecar_version": version}
+    if version == 2:
+        version, record_bytes, capacity, session, attempted, overwritten, failures, profile, valid = \
+            struct.unpack_from("<IIQQQQQII", header, 8)
+        selected, filtered, highest_occupancy = attempted, 0, None
+    elif version == 3:
+        version, record_bytes, capacity, session, attempted, overwritten, failures, filtered, profile, valid = \
+            struct.unpack_from("<IIQQQQQQII", header, 8)
+        selected, highest_occupancy = attempted, None
+    else:
+        version, record_bytes, capacity, session, selected, overwritten, failures, filtered, highest_occupancy, profile, valid = \
+            struct.unpack_from("<IIQQQQQQQII", header, 8)
+        attempted = selected + filtered
     try:
         size = path.stat().st_size
     except OSError:
         return {"sidecar_state": "MISSING"}
     return {"sidecar_state": "VALID", "sidecar_version": version,
             "sidecar_record_bytes": record_bytes, "sidecar_capacity": capacity,
-            "sidecar_session": session, "attempted": attempted,
-            "overwritten": overwritten, "write_failures": failures,
+            "sidecar_session": session, "attempted": attempted, "selected": selected,
+            "overwritten": overwritten, "write_failures": failures, "filtered": filtered,
+            "highest_occupancy": highest_occupancy,
             "sidecar_size_bytes": size}
 
 

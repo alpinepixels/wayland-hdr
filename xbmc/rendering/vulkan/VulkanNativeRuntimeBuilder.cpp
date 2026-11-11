@@ -374,6 +374,9 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
   if (recipe.outputTransitionCorrelation &&
       !candidate->SetOutputTransitionProvenance(*recipe.outputTransitionCorrelation))
     return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
+  if (recipe.runtimeOutputRequest &&
+      !candidate->SetRuntimeOutputRequestProvenance(*recipe.runtimeOutputRequest))
+    return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
   if (!candidate->OutputPolicy() || *candidate->OutputPolicy() != recipe.outputPolicy)
     return Failure(VulkanNativeRuntimeBuilderStatus::BUNDLE_FAILED);
   CLog::Log(LOGINFO,

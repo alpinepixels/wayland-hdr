@@ -88,6 +88,19 @@ struct VideoSignalContainmentQualification
            std::isfinite(linearTargetMaximum) && linearTargetMinimum <= linearTargetMaximum;
   }
 
+  // Some authorised processing operations need only the final output-domain
+  // proof. Keep that distinct from IsValid(), which continues to mean the
+  // stronger HDR10 pre-transfer plus final-target containment contract.
+  [[nodiscard]] bool IsOutputDomainQualified() const noexcept
+  {
+    constexpr double maximum =
+        static_cast<double>(static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS / 203.0));
+    return valid && execution.IsValid() && linearTargetContainmentApplied &&
+           qualificationIdentity != 0 && std::isfinite(linearTargetMinimum) &&
+           std::isfinite(linearTargetMaximum) && linearTargetMinimum >= 0.0 &&
+           linearTargetMinimum <= linearTargetMaximum && linearTargetMaximum <= maximum;
+  }
+
   friend bool operator==(const VideoSignalContainmentQualification&,
                          const VideoSignalContainmentQualification&) = default;
 };

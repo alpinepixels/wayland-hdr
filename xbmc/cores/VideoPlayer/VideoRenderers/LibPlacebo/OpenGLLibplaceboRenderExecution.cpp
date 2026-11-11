@@ -69,10 +69,31 @@ bool Finalize(void*, void* transaction, bool submitted, const LibplaceboRenderEx
   delete state;
   return true;
 }
+
+void EndFelQ1(void*, void* transaction)
+{
+  auto* const state = static_cast<OpenGLRenderTransaction*>(transaction);
+  if (!state)
+    return;
+  glBindVertexArray(static_cast<GLuint>(state->callerVao));
+  delete state;
+}
+
+void FinishFelQ1()
+{
+  // Only the explicitly selected one-frame comparison blocks here. This
+  // completion keeps its exact BL/EL borrows valid through host readback.
+  glFinish();
+}
 } // namespace
 
 LibplaceboRenderExecutionApi CreateOpenGLLibplaceboRenderExecutionApi()
 {
   return {Prepare, Finalize, nullptr};
+}
+
+LibplaceboFelQ1ExecutionApi CreateOpenGLLibplaceboFelQ1ExecutionApi()
+{
+  return {Prepare, EndFelQ1, FinishFelQ1, nullptr};
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

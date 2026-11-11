@@ -34,6 +34,9 @@ public:
   virtual ~IAEClockCallback() = default;
   virtual double GetClock() = 0;
   virtual double GetClockSpeed() { return 1.0; }
+  // Playback timeline identity for bounded diagnostics. Non-video clock
+  // callbacks may leave this at zero.
+  virtual std::uint64_t GetClockTimelineGeneration() const { return 0; }
 };
 
 class CAESyncInfo

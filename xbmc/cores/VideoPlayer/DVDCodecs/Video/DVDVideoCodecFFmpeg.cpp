@@ -15,6 +15,7 @@
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "DVDStreamInfo.h"
 #include "VideoDecodeOverride.h"
+#include "cores/VideoPlayer/FelVideoCapture.h"
 #include "VideoColorStateFFmpeg.h"
 #ifdef HAVE_LIBPOSTPROC
 #include "DVDVideoPPFFmpeg.h"
@@ -1228,6 +1229,12 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
 
   if (m_secondaryContributorDecoder)
   {
+    if (const auto* provenance = GetFFmpegVideoPacketProvenance(ownedPacket.packet->opaque_ref))
+    {
+      KODI::VIDEO::FelVideoCapture::GetInstance().ObservePacket(
+          packet.iStreamId, *ownedPacket.packet, provenance->contributor,
+          provenance->decoderEpoch, KODI::VIDEO::FelCapturePacketStage::PACKED_ACCESS_UNIT);
+    }
     ConfigurePackedP7InputAdmissionCapacity();
     m_packedP7InputAdmissions.PruneCompleted();
 
@@ -1566,6 +1573,9 @@ CDVDVideoCodecFFmpeg::FilterPackedP7Primary(PackedP7InputAdmissionQueue::Admissi
 
   admission.primaryFilteredPacket = std::move(filteredPacket);
   admission.primaryFilterState = FilterState::FILTERED;
+  KODI::VIDEO::FelVideoCapture::GetInstance().ObservePacket(
+      -1, *admission.primaryFilteredPacket, admission.identity, m_pictureEpoch,
+      KODI::VIDEO::FelCapturePacketStage::BL_RPU_ACCESS_UNIT);
   LogPackedP7PacketNals("primary", admission.identity, *admission.primaryFilteredPacket,
                         HvccNalLengthSize(m_primaryP7Splitter->par_out));
   return PackedP7PrimaryFilterStatus::READY;
@@ -1668,6 +1678,11 @@ void CDVDVideoCodecFFmpeg::SetPictureEpoch(
   m_secondaryContributorTransitionReason = reason;
   if (previousEpoch != epoch)
   {
+    const uint64_t timeline = m_secondaryContributorMailbox
+                                  ? m_secondaryContributorMailbox->GetActiveTimelineGeneration()
+                                  : 0;
+    KODI::VIDEO::FelVideoCapture::GetInstance().Invalidate(epoch, timeline,
+                                                           "DECODER_EPOCH_CHANGED");
     InvalidatePackedP7InputAdmissions(reason);
     InvalidatePendingPrimaryContributors(m_pendingPrimaryContributors.GetActiveTimelineGeneration(),
                                          reason);
@@ -1698,6 +1713,8 @@ void CDVDVideoCodecFFmpeg::SetSourceContributorTimeline(
       m_pendingPrimaryContributors.GetActiveTimelineGeneration() != timelineGeneration;
   if (timelineChanged)
   {
+    KODI::VIDEO::FelVideoCapture::GetInstance().Invalidate(
+        m_pictureEpoch, timelineGeneration, "PLAYBACK_TIMELINE_CHANGED");
     InvalidatePackedP7InputAdmissions(reason);
     InvalidatePendingPrimaryContributors(timelineGeneration, reason);
   }
@@ -2254,6 +2271,7 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
 
 void CDVDVideoCodecFFmpeg::Reset()
 {
+  KODI::VIDEO::FelVideoCapture::GetInstance().Invalidate(0, 0, "DECODER_RESET_OR_FLUSH");
   InvalidatePackedP7InputAdmissions(m_secondaryContributorTransitionReason);
   InvalidatePendingPrimaryContributors(m_pendingPrimaryContributors.GetActiveTimelineGeneration(),
                                        m_secondaryContributorTransitionReason);

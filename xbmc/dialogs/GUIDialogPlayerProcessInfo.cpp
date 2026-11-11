@@ -24,6 +24,8 @@
 #include "resources/ResourcesComponent.h"
 
 #include <cstdint>
+#include <algorithm>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <utility>
@@ -97,6 +99,151 @@ std::uint64_t FingerprintRows(const std::vector<PlayerInfoAudioRow>& rows)
     result = AddFingerprint(result, row.value);
   }
   return result;
+}
+
+void AddFelRow(std::vector<PlayerInfoVideoSectionModel>& sections,
+               PlayerInfoVideoSection section,
+               PlayerInfoVideoField field,
+               std::string value)
+{
+  auto found = std::find_if(sections.begin(), sections.end(),
+                            [section](const auto& item) { return item.section == section; });
+  if (found == sections.end())
+  {
+    sections.push_back({section, {}});
+    found = std::prev(sections.end());
+  }
+  found->rows.push_back({field, PlayerInfoVideoValueState::VALUE, std::move(value)});
+}
+
+std::string CaptureContributorValue(const KODI::VIDEO::FelCaptureContributor& contributor,
+                                    const std::string& status)
+{
+  std::string value = status;
+  value += " • source=" + std::to_string(contributor.identity.packetSequence) + ":" +
+           std::to_string(contributor.identity.timelineGeneration) +
+           " decoderEpoch=" + std::to_string(contributor.decoderEpoch);
+  value += " • " + contributor.pixelFormat + " " + std::to_string(contributor.width) + "x" +
+           std::to_string(contributor.height) + " " + std::to_string(contributor.sampleDepth) +
+           "-bit planes=" + std::to_string(contributor.planeCount) + " • codec/backend=" +
+           (contributor.codec.empty() ? "UNVERIFIED" : contributor.codec);
+  value += " • " + contributor.measurementStatus;
+  if (!contributor.pixelSha256.empty())
+    value += " • SHA-256 " + contributor.pixelSha256;
+  return value;
+}
+
+void AppendFelCaptureRows(PlayerInfoVideoViewModel& view,
+                          const KODI::VIDEO::FelCaptureSnapshot* capture)
+{
+  using KODI::VIDEO::FelCaptureOutcome;
+  if (!capture)
+  {
+    AddFelRow(view.technical, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::HDR_PROFILE,
+              "One-shot capture armed; waiting for an exact Profile 7 FEL frame");
+    return;
+  }
+
+  const std::string source = capture->sourceStatus == "UNVERIFIED"
+                                 ? "UNVERIFIED • " + capture->terminalReason
+                                 : capture->sourceStatus;
+  AddFelRow(view.technical, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::HDR_PROFILE,
+            source + (capture->picture.IsPresentationAdmissible()
+                          ? " • frame=" + std::to_string(capture->picture.epoch) + ":" +
+                                std::to_string(capture->picture.sequence) + ":" +
+                                std::to_string(capture->picture.timelineGeneration)
+                          : std::string{}));
+  AddFelRow(view.technical, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::BASE_LAYER,
+            CaptureContributorValue(capture->baseLayer, capture->baseLayerStatus) +
+                (capture->packet.packedAccessUnitObserved || capture->packet.blRpuAccessUnitObserved
+                     ? " • packed/BL-RPU packet=" +
+                           std::to_string(capture->packet.packedStreamId) + "/" +
+                           std::to_string(capture->packet.blRpuStreamId) + " sizes=" +
+                           std::to_string(capture->packet.packedAccessUnitSize) + "/" +
+                           std::to_string(capture->packet.blRpuAccessUnitSize) + " decoder-epochs=" +
+                           std::to_string(capture->packet.packedDecoderEpoch) + "/" +
+                           std::to_string(capture->packet.blRpuDecoderEpoch)
+                     : " • compressed packet facts unavailable"));
+  AddFelRow(view.technical, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::ENHANCEMENT_LAYER,
+            CaptureContributorValue(capture->enhancementLayer,
+                                    capture->enhancementLayerStatus) +
+                (capture->packet.enhancementAccessUnitObserved
+                     ? " • EL packet=" +
+                           std::to_string(capture->packet.enhancementStreamId) + " size=" +
+                           std::to_string(capture->packet.enhancementAccessUnitSize) +
+                           " decoder-epoch=" +
+                           std::to_string(capture->packet.enhancementDecoderEpoch)
+                     : " • EL compressed packet fact unavailable"));
+  AddFelRow(view.technical, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::RPU,
+            capture->rpuStatus + " • bytes=" + std::to_string(capture->rpuPayloadSize) +
+                (capture->rpuSha256.empty()
+                     ? std::string{}
+                     : " • SHA-256 " + capture->rpuSha256));
+  AddFelRow(view.technical, PlayerInfoVideoSection::VIDEO_PROCESSING,
+            PlayerInfoVideoField::PROCESSING,
+            "libplacebo: " + capture->libplaceboInputStatus);
+  AddFelRow(view.technical, PlayerInfoVideoSection::VIDEO_PROCESSING,
+            PlayerInfoVideoField::PROCESSING,
+            std::string("Residual: ") +
+                (capture->residualInputActive ? "NLQ active in exact libplacebo input; "
+                                              : "NLQ input UNVERIFIED; ") +
+                capture->residualExecutionStatus);
+  AddFelRow(view.technical, PlayerInfoVideoSection::VIDEO_PROCESSING,
+            PlayerInfoVideoField::PROCESSING,
+            "Reconstructed pixels: " + capture->reconstructedPixelStatus);
+  AddFelRow(view.technical, PlayerInfoVideoSection::PRESENTATION,
+            PlayerInfoVideoField::RENDER_TARGET,
+            "Production target: " + capture->productionTargetStatus +
+                (capture->renderContextGeneration == 0
+                     ? std::string{}
+                     : " • context=" + std::to_string(capture->renderBackend) + "/" +
+                           std::to_string(capture->renderPhysicalDevice) + "/" +
+                           std::to_string(capture->renderContextGeneration)) +
+                (capture->targetGeneration == 0
+                     ? std::string{}
+                     : " • target-generation " + std::to_string(capture->targetGeneration)) +
+                (capture->targetContentGeneration == 0
+                     ? std::string{}
+                     : " • content-generation " +
+                           std::to_string(capture->targetContentGeneration)) +
+                (capture->workGeneration == 0
+                     ? std::string{}
+                     : " • work-generation " + std::to_string(capture->workGeneration)));
+  AddFelRow(view.technical, PlayerInfoVideoSection::PRESENTATION,
+            PlayerInfoVideoField::VIDEO_OUTPUT,
+            "Composition: " + capture->compositionStatus);
+  AddFelRow(view.technical, PlayerInfoVideoSection::PRESENTATION,
+            PlayerInfoVideoField::VIDEO_OUTPUT,
+            "Presentation: " + capture->presentationStatus +
+                (capture->feedbackId == 0
+                     ? std::string{}
+                     : " • feedback " + std::to_string(capture->feedbackId)) +
+                (capture->presentationTargetGeneration == 0
+                     ? std::string{}
+                     : " • presentation-target-generation " +
+                           std::to_string(capture->presentationTargetGeneration)) +
+                (capture->nativeAttempt.IsValid()
+                     ? " • surface/swapchain/image/serial=" +
+                           std::to_string(capture->nativeAttempt.surfaceGeneration) + "/" +
+                           std::to_string(capture->nativeAttempt.swapchainGeneration) + "/" +
+                           std::to_string(capture->nativeAttempt.imageGeneration) + "/" +
+                           std::to_string(capture->nativeAttempt.serial)
+                     : std::string{}) +
+                (capture->outputIdentity.IsValid()
+                     ? " • runtime=" + std::to_string(capture->outputIdentity.runtimeOwnerIdentity) +
+                           "/" + std::to_string(capture->outputIdentity.runtimeGeneration) +
+                           " • output-target=" +
+                           std::to_string(capture->outputIdentity.targetGeneration) +
+                           " • image=" + std::to_string(capture->outputIdentity.imageGeneration) +
+                           " • ticket=" +
+                           std::to_string(capture->outputIdentity.workTicketIdentity.value)
+                     : std::string{}));
+  if (capture->outcome == FelCaptureOutcome::INVALIDATED)
+  {
+    AddFelRow(view.technical, PlayerInfoVideoSection::PRESENTATION,
+              PlayerInfoVideoField::VIDEO_OUTPUT,
+              "Capture invalidated: " + capture->terminalReason);
+  }
 }
 
 std::uint64_t FingerprintTechnical(
@@ -350,7 +497,38 @@ void CGUIDialogPlayerProcessInfo::OnInitWindow()
 {
   ResetPresentationBindingFingerprints();
   CGUIDialog::OnInitWindow();
+  if (m_felCaptureRequestId != 0)
+    KODI::VIDEO::FelVideoCapture::GetInstance().Cancel(m_felCaptureRequestId);
+  m_felCaptureSnapshot.reset();
+  m_felCaptureAuthority.reset();
+  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  const auto presentation = appPlayer ? appPlayer->GetVideoPresentationInfo()
+                                      : KODI::VIDEO::VideoPresentationInfo{};
+  KODI::VIDEO::FelCaptureAuthority authority;
+  if (presentation.IsCurrent())
+  {
+    authority.sourceLifetime = VideoSourceLifetimeIdentity::FromPicture(presentation.identity);
+    authority.rendererExecutionGeneration =
+        presentation.rendererCapabilities.rendererExecutionGeneration;
+    authority.rendererPolicyGeneration = presentation.colorPolicy.rendererGeneration;
+    authority.displayGeneration = presentation.colorPolicy.displayGeneration;
+    authority.settingsGeneration = presentation.colorPolicy.settingsGeneration;
+    if (presentation.targetUse)
+      authority.presentationTargetGeneration = presentation.targetUse->targetGeneration.value;
+  }
+  m_felCaptureAuthority = authority;
+  m_felCaptureRequestId = KODI::VIDEO::FelVideoCapture::GetInstance().Begin(authority);
   SetInvalid();
+}
+
+void CGUIDialogPlayerProcessInfo::OnDeinitWindow(int nextWindowID)
+{
+  if (m_felCaptureRequestId != 0)
+    KODI::VIDEO::FelVideoCapture::GetInstance().Cancel(m_felCaptureRequestId);
+  m_felCaptureRequestId = 0;
+  m_felCaptureAuthority.reset();
+  m_felCaptureSnapshot.reset();
+  CGUIDialog::OnDeinitWindow(nextWindowID);
 }
 
 void CGUIDialogPlayerProcessInfo::ResetPresentationBindingFingerprints()
@@ -366,8 +544,34 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
                                             CDirtyRegionList& dirtyregions)
 {
   const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
-  RefreshVideoState(appPlayer ? appPlayer->GetVideoPresentationInfo()
-                              : KODI::VIDEO::VideoPresentationInfo{});
+  const auto presentation = appPlayer ? appPlayer->GetVideoPresentationInfo()
+                                      : KODI::VIDEO::VideoPresentationInfo{};
+  if (m_felCaptureRequestId != 0 && !m_felCaptureSnapshot)
+  {
+    if (presentation.IsCurrent() &&
+        (!m_felCaptureAuthority ||
+         VideoSourceLifetimeIdentity::FromPicture(presentation.identity) !=
+             m_felCaptureAuthority->sourceLifetime ||
+         presentation.rendererCapabilities.rendererExecutionGeneration !=
+             m_felCaptureAuthority->rendererExecutionGeneration ||
+         presentation.colorPolicy.rendererGeneration !=
+             m_felCaptureAuthority->rendererPolicyGeneration ||
+         presentation.colorPolicy.displayGeneration != m_felCaptureAuthority->displayGeneration ||
+         presentation.colorPolicy.settingsGeneration != m_felCaptureAuthority->settingsGeneration ||
+         (m_felCaptureAuthority->presentationTargetGeneration != 0 &&
+          (!presentation.targetUse ||
+           presentation.targetUse->targetGeneration.value !=
+               m_felCaptureAuthority->presentationTargetGeneration))))
+    {
+      KODI::VIDEO::FelVideoCapture::GetInstance().Invalidate(
+          0, 0, "PLAYBACK_OR_RENDERER_GENERATION_CHANGED_BEFORE_CAPTURE_COMPLETED");
+    }
+    m_felCaptureSnapshot =
+        KODI::VIDEO::FelVideoCapture::GetInstance().GetSnapshot(m_felCaptureRequestId);
+  }
+  RefreshVideoState(presentation);
+  AppendFelCaptureRows(m_videoRefresh.viewModel,
+                       m_felCaptureSnapshot.get());
 
   std::optional<KODI::AUDIO::AudioPresentationInfo> audioPresentation;
   if (auto* activeAE = CServiceBroker::GetActiveAE())

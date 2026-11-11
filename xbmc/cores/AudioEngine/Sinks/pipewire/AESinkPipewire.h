@@ -218,6 +218,7 @@ private:
 
   // Non-RT sampling point for cumulative RT diagnostics.
   uint64_t m_lastRtStatsLogCallbacks{0};
+  uint64_t m_lastRecordedUnderruns{0};
 };
 
 } // namespace SINK

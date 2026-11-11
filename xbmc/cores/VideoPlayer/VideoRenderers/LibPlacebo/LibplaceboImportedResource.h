@@ -190,10 +190,20 @@ struct LibplaceboImportedResourceLayout
 // derives only from the imported layout, never from AVPixelFormat or another
 // source-semantic table.
 inline std::optional<KODI::VIDEO::VideoColorImportedLayout>
-ToQualifiedImportedLayout(const LibplaceboImportedResourceLayout& layout)
+ToQualifiedImportedLayout(const LibplaceboImportedResourceLayout& layout,
+                          const char** rejectionPredicate = nullptr)
 {
-  if (!layout.IsStructurallyValid() || layout.planes.size() > 3)
-    return std::nullopt;
+  const auto reject = [rejectionPredicate](const char* predicate)
+  {
+    if (rejectionPredicate)
+      *rejectionPredicate = predicate;
+    return std::optional<KODI::VIDEO::VideoColorImportedLayout>{};
+  };
+  if (!layout.IsStructurallyValid()) return reject("IMPORTED_LAYOUT_NOT_STRUCTURALLY_VALID");
+  if (layout.planes.size() > 3) return reject("IMPORTED_PLANE_COUNT_EXCEEDS_3");
+
+  if (rejectionPredicate)
+    *rejectionPredicate = nullptr;
 
   KODI::VIDEO::VideoColorImportedLayout result;
   result.importedTextureCount = static_cast<uint8_t>(layout.planes.size());
@@ -209,7 +219,7 @@ ToQualifiedImportedLayout(const LibplaceboImportedResourceLayout& layout)
   {
     const auto& plane = layout.planes[index];
     if (plane.width == 0 || plane.height == 0)
-      return std::nullopt;
+      return reject("IMPORTED_PLANE_EXTENT_ZERO");
 
     std::optional<uint8_t> widthShift;
     std::optional<uint8_t> heightShift;
@@ -221,11 +231,13 @@ ToQualifiedImportedLayout(const LibplaceboImportedResourceLayout& layout)
         heightShift = shift;
     }
     if (!widthShift || !heightShift)
-      return std::nullopt;
+      return reject("IMPORTED_PLANE_EXTENT_NOT_COVERED_BY_DECODED_EXTENT");
     result.planes[index] = {plane.componentCount, *widthShift, *heightShift};
   }
 
-  return result.IsStructurallyValid() ? std::optional{result} : std::nullopt;
+  if (!result.IsStructurallyValid())
+    return reject("QUALIFIED_IMPORTED_LAYOUT_RESULT_INVALID");
+  return result;
 }
 
 /*!

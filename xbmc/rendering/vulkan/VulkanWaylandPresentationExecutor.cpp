@@ -1,6 +1,7 @@
 #include "VulkanWaylandPresentationExecutor.h"
 
 #include "VulkanImageLayout.h"
+#include "VulkanGuiNavigationTrace.h"
 #include "utils/FlightRecorder.h"
 
 #include <cstdint>
@@ -343,6 +344,63 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
                                             m_acquired, presentOperation,
                                             m_diagnosticOpportunityIdentity,
                                             beforeNativePresent);
+  const auto* presentedOutput =
+      m_publication && m_publication->Current() ? &*m_publication->Current() : nullptr;
+  if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() && presentedOutput &&
+      presentedOutput->guiContentIdentity && m_presentationFeedbackIdentity != 0 &&
+      KODI::UTILS::ShouldRecordFlightGuiNavigationSnapshotSample(
+          KODI::UTILS::FlightGuiNavigationTraceStage::WSI_PRESENT,
+          MakeFlightGuiNavigationSnapshotIdentity(*presentedOutput->guiContentIdentity)))
+  {
+    const auto& gui = *presentedOutput->guiContentIdentity;
+    const auto& output = presentedOutput->view.handle;
+    const auto event = presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED
+                           ? KODI::UTILS::FlightEvent::SUBMIT
+                       : presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED
+                           ? KODI::UTILS::FlightEvent::REJECT
+                           : KODI::UTILS::FlightEvent::DEFER;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, event,
+        static_cast<uint16_t>(present),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_WSI_PRESENT),
+        {gui.navigationEventWatermark, gui.watermarkInputIdentity,
+         gui.watermarkApplicationIteration, m_presentationFeedbackIdentity,
+         presentOperation.identity.serial, presentOperation.identity.surfaceGeneration,
+         presentOperation.identity.swapchainGeneration, m_acquired.index,
+         presentOperation.identity.imageGeneration, output.poolGeneration, output.slot,
+         output.slotGeneration});
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, event,
+        static_cast<uint16_t>(presentOperation.enqueue),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_WSI_PRESENT),
+        {gui.navigationEventWatermark, m_presentationFeedbackIdentity,
+         presentedOutput->outputTransformGeneration, output.targetGeneration,
+         output.imageGeneration, gui.contentGeneration, gui.target.poolGeneration,
+         gui.target.slot, gui.target.slotGeneration, gui.target.targetGeneration,
+         gui.imageGeneration, static_cast<uint32_t>(presentOperation.result)});
+    const auto snapshot = MakeFlightGuiNavigationSnapshotIdentity(gui);
+    if (presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED)
+      KODI::UTILS::MarkFlightGuiNavigationWsiSubmitted(snapshot);
+    if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled())
+    {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(presentOperation.enqueue),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_WSI_SNAPSHOT),
+          KODI::UTILS::MakeFlightGuiWsiCorrelationFacts(
+              m_presentationFeedbackIdentity, snapshot,
+              presentOperation.identity.surfaceGeneration));
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(presentOperation.enqueue),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_WSI_OUTPUT),
+          KODI::UTILS::MakeFlightGuiWsiOutputCorrelationFacts(
+              m_presentationFeedbackIdentity, presentOperation.identity.surfaceGeneration,
+              MakeFlightGuiTargetResourceIdentity(output), presentOperation.identity.serial,
+              presentOperation.identity.swapchainGeneration, m_acquired.index,
+              presentOperation.identity.imageGeneration));
+    }
+  }
   if (present != VulkanWaylandFrameStatus::SUCCESS &&
       present != VulkanWaylandFrameStatus::SUBOPTIMAL)
   {

@@ -629,6 +629,44 @@ TEST(LibplaceboRenderExecutorTest,
 }
 
 TEST(LibplaceboRenderExecutorTest,
+     DirectSourceDescriptionInvalidRequestRetainsItsPredicateThroughExecutor)
+{
+  g_render = {};
+  Scene scene;
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  DirectVideoExecutionAuthorization direct;
+  direct.identity = scene.request.identity;
+  direct.handle = scene.request.handle;
+  direct.source = scene.request.source;
+  direct.source.layout.decodedHeight = 10;
+  direct.source.layout.codedHeight = 10;
+  direct.source.layout.visibleHeight = 10;
+  direct.desiredOutput = scene.request.desiredOutput;
+  direct.disposition = PolicyDisposition::SUPPORTED;
+  direct.execution = ColorExecutionDisposition::DIRECT;
+  direct.safeFallbackExecution = SafeFallbackExecution::NONE;
+  direct.rendererGeneration = scene.request.rendererGeneration;
+  direct.rendererExecutionGeneration = scene.request.rendererExecutionGeneration;
+  direct.displayGeneration = scene.request.displayGeneration;
+  direct.settingsGeneration = scene.request.settingsGeneration;
+  direct.visibleCrop = scene.request.visibleCrop;
+  ASSERT_TRUE(direct.IsGenerationQualified());
+
+  const auto result = executor.ExecutePrimary(
+      scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
+      direct.identity, scene.resources.primary, QualifiedVideoExecution::Direct(direct));
+
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::INVALID_REQUEST);
+  EXPECT_EQ(g_render.renders, 0U);
+  EXPECT_EQ(result.rejectionBoundary,
+            static_cast<uint16_t>(
+                KODI::UTILS::FlightVideoInvalidRequestBoundary::SOURCE_FRAME_DESCRIPTION));
+  EXPECT_EQ(result.rejectionPredicate, "SOURCE_DECODED_HEIGHT_MISMATCH");
+}
+
+TEST(LibplaceboRenderExecutorTest,
      ProgressivePhysicalFieldPassFailsClosedBeforeRender)
 {
   g_render = {};

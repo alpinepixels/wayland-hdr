@@ -325,7 +325,8 @@ VulkanRuntimePqPresentationGraphStatus
 VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex,
                                                           uint64_t timeoutNanoseconds,
                                                           std::optional<KODI::VIDEO::VideoPresentationPermit> permit,
-                                                          KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks) noexcept
+                                                          KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks,
+                                                          uint64_t presentationFeedbackId) noexcept
 {
   using Invalid = KODI::UTILS::FlightPqPresentInvalidReason;
   const uint64_t invocation = KODI::UTILS::FlightRecorderIsEnabled()
@@ -473,6 +474,8 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
         std::move(permit), permitCallbacks);
     m_executor->SetCommandOrigin(m_commandOrigin);
   }
+
+  m_executor->SetPresentationFeedbackIdentity(presentationFeedbackId);
 
   if (m_executor->State() == VulkanWaylandPresentationStatus::PENDING)
   {

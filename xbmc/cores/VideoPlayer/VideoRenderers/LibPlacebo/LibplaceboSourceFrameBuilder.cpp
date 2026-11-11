@@ -173,20 +173,27 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   const auto& execution = request.execution ? *request.execution : compatibilityExecution;
   const auto* color = execution.ProcessRequest();
   const auto* direct = execution.DirectAuthorization();
+  if (!execution.IsGenerationQualified())
+    return {LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR, std::nullopt};
   const bool policyResidualFel = color && IsS084DolbyVisionFelProcessingAdmitted(*color);
+  const bool mandatoryEnhancement =
+      execution.resources.auxiliary.requirement ==
+      KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED;
   const bool diagnosticP7BlOnly =
       request.diagnosticP7BlOnly && color &&
       color->source.classification == KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7;
-  const bool residualFel = policyResidualFel && !diagnosticP7BlOnly;
-  if ((residualFel && !request.enhancement) ||
-      (!residualFel && request.enhancement && !diagnosticP7BlOnly))
+  const bool residualFel = mandatoryEnhancement && policyResidualFel && !diagnosticP7BlOnly;
+  if (mandatoryEnhancement != policyResidualFel ||
+      (mandatoryEnhancement && !request.enhancement) ||
+      (!mandatoryEnhancement && request.enhancement && !diagnosticP7BlOnly))
   {
-    if (residualFel || request.enhancement)
+    if (mandatoryEnhancement || request.enhancement)
     {
       KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STAGE5-FEL source-frame rejected predicate=FEL_ATTACHMENT_ADMISSION "
-                 "residualFel={} enhancementBorrowPresent={} executionQualified={}",
-                 residualFel, request.enhancement.has_value(), execution.IsGenerationQualified());
+                 "mandatoryEnhancement={} enhancementBorrowPresent={} executionQualified={}",
+                 mandatoryEnhancement, request.enhancement.has_value(),
+                 execution.IsGenerationQualified());
     }
     return {LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR, std::nullopt};
   }
@@ -234,9 +241,12 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   }
 
   auto backing = std::make_unique<LibplaceboFrameDescriptionBacking>();
-  const auto description = color ? PopulateLibplaceboSourceFrameDescription(*color, imported.layout, frame)
-                                 : PopulateLibplaceboDirectSourceFrameDescription(*direct,
-                                                                                   imported.layout, frame);
+  const char* rejectionPredicate{};
+  const auto description =
+      color ? PopulateLibplaceboSourceFrameDescription(*color, imported.layout, frame,
+                                                       &rejectionPredicate)
+            : PopulateLibplaceboDirectSourceFrameDescription(*direct, imported.layout, frame,
+                                                              &rejectionPredicate);
   if (description != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
   {
     if (residualFel)
@@ -250,7 +260,8 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
                  static_cast<int>(frame.color.primaries), static_cast<int>(frame.color.transfer),
                  color && color->source.staticMetadata.IsStructurallyValid());
     }
-    return {ToBuildStatus(description), std::nullopt};
+    return {ToBuildStatus(description), std::nullopt,
+            rejectionPredicate ? rejectionPredicate : "SOURCE_DESCRIPTION_REJECTED"};
   }
 
   if (!PopulateLibplaceboFieldRealization(request.fieldRealization, frame))

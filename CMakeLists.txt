@@ -615,6 +615,21 @@ else()
   set_target_properties(${APP_NAME_LC} PROPERTIES SUFFIX ${APP_BINARY_SUFFIX})
 endif()
 
+# Bind flight captures to the source snapshot used for this linked executable. The sidecar is
+# keyed by the final binary SHA-256 and contains build-time HEAD, tracked/untracked source
+# fingerprints, embedded SCM identity, ELF Build ID, and recorder instrumentation capability.
+# Capture-time source state alone cannot establish which tree produced an older binary.
+find_package(PythonInterpreter REQUIRED ${SEARCH_QUIET})
+add_custom_command(TARGET ${APP_NAME_LC} POST_BUILD
+                   COMMAND ${PYTHON_EXECUTABLE}
+                           ${CMAKE_SOURCE_DIR}/tools/vulkan-flight/source_provenance.py write
+                           --source ${CMAKE_SOURCE_DIR}
+                           --binary $<TARGET_FILE:${APP_NAME_LC}>
+                           --output $<TARGET_FILE:${APP_NAME_LC}>.build-provenance.json
+                           --embedded-build-identity ${APP_SCMID}
+                   COMMENT "Recording build-time source provenance for ${APP_NAME_LC}"
+                   VERBATIM)
+
 # testing
 if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
   find_package(Gtest 1.10.0 REQUIRED ${SEARCH_QUIET})

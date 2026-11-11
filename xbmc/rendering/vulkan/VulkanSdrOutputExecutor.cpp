@@ -1,4 +1,5 @@
 #include "VulkanSdrOutputExecutor.h"
+#include "VulkanGuiNavigationTrace.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/FlightRecorder.h"
 
@@ -140,6 +141,26 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
                           pipelineMatch;
   if (!validInput)
   {
+    if (KODI::UTILS::FlightRecorderIsEnabled() &&
+        KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() &&
+        request.guiContentIdentity &&
+        KODI::UTILS::ShouldRecordFlightGuiNavigationSnapshotSample(
+            KODI::UTILS::FlightGuiNavigationTraceStage::OUTPUT_REJECT,
+            MakeFlightGuiNavigationSnapshotIdentity(*request.guiContentIdentity)))
+    {
+      const auto snapshot = MakeFlightGuiNavigationSnapshotIdentity(*request.guiContentIdentity);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(VulkanSdrOutputExecutorStatus::INVALID_INPUT),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_NAVIGATION_OUTPUT_SUBMIT),
+          {snapshot.navigationEventWatermark, snapshot.watermarkInputIdentity,
+           snapshot.watermarkApplicationIteration, snapshot.contentGeneration,
+           snapshot.targetPoolGeneration, snapshot.targetSlot, snapshot.targetSlotGeneration,
+           snapshot.targetGeneration, snapshot.imageGeneration,
+           snapshot.executionContextGeneration,
+           static_cast<uint64_t>(VulkanSdrOutputExecutorStatus::INVALID_INPUT), 0});
+    }
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-SDR-OUTPUT EXECUTE_ADMISSION result=INVALID_INPUT(4) state={} stateReady={} "
@@ -348,6 +369,53 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
     ContainIssued();
     return VulkanSdrOutputExecutorStatus::MARKER_FAILED;
   }
+  if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() && m_request.guiContentIdentity &&
+      KODI::UTILS::ShouldRecordFlightGuiNavigationSnapshotSample(
+          KODI::UTILS::FlightGuiNavigationTraceStage::OUTPUT_SUBMIT,
+          MakeFlightGuiNavigationSnapshotIdentity(*m_request.guiContentIdentity)))
+  {
+    const auto& gui = *m_request.guiContentIdentity;
+    const auto& output = m_outputLease.Handle();
+    KODI::UTILS::MarkFlightGuiNavigationOutputSubmitted(
+        MakeFlightGuiNavigationSnapshotIdentity(gui));
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::SUBMIT,
+        static_cast<uint16_t>(submitStatus),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_SUBMIT),
+        {gui.navigationEventWatermark, gui.watermarkInputIdentity,
+         gui.watermarkApplicationIteration, m_recording.instance.value,
+         m_token.timelineValue, output.poolGeneration, output.slot, output.slotGeneration,
+         output.targetGeneration, gui.contentGeneration, gui.target.targetGeneration,
+         gui.imageGeneration});
+    if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled())
+    {
+      const auto source = MakeFlightGuiTargetResourceIdentity(m_request.sourceView.identity);
+      const auto outputIdentity = MakeFlightGuiTargetResourceIdentity(output);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(submitStatus),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_SOURCE),
+          KODI::UTILS::MakeFlightGuiOutputSourceCorrelationFacts(
+              gui.navigationEventWatermark, m_recording.instance.value, source, outputIdentity));
+      const auto snapshot = MakeFlightGuiNavigationSnapshotIdentity(gui);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(submitStatus),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_SNAPSHOT),
+          {gui.navigationEventWatermark, gui.watermarkInputIdentity,
+           gui.watermarkApplicationIteration, m_recording.instance.value,
+           snapshot.contentGeneration, snapshot.targetPoolGeneration, snapshot.targetSlot,
+           snapshot.targetSlotGeneration, snapshot.targetGeneration, snapshot.imageGeneration,
+           snapshot.executionContextGeneration, m_token.timelineValue});
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(submitStatus),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_TARGET),
+          KODI::UTILS::MakeFlightGuiOutputTargetCorrelationFacts(
+              gui.navigationEventWatermark, m_recording.instance.value,
+              m_token.timelineValue, outputIdentity));
+    }
+  }
   m_state = VulkanSdrOutputExecutorStatus::PENDING;
   if (KODI::UTILS::FlightRecorderIsEnabled())
   {
@@ -555,6 +623,58 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Reconcile(
                                   m_request.guiContentIdentity};
   m_completed.emplace(std::move(output));
   m_state = VulkanSdrOutputExecutorStatus::COMPLETE;
+  if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() &&
+      m_completed->guiContentIdentity &&
+      KODI::UTILS::ShouldRecordFlightGuiNavigationSnapshotSample(
+          KODI::UTILS::FlightGuiNavigationTraceStage::OUTPUT_COMPLETE,
+          MakeFlightGuiNavigationSnapshotIdentity(*m_completed->guiContentIdentity)))
+  {
+    const auto& gui = *m_completed->guiContentIdentity;
+    const auto& handle = m_completed->view.handle;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::COMPLETE,
+        1,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_COMPLETE),
+        {gui.navigationEventWatermark, gui.watermarkInputIdentity,
+         gui.watermarkApplicationIteration, m_completed->completion.timelineValue,
+         handle.poolGeneration, handle.slot, handle.slotGeneration, handle.targetGeneration,
+         gui.contentGeneration, gui.target.targetGeneration, gui.imageGeneration,
+         m_request.realizationGeneration});
+    if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled())
+    {
+        const auto outputIdentity = MakeFlightGuiTargetResourceIdentity(handle);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::STATE,
+          1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_COMPLETE),
+          {gui.navigationEventWatermark, m_recording.instance.value,
+           m_completed->completion.timelineValue, outputIdentity.poolGeneration,
+           outputIdentity.slot, outputIdentity.slotGeneration,
+           outputIdentity.targetGeneration, outputIdentity.imageGeneration,
+           outputIdentity.executionContextGeneration, gui.contentGeneration,
+           gui.target.targetGeneration, gui.imageGeneration});
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::STATE,
+          1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_NAVIGATION_OUTPUT_TARGET_COMPLETE),
+          KODI::UTILS::MakeFlightGuiOutputTargetCorrelationFacts(
+              gui.navigationEventWatermark, m_recording.instance.value,
+              m_completed->completion.timelineValue, outputIdentity));
+      const auto snapshot = MakeFlightGuiNavigationSnapshotIdentity(gui);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VULKAN_OUTPUT, KODI::UTILS::FlightEvent::STATE,
+          1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_NAVIGATION_OUTPUT_SNAPSHOT_COMPLETE),
+          {snapshot.navigationEventWatermark, m_recording.instance.value,
+           m_completed->completion.timelineValue, snapshot.watermarkInputIdentity,
+           snapshot.watermarkApplicationIteration, snapshot.contentGeneration,
+           snapshot.targetPoolGeneration, snapshot.targetSlot,
+           snapshot.targetSlotGeneration, snapshot.targetGeneration,
+           snapshot.imageGeneration, snapshot.executionContextGeneration});
+    }
+  }
   emit(m_state, command);
   return m_state;
 }

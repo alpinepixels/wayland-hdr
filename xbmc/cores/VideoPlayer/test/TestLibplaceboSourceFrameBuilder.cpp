@@ -238,18 +238,18 @@ LibplaceboImportedResourceBundle MakeBundle(const VideoColorRenderRequest& reque
   std::vector<LibplaceboImportedImageDescriptor> images{{0, decodedWidth, decodedHeight}};
   if (request.source.layout.planeCount == 2)
   {
-    layout.planes.push_back({1, decodedWidth / 2, decodedHeight / 2, 2,
+    layout.planes.push_back({1, (decodedWidth + 1) / 2, (decodedHeight + 1) / 2, 2,
                              {PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE}});
-    images.push_back({1, decodedWidth / 2, decodedHeight / 2});
+    images.push_back({1, (decodedWidth + 1) / 2, (decodedHeight + 1) / 2});
   }
   else if (request.source.layout.planeCount == 3)
   {
-    layout.planes.push_back({1, decodedWidth / 2, decodedHeight / 2, 1,
+    layout.planes.push_back({1, (decodedWidth + 1) / 2, (decodedHeight + 1) / 2, 1,
                              {PL_CHANNEL_CB, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}});
-    layout.planes.push_back({2, decodedWidth / 2, decodedHeight / 2, 1,
+    layout.planes.push_back({2, (decodedWidth + 1) / 2, (decodedHeight + 1) / 2, 1,
                              {PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}});
-    images.push_back({1, decodedWidth / 2, decodedHeight / 2});
-    images.push_back({2, decodedWidth / 2, decodedHeight / 2});
+    images.push_back({1, (decodedWidth + 1) / 2, (decodedHeight + 1) / 2});
+    images.push_back({2, (decodedWidth + 1) / 2, (decodedHeight + 1) / 2});
   }
   LibplaceboImportedResourceBundle bundle{
       resource,
@@ -322,12 +322,26 @@ struct ImportedSlot
 
   explicit ImportedSlot(
       AVPixelFormat format = AV_PIX_FMT_P010LE, bool layered = false,
-      LibplaceboFrameImporterKind importerKind = LibplaceboFrameImporterKind::SOFTWARE)
+      LibplaceboFrameImporterKind importerKind = LibplaceboFrameImporterKind::SOFTWARE,
+      uint32_t allocationWidth = 16, uint32_t allocationHeight = 8)
     : request(MakeRequest(format)),
       resources(PresentationResourceSet::SinglePrimary(request.identity, request.handle))
   {
     if (importerKind == LibplaceboFrameImporterKind::VULKAN_FRAME)
       request.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+    if (allocationWidth != 16 || allocationHeight != 8)
+    {
+      request.source.layout.decodedWidth = allocationWidth;
+      request.source.layout.decodedHeight = allocationHeight;
+      request.source.layout.codedWidth = allocationWidth;
+      request.source.layout.codedHeight = allocationHeight;
+      request.source.layout.visibleWidth = allocationWidth - request.source.layout.cropLeft -
+                                           request.source.layout.cropRight;
+      request.source.layout.visibleHeight = allocationHeight - request.source.layout.cropTop -
+                                            request.source.layout.cropBottom;
+      request.source.layout.pixelStructure =
+          *DescribeVideoSourcePixelStructure(request.source.layout.pixelFormat);
+    }
     importer.kind = importerKind;
     if (layered)
       resources.auxiliaryResources.push_back(
@@ -336,7 +350,8 @@ struct ImportedSlot
                                   : slots.ReserveCurrentExecution(resources, Context());
     EXPECT_TRUE(reserved.IsAccepted());
     slot = reserved.handle;
-    auto bundle = MakeBundle(request, resources.primary, Context(), 16, 8, importerKind);
+    auto bundle = MakeBundle(request, resources.primary, Context(), allocationWidth, allocationHeight,
+                             importerKind);
     EXPECT_EQ(slots.AttachImportedResource(slot, resources.primary, Context(), bundle, importer,
                                            Backend()),
               RendererSlotImportStatus::ACCEPTED);
@@ -1088,14 +1103,88 @@ TEST(LibplaceboSourceFrameBuilderTest, Profile81CompatibleBaseFallbackRemainsAva
                                       false,
                                       DolbyVisionResidualRequirement::NONE,
                                       DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  authorization.source.dynamicMetadata.dolbyVisionRpu = {
+      DynamicMetadataStatus::VALID, DynamicMetadataRole::PRIMARY, true, {0x01, 0x02, 0x03}};
+  authorization.processing.path = ProcessingPath::DIRECT;
+  authorization.processing.dolbyVisionReshape = DolbyVisionReshapeMode::OPTIONAL_SKIP;
+  authorization.processing.dynamicMetadata = DynamicMetadataMode::NONE;
   authorization.reason = PolicyReason::DV_OPTIONAL_RESHAPE_SKIPPED;
   ASSERT_TRUE(authorization.IsGenerationQualified());
 
   const auto result = BuildDirect(fixture, authorization);
 
   ASSERT_TRUE(result.IsSuccess());
-  EXPECT_EQ(result.prepared->Frames().front().Frame().repr.dovi, nullptr);
-  EXPECT_EQ(result.prepared->Frames().front().Frame().color.transfer, PL_COLOR_TRC_PQ);
+  const auto& prepared = result.prepared->Frames().front();
+  const auto& frame = prepared.Frame();
+  EXPECT_EQ(authorization.source.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+  EXPECT_EQ(authorization.source.dynamicMetadata.dolbyVisionRpu.payload,
+            (std::vector<uint8_t>{0x01, 0x02, 0x03}));
+  EXPECT_EQ(authorization.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(frame.repr.dovi, nullptr);
+  EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_BT_2020_NC);
+  EXPECT_EQ(frame.repr.levels, PL_COLOR_LEVELS_LIMITED);
+  EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_2020);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+  EXPECT_FLOAT_EQ(frame.color.hdr.max_cll, 1000.0F);
+  EXPECT_FLOAT_EQ(frame.color.hdr.max_fall, 400.0F);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     Profile81DirectLayoutRejectionNamesTheExactDecodedExtentPredicate)
+{
+  ImportedSlot fixture;
+  auto authorization = MakeCompatibleDolbyVisionBaseLayerFallback(fixture.request);
+  authorization.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+  authorization.source.dolbyVision = {8, 9, 1, true, false,
+                                      DolbyVisionResidualRequirement::NONE,
+                                      DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  authorization.processing.path = ProcessingPath::DIRECT;
+  authorization.processing.dolbyVisionReshape = DolbyVisionReshapeMode::OPTIONAL_SKIP;
+  authorization.processing.dynamicMetadata = DynamicMetadataMode::NONE;
+  authorization.source.layout.decodedHeight = 10;
+  authorization.source.layout.codedHeight = 10;
+  authorization.source.layout.visibleHeight = 10;
+  ASSERT_TRUE(authorization.IsGenerationQualified());
+
+  const auto result = BuildDirect(fixture, authorization);
+
+  EXPECT_EQ(result.status, LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR);
+  EXPECT_FALSE(result.prepared.has_value());
+  ASSERT_NE(result.rejectionPredicate, nullptr);
+  EXPECT_STREQ(result.rejectionPredicate, "SOURCE_DECODED_HEIGHT_MISMATCH");
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     ImportedResourceQualificationNamesTheExactStructuralPredicate)
+{
+  LibplaceboImportedResourceLayout imported;
+  const char* rejectionPredicate{};
+
+  const auto qualified = ToQualifiedImportedLayout(imported, &rejectionPredicate);
+
+  EXPECT_FALSE(qualified.has_value());
+  ASSERT_NE(rejectionPredicate, nullptr);
+  EXPECT_STREQ(rejectionPredicate, "IMPORTED_LAYOUT_NOT_STRUCTURALLY_VALID");
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     Profile81BaseFallbackRejectsRpuProcessingAuthorization)
+{
+  ImportedSlot fixture;
+  auto authorization = MakeCompatibleDolbyVisionBaseLayerFallback(fixture.request);
+  authorization.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+  authorization.source.dolbyVision = {8, 9, 1, true, false,
+                                      DolbyVisionResidualRequirement::NONE,
+                                      DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  authorization.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  authorization.processing.dolbyVisionReshape = DolbyVisionReshapeMode::OPTIONAL_APPLY;
+  authorization.processing.dynamicMetadata = DynamicMetadataMode::PROCESS;
+  ASSERT_TRUE(authorization.IsGenerationQualified());
+
+  const auto result = BuildDirect(fixture, authorization);
+
+  EXPECT_EQ(result.status, LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR);
+  EXPECT_FALSE(result.prepared.has_value());
 }
 
 TEST(LibplaceboSourceFrameBuilderTest,
@@ -1358,6 +1447,220 @@ TEST(LibplaceboSourceFrameBuilderTest,
   softwareImported.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
   EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(software, softwareImported, frame),
             LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     HardwareP010VisibleVersusAllocationGeometryIsSharedByProcessedAndDirectPaths)
+{
+  auto request = MakeRequest(AV_PIX_FMT_P010LE);
+  request.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  request.source.layout.pixelStructure = *DescribeVideoSourcePixelStructure(AV_PIX_FMT_P010LE);
+  request.source.layout.decodedWidth = 3840;
+  request.source.layout.decodedHeight = 2014;
+  request.source.layout.codedWidth = 3840;
+  request.source.layout.codedHeight = 2016;
+  request.source.layout.cropLeft = 0;
+  request.source.layout.cropTop = 0;
+  request.source.layout.cropRight = 0;
+  request.source.layout.cropBottom = 0;
+  request.source.layout.visibleWidth = 3840;
+  request.source.layout.visibleHeight = 2014;
+  request.visibleCrop = {};
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  ASSERT_TRUE(request.source.IsStructurallyValid());
+
+  LibplaceboImportedResourceLayout imported;
+  imported.sourceLayoutKind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  imported.decodedWidth = 3840;
+  imported.decodedHeight = 2016;
+  imported.sampleDepth = 10;
+  imported.storageDepth = 16;
+  imported.bitShift = 6;
+  imported.planes = {{0, 3840, 2016, 1, {PL_CHANNEL_Y}},
+                     {1, 1920, 1008, 2, {PL_CHANNEL_CB, PL_CHANNEL_CR}}};
+  ASSERT_TRUE(imported.IsStructurallyValid());
+
+  pl_frame processed{};
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(request, imported, processed),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_FLOAT_EQ(processed.crop.x0, 0.0F);
+  EXPECT_FLOAT_EQ(processed.crop.y0, 0.0F);
+  EXPECT_FLOAT_EQ(processed.crop.x1, 3840.0F);
+  EXPECT_FLOAT_EQ(processed.crop.y1, 2014.0F);
+
+  DirectVideoExecutionAuthorization direct;
+  direct.identity = request.identity;
+  direct.handle = request.handle;
+  direct.source = request.source;
+  direct.desiredOutput = request.desiredOutput;
+  direct.disposition = PolicyDisposition::SUPPORTED;
+  direct.execution = ColorExecutionDisposition::DIRECT;
+  direct.rendererGeneration = request.rendererGeneration;
+  direct.rendererExecutionGeneration = request.rendererExecutionGeneration;
+  direct.displayGeneration = request.displayGeneration;
+  direct.settingsGeneration = request.settingsGeneration;
+  direct.visibleCrop = request.visibleCrop;
+  ASSERT_TRUE(direct.IsGenerationQualified());
+
+  pl_frame directFrame{};
+  const char* rejection{};
+  EXPECT_EQ(
+      PopulateLibplaceboDirectSourceFrameDescription(direct, imported, directFrame, &rejection),
+      LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(rejection, nullptr);
+  EXPECT_FLOAT_EQ(directFrame.crop.y1, 2014.0F);
+
+  auto compatibleBase = direct;
+  compatibleBase.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+  compatibleBase.source.dolbyVision = {8,
+                                       9,
+                                       1,
+                                       true,
+                                       false,
+                                       DolbyVisionResidualRequirement::NONE,
+                                       DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  compatibleBase.disposition = PolicyDisposition::SAFE_FALLBACK;
+  compatibleBase.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  compatibleBase.safeFallbackExecution = SafeFallbackExecution::DIRECT_PRESENTATION;
+  compatibleBase.reason = PolicyReason::DV_BASE_LAYER_FALLBACK;
+  compatibleBase.processing.path = ProcessingPath::DIRECT;
+  compatibleBase.processing.dolbyVisionReshape = DolbyVisionReshapeMode::OPTIONAL_SKIP;
+  pl_frame compatibleBaseFrame{};
+  EXPECT_EQ(PopulateLibplaceboDirectSourceFrameDescription(compatibleBase, imported,
+                                                           compatibleBaseFrame, &rejection),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(compatibleBaseFrame.repr.dovi, nullptr);
+  EXPECT_FLOAT_EQ(compatibleBaseFrame.crop.y1, 2014.0F);
+
+  auto undersized = imported;
+  undersized.decodedHeight = 2015;
+  undersized.planes[0].height = 2015;
+  undersized.planes[1].height = 1008;
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(request, undersized, processed, &rejection),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+  EXPECT_STREQ(rejection, "HARDWARE_ALLOCATION_BELOW_CODED_EXTENT");
+
+  auto malformedChroma = imported;
+  malformedChroma.planes[1].height = 1007;
+  EXPECT_EQ(
+      PopulateLibplaceboSourceFrameDescription(request, malformedChroma, processed, &rejection),
+      LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+  EXPECT_STREQ(rejection, "IMPORTED_PLANE_EXTENT_NOT_COVERED_BY_DECODED_EXTENT");
+
+  auto malformedChromaOrder = imported;
+  malformedChromaOrder.planes[1].componentMapping[0] = PL_CHANNEL_CR;
+  malformedChromaOrder.planes[1].componentMapping[1] = PL_CHANNEL_CB;
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(request, malformedChromaOrder, processed,
+                                                     &rejection),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+  EXPECT_STREQ(rejection, "SOURCE_IMPORTED_COMPONENT_MAPPING_MISMATCH");
+
+  auto invalidCrop = request;
+  invalidCrop.visibleCrop.top = 1;
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(invalidCrop, imported, processed, &rejection),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_CROP);
+  EXPECT_STREQ(rejection, "VISIBLE_CROP_SOURCE_LAYOUT_MISMATCH");
+
+  auto packingMismatch = imported;
+  packingMismatch.bitShift = 5;
+  EXPECT_EQ(
+      PopulateLibplaceboSourceFrameDescription(request, packingMismatch, processed, &rejection),
+      LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+  EXPECT_STREQ(rejection, "SOURCE_BIT_SHIFT_MISMATCH");
+
+  auto malformedSourceChroma = request;
+  malformedSourceChroma.source.layout.pixelStructure.planes[1].heightShift = 0;
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(malformedSourceChroma, imported, processed,
+                                                     &rejection),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR);
+  EXPECT_STREQ(rejection, "SOURCE_COLOR_STATE_NOT_STRUCTURALLY_VALID");
+
+  auto softwareSource = request;
+  softwareSource.source.layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  softwareSource.source.layout.codedHeight = 2014;
+  auto softwareImport = imported;
+  softwareImport.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(softwareSource, softwareImport, processed,
+                                                     &rejection),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+  EXPECT_STREQ(rejection, "SOFTWARE_ALLOCATION_MUST_MATCH_DECODED_EXTENT");
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, DirectBuilderKeepsVisibleCropForQualifiedPaddedHardwareP010)
+{
+  ImportedSlot fixture{AV_PIX_FMT_P010LE, false, LibplaceboFrameImporterKind::VULKAN_FRAME, 3840,
+                       2016};
+  fixture.request.source.layout.decodedHeight = 2014;
+  fixture.request.source.layout.codedHeight = 2016;
+  fixture.request.source.layout.visibleHeight = 2014;
+  fixture.request.source.layout.cropLeft = 0;
+  fixture.request.source.layout.cropRight = 0;
+  fixture.request.source.layout.visibleWidth = 3840;
+  fixture.request.visibleCrop = {};
+  fixture.request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  fixture.request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  fixture.request.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+  fixture.request.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  fixture.request.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  ASSERT_TRUE(fixture.request.source.IsStructurallyValid());
+
+  DirectVideoExecutionAuthorization authorization;
+  authorization.identity = fixture.request.identity;
+  authorization.handle = fixture.request.handle;
+  authorization.source = fixture.request.source;
+  authorization.desiredOutput = fixture.request.desiredOutput;
+  authorization.disposition = PolicyDisposition::SUPPORTED;
+  authorization.execution = ColorExecutionDisposition::DIRECT;
+  authorization.rendererGeneration = fixture.request.rendererGeneration;
+  authorization.rendererExecutionGeneration = fixture.request.rendererExecutionGeneration;
+  authorization.displayGeneration = fixture.request.displayGeneration;
+  authorization.settingsGeneration = fixture.request.settingsGeneration;
+  authorization.visibleCrop = fixture.request.visibleCrop;
+
+  const auto result = BuildDirect(fixture, authorization);
+  ASSERT_TRUE(result.IsSuccess()) << result.rejectionPredicate;
+  EXPECT_FLOAT_EQ(result.prepared->Frames().front().Frame().crop.y1, 2014.0F);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, DirectBuilderPreservesTheExactUndersizedAllocationPredicate)
+{
+  ImportedSlot fixture{AV_PIX_FMT_P010LE, false, LibplaceboFrameImporterKind::VULKAN_FRAME, 3840,
+                       2015};
+  fixture.request.source.layout.decodedHeight = 2014;
+  fixture.request.source.layout.codedHeight = 2016;
+  fixture.request.source.layout.visibleHeight = 2014;
+  fixture.request.source.layout.cropLeft = 0;
+  fixture.request.source.layout.cropRight = 0;
+  fixture.request.source.layout.visibleWidth = 3840;
+  fixture.request.visibleCrop = {};
+  fixture.request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  fixture.request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  fixture.request.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+  fixture.request.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  fixture.request.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+
+  DirectVideoExecutionAuthorization authorization;
+  authorization.identity = fixture.request.identity;
+  authorization.handle = fixture.request.handle;
+  authorization.source = fixture.request.source;
+  authorization.desiredOutput = fixture.request.desiredOutput;
+  authorization.disposition = PolicyDisposition::SUPPORTED;
+  authorization.execution = ColorExecutionDisposition::DIRECT;
+  authorization.rendererGeneration = fixture.request.rendererGeneration;
+  authorization.rendererExecutionGeneration = fixture.request.rendererExecutionGeneration;
+  authorization.displayGeneration = fixture.request.displayGeneration;
+  authorization.settingsGeneration = fixture.request.settingsGeneration;
+  authorization.visibleCrop = fixture.request.visibleCrop;
+
+  const auto result = BuildDirect(fixture, authorization);
+  EXPECT_EQ(result.status, LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR);
+  EXPECT_STREQ(result.rejectionPredicate, "HARDWARE_ALLOCATION_BELOW_CODED_EXTENT");
 }
 
 TEST(LibplaceboSourceFrameBuilderTest, OrdinaryHdr10AndSdrDirectDescriptionsRemainUnchanged)

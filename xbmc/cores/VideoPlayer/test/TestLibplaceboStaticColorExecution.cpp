@@ -770,6 +770,58 @@ TEST_F(LibplaceboStaticColorExecutionTest,
   EXPECT_FALSE(rejected.prepared.has_value());
 }
 
+TEST_F(LibplaceboStaticColorExecutionTest,
+       PqOutputDomainHookRejectsWrongStageAndTargetTransfer)
+{
+  auto request = DolbyVisionRequest(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
+                                    DolbyVisionReshapeMode::OPTIONAL_APPLY);
+  request.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  request.desiredOutput.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  request.outputEnvironment = LinearEnvironment();
+
+  CLibplaceboRenderParamsBuilder builder;
+  auto built = builder.Build(request, {RendererFieldSelection::FULL, RendererFieldPass::FRAME});
+  ASSERT_TRUE(built.IsSuccess());
+  ASSERT_TRUE(built.prepared->OutputDomainContainmentEnabled());
+  const auto& params = built.prepared->Params();
+  ASSERT_EQ(params.num_hooks, 1);
+  ASSERT_NE(params.hooks, nullptr);
+  const pl_hook* const hook = params.hooks[0];
+  ASSERT_NE(hook, nullptr);
+  ASSERT_EQ(hook->stages, PL_HOOK_OUTPUT);
+  ASSERT_TRUE(built.prepared->BindOutputDomainContainmentExecution(
+      {request.identity, 19, 29}));
+
+  pl_shader_params shaderParameters{};
+  shaderParameters.glsl.version = 450;
+  pl_shader shader = pl_shader_alloc(nullptr, &shaderParameters);
+  ASSERT_NE(shader, nullptr);
+  hook->reset(hook->priv);
+
+  pl_hook_params hookParameters{};
+  hookParameters.sh = shader;
+  hookParameters.repr.sys = PL_COLOR_SYSTEM_RGB;
+  hookParameters.color.primaries = PL_COLOR_PRIM_BT_2020;
+  hookParameters.color.transfer = PL_COLOR_TRC_LINEAR;
+  hookParameters.components = 3;
+  hookParameters.stage = PL_HOOK_RGB;
+  EXPECT_TRUE(hook->hook(hook->priv, &hookParameters).failed);
+  EXPECT_FALSE(built.prepared->OutputDomainContainmentEvidence().IsOutputDomainQualified());
+
+  hookParameters.stage = PL_HOOK_OUTPUT;
+  hookParameters.color.transfer = PL_COLOR_TRC_PQ;
+  EXPECT_TRUE(hook->hook(hook->priv, &hookParameters).failed);
+  EXPECT_FALSE(built.prepared->OutputDomainContainmentEvidence().IsOutputDomainQualified());
+
+  hookParameters.color.transfer = PL_COLOR_TRC_LINEAR;
+  hookParameters.color.primaries = PL_COLOR_PRIM_BT_709;
+  EXPECT_TRUE(hook->hook(hook->priv, &hookParameters).failed);
+  EXPECT_FALSE(built.prepared->OutputDomainContainmentEvidence().IsOutputDomainQualified());
+
+  pl_shader_free(&shader);
+}
+
 TEST_F(LibplaceboStaticColorExecutionTest, Hdr10ContainmentBoundsActualLibplaceboPqLinearization)
 {
   constexpr float maximumWorkingValue =
@@ -881,6 +933,72 @@ TEST_F(LibplaceboStaticColorExecutionTest, DisplayPeakAdaptationUsesSplineWithou
   EXPECT_EQ(result.prepared->Params().color_map_params->tone_mapping_function,
             &pl_tone_map_spline);
   EXPECT_EQ(result.prepared->Params().peak_detect_params, nullptr);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       Hdr10ProcessingParametersAreSharedAcrossEncodedAndLinearPqTargets)
+{
+  auto encodedTargetRequest = SourceRequest(VideoSourceClassification::HDR10, AVCOL_TRC_SMPTE2084);
+  encodedTargetRequest.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  encodedTargetRequest.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  encodedTargetRequest.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+  encodedTargetRequest.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  encodedTargetRequest.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  encodedTargetRequest.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  encodedTargetRequest.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LEGACY_ENCODED_OUTPUT;
+
+  auto linearTargetRequest = encodedTargetRequest;
+  linearTargetRequest.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  linearTargetRequest.outputEnvironment = LinearEnvironment();
+
+  CLibplaceboRenderParamsBuilder paramsBuilder;
+  auto encodedParams = paramsBuilder.Build(encodedTargetRequest);
+  auto linearParams = paramsBuilder.Build(linearTargetRequest);
+  ASSERT_TRUE(encodedParams.IsSuccess());
+  ASSERT_TRUE(linearParams.IsSuccess());
+
+  const auto& encoded = encodedParams.prepared->Params();
+  const auto& linear = linearParams.prepared->Params();
+  ASSERT_NE(encoded.color_map_params, nullptr);
+  ASSERT_NE(linear.color_map_params, nullptr);
+  EXPECT_EQ(encoded.color_map_params->tone_mapping_function,
+            linear.color_map_params->tone_mapping_function);
+  EXPECT_EQ(encoded.color_map_params->tone_mapping_function, &pl_tone_map_spline);
+  EXPECT_EQ(encoded.peak_detect_params, linear.peak_detect_params);
+  EXPECT_EQ(encoded.peak_detect_params, nullptr);
+  EXPECT_EQ(encoded.upscaler, linear.upscaler);
+  EXPECT_EQ(encoded.downscaler, linear.downscaler);
+
+  auto encodedTarget = Target();
+  auto linearTarget = Target();
+  ASSERT_NE(encodedTarget, nullptr);
+  ASSERT_NE(linearTarget, nullptr);
+  auto encodedFrame = BuildTarget(*encodedTarget, encodedTargetRequest);
+  auto linearFrame = BuildTarget(*linearTarget, linearTargetRequest);
+  ASSERT_TRUE(encodedFrame.IsSuccess());
+  ASSERT_TRUE(linearFrame.IsSuccess());
+
+  const auto& encodedColor = encodedFrame.prepared->Frame().color;
+  const auto& linearColor = linearFrame.prepared->Frame().color;
+  EXPECT_EQ(encodedColor.primaries, PL_COLOR_PRIM_BT_2020);
+  EXPECT_EQ(linearColor.primaries, encodedColor.primaries);
+  EXPECT_EQ(encodedColor.transfer, PL_COLOR_TRC_PQ);
+  EXPECT_EQ(linearColor.transfer, PL_COLOR_TRC_LINEAR);
+  EXPECT_FLOAT_EQ(encodedColor.hdr.max_luma, 600.0F);
+  EXPECT_FLOAT_EQ(linearColor.hdr.max_luma, encodedColor.hdr.max_luma);
+  EXPECT_FLOAT_EQ(encodedColor.hdr.min_luma, linearColor.hdr.min_luma);
+
+  auto invalidLinearTarget = linearTargetRequest;
+  invalidLinearTarget.outputEnvironment.reset();
+  EXPECT_EQ(paramsBuilder.Build(invalidLinearTarget).status,
+            LibplaceboRenderParamsBuildStatus::SUCCESS);
+  auto invalidTarget = Target();
+  ASSERT_NE(invalidTarget, nullptr);
+  EXPECT_EQ(BuildTarget(*invalidTarget, invalidLinearTarget).status,
+            LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE);
 }
 
 TEST_F(LibplaceboStaticColorExecutionTest,
@@ -1047,6 +1165,11 @@ TEST_F(LibplaceboStaticColorExecutionTest,
   ASSERT_TRUE(backing.dolbyVision->nlq_active);
   EXPECT_FLOAT_EQ(backing.dolbyVision->nlq[0].hdr_in_max, 0.5F);
   EXPECT_FLOAT_EQ(backing.dolbyVision->nlq[1].hdr_in_max, 1.0F);
+  // 7.387 takes the offset in raw EL codes and the slope and threshold divided
+  // only by the coefficient denominator, as pl_map_avdovi_metadata() does.
+  EXPECT_FLOAT_EQ(backing.dolbyVision->nlq[0].offset, 32.0F);
+  EXPECT_FLOAT_EQ(backing.dolbyVision->nlq[0].deadzone_slope, 128.0F / 4096.0F);
+  EXPECT_FLOAT_EQ(backing.dolbyVision->nlq[0].deadzone_threshold, 64.0F / 4096.0F);
 }
 #endif
 

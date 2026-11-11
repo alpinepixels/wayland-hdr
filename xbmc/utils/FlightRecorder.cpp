@@ -40,29 +40,34 @@ struct DurableHeader
   uint32_t recordBytes{};
   uint64_t capacity{};
   uint64_t session{};
-  std::atomic<uint64_t> attempted{0};
+  std::atomic<uint64_t> selected{0};
   std::atomic<uint64_t> overwritten{0};
   std::atomic<uint64_t> writeFailures{0};
+  std::atomic<uint64_t> filtered{0};
+  std::atomic<uint64_t> highestOccupancy{0};
   uint32_t profile{};
   uint32_t reserved{};
 };
 static_assert(sizeof(EventRecord) == 136);
-static_assert(sizeof(DurableHeader) == 64);
+static_assert(sizeof(DurableHeader) == 80);
 struct Recorder
 {
   std::once_flag initOnce;
   std::unique_ptr<EventRecord[]> fallbackRecords;
   EventRecord* records{};
   DurableHeader* durableHeader{};
-  std::atomic<uint64_t> fallbackAttempted{0};
+  std::atomic<uint64_t> fallbackSelected{0};
   uint64_t capacity{}, session{};
   std::string path;
   std::string sidecarPath;
   bool sidecarRequired{};
   FlightRecorderProfile profile{FlightRecorderProfile::FULL};
   bool profileValid{true};
+  FlightGuiNavigationSnapshotTracker guiNavigationSnapshots;
   std::atomic<uint64_t> overwritten{0};
   std::atomic<uint64_t> writeFailures{0};
+  std::atomic<uint64_t> filtered{0};
+  std::atomic<uint64_t> highestOccupancy{0};
   bool enabled{};
 #if defined(__unix__) || defined(__APPLE__)
   int durableFd{-1};
@@ -82,6 +87,28 @@ thread_local uint64_t g_keyRepeatOrdinal{};
 thread_local uint64_t g_diagnosticOpportunityIdentity{};
 std::mutex g_guiNavigationProvenanceMutex;
 FlightGuiNavigationProvenance g_guiNavigationProvenance;
+struct GuiNavigationSampleState
+{
+  uint64_t watermark{};
+  uint8_t remaining{};
+};
+thread_local std::array<GuiNavigationSampleState,
+                        static_cast<std::size_t>(FlightGuiNavigationTraceStage::COUNT)>
+    g_guiNavigationSampleState{};
+struct GuiNavigationSnapshotSampleState
+{
+  FlightGuiNavigationSnapshotIdentity selectedIdentity{};
+  uint64_t watermark{};
+  uint8_t remaining{};
+  bool hasSelectedIdentity{};
+};
+// Qualification profiles can generate render-loop observations much faster than meaningful
+// state changes. Keep only the last observation for each of these fixed diagnostic streams on
+// the producing thread. This is diagnostic-only, allocation-free and never serializes producers.
+thread_local FlightRecorderTransitionDeduplicator g_qualificationObservationDeduplicator;
+thread_local std::array<GuiNavigationSnapshotSampleState,
+                        static_cast<std::size_t>(FlightGuiNavigationTraceStage::COUNT)>
+    g_guiNavigationSnapshotSampleState{};
 std::atomic<uint64_t> g_diagnosticIdentity{1};
 uint64_t MonotonicNs() noexcept
 {
@@ -95,6 +122,89 @@ uint64_t MonotonicNs() noexcept
                                    std::chrono::steady_clock::now().time_since_epoch())
                                    .count());
 #endif
+}
+
+bool IsRepeatedQualificationObservation(FlightRecorderProfile profile,
+                                        FlightComponent component,
+                                        FlightEvent event,
+                                        uint16_t result,
+                                        uint16_t reason,
+                                        const std::array<uint64_t, 12>& facts) noexcept
+{
+  if (profile != FlightRecorderProfile::VIDEO_QUALIFICATION &&
+      profile != FlightRecorderProfile::AV_STARTUP_QUALIFICATION)
+    return false;
+
+  std::size_t slot{};
+  std::array<uint64_t, 16> key{};
+  key[0] = static_cast<uint16_t>(component);
+  key[1] = static_cast<uint16_t>(event);
+  key[2] = reason;
+  key[3] = result;
+  std::size_t out = 4;
+  const auto append = [&key, &out](uint64_t value) noexcept
+  {
+    if (out < key.size())
+      key[out++] = value;
+  };
+
+  if (component == FlightComponent::WAYLAND_PRESENT &&
+      (reason == 283 || reason == 271) &&
+      (event == FlightEvent::STATE || event == FlightEvent::REJECT ||
+       event == FlightEvent::ADMIT))
+  {
+    slot = reason == 283 ? 0 : 1;
+    // facts[0] is a fresh diagnostic-opportunity ID; the remaining fields are the exact
+    // predicate/output/runtime identities and result being observed.
+    for (std::size_t i = 1; i < facts.size(); ++i)
+      append(facts[i]);
+  }
+  else if (component == FlightComponent::WAYLAND_PRESENT &&
+           (reason == 348 || reason == 349) &&
+           (event == FlightEvent::STATE || event == FlightEvent::COMPLETE ||
+            event == FlightEvent::DEFER))
+  {
+    slot = reason == 348 ? 2 : 3;
+    // The per-opportunity and application-iteration IDs change on every poll. Callback
+    // request/generation, surface generation and readiness are the state that matters.
+    if (reason == 348)
+    {
+      append(facts[1]);
+      append(facts[3]);
+      append(facts[4]);
+      for (std::size_t i = 5; i < facts.size(); ++i)
+        append(facts[i]);
+    }
+    else
+    {
+      // Same callback state fields as reason 348; facts[2] is the application-loop iteration.
+      append(facts[1]);
+      append(facts[3]);
+      append(facts[4]);
+      for (std::size_t i = 5; i < facts.size(); ++i)
+        append(facts[i]);
+    }
+  }
+  else if (component == FlightComponent::RUNTIME && event == FlightEvent::STATE &&
+           (reason == 252 || reason == 261))
+  {
+    slot = reason == 252 ? 4 : 5;
+    for (const auto value : facts)
+      append(value);
+  }
+  else if (component == FlightComponent::PQ_GUI_COORDINATOR &&
+           event == FlightEvent::STATE && reason >= 1 && reason <= 14)
+  {
+    slot = 6 + reason - 1;
+    // facts[0..1] are invocation/opportunity IDs. The remaining snapshot carries coordinator,
+    // source, target, executor and completion identities and changes whenever the state does.
+    for (std::size_t i = 2; i < facts.size(); ++i)
+      append(facts[i]);
+  }
+  else
+    return false;
+
+  return !g_qualificationObservationDeduplicator.ShouldRecord(slot, key);
 }
 void WriteAtExit() noexcept
 {
@@ -110,9 +220,18 @@ void WriteAtExit() noexcept
     const uint64_t stamp = state.records[i].stamp.load(std::memory_order_acquire);
     recorded += stamp != UINT64_MAX && (stamp & 1) == 0;
   }
-  const uint64_t attempted = state.durableHeader
-                                 ? state.durableHeader->attempted.load(std::memory_order_acquire)
-                                 : state.fallbackAttempted.load(std::memory_order_acquire);
+  const uint64_t selected = state.durableHeader
+                                 ? state.durableHeader->selected.load(std::memory_order_acquire)
+                                 : state.fallbackSelected.load(std::memory_order_acquire);
+  const uint64_t totalAttempts = state.durableHeader
+                                     ? state.durableHeader->selected.load(std::memory_order_acquire) +
+                                           state.durableHeader->filtered.load(std::memory_order_acquire)
+                                     : state.fallbackSelected.load(std::memory_order_acquire) +
+                                           state.filtered.load(std::memory_order_acquire);
+  const uint64_t highestOccupancy =
+      state.durableHeader
+          ? state.durableHeader->highestOccupancy.load(std::memory_order_acquire)
+          : state.highestOccupancy.load(std::memory_order_acquire);
   uint64_t firstSequence = UINT64_MAX;
   uint64_t lastSequence{};
   for (uint64_t i = 0; i < state.capacity; ++i)
@@ -130,22 +249,29 @@ void WriteAtExit() noexcept
   const uint64_t writeFailures =
       state.durableHeader ? state.durableHeader->writeFailures.load(std::memory_order_acquire)
                           : state.writeFailures.load(std::memory_order_acquire);
+  const uint64_t filtered =
+      state.durableHeader ? state.durableHeader->filtered.load(std::memory_order_acquire)
+                          : state.filtered.load(std::memory_order_acquire);
   // A bounded prefix/tail recorder intentionally replaces older tail records. Report that
   // separately from records which could not be committed; otherwise a rolling trace looks
   // like writer loss even when every selected event was successfully written.
   const uint64_t uncommitted =
-      attempted > recorded + overwritten ? attempted - recorded - overwritten : 0;
+      selected > recorded + overwritten ? selected - recorded - overwritten : 0;
   std::fprintf(
       file,
-      "{\"schema\":2,\"session\":%llu,\"capacity\":%llu,\"profile\":\"%s\","
-      "\"recorded\":%llu,\"attempted\":%llu,\"overwritten\":%llu,"
-      "\"write_failures\":%llu,\"profile_valid\":%s,\"dropped\":%llu,"
+      "{\"schema\":4,\"session\":%llu,\"capacity\":%llu,\"profile\":\"%s\","
+      "\"recorded\":%llu,\"attempted\":%llu,\"selected\":%llu,\"overwritten\":%llu,"
+      "\"write_failures\":%llu,\"filtered\":%llu,\"highest_occupancy\":%llu,"
+      "\"profile_valid\":%s,\"dropped\":%llu,"
       "\"first_sequence\":%llu,"
       "\"last_sequence\":%llu}\n",
       static_cast<unsigned long long>(state.session),
       static_cast<unsigned long long>(state.capacity), FlightRecorderProfileName(state.profile),
-      static_cast<unsigned long long>(recorded), static_cast<unsigned long long>(attempted),
+      static_cast<unsigned long long>(recorded), static_cast<unsigned long long>(totalAttempts),
+      static_cast<unsigned long long>(selected),
       static_cast<unsigned long long>(overwritten), static_cast<unsigned long long>(writeFailures),
+      static_cast<unsigned long long>(filtered),
+      static_cast<unsigned long long>(highestOccupancy),
       state.profileValid ? "true" : "false", static_cast<unsigned long long>(uncommitted),
       static_cast<unsigned long long>(firstSequence),
       static_cast<unsigned long long>(lastSequence));
@@ -186,8 +312,8 @@ void Initialize(Recorder& state) noexcept
   const char* requireSidecar = std::getenv("KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR");
   state.sidecarRequired = requireSidecar && std::strcmp(requireSidecar, "1") == 0;
   const char* profile = std::getenv("KODI_VULKAN_FLIGHT_PROFILE");
-  state.profile =
-      ParseFlightRecorderProfile(profile ? std::string_view{profile} : "FULL", state.profileValid);
+  state.profile = ParseFlightRecorderProfile(
+      profile ? std::string_view{profile} : "FULL", state.profileValid);
   uint64_t capacity = 500'000;
   if (const char* value = std::getenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS"))
   {
@@ -217,7 +343,7 @@ void Initialize(Recorder& state) noexcept
     {
       state.durableHeader = new (state.durableMapping) DurableHeader;
       std::memcpy(state.durableHeader->magic, "KODIFLT1", 8);
-      state.durableHeader->version = 2;
+      state.durableHeader->version = 4;
       state.durableHeader->recordBytes = sizeof(EventRecord);
       state.durableHeader->capacity = capacity;
       state.durableHeader->session = state.session;
@@ -295,6 +421,12 @@ FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value, bool& v
     return FlightRecorderProfile::OWNER_PROGRESS;
   if (equals("RENDERER_COMPARISON"))
     return FlightRecorderProfile::RENDERER_COMPARISON;
+  if (equals("GUI_NAVIGATION"))
+    return FlightRecorderProfile::GUI_NAVIGATION;
+  if (equals("VIDEO_QUALIFICATION"))
+    return FlightRecorderProfile::VIDEO_QUALIFICATION;
+  if (equals("AV_STARTUP_QUALIFICATION"))
+    return FlightRecorderProfile::AV_STARTUP_QUALIFICATION;
   valid = false;
   return FlightRecorderProfile::FULL;
 }
@@ -317,6 +449,12 @@ const char* FlightRecorderProfileName(FlightRecorderProfile profile) noexcept
       return "OWNER_PROGRESS";
     case FlightRecorderProfile::RENDERER_COMPARISON:
       return "RENDERER_COMPARISON";
+    case FlightRecorderProfile::GUI_NAVIGATION:
+      return "GUI_NAVIGATION";
+    case FlightRecorderProfile::VIDEO_QUALIFICATION:
+      return "VIDEO_QUALIFICATION";
+    case FlightRecorderProfile::AV_STARTUP_QUALIFICATION:
+      return "AV_STARTUP_QUALIFICATION";
   }
   return "FULL";
 }
@@ -329,10 +467,124 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
   if (profile == FlightRecorderProfile::FULL)
     return true;
 
+  // A dedicated, sparse input-to-WSI causal chain. Do not inherit either broad GUI or
+  // ownership families: GUI navigation samples are already bounded per exact watermark.
+  if (profile == FlightRecorderProfile::GUI_NAVIGATION)
+  {
+    if (component == FlightComponent::GUI_APPLICATION)
+      return ((event == FlightEvent::SELECT || event == FlightEvent::REJECT) &&
+              reason == static_cast<uint16_t>(FlightGuiPathReason::
+                                                  GUI_NAVIGATION_SNAPSHOT_SELECTED)) ||
+             (event == FlightEvent::STATE &&
+              reason == static_cast<uint16_t>(FlightGuiPathReason::
+                                                  GUI_NAVIGATION_SNAPSHOT_ADVANCED)) ||
+             (event == FlightEvent::STATE &&
+              (reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_ACTION_DISPATCH) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_KEY_ACTION) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_MUTATION) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_FOCUS_MUTATION) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_CONTENT))) ||
+             (event == FlightEvent::RETIRE &&
+              reason == static_cast<uint16_t>(FlightGuiPathReason::
+                                                  GUI_NAVIGATION_SNAPSHOT_RETIRED));
+    if (component == FlightComponent::COMPOSITION)
+      return (event == FlightEvent::STATE && reason ==
+                  static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_COMPOSITION)) ||
+             ((event == FlightEvent::SUBMIT || event == FlightEvent::STATE) && reason ==
+                  static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_GPU_SUBMIT)) ||
+             ((event == FlightEvent::COMPLETE || event == FlightEvent::STATE) && reason ==
+                  static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_GPU_COMPLETE)) ||
+             (event == FlightEvent::STATE &&
+              (reason == static_cast<uint16_t>(FlightGuiPathReason::
+                                                   GUI_NAVIGATION_COMPOSITION_TARGET) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::
+                                                   GUI_NAVIGATION_COMPOSITION_SNAPSHOT) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::
+                                                   GUI_NAVIGATION_COMPOSITION_TARGET_COMPLETE) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::
+                                                   GUI_NAVIGATION_COMPOSITION_SNAPSHOT_COMPLETE)));
+    if (component == FlightComponent::VULKAN_OUTPUT)
+      return ((event == FlightEvent::SUBMIT || event == FlightEvent::STATE ||
+               event == FlightEvent::REJECT) && reason ==
+                  static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_SUBMIT)) ||
+             ((event == FlightEvent::COMPLETE || event == FlightEvent::STATE) && reason ==
+                  static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_COMPLETE)) ||
+             (event == FlightEvent::STATE &&
+              (reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_SOURCE) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_SNAPSHOT) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_OUTPUT_TARGET) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::
+                                                   GUI_NAVIGATION_OUTPUT_TARGET_COMPLETE) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::
+                                                   GUI_NAVIGATION_OUTPUT_SNAPSHOT_COMPLETE)));
+    if (component == FlightComponent::WAYLAND_PRESENT)
+      return ((event == FlightEvent::SUBMIT || event == FlightEvent::REJECT ||
+               event == FlightEvent::DEFER || event == FlightEvent::STATE) &&
+              reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_WSI_PRESENT)) ||
+             (event == FlightEvent::STATE &&
+              (reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_WSI_SNAPSHOT) ||
+               reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_WSI_OUTPUT))) ||
+             (reason == 0 && (event == FlightEvent::COMPLETE || event == FlightEvent::REJECT));
+    return false;
+  }
+
+  if (profile == FlightRecorderProfile::VIDEO_QUALIFICATION)
+  {
+    // Start from the exact source/slot/output/presentation allowlist. Repeated gate observations
+    // are retained once per unchanged identity by IsRepeatedQualificationObservation(), rather
+    // than dropping a whole event kind and losing the first refusal or a later recovery.
+    if (component == FlightComponent::RUNTIME && event == FlightEvent::STATE && reason == 260)
+      return false; // Per-operation GUI target-pool inventory; lifecycle transitions remain.
+    if (component == FlightComponent::VIDEO_PRODUCER && event == FlightEvent::STATE &&
+        (reason == 40 || reason == 41 || reason == 42 || reason == 93 || reason == 94))
+      return false; // Pool/reader census and queue-lock observations, not source work transitions.
+    if (component == FlightComponent::VIDEO_DIAGNOSTIC && event == FlightEvent::STATE &&
+        reason >= 240 && reason <= 249)
+      return false; // Repeated owner-opportunity snapshots; exact source work spans remain.
+    return FlightRecorderProfileAllows(FlightRecorderProfile::SLOT_ADMISSION, component, event,
+                                       reason);
+  }
+
+  if (profile == FlightRecorderProfile::AV_STARTUP_QUALIFICATION)
+  {
+    // AV startup keeps the VIDEO_QUALIFICATION causal chain but drops its repeated
+    // per-RenderEx inventories and readiness snapshots. Exact WSI submission (reason 118),
+    // feedback, failed final admission (reason 271), and lifecycle transitions remain.
+    if (component == FlightComponent::RENDER_MANAGER && event == FlightEvent::SPAN_END &&
+        reason == 11)
+      return false;
+    if (component == FlightComponent::OUTPUT_SLOT && event == FlightEvent::SELECT &&
+        reason == 208)
+      return false; // Repeated per-opportunity snapshot; exact slot transitions remain.
+    if (component == FlightComponent::WAYLAND_PRESENT)
+    {
+      if ((event == FlightEvent::STATE &&
+           (reason == 297 || reason == 320 || reason == 332 || reason == 325 ||
+            reason == 326 || reason == 335 || reason == 122)) ||
+          (event == FlightEvent::ADMIT && reason == 261))
+        return false; // Unrelated per-render inventories; causal readiness gates are deduplicated.
+    }
+    if (component == FlightComponent::AUDIO_CLOCK)
+    {
+      const auto av = static_cast<uint16_t>(FlightAvStartupReason::TIMELINE_BOUNDARY);
+      return reason == 0 || (reason >= 10 && reason <= 27) ||
+             (reason >= av && reason <=
+                                  static_cast<uint16_t>(FlightAvStartupReason::AUDIO_SYNC_CORRECTION));
+    }
+    if (component == FlightComponent::PLAYBACK_CONTROL)
+      return reason >= static_cast<uint16_t>(FlightAvStartupReason::TIMELINE_BOUNDARY) &&
+             reason <= static_cast<uint16_t>(FlightAvStartupReason::CLOCK_RESYNC_SENT);
+
+    return FlightRecorderProfileAllows(FlightRecorderProfile::VIDEO_QUALIFICATION, component,
+                                       event, reason);
+  }
+
   // Explicit allowlist: filter before reserving a recorder slot. Do not inherit
   // cross-profile rejection or repeated per-predicate/owner polling events.
   if (profile == FlightRecorderProfile::OWNER_PROGRESS)
   {
+    if (component == FlightComponent::DECODER)
+      return event == FlightEvent::ADMIT || event == FlightEvent::REJECT;
     if (component == FlightComponent::GUI_APPLICATION)
       // Keep the existing owner/render/presentation call boundaries in addition to the
       // application loop and wait spans. They let OWNER_PROGRESS distinguish time spent in
@@ -397,9 +649,14 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
       return false; // Source-to-GPU correlation remains outside this bounded timestamp profile.
     if (component == FlightComponent::COMPOSITION && event == FlightEvent::STATE && reason == 3)
       return true; // exact source/ticket -> command instance and target binding
+    if (component == FlightComponent::COMPOSITION && event == FlightEvent::STATE &&
+        reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_COMPOSITION))
+      return true;
     if (component == FlightComponent::GUI_APPLICATION)
       return reason == 1 || reason == 2 || reason == 3 || reason == 18 || reason == 19 ||
-             reason == 20 || reason == 39 || reason == 40 || reason == 41;
+             reason == 20 || reason == 39 || reason == 40 || reason == 41 ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_KEY_ACTION) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_CONTENT);
     if (component == FlightComponent::RENDER_MANAGER)
       return reason == 10 || (reason == 31 && event == FlightEvent::STATE) || reason == 269 ||
              reason == 300 || reason == 301 || reason == 302 ||
@@ -417,7 +674,8 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
               reason <= static_cast<uint16_t>(
                             FlightRendererComparisonReason::WAYLAND_FEEDBACK_DISCARDED)) ||
              reason == 100 || reason == 101 || reason == 274 || reason == 275 || reason == 308 ||
-             reason == 309;
+             reason == 309 ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_WSI_PRESENT);
     if (component == FlightComponent::DECODER)
       return event == FlightEvent::ADMIT || event == FlightEvent::REJECT;
     if (component == FlightComponent::RESOURCE_ADMISSION)
@@ -454,19 +712,15 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
   // their historical behavior, including their cross-profile REJECT/REVOKE retention.
   if (profile == FlightRecorderProfile::SLOT_ADMISSION)
   {
-    if (component == FlightComponent::WAYLAND_PRESENT && reason == 283)
-      return false; // Per-predicate CanPresent detail; reason 271 retains the ordered decision.
     if (component == FlightComponent::GUI_OUTPUT_LIFECYCLE && reason >= 343 && reason <= 347 &&
         event == FlightEvent::STATE)
       return false; // Repeated SDR/VIDEO_GUI owner snapshots; lifecycle transitions remain.
     if (component == FlightComponent::WAYLAND_PRESENT && reason >= 343 && reason <= 347 &&
         event == FlightEvent::STATE)
       return false; // Same numeric range, separate PresentRender owner snapshots.
-    if (component == FlightComponent::WAYLAND_PRESENT &&
-        ((reason == 270 && event == FlightEvent::STATE) ||
-         ((reason == 348 || reason == 349) &&
-          (event == FlightEvent::STATE || event == FlightEvent::DEFER))))
-      return false; // Predicate/gate polling; callback lifecycle and owner decisions remain.
+    if (component == FlightComponent::WAYLAND_PRESENT && reason == 270 &&
+        event == FlightEvent::STATE)
+      return false; // Uncorrelated predicate inventory; qualified callback gates are deduplicated.
     if (component == FlightComponent::VIDEO_DIAGNOSTIC && reason >= 240 && reason <= 249 &&
         event != FlightEvent::REJECT && event != FlightEvent::REVOKE)
       return false; // Detailed per-frame video diagnostics; source/readiness owners remain.
@@ -565,6 +819,12 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
       return false; // Handled before the other profiles' common reject retention.
     case FlightRecorderProfile::RENDERER_COMPARISON:
       return false; // Handled by the bounded common/backend allowlist above.
+    case FlightRecorderProfile::GUI_NAVIGATION:
+      return false; // Handled by the dedicated sparse causal-chain allowlist above.
+    case FlightRecorderProfile::VIDEO_QUALIFICATION:
+      return false; // Handled by the bounded video-qualification allowlist above.
+    case FlightRecorderProfile::AV_STARTUP_QUALIFICATION:
+      return false; // Handled by the AV/video allowlist and audio reason policy above.
   }
   return false;
 }
@@ -644,6 +904,9 @@ void SetCurrentFlightGuiNavigationMutationIdentity(uint64_t identity,
   g_guiNavigationProvenance.mutationIdentity = identity;
   g_guiNavigationProvenance.inputIdentity = inputIdentity;
   g_guiNavigationProvenance.applicationIteration = applicationIteration;
+  g_guiNavigationProvenance.navigationEventWatermark = identity;
+  g_guiNavigationProvenance.watermarkInputIdentity = inputIdentity;
+  g_guiNavigationProvenance.watermarkApplicationIteration = applicationIteration;
   if (previous.mutationIdentity)
   {
     g_guiNavigationProvenance.coalescedFromMutationIdentity =
@@ -656,6 +919,37 @@ void SetCurrentFlightGuiNavigationMutationIdentity(uint64_t identity,
     g_guiNavigationProvenance.coalescedFromMutationIdentity = 0;
     g_guiNavigationProvenance.coalescedMutationCount = 0;
   }
+}
+
+uint64_t RecordFlightGuiNavigationFocusMutation(uint64_t inputIdentity,
+                                               uint64_t applicationIteration,
+                                               uint64_t repeatOrdinal,
+                                               uint64_t actionIdentity,
+                                               int64_t windowId,
+                                               int64_t focusBefore,
+                                               int64_t focusAfter,
+                                               bool handled) noexcept
+{
+  if (!FlightRecorderIsEnabled() || inputIdentity == 0 || focusBefore == focusAfter)
+    return 0;
+
+  auto provenance = CurrentFlightGuiNavigationProvenance();
+  uint64_t mutationIdentity = provenance.mutationIdentity;
+  if (mutationIdentity == 0 || provenance.inputIdentity != inputIdentity)
+  {
+    mutationIdentity = NextFlightDiagnosticIdentity();
+    SetCurrentFlightGuiNavigationMutationIdentity(mutationIdentity, inputIdentity,
+                                                  applicationIteration);
+  }
+
+  RecordFlightEvent(
+      FlightComponent::GUI_APPLICATION, FlightEvent::STATE, handled ? 1 : 0,
+      static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_FOCUS_MUTATION),
+      {mutationIdentity, inputIdentity, applicationIteration, repeatOrdinal,
+       static_cast<uint64_t>(windowId), static_cast<uint64_t>(focusBefore),
+       static_cast<uint64_t>(focusAfter), actionIdentity, handled ? 1ULL : 0ULL,
+       0, 0, 0});
+  return mutationIdentity;
 }
 
 uint64_t CurrentFlightGuiNavigationInputIdentity() noexcept
@@ -680,7 +974,325 @@ void ClearCurrentFlightGuiNavigationProvenanceIfMatches(uint64_t mutationIdentit
     return;
   std::lock_guard lock(g_guiNavigationProvenanceMutex);
   if (g_guiNavigationProvenance.mutationIdentity == mutationIdentity)
-    g_guiNavigationProvenance = {};
+  {
+    g_guiNavigationProvenance.mutationIdentity = 0;
+    g_guiNavigationProvenance.inputIdentity = 0;
+    g_guiNavigationProvenance.applicationIteration = 0;
+    g_guiNavigationProvenance.coalescedFromMutationIdentity = 0;
+    g_guiNavigationProvenance.coalescedMutationCount = 0;
+  }
+}
+
+bool ShouldRecordFlightGuiNavigationSample(
+    FlightGuiNavigationTraceStage stage, uint64_t navigationEventWatermark) noexcept
+{
+  // Production call sites gate this sampler with FlightGuiNavigationSnapshotTraceEnabled()
+  // before reaching it. Keep the bounded sampler independent of recorder initialization so
+  // its unit test cannot initialize the parent's once-only recorder before forked profile tests.
+  if (!navigationEventWatermark)
+    return false;
+  const auto index = static_cast<std::size_t>(stage);
+  if (index >= g_guiNavigationSampleState.size())
+    return false;
+  auto& state = g_guiNavigationSampleState[index];
+  if (state.watermark != navigationEventWatermark)
+  {
+    state.watermark = navigationEventWatermark;
+    state.remaining = 8;
+  }
+  if (!state.remaining)
+    return false;
+  --state.remaining;
+  return true;
+}
+
+bool ShouldRecordFlightGuiNavigationSnapshotSample(
+    FlightGuiNavigationTraceStage stage,
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept
+{
+  if (!FlightGuiNavigationSnapshotTraceEnabled() || !identity.IsValid())
+    return false;
+  const auto index = static_cast<std::size_t>(stage);
+  if (index >= g_guiNavigationSnapshotSampleState.size())
+    return false;
+  auto& state = g_guiNavigationSnapshotSampleState[index];
+
+  // Once this immutable snapshot exhausts its stage budget, repeated frames take this
+  // thread-local fast path: no tracker lookup, mutex, allocation, or recorder write.
+  if (state.watermark == identity.navigationEventWatermark)
+  {
+    if (!state.hasSelectedIdentity || state.selectedIdentity != identity || !state.remaining)
+      return false;
+    --state.remaining;
+    return true;
+  }
+
+  state = {};
+  state.watermark = identity.navigationEventWatermark;
+  if (!FlightGuiNavigationSnapshotTraceEnabled())
+    return false;
+  if (!State().guiNavigationSnapshots.SelectedForWatermark(
+          identity.navigationEventWatermark, state.selectedIdentity))
+    return false;
+  state.hasSelectedIdentity = true;
+  state.remaining = 8;
+  if (state.selectedIdentity != identity)
+    return false;
+  --state.remaining;
+  return true;
+}
+
+FlightGuiNavigationSnapshotSelection FlightGuiNavigationSnapshotTracker::Select(
+    const FlightGuiNavigationSnapshotIdentity& identity,
+    FlightGuiNavigationSnapshotIdentity* previous) noexcept
+{
+  if (!identity.IsValid())
+    return FlightGuiNavigationSnapshotSelection::INVALID;
+  std::lock_guard lock(m_writeMutex);
+  const std::size_t start = identity.navigationEventWatermark % m_snapshots.size();
+  SnapshotEntry* available{};
+  for (std::size_t offset = 0; offset < m_snapshots.size(); ++offset)
+  {
+    auto& entry = m_snapshots[(start + offset) % m_snapshots.size()];
+    const uint8_t state = entry.state.load(std::memory_order_acquire);
+    if (state == 0)
+    {
+      if (!available)
+        available = &entry;
+      break;
+    }
+    if (state != 2)
+      continue;
+    if (entry.identity.navigationEventWatermark != identity.navigationEventWatermark)
+      continue;
+    if (entry.identity == identity)
+      return FlightGuiNavigationSnapshotSelection::ALREADY_SELECTED;
+    if (previous)
+      *previous = entry.identity;
+    return FlightGuiNavigationSnapshotSelection::ADVANCED;
+  }
+  if (!available)
+    return FlightGuiNavigationSnapshotSelection::CAPACITY_EXHAUSTED;
+  available->state.store(1, std::memory_order_relaxed);
+  available->identity = identity;
+  available->state.store(2, std::memory_order_release);
+  return FlightGuiNavigationSnapshotSelection::SELECTED;
+}
+
+bool FlightGuiNavigationSnapshotTracker::IsSelected(
+    const FlightGuiNavigationSnapshotIdentity& identity) const noexcept
+{
+  if (!identity.IsValid())
+    return false;
+  const std::size_t start = identity.navigationEventWatermark % m_snapshots.size();
+  for (std::size_t offset = 0; offset < m_snapshots.size(); ++offset)
+  {
+    const auto& entry = m_snapshots[(start + offset) % m_snapshots.size()];
+    const uint8_t state = entry.state.load(std::memory_order_acquire);
+    if (state == 0)
+      return false;
+    if (state == 2 && entry.identity.navigationEventWatermark ==
+                          identity.navigationEventWatermark)
+      return entry.identity == identity;
+  }
+  return false;
+}
+
+bool FlightGuiNavigationSnapshotTracker::SelectedForWatermark(
+    uint64_t navigationEventWatermark,
+    FlightGuiNavigationSnapshotIdentity& identity) const noexcept
+{
+  if (!navigationEventWatermark)
+    return false;
+  const std::size_t start = navigationEventWatermark % m_snapshots.size();
+  for (std::size_t offset = 0; offset < m_snapshots.size(); ++offset)
+  {
+    const auto& entry = m_snapshots[(start + offset) % m_snapshots.size()];
+    const uint8_t state = entry.state.load(std::memory_order_acquire);
+    if (state == 0)
+      return false;
+    if (state == 2 && entry.identity.navigationEventWatermark == navigationEventWatermark)
+    {
+      identity = entry.identity;
+      return true;
+    }
+  }
+  return false;
+}
+
+void FlightGuiNavigationSnapshotTracker::MarkOutputSubmitted(
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept
+{
+  if (!identity.IsValid())
+    return;
+  const std::size_t start = identity.navigationEventWatermark % m_snapshots.size();
+  for (std::size_t offset = 0; offset < m_snapshots.size(); ++offset)
+  {
+    auto& entry = m_snapshots[(start + offset) % m_snapshots.size()];
+    const uint8_t state = entry.state.load(std::memory_order_acquire);
+    if (state == 0)
+      return;
+    if (state == 2 && entry.identity.navigationEventWatermark ==
+                          identity.navigationEventWatermark)
+    {
+      if (entry.identity == identity)
+        entry.outputSubmitted.store(true, std::memory_order_release);
+      return;
+    }
+  }
+}
+
+void FlightGuiNavigationSnapshotTracker::MarkWsiSubmitted(
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept
+{
+  if (!identity.IsValid())
+    return;
+  const std::size_t start = identity.navigationEventWatermark % m_snapshots.size();
+  for (std::size_t offset = 0; offset < m_snapshots.size(); ++offset)
+  {
+    auto& entry = m_snapshots[(start + offset) % m_snapshots.size()];
+    const uint8_t state = entry.state.load(std::memory_order_acquire);
+    if (state == 0)
+      return;
+    if (state == 2 && entry.identity.navigationEventWatermark ==
+                          identity.navigationEventWatermark)
+    {
+      if (entry.identity == identity)
+        entry.wsiSubmitted.store(true, std::memory_order_release);
+      return;
+    }
+  }
+}
+
+std::pair<bool, bool> FlightGuiNavigationSnapshotTracker::SubmissionObservations(
+    const FlightGuiNavigationSnapshotIdentity& identity) const noexcept
+{
+  if (!identity.IsValid())
+    return {};
+  const std::size_t start = identity.navigationEventWatermark % m_snapshots.size();
+  for (std::size_t offset = 0; offset < m_snapshots.size(); ++offset)
+  {
+    const auto& entry = m_snapshots[(start + offset) % m_snapshots.size()];
+    const uint8_t state = entry.state.load(std::memory_order_acquire);
+    if (state == 0)
+      return {};
+    if (state == 2 && entry.identity.navigationEventWatermark ==
+                          identity.navigationEventWatermark)
+      return entry.identity == identity
+                 ? std::pair{entry.outputSubmitted.load(std::memory_order_acquire),
+                             entry.wsiSubmitted.load(std::memory_order_acquire)}
+                 : std::pair{false, false};
+  }
+  return {};
+}
+
+std::size_t FlightGuiNavigationSnapshotTracker::SelectedCount() const noexcept
+{
+  return std::count_if(m_snapshots.begin(), m_snapshots.end(), [](const auto& entry) {
+    return entry.state.load(std::memory_order_acquire) == 2;
+  });
+}
+
+std::array<uint64_t, 12> MakeFlightGuiOutputSourceCorrelationFacts(
+    uint64_t navigationWatermark, uint64_t outputCommandIdentity,
+    const FlightGuiTargetResourceIdentity& source,
+    const FlightGuiTargetResourceIdentity& output) noexcept
+{
+  return {navigationWatermark, outputCommandIdentity, source.poolGeneration, source.slot,
+          source.slotGeneration, source.targetGeneration, source.imageGeneration,
+          source.executionContextGeneration, output.poolGeneration, output.slot,
+          output.slotGeneration, output.targetGeneration};
+}
+
+std::array<uint64_t, 12> MakeFlightGuiCompositionTargetCorrelationFacts(
+    uint64_t navigationWatermark, uint64_t compositionCommandIdentity,
+    uint64_t completionToken, const FlightGuiTargetResourceIdentity& destination,
+    const FlightGuiNavigationSnapshotIdentity& snapshot) noexcept
+{
+  return {navigationWatermark, compositionCommandIdentity, completionToken,
+          destination.poolGeneration, destination.slot, destination.slotGeneration,
+          destination.targetGeneration, destination.imageGeneration,
+          destination.executionContextGeneration, snapshot.contentGeneration,
+          snapshot.targetGeneration, snapshot.imageGeneration};
+}
+
+std::array<uint64_t, 12> MakeFlightGuiCompositionSnapshotCorrelationFacts(
+    uint64_t compositionCommandIdentity, uint64_t completionToken,
+    const FlightGuiNavigationSnapshotIdentity& snapshot) noexcept
+{
+  return {snapshot.navigationEventWatermark, compositionCommandIdentity, completionToken,
+          snapshot.watermarkInputIdentity, snapshot.watermarkApplicationIteration,
+          snapshot.contentGeneration, snapshot.targetPoolGeneration, snapshot.targetSlot,
+          snapshot.targetSlotGeneration, snapshot.targetGeneration, snapshot.imageGeneration,
+          snapshot.executionContextGeneration};
+}
+
+std::array<uint64_t, 12> MakeFlightGuiWsiCorrelationFacts(
+    uint64_t feedbackIdentity, const FlightGuiNavigationSnapshotIdentity& snapshot,
+    uint64_t surfaceGeneration) noexcept
+{
+  return {feedbackIdentity, snapshot.navigationEventWatermark,
+          snapshot.watermarkInputIdentity, snapshot.watermarkApplicationIteration,
+          snapshot.contentGeneration, snapshot.targetPoolGeneration, snapshot.targetSlot,
+          snapshot.targetSlotGeneration, snapshot.targetGeneration, snapshot.imageGeneration,
+          snapshot.executionContextGeneration, surfaceGeneration};
+}
+
+std::array<uint64_t, 12> MakeFlightGuiOutputTargetCorrelationFacts(
+    uint64_t navigationWatermark, uint64_t outputCommandIdentity, uint64_t completionToken,
+    const FlightGuiTargetResourceIdentity& output) noexcept
+{
+  return {navigationWatermark, outputCommandIdentity, completionToken, output.poolGeneration,
+          output.slot, output.slotGeneration, output.targetGeneration, output.imageGeneration,
+          output.executionContextGeneration, 0, 0, 0};
+}
+
+std::array<uint64_t, 12> MakeFlightGuiWsiOutputCorrelationFacts(
+    uint64_t feedbackIdentity, uint64_t surfaceGeneration,
+    const FlightGuiTargetResourceIdentity& output, uint64_t presentSerial,
+    uint64_t swapchainGeneration, uint64_t imageIndex, uint64_t imageGeneration) noexcept
+{
+  return {feedbackIdentity, surfaceGeneration, output.poolGeneration, output.slot,
+          output.slotGeneration, output.targetGeneration, output.imageGeneration,
+          output.executionContextGeneration, presentSerial, swapchainGeneration, imageIndex,
+          imageGeneration};
+}
+
+FlightGuiNavigationSnapshotSelection SelectFlightGuiNavigationSnapshot(
+    const FlightGuiNavigationSnapshotIdentity& identity,
+    FlightGuiNavigationSnapshotIdentity* previous) noexcept
+{
+  return State().guiNavigationSnapshots.Select(identity, previous);
+}
+
+bool IsSelectedFlightGuiNavigationSnapshot(
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept
+{
+  if (!FlightGuiNavigationSnapshotTraceEnabled())
+    return true;
+  return State().guiNavigationSnapshots.IsSelected(identity);
+}
+
+void MarkFlightGuiNavigationOutputSubmitted(
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept
+{
+  if (FlightGuiNavigationSnapshotTraceEnabled())
+    State().guiNavigationSnapshots.MarkOutputSubmitted(identity);
+}
+
+void MarkFlightGuiNavigationWsiSubmitted(
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept
+{
+  if (FlightGuiNavigationSnapshotTraceEnabled())
+    State().guiNavigationSnapshots.MarkWsiSubmitted(identity);
+}
+
+std::pair<bool, bool> FlightGuiNavigationSubmissionObservations(
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept
+{
+  return FlightGuiNavigationSnapshotTraceEnabled()
+             ? State().guiNavigationSnapshots.SubmissionObservations(identity)
+             : std::pair{false, false};
 }
 
 FlightKeyRepeatOrdinalScope::FlightKeyRepeatOrdinalScope(uint64_t ordinal) noexcept
@@ -756,6 +1368,20 @@ bool FlightRecorderIsEnabled() noexcept
   return State().enabled;
 }
 
+bool FlightRecorderProfileIsEnabled(FlightRecorderProfile profile) noexcept
+{
+  InitializeFlightRecorder();
+  const auto& state = State();
+  return state.enabled && state.profile == profile;
+}
+
+bool FlightGuiNavigationSnapshotTraceEnabled() noexcept
+{
+  InitializeFlightRecorder();
+  const auto& state = State();
+  return state.enabled && state.profile == FlightRecorderProfile::GUI_NAVIGATION;
+}
+
 void RecordFlightEvent(FlightComponent component,
                        FlightEvent event,
                        uint16_t result,
@@ -766,11 +1392,40 @@ void RecordFlightEvent(FlightComponent component,
   auto& state = State();
   if (!state.enabled)
     return;
-  if (!FlightRecorderProfileAllows(state.profile, component, event, reason))
+  // One counter increment per call: selected + filtered reconstructs total attempts without
+  // adding a second atomic operation to the high-frequency recorder path.
+  if (!FlightRecorderProfileAllows(state.profile, component, event, reason) ||
+      IsRepeatedQualificationObservation(state.profile, component, event, result, reason, facts))
+  {
+    if (state.durableHeader)
+      state.durableHeader->filtered.fetch_add(1, std::memory_order_relaxed);
+    else
+      state.filtered.fetch_add(1, std::memory_order_relaxed);
     return;
+  }
   const uint64_t index =
-      state.durableHeader ? state.durableHeader->attempted.fetch_add(1, std::memory_order_relaxed)
-                          : state.fallbackAttempted.fetch_add(1, std::memory_order_relaxed);
+      state.durableHeader ? state.durableHeader->selected.fetch_add(1, std::memory_order_relaxed)
+                          : state.fallbackSelected.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t occupancy = std::min<uint64_t>(index + 1, state.capacity);
+  if (state.durableHeader)
+  {
+    uint64_t previous = state.durableHeader->highestOccupancy.load(std::memory_order_relaxed);
+    while (previous < occupancy &&
+           !state.durableHeader->highestOccupancy.compare_exchange_weak(
+               previous, occupancy, std::memory_order_relaxed, std::memory_order_relaxed))
+    {
+    }
+  }
+  else
+  {
+    uint64_t previous = state.highestOccupancy.load(std::memory_order_relaxed);
+    while (previous < occupancy &&
+           !state.highestOccupancy.compare_exchange_weak(previous, occupancy,
+                                                         std::memory_order_relaxed,
+                                                         std::memory_order_relaxed))
+    {
+    }
+  }
   uint64_t slotIndex{};
   if (!FlightRecorderBudget::SlotFor(index, state.capacity, slotIndex))
   {
@@ -851,7 +1506,20 @@ void RecordFlightEventDeduplicated(FlightRecorderTransitionDeduplicator& dedupli
   if (!state.enabled ||
       !FlightRecorderProfileAllowsTransition(state.profile, component, event, reason, facts,
                                              deduplicator, deduplicationSlot))
+  {
+    if (state.enabled)
+    {
+      if (state.durableHeader)
+      {
+        state.durableHeader->filtered.fetch_add(1, std::memory_order_relaxed);
+      }
+      else
+      {
+        state.filtered.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
     return;
+  }
   RecordFlightEvent(component, event, result, reason, facts);
 }
 

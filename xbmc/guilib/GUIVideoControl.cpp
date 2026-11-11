@@ -18,6 +18,8 @@
 #include "input/actions/ActionIDs.h"
 #include "input/mouse/MouseEvent.h"
 #include "utils/ColorUtils.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
+#include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
@@ -94,6 +96,18 @@ void CGUIVideoControl::RenderEx()
 {
   auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+  const int activeWindow = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
+  const bool fullscreenVideo = CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo();
+  if (KODI::UTILS::ShouldTraceVulkanBackgroundVideo(
+          KODI::UTILS::VulkanBackgroundVideoTraceSite::VIDEO_CONTROL, activeWindow,
+          fullscreenVideo))
+  {
+    CLog::Log(LOGDEBUG,
+              "VULKAN-BACKGROUND-VIDEO stage=VIDEO_CONTROL_RENDEREX window={} "
+              "fullscreenVideo={} backgroundVideoRequested={} playingVideo={}",
+              activeWindow, fullscreenVideo, appPlayer->IsRenderingVideo(),
+              appPlayer->IsPlayingVideo());
+  }
   if (appPlayer->IsRenderingVideo())
     appPlayer->Render(false, 255, false);
 

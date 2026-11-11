@@ -117,6 +117,9 @@ struct VulkanSdrWaylandPresentationRequest
   uint64_t realizationGeneration{};
   uint32_t semaphoreIndex{};
   uint64_t diagnosticOpportunityIdentity{};
+  // Diagnostic join to the exact native presentation-feedback request created by the
+  // platform owner. This never grants presentation authority.
+  uint64_t presentationFeedbackId{};
   std::function<bool(const VulkanWaylandAcquiredImage&)> beforeNativePresent;
 
   [[nodiscard]] bool IsValid() const noexcept

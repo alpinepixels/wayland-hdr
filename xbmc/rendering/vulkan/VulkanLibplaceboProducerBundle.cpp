@@ -1,19 +1,141 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "VulkanLibplaceboProducerBundle.h"
 
+#include "cores/VideoPlayer/QualifiedLayeredSourceInputs.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/QualifiedLayeredPresentationResources.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "utils/FlightRecorder.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <atomic>
+#include <array>
+#include <bit>
+#include <mutex>
 
 namespace
 {
 std::atomic_flag g_signalEnvelopeProducerDiagnosticEmitted = ATOMIC_FLAG_INIT;
 std::atomic_flag g_hdr10ContainmentExecutionDiagnosticEmitted = ATOMIC_FLAG_INIT;
 std::atomic_flag g_hdr10ContainmentPublicationDiagnosticEmitted = ATOMIC_FLAG_INIT;
+
+struct SignalEnvelopeFailureKey
+{
+  uint64_t epoch{};
+  uint64_t sequence{};
+  uint64_t timeline{};
+  uint64_t targetGeneration{};
+  KODI::VIDEO::VideoSignalEnvelopeQualificationFailure failure{};
+
+  friend bool operator==(const SignalEnvelopeFailureKey&,
+                         const SignalEnvelopeFailureKey&) = default;
+};
+
+bool ShouldLogSignalEnvelopeFailure(const SignalEnvelopeFailureKey& key)
+{
+  // Failure-only, fixed-capacity suppression. Successful submissions do not
+  // acquire this mutex or perform a lookup; a changed failure reason has a
+  // distinct key and remains visible.
+  static std::mutex mutex;
+  static std::array<SignalEnvelopeFailureKey, 32> recent{};
+  static std::size_t next{};
+  std::scoped_lock lock{mutex};
+  if (std::find(recent.begin(), recent.end(), key) != recent.end())
+    return false;
+  recent[next] = key;
+  next = (next + 1) % recent.size();
+  return true;
+}
+
+const char* SignalEnvelopeFirstFailedGate(
+    const KODI::VIDEO::VideoSignalEnvelopePolicyDecision& policy,
+    const KODI::VIDEO::VideoSourceColorState& source,
+    const KODI::VIDEO::VideoColorRenderRequest& request,
+    const KODI::VIDEO::VideoReconstructionGainQualification& gain,
+    uint32_t width,
+    uint32_t height,
+    bool fullFrame)
+{
+  using KODI::VIDEO::VideoSignalEnvelopeQualificationFailure;
+  const auto& diagnostics = policy.diagnostics;
+  switch (diagnostics.failure)
+  {
+    case VideoSignalEnvelopeQualificationFailure::REQUEST_INVALID:
+      return !diagnostics.requestGenerationQualified ? "REQUEST_GENERATION" : "SOURCE_SEMANTICS";
+    case VideoSignalEnvelopeQualificationFailure::SOURCE_MISMATCH:
+      return "REQUEST_SOURCE_IDENTITY";
+    case VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED:
+      if (!diagnostics.routeDolbyVisionCompatibleBase) return "P81_COMPATIBLE_BASE_PROOF";
+      if (!diagnostics.routeDirectSafeFallback) return "DIRECT_SAFE_FALLBACK_ROUTE";
+      if (!diagnostics.routeOptionalReshapeSkipped) return "OPTIONAL_RESHAPE_SKIP";
+      return "NO_APPLIED_DYNAMIC_METADATA";
+    case VideoSignalEnvelopeQualificationFailure::SCAN_UNSUPPORTED:
+      return "PROGRESSIVE_SCAN";
+    case VideoSignalEnvelopeQualificationFailure::GEOMETRY_UNSUPPORTED:
+      return !diagnostics.fullFrameEligible ? "FULL_VISIBLE_FRAME" : "SOURCE_TARGET_EXTENT";
+    case VideoSignalEnvelopeQualificationFailure::TARGET_DOMAIN_INVALID:
+      if (!diagnostics.targetOutputContractValid) return "PQ_BT2020_OUTPUT_CONTRACT";
+      if (!diagnostics.targetEnvironmentPresent) return "OUTPUT_ENVIRONMENT_PRESENT";
+      return "AUTHORITATIVE_OUTPUT_ENVIRONMENT_FACTS";
+    case VideoSignalEnvelopeQualificationFailure::GENERATION_MISMATCH:
+      return "OUTPUT_ENVIRONMENT_GENERATIONS";
+    case VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID:
+    {
+      const auto& layout = source.layout;
+      const bool exactHardwareP010 =
+          KODI::VIDEO::IsExactHardwareTenInSixteenP010Representation(source,
+                                                                      request.importedLayout);
+      const bool softwareStorage = layout.kind == KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES &&
+                                   layout.packing.bitShift == 0 &&
+                                   layout.packing.alignment == KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED;
+      const bool canonicalStorage =
+          (softwareStorage || exactHardwareP010) &&
+          layout.pixelStructure.organization == KODI::VIDEO::VideoSourcePixelOrganization::YUV &&
+          layout.pixelStructure.alpha.presence == KODI::VIDEO::VideoSourceAlphaPresence::ABSENT &&
+          layout.sampleDepth == 10 && layout.storageDepth == 16 &&
+          layout.packing.IsStructurallyValid() && layout.packing.sampleDepth == 10 &&
+          layout.packing.storageDepth == 16 &&
+          (layout.packing.bitShift == 0 || exactHardwareP010) &&
+          (layout.packing.alignment == KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED ||
+           exactHardwareP010) &&
+          (source.encoding.range == KODI::VIDEO::VideoColorRange::LIMITED ||
+           source.encoding.range == KODI::VIDEO::VideoColorRange::FULL) &&
+          layout.pixelStructure.IsStructurallyValid() && request.importedLayout.IsStructurallyValid();
+      if (!canonicalStorage) return "CANONICAL_SOURCE_IMPORT_STORAGE";
+      if (source.encoding.primaries != AVCOL_PRI_BT2020 ||
+          source.encoding.transfer != AVCOL_TRC_SMPTE2084 ||
+          source.encoding.matrix != AVCOL_SPC_BT2020_NCL)
+        return "SOURCE_PQ_BT2020_ENCODING";
+      if (!diagnostics.baseLayerProofValid || !diagnostics.baseLayerNoEnhancement ||
+          !diagnostics.baseLayerNoResidual)
+        return "BASE_LAYER_COMPATIBILITY_OR_RESIDUAL";
+      return "COMPATIBLE_BASE_LAYOUT_CONTRACT";
+    }
+    case VideoSignalEnvelopeQualificationFailure::GAIN_INVALID:
+      return "RECONSTRUCTION_GAIN_QUALIFICATION";
+    case VideoSignalEnvelopeQualificationFailure::MATRIX_INTERVAL_INVALID:
+      return "MATRIX_INTERVAL_FINITE";
+    case VideoSignalEnvelopeQualificationFailure::TRANSFER_INTERVAL_INVALID:
+      return "TRANSFER_INTERVAL_FINITE";
+    case VideoSignalEnvelopeQualificationFailure::COLOR_MAP_UNQUALIFIED:
+      return "COLOR_MAP_QUALIFICATION";
+    case VideoSignalEnvelopeQualificationFailure::FINAL_INTERVAL_INVALID:
+      return "FINAL_LINEAR_INTERVAL";
+    case VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED:
+      return "CONTAINMENT_EXECUTION_IDENTITY";
+    case VideoSignalEnvelopeQualificationFailure::SAMPLER_FAMILY_UNQUALIFIED:
+      return "SAMPLER_FAMILY";
+    case VideoSignalEnvelopeQualificationFailure::NONE:
+      break;
+  }
+  return (!fullFrame || width != source.layout.visibleWidth ||
+          height != source.layout.visibleHeight || !gain.IsValid())
+             ? "QUALIFICATION_OPERANDS"
+             : "UNCLASSIFIED_POLICY_GATE";
+}
 
 using namespace KODI::VIDEO;
 using namespace KODI::VIDEO::LIBPLACEBO;
@@ -47,6 +169,48 @@ const char* OperationStatusName(LibplaceboOperationStatus status) noexcept
     case EXTERNAL_TEXTURE_IMPORT_FAILED: return "EXTERNAL_TEXTURE_IMPORT_FAILED";
   }
   return "UNKNOWN";
+}
+
+uint64_t PlaneWidth(const LibplaceboImportedResourceLayout* layout, std::size_t index) noexcept
+{
+  return layout && index < layout->planes.size() ? layout->planes[index].width : 0;
+}
+
+uint64_t PlaneHeight(const LibplaceboImportedResourceLayout* layout, std::size_t index) noexcept
+{
+  return layout && index < layout->planes.size() ? layout->planes[index].height : 0;
+}
+
+uint32_t PredicateCode(std::string_view predicate) noexcept
+{
+  uint32_t hash = 2166136261U;
+  for (const unsigned char value : predicate)
+  {
+    hash ^= value;
+    hash *= 16777619U;
+  }
+  return hash;
+}
+
+const char* InvalidRequestFunction(uint16_t boundary) noexcept
+{
+  using KODI::UTILS::FlightVideoInvalidRequestBoundary;
+  switch (static_cast<FlightVideoInvalidRequestBoundary>(boundary))
+  {
+    case FlightVideoInvalidRequestBoundary::PRODUCER_INITIAL_GUARD:
+      return "VulkanLibplaceboProducerBundle::ExecuteProduction";
+    case FlightVideoInvalidRequestBoundary::PRODUCER_IMPORTED_LAYOUT:
+      return "ToQualifiedImportedLayout";
+    case FlightVideoInvalidRequestBoundary::SOURCE_FRAME_DESCRIPTION:
+      return "PopulateLibplaceboDirectSourceFrameDescription";
+    case FlightVideoInvalidRequestBoundary::EXECUTOR_SOURCE_FRAME:
+    case FlightVideoInvalidRequestBoundary::EXECUTOR_TARGET_FRAME:
+    case FlightVideoInvalidRequestBoundary::EXECUTOR_RENDER_PARAMS:
+    case FlightVideoInvalidRequestBoundary::EXECUTOR_RESOURCE_BORROW:
+    case FlightVideoInvalidRequestBoundary::EXECUTOR_WORK_RESERVATION:
+      return "CLibplaceboRenderExecutor::ExecutePrimary";
+  }
+  return "unknown";
 }
 
 const char* ImportAdmissionName(LibplaceboFrameImportAdmission status) noexcept
@@ -136,40 +300,6 @@ const char* TargetReservationStatusName(IsolatedTargetReservationStatus status) 
   return "UNKNOWN";
 }
 
-const char* FieldSelectionName(RendererFieldSelection field) noexcept
-{
-  using enum RendererFieldSelection;
-  switch (field)
-  {
-    case FULL: return "FULL";
-    case TOP: return "TOP";
-    case BOTTOM: return "BOTTOM";
-  }
-  return "UNKNOWN";
-}
-
-const char* FieldPassName(RendererFieldPass pass) noexcept
-{
-  using enum RendererFieldPass;
-  switch (pass)
-  {
-    case FRAME: return "FRAME";
-    case FIELD0: return "FIELD0";
-    case FIELD1: return "FIELD1";
-  }
-  return "UNKNOWN";
-}
-
-const char* ScanModeName(SourceScanMode scan) noexcept
-{
-  using enum SourceScanMode;
-  switch (scan)
-  {
-    case PROGRESSIVE: return "PROGRESSIVE";
-    case INTERLACED: return "INTERLACED";
-  }
-  return "UNKNOWN";
-}
 } // namespace
 
 namespace KODI::RENDERING::VULKAN
@@ -287,6 +417,118 @@ bool VulkanLibplaceboProducerBundle::PrepareTarget(const RendererSlotHandle& slo
   return true;
 }
 
+bool VulkanLibplaceboProducerBundle::ShouldRecordInvalidRequest(
+    const InvalidRequestDiagnosticKey& key) noexcept
+{
+  std::lock_guard lock{m_invalidRequestDiagnosticMutex};
+  if (m_lastInvalidRequestDiagnostic && *m_lastInvalidRequestDiagnostic == key)
+    return false;
+  m_lastInvalidRequestDiagnostic = key;
+  return true;
+}
+
+void VulkanLibplaceboProducerBundle::RecordInvalidRequest(
+    const VideoPicture& picture,
+    const QualifiedVideoExecution& execution,
+    const VideoColorRenderRequest& color,
+    uint64_t runtimeGeneration,
+    const char* predicate,
+    uint16_t boundary,
+    uint16_t innerResult,
+    const LibplaceboImportedResourceLayout* imported,
+    const LibplaceboRenderTargetResource* target)
+{
+  const auto* const ticket = execution.contributors.presentationWorkTicket
+                                 ? &*execution.contributors.presentationWorkTicket
+                                 : nullptr;
+  const auto* const handle = execution.Handle();
+  const auto targetGeneration =
+      target ? target->Descriptor().identity.targetGeneration : uint64_t{0};
+  const std::string_view predicateView = predicate ? predicate : "UNSPECIFIED_INVALID_REQUEST";
+  InvalidRequestDiagnosticKey key{picture.identity.epoch,
+                                  picture.identity.sequence,
+                                  picture.identity.timelineGeneration,
+                                  execution.RendererExecutionGeneration(),
+                                  runtimeGeneration,
+                                  ticket ? ticket->identity.authorityGeneration : 0,
+                                  ticket ? ticket->identity.value : 0,
+                                  handle ? static_cast<uint64_t>(handle->index) : 0,
+                                  handle ? handle->generation : 0,
+                                  targetGeneration,
+                                  static_cast<uint64_t>(color.processing.path),
+                                  static_cast<uint64_t>(color.processing.dolbyVisionReshape),
+                                  static_cast<uint64_t>(color.desiredOutput.encoding),
+                                  static_cast<uint64_t>(color.desiredOutput.mode),
+                                  boundary,
+                                  predicateView};
+  if (!ShouldRecordInvalidRequest(key))
+    return;
+
+  const uint64_t predicateCode = PredicateCode(predicateView);
+  const std::array<uint64_t, 12> facts{
+      picture.identity.epoch,
+      picture.identity.sequence,
+      picture.identity.timelineGeneration,
+      execution.RendererExecutionGeneration(),
+      runtimeGeneration,
+      ticket ? ticket->identity.authorityGeneration : 0,
+      ticket ? ticket->identity.value : 0,
+      handle ? static_cast<uint64_t>(handle->index) : 0,
+      handle ? handle->generation : 0,
+      targetGeneration,
+      (static_cast<uint64_t>(boundary) << 32) | predicateCode,
+      innerResult};
+  KODI::UTILS::RecordFlightEvent(KODI::UTILS::FlightComponent::VIDEO_RENDERER,
+                                 KODI::UTILS::FlightEvent::REJECT, innerResult, boundary, facts);
+
+  const auto& source = picture.sourceColorState;
+  const auto& layout = source.layout;
+  const auto& crop = color.visibleCrop;
+  const auto& output = color.desiredOutput;
+  const auto targetContextGeneration =
+      target ? target->Descriptor().identity.executionContext.contextGeneration : 0;
+  const auto targetBackend = target
+                                 ? static_cast<int>(target->Descriptor().identity.executionContext.backendType)
+                                 : -1;
+  const auto targetPhysicalDevice =
+      target ? target->Descriptor().identity.executionContext.physicalDevice.value : 0;
+  CLog::Log(
+      LOGINFO,
+      "VULKAN-INVALID-REQUEST function={} predicate={} boundary={} source={}:{}:{} "
+      "rendererGeneration={} runtimeGeneration={} ticketPresent={} ticketAuthority={} ticketValue={} "
+      "slot={} slotGeneration={} route={} reshape={} decoded={}x{} coded={}x{} visible={}x{} "
+      "sourceCrop={},{},{},{} authorizedCrop={},{},{},{} importedPresent={} imported={}x{} "
+      "importedKind={} importedPlanes={} planes=({}x{},{}x{},{}x{},{}x{}) "
+      "sourceEncoding=primaries:{},transfer:{},matrix:{},range:{} output=encoding:{},mode:{},"
+      "targetMode:{} targetAllocated={} targetIdentity=backend:{},device:{},context:{},generation:{} "
+      "targetSize={}x{} innerResult={}({}) graphResult={}({}) "
+      "rendererSubmission=BACKEND_ERROR predicateCode={}",
+      InvalidRequestFunction(boundary), predicateView, boundary, picture.identity.epoch,
+      picture.identity.sequence,
+      picture.identity.timelineGeneration, execution.RendererExecutionGeneration(), runtimeGeneration,
+      ticket != nullptr, ticket ? ticket->identity.authorityGeneration : 0,
+      ticket ? ticket->identity.value : 0, handle ? handle->index : -1,
+      handle ? handle->generation : 0, static_cast<int>(color.processing.path),
+      static_cast<int>(color.processing.dolbyVisionReshape), layout.decodedWidth,
+      layout.decodedHeight, layout.codedWidth, layout.codedHeight, layout.visibleWidth,
+      layout.visibleHeight, layout.cropLeft, layout.cropTop, layout.cropRight, layout.cropBottom,
+      crop.left, crop.top, crop.right, crop.bottom, imported != nullptr,
+      imported ? imported->decodedWidth : 0, imported ? imported->decodedHeight : 0,
+      imported ? static_cast<int>(imported->sourceLayoutKind) : -1,
+      imported ? imported->planes.size() : 0, PlaneWidth(imported, 0), PlaneHeight(imported, 0),
+      PlaneWidth(imported, 1), PlaneHeight(imported, 1), PlaneWidth(imported, 2),
+      PlaneHeight(imported, 2), PlaneWidth(imported, 3), PlaneHeight(imported, 3),
+      static_cast<int>(source.encoding.primaries), static_cast<int>(source.encoding.transfer),
+      static_cast<int>(source.encoding.matrix), static_cast<int>(source.encoding.range),
+      static_cast<int>(output.encoding), static_cast<int>(output.mode),
+      static_cast<int>(output.renderTarget.mode), target != nullptr, targetBackend,
+      targetPhysicalDevice, targetContextGeneration, targetGeneration,
+      target ? target->Descriptor().width : 0, target ? target->Descriptor().height : 0,
+      innerResult, OperationStatusName(static_cast<LibplaceboOperationStatus>(innerResult)),
+      innerResult, OperationStatusName(static_cast<LibplaceboOperationStatus>(innerResult)),
+      predicateCode);
+}
+
 LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     const VideoPicture& picture,
     const QualifiedVideoExecution& execution,
@@ -295,7 +537,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     ILibplaceboFrameImporter& importer,
     uint32_t width,
     uint32_t height,
-    uint64_t runtimeGeneration)
+    uint64_t runtimeGeneration,
+    ILibplaceboFrameImporter* secondaryImporter)
 {
   const auto* const ticket = execution.contributors.presentationWorkTicket
                                  ? &*execution.contributors.presentationWorkTicket
@@ -362,15 +605,16 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
 
   if (guardFailure != nullptr)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=INITIAL_GUARD status=INVALID_REQUEST "
-               "predicate={} executionGeneration={} backendContextGeneration={} field={} pass={} "
-               "scanMode={} width={} height={}",
-               guardFailure, execution.RendererExecutionGeneration(),
-               m_backend ? m_backend->ExecutionContext().contextGeneration : 0,
-               FieldSelectionName(field.field), FieldPassName(field.pass), ScanModeName(color.scanMode),
-               width, height);
-    return invalid(LibplaceboOperationStatus::INVALID_REQUEST);
+    RecordInvalidRequest(picture, execution, color, runtimeGeneration, guardFailure,
+                         static_cast<uint16_t>(
+                             KODI::UTILS::FlightVideoInvalidRequestBoundary::PRODUCER_INITIAL_GUARD),
+                         static_cast<uint16_t>(LibplaceboOperationStatus::INVALID_REQUEST), nullptr,
+                         nullptr);
+    auto result = invalid(LibplaceboOperationStatus::INVALID_REQUEST);
+    result.rejectionPredicate = guardFailure;
+    result.rejectionBoundary = static_cast<uint16_t>(
+        KODI::UTILS::FlightVideoInvalidRequestBoundary::PRODUCER_INITIAL_GUARD);
+    return result;
   }
 
   m_runtimeGeneration = runtimeGeneration;
@@ -387,12 +631,65 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   if (m_core && !m_core->IsExactFor(snapshot))
     return invalid(LibplaceboOperationStatus::STALE_CONTEXT);
 
-  const auto resources = PresentationResourceSet::SinglePrimary(picture.identity, *execution.Handle());
+  PresentationResourceSet resources =
+      PresentationResourceSet::SinglePrimary(picture.identity, *execution.Handle());
+  std::optional<QualifiedLayeredPresentationResources> layeredResources;
+  const bool mandatoryFel = execution.resources.auxiliary.requirement ==
+                            QualifiedVideoResourceRequirement::REQUIRED;
+  if (mandatoryFel)
+  {
+    const auto* const request = execution.ProcessRequest();
+    auto sourceInputs = QualifiedLayeredSourceInputs::Create(
+        picture, picture.identity.timelineGeneration);
+    const bool exactContributors =
+        request && IsS084DolbyVisionFelProcessingAdmitted(*request) &&
+        secondaryImporter != nullptr &&
+        importer.Kind() == ResolveLibplaceboPrimaryFrameRoute(
+                               picture.sourceColorState.layout.kind,
+                               picture.vulkanDecodedPicture != nullptr)
+                               .value_or(LibplaceboFrameImporterKind::UNKNOWN) &&
+        sourceInputs.IsCreated() && sourceInputs.inputs &&
+        sourceInputs.inputs->HasEnhancement() && sourceInputs.inputs->EnhancementIdentity() &&
+        sourceInputs.inputs->EnhancementDecoderEpoch() != 0 &&
+        execution.contributors.primary == sourceInputs.inputs->PrimaryIdentity() &&
+        execution.contributors.enhancement &&
+        execution.contributors.enhancement->identity ==
+            *sourceInputs.inputs->EnhancementIdentity() &&
+        execution.contributors.enhancement->decoderEpoch ==
+            sourceInputs.inputs->EnhancementDecoderEpoch() &&
+        picture.enhancementContributor &&
+        picture.enhancementContributor == sourceInputs.inputs->EnhancementImportOwner();
+    if (!exactContributors)
+    {
+      auto result = invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+      result.rejectionPredicate = "FEL_EXACT_CONTRIBUTOR_SET_UNAVAILABLE";
+      return result;
+    }
+
+    // Reuse the layered presentation lease already used by standalone
+    // libplacebo. The lease identity is the exact decoded EL packet sequence
+    // and its decoder epoch, distinct from the BL presentation/slot identity.
+    const PresentationResourceLeaseIdentity enhancementLease{
+        sourceInputs.inputs->EnhancementIdentity()->packetSequence,
+        sourceInputs.inputs->EnhancementDecoderEpoch()};
+    auto prepared = QualifiedLayeredPresentationResources::Create(
+        std::move(*sourceInputs.inputs), picture.identity, *execution.Handle(), enhancementLease);
+    if (!prepared.IsCreated() || !prepared.prepared)
+    {
+      auto result = invalid(LibplaceboOperationStatus::STALE_RESOURCE);
+      result.rejectionPredicate = "FEL_LAYERED_RESOURCE_BINDING_INVALID";
+      return result;
+    }
+    resources = prepared.prepared->Resources();
+    layeredResources.emplace(std::move(*prepared.prepared));
+  }
   const auto expectedImporterKind = ResolveLibplaceboPrimaryFrameRoute(
                                         picture.sourceColorState.layout.kind,
                                         picture.vulkanDecodedPicture != nullptr)
                                       .value_or(LibplaceboFrameImporterKind::UNKNOWN);
-  if (!resources.IsSinglePrimary() || importer.Kind() != expectedImporterKind)
+  if (!resources.IsStructurallyValid() ||
+      (mandatoryFel != !resources.auxiliaryResources.empty()) ||
+      importer.Kind() != expectedImporterKind)
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-SUBMIT stage=ROUTE_CHECK status=UNSUPPORTED_SOURCE_RESOURCE "
@@ -400,13 +697,16 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
                "expectedKindNumeric={} singlePrimary={}",
                static_cast<int>(picture.sourceColorState.layout.kind), ImporterKindName(importer.Kind()),
                static_cast<int>(importer.Kind()), ImporterKindName(expectedImporterKind),
-               static_cast<int>(expectedImporterKind), resources.IsSinglePrimary());
+             static_cast<int>(expectedImporterKind), resources.IsSinglePrimary());
     return invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
   }
 
   KODI::UTILS::FlightVideoSpan slotStageSpan{
       KODI::UTILS::FlightVideoStage::PRODUCER_SLOT_STAGE, traceIdentity};
-  const auto staged = m_slots->ReserveCurrentExecution(resources, snapshot.executionContext);
+  const auto staged = layeredResources
+                          ? m_slots->ReserveCurrentLayeredExecution(resources,
+                                                                    snapshot.executionContext)
+                          : m_slots->ReserveCurrentExecution(resources, snapshot.executionContext);
   if (!staged.IsAccepted())
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
@@ -416,8 +716,13 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
   }
   slotStageSpan.SetRendererSlot(staged.handle.index, staged.handle.generation);
-  const auto stageStatus = m_slots->StageSubmission(
-      staged.handle, resources.primary, snapshot.executionContext, picture, execution);
+  const auto stageStatus = layeredResources
+                               ? m_slots->StageLayeredSubmission(
+                                     staged.handle, snapshot.executionContext, picture, execution,
+                                     std::move(*layeredResources))
+                               : m_slots->StageSubmission(
+                                     staged.handle, resources.primary, snapshot.executionContext,
+                                     picture, execution);
   slotStageSpan.SetResult(static_cast<uint16_t>(stageStatus));
   slotStageSpan.Finish();
   if (stageStatus != RendererSlotStageStatus::ACCEPTED)
@@ -466,8 +771,11 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     return invalid(imported.status);
   }
 
+  const auto importedLayoutForDiagnostics = imported.imported->layout;
+  const char* importedLayoutRejection{};
   const auto qualifiedImportedLayout =
-      KODI::VIDEO::LIBPLACEBO::ToQualifiedImportedLayout(imported.imported->layout);
+      KODI::VIDEO::LIBPLACEBO::ToQualifiedImportedLayout(imported.imported->layout,
+                                                          &importedLayoutRejection);
   KODI::UTILS::FlightVideoSpan attachSpan{
       KODI::UTILS::FlightVideoStage::IMPORTED_RESOURCE_ATTACH, traceIdentity};
   const auto attachStatus = m_slots->AttachImportedResource(
@@ -491,12 +799,104 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
   }
 
+  // Once any member of a layered set has been imported, pre-submit rollback
+  // must terminalize/release the complete exact slot resource set. The
+  // primary keeps its selected importer; the mandatory EL is always imported
+  // through the graph's software-frame importer.
+  const auto rollbackImportedSet = [&]() noexcept
+  {
+    const auto retired = m_slots->Retire(staged.handle, snapshot.executionContext);
+    if (retired != RendererSlotTransitionStatus::ACCEPTED &&
+        retired != RendererSlotTransitionStatus::ALREADY_RETIRING)
+      return false;
+    const auto slotSnapshot = m_slots->Snapshot(staged.handle);
+    if (!slotSnapshot)
+      return false;
+    bool success = true;
+    for (const auto& resourceState : slotSnapshot->resourceStates)
+    {
+      if (resourceState.state == RendererResourceLifecycleState::TERMINAL)
+        continue;
+      if (resourceState.state == RendererResourceLifecycleState::NOT_IMPORTED ||
+          !resourceState.retirementImporterKind)
+      {
+        const auto terminalized = m_slots->TerminalizeResource(
+            staged.handle, resourceState.lease, snapshot.executionContext);
+        success = success &&
+                  (terminalized == RendererSlotTransitionStatus::ACCEPTED ||
+                   terminalized == RendererSlotTransitionStatus::ALREADY_TERMINAL);
+        continue;
+      }
+      ILibplaceboFrameImporter* resourceImporter = &importer;
+      if (resourceState.lease.role == PresentationResourceRole::ENHANCEMENT_LAYER)
+        resourceImporter = secondaryImporter;
+      if (!resourceImporter)
+      {
+        success = false;
+        continue;
+      }
+      const auto resourceRetired = m_slots->RetireImportedResource(
+          staged.handle, resourceState.lease, snapshot, *resourceImporter);
+      success = success &&
+                (resourceRetired == RendererSlotTransitionStatus::ACCEPTED ||
+                 resourceRetired == RendererSlotTransitionStatus::ALREADY_TERMINAL);
+    }
+    return success;
+  };
+
+  if (mandatoryFel)
+  {
+    const auto& enhancementLease = resources.auxiliaryResources.front();
+    const LibplaceboSecondaryContributorImportRequest enhancementRequest{
+        picture.enhancementContributor, enhancementLease, snapshot.executionContext, snapshot};
+    const auto secondaryAdmission = secondaryImporter->CanImportSecondary(enhancementRequest);
+    if (secondaryAdmission != LibplaceboFrameImportAdmission::ACCEPTED)
+    {
+      static_cast<void>(rollbackImportedSet());
+      auto result = invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+      result.rejectionPredicate = "FEL_SECONDARY_IMPORT_NOT_ADMITTED";
+      return result;
+    }
+    auto enhancement = secondaryImporter->ImportSecondary(enhancementRequest);
+    if (enhancement.status != LibplaceboOperationStatus::SUCCESS || !enhancement.imported)
+    {
+      static_cast<void>(rollbackImportedSet());
+      auto result = invalid(enhancement.status);
+      result.rejectionPredicate = "FEL_SECONDARY_IMPORT_FAILED";
+      return result;
+    }
+    const auto enhancementAttach = m_slots->AttachImportedResource(
+        staged.handle, enhancementLease, snapshot.executionContext, *enhancement.imported,
+        *secondaryImporter, snapshot);
+    if (enhancementAttach != RendererSlotImportStatus::ACCEPTED)
+    {
+      static_cast<void>(rollbackImportedSet());
+      auto result = invalid(LibplaceboOperationStatus::STALE_RESOURCE);
+      result.rejectionPredicate = "FEL_SECONDARY_RESOURCE_ATTACH_FAILED";
+      return result;
+    }
+  }
+
   if (!qualifiedImportedLayout)
   {
-    const bool rolledBack = RollbackImportedResource(
-        staged.handle, resources.primary, snapshot, importer);
-    return invalid(rolledBack ? LibplaceboOperationStatus::INVALID_REQUEST
-                              : LibplaceboOperationStatus::BACKEND_ERROR);
+    const bool rolledBack = rollbackImportedSet();
+    if (rolledBack)
+      RecordInvalidRequest(
+          picture, execution, color, runtimeGeneration,
+          importedLayoutRejection ? importedLayoutRejection : "IMPORTED_LAYOUT_NOT_QUALIFIABLE",
+          static_cast<uint16_t>(
+              KODI::UTILS::FlightVideoInvalidRequestBoundary::PRODUCER_IMPORTED_LAYOUT),
+          static_cast<uint16_t>(LibplaceboOperationStatus::INVALID_REQUEST),
+          &importedLayoutForDiagnostics, nullptr);
+    auto result = invalid(rolledBack ? LibplaceboOperationStatus::INVALID_REQUEST
+                                     : LibplaceboOperationStatus::BACKEND_ERROR);
+    if (rolledBack)
+    {
+      result.rejectionPredicate = "IMPORTED_LAYOUT_NOT_QUALIFIABLE";
+      result.rejectionBoundary = static_cast<uint16_t>(
+          KODI::UTILS::FlightVideoInvalidRequestBoundary::PRODUCER_IMPORTED_LAYOUT);
+    }
+    return result;
   }
 
   // The exact qualified plane topology is execution evidence produced by the
@@ -552,8 +952,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   }
   if (!targetReservation.IsAccepted())
   {
-    const bool rolledBack = RollbackImportedResource(
-        staged.handle, resources.primary, snapshot, importer);
+    const bool rolledBack = rollbackImportedSet();
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                "VULKAN-VIDEO-TARGET TARGET_RESERVATION_ABORT_ROLLBACK status={}({}) rollback={}",
                TargetReservationStatusName(targetReservation.status),
@@ -576,8 +975,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
                "VULKAN-VIDEO-SUBMIT stage=TARGET_PHYSICAL physicalPresent={} authorityPresent={}",
                physical != nullptr, authority != nullptr);
     m_targetPool->Cancel(targetReservation);
-    static_cast<void>(RollbackImportedResource(
-        staged.handle, resources.primary, snapshot, importer));
+    static_cast<void>(rollbackImportedSet());
     return invalid(LibplaceboOperationStatus::STALE_TARGET);
   }
   traceIdentity.targetGeneration = targetReservation.target->Descriptor().identity.targetGeneration;
@@ -595,8 +993,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=EXECUTION_INITIALIZE success=false");
     m_execution.reset();
     m_targetPool->Cancel(targetReservation);
-    static_cast<void>(RollbackImportedResource(
-        staged.handle, resources.primary, snapshot, importer));
+    static_cast<void>(rollbackImportedSet());
     return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
   semaphoreCreateSpan.SetResult(1);
@@ -626,8 +1023,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     m_coreRuntimeGeneration = 0;
     m_execution.reset();
     m_targetPool->Cancel(targetReservation);
-    static_cast<void>(RollbackImportedResource(
-        staged.handle, resources.primary, snapshot, importer));
+    static_cast<void>(rollbackImportedSet());
     return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
   if (createRenderer)
@@ -650,6 +1046,19 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       picture.identity, resources.primary, executionWithImportedLayout, field);
   executePrimarySpan.SetResult(static_cast<uint16_t>(render.status));
   executePrimarySpan.Finish();
+  if (render.status == LibplaceboOperationStatus::INVALID_REQUEST)
+  {
+    RecordInvalidRequest(picture, execution, color, runtimeGeneration,
+                         render.rejectionPredicate.empty()
+                             ? "EXECUTOR_INVALID_REQUEST_UNCLASSIFIED"
+                             : render.rejectionPredicate.data(),
+                         render.rejectionBoundary != 0
+                             ? render.rejectionBoundary
+                             : static_cast<uint16_t>(
+                                   KODI::UTILS::FlightVideoInvalidRequestBoundary::EXECUTOR_SOURCE_FRAME),
+                         static_cast<uint16_t>(render.status), &importedLayoutForDiagnostics,
+                         targetReservation.target);
+  }
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-SUBMIT stage=EXECUTE_PRIMARY status={}({}) workValid={} "
              "completionPresent={}",
@@ -665,8 +1074,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     // No valid render-work identity was returned. Reconcile the exact imported
     // resource using the existing same-context pre-issue rollback contract.
     // If retirement fails, report a backend error and leave ownership contained.
-    const bool rolledBack = RollbackImportedResource(
-        staged.handle, resources.primary, snapshot, importer);
+    const bool rolledBack = rollbackImportedSet();
     return rolledBack ? render : invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
   if (!m_targetPool->Commit(targetReservation, render.work))
@@ -689,9 +1097,138 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       picture.sourceColorState, colorWithImportedLayout, render.reconstructionGain, width, height,
       field.field == RendererFieldSelection::FULL && field.pass == RendererFieldPass::FRAME,
       targetReservation.target->Descriptor().identity.targetGeneration, render.hdr10Containment,
-      render.work.workGeneration);
+      render.work.workGeneration, render.outputDomainContainment);
   m_signalEnvelopePolicy = policy.identity;
   m_signalEnvelope = policy.envelope;
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto* const ticket = execution.contributors.presentationWorkTicket
+                                   ? &*execution.contributors.presentationWorkTicket
+                                   : nullptr;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_RENDERER, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(policy.diagnostics.failure),
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoQualificationReason::SIGNAL_ENVELOPE),
+        {picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+         ticket ? ticket->identity.authorityGeneration : 0,
+         ticket ? ticket->identity.value : 0,
+         ticket ? ticket->runtimeGeneration : 0,
+         targetReservation.target->Descriptor().identity.targetGeneration,
+         render.work.workGeneration, policy.envelope.IsKnown(),
+         static_cast<uint64_t>(std::bit_cast<uint32_t>(policy.envelope.minimumLinearComponent)),
+         static_cast<uint64_t>(std::bit_cast<uint32_t>(policy.envelope.maximumLinearComponent)),
+         static_cast<uint64_t>(policy.envelope.provenance)});
+  }
+  const bool p81DirectBaseRequest =
+      picture.sourceColorState.classification ==
+          VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 &&
+      color.disposition == PolicyDisposition::SAFE_FALLBACK &&
+      color.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+      color.safeFallbackExecution == SafeFallbackExecution::DIRECT_PRESENTATION &&
+      color.processing.path == ProcessingPath::DIRECT &&
+      color.processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_SKIP;
+  const uint64_t resolvedTargetGeneration =
+      targetReservation.target->Descriptor().identity.targetGeneration;
+  if (p81DirectBaseRequest && !policy.envelope.IsKnown() &&
+      ShouldLogSignalEnvelopeFailure(
+          {picture.identity.epoch, picture.identity.sequence,
+           picture.identity.timelineGeneration, resolvedTargetGeneration,
+           policy.diagnostics.failure}))
+  {
+    const auto& source = picture.sourceColorState;
+    const auto& layout = source.layout;
+    const auto& importedLayout = colorWithImportedLayout.importedLayout;
+    const auto& dv = source.dolbyVision;
+    const auto* environment = color.outputEnvironment ? &*color.outputEnvironment : nullptr;
+    CLog::Log(
+        LOGERROR,
+        "VULKAN-DV81-BASE-ENVELOPE result=UNKNOWN source={}:{}:{} runtimeGeneration={} "
+        "rendererGeneration={} rendererExecutionGeneration={} ticket={}/{} targetGeneration={} "
+        "failure={} firstFailedGate={} requestGenerationQualified={} sourceSemanticValid={} "
+        "sourceRequestIdentityMatch={} routeCompatibleBase={} directSafeFallback={} "
+        "reshapeOptionalSkip={} noAppliedDynamicMetadata={} scanMode={} fullFrame={} "
+        "sourceClass={} dvPresent={} profile={} compatibilityId={} basePresent={} "
+        "baseCompatibility={} enhancementPresent={} residualRequirement={} rpuOwned={} "
+        "decoded={}x{} coded={}x{} visible={}x{} crop={},{},{},{} renderExtent={}x{} "
+        "layoutKind={} pixelFormat={} organization={} alpha={} sourceYuv={} sourceAlphaAbsent={} "
+        "planeCount={} componentCount={} "
+        "sampleDepth={} storageDepth={} packing={}/{}/{}/{} importedValid={} importedTextures={} "
+        "importedPlanes={} importedPacking={}/{}/{}/{} sourceImportPackingEqual={} "
+        "importedExtent={}x{} importedPlane0={}x{}:components{} importedPlane1={}x{}:components{} "
+        "importedPlane0Topology={}/{}/{} importedPlane1Topology={}/{}/{} "
+        "softwareHdrStorage={} encoding={}/{}/{}/{} output={}/{}/{} peakNits={} "
+        "environmentPresent={} displayGeneration={}/{} settingsGeneration={}/{} "
+        "hardwareP010Representation={} hardwareP010AcceptedByHdr10Gate={} "
+        "baseProof={} noEnhancement={} noResidual={} gainValid={} gain={} gainIdentity={}",
+        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+        runtimeGeneration, color.rendererGeneration, color.rendererExecutionGeneration,
+        ticket ? ticket->identity.authorityGeneration : 0, ticket ? ticket->identity.value : 0,
+        resolvedTargetGeneration,
+        VideoSignalEnvelopeQualificationFailureName(policy.diagnostics.failure),
+        SignalEnvelopeFirstFailedGate(policy, source, colorWithImportedLayout,
+                                      render.reconstructionGain, width, height,
+                                      field.field == RendererFieldSelection::FULL &&
+                                          field.pass == RendererFieldPass::FRAME),
+        policy.diagnostics.requestGenerationQualified, policy.diagnostics.sourceSemanticValid,
+        policy.diagnostics.requestIdentityMatch, policy.diagnostics.routeDolbyVisionCompatibleBase,
+        policy.diagnostics.routeDirectSafeFallback, policy.diagnostics.routeOptionalReshapeSkipped,
+        policy.diagnostics.routeNoAppliedDynamicMetadata, static_cast<int>(color.scanMode),
+        field.field == RendererFieldSelection::FULL && field.pass == RendererFieldPass::FRAME,
+        static_cast<int>(source.classification), dv.has_value(), dv ? dv->profile : 0,
+        dv ? dv->compatibilityId : 0, dv ? dv->baseLayerPresent : false,
+        dv ? static_cast<int>(dv->baseLayerCompatibility) : -1,
+        dv ? dv->enhancementLayerPresent : false,
+        dv ? static_cast<int>(dv->residualRequirement) : -1,
+        source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata(),
+        layout.decodedWidth, layout.decodedHeight, layout.codedWidth, layout.codedHeight,
+        layout.visibleWidth, layout.visibleHeight, layout.cropLeft, layout.cropTop,
+        layout.cropRight, layout.cropBottom, width, height, static_cast<int>(layout.kind),
+        static_cast<int>(layout.pixelFormat), static_cast<int>(layout.pixelStructure.organization),
+        static_cast<int>(layout.pixelStructure.alpha.presence),
+        layout.pixelStructure.organization == VideoSourcePixelOrganization::YUV,
+        layout.pixelStructure.alpha.presence == VideoSourceAlphaPresence::ABSENT,
+        layout.pixelStructure.planeCount, layout.pixelStructure.componentCount,
+        layout.sampleDepth, layout.storageDepth,
+        layout.packing.sampleDepth, layout.packing.storageDepth, layout.packing.bitShift,
+        static_cast<int>(layout.packing.alignment), importedLayout.IsStructurallyValid(),
+        importedLayout.importedTextureCount, importedLayout.libplaceboPlaneCount,
+        importedLayout.packing.sampleDepth, importedLayout.packing.storageDepth,
+        importedLayout.packing.bitShift, static_cast<int>(importedLayout.packing.alignment),
+        HasExactImportedPacking(source, importedLayout),
+        importedLayoutForDiagnostics.decodedWidth, importedLayoutForDiagnostics.decodedHeight,
+        importedLayoutForDiagnostics.planes.size() > 0
+            ? importedLayoutForDiagnostics.planes[0].width : 0,
+        importedLayoutForDiagnostics.planes.size() > 0
+            ? importedLayoutForDiagnostics.planes[0].height : 0,
+        importedLayoutForDiagnostics.planes.size() > 0
+            ? static_cast<int>(importedLayoutForDiagnostics.planes[0].componentCount) : 0,
+        importedLayoutForDiagnostics.planes.size() > 1
+            ? importedLayoutForDiagnostics.planes[1].width : 0,
+        importedLayoutForDiagnostics.planes.size() > 1
+            ? importedLayoutForDiagnostics.planes[1].height : 0,
+        importedLayoutForDiagnostics.planes.size() > 1
+            ? static_cast<int>(importedLayoutForDiagnostics.planes[1].componentCount) : 0,
+        importedLayout.planes[0].componentCount, importedLayout.planes[0].widthShift,
+        importedLayout.planes[0].heightShift, importedLayout.planes[1].componentCount,
+        importedLayout.planes[1].widthShift, importedLayout.planes[1].heightShift,
+        layout.kind == VideoSourceLayoutKind::SOFTWARE_PLANES &&
+            layout.packing.bitShift == 0 &&
+            layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED,
+        static_cast<int>(source.encoding.primaries), static_cast<int>(source.encoding.transfer),
+        static_cast<int>(source.encoding.matrix), static_cast<int>(source.encoding.range),
+        static_cast<int>(color.desiredOutput.encoding), static_cast<int>(color.desiredOutput.mode),
+        static_cast<int>(color.desiredOutput.renderTarget.mode),
+        color.desiredOutput.renderTarget.peakLuminanceNits.value_or(-1.0F),
+        environment != nullptr, environment ? environment->displayGeneration : 0,
+        color.displayGeneration, environment ? environment->settingsGeneration : 0,
+        color.settingsGeneration,
+        IsExactHardwareTenInSixteenP010Representation(source, importedLayout),
+        IsExactHardwareTenInSixteenP010Import(source, importedLayout),
+        policy.diagnostics.baseLayerProofValid, policy.diagnostics.baseLayerNoEnhancement,
+        policy.diagnostics.baseLayerNoResidual, render.reconstructionGain.IsValid(),
+        render.reconstructionGain.maximumGain,
+        render.reconstructionGain.qualificationIdentity);
+  }
   if (picture.sourceColorState.classification == VideoSourceClassification::HDR10 &&
       render.completion &&
       KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(

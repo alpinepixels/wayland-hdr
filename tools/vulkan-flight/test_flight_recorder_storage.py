@@ -38,7 +38,7 @@ class FlightRecorderStorageTest(unittest.TestCase):
         return lambda _path: SimpleNamespace(f_bavail=available, f_frsize=1)
 
     def test_sidecar_size_is_bounded_by_recorder_capacity(self) -> None:
-        self.assertEqual(sidecar_size(4_000_000), 64 + 4_000_000 * 136)
+        self.assertEqual(sidecar_size(4_000_000), 80 + 4_000_000 * 136)
         with self.assertRaises(StorageError):
             sidecar_size(4_000_001)
         with self.assertRaises(StorageError):

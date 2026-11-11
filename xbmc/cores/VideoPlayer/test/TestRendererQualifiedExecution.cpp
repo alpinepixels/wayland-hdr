@@ -285,6 +285,67 @@ TEST(TestRendererQualifiedExecution, ProcessTransportRetainsToneMapDolbyAndDynam
   EXPECT_EQ(execution.ProcessRequest()->settingsGeneration, request.settingsGeneration);
 }
 
+TEST(TestRendererQualifiedExecution,
+     AuthorizedContributorRequirementsFollowOperationAndResidualContract)
+{
+  using namespace KODI::VIDEO;
+
+  auto fel = QualifiedRequest();
+  fel.source.dolbyVision.emplace();
+  fel.source.dolbyVision->profile = 7;
+  fel.source.dolbyVision->baseLayerPresent = true;
+  fel.source.dolbyVision->enhancementLayerPresent = true;
+  fel.source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  fel.processing = {ProcessingPath::COLOR_PROCESSOR, DolbyVisionReshapeMode::REQUIRED,
+                    ToneMapMode::NONE, DynamicMetadataMode::PROCESS};
+
+  QualifiedVideoExecutionContributors felContributors;
+  felContributors.primary = {41, fel.identity.timelineGeneration};
+  felContributors.enhancement = {{41, fel.identity.timelineGeneration}, 3, 0.0, 0.0,
+                                std::nullopt};
+  const auto felExecution = QualifiedVideoExecution::Process(fel, felContributors);
+  ASSERT_TRUE(felExecution.IsGenerationQualified());
+  EXPECT_EQ(felExecution.resources.auxiliary.requirement,
+            QualifiedVideoResourceRequirement::REQUIRED);
+  EXPECT_FALSE(QualifiedVideoExecution::Process(fel).IsGenerationQualified());
+
+  auto zeroEpochContributors = felContributors;
+  zeroEpochContributors.enhancement->decoderEpoch = 0;
+  EXPECT_FALSE(QualifiedVideoExecution::Process(fel, zeroEpochContributors)
+                   .IsGenerationQualified());
+
+  auto staleEnhancement = felContributors;
+  staleEnhancement.enhancement->identity.timelineGeneration++;
+  EXPECT_FALSE(QualifiedVideoExecution::Process(fel, staleEnhancement).IsGenerationQualified());
+
+  auto mel = fel;
+  mel.source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::NONE;
+  const auto melExecution = QualifiedVideoExecution::Process(mel);
+  ASSERT_TRUE(melExecution.IsGenerationQualified());
+  EXPECT_EQ(melExecution.resources.auxiliary.requirement,
+            QualifiedVideoResourceRequirement::NONE);
+
+  auto unsafeFallback = fel;
+  unsafeFallback.disposition = PolicyDisposition::SAFE_FALLBACK;
+  unsafeFallback.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  unsafeFallback.safeFallbackExecution = SafeFallbackExecution::DIRECT_PRESENTATION;
+  const auto fallbackResources = QualifiedVideoResourceSet::ForAuthorizedProcessing(
+      unsafeFallback.source, unsafeFallback.processing, unsafeFallback.disposition,
+      unsafeFallback.execution, unsafeFallback.safeFallbackExecution);
+  EXPECT_EQ(fallbackResources.auxiliary.requirement,
+            QualifiedVideoResourceRequirement::NONE);
+
+  auto missingRequiredResource = felExecution.resources;
+  missingRequiredResource.auxiliary.requirement = QualifiedVideoResourceRequirement::NONE;
+  EXPECT_FALSE(QualifiedVideoExecution::Process(fel, felContributors, missingRequiredResource)
+                   .IsGenerationQualified());
+
+  auto inventedOptionalResource = melExecution.resources;
+  inventedOptionalResource.auxiliary.requirement = QualifiedVideoResourceRequirement::OPTIONAL;
+  EXPECT_FALSE(QualifiedVideoExecution::Process(mel, {}, inventedOptionalResource)
+                   .IsGenerationQualified());
+}
+
 TEST(TestRendererQualifiedExecution, DirectTransportStaleGenerationRejectsBeforeLegacySubmission)
 {
   auto execution = DirectExecution();

@@ -46,7 +46,8 @@ struct LibplaceboFrameDescriptionBacking
 [[nodiscard]] LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
     const KODI::VIDEO::VideoColorRenderRequest& request,
     const LibplaceboImportedResourceLayout& importedLayout,
-    pl_frame& frame);
+    pl_frame& frame,
+    const char** rejectionPredicate = nullptr);
 
 // S08 DIRECT preserves source and target signal facts without constructing a
 // fake processor request. Dynamic HDR10+/Dolby Vision processing remains a
@@ -54,7 +55,8 @@ struct LibplaceboFrameDescriptionBacking
 [[nodiscard]] LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDirectSourceFrameDescription(
     const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
     const LibplaceboImportedResourceLayout& importedLayout,
-    pl_frame& frame);
+    pl_frame& frame,
+    const char** rejectionPredicate = nullptr);
 
 /*! Attach a policy-authorized, fully represented Dolby Vision reshape.
  *

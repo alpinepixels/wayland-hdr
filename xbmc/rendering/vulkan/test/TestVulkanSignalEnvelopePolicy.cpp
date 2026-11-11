@@ -1,5 +1,7 @@
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboImportedResource.h"
+#include "rendering/vulkan/VulkanOutputNumericalPolicy.h"
 
 #include <cmath>
 #include <limits>
@@ -10,6 +12,38 @@ namespace KODI::VIDEO
 {
 namespace
 {
+KODI::RENDERING::VULKAN::VulkanOutputTransformContract PqOutputContract()
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::RENDERING::VULKAN;
+  VulkanOutputTransformContract contract;
+  const KODI::RENDERING::GraphicsExecutionContextIdentity context{
+      KODI::RENDERING::GraphicsBackendType::VULKAN,
+      KODI::RENDERING::GraphicsPhysicalDeviceIdentity{7}, 19};
+  contract.inputTarget = {1, 2, 3, 4, 5, context};
+  contract.inputExecutionContext = context;
+  contract.inputExtent = {1920, 1080};
+  contract.inputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+  contract.inputLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  contract.inputMode = VulkanCompositionWorkingMode::HDR_LINEAR_BT2020;
+  contract.inputReferenceWhiteIsSdr = true;
+  contract.inputPremultipliedAlpha = true;
+  contract.surfaceEncoding = OutputSurfaceEncoding::PQ;
+  contract.primaries = OutputColorPrimaries::BT2020;
+  contract.transfer = OutputColorTransfer::PQ;
+  contract.range = OutputColorRange::LIMITED;
+  contract.channelDepth = 10;
+  contract.encoding = OutputEncoding::PQ_BT2020;
+  contract.outputWidth = 1920;
+  contract.outputHeight = 1080;
+  contract.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  contract.minimumLuminanceNits = 0.1F;
+  contract.peakLuminanceNits = 1000.0F;
+  contract.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  contract.sdrReferenceWhiteNits = 203.0F;
+  return contract;
+}
+
 VideoSourceColorState RgbSdrSource()
 {
   VideoSourceColorState source;
@@ -199,6 +233,33 @@ VideoSourceColorState HostShapeHdr10YuvSource()
   return source;
 }
 
+VideoSourceColorState CompatibleDv81BaseSource()
+{
+  auto source = HostShapeHdr10YuvSource();
+  source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+  source.dolbyVision = {8, 6, 1, true, false, DolbyVisionResidualRequirement::NONE,
+                        DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  source.dynamicMetadata.dolbyVisionRpu = {DynamicMetadataStatus::VALID,
+                                           DynamicMetadataRole::PRIMARY, true,
+                                           {0x81, 0x01, 0x08}};
+  return source;
+}
+
+VideoColorRenderRequest CompatibleDv81BaseRequest(const VideoSourceColorState& source)
+{
+  auto request = QualifiedHdr10Request(source);
+  request.disposition = PolicyDisposition::SAFE_FALLBACK;
+  request.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  request.safeFallbackExecution = SafeFallbackExecution::DIRECT_PRESENTATION;
+  request.processing.path = ProcessingPath::DIRECT;
+  request.processing.dolbyVisionReshape = DolbyVisionReshapeMode::OPTIONAL_SKIP;
+  request.processing.dynamicMetadata = DynamicMetadataMode::NONE;
+  request.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  request.processing.colorMap.peakDetection = VideoPeakDetectionMode::DISABLED;
+  request.importedLayout = ImportedLayoutForSource(source);
+  return request;
+}
+
 double DecodeSt2084Nits(double encoded)
 {
   constexpr double m1 = 2610.0 / 16384.0;
@@ -317,6 +378,247 @@ TEST(TestVulkanSignalEnvelopePolicy, Hdr10SourceAdvancesOnlyWithProducerContainm
   EXPECT_EQ(mismatched.diagnostics.failure,
             VideoSignalEnvelopeQualificationFailure::SOURCE_MISMATCH);
   EXPECT_FALSE(mismatched.diagnostics.routeEligibilityEvaluated);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy,
+     P81CompatibleBaseDirectPqGetsItsOwnEnvelopeWithoutApplyingOwnedRpu)
+{
+  const auto source = CompatibleDv81BaseSource();
+  ASSERT_TRUE(source.IsStructurallyValid());
+  ASSERT_EQ(source.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+  ASSERT_TRUE(source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata());
+  const auto request = CompatibleDv81BaseRequest(source);
+  ASSERT_TRUE(request.IsGenerationQualified());
+  ASSERT_EQ(request.safeFallbackExecution, SafeFallbackExecution::DIRECT_PRESENTATION);
+  ASSERT_EQ(request.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  ASSERT_EQ(request.processing.dynamicMetadata, DynamicMetadataMode::NONE);
+
+  // Establish the original exclusion: the HDR10-only route correctly refuses a Dolby Vision
+  // source, even when its base is compatible. The resolver below admits only the separate,
+  // exact P8.1 direct-base contract.
+  VideoSignalEnvelopePolicyDecision originalHdr10Decision{
+      LinearSignalEnvelope::Unknown({}, 19), {}, {}};
+  originalHdr10Decision = ResolveHdr10SignalEnvelopePolicy(
+      source, request, GainEvidence, {}, 0, 3840, 2160, true, 19,
+      std::move(originalHdr10Decision));
+  EXPECT_FALSE(originalHdr10Decision.IsQualified());
+  EXPECT_EQ(originalHdr10Decision.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
+
+  const auto decision = ResolveVideoSignalEnvelopePolicy(
+      source, request, GainEvidence, 3840, 2160, true, 19);
+  ASSERT_TRUE(decision.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
+  EXPECT_EQ(decision.identity.kind,
+            LinearSignalEnvelopePolicyKind::DOLBY_VISION_COMPATIBLE_BASE_PQ_DIRECT);
+  EXPECT_EQ(decision.identity.generation, request.settingsGeneration);
+  EXPECT_TRUE(decision.envelope.IsKnown());
+  EXPECT_EQ(decision.envelope.domain,
+            (GuiCompositionColorDomain{GuiColorModel::RGB, GuiColorPrimaries::BT2020,
+                                       GuiColorTransfer::LINEAR,
+                                       GuiColorDomainQualification::QUALIFIED}));
+  EXPECT_FLOAT_EQ(decision.envelope.minimumLinearComponent, 0.0F);
+  EXPECT_FLOAT_EQ(decision.envelope.maximumLinearComponent,
+                  HdrLinearWorkingScale::NitsToWorkingUnits(
+                      static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS)));
+  EXPECT_TRUE(decision.diagnostics.routeDolbyVisionCompatibleBase);
+  EXPECT_TRUE(decision.diagnostics.routeDirectSafeFallback);
+  EXPECT_TRUE(decision.diagnostics.routeOptionalReshapeSkipped);
+  EXPECT_TRUE(decision.diagnostics.routeNoAppliedDynamicMetadata);
+  EXPECT_TRUE(decision.diagnostics.compatibleBaseSourceLayoutValid);
+  EXPECT_TRUE(source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata())
+      << "the RPU remains owned by the source while OPTIONAL_SKIP prevents applying it";
+
+  const auto pq = KODI::RENDERING::VULKAN::QualifyVulkanPqInputEnvelope(
+      PqOutputContract(), decision.envelope, 19, 23);
+  EXPECT_TRUE(pq.IsValid());
+  EXPECT_EQ(pq.status,
+            KODI::RENDERING::VULKAN::VulkanPqEnvelopeQualificationStatus::VALID);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, EquivalentHdr10AndP81BaseIntervalsUseTheSamePqLinearEnvelope)
+{
+  const auto hdr10Source = HostShapeHdr10YuvSource();
+  const auto hdr10Request = QualifiedHdr10Request(hdr10Source);
+  const auto containment = Hdr10ContainmentEvidence(hdr10Request, 19, 29);
+  const auto hdr10 = ResolveVideoSignalEnvelopePolicy(hdr10Source, hdr10Request, GainEvidence, 3840,
+                                                      2160, true, 19, containment, 29);
+  ASSERT_TRUE(hdr10.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(hdr10.diagnostics.failure);
+
+  const auto p81Source = CompatibleDv81BaseSource();
+  const auto p81Request = CompatibleDv81BaseRequest(p81Source);
+  const auto p81 =
+      ResolveVideoSignalEnvelopePolicy(p81Source, p81Request, GainEvidence, 3840, 2160, true, 19);
+  ASSERT_TRUE(p81.IsQualified()) << VideoSignalEnvelopeQualificationFailureName(
+      p81.diagnostics.failure);
+
+  // Route identity remains distinct: HDR10 is processed with qualified containment while P8.1
+  // explicitly skips reshape and presents only its proven compatible base. Their resulting
+  // numerical interval is nevertheless identical after each route's own authority checks.
+  EXPECT_NE(hdr10.identity.kind, p81.identity.kind);
+  EXPECT_EQ(hdr10.envelope, p81.envelope);
+  EXPECT_FLOAT_EQ(hdr10.envelope.sdrReferenceWhiteNits, 203.0F);
+  EXPECT_FLOAT_EQ(HdrLinearWorkingScale::ToNits(hdr10.envelope.maximumLinearComponent),
+                  static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS));
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, SharedPqLinearEnvelopeQualificationRejectsInvalidBounds)
+{
+  const double maximumPqWorking = static_cast<double>(
+      HdrLinearWorkingScale::NitsToWorkingUnits(static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS)));
+
+  EXPECT_TRUE(BuildQualifiedPqLinearEnvelope({0.0, maximumPqWorking}, 19).has_value());
+  EXPECT_FALSE(BuildQualifiedPqLinearEnvelope({-0.001, 1.0}, 19).has_value());
+  EXPECT_FALSE(BuildQualifiedPqLinearEnvelope({2.0, 1.0}, 19).has_value());
+  EXPECT_FALSE(
+      BuildQualifiedPqLinearEnvelope(
+          {0.0, std::nextafter(maximumPqWorking, std::numeric_limits<double>::infinity())}, 19)
+          .has_value());
+  EXPECT_FALSE(BuildQualifiedPqLinearEnvelope({0.0, std::numeric_limits<double>::infinity()}, 19)
+                   .has_value());
+  EXPECT_FALSE(BuildQualifiedPqLinearEnvelope({std::numeric_limits<double>::quiet_NaN(), 1.0}, 19)
+                   .has_value());
+  EXPECT_FALSE(BuildQualifiedPqLinearEnvelope({0.0, maximumPqWorking}, 0).has_value());
+}
+
+TEST(TestVulkanSignalEnvelopePolicy,
+     P81DirectBaseAcceptsExactVulkanVideoP010ImportWithObservedFullRangeFacts)
+{
+  // Match the physical flight's source contract and actual decoded extent:
+  // Vulkan Video's AV_PIX_FMT_VULKAN carrier normalized to a P010 hardware
+  // source, 3832x1600, full-range PQ/BT.2020 NCL, P8.1 profile 8 / compatibility
+  // ID 1, proven HDR10 base, no enhancement/residual dependency, and an owned
+  // RPU explicitly skipped.
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                          AVCOL_SPC_BT2020_NCL, VideoColorRange::FULL,
+                                          AVCHROMA_LOC_LEFT};
+  constexpr uint32_t width = 3832;
+  constexpr uint32_t height = 1600;
+  auto source = BuildUnknownVideoSourceColorState(width, height, width, height,
+                                                  AV_PIX_FMT_P010LE, encoding);
+  source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+  source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  source.dolbyVision = {8, 6, 1, true, false, DolbyVisionResidualRequirement::NONE,
+                        DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  source.dynamicMetadata.dolbyVisionRpu = {DynamicMetadataStatus::VALID,
+                                           DynamicMetadataRole::PRIMARY, true,
+                                           {0x81, 0x01, 0x08}};
+  ASSERT_TRUE(source.IsStructurallyValid());
+  ASSERT_EQ(source.layout.sampleDepth, 10);
+  ASSERT_EQ(source.layout.storageDepth, 16);
+  ASSERT_EQ(source.layout.packing.bitShift, 6);
+  ASSERT_EQ(source.layout.packing.alignment, VideoSamplePacking::MSB_ALIGNED);
+
+  auto request = CompatibleDv81BaseRequest(source);
+
+  // Model the imported resource contract produced by the Vulkan libplacebo
+  // mapper, including its physical extents before they are projected into the
+  // request's shift/topology representation.
+  KODI::VIDEO::LIBPLACEBO::LibplaceboImportedResourceLayout mapped;
+  mapped.sourceLayoutKind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  mapped.decodedWidth = width;
+  mapped.decodedHeight = height;
+  mapped.sampleDepth = 10;
+  mapped.storageDepth = 16;
+  mapped.bitShift = 6;
+  mapped.planes = {{0, width, height, 1, {}}, {1, width / 2, height / 2, 2, {}}};
+  const auto qualifiedImport = KODI::VIDEO::LIBPLACEBO::ToQualifiedImportedLayout(mapped);
+  ASSERT_TRUE(qualifiedImport);
+  request.importedLayout = *qualifiedImport;
+  ASSERT_TRUE(request.importedLayout.IsStructurallyValid());
+  ASSERT_TRUE(IsExactHardwareTenInSixteenP010Representation(source, request.importedLayout));
+  EXPECT_FALSE(IsExactHardwareTenInSixteenP010Import(source, request.importedLayout))
+      << "the ordinary HDR10 wrapper is intentionally classification-restricted";
+
+  const auto decision = ResolveVideoSignalEnvelopePolicy(
+      source, request, GainEvidence, width, height, true, 19);
+  ASSERT_TRUE(decision.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
+  EXPECT_TRUE(decision.diagnostics.sourceHardwareImportLayoutEvaluated);
+  EXPECT_TRUE(decision.diagnostics.sourceHardwareImportLayoutValid);
+  EXPECT_TRUE(decision.diagnostics.compatibleBaseSourceLayoutValid);
+  EXPECT_TRUE(decision.envelope.IsKnown());
+  EXPECT_TRUE(source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata());
+
+  auto mismatchedImport = request;
+  mismatchedImport.importedLayout.packing.bitShift = 5;
+  const auto rejected = ResolveVideoSignalEnvelopePolicy(
+      source, mismatchedImport, GainEvidence, width, height, true, 19);
+  EXPECT_FALSE(rejected.IsQualified());
+  EXPECT_EQ(rejected.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
+  EXPECT_FALSE(rejected.diagnostics.sourceHardwareImportLayoutValid);
+
+  auto malformedMapped = mapped;
+  malformedMapped.planes[1].width -= 1;
+  EXPECT_FALSE(KODI::VIDEO::LIBPLACEBO::ToQualifiedImportedLayout(malformedMapped))
+      << "an imported chroma plane whose extent is not covered by the source allocation is rejected";
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, P81CompatibleBaseRejectsUnprovenOrIncompatibleFacts)
+{
+  const auto canonical = CompatibleDv81BaseSource();
+  const auto request = CompatibleDv81BaseRequest(canonical);
+  const auto reject = [&](VideoSourceColorState source,
+                          VideoColorRenderRequest candidate = VideoColorRenderRequest{}) {
+    if (!candidate.IsGenerationQualified())
+    {
+      candidate = request;
+      candidate.source = source;
+    }
+    return ResolveVideoSignalEnvelopePolicy(source, candidate, GainEvidence, 3840, 2160, true,
+                                            19);
+  };
+
+  auto source = canonical;
+  source.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  auto decision = reject(source);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_EQ(decision.diagnostics.failure, VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
+
+  source = canonical;
+  source.dolbyVision->enhancementLayerPresent = true;
+  decision = reject(source);
+  EXPECT_FALSE(decision.IsQualified());
+
+  source = canonical;
+  source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  decision = reject(source);
+  EXPECT_FALSE(decision.IsQualified());
+
+  source = canonical;
+  source.encoding.transfer = AVCOL_TRC_BT709;
+  decision = reject(source);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_EQ(decision.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::REQUEST_INVALID);
+
+  source = canonical;
+  source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_5;
+  source.dolbyVision->profile = 5;
+  decision = reject(source);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.envelope.IsKnown())
+      << "DV5 must not enter the compatible-base direct route";
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, P81RpuProcessingDoesNotBorrowCompatibleBaseEnvelope)
+{
+  const auto source = CompatibleDv81BaseSource();
+  auto request = CompatibleDv81BaseRequest(source);
+  request.disposition = PolicyDisposition::SUPPORTED;
+  request.execution = ColorExecutionDisposition::QUALIFIED;
+  request.safeFallbackExecution = SafeFallbackExecution::NONE;
+  request.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  request.processing.dolbyVisionReshape = DolbyVisionReshapeMode::OPTIONAL_APPLY;
+  request.processing.dynamicMetadata = DynamicMetadataMode::PROCESS;
+
+  const auto decision = ResolveVideoSignalEnvelopePolicy(
+      source, request, GainEvidence, 3840, 2160, true, 19);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.envelope.IsKnown());
+  EXPECT_EQ(decision.diagnostics.failure, VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
 }
 
 TEST(TestVulkanSignalEnvelopePolicy, HardwareP010Hdr10RemainsUnqualifiedWithoutImportBound)

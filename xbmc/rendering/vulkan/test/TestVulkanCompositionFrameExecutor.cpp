@@ -1261,6 +1261,9 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
 TEST_F(VulkanCompositionFrameExecutorFixture,
        KnownYuvProducerEnvelopeFlowsThroughVideoGuiAndAdmitsSdrOutputAcquire)
 {
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    GTEST_SKIP() << "navigation provenance assertions require the flight recorder";
+
   videoPublication.Invalidate();
   videoTarget = nullptr;
   videoPool.reset();
@@ -1424,6 +1427,9 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
 TEST_F(VulkanCompositionFrameExecutorFixture,
        GuiMutationProvenanceBelongsToSubmittedSnapshotNotCompletionTime)
 {
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    GTEST_SKIP() << "snapshot provenance assertions require the flight recorder";
+
   constexpr uint64_t coalescedMutation = 870;
   constexpr uint64_t submittedMutation = 881;
   constexpr uint64_t submittedInput = 882;
@@ -1446,6 +1452,9 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   ASSERT_EQ(transaction.navigationMutationIdentity, submittedMutation);
   ASSERT_EQ(transaction.inputIdentity, submittedInput);
   ASSERT_EQ(transaction.applicationIteration, submittedIteration);
+  ASSERT_EQ(transaction.navigationEventWatermark, submittedMutation);
+  ASSERT_EQ(transaction.watermarkInputIdentity, submittedInput);
+  ASSERT_EQ(transaction.watermarkApplicationIteration, submittedIteration);
   ASSERT_EQ(transaction.navigationCoalescedFromMutationIdentity, coalescedMutation);
   ASSERT_EQ(transaction.navigationCoalescedMutationCount, 1U);
   ASSERT_EQ(guiPool->MarkGuiPending(transaction), VulkanGuiTargetPoolStatus::ACQUIRED);
@@ -1465,6 +1474,9 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   EXPECT_EQ(completedView.NavigationMutationIdentity(), submittedMutation);
   EXPECT_EQ(completedView.InputIdentity(), submittedInput);
   EXPECT_EQ(completedView.ApplicationIteration(), submittedIteration);
+  EXPECT_EQ(completedView.NavigationEventWatermark(), submittedMutation);
+  EXPECT_EQ(completedView.WatermarkInputIdentity(), submittedInput);
+  EXPECT_EQ(completedView.WatermarkApplicationIteration(), submittedIteration);
   EXPECT_EQ(KODI::UTILS::CurrentFlightGuiNavigationMutationIdentity(), laterMutation)
       << "completion of the earlier target must not clear a newer navigation mutation";
   KODI::UTILS::ClearCurrentFlightGuiNavigationProvenanceIfMatches(laterMutation);

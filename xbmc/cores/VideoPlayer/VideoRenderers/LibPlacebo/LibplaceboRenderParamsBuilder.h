@@ -71,6 +71,7 @@ public:
   struct ContainmentState
   {
     bool enabled{};
+    uint32_t requiredStages{};
     uint32_t appliedStages{};
     KODI::VIDEO::VideoSignalContainmentQualification::ExecutionIdentity execution;
   };
@@ -90,7 +91,13 @@ public:
   [[nodiscard]] const pl_render_params& Params() const { return m_params; }
   [[nodiscard]] bool Hdr10ContainmentEnabled() const noexcept
   {
-    return m_containmentState && m_containmentState->enabled;
+    return m_containmentState && m_containmentState->enabled &&
+           m_containmentState->requiredStages == (PL_HOOK_RGB | PL_HOOK_OUTPUT);
+  }
+  [[nodiscard]] bool OutputDomainContainmentEnabled() const noexcept
+  {
+    return m_containmentState && m_containmentState->enabled &&
+           m_containmentState->requiredStages == PL_HOOK_OUTPUT;
   }
   [[nodiscard]] bool SdrToPqReferenceWhiteApplied() const noexcept
   {
@@ -105,8 +112,19 @@ public:
     m_containmentState->execution = identity;
     return true;
   }
+  [[nodiscard]] bool BindOutputDomainContainmentExecution(
+      KODI::VIDEO::VideoSignalContainmentQualification::ExecutionIdentity identity) noexcept
+  {
+    if (!OutputDomainContainmentEnabled() || !identity.IsValid() ||
+        m_containmentState->execution.IsValid() || m_containmentState->appliedStages != 0)
+      return false;
+    m_containmentState->execution = identity;
+    return true;
+  }
   [[nodiscard]] KODI::VIDEO::VideoSignalContainmentQualification
   Hdr10ContainmentEvidence() const noexcept;
+  [[nodiscard]] KODI::VIDEO::VideoSignalContainmentQualification
+  OutputDomainContainmentEvidence() const noexcept;
 
 private:
   friend class CLibplaceboRenderParamsBuilder;

@@ -166,6 +166,11 @@ public:
   {
     return m_producer && m_producer->SupportsHdr10SignalContainment();
   }
+  [[nodiscard]] KODI::VIDEO::DolbyVisionProcessingCapability DolbyVisionCapability() const noexcept
+  {
+    return m_producer ? m_producer->DolbyVisionCapability()
+                      : KODI::VIDEO::DolbyVisionProcessingCapability::NONE;
+  }
   [[nodiscard]] uint32_t PresentationBufferCapacity() const noexcept
   {
     return m_producer ? m_producer->PresentationBufferCapacity() : 0;

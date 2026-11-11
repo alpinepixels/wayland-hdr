@@ -3,13 +3,16 @@
 This is opt-in diagnostic instrumentation, not an output-lifecycle or recovery mechanism.
 With `KODI_VULKAN_FLIGHT_RECORDER` unset, event recording is disabled. Set it to an absolute
 JSONL output path to enable recording; `KODI_VULKAN_FLIGHT_RECORDER_EVENTS` selects capacity
-(default 500,000, maximum 4,000,000). `KODI_VULKAN_FLIGHT_PROFILE` selects `FULL` (default),
-`CLOCK_CADENCE`, `VULKAN_PRESENTATION`, `SHUTDOWN_OWNERSHIP`, `SLOT_ADMISSION`, or
-`OWNER_PROGRESS`, or `RENDERER_COMPARISON`; focused profiles filter before
+(default 500,000, maximum 4,000,000). `KODI_VULKAN_FLIGHT_PROFILE` selects `FULL` (general
+troubleshooting default), `OWNER_PROGRESS`, `CLOCK_CADENCE`, `VULKAN_PRESENTATION`,
+`SHUTDOWN_OWNERSHIP`, `SLOT_ADMISSION`, `RENDERER_COMPARISON`, `GUI_NAVIGATION`, `VIDEO_QUALIFICATION`, or
+`AV_STARTUP_QUALIFICATION`; focused profiles filter before
 timestamping and recorder reservation. The fixed-size records use a bounded prefix plus rolling
-tail. Schema-2 headers distinguish intentionally overwritten tail history from uncommitted
-events and writer failures. Any overwrite, uncommitted event, invalid profile, or row-count mismatch
-makes the analyzer report the trace as incomplete; an overwrite is never described as lossless.
+tail. Schema-4 headers reconcile attempted, selected, filtered, recorded, overwritten, dropped,
+writer-failure and peak-occupancy counts. Any overwrite, drop, invalid profile, counter mismatch,
+or incomplete row count makes a qualification capture invalid; intentional filtering is counted
+separately and never described as event loss.
+`GUI_NAVIGATION` is an explicit diagnostic profile; it is not selected by the standard default.
 Both `CLOCK_CADENCE` and `VULKAN_PRESENTATION` include the existing
 `SDR_OUTPUT_LIFECYCLE` and `PQ_GUI_COORDINATOR` events so selected-source traces retain the
 downstream SDR/PQ output and publication transitions.
@@ -47,8 +50,13 @@ The supervised Fedora collector defaults to the recorder's bounded 4,000,000-eve
 captures. `KODI_FLIGHT_BUILD_TARGETS` accepts a space-separated subset of the four supported
 targets (`rendering_vulkan_test`, `rendering_vulkan`, `kodi-test`, `kodi`); absent that setting,
 the collector builds all four and streams progress to the terminal while retaining the full log.
-The analyzer reports profile, attempted, recorded, overwritten, write-failure, and uncommitted
-counts; require zero overwrites/uncommitted events and matching rows for a complete capture.
+The analyzer reports emitter attempts, profile-selected events, recorded events, intentionally
+filtered events, overwritten events, writer failures, uncommitted events, and peak logical
+occupancy. In recorder schema 4, `attempted = selected + filtered` and
+`selected = recorded + overwritten + dropped`; the collector cross-checks these equations against
+the sidecar. Selected sequence numbers are allocated after filtering, so intentional profile
+filtering cannot create sequence gaps. Qualification fails on any overwritten, dropped, or failed
+mandatory record.
 The `VULKAN_PRESENTATION` profile omits routine per-predicate Wayland `CanPresent` STATE records
 (reason 283), but its cross-profile safety rule still retains REJECT/REVOKE events for that reason.
 The incomplete Track-B flight therefore contains reason-283 REJECT rows. `SLOT_ADMISSION` filters
@@ -102,6 +110,101 @@ Independent runs must be compared by media PTS/order and within-run intervals, n
 origins or process-local source counters. `pts_dvd_time` is the source PTS as Kodi's DVD-time
 double (normally microseconds), not seconds or a host timestamp. No GPU/host conversion is implied.
 
+`GUI_NAVIGATION` retains the sparse input/action dispatch (including before/after window and
+focus identities) and GUI-content records, GUI-navigation
+composition records, exact composition submit/completion tokens, exact Vulkan output
+submit/completion tokens, correlated WSI enqueue records, and Wayland PRESENTED/DISCARDED
+feedback. Action-dispatch records include window and focus before/after identities; the profile
+does not enable a per-frame GUI-window inventory. Navigation records are bounded to eight samples
+per stage and exact watermark. Feedback remains at display cadence because it carries the
+compositor feedback identity. The collector preflight prints the selected profile, enabled event
+families, capacity, text-diagnostics setting, executable SHA-256, and source HEAD/diff identities.
+After capture it asks whether Home navigation was exercised and fails diagnostic qualification if
+any required correlation family is absent. A conservative estimate is below 20,000 records for
+100 navigation watermarks plus 40 seconds of 144 Hz feedback; use the actual attempted, retained,
+overwritten, and dropped counters for each run. Broad per-frame ownership and GUI process/render
+families are excluded.
+
+`VIDEO_QUALIFICATION` is explicitly selected with `KODI_VULKAN_FLIGHT_PROFILE=VIDEO_QUALIFICATION`.
+Strict qualification is currently supported for Vulkan, whose structured producers provide the
+required FQ, contributor, libplacebo-submit and PQ/WSI lineage. GL can select the same profile only
+with `KODI_FLIGHT_NON_QUALIFICATION=1`; this records the existing GL FEL/libplacebo and decoder
+messages in `kodi.log`/`console.log`, but the archive is always marked
+`NOT_QUALIFIED_DIAGNOSTIC`. The GL log path should be enabled with
+`--diagnostics=video,color,ownership,output,presentation`. This is the supported mode for the
+current GL+VAAPI visual FEL diagnostic; it does not claim BL/EL pixel hashes or verified output
+pixels.
+
+`VIDEO_QUALIFICATION` retains the exact authorized processing operation, a source-bound RPU
+metadata status/role/payload-length record, and contributor identities,
+signal-envelope decision, producer work spans, libplacebo execution, PQ output submission and
+completion, WSI submission and PRESENTED/DISCARDED feedback, and lifecycle/rejection/revocation
+transitions. It filters known unchanged poll records before reserving slots: Wayland reason 283,
+RUNTIME reason 260 inventories, producer pool/reader/queue-lock observations, and
+VIDEO_DIAGNOSTIC reasons 240–249. It does not filter rejection or revocation records. The
+collector requires every positive lineage family to appear and rejects any overwrite or loss; a
+healthy capture need not emit a failure record.
+
+`AV_STARTUP_QUALIFICATION` extends that video chain with bounded audio and shared-startup
+evidence. It records timeline resets, the audio/video clock-frontier choice, sent resyncs, audio
+reset decisions, demux packet admission/drop, codec input/output, ActiveAE submission and
+PLAYER_STARTED, sink handoff/backend outcomes, sink-open results, audio transport terminal states, physical audio
+receipts where the backend exposes them, and changed PipeWire underrun counts sampled outside its
+real-time callback. Existing stream/timeline, packet sequence, renderer/runtime, target and WSI
+identities remain separate; no replacement cross-subsystem authority ID is introduced. Repeated
+RenderEx spans, PQ/WSI readiness snapshots, GUI redraw inventories and pool-selection snapshots are
+filtered before slot reservation. Exact video FQ, source-work, PQ, WSI submission, feedback,
+rejection, revocation and lifecycle records remain selected. The collector requires the video
+lineage plus timeline, clock decision/resync, audio packet/codec, ActiveAE, sink handoff/backend
+and sink-open families. Absence of a successful physical receipt is reported as a zero-count
+outcome rather than treated as proof of playback. The 4,000,000-slot capacity remains bounded and
+the capture is invalid if any selected event is overwritten, dropped, or fails to write. A replay
+of the preserved 0uhlWi retained rows yields about 2.95 million AV-profile video rows before
+adding successful audio records; that estimate comes from an already truncated trace, not a
+capacity guarantee. Check the recorder counters and family counts for every capture.
+`CDVDMsgGeneralSynchronize` emits sparse `AUDIO_SYNC_BARRIER` events (reason 610): barrier
+creation, the first arrival of each participant, each wait outcome, local-timeout message
+requeue/internal retry, and abort. Outcome values distinguish local timeout, all participants
+arrived and global timeout; the required and arrived participant masks identify any missing
+audio/video participant. Facts carry the barrier and per-wait diagnostic IDs, playback timeline,
+trigger ID/kind, timeout bounds and wait-start monotonic timestamp. A synchronized flush reuses
+the exact trigger ID in its timeline-boundary event; demux synchronization and message-queue drain
+use distinct trigger kinds. Unchanged retry-entry snapshots are suppressed, while every timeout
+and abnormal exit remains recorded. The collector now requires this family for AV startup
+qualification when at least one barrier record proves it was exercised. If no barrier event was
+recorded, the validator reports `NOT_EXERCISED` only when the build sidecar and exact source
+fingerprint prove the barrier producer was present; otherwise the capture is `SOURCE_UNVERIFIED`.
+
+ActiveAE emits bounded `AUDIO_SYNC_CORRECTION` observations (reason 613) only on a fresh
+correction window or sync-state change, with a 512-event process cap. Facts are stream ID, exact
+submission generation/sequence, clock timeline generation, sync state at entry/after decision,
+observed and residual error, correction delta, last sync error, source ordinal, and submission
+class. Result values identify mute, RAW negative correction, RAW positive pause, or PCM adjustment.
+This is decision evidence, not an additional clock or playback authority.
+
+VIDEO/AV profiles additionally suppress consecutive identical readiness/reconciliation
+observations at the recorder ingress. The comparison omits only per-poll opportunity/iteration IDs;
+it retains the first observation, every changed result or reason, and changes to the exact runtime,
+source, target, ticket, surface, callback, lease and generation fields carried by each producer.
+The fixed per-thread comparison table is bounded and performs no allocation or locking. Real
+submission, completion, presentation, failure and retirement records are not passed through this
+deduplicator. Suppressed observations increment `filtered` before a storage slot is reserved.
+
+Set `KODI_FLIGHT_NON_QUALIFICATION=1` only for an explicitly diagnostic capture where strict
+build/source provenance or a backend's structured event coverage is unavailable. Diagnostic
+archives preserve the actual executable hash, Build ID, runtime Git identity, source snapshot and
+precise provenance mismatch values, but always remain `NOT_QUALIFIED_DIAGNOSTIC`; missing values
+are recorded as unavailable rather than inferred. Strict captures fail preflight with the specific
+build-record and observed-source values.
+
+Each `kodi` build writes `<binary>.build-provenance.json` after linking. It binds the executable
+SHA-256 and ELF Build ID to the embedded Kodi identity, source HEAD, tracked diff, untracked source
+content and dirty-source fingerprint. Qualification-profile preflight and archive validation fail
+closed if that sidecar does not match the launched executable and current source. The collector
+preserves a raw archive first, then writes `qualification-summary.json` and a status that separates
+`CAPTURED` from `VALID_FOR_QUALIFICATION`; zero loss and complete evidence are required for the
+latter.
+
 On POSIX, a sibling `<path>.flightbin` is a preallocated `MAP_SHARED` sidecar. The recorder
 persists its format header at initialization and then uses ordinary mapped stores and atomic
 slot stamps. It does no per-event file I/O, `msync`, GPU synchronization, formatting, allocation,
@@ -113,7 +216,7 @@ analyzer never calls such a partial capture complete. Normal exit additionally w
 
 The supervised collector now defaults to a private sidecar directory under `XDG_RUNTIME_DIR`.
 It requires that the directory is owned by the current user, has private permissions, is on a
-`tmpfs` mount, and has space for `64 + capacity * 136` bytes plus a 128 MiB reserve. The total
+`tmpfs` mount, and has space for `80 + capacity * 136` bytes plus a 128 MiB reserve. The total
 sidecar-plus-reserve budget is capped at 1 GiB; an optional perf trace reserves another 256 MiB.
 The collector exports `KODI_VULKAN_FLIGHT_RECORDER_SIDECAR` and
 `KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR=1`; the recorder fails closed to disabled recording

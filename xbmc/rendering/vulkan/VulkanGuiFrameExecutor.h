@@ -52,6 +52,9 @@ struct VulkanGuiFrameTransaction
   uint64_t applicationIteration{};
   uint64_t navigationCoalescedFromMutationIdentity{};
   uint64_t navigationCoalescedMutationCount{};
+  uint64_t navigationEventWatermark{};
+  uint64_t watermarkInputIdentity{};
+  uint64_t watermarkApplicationIteration{};
   [[nodiscard]] bool IsValid() const noexcept
   {
     return recording.IsValid() && executionContext.IsValid() && targetGeneration != 0 && sequence != 0;
@@ -155,6 +158,9 @@ private:
   uint64_t m_applicationIteration{};
   uint64_t m_navigationCoalescedFromMutationIdentity{};
   uint64_t m_navigationCoalescedMutationCount{};
+  uint64_t m_navigationEventWatermark{};
+  uint64_t m_watermarkInputIdentity{};
+  uint64_t m_watermarkApplicationIteration{};
   VulkanGuiFrameTransaction m_pending;
 };
 } // namespace KODI::RENDERING::VULKAN

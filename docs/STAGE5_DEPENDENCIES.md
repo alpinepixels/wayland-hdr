@@ -1,0 +1,62 @@
+# Stage 5 external dependency contract
+
+This document captures the dependency versions and ABI assumptions used by the Stage 5 working implementation. The custom libraries are not vendored; each build must record its actual include and runtime library paths.
+
+## FFmpeg 9.0.2 layered recovery
+
+Baseline: FFmpeg release 9.0.2 source archive, `ffmpeg-9.0.2.tar.xz`, SHA-256 `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e`. The repository patch is `tools/dependencies/ffmpeg/patches/0001-layered-video-recovery-ffmpeg-9.0.2.patch`, SHA-256 `dcd2f031c8b17086be4d0a9265d2aa4201e232d9839d8802293adf84d67b3c6b`.
+
+Apply the patch to a clean 9.0.2 source tree. It adds `AV_PKT_DATA_LAYERED_VIDEO_RECOVERY`, its payload and availability marker, and the `dovi_split` enhancement-layer recovery classification. Do not apply it to a different FFmpeg release without reviewing/rebasing the patch.
+
+```bash
+set -euo pipefail
+FFMPEG_SRC=/path/to/ffmpeg-9.0.2
+FFMPEG_PREFIX=/path/to/ffmpeg-9.0.2-layered-recovery
+KODI_SRC=/path/to/kodi-wayland-hdr
+
+cd "$FFMPEG_SRC"
+patch --dry-run -p1 < "$KODI_SRC/tools/dependencies/ffmpeg/patches/0001-layered-video-recovery-ffmpeg-9.0.2.patch"
+patch -p1 < "$KODI_SRC/tools/dependencies/ffmpeg/patches/0001-layered-video-recovery-ffmpeg-9.0.2.patch"
+
+./configure \
+  --prefix="$FFMPEG_PREFIX" \
+  --libdir="$FFMPEG_PREFIX/lib" \
+  --shlibdir="$FFMPEG_PREFIX/lib" \
+  --enable-shared --disable-static --enable-pic --enable-gpl \
+  --enable-vaapi --enable-libdrm --enable-libdav1d --enable-libass \
+  --enable-gnutls --disable-doc
+make -j4
+make install
+```
+
+The added side-data enum is inserted after `AV_PKT_DATA_DOVI_CONF`; this shifts subsequent `AVPacketSideDataType` values. FFmpeg and every consumer that compiles or interprets packet side-data values must use the same patched headers and matching libraries. Rebuild Kodi and other dependent objects against this prefix; do not mix an unpatched system header/library with the patched custom runtime. The working build used libavcodec 63.1.102, libavformat 63, and libavutil 61.1.102.
+
+## libplacebo 7.387.0
+
+Required source release/tag: `v7.387.0`, observed source commit `275f7dea27924cdd34ab2e6c20e448b6bc4fab65`. The integration uses API version 387 and the DOVI, libdovi, shaderc, Vulkan and LCMS feature interfaces. The build used the 7.387.0 headers and `libplacebo.so.387`; selecting only by an unqualified `pkg-config` lookup is unsafe because a system libplacebo may be older.
+
+The relevant NLQ contract in 7.387 is code-unit based: `nlq.offset` is the raw EL offset; `deadzone_slope`, `deadzone_threshold`, and `hdr_in_max` are scaled by `2^-coefficientLog2Denominator`. The pre-387 normalized-offset and EL-range-folded slope mapping is not equivalent. For the 7.387 pivot representation, Kodi's parsed pivot values are converted from division by `(2^BL_bit_depth - 1)` to the API's `pivot_code / 2^BL_bit_depth` representation. The integration gates these conversions with `PL_API_VER` so older API builds use their corresponding mapping. Do not change these numeric mappings without checking the exact libplacebo API/shader contract and regression tests.
+
+## Kodi build selection and verification
+
+For an out-of-tree Release build, make pkg-config and CMake resolve the same custom prefixes:
+
+```bash
+set -euo pipefail
+KODI_SRC=/path/to/kodi-wayland-hdr
+KODI_BUILD=/path/to/kodi-release-build
+FFMPEG_PREFIX=/path/to/ffmpeg-9.0.2-layered-recovery
+LIBPLACEBO_PREFIX=/path/to/libplacebo-7.387.0
+
+export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig:$LIBPLACEBO_PREFIX/lib64/pkgconfig:$LIBPLACEBO_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+test "$(pkg-config --modversion libplacebo)" = 7.387.0
+cmake -S "$KODI_SRC" -B "$KODI_BUILD" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DENABLE_INTERNAL_FFMPEG=OFF \
+  -DFFMPEG_PATH="$FFMPEG_PREFIX" \
+  -DFFMPEG_INCLUDE_DIRS="$FFMPEG_PREFIX/include" \
+  -DENABLE_LIBPLACEBO=ON
+cmake --build "$KODI_BUILD" --target kodi kodi-test -j4
+```
+
+Before using a binary, verify its compile dependency files use the intended include roots, inspect its dynamic dependencies (`ldd`/`readelf -d`), and record SHA-256 and ELF Build ID. `PKG_CONFIG_PATH` must point to the intended `.pc` files at configure time; an existing CMake cache can retain an older discovery result and should be checked rather than assumed correct. Confirm `PL_API_VER 387`, `PL_HAVE_DOVI`, `PL_HAVE_LIBDOVI`, `PL_HAVE_SHADERC`, and `PL_HAVE_VULKAN` in the selected installed `libplacebo/config.h` for the Vulkan/DV build.

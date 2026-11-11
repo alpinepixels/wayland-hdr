@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "LibplaceboRenderExecutor.h"
+#include "cores/VideoPlayer/FelVideoCapture.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "LibplaceboGpuStageFences.h"
@@ -32,6 +33,18 @@ std::string g_lastParamsDiagnosticKey;
 std::string g_lastTargetDiagnosticKey;
 std::optional<KODI::UTILS::Hdr10ContainmentConfigurationKey>
     g_lastHdr10ContainmentConfigDiagnosticKey;
+std::atomic_flag g_felQ1DiagnosticConsumed = ATOMIC_FLAG_INIT;
+
+const LibplaceboFelQ1Selection& FelQ1Selection()
+{
+  static const LibplaceboFelQ1Selection selection = []
+  {
+    const char* source = std::getenv("KODI_FEL_Q1_SOURCE");
+    const char* path = std::getenv("KODI_FEL_Q1_RESULT");
+    return MakeLibplaceboFelQ1Selection(source, path);
+  }();
+  return selection;
+}
 
 bool ShouldEmitImageQualityDiagnostic(std::string& lastKey, const std::string& key)
 {
@@ -210,15 +223,21 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     const PresentationResourceLease& primary,
     const KODI::VIDEO::QualifiedVideoExecution& execution,
     RendererFieldRealizationIdentity fieldRealization,
-    CLibplaceboGpuStageFenceTrace* gpuStageFences)
+    CLibplaceboGpuStageFenceTrace* gpuStageFences,
+    const LibplaceboFelQ1ExecutionApi* felQ1ExecutionApi)
 {
   const auto* color = execution.ProcessRequest();
   const auto* direct = execution.DirectAuthorization();
   const bool policyResidualFel = color && IsS084DolbyVisionFelProcessingAdmitted(*color);
   const bool diagnosticP7BlOnly = DiagnosticP7BlOnlyProbeEnabled(color);
   const bool diagnosticP7SoftwarePrimary = DiagnosticP7SoftwarePrimaryProbeEnabled(color);
-  const bool residualFel = policyResidualFel && !diagnosticP7BlOnly;
+  const bool mandatoryEnhancement =
+      execution.resources.auxiliary.requirement ==
+      KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED;
+  const bool residualFel =
+      mandatoryEnhancement && policyResidualFel && !diagnosticP7BlOnly;
   if (!execution.IsGenerationQualified() || (color == nullptr && direct == nullptr) ||
+      (color && mandatoryEnhancement != policyResidualFel) ||
       (color && !IsS083DolbyVisionProcessingAdmitted(*color) && !policyResidualFel))
   {
     return {{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
@@ -303,7 +322,14 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                  slot.generation, presentation.epoch, presentation.sequence,
                  presentation.timelineGeneration, static_cast<int>(sourceBorrow.status));
     }
-    return {{}, ToStatus(sourceBorrow.status), std::nullopt};
+    LibplaceboRenderResult result{{}, ToStatus(sourceBorrow.status), std::nullopt};
+    if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
+    {
+      result.rejectionPredicate = "SOURCE_RESOURCE_BORROW_REJECTED";
+      result.rejectionBoundary = static_cast<uint16_t>(
+          KODI::UTILS::FlightVideoInvalidRequestBoundary::EXECUTOR_RESOURCE_BORROW);
+    }
+    return result;
   }
 
   std::optional<PresentationResourceLease> enhancementLease;
@@ -369,7 +395,14 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                      ? enhancementLease->auxiliaryIdentity->lifetimeGeneration
                      : 0,
                  static_cast<int>(borrowed.status));
-      return {{}, ToStatus(borrowed.status), std::nullopt};
+      LibplaceboRenderResult result{{}, ToStatus(borrowed.status), std::nullopt};
+      if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
+      {
+        result.rejectionPredicate = "ENHANCEMENT_RESOURCE_BORROW_REJECTED";
+        result.rejectionBoundary = static_cast<uint16_t>(
+            KODI::UTILS::FlightVideoInvalidRequestBoundary::EXECUTOR_RESOURCE_BORROW);
+      }
+      return result;
     }
     enhancementBorrow.emplace(std::move(*borrowed.borrow));
 #else
@@ -404,11 +437,22 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                  presentation.timelineGeneration, static_cast<int>(source.status), felPrimaryValid,
                  felEnhancementValid, felPrimaryPlanes, felEnhancementPlanes);
     }
-    return {{},
-            source.status == LibplaceboFrameBuildStatus::UNSUPPORTED_FIELD_REALIZATION
-                ? LibplaceboOperationStatus::UNSUPPORTED
-                : LibplaceboOperationStatus::INVALID_REQUEST,
-            std::nullopt};
+    LibplaceboRenderResult result{{},
+                                 source.status == LibplaceboFrameBuildStatus::UNSUPPORTED_FIELD_REALIZATION
+                                     ? LibplaceboOperationStatus::UNSUPPORTED
+                                     : LibplaceboOperationStatus::INVALID_REQUEST,
+                                 std::nullopt};
+    if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
+    {
+      result.rejectionPredicate = source.rejectionPredicate
+                                      ? source.rejectionPredicate
+                                      : "SOURCE_FRAME_BUILD_REJECTED";
+      result.rejectionBoundary = static_cast<uint16_t>(
+          source.rejectionPredicate
+              ? KODI::UTILS::FlightVideoInvalidRequestBoundary::SOURCE_FRAME_DESCRIPTION
+              : KODI::UTILS::FlightVideoInvalidRequestBoundary::EXECUTOR_SOURCE_FRAME);
+    }
+    return result;
   }
   if (diagnosticP7SoftwarePrimary)
   {
@@ -437,13 +481,20 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                  slot.index, slot.generation, presentation.epoch, presentation.sequence,
                  presentation.timelineGeneration, static_cast<int>(targetFrame.status));
     }
-    return {{},
-            targetFrame.status == LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING
-                ? LibplaceboOperationStatus::UNSUPPORTED
-                : targetFrame.status == LibplaceboTargetFrameBuildStatus::INVALID_TARGET
-                      ? LibplaceboOperationStatus::STALE_TARGET
-                      : LibplaceboOperationStatus::INVALID_REQUEST,
-            std::nullopt};
+    LibplaceboRenderResult result{{},
+                                 targetFrame.status == LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING
+                                     ? LibplaceboOperationStatus::UNSUPPORTED
+                                     : targetFrame.status == LibplaceboTargetFrameBuildStatus::INVALID_TARGET
+                                           ? LibplaceboOperationStatus::STALE_TARGET
+                                           : LibplaceboOperationStatus::INVALID_REQUEST,
+                                 std::nullopt};
+    if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
+    {
+      result.rejectionPredicate = "TARGET_FRAME_BUILD_REJECTED";
+      result.rejectionBoundary = static_cast<uint16_t>(
+          KODI::UTILS::FlightVideoInvalidRequestBoundary::EXECUTOR_TARGET_FRAME);
+    }
+    return result;
   }
   const auto* envelopeSource = color ? &color->source : direct ? &direct->source : nullptr;
   const bool oneToOneFullFrame =
@@ -468,11 +519,18 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                  slot.index, slot.generation, presentation.epoch, presentation.sequence,
                  presentation.timelineGeneration, static_cast<int>(params.status));
     }
-    return {{},
-            params.status == LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING
-                ? LibplaceboOperationStatus::UNSUPPORTED
-                : LibplaceboOperationStatus::INVALID_REQUEST,
-            std::nullopt};
+    LibplaceboRenderResult result{{},
+                                 params.status == LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING
+                                     ? LibplaceboOperationStatus::UNSUPPORTED
+                                     : LibplaceboOperationStatus::INVALID_REQUEST,
+                                 std::nullopt};
+    if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
+    {
+      result.rejectionPredicate = "RENDER_PARAMS_BUILD_REJECTED";
+      result.rejectionBoundary = static_cast<uint16_t>(
+          KODI::UTILS::FlightVideoInvalidRequestBoundary::EXECUTOR_RENDER_PARAMS);
+    }
+    return result;
   }
   sourceTargetParamsSpan.SetResult(1);
   sourceTargetParamsSpan.Finish();
@@ -581,12 +639,32 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   const auto reservation = m_workCoordinator.Reserve(slots, target, slot, presentation, contributors,
                                                       snapshot.executionContext, fieldRealization);
   if (!reservation.IsAccepted())
-    return {{}, ToStatus(reservation.status), std::nullopt};
+  {
+    LibplaceboRenderResult result{{}, ToStatus(reservation.status), std::nullopt};
+    if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
+    {
+      result.rejectionPredicate = "WORK_RESERVATION_REJECTED";
+      result.rejectionBoundary = static_cast<uint16_t>(
+          KODI::UTILS::FlightVideoInvalidRequestBoundary::EXECUTOR_WORK_RESERVATION);
+    }
+    return result;
+  }
   flightIdentity.workGeneration = reservation.work.workGeneration;
   core.SetFlightVideoIdentity(flightIdentity);
   if (requestHdr10Containment && !params.prepared->BindHdr10ContainmentExecution(
                                      {presentation, target.Descriptor().identity.targetGeneration,
                                       reservation.work.workGeneration}))
+  {
+    if (!m_workCoordinator.CancelPreIssue(slots, target, reservation))
+      return {reservation.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
+    return {reservation.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
+  }
+  const bool requestOutputDomainContainment =
+      params.prepared->OutputDomainContainmentEnabled();
+  if (requestOutputDomainContainment &&
+      !params.prepared->BindOutputDomainContainmentExecution(
+          {presentation, target.Descriptor().identity.targetGeneration,
+           reservation.work.workGeneration}))
   {
     if (!m_workCoordinator.CancelPreIssue(slots, target, reservation))
       return {reservation.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
@@ -609,6 +687,25 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   const bool sourceDovi = sourceFrame.Frame().repr.dovi != nullptr;
   const bool sourceNlq = sourceDovi && sourceFrame.Frame().repr.dovi->nlq_active;
   const bool sourceEnhancement = sourceFrame.Frame().enhancement_layer != nullptr;
+  if (color && residualFel)
+  {
+    const auto& outputFrame = targetFrame.prepared->Frame();
+    const pl_fmt_t* outputFormat = outputFrame.num_planes > 0 && outputFrame.planes[0].texture
+                                       ? outputFrame.planes[0].texture->params.format
+                                       : nullptr;
+    const bool exactEnhancement = source.prepared->Frames().size() == 2 &&
+                                  sourceFrame.Frame().enhancement_layer ==
+                                      &source.prepared->Frames().back().Frame();
+    KODI::VIDEO::FelVideoCapture::GetInstance().ObserveLibplaceboInputs(
+        presentation, execution, *color, color->rendererExecutionGeneration,
+        static_cast<uint8_t>(target.Descriptor().identity.executionContext.backendType),
+        target.Descriptor().identity.executionContext.physicalDevice.value,
+        target.Descriptor().identity.executionContext.contextGeneration,
+        target.Descriptor().identity.targetGeneration,
+        reservation.content.contentGeneration, reservation.work.workGeneration,
+        outputFormat && outputFormat->name ? outputFormat->name : "unknown",
+        sourceDovi && sourceNlq, exactEnhancement);
+  }
   const auto& actualSourceFrame = sourceFrame.Frame();
   const auto& actualImported = sourceFrame.Imported();
   const auto* sourceSemantics = color ? &color->source : direct ? &direct->source : nullptr;
@@ -943,10 +1040,50 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
               effectiveTargetFrame.crop.x0, effectiveTargetFrame.crop.y0,
               effectiveTargetFrame.crop.x1, effectiveTargetFrame.crop.y1);
   }
+  if (felQ1ExecutionApi && residualFel && color && execution.contributors.enhancement)
+  {
+    const auto& selection = FelQ1Selection();
+    const bool selected = selection.enabled &&
+                          (selection.firstQualified ||
+                           FelQ1SelectionMatches(selection.source.c_str(), presentation));
+    if (selected &&
+        !g_felQ1DiagnosticConsumed.test_and_set(std::memory_order_acq_rel))
+    {
+      const auto& contributor = *execution.contributors.enhancement;
+      const auto& outputTarget = target.Descriptor();
+      const auto* const targetTexture = effectiveTargetFrame.planes[0].texture;
+      LibplaceboFelQ1Identity diagnosticIdentity{
+          presentation,
+          execution.contributors.primary,
+          contributor.identity,
+          contributor.decoderEpoch,
+          execution.contributors.presentationWorkTicket
+              ? execution.contributors.presentationWorkTicket->runtimeGeneration
+              : 0,
+          color->rendererExecutionGeneration,
+          outputTarget.identity.targetGeneration,
+          reservation.work.workGeneration};
+      const auto diagnostic = RunLibplaceboFelQ1(
+          snapshot.log, snapshot.gpu, sourceFrame.Frame(), effectiveTargetFrame,
+          targetTexture ? targetTexture->params.format : nullptr, outputTarget.width,
+          outputTarget.height, *color, fieldRealization,
+          params.prepared->Hdr10ContainmentEnabled(), diagnosticIdentity,
+          color->source.dynamicMetadata.dolbyVisionRpu.payload, *felQ1ExecutionApi);
+      const bool wroteResult = WriteLibplaceboFelQ1Result(selection.resultPath, diagnostic);
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          diagnostic.status == LibplaceboFelQ1Status::SUCCESS ? LOGINFO : LOGERROR,
+          "FEL-Q1 status={} picture={}:{}:{} rpuSha256={} conclusion={} resultFileWritten={}",
+          LibplaceboFelQ1StatusName(diagnostic.status), presentation.epoch,
+          presentation.sequence, presentation.timelineGeneration, diagnostic.rpuSha256,
+          diagnostic.conclusion, wroteResult);
+    }
+  }
+
   auto result = core.ExecuteRenderRequest({std::move(authority), &sourceFrame.Frame(),
                                            &targetFrame.prepared->Frame(), renderParamsAddress,
                                            lease});
   result.hdr10ContainmentConfigured = requestHdr10Containment;
+  result.outputDomainContainmentConfigured = requestOutputDomainContainment;
 
   const auto* const qualificationParamsAddress = &params.prepared->Params();
   const auto samplerQualification =
@@ -1049,6 +1186,19 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       // The core may have issued commands even if libplacebo skipped or
       // disabled a required hook. Preserve its exact completion token and
       // resource ownership, but never publish this target as qualified.
+      result.status = LibplaceboOperationStatus::BACKEND_ERROR;
+    }
+  }
+
+  if (result.completion && requestOutputDomainContainment &&
+      result.status == LibplaceboOperationStatus::SUCCESS)
+  {
+    result.outputDomainContainment = params.prepared->OutputDomainContainmentEvidence();
+    if (!result.outputDomainContainment.IsOutputDomainQualified())
+    {
+      // Preserve issued work and its completion ownership, but keep the target
+      // unpublished as a qualified PQ input if libplacebo did not execute the
+      // required final-output hook for this exact operation.
       result.status = LibplaceboOperationStatus::BACKEND_ERROR;
     }
   }

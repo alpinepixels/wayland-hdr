@@ -25,6 +25,7 @@
 #include "VaapiDmaBufExportAdapter.h"
 #include "WaylandOpenGLLibplaceboContextAdapter.h"
 #include "cores/VideoPlayer/PresentationTargetRealization.h"
+#include "cores/VideoPlayer/FelVideoCapture.h"
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/QualifiedLayeredSourceInputs.h"
@@ -97,6 +98,7 @@ using KODI::VIDEO::LIBPLACEBO::CLibplaceboGpuStageFenceTrace;
 using KODI::VIDEO::LIBPLACEBO::CVaapiDmaBufExportAdapter;
 using KODI::VIDEO::LIBPLACEBO::CWaylandOpenGLLibplaceboContextAdapter;
 using KODI::VIDEO::LIBPLACEBO::CreateOpenGLLibplaceboBackendBundle;
+using KODI::VIDEO::LIBPLACEBO::CreateOpenGLLibplaceboFelQ1ExecutionApi;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetRequest;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetStatus;
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboPresentationLayoutOwner;
@@ -334,8 +336,7 @@ bool IsPackedProfile7EnhancementImportAdmitted(
   using namespace KODI::VIDEO;
   const auto* request = execution.ProcessRequest();
   if (request == nullptr || picture.enhancementContributor == nullptr ||
-      request->source.classification != VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
-      !request->source.dolbyVision || !request->source.dolbyVision->enhancementLayerPresent ||
+      execution.resources.auxiliary.requirement != QualifiedVideoResourceRequirement::REQUIRED ||
       !execution.contributors.enhancement ||
       execution.contributors.primary != picture.sourceContributorIdentity)
   {
@@ -343,9 +344,7 @@ bool IsPackedProfile7EnhancementImportAdmitted(
   }
 
   const auto& contributor = picture.enhancementContributor->GetFacts();
-  const bool fel = request->source.dolbyVision->residualRequirement ==
-                       DolbyVisionResidualRequirement::REQUIRED &&
-                   KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionCapability() ==
+  const bool fel = KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionCapability() ==
                        DolbyVisionProcessingCapability::RESIDUAL_FEL &&
                    KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(*request);
   return fel && contributor.identity == execution.contributors.enhancement->identity &&
@@ -1851,10 +1850,21 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     if (residualFel)
       LogStage5VisibleTarget(graph, "before-realization", handle);
 
+    static const auto felQ1ExecutionApi = CreateOpenGLLibplaceboFelQ1ExecutionApi();
+
     const auto render = graph.executor->ExecutePrimary(
         *graph.backend, *graph.core, *graph.completionProvider, *graph.slots,
         target, slot, staged->picture->identity, staged->primary, execution,
-        fieldRealization, graph.gpuStageFences.get());
+        fieldRealization, graph.gpuStageFences.get(), &felQ1ExecutionApi);
+
+    KODI::VIDEO::FelVideoCapture::GetInstance().ObserveRenderResult(
+        staged->picture->identity, target.Descriptor().identity.targetGeneration,
+        render.work.workGeneration, "production-target",
+        render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS &&
+            render.completion.has_value(),
+        render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS
+            ? nullptr
+            : std::to_string(static_cast<int>(render.status)).c_str());
 
     if (const auto* process = execution.ProcessRequest())
     {
@@ -2046,6 +2056,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           // exact lifetime borrow for the GPU issue below.
         }
 
+        static const auto felQ1ExecutionApi = CreateOpenGLLibplaceboFelQ1ExecutionApi();
         const auto render =
             graph.executor->ExecutePrimary(
                 *graph.backend,
@@ -2058,7 +2069,17 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                 retainedSnapshot->resources.primary,
                 execution,
                 fieldRealization,
-                graph.gpuStageFences.get());
+                graph.gpuStageFences.get(),
+                &felQ1ExecutionApi);
+
+        KODI::VIDEO::FelVideoCapture::GetInstance().ObserveRenderResult(
+            *retainedIdentity, target.Descriptor().identity.targetGeneration,
+            render.work.workGeneration, "production-target",
+            render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS &&
+                render.completion.has_value(),
+            render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS
+                ? nullptr
+                : std::to_string(static_cast<int>(render.status)).c_str());
 
         if (render.status !=
             KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
@@ -2513,6 +2534,14 @@ RendererSubmissionResult CRendererLibplacebo::SubmitVideoPicture(
   std::optional<KODI::VIDEO::LIBPLACEBO::QualifiedLayeredPresentationResources> layeredResources;
   if (IsPackedProfile7EnhancementImportAdmitted(picture, execution))
   {
+    if (const auto* process = execution.ProcessRequest())
+    {
+      // This is armed only by the existing player-information window. The
+      // exact decoded contributors are sampled before import; no frame is
+      // retained and ordinary playback does not hash pixels.
+      static_cast<void>(KODI::VIDEO::FelVideoCapture::GetInstance().ObserveQualifiedPicture(
+          picture, execution, *process));
+    }
     auto sourceInputs = KODI::VIDEO::QualifiedLayeredSourceInputs::Create(
         picture, picture.identity.timelineGeneration);
     if (!sourceInputs.IsCreated() || !sourceInputs.inputs ||

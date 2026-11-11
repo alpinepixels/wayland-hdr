@@ -8,6 +8,7 @@
 
 #include "GUIWindowManager.h"
 #include "utils/VulkanDiagnosticControl.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
 
 #include "GUIAudioManager.h"
 #include "GUIDialog.h"
@@ -1503,7 +1504,20 @@ void CGUIWindowManager::RenderEx() const
 {
   const int activeWindow = GetActiveWindow();
   CGUIWindow* pWindow = GetWindow(activeWindow);
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH WINDOW_RENDEREX activeWindow={} windowPresent={}",
+  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  const bool fullscreenVideo = CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo();
+  if (KODI::UTILS::ShouldTraceVulkanBackgroundVideo(
+          KODI::UTILS::VulkanBackgroundVideoTraceSite::WINDOW_MANAGER, activeWindow,
+          fullscreenVideo))
+  {
+    CLog::Log(LOGDEBUG,
+              "VULKAN-BACKGROUND-VIDEO stage=WINDOW_RENDEREX window={} fullscreenVideo={} "
+              "playingVideo={} backgroundVideoEligible={} windowRenderEx={}",
+              activeWindow, fullscreenVideo, appPlayer->IsPlayingVideo(),
+              appPlayer->IsPlayingVideo() && activeWindow != WINDOW_FULLSCREEN_VIDEO,
+              pWindow != nullptr);
+  }
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "VULKAN-FRAME-DISPATCH WINDOW_RENDEREX activeWindow={} windowPresent={}",
              activeWindow, pWindow != nullptr);
   if (pWindow)
     pWindow->RenderEx();

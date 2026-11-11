@@ -71,25 +71,16 @@ public:
   };
   // clang-format on
 
-  explicit CDVDMsg(Message msg)
-  {
-    m_message = msg;
-  }
+  explicit CDVDMsg(Message msg) { m_message = msg; }
 
   virtual ~CDVDMsg() = default;
 
   /**
    * checks for message type
    */
-  inline bool IsType(Message msg)
-  {
-    return (m_message == msg);
-  }
+  inline bool IsType(Message msg) { return (m_message == msg); }
 
-  inline Message GetMessageType()
-  {
-    return m_message;
-  }
+  inline Message GetMessageType() { return m_message; }
 
 private:
   Message m_message;
@@ -101,35 +92,80 @@ private:
 //////
 ////////////////////////////////////////////////////////////////////////////////
 
-#define SYNCSOURCE_AUDIO  0x01
-#define SYNCSOURCE_VIDEO  0x02
+#define SYNCSOURCE_AUDIO 0x01
+#define SYNCSOURCE_VIDEO 0x02
 #define SYNCSOURCE_PLAYER 0x04
-#define SYNCSOURCE_ANY    0x08
+#define SYNCSOURCE_ANY 0x08
 
 class CDVDMsgGeneralSynchronizePriv;
 class CDVDMsgGeneralSynchronize : public CDVDMsg
 {
 public:
-  CDVDMsgGeneralSynchronize(std::chrono::milliseconds timeout, unsigned int sources);
+  enum class TriggerKind : uint16_t
+  {
+    UNSPECIFIED = 0,
+    DEMUXER_SYNCHRONIZE = 1,
+    PLAYBACK_FLUSH = 2,
+    MESSAGE_QUEUE_DRAIN = 3,
+  };
+
+  enum class WaitOutcome : uint16_t
+  {
+    LOCAL_TIMEOUT = 1,
+    ALL_PARTICIPANTS_ARRIVED = 2,
+    GLOBAL_TIMEOUT = 3,
+  };
+
+  enum class WaitDisposition : uint16_t
+  {
+    MESSAGE_REQUEUED = 4,
+    INTERNAL_RETRY = 5,
+    ABORTED = 6,
+  };
+
+  struct WaitSnapshot
+  {
+    uint64_t barrierIdentity{};
+    uint64_t waitIdentity{};
+    uint64_t timelineGeneration{};
+    uint64_t triggerIdentity{};
+    TriggerKind triggerKind{TriggerKind::UNSPECIFIED};
+    unsigned int requiredParticipants{};
+    unsigned int reachedBefore{};
+    unsigned int reachedAtEntry{};
+    unsigned int reachedAtExit{};
+    unsigned int participant{};
+    std::chrono::milliseconds requestedWait{};
+    std::chrono::milliseconds globalTimeRemaining{};
+    uint64_t waitStartMonotonicNs{};
+    WaitOutcome outcome{WaitOutcome::LOCAL_TIMEOUT};
+  };
+
+  CDVDMsgGeneralSynchronize(std::chrono::milliseconds timeout,
+                            unsigned int sources,
+                            uint64_t timelineGeneration = 0,
+                            uint64_t triggerIdentity = 0,
+                            TriggerKind triggerKind = TriggerKind::UNSPECIFIED);
   ~CDVDMsgGeneralSynchronize() override;
 
   // waits until all threads waiting, released the object
   // if abort is set somehow
-  bool Wait(std::chrono::milliseconds ms, unsigned int source);
+  bool Wait(std::chrono::milliseconds ms,
+            unsigned int source,
+            WaitSnapshot* diagnosticSnapshot = nullptr);
   void Wait(std::atomic<bool>& abort, unsigned int source);
+  void RecordWaitDisposition(const WaitSnapshot& snapshot,
+                             WaitDisposition disposition) const noexcept;
 
 private:
   class CDVDMsgGeneralSynchronizePriv* m_p;
 };
 
-template <typename T>
+template<typename T>
 class CDVDMsgType : public CDVDMsg
 {
 public:
-  CDVDMsgType(Message type, const T &value)
-    : CDVDMsg(type)
-    , m_value(value)
-  {}
+  CDVDMsgType(Message type, const T& value) : CDVDMsg(type), m_value(value) {}
 
   ~CDVDMsgType() override = default;
 
@@ -151,10 +187,14 @@ typedef CDVDMsgType<double> CDVDMsgDouble;
 class CDVDMsgPlayerSetAudioStream : public CDVDMsg
 {
 public:
-  explicit CDVDMsgPlayerSetAudioStream(int streamId) : CDVDMsg(PLAYER_SET_AUDIOSTREAM) { m_streamId = streamId; }
+  explicit CDVDMsgPlayerSetAudioStream(int streamId) : CDVDMsg(PLAYER_SET_AUDIOSTREAM)
+  {
+    m_streamId = streamId;
+  }
   ~CDVDMsgPlayerSetAudioStream() override = default;
 
   int GetStreamId() { return m_streamId; }
+
 private:
   int m_streamId;
 };
@@ -162,10 +202,14 @@ private:
 class CDVDMsgPlayerSetVideoStream : public CDVDMsg
 {
 public:
-  explicit CDVDMsgPlayerSetVideoStream(int streamId) : CDVDMsg(PLAYER_SET_VIDEOSTREAM) { m_streamId = streamId; }
+  explicit CDVDMsgPlayerSetVideoStream(int streamId) : CDVDMsg(PLAYER_SET_VIDEOSTREAM)
+  {
+    m_streamId = streamId;
+  }
   ~CDVDMsgPlayerSetVideoStream() override = default;
 
   int GetStreamId() const { return m_streamId; }
+
 private:
   int m_streamId;
 };
@@ -173,10 +217,14 @@ private:
 class CDVDMsgPlayerSetSubtitleStream : public CDVDMsg
 {
 public:
-  explicit CDVDMsgPlayerSetSubtitleStream(int streamId) : CDVDMsg(PLAYER_SET_SUBTITLESTREAM) { m_streamId = streamId; }
+  explicit CDVDMsgPlayerSetSubtitleStream(int streamId) : CDVDMsg(PLAYER_SET_SUBTITLESTREAM)
+  {
+    m_streamId = streamId;
+  }
   ~CDVDMsgPlayerSetSubtitleStream() override = default;
 
   int GetStreamId() { return m_streamId; }
+
 private:
   int m_streamId;
 };
@@ -184,7 +232,11 @@ private:
 class CDVDMsgPlayerSetState : public CDVDMsg
 {
 public:
-  explicit CDVDMsgPlayerSetState(const std::string& state) : CDVDMsg(PLAYER_SET_STATE), m_state(state) {}
+  explicit CDVDMsgPlayerSetState(const std::string& state)
+    : CDVDMsg(PLAYER_SET_STATE),
+      m_state(state)
+  {
+  }
   ~CDVDMsgPlayerSetState() override = default;
 
   const std::string& GetState() const { return m_state; }
@@ -207,9 +259,7 @@ public:
     bool trickplay = false;
   };
 
-  explicit CDVDMsgPlayerSeek(CDVDMsgPlayerSeek::CMode mode) : CDVDMsg(PLAYER_SEEK),
-    m_mode(mode)
-  {}
+  explicit CDVDMsgPlayerSeek(CDVDMsgPlayerSeek::CMode mode) : CDVDMsg(PLAYER_SEEK), m_mode(mode) {}
   ~CDVDMsgPlayerSeek() override = default;
 
   double GetTime() { return m_mode.time; }
@@ -226,18 +276,18 @@ private:
 
 class CDVDMsgPlayerSeekChapter : public CDVDMsg
 {
-  public:
-    explicit CDVDMsgPlayerSeekChapter(int iChapter)
-      : CDVDMsg(PLAYER_SEEK_CHAPTER)
-      , m_iChapter(iChapter)
-    {}
-    ~CDVDMsgPlayerSeekChapter() override = default;
+public:
+  explicit CDVDMsgPlayerSeekChapter(int iChapter)
+    : CDVDMsg(PLAYER_SEEK_CHAPTER),
+      m_iChapter(iChapter)
+  {
+  }
+  ~CDVDMsgPlayerSeekChapter() override = default;
 
-    int GetChapter() const { return m_iChapter; }
+  int GetChapter() const { return m_iChapter; }
 
-  private:
-
-    int m_iChapter;
+private:
+  int m_iChapter;
 };
 
 class CDVDMsgPlayerSetSpeed : public CDVDMsg
@@ -249,19 +299,14 @@ public:
     bool m_isTempo;
   };
 
-  explicit CDVDMsgPlayerSetSpeed(SpeedParams params)
-  : CDVDMsg(PLAYER_SETSPEED)
-  , m_params(params)
-  {}
+  explicit CDVDMsgPlayerSetSpeed(SpeedParams params) : CDVDMsg(PLAYER_SETSPEED), m_params(params) {}
   ~CDVDMsgPlayerSetSpeed() override = default;
 
   int GetSpeed() const { return m_params.m_speed; }
   bool IsTempo() const { return m_params.m_isTempo; }
 
 private:
-
   SpeedParams m_params;
-
 };
 
 class CDVDMsgOpenFile : public CDVDMsg
@@ -273,17 +318,13 @@ public:
     CPlayerOptions m_options;
   };
 
-  explicit CDVDMsgOpenFile(const FileParams &params)
-  : CDVDMsg(PLAYER_OPENFILE)
-  , m_params(params)
-  {}
+  explicit CDVDMsgOpenFile(const FileParams& params) : CDVDMsg(PLAYER_OPENFILE), m_params(params) {}
   ~CDVDMsgOpenFile() override = default;
 
   CFileItem& GetItem() { return m_params.m_item; }
   CPlayerOptions& GetOptions() { return m_params.m_options; }
 
 private:
-
   FileParams m_params;
 };
 
@@ -308,18 +349,15 @@ public:
 class CDVDMsgDemuxerReset : public CDVDMsg
 {
 public:
-  CDVDMsgDemuxerReset() : CDVDMsg(DEMUXER_RESET)  {}
+  CDVDMsgDemuxerReset() : CDVDMsg(DEMUXER_RESET) {}
   ~CDVDMsgDemuxerReset() override = default;
 };
-
-
 
 ////////////////////////////////////////////////////////////////////////////////
 //////
 ////// VIDEO_ Messages
 //////
 ////////////////////////////////////////////////////////////////////////////////
-
 
 ////////////////////////////////////////////////////////////////////////////////
 //////
@@ -330,7 +368,10 @@ public:
 class CDVDMsgSubtitleClutChange : public CDVDMsg
 {
 public:
-  explicit CDVDMsgSubtitleClutChange(uint8_t* data) : CDVDMsg(SUBTITLE_CLUTCHANGE) { memcpy(m_data, data, 16*4); }
+  explicit CDVDMsgSubtitleClutChange(uint8_t* data) : CDVDMsg(SUBTITLE_CLUTCHANGE)
+  {
+    memcpy(m_data, data, 16 * 4);
+  }
   ~CDVDMsgSubtitleClutChange() override = default;
 
   uint8_t m_data[16][4];

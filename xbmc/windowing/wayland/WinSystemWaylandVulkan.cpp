@@ -9081,7 +9081,7 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
     request.desiredMode = preparationIntent->desiredMode;
     const auto preparationDomain = ExpectedVideoGuiDomainContract(
         preparationIntent->desiredEncoding, preparationIntent->desiredMode);
-    if (preparationDomain && !preparationDomain->imageDescriptionResourceRequired &&
+    if (preparationDomain && !preparationIntent->outputProcessingIntent &&
         desired.runtimeOutputRequest)
       request.applicationOutputRequest = desired.runtimeOutputRequest;
     request.outputImageDescription = preparationIntent->outputImageDescription;

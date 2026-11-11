@@ -41,9 +41,69 @@ from analyze import (build_first_present_causal_chain, build_source_presentation
                      build_wsi_image_lifecycle, build_gui_progression_reports,
                      build_resource_admission_reports,
                      build_application_process_operations)
+from analyze import build_gui_snapshot_presentation_correlations
 
 
 class FlightAnalyzerTest(unittest.TestCase):
+    def test_gui_snapshot_exact_resource_feedback_chain_and_rejections(self):
+        def event(seq, component, kind, reason, facts, result=1):
+            return {"seq": seq, "mono_ns": seq * 1000, "component": component,
+                    "event": kind, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        snapshot = [7, 70, 700, 9, 2, 3, 4, 5, 6, 8]
+        comp_target = [7, 100, 11, 31, 2, 3, 4, 5, 6, 9, 5, 6]
+        comp_snapshot = [7, 100, 11, 70, 700, 9, 2, 3, 4, 5, 6, 8]
+        output_source = [7, 200, 31, 2, 3, 4, 5, 6, 41, 1, 2, 3]
+        output_snapshot = [7, 70, 700, 200, 9, 2, 3, 4, 5, 6, 8, 12]
+        output_target = [7, 200, 12, 41, 1, 2, 3, 4, 5, 0, 0, 0]
+        wsi_snapshot = [501, 7, 70, 700, 9, 2, 3, 4, 5, 6, 8, 12]
+        wsi_output = [501, 12, 41, 1, 2, 3, 4, 5, 900, 13, 2, 8]
+        events = [
+            event(1, 21, 2, 51, snapshot),
+            event(2, 13, 12, 56, comp_target),
+            event(3, 13, 12, 57, comp_snapshot),
+            event(4, 5, 12, 58, output_source),
+            event(5, 5, 12, 59, output_snapshot),
+            event(6, 5, 12, 60, output_target),
+            event(7, 6, 12, 62, wsi_snapshot),
+            event(8, 6, 12, 63, wsi_output),
+            # PQ's first WSI record carries present status at fact 5, followed by a
+            # separately correlated record with feedback ID and submission-time surface gen.
+            event(9, 6, 3, 49, [7, 70, 700, 501, 900, 1]),
+            event(10, 6, 3, 49, [7, 501, 12, 13, 900, 1]),
+            event(11, 6, 4, 364, [501, 1, 0, 123456, 16666666, 1, 0, 1, 1, 100, 12]),
+        ]
+        rows = build_gui_snapshot_presentation_correlations(events)
+        self.assertEqual(1, len(rows))
+        row = rows[0]
+        self.assertEqual("PRESENTED", row["feedback_result"])
+        self.assertEqual(1, row["source_lease_matches_composition"])
+        self.assertEqual(1, row["output_target_matches_wsi"])
+        self.assertEqual("31:2:3:4:5:6", row["composition_destination_identity"])
+        self.assertEqual("31:2:3:4:5:6", row["output_source_identity"])
+        self.assertEqual("41:1:2:3:4:5", row["output_target_identity"])
+
+        # Resource slot reuse with a different generation must not join composition to output.
+        wrong_source = list(output_source)
+        wrong_source[4] += 1
+        mismatched = [*events[:3], event(4, 5, 12, 58, wrong_source), *events[4:]]
+        mismatch_row = build_gui_snapshot_presentation_correlations(mismatched)[0]
+        self.assertEqual(0, mismatch_row["source_lease_matches_composition"])
+        self.assertEqual("PRESENTED", mismatch_row["feedback_result"])
+
+        # Feedback identity alone is insufficient across a reused surface generation.
+        wrong_callback = event(11, 6, 4, 364,
+                               [501, 1, 0, 123456, 16666666, 1, 0, 1, 1, 100, 99])
+        feedback_mismatch = [*events[:-1], wrong_callback]
+        feedback_row = build_gui_snapshot_presentation_correlations(feedback_mismatch)[0]
+        self.assertEqual("FEEDBACK_NOT_OBSERVED", feedback_row["feedback_result"])
+
+        discarded = [*events[:-1], event(11, 6, 5, 365,
+            [501, 1, 0, 123456, 0, 0, 0, 1, 1, 100, 12])]
+        discarded_row = build_gui_snapshot_presentation_correlations(discarded)[0]
+        self.assertEqual("DISCARDED", discarded_row["feedback_result"])
+
     def test_application_process_operation_spans_preserve_parent_and_message_identity(self):
         def event(kind, seq, facts, result=0):
             return {"component": 21, "event": kind, "reason": 41, "result": result,
@@ -2070,7 +2130,7 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertEqual([event["seq"] for event in events], [0, 1])
             report = analyze(trace, root / "out")
             self.assertTrue(report["trace_complete"])
-            self.assertEqual(len(list((root / "out").glob("*.csv"))), 92)
+            self.assertEqual(len(list((root / "out").glob("*.csv"))), 93)
             self.assertEqual(report["queue_gap_analysis"]["csv"], "queue_gap_analysis.csv")
             self.assertEqual(report["shutdown_presentation_ownership"]["csv"],
                              "shutdown_presentation_ownership.csv")
@@ -2090,6 +2150,7 @@ class FlightAnalyzerTest(unittest.TestCase):
                          "gui_input_to_physical.csv", "gui_navigation_mutations.csv",
                          "gui_navigation_target_chain.csv",
                          "gui_navigation_snapshot_bindings.csv",
+                         "gui_snapshot_presentation_correlations.csv",
                          "producer_target_ownership.csv", "producer_capacity_exhaustion.csv",
                          "owner_pacing.csv",
                          "gui_transaction_lifecycle.csv", "wayland_gui_presentation.csv",
@@ -3314,6 +3375,24 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual(explicit_pause["start_source"], "")
         self.assertEqual(explicit_pause["first_scheduler_source"], "2:41:3")
         self.assertEqual(explicit_pause["scheduler_snapshot_count"], 1)
+
+    def test_schema4_sidecar_separates_attempted_selected_filtered_and_occupancy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.jsonl"
+            sidecar = Path(str(trace) + ".flightbin")
+            header = struct.pack("<8sIIQQQQQQQII", b"KODIFLT1", 4, 136, 4, 99,
+                                 3, 0, 0, 2, 3, 8, 1)
+            sidecar.write_bytes(header + bytes(4 * 136))
+            trace.write_text(json.dumps({"schema": 4}) + "\n", encoding="utf-8")
+            parsed, events = read_trace(trace)
+        self.assertEqual(events, [])
+        self.assertEqual(parsed["schema"], 4)
+        self.assertEqual(parsed["attempted"], 5)
+        self.assertEqual(parsed["selected"], 3)
+        self.assertEqual(parsed["filtered"], 2)
+        self.assertEqual(parsed["recorded"], 0)
+        self.assertEqual(parsed["highest_occupancy"], 3)
+        self.assertEqual(parsed["dropped"], 3)
 
 
 if __name__ == "__main__":

@@ -6,12 +6,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <mutex>
+#include <utility>
 #include <string_view>
 
 namespace KODI::UTILS
 {
 void InitializeFlightRecorder() noexcept;
 [[nodiscard]] bool FlightRecorderIsEnabled() noexcept;
+[[nodiscard]] bool FlightGuiNavigationSnapshotTraceEnabled() noexcept;
 enum class FlightComponent : uint16_t
 {
   RENDER_MANAGER = 1,
@@ -103,7 +106,146 @@ enum class FlightGuiPathReason : uint16_t
   // [4] owner thread identity, [5] related message/invoker identity, [6] operation detail,
   // [7] subject hash, and facts[11] elapsed monotonic nanoseconds on SPAN_END.
   APPLICATION_PROCESS_OPERATION = 41,
+  GUI_NAVIGATION_KEY_ACTION = 42,
+  GUI_NAVIGATION_CONTENT = 43,
+  GUI_NAVIGATION_COMPOSITION = 44,
+  GUI_NAVIGATION_GPU_SUBMIT = 45,
+  GUI_NAVIGATION_GPU_COMPLETE = 46,
+  GUI_NAVIGATION_OUTPUT_SUBMIT = 47,
+  GUI_NAVIGATION_OUTPUT_COMPLETE = 48,
+  GUI_NAVIGATION_WSI_PRESENT = 49,
+  GUI_NAVIGATION_FOCUS_MUTATION = 50,
+  GUI_NAVIGATION_SNAPSHOT_SELECTED = 51,
+  GUI_NAVIGATION_SNAPSHOT_ADVANCED = 52,
+  GUI_NAVIGATION_SNAPSHOT_RETIRED = 55,
+  GUI_NAVIGATION_COMPOSITION_TARGET = 56,
+  GUI_NAVIGATION_COMPOSITION_SNAPSHOT = 57,
+  GUI_NAVIGATION_OUTPUT_SOURCE = 58,
+  GUI_NAVIGATION_OUTPUT_SNAPSHOT = 59,
+  GUI_NAVIGATION_OUTPUT_TARGET = 60,
+  GUI_NAVIGATION_OUTPUT_TARGET_COMPLETE = 61,
+  GUI_NAVIGATION_WSI_SNAPSHOT = 62,
+  GUI_NAVIGATION_WSI_OUTPUT = 63,
+  GUI_NAVIGATION_OUTPUT_SNAPSHOT_COMPLETE = 64,
+  GUI_NAVIGATION_COMPOSITION_TARGET_COMPLETE = 65,
+  GUI_NAVIGATION_COMPOSITION_SNAPSHOT_COMPLETE = 66,
 };
+
+enum class FlightGuiNavigationTraceStage : uint8_t
+{
+  GUI_CONTENT,
+  COMPOSITION,
+  COMPOSITION_SUBMIT,
+  COMPOSITION_COMPLETE,
+  OUTPUT_SUBMIT,
+  OUTPUT_COMPLETE,
+  OUTPUT_REJECT,
+  WSI_PRESENT,
+  COUNT,
+};
+
+// Diagnostic identity for one immutable GUI image. Every member comes from the
+// completed GUI snapshot and its target lease; navigation watermark alone is not
+// treated as a frame identity.
+struct FlightGuiNavigationSnapshotIdentity
+{
+  uint64_t navigationEventWatermark{};
+  uint64_t watermarkInputIdentity{};
+  uint64_t watermarkApplicationIteration{};
+  uint64_t contentGeneration{};
+  uint64_t targetPoolGeneration{};
+  uint64_t targetSlot{};
+  uint64_t targetSlotGeneration{};
+  uint64_t targetGeneration{};
+  uint64_t imageGeneration{};
+  uint64_t executionContextGeneration{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return navigationEventWatermark != 0 && contentGeneration != 0 &&
+           targetPoolGeneration != 0 && targetSlotGeneration != 0 && targetGeneration != 0 &&
+           imageGeneration != 0 && executionContextGeneration != 0;
+  }
+  friend bool operator==(const FlightGuiNavigationSnapshotIdentity&,
+                         const FlightGuiNavigationSnapshotIdentity&) = default;
+};
+
+enum class FlightGuiNavigationSnapshotSelection : uint8_t
+{
+  SELECTED,
+  ALREADY_SELECTED,
+  ADVANCED,
+  CAPACITY_EXHAUSTED,
+  INVALID,
+};
+
+// Fixed-capacity diagnostic correlation state. It does not retain or release
+// Vulkan resources and cannot authorize any rendering or presentation action.
+class FlightGuiNavigationSnapshotTracker
+{
+public:
+  static constexpr std::size_t MAX_SNAPSHOTS = 256;
+
+  [[nodiscard]] FlightGuiNavigationSnapshotSelection Select(
+      const FlightGuiNavigationSnapshotIdentity& identity,
+      FlightGuiNavigationSnapshotIdentity* previous = nullptr) noexcept;
+  [[nodiscard]] bool IsSelected(
+      const FlightGuiNavigationSnapshotIdentity& identity) const noexcept;
+  [[nodiscard]] bool SelectedForWatermark(
+      uint64_t navigationEventWatermark,
+      FlightGuiNavigationSnapshotIdentity& identity) const noexcept;
+  void MarkOutputSubmitted(const FlightGuiNavigationSnapshotIdentity& identity) noexcept;
+  void MarkWsiSubmitted(const FlightGuiNavigationSnapshotIdentity& identity) noexcept;
+  [[nodiscard]] std::pair<bool, bool> SubmissionObservations(
+      const FlightGuiNavigationSnapshotIdentity& identity) const noexcept;
+  [[nodiscard]] std::size_t SelectedCount() const noexcept;
+
+private:
+  struct SnapshotEntry
+  {
+    FlightGuiNavigationSnapshotIdentity identity;
+    std::atomic<uint8_t> state{0}; // 0 empty, 1 being published, 2 immutable and visible
+    std::atomic<bool> outputSubmitted{false};
+    std::atomic<bool> wsiSubmitted{false};
+  };
+
+  std::mutex m_writeMutex;
+  std::array<SnapshotEntry, MAX_SNAPSHOTS> m_snapshots{};
+};
+
+struct FlightGuiTargetResourceIdentity
+{
+  uint64_t poolGeneration{};
+  uint64_t slot{};
+  uint64_t slotGeneration{};
+  uint64_t targetGeneration{};
+  uint64_t imageGeneration{};
+  uint64_t executionContextGeneration{};
+  friend bool operator==(const FlightGuiTargetResourceIdentity&,
+                         const FlightGuiTargetResourceIdentity&) = default;
+};
+
+[[nodiscard]] std::array<uint64_t, 12> MakeFlightGuiOutputSourceCorrelationFacts(
+    uint64_t navigationWatermark, uint64_t outputCommandIdentity,
+    const FlightGuiTargetResourceIdentity& source,
+    const FlightGuiTargetResourceIdentity& output) noexcept;
+[[nodiscard]] std::array<uint64_t, 12> MakeFlightGuiCompositionTargetCorrelationFacts(
+    uint64_t navigationWatermark, uint64_t compositionCommandIdentity,
+    uint64_t completionToken, const FlightGuiTargetResourceIdentity& destination,
+    const FlightGuiNavigationSnapshotIdentity& snapshot) noexcept;
+[[nodiscard]] std::array<uint64_t, 12> MakeFlightGuiCompositionSnapshotCorrelationFacts(
+    uint64_t compositionCommandIdentity, uint64_t completionToken,
+    const FlightGuiNavigationSnapshotIdentity& snapshot) noexcept;
+[[nodiscard]] std::array<uint64_t, 12> MakeFlightGuiWsiCorrelationFacts(
+    uint64_t feedbackIdentity, const FlightGuiNavigationSnapshotIdentity& snapshot,
+    uint64_t surfaceGeneration) noexcept;
+[[nodiscard]] std::array<uint64_t, 12> MakeFlightGuiOutputTargetCorrelationFacts(
+    uint64_t navigationWatermark, uint64_t outputCommandIdentity, uint64_t completionToken,
+    const FlightGuiTargetResourceIdentity& output) noexcept;
+[[nodiscard]] std::array<uint64_t, 12> MakeFlightGuiWsiOutputCorrelationFacts(
+    uint64_t feedbackIdentity, uint64_t surfaceGeneration,
+    const FlightGuiTargetResourceIdentity& output, uint64_t presentSerial,
+    uint64_t swapchainGeneration, uint64_t imageIndex, uint64_t imageGeneration) noexcept;
 
 enum class FlightGuiOutputReason : uint16_t
 {
@@ -352,6 +494,29 @@ enum class FlightRecorderProfile : uint32_t
   SLOT_ADMISSION = 4,
   OWNER_PROGRESS = 5,
   RENDERER_COMPARISON = 6,
+  GUI_NAVIGATION = 7,
+  VIDEO_QUALIFICATION = 8,
+  AV_STARTUP_QUALIFICATION = 9,
+};
+
+// Shared A/V startup diagnostics. These reason IDs use existing playback timeline, packet,
+// stream, output-generation and physical-receipt identities; they do not create authority.
+enum class FlightAvStartupReason : uint16_t
+{
+  TIMELINE_BOUNDARY = 600,
+  CLOCK_FRONTIER = 601,
+  CLOCK_RESYNC_SENT = 602,
+  AUDIO_RESYNC_DECISION = 603,
+  AUDIO_DEMUX_PACKET = 604,
+  AUDIO_CODEC_INPUT = 605,
+  AUDIO_CODEC_OUTPUT = 606,
+  AUDIO_ACTIVEAE_SUBMISSION = 607,
+  AUDIO_STARTED = 608,
+  AUDIO_SINK_OPEN = 609,
+  AUDIO_SYNC_BARRIER = 610,
+  AUDIO_PHYSICAL_RECEIPT = 611,
+  AUDIO_BACKEND_UNDERRUN = 612,
+  AUDIO_SYNC_CORRECTION = 613,
 };
 
 // Renderer-comparison-only additions. RenderManager reasons bracket the exact
@@ -371,6 +536,7 @@ enum class FlightRendererComparisonReason : uint16_t
 [[nodiscard]] FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value,
                                                                bool& valid) noexcept;
 [[nodiscard]] const char* FlightRecorderProfileName(FlightRecorderProfile profile) noexcept;
+[[nodiscard]] bool FlightRecorderProfileIsEnabled(FlightRecorderProfile profile) noexcept;
 [[nodiscard]] bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
                                                FlightComponent component,
                                                FlightEvent event,
@@ -863,6 +1029,33 @@ enum class FlightVideoStage : uint16_t
   VULKAN_QUEUE_MUTEX_WAIT_END = 94,
 };
 
+// Sparse exact-operation and contributor witnesses for VIDEO_QUALIFICATION captures.
+// Facts are owned by the already-authorised renderer execution; these records grant no policy
+// or resource authority.
+enum class FlightVideoQualificationReason : uint16_t
+{
+  AUTHORIZED_OPERATION = 500,
+  // facts[0..2] exact frame identity; facts[3] kind (1 primary, 2 enhancement, 3 source-bound
+  // Dolby Vision RPU metadata); remaining facts carry contributor or RPU status/role/size and
+  // the ticket/renderer/runtime identities available at the producer boundary.
+  CONTRIBUTOR = 501,
+  SIGNAL_ENVELOPE = 502,
+};
+
+// Sparse first-failure attribution for Vulkan/libplacebo INVALID_REQUEST results. These
+// records use FlightComponent::VIDEO_RENDERER and are retained by OWNER_PROGRESS.
+enum class FlightVideoInvalidRequestBoundary : uint16_t
+{
+  PRODUCER_INITIAL_GUARD = 1,
+  PRODUCER_IMPORTED_LAYOUT = 2,
+  SOURCE_FRAME_DESCRIPTION = 3,
+  EXECUTOR_SOURCE_FRAME = 4,
+  EXECUTOR_TARGET_FRAME = 5,
+  EXECUTOR_RENDER_PARAMS = 6,
+  EXECUTOR_RESOURCE_BORROW = 7,
+  EXECUTOR_WORK_RESERVATION = 8,
+};
+
 // Reason codes for the owner-thread queued VIDEO_GUI preparation bridge.
 // These are observations only and deliberately do not imply readiness or authority.
 enum class FlightQueuedPreparationReason : uint16_t
@@ -995,7 +1188,7 @@ private:
 class FlightRecorderTransitionDeduplicator
 {
 public:
-  static constexpr std::size_t SLOT_COUNT = 17;
+  static constexpr std::size_t SLOT_COUNT = 32;
   using Key = std::array<uint64_t, 16>;
 
   [[nodiscard]] bool ShouldRecord(std::size_t slot, const Key& key) noexcept
@@ -1124,16 +1317,46 @@ struct FlightGuiNavigationProvenance
   uint64_t applicationIteration{};
   uint64_t coalescedFromMutationIdentity{};
   uint64_t coalescedMutationCount{};
+  // The latest materialized navigation watermark is retained for subsequent animation frames.
+  // The fields above remain the pending mutation mailbox and are cleared after materialization.
+  uint64_t navigationEventWatermark{};
+  uint64_t watermarkInputIdentity{};
+  uint64_t watermarkApplicationIteration{};
 };
 //! Cross-owner diagnostic mailbox. This is observation only and never drives GUI state.
 [[nodiscard]] FlightGuiNavigationProvenance CurrentFlightGuiNavigationProvenance() noexcept;
 void SetCurrentFlightGuiNavigationMutationIdentity(uint64_t identity,
                                                    uint64_t inputIdentity = 0,
                                                    uint64_t applicationIteration = 0) noexcept;
+[[nodiscard]] uint64_t RecordFlightGuiNavigationFocusMutation(
+    uint64_t inputIdentity,
+    uint64_t applicationIteration,
+    uint64_t repeatOrdinal,
+    uint64_t actionIdentity,
+    int64_t windowId,
+    int64_t focusBefore,
+    int64_t focusAfter,
+    bool handled) noexcept;
 [[nodiscard]] uint64_t CurrentFlightGuiNavigationInputIdentity() noexcept;
 [[nodiscard]] uint64_t CurrentFlightGuiNavigationApplicationIteration() noexcept;
 void ClearCurrentFlightGuiNavigationProvenance() noexcept;
 void ClearCurrentFlightGuiNavigationProvenanceIfMatches(uint64_t mutationIdentity) noexcept;
+[[nodiscard]] bool ShouldRecordFlightGuiNavigationSample(
+    FlightGuiNavigationTraceStage stage, uint64_t navigationEventWatermark) noexcept;
+[[nodiscard]] bool ShouldRecordFlightGuiNavigationSnapshotSample(
+    FlightGuiNavigationTraceStage stage,
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept;
+[[nodiscard]] FlightGuiNavigationSnapshotSelection SelectFlightGuiNavigationSnapshot(
+    const FlightGuiNavigationSnapshotIdentity& identity,
+    FlightGuiNavigationSnapshotIdentity* previous = nullptr) noexcept;
+[[nodiscard]] bool IsSelectedFlightGuiNavigationSnapshot(
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept;
+void MarkFlightGuiNavigationOutputSubmitted(
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept;
+void MarkFlightGuiNavigationWsiSubmitted(
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept;
+[[nodiscard]] std::pair<bool, bool> FlightGuiNavigationSubmissionObservations(
+    const FlightGuiNavigationSnapshotIdentity& identity) noexcept;
 
 class FlightKeyRepeatOrdinalScope
 {

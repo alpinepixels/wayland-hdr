@@ -25,6 +25,28 @@ enum class VulkanPqOutputExecutorStatus
   MARKER_FAILED,
 };
 
+[[nodiscard]] inline const char* VulkanPqOutputExecutorStatusName(
+    VulkanPqOutputExecutorStatus status) noexcept
+{
+  switch (status)
+  {
+    case VulkanPqOutputExecutorStatus::SUCCESS: return "SUCCESS";
+    case VulkanPqOutputExecutorStatus::PENDING: return "PENDING";
+    case VulkanPqOutputExecutorStatus::COMPLETE: return "COMPLETE";
+    case VulkanPqOutputExecutorStatus::CONTAINED: return "CONTAINED";
+    case VulkanPqOutputExecutorStatus::INVALID_INPUT: return "INVALID_INPUT";
+    case VulkanPqOutputExecutorStatus::UNKNOWN_INPUT_ENVELOPE: return "UNKNOWN_INPUT_ENVELOPE";
+    case VulkanPqOutputExecutorStatus::INPUT_OUT_OF_SIGNAL_DOMAIN:
+      return "INPUT_OUT_OF_SIGNAL_DOMAIN";
+    case VulkanPqOutputExecutorStatus::OUTPUT_NOT_AVAILABLE: return "OUTPUT_NOT_AVAILABLE";
+    case VulkanPqOutputExecutorStatus::COMMAND_BEGIN_FAILED: return "COMMAND_BEGIN_FAILED";
+    case VulkanPqOutputExecutorStatus::COMMAND_END_FAILED: return "COMMAND_END_FAILED";
+    case VulkanPqOutputExecutorStatus::SUBMIT_FAILED: return "SUBMIT_FAILED";
+    case VulkanPqOutputExecutorStatus::MARKER_FAILED: return "MARKER_FAILED";
+  }
+  return "UNKNOWN_STATUS";
+}
+
 struct VulkanPqOutputRequest
 {
   VulkanCompositionTargetLease sourceLease;

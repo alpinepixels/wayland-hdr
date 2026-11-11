@@ -4,17 +4,19 @@
  */
 
 #include "LibplaceboSourceFrameDescription.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "LibPlaceboUtils.h"
 #include "LibplaceboFELCapability.h"
 #include "LibplaceboHdr10PlusCapability.h"
 #include "LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "utils/VulkanDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <iterator>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -190,26 +192,44 @@ bool CopyDolbyVisionReshape(const KODI::VIDEO::DolbyVisionReshapeState& source,
 #if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
   if (residualFel)
   {
+    const double coefficientScale = std::ldexp(1.0, -source.coefficientLog2Denominator);
+#if PL_API_VER < 387
     const double elScale = 1.0 / (static_cast<double>(UINT64_C(1) << source.enhancementLayerBitDepth) -
                                   1.0);
-    const double coefficientScale = std::ldexp(1.0, -source.coefficientLog2Denominator);
     const double slopeScale =
         (static_cast<double>(UINT64_C(1) << source.enhancementLayerBitDepth) - 1.0) *
         coefficientScale;
+#endif
     destination.nlq_active = true;
     for (std::size_t component = 0; component < source.nlq.size(); ++component)
     {
       const auto& input = source.nlq[component];
       auto& output = destination.nlq[component];
+#if PL_API_VER >= 387
+      // libplacebo 7.387 dequantizes in EL code units:
+      //   rr = e - offset
+      //   residual = sign(rr) * ((|rr| - 0.5) * deadzone_slope + deadzone_threshold)
+      // bounded to [-hdr_in_max, hdr_in_max]. The offset is therefore the raw
+      // nlq_offset code, and slope, threshold and bound are only divided by the
+      // coefficient denominator. This matches pl_map_avdovi_metadata(). Passing
+      // the pre-387 normalized offset here makes every EL sample a large
+      // positive residual on all three components.
+      output.offset = static_cast<float>(input.offset);
+      output.deadzone_slope =
+          static_cast<float>(coefficientScale * static_cast<double>(input.linearDeadzoneSlope));
+      output.deadzone_threshold = static_cast<float>(
+          coefficientScale * static_cast<double>(input.linearDeadzoneThreshold));
+      // Kodi's owned inputMaximum is the unscaled VDR code value from the parsed RPU.
+      output.hdr_in_max = static_cast<float>(coefficientScale * input.inputMaximum);
+#else
+      // API 367-386: offset normalized by the EL code range, with the EL code
+      // range folded into the slope and the half-code correction folded into
+      // the threshold.
       output.offset = static_cast<float>(elScale * input.offset);
       output.deadzone_slope = static_cast<float>(slopeScale * input.linearDeadzoneSlope);
       output.deadzone_threshold = static_cast<float>(
           coefficientScale * (static_cast<double>(input.linearDeadzoneThreshold) -
                               0.5 * static_cast<double>(input.linearDeadzoneSlope)));
-#if PL_API_VER >= 387
-      // 7.387 uses this bound when composing FEL residuals. Kodi's owned
-      // inputMaximum is the unscaled VDR code value from the parsed RPU.
-      output.hdr_in_max = static_cast<float>(coefficientScale * input.inputMaximum);
 #endif
     }
   }
@@ -307,45 +327,66 @@ bool IsDolbyVision(KODI::VIDEO::VideoSourceClassification classification)
  * not discarded: it remains a source fact and is permitted here only as an
  * explicitly classified base-layer fallback, never as full reconstruction.
  */
-bool IsAuthorizedCompatibleDolbyVisionBaseLayerDirectPresentation(
-    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
-    const LibplaceboImportedResourceLayout& importedLayout)
+const char* CompatibleDolbyVisionBaseLayerDirectPresentationFailure(
+    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization)
 {
   using namespace KODI::VIDEO;
   const auto& source = authorization.source;
-  if (!authorization.IsGenerationQualified() ||
-      authorization.disposition != PolicyDisposition::SAFE_FALLBACK ||
-      authorization.execution != ColorExecutionDisposition::SAFE_FALLBACK ||
-      authorization.safeFallbackExecution != SafeFallbackExecution::DIRECT_PRESENTATION ||
-      !source.IsStructurallyValid() || !source.dolbyVision ||
-      source.dolbyVision->baseLayerCompatibility !=
-          DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE ||
-      authorization.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
-      authorization.desiredOutput.mode != VideoOutputMode::HDR_PQ ||
-      !importedLayout.IsStructurallyValid() ||
-      source.layout.kind != importedLayout.sourceLayoutKind ||
-      source.layout.decodedWidth != importedLayout.decodedWidth ||
-      source.layout.decodedHeight != importedLayout.decodedHeight ||
-      source.layout.packing.sampleDepth != importedLayout.sampleDepth ||
-      source.layout.packing.storageDepth != importedLayout.storageDepth ||
-      source.layout.packing.bitShift != importedLayout.bitShift ||
-      authorization.visibleCrop.left != source.layout.cropLeft ||
-      authorization.visibleCrop.top != source.layout.cropTop ||
-      authorization.visibleCrop.right != source.layout.cropRight ||
-      authorization.visibleCrop.bottom != source.layout.cropBottom)
-  {
-    return false;
-  }
-
+  if (!authorization.IsGenerationQualified()) return "DIRECT_AUTHORIZATION_NOT_GENERATION_QUALIFIED";
+  if (authorization.disposition != PolicyDisposition::SAFE_FALLBACK)
+    return "DIRECT_DISPOSITION_NOT_SAFE_FALLBACK";
+  if (authorization.execution != ColorExecutionDisposition::SAFE_FALLBACK)
+    return "DIRECT_EXECUTION_NOT_SAFE_FALLBACK";
+  if (authorization.safeFallbackExecution != SafeFallbackExecution::DIRECT_PRESENTATION)
+    return "DIRECT_FALLBACK_NOT_DIRECT_PRESENTATION";
+  if (!source.IsStructurallyValid()) return "DIRECT_SOURCE_COLOR_INVALID";
+  if (!source.dolbyVision) return "DV_METADATA_ABSENT";
+  if (source.dolbyVision->baseLayerCompatibility !=
+      DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE)
+    return "DV_BASE_NOT_HDR10_COMPATIBLE";
+  if (authorization.desiredOutput.encoding != OutputEncoding::PQ_BT2020)
+    return "DIRECT_OUTPUT_ENCODING_NOT_PQ_BT2020";
+  if (authorization.desiredOutput.mode != VideoOutputMode::HDR_PQ)
+    return "DIRECT_OUTPUT_MODE_NOT_HDR_PQ";
   switch (source.classification)
   {
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
-    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       break;
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    {
+      const auto& processing = authorization.processing;
+      if (source.dolbyVision->profile != 8) return "DV_PROFILE_NOT_8";
+      if (source.dolbyVision->compatibilityId != 1) return "DV_COMPATIBILITY_ID_NOT_1";
+      if (!source.dolbyVision->baseLayerPresent) return "DV_BASE_LAYER_ABSENT";
+      if (source.dolbyVision->enhancementLayerPresent) return "DV_ENHANCEMENT_LAYER_PRESENT";
+      if (source.dolbyVision->residualRequirement != DolbyVisionResidualRequirement::NONE)
+        return "DV_RESIDUAL_REQUIREMENT_NOT_NONE";
+      if (source.encoding.primaries != AVCOL_PRI_BT2020) return "SOURCE_PRIMARIES_NOT_BT2020";
+      if (source.encoding.transfer != AVCOL_TRC_SMPTE2084) return "SOURCE_TRANSFER_NOT_PQ";
+      if (source.encoding.matrix != AVCOL_SPC_BT2020_NCL) return "SOURCE_MATRIX_NOT_BT2020_NCL";
+      if (processing.path != ProcessingPath::DIRECT) return "PROCESSING_PATH_NOT_DIRECT";
+      if (processing.dolbyVisionReshape != DolbyVisionReshapeMode::OPTIONAL_SKIP)
+        return "RESHAPE_NOT_OPTIONAL_SKIP";
+      if (processing.toneMap != ToneMapMode::NONE) return "TONE_MAP_NOT_NONE";
+      if (processing.dynamicMetadata != DynamicMetadataMode::NONE)
+        return "DYNAMIC_METADATA_NOT_NONE";
+      if (processing.colorMap.mode != VideoColorMapMode::LIBPLACEBO_DEFAULTS)
+        return "COLOR_MAP_NOT_LIBPLACEBO_DEFAULTS";
+      if (processing.colorMap.toneMapMethod != VideoToneMapMethod::OFF)
+        return "COLOR_MAP_TONE_MAP_NOT_OFF";
+      if (processing.colorMap.toneMapParameter != 1.0) return "COLOR_MAP_TONE_MAP_PARAMETER_NOT_DEFAULT";
+      if (processing.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED)
+        return "COLOR_MAP_PEAK_DETECTION_ENABLED";
+      if (processing.fallback.mode != VideoColorFallbackMode::NONE)
+        return "FALLBACK_MODE_NOT_NONE";
+      if (processing.fallback.allowedTriggers != VideoColorFallbackTrigger::NONE)
+        return "FALLBACK_TRIGGERS_NOT_NONE";
+      break;
+    }
     case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
       if (source.dolbyVision->compatibilityId != 1)
-        return false;
+        return "DV10_COMPATIBILITY_ID_NOT_1";
       break;
     case VideoSourceClassification::UNKNOWN:
     case VideoSourceClassification::CONTRADICTORY:
@@ -355,13 +396,15 @@ bool IsAuthorizedCompatibleDolbyVisionBaseLayerDirectPresentation(
     case VideoSourceClassification::HLG:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
-      return false;
+      return "SOURCE_CLASSIFICATION_NOT_DIRECT_DV_BASE";
   }
 
   // REQUIRED residual data is meaningful only for Profile 7's BL+EL source
   // model. Its presence does not turn this fallback into reconstruction.
   return source.dolbyVision->residualRequirement != DolbyVisionResidualRequirement::REQUIRED ||
-         (source.dolbyVision->profile == 7 && source.dolbyVision->enhancementLayerPresent);
+                 (source.dolbyVision->profile == 7 && source.dolbyVision->enhancementLayerPresent)
+             ? nullptr
+             : "REQUIRED_RESIDUAL_WITHOUT_P7_ENHANCEMENT_LAYER";
 }
 
 bool PopulateBackendLayout(const LibplaceboImportedResourceLayout& imported,
@@ -383,45 +426,259 @@ bool PopulateBackendLayout(const LibplaceboImportedResourceLayout& imported,
   }
   return true;
 }
+
+struct SourceGeometryValidation
+{
+  LibplaceboSourceFrameDescriptionStatus status{
+      LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT};
+  KODI::VIDEO::VideoColorCropRectangle crop{};
+  const char* failure{"GEOMETRY_NOT_VALIDATED"};
+};
+
+bool SameImportedLayout(const KODI::VIDEO::VideoColorImportedLayout& left,
+                        const KODI::VIDEO::VideoColorImportedLayout& right)
+{
+  if (left.importedTextureCount != right.importedTextureCount ||
+      left.libplaceboPlaneCount != right.libplaceboPlaneCount ||
+      left.packing.sampleDepth != right.packing.sampleDepth ||
+      left.packing.storageDepth != right.packing.storageDepth ||
+      left.packing.bitShift != right.packing.bitShift ||
+      left.packing.alignment != right.packing.alignment)
+    return false;
+
+  for (std::size_t index = 0; index < left.importedTextureCount; ++index)
+  {
+    const auto& a = left.planes[index];
+    const auto& b = right.planes[index];
+    if (a.componentCount != b.componentCount || a.widthShift != b.widthShift ||
+        a.heightShift != b.heightShift)
+      return false;
+  }
+  return true;
+}
+
+uint64_t PlaneExtent(uint32_t extent, uint8_t shift)
+{
+  const uint64_t divisor = UINT64_C(1) << shift;
+  return (static_cast<uint64_t>(extent) + divisor - 1) / divisor;
+}
+
+SourceGeometryValidation ValidateSourceGeometry(
+    const KODI::VIDEO::VideoColorRenderRequest& request,
+    const LibplaceboImportedResourceLayout& importedLayout)
+{
+  using namespace KODI::VIDEO;
+  SourceGeometryValidation result;
+  const auto& source = request.source;
+  const auto& layout = source.layout;
+  if (!layout.IsStructurallyValid())
+  {
+    result.failure = "SOURCE_LAYOUT_NOT_STRUCTURALLY_VALID";
+    return result;
+  }
+  if (!importedLayout.IsStructurallyValid())
+  {
+    result.failure = "IMPORTED_LAYOUT_NOT_STRUCTURALLY_VALID";
+    return result;
+  }
+  if (layout.kind != importedLayout.sourceLayoutKind)
+  {
+    result.failure = "SOURCE_LAYOUT_KIND_MISMATCH";
+    return result;
+  }
+  if (layout.planeCount != importedLayout.planes.size())
+  {
+    result.failure = "SOURCE_IMPORTED_PLANE_COUNT_MISMATCH";
+    return result;
+  }
+  if (layout.sampleDepth != importedLayout.sampleDepth ||
+      layout.packing.sampleDepth != importedLayout.sampleDepth)
+  {
+    result.failure = "SOURCE_SAMPLE_DEPTH_MISMATCH";
+    return result;
+  }
+  if (layout.storageDepth != importedLayout.storageDepth ||
+      layout.packing.storageDepth != importedLayout.storageDepth)
+  {
+    result.failure = "SOURCE_STORAGE_DEPTH_MISMATCH";
+    return result;
+  }
+  if (layout.packing.bitShift != importedLayout.bitShift)
+  {
+    result.failure = "SOURCE_BIT_SHIFT_MISMATCH";
+    return result;
+  }
+
+  const bool exactDecodedExtent = layout.decodedWidth == importedLayout.decodedWidth &&
+                                  layout.decodedHeight == importedLayout.decodedHeight;
+  const bool physicalContainsDecoded = importedLayout.decodedWidth >= layout.decodedWidth &&
+                                       importedLayout.decodedHeight >= layout.decodedHeight;
+  const bool physicalContainsCoded = importedLayout.decodedWidth >= layout.codedWidth &&
+                                     importedLayout.decodedHeight >= layout.codedHeight;
+  if (!physicalContainsDecoded)
+  {
+    result.failure = "ALLOCATION_BELOW_DECODED_EXTENT";
+    return result;
+  }
+  if (layout.kind != VideoSourceLayoutKind::HARDWARE_PLANES && !exactDecodedExtent)
+  {
+    result.failure = "SOFTWARE_ALLOCATION_MUST_MATCH_DECODED_EXTENT";
+    return result;
+  }
+  if (layout.kind == VideoSourceLayoutKind::HARDWARE_PLANES && !physicalContainsCoded)
+  {
+    result.failure = "HARDWARE_ALLOCATION_BELOW_CODED_EXTENT";
+    return result;
+  }
+  if (!exactDecodedExtent && !layout.pixelStructure.IsSpecified())
+  {
+    result.failure = "PADDING_WITHOUT_SOURCE_PIXEL_STRUCTURE";
+    return result;
+  }
+
+  const char* importedLayoutFailure{};
+  const auto qualifiedImported = ToQualifiedImportedLayout(importedLayout, &importedLayoutFailure);
+  if (!qualifiedImported)
+  {
+    result.failure =
+        importedLayoutFailure ? importedLayoutFailure : "IMPORTED_PLANE_GEOMETRY_UNQUALIFIED";
+    return result;
+  }
+  if (!HasExactImportedPacking(source, *qualifiedImported))
+  {
+    result.failure = "SOURCE_IMPORTED_PACKING_MISMATCH";
+    return result;
+  }
+  if (!request.importedLayout.IsStructurallyValid() ||
+      !SameImportedLayout(request.importedLayout, *qualifiedImported))
+  {
+    result.failure = "REQUEST_IMPORTED_TOPOLOGY_MISMATCH";
+    return result;
+  }
+
+  if (layout.pixelStructure.IsSpecified())
+  {
+    const auto& structure = layout.pixelStructure;
+    if (!structure.IsStructurallyValid() ||
+        structure.planeCount != qualifiedImported->importedTextureCount)
+    {
+      result.failure = "SOURCE_PIXEL_STRUCTURE_PLANE_COUNT_MISMATCH";
+      return result;
+    }
+    for (std::size_t index = 0; index < structure.planeCount; ++index)
+    {
+      const auto& sourcePlane = structure.planes[index];
+      const auto& importedPlane = qualifiedImported->planes[index];
+      if (sourcePlane.componentCount != importedPlane.componentCount ||
+          sourcePlane.widthShift != importedPlane.widthShift ||
+          sourcePlane.heightShift != importedPlane.heightShift)
+      {
+        result.failure = "SOURCE_IMPORTED_CHROMA_OR_COMPONENT_LAYOUT_MISMATCH";
+        return result;
+      }
+    }
+    std::array<uint8_t, 4> componentIndexPerPlane{};
+    for (std::size_t index = 0; index < structure.componentCount; ++index)
+    {
+      const auto& sourceComponent = structure.components[index];
+      if (sourceComponent.planeIndex >= structure.planeCount ||
+          sourceComponent.sampleDepth != layout.sampleDepth ||
+          sourceComponent.bitShift != layout.packing.bitShift)
+      {
+        result.failure = "SOURCE_COMPONENT_PACKING_MISMATCH";
+        return result;
+      }
+      const auto planeIndex = sourceComponent.planeIndex;
+      const auto componentIndex = componentIndexPerPlane[planeIndex]++;
+      const auto& importedPlane = importedLayout.planes[planeIndex];
+      if (componentIndex >= importedPlane.componentCount ||
+          importedPlane.componentMapping[componentIndex] !=
+              LibplaceboChannelForSourceSemantic(sourceComponent.semantic))
+      {
+        result.failure = "SOURCE_IMPORTED_COMPONENT_MAPPING_MISMATCH";
+        return result;
+      }
+    }
+  }
+
+  if (request.visibleCrop.left != layout.cropLeft || request.visibleCrop.top != layout.cropTop ||
+      request.visibleCrop.right != layout.cropRight ||
+      request.visibleCrop.bottom != layout.cropBottom)
+  {
+    result.status = LibplaceboSourceFrameDescriptionStatus::INVALID_CROP;
+    result.failure = "VISIBLE_CROP_SOURCE_LAYOUT_MISMATCH";
+    return result;
+  }
+
+  VideoColorBackendLayout backend;
+  if (!PopulateBackendLayout(importedLayout, backend))
+  {
+    result.failure = "IMPORTED_BACKEND_LAYOUT_INVALID";
+    return result;
+  }
+  for (std::size_t index = 0; index < qualifiedImported->importedTextureCount; ++index)
+  {
+    const auto& plane = backend.planes[index];
+    const auto& topology = qualifiedImported->planes[index];
+    if (plane.width < PlaneExtent(layout.codedWidth, topology.widthShift) ||
+        plane.height < PlaneExtent(layout.codedHeight, topology.heightShift))
+    {
+      result.failure = "IMPORTED_PLANE_BELOW_CODED_EXTENT";
+      return result;
+    }
+  }
+
+  if (!ResolveVideoColorCrop(request, backend, result.crop))
+  {
+    result.status = LibplaceboSourceFrameDescriptionStatus::INVALID_CROP;
+    result.failure = "VISIBLE_CROP_OR_PLANE_CONTAINMENT_INVALID";
+    return result;
+  }
+  result.status = LibplaceboSourceFrameDescriptionStatus::SUCCESS;
+  result.failure = nullptr;
+  return result;
+}
 } // namespace
 
 LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
     const KODI::VIDEO::VideoColorRenderRequest& request,
     const LibplaceboImportedResourceLayout& importedLayout,
-    pl_frame& frame)
+    pl_frame& frame,
+    const char** rejectionPredicate)
 {
+  if (rejectionPredicate)
+    *rejectionPredicate = nullptr;
   if (!request.source.IsStructurallyValid() || !importedLayout.IsStructurallyValid())
   {
+    if (rejectionPredicate)
+      *rejectionPredicate = !request.source.IsStructurallyValid()
+                                ? "SOURCE_COLOR_STATE_NOT_STRUCTURALLY_VALID"
+                                : "IMPORTED_LAYOUT_NOT_STRUCTURALLY_VALID";
     if (IsS084DolbyVisionFelProcessingAdmitted(request))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL source-frame rejected predicate=SOURCE_OR_IMPORTED_LAYOUT_INVALID "
-                 "sourceValid={} importedLayoutValid={}",
-                 request.source.IsStructurallyValid(), importedLayout.IsStructurallyValid());
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "STAGE5-FEL source-frame rejected predicate=SOURCE_OR_IMPORTED_LAYOUT_INVALID "
+          "sourceValid={} importedLayoutValid={}",
+          request.source.IsStructurallyValid(), importedLayout.IsStructurallyValid());
     }
     return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
   }
-  const auto& sourceLayout = request.source.layout;
-  const bool exactDecodedExtent =
-      sourceLayout.decodedWidth == importedLayout.decodedWidth &&
-      sourceLayout.decodedHeight == importedLayout.decodedHeight;
-  // Vulkan/libplacebo may map the full allocation (coded/padded storage) while
-  // the qualified decoded extent denotes the visible AVFrame coordinate space.
-  // Accept padding only with explicit hardware allocation and coded extent
-  // evidence; software paths retain exact decoded-dimension matching.
-  const bool qualifiedHardwarePadding =
-      sourceLayout.kind == KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES &&
-      importedLayout.decodedWidth >= sourceLayout.decodedWidth &&
-      importedLayout.decodedHeight >= sourceLayout.decodedHeight &&
-      importedLayout.decodedWidth >= sourceLayout.codedWidth &&
-      importedLayout.decodedHeight >= sourceLayout.codedHeight;
-  if (sourceLayout.kind != importedLayout.sourceLayoutKind ||
-      !(exactDecodedExtent || qualifiedHardwarePadding) ||
-      sourceLayout.packing.sampleDepth != importedLayout.sampleDepth ||
-      sourceLayout.packing.storageDepth != importedLayout.storageDepth ||
-      sourceLayout.packing.bitShift != importedLayout.bitShift)
+  const auto geometry = ValidateSourceGeometry(request, importedLayout);
+  if (geometry.status != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
   {
-    return LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT;
+    if (rejectionPredicate)
+      *rejectionPredicate = geometry.failure;
+    if (IsS084DolbyVisionFelProcessingAdmitted(request))
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "STAGE5-FEL source-frame rejected predicate=SOURCE_GEOMETRY failure={} "
+          "sourceDecoded={}x{} sourceCoded={}x{} importedAllocation={}x{} "
+          "planes={}",
+          geometry.failure, request.source.layout.decodedWidth, request.source.layout.decodedHeight,
+          request.source.layout.codedWidth, request.source.layout.codedHeight,
+          importedLayout.decodedWidth, importedLayout.decodedHeight, importedLayout.planes.size());
+    return geometry.status;
   }
 
   // A qualified Dolby Vision reshape constructs the authoritative libplacebo
@@ -474,22 +731,8 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
     return LibplaceboSourceFrameDescriptionStatus::INVALID_DYNAMIC_METADATA;
   }
 
-  KODI::VIDEO::VideoColorBackendLayout backend;
-  KODI::VIDEO::VideoColorCropRectangle crop;
-  const bool backendLayoutValid = PopulateBackendLayout(importedLayout, backend);
-  const bool cropResolved =
-      backendLayoutValid && KODI::VIDEO::ResolveVideoColorCrop(request, backend, crop);
-  if (!cropResolved)
-  {
-    if (IsS084DolbyVisionFelProcessingAdmitted(request))
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL source-frame rejected predicate=SOURCE_CROP_RESOLUTION "
-                 "backendLayoutValid={}",
-                 backendLayoutValid);
-    return LibplaceboSourceFrameDescriptionStatus::INVALID_CROP;
-  }
-  frame.crop = {static_cast<float>(crop.x0), static_cast<float>(crop.y0),
-                static_cast<float>(crop.x1), static_cast<float>(crop.y1)};
+  frame.crop = {static_cast<float>(geometry.crop.x0), static_cast<float>(geometry.crop.y0),
+                static_cast<float>(geometry.crop.x1), static_cast<float>(geometry.crop.y1)};
   frame.rotation = PL_ROTATION_0;
   if (ShouldApplySourceChromaLocation(request.source.layout))
     ApplyChromaLocation(request.source.encoding.chromaLocation, importedLayout, frame);
@@ -499,26 +742,48 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
 LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDirectSourceFrameDescription(
     const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
     const LibplaceboImportedResourceLayout& importedLayout,
-    pl_frame& frame)
+    pl_frame& frame,
+    const char** rejectionPredicate)
 {
+  if (rejectionPredicate)
+    *rejectionPredicate = nullptr;
   const auto& source = authorization.source;
-  if (!authorization.IsGenerationQualified() || !source.IsStructurallyValid() ||
-      !importedLayout.IsStructurallyValid() ||
-      source.layout.kind != importedLayout.sourceLayoutKind ||
-      source.layout.decodedWidth != importedLayout.decodedWidth ||
-      source.layout.decodedHeight != importedLayout.decodedHeight ||
-      source.layout.packing.sampleDepth != importedLayout.sampleDepth ||
-      source.layout.packing.storageDepth != importedLayout.storageDepth ||
-      source.layout.packing.bitShift != importedLayout.bitShift ||
-      authorization.visibleCrop.left != source.layout.cropLeft ||
+  const auto reject = [rejectionPredicate](const char* predicate)
+  {
+    if (rejectionPredicate)
+      *rejectionPredicate = predicate;
+    return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
+  };
+  if (!authorization.IsGenerationQualified()) return reject("DIRECT_AUTHORIZATION_NOT_GENERATION_QUALIFIED");
+  if (!source.IsStructurallyValid()) return reject("DIRECT_SOURCE_COLOR_INVALID");
+  if (authorization.visibleCrop.left != source.layout.cropLeft ||
       authorization.visibleCrop.top != source.layout.cropTop ||
       authorization.visibleCrop.right != source.layout.cropRight ||
-      authorization.visibleCrop.bottom != source.layout.cropBottom ||
-      source.classification == KODI::VIDEO::VideoSourceClassification::HDR10_PLUS ||
-      (IsDolbyVisionClassification(source.classification) &&
-       !IsAuthorizedCompatibleDolbyVisionBaseLayerDirectPresentation(authorization, importedLayout)))
+      authorization.visibleCrop.bottom != source.layout.cropBottom)
+    return reject("AUTHORIZATION_CROP_SOURCE_CROP_MISMATCH");
+  auto request = authorization.ToRenderRequest();
+  const char* importedLayoutFailure{};
+  const auto qualifiedImported = ToQualifiedImportedLayout(importedLayout, &importedLayoutFailure);
+  if (!qualifiedImported)
+    return reject(importedLayoutFailure ? importedLayoutFailure : "IMPORTED_LAYOUT_INVALID");
+  request.importedLayout = *qualifiedImported;
+  const auto geometry = ValidateSourceGeometry(request, importedLayout);
+  if (geometry.status != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
   {
-    return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
+    if (source.layout.decodedWidth != importedLayout.decodedWidth &&
+        importedLayout.decodedWidth < source.layout.decodedWidth)
+      return reject("SOURCE_DECODED_WIDTH_MISMATCH");
+    if (source.layout.decodedHeight != importedLayout.decodedHeight &&
+        importedLayout.decodedHeight < source.layout.decodedHeight)
+      return reject("SOURCE_DECODED_HEIGHT_MISMATCH");
+    return reject(geometry.failure ? geometry.failure : "SOURCE_GEOMETRY_INVALID");
+  }
+  if (source.classification == KODI::VIDEO::VideoSourceClassification::HDR10_PLUS)
+    return reject("HDR10_PLUS_REJECTED_BY_DIRECT_ROUTE");
+  if (IsDolbyVisionClassification(source.classification))
+  {
+    if (const char* failure = CompatibleDolbyVisionBaseLayerDirectPresentationFailure(authorization))
+      return reject(failure);
   }
 
   frame.repr.sys = ResolveSourceColorSystem(source.layout,
@@ -543,10 +808,8 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDirectSourceFrameDescri
   frame.color.primaries = AvToPlPrimaries(source.encoding.primaries);
   frame.color.transfer = AvToPlTransfer(source.encoding.transfer);
   MapStaticMetadata(source.staticMetadata, frame.color.hdr);
-  frame.crop = {static_cast<float>(authorization.visibleCrop.left),
-                static_cast<float>(authorization.visibleCrop.top),
-                static_cast<float>(source.layout.decodedWidth - authorization.visibleCrop.right),
-                static_cast<float>(source.layout.decodedHeight - authorization.visibleCrop.bottom)};
+  frame.crop = {static_cast<float>(geometry.crop.x0), static_cast<float>(geometry.crop.y0),
+                static_cast<float>(geometry.crop.x1), static_cast<float>(geometry.crop.y1)};
   frame.rotation = PL_ROTATION_0;
   if (ShouldApplySourceChromaLocation(source.layout))
     ApplyChromaLocation(source.encoding.chromaLocation, importedLayout, frame);

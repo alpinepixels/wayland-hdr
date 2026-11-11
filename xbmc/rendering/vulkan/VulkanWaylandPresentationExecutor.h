@@ -125,6 +125,10 @@ public:
   {
     m_diagnosticOpportunityIdentity = identity;
   }
+  void SetPresentationFeedbackIdentity(uint64_t identity) noexcept
+  {
+    m_presentationFeedbackIdentity = identity;
+  }
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
   [[nodiscard]] VulkanWaylandPresentationInvalidInput InvalidInputReason() const noexcept
   {
@@ -154,6 +158,7 @@ private:
   VulkanCommandRecording m_recording;
   VulkanCommandOrigin m_commandOrigin;
   uint64_t m_diagnosticOpportunityIdentity{};
+  uint64_t m_presentationFeedbackIdentity{};
   bool m_acquireAttempted{};
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};

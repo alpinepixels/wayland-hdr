@@ -69,6 +69,9 @@ struct VulkanGuiCurrentContentIdentity
   uint64_t navigationMutationIdentity{};
   uint64_t inputIdentity{};
   uint64_t applicationIteration{};
+  uint64_t navigationEventWatermark{};
+  uint64_t watermarkInputIdentity{};
+  uint64_t watermarkApplicationIteration{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -143,7 +146,10 @@ private:
                                 uint64_t consumerLeaseIdentity,
                                 uint64_t navigationMutationIdentity,
                                 uint64_t inputIdentity,
-                                uint64_t applicationIteration) noexcept;
+                                uint64_t applicationIteration,
+                                uint64_t navigationEventWatermark,
+                                uint64_t watermarkInputIdentity,
+                                uint64_t watermarkApplicationIteration) noexcept;
   VulkanGuiTargetPool* m_pool{};
   VulkanGuiTargetSlotIdentity m_identity;
   VkExtent2D m_extent{};
@@ -154,6 +160,9 @@ private:
   uint64_t m_navigationMutationIdentity{};
   uint64_t m_inputIdentity{};
   uint64_t m_applicationIteration{};
+  uint64_t m_navigationEventWatermark{};
+  uint64_t m_watermarkInputIdentity{};
+  uint64_t m_watermarkApplicationIteration{};
   bool m_active{};
 };
 
@@ -175,6 +184,9 @@ public:
   [[nodiscard]] uint64_t NavigationMutationIdentity() const noexcept;
   [[nodiscard]] uint64_t InputIdentity() const noexcept;
   [[nodiscard]] uint64_t ApplicationIteration() const noexcept;
+  [[nodiscard]] uint64_t NavigationEventWatermark() const noexcept;
+  [[nodiscard]] uint64_t WatermarkInputIdentity() const noexcept;
+  [[nodiscard]] uint64_t WatermarkApplicationIteration() const noexcept;
   [[nodiscard]] KODI::VIDEO::LinearSignalEnvelope SignalEnvelope() const noexcept;
   [[nodiscard]] bool PremultipliedAlpha() const noexcept;
   [[nodiscard]] const VulkanGuiTargetSlotIdentity& Identity() const noexcept { return m_identity; }
@@ -293,11 +305,15 @@ private:
     uint64_t applicationIteration{};
     uint64_t navigationCoalescedFromMutationIdentity{};
     uint64_t navigationCoalescedMutationCount{};
+    uint64_t navigationEventWatermark{};
+    uint64_t watermarkInputIdentity{};
+    uint64_t watermarkApplicationIteration{};
     VulkanGuiTargetSlotIdentity identity;
     VulkanCompletionToken guiToken;
     uint64_t guiSequence{};
     std::vector<ConsumerUse> consumers;
     bool contentValid{};
+    bool navigationSnapshotSelected{};
     std::unique_ptr<VulkanGuiPixelProbe> pixelProbe;
     std::optional<VulkanGuiPixelProbeSelection> pixelProbeSelection;
     VulkanCompletionToken pixelProbeToken;

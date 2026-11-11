@@ -15,6 +15,7 @@
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoPresentationGeometry.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
+#include "windowing/RuntimeOutputRequest.h"
 
 #include "DebugInfo.h"
 #include "RenderInfo.h"
@@ -806,6 +807,13 @@ public:
       const KODI::VIDEO::OutputImageDescriptionContract* /*imageDescription*/)
   {
     return SubmitColorOutputSignal(output);
+  }
+  virtual KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignalForRuntimeRequest(
+      const KODI::VIDEO::VideoOutputColorState& output,
+      const KODI::VIDEO::OutputImageDescriptionContract* imageDescription,
+      const KODI::WINDOWING::RuntimeOutputRequest* /*runtimeOutputRequest*/)
+  {
+    return SubmitColorOutputSignal(output, imageDescription);
   }
 
   // Bounded ownership query; see the RenderManager ownership-lock contract above.

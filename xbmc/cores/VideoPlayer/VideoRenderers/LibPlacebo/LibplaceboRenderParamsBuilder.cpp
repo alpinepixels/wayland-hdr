@@ -24,6 +24,8 @@ constexpr uint32_t HDR10_CONTAINMENT_OUTPUT_STAGE = PL_HOOK_OUTPUT;
 constexpr uint32_t HDR10_CONTAINMENT_REQUIRED_STAGES =
     HDR10_CONTAINMENT_RGB_STAGE | HDR10_CONTAINMENT_OUTPUT_STAGE;
 constexpr uint64_t HDR10_CONTAINMENT_HOOK_SIGNATURE = UINT64_C(0x4b4f444948445031);
+constexpr uint32_t PQ_OUTPUT_DOMAIN_REQUIRED_STAGES = PL_HOOK_OUTPUT;
+constexpr uint64_t PQ_OUTPUT_DOMAIN_HOOK_SIGNATURE = UINT64_C(0x4b4f444950514f44);
 constexpr uint32_t SDR_TO_PQ_REFERENCE_WHITE_REQUIRED_STAGES = PL_HOOK_OUTPUT;
 constexpr uint64_t SDR_TO_PQ_REFERENCE_WHITE_HOOK_SIGNATURE = UINT64_C(0x4b4f444953505131);
 static_assert(KODI::VIDEO::HDR10_PQ_COMPONENT_MIN == 0.0 &&
@@ -43,6 +45,52 @@ pl_hook_res FailedHdr10ContainmentHook() noexcept
 }
 
 void ResetHdr10Containment(void* priv)
+{
+  auto* const state = static_cast<ContainmentState*>(priv);
+  if (state)
+    state->appliedStages = 0;
+}
+
+pl_hook_res ApplyPqOutputDomainContainment(void* priv, const pl_hook_params* params)
+{
+  auto* const state = static_cast<ContainmentState*>(priv);
+  if (!state || !state->enabled || !params || !params->sh ||
+      params->stage != PL_HOOK_OUTPUT || params->repr.sys != PL_COLOR_SYSTEM_RGB ||
+      params->color.primaries != PL_COLOR_PRIM_BT_2020 ||
+      params->color.transfer != PL_COLOR_TRC_LINEAR || params->components < 3)
+    return FailedHdr10ContainmentHook();
+
+  // OUTPUT is after libplacebo color management. For Kodi's linear BT.2020
+  // target, constrain only values that the downstream PQ encoder cannot
+  // represent. Invalid non-finite intermediates receive an unmistakable
+  // magenta fault sentinel; they are never treated as ordinary black or white.
+  constexpr const char* body =
+      "const float kodiPqMax = 10000.0 / 203.0;\n"
+      "if (any(isnan(color.rgb)) || any(isinf(color.rgb))) {\n"
+      "  color.rgb = vec3(kodiPqMax, 0.0, kodiPqMax);\n"
+      "} else {\n"
+      "  color.rgb = clamp(color.rgb, vec3(0.0), vec3(kodiPqMax));\n"
+      "}";
+  pl_custom_shader shader{};
+  shader.description = "Kodi qualified linear BT.2020 PQ output domain";
+  shader.body = body;
+  shader.input = PL_SHADER_SIG_COLOR;
+  shader.output = PL_SHADER_SIG_COLOR;
+  if (!pl_shader_custom(params->sh, &shader))
+    return FailedHdr10ContainmentHook();
+
+  state->appliedStages |= static_cast<uint32_t>(PL_HOOK_OUTPUT);
+  pl_hook_res result{};
+  result.output = PL_HOOK_SIG_COLOR;
+  result.sh = params->sh;
+  result.repr = params->repr;
+  result.color = params->color;
+  result.components = params->components;
+  result.rect = params->rect;
+  return result;
+}
+
+void ResetPqOutputDomainContainment(void* priv)
 {
   auto* const state = static_cast<ContainmentState*>(priv);
   if (state)
@@ -170,6 +218,27 @@ bool IsOnlySdrToPqReferenceWhiteHook(const pl_render_params& params)
          hook->reset == ResetSdrToPqReferenceWhite && hook->priv != nullptr;
 }
 
+bool IsPqLinearCompositionOutput(const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  using namespace KODI::VIDEO;
+  const bool operationHasAdditionalProcessing =
+      request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::NONE ||
+      request.processing.toneMap != ToneMapMode::NONE ||
+      request.processing.dynamicMetadata != DynamicMetadataMode::NONE ||
+      request.processing.colorMap.mode != VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  return operationHasAdditionalProcessing &&
+         request.execution == ColorExecutionDisposition::QUALIFIED &&
+         request.disposition == PolicyDisposition::SUPPORTED &&
+         request.safeFallbackExecution == SafeFallbackExecution::NONE &&
+         request.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+         request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+         request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+         request.desiredOutput.renderTarget.mode ==
+             VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT &&
+         IsVideoColorProcessingStateValid(request.processing) &&
+         IsVideoColorOutputStateValid(request.desiredOutput);
+}
+
 bool IsHdr10ContainmentRequestImpl(
     const KODI::VIDEO::VideoColorRenderRequest& request,
     const RendererFieldRealizationIdentity& fieldRealization) noexcept
@@ -225,6 +294,24 @@ uint64_t Hdr10ContainmentQualificationIdentity()
                                HDR10_CONTAINMENT_REQUIRED_STAGES,
                                static_cast<uint32_t>(HDR10_CONTAINMENT_HOOK_SIGNATURE),
                                static_cast<uint32_t>(HDR10_CONTAINMENT_HOOK_SIGNATURE >> 32),
+                               203U, 10000U})
+  {
+    for (unsigned int shift = 0; shift < 32; shift += 8)
+    {
+      hash ^= static_cast<uint8_t>(value >> shift);
+      hash *= UINT64_C(1099511628211);
+    }
+  }
+  return hash == 0 ? 1 : hash;
+}
+
+uint64_t PqOutputDomainQualificationIdentity()
+{
+  uint64_t hash = UINT64_C(14695981039346656037);
+  for (const uint32_t value : {static_cast<uint32_t>(PL_API_VER),
+                               PQ_OUTPUT_DOMAIN_REQUIRED_STAGES,
+                               static_cast<uint32_t>(PQ_OUTPUT_DOMAIN_HOOK_SIGNATURE),
+                               static_cast<uint32_t>(PQ_OUTPUT_DOMAIN_HOOK_SIGNATURE >> 32),
                                203U, 10000U})
   {
     for (unsigned int shift = 0; shift < 32; shift += 8)
@@ -332,7 +419,14 @@ SamplerFamilyConfigurationFailure(const pl_render_params& params)
   if (params.distort_params != nullptr)
     return Failure::DISTORTION_ENABLED;
   if ((params.num_hooks != 0 || params.hooks != nullptr) &&
-      !IsOnlyHdr10ContainmentHook(params) && !IsOnlySdrToPqReferenceWhiteHook(params))
+      !IsOnlyHdr10ContainmentHook(params) && !IsOnlySdrToPqReferenceWhiteHook(params) &&
+      !(params.num_hooks == 1 && params.hooks && params.hooks[0] &&
+        params.hooks[0]->signature == PQ_OUTPUT_DOMAIN_HOOK_SIGNATURE &&
+        params.hooks[0]->stages == PQ_OUTPUT_DOMAIN_REQUIRED_STAGES &&
+        params.hooks[0]->input == PL_HOOK_SIG_COLOR &&
+        params.hooks[0]->hook == ApplyPqOutputDomainContainment &&
+        params.hooks[0]->reset == ResetPqOutputDomainContainment &&
+        params.hooks[0]->priv != nullptr))
     return Failure::HOOKS_ENABLED;
   if (params.lut != nullptr)
     return Failure::LUT_ENABLED;
@@ -504,6 +598,7 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
   {
     containmentState = std::make_unique<LibplaceboPreparedRenderParams::ContainmentState>();
     containmentState->enabled = true;
+    containmentState->requiredStages = HDR10_CONTAINMENT_REQUIRED_STAGES;
     containmentHook = std::make_unique<pl_hook>();
     containmentHook->stages = static_cast<pl_hook_stage>(HDR10_CONTAINMENT_REQUIRED_STAGES);
     containmentHook->input = PL_HOOK_SIG_COLOR;
@@ -552,6 +647,23 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
     params.hooks = hookArray.get();
     params.num_hooks = 1;
   }
+  else if (IsPqLinearCompositionOutput(request))
+  {
+    containmentState = std::make_unique<LibplaceboPreparedRenderParams::ContainmentState>();
+    containmentState->enabled = true;
+    containmentState->requiredStages = PQ_OUTPUT_DOMAIN_REQUIRED_STAGES;
+    containmentHook = std::make_unique<pl_hook>();
+    containmentHook->stages = static_cast<pl_hook_stage>(PQ_OUTPUT_DOMAIN_REQUIRED_STAGES);
+    containmentHook->input = PL_HOOK_SIG_COLOR;
+    containmentHook->priv = containmentState.get();
+    containmentHook->reset = ResetPqOutputDomainContainment;
+    containmentHook->hook = ApplyPqOutputDomainContainment;
+    containmentHook->signature = PQ_OUTPUT_DOMAIN_HOOK_SIGNATURE;
+    hookArray = std::make_unique<const pl_hook*[]>(1);
+    hookArray[0] = containmentHook.get();
+    params.hooks = hookArray.get();
+    params.num_hooks = 1;
+  }
 
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
           LibplaceboPreparedRenderParams{
@@ -563,9 +675,10 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
 KODI::VIDEO::VideoSignalContainmentQualification
 LibplaceboPreparedRenderParams::Hdr10ContainmentEvidence() const noexcept
 {
-  constexpr uint32_t requiredStages = PL_HOOK_RGB | PL_HOOK_OUTPUT;
   if (!m_containmentState || !m_containmentState->enabled ||
-      (m_containmentState->appliedStages & requiredStages) != requiredStages ||
+      m_containmentState->requiredStages != HDR10_CONTAINMENT_REQUIRED_STAGES ||
+      (m_containmentState->appliedStages & HDR10_CONTAINMENT_REQUIRED_STAGES) !=
+          HDR10_CONTAINMENT_REQUIRED_STAGES ||
       !m_containmentState->execution.IsValid())
     return {};
   return {m_containmentState->execution,
@@ -577,6 +690,29 @@ LibplaceboPreparedRenderParams::Hdr10ContainmentEvidence() const noexcept
           static_cast<double>(KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
               static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS))),
           Hdr10ContainmentQualificationIdentity(),
+          true};
+}
+
+KODI::VIDEO::VideoSignalContainmentQualification
+LibplaceboPreparedRenderParams::OutputDomainContainmentEvidence() const noexcept
+{
+  if (!m_containmentState || !m_containmentState->enabled ||
+      m_containmentState->requiredStages != PQ_OUTPUT_DOMAIN_REQUIRED_STAGES ||
+      (m_containmentState->appliedStages & PQ_OUTPUT_DOMAIN_REQUIRED_STAGES) !=
+          PQ_OUTPUT_DOMAIN_REQUIRED_STAGES ||
+      !m_containmentState->execution.IsValid())
+    return {};
+  const double maximum = static_cast<double>(
+      KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
+          static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS)));
+  return {m_containmentState->execution,
+          false,
+          true,
+          0.0,
+          0.0,
+          0.0,
+          maximum,
+          PqOutputDomainQualificationIdentity(),
           true};
 }
 

@@ -14,8 +14,8 @@
 #include "DVDCodecs/Audio/DVDAudioCodecPassthrough.h"
 #include "DVDCodecs/DVDCodecs.h"
 #include "DVDCodecs/DVDFactoryCodec.h"
-#include "DVDCodecs/Video/VideoFrameIdentity.h"
 #include "DVDCodecs/Video/VideoColorStateFFmpeg.h"
+#include "DVDCodecs/Video/VideoFrameIdentity.h"
 #include "DVDDemuxers/DVDDemuxUtils.h"
 #include "DVDOverlayContainer.h"
 #include "Interface/TimingConstants.h"
@@ -792,8 +792,8 @@ bool CMediaPipelineWebOS::Load(CDVDStreamInfo videoHint, CDVDStreamInfo audioHin
     m_picture.stereoMode = videoHint.stereo_mode;
     m_picture.hdrType = videoHint.hdrType;
     m_picture.color_transfer = videoHint.colorTransferCharacteristic;
-    m_picture.sourceColorState = KODI::VIDEO::BuildOpaqueVideoSourceColorState(
-        videoHint.width, videoHint.height, videoHint);
+    m_picture.sourceColorState =
+        KODI::VIDEO::BuildOpaqueVideoSourceColorState(videoHint.width, videoHint.height, videoHint);
 
     // apply forced aspect
     if (videoHint.forced_aspect && videoHint.aspect > 0.0)
@@ -1289,8 +1289,7 @@ bool CMediaPipelineWebOS::FeedVideoData(const std::shared_ptr<CDVDMsg>& msg)
 }
 
 void CMediaPipelineWebOS::ProcessOverlays(
-    const double pts,
-    const CRenderManager::PresentationReservation& reservation) const
+    const double pts, const CRenderManager::PresentationReservation& reservation) const
 {
   // remove any overlays that are out of time
   m_overlayContainer.CleanUp(pts - m_subtitleDelay);
@@ -1440,11 +1439,17 @@ void CMediaPipelineWebOS::Process()
       }
       else if (msg->IsType(CDVDMsg::GENERAL_SYNCHRONIZE))
       {
-        if (std::static_pointer_cast<CDVDMsgGeneralSynchronize>(msg)->Wait(100ms, SYNCSOURCE_VIDEO))
+        const auto synchronize = std::static_pointer_cast<CDVDMsgGeneralSynchronize>(msg);
+        CDVDMsgGeneralSynchronize::WaitSnapshot waitSnapshot;
+        if (synchronize->Wait(100ms, SYNCSOURCE_VIDEO, &waitSnapshot))
           CLog::Log(LOGDEBUG, "CDVDMsg::GENERAL_SYNCHRONIZE");
         else
+        {
           // push back as prio message, to process other prio messages
           m_messageQueueVideo.Put(msg, 1);
+          synchronize->RecordWaitDisposition(
+              waitSnapshot, CDVDMsgGeneralSynchronize::WaitDisposition::MESSAGE_REQUEUED);
+        }
       }
       else
       {
@@ -1628,11 +1633,17 @@ void CMediaPipelineWebOS::ProcessAudio()
       }
       else if (msg->IsType(CDVDMsg::GENERAL_SYNCHRONIZE))
       {
-        if (std::static_pointer_cast<CDVDMsgGeneralSynchronize>(msg)->Wait(100ms, SYNCSOURCE_AUDIO))
+        const auto synchronize = std::static_pointer_cast<CDVDMsgGeneralSynchronize>(msg);
+        CDVDMsgGeneralSynchronize::WaitSnapshot waitSnapshot;
+        if (synchronize->Wait(100ms, SYNCSOURCE_AUDIO, &waitSnapshot))
           CLog::Log(LOGDEBUG, "CDVDMsg::GENERAL_SYNCHRONIZE");
         else
+        {
           // push back as prio message, to process other prio messages
           m_messageQueueAudio.Put(msg, 1);
+          synchronize->RecordWaitDisposition(
+              waitSnapshot, CDVDMsgGeneralSynchronize::WaitDisposition::MESSAGE_REQUEUED);
+        }
       }
       else
       {
@@ -1693,8 +1704,7 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
       if (m_flushed.load(std::memory_order_acquire) ||
           m_videoClosed.load(std::memory_order_acquire))
       {
-        CLog::LogF(LOGDEBUG,
-                   "FRAMEOWNER dropping WebOS frame-ready callback during invalidation");
+        CLog::LogF(LOGDEBUG, "FRAMEOWNER dropping WebOS frame-ready callback during invalidation");
         break;
       }
 
@@ -1726,12 +1736,9 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
       m_picture.dts = pts;
       m_picture.pts = pts;
       std::atomic<bool> stop(false);
-      m_renderManager.AddVideoPicture(
-          m_picture,
-          stop,
-          VS_INTERLACEMETHOD_AUTO,
-          CRenderManager::PresentationRequestType::NORMAL,
-          *reservation);
+      m_renderManager.AddVideoPicture(m_picture, stop, VS_INTERLACEMETHOD_AUTO,
+                                      CRenderManager::PresentationRequestType::NORMAL,
+                                      *reservation);
       m_clock.Discontinuity(pts);
       break;
     }

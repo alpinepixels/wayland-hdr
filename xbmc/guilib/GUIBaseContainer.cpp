@@ -421,11 +421,13 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
                                 action.GetID() == ACTION_MOVE_RIGHT ||
                                 action.GetID() == ACTION_MOVE_UP ||
                                 action.GetID() == ACTION_MOVE_DOWN;
-  const int selectedBefore = navigationAction ? GetSelectedItem() : -1;
-  const float scrollAccumulatorBefore = navigationAction ? m_scrollItemsPerFrame : 0.0f;
+  const bool traceNavigation = navigationAction &&
+                               KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled();
+  const int selectedBefore = traceNavigation ? GetSelectedItem() : -1;
+  const float scrollAccumulatorBefore = traceNavigation ? m_scrollItemsPerFrame : 0.0f;
   const auto recordNavigation = [&](bool handled, unsigned int movesApplied,
                                     unsigned int frameDurationMs) {
-    if (!navigationAction || !KODI::UTILS::FlightRecorderIsEnabled())
+    if (!traceNavigation)
       return;
     const int selectedAfter = GetSelectedItem();
     const uint64_t mutationIdentity = KODI::UTILS::NextFlightDiagnosticIdentity();

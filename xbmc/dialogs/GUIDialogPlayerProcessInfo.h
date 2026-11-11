@@ -12,6 +12,7 @@
 #include "PlayerInfoAudioViewModel.h"
 #include "PlayerInfoVideoSnapshot.h"
 #include "PlayerInfoVideoViewModel.h"
+#include "cores/VideoPlayer/FelVideoCapture.h"
 #include "guilib/GUIDialog.h"
 
 #include <cstdint>
@@ -33,6 +34,7 @@ public:
 
 protected:
   void OnInitWindow() override;
+  void OnDeinitWindow(int nextWindowID) override;
   void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
 
 private:
@@ -70,6 +72,9 @@ private:
   std::optional<std::uint64_t> m_videoTechnicalFingerprint;
   std::optional<std::uint64_t> m_audioSourceFingerprint;
   std::optional<std::uint64_t> m_audioOutputFingerprint;
+  std::uint64_t m_felCaptureRequestId{};
+  std::optional<KODI::VIDEO::FelCaptureAuthority> m_felCaptureAuthority;
+  std::shared_ptr<const KODI::VIDEO::FelCaptureSnapshot> m_felCaptureSnapshot;
 
   friend class PlayerInfoAudioRefreshStateTestAccess;
   friend class PlayerInfoDialogBindingTestAccess;

@@ -57,6 +57,8 @@ std::atomic<std::uint64_t> g_a66FrontierProjectionDiagCallOrdinal{0};
 // Diagnostic-only call association. These counters have no production semantic role.
 constexpr std::uint64_t A66_SYNC_DIAG_CALL_LIMIT = 80;
 std::atomic<std::uint64_t> g_a66SyncDiagCallOrdinal{0};
+constexpr std::uint64_t AUDIO_SYNC_CORRECTION_DIAG_LIMIT = 512;
+std::atomic<std::uint64_t> g_audioSyncCorrectionDiagCount{0};
 thread_local std::uint64_t g_a66SyncDiagLastCallOrdinal = 0;
 thread_local bool g_a66SyncDiagLastCallEnabled = false;
 
@@ -345,6 +347,25 @@ bool ActiveAE::IsPassthroughStreamEnabled(const AudioSettings& settings,
     default:
       return false;
   }
+}
+
+std::optional<CAEStreamInfo::DataType> ActiveAE::ResolveTranscodePassthroughType(
+    const AERawCapability& eac3Capability, const AERawCapability& ac3Capability)
+{
+  if (eac3Capability.state == AERawCapabilityState::NON_CURRENT ||
+      ac3Capability.state == AERawCapabilityState::NON_CURRENT ||
+      eac3Capability.generation != ac3Capability.generation)
+  {
+    return std::nullopt;
+  }
+
+  if (eac3Capability.state == AERawCapabilityState::CURRENT_SUPPORTED)
+    return CAEStreamInfo::STREAM_TYPE_EAC3;
+
+  if (ac3Capability.state == AERawCapabilityState::CURRENT_SUPPORTED)
+    return CAEStreamInfo::STREAM_TYPE_AC3;
+
+  return std::nullopt;
 }
 
 ActiveAE::SinkOutputContract ActiveAE::MakeSinkOutputContract(const AEAudioFormat& format,
@@ -3508,22 +3529,43 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
   else if (settings.channels <= AE_CH_LAYOUT_2_0 && // no multichannel pcm
            settings.passthrough &&
            settings.ac3passthrough &&
-           settings.ac3transcode &&
-           !m_streams.empty() &&
+           settings.ac3transcode && !m_streams.empty() &&
            (format.m_channelLayout.Count() > 2 || settings.stereoupmix))
   {
-    format.m_dataFormat = AE_FMT_RAW;
-    format.m_sampleRate = 48000;
-    format.m_channelLayout = AE_CH_LAYOUT_2_0;
-    format.m_streamInfo.m_channels = 2;
-    format.m_streamInfo.m_sampleRate = 48000;
-    format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_EAC3;
-    if (!settings.eac3passthrough || !m_sink.SupportsFormat(settings.passthroughdevice, format))
-      format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
-    if (mode)
-      *mode = MODE_TRANSCODE;
+    AEAudioFormat transcodeFormat = format;
+    transcodeFormat.m_dataFormat = AE_FMT_RAW;
+    transcodeFormat.m_sampleRate = 48000;
+    transcodeFormat.m_channelLayout = AE_CH_LAYOUT_2_0;
+    transcodeFormat.m_streamInfo.m_channels = 2;
+    transcodeFormat.m_streamInfo.m_sampleRate = 48000;
+
+    transcodeFormat.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_EAC3;
+    const auto eac3Capability = GetRawCapability(transcodeFormat);
+
+    transcodeFormat.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+    const auto ac3Capability = GetRawCapability(transcodeFormat);
+    const auto transcodeType =
+        ResolveTranscodePassthroughType(eac3Capability, ac3Capability);
+
+    if (transcodeType)
+    {
+      transcodeFormat.m_streamInfo.m_type = *transcodeType;
+      format = transcodeFormat;
+      if (mode)
+        *mode = MODE_TRANSCODE;
+      return;
+    }
+
+    /*
+     * A failed RAW contract is recorded against its exact output type. Do
+     * not re-enter RAW through PCM transcoding unless a current capability
+     * snapshot independently authorizes E-AC-3 or AC-3. Continue through the
+     * ordinary decoded-PCM configuration below when neither contract is
+     * currently admissible.
+     */
   }
-  else
+
+  if (format.m_dataFormat != AE_FMT_RAW)
   {
     format.m_dataFormat = AE_IS_PLANAR(format.m_dataFormat) ? AE_FMT_FLOATP : AE_FMT_FLOAT;
     // consider user channel layout for those cases
@@ -5171,6 +5213,49 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
                                           ? 100ms
                                           : stream->GetErrorInterval();
   bool newerror = stream->m_syncError.Get(error, timeout);
+  const double syncErrorObserved = error;
+  bool syncCorrectionRecorded{};
+  const auto recordSyncCorrection = [&]()
+  {
+    const bool correctionState =
+        syncStateAtCallEntry == CAESyncInfo::AESyncState::SYNC_MUTE ||
+        syncStateAtCallEntry == CAESyncInfo::AESyncState::SYNC_ADJUST ||
+        stream->m_syncState == CAESyncInfo::AESyncState::SYNC_MUTE ||
+        stream->m_syncState == CAESyncInfo::AESyncState::SYNC_ADJUST;
+    if (!KODI::UTILS::FlightRecorderIsEnabled() || syncCorrectionRecorded ||
+        (stream->m_syncState == syncStateAtCallEntry && (!newerror || !correctionState)))
+      return;
+    const auto ordinal =
+        g_audioSyncCorrectionDiagCount.fetch_add(1, std::memory_order_relaxed);
+    if (ordinal >= AUDIO_SYNC_CORRECTION_DIAG_LIMIT)
+      return;
+
+    const auto* const source = stream->m_processingBuffers->m_outputSamples.empty()
+                                   ? nullptr
+                                   : stream->m_processingBuffers->m_outputSamples.front();
+    const uint64_t timelineGeneration =
+        stream->m_pClock ? stream->m_pClock->GetClockTimelineGeneration() : 0;
+    const uint16_t operation =
+        stream->m_syncState == CAESyncInfo::AESyncState::SYNC_MUTE
+            ? 0
+            : m_mode == MODE_RAW && syncErrorObserved < 0.0
+                  ? 1
+                  : m_mode == MODE_RAW && syncErrorObserved > 0.0 ? 2 : 3;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::AUDIO_CLOCK, KODI::UTILS::FlightEvent::STATE,
+        operation,
+        static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_SYNC_CORRECTION),
+        {stream->m_id, source ? source->audioSubmissionGeneration : 0,
+         source ? source->audioSubmissionSequence : 0,
+         timelineGeneration,
+         static_cast<uint64_t>(syncStateAtCallEntry), static_cast<uint64_t>(stream->m_syncState),
+         std::bit_cast<uint64_t>(syncErrorObserved), std::bit_cast<uint64_t>(error),
+         std::bit_cast<uint64_t>(error - syncErrorObserved),
+         std::bit_cast<uint64_t>(stream->m_lastSyncError),
+         source ? source->audioSourceOrdinal : 0,
+         source ? static_cast<uint64_t>(source->audioSubmissionClass) : 0});
+    syncCorrectionRecorded = true;
+  };
 
   // A6.6_R1C_SYNC_BOUNDARY_DIAG
   if (syncDiagEnabled)
@@ -5410,9 +5495,12 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
           diagBuf ? diagBuf->pkt->nb_samples : 0);
     }
 
+    recordSyncCorrection();
+
     return ret;
   }
 
+  recordSyncCorrection();
   if (!newerror || stream->m_syncState != CAESyncInfo::AESyncState::SYNC_INSYNC)
     return ret;
 

@@ -10,6 +10,7 @@
 
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "utils/FlightRecorder.h"
 #include "utils/log.h"
 
 #include <math.h>
@@ -410,7 +411,13 @@ void CDVDMessageQueue::WaitUntilEmpty()
   }
 
   CLog::Log(LOGINFO, "CDVDMessageQueue({})::WaitUntilEmpty", m_owner);
-  auto msg = std::make_shared<CDVDMsgGeneralSynchronize>(40s, SYNCSOURCE_ANY);
+  const uint64_t triggerIdentity = KODI::UTILS::FlightRecorderProfileIsEnabled(
+                                       KODI::UTILS::FlightRecorderProfile::AV_STARTUP_QUALIFICATION)
+                                       ? KODI::UTILS::NextFlightDiagnosticIdentity()
+                                       : 0;
+  auto msg = std::make_shared<CDVDMsgGeneralSynchronize>(
+      40s, SYNCSOURCE_ANY, 0, triggerIdentity,
+      CDVDMsgGeneralSynchronize::TriggerKind::MESSAGE_QUEUE_DRAIN);
   Put(msg);
   msg->Wait(m_bAbortRequest, 0);
 

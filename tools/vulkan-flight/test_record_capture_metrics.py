@@ -39,8 +39,8 @@ class CaptureMetricsTest(unittest.TestCase):
         )
         (self.proc / "123/status").write_text("VmRSS:\t1024 kB\nVmHWM:\t2048 kB\n")
         self.sidecar = self.root / "flightbin"
-        self.sidecar.write_bytes(struct.pack("<8sIIQQQQQII", b"KODIFLT1", 2, 136, 4,
-                                             999, 11, 3, 0, 6, 1) + bytes(8))
+        self.sidecar.write_bytes(struct.pack("<8sIIQQQQQQQII", b"KODIFLT1", 4, 136, 4,
+                                             999, 8, 3, 0, 7, 4, 8, 1) + bytes(8))
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -56,8 +56,11 @@ class CaptureMetricsTest(unittest.TestCase):
         self.assertEqual(row["capture_storage_filesystem"], "tmpfs")
         self.assertEqual(row["capture_storage_available_bytes"],
                          os.statvfs(self.runtime).f_bavail * os.statvfs(self.runtime).f_frsize)
-        self.assertEqual(row["attempted"], 11)
+        self.assertEqual(row["attempted"], 15)
+        self.assertEqual(row["selected"], 8)
         self.assertEqual(row["overwritten"], 3)
+        self.assertEqual(row["filtered"], 7)
+        self.assertEqual(row["highest_occupancy"], 4)
 
     def test_missing_process_and_sidecar_are_reported_without_stopping_sampler(self) -> None:
         row = sample(999, self.proc, self.runtime, self.root / "absent", self.mountinfo)

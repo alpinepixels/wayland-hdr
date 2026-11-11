@@ -18,9 +18,11 @@
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/FlightRecorder.h"
 #include "utils/MathUtils.h"
 #include "utils/log.h"
 
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -29,9 +31,9 @@
 #include "platform/linux/RBP.h"
 #endif
 
-#include <sstream>
 #include <iomanip>
 #include <math.h>
+#include <sstream>
 
 using namespace std::chrono_literals;
 
@@ -40,17 +42,13 @@ namespace
 std::shared_ptr<const KODI::AUDIO::AudioSourceDescriptor> MakeAudioSourceDescriptor(
     const CDVDStreamInfo& streamInfo)
 {
-  if (streamInfo.demuxerId < 0 || streamInfo.uniqueId <= 0 ||
-      streamInfo.codec == AV_CODEC_ID_NONE)
+  if (streamInfo.demuxerId < 0 || streamInfo.uniqueId <= 0 || streamInfo.codec == AV_CODEC_ID_NONE)
     return {};
 
-  auto descriptor =
-      std::make_shared<KODI::AUDIO::AudioSourceDescriptor>();
-  descriptor->selectedStream = {
-      static_cast<std::int64_t>(streamInfo.demuxerId),
-      static_cast<std::int64_t>(streamInfo.uniqueId)};
-  descriptor->codec =
-      static_cast<std::int32_t>(streamInfo.codec);
+  auto descriptor = std::make_shared<KODI::AUDIO::AudioSourceDescriptor>();
+  descriptor->selectedStream = {static_cast<std::int64_t>(streamInfo.demuxerId),
+                                static_cast<std::int64_t>(streamInfo.uniqueId)};
+  descriptor->codec = static_cast<std::int32_t>(streamInfo.codec);
 
   if (streamInfo.profile != AV_PROFILE_UNKNOWN)
     descriptor->profile = streamInfo.profile;
@@ -73,12 +71,15 @@ class CDVDMsgAudioCodecChange : public CDVDMsg
 {
 public:
   CDVDMsgAudioCodecChange(const CDVDStreamInfo& hints, std::unique_ptr<CDVDAudioCodec> codec)
-    : CDVDMsg(GENERAL_STREAMCHANGE), m_codec(std::move(codec)), m_hints(hints)
-  {}
+    : CDVDMsg(GENERAL_STREAMCHANGE),
+      m_codec(std::move(codec)),
+      m_hints(hints)
+  {
+  }
   ~CDVDMsgAudioCodecChange() override = default;
 
   std::unique_ptr<CDVDAudioCodec> m_codec;
-  CDVDStreamInfo  m_hints;
+  CDVDStreamInfo m_hints;
 };
 
 CVideoPlayerAudio::CVideoPlayerAudio(CDVDClock* pClock,
@@ -122,7 +123,8 @@ CVideoPlayerAudio::~CVideoPlayerAudio()
 bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
 {
   CLog::Log(LOGINFO, "Finding audio codec for: {}", hints.codec);
-  bool allowpassthrough = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
+  bool allowpassthrough = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+      CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
   if (m_processInfo.IsRealtimeStream())
     allowpassthrough = false;
 
@@ -133,19 +135,18 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
 
   if (codec)
   {
-    CLog::Log(LOGWARNING,
-              "AUDIOCODEC selected name={} passthrough={} streamType={} allowPassthrough={}",
-              codec->GetName(), codec->NeedPassthrough(), static_cast<int>(streamType),
-              allowpassthrough);
+    CLog::Log(
+        LOGWARNING, "AUDIOCODEC selected name={} passthrough={} streamType={} allowPassthrough={}",
+        codec->GetName(), codec->NeedPassthrough(), static_cast<int>(streamType), allowpassthrough);
   }
 
-  if(!codec)
+  if (!codec)
   {
     CLog::Log(LOGERROR, "Unsupported audio codec");
     return false;
   }
 
-  if(m_messageQueue.IsInited())
+  if (m_messageQueue.IsInited())
     m_messageQueue.Put(std::make_shared<CDVDMsgAudioCodecChange>(hints, std::move(codec)), 0);
   else
   {
@@ -169,7 +170,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAu
   m_streaminfo = hints;
 
   /* update codec information from what codec gave out, if any */
-  int channelsFromCodec   = m_pAudioCodec->GetFormat().m_channelLayout.Count();
+  int channelsFromCodec = m_pAudioCodec->GetFormat().m_channelLayout.Count();
   int samplerateFromCodec = m_pAudioCodec->GetFormat().m_sampleRate;
 
   if (channelsFromCodec > 0)
@@ -187,7 +188,8 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAu
 
   m_prevsynctype = -1;
   m_synctype = SYNC_DISCON;
-  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK))
+  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+          CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK))
     m_synctype = SYNC_RESAMPLE;
   else if (m_processInfo.IsRealtimeStream())
     m_synctype = SYNC_RESAMPLE;
@@ -277,8 +279,8 @@ void CVideoPlayerAudio::UpdatePlayerInfo()
     s << ", rr:" << std::fixed << std::setprecision(5) << 1.0 / m_audioSink.GetResampleRatio();
 
   SInfo info;
-  info.info        = s.str();
-  info.pts         = m_audioSink.GetPlayingPts();
+  info.info = s.str();
+  info.pts = m_audioSink.GetPlayingPts();
   info.passthrough = m_pAudioCodec && m_pAudioCodec->NeedPassthrough();
 
   {
@@ -305,8 +307,7 @@ void CVideoPlayerAudio::Process()
   bool onlyPrioMsgs = false;
   AudioTransportWaitState transportWaitState;
 
-  const auto discardPendingTransportFrame =
-      [&audioframe, &transportWaitState]()
+  const auto discardPendingTransportFrame = [&audioframe, &transportWaitState]()
   {
     audioframe.nb_frames = 0;
     audioframe.framesOut = 0;
@@ -317,8 +318,7 @@ void CVideoPlayerAudio::Process()
   while (!m_bStop)
   {
     if (transportWaitState &&
-        (audioframe.nb_frames == 0 ||
-         audioframe.framesOut >= audioframe.nb_frames))
+        (audioframe.nb_frames == 0 || audioframe.framesOut >= audioframe.nb_frames))
     {
       transportWaitState.Reset();
     }
@@ -336,15 +336,13 @@ void CVideoPlayerAudio::Process()
     {
       for (;;)
       {
-        if (m_audioSink.IsTransportCancelled(
-                transportWaitState.cancellationGeneration))
+        if (m_audioSink.IsTransportCancelled(transportWaitState.cancellationGeneration))
         {
-          CLog::Log(
-              LOGDEBUG,
-              "AUDIOTRANSPORT wait sequence={} generation={} "
-              "action=discard reason=cancelled",
-              audioframe.packetIdentity.packetSequence,
-              audioframe.packetIdentity.timelineGeneration);
+          CLog::Log(LOGDEBUG,
+                    "AUDIOTRANSPORT wait sequence={} generation={} "
+                    "action=discard reason=cancelled",
+                    audioframe.packetIdentity.packetSequence,
+                    audioframe.packetIdentity.timelineGeneration);
 
           discardPendingTransportFrame();
           break;
@@ -352,12 +350,11 @@ void CVideoPlayerAudio::Process()
 
         if (!transportWaitState.readiness->IsValid())
         {
-          CLog::Log(
-              LOGDEBUG,
-              "AUDIOTRANSPORT wait sequence={} generation={} "
-              "action=discard reason=readiness-invalid",
-              audioframe.packetIdentity.packetSequence,
-              audioframe.packetIdentity.timelineGeneration);
+          CLog::Log(LOGDEBUG,
+                    "AUDIOTRANSPORT wait sequence={} generation={} "
+                    "action=discard reason=readiness-invalid",
+                    audioframe.packetIdentity.packetSequence,
+                    audioframe.packetIdentity.timelineGeneration);
 
           discardPendingTransportFrame();
           break;
@@ -366,19 +363,16 @@ void CVideoPlayerAudio::Process()
         /*
          * Generation closes the TryAddData -> waiter-registration race.
          */
-        if (transportWaitState.readiness->Changed(
-                transportWaitState.readinessGeneration))
+        if (transportWaitState.readiness->Changed(transportWaitState.readinessGeneration))
         {
-          transportWaitState.readiness->Event().Wait(
-              std::chrono::milliseconds::zero());
+          transportWaitState.readiness->Event().Wait(std::chrono::milliseconds::zero());
 
-          ActiveAE::LogAudioForensic(
-              "AUDIOTRANSPORT wait sequence={} generation={} "
-              "action=retry reason=readiness-generation old={} new={}",
-              audioframe.packetIdentity.packetSequence,
-              audioframe.packetIdentity.timelineGeneration,
-              transportWaitState.readinessGeneration,
-              transportWaitState.readiness->Capture());
+          ActiveAE::LogAudioForensic("AUDIOTRANSPORT wait sequence={} generation={} "
+                                     "action=retry reason=readiness-generation old={} new={}",
+                                     audioframe.packetIdentity.packetSequence,
+                                     audioframe.packetIdentity.timelineGeneration,
+                                     transportWaitState.readinessGeneration,
+                                     transportWaitState.readiness->Capture());
 
           onlyPrioMsgs = true;
           break;
@@ -388,20 +382,15 @@ void CVideoPlayerAudio::Process()
          * Consume an old persistent readiness edge, then re-check its
          * generation so a concurrent Notify cannot be lost.
          */
-        if (transportWaitState.readiness->Event().Wait(
-                std::chrono::milliseconds::zero()) &&
-            transportWaitState.readiness->Changed(
-                transportWaitState.readinessGeneration))
+        if (transportWaitState.readiness->Event().Wait(std::chrono::milliseconds::zero()) &&
+            transportWaitState.readiness->Changed(transportWaitState.readinessGeneration))
         {
           onlyPrioMsgs = true;
           break;
         }
 
-        const MsgQueueActivityResult activity =
-            m_messageQueue.WaitForActivity(
-                1,
-                transportWaitState.readiness->Event(),
-                m_audioSink.GetTransportCancellationEvent());
+        const MsgQueueActivityResult activity = m_messageQueue.WaitForActivity(
+            1, transportWaitState.readiness->Event(), m_audioSink.GetTransportCancellationEvent());
 
         if (activity == MsgQueueActivityResult::ABORT ||
             activity == MsgQueueActivityResult::NOT_INITIALIZED)
@@ -417,8 +406,7 @@ void CVideoPlayerAudio::Process()
 
         if (activity == MsgQueueActivityResult::EXTERNAL_EVENT_2)
         {
-          if (m_audioSink.IsTransportCancelled(
-                  transportWaitState.cancellationGeneration))
+          if (m_audioSink.IsTransportCancelled(transportWaitState.cancellationGeneration))
           {
             discardPendingTransportFrame();
             break;
@@ -449,10 +437,11 @@ void CVideoPlayerAudio::Process()
     // read next packet and return -1 on error
     int priority = 1;
     //Do we want a new audio frame?
-    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING ||              /* when not started */
-        m_processInfo.IsTempoAllowed(static_cast<float>(m_speed)/DVD_PLAYSPEED_NORMAL) ||
-        m_speed <  DVD_PLAYSPEED_PAUSE  || /* when rewinding */
-        (m_speed >  DVD_PLAYSPEED_NORMAL && m_audioClock < m_pClock->GetClock())) /* when behind clock in ff */
+    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING || /* when not started */
+        m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) ||
+        m_speed < DVD_PLAYSPEED_PAUSE || /* when rewinding */
+        (m_speed > DVD_PLAYSPEED_NORMAL &&
+         m_audioClock < m_pClock->GetClock())) /* when behind clock in ff */
       priority = 0;
 
     if (m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC)
@@ -484,9 +473,7 @@ void CVideoPlayerAudio::Process()
     else if (ret == MSGQ_TIMEOUT)
     {
       const VideoPlayerAudioOutputResult outputResult =
-          ProcessDecoderOutput(
-              audioframe,
-              &transportWaitState);
+          ProcessDecoderOutput(audioframe, &transportWaitState);
 
       if (outputResult != VideoPlayerAudioOutputResult::IDLE)
       {
@@ -498,7 +485,7 @@ void CVideoPlayerAudio::Process()
       if (priority)
         continue;
 
-      if (m_processInfo.IsTempoAllowed(static_cast<float>(m_speed)/DVD_PLAYSPEED_NORMAL) &&
+      if (m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
           !m_stalled && m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
       {
         // while AE sync is active, we still have time to fill buffers
@@ -517,10 +504,16 @@ void CVideoPlayerAudio::Process()
     // handle messages
     if (pMsg->IsType(CDVDMsg::GENERAL_SYNCHRONIZE))
     {
-      if (std::static_pointer_cast<CDVDMsgGeneralSynchronize>(pMsg)->Wait(100ms, SYNCSOURCE_AUDIO))
+      const auto synchronize = std::static_pointer_cast<CDVDMsgGeneralSynchronize>(pMsg);
+      CDVDMsgGeneralSynchronize::WaitSnapshot waitSnapshot;
+      if (synchronize->Wait(100ms, SYNCSOURCE_AUDIO, &waitSnapshot))
         CLog::Log(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_SYNCHRONIZE");
       else
+      {
         m_messageQueue.Put(pMsg, 1); // push back as prio message, to process other prio messages
+        synchronize->RecordWaitDisposition(
+            waitSnapshot, CDVDMsgGeneralSynchronize::WaitDisposition::MESSAGE_REQUEUED);
+      }
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_RESYNC))
     { //player asked us to set internal clock
@@ -530,7 +523,18 @@ void CVideoPlayerAudio::Process()
                 m_messageQueue.GetLevel(), m_audioSink.GetDelay());
 
       double delay = m_audioSink.GetDelay();
-      if (pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE)
+      const double resetThreshold = m_audioClock - delay + 0.5 * DVD_TIME_BASE;
+      const bool resetSink = pts > resetThreshold;
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::AUDIO_CLOCK, KODI::UTILS::FlightEvent::STATE,
+          resetSink ? 1 : 0,
+          static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_RESYNC_DECISION),
+          {m_pClock->GetTimelineGeneration(), std::bit_cast<uint64_t>(pts),
+           std::bit_cast<uint64_t>(m_audioClock), std::bit_cast<uint64_t>(delay),
+           std::bit_cast<uint64_t>(resetThreshold), static_cast<uint64_t>(resetSink),
+           static_cast<uint64_t>(m_messageQueue.GetLevel()), static_cast<uint64_t>(m_syncState),
+           static_cast<uint64_t>(m_speed), 0, 0, 0});
+      if (resetSink)
       {
         m_audioSink.Reset();
       }
@@ -577,7 +581,7 @@ void CVideoPlayerAudio::Process()
     {
       double speed = std::static_pointer_cast<CDVDMsgInt>(pMsg)->m_value;
 
-      if (m_processInfo.IsTempoAllowed(static_cast<float>(speed)/DVD_PLAYSPEED_NORMAL))
+      if (m_processInfo.IsTempoAllowed(static_cast<float>(speed) / DVD_PLAYSPEED_NORMAL))
       {
         if (speed != m_speed)
         {
@@ -605,96 +609,119 @@ void CVideoPlayerAudio::Process()
       m_paused = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
       CLog::Log(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_PAUSE: {}", m_paused);
     }
-      else if (pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE))
+    else if (pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE))
+    {
+      SStateMsg msg;
+      msg.player = VideoPlayer_AUDIO;
+      msg.syncState = m_syncState;
+      m_messageParent.Put(
+          std::make_shared<CDVDMsgType<SStateMsg>>(CDVDMsg::PLAYER_REPORT_STATE, msg));
+    }
+    else if (pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
+    {
+      if (RetryPendingAudioOutputReevaluation())
       {
-        SStateMsg msg;
-        msg.player = VideoPlayer_AUDIO;
-        msg.syncState = m_syncState;
-        m_messageParent.Put(
-            std::make_shared<CDVDMsgType<SStateMsg>>(CDVDMsg::PLAYER_REPORT_STATE, msg));
+        m_messageQueue.PutBack(pMsg);
+        onlyPrioMsgs = true;
+        continue;
       }
-      else if (pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
+
+      DemuxPacket* pPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
+      bool bPacketDrop = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
+
+      ActiveAE::LogAudioForensic(
+          "AUDIOPACKET receive sequence={} generation={} stream={} demuxer={} "
+          "sourcePts={:f} sourceDts={:f} pts={:f} dts={:f} drop={}",
+          pPacket->m_packetSequence, pPacket->m_timelineGeneration, pPacket->iStreamId,
+          pPacket->demuxerId, pPacket->m_sourcePts, pPacket->m_sourceDts, pPacket->pts,
+          pPacket->dts, bPacketDrop);
+
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+          bPacketDrop ? KODI::UTILS::FlightEvent::REJECT : KODI::UTILS::FlightEvent::ADMIT,
+          static_cast<uint16_t>(bPacketDrop),
+          static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_DEMUX_PACKET),
+          {pPacket->m_timelineGeneration, pPacket->m_packetSequence,
+           static_cast<uint64_t>(pPacket->iStreamId), static_cast<uint64_t>(pPacket->demuxerId),
+           std::bit_cast<uint64_t>(static_cast<double>(pPacket->pts)),
+           std::bit_cast<uint64_t>(static_cast<double>(pPacket->dts)),
+           static_cast<uint64_t>(pPacket->iSize), static_cast<uint64_t>(bPacketDrop),
+           static_cast<uint64_t>(m_syncState), static_cast<uint64_t>(m_messageQueue.GetLevel()), 0,
+           0});
+
+      if (bPacketDrop)
       {
-        if (RetryPendingAudioOutputReevaluation())
+        if (m_syncState != IDVDStreamPlayer::SYNC_STARTING)
         {
-          m_messageQueue.PutBack(pMsg);
-          onlyPrioMsgs = true;
-          continue;
-        }
-
-        DemuxPacket* pPacket =
-            std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
-        bool bPacketDrop =
-            std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
-
-        ActiveAE::LogAudioForensic(
-                  "AUDIOPACKET receive sequence={} generation={} stream={} demuxer={} "
-                  "sourcePts={:f} sourceDts={:f} pts={:f} dts={:f} drop={}",
-                  pPacket->m_packetSequence, pPacket->m_timelineGeneration, pPacket->iStreamId,
-                  pPacket->demuxerId, pPacket->m_sourcePts, pPacket->m_sourceDts, pPacket->pts,
-                  pPacket->dts, bPacketDrop);
-
-        if (bPacketDrop)
-        {
-          if (m_syncState != IDVDStreamPlayer::SYNC_STARTING)
-          {
-            /*
+          /*
              * Deliberate transition boundary, not generic reset.
              *
              * drop=true is used for scene-skip and EDL mute ranges. Finish
              * valid audio already queued before the boundary, then reset so
              * dropped packets cannot leak through it.
              */
-            m_audioSink.DrainForPlaybackBoundary();
-            m_audioSink.Reset();
+          m_audioSink.DrainForPlaybackBoundary();
+          m_audioSink.Reset();
 
-            audioframe.nb_frames = 0;
-            audioframe.ResetPacketIdentity();
-          }
-          m_syncState = IDVDStreamPlayer::SYNC_STARTING;
-          continue;
+          audioframe.nb_frames = 0;
+          audioframe.ResetPacketIdentity();
         }
-
-        if (!m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
-            m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
-        {
-          continue;
-        }
-
-        if (!m_pAudioCodec->AddData(*pPacket))
-        {
-          ActiveAE::LogAudioForensic(
-                    "AUDIOPACKET codec-input sequence={} generation={} action=put-back",
-                    pPacket->m_packetSequence, pPacket->m_timelineGeneration);
-
-          m_messageQueue.PutBack(pMsg);
-          onlyPrioMsgs = true;
-          continue;
-        }
-
-        ActiveAE::LogAudioForensic(
-                  "AUDIOPACKET codec-input sequence={} generation={} action=accepted",
-                  pPacket->m_packetSequence, pPacket->m_timelineGeneration);
-
-        m_audioStats.AddSampleBytes(pPacket->iSize);
-        UpdatePlayerInfo();
-
-        const VideoPlayerAudioOutputResult outputResult =
-            ProcessDecoderOutput(
-                audioframe,
-                &transportWaitState);
-
-        if (outputResult != VideoPlayerAudioOutputResult::IDLE)
-          onlyPrioMsgs = true;
+        m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+        continue;
       }
+
+      if (!m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
+          m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+      {
+        continue;
+      }
+
+      if (!m_pAudioCodec->AddData(*pPacket))
+      {
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::AUDIO_CLOCK, KODI::UTILS::FlightEvent::DEFER, 0,
+            static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_CODEC_INPUT),
+            {pPacket->m_timelineGeneration, pPacket->m_packetSequence,
+             static_cast<uint64_t>(pPacket->iStreamId), static_cast<uint64_t>(pPacket->demuxerId),
+             static_cast<uint64_t>(pPacket->iSize), static_cast<uint64_t>(m_syncState),
+             static_cast<uint64_t>(m_messageQueue.GetLevel()), 0, 0, 0, 0, 0});
+        ActiveAE::LogAudioForensic(
+            "AUDIOPACKET codec-input sequence={} generation={} action=put-back",
+            pPacket->m_packetSequence, pPacket->m_timelineGeneration);
+
+        m_messageQueue.PutBack(pMsg);
+        onlyPrioMsgs = true;
+        continue;
+      }
+
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::AUDIO_CLOCK, KODI::UTILS::FlightEvent::ADMIT, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_CODEC_INPUT),
+          {pPacket->m_timelineGeneration, pPacket->m_packetSequence,
+           static_cast<uint64_t>(pPacket->iStreamId), static_cast<uint64_t>(pPacket->demuxerId),
+           static_cast<uint64_t>(pPacket->iSize), static_cast<uint64_t>(m_syncState),
+           static_cast<uint64_t>(m_messageQueue.GetLevel()), 0, 0, 0, 0, 0});
+
+      ActiveAE::LogAudioForensic(
+          "AUDIOPACKET codec-input sequence={} generation={} action=accepted",
+          pPacket->m_packetSequence, pPacket->m_timelineGeneration);
+
+      m_audioStats.AddSampleBytes(pPacket->iSize);
+      UpdatePlayerInfo();
+
+      const VideoPlayerAudioOutputResult outputResult =
+          ProcessDecoderOutput(audioframe, &transportWaitState);
+
+      if (outputResult != VideoPlayerAudioOutputResult::IDLE)
+        onlyPrioMsgs = true;
+    }
     else if (pMsg->IsType(CDVDMsg::PLAYER_DISPLAY_RESET))
     {
       m_displayReset = true;
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_AUDIO_OUTPUT_CHANGED))
     {
-      const uint64_t requestedGeneration =
-          std::static_pointer_cast<CDVDMsgUInt64>(pMsg)->m_value;
+      const uint64_t requestedGeneration = std::static_pointer_cast<CDVDMsgUInt64>(pMsg)->m_value;
       if (!m_pendingAudioOutputReevaluationGeneration ||
           requestedGeneration > *m_pendingAudioOutputReevaluationGeneration)
       {
@@ -707,8 +734,7 @@ void CVideoPlayerAudio::Process()
 }
 
 VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
-    DVDAudioFrame& audioframe,
-    AudioTransportWaitState* transportWaitState)
+    DVDAudioFrame& audioframe, AudioTransportWaitState* transportWaitState)
 {
   if (transportWaitState)
     transportWaitState->Reset();
@@ -743,10 +769,20 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
         return VideoPlayerAudioOutputResult::IDLE;
 
       ActiveAE::LogAudioForensic(
-                "AUDIOFRAME decoded sequence={} generation={} pts={:f} frames={} framesOut={}",
-                audioframe.packetIdentity.packetSequence,
-                audioframe.packetIdentity.timelineGeneration, audioframe.pts,
-                audioframe.nb_frames, audioframe.framesOut);
+          "AUDIOFRAME decoded sequence={} generation={} pts={:f} frames={} framesOut={}",
+          audioframe.packetIdentity.packetSequence, audioframe.packetIdentity.timelineGeneration,
+          audioframe.pts, audioframe.nb_frames, audioframe.framesOut);
+
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::AUDIO_CLOCK, KODI::UTILS::FlightEvent::ADMIT, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_CODEC_OUTPUT),
+          {audioframe.packetIdentity.timelineGeneration, audioframe.packetIdentity.packetSequence,
+           std::bit_cast<uint64_t>(static_cast<double>(audioframe.pts)), audioframe.nb_frames,
+           audioframe.framesOut, static_cast<uint64_t>(audioframe.format.m_sampleRate),
+           static_cast<uint64_t>(audioframe.format.m_channelLayout.Count()),
+           static_cast<uint64_t>(audioframe.passthrough),
+           static_cast<uint64_t>(audioframe.hasTimestamp), static_cast<uint64_t>(m_syncState), 0,
+           0});
 
       audioframe.hasTimestamp = true;
       if (audioframe.pts == DVD_NOPTS_VALUE)
@@ -759,7 +795,8 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
         m_audioClock = audioframe.pts;
       }
 
-      if (audioframe.format.m_sampleRate && m_streaminfo.samplerate != (int) audioframe.format.m_sampleRate)
+      if (audioframe.format.m_sampleRate &&
+          m_streaminfo.samplerate != (int)audioframe.format.m_sampleRate)
       {
         // The sample rate has changed or we just got it for the first time
         // for this stream. See if we should enable/disable passthrough due
@@ -804,7 +841,6 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
 
       // we have successfully decoded an audio frame, setup renderer to match
       reconfigureOutput = !m_audioSink.IsValidFormat(audioframe);
-
     }
     else if (!RevalidatePendingDecodedAudioFrame(audioframe))
     {
@@ -880,10 +916,10 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
     // downmix
     double clev = audioframe.hasDownmix ? audioframe.centerMixLevel : M_SQRT1_2;
     double curDB = 20 * log10(clev);
-    audioframe.centerMixLevel = pow(10, (curDB + m_processInfo.GetVideoSettings().m_CenterMixLevel) / 20);
+    audioframe.centerMixLevel =
+        pow(10, (curDB + m_processInfo.GetVideoSettings().m_CenterMixLevel) / 20);
     audioframe.hasDownmix = true;
   }
-
 
   if (m_synctype == SYNC_DISCON)
   {
@@ -894,16 +930,12 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
       CLog::Log(LOGINFO,
                 "CLOCKOWNER request reason=audio-error-adjust error={} thresholdMs={} "
                 "timeline={}",
-                syncerror,
-                m_disconAdjustTimeMs,
-                m_pClock->GetTimelineGeneration());
+                syncerror, m_disconAdjustTimeMs, m_pClock->GetTimelineGeneration());
 
       double correction = m_pClock->ErrorAdjust(syncerror, "CVideoPlayerAudio::OutputPacket");
 
-      CLog::Log(LOGINFO,
-                "CLOCKOWNER result reason=audio-error-adjust correction={} timeline={}",
-                correction,
-                m_pClock->GetTimelineGeneration());
+      CLog::Log(LOGINFO, "CLOCKOWNER result reason=audio-error-adjust correction={} timeline={}",
+                correction, m_pClock->GetTimelineGeneration());
 
       if (correction != 0)
       {
@@ -913,12 +945,8 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
     }
   }
 
-  const AudioTransportResult transport =
-      m_audioSink.SubmitPackets(
-          audioframe,
-          outputAdmission,
-          transportWaitState,
-          MakeAudioSourceDescriptor(m_streaminfo));
+  const AudioTransportResult transport = m_audioSink.SubmitPackets(
+      audioframe, outputAdmission, transportWaitState, MakeAudioSourceDescriptor(m_streaminfo));
 
   /*
    * Close() may publish CLOSED while the lower transport operation is
@@ -933,18 +961,16 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
 
   if (transport.status == AudioTransportStatus::SINK_UNAVAILABLE)
   {
-    CLog::Log(
-        LOGWARNING,
-        "AUDIOTRANSPORT sequence={} generation={} status=sink-unavailable action=discard",
-        audioframe.packetIdentity.packetSequence,
-        audioframe.packetIdentity.timelineGeneration);
+    CLog::Log(LOGWARNING,
+              "AUDIOTRANSPORT sequence={} generation={} status=sink-unavailable action=discard",
+              audioframe.packetIdentity.packetSequence,
+              audioframe.packetIdentity.timelineGeneration);
 
     DiscardInadmissibleDecodedAudioFrame(audioframe);
     return VideoPlayerAudioOutputResult::IDLE;
   }
 
-  const unsigned int framesOutput =
-      transport.acceptedFrames;
+  const unsigned int framesOutput = transport.acceptedFrames;
 
   /*
    * framesOut is transport ownership progress.
@@ -956,9 +982,7 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
   if (framesOutput > 0)
   {
     m_audioClock +=
-        audioframe.duration *
-        (static_cast<double>(framesOutput) /
-         audioframe.nb_frames);
+        audioframe.duration * (static_cast<double>(framesOutput) / audioframe.nb_frames);
 
     audioframe.framesOut += framesOutput;
   }
@@ -972,17 +996,13 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
    */
   if (transport.status == AudioTransportStatus::ERROR)
   {
-    const unsigned int remaining =
-        audioframe.nb_frames - audioframe.framesOut;
+    const unsigned int remaining = audioframe.nb_frames - audioframe.framesOut;
 
-    CLog::Log(
-        LOGERROR,
-        "AUDIOTRANSPORT sequence={} generation={} status=error "
-        "accepted={} remaining={} action=contain",
-        audioframe.packetIdentity.packetSequence,
-        audioframe.packetIdentity.timelineGeneration,
-        framesOutput,
-        remaining);
+    CLog::Log(LOGERROR,
+              "AUDIOTRANSPORT sequence={} generation={} status=error "
+              "accepted={} remaining={} action=contain",
+              audioframe.packetIdentity.packetSequence,
+              audioframe.packetIdentity.timelineGeneration, framesOutput, remaining);
 
     DiscardInadmissibleDecodedAudioFrame(audioframe);
 
@@ -1001,11 +1021,9 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
   //       -> GENERAL_RESYNC
   //       -> Resume()
   //
-  if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&
-      framesOutput > 0)
+  if (m_syncState == IDVDStreamPlayer::SYNC_STARTING && framesOutput > 0)
   {
-    m_syncState =
-        IDVDStreamPlayer::SYNC_WAITSYNC;
+    m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
 
     m_stalled = false;
 
@@ -1014,55 +1032,44 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
 
     // Compatibility/diagnostic maximum only.
     // It is no longer a startup target.
-    msg.cachetotal =
-        m_audioSink.GetMaxDelay() *
-        DVD_TIME_BASE;
+    msg.cachetotal = m_audioSink.GetMaxDelay() * DVD_TIME_BASE;
 
     // Report actual presentation depth.
-    msg.cachetime =
-        m_audioSink.GetDelay();
+    msg.cachetime = m_audioSink.GetDelay();
 
-    msg.timestamp =
-        audioframe.hasTimestamp
-            ? audioframe.pts
-            : DVD_NOPTS_VALUE;
+    msg.timestamp = audioframe.hasTimestamp ? audioframe.pts : DVD_NOPTS_VALUE;
 
-    m_messageParent.Put(
-        std::make_shared<
-            CDVDMsgType<SStartMsg>>(
-                CDVDMsg::PLAYER_STARTED,
-                msg));
+    m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
 
-    CLog::Log(
-        LOGDEBUG,
-        "AUDIOBUFFER startup-authorized "
-        "sequence={} generation={} "
-        "accepted={} actualDelay={:.6f} "
-        "capacity={:.6f}",
-        audioframe.packetIdentity.packetSequence,
-        audioframe.packetIdentity.timelineGeneration,
-        framesOutput,
-        m_audioSink.GetDelay(),
-        m_audioSink.GetMaxDelay());
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::AUDIO_CLOCK, KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_STARTED),
+        {audioframe.packetIdentity.timelineGeneration, audioframe.packetIdentity.packetSequence,
+         audioframe.framesOut, std::bit_cast<uint64_t>(static_cast<double>(msg.timestamp)),
+         std::bit_cast<uint64_t>(static_cast<double>(msg.cachetime)),
+         std::bit_cast<uint64_t>(static_cast<double>(msg.cachetotal)),
+         static_cast<uint64_t>(m_syncState), 0, 0, 0, 0, 0});
 
-    m_streaminfo.channels =
-        audioframe.format.m_channelLayout.Count();
+    CLog::Log(LOGDEBUG,
+              "AUDIOBUFFER startup-authorized "
+              "sequence={} generation={} "
+              "accepted={} actualDelay={:.6f} "
+              "capacity={:.6f}",
+              audioframe.packetIdentity.packetSequence,
+              audioframe.packetIdentity.timelineGeneration, framesOutput, m_audioSink.GetDelay(),
+              m_audioSink.GetMaxDelay());
 
-    m_processInfo.SetAudioChannels(
-        audioframe.format.m_channelLayout);
+    m_streaminfo.channels = audioframe.format.m_channelLayout.Count();
 
-    m_processInfo.SetAudioSampleRate(
-        audioframe.format.m_sampleRate);
+    m_processInfo.SetAudioChannels(audioframe.format.m_channelLayout);
 
-    m_processInfo.SetAudioBitsPerSample(
-        audioframe.bits_per_sample);
+    m_processInfo.SetAudioSampleRate(audioframe.format.m_sampleRate);
 
-    m_processInfo.SetAudioDecoderName(
-        m_pAudioCodec->GetName());
+    m_processInfo.SetAudioBitsPerSample(audioframe.bits_per_sample);
 
-    m_messageParent.Put(
-        std::make_shared<CDVDMsg>(
-            CDVDMsg::PLAYER_AVCHANGE));
+    m_processInfo.SetAudioDecoderName(m_pAudioCodec->GetName());
+
+    m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE));
   }
 
   return GetVideoPlayerAudioOutputResult(transport.status);
@@ -1087,7 +1094,7 @@ bool CVideoPlayerAudio::AdmitDecodedAudioFrame(DVDAudioFrame& audioframe)
   const std::string codecName = m_pAudioCodec->GetName();
   const char* capabilityName =
       capability == CDVDAudioCodec::AudioPacketIdentityCapability::AVAILABLE ? "available"
-                                                                            : "unavailable";
+                                                                             : "unavailable";
 
   if (admissionResult == VideoPlayerAudioFrameAdmissionResult::LEGACY_UNQUALIFIED)
   {
@@ -1150,7 +1157,7 @@ bool CVideoPlayerAudio::RevalidatePendingDecodedAudioFrame(DVDAudioFrame& audiof
   const std::string codecName = m_pAudioCodec->GetName();
   const char* capabilityName =
       capability == CDVDAudioCodec::AudioPacketIdentityCapability::AVAILABLE ? "available"
-                                                                            : "unavailable";
+                                                                             : "unavailable";
 
   const char* reason;
   uint64_t* count;
@@ -1196,7 +1203,7 @@ void CVideoPlayerAudio::SetSyncType(bool passthrough)
 
   if (m_synctype != m_prevsynctype)
   {
-    const char *synctypes[] = {"clock feedback", "resample", "invalid"};
+    const char* synctypes[] = {"clock feedback", "resample", "invalid"};
     int synctype = (m_synctype >= 0 && m_synctype <= 1) ? m_synctype : 2;
     CLog::Log(LOGDEBUG, "CVideoPlayerAudio:: synctype set to {}: {}", m_synctype,
               synctypes[synctype]);
@@ -1219,7 +1226,7 @@ void CVideoPlayerAudio::OnExit()
 
 void CVideoPlayerAudio::SetSpeed(int speed)
 {
-  if(m_messageQueue.IsInited())
+  if (m_messageQueue.IsInited())
     m_messageQueue.Put(std::make_shared<CDVDMsgInt>(CDVDMsg::PLAYER_SETSPEED, speed), 1);
   else
     m_speed = speed;
@@ -1252,14 +1259,12 @@ bool CVideoPlayerAudio::RetryPendingAudioOutputReevaluation()
   AERawCapability capability;
   m_audioSink.GetPassthroughStreamType(m_streaminfo.codec, m_streaminfo.samplerate,
                                        m_streaminfo.profile, &capability);
-  if (!IsAERawCapabilityAuthoritative(capability,
-                                      *m_pendingAudioOutputReevaluationGeneration))
+  if (!IsAERawCapabilityAuthoritative(capability, *m_pendingAudioOutputReevaluationGeneration))
     return false;
 
   const auto required = *m_pendingAudioOutputReevaluationGeneration;
   m_pendingAudioOutputReevaluationGeneration.reset();
-  CLog::Log(LOGDEBUG,
-            "A7AUDIO reevaluate required={} published={} state={}", required,
+  CLog::Log(LOGDEBUG, "A7AUDIO reevaluate required={} published={} state={}", required,
             capability.generation,
             capability.state == AERawCapabilityState::CURRENT_SUPPORTED ? "supported"
                                                                         : "unsupported");
@@ -1275,7 +1280,8 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
 
   m_displayReset = false;
 
-  bool allowpassthrough = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
+  bool allowpassthrough = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+      CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
   if (m_processInfo.IsRealtimeStream() || m_synctype == SYNC_RESAMPLE)
     allowpassthrough = false;
 
@@ -1286,26 +1292,22 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
   {
     if (!m_pendingAudioOutputReevaluationGeneration)
       m_pendingAudioOutputReevaluationGeneration = capability.generation;
-    CLog::Log(LOGDEBUG,
-              "A7AUDIO reevaluate required={} published={} state=deferred",
+    CLog::Log(LOGDEBUG, "A7AUDIO reevaluate required={} published={} state=deferred",
               *m_pendingAudioOutputReevaluationGeneration, capability.generation);
     return false;
   }
 
   if (m_pendingAudioOutputReevaluationGeneration &&
-      !IsAERawCapabilityAuthoritative(capability,
-                                      *m_pendingAudioOutputReevaluationGeneration))
+      !IsAERawCapabilityAuthoritative(capability, *m_pendingAudioOutputReevaluationGeneration))
   {
-    CLog::Log(LOGDEBUG,
-              "A7AUDIO reevaluate required={} published={} state=deferred",
+    CLog::Log(LOGDEBUG, "A7AUDIO reevaluate required={} published={} state=deferred",
               *m_pendingAudioOutputReevaluationGeneration, capability.generation);
     return false;
   }
 
   if (m_pendingAudioOutputReevaluationGeneration)
   {
-    CLog::Log(LOGDEBUG,
-              "A7AUDIO reevaluate required={} published={} state={}",
+    CLog::Log(LOGDEBUG, "A7AUDIO reevaluate required={} published={} state={}",
               *m_pendingAudioOutputReevaluationGeneration, capability.generation,
               capability.state == AERawCapabilityState::CURRENT_SUPPORTED ? "supported"
                                                                           : "unsupported");
@@ -1330,8 +1332,7 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
     return false;
   }
 
-  CLog::Log(LOGDEBUG,
-            "A7AUDIO codec-switch currentPassthrough={} candidatePassthrough={}",
+  CLog::Log(LOGDEBUG, "A7AUDIO codec-switch currentPassthrough={} candidatePassthrough={}",
             currentPassthrough, candidatePassthrough);
 
   m_pAudioCodec = std::move(codec);

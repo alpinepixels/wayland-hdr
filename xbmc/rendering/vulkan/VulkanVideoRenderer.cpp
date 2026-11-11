@@ -2,15 +2,20 @@
 
 #include "VulkanVideoRenderTargetPreparation.h"
 #include "utils/VulkanDiagnosticControl.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
 
 #include "ServiceBroker.h"
+#include "guilib/GUIWindowManager.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "VulkanRuntimeBundle.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
+#include "windowing/GraphicContext.h"
+#include "windowing/WinSystem.h"
 #include "utils/log.h"
 #include "utils/FlightRecorder.h"
 
@@ -361,6 +366,15 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorO
     const KODI::VIDEO::VideoOutputColorState& output,
     const KODI::VIDEO::OutputImageDescriptionContract* imageDescription)
 {
+  return SubmitColorOutputSignalForRuntimeRequest(output, imageDescription, nullptr);
+}
+
+KODI::VIDEO::ColorOutputSignalSubmissionStatus
+VulkanVideoRenderer::SubmitColorOutputSignalForRuntimeRequest(
+    const KODI::VIDEO::VideoOutputColorState& output,
+    const KODI::VIDEO::OutputImageDescriptionContract* imageDescription,
+    const KODI::WINDOWING::RuntimeOutputRequest* runtimeOutputRequest)
+{
   using KODI::VIDEO::ColorOutputSignalSubmissionStatus;
   m_outputSignalAcknowledgement.reset();
   const uint64_t rendererExecutionGeneration = GetRendererExecutionGeneration();
@@ -374,6 +388,50 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus VulkanVideoRenderer::SubmitColorO
     if (!executionLease)
     {
       const auto routes = m_executionAuthority->ObserveExecutionForOutput(output);
+      const auto candidateLease = m_executionAuthority->AcquireCandidate();
+      const auto* candidateRuntime = candidateLease ? candidateLease.Runtime() : nullptr;
+      const auto candidateRequest = candidateRuntime
+                                        ? candidateRuntime->RuntimeOutputRequestProvenance()
+                                        : std::nullopt;
+      const auto expectedDomain =
+          output.encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020
+              ? KODI::WINDOWING::RuntimeOutputDomain::HDR
+              : output.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709
+                    ? KODI::WINDOWING::RuntimeOutputDomain::SDR
+                    : KODI::WINDOWING::RuntimeOutputDomain::SDR;
+      const bool matchingVideoGuiCandidate =
+          candidateLease && candidateRuntime && candidateRequest && candidateRequest->IsValid() &&
+          runtimeOutputRequest && runtimeOutputRequest->IsValid() &&
+          *candidateRequest == *runtimeOutputRequest &&
+          candidateRequest->domain == expectedDomain &&
+          candidateRequest->participants == KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+          KODI::VIDEO::ExpectedVideoGuiDomainContract(output.encoding, output.mode).has_value() &&
+          KODI::VIDEO::IsVideoColorOutputStateValid(output) &&
+          m_executionAuthority->IsCurrent(candidateLease, output) &&
+          routes.candidate.published && routes.candidate.matchesRequestedOutput &&
+          routes.candidate.owner.IsValid() && routes.candidate.runtimeGeneration != 0 &&
+          (routes.candidate.blockReason ==
+                   VulkanRuntimeExecutionAuthority::ExecutionBlockReason::VIDEO_GRAPH_UNAVAILABLE ||
+           routes.candidate.runtimeValid) &&
+          (routes.candidate.blockReason ==
+               VulkanRuntimeExecutionAuthority::ExecutionBlockReason::VIDEO_GRAPH_UNAVAILABLE ||
+           routes.candidate.blockReason ==
+               VulkanRuntimeExecutionAuthority::ExecutionBlockReason::ATTACHMENT_INACTIVE ||
+           routes.candidate.blockReason ==
+               VulkanRuntimeExecutionAuthority::ExecutionBlockReason::ADMISSION_CLOSED);
+      if (matchingVideoGuiCandidate)
+      {
+        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+            "VULKAN-VIDEO OUTPUT_SIGNAL_ACK result=RETRY_LATER reason=MATCHING_RUNTIME_PENDING "
+            "candidateOwner={} candidateRuntimeGeneration={} candidateAuthorityGeneration={} "
+            "candidateBlock={} outputEncoding={} outputMode={} requestGeneration={}",
+            routes.candidate.owner.value, routes.candidate.runtimeGeneration,
+            routes.candidate.authorityGeneration,
+            static_cast<int>(routes.candidate.blockReason), static_cast<int>(output.encoding),
+            static_cast<int>(output.mode), runtimeOutputRequest->generation);
+        return ColorOutputSignalSubmissionStatus::MATCHING_RUNTIME_PENDING;
+      }
       KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
           KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGWARNING,
           "VULKAN-VIDEO EXECUTION_ROUTE result=UNAVAILABLE outputEncoding={} outputMode={} "
@@ -493,7 +551,34 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
   const bool sdrToPqReferenceWhite =
       request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
       IsSdrToPqReferenceWhiteProcessingQualified(request);
-  if (!hdr10ToPq && !sdrToPqReferenceWhite)
+  // The central policy request carries the authorised reshape operation. Do
+  // not restrict the Vulkan executor to one Dolby Vision profile label: the
+  // shared S083 contract validates the single-layer operation and metadata,
+  // while the graph capability proves this executor can perform it. Requiring
+  // a Dolby Vision description prevents S083's cumulative S082 acceptance
+  // from turning this arm into a generic dynamic-metadata route. S084/FEL is
+  // deliberately not admitted here.
+  const bool dolbyVisionReshapeToPq =
+      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+      request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+      request.processing.dynamicMetadata == DynamicMetadataMode::PROCESS &&
+      (request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::REQUIRED ||
+       request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_APPLY) &&
+      request.source.IsStructurallyValid() && request.source.dolbyVision.has_value() &&
+      graph->DolbyVisionCapability() != DolbyVisionProcessingCapability::NONE &&
+      KODI::VIDEO::LIBPLACEBO::IsS083DolbyVisionProcessingAdmitted(request);
+  // S084 is a distinct mandatory layered operation. Admit it only when the
+  // shared contract validates the complete residual operation and this graph
+  // advertises the libplacebo FEL executor capability. Contributor identity
+  // and physical import are checked again on the QualifiedVideoExecution and
+  // producer paths before any work is issued.
+  const bool dolbyVisionFelToPq =
+      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+      request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+      graph->DolbyVisionCapability() == DolbyVisionProcessingCapability::RESIDUAL_FEL &&
+      KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(request);
+  if (!hdr10ToPq && !sdrToPqReferenceWhite && !dolbyVisionReshapeToPq &&
+      !dolbyVisionFelToPq)
     return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
                   request.source.classification == VideoSourceClassification::SDR
                       ? "SDR_TO_PQ_REFERENCE_WHITE_ROUTE_UNSUPPORTED"
@@ -505,8 +590,8 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       "identity={}:{}:{} handle={} rendererGeneration={} rendererExecutionGeneration={} "
       "runtimeGeneration={} policyGeneration={}",
       request.identity.epoch, request.identity.sequence, request.identity.timelineGeneration,
-      request.handle.ToString(), request.rendererGeneration,
-      request.rendererExecutionGeneration, acknowledgement.runtimeGeneration,
+      request.handle.ToString(), request.rendererGeneration, request.rendererExecutionGeneration,
+      acknowledgement.runtimeGeneration,
       acknowledgement.outputPolicy ? acknowledgement.outputPolicy->generation : 0);
   return {RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
           RendererQualifiedExecutionRejection::NONE, request.identity, request.handle,
@@ -521,19 +606,71 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
   auto admission = CBaseRenderer::AdmitQualifiedExecution(execution);
   const auto* const request = execution.ProcessRequest();
   const auto* const direct = execution.DirectAuthorization();
-  if (!admission.IsAccepted() || (!request && !direct) || !m_outputSignalAcknowledgement)
+  if (!admission.IsAccepted() || (!request && !direct))
+    return admission;
+
+  // A mandatory contributor is admissible only for the exact shared S084
+  // operation and the graph's residual-FEL capability. The producer will
+  // still require the exact decoded contributor and successful import before
+  // issuing any work; this check does not authorize base-only fallback.
+  if (execution.resources.auxiliary.requirement ==
+      QualifiedVideoResourceRequirement::REQUIRED)
+  {
+    const auto* const color = execution.ProcessRequest();
+    const bool exactFelOperation =
+        color && m_outputSignalAcknowledgement && m_outputSignalAcknowledgement->graph &&
+        m_outputSignalAcknowledgement->graph->DolbyVisionCapability() ==
+            DolbyVisionProcessingCapability::RESIDUAL_FEL &&
+        KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(*color) &&
+        execution.contributors.enhancement &&
+        execution.contributors.enhancement->decoderEpoch != 0 &&
+        execution.contributors.primary == execution.contributors.enhancement->identity &&
+        (!execution.contributors.enhancement->colorState ||
+         execution.resources.auxiliary.sourceLayoutKind ==
+             execution.contributors.enhancement->colorState->layout.kind);
+    if (!exactFelOperation)
+      return RejectQualifiedVideoExecution(
+          execution, RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+  }
+
+  if (direct && direct->disposition == PolicyDisposition::SAFE_FALLBACK)
+  {
+    VideoColorPolicyResult policy;
+    policy.disposition = direct->disposition;
+    policy.execution = direct->execution;
+    policy.safeFallbackExecution = direct->safeFallbackExecution;
+    policy.reason = direct->reason;
+    policy.processing = direct->processing;
+    policy.desiredOutput = direct->desiredOutput;
+    policy.rendererGeneration = direct->rendererGeneration;
+    policy.displayGeneration = direct->displayGeneration;
+    policy.settingsGeneration = direct->settingsGeneration;
+    policy.outputEnvironment = direct->outputEnvironment;
+    if (ValidateColorPolicyTransport(direct->source, policy) !=
+        ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_DIRECT)
+      return RejectQualifiedVideoExecution(
+          execution, RendererQualifiedExecutionRejection::FALLBACK_NOT_AUTHORIZED);
+  }
+  if (!m_outputSignalAcknowledgement)
     return admission;
 
   const auto& acknowledgement = *m_outputSignalAcknowledgement;
   if (direct)
   {
-    // Ordinary direct execution on the active runtime retains the base renderer contract. A
-    // binding (and therefore a RenderManager work ticket) is needed only when this exact
-    // acknowledged output is being executed by a staged successor to produce its first-frame
-    // output qualification.
-    if (!acknowledgement.executionLease ||
-        acknowledgement.executionLease.SelectedRoute() !=
-            VulkanRuntimeExecutionAuthority::Route::STAGED_CANDIDATE)
+    // A direct frame on a staged successor needs a binding to qualify its first output. After
+    // exact physical activation, direct PQ frames need the same binding so RenderManager can
+    // issue the immutable work ticket required by the PQ composition chain. Keep ordinary
+    // active SDR direct execution on the base renderer contract.
+    const auto route = acknowledgement.executionLease
+                           ? acknowledgement.executionLease.SelectedRoute()
+                           : VulkanRuntimeExecutionAuthority::Route::ACTIVE;
+    const bool stagedCandidate = acknowledgement.executionLease &&
+                                  route ==
+                                      VulkanRuntimeExecutionAuthority::Route::STAGED_CANDIDATE;
+    const bool activePqRuntime = acknowledgement.executionLease &&
+                                 route == VulkanRuntimeExecutionAuthority::Route::ACTIVE &&
+                                 acknowledgement.output.encoding == OutputEncoding::PQ_BT2020;
+    if (!stagedCandidate && !activePqRuntime)
       return admission;
 
     auto* const runtime = acknowledgement.executionLease.Runtime();
@@ -684,6 +821,7 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
       graph->SupportsFieldAwareExecution());
   capabilities.renderTargetMode = graph->Producer().ColorMode();
   capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
+  capabilities.dolbyVision = graph->DolbyVisionCapability();
   return capabilities;
 }
 
@@ -1116,6 +1254,63 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   const auto& layout = picture.sourceColorState.layout;
   const uint32_t width = layout.visibleWidth != 0 ? layout.visibleWidth : layout.decodedWidth;
   const uint32_t height = layout.visibleHeight != 0 ? layout.visibleHeight : layout.decodedHeight;
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto* const ticket = execution.contributors.presentationWorkTicket
+                                   ? &*execution.contributors.presentationWorkTicket
+                                   : nullptr;
+    const uint64_t processing = static_cast<uint64_t>(color.processing.path) |
+                                (static_cast<uint64_t>(color.processing.dolbyVisionReshape) << 8) |
+                                (static_cast<uint64_t>(color.processing.toneMap) << 16) |
+                                (static_cast<uint64_t>(color.processing.dynamicMetadata) << 24);
+    const uint64_t authorization = static_cast<uint64_t>(color.disposition) |
+                                   (static_cast<uint64_t>(color.execution) << 8) |
+                                   (static_cast<uint64_t>(color.safeFallbackExecution) << 16);
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_RENDERER, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(color.reason),
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoQualificationReason::AUTHORIZED_OPERATION),
+        {picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+         ticket ? ticket->identity.authorityGeneration : 0,
+         ticket ? ticket->identity.value : 0, execution.RendererExecutionGeneration(),
+         ticket ? ticket->runtimeGeneration : acknowledgement->runtimeGeneration, 0, processing,
+         authorization, static_cast<uint64_t>(color.source.classification),
+         static_cast<uint64_t>(color.desiredOutput.encoding)});
+    const auto recordContributor = [&](const SourceContributorIdentity& identity,
+                                       uint64_t kind, uint64_t decoderEpoch)
+    {
+      if (!identity.IsValid())
+        return;
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VIDEO_RENDERER, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(kind),
+          static_cast<uint16_t>(KODI::UTILS::FlightVideoQualificationReason::CONTRIBUTOR),
+          {picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+           kind, identity.packetSequence, identity.timelineGeneration, decoderEpoch,
+           ticket ? ticket->identity.value : 0,
+           ticket ? ticket->identity.authorityGeneration : 0,
+           execution.RendererExecutionGeneration(),
+           ticket ? ticket->runtimeGeneration : acknowledgement->runtimeGeneration, 0});
+    };
+    recordContributor(execution.contributors.primary, 1, 0);
+    if (execution.contributors.enhancement)
+      recordContributor(execution.contributors.enhancement->identity, 2,
+                        execution.contributors.enhancement->decoderEpoch);
+    if (picture.sourceColorState.dolbyVision)
+    {
+      const auto& rpu = picture.sourceColorState.dynamicMetadata.dolbyVisionRpu;
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::VIDEO_RENDERER, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(rpu.status),
+          static_cast<uint16_t>(KODI::UTILS::FlightVideoQualificationReason::CONTRIBUTOR),
+          {picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+           3, static_cast<uint64_t>(rpu.role), rpu.sideDataPresent, rpu.payload.size(),
+           ticket ? ticket->identity.value : 0,
+           ticket ? ticket->identity.authorityGeneration : 0,
+           execution.RendererExecutionGeneration(),
+           ticket ? ticket->runtimeGeneration : acknowledgement->runtimeGeneration, 0});
+    }
+  }
   KODI::UTILS::FlightVideoSpan graphSubmitSpan{
       KODI::UTILS::FlightVideoStage::RENDERER_GRAPH_SUBMIT, flightIdentity};
   const auto render = graph->Submit(picture, execution, {}, color, width, height);
@@ -1192,9 +1387,43 @@ void VulkanVideoRenderer::RenderUpdate(const RenderFrameHandle& handle,
 {
   VulkanRuntimeExecutionAuthority::Lease configurationLease;
   VulkanRuntimeVideoGraph* graph = nullptr;
-  if (const auto frame = m_frameExecutionLeases.find(FrameKey(handle));
-      frame != m_frameExecutionLeases.end() && frame->second.Runtime())
-    graph = frame->second.Runtime()->VideoGraphForExecution();
+  const auto frameLease = m_frameExecutionLeases.find(FrameKey(handle));
+  if (frameLease != m_frameExecutionLeases.end() && frameLease->second.Runtime())
+  {
+    graph = frameLease->second.Runtime()->VideoGraphForExecution();
+    auto* const gui = CServiceBroker::GetGUI();
+    auto* const winSystem = CServiceBroker::GetWinSystem();
+    if (gui && winSystem)
+    {
+      const int activeWindow = gui->GetWindowManager().GetActiveWindow();
+      const bool fullscreenVideo = winSystem->GetGfxContext().IsFullScreenVideo();
+      if (KODI::UTILS::ShouldTraceVulkanBackgroundVideo(
+              KODI::UTILS::VulkanBackgroundVideoTraceSite::VULKAN_RENDERER, activeWindow,
+              fullscreenVideo))
+      {
+        const auto observations = m_executionAuthority
+                                     ? m_executionAuthority->ObserveExecution()
+                                     : VulkanRuntimeExecutionAuthority::ExecutionObservation{};
+        const auto& route = frameLease->second.SelectedRoute() ==
+                                    VulkanRuntimeExecutionAuthority::Route::STAGED_CANDIDATE
+                                ? observations.candidate
+                                : observations.active;
+        const auto record = frameLease->second.Identity();
+        const bool executionCurrent = record && route.published && route.executable &&
+                                      route.owner == record->OwnerIdentity() &&
+                                      route.runtimeGeneration == record->RuntimeGeneration() &&
+                                      route.authorityGeneration == record->AuthorityGeneration();
+        CLog::Log(LOGDEBUG,
+                  "VULKAN-BACKGROUND-VIDEO stage=RENDERER_EXECUTION handle={} owner={} "
+                  "runtimeGeneration={} authorityGeneration={} routePublished={} routeExecutable={} "
+                  "executionCurrent={} videoGraphAvailable={} window={} fullscreenVideo={}",
+                  handle.ToString(), record ? record->OwnerIdentity().value : 0,
+                  record ? record->RuntimeGeneration() : 0,
+                  record ? record->AuthorityGeneration() : 0, route.published, route.executable,
+                  executionCurrent, graph != nullptr, activeWindow, fullscreenVideo);
+      }
+    }
+  }
   else
   {
     configurationLease = AcquireConfigurationLease();

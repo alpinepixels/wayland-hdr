@@ -629,31 +629,36 @@ bool CInputManager::OnKey(const CKey& key)
 bool CInputManager::HandleKey(const CKey& key)
 {
   const auto dispatchWithDiagnostic = [&](const CAction& action, auto&& dispatch) {
-    const auto inputIdentity = KODI::UTILS::CurrentFlightInputIdentity();
-    auto* gui = CServiceBroker::GetGUI();
+    const bool traceNavigation = KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled();
+    const auto inputIdentity = traceNavigation ? KODI::UTILS::CurrentFlightInputIdentity() : 0;
+    auto* gui = traceNavigation ? CServiceBroker::GetGUI() : nullptr;
     const auto activeWindow = gui ? gui->GetWindowManager().GetActiveWindowOrDialog() : 0;
-    KODI::UTILS::FlightDiagnosticSpan actionSpan(
-        KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_KEY_EVENT_STAGE,
-        std::array<uint64_t, 9>{inputIdentity, 3,
-         static_cast<uint64_t>(static_cast<int64_t>(action.GetID())),
-         static_cast<uint64_t>(static_cast<int64_t>(activeWindow)), key.GetButtonCode(),
-         key.GetVKey(), 0, 0, 0});
-    auto* windowManager = CServiceBroker::GetGUI()
-                              ? &CServiceBroker::GetGUI()->GetWindowManager()
-                              : nullptr;
+    std::optional<KODI::UTILS::FlightDiagnosticSpan> actionSpan;
+    if (traceNavigation)
+      actionSpan.emplace(
+          KODI::UTILS::FlightGuiPathReason::INPUT_MANAGER_KEY_EVENT_STAGE,
+          std::array<uint64_t, 9>{inputIdentity, 3,
+           static_cast<uint64_t>(static_cast<int64_t>(action.GetID())),
+           static_cast<uint64_t>(static_cast<int64_t>(activeWindow)), key.GetButtonCode(),
+           key.GetVKey(), 0, 0, 0});
+    auto* windowManager = gui ? &gui->GetWindowManager() : nullptr;
     const auto focusedControl = [windowManager]() {
       if (!windowManager)
         return 0;
       const auto* window = windowManager->GetWindow(windowManager->GetActiveWindowOrDialog());
       return window ? window->GetFocusedControlID() : 0;
     };
-    const int windowBefore = windowManager ? windowManager->GetActiveWindowOrDialog() : 0;
-    const int focusBefore = focusedControl();
+    const int windowBefore = traceNavigation && windowManager
+                                 ? windowManager->GetActiveWindowOrDialog()
+                                 : 0;
+    const int focusBefore = traceNavigation ? focusedControl() : 0;
     const bool handled = dispatch();
-    actionSpan.SetResult(handled ? 1 : 0);
+    if (!traceNavigation)
+      return handled;
+    actionSpan->SetResult(handled ? 1 : 0);
     const int windowAfter = windowManager ? windowManager->GetActiveWindowOrDialog() : 0;
     const int focusAfter = focusedControl();
-    if (KODI::UTILS::FlightRecorderIsEnabled())
+    if (traceNavigation)
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
           handled ? 1 : 0,
@@ -666,6 +671,35 @@ bool CInputManager::HandleKey(const CKey& key)
            static_cast<uint64_t>(static_cast<int64_t>(focusBefore)),
            static_cast<uint64_t>(static_cast<int64_t>(windowAfter)),
            static_cast<uint64_t>(static_cast<int64_t>(focusAfter))});
+
+    const int actionId = action.GetID();
+    const bool navigationAction =
+        actionId == ACTION_MOVE_LEFT || actionId == ACTION_MOVE_RIGHT ||
+        actionId == ACTION_MOVE_UP || actionId == ACTION_MOVE_DOWN ||
+        actionId == ACTION_PAGE_UP || actionId == ACTION_PAGE_DOWN ||
+        actionId == ACTION_SELECT_ITEM || actionId == ACTION_PREVIOUS_MENU ||
+        actionId == ACTION_NAV_BACK;
+    if (inputIdentity != 0 && navigationAction &&
+        windowBefore == WINDOW_HOME)
+    {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+          handled ? 1 : 0,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_KEY_ACTION),
+          {inputIdentity, KODI::UTILS::CurrentFlightKeyRepeatOrdinal(),
+           KODI::UTILS::CurrentFlightApplicationIteration(),
+           static_cast<uint64_t>(static_cast<int64_t>(windowBefore)),
+           static_cast<uint64_t>(static_cast<int64_t>(focusBefore)),
+           static_cast<uint64_t>(static_cast<int64_t>(actionId)), key.GetButtonCode(),
+           key.GetKeycode(), key.GetModifiers(), action.GetHoldTime(),
+           static_cast<uint64_t>(static_cast<int64_t>(windowAfter)),
+           static_cast<uint64_t>(static_cast<int64_t>(focusAfter))});
+      if (focusBefore != focusAfter)
+        static_cast<void>(KODI::UTILS::RecordFlightGuiNavigationFocusMutation(
+            inputIdentity, KODI::UTILS::CurrentFlightApplicationIteration(),
+            KODI::UTILS::CurrentFlightKeyRepeatOrdinal(), static_cast<uint64_t>(actionId),
+            windowBefore, focusBefore, focusAfter, handled));
+    }
     return handled;
   };
 

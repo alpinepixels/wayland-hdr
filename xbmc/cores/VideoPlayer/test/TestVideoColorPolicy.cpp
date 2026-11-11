@@ -1173,12 +1173,16 @@ TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
   EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::LIBPLACEBO_DEFAULTS);
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
+  EXPECT_EQ(ValidateColorPolicyTransport(source, result),
+            ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_DIRECT);
 
   auto renderer = Renderer();
   renderer.dolbyVision = DolbyVisionProcessingCapability::NONE;
   result = Resolve(source, renderer);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(ValidateColorPolicyTransport(source, result),
+            ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_DIRECT);
 
   settings = Settings();
   settings.p81ReshapePreference = DolbyVisionReshapePreference::APPLY;
@@ -1200,6 +1204,108 @@ TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
     result = Resolve(missingSource, Renderer(), HdrDisplay(), settings);
     EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
   }
+}
+
+TEST(TestVideoColorPolicy, P81RouteOverrideParserAndInvalidValueFailClosed)
+{
+  EXPECT_EQ(ParseP81RouteOverride("auto"), DolbyVisionReshapePreference::AUTO);
+  EXPECT_EQ(ParseP81RouteOverride("base"), DolbyVisionReshapePreference::SKIP);
+  EXPECT_EQ(ParseP81RouteOverride("rpu"), DolbyVisionReshapePreference::APPLY);
+  EXPECT_EQ(ParseP81RouteOverride("BASE"), DolbyVisionReshapePreference::INVALID);
+  EXPECT_EQ(ParseP81RouteOverride("unknown"), DolbyVisionReshapePreference::INVALID);
+
+  const auto p81 = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+  auto settings = Settings();
+  settings.p81ReshapePreference = ParseP81RouteOverride("unknown");
+  const auto rejected = Resolve(p81, Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(rejected.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(rejected.reason, PolicyReason::INVALID_DV81_ROUTE_OVERRIDE);
+
+  const auto hdr10 = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(),
+                             settings);
+  EXPECT_EQ(hdr10.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(hdr10.reason, PolicyReason::NONE);
+}
+
+TEST(TestVideoColorPolicy, P81BaseOverrideRequiresProvenBaseAndSelectsDirectPq)
+{
+  auto settings = Settings();
+  settings.p81ReshapePreference = ParseP81RouteOverride("base");
+  auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+
+  const auto result = Resolve(source, Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::DIRECT_PRESENTATION);
+  EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::NONE);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.desiredOutput.mode, VideoOutputMode::HDR_PQ);
+  EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
+  EXPECT_EQ(ValidateColorPolicyTransport(source, result),
+            ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_DIRECT);
+
+  source.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  const auto unproven = Resolve(source, Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(unproven.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(unproven.reason, PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+}
+
+TEST(TestVideoColorPolicy, P81RpuOverrideRequiresRpuAndNeverSelectsDirectFallback)
+{
+  auto settings = Settings();
+  settings.p81ReshapePreference = ParseP81RouteOverride("rpu");
+  const auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+
+  const auto result = Resolve(source, Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_APPLY);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::NONE);
+
+  auto missingRpu = source;
+  missingRpu.dynamicMetadata.dolbyVisionRpu = Metadata(DynamicMetadataStatus::ABSENT);
+  missingRpu.dolbyVisionReshape = {};
+  const auto rejected = Resolve(missingRpu, Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(rejected.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(rejected.processing.path, ProcessingPath::NONE);
+  EXPECT_EQ(rejected.reason, PolicyReason::DV_RPU_ABSENT);
+
+  auto incapableRenderer = Renderer();
+  incapableRenderer.dolbyVision = DolbyVisionProcessingCapability::NONE;
+  const auto incapable = Resolve(source, incapableRenderer, HdrDisplay(), settings);
+  EXPECT_EQ(incapable.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(incapable.reason, PolicyReason::MANDATORY_DV_RESHAPE_UNAVAILABLE);
+
+  auto nativeRenderer = Renderer();
+  nativeRenderer.dolbyVision = DolbyVisionProcessingCapability::NATIVE_PLATFORM;
+  nativeRenderer.nativePlatformPresentation = true;
+  auto nativeDisplay = HdrDisplay();
+  nativeDisplay.nativeDolbyVision = true;
+  const auto noNativeFallback = Resolve(source, nativeRenderer, nativeDisplay, settings);
+  EXPECT_EQ(noNativeFallback.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(noNativeFallback.reason, PolicyReason::MANDATORY_DV_RESHAPE_UNAVAILABLE);
+}
+
+TEST(TestVideoColorPolicy, P81AutoOverridePreservesDefaultPolicy)
+{
+  const auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+  auto explicitAuto = Settings();
+  explicitAuto.p81ReshapePreference = ParseP81RouteOverride("auto");
+
+  const auto defaultResult = Resolve(source);
+  const auto autoResult = Resolve(source, Renderer(), HdrDisplay(), explicitAuto);
+  EXPECT_EQ(autoResult.disposition, defaultResult.disposition);
+  EXPECT_EQ(autoResult.execution, defaultResult.execution);
+  EXPECT_EQ(autoResult.processing.path, defaultResult.processing.path);
+  EXPECT_EQ(autoResult.processing.dolbyVisionReshape,
+            defaultResult.processing.dolbyVisionReshape);
+  EXPECT_EQ(autoResult.desiredOutput.encoding, defaultResult.desiredOutput.encoding);
+  EXPECT_EQ(autoResult.reason, defaultResult.reason);
 }
 
 TEST(TestVideoColorPolicy, DolbyVisionNlqUsesOnlyExistingCompatibleBaseFallbacks)

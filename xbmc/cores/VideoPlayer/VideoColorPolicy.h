@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace KODI::VIDEO
 {
@@ -225,7 +226,10 @@ enum class DolbyVisionReshapePreference
   AUTO,
   APPLY,
   SKIP,
+  INVALID,
 };
+
+[[nodiscard]] DolbyVisionReshapePreference ParseP81RouteOverride(std::string_view value) noexcept;
 
 enum class VideoToneMapMethod
 {
@@ -384,6 +388,7 @@ enum class PolicyReason
   DV_BASE_LAYER_NOT_PROVEN,
   DV_BASE_LAYER_FALLBACK,
   DV_OPTIONAL_RESHAPE_SKIPPED,
+  INVALID_DV81_ROUTE_OVERRIDE,
   DISPLAY_CAPABILITY_UNKNOWN,
   HDR_DISPLAY_UNAVAILABLE,
   HDR_TARGET_LUMINANCE_UNAVAILABLE,
@@ -533,6 +538,7 @@ enum class ColorOutputSignalSubmissionStatus
 {
   ACCEPTED,
   UNSUPPORTED_COMPATIBILITY_PATH,
+  MATCHING_RUNTIME_PENDING,
   REJECTED,
 };
 

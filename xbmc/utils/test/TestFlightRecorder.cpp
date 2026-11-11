@@ -24,6 +24,20 @@
 
 namespace
 {
+std::string FlightRecorderTestPath(std::string_view stem)
+{
+  const char* tempDirectory = std::getenv("TMPDIR");
+  std::string path = tempDirectory && *tempDirectory ? tempDirectory : "/tmp";
+  if (path.back() != '/')
+    path.push_back('/');
+  path.append("kodi-flight-");
+  path.append(stem);
+  path.push_back('-');
+  path.append(std::to_string(static_cast<unsigned long long>(getpid())));
+  path.append(".jsonl");
+  return path;
+}
+
 uint64_t MeasureRecorderCalls(bool enabled, const std::string& path)
 {
   int pipeFds[2]{};
@@ -96,8 +110,7 @@ uint64_t MeasureRecorderCalls(bool enabled, const std::string& path)
 
 TEST(TestFlightRecorder, MeasuresDisabledAndEnabledEventCallCostInIsolatedChildren)
 {
-  const std::string path = "/tmp/kodi-flight-overhead-" +
-                           std::to_string(static_cast<unsigned long long>(getpid())) + ".jsonl";
+  const std::string path = FlightRecorderTestPath("overhead");
   const auto disabled = MeasureRecorderCalls(false, path);
   const auto enabled = MeasureRecorderCalls(true, path);
   ASSERT_GT(disabled, 0U);
@@ -138,6 +151,8 @@ TEST(TestFlightRecorder, FocusedProfilesAreStableAndKeepRejectEvidence)
                FlightRecorderProfileName(FlightRecorderProfile::VULKAN_PRESENTATION));
   EXPECT_EQ(FlightRecorderProfile::FULL, ParseFlightRecorderProfile("unknown", valid));
   EXPECT_FALSE(valid);
+  EXPECT_EQ(FlightRecorderProfile::FULL, ParseFlightRecorderProfile("", valid));
+  EXPECT_FALSE(valid);
 
   EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::CLOCK_CADENCE,
                                           FlightComponent::RENDER_MANAGER,
@@ -177,6 +192,45 @@ TEST(TestFlightRecorder, FocusedProfilesAreStableAndKeepRejectEvidence)
                                           FlightEvent::SPAN_BEGIN, 4));
 }
 
+#if defined(__unix__) || defined(__APPLE__)
+TEST(TestFlightRecorder, MissingProfileSelectsFullInTheRecorderHeader)
+{
+  using namespace KODI::UTILS;
+  const std::string path = FlightRecorderTestPath("default-full-profile");
+  const std::string sidecar = path + ".flightbin";
+  std::remove(path.c_str());
+  std::remove(sidecar.c_str());
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0)
+  {
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER", path.c_str(), 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_SIDECAR", sidecar.c_str(), 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "4", 1));
+    static_cast<void>(unsetenv("KODI_VULKAN_FLIGHT_PROFILE"));
+    execl("/proc/self/exe", "kodi-test", "--flight-recorder-default-profile-test-child",
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  int status{};
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), 0);
+  std::ifstream input(sidecar, std::ios::binary);
+  ASSERT_TRUE(input.good());
+  std::array<char, 80> bytes{};
+  input.read(bytes.data(), bytes.size());
+  ASSERT_EQ(static_cast<std::streamsize>(bytes.size()), input.gcount());
+  uint32_t profile{}, valid{};
+  std::memcpy(&profile, bytes.data() + 72, sizeof(profile));
+  std::memcpy(&valid, bytes.data() + 76, sizeof(valid));
+  EXPECT_EQ(static_cast<uint32_t>(FlightRecorderProfile::FULL), profile);
+  EXPECT_EQ(1U, valid);
+  std::remove(path.c_str());
+  std::remove(sidecar.c_str());
+}
+#endif
+
 TEST(TestFlightRecorder, RendererComparisonProfileKeepsCommonAndBackendBoundaries)
 {
   using namespace KODI::UTILS;
@@ -201,6 +255,14 @@ TEST(TestFlightRecorder, RendererComparisonProfileKeepsCommonAndBackendBoundarie
   EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 2));
   EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 41));
   EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_END, 41));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+                     static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_KEY_ACTION)));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+                     static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_CONTENT)));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE,
+                     static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_COMPOSITION)));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::SUBMIT,
+                     static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_WSI_PRESENT)));
   EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::ADMIT, 362));
   EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 364));
   EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::REJECT, 365));
@@ -238,6 +300,110 @@ TEST(TestFlightRecorder, RendererComparisonProfileKeepsCommonAndBackendBoundarie
   }
   EXPECT_EQ(40U * 144U * eventMix.size(), retained);
   EXPECT_LT(retained, 1000000U);
+}
+
+TEST(TestFlightRecorder, GuiNavigationProfileKeepsOnlyTheCorrelatedCausalFamilies)
+{
+  using namespace KODI::UTILS;
+  bool valid = false;
+  const auto profile = ParseFlightRecorderProfile("gui_navigation", valid);
+  ASSERT_TRUE(valid);
+  EXPECT_EQ(FlightRecorderProfile::GUI_NAVIGATION, profile);
+  EXPECT_STREQ("GUI_NAVIGATION", FlightRecorderProfileName(profile));
+  const auto allows = [profile](FlightComponent component, FlightEvent event, uint16_t reason)
+  { return FlightRecorderProfileAllows(profile, component, event, reason); };
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 23));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 42));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 43));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 26));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 50));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SELECT, 51));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 52));
+  EXPECT_FALSE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SUPERSEDE, 52));
+  EXPECT_TRUE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::RETIRE, 55));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 44));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::SUBMIT, 45));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 45));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::COMPLETE, 46));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 46));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::SUBMIT, 47));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::STATE, 47));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::COMPLETE, 48));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::STATE, 48));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::SUBMIT, 49));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::REJECT, 49));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 49));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 62));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 63));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 56));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 57));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::STATE, 58));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::STATE, 59));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::STATE, 60));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::STATE, 61));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::STATE, 64));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 65));
+  EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 66));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 0));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::REJECT, 0));
+  EXPECT_FALSE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 4));
+  EXPECT_FALSE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 25));
+  EXPECT_FALSE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 3));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::SELECT, 0));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 274));
+  EXPECT_FALSE(allows(FlightComponent::VULKAN_COMMAND, FlightEvent::SUBMIT, 0));
+  EXPECT_FALSE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SELECT, 10));
+
+  // At most eight records per watermark and stage, plus snapshot selection/advance/retirement.
+  // The independent stage quotas are bounded, while the recorder's configured capacity remains
+  // the hard limit for the complete capture.
+  constexpr std::size_t perWatermark = 163;
+  constexpr std::size_t fortySecondFeedback = 40 * 144;
+  EXPECT_LT(100 * perWatermark + fortySecondFeedback, 30000U);
+}
+
+TEST(TestFlightRecorder, HomeFocusMutationReceivesSnapshotProvenanceWhenRecording)
+{
+  using namespace KODI::UTILS;
+  if (!FlightRecorderIsEnabled())
+    GTEST_SKIP() << "run with KODI_VULKAN_FLIGHT_RECORDER and GUI_NAVIGATION profile";
+
+  ClearCurrentFlightGuiNavigationProvenance();
+  constexpr uint64_t inputIdentity = 4201;
+  constexpr uint64_t applicationIteration = 77;
+  constexpr uint64_t actionIdentity = 4; // ACTION_MOVE_DOWN
+  constexpr int64_t windowId = 10000;     // WINDOW_HOME
+  const auto existingSelectionMutation = NextFlightDiagnosticIdentity();
+  SetCurrentFlightGuiNavigationMutationIdentity(existingSelectionMutation, inputIdentity,
+                                                applicationIteration);
+  const auto mutationIdentity = RecordFlightGuiNavigationFocusMutation(
+      inputIdentity, applicationIteration, 2, actionIdentity, windowId, 9000, 804, true);
+  ASSERT_EQ(mutationIdentity, existingSelectionMutation);
+  const auto provenance = CurrentFlightGuiNavigationProvenance();
+  EXPECT_EQ(provenance.mutationIdentity, mutationIdentity);
+  EXPECT_EQ(provenance.inputIdentity, inputIdentity);
+  EXPECT_EQ(provenance.applicationIteration, applicationIteration);
+  EXPECT_EQ(provenance.navigationEventWatermark, mutationIdentity);
+  EXPECT_EQ(provenance.watermarkInputIdentity, inputIdentity);
+
+  EXPECT_EQ(RecordFlightGuiNavigationFocusMutation(inputIdentity, applicationIteration, 2,
+                                                   actionIdentity, windowId, 9000, 804, true),
+            mutationIdentity)
+      << "focus and selection changes from one input must keep one mutation identity";
+  EXPECT_EQ(RecordFlightGuiNavigationFocusMutation(inputIdentity, applicationIteration, 2,
+                                                   actionIdentity, windowId, 804, 804, true),
+            0U)
+      << "an action with no focus mutation must not create a navigation identity";
+  ClearCurrentFlightGuiNavigationProvenanceIfMatches(mutationIdentity);
+
+  const auto focusOnlyMutation = RecordFlightGuiNavigationFocusMutation(
+      inputIdentity + 1, applicationIteration + 1, 3, actionIdentity, windowId, 804, 802, true);
+  ASSERT_NE(focusOnlyMutation, 0U);
+  const auto focusOnlyProvenance = CurrentFlightGuiNavigationProvenance();
+  EXPECT_EQ(focusOnlyProvenance.mutationIdentity, focusOnlyMutation);
+  EXPECT_EQ(focusOnlyProvenance.inputIdentity, inputIdentity + 1);
+  EXPECT_EQ(focusOnlyProvenance.applicationIteration, applicationIteration + 1);
+  ClearCurrentFlightGuiNavigationProvenanceIfMatches(focusOnlyMutation);
 }
 
 TEST(TestFlightRecorder, OwnerProgressProfileKeepsWaitAndFiltersPermitPolls)
@@ -287,6 +453,100 @@ TEST(TestFlightRecorder, OwnerProgressProfileKeepsWaitAndFiltersPermitPolls)
   EXPECT_TRUE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 93));
   EXPECT_TRUE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 94));
   EXPECT_FALSE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 92));
+  EXPECT_TRUE(allows(FlightComponent::DECODER, FlightEvent::ADMIT, 0));
+  EXPECT_TRUE(allows(FlightComponent::DECODER, FlightEvent::REJECT, 0));
+  EXPECT_FALSE(allows(FlightComponent::DECODER, FlightEvent::STATE, 0));
+  EXPECT_FALSE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+                      static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_KEY_ACTION)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      FlightRecorderProfile::GUI_NAVIGATION, FlightComponent::GUI_APPLICATION,
+      FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_KEY_ACTION)));
+}
+
+TEST(TestFlightRecorder, OwnerProgressRetainsSparseVideoInvalidRequestBoundaries)
+{
+  using namespace KODI::UTILS;
+  for (uint16_t boundary = static_cast<uint16_t>(FlightVideoInvalidRequestBoundary::PRODUCER_INITIAL_GUARD);
+       boundary <= static_cast<uint16_t>(FlightVideoInvalidRequestBoundary::EXECUTOR_WORK_RESERVATION);
+       ++boundary)
+  {
+    EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::OWNER_PROGRESS,
+                                            FlightComponent::VIDEO_RENDERER,
+                                            FlightEvent::REJECT, boundary));
+  }
+}
+
+TEST(TestFlightRecorder, VideoQualificationProfilePreservesLineageAndFiltersKnownPolls)
+{
+  using namespace KODI::UTILS;
+  bool valid = false;
+  EXPECT_EQ(FlightRecorderProfile::VIDEO_QUALIFICATION,
+            ParseFlightRecorderProfile("video_qualification", valid));
+  EXPECT_TRUE(valid);
+  EXPECT_STREQ("VIDEO_QUALIFICATION",
+               FlightRecorderProfileName(FlightRecorderProfile::VIDEO_QUALIFICATION));
+  const auto allows = [](FlightComponent c, FlightEvent e, uint16_t r)
+  { return FlightRecorderProfileAllows(FlightRecorderProfile::VIDEO_QUALIFICATION, c, e, r); };
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_RENDERER, FlightEvent::STATE, 500));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_RENDERER, FlightEvent::STATE, 501));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_RENDERER, FlightEvent::STATE, 502));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::SPAN_BEGIN, 28));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::SPAN_END, 32));
+  EXPECT_TRUE(allows(FlightComponent::LIBPLACEBO_SUBMISSION, FlightEvent::STATE, 1));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::SUBMIT, 0));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 0));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::REJECT, 999));
+  EXPECT_TRUE(allows(FlightComponent::RUNTIME, FlightEvent::REVOKE, 260));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 283));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::REJECT, 283));
+  EXPECT_FALSE(allows(FlightComponent::RUNTIME, FlightEvent::STATE, 260));
+  EXPECT_FALSE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 41));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 47));
+}
+
+TEST(TestFlightRecorder, AvStartupProfileKeepsAudioAndVideoEdgesButFiltersRepeatedPolls)
+{
+  using namespace KODI::UTILS;
+  bool valid = false;
+  EXPECT_EQ(FlightRecorderProfile::AV_STARTUP_QUALIFICATION,
+            ParseFlightRecorderProfile("av_startup_qualification", valid));
+  EXPECT_TRUE(valid);
+  EXPECT_STREQ("AV_STARTUP_QUALIFICATION",
+               FlightRecorderProfileName(FlightRecorderProfile::AV_STARTUP_QUALIFICATION));
+  const auto allows = [](FlightComponent c, FlightEvent e, uint16_t r)
+  {
+    return FlightRecorderProfileAllows(FlightRecorderProfile::AV_STARTUP_QUALIFICATION, c, e, r);
+  };
+
+  // Exact video lineage, failed admission, native submission and feedback survive.
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_RENDERER, FlightEvent::STATE, 500));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::SPAN_BEGIN, 28));
+  EXPECT_TRUE(allows(FlightComponent::LIBPLACEBO_SUBMISSION, FlightEvent::STATE, 1));
+  EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::REJECT, 999));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::SUBMIT, 112));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 0));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::REJECT, 271));
+
+  // AV evidence includes successful and unsuccessful worker, AE, sink, and clock edges.
+  for (uint16_t reason = static_cast<uint16_t>(FlightAvStartupReason::TIMELINE_BOUNDARY);
+       reason <= static_cast<uint16_t>(FlightAvStartupReason::AUDIO_SYNC_CORRECTION); ++reason)
+    EXPECT_TRUE(allows(FlightComponent::AUDIO_CLOCK, FlightEvent::STATE, reason));
+  EXPECT_TRUE(allows(FlightComponent::AUDIO_CLOCK, FlightEvent::SUBMIT, 19));
+  EXPECT_TRUE(allows(FlightComponent::AUDIO_CLOCK, FlightEvent::DEFER, 20));
+  EXPECT_TRUE(allows(FlightComponent::AUDIO_CLOCK, FlightEvent::REJECT, 22));
+
+  // High-rate readiness events remain eligible for transition deduplication in RecordFlightEvent.
+  EXPECT_FALSE(allows(FlightComponent::RENDER_MANAGER, FlightEvent::SPAN_END, 11));
+  EXPECT_FALSE(allows(FlightComponent::OUTPUT_SLOT, FlightEvent::SELECT, 208));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 297));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::ADMIT, 271));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 349));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::DEFER, 349));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 348));
+  EXPECT_FALSE(allows(FlightComponent::AUDIO_CLOCK, FlightEvent::STATE, 99));
+  EXPECT_FALSE(allows(FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+                      static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_KEY_ACTION)));
 }
 
 TEST(TestFlightRecorder, OwnerProgressDeduplicatesOnlyUnchangedExactPqSelection)
@@ -443,21 +703,20 @@ TEST(TestFlightRecorder, SlotAdmissionProfileKeepsLineageAndSuppressesOnlyNamedP
   EXPECT_FALSE(allows(FlightComponent::GUI_OUTPUT_LIFECYCLE, FlightEvent::STATE, 343));
   EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 344));
   EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 270));
-  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::REJECT, 283));
-  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::DEFER, 348));
-  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 349));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::REJECT, 283));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::DEFER, 348));
+  EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 349));
   EXPECT_FALSE(allows(FlightComponent::VIDEO_DIAGNOSTIC, FlightEvent::STATE, 242));
   EXPECT_FALSE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 93));
   EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 324));
 
-  // Safety events remain retained except reason 283's per-predicate failures, which are
-  // represented by the exact call-level reason-271 decision in this profile.
+  // Safety failures remain retained even when the corresponding unchanged STATE poll is
+  // excluded from this profile.
   EXPECT_TRUE(allows(FlightComponent::RUNTIME, FlightEvent::REJECT, 1));
   EXPECT_TRUE(allows(FlightComponent::VIDEO_DIAGNOSTIC, FlightEvent::REJECT, 242));
   EXPECT_TRUE(allows(FlightComponent::OUTPUT_SLOT, FlightEvent::REVOKE, 0));
 
-  // Existing profiles are intentionally unchanged: notably VULKAN_PRESENTATION continues to
-  // retain reason-283 REJECT records through the common safety-event rule.
+  // Rejection events remain retained even when the unchanged reason-283 poll STATE is filtered.
   EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::VULKAN_PRESENTATION,
                                           FlightComponent::WAYLAND_PRESENT,
                                           FlightEvent::REJECT, 283));
@@ -548,6 +807,9 @@ TEST(TestFlightRecorder, GuiNavigationProvenanceCrossesOwnersAndOnlyExactMateria
   EXPECT_EQ(first.applicationIteration, 9001U);
   EXPECT_EQ(first.coalescedFromMutationIdentity, 0U);
   EXPECT_EQ(first.coalescedMutationCount, 0U);
+  EXPECT_EQ(first.navigationEventWatermark, 7001U);
+  EXPECT_EQ(first.watermarkInputIdentity, 8001U);
+  EXPECT_EQ(first.watermarkApplicationIteration, 9001U);
 
   // The application-loop scope belongs to a different owner iteration. It must not erase the
   // semantic mutation waiting to be captured by the GUI snapshot.
@@ -570,7 +832,190 @@ TEST(TestFlightRecorder, GuiNavigationProvenanceCrossesOwnersAndOnlyExactMateria
   ClearCurrentFlightGuiNavigationProvenanceIfMatches(7001);
   EXPECT_EQ(CurrentFlightGuiNavigationMutationIdentity(), 7003U);
   ClearCurrentFlightGuiNavigationProvenanceIfMatches(7003);
-  EXPECT_EQ(CurrentFlightGuiNavigationMutationIdentity(), 0U);
+  const auto materialized = CurrentFlightGuiNavigationProvenance();
+  EXPECT_EQ(materialized.mutationIdentity, 0U);
+  EXPECT_EQ(materialized.navigationEventWatermark, 7003U);
+  EXPECT_EQ(materialized.watermarkInputIdentity, 8003U);
+  EXPECT_EQ(materialized.watermarkApplicationIteration, 9003U);
+}
+
+TEST(TestFlightRecorder, GuiNavigationSamplingIsBoundedPerStageAndWatermark)
+{
+  using namespace KODI::UTILS;
+  constexpr uint64_t watermark = 0x4755494e4156ULL;
+  for (unsigned int sample = 0; sample < 8; ++sample)
+    EXPECT_TRUE(ShouldRecordFlightGuiNavigationSample(
+        FlightGuiNavigationTraceStage::COMPOSITION, watermark));
+  EXPECT_FALSE(ShouldRecordFlightGuiNavigationSample(
+      FlightGuiNavigationTraceStage::COMPOSITION, watermark));
+
+  // Independent stages retain their own small budget, and a new exact navigation watermark
+  // begins a fresh bounded sample window.
+  EXPECT_TRUE(ShouldRecordFlightGuiNavigationSample(
+      FlightGuiNavigationTraceStage::COMPOSITION_COMPLETE, watermark));
+  EXPECT_TRUE(ShouldRecordFlightGuiNavigationSample(
+      FlightGuiNavigationTraceStage::OUTPUT_REJECT, watermark));
+  EXPECT_TRUE(ShouldRecordFlightGuiNavigationSample(
+      FlightGuiNavigationTraceStage::COMPOSITION, watermark + 1));
+  EXPECT_FALSE(ShouldRecordFlightGuiNavigationSample(FlightGuiNavigationTraceStage::COUNT,
+                                                     watermark));
+  EXPECT_FALSE(ShouldRecordFlightGuiNavigationSample(
+      FlightGuiNavigationTraceStage::COMPOSITION, 0));
+}
+
+TEST(TestFlightRecorder, GuiNavigationSnapshotSelectionUsesFullImmutableIdentity)
+{
+  using namespace KODI::UTILS;
+  FlightGuiNavigationSnapshotTracker tracker;
+  FlightGuiNavigationSnapshotIdentity first{101, 202, 303, 404, 5, 2, 7, 8, 9, 10};
+  FlightGuiNavigationSnapshotIdentity previous{};
+  EXPECT_EQ(FlightGuiNavigationSnapshotSelection::SELECTED, tracker.Select(first));
+  EXPECT_TRUE(tracker.IsSelected(first));
+  EXPECT_EQ(FlightGuiNavigationSnapshotSelection::ALREADY_SELECTED, tracker.Select(first));
+
+  auto reusedSlot = first;
+  reusedSlot.targetSlotGeneration++;
+  EXPECT_FALSE(tracker.IsSelected(reusedSlot));
+  EXPECT_EQ(FlightGuiNavigationSnapshotSelection::ADVANCED,
+            tracker.Select(reusedSlot, &previous));
+  EXPECT_EQ(first, previous);
+  EXPECT_TRUE(tracker.IsSelected(first));
+  EXPECT_FALSE(tracker.IsSelected(reusedSlot));
+
+  auto nextMutation = first;
+  ++nextMutation.navigationEventWatermark;
+  nextMutation.contentGeneration++;
+  EXPECT_EQ(FlightGuiNavigationSnapshotSelection::SELECTED, tracker.Select(nextMutation));
+  EXPECT_EQ(2U, tracker.SelectedCount());
+}
+
+TEST(TestFlightRecorder, OutputSourceCorrelationJoinsLeaseIdentityAcrossCommandNamespaces)
+{
+  using namespace KODI::UTILS;
+  const FlightGuiTargetResourceIdentity compositionDestination{11, 2, 17, 23, 29, 31};
+  const FlightGuiTargetResourceIdentity outputSource = compositionDestination;
+  const FlightGuiTargetResourceIdentity outputTarget{37, 3, 41, 43, 47, 31};
+  constexpr uint64_t compositionCommand = 1001;
+  constexpr uint64_t outputCommand = 2002;
+  const FlightGuiNavigationSnapshotIdentity snapshot{53, 54, 55, 56, 57, 1, 58, 59, 60, 31};
+  const auto compositionFacts = MakeFlightGuiCompositionTargetCorrelationFacts(
+      53, compositionCommand, 61, compositionDestination, snapshot);
+  const auto compositionSnapshotFacts = MakeFlightGuiCompositionSnapshotCorrelationFacts(
+      compositionCommand, 61, snapshot);
+  const auto facts = MakeFlightGuiOutputSourceCorrelationFacts(
+      53, outputCommand, outputSource, outputTarget);
+
+  EXPECT_NE(compositionCommand, outputCommand)
+      << "composition and output command identities are independent namespaces";
+  EXPECT_EQ(compositionCommand, compositionFacts[1]);
+  EXPECT_EQ(compositionDestination.poolGeneration, compositionFacts[3]);
+  EXPECT_EQ(compositionDestination.slot, compositionFacts[4]);
+  EXPECT_EQ(compositionDestination.slotGeneration, compositionFacts[5]);
+  EXPECT_EQ(compositionDestination.targetGeneration, compositionFacts[6]);
+  EXPECT_EQ(compositionDestination.imageGeneration, compositionFacts[7]);
+  EXPECT_EQ(compositionDestination.executionContextGeneration, compositionFacts[8]);
+  EXPECT_EQ(snapshot.navigationEventWatermark, compositionSnapshotFacts[0]);
+  EXPECT_EQ(compositionCommand, compositionSnapshotFacts[1]);
+  EXPECT_EQ(61U, compositionSnapshotFacts[2]);
+  EXPECT_EQ(snapshot.watermarkInputIdentity, compositionSnapshotFacts[3]);
+  EXPECT_EQ(snapshot.watermarkApplicationIteration, compositionSnapshotFacts[4]);
+  EXPECT_EQ(snapshot.contentGeneration, compositionSnapshotFacts[5]);
+  EXPECT_EQ(snapshot.targetPoolGeneration, compositionSnapshotFacts[6]);
+  EXPECT_EQ(snapshot.targetSlot, compositionSnapshotFacts[7]);
+  EXPECT_EQ(snapshot.targetSlotGeneration, compositionSnapshotFacts[8]);
+  EXPECT_EQ(snapshot.targetGeneration, compositionSnapshotFacts[9]);
+  EXPECT_EQ(snapshot.imageGeneration, compositionSnapshotFacts[10]);
+  EXPECT_EQ(snapshot.executionContextGeneration, compositionSnapshotFacts[11]);
+  EXPECT_EQ(53U, facts[0]);
+  EXPECT_EQ(outputCommand, facts[1]);
+  EXPECT_EQ(compositionDestination.poolGeneration, facts[2]);
+  EXPECT_EQ(compositionDestination.slot, facts[3]);
+  EXPECT_EQ(compositionDestination.slotGeneration, facts[4]);
+  EXPECT_EQ(compositionDestination.targetGeneration, facts[5]);
+  EXPECT_EQ(compositionDestination.imageGeneration, facts[6]);
+  EXPECT_EQ(compositionDestination.executionContextGeneration, facts[7]);
+  EXPECT_EQ(outputTarget.poolGeneration, facts[8]);
+  EXPECT_EQ(outputTarget.slot, facts[9]);
+  EXPECT_EQ(outputTarget.slotGeneration, facts[10]);
+  EXPECT_EQ(outputTarget.targetGeneration, facts[11]);
+
+  auto reusedSource = outputSource;
+  ++reusedSource.slotGeneration;
+  const auto reusedFacts = MakeFlightGuiOutputSourceCorrelationFacts(
+      53, outputCommand, reusedSource, outputTarget);
+  EXPECT_NE(facts, reusedFacts) << "slot reuse must not alias a previous source generation";
+  const auto outputTargetFacts = MakeFlightGuiOutputTargetCorrelationFacts(
+      53, outputCommand, 65, outputTarget);
+  EXPECT_EQ(outputTarget.poolGeneration, outputTargetFacts[3]);
+  EXPECT_EQ(outputTarget.slot, outputTargetFacts[4]);
+  EXPECT_EQ(outputTarget.slotGeneration, outputTargetFacts[5]);
+  EXPECT_EQ(outputTarget.targetGeneration, outputTargetFacts[6]);
+  EXPECT_EQ(outputTarget.imageGeneration, outputTargetFacts[7]);
+  EXPECT_EQ(outputTarget.executionContextGeneration, outputTargetFacts[8]);
+  auto reusedOutput = outputTarget;
+  ++reusedOutput.imageGeneration;
+  EXPECT_NE(outputTargetFacts,
+            MakeFlightGuiOutputTargetCorrelationFacts(53, outputCommand, 65, reusedOutput));
+}
+
+TEST(TestFlightRecorder, GuiNavigationSnapshotAdvanceIsDistinctFromFeedbackPresentation)
+{
+  using namespace KODI::UTILS;
+  FlightGuiNavigationSnapshotTracker tracker;
+  const FlightGuiNavigationSnapshotIdentity selected{701, 702, 703, 704, 7, 1, 8, 9, 10, 11};
+  ASSERT_EQ(FlightGuiNavigationSnapshotSelection::SELECTED, tracker.Select(selected));
+  auto laterSnapshot = selected;
+  ++laterSnapshot.contentGeneration;
+  ++laterSnapshot.targetSlotGeneration;
+  FlightGuiNavigationSnapshotIdentity prior{};
+  EXPECT_EQ(FlightGuiNavigationSnapshotSelection::ADVANCED,
+            tracker.Select(laterSnapshot, &prior));
+  EXPECT_EQ(selected, prior)
+      << "a later content generation is a separate event and cannot impersonate presentation";
+  EXPECT_TRUE(tracker.IsSelected(selected));
+  EXPECT_FALSE(tracker.IsSelected(laterSnapshot));
+
+  constexpr uint64_t feedbackId = 8002;
+  const auto wsi = MakeFlightGuiWsiCorrelationFacts(feedbackId, selected, 44);
+  const FlightGuiTargetResourceIdentity output{90, 4, 91, 92, 93, 94};
+  const auto wsiOutput = MakeFlightGuiWsiOutputCorrelationFacts(
+      feedbackId, 44, output, 95, 96, 7, 97);
+  const uint64_t callbackFeedbackId = feedbackId; // WinSystem callback's submission record key
+  EXPECT_EQ(callbackFeedbackId, wsi[0]);
+  EXPECT_EQ(selected.navigationEventWatermark, wsi[1]);
+  EXPECT_EQ(selected.contentGeneration, wsi[4]);
+  EXPECT_EQ(selected.targetSlotGeneration, wsi[7]);
+  EXPECT_EQ(selected.executionContextGeneration, wsi[10]);
+  EXPECT_EQ(44U, wsi[11]);
+  EXPECT_EQ(feedbackId, wsiOutput[0]);
+  EXPECT_EQ(44U, wsiOutput[1]);
+  EXPECT_EQ(output.poolGeneration, wsiOutput[2]);
+  EXPECT_EQ(output.slot, wsiOutput[3]);
+  EXPECT_EQ(output.slotGeneration, wsiOutput[4]);
+  EXPECT_EQ(output.targetGeneration, wsiOutput[5]);
+  EXPECT_EQ(output.imageGeneration, wsiOutput[6]);
+  EXPECT_EQ(output.executionContextGeneration, wsiOutput[7]);
+  EXPECT_EQ(95U, wsiOutput[8]);
+  EXPECT_EQ(96U, wsiOutput[9]);
+  EXPECT_EQ(7U, wsiOutput[10]);
+  EXPECT_EQ(97U, wsiOutput[11]);
+}
+
+TEST(TestFlightRecorder, GuiNavigationSnapshotAndFeedbackStateRemainBounded)
+{
+  using namespace KODI::UTILS;
+  FlightGuiNavigationSnapshotTracker tracker;
+  for (std::size_t i = 0; i < FlightGuiNavigationSnapshotTracker::MAX_SNAPSHOTS; ++i)
+  {
+    const FlightGuiNavigationSnapshotIdentity identity{i + 1, i + 2, i + 3, i + 4,
+                                                        i + 5, i % 4, i + 6, i + 7,
+                                                        i + 8, i + 9};
+    EXPECT_EQ(FlightGuiNavigationSnapshotSelection::SELECTED, tracker.Select(identity));
+  }
+  EXPECT_EQ(FlightGuiNavigationSnapshotTracker::MAX_SNAPSHOTS, tracker.SelectedCount());
+  const FlightGuiNavigationSnapshotIdentity overflow{9999, 2, 3, 4, 5, 1, 6, 7, 8, 9};
+  EXPECT_EQ(FlightGuiNavigationSnapshotSelection::CAPACITY_EXHAUSTED,
+            tracker.Select(overflow));
 }
 
 TEST(TestFlightRecorder, StateChangeDeduplicatorSuppressesRepeatsAndKeepsIdentityChanges)
@@ -641,8 +1086,7 @@ TEST(TestFlightRecorder, BoundedCaptureRetainsPrefixAndLatestTail)
 #if defined(__unix__) || defined(__APPLE__)
 TEST(TestFlightRecorder, FocusedProfileFiltersBeforeReservationAndPreservesCriticalReject)
 {
-  const std::string path = "/tmp/kodi-flight-profile-" +
-                           std::to_string(static_cast<unsigned long long>(getpid())) + ".jsonl";
+  const std::string path = FlightRecorderTestPath("profile");
   std::remove(path.c_str());
   std::remove((path + ".flightbin").c_str());
   const pid_t child = fork();
@@ -652,12 +1096,9 @@ TEST(TestFlightRecorder, FocusedProfileFiltersBeforeReservationAndPreservesCriti
     setenv("KODI_VULKAN_FLIGHT_RECORDER", path.c_str(), 1);
     setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "8", 1);
     setenv("KODI_VULKAN_FLIGHT_PROFILE", "CLOCK_CADENCE", 1);
-    using namespace KODI::UTILS;
-    RecordFlightEvent(FlightComponent::RENDER_MANAGER, FlightEvent::SELECT, 1, 10);
-    RecordFlightEvent(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 0, 4);
-    RecordFlightEvent(FlightComponent::RUNTIME, FlightEvent::REJECT, 2, 37);
-    RecordFlightEvent(FlightComponent::AUDIO_CLOCK, FlightEvent::STATE, 1, 0);
-    _exit(0);
+    execl("/proc/self/exe", "kodi-test", "--flight-recorder-focused-profile-test-child",
+          static_cast<char*>(nullptr));
+    _exit(127);
   }
 
   int status{};
@@ -666,23 +1107,27 @@ TEST(TestFlightRecorder, FocusedProfileFiltersBeforeReservationAndPreservesCriti
   ASSERT_EQ(WEXITSTATUS(status), 0);
   std::ifstream input(path + ".flightbin", std::ios::binary);
   ASSERT_TRUE(input.good());
-  std::array<char, 64 + 8 * 136> bytes{};
+  std::array<char, 80 + 8 * 136> bytes{};
   input.read(bytes.data(), bytes.size());
   ASSERT_EQ(static_cast<std::streamsize>(bytes.size()), input.gcount());
   uint32_t version{}, profile{};
-  uint64_t capacity{}, attempted{};
+  uint64_t capacity{}, attempted{}, selected{}, filtered{};
   std::memcpy(&version, bytes.data() + 8, sizeof(version));
   std::memcpy(&capacity, bytes.data() + 16, sizeof(capacity));
-  std::memcpy(&attempted, bytes.data() + 32, sizeof(attempted));
-  std::memcpy(&profile, bytes.data() + 56, sizeof(profile));
-  EXPECT_EQ(2u, version);
+  std::memcpy(&selected, bytes.data() + 32, sizeof(selected));
+  std::memcpy(&filtered, bytes.data() + 56, sizeof(filtered));
+  attempted = selected + filtered;
+  std::memcpy(&profile, bytes.data() + 72, sizeof(profile));
+  EXPECT_EQ(4u, version);
   EXPECT_EQ(8u, capacity);
-  EXPECT_EQ(3u, attempted);
+  EXPECT_EQ(4u, attempted);
+  EXPECT_EQ(3u, selected);
+  EXPECT_EQ(1u, filtered);
   EXPECT_EQ(static_cast<uint32_t>(KODI::UTILS::FlightRecorderProfile::CLOCK_CADENCE), profile);
   std::vector<uint16_t> components;
   for (std::size_t slot = 0; slot < 8; ++slot)
   {
-    const std::size_t offset = 64 + slot * 136;
+    const std::size_t offset = 80 + slot * 136;
     uint64_t stamp{};
     std::memcpy(&stamp, bytes.data() + offset + 128, sizeof(stamp));
     if (stamp != UINT64_MAX && (stamp & 1) == 0)
@@ -700,10 +1145,111 @@ TEST(TestFlightRecorder, FocusedProfileFiltersBeforeReservationAndPreservesCriti
   std::remove((path + ".flightbin").c_str());
 }
 
+TEST(TestFlightRecorder, GuiNavigationProfileSerializesCorrelationThroughPresentedAndDiscarded)
+{
+  const std::string path = FlightRecorderTestPath("gui-navigation");
+  std::remove(path.c_str());
+  std::remove((path + ".flightbin").c_str());
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0)
+  {
+    setenv("KODI_VULKAN_FLIGHT_RECORDER", path.c_str(), 1);
+    setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "16", 1);
+    setenv("KODI_VULKAN_FLIGHT_PROFILE", "GUI_NAVIGATION", 1);
+    execl("/proc/self/exe", "kodi-test", "--flight-recorder-gui-navigation-test-child",
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+
+  int status{};
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), 0);
+  std::ifstream input(path + ".flightbin", std::ios::binary);
+  ASSERT_TRUE(input.good());
+  std::vector<char> bytes(80 + 16 * 136);
+  input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  ASSERT_EQ(static_cast<std::streamsize>(bytes.size()), input.gcount());
+  uint32_t profile{};
+  uint64_t attempted{}, selected{};
+  std::memcpy(&attempted, bytes.data() + 32, sizeof(attempted));
+  std::memcpy(&selected, bytes.data() + 32, sizeof(selected));
+  std::memcpy(&profile, bytes.data() + 72, sizeof(profile));
+  EXPECT_EQ(14U, attempted);
+  EXPECT_EQ(14U, selected);
+  EXPECT_EQ(static_cast<uint32_t>(KODI::UTILS::FlightRecorderProfile::GUI_NAVIGATION), profile);
+
+  constexpr std::array<uint16_t, 14> components{21, 21, 21, 13, 13, 13, 5,
+                                                5,  6,  6,  6,  6,  6,  6};
+  constexpr std::array<uint16_t, 14> events{12, 12, 12, 12, 3, 4, 3,
+                                            4,  3,  3,  12, 12, 4, 5};
+  constexpr std::array<uint16_t, 14> reasons{23, 42, 43, 44, 45, 46, 47,
+                                             48, 49, 49, 62, 63, 0,  0};
+  constexpr std::array<uint64_t, 14> correlationA{202, 202, 101, 101, 101, 101, 101,
+                                                 101, 101, 101, 606, 606, 606, 607};
+  constexpr std::array<uint64_t, 14> correlationB{1, 1, 202, 202, 202, 202, 202,
+                                                 202, 202, 202, 101, 1, 1, 1};
+  for (std::size_t i = 0; i < components.size(); ++i)
+  {
+    const std::size_t offset = 80 + i * 136;
+    uint16_t component{}, event{}, reason{};
+    std::memcpy(&component, bytes.data() + offset + 24, sizeof(component));
+    std::memcpy(&event, bytes.data() + offset + 26, sizeof(event));
+    std::memcpy(&reason, bytes.data() + offset + 30, sizeof(reason));
+    EXPECT_EQ(components[i], component);
+    EXPECT_EQ(events[i], event);
+    EXPECT_EQ(reasons[i], reason);
+    uint64_t watermark{}, feedbackOrFrameIdentity{};
+    std::memcpy(&watermark, bytes.data() + offset + 32, sizeof(watermark));
+    std::memcpy(&feedbackOrFrameIdentity, bytes.data() + offset + 40,
+                sizeof(feedbackOrFrameIdentity));
+    EXPECT_EQ(correlationA[i], watermark);
+    EXPECT_EQ(correlationB[i], feedbackOrFrameIdentity);
+  }
+  const std::size_t wsiSnapshotOffset = 80 + 10 * 136;
+  const std::size_t wsiOutputOffset = 80 + 11 * 136;
+  const std::size_t presentedOffset = 80 + 12 * 136;
+  uint64_t wsiFeedback{}, wsiSurfaceGeneration{}, presentedFeedback{}, presentedSurfaceGeneration{};
+  std::memcpy(&wsiFeedback, bytes.data() + wsiSnapshotOffset + 32, sizeof(wsiFeedback));
+  std::memcpy(&wsiSurfaceGeneration, bytes.data() + wsiSnapshotOffset + 32 + 11 * 8,
+              sizeof(wsiSurfaceGeneration));
+  std::memcpy(&presentedFeedback, bytes.data() + presentedOffset + 32,
+              sizeof(presentedFeedback));
+  std::memcpy(&presentedSurfaceGeneration, bytes.data() + presentedOffset + 32 + 10 * 8,
+              sizeof(presentedSurfaceGeneration));
+  EXPECT_EQ(606U, wsiFeedback);
+  EXPECT_EQ(wsiFeedback, presentedFeedback);
+  EXPECT_EQ(1U, wsiSurfaceGeneration);
+  EXPECT_EQ(wsiSurfaceGeneration, presentedSurfaceGeneration);
+  uint64_t outputFeedback{}, outputSurfaceGeneration{}, outputPool{}, outputSlotGeneration{};
+  std::memcpy(&outputFeedback, bytes.data() + wsiOutputOffset + 32, sizeof(outputFeedback));
+  std::memcpy(&outputSurfaceGeneration, bytes.data() + wsiOutputOffset + 40,
+              sizeof(outputSurfaceGeneration));
+  std::memcpy(&outputPool, bytes.data() + wsiOutputOffset + 48, sizeof(outputPool));
+  std::memcpy(&outputSlotGeneration, bytes.data() + wsiOutputOffset + 64,
+              sizeof(outputSlotGeneration));
+  EXPECT_EQ(presentedFeedback, outputFeedback);
+  EXPECT_EQ(presentedSurfaceGeneration, outputSurfaceGeneration);
+  EXPECT_EQ(70U, outputPool);
+  EXPECT_EQ(71U, outputSlotGeneration);
+  uint64_t snapshotWatermark{}, snapshotContent{}, snapshotSlotGeneration{};
+  std::memcpy(&snapshotWatermark, bytes.data() + wsiSnapshotOffset + 32 + 8,
+              sizeof(snapshotWatermark));
+  std::memcpy(&snapshotContent, bytes.data() + wsiSnapshotOffset + 32 + 4 * 8,
+              sizeof(snapshotContent));
+  std::memcpy(&snapshotSlotGeneration, bytes.data() + wsiSnapshotOffset + 32 + 7 * 8,
+              sizeof(snapshotSlotGeneration));
+  EXPECT_EQ(101U, snapshotWatermark);
+  EXPECT_EQ(55U, snapshotContent);
+  EXPECT_EQ(2U, snapshotSlotGeneration);
+  std::remove(path.c_str());
+  std::remove((path + ".flightbin").c_str());
+}
+
 TEST(TestFlightRecorder, ExplicitSidecarPathIsUsedAndCanBeRecovered)
 {
-  const std::string basePath = "/tmp/kodi-flight-recorder-sidecar-" +
-                               std::to_string(static_cast<unsigned long long>(getpid())) + ".jsonl";
+  const std::string basePath = FlightRecorderTestPath("recorder-sidecar");
   const std::string sidecarPath = basePath + ".private.flightbin";
   std::remove(basePath.c_str());
   std::remove(sidecarPath.c_str());
@@ -716,6 +1262,7 @@ TEST(TestFlightRecorder, ExplicitSidecarPathIsUsedAndCanBeRecovered)
     static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_SIDECAR", sidecarPath.c_str(), 1));
     static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR", "1", 1));
     static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "4", 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_PROFILE", "FULL", 1));
     execl("/proc/self/exe", "kodi-test", "--flight-recorder-sidecar-test-child",
           static_cast<char*>(nullptr));
     _exit(127);
@@ -728,7 +1275,7 @@ TEST(TestFlightRecorder, ExplicitSidecarPathIsUsedAndCanBeRecovered)
   EXPECT_TRUE(std::ifstream(basePath).good());
   std::ifstream input(sidecarPath, std::ios::binary);
   ASSERT_TRUE(input.good());
-  std::array<char, 64 + 4 * 136> bytes{};
+  std::array<char, 80 + 4 * 136> bytes{};
   input.read(bytes.data(), bytes.size());
   ASSERT_EQ(static_cast<std::streamsize>(bytes.size()), input.gcount());
   EXPECT_EQ(std::string_view("KODIFLT1", 8), std::string_view(bytes.data(), 8));
@@ -743,10 +1290,180 @@ TEST(TestFlightRecorder, ExplicitSidecarPathIsUsedAndCanBeRecovered)
   std::remove((basePath + ".flightbin").c_str());
 }
 
+TEST(TestFlightRecorder, VideoQualificationFiltersPollingAndPersistsDistinctLossCounters)
+{
+  using namespace KODI::UTILS;
+  const std::string basePath = FlightRecorderTestPath("recorder-video-qualification");
+  const std::string sidecarPath = basePath + ".flightbin";
+  std::remove(basePath.c_str());
+  std::remove(sidecarPath.c_str());
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0)
+  {
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER", basePath.c_str(), 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_SIDECAR", sidecarPath.c_str(), 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR", "1", 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "16", 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_PROFILE", "VIDEO_QUALIFICATION", 1));
+    execl("/proc/self/exe", "kodi-test", "--flight-recorder-video-qualification-child",
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  int childStatus{};
+  ASSERT_EQ(child, waitpid(child, &childStatus, 0));
+  ASSERT_TRUE(WIFEXITED(childStatus));
+  ASSERT_EQ(0, WEXITSTATUS(childStatus));
+
+  std::ifstream input(sidecarPath, std::ios::binary);
+  ASSERT_TRUE(input.good());
+  std::array<char, 80 + 16 * 136> bytes{};
+  input.read(bytes.data(), bytes.size());
+  ASSERT_EQ(static_cast<std::streamsize>(bytes.size()), input.gcount());
+  uint32_t version{}, profile{}, profileValid{};
+  uint64_t capacity{}, selected{}, overwritten{}, failures{}, filtered{}, highestOccupancy{};
+  std::memcpy(&version, bytes.data() + 8, sizeof(version));
+  std::memcpy(&capacity, bytes.data() + 16, sizeof(capacity));
+  std::memcpy(&selected, bytes.data() + 32, sizeof(selected));
+  std::memcpy(&overwritten, bytes.data() + 40, sizeof(overwritten));
+  std::memcpy(&failures, bytes.data() + 48, sizeof(failures));
+  std::memcpy(&filtered, bytes.data() + 56, sizeof(filtered));
+  std::memcpy(&highestOccupancy, bytes.data() + 64, sizeof(highestOccupancy));
+  std::memcpy(&profile, bytes.data() + 72, sizeof(profile));
+  std::memcpy(&profileValid, bytes.data() + 76, sizeof(profileValid));
+  EXPECT_EQ(4u, version);
+  EXPECT_EQ(16u, capacity);
+  EXPECT_EQ(7u, selected);
+  EXPECT_EQ(7u, highestOccupancy);
+  EXPECT_EQ(0u, overwritten);
+  EXPECT_EQ(0u, failures);
+  EXPECT_EQ(1000u, filtered);
+  EXPECT_EQ(static_cast<uint32_t>(FlightRecorderProfile::VIDEO_QUALIFICATION), profile);
+  EXPECT_EQ(1u, profileValid);
+
+  bool hasOperation{}, hasEnvelope{}, hasContributor{}, hasProducerBegin{}, hasProducerEnd{},
+      hasFailure{};
+  for (std::size_t slot = 0; slot < 16; ++slot)
+  {
+    const std::size_t offset = 80 + slot * 136;
+    uint16_t component{}, event{}, reason{};
+    uint64_t sequence{}, stamp{};
+    std::memcpy(&sequence, bytes.data() + offset, sizeof(sequence));
+    std::memcpy(&component, bytes.data() + offset + 24, sizeof(component));
+    std::memcpy(&event, bytes.data() + offset + 26, sizeof(event));
+    std::memcpy(&reason, bytes.data() + offset + 30, sizeof(reason));
+    std::memcpy(&stamp, bytes.data() + offset + 128, sizeof(stamp));
+    if (stamp != sequence * 2 + 2)
+      continue;
+    hasOperation |= component == static_cast<uint16_t>(FlightComponent::VIDEO_RENDERER) &&
+                    reason == static_cast<uint16_t>(FlightVideoQualificationReason::AUTHORIZED_OPERATION);
+    hasEnvelope |= component == static_cast<uint16_t>(FlightComponent::VIDEO_RENDERER) &&
+                   reason == static_cast<uint16_t>(FlightVideoQualificationReason::SIGNAL_ENVELOPE);
+    hasContributor |= component == static_cast<uint16_t>(FlightComponent::VIDEO_RENDERER) &&
+                      reason == static_cast<uint16_t>(FlightVideoQualificationReason::CONTRIBUTOR) &&
+                      event == static_cast<uint16_t>(FlightEvent::STATE);
+    hasProducerBegin |= component == static_cast<uint16_t>(FlightComponent::VIDEO_PRODUCER) &&
+                        event == static_cast<uint16_t>(FlightEvent::SPAN_BEGIN) && reason == 28;
+    hasProducerEnd |= component == static_cast<uint16_t>(FlightComponent::VIDEO_PRODUCER) &&
+                      event == static_cast<uint16_t>(FlightEvent::SPAN_END) && reason == 28;
+    hasFailure |= component == static_cast<uint16_t>(FlightComponent::VIDEO_RENDERER) &&
+                  event == static_cast<uint16_t>(FlightEvent::REJECT) && reason == 3;
+  }
+  EXPECT_TRUE(hasOperation);
+  EXPECT_TRUE(hasEnvelope);
+  EXPECT_TRUE(hasContributor);
+  EXPECT_TRUE(hasProducerBegin);
+  EXPECT_TRUE(hasProducerEnd);
+  EXPECT_TRUE(hasFailure);
+  std::ifstream jsonl(basePath);
+  std::string header;
+  ASSERT_TRUE(std::getline(jsonl, header));
+  EXPECT_NE(std::string::npos, header.find("\"filtered\":1000"));
+  EXPECT_NE(std::string::npos, header.find("\"attempted\":1007"));
+  EXPECT_NE(std::string::npos, header.find("\"selected\":7"));
+  std::remove(basePath.c_str());
+  std::remove(sidecarPath.c_str());
+}
+
+TEST(TestFlightRecorder, QualificationTransitionFilterReducesPollingWithoutLosingLineage)
+{
+  using namespace KODI::UTILS;
+  const std::string basePath = FlightRecorderTestPath("recorder-transition-volume");
+  const std::string sidecarPath = basePath + ".flightbin";
+  std::remove(basePath.c_str());
+  std::remove(sidecarPath.c_str());
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0)
+  {
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER", basePath.c_str(), 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_SIDECAR", sidecarPath.c_str(), 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR", "1", 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "4096", 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_PROFILE", "AV_STARTUP_QUALIFICATION", 1));
+    execl("/proc/self/exe", "kodi-test", "--flight-recorder-transition-volume-child",
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  int childStatus{};
+  ASSERT_EQ(child, waitpid(child, &childStatus, 0));
+  ASSERT_TRUE(WIFEXITED(childStatus));
+  ASSERT_EQ(0, WEXITSTATUS(childStatus));
+
+  std::ifstream trace(basePath);
+  ASSERT_TRUE(trace.good());
+  std::string header;
+  ASSERT_TRUE(std::getline(trace, header));
+  const auto field = [&header](std::string_view name) -> uint64_t
+  {
+    const std::string key = "\"" + std::string(name) + "\":";
+    const auto start = header.find(key);
+    if (start == std::string::npos)
+      return UINT64_MAX;
+    const auto valueStart = start + key.size();
+    return std::strtoull(header.c_str() + valueStart, nullptr, 10);
+  };
+  const uint64_t attempted = field("attempted");
+  const uint64_t selected = field("selected");
+  const uint64_t filtered = field("filtered");
+  EXPECT_GT(attempted, 50000u);
+  EXPECT_LT(selected, 512u);
+  EXPECT_EQ(attempted, selected + filtered);
+  EXPECT_EQ(0u, field("overwritten"));
+  EXPECT_EQ(0u, field("dropped"));
+
+  std::size_t videoSubmissions{};
+  std::size_t distinctFailureTransitions{};
+  std::size_t barrierEvents{};
+  std::string line;
+  while (std::getline(trace, line))
+  {
+    videoSubmissions += line.find("\"component\":18,\"event\":3,\"result\":1,\"reason\":7") !=
+                        std::string::npos;
+    distinctFailureTransitions += line.find("\"component\":6,\"event\":5,\"result\":") !=
+                                  std::string::npos &&
+                                  line.find("\"reason\":283") != std::string::npos;
+    barrierEvents += line.find("\"component\":8") != std::string::npos &&
+                     line.find("\"reason\":610") != std::string::npos;
+  }
+  EXPECT_EQ(200u, videoSubmissions);
+  EXPECT_EQ(3u, distinctFailureTransitions);
+  EXPECT_EQ(1u, barrierEvents);
+  std::fprintf(stderr,
+               "FLIGHT_RECORDER_SYNTHETIC_PROFILE attempted=%llu selected=%llu filtered=%llu "
+               "ratio=%.4f video_submissions=%zu failure_transitions=%zu barrier=%zu\n",
+               static_cast<unsigned long long>(attempted),
+               static_cast<unsigned long long>(selected),
+               static_cast<unsigned long long>(filtered),
+               attempted ? static_cast<double>(selected) / static_cast<double>(attempted) : 0.0,
+               videoSubmissions, distinctFailureTransitions, barrierEvents);
+  std::remove(basePath.c_str());
+  std::remove(sidecarPath.c_str());
+}
+
 TEST(TestFlightRecorder, RequiredSidecarFailureDoesNotSilentlyUseHeapFallback)
 {
-  const std::string basePath = "/tmp/kodi-flight-recorder-required-sidecar-" +
-                               std::to_string(static_cast<unsigned long long>(getpid())) + ".jsonl";
+  const std::string basePath = FlightRecorderTestPath("recorder-required-sidecar");
   const std::string sidecarPath = basePath + ".missing/sidecar.flightbin";
   std::remove(basePath.c_str());
   const pid_t child = fork();
@@ -770,8 +1487,7 @@ TEST(TestFlightRecorder, RequiredSidecarFailureDoesNotSilentlyUseHeapFallback)
 
 TEST(TestFlightRecorder, AbnormalChildExitLeavesRecoverableOrderedEventsAndLossCount)
 {
-  const std::string basePath = "/tmp/kodi-flight-recorder-crash-" +
-                               std::to_string(static_cast<unsigned long long>(getpid())) + ".jsonl";
+  const std::string basePath = FlightRecorderTestPath("recorder-crash");
   const std::string binaryPath = basePath + ".flightbin";
   std::remove(basePath.c_str());
   std::remove(binaryPath.c_str());
@@ -784,23 +1500,10 @@ TEST(TestFlightRecorder, AbnormalChildExitLeavesRecoverableOrderedEventsAndLossC
     static_cast<void>(setrlimit(RLIMIT_CORE, &coreLimit));
     static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER", basePath.c_str(), 1));
     static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "4", 1));
-    KODI::UTILS::InitializeFlightRecorder();
-    for (uint64_t sequence = 0; sequence < 8; ++sequence)
-    {
-      if (sequence == 0)
-        KODI::UTILS::RecordFlightEvent(
-            KODI::UTILS::FlightComponent::VIDEO_PRODUCER,
-            KODI::UTILS::FlightEvent::STATE, 0,
-            static_cast<uint16_t>(KODI::UTILS::FlightQueuedPreparationReason::
-                                      NO_PRODUCER_CANDIDATE),
-            {0, 0, 0, 0, 0, 0, 0, 0, 9, 10, 11, 12});
-      else
-        KODI::UTILS::RecordFlightEvent(KODI::UTILS::FlightComponent::RUNTIME,
-                                       KODI::UTILS::FlightEvent::STATE, 1, 0,
-                                       {sequence, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
-    }
-    std::raise(SIGABRT);
-    _exit(99);
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_PROFILE", "FULL", 1));
+    execl("/proc/self/exe", "kodi-test", "--flight-recorder-crash-test-child",
+          static_cast<char*>(nullptr));
+    _exit(127);
   }
 
   int childStatus{};
@@ -810,11 +1513,11 @@ TEST(TestFlightRecorder, AbnormalChildExitLeavesRecoverableOrderedEventsAndLossC
 
   std::ifstream input(binaryPath, std::ios::binary);
   ASSERT_TRUE(input.good());
-  std::array<char, 64 + 4 * 136> bytes{};
+  std::array<char, 80 + 4 * 136> bytes{};
   input.read(bytes.data(), bytes.size());
   ASSERT_EQ(static_cast<std::streamsize>(bytes.size()), input.gcount());
   EXPECT_EQ(std::string_view("KODIFLT1", 8), std::string_view(bytes.data(), 8));
-  constexpr std::size_t firstRecordOffset = 64;
+  constexpr std::size_t firstRecordOffset = 80;
   uint16_t component{}, event{}, reason{};
   std::memcpy(&component, bytes.data() + firstRecordOffset + 24, sizeof(component));
   std::memcpy(&event, bytes.data() + firstRecordOffset + 26, sizeof(event));
@@ -837,9 +1540,17 @@ TEST(TestFlightRecorder, AbnormalChildExitLeavesRecoverableOrderedEventsAndLossC
   EXPECT_EQ(10u, executionContextGeneration);
   EXPECT_EQ(11u, targetGeneration);
   EXPECT_EQ(12u, runtimeOwner);
-  uint64_t attempted{};
-  std::memcpy(&attempted, bytes.data() + 32, sizeof(attempted));
-  EXPECT_EQ(8u, attempted);
+  uint64_t selected{}, overwritten{}, writeFailures{}, filtered{}, highestOccupancy{};
+  std::memcpy(&selected, bytes.data() + 32, sizeof(selected));
+  std::memcpy(&overwritten, bytes.data() + 40, sizeof(overwritten));
+  std::memcpy(&writeFailures, bytes.data() + 48, sizeof(writeFailures));
+  std::memcpy(&filtered, bytes.data() + 56, sizeof(filtered));
+  std::memcpy(&highestOccupancy, bytes.data() + 64, sizeof(highestOccupancy));
+  EXPECT_EQ(8u, selected);
+  EXPECT_EQ(4u, overwritten);
+  EXPECT_EQ(0u, writeFailures);
+  EXPECT_EQ(0u, filtered);
+  EXPECT_EQ(4u, highestOccupancy);
 
   std::vector<uint64_t> recovered;
   for (std::size_t slot = 0; slot < 4; ++slot)
@@ -858,7 +1569,7 @@ TEST(TestFlightRecorder, AbnormalChildExitLeavesRecoverableOrderedEventsAndLossC
   EXPECT_EQ((std::vector<uint64_t>{0, 1, 6, 7}), recovered);
   ASSERT_FALSE(recovered.empty());
   EXPECT_EQ(7u, recovered.back());
-  EXPECT_EQ(4u, attempted - recovered.size());
+  EXPECT_EQ(4u, selected - recovered.size());
   std::remove(basePath.c_str());
   std::remove(binaryPath.c_str());
 }

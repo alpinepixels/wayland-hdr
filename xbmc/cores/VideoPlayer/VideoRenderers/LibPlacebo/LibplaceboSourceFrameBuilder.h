@@ -149,6 +149,7 @@ struct LibplaceboFrameBuildResult
 {
   LibplaceboFrameBuildStatus status{LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE};
   std::optional<LibplaceboPreparedPresentation> prepared;
+  const char* rejectionPredicate{};
 
   [[nodiscard]] bool IsSuccess() const { return status == LibplaceboFrameBuildStatus::SUCCESS; }
 };

@@ -8,6 +8,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboIsolatedTargetPool.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFELCapability.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboCompletionProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboRenderExecution.h"
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
@@ -19,7 +20,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string_view>
 
 class CRenderManager;
 #include <string>
@@ -153,6 +156,11 @@ public:
   {
     return m_executor != nullptr;
   }
+  [[nodiscard]] KODI::VIDEO::DolbyVisionProcessingCapability DolbyVisionCapability() const noexcept
+  {
+    return m_executor ? KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionCapability()
+                      : KODI::VIDEO::DolbyVisionProcessingCapability::NONE;
+  }
 
   [[nodiscard]] bool PrepareTarget(
       const KODI::VIDEO::LIBPLACEBO::RendererSlotHandle& slot,
@@ -170,7 +178,8 @@ public:
       KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter& importer,
       uint32_t width,
       uint32_t height,
-      uint64_t runtimeGeneration = 0);
+      uint64_t runtimeGeneration = 0,
+      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* secondaryImporter = nullptr);
 
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* Target() const noexcept;
 
@@ -216,7 +225,50 @@ public:
   void ProgressReadCompletions() noexcept { ReclaimTargets(); }
 
 private:
+  struct InvalidRequestDiagnosticKey
+  {
+    uint64_t epoch{};
+    uint64_t sequence{};
+    uint64_t timeline{};
+    uint64_t rendererGeneration{};
+    uint64_t runtimeGeneration{};
+    uint64_t ticketAuthority{};
+    uint64_t ticketValue{};
+    uint64_t slotIndex{};
+    uint64_t slotGeneration{};
+    uint64_t targetGeneration{};
+    uint64_t processingPath{};
+    uint64_t reshapeMode{};
+    uint64_t outputEncoding{};
+    uint64_t outputMode{};
+    uint16_t boundary{};
+    std::string_view predicate;
+
+    [[nodiscard]] bool operator==(const InvalidRequestDiagnosticKey& other) const noexcept
+    {
+      return epoch == other.epoch && sequence == other.sequence && timeline == other.timeline &&
+             rendererGeneration == other.rendererGeneration &&
+             runtimeGeneration == other.runtimeGeneration && ticketAuthority == other.ticketAuthority &&
+             ticketValue == other.ticketValue && slotIndex == other.slotIndex &&
+             slotGeneration == other.slotGeneration && targetGeneration == other.targetGeneration &&
+             processingPath == other.processingPath && reshapeMode == other.reshapeMode &&
+             outputEncoding == other.outputEncoding && outputMode == other.outputMode &&
+             boundary == other.boundary && predicate == other.predicate;
+    }
+  };
+
   VulkanLibplaceboProducerBundle() = default;
+
+  [[nodiscard]] bool ShouldRecordInvalidRequest(const InvalidRequestDiagnosticKey& key) noexcept;
+  void RecordInvalidRequest(const VideoPicture& picture,
+                            const KODI::VIDEO::QualifiedVideoExecution& execution,
+                            const KODI::VIDEO::VideoColorRenderRequest& color,
+                            uint64_t runtimeGeneration,
+                            const char* predicate,
+                            uint16_t boundary,
+                            uint16_t innerResult,
+                            const KODI::VIDEO::LIBPLACEBO::LibplaceboImportedResourceLayout* imported,
+                            const KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* target);
 
   void ReclaimTargets() noexcept;
   void ClearCompletedTransaction() noexcept;
@@ -252,6 +304,8 @@ private:
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_revokedCompletedWork;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity m_signalEnvelopePolicy;
   KODI::VIDEO::LinearSignalEnvelope m_signalEnvelope;
+  std::mutex m_invalidRequestDiagnosticMutex;
+  std::optional<InvalidRequestDiagnosticKey> m_lastInvalidRequestDiagnostic;
   KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain m_executionDomain;
   uint64_t m_runtimeGeneration{};
   uint64_t m_pendingReconcileDiagnosticPolls{};

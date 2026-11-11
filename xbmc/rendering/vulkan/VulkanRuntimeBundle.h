@@ -500,6 +500,23 @@ public:
   {
     return m_outputTransitionCorrelation;
   }
+  // Exact application request that caused this bundle to be built. This is
+  // provenance for admission classification only; it grants neither execution
+  // nor physical-presentation authority.
+  [[nodiscard]] const std::optional<KODI::WINDOWING::RuntimeOutputRequest>&
+  RuntimeOutputRequestProvenance() const noexcept
+  {
+    return m_runtimeOutputRequestProvenance;
+  }
+  [[nodiscard]] bool SetRuntimeOutputRequestProvenance(
+      KODI::WINDOWING::RuntimeOutputRequest request) noexcept
+  {
+    if (!request.IsValid() || m_runtimeOutputRequestProvenance ||
+        (m_state != VulkanRuntimeState::PREPARING && m_state != VulkanRuntimeState::READY))
+      return false;
+    m_runtimeOutputRequestProvenance = request;
+    return true;
+  }
   [[nodiscard]] const std::optional<VulkanNativeOutputPolicySnapshot>& OutputPolicy() const noexcept
   {
     return m_outputPolicy;
@@ -1100,6 +1117,7 @@ private:
   KODI::VIDEO::OutputOwnerInstanceIdentity m_ownerInstanceIdentity;
   KODI::VIDEO::OutputActiveOwnerIdentity m_activeOutputOwnerIdentity;
   std::optional<KODI::VIDEO::OutputTransitionCorrelation> m_outputTransitionCorrelation;
+  std::optional<KODI::WINDOWING::RuntimeOutputRequest> m_runtimeOutputRequestProvenance;
   std::optional<VulkanNativeOutputPolicySnapshot> m_outputPolicy;
   std::weak_ptr<VulkanRuntimeExecutionAuthority> m_executionAuthority;
   std::optional<KODI::VIDEO::OutputEnvironmentSnapshot> m_outputEnvironment;

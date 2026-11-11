@@ -1,4 +1,5 @@
 #include "VulkanGuiTargetPool.h"
+#include "VulkanGuiNavigationTrace.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
@@ -84,7 +85,10 @@ VulkanGuiCompletedTargetLease::VulkanGuiCompletedTargetLease(VulkanGuiTargetPool
                                                              uint64_t consumerLeaseIdentity,
                                                              uint64_t navigationMutationIdentity,
                                                              uint64_t inputIdentity,
-                                                             uint64_t applicationIteration) noexcept
+                                                             uint64_t applicationIteration,
+                                                             uint64_t navigationEventWatermark,
+                                                             uint64_t watermarkInputIdentity,
+                                                             uint64_t watermarkApplicationIteration) noexcept
   : m_pool(pool),
     m_identity(identity),
     m_extent(extent),
@@ -95,6 +99,9 @@ VulkanGuiCompletedTargetLease::VulkanGuiCompletedTargetLease(VulkanGuiTargetPool
     m_navigationMutationIdentity(navigationMutationIdentity),
     m_inputIdentity(inputIdentity),
     m_applicationIteration(applicationIteration),
+    m_navigationEventWatermark(navigationEventWatermark),
+    m_watermarkInputIdentity(watermarkInputIdentity),
+    m_watermarkApplicationIteration(watermarkApplicationIteration),
     m_active(true)
 {
 }
@@ -187,6 +194,21 @@ uint64_t VulkanGuiCompletedTargetView::ApplicationIteration() const noexcept
   return IsValid() ? m_lease->m_applicationIteration : 0;
 }
 
+uint64_t VulkanGuiCompletedTargetView::NavigationEventWatermark() const noexcept
+{
+  return IsValid() ? m_lease->m_navigationEventWatermark : 0;
+}
+
+uint64_t VulkanGuiCompletedTargetView::WatermarkInputIdentity() const noexcept
+{
+  return IsValid() ? m_lease->m_watermarkInputIdentity : 0;
+}
+
+uint64_t VulkanGuiCompletedTargetView::WatermarkApplicationIteration() const noexcept
+{
+  return IsValid() ? m_lease->m_watermarkApplicationIteration : 0;
+}
+
 KODI::VIDEO::LinearSignalEnvelope VulkanGuiCompletedTargetView::SignalEnvelope() const noexcept
 {
   if (!IsValid())
@@ -211,6 +233,9 @@ VulkanGuiCompletedTargetLease::VulkanGuiCompletedTargetLease(
     m_navigationMutationIdentity(other.m_navigationMutationIdentity),
     m_inputIdentity(other.m_inputIdentity),
     m_applicationIteration(other.m_applicationIteration),
+    m_navigationEventWatermark(other.m_navigationEventWatermark),
+    m_watermarkInputIdentity(other.m_watermarkInputIdentity),
+    m_watermarkApplicationIteration(other.m_watermarkApplicationIteration),
     m_active(std::exchange(other.m_active, false))
 {
 }
@@ -232,6 +257,9 @@ VulkanGuiCompletedTargetLease& VulkanGuiCompletedTargetLease::operator=(
     m_navigationMutationIdentity = other.m_navigationMutationIdentity;
     m_inputIdentity = other.m_inputIdentity;
     m_applicationIteration = other.m_applicationIteration;
+    m_navigationEventWatermark = other.m_navigationEventWatermark;
+    m_watermarkInputIdentity = other.m_watermarkInputIdentity;
+    m_watermarkApplicationIteration = other.m_watermarkApplicationIteration;
     m_active = std::exchange(other.m_active, false);
   }
   return *this;
@@ -305,6 +333,14 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::AcquireForGui(
     // consumer work; the production runtime provisions a front/back pair.
     if (isCurrent && m_slots.size() > 1)
       continue;
+    std::optional<KODI::UTILS::FlightGuiNavigationSnapshotIdentity> retiredNavigationSnapshot;
+    if (slot.contentValid && slot.navigationSnapshotSelected && slot.target)
+      retiredNavigationSnapshot = MakeFlightGuiNavigationSnapshotIdentity(
+          VulkanGuiCurrentContentIdentity{
+              slot.identity, slot.contentGeneration, slot.target->ImageGeneration(),
+              slot.navigationMutationIdentity, slot.inputIdentity, slot.applicationIteration,
+              slot.navigationEventWatermark, slot.watermarkInputIdentity,
+              slot.watermarkApplicationIteration});
     ++slot.generation;
     slot.identity.slotGeneration = slot.generation;
     const uint64_t imageGeneration = slot.target->ImageGeneration();
@@ -329,6 +365,28 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::AcquireForGui(
       return VulkanGuiTargetPoolStatus::INVALID_POOL;
     }
     slot.state = VulkanGuiTargetSlotState::GUI_OWNED;
+    if (retiredNavigationSnapshot && KODI::UTILS::FlightRecorderIsEnabled())
+    {
+      const auto [outputSubmitted, wsiSubmitted] =
+          KODI::UTILS::FlightGuiNavigationSubmissionObservations(*retiredNavigationSnapshot);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::RETIRE,
+          static_cast<uint16_t>((outputSubmitted ? 1U : 0U) | (wsiSubmitted ? 2U : 0U)),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_NAVIGATION_SNAPSHOT_RETIRED),
+          {retiredNavigationSnapshot->navigationEventWatermark,
+           retiredNavigationSnapshot->watermarkInputIdentity,
+           retiredNavigationSnapshot->watermarkApplicationIteration,
+           retiredNavigationSnapshot->contentGeneration,
+           retiredNavigationSnapshot->targetPoolGeneration,
+           retiredNavigationSnapshot->targetSlot,
+           retiredNavigationSnapshot->targetSlotGeneration,
+           retiredNavigationSnapshot->targetGeneration,
+           retiredNavigationSnapshot->imageGeneration,
+           retiredNavigationSnapshot->executionContextGeneration,
+           slot.identity.slotGeneration, static_cast<uint64_t>(loadExisting)});
+    }
+    slot.navigationSnapshotSelected = false;
     if (!loadExisting)
       m_fullReconstructionRequest = true;
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
@@ -475,7 +533,10 @@ std::optional<VulkanGuiCompletedTargetLease> VulkanGuiTargetPool::
                                            slot->target->Image()->Layout(),
                                            slot->contentGeneration, consumerIdentity,
                                            slot->navigationMutationIdentity, slot->inputIdentity,
-                                           slot->applicationIteration);
+                                           slot->applicationIteration,
+                                           slot->navigationEventWatermark,
+                                           slot->watermarkInputIdentity,
+                                           slot->watermarkApplicationIteration);
     }
   }
 
@@ -513,7 +574,10 @@ VulkanGuiTargetPool::CurrentContentIdentity() const noexcept
   VulkanGuiCurrentContentIdentity identity{slot.identity, slot.contentGeneration,
                                            slot.target->ImageGeneration(),
                                            slot.navigationMutationIdentity, slot.inputIdentity,
-                                           slot.applicationIteration};
+                                           slot.applicationIteration,
+                                           slot.navigationEventWatermark,
+                                           slot.watermarkInputIdentity,
+                                           slot.watermarkApplicationIteration};
   return identity.IsValid() ? std::optional{identity} : std::nullopt;
 }
 
@@ -793,6 +857,9 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
     slot.navigationCoalescedFromMutationIdentity =
         transaction.navigationCoalescedFromMutationIdentity;
     slot.navigationCoalescedMutationCount = transaction.navigationCoalescedMutationCount;
+    slot.navigationEventWatermark = transaction.navigationEventWatermark;
+    slot.watermarkInputIdentity = transaction.watermarkInputIdentity;
+    slot.watermarkApplicationIteration = transaction.watermarkApplicationIteration;
     if (KODI::UTILS::FlightRecorderIsEnabled())
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
@@ -814,6 +881,82 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
            slot.navigationCoalescedMutationCount, slot.identity.poolGeneration,
            slot.identity.slot, slot.identity.slotGeneration, slot.identity.targetGeneration,
            slot.contentGeneration});
+    const VulkanGuiCurrentContentIdentity completedGuiIdentity{
+        slot.identity, slot.contentGeneration, slot.target->ImageGeneration(),
+        slot.navigationMutationIdentity, slot.inputIdentity, slot.applicationIteration,
+        slot.navigationEventWatermark, slot.watermarkInputIdentity,
+        slot.watermarkApplicationIteration};
+    const bool sampledNavigationContent =
+        KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() && slot.navigationEventWatermark &&
+        KODI::UTILS::ShouldRecordFlightGuiNavigationSample(
+            KODI::UTILS::FlightGuiNavigationTraceStage::GUI_CONTENT,
+            slot.navigationEventWatermark);
+    const bool inspectNavigationSnapshot =
+        sampledNavigationContent && KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled();
+    const auto snapshotSelection =
+        inspectNavigationSnapshot
+            ? KODI::UTILS::SelectFlightGuiNavigationSnapshot(
+                  MakeFlightGuiNavigationSnapshotIdentity(completedGuiIdentity))
+            : KODI::UTILS::FlightGuiNavigationSnapshotSelection::INVALID;
+    slot.navigationSnapshotSelected =
+        snapshotSelection == KODI::UTILS::FlightGuiNavigationSnapshotSelection::SELECTED;
+    if (snapshotSelection == KODI::UTILS::FlightGuiNavigationSnapshotSelection::SELECTED)
+    {
+      const auto selected = MakeFlightGuiNavigationSnapshotIdentity(completedGuiIdentity);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SELECT,
+          1, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                       GUI_NAVIGATION_SNAPSHOT_SELECTED),
+          {selected.navigationEventWatermark, selected.watermarkInputIdentity,
+           selected.watermarkApplicationIteration, selected.contentGeneration,
+           selected.targetPoolGeneration, selected.targetSlot,
+           selected.targetSlotGeneration, selected.targetGeneration,
+           selected.imageGeneration, selected.executionContextGeneration,
+           slot.navigationMutationIdentity, slot.guiSequence});
+    }
+    else if (snapshotSelection == KODI::UTILS::FlightGuiNavigationSnapshotSelection::ADVANCED)
+    {
+      const auto current = MakeFlightGuiNavigationSnapshotIdentity(completedGuiIdentity);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+          static_cast<uint16_t>(snapshotSelection),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_NAVIGATION_SNAPSHOT_ADVANCED),
+          {current.navigationEventWatermark, current.watermarkInputIdentity,
+           current.watermarkApplicationIteration, current.contentGeneration,
+           current.targetPoolGeneration, current.targetSlot,
+           current.targetSlotGeneration, current.targetGeneration,
+           current.imageGeneration, current.executionContextGeneration,
+           slot.navigationMutationIdentity, slot.guiSequence});
+    }
+    else if (snapshotSelection ==
+             KODI::UTILS::FlightGuiNavigationSnapshotSelection::CAPACITY_EXHAUSTED)
+    {
+      const auto current = MakeFlightGuiNavigationSnapshotIdentity(completedGuiIdentity);
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(snapshotSelection),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                    GUI_NAVIGATION_SNAPSHOT_SELECTED),
+          {current.navigationEventWatermark, current.watermarkInputIdentity,
+           current.watermarkApplicationIteration, current.contentGeneration,
+           current.targetPoolGeneration, current.targetSlot,
+           current.targetSlotGeneration, current.targetGeneration,
+           current.imageGeneration, current.executionContextGeneration,
+           KODI::UTILS::FlightGuiNavigationSnapshotTracker::MAX_SNAPSHOTS, 0});
+    }
+    if (sampledNavigationContent &&
+        (snapshotSelection == KODI::UTILS::FlightGuiNavigationSnapshotSelection::SELECTED ||
+         !KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled()))
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_NAVIGATION_CONTENT),
+          {slot.navigationEventWatermark, slot.watermarkInputIdentity,
+           slot.watermarkApplicationIteration, slot.guiSequence,
+           slot.identity.poolGeneration, slot.identity.slot, slot.identity.slotGeneration,
+           slot.identity.targetGeneration, slot.contentGeneration,
+           slot.target->ImageGeneration(), slot.guiToken.timelineValue,
+           slot.navigationMutationIdentity});
     slot.contentValid = true;
     KODI::UTILS::ClearCurrentFlightGuiNavigationProvenanceIfMatches(
         slot.navigationMutationIdentity);
@@ -842,7 +985,10 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
                                           slot.target->Image()->Format(),
                                           slot.target->Image()->Layout(), slot.contentGeneration,
                                           consumerIdentity, slot.navigationMutationIdentity,
-                                          slot.inputIdentity, slot.applicationIteration);
+                                          slot.inputIdentity, slot.applicationIteration,
+                                          slot.navigationEventWatermark,
+                                          slot.watermarkInputIdentity,
+                                          slot.watermarkApplicationIteration);
     UpdateConsumerState(slot);
     RecordConsumerLifecycle(slot, consumerIdentity, 0,
                             static_cast<uint8_t>(KODI::UTILS::FlightGuiOwnershipOperation::
@@ -893,6 +1039,9 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::MarkGuiPending(
       slot.navigationCoalescedFromMutationIdentity =
           transaction.navigationCoalescedFromMutationIdentity;
       slot.navigationCoalescedMutationCount = transaction.navigationCoalescedMutationCount;
+      slot.navigationEventWatermark = transaction.navigationEventWatermark;
+      slot.watermarkInputIdentity = transaction.watermarkInputIdentity;
+      slot.watermarkApplicationIteration = transaction.watermarkApplicationIteration;
       slot.guiSequence = transaction.sequence;
       if (KODI::UTILS::FlightRecorderIsEnabled())
         KODI::UTILS::RecordFlightEvent(

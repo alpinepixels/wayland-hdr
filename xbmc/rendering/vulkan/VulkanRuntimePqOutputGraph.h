@@ -106,6 +106,11 @@ public:
   {
     return m_lastPendingCompositionRejection;
   }
+  //! Retains the exact inner executor result from the latest pending composition attempt.
+  [[nodiscard]] std::optional<VulkanPqOutputExecutorStatus> LastPendingExecutorStatus() const noexcept
+  {
+    return m_lastPendingExecutorStatus;
+  }
   [[nodiscard]] VkFormat Format() const noexcept { return m_targets ? m_targets->Format()
                                                                     : VK_FORMAT_UNDEFINED; }
   [[nodiscard]] VkExtent2D Extent() const noexcept
@@ -257,10 +262,21 @@ private:
     uint64_t result{};
     bool operator==(const SupersessionDiagnosticState&) const = default;
   };
+  struct ExecutorFailureDiagnosticState
+  {
+    VulkanPqOutputExecutorStatus status{VulkanPqOutputExecutorStatus::SUCCESS};
+    uint64_t epoch{};
+    uint64_t timeline{};
+    uint64_t sourceTargetGeneration{};
+    uint64_t executionContextGeneration{};
+    bool operator==(const ExecutorFailureDiagnosticState&) const = default;
+  };
   mutable AdmissionDiagnosticState m_lastAdmissionDiagnostic;
   mutable BlockedInputDiagnosticState m_lastBlockedInputDiagnostic;
   mutable ReconcileDiagnosticState m_lastReconcileDiagnostic;
   mutable SupersessionDiagnosticState m_lastSupersessionDiagnostic;
+  mutable std::optional<ExecutorFailureDiagnosticState> m_lastExecutorFailureDiagnostic;
+  std::optional<VulkanPqOutputExecutorStatus> m_lastPendingExecutorStatus;
   const char* m_lastPendingCompositionRejection{"NONE"};
   GraphicsExecutionContextIdentity m_identity;
   KODI::VIDEO::OutputOwnerInstanceIdentity m_candidate;

@@ -9,6 +9,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestDVDMessageQueueActivity.cpp
             TestAudioPacketIdentity.cpp
             TestAudioPacketProvenance.cpp
+            TestFelVideoCapture.cpp
             TestDVDAudioCodecFFmpeg.cpp
             TestFFmpegVideoPacket.cpp
             TestFFmpegSecondaryContributorDecoder.cpp
@@ -85,6 +86,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       TestLibplaceboBackendBundle.cpp
                       TestLibplaceboCompletion.cpp
                       TestLibplaceboFELCapability.cpp
+                      TestLibplaceboFelQ1Diagnostic.cpp
                       TestLibplaceboIsolatedTargetPool.cpp
                       TestLibplaceboStablePresentation.cpp
                       TestQualifiedLayeredPresentationResources.cpp

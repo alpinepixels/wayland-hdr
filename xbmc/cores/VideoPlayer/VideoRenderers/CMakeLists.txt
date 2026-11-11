@@ -31,6 +31,7 @@ set(HEADERS BaseRenderer.h
 if(TARGET ${APP_NAME_LC}::LibPlacebo)
   list(APPEND SOURCES LibPlacebo/LibplaceboRenderCore.cpp
                       LibPlacebo/LibplaceboCompletion.cpp
+                      LibPlacebo/LibplaceboFelQ1Diagnostic.cpp
                       LibPlacebo/LibplaceboRenderExecutor.cpp
                       LibPlacebo/LibplaceboRenderParamsBuilder.cpp
                       LibPlacebo/LibplaceboRenderTarget.cpp
@@ -66,6 +67,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboDiagnostics.h
                       LibPlacebo/LibplaceboExecutionDomain.h
                       LibPlacebo/LibplaceboFELCapability.h
+                      LibPlacebo/LibplaceboFelQ1Diagnostic.h
                       LibPlacebo/LibplaceboHdr10PlusCapability.h
                       LibPlacebo/LibplaceboFrameImporter.h
                       LibPlacebo/LibplaceboImportedResource.h

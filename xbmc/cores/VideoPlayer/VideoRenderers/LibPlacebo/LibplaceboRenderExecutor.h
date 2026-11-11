@@ -4,6 +4,7 @@
 #include "LibplaceboCompletion.h"
 #include "LibplaceboRenderCore.h"
 #include "LibplaceboRenderParamsBuilder.h"
+#include "LibplaceboFelQ1Diagnostic.h"
 #include "LibplaceboRenderWork.h"
 #include "LibplaceboSourceFrameBuilder.h"
 #include "LibplaceboTargetFrameBuilder.h"
@@ -39,7 +40,8 @@ public:
       const PresentationResourceLease& primary,
       const KODI::VIDEO::QualifiedVideoExecution& execution,
       RendererFieldRealizationIdentity fieldRealization = {},
-      CLibplaceboGpuStageFenceTrace* gpuStageFences = nullptr);
+      CLibplaceboGpuStageFenceTrace* gpuStageFences = nullptr,
+      const LibplaceboFelQ1ExecutionApi* felQ1ExecutionApi = nullptr);
 
   // Structural maintenance seam. Runtime selection will choose when to call
   // it in S11; this S10 path only polls and reconciles exact existing work.

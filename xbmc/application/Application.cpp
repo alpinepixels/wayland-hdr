@@ -61,6 +61,7 @@
 #include "events/NotificationEvent.h"
 #include "utils/FlightRecorder.h"
 #include "utils/VulkanDiagnosticControl.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
 #ifdef HAVE_LIBBLURAY
 #include "filesystem/BlurayDiscCache.h"
 #endif
@@ -1118,6 +1119,20 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
     return RenderIterationResult::PROGRESSED;
 
   const bool guiEnabled = appPower->GetRenderGUI();
+  const int activeWindow = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
+  const bool fullscreenVideo = CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo();
+  if (KODI::UTILS::ShouldTraceVulkanBackgroundVideo(
+          KODI::UTILS::VulkanBackgroundVideoTraceSite::APPLICATION, activeWindow,
+          fullscreenVideo))
+  {
+    CLog::Log(LOGDEBUG,
+              "VULKAN-BACKGROUND-VIDEO stage=APPLICATION window={} fullscreenVideo={} "
+              "playingVideo={} renderingVideo={} backgroundVideoEligible={} guiEnabled={}",
+              activeWindow, fullscreenVideo, appPlayer->IsPlayingVideo(),
+              appPlayer->IsRenderingVideo(),
+              appPlayer->IsPlayingVideo() && activeWindow != WINDOW_FULLSCREEN_VIDEO && guiEnabled,
+              guiEnabled);
+  }
   const bool forceGuiReconstruction = guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
   if (forceGuiReconstruction)
   {

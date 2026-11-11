@@ -17,6 +17,7 @@
 #include "cores/AudioEngine/Sinks/pipewire/PipewireStream.h"
 #include "cores/AudioEngine/Sinks/pipewire/PipewireThreadLoop.h"
 #include "utils/Map.h"
+#include "utils/FlightRecorder.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
@@ -951,6 +952,7 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
   bool passthrough = (format.m_dataFormat == AE_FMT_RAW);
   const AEAudioFormat requestedFormat = format;
   m_lastRtStatsLogCallbacks = 0;
+  m_lastRecordedUnderruns = 0;
 
   // PipeWire's synthetic Default entry has no endpoint-qualified encoded
   // capabilities. An explicit node must advertise this exact stream type.
@@ -1896,6 +1898,19 @@ void CAESinkPipewire::GetDelayInternal(
     {
       m_lastRtStatsLogCallbacks =
           rtStats.processCallbacks;
+
+      if (rtStats.underruns != m_lastRecordedUnderruns)
+      {
+        m_lastRecordedUnderruns = rtStats.underruns;
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+            KODI::UTILS::FlightEvent::STATE,
+            1,
+            static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_BACKEND_UNDERRUN),
+            {rtStats.processCallbacks, rtStats.submittedFrames, rtStats.underruns,
+             preparedFrames, m_format.m_sampleRate,
+             static_cast<uint64_t>(m_passthrough), 0, 0, 0, 0, 0, 0});
+      }
 
       CLog::Log(
           LOGDEBUG,

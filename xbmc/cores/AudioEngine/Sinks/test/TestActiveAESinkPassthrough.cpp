@@ -937,6 +937,8 @@ class CTestClock final : public IAEClockCallback
 {
 public:
   double GetClock() override { return 0.0; }
+  std::uint64_t GetClockTimelineGeneration() const override { return timelineGeneration; }
+  std::uint64_t timelineGeneration{1};
 };
 
 class CTestActiveAE final : public CActiveAE
@@ -1031,6 +1033,28 @@ public:
     m_syncError.Flush(std::chrono::milliseconds{0});
     m_syncError.Add(error);
   }
+
+  void PrepareRawStartup(CSampleBuffer* sample, IAEClockCallback* clock, double error)
+  {
+    m_pClock = clock;
+    m_processingBuffers =
+        std::make_unique<CActiveAEStreamBuffers>(m_format, m_format, AE_QUALITY_DEFAULT);
+    m_processingBuffers->m_outputSamples.push_back(sample);
+    m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
+    m_syncError.Flush(std::chrono::milliseconds{0});
+    m_syncError.Add(error);
+    m_lastSyncError = 0.0;
+  }
+
+  void SetRawSubmissionIdentityForTest(std::uint64_t generation, std::uint64_t sequence)
+  {
+    auto* sample = m_processingBuffers->m_outputSamples.front();
+    sample->audioSubmissionGeneration = generation;
+    sample->audioSubmissionSequence = sequence;
+    sample->audioSubmissionStreamId = m_id;
+  }
+
+  CAESyncInfo::AESyncState SyncStateForTest() const { return m_syncState; }
 
   void PrepareForFlush(CEvent* outputEvent)
   {
@@ -1478,6 +1502,47 @@ TEST(TestActiveAESinkPassthrough, RawNegativeSyncDropIsSyncAdjust)
   EXPECT_EQ(activeAE.RunRawSyncStream(&stream), nullptr);
   EXPECT_EQ(sample.pkt->nb_samples, 0);
   EXPECT_EQ(sample.audioSubmissionClass, 3U); // SYNC_ADJUST
+}
+
+TEST(TestActiveAESinkPassthrough, RawStartupCorrectionConvergesWithoutSeek)
+{
+  CTestActiveAE activeAE;
+  auto format = RawFormat(CAEStreamInfo::STREAM_TYPE_EAC3);
+  CTestClock clock;
+  clock.timelineGeneration = 7;
+  CTestSyncStream stream(format, &activeAE);
+  CSampleBuffer sample;
+  sample.pkt = OwnershipTestPcmPacket();
+  sample.pkt->nb_samples = 1536;
+  sample.audioSubmissionClass = 1; // MEDIA
+  stream.PrepareRawStartup(&sample, &clock, -983.0);
+
+  constexpr std::uint64_t streamGeneration = 12;
+  unsigned int corrections = 0;
+  for (std::uint64_t sequence = 1;
+       sequence <= 64 &&
+       stream.SyncStateForTest() != CAESyncInfo::AESyncState::SYNC_INSYNC;
+       ++sequence)
+  {
+    stream.SetRawSubmissionIdentityForTest(streamGeneration, sequence);
+    sample.audioSubmissionClass = 1; // next exact source MEDIA packet
+    sample.pkt->nb_samples = 1536;
+    static_cast<void>(activeAE.RunRawSyncStream(&stream));
+    if (sample.audioSubmissionClass == 3)
+      ++corrections;
+  }
+
+  EXPECT_EQ(clock.GetClockTimelineGeneration(), 7U);
+  EXPECT_EQ(sample.audioSubmissionGeneration, streamGeneration);
+  EXPECT_GT(sample.audioSubmissionSequence, 1U);
+  EXPECT_GT(corrections, 0U);
+  EXPECT_LT(corrections, 64U);
+  EXPECT_EQ(stream.SyncStateForTest(), CAESyncInfo::AESyncState::SYNC_INSYNC);
+  stream.SetRawSubmissionIdentityForTest(streamGeneration, 65);
+  sample.audioSubmissionClass = 1;
+  sample.pkt->nb_samples = 1536;
+  static_cast<void>(activeAE.RunRawSyncStream(&stream));
+  EXPECT_EQ(sample.audioSubmissionClass, 1U);
 }
 
 TEST(TestActiveAESinkPassthrough, SinkGoneRecoverySucceedsWithoutReplayingFailedSample)
@@ -3806,6 +3871,56 @@ TEST(TestActiveAESinkPassthrough, CodecEnablementIsPartOfCapabilitySnapshot)
   EXPECT_FALSE(IsPassthroughStreamEnabled(settings, CAEStreamInfo::STREAM_TYPE_EAC3));
   settings.eac3passthrough = true;
   EXPECT_TRUE(IsPassthroughStreamEnabled(settings, CAEStreamInfo::STREAM_TYPE_EAC3));
+}
+
+TEST(TestActiveAESinkPassthrough, TranscodeUsesCurrentAuthorizedEac3Preference)
+{
+  const auto type = ResolveTranscodePassthroughType(
+      {AERawCapabilityState::CURRENT_SUPPORTED, 12},
+      {AERawCapabilityState::CURRENT_UNSUPPORTED, 12});
+
+  ASSERT_TRUE(type);
+  EXPECT_EQ(*type, CAEStreamInfo::STREAM_TYPE_EAC3);
+}
+
+TEST(TestActiveAESinkPassthrough, RejectedEac3TranscodeCanUseCurrentAuthorizedAc3)
+{
+  const auto eac3Contract =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_EAC3), "TEST:raw");
+  const auto ac3Contract =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_AC3), "TEST:raw");
+  std::vector<SinkOutputContract> rejectedContracts;
+  ASSERT_TRUE(RememberRejectedPassthroughContract(rejectedContracts, eac3Contract));
+  EXPECT_TRUE(IsRejectedPassthroughContract(rejectedContracts, eac3Contract));
+  EXPECT_FALSE(IsRejectedPassthroughContract(rejectedContracts, ac3Contract));
+
+  const auto type = ResolveTranscodePassthroughType(
+      {AERawCapabilityState::CURRENT_UNSUPPORTED, 12},
+      {AERawCapabilityState::CURRENT_SUPPORTED, 12});
+
+  ASSERT_TRUE(type);
+  EXPECT_EQ(*type, CAEStreamInfo::STREAM_TYPE_AC3);
+}
+
+TEST(TestActiveAESinkPassthrough, RejectedTranscodeContractsFallBackToDecodedPcm)
+{
+  EXPECT_FALSE(ResolveTranscodePassthroughType(
+      {AERawCapabilityState::CURRENT_UNSUPPORTED, 12},
+      {AERawCapabilityState::CURRENT_UNSUPPORTED, 12}));
+}
+
+TEST(TestActiveAESinkPassthrough, TranscodeCannotCombineCapabilityGenerations)
+{
+  EXPECT_FALSE(ResolveTranscodePassthroughType(
+      {AERawCapabilityState::CURRENT_UNSUPPORTED, 12},
+      {AERawCapabilityState::CURRENT_SUPPORTED, 13}));
+}
+
+TEST(TestActiveAESinkPassthrough, NonCurrentTranscodeCapabilitiesFallBackToDecodedPcm)
+{
+  EXPECT_FALSE(ResolveTranscodePassthroughType(
+      {AERawCapabilityState::NON_CURRENT, 12},
+      {AERawCapabilityState::CURRENT_SUPPORTED, 12}));
 }
 
 TEST(TestActiveAESinkPassthrough, OutputContractRecreationClassification)

@@ -10,6 +10,7 @@
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/VulkanBackgroundVideoTrace.h"
 #include "cores/VideoPlayer/VideoScanPresentationPolicy.h"
+#include "cores/VideoPlayer/FelVideoCapture.h"
 
 #include "RenderFlushTransaction.h"
 
@@ -2349,6 +2350,8 @@ bool CRenderManager::ObserveVideoPresentationFeedback(
          record->second.nativeAttempt.surfaceGeneration,
          record->second.nativeAttempt.swapchainGeneration,
          record->second.nativeAttempt.serial});
+    KODI::VIDEO::FelVideoCapture::GetInstance().ObservePresentationFeedback(
+        record->second.permit, record->second.nativeAttempt, outcome);
     m_videoPresentationPermits.erase(record);
     return true;
   }

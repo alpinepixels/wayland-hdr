@@ -15,10 +15,12 @@
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
 #include "cores/AudioEngine/Utils/AEStreamData.h"
+#include "utils/FlightRecorder.h"
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
 
 #include <mutex>
+#include <bit>
 #include <utility>
 
 extern "C"
@@ -236,6 +238,27 @@ AudioTransportResult CAudioSinkAE::SubmitPackets(
           cancelled,
           requested,
           aeResult);
+
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::AUDIO_CLOCK,
+      result.status == AudioTransportStatus::ACCEPTED ||
+              result.status == AudioTransportStatus::PARTIAL
+          ? KODI::UTILS::FlightEvent::SUBMIT
+          : result.status == AudioTransportStatus::WOULD_BLOCK
+                ? KODI::UTILS::FlightEvent::DEFER
+                : result.status == AudioTransportStatus::REVOKED
+                      ? KODI::UTILS::FlightEvent::REVOKE
+                      : KODI::UTILS::FlightEvent::REJECT,
+      static_cast<uint16_t>(result.status),
+      static_cast<uint16_t>(KODI::UTILS::FlightAvStartupReason::AUDIO_ACTIVEAE_SUBMISSION),
+      {audioframe.packetIdentity.timelineGeneration,
+       audioframe.packetIdentity.packetSequence,
+       audioframe.nb_frames, audioframe.framesOut, requested,
+       result.acceptedFrames, static_cast<uint64_t>(aeResult.status),
+       static_cast<uint64_t>(static_cast<bool>(readiness)),
+       std::bit_cast<uint64_t>(static_cast<double>(audioframe.pts)),
+       static_cast<uint64_t>(audioframe.passthrough),
+       static_cast<uint64_t>(audioframe.hasTimestamp), cancellationGeneration});
 
   if ((result.status == AudioTransportStatus::PARTIAL ||
        result.status == AudioTransportStatus::WOULD_BLOCK) &&
@@ -493,6 +516,11 @@ double CAudioSinkAE::GetClockSpeed()
     return m_pClock->GetClockSpeed();
   else
     return 1.0;
+}
+
+std::uint64_t CAudioSinkAE::GetClockTimelineGeneration() const
+{
+  return m_pClock ? m_pClock->GetTimelineGeneration() : 0;
 }
 
 CAEStreamInfo::DataType CAudioSinkAE::GetPassthroughStreamType(AVCodecID codecId,

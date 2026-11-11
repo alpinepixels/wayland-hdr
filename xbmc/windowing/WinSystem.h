@@ -282,10 +282,11 @@ public:
   }
   //! Queue a backend-neutral, non-blocking request to prepare an execution route for a
   //! qualified incoming picture. It grants no frame or presentation authority.
-  virtual void OnVideoOutputPreparationRequested(
+  virtual bool OnVideoOutputPreparationRequested(
       const KODI::VIDEO::VideoOutputPreparationRequest& request)
   {
     static_cast<void>(request);
+    return false;
   }
   //! Prepare the platform-native video renderer contract before renderer
   //! creation. Implementations must publish no partial context on failure.

@@ -334,6 +334,7 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
         *m_completion, *m_queueAuthority, m_presentQueue, m_identity, m_api);
     m_executor->SetCommandOrigin(m_commandOrigin);
     m_executor->SetDiagnosticOpportunityIdentity(request.diagnosticOpportunityIdentity);
+    m_executor->SetPresentationFeedbackIdentity(request.presentationFeedbackId);
   }
   else if (!m_executor->IsWaitingForPresentRelease())
   {
@@ -341,6 +342,7 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
                   VulkanSdrPresentationBlocker::EXECUTOR_NOT_WAITING_FOR_RELEASE);
   }
   m_executor->SetDiagnosticOpportunityIdentity(request.diagnosticOpportunityIdentity);
+  m_executor->SetPresentationFeedbackIdentity(request.presentationFeedbackId);
   executeCalled = true;
   const auto status = m_executor->Execute(request.semaphoreIndex, 0,
                                           request.beforeNativePresent);
