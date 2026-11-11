@@ -549,6 +549,16 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
       request.processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
       graph->SupportsHdr10SignalContainment();
+  const bool hdr10PlusToPq =
+      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+      request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+      request.source.classification == VideoSourceClassification::HDR10_PLUS &&
+      request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+      request.processing.toneMap == ToneMapMode::NONE &&
+      request.processing.dynamicMetadata == DynamicMetadataMode::PROCESS &&
+      request.processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
+      KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability() == Hdr10PlusCapability::PROCESS &&
+      KODI::VIDEO::LIBPLACEBO::IsS082Hdr10PlusOrHlgProcessingAdmitted(request);
   const bool sdrToPqReferenceWhite =
       request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
       IsSdrToPqReferenceWhiteProcessingQualified(request);
@@ -578,8 +588,8 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
       graph->DolbyVisionCapability() == DolbyVisionProcessingCapability::RESIDUAL_FEL &&
       KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(request);
-  if (!hdr10ToPq && !sdrToPqReferenceWhite && !dolbyVisionReshapeToPq &&
-      !dolbyVisionFelToPq)
+  if (!hdr10ToPq && !hdr10PlusToPq && !sdrToPqReferenceWhite &&
+      !dolbyVisionReshapeToPq && !dolbyVisionFelToPq)
     return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
                   request.source.classification == VideoSourceClassification::SDR
                       ? "SDR_TO_PQ_REFERENCE_WHITE_ROUTE_UNSUPPORTED"

@@ -46,6 +46,12 @@
 #include <gtest/gtest.h>
 #include <libplacebo/shaders.h>
 
+extern "C"
+{
+#include <libavutil/hdr_dynamic_metadata.h>
+#include <libavutil/mem.h>
+}
+
 using namespace KODI::RENDERING::VULKAN;
 
 namespace
@@ -86,6 +92,30 @@ bool g_qualifyNativeSdrVideoPromotion{false};
 bool g_qualifyNativeSdrVideoSupersession{false};
 bool g_qualifyNativeSdrFailureParking{false};
 bool g_qualifyActiveSdrDirectAdmissionWithoutTicket{false};
+
+std::vector<uint8_t> MakeHdr10PlusT35Payload(uint8_t applicationVersion)
+{
+  AVDynamicHDRPlus metadata{};
+  metadata.application_version = applicationVersion;
+  metadata.num_windows = 1;
+  metadata.targeted_system_display_maximum_luminance = {1000, 1};
+  for (AVRational& maxScl : metadata.params[0].maxscl)
+    maxScl = {1, 10};
+  metadata.params[0].average_maxrgb = {1, 20};
+  metadata.params[0].fraction_bright_pixels = {0, 1};
+
+  uint8_t* serialized{};
+  size_t size{};
+  if (av_dynamic_hdr_plus_to_t35(&metadata, &serialized, &size) != 0 || !serialized || size == 0)
+  {
+    av_free(serialized);
+    return {};
+  }
+
+  std::vector<uint8_t> payload(serialized, serialized + size);
+  av_free(serialized);
+  return payload;
+}
 
 VulkanRuntimeFrameInput::VideoFrame MakeCanonicalVideoFrameFromPublishedResource(
     VulkanRuntimeBundle& bundle,
@@ -5524,41 +5554,127 @@ TEST(VulkanNativeRuntimeBuilderTest,
   TEST::VulkanRuntimeBundleTestAccess::SetCandidateImageDescription(bundle,
                                                                     candidateDescription);
 
-  // Vulkan uses the shared libplacebo HDR10+ mapper. Its policy therefore
-  // processes dynamic metadata and prepares an ordinary PQ output contract
-  // without forwarding source metadata to Wayland signalling.
-  auto hdr10PlusSource = sourceState;
-  hdr10PlusSource.classification = KODI::VIDEO::VideoSourceClassification::HDR10_PLUS;
-  hdr10PlusSource.staticMetadata.contentLight = KODI::VIDEO::VideoContentLightMetadata{1000, 400};
-  hdr10PlusSource.dynamicMetadata.hdr10Plus = {
-      KODI::VIDEO::DynamicMetadataStatus::VALID, KODI::VIDEO::DynamicMetadataRole::PRIMARY,
-      true, {0xb5, 0x00, 0x3c}};
-  ASSERT_TRUE(hdr10PlusSource.IsStructurallyValid());
-  const auto hdr10PlusPolicy = KODI::VIDEO::ResolveVideoColorPolicy(
-      {hdr10PlusSource, KODI::VIDEO::SourceScanMode::PROGRESSIVE},
-      publishedPolicySnapshots.renderer, publishedPolicySnapshots.display,
-      publishedPolicySnapshots.settings);
-  ASSERT_EQ(hdr10PlusPolicy.disposition, KODI::VIDEO::PolicyDisposition::SUPPORTED);
-  ASSERT_EQ(hdr10PlusPolicy.execution, KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
-  ASSERT_EQ(hdr10PlusPolicy.processing.path, KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR);
-  ASSERT_EQ(hdr10PlusPolicy.processing.dynamicMetadata,
-            KODI::VIDEO::DynamicMetadataMode::PROCESS);
-  ASSERT_EQ(hdr10PlusPolicy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::PQ_BT2020);
-  ASSERT_EQ(hdr10PlusPolicy.desiredOutput.outputSignal.decision,
-            KODI::VIDEO::OutputStaticMetadataDecision::OMIT);
-  ASSERT_EQ(hdr10PlusPolicy.desiredOutput.outputSignal.equivalence,
-            KODI::VIDEO::OutputMetadataEquivalence::NOT_PROVEN);
-  EXPECT_FALSE(hdr10PlusPolicy.desiredOutput.outputSignal.staticMetadata.masteringDisplay);
-  EXPECT_FALSE(hdr10PlusPolicy.desiredOutput.outputSignal.staticMetadata.contentLight);
-  const auto hdr10PlusImageDescription =
-      KODI::VIDEO::BuildOutputImageDescriptionPreparationContract(
-          hdr10PlusPolicy.desiredOutput, *publishedPolicySnapshots.outputEnvironment.range);
-  ASSERT_TRUE(hdr10PlusImageDescription);
-  ASSERT_TRUE(KODI::VIDEO::HasSameOutputImageDescriptionContract(
-      *outputImageDescription, *hdr10PlusImageDescription));
-  EXPECT_EQ(renderer.SubmitColorOutputSignal(hdr10PlusPolicy.desiredOutput,
-                                             &*hdr10PlusImageDescription),
-            KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
+  // Exercise exact qualified frame admission for both HDR10+ application versions. The T.35
+  // payload is serialized through FFmpeg's AVFrame side-data representation, then remains owned
+  // by this exact source request through central policy and Vulkan admission.
+  bool checkedUnsupportedHdr10PlusOutputContract{false};
+  for (const uint8_t applicationVersion : {uint8_t{0}, uint8_t{1}})
+  {
+    auto hdr10PlusSource = sourceState;
+    hdr10PlusSource.classification = KODI::VIDEO::VideoSourceClassification::HDR10_PLUS;
+    hdr10PlusSource.staticMetadata.contentLight = KODI::VIDEO::VideoContentLightMetadata{1000, 400};
+    hdr10PlusSource.dynamicMetadata.hdr10Plus = {
+        KODI::VIDEO::DynamicMetadataStatus::VALID, KODI::VIDEO::DynamicMetadataRole::PRIMARY,
+        true, MakeHdr10PlusT35Payload(applicationVersion)};
+    ASSERT_FALSE(hdr10PlusSource.dynamicMetadata.hdr10Plus.payload.empty())
+        << "application_version=" << static_cast<int>(applicationVersion);
+    ASSERT_TRUE(hdr10PlusSource.IsStructurallyValid());
+
+    const auto hdr10PlusPolicy = KODI::VIDEO::ResolveVideoColorPolicy(
+        {hdr10PlusSource, KODI::VIDEO::SourceScanMode::PROGRESSIVE},
+        publishedPolicySnapshots.renderer, publishedPolicySnapshots.display,
+        publishedPolicySnapshots.settings);
+    ASSERT_EQ(hdr10PlusPolicy.disposition, KODI::VIDEO::PolicyDisposition::SUPPORTED);
+    ASSERT_EQ(hdr10PlusPolicy.execution, KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
+    ASSERT_EQ(hdr10PlusPolicy.processing.path, KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR);
+    ASSERT_EQ(hdr10PlusPolicy.processing.dynamicMetadata,
+              KODI::VIDEO::DynamicMetadataMode::PROCESS);
+    ASSERT_EQ(hdr10PlusPolicy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::PQ_BT2020);
+    ASSERT_EQ(hdr10PlusPolicy.desiredOutput.mode, KODI::VIDEO::VideoOutputMode::HDR_PQ);
+    ASSERT_EQ(hdr10PlusPolicy.desiredOutput.outputSignal.decision,
+              KODI::VIDEO::OutputStaticMetadataDecision::OMIT);
+    ASSERT_EQ(hdr10PlusPolicy.desiredOutput.outputSignal.equivalence,
+              KODI::VIDEO::OutputMetadataEquivalence::NOT_PROVEN);
+    EXPECT_FALSE(hdr10PlusPolicy.desiredOutput.outputSignal.staticMetadata.masteringDisplay);
+    EXPECT_FALSE(hdr10PlusPolicy.desiredOutput.outputSignal.staticMetadata.contentLight);
+    const auto hdr10PlusImageDescription =
+        KODI::VIDEO::BuildOutputImageDescriptionPreparationContract(
+            hdr10PlusPolicy.desiredOutput, *publishedPolicySnapshots.outputEnvironment.range);
+    ASSERT_TRUE(hdr10PlusImageDescription);
+    ASSERT_TRUE(KODI::VIDEO::HasSameOutputImageDescriptionContract(
+        *outputImageDescription, *hdr10PlusImageDescription));
+
+    if (!checkedUnsupportedHdr10PlusOutputContract)
+    {
+      auto unsupportedOutput = hdr10PlusPolicy.desiredOutput;
+      unsupportedOutput.outputSignal.decision =
+          KODI::VIDEO::OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE;
+      unsupportedOutput.outputSignal.equivalence =
+          KODI::VIDEO::OutputMetadataEquivalence::PROVEN_COMPATIBLE_BASE;
+      unsupportedOutput.outputSignal.staticMetadata = hdr10PlusSource.staticMetadata;
+      EXPECT_EQ(renderer.SubmitColorOutputSignal(unsupportedOutput,
+                                                 &*hdr10PlusImageDescription),
+                KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED);
+      checkedUnsupportedHdr10PlusOutputContract = true;
+    }
+
+    ASSERT_EQ(renderer.SubmitColorOutputSignal(hdr10PlusPolicy.desiredOutput,
+                                               &*hdr10PlusImageDescription),
+              KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
+
+    const VideoPictureIdentity hdr10PlusIdentity{source.epoch,
+                                                 source.sequence + 60 + applicationVersion,
+                                                 source.timelineGeneration};
+    const auto hdr10PlusReservation = renderManager.ReservePresentation(hdr10PlusIdentity);
+    ASSERT_TRUE(hdr10PlusReservation);
+    KODI::VIDEO::VideoColorRenderRequest hdr10PlusRequest;
+    hdr10PlusRequest.identity = hdr10PlusIdentity;
+    hdr10PlusRequest.handle = hdr10PlusReservation->handle;
+    hdr10PlusRequest.source = hdr10PlusSource;
+    hdr10PlusRequest.processing = hdr10PlusPolicy.processing;
+    hdr10PlusRequest.desiredOutput = hdr10PlusPolicy.desiredOutput;
+    hdr10PlusRequest.disposition = hdr10PlusPolicy.disposition;
+    hdr10PlusRequest.execution = hdr10PlusPolicy.execution;
+    hdr10PlusRequest.safeFallbackExecution = hdr10PlusPolicy.safeFallbackExecution;
+    hdr10PlusRequest.reason = hdr10PlusPolicy.reason;
+    hdr10PlusRequest.rendererGeneration = hdr10PlusPolicy.rendererGeneration;
+    hdr10PlusRequest.rendererExecutionGeneration =
+        CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager);
+    hdr10PlusRequest.displayGeneration = hdr10PlusPolicy.displayGeneration;
+    hdr10PlusRequest.settingsGeneration = hdr10PlusPolicy.settingsGeneration;
+    hdr10PlusRequest.scanMode = KODI::VIDEO::SourceScanMode::PROGRESSIVE;
+    hdr10PlusRequest.visibleCrop = {hdr10PlusSource.layout.cropLeft,
+                                    hdr10PlusSource.layout.cropTop,
+                                    hdr10PlusSource.layout.cropRight,
+                                    hdr10PlusSource.layout.cropBottom};
+    hdr10PlusRequest.displayPeakLuminanceNits =
+        publishedPolicySnapshots.display.peakLuminanceNits;
+    hdr10PlusRequest.outputEnvironment = publishedPolicySnapshots.outputEnvironment;
+    ASSERT_TRUE(hdr10PlusRequest.IsGenerationQualified());
+
+    const auto hdr10PlusAdmission = renderer.AdmitQualifiedExecution(
+        KODI::VIDEO::QualifiedVideoExecution::Process(hdr10PlusRequest));
+    ASSERT_TRUE(hdr10PlusAdmission.IsAccepted())
+        << "application_version=" << static_cast<int>(applicationVersion)
+        << " rejection=" << static_cast<int>(hdr10PlusAdmission.rejection);
+    ASSERT_EQ(hdr10PlusAdmission.disposition,
+              KODI::VIDEO::RendererQualifiedExecutionDisposition::EXACT_EXECUTION);
+    ASSERT_TRUE(hdr10PlusAdmission.outputBinding);
+    EXPECT_EQ(hdr10PlusAdmission.identity, hdr10PlusIdentity);
+    EXPECT_EQ(hdr10PlusAdmission.handle, hdr10PlusReservation->handle);
+    EXPECT_EQ(hdr10PlusAdmission.outputBinding->owner, bundle.OwnerInstanceIdentity());
+    EXPECT_EQ(hdr10PlusAdmission.outputBinding->runtimeGeneration, bundle.Generation());
+    EXPECT_EQ(hdr10PlusAdmission.outputBinding->presentationIdentity,
+              bundle.OutputPresentationTargetIdentity());
+
+    auto unsupportedDirectRoute = hdr10PlusRequest;
+    unsupportedDirectRoute.processing.path = KODI::VIDEO::ProcessingPath::DIRECT;
+    const auto directRouteAdmission = renderer.AdmitQualifiedExecution(
+        KODI::VIDEO::QualifiedVideoExecution::Process(unsupportedDirectRoute));
+    // A COLOR_PROCESSOR request claiming DIRECT is malformed before route admission. The
+    // generation-qualified transport rejects it rather than letting it reach Vulkan execution.
+    EXPECT_EQ(directRouteAdmission.rejection,
+              KODI::VIDEO::RendererQualifiedExecutionRejection::INVALID_REQUEST);
+
+    auto missingMetadataProcessing = hdr10PlusRequest;
+    missingMetadataProcessing.processing.dynamicMetadata =
+        KODI::VIDEO::DynamicMetadataMode::NONE;
+    const auto missingMetadataAdmission = renderer.AdmitQualifiedExecution(
+        KODI::VIDEO::QualifiedVideoExecution::Process(missingMetadataProcessing));
+    EXPECT_EQ(missingMetadataAdmission.rejection,
+              KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+    EXPECT_TRUE(renderManager.CancelPresentation(*hdr10PlusReservation));
+  }
 
   // Exercise the RPU route at the Vulkan renderer's actual output-acknowledgement boundary.
   // The exact source identity and render handle are retained by the request, while the policy
