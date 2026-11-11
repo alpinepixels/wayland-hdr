@@ -14,6 +14,7 @@
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboHdr10PlusCapability.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboImportedResource.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderParamsBuilder.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
@@ -5432,6 +5433,8 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(rendererCapabilities.hdr10SignalContainment);
   EXPECT_EQ(rendererCapabilities.dolbyVision,
             KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionCapability());
+  EXPECT_EQ(rendererCapabilities.hdr10Plus,
+            KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability());
   EXPECT_FALSE(rendererCapabilities.pqToneMapping);
   EXPECT_FALSE(rendererCapabilities.peakDetection);
 
@@ -5520,6 +5523,42 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(candidateDescription);
   TEST::VulkanRuntimeBundleTestAccess::SetCandidateImageDescription(bundle,
                                                                     candidateDescription);
+
+  // Vulkan uses the shared libplacebo HDR10+ mapper. Its policy therefore
+  // processes dynamic metadata and prepares an ordinary PQ output contract
+  // without forwarding source metadata to Wayland signalling.
+  auto hdr10PlusSource = sourceState;
+  hdr10PlusSource.classification = KODI::VIDEO::VideoSourceClassification::HDR10_PLUS;
+  hdr10PlusSource.staticMetadata.contentLight = KODI::VIDEO::VideoContentLightMetadata{1000, 400};
+  hdr10PlusSource.dynamicMetadata.hdr10Plus = {
+      KODI::VIDEO::DynamicMetadataStatus::VALID, KODI::VIDEO::DynamicMetadataRole::PRIMARY,
+      true, {0xb5, 0x00, 0x3c}};
+  ASSERT_TRUE(hdr10PlusSource.IsStructurallyValid());
+  const auto hdr10PlusPolicy = KODI::VIDEO::ResolveVideoColorPolicy(
+      {hdr10PlusSource, KODI::VIDEO::SourceScanMode::PROGRESSIVE},
+      publishedPolicySnapshots.renderer, publishedPolicySnapshots.display,
+      publishedPolicySnapshots.settings);
+  ASSERT_EQ(hdr10PlusPolicy.disposition, KODI::VIDEO::PolicyDisposition::SUPPORTED);
+  ASSERT_EQ(hdr10PlusPolicy.execution, KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
+  ASSERT_EQ(hdr10PlusPolicy.processing.path, KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR);
+  ASSERT_EQ(hdr10PlusPolicy.processing.dynamicMetadata,
+            KODI::VIDEO::DynamicMetadataMode::PROCESS);
+  ASSERT_EQ(hdr10PlusPolicy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::PQ_BT2020);
+  ASSERT_EQ(hdr10PlusPolicy.desiredOutput.outputSignal.decision,
+            KODI::VIDEO::OutputStaticMetadataDecision::OMIT);
+  ASSERT_EQ(hdr10PlusPolicy.desiredOutput.outputSignal.equivalence,
+            KODI::VIDEO::OutputMetadataEquivalence::NOT_PROVEN);
+  EXPECT_FALSE(hdr10PlusPolicy.desiredOutput.outputSignal.staticMetadata.masteringDisplay);
+  EXPECT_FALSE(hdr10PlusPolicy.desiredOutput.outputSignal.staticMetadata.contentLight);
+  const auto hdr10PlusImageDescription =
+      KODI::VIDEO::BuildOutputImageDescriptionPreparationContract(
+          hdr10PlusPolicy.desiredOutput, *publishedPolicySnapshots.outputEnvironment.range);
+  ASSERT_TRUE(hdr10PlusImageDescription);
+  ASSERT_TRUE(KODI::VIDEO::HasSameOutputImageDescriptionContract(
+      *outputImageDescription, *hdr10PlusImageDescription));
+  EXPECT_EQ(renderer.SubmitColorOutputSignal(hdr10PlusPolicy.desiredOutput,
+                                             &*hdr10PlusImageDescription),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
 
   // Exercise the RPU route at the Vulkan renderer's actual output-acknowledgement boundary.
   // The exact source identity and render handle are retained by the request, while the policy

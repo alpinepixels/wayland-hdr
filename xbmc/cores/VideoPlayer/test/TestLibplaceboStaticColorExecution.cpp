@@ -263,10 +263,10 @@ VideoColorRenderRequest DolbyVisionRequest(VideoSourceClassification classificat
   return request;
 }
 
-std::vector<uint8_t> Hdr10PlusPayload()
+std::vector<uint8_t> Hdr10PlusPayload(uint8_t applicationVersion = 0)
 {
   AVDynamicHDRPlus metadata{};
-  metadata.application_version = 0;
+  metadata.application_version = applicationVersion;
   metadata.num_windows = 1;
   metadata.targeted_system_display_maximum_luminance = {1000, 1};
   for (AVRational& maxScl : metadata.params[0].maxscl)
@@ -1045,6 +1045,28 @@ TEST_F(LibplaceboStaticColorExecutionTest,
   const float mappedSceneMax = frame.color.hdr.scene_max[0];
   request.source.dynamicMetadata.hdr10Plus.payload.clear();
   EXPECT_EQ(frame.color.hdr.scene_max[0], mappedSceneMax);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       Hdr10PlusProfileAAndBUseLibplacebo387NitsUnits)
+{
+  for (const uint8_t applicationVersion : {uint8_t{0}, uint8_t{1}})
+  {
+    auto request = SourceRequest(VideoSourceClassification::HDR10_PLUS, AVCOL_TRC_SMPTE2084);
+    request.processing.dynamicMetadata = DynamicMetadataMode::PROCESS;
+    request.source.dynamicMetadata.hdr10Plus = {
+        DynamicMetadataStatus::VALID, DynamicMetadataRole::PRIMARY, true,
+        Hdr10PlusPayload(applicationVersion)};
+
+    pl_frame frame{};
+    ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(request, ImportedSourceLayout(), frame),
+              LibplaceboSourceFrameDescriptionStatus::SUCCESS)
+        << "application_version=" << static_cast<int>(applicationVersion);
+    EXPECT_FLOAT_EQ(frame.color.hdr.scene_max[0], 1000.0F);
+    EXPECT_FLOAT_EQ(frame.color.hdr.scene_max[1], 1000.0F);
+    EXPECT_FLOAT_EQ(frame.color.hdr.scene_max[2], 1000.0F);
+    EXPECT_FLOAT_EQ(frame.color.hdr.scene_avg, 500.0F);
+  }
 }
 
 TEST_F(LibplaceboStaticColorExecutionTest,
