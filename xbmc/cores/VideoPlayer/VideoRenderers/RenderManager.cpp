@@ -8,6 +8,7 @@
 
 #include "RenderManager.h"
 #include "utils/VulkanDiagnosticControl.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
 #include "cores/VideoPlayer/VideoScanPresentationPolicy.h"
 
 #include "RenderFlushTransaction.h"
@@ -31,6 +32,8 @@
 #include "rendering/capture/CaptureBlit.h"
 #include "rendering/capture/CaptureMetadata.h"
 #include "rendering/capture/CaptureService.h"
+#include "guilib/GUIComponent.h"
+#include "guilib/GUIWindowManager.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
@@ -44,6 +47,7 @@
 #include "windowing/WinSystem.h"
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <limits>
 #include <exception>
 #include <memory>
@@ -54,6 +58,31 @@
 
 namespace
 {
+KODI::VIDEO::DolbyVisionReshapePreference GetP81RouteOverride()
+{
+  // RenderManager rebuilds policy snapshots per picture. The process environment is immutable
+  // during playback, so parse and report this diagnostic override only once.
+  static const auto preference = [] {
+    const char* const value = std::getenv("KODI_DV81_ROUTE");
+    const std::string requested = value ? value : "auto";
+    const auto parsed = KODI::VIDEO::ParseP81RouteOverride(requested);
+    const char* const route =
+        parsed == KODI::VIDEO::DolbyVisionReshapePreference::AUTO
+            ? "EXISTING_POLICY"
+        : parsed == KODI::VIDEO::DolbyVisionReshapePreference::SKIP
+            ? "OPTIONAL_SKIP_DIRECT_PQ"
+        : parsed == KODI::VIDEO::DolbyVisionReshapePreference::APPLY
+            ? "OPTIONAL_APPLY_COLOR_PROCESSOR_REQUIRED"
+            : "REJECT_P81_INVALID_OVERRIDE";
+    if (parsed == KODI::VIDEO::DolbyVisionReshapePreference::INVALID)
+      CLog::LogF(LOGERROR, "DV81-ROUTE requested={} configuredRoute={}", requested, route);
+    else
+      CLog::LogF(LOGINFO, "DV81-ROUTE requested={} configuredRoute={}", requested, route);
+    return parsed;
+  }();
+  return preference;
+}
+
 const char* Vd5SubmissionResultName(CRenderManager::PictureSubmissionResult result)
 {
   using Result = CRenderManager::PictureSubmissionResult;
@@ -71,6 +100,8 @@ const char* Vd5SubmissionResultName(CRenderManager::PictureSubmissionResult resu
     case Result::INVALID_COLOR_RENDER_REQUEST: return "INVALID_COLOR_RENDER_REQUEST";
     case Result::STALE_RESERVATION: return "STALE_RESERVATION";
     case Result::BACKEND_CAPACITY_BLOCKED: return "BACKEND_CAPACITY_BLOCKED";
+    case Result::RUNTIME_PREPARATION_PENDING: return "RUNTIME_PREPARATION_PENDING";
+    case Result::RUNTIME_TRANSITION_PENDING: return "RUNTIME_TRANSITION_PENDING";
     case Result::BACKEND_REJECTED: return "BACKEND_REJECTED";
     case Result::ONE_SHOT_ORDER_REJECTED: return "ONE_SHOT_ORDER_REJECTED";
     case Result::PRESENTATION_AUTHORIZATION_REVOKED: return "PRESENTATION_AUTHORIZATION_REVOKED";
@@ -9833,6 +9864,27 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   // failed video's qualified target into it.
   const bool videoPresentationBlocked =
       CServiceBroker::GetWinSystem()->IsVideoOutputPresentationBlocked();
+  const bool rendererGuiLayerForTrace = m_pRenderer->IsGuiLayer();
+  const bool videoFrameSelected = snapshot.current.handle.QueueIndexValid(m_QueueSize) &&
+                                  snapshot.current.handle.HasGeneration();
+  const bool showVideo = m_showVideo.load();
+  const int activeWindow = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
+  const bool fullscreenVideo = CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo();
+  if (KODI::UTILS::ShouldTraceVulkanBackgroundVideo(
+          KODI::UTILS::VulkanBackgroundVideoTraceSite::RENDER_MANAGER, activeWindow,
+          fullscreenVideo))
+  {
+    CLog::Log(LOGDEBUG,
+              "VULKAN-BACKGROUND-VIDEO stage=RENDER_MANAGER gui={} isGuiLayer={} "
+              "frameSelected={} showVideo={} frame={}:{}:{} handle={} videoPresentationBlocked={} "
+              "drawEligible={} window={} fullscreenVideo={}",
+              gui, rendererGuiLayerForTrace, videoFrameSelected, showVideo,
+              snapshot.current.identity.epoch, snapshot.current.identity.sequence,
+              snapshot.current.identity.timelineGeneration, snapshot.current.handle.ToString(),
+              videoPresentationBlocked,
+              !videoPresentationBlocked && (!gui || rendererGuiLayerForTrace) && videoFrameSelected,
+              activeWindow, fullscreenVideo);
+  }
   bool videoDrawn = false;
   if (videoPresentationBlocked && snapshot.current.handle.QueueIndexValid(m_QueueSize))
   {
@@ -10821,6 +10873,7 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
       break;
   }
   candidate.settings.toneMapParameter = videoSettings.m_ToneMapParam;
+  candidate.settings.p81ReshapePreference = GetP81RouteOverride();
 
   switch (videoSettings.m_PeakDetectionPreference)
   {
@@ -11467,6 +11520,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   const uint64_t submissionLifecycleGeneration = m_schedulerLifecycleGeneration;
   bool presentationAuthorized{false};
   bool qualifiedExecutionRejected{false};
+  bool runtimePreparationPending{false};
+  bool runtimeTransitionPending{false};
+  std::optional<KODI::VIDEO::VideoOutputPreparationRequest> queuedPreparationRequest;
+  bool preparationRequestAccepted{false};
 
   const auto logVd5Admission = [&](const char* result, const char* reason,
                                    bool outputQualified, bool executionQualified)
@@ -11491,7 +11548,11 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     const uint64_t currentTimelineGeneration = m_dvdClock.GetTimelineGeneration();
     const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
     const int diagnosticLevel =
-        result == PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED ? LOGDEBUG : LOGWARNING;
+        result == PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED ||
+                result == PictureSubmissionResult::RUNTIME_PREPARATION_PENDING ||
+                result == PictureSubmissionResult::RUNTIME_TRANSITION_PENDING
+            ? LOGDEBUG
+            : LOGWARNING;
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         diagnosticLevel,
         "SUBMISSION-DIAG result={} handle={} identity={}:{} timeline={} "
@@ -11730,39 +11791,19 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           ? &picture.enhancementContributor->GetFacts()
           : nullptr;
 
-  const bool residualFel =
-      picture.sourceColorState.classification ==
-          KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7 &&
-      picture.sourceColorState.dolbyVision &&
-      picture.sourceColorState.dolbyVision->residualRequirement ==
-          KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED &&
-      colorPolicy.disposition == KODI::VIDEO::PolicyDisposition::SUPPORTED &&
-      colorPolicy.execution == KODI::VIDEO::ColorExecutionDisposition::QUALIFIED &&
-      colorPolicy.safeFallbackExecution == KODI::VIDEO::SafeFallbackExecution::NONE;
-
-  // B3-B records only requirement truth already proven by the
-  // selected execution.
-  //
-  // Current production mapping:
-  //
-  //   PRIMARY   -> REQUIRED
-  //
-  //   AUXILIARY -> REQUIRED only for the exact admitted
-  //                residual-FEL execution above
-  //
-  //   otherwise -> NONE
-  //
-  // OPTIONAL exists in the generic vocabulary but is not
-  // fabricated by this producer.
-  const KODI::VIDEO::QualifiedVideoResourceSet qualifiedResources{
-      {picture.sourceColorState.layout.kind,
-       KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED},
-      {enhancementFacts && enhancementFacts->colorState
-           ? enhancementFacts->colorState->layout.kind
-           : KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN,
-       residualFel
-           ? KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED
-           : KODI::VIDEO::QualifiedVideoResourceRequirement::NONE}};
+  // Freeze the auxiliary-resource requirement from the authorized processing
+  // operation. The resource layout remains a fact from the actual contributor;
+  // it does not authorize or satisfy a missing mandatory resource.
+  const auto qualifiedResources =
+      KODI::VIDEO::QualifiedVideoResourceSet::ForAuthorizedProcessing(
+          picture.sourceColorState, colorPolicy.processing, colorPolicy.disposition,
+          colorPolicy.execution, colorPolicy.safeFallbackExecution,
+          enhancementFacts && enhancementFacts->colorState
+              ? enhancementFacts->colorState->layout.kind
+              : KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN);
+  const bool requiresResidualContributor =
+      qualifiedResources.auxiliary.requirement ==
+      KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED;
 
   PresentationFrame submittingFrame = PresentationFrame::Create(
       picture.identity, picture.sourcePacketSequence, handle, picture.sourceColorState,
@@ -11806,7 +11847,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
               contributors.enhancement->identity.timelineGeneration);
   }
 
-  if (residualFel)
+  if (requiresResidualContributor)
   {
     const bool exactAssociation =
         contributors.enhancement && contributors.enhancement->identity == contributors.primary;
@@ -11853,7 +11894,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         publishedSnapshots->display.peakLuminanceNits,
         submittingFrame.colorPolicy.outputEnvironment,
         submittingFrame.colorPolicy.outputProcessingIntent},
-        contributors));
+        contributors, qualifiedResources));
   }
   else if (directColorTransport)
   {
@@ -11879,7 +11920,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
              submittingFrame.sourceColorState.layout.cropBottom},
             publishedSnapshots->display.peakLuminanceNits,
             submittingFrame.colorPolicy.outputEnvironment},
-        contributors));
+        contributors, qualifiedResources));
   }
 
   m_backendHandles[index] = handle;
@@ -11956,7 +11997,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           submittingFrame.colorPolicy.desiredOutput.encoding,
           submittingFrame.colorPolicy.desiredOutput.mode);
       std::optional<KODI::WINDOWING::RuntimeOutputRequest> currentApplicationRequest;
-      if (preparationDomain && !preparationDomain->imageDescriptionResourceRequired)
+      if (preparationDomain)
       {
         const auto applicationPolicy = CServiceBroker::GetAppComponents().GetComponent<
             CApplicationPresentationPolicy>();
@@ -11986,9 +12027,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         {
           const auto applicationPolicy =
               CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
-          const auto currentApplicationRequest = applicationPolicy
-                                                     ? applicationPolicy->CurrentRequest()
-                                                     : std::nullopt;
+          currentApplicationRequest = applicationPolicy ? applicationPolicy->CurrentRequest()
+                                                        : std::nullopt;
           if (!m_lastVideoOutputPreparationRequest ||
               !m_lastVideoOutputPreparationRequest->outputProcessingIntent ||
               *m_lastVideoOutputPreparationRequest->outputProcessingIntent !=
@@ -12017,7 +12057,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           preparation.desiredEncoding = submittingFrame.colorPolicy.desiredOutput.encoding;
           preparation.desiredMode = submittingFrame.colorPolicy.desiredOutput.mode;
           preparation.outputImageDescription = outputImageDescription;
-          if (nativeSdrVideoRequest)
+          if (currentApplicationRequest && currentApplicationRequest->IsValid())
             preparation.applicationOutputRequest = currentApplicationRequest;
 
           if (!m_lastVideoOutputPreparationRequest ||
@@ -12045,14 +12085,33 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
           auto* const winSystem = CServiceBroker::GetWinSystem();
           if (preparation.IsValid() && winSystem)
-            winSystem->OnVideoOutputPreparationRequested(preparation);
+          {
+            preparationRequestAccepted =
+                winSystem->OnVideoOutputPreparationRequested(preparation);
+            if (preparationRequestAccepted)
+              queuedPreparationRequest = preparation;
+          }
         }
       }
 
+      // Direct-compatible PQ sources do not carry an output-processing intent. Supply the
+      // current exact application request only for the pending-runtime classifier; it grants no
+      // execution authority and the renderer still requires the staged candidate to carry the
+      // identical VIDEO_GUI request.
+      if (preparationDomain && preparationDomain->imageDescriptionResourceRequired &&
+          !currentApplicationRequest)
+      {
+        const auto applicationPolicy = CServiceBroker::GetAppComponents().GetComponent<
+            CApplicationPresentationPolicy>();
+        currentApplicationRequest =
+            applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
+      }
+
       signalSubmissionCalled = true;
-      signalSubmission = renderer->SubmitColorOutputSignal(
+      signalSubmission = renderer->SubmitColorOutputSignalForRuntimeRequest(
           submittingFrame.colorPolicy.desiredOutput,
-          outputImageDescription ? &*outputImageDescription : nullptr);
+          outputImageDescription ? &*outputImageDescription : nullptr,
+          currentApplicationRequest ? &*currentApplicationRequest : nullptr);
       const bool signalAccepted =
           signalSubmission == KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED;
       const bool legacyDirectCompatibility =
@@ -12201,14 +12260,156 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       }
       else
       {
-        logVd5Admission("reject",
-                        qualifiedExecutionRejected ? "QUALIFIED_EXECUTION_REJECTED"
-                        : !signalAccepted && !legacyDirectCompatibility
-                            ? "OUTPUT_SIGNAL_REJECTED"
-                            : "QUALIFIED_EXECUTION_UNAVAILABLE",
-                        signalAccepted || legacyDirectCompatibility, false);
-        submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
-                      RendererSubmissionDisposition::CALLER_RETAINED};
+        const auto* const executionIdentity =
+            qualifiedExecution ? qualifiedExecution->Identity() : nullptr;
+        const bool exactPendingVideoGuiRequest =
+            currentApplicationRequest && currentApplicationRequest->IsValid() &&
+            ((submittingFrame.colorPolicy.desiredOutput.encoding ==
+                  KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+              currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR) ||
+             (submittingFrame.colorPolicy.desiredOutput.encoding ==
+                  KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+              currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR)) &&
+            currentApplicationRequest->participants ==
+                KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+            KODI::VIDEO::ExpectedVideoGuiDomainContract(
+                submittingFrame.colorPolicy.desiredOutput.encoding,
+                submittingFrame.colorPolicy.desiredOutput.mode)
+                .has_value() &&
+            KODI::VIDEO::IsVideoColorOutputStateValid(
+                submittingFrame.colorPolicy.desiredOutput);
+        const bool exactQueuedPreparation =
+            preparationRequestAccepted && queuedPreparationRequest &&
+            queuedPreparationRequest->IsValid() &&
+            queuedPreparationRequest->sourceIdentity == submittingFrame.identity &&
+            queuedPreparationRequest->rendererLifecycleGeneration ==
+                submissionLifecycleGeneration &&
+            queuedPreparationRequest->rendererExecutionGeneration ==
+                renderer->GetRendererExecutionGeneration() &&
+            queuedPreparationRequest->rendererPolicyGeneration ==
+                submittingFrame.colorPolicy.rendererGeneration &&
+            queuedPreparationRequest->displayPolicyGeneration ==
+                submittingFrame.colorPolicy.displayGeneration &&
+            queuedPreparationRequest->settingsPolicyGeneration ==
+                submittingFrame.colorPolicy.settingsGeneration &&
+            queuedPreparationRequest->desiredEncoding ==
+                submittingFrame.colorPolicy.desiredOutput.encoding &&
+            queuedPreparationRequest->desiredMode ==
+                submittingFrame.colorPolicy.desiredOutput.mode &&
+            queuedPreparationRequest->applicationOutputRequest == currentApplicationRequest &&
+            outputImageDescription && queuedPreparationRequest->outputImageDescription &&
+            KODI::VIDEO::HasSameOutputImageDescriptionContract(
+                *queuedPreparationRequest->outputImageDescription, *outputImageDescription) &&
+            m_lastVideoOutputPreparationRequest == queuedPreparationRequest &&
+            currentApplicationRequest && currentApplicationRequest->IsValid() &&
+            currentApplicationRequest->participants ==
+                KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+            ((submittingFrame.colorPolicy.desiredOutput.encoding ==
+                  KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+              currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR) ||
+             (submittingFrame.colorPolicy.desiredOutput.encoding ==
+                  KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+              currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR));
+        const auto applicationPolicy =
+            CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
+        const bool applicationRequestStillCurrent =
+            applicationPolicy && applicationPolicy->CurrentRequest() == currentApplicationRequest;
+        runtimeTransitionPending =
+            !qualifiedExecutionRejected &&
+            signalSubmission ==
+                KODI::VIDEO::ColorOutputSignalSubmissionStatus::MATCHING_RUNTIME_PENDING &&
+            exactPendingVideoGuiRequest &&
+            qualifiedExecution && qualifiedExecution->IsGenerationQualified() &&
+            executionIdentity && *executionIdentity == submittingFrame.identity;
+        runtimePreparationPending =
+            !qualifiedExecutionRejected && signalSubmission ==
+                KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED &&
+            exactPendingVideoGuiRequest && exactQueuedPreparation && applicationRequestStillCurrent &&
+            qualifiedExecution && qualifiedExecution->IsGenerationQualified() &&
+            executionIdentity && *executionIdentity == submittingFrame.identity;
+        // The application request only becomes VIDEO_GUI when the window-system owner consumes
+        // the content-requirement publication that OutputPicture() issued for this exact
+        // picture immediately before this submission. Until that owner pass no VIDEO_GUI
+        // request exists for a preparation request to be bound to, so neither classifier above
+        // can hold and the first pictures of a stream would be dropped for a handoff that is
+        // already in flight. Retain the picture on the identity that owns this window: the
+        // exact publication for this picture and these generations, while the sampled
+        // application request is still GUI_ONLY. This grants no execution or presentation
+        // authority; the retry re-enters normal admission, where the exact queued-preparation
+        // classifier takes over once the owner has published the VIDEO_GUI request.
+        // m_lastRuntimeContentRequirementPublication is guarded by m_rendererLifecycleMutex,
+        // which this scope holds. Do not query the window-system mailbox here: its owner takes
+        // its mailbox mutex before m_rendererLifecycleMutex.
+        const auto& contentRequirementPublication = m_lastRuntimeContentRequirementPublication;
+        const bool exactContentRequirementPublication =
+            contentRequirementPublication && contentRequirementPublication->IsValid() &&
+            contentRequirementPublication->sourceEpoch == submittingFrame.identity.epoch &&
+            contentRequirementPublication->sourceSequence == submittingFrame.identity.sequence &&
+            contentRequirementPublication->timelineGeneration ==
+                submittingFrame.identity.timelineGeneration &&
+            contentRequirementPublication->rendererLifecycleGeneration ==
+                submissionLifecycleGeneration &&
+            contentRequirementPublication->rendererExecutionGeneration ==
+                renderer->GetRendererExecutionGeneration() &&
+            contentRequirementPublication->rendererPolicyGeneration ==
+                submittingFrame.colorPolicy.rendererGeneration &&
+            contentRequirementPublication->displayPolicyGeneration ==
+                submittingFrame.colorPolicy.displayGeneration &&
+            contentRequirementPublication->settingsPolicyGeneration ==
+                submittingFrame.colorPolicy.settingsGeneration;
+        const bool applicationRequestAwaitsContentRequirement =
+            currentApplicationRequest && currentApplicationRequest->IsValid() &&
+            currentApplicationRequest->participants ==
+                KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY;
+        const bool contentRequirementPending =
+            !qualifiedExecutionRejected && signalSubmission ==
+                KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED &&
+            exactContentRequirementPublication && applicationRequestAwaitsContentRequirement &&
+            KODI::VIDEO::ExpectedVideoGuiDomainContract(
+                submittingFrame.colorPolicy.desiredOutput.encoding,
+                submittingFrame.colorPolicy.desiredOutput.mode)
+                .has_value() &&
+            KODI::VIDEO::IsVideoColorOutputStateValid(
+                submittingFrame.colorPolicy.desiredOutput) &&
+            qualifiedExecution && qualifiedExecution->IsGenerationQualified() &&
+            executionIdentity && *executionIdentity == submittingFrame.identity;
+        if (contentRequirementPending)
+        {
+          CLog::LogF(LOGDEBUG,
+                     "RUNTIME-PREPARATION-RETAIN reason=CONTENT_REQUIREMENT_UNCONSUMED "
+                     "frame={}:{}:{} publication={} applicationRequest={}",
+                     submittingFrame.identity.epoch, submittingFrame.identity.sequence,
+                     submittingFrame.identity.timelineGeneration,
+                     contentRequirementPublication->publicationGeneration,
+                     currentApplicationRequest->generation);
+          runtimePreparationPending = true;
+        }
+        if (runtimePreparationPending)
+        {
+          logVd5Admission("defer",
+                          contentRequirementPending ? "CONTENT_REQUIREMENT_UNCONSUMED"
+                                                    : "EXACT_OUTPUT_PREPARATION_QUEUED",
+                          true, false);
+          submission = {RendererSubmissionStatus::RETRY_LATER,
+                        RendererSubmissionDisposition::CALLER_RETAINED};
+        }
+        else if (runtimeTransitionPending)
+        {
+          logVd5Admission("defer", "MATCHING_OUTPUT_RUNTIME_PENDING", true, false);
+          submission = {RendererSubmissionStatus::RETRY_LATER,
+                        RendererSubmissionDisposition::CALLER_RETAINED};
+        }
+        else
+        {
+          logVd5Admission("reject",
+                          qualifiedExecutionRejected ? "QUALIFIED_EXECUTION_REJECTED"
+                          : !signalAccepted && !legacyDirectCompatibility
+                              ? "OUTPUT_SIGNAL_REJECTED"
+                              : "QUALIFIED_EXECUTION_UNAVAILABLE",
+                          signalAccepted || legacyDirectCompatibility, false);
+          submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                        RendererSubmissionDisposition::CALLER_RETAINED};
+        }
       }
     }
     else
@@ -12354,6 +12555,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
     return rejectSubmission(qualifiedExecutionRejected
                                 ? PictureSubmissionResult::QUALIFIED_EXECUTION_REJECTED
+                            : runtimePreparationPending
+                                ? PictureSubmissionResult::RUNTIME_PREPARATION_PENDING
+                            : runtimeTransitionPending
+                                ? PictureSubmissionResult::RUNTIME_TRANSITION_PENDING
                                 : ClassifySubmissionResult(submission.status));
   }
 

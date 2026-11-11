@@ -19,15 +19,15 @@
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
-#include "utils/MathUtils.h"
 #include "utils/FlightRecorder.h"
+#include "utils/MathUtils.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
-#include <chrono>
 #include <bit>
+#include <chrono>
 #include <iomanip>
 #include <iterator>
 #include <memory>
@@ -378,7 +378,10 @@ void CVideoPlayerVideo::Process()
     if (onlyPrioMsgs)
     {
       iPriority = 1;
-      timeout = 1ms;
+      timeout = RetainedPictureRetryTimeout(
+          m_outputSate == OUTPUT_RUNTIME_PENDING ||
+              m_outputSate == OUTPUT_RUNTIME_PREPARATION_PENDING,
+          std::chrono::duration<double, std::micro>(frametime));
     }
 
     std::shared_ptr<CDVDMsg> pMsg;
@@ -395,14 +398,21 @@ void CVideoPlayerVideo::Process()
     }
     else if (ret == MSGQ_TIMEOUT)
     {
-      if (m_outputSate == OUTPUT_AGAIN && m_picture.videoBuffer)
+      if ((m_outputSate == OUTPUT_AGAIN || m_outputSate == OUTPUT_RUNTIME_PENDING ||
+           m_outputSate == OUTPUT_RUNTIME_PREPARATION_PENDING) &&
+          m_picture.videoBuffer)
       {
         m_outputSate = OutputPicture(&m_picture);
-        if (m_outputSate == OUTPUT_AGAIN)
+        if (m_outputSate == OUTPUT_AGAIN || m_outputSate == OUTPUT_RUNTIME_PENDING ||
+            m_outputSate == OUTPUT_RUNTIME_PREPARATION_PENDING)
         {
           onlyPrioMsgs = true;
           continue;
         }
+        if (m_outputSate != OUTPUT_ABORT)
+          CompletePictureOutput();
+        else
+          m_pendingVideoStartTimestamp.reset();
       }
       // don't ask for a new frame if we can't deliver it to renderer
       else if (ShouldPollDecoderOutput(m_speed, m_paused, m_processInfo.IsFrameAdvance(),
@@ -450,12 +460,18 @@ void CVideoPlayerVideo::Process()
 
     if (pMsg->IsType(CDVDMsg::GENERAL_SYNCHRONIZE))
     {
-      if (std::static_pointer_cast<CDVDMsgGeneralSynchronize>(pMsg)->Wait(100ms, SYNCSOURCE_VIDEO))
+      const auto synchronize = std::static_pointer_cast<CDVDMsgGeneralSynchronize>(pMsg);
+      CDVDMsgGeneralSynchronize::WaitSnapshot waitSnapshot;
+      if (synchronize->Wait(100ms, SYNCSOURCE_VIDEO, &waitSnapshot))
       {
         CLog::Log(LOGDEBUG, "CVideoPlayerVideo - CDVDMsg::GENERAL_SYNCHRONIZE");
       }
       else
+      {
         SendMessage(pMsg, 1); /* push back as prio message, to process other prio messages */
+        synchronize->RecordWaitDisposition(
+            waitSnapshot, CDVDMsgGeneralSynchronize::WaitDisposition::MESSAGE_REQUEUED);
+      }
       m_droppingStats.Reset();
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_RESYNC))
@@ -490,6 +506,9 @@ void CVideoPlayerVideo::Process()
         m_picture.videoBuffer->Release();
         m_picture.videoBuffer = nullptr;
       }
+      m_outputSate = OUTPUT_NORMAL;
+      m_pendingVideoStartTimestamp.reset();
+      m_unpublishedRuntimePreparationRetries = 0;
 
       CLog::Log(LOGWARNING, "RECOVERYSTATE owner-event=GENERAL_RESET epoch={}", m_pictureEpoch);
       m_recovery.Reset();
@@ -521,6 +540,8 @@ void CVideoPlayerVideo::Process()
       }
 
       m_outputSate = OUTPUT_NORMAL;
+      m_pendingVideoStartTimestamp.reset();
+      m_unpublishedRuntimePreparationRetries = 0;
       StartNewDecoderGeneration(DecoderGenerationReason::FLUSH,
                                 flush.policy == VideoFlushPolicy::PRESERVE
                                     ? LastFramePolicy::PRESERVE
@@ -588,6 +609,8 @@ void CVideoPlayerVideo::Process()
         m_picture.videoBuffer->Release();
         m_picture.videoBuffer = nullptr;
       }
+      m_pendingVideoStartTimestamp.reset();
+      m_unpublishedRuntimePreparationRetries = 0;
     }
     else if (pMsg->IsType(CDVDMsg::VIDEO_DRAIN))
     {
@@ -1091,8 +1114,8 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::DECODER, KODI::UTILS::FlightEvent::REJECT,
           static_cast<uint16_t>(decoderState), 1,
-          {m_picture.sourcePacketSequence, m_pictureEpoch,
-           m_pClock->GetTimelineGeneration(), 0, 0, 0, 0, 0, 0, 0, 0, 0});
+          {m_picture.sourcePacketSequence, m_pictureEpoch, m_pClock->GetTimelineGeneration(), 0, 0,
+           0, 0, 0, 0, 0, 0, 0});
       CLog::Log(LOGWARNING,
                 "CVideoPlayerVideo - dropping stale decoder picture epoch={} "
                 "sequence={} timeline={} currentEpoch={}",
@@ -1112,8 +1135,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
         KODI::UTILS::FlightComponent::DECODER, KODI::UTILS::FlightEvent::ADMIT, 1, 0,
         {m_picture.identity.epoch, m_picture.identity.sequence,
          m_picture.identity.timelineGeneration, m_picture.sourcePacketSequence,
-         std::bit_cast<uint64_t>(m_picture.pts),
-         m_picture.sourceColorState.layout.decodedWidth,
+         std::bit_cast<uint64_t>(m_picture.pts), m_picture.sourceColorState.layout.decodedWidth,
          m_picture.sourceColorState.layout.decodedHeight,
          static_cast<uint64_t>(m_picture.sourceColorState.layout.pixelFormat),
          m_picture.vulkanDecodedPicture ? 1ULL : 0ULL, 0, 0, 0});
@@ -1208,33 +1230,24 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
     if (m_speed != 0)
       pts += m_picture.iDuration * m_speed / abs(m_speed);
 
+    m_pendingVideoStartTimestamp =
+        hasTimestamp ? std::optional<double>{VideoStartTimestamp(
+                           true, pts, m_renderManager.GetDelay())}
+                     : std::nullopt;
     m_outputSate = OutputPicture(&m_picture);
 
-    if (m_outputSate == OUTPUT_AGAIN)
+    if (m_outputSate == OUTPUT_AGAIN || m_outputSate == OUTPUT_RUNTIME_PENDING ||
+        m_outputSate == OUTPUT_RUNTIME_PREPARATION_PENDING)
     {
       return true;
     }
     else if (m_outputSate == OUTPUT_ABORT)
     {
+      m_pendingVideoStartTimestamp.reset();
       return false;
     }
-    else if ((m_outputSate == OUTPUT_DROPPED) && !(m_picture.iFlags & DVP_FLAG_DROPPED))
-    {
-      m_iDroppedFrames++;
-      m_ptsTracker.Flush();
-    }
-
-    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING && m_outputSate != OUTPUT_DROPPED &&
-        !(m_picture.iFlags & DVP_FLAG_DROPPED))
-    {
-      m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
-      SStartMsg msg;
-      msg.player = VideoPlayer_VIDEO;
-      msg.cachetime = DVD_MSEC_TO_TIME(50); //! @todo implement
-      msg.cachetotal = DVD_MSEC_TO_TIME(100); //! @todo implement
-      msg.timestamp = hasTimestamp ? (pts + m_renderManager.GetDelay() * 1000) : DVD_NOPTS_VALUE;
-      m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
-    }
+    else
+      CompletePictureOutput();
 
     frametime = (double)DVD_TIME_BASE / m_fFrameRate;
   }
@@ -1242,8 +1255,33 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
   return true;
 }
 
+void CVideoPlayerVideo::CompletePictureOutput()
+{
+  if (m_outputSate == OUTPUT_DROPPED && !(m_picture.iFlags & DVP_FLAG_DROPPED))
+  {
+    m_iDroppedFrames++;
+    m_ptsTracker.Flush();
+  }
+
+  if (m_syncState == IDVDStreamPlayer::SYNC_STARTING && m_outputSate != OUTPUT_DROPPED &&
+      m_outputSate != OUTPUT_ABORT && !(m_picture.iFlags & DVP_FLAG_DROPPED))
+  {
+    m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
+    SStartMsg msg;
+    msg.player = VideoPlayer_VIDEO;
+    msg.cachetime = DVD_MSEC_TO_TIME(50); //! @todo implement
+    msg.cachetotal = DVD_MSEC_TO_TIME(100); //! @todo implement
+    msg.timestamp = m_pendingVideoStartTimestamp.value_or(DVD_NOPTS_VALUE);
+    m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
+  }
+  m_pendingVideoStartTimestamp.reset();
+  m_unpublishedRuntimePreparationRetries = 0;
+}
+
 void CVideoPlayerVideo::OnExit()
 {
+  m_pendingVideoStartTimestamp.reset();
+  m_unpublishedRuntimePreparationRetries = 0;
   CLog::Log(LOGINFO, "thread end: video_thread");
 }
 
@@ -1507,19 +1545,35 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   {
     const bool capacityRetry =
         submission.result == CRenderManager::PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED;
+    const bool runtimePreparationRetry =
+        submission.result == CRenderManager::PictureSubmissionResult::RUNTIME_PREPARATION_PENDING;
+    const bool runtimeTransitionRetry =
+        submission.result == CRenderManager::PictureSubmissionResult::RUNTIME_TRANSITION_PENDING;
+    const bool retryableSubmission =
+        capacityRetry || runtimePreparationRetry || runtimeTransitionRetry;
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        capacityRetry ? LOGDEBUG : LOGWARNING,
+        retryableSubmission ? LOGDEBUG : LOGWARNING,
         "SUBMISSION-DIAG caller result={} resources=free:{}/reservations:{}/retiring:{} "
         "backendCapacity:{}/producerBlock:{}/admission:{}",
         static_cast<int>(submission.result), submission.resources.logicalFreeSlots,
         submission.resources.reservationSlots, submission.resources.retiringLifetimes,
         static_cast<int>(submission.resources.backendCapacity),
         static_cast<int>(submission.resources.producerBlock), submission.resources.admissionOpen);
-    // Bounded backend capacity pressure is retryable: preserve this decoded
-    // picture and re-enter the normal output/admission path. Other rejection
-    // classes retain their existing terminal behavior.
-    if (capacityRetry)
-      return OUTPUT_AGAIN;
+    // Existing capacity pressure and a matching staged output-runtime transition are
+    // retryable: preserve this decoded picture and re-enter the normal output/admission path.
+    // Other rejection classes retain their existing terminal behavior.
+    if (runtimePreparationRetry)
+    {
+      if (!CanRetryUnpublishedRuntimePreparation(m_unpublishedRuntimePreparationRetries))
+      {
+        m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
+        return OUTPUT_DROPPED;
+      }
+      ++m_unpublishedRuntimePreparationRetries;
+      return OUTPUT_RUNTIME_PREPARATION_PENDING;
+    }
+    if (retryableSubmission)
+      return runtimeTransitionRetry ? OUTPUT_RUNTIME_PENDING : OUTPUT_AGAIN;
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
   }

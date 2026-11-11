@@ -31,8 +31,8 @@ struct VideoOutputPreparationRequest
   VideoOutputColorState desiredOutputState;
   OutputEncoding desiredEncoding{OutputEncoding::INVALID};
   VideoOutputMode desiredMode{VideoOutputMode::INVALID};
-  // Native SDR preparation is valid only for this exact application VIDEO_GUI request. PQ
-  // processing requests continue to carry their stronger VideoOutputProcessingIntent below.
+  // Direct VIDEO_GUI preparation is tied to this exact application request. Processed PQ
+  // requests also carry their stronger VideoOutputProcessingIntent below.
   std::optional<KODI::WINDOWING::RuntimeOutputRequest> applicationOutputRequest;
   std::optional<OutputImageDescriptionContract> outputImageDescription;
   std::optional<VideoOutputProcessingIntent> outputProcessingIntent;
@@ -52,6 +52,16 @@ struct VideoOutputPreparationRequest
            (outputImageDescription->range == OutputColorRange::FULL ||
             outputImageDescription->range == OutputColorRange::LIMITED);
     if (!common)
+      return false;
+
+    if (applicationOutputRequest &&
+        (!applicationOutputRequest->IsValid() ||
+         applicationOutputRequest->participants !=
+             KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI ||
+         applicationOutputRequest->domain !=
+             (domain->imageDescriptionResourceRequired
+                  ? KODI::WINDOWING::RuntimeOutputDomain::HDR
+                  : KODI::WINDOWING::RuntimeOutputDomain::SDR)))
       return false;
 
     const bool pqMetadata =

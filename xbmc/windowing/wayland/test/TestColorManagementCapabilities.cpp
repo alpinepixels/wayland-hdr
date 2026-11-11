@@ -475,8 +475,8 @@ TEST(TestWaylandVideoOutputPreparation, RequestMailboxKeepsOnlyNewestExactIntent
       OutputColorRange::FULL, {}};
   ASSERT_TRUE(first.IsValid());
 
-  system.OnVideoOutputPreparationRequested(first);
-  system.OnVideoOutputPreparationRequested(first);
+  EXPECT_TRUE(system.OnVideoOutputPreparationRequested(first));
+  EXPECT_TRUE(system.OnVideoOutputPreparationRequested(first));
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
             first);
 
@@ -484,32 +484,32 @@ TEST(TestWaylandVideoOutputPreparation, RequestMailboxKeepsOnlyNewestExactIntent
   // exact source identity must advance through the owner-thread mailbox.
   auto consecutive = first;
   consecutive.sourceIdentity.sequence = 11;
-  system.OnVideoOutputPreparationRequested(consecutive);
+  EXPECT_TRUE(system.OnVideoOutputPreparationRequested(consecutive));
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
             consecutive);
-  system.OnVideoOutputPreparationRequested(first);
+  EXPECT_FALSE(system.OnVideoOutputPreparationRequested(first));
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
             consecutive);
 
   auto latest = first;
   latest.intentGeneration = 5;
   latest.sourceIdentity.sequence = 12;
-  system.OnVideoOutputPreparationRequested(latest);
-  system.OnVideoOutputPreparationRequested(first);
+  EXPECT_TRUE(system.OnVideoOutputPreparationRequested(latest));
+  EXPECT_FALSE(system.OnVideoOutputPreparationRequested(first));
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
             latest);
 
   auto newest = latest;
   newest.sourceIdentity.sequence = 13;
-  system.OnVideoOutputPreparationRequested(newest);
-  system.OnVideoOutputPreparationRequested(latest);
+  EXPECT_TRUE(system.OnVideoOutputPreparationRequested(newest));
+  EXPECT_FALSE(system.OnVideoOutputPreparationRequested(latest));
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
             newest);
 
   auto malformed = newest;
   malformed.intentGeneration = 6;
   malformed.desiredMode = VideoOutputMode::SDR;
-  system.OnVideoOutputPreparationRequested(malformed);
+  EXPECT_FALSE(system.OnVideoOutputPreparationRequested(malformed));
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system),
             newest);
 }

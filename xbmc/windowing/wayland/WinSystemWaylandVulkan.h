@@ -163,7 +163,7 @@ public:
       const KODI::VIDEO::OutputPresentationAuthorization& authorization,
       const KODI::VIDEO::VideoOutputColorState* desiredOutput,
       CRenderManager& renderManager) override;
-  void OnVideoOutputPreparationRequested(
+  bool OnVideoOutputPreparationRequested(
       const KODI::VIDEO::VideoOutputPreparationRequest& request) override;
   [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(

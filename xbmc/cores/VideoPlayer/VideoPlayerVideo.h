@@ -21,7 +21,10 @@
 #include "threads/Thread.h"
 #include "utils/BitstreamStats.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <optional>
 
 #define DROP_DROPPED 1
 #define DROP_VERYLATE 2
@@ -41,6 +44,11 @@ constexpr bool ShouldWaitForDecoderRecoveryBoundary(bool hasRecoveryBoundary,
   return !hasRecoveryBoundary && !playbackStarting;
 }
 
+constexpr double VideoStartTimestamp(bool hasTimestamp, double nextPts, double renderDelay)
+{
+  return hasTimestamp ? nextPts + renderDelay * 1000.0 : DVD_NOPTS_VALUE;
+}
+
 constexpr bool ShouldBeginBoundaryWaitAfterFlush(bool sync, VideoFlushPolicy policy)
 {
   return sync && policy == VideoFlushPolicy::INVALIDATE;
@@ -54,6 +62,26 @@ constexpr bool ShouldPollDecoderOutput(int playbackSpeed,
 {
   return recoveryOutstanding ||
          (!paused && (playbackSpeed != DVD_PLAYSPEED_PAUSE || frameAdvance || !inSync));
+}
+
+constexpr std::chrono::milliseconds RetainedPictureRetryTimeout(
+    bool waitingForRuntimeTransition,
+    std::chrono::duration<double, std::micro> frameDuration)
+{
+  if (!waitingForRuntimeTransition)
+    return std::chrono::milliseconds{1};
+
+  // Keep the single retained picture paced at the stream cadence while the matching runtime
+  // progresses. The message queue still wakes immediately for priority stop/flush messages.
+  return std::max(std::chrono::milliseconds{1},
+                  std::chrono::duration_cast<std::chrono::milliseconds>(frameDuration));
+}
+
+constexpr unsigned int MAX_UNPUBLISHED_RUNTIME_PREPARATION_RETRIES = 12;
+
+constexpr bool CanRetryUnpublishedRuntimePreparation(unsigned int completedRetries)
+{
+  return completedRetries < MAX_UNPUBLISHED_RUNTIME_PREPARATION_RETRIES;
 }
 
 class CDemuxStreamVideo;
@@ -265,16 +293,21 @@ public:
 
 protected:
 
+  friend class CTestVideoPlayerVideoAccess;
+
   enum EOutputState
   {
     OUTPUT_NORMAL,
     OUTPUT_ABORT,
     OUTPUT_DROPPED,
-    OUTPUT_AGAIN
+    OUTPUT_AGAIN,
+    OUTPUT_RUNTIME_PREPARATION_PENDING,
+    OUTPUT_RUNTIME_PENDING
   };
 
   void OnExit() override;
   void Process() override;
+  void CompletePictureOutput();
 
   enum class DecoderGenerationReason
   {
@@ -361,6 +394,10 @@ protected:
   // Decoder production is separate from the retained presentation candidate.
   VideoPicture m_decodePicture;
   VideoPicture m_picture;
+  // Frozen from the first output attempt so a retained picture publishes the same
+  // startup frontier when its retry is eventually accepted.
+  std::optional<double> m_pendingVideoStartTimestamp;
+  unsigned int m_unpublishedRuntimePreparationRetries{};
 
   uint64_t m_duplicateSubmissionCount{0};
   CDecoderRecoveryState m_recovery;

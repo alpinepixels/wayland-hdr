@@ -2738,6 +2738,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     frameCallbackReady =
         m_prepareFrameCallbackForTesting(completedFrameCallbackGeneration);
   if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    const auto callbackSurface = GetPresentationSurfaceIdentity();
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
         frameCallbackReady ? KODI::UTILS::FlightEvent::COMPLETE
@@ -2748,7 +2750,9 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         {presentOpportunityIdentity, completedFrameCallbackGeneration,
          KODI::UTILS::CurrentFlightApplicationIteration(),
          static_cast<uint64_t>(HasFrameCallbackTraceRequest()),
-         static_cast<uint64_t>(frameCallbackReady), 0, 0, 0, 0, 0, 0, 0});
+         static_cast<uint64_t>(frameCallbackReady),
+         callbackSurface ? callbackSurface->generation : 0, 0, 0, 0, 0, 0});
+  }
 
   // Preserve diagnostic lineage before the presentation executor transfers its
   // single-consumer output. This snapshot has no authority over any decision.
@@ -7008,7 +7012,7 @@ void CWinSystemWaylandVulkan::AdmitStagedRuntimeOutputCandidate() noexcept
       presentation.preparing->generation.value);
 }
 
-void CWinSystemWaylandVulkan::OnVideoOutputPreparationRequested(
+bool CWinSystemWaylandVulkan::OnVideoOutputPreparationRequested(
     const KODI::VIDEO::VideoOutputPreparationRequest& request)
 {
   const auto recordRequest = [this, &request](uint16_t result) noexcept
@@ -7047,7 +7051,7 @@ void CWinSystemWaylandVulkan::OnVideoOutputPreparationRequested(
   if (!request.IsValid())
   {
     recordRequest(0);
-    return;
+    return false;
   }
 
   std::unique_lock lock(m_videoOutputPreparationMutex);
@@ -7063,16 +7067,17 @@ void CWinSystemWaylandVulkan::OnVideoOutputPreparationRequested(
         (sameStream && request.sourceIdentity.sequence < pending.sourceIdentity.sequence))
     {
       recordRequest(2);
-      return;
+      return false;
     }
     if (pending == request && pending.sourceIdentity == request.sourceIdentity)
     {
       recordRequest(3);
-      return;
+      return true;
     }
   }
   m_pendingVideoOutputPreparation = request;
   recordRequest(1);
+  return true;
 }
 
 bool CWinSystemWaylandVulkan::IsRoutineSuccessorOfArmedVideoCandidate(
@@ -7106,15 +7111,19 @@ bool CWinSystemWaylandVulkan::IsRoutineSuccessorOfArmedVideoCandidate(
   armedRequest.desiredMode = armedIntent.desiredMode;
   armedRequest.outputImageDescription = armedIntent.outputImageDescription;
   armedRequest.outputProcessingIntent = armedIntent.outputProcessingIntent;
-  // A native SDR request carries its application output request instead of a PQ processing
-  // intent; the runtime intent does not store it. The consumer already qualified the armed
-  // intent against that exact request when it published it, and a changed SDR/HDR domain would
-  // differ in the desired output fields compared below. Carry it so routine pictures of the
-  // armed SDR candidate are recognised as the same preparation and do not reset its
-  // correlation through SetRecipe().
+  // A request without a PQ processing intent carries its application output request instead;
+  // the runtime intent does not store it. That is true of native SDR and equally of a direct
+  // PQ source (HDR10/DV), whose AddVideoPicture() request is always stamped with the current
+  // VIDEO_GUI request. The consumer already qualified the armed intent against that exact
+  // request when it published it, the caller re-checks it against the armed output request,
+  // and a changed SDR/HDR domain would differ in the desired output fields compared below.
+  // Carry it so routine pictures of the armed candidate are recognised as the same preparation
+  // and do not reset its correlation through SetRecipe(). Leaving it empty for direct PQ made
+  // every successor picture compare unequal, so a picture submitted between arm and promotion
+  // revoked the armed candidate (RECIPE_REPLACEMENT_NOT_EXECUTION_COMPATIBLE).
   if (const auto domain = ExpectedVideoGuiDomainContract(armedIntent.desiredEncoding,
                                                          armedIntent.desiredMode);
-      domain && !domain->imageDescriptionResourceRequired && !armedIntent.outputProcessingIntent)
+      domain && !armedIntent.outputProcessingIntent)
     armedRequest.applicationOutputRequest = request.applicationOutputRequest;
   return request.SamePreparationContract(armedRequest);
 }
@@ -7194,7 +7203,13 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
             pendingState != PendingOutputState::ACTIVATION_FAILED_PRESERVED;
       }
     }
-    if (IsRoutineSuccessorOfArmedVideoCandidate(
+    // The armed intent does not store the application request, so bind the incoming one to
+    // the exact request the armed candidate was staged for before treating it as routine.
+    const bool sameArmedApplicationRequest =
+        !request->applicationOutputRequest ||
+        *request->applicationOutputRequest == armedOutput->request;
+    if (sameArmedApplicationRequest &&
+        IsRoutineSuccessorOfArmedVideoCandidate(
             *request, armedPreparation->intent, armedPreparation->armState,
             armedOutput->presentationCorrelation, currentCorrelation, transitionStillPending))
     {
@@ -7261,7 +7276,8 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
                                                           : RuntimeOutputDomain::HDR;
   if (runtimeOutputRequest->domain != requiredApplicationDomain)
     return;
-  if ((nativeSdrRequest && request->applicationOutputRequest != runtimeOutputRequest) ||
+  if ((request->applicationOutputRequest &&
+       request->applicationOutputRequest != runtimeOutputRequest) ||
       (!nativeSdrRequest && request->outputProcessingIntent &&
        request->outputProcessingIntent->applicationRequest != *runtimeOutputRequest))
     return;
