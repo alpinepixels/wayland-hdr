@@ -3080,7 +3080,19 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     pVideoPicture->pts = (double)bpts * DVD_TIME_BASE / AV_TIME_BASE;
     if (pVideoPicture->pts == m_decoderPts)
     {
-      pVideoPicture->iRepeatPicture = -0.5;
+      // A timestamp equal to the previous picture's carries no position of its own. A field
+      // picture with it is the second field of the same frame and is shown half a frame later.
+      // A progressive picture is a whole new frame: leave its position to the player, which
+      // predicts it from the previous picture's timestamp and duration. Applying the field
+      // offset to a progressive frame placed it half a frame early, a visible hitch.
+      const bool fieldPicture = (m_pFrame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
+      if (fieldPicture)
+        pVideoPicture->iRepeatPicture = -0.5;
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
+                                 "VIDEOTIMING duplicate decoder timestamp pts={:.3f} "
+                                 "fieldPicture={} action={}",
+                                 pVideoPicture->pts, fieldPicture,
+                                 fieldPicture ? "SECOND_FIELD_HALF_FRAME" : "PREDICT_NEXT_FRAME");
       pVideoPicture->pts = DVD_NOPTS_VALUE;
       pVideoPicture->dts = DVD_NOPTS_VALUE;
     }
