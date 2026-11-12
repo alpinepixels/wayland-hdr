@@ -6,6 +6,7 @@
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 
 #include <cmath>
+#include <optional>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -86,6 +87,17 @@ bool ResolveTargetTransfer(const KODI::VIDEO::VideoOutputColorState& output,
   return false;
 }
 
+
+// libplacebo reads min_luma == 0 as "unknown". The HDR composition target is
+// handed over with a linear transfer, which libplacebo classes as SDR, so an
+// unknown black would default to max_luma / PL_COLOR_SDR_CONTRAST (1 nit for a
+// 1000-nit panel) instead of the HDR black that a PQ target gets. The target
+// is a PQ display, so state the HDR black explicitly, as the GL translation
+// already does.
+[[nodiscard]] float ResolveHdrTargetMinimumLuminance(const std::optional<float>& minimumNits)
+{
+  return minimumNits && *minimumNits > 0.0F ? *minimumNits : PL_COLOR_HDR_BLACK;
+}
 } // namespace
 
 bool IsS06SdrProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& request)
@@ -317,7 +329,7 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
         return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_2020;
       frame.color.transfer = targetTransfer;
-      frame.color.hdr.min_luma = target.minimumLuminanceNits.value_or(0.0F);
+      frame.color.hdr.min_luma = ResolveHdrTargetMinimumLuminance(target.minimumLuminanceNits);
       frame.color.hdr.max_luma = *target.peakLuminanceNits;
       if (!IsVideoColorOutputStateValid(request.desiredOutput))
         return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
@@ -384,7 +396,8 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::BuildDirect(
       }
       frame.color.primaries = PL_COLOR_PRIM_BT_2020;
       frame.color.transfer = targetTransfer;
-      frame.color.hdr.min_luma = output.renderTarget.minimumLuminanceNits.value_or(0.0F);
+      frame.color.hdr.min_luma =
+          ResolveHdrTargetMinimumLuminance(output.renderTarget.minimumLuminanceNits);
       frame.color.hdr.max_luma = *output.renderTarget.peakLuminanceNits;
       break;
     }
