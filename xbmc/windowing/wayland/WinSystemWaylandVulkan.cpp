@@ -588,6 +588,10 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
       feedback.feedbackId, feedback.authorityIdentity,
       feedback.result == NativePresentationFeedback::Result::PRESENTED ? "PRESENTED"
                                                                        : "DISCARDED");
+  // The owner thread consumes this queue from its render pass. A pass that is waiting for this
+  // feedback before it may submit again reports itself idle, so the handoff must wake it.
+  if (const auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_FEEDBACK, feedback.feedbackId);
 }
 
 void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
@@ -1501,6 +1505,32 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
     }
   }
   return ready;
+}
+
+IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
+    uint64_t boundNanoseconds) noexcept
+{
+  // Runtime replacement and foundation retirement also run on the owner thread, so the
+  // completion authority and its timeline semaphore cannot be destroyed during this wait.
+  if (!CheckRuntimeOwnerThread() || !m_runtimeController)
+    return IdlePresentProgressWait::UNAVAILABLE;
+  // Video production, GUI, composition and the PQ output pass all complete on the execution
+  // runtime's single foundation timeline, so progress there is the event that can publish the
+  // next output.
+  const auto* const runtime = m_runtimeController->CurrentExecutionRuntime();
+  const auto* const foundation = runtime ? runtime->Foundation() : nullptr;
+  const auto* const completion = foundation ? foundation->CompletionIfPresent() : nullptr;
+  if (!completion)
+    return IdlePresentProgressWait::UNAVAILABLE;
+  switch (completion->WaitForProgress(boundNanoseconds))
+  {
+    case VulkanCompletionPollStatus::COMPLETE:
+      return IdlePresentProgressWait::PROGRESSED;
+    case VulkanCompletionPollStatus::PENDING:
+      return IdlePresentProgressWait::TIMED_OUT;
+    default:
+      return IdlePresentProgressWait::UNAVAILABLE;
+  }
 }
 
 void CWinSystemWaylandVulkan::ProgressPresentationTargetRetirement() noexcept
@@ -2650,6 +2680,8 @@ bool CWinSystemWaylandVulkan::ShouldDeferSdrNonSubmissionCommit(
 
 void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
 {
+  // Every exit that does not reach the steady-state report below leaves the pass non-idle.
+  m_idlePresentRender = IdlePresentWait::NONE;
   const bool genericSdrDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
   const uint64_t presentOpportunityIdentity = genericSdrDiagnostics
       ? ++m_genericSdrPresentOpportunityIdentity : 0;
@@ -4957,6 +4989,27 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
            callbackPacingEndNs - callbackPacingStartNs, 1, 0, 0, 0});
     }
   }
+
+  // A steady-state pass that submitted nothing is waiting on an event this owner does not
+  // produce: the next output publication or the previous submission's presentation feedback.
+  // Report it so the application owner can wait for work instead of re-running the render path.
+  // Activation, replacement, first presentation and callback retries are excluded: those
+  // advance owner-thread state on every pass and must not be slowed.
+  const bool steadyStateIdlePass =
+      disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE &&
+      runtime != nullptr && !firstCandidatePresentation && !retryAfterFrameCallback &&
+      !retryFirstCandidateAfterFrameCallback && !bootstrapFirstCandidateFrameCallback &&
+      m_runtimeController &&
+      m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
+      m_runtimeController->LatestRequestedGeneration() <=
+          m_runtimeController->AdmittedGeneration();
+  // A pass that reached native submission creates a presentation-feedback request; when that
+  // submission is refused the output is ready and only the previous feedback is outstanding.
+  // Without one, the pass never had an output to submit and is waiting for it to be published.
+  m_idlePresentRender = !steadyStateIdlePass
+                            ? IdlePresentWait::NONE
+                            : presentationFeedbackId != 0 ? IdlePresentWait::PRESENTATION_FEEDBACK
+                                                          : IdlePresentWait::OUTPUT;
 
   // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
   // NORMAL native progression is owned by this Wayland pacing boundary.

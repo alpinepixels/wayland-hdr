@@ -24,6 +24,7 @@ enum class ApplicationWakeReason : std::uint16_t
   CALLBACK_INVALIDATED = 6,
   OUTPUT_ENVIRONMENT = 7,
   CLOSE = 8,
+  PRESENTATION_FEEDBACK = 9,
 };
 
 /**

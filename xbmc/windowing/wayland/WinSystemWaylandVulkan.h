@@ -116,6 +116,14 @@ public:
       const KODI::WINDOWING::RuntimeContentRequirementPublication& publication) override;
   bool InitRenderSystem() override;
   [[nodiscard]] bool PrepareRenderFrame() override;
+  [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
+      uint64_t boundNanoseconds) noexcept override;
+  [[nodiscard]] IdlePresentWait ConsumeIdlePresentRender() noexcept override
+  {
+    const IdlePresentWait idle = m_idlePresentRender;
+    m_idlePresentRender = IdlePresentWait::NONE;
+    return idle;
+  }
   bool PrepareVideoRenderer(CRenderManager& renderManager) override;
   InitialVideoPlaybackReadiness GetInitialVideoPlaybackReadiness() const override;
   void DetachVideoRenderManager(CRenderManager& renderManager) override;
@@ -509,6 +517,8 @@ private:
   bool m_vaapiRegistrationAttempted{};
 #endif
   std::mutex m_firstPresentationFeedbackMutex;
+  //! Owner-thread report of the last PresentRender; see ConsumeIdlePresentRender().
+  IdlePresentWait m_idlePresentRender{IdlePresentWait::NONE};
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
   KODI::CSignalRegistration m_nativePresentationFeedbackRegistration;
   std::vector<uint64_t> m_lastSuccessorGateDiagnostic;

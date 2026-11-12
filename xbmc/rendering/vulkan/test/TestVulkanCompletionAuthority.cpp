@@ -404,6 +404,51 @@ TEST_F(VulkanCompletionAuthorityTest, WaitTimeoutIsPendingAndDoesNotChangeToken)
   EXPECT_EQ(completion->Poll(token), VulkanCompletionPollStatus::PENDING);
 }
 
+TEST_F(VulkanCompletionAuthorityTest, WaitForProgressWaitsForTheValueAfterTheCurrentCounter)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  state.counter = 41;
+  state.waitResult = VK_SUCCESS;
+
+  EXPECT_EQ(completion->WaitForProgress(2000000), VulkanCompletionPollStatus::COMPLETE);
+  EXPECT_EQ(state.queryCalls, 1);
+  EXPECT_EQ(state.waitCalls, 1);
+  EXPECT_EQ(state.waitInfo.semaphoreCount, 1U);
+  EXPECT_EQ(state.waitedSemaphore, completion->Semaphore());
+  EXPECT_EQ(state.waitedValue, 42U);
+  EXPECT_EQ(state.waitTimeout, 2000000U);
+  // A progress wait allocates nothing.
+  EXPECT_EQ(completion->LastAllocatedValue(), 0U);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, WaitForProgressClassifiesTimeoutAndFailures)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+
+  state.waitResult = VK_TIMEOUT;
+  EXPECT_EQ(completion->WaitForProgress(1), VulkanCompletionPollStatus::PENDING);
+  state.waitResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(completion->WaitForProgress(1), VulkanCompletionPollStatus::DEVICE_LOST);
+  state.waitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+  EXPECT_EQ(completion->WaitForProgress(1), VulkanCompletionPollStatus::WAIT_FAILED);
+
+  const int waitsBeforeQueryFailure = state.waitCalls;
+  state.queryResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(completion->WaitForProgress(1), VulkanCompletionPollStatus::DEVICE_LOST);
+  state.queryResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+  EXPECT_EQ(completion->WaitForProgress(1), VulkanCompletionPollStatus::QUERY_FAILED);
+  EXPECT_EQ(state.waitCalls, waitsBeforeQueryFailure);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, WaitForProgressWithoutSemaphoreFails)
+{
+  auto completion = Make();
+  EXPECT_EQ(completion->WaitForProgress(1), VulkanCompletionPollStatus::WAIT_FAILED);
+  EXPECT_EQ(state.waitCalls, 0);
+}
+
 TEST_F(VulkanCompletionAuthorityTest, WaitDeviceLostIsClassified)
 {
   auto completion = Make();

@@ -250,6 +250,12 @@ private:
   {
     FRAME_CALLBACK_PENDING,
     PROGRESSED,
+    //! The render path ran but the backend submitted nothing and had no
+    //! presentation state to advance. The owner may wait for application work
+    //! instead of immediately running the path again. The two results differ
+    //! in what ends the wait: see IdlePresentWait.
+    AWAITING_OUTPUT,
+    AWAITING_PRESENTATION_FEEDBACK,
   };
 
   [[nodiscard]] RenderIterationResult RenderFrame();

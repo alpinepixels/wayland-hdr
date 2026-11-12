@@ -307,7 +307,11 @@ protected:
   // A Wayland frame callback is a hint for the *next commit*, not permission to
   // progress runtime ownership. Never arm it from the application render gate.
   void ArmFrameCallbackForNativePresentation() { RequestFrameCallback(); }
-  void CancelUncommittedNativeFrameCallback() { InvalidateFrameCallback(4); }
+  // The owner thread cancels a hint it armed earlier in the same presentation pass. It is not
+  // waiting at that point, and the gate reports ready on its next query, so this must not
+  // publish application work: doing so would wake the owner out of the wait that follows an
+  // idle pass and turn that wait into a spin.
+  void CancelUncommittedNativeFrameCallback() { InvalidateFrameCallback(4, false); }
   void CancelSupersededDrawableFrameCallback() { InvalidateFrameCallback(5); }
   void SetVulkanRuntimeOwnsSurfaceTransaction(bool ownsSurface);
   [[nodiscard]] bool IssueVulkanOwnedSdrUnset(
@@ -430,7 +434,7 @@ private:
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
 
   void RequestFrameCallback();
-  void InvalidateFrameCallback(uint64_t reason);
+  void InvalidateFrameCallback(uint64_t reason, bool wakeApplicationOwner = true);
 
   // IInputHandler
   void OnEnter(InputType type) override;

@@ -72,6 +72,10 @@ public:
   {
     return *m_completion;
   }
+  [[nodiscard]] const VulkanCompletionAuthority* CompletionIfPresent() const noexcept
+  {
+    return m_completion.get();
+  }
   [[nodiscard]] VulkanCommandPool& Commands() noexcept { return *m_commands; }
   [[nodiscard]] const VulkanCommandPool& Commands() const noexcept { return *m_commands; }
   [[nodiscard]] bool IsQuiescent() const noexcept

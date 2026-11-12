@@ -243,6 +243,38 @@ VulkanCompletionPollStatus VulkanCompletionAuthority::Wait(
   return VulkanCompletionPollStatus::WAIT_FAILED;
 }
 
+VulkanCompletionPollStatus VulkanCompletionAuthority::WaitForProgress(
+    uint64_t timeoutNanoseconds) const noexcept
+{
+  if (m_device == VK_NULL_HANDLE || m_semaphore == VK_NULL_HANDLE ||
+      m_api.getSemaphoreCounterValue == nullptr || m_api.waitSemaphores == nullptr)
+    return VulkanCompletionPollStatus::WAIT_FAILED;
+
+  uint64_t current{};
+  const VkResult query = m_api.getSemaphoreCounterValue(m_device, m_semaphore, &current);
+  if (query != VK_SUCCESS)
+    return query == VK_ERROR_DEVICE_LOST ? VulkanCompletionPollStatus::DEVICE_LOST
+                                         : VulkanCompletionPollStatus::QUERY_FAILED;
+  if (current == UINT64_MAX)
+    return VulkanCompletionPollStatus::COMPLETE;
+
+  // Progress that lands between the query and the wait satisfies the wait immediately.
+  const uint64_t next = current + 1;
+  VkSemaphoreWaitInfo waitInfo{};
+  waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+  waitInfo.semaphoreCount = 1;
+  waitInfo.pSemaphores = &m_semaphore;
+  waitInfo.pValues = &next;
+  const VkResult result = m_api.waitSemaphores(m_device, &waitInfo, timeoutNanoseconds);
+  if (result == VK_SUCCESS)
+    return VulkanCompletionPollStatus::COMPLETE;
+  if (result == VK_TIMEOUT)
+    return VulkanCompletionPollStatus::PENDING;
+  if (result == VK_ERROR_DEVICE_LOST)
+    return VulkanCompletionPollStatus::DEVICE_LOST;
+  return VulkanCompletionPollStatus::WAIT_FAILED;
+}
+
 bool VulkanCompletionAuthority::ValidateToken(
     const VulkanCompletionToken& token, VulkanCompletionPollStatus& failure) const noexcept
 {

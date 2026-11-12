@@ -117,6 +117,13 @@ public:
                                                 uint64_t& observedCounter) const noexcept;
   [[nodiscard]] VulkanCompletionPollStatus Wait(const VulkanCompletionToken& token,
                                                 uint64_t timeoutNanoseconds) const noexcept;
+  // Blocks until the timeline advances past the value it holds on entry, or the timeout expires.
+  // This is a progress wait for an owner that has nothing to do until some accepted GPU work
+  // finishes; it proves nothing about any token, so callers must still Poll their own tokens.
+  // COMPLETE means progress was observed, PENDING means the timeout expired. It reads only the
+  // semaphore, never the allocation counter, so it is safe beside markers issued on other threads.
+  [[nodiscard]] VulkanCompletionPollStatus WaitForProgress(
+      uint64_t timeoutNanoseconds) const noexcept;
 
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {

@@ -98,6 +98,29 @@ enum class GuiCompositeRenderDisposition
   BLOCKED,
 };
 
+//! What a presentation pass that submitted nothing is waiting for.
+enum class IdlePresentWait
+{
+  //! The pass made progress, or the backend does not report idle passes.
+  NONE,
+  //! The next output is not published yet. Nothing notifies the application port for this.
+  OUTPUT,
+  //! An output is ready but may not be submitted until the previous submission's presentation
+  //! feedback arrives. The feedback handoff notifies the application port.
+  PRESENTATION_FEEDBACK,
+};
+
+//! Outcome of CWinSystemBase::WaitForIdlePresentProgress().
+enum class IdlePresentProgressWait
+{
+  //! The backend cannot observe its GPU progress; the caller must use its own bounded wait.
+  UNAVAILABLE,
+  //! GPU work accepted by the backend completed during the wait.
+  PROGRESSED,
+  //! The bound expired with no GPU progress.
+  TIMED_OUT,
+};
+
 class CWinSystemBase
 {
 public:
@@ -133,6 +156,24 @@ public:
   //! still allowing the application to process input and FrameMove; native presentation remains
   //! subject to its independent output and ownership authorities.
   [[nodiscard]] virtual bool PrepareRenderFrame() { return true; }
+
+  //! What the most recent presentation pass was left waiting for, if it submitted nothing while
+  //! the backend was in steady state. Reading consumes the report. This is a statement about
+  //! the pass that just ran, not rendering permission; PrepareRenderFrame remains the only gate.
+  [[nodiscard]] virtual IdlePresentWait ConsumeIdlePresentRender() noexcept
+  {
+    return IdlePresentWait::NONE;
+  }
+
+  //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
+  //! bound expires. Use only after a pass reported IdlePresentWait::OUTPUT: every step that
+  //! publishes the next output ends in GPU completion, which no thread reports to the
+  //! application port. This grants no rendering permission.
+  [[nodiscard]] virtual IdlePresentProgressWait WaitForIdlePresentProgress(
+      uint64_t /*boundNanoseconds*/) noexcept
+  {
+    return IdlePresentProgressWait::UNAVAILABLE;
+  }
 
   //! Diagnostic-only identity for the exact frame callback that made PrepareRenderFrame defer.
   //! Zero means the backend has no callback identity to expose; this grants no pacing authority.

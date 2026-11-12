@@ -1268,6 +1268,17 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   CServiceBroker::GetWinSystem()->GetGfxContext().Flip(hasRendered, videoLayer);
 
   CTimeUtils::UpdateFrameTime(hasRendered);
+  // Flip() ran the backend presentation pass. If it had nothing to present and nothing to
+  // advance, say so; the owner loop decides whether and how long to wait.
+  switch (CServiceBroker::GetWinSystem()->ConsumeIdlePresentRender())
+  {
+    case IdlePresentWait::OUTPUT:
+      return RenderIterationResult::AWAITING_OUTPUT;
+    case IdlePresentWait::PRESENTATION_FEEDBACK:
+      return RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
+    case IdlePresentWait::NONE:
+      break;
+  }
   return RenderIterationResult::PROGRESSED;
 }
 
@@ -2052,6 +2063,15 @@ int CApplication::Run()
       CServiceBroker::GetAppMessenger()->PostMsg(TMSG_PLAYLISTPLAYER_PLAY, -1);
   }
 
+  // One summary line a second for the idle-presentation wait, so a flight shows whether the
+  // wait is reached and what ends it without adding per-pass log volume.
+  uint64_t idleOutputWaits = 0;
+  uint64_t idleOutputWaitsProgressed = 0;
+  uint64_t idleOutputPollFallbacks = 0;
+  uint64_t idleFeedbackWaits = 0;
+  uint64_t idleFeedbackWaitsNotified = 0;
+  auto idlePresentSummaryTime = std::chrono::steady_clock::now();
+
   // Run the app
   while (!m_bStop)
   {
@@ -2080,10 +2100,16 @@ int CApplication::Run()
     }
 
     bool frameCallbackPending = false;
+    bool idlePresentPass = false;
+    bool idleAwaitingOutput = false;
     uint64_t pendingFrameCallbackIdentity = 0;
     if (renderGUI && !m_bStop)
     {
-      frameCallbackPending = RenderFrame() == RenderIterationResult::FRAME_CALLBACK_PENDING;
+      const RenderIterationResult renderResult = RenderFrame();
+      frameCallbackPending = renderResult == RenderIterationResult::FRAME_CALLBACK_PENDING;
+      idleAwaitingOutput = renderResult == RenderIterationResult::AWAITING_OUTPUT;
+      idlePresentPass = idleAwaitingOutput ||
+                        renderResult == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
       if (frameCallbackPending)
       {
         if (const auto* const winSystem = CServiceBroker::GetWinSystem())
@@ -2098,14 +2124,46 @@ int CApplication::Run()
         KODI::TIME::Sleep(std::chrono::milliseconds(noRenderFrameTime - frameTime.count()));
     }
 
-    if (frameCallbackPending && !m_bStop && appWakePort)
+    // An idle pass waiting for output is waiting for GPU work: video production, composition or
+    // the PQ output pass. No thread reports GPU completion to the application port, so block on
+    // the backend's GPU progress instead. The bound only limits input and message latency while
+    // the GPU has nothing in flight; a bound expiry is counted, so a flight shows how often it
+    // decided the wait.
+    constexpr uint64_t IDLE_OUTPUT_PROGRESS_BOUND_NS = 2'000'000;
+    constexpr float IDLE_FEEDBACK_BOUND_MS = 1.0f;
+    constexpr float IDLE_OUTPUT_POLL_MS = 0.25f;
+    bool idleOutputProgressWaited = false;
+    if (idleAwaitingOutput && !m_bStop)
+    {
+      const auto progress =
+          CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(IDLE_OUTPUT_PROGRESS_BOUND_NS);
+      if (progress != IdlePresentProgressWait::UNAVAILABLE)
+      {
+        idleOutputProgressWaited = true;
+        ++idleOutputWaits;
+        if (progress == IdlePresentProgressWait::PROGRESSED)
+          ++idleOutputWaitsProgressed;
+      }
+    }
+
+    if ((frameCallbackPending || (idlePresentPass && !idleOutputProgressWaited)) && !m_bStop &&
+        appWakePort)
     {
       // The only timed wake is the existing ProcessSlow maintenance deadline
       // (which runs after 500 ms). Input, application messages, callback
       // completion, and callback invalidation wake this wait immediately.
       constexpr float PROCESS_SLOW_DEADLINE_MS = 501.0f;
-      const float remainingMs =
+      // Presentation feedback wakes this wait, so its bound only limits the cost of a missing
+      // wake. An output wait reaches here only when the backend cannot wait on its GPU progress;
+      // it is then a poll, kept short because every interval is latency added to the next
+      // submission.
+      const float deadlineMs =
           std::max(0.0f, PROCESS_SLOW_DEADLINE_MS - m_slowTimer.GetElapsedMilliseconds());
+      const float remainingMs =
+          frameCallbackPending
+              ? deadlineMs
+              : std::min(deadlineMs,
+                         idleAwaitingOutput ? IDLE_OUTPUT_POLL_MS : IDLE_FEEDBACK_BOUND_MS);
       const uint64_t waitStartNs =
           KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
       if (waitStartNs != 0)
@@ -2120,6 +2178,17 @@ int CApplication::Run()
       const auto wakeResult = appWakePort->WorkAvailable().WaitForChangeForDetailed(
           wakeGeneration, std::chrono::duration<float, std::milli>{remainingMs});
       const bool workNotified = wakeResult.notified;
+      if (idlePresentPass)
+      {
+        if (idleAwaitingOutput)
+          ++idleOutputPollFallbacks;
+        else
+        {
+          ++idleFeedbackWaits;
+          if (workNotified)
+            ++idleFeedbackWaitsNotified;
+        }
+      }
       if (waitStartNs != 0)
       {
         const uint64_t waitEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
@@ -2142,6 +2211,29 @@ int CApplication::Run()
             {appIteration, wakeGeneration, returnedGeneration,
              static_cast<uint64_t>(remainingMs * 1'000'000.0f), waitEndNs - waitStartNs,
              static_cast<uint64_t>(workNotified), static_cast<uint64_t>(m_bStop), 0, 0, 0, 0, 0});
+      }
+    }
+    if (idlePresentPass)
+    {
+      const auto summaryNow = std::chrono::steady_clock::now();
+      if (summaryNow - idlePresentSummaryTime >= std::chrono::seconds(1))
+      {
+        CLog::Log(LOGINFO,
+                  "APP-IDLE-PRESENT-WAIT outputWaits={} outputEndedByGpuProgress={} "
+                  "outputEndedByBound={} outputBoundMs={} outputPollFallbacks={} "
+                  "outputPollMs={} feedbackWaits={} feedbackEndedByWake={} "
+                  "feedbackEndedByBound={} feedbackBoundMs={}",
+                  idleOutputWaits, idleOutputWaitsProgressed,
+                  idleOutputWaits - idleOutputWaitsProgressed,
+                  IDLE_OUTPUT_PROGRESS_BOUND_NS / 1'000'000, idleOutputPollFallbacks,
+                  IDLE_OUTPUT_POLL_MS, idleFeedbackWaits, idleFeedbackWaitsNotified,
+                  idleFeedbackWaits - idleFeedbackWaitsNotified, IDLE_FEEDBACK_BOUND_MS);
+        idleOutputWaits = 0;
+        idleOutputWaitsProgressed = 0;
+        idleOutputPollFallbacks = 0;
+        idleFeedbackWaits = 0;
+        idleFeedbackWaitsNotified = 0;
+        idlePresentSummaryTime = summaryNow;
       }
     }
     iterationSpan.SetResult(m_bStop ? 0 : 1);

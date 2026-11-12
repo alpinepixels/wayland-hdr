@@ -2419,7 +2419,7 @@ void CWinSystemWayland::RequestFrameCallback()
   };
 }
 
-void CWinSystemWayland::InvalidateFrameCallback(uint64_t reason)
+void CWinSystemWayland::InvalidateFrameCallback(uint64_t reason, bool wakeApplicationOwner)
 {
   const uint64_t oldGeneration = FrameCallbackTraceGeneration();
   const uint64_t newGeneration =
@@ -2441,7 +2441,10 @@ void CWinSystemWayland::InvalidateFrameCallback(uint64_t reason)
   m_renderFrameCallbackPermission = false;
   m_renderFrameCallbackGeneration = 0;
   // The application may be waiting for work after a nonblocking render defer.
-  // Cancellation/replacement is a state change that must wake that owner too.
+  // Cancellation/replacement is a state change that must wake that owner too. The one
+  // exception is the owner cancelling its own uncommitted hint inside a presentation pass.
+  if (!wakeApplicationOwner)
+    return;
   if (const auto appPort = CServiceBroker::GetAppPort())
     appPort->NotifyWorkAvailable(ApplicationWakeReason::CALLBACK_INVALIDATED, oldGeneration);
 }
