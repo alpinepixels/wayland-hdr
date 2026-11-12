@@ -81,4 +81,46 @@ inline std::optional<int64_t> MapPresentationTimestampToHostCounter(
   return hostMidpoint + delta;
 }
 
+// One presented vblank reported by presentation feedback, in the compositor's declared clock.
+struct PresentedVblankSample
+{
+  int64_t presentedNs{0};
+  int64_t refreshNs{0};
+};
+
+// Display latency, in nanoseconds from nowNs, to the middle of the refresh in which a submission
+// made now is expected to be shown.
+//
+// A render owner that runs several passes per refresh must not let the instant of a pass decide
+// which frame is shown: the frame is shown at a vblank, not when the pass ran. The expected vblank
+// is the one on the presented grid nearest to now plus the measured submission-to-display
+// latency, so every pass within the same refresh yields the same target. Targeting the middle of
+// that refresh keeps content whose timestamps fall exactly on vblanks half a refresh away from the
+// selection boundary, instead of on it.
+//
+// Returns nullopt when the sample cannot anchor: no refresh interval, no presented time, or a
+// sample older than maximumSampleAgeNs (presentation stopped, so the grid is no longer observed).
+inline std::optional<int64_t> ComputeVblankAnchoredDisplayLatencyNs(
+    const PresentedVblankSample& sample,
+    int64_t nowNs,
+    int64_t measuredLatencyNs,
+    int64_t maximumSampleAgeNs)
+{
+  if (sample.refreshNs <= 0 || sample.presentedNs <= 0 || maximumSampleAgeNs <= 0)
+    return std::nullopt;
+  if (nowNs - sample.presentedNs > maximumSampleAgeNs)
+    return std::nullopt;
+
+  const int64_t latencyNs = measuredLatencyNs > 0 ? measuredLatencyNs : 0;
+  const int64_t offset = nowNs + latencyNs - sample.presentedNs;
+  // Nearest vblank: floor((offset + refresh / 2) / refresh), correct for negative offsets.
+  const int64_t shifted = offset + sample.refreshNs / 2;
+  int64_t vblanks = shifted / sample.refreshNs;
+  if (shifted % sample.refreshNs != 0 && shifted < 0)
+    --vblanks;
+  const int64_t targetNs =
+      sample.presentedNs + vblanks * sample.refreshNs + sample.refreshNs / 2;
+  return targetNs - nowNs;
+}
+
 } // namespace KODI::WINDOWING::WAYLAND

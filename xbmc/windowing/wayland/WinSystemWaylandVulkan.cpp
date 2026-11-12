@@ -1,3 +1,4 @@
+#include "windowing/wayland/PresentationFeedbackTiming.h"
 #include "WinSystemWaylandVulkan.h"
 #include "utils/VulkanDiagnosticControl.h"
 
@@ -21,6 +22,7 @@
 #include "utils/log.h"
 #include "utils/FlightRecorder.h"
 #include "utils/StringUtils.h"
+#include "windowing/GraphicContext.h"
 #include "windowing/WindowSystemFactory.h"
 
 #if defined(HAVE_LIBVA)
@@ -529,6 +531,19 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
 {
   if (feedback.feedbackId == 0)
     return;
+
+  if (feedback.result == NativePresentationFeedback::Result::PRESENTED &&
+      feedback.presentationClockKnown && feedback.refreshInterval != 0 &&
+      feedback.timestamp.tv_sec >= 0)
+  {
+    // The clock id is published before the time it qualifies, and the time before the interval
+    // the reader checks first, so a reader never pairs a fresh refresh with no presented time.
+    m_presentedClockId.store(feedback.presentationClockId, std::memory_order_release);
+    m_presentedVblankNs.store(static_cast<int64_t>(feedback.timestamp.tv_sec) * 1'000'000'000 +
+                                  feedback.timestamp.tv_nsec,
+                              std::memory_order_release);
+    m_presentedRefreshNs.store(feedback.refreshInterval, std::memory_order_release);
+  }
 
   std::lock_guard lock(m_firstPresentationFeedbackMutex);
   KODI::UTILS::RecordFlightEvent(
@@ -1505,6 +1520,32 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
     }
   }
   return ready;
+}
+
+float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
+{
+  // The render manager selects frames against media time plus display latency minus this
+  // adjustment. The inherited value is the time since the last PresentRender, which assumes one
+  // PresentRender per presented frame. This backend runs several render passes per refresh, so
+  // that would make the selection depend on when each pass happened to run. Anchor the selection
+  // to the presented vblank grid instead; fall back only while no recent feedback exists.
+  constexpr int64_t MAXIMUM_SAMPLE_AGE_NS = 250'000'000;
+  const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
+  const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
+  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  timespec now{};
+  if (refreshNs > 0 && presentedNs > 0 && clock_gettime(clockId, &now) == 0)
+  {
+    // The same latency the render manager adds, so the two cancel and leave the anchored target.
+    const float displayLatencyMs = GetGfxContext().GetDisplayLatency();
+    const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+    const auto anchoredNs = KODI::WINDOWING::WAYLAND::ComputeVblankAnchoredDisplayLatencyNs(
+        {presentedNs, refreshNs}, nowNs, static_cast<int64_t>(displayLatencyMs * 1'000'000.0f),
+        MAXIMUM_SAMPLE_AGE_NS);
+    if (anchoredNs)
+      return displayLatencyMs - static_cast<float>(*anchoredNs) / 1'000'000.0f;
+  }
+  return CWinSystemWayland::GetFrameLatencyAdjustment();
 }
 
 IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(

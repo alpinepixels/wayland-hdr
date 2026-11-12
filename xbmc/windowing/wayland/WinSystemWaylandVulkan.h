@@ -116,6 +116,7 @@ public:
       const KODI::WINDOWING::RuntimeContentRequirementPublication& publication) override;
   bool InitRenderSystem() override;
   [[nodiscard]] bool PrepareRenderFrame() override;
+  float GetFrameLatencyAdjustment() override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds) noexcept override;
   [[nodiscard]] IdlePresentWait ConsumeIdlePresentRender() noexcept override
@@ -517,6 +518,11 @@ private:
   bool m_vaapiRegistrationAttempted{};
 #endif
   std::mutex m_firstPresentationFeedbackMutex;
+  //! Latest presented vblank from native presentation feedback, written by the Wayland event
+  //! thread and read by the render owner. Anchors frame selection to the vblank grid.
+  std::atomic<int64_t> m_presentedVblankNs{0};
+  std::atomic<int64_t> m_presentedRefreshNs{0};
+  std::atomic<uint32_t> m_presentedClockId{0};
   //! Owner-thread report of the last PresentRender; see ConsumeIdlePresentRender().
   IdlePresentWait m_idlePresentRender{IdlePresentWait::NONE};
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
