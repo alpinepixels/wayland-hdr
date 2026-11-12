@@ -673,6 +673,8 @@ void CRenderManager::CClockSync::Reset()
   m_phaseErrors.Reset();
   m_syncOffset = 0;
   m_enabled = false;
+  m_cadenceHoldEligible = false;
+  m_cadenceSide = 0;
 }
 
 unsigned int CRenderManager::m_nextCaptureId = 0;
@@ -14577,6 +14579,73 @@ void CRenderManager::PrepareNextRender()
   else
   {
     correction = {KODI::VIDEO::ClockCorrectionType::ADJUST, 0.0};
+
+    // Without exact clock sync the cadence boundary is crossed periodically. Hold the established
+    // side across it so media clock jitter cannot alternate the cadence. This needs a selection
+    // time anchored to the refresh grid; a pass-timed latency would move the phase by up to a
+    // refresh and the hold would act on noise.
+    const bool anchored =
+        CServiceBroker::GetWinSystem()->IsFrameLatencyAdjustmentRefreshAnchored();
+    std::optional<KODI::VIDEO::CadencePhaseHold> hold;
+    if (proposedClockSync.m_cadenceHoldEligible && anchored && !clock.paused &&
+        clock.playbackSpeed == 1.0)
+    {
+      const auto nextFrame = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
+      if (nextFrame.has_value())
+        hold = KODI::VIDEO::HoldCadencePhase(
+            proposedClockSync.m_cadenceSide, renderPts - nextFrame->pts, frameDuration,
+            frameDuration * KODI::VIDEO::CADENCE_HOLD_MARGIN_PERIODS);
+    }
+
+    CadenceHoldDiagnostic& diagnostic = m_cadenceHoldDiagnostic;
+    if (hold)
+    {
+      // A side change near the boundary is a cadence change; one near half a period is only the
+      // phase wrapping and changes nothing on screen.
+      if (proposedClockSync.m_cadenceSide != 0 && hold->side != proposedClockSync.m_cadenceSide &&
+          std::abs(hold->phase) < frameDuration * 0.375)
+        ++diagnostic.crossings;
+      proposedClockSync.m_cadenceSide = hold->side;
+      renderPts += hold->offset;
+
+      if (diagnostic.samples == 0)
+        diagnostic.phaseMin = diagnostic.phaseMax = hold->phase;
+      diagnostic.phaseMin = std::min(diagnostic.phaseMin, hold->phase);
+      diagnostic.phaseMax = std::max(diagnostic.phaseMax, hold->phase);
+      ++diagnostic.samples;
+      if (hold->offset != 0.0)
+      {
+        ++diagnostic.heldPasses;
+        diagnostic.maxOffset = std::max(diagnostic.maxOffset, std::abs(hold->offset));
+      }
+    }
+    else
+    {
+      proposedClockSync.m_cadenceSide = 0;
+    }
+
+    if (!clock.paused)
+    {
+      if (diagnostic.windowStart == DVD_NOPTS_VALUE || clock.absoluteTime < diagnostic.windowStart)
+      {
+        diagnostic = {};
+        diagnostic.windowStart = clock.absoluteTime;
+      }
+      else if (clock.absoluteTime - diagnostic.windowStart >= DVD_TIME_BASE)
+      {
+        CLog::Log(LOGINFO,
+                  "CADENCE-HOLD eligible={} anchored={} side={} samples={} phaseMinMs={:.3f} "
+                  "phaseMaxMs={:.3f} heldPasses={} maxOffsetMs={:.3f} crossings={} "
+                  "periodMs={:.3f}",
+                  proposedClockSync.m_cadenceHoldEligible, anchored,
+                  proposedClockSync.m_cadenceSide, diagnostic.samples,
+                  diagnostic.phaseMin / 1000.0, diagnostic.phaseMax / 1000.0,
+                  diagnostic.heldPasses, diagnostic.maxOffset / 1000.0, diagnostic.crossings,
+                  frameDuration / 1000.0);
+        diagnostic = {};
+        diagnostic.windowStart = clock.absoluteTime;
+      }
+    }
   }
 
   m_lastRenderPts = renderPts;
@@ -17310,12 +17379,21 @@ void CRenderManager::CheckEnableClockSync()
   }
 
   const bool shouldEnable = diff < 0.0005;
+  // Close to an integer ratio the cadence changes rarely (23.976 on 120 Hz every ~8 s), so a held
+  // side gives one clean repeat per crossing. Far from one the cadence is inherently uneven and
+  // holding would only add timing error.
+  const bool holdEligible = !shouldEnable && diff < 0.05;
   if (m_clockSync.m_enabled != shouldEnable)
   {
     // A display-rate/sync policy transition starts a fresh phase-estimation epoch.
     m_clockSync.m_phaseErrors.ClearSamples();
     m_clockSync.m_syncOffset = 0.0;
     m_clockSync.m_enabled = shouldEnable;
+  }
+  if (m_clockSync.m_cadenceHoldEligible != holdEligible)
+  {
+    m_clockSync.m_cadenceHoldEligible = holdEligible;
+    m_clockSync.m_cadenceSide = 0;
   }
   if (!shouldEnable)
     m_dvdClock.SetVsyncAdjust(0);

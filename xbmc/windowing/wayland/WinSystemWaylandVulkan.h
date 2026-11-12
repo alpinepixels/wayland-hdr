@@ -117,6 +117,10 @@ public:
   bool InitRenderSystem() override;
   [[nodiscard]] bool PrepareRenderFrame() override;
   float GetFrameLatencyAdjustment() override;
+  bool IsFrameLatencyAdjustmentRefreshAnchored() const override
+  {
+    return m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds) noexcept override;
   [[nodiscard]] IdlePresentWait ConsumeIdlePresentRender() noexcept override
@@ -523,6 +527,8 @@ private:
   std::atomic<int64_t> m_presentedVblankNs{0};
   std::atomic<int64_t> m_presentedRefreshNs{0};
   std::atomic<uint32_t> m_presentedClockId{0};
+  //! Whether the last GetFrameLatencyAdjustment() used the presented vblank anchor.
+  std::atomic<bool> m_frameLatencyRefreshAnchored{false};
   //! Owner-thread report of the last PresentRender; see ConsumeIdlePresentRender().
   IdlePresentWait m_idlePresentRender{IdlePresentWait::NONE};
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;

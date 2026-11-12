@@ -1543,8 +1543,12 @@ float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
         {presentedNs, refreshNs}, nowNs, static_cast<int64_t>(displayLatencyMs * 1'000'000.0f),
         MAXIMUM_SAMPLE_AGE_NS);
     if (anchoredNs)
+    {
+      m_frameLatencyRefreshAnchored.store(true, std::memory_order_relaxed);
       return displayLatencyMs - static_cast<float>(*anchoredNs) / 1'000'000.0f;
+    }
   }
+  m_frameLatencyRefreshAnchored.store(false, std::memory_order_relaxed);
   return CWinSystemWayland::GetFrameLatencyAdjustment();
 }
 

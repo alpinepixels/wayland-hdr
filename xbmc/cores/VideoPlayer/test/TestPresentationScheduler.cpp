@@ -49,6 +49,90 @@ TEST(TestPresentationPhase, RateChangeStartsANewPhaseWindow)
   EXPECT_NEAR(*samples.Mean(), periodB * 0.25, periodB * 1e-12);
 }
 
+TEST(TestPresentationPhase, CadenceHoldFollowsPhaseOutsideMargin)
+{
+  constexpr double period = 8'333.391;
+  constexpr double margin = period * CADENCE_HOLD_MARGIN_PERIODS;
+  const auto later = HoldCadencePhase(1, -period - margin * 1.5, period, margin);
+  ASSERT_TRUE(later);
+  EXPECT_EQ(later->side, -1);
+  EXPECT_DOUBLE_EQ(later->offset, 0.0);
+
+  const auto earlier = HoldCadencePhase(-1, 5.0 * period + margin * 1.5, period, margin);
+  ASSERT_TRUE(earlier);
+  EXPECT_EQ(earlier->side, 1);
+  EXPECT_DOUBLE_EQ(earlier->offset, 0.0);
+}
+
+TEST(TestPresentationPhase, CadenceHoldKeepsEstablishedSideInsideMargin)
+{
+  constexpr double period = 8'333.391;
+  constexpr double margin = period * CADENCE_HOLD_MARGIN_PERIODS;
+
+  // Jitter crossed the boundary: pushed back to the established side.
+  const auto crossed = HoldCadencePhase(1, -period - 300.0, period, margin);
+  ASSERT_TRUE(crossed);
+  EXPECT_EQ(crossed->side, 1);
+  EXPECT_NEAR(crossed->phase, -300.0, 1e-6);
+  EXPECT_NEAR(crossed->phase + crossed->offset, margin, 1e-6);
+
+  // Same side as established: no offset.
+  const auto same = HoldCadencePhase(1, -period + 300.0, period, margin);
+  ASSERT_TRUE(same);
+  EXPECT_EQ(same->side, 1);
+  EXPECT_DOUBLE_EQ(same->offset, 0.0);
+
+  // No history: the observed side is taken.
+  const auto fresh = HoldCadencePhase(0, -period - 300.0, period, margin);
+  ASSERT_TRUE(fresh);
+  EXPECT_EQ(fresh->side, -1);
+  EXPECT_DOUBLE_EQ(fresh->offset, 0.0);
+}
+
+TEST(TestPresentationPhase, CadenceHoldRejectsInvalidInput)
+{
+  constexpr double period = 8'333.391;
+  EXPECT_FALSE(HoldCadencePhase(1, std::numeric_limits<double>::quiet_NaN(), period, 100.0));
+  EXPECT_FALSE(HoldCadencePhase(1, 0.0, 0.0, 100.0));
+  EXPECT_FALSE(HoldCadencePhase(1, 0.0, period, 0.0));
+  EXPECT_FALSE(HoldCadencePhase(1, 0.0, period, period / 2.0));
+}
+
+TEST(TestPresentationPhase, CadenceHoldTurnsJitteredDriftIntoOneCrossing)
+{
+  // 23.976 fps content on a 120 Hz display drifts about 1 ms per second through the boundary
+  // while the media clock jitters by up to 0.9 ms between passes.
+  constexpr double period = 8'333.391;
+  constexpr double margin = period * CADENCE_HOLD_MARGIN_PERIODS;
+  std::mt19937 random(7);
+  std::uniform_real_distribution<double> jitter(-900.0, 900.0);
+
+  int side = 0;
+  int heldCrossings = 0;
+  int rawCrossings = 0;
+  int previousHeld = 0;
+  int previousRaw = 0;
+  for (double phase = 3'000.0; phase > -3'000.0; phase -= 1.0)
+  {
+    const double error = -period + phase + jitter(random);
+    const auto hold = HoldCadencePhase(side, error, period, margin);
+    ASSERT_TRUE(hold);
+    side = hold->side;
+
+    const int held = hold->phase + hold->offset > 0.0 ? 1 : -1;
+    const int raw = hold->phase > 0.0 ? 1 : -1;
+    if (previousHeld != 0 && held != previousHeld)
+      ++heldCrossings;
+    if (previousRaw != 0 && raw != previousRaw)
+      ++rawCrossings;
+    previousHeld = held;
+    previousRaw = raw;
+  }
+
+  EXPECT_EQ(heldCrossings, 1);
+  EXPECT_GT(rawCrossings, 10);
+}
+
 namespace
 {
 PresentationUnit Frame(uint64_t sequence, double pts, int index = 1)

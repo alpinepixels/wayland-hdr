@@ -774,6 +774,21 @@ protected:
     KODI::VIDEO::CircularPhaseAccumulator m_phaseErrors;
     double m_syncOffset{0.0};
     bool m_enabled{false};
+    //! Near-integer refresh/frame-rate ratio without exact clock sync: hold the cadence side.
+    bool m_cadenceHoldEligible{false};
+    //! Established cadence side for HoldCadencePhase(), 0 when none.
+    int m_cadenceSide{0};
+  };
+
+  struct CadenceHoldDiagnostic
+  {
+    double windowStart{DVD_NOPTS_VALUE};
+    int samples{0};
+    int heldPasses{0};
+    int crossings{0};
+    double phaseMin{0.0};
+    double phaseMax{0.0};
+    double maxOffset{0.0};
   };
 
   void PresentSingle(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
@@ -1461,6 +1476,7 @@ protected:
   double m_presentpts = 0.0;
   double m_lastRenderPts{DVD_NOPTS_VALUE};
   double m_lastNextFramePts{DVD_NOPTS_VALUE};
+  CadenceHoldDiagnostic m_cadenceHoldDiagnostic;
   EPRESENTSTEP m_presentstep = PRESENT_IDLE; // m_presentlock
   uint64_t m_frameMoveCount{0};
   uint64_t m_prepareNextRenderCount{0};

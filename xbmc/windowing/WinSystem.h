@@ -394,6 +394,12 @@ public:
    */
   virtual float GetFrameLatencyAdjustment() { return 0.0; }
 
+  /*!
+   * \brief Whether the last GetFrameLatencyAdjustment() anchored the selection time to the
+   * presented refresh grid, so that it does not depend on when within a refresh it was called
+   */
+  virtual bool IsFrameLatencyAdjustmentRefreshAnchored() const { return false; }
+
   virtual bool Minimize() { return false; }
   virtual bool Restore() { return false; }
   virtual bool Hide() { return false; }
