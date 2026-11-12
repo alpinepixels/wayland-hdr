@@ -8,6 +8,7 @@
 #pragma once
 
 #include "FFmpegVideoPacket.h"
+#include "LayeredDisplayAssociation.h"
 #include "LayeredRecoveryQualification.h"
 #include "cores/VideoPlayer/VideoLifecycleTransitionReason.h"
 #include "cores/VideoPlayer/SecondaryVideoContributor.h"
@@ -170,7 +171,17 @@ public:
       uint32_t decoderEpoch) const noexcept;
   [[nodiscard]] LayeredRecoveryState GetLayeredRecoveryState() const noexcept
   {
-    return m_layeredRecoveryState;
+    // Once contributors are associated by display position, the only primary
+    // that may be retired is one this decoder declared to have no enhancement
+    // picture. That is the unresolved, not-recoverable case of the existing
+    // retirement contract; per-packet recovery phases no longer describe the
+    // picture a primary is waiting for.
+    return m_displayAssociation.IsDiverged() ? LayeredRecoveryState::UNRESOLVED
+                                             : m_layeredRecoveryState;
+  }
+  [[nodiscard]] LayeredDisplayAssociation::State GetDisplayAssociationState() const noexcept
+  {
+    return m_displayAssociation.GetState();
   }
   void AdvanceLayeredRecoveryState(const SourceContributorIdentity& identity,
                                    uint32_t decoderEpoch,
@@ -219,9 +230,16 @@ private:
   void ReleaseInFlightPacket() noexcept { m_inFlightPacket.reset(); }
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus EnsureTimeline(
       const SourceContributorIdentity& identity);
-  void RecordLayeredRecoveryFact(const AVPacket& packet,
-                                 const FFmpegVideoPacketProvenance& provenance);
+  [[nodiscard]] LayeredRecoveryFact RecordLayeredRecoveryFact(
+      const AVPacket& packet,
+      const FFmpegVideoPacketProvenance& provenance);
   void InvalidateLayeredRecoveryFacts() noexcept;
+  //! \return false when already delivered associations can no longer be
+  //! trusted and the caller must fail closed.
+  [[nodiscard]] bool AcceptDisplayAssociationOutcome(LayeredDisplayAssociation::Outcome outcome,
+                                                     LayeredDisplayAssociation::Reason reason,
+                                                     const SourceContributorIdentity& identity,
+                                                     const char* boundary) noexcept;
 
   SecondaryVideoContributorMailbox& m_mailbox;
   AVBSFContext* m_splitter{nullptr};
@@ -238,4 +256,7 @@ private:
   LayeredRecoveryState m_layeredRecoveryState{LayeredRecoveryState::UNRESOLVED};
   std::map<SourceContributorIdentity, LayeredRecoveryFact, SourceContributorIdentityLess>
       m_layeredRecoveryFacts;
+  //! Reset with every decoder flush; owns the display-position association of
+  //! this decoder's output for streams whose layers are ordered differently.
+  LayeredDisplayAssociation m_displayAssociation;
 };

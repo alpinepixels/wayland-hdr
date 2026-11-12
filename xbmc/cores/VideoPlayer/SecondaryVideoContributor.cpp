@@ -14,9 +14,10 @@ SecondaryVideoContributorFrame::SecondaryVideoContributorFrame(
     OwnedSecondaryVideoContributorFrame decodedFrame,
     SourceContributorTimestamps timestamps,
     std::optional<KODI::VIDEO::VideoSourceColorState> colorState,
-    uint32_t decoderEpoch)
+    uint32_t decoderEpoch,
+    SourceContributorIdentity sourcePacket)
   : m_identity(identity),
-    m_facts{identity, decoderEpoch, timestamps, colorState},
+    m_facts{identity, decoderEpoch, timestamps, colorState, sourcePacket},
     m_decodedFrame(std::move(decodedFrame)),
     m_timestamps(timestamps),
     m_colorState(std::move(colorState))
@@ -28,9 +29,16 @@ SecondaryVideoContributorFrame::CreateResult SecondaryVideoContributorFrame::Cre
     OwnedSecondaryVideoContributorFrame decodedFrame,
     SourceContributorTimestamps timestamps,
     std::optional<KODI::VIDEO::VideoSourceColorState> colorState,
-    uint32_t decoderEpoch)
+    uint32_t decoderEpoch,
+    SourceContributorIdentity sourcePacket)
 {
   if (!identity.IsValid())
+    return {SecondaryVideoContributorFrameCreateStatus::INVALID_CONTRIBUTOR, std::nullopt};
+  // Without a separately established association the contributor is
+  // associated with the access unit it was decoded from.
+  if (!sourcePacket.IsValid())
+    sourcePacket = identity;
+  if (sourcePacket.timelineGeneration != identity.timelineGeneration)
     return {SecondaryVideoContributorFrameCreateStatus::INVALID_CONTRIBUTOR, std::nullopt};
   if (!decodedFrame)
     return {SecondaryVideoContributorFrameCreateStatus::MISSING_DECODED_FRAME, std::nullopt};
@@ -39,7 +47,7 @@ SecondaryVideoContributorFrame::CreateResult SecondaryVideoContributorFrame::Cre
 
   return {SecondaryVideoContributorFrameCreateStatus::CREATED,
           SecondaryVideoContributorFrame{identity, std::move(decodedFrame), timestamps,
-                                         std::move(colorState), decoderEpoch}};
+                                         std::move(colorState), decoderEpoch, sourcePacket}};
 }
 
 bool SecondaryVideoContributorFrame::IsValid() const noexcept

@@ -13,6 +13,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestDVDAudioCodecFFmpeg.cpp
             TestFFmpegVideoPacket.cpp
             TestFFmpegSecondaryContributorDecoder.cpp
+            TestLayeredDisplayAssociation.cpp
             TestLayeredVideoContribution.cpp
             TestPackedP7InputAdmissionQueue.cpp
             TestPendingPrimaryContributorQueue.cpp

@@ -114,11 +114,49 @@ void FFmpegSecondaryContributorDecoder::InvalidateLayeredRecoveryFacts() noexcep
 void FFmpegSecondaryContributorDecoder::SetActiveDecoderEpoch(uint32_t activeDecoderEpoch) noexcept
 {
   if (m_activeDecoderEpoch != activeDecoderEpoch)
+  {
     InvalidateLayeredRecoveryFacts();
+    const auto changed = m_displayAssociation.OnEpochChanged(activeDecoderEpoch);
+    if (!AcceptDisplayAssociationOutcome(changed.outcome, changed.reason, {}, "decoder-epoch"))
+      static_cast<void>(FailClosed(FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR));
+  }
   m_activeDecoderEpoch = activeDecoderEpoch;
 }
 
-void FFmpegSecondaryContributorDecoder::RecordLayeredRecoveryFact(
+bool FFmpegSecondaryContributorDecoder::AcceptDisplayAssociationOutcome(
+    LayeredDisplayAssociation::Outcome outcome,
+    LayeredDisplayAssociation::Reason reason,
+    const SourceContributorIdentity& identity,
+    const char* boundary) noexcept
+{
+  switch (outcome)
+  {
+    case LayeredDisplayAssociation::Outcome::PASS_THROUGH:
+    case LayeredDisplayAssociation::Outcome::TRACKED:
+      return true;
+    case LayeredDisplayAssociation::Outcome::DISENGAGED:
+      // Nothing differed from source-packet association yet, so continuing
+      // with it is exact.
+      CLog::Log(LOGDEBUG,
+                "ENHANCED-CONTRIBUTOR display-association outcome=SOURCE_PACKET_ASSOCIATION "
+                "boundary={} reason={} identity={}:{}",
+                boundary, LayeredDisplayAssociation::ReasonName(reason), identity.packetSequence,
+                identity.timelineGeneration);
+      return true;
+    case LayeredDisplayAssociation::Outcome::INTEGRITY_LOST:
+      CLog::Log(LOGWARNING,
+                "ENHANCED-CONTRIBUTOR display-association outcome=INTEGRITY_LOST boundary={} "
+                "reason={} identity={}:{} action=FAIL_CLOSED layer structure is neither aligned "
+                "nor base-layer-display-ordered; later decoder lifetimes of this stream use "
+                "source-packet association",
+                boundary, LayeredDisplayAssociation::ReasonName(reason), identity.packetSequence,
+                identity.timelineGeneration);
+      return false;
+  }
+  return true;
+}
+
+LayeredRecoveryFact FFmpegSecondaryContributorDecoder::RecordLayeredRecoveryFact(
     const AVPacket& packet,
     const FFmpegVideoPacketProvenance& provenance)
 {
@@ -157,12 +195,30 @@ void FFmpegSecondaryContributorDecoder::RecordLayeredRecoveryFact(
             "qualification={}",
             fact.identity.packetSequence, fact.identity.timelineGeneration, fact.decoderEpoch,
             fact.firstVclNalType, LayeredRecoveryQualificationName(fact.qualification));
+  return fact;
 }
 
 std::optional<LayeredRecoveryFact> FFmpegSecondaryContributorDecoder::GetLayeredRecoveryFact(
     const SourceContributorIdentity& identity,
     uint32_t decoderEpoch) const noexcept
 {
+  if (m_displayAssociation.IsDiverged())
+  {
+    // The caller asks about a base-layer access unit. Under display-position
+    // association the picture it waits for was decoded from a different
+    // access unit, so that unit's packet fact does not answer the question.
+    // The only authoritative statement is that no enhancement picture exists
+    // for this position.
+    if (identity.timelineGeneration != m_mailbox.GetActiveTimelineGeneration() ||
+        decoderEpoch != m_activeDecoderEpoch ||
+        !m_displayAssociation.IsPositionUnavailable(identity))
+    {
+      return std::nullopt;
+    }
+    return LayeredRecoveryFact{identity, decoderEpoch,
+                               LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE, 0xff};
+  }
+
   const auto it = m_layeredRecoveryFacts.find(identity);
   if (it == m_layeredRecoveryFacts.end() || !it->second.IsValidFor(identity, decoderEpoch) ||
       identity.timelineGeneration != m_mailbox.GetActiveTimelineGeneration())
@@ -206,6 +262,7 @@ void FFmpegSecondaryContributorDecoder::ForgetLayeredRecoveryFact(
   const auto it = m_layeredRecoveryFacts.find(identity);
   if (it != m_layeredRecoveryFacts.end() && it->second.IsValidFor(identity, decoderEpoch))
     m_layeredRecoveryFacts.erase(it);
+  m_displayAssociation.ForgetPosition(identity);
 }
 
 FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Initialize(
@@ -383,7 +440,37 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Drain
     }
 
     LogSecondaryPacketNals(*packet, *m_splitter, provenance->contributor);
-    RecordLayeredRecoveryFact(*packet, *provenance);
+    const LayeredRecoveryFact fact = RecordLayeredRecoveryFact(*packet, *provenance);
+
+    // The splitter copies the access unit's packet properties, so this is the
+    // base-layer presentation time. It is consumed as an ordering fact only.
+    const auto tracked = m_displayAssociation.OnSubmitted(
+        provenance->contributor, provenance->decoderEpoch, packet->pts != AV_NOPTS_VALUE,
+        packet->pts, fact);
+    if (!AcceptDisplayAssociationOutcome(tracked.outcome, tracked.reason, provenance->contributor,
+                                         "submission"))
+    {
+      return FailClosed(FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+    }
+    if (tracked.divergedNow)
+    {
+      CLog::Log(LOGINFO,
+                "ENHANCED-CONTRIBUTOR display-association outcome=ENGAGED boundary=submission "
+                "identity={}:{} decoderEpoch={} enhancement layer order differs from base layer",
+                provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
+                provenance->decoderEpoch);
+    }
+    if (tracked.unavailablePosition.IsValid())
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
+                "STAGE5-FEL display association position={}:{} enhancement=UNAVAILABLE "
+                "sourcePacket={}:{} elVclNalType={} state={}",
+                tracked.unavailablePosition.packetSequence,
+                tracked.unavailablePosition.timelineGeneration,
+                provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
+                fact.firstVclNalType,
+                LayeredDisplayAssociation::StateName(m_displayAssociation.GetState()));
+    }
 
     m_inFlightPacket.emplace(
         InFlightFilteredPacket{std::move(packet), provenance->contributor, provenance->decoderEpoch});
@@ -470,6 +557,7 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::FailC
   m_pendingContributor.reset();
   m_failedClosed = true;
   InvalidateLayeredRecoveryFacts();
+  m_displayAssociation.Restart();
   m_bsfInputPending = false;
   if (m_splitter)
     m_operations.bsfFlush(m_splitter);
@@ -495,9 +583,37 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Admit
   const double dts = frame->pkt_dts == AV_NOPTS_VALUE || m_timeBase.num == 0
                          ? DVD_NOPTS_VALUE
                          : frame->pkt_dts * av_q2d(m_timeBase);
+  // The decoder emits in display order while each frame keeps the identity of
+  // the access unit it was decoded from. When the layers are ordered
+  // differently that access unit holds a base-layer picture from another
+  // display position; the association is then the base-layer access unit at
+  // this picture's display position.
+  const auto displayed = m_displayAssociation.OnOutput(
+      provenance->contributor, provenance->decoderEpoch, GetOutputLeadBound());
+  if (!AcceptDisplayAssociationOutcome(displayed.outcome, displayed.reason,
+                                       provenance->contributor, "decoder-output"))
+  {
+    return FailClosed(FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+  }
+  const SourceContributorIdentity association = displayed.association;
+  if (displayed.divergedNow)
+  {
+    CLog::Log(LOGINFO,
+              "ENHANCED-CONTRIBUTOR display-association outcome=ENGAGED boundary=decoder-output "
+              "identity={}:{} decoderEpoch={} enhancement layer order differs from base layer",
+              provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
+              provenance->decoderEpoch);
+  }
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
+            "STAGE5-FEL secondary output-order identity={}:{} decoderEpoch={} pts={:.3f} "
+            "dts={:.3f} pictType={} associationSequence={} displayAssociation={}",
+            provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
+            provenance->decoderEpoch, pts, dts, static_cast<int>(frame->pict_type),
+            association.packetSequence,
+            LayeredDisplayAssociation::StateName(m_displayAssociation.GetState()));
   auto contributor = SecondaryVideoContributorFrame::Create(
-      provenance->contributor, std::move(frame), {pts, dts}, std::nullopt,
-      provenance->decoderEpoch);
+      association, std::move(frame), {pts, dts}, std::nullopt, provenance->decoderEpoch,
+      provenance->contributor);
   if (!contributor.IsCreated())
     return FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
 
@@ -515,7 +631,7 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Admit
       CLog::Log(LOGDEBUG,
                 "ENHANCED-CONTRIBUTOR output-backpressure identity={}:{} decoderEpoch={} "
                 "mailboxDepth={} mailboxCapacity={} pendingDepth=1 action=HOLD_DECODED_OUTPUT",
-                provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
+                association.packetSequence, association.timelineGeneration,
                 provenance->decoderEpoch, m_mailbox.Size(), m_mailbox.MaximumDepth());
       return FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED;
     case SecondaryVideoContributorMailboxOfferResult::STALE_TIMELINE:
@@ -591,6 +707,7 @@ void FFmpegSecondaryContributorDecoder::Reset(uint64_t activeTimelineGeneration)
   m_bsfInputPending = false;
   m_failedClosed = false;
   InvalidateLayeredRecoveryFacts();
+  m_displayAssociation.Restart();
   const uint64_t invalidationTimeline = activeTimelineGeneration != 0
                                             ? activeTimelineGeneration
                                             : m_mailbox.GetActiveTimelineGeneration();
@@ -614,6 +731,7 @@ void FFmpegSecondaryContributorDecoder::SetActiveTimeline(uint64_t activeTimelin
   m_bsfInputPending = false;
   m_failedClosed = false;
   InvalidateLayeredRecoveryFacts();
+  m_displayAssociation.Restart();
   static_cast<void>(m_mailbox.SetActiveTimelineGeneration(activeTimelineGeneration));
   if (m_splitter)
     m_operations.bsfFlush(m_splitter);

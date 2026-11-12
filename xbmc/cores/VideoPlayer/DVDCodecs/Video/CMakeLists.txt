@@ -15,6 +15,7 @@ set(HEADERS AddonVideoCodec.h
             FFmpegVideoPacketProvenance.h
             PackedP7InputAdmissionQueue.h
             PendingPrimaryContributorQueue.h
+            LayeredDisplayAssociation.h
             DVDVideoPP.h
             LayeredVideoContribution.h
             SourceContributorIdentity.h

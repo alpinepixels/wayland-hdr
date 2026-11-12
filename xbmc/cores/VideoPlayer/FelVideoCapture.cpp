@@ -367,11 +367,14 @@ bool FelVideoCapture::ObserveQualifiedPicture(const VideoPicture& picture,
                                             : "UNVERIFIED_ENHANCEMENT_FRAME_ABSENT";
   const ContributorKey primaryKey{picture.sourceContributorIdentity.packetSequence,
                                   picture.sourceContributorIdentity.timelineGeneration};
+  // Captured packets are keyed by the access unit they were observed in, which
+  // is the contributor's provenance rather than its association.
   const ContributorKey enhancementKey{
-      picture.enhancementContributor->GetIdentity().packetSequence,
-      picture.enhancementContributor->GetIdentity().timelineGeneration};
+      picture.enhancementContributor->GetSourcePacketIdentity().packetSequence,
+      picture.enhancementContributor->GetSourcePacketIdentity().timelineGeneration};
   current.draft.packet.baseContributor = picture.sourceContributorIdentity;
-  current.draft.packet.enhancementContributor = picture.enhancementContributor->GetIdentity();
+  current.draft.packet.enhancementContributor =
+      picture.enhancementContributor->GetSourcePacketIdentity();
   const auto primaryPacket = current.packets.find(primaryKey);
   if (primaryPacket != current.packets.end() &&
       primaryPacket->second.packedDecoderEpoch == current.draft.baseLayer.decoderEpoch)

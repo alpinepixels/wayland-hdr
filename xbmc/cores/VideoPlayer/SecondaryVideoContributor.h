@@ -39,9 +39,15 @@ struct SourceContributorTimestamps
 /*!
  * \brief Immutable decoded-contributor facts, separate from presentation.
  *
- * decoderEpoch is codec provenance only. The SourceContributorIdentity is the
- * sole exact packed-source association key; timestamps are diagnostics and
- * must never be used for contributor association.
+ * decoderEpoch is codec provenance only. identity is the sole exact
+ * packed-source association key: the base-layer access unit this contributor
+ * is displayed with. timestamps are diagnostics and must never be used for
+ * contributor association.
+ *
+ * sourcePacket is provenance: the access unit the contributor was decoded
+ * from. It equals identity whenever both layers share picture order, and
+ * differs only when the producing decoder established a display-position
+ * association (see LayeredDisplayAssociation). It is never an association key.
  */
 struct SecondaryVideoContributorFacts
 {
@@ -49,10 +55,14 @@ struct SecondaryVideoContributorFacts
   uint32_t decoderEpoch{};
   SourceContributorTimestamps timestamps;
   std::optional<KODI::VIDEO::VideoSourceColorState> colorState;
+  SourceContributorIdentity sourcePacket;
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
-    return identity.IsValid() && (!colorState || colorState->IsStructurallyValid());
+    return identity.IsValid() &&
+           (!sourcePacket.IsValid() ||
+            sourcePacket.timelineGeneration == identity.timelineGeneration) &&
+           (!colorState || colorState->IsStructurallyValid());
   }
 };
 
@@ -73,7 +83,8 @@ public:
                              OwnedSecondaryVideoContributorFrame decodedFrame,
                              SourceContributorTimestamps timestamps,
                              std::optional<KODI::VIDEO::VideoSourceColorState> colorState,
-                             uint32_t decoderEpoch = 0);
+                             uint32_t decoderEpoch = 0,
+                             SourceContributorIdentity sourcePacket = {});
 
   SecondaryVideoContributorFrame(SecondaryVideoContributorFrame&&) noexcept = default;
   SecondaryVideoContributorFrame& operator=(SecondaryVideoContributorFrame&&) noexcept = default;
@@ -85,6 +96,11 @@ public:
   [[nodiscard]] bool IsValid() const noexcept;
   [[nodiscard]] const SourceContributorIdentity& GetIdentity() const noexcept { return m_identity; }
   [[nodiscard]] const SecondaryVideoContributorFacts& GetFacts() const noexcept { return m_facts; }
+  //! Provenance of the decoded frame; not an association key.
+  [[nodiscard]] const SourceContributorIdentity& GetSourcePacketIdentity() const noexcept
+  {
+    return m_facts.sourcePacket;
+  }
   [[nodiscard]] const SourceContributorTimestamps& GetTimestamps() const noexcept
   {
     return m_timestamps;
@@ -100,7 +116,8 @@ private:
                                  OwnedSecondaryVideoContributorFrame decodedFrame,
                                  SourceContributorTimestamps timestamps,
                                  std::optional<KODI::VIDEO::VideoSourceColorState> colorState,
-                                 uint32_t decoderEpoch);
+                                 uint32_t decoderEpoch,
+                                 SourceContributorIdentity sourcePacket);
 
   SourceContributorIdentity m_identity;
   SecondaryVideoContributorFacts m_facts;
