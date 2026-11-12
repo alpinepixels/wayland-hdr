@@ -2738,7 +2738,16 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     }
 
     pending->Terminate(PendingAudioTransportState::ACCEPTED);
-    return 0;
+    // The caller arms the next silence timeout from the returned delay. A zero-carrier
+    // operation writes nothing, so the backend still holds exactly what it held before; report
+    // that, not zero. Returning zero made the sink time out at once and fill the gap that a
+    // passthrough SYNC_ADJUST drop had just made with a pause burst of the same length: the
+    // correction was cancelled, the sync error returned, and every attempt was an audible gap.
+    // This is a pacing value only; presentation timing authority is not updated here.
+    if (!m_sink)
+      return 0;
+    m_sink->GetDelay(status);
+    return status.delay * 1000;
   }
 
   int framesOrPackets;

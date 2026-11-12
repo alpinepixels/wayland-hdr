@@ -1457,6 +1457,33 @@ TEST(TestActiveAESinkPassthrough, ZeroRawCarrierRetiresSinkAccountingExactlyOnce
   sample->Return();
 }
 
+TEST(TestActiveAESinkPassthrough, ZeroRawCarrierReportsQueuedBackendDelay)
+{
+  // A passthrough SYNC_ADJUST drop is a zero-carrier operation. The sink arms its next
+  // silence timeout from the returned delay, so reporting zero would make it insert a pause
+  // burst into the gap the drop just made.
+  CEvent event;
+  CEngineStats stats;
+  CTestActiveAESink sink(&event);
+  sink.ConfigurePreparedIecTransport(stats, CAEStreamInfo::STREAM_TYPE_AC3, 48000, 1536);
+  sink.SetExtErrorForTest(false);
+
+  auto format = RawFormat(CAEStreamInfo::STREAM_TYPE_AC3);
+  CActiveAEBufferPool pool(format);
+  ASSERT_TRUE(pool.Create(100));
+  auto* sample = pool.GetFreeBuffer();
+  ASSERT_NE(sample, nullptr);
+  sample->pkt->nb_samples = 0;
+  sample->audioSubmissionClass = 3; // SYNC_ADJUST
+
+  AddSinkSamples(stats, 1);
+  sink.RetainZeroCarrier(sample);
+  // CTestPreparedCursorSink reports 21 ms queued.
+  EXPECT_EQ(sink.ServicePendingCarrier(), 21U);
+  EXPECT_FLOAT_EQ(stats.GetWaterLevel(), 0.0f);
+  sample->Return();
+}
+
 TEST(TestActiveAESinkPassthrough, ZeroPcmCarrierDoesNotRetireRawAccounting)
 {
   CEvent event;
