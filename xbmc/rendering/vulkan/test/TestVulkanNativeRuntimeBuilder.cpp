@@ -2641,7 +2641,7 @@ TEST(VulkanNativeRuntimeBuilderTest, BuildCompleteGuiOnlyNativeBundle)
   EXPECT_EQ(result.bundle->State(), VulkanRuntimeState::PREPARING);
   EXPECT_TRUE(result.bundle->HasNativeGraph());
   ASSERT_NE(result.bundle->GuiGraph(), nullptr);
-  EXPECT_EQ(result.bundle->GuiGraph()->Targets().SlotCount(), 2U);
+  EXPECT_EQ(result.bundle->GuiGraph()->Targets().SlotCount(), 3U);
   ASSERT_NE(result.bundle->CompositionGraph(), nullptr);
   ASSERT_NE(result.bundle->OutputGraph(), nullptr);
   ASSERT_TRUE(result.bundle->OutputEnvironment());
@@ -18099,7 +18099,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     auto* const candidateGuiGraph = const_cast<VulkanRuntimeBundle*>(pqVideoCandidate)->GuiGraph();
     ASSERT_NE(candidateGuiGraph, nullptr);
     auto& candidateGuiTargets = candidateGuiGraph->Targets();
-    ASSERT_EQ(candidateGuiTargets.SlotCount(), 2U);
+    ASSERT_EQ(candidateGuiTargets.SlotCount(), 3U);
     EXPECT_EQ(candidateGuiTargets.ExecutionContext(),
               candidateGuiGraph->ExecutionContext());
     bool materializedGuiTargetFound = false;

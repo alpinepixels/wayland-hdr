@@ -74,9 +74,14 @@ VulkanRuntimeGuiGraph::Create(const VulkanRuntimeGuiGraphInput& input)
                                             input.pipelineApi, pipelines) !=
       VulkanGuiPipelineSetStatus::SUCCESS)
     return {VulkanRuntimeGuiGraphStatus::PIPELINE_FAILED, nullptr};
+  // Three targets: the published image stays immutable while composition reads it, and a frame
+  // that read the previous one can still hold its lease (in flight, or prepared and awaiting its
+  // release). With only a front/back pair a new GUI frame then waits for that lease; the third
+  // lets it start at once.
   auto poolTarget = MakeTarget(input, input.foundation.Commands(), input.foundation.Completion());
   auto successorTarget = MakeTarget(input, input.foundation.Commands(), input.foundation.Completion());
-  if (!poolTarget || !successorTarget)
+  auto spareTarget = MakeTarget(input, input.foundation.Commands(), input.foundation.Completion());
+  if (!poolTarget || !successorTarget || !spareTarget)
     return {VulkanRuntimeGuiGraphStatus::TARGET_FAILED, nullptr};
   auto resolver = std::make_unique<VulkanGuiTextureResolver>(
       identity, input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
@@ -88,9 +93,10 @@ VulkanRuntimeGuiGraph::Create(const VulkanRuntimeGuiGraphInput& input)
       input.foundation.Commands(), input.foundation.Completion(), identity,
       input.geometryApi, input.drawApi, &input.foundation.Retirement());
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
-  targets.reserve(2);
+  targets.reserve(3);
   targets.emplace_back(std::move(poolTarget));
   targets.emplace_back(std::move(successorTarget));
+  targets.emplace_back(std::move(spareTarget));
   auto targetPool = std::make_unique<VulkanGuiTargetPool>(
       std::move(targets), input.foundation.Completion(), identity, input.extent,
       input.poolGeneration, &input.foundation.Retirement());
