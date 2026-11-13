@@ -35,6 +35,9 @@ enum class VulkanGuiFrameStatus
   GEOMETRY_CAPACITY_EXHAUSTED,
   LAYOUT_TRANSITION_FAILED,
   NO_WORK,
+  //! A texture upload this frame read was revoked while it was recording. The frame was
+  //! cancelled and its target returned; the GUI must be redrawn. Not an executor fault.
+  DEPENDENCY_REVOKED,
 };
 
 struct VulkanGuiFrameTransaction

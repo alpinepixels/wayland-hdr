@@ -2449,7 +2449,7 @@ TEST_F(VulkanGuiOffscreenDrawTest,
   // its authoritative association to revoke the old pending upload identity.
   static_cast<void>(joinedBridge.ConsumeDrawItem(ConsumerItem(revokedSource)));
   const auto submitsBeforeRejectedFrame = state->submittedWaits.size();
-  EXPECT_EQ(joinedBridge.EndFrame(), VulkanGuiFrameStatus::INVALID_STATE);
+  EXPECT_EQ(joinedBridge.EndFrame(), VulkanGuiFrameStatus::DEPENDENCY_REVOKED);
   EXPECT_EQ(state->submittedWaits.size(), submitsBeforeRejectedFrame);
   EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::FREE);
   EXPECT_EQ(targetPool.State(1), VulkanGuiTargetSlotState::FREE);

@@ -2870,7 +2870,8 @@ void CWinSystemWaylandVulkan::EndGuiComposite()
                           ? CRenderSystemVulkan::EndGuiFrame()
                           : CRenderSystemVulkan::CancelGuiFrame();
   if (status != KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::SUCCESS &&
-      status != KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::NO_WORK)
+      status != KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::NO_WORK &&
+      status != KODI::RENDERING::VULKAN::VulkanGuiFrameStatus::DEPENDENCY_REVOKED)
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR, "WAYLAND-VULKAN GUI frame finalization failed: status={}",
               static_cast<int>(status));

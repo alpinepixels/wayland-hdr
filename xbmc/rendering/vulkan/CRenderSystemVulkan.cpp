@@ -293,7 +293,9 @@ VulkanGuiFrameStatus CRenderSystemVulkan::EndGuiFrame() noexcept
   if (!m_guiBridge)
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   const auto status = m_guiBridge->EndFrame();
-  if (!m_guiBridge->MaterializationComplete())
+  // A cancelled frame left the GUI unchanged on screen; redraw it on the next pass.
+  if (!m_guiBridge->MaterializationComplete() ||
+      status == VulkanGuiFrameStatus::DEPENDENCY_REVOKED)
     m_guiReconstructionRequested.store(true, std::memory_order_release);
   return status;
 }
@@ -310,9 +312,11 @@ bool CRenderSystemVulkan::EndRender()
   if (!m_guiFrameSuppressed && !m_guiAdmissionDeferred && m_guiBridge)
   {
     const auto status = m_guiBridge->EndFrame();
-    if (!m_guiBridge->MaterializationComplete())
+    if (!m_guiBridge->MaterializationComplete() ||
+        status == VulkanGuiFrameStatus::DEPENDENCY_REVOKED)
       m_guiReconstructionRequested.store(true, std::memory_order_release);
-    if (status != VulkanGuiFrameStatus::SUCCESS && status != VulkanGuiFrameStatus::NO_WORK)
+    if (status != VulkanGuiFrameStatus::SUCCESS && status != VulkanGuiFrameStatus::NO_WORK &&
+        status != VulkanGuiFrameStatus::DEPENDENCY_REVOKED)
       return false;
   }
   if (!m_bundle->EndFrame())

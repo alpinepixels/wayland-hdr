@@ -340,11 +340,16 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
     const bool cancelled = CancelFrame();
     if (!cancelled)
       Contain();
-    RecordGuiExecutorReturn(308, static_cast<uint64_t>(VulkanGuiFrameStatus::INVALID_STATE),
+    // Revoking an upload this frame read is an expected race (a texture replaced while the frame
+    // records), not misuse: report it distinctly so the owner redraws instead of logging a fault.
+    // A frame that could not even be cancelled is contained, and that stays a state error.
+    const auto result = cancelled ? VulkanGuiFrameStatus::DEPENDENCY_REVOKED
+                                  : VulkanGuiFrameStatus::INVALID_STATE;
+    RecordGuiExecutorReturn(308, static_cast<uint64_t>(result),
                             stateBefore, m_state, targetGeneration, m_sequence, 0, 308,
                             static_cast<uint64_t>(true), static_cast<uint64_t>(false),
                             cancelled ? 21 : 22, cancelled ? 2 : 0, false);
-    return VulkanGuiFrameStatus::INVALID_STATE;
+    return result;
   }
   if (!m_api.endRendering)
   {
