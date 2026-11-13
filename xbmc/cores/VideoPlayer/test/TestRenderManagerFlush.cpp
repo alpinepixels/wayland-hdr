@@ -5374,9 +5374,10 @@ TEST(TestRenderManagerPresentationTargetRetirementApplication,
 TEST(TestRenderManagerConfigure,
      ActiveDisplacedBindingIsTerminalizedBeforeReplacementRendererIsConstructed)
 {
+  // Scoped: a process-thread mark left on the global messenger leaks into later tests.
+  CScopedProcessThreadMessenger processThreadMessenger;
   PresentationTargetRetirementTestContext context;
   auto& manager = context.manager;
-  CServiceBroker::GetAppMessenger()->SetProcessThread(std::this_thread::get_id());
   VideoPicture picture;
   CTestRenderManagerFlushAccess::PrepareRenderThreadConfigurationForTest(
       manager, picture, 24.0F, 0, 3);
@@ -5422,9 +5423,10 @@ TEST(TestRenderManagerConfigure,
 TEST(TestRenderManagerConfigure,
      NonterminalDisplacedBindingDefersReplacementWithoutConstructingSuccessor)
 {
+  // Scoped: a process-thread mark left on the global messenger leaks into later tests.
+  CScopedProcessThreadMessenger processThreadMessenger;
   PresentationTargetRetirementTestContext context;
   auto& manager = context.manager;
-  CServiceBroker::GetAppMessenger()->SetProcessThread(std::this_thread::get_id());
   VideoPicture picture;
   CTestRenderManagerFlushAccess::PrepareRenderThreadConfigurationForTest(
       manager, picture, 24.0F, 0, 3);
@@ -6000,12 +6002,12 @@ TEST(TestRenderManagerPreparationSnapshot, SlotSupersessionRevokesThePriorSnapsh
 
 TEST(TestRenderManagerConfigure, PostCapabilityQueryRevalidationRejectsStaleTransaction)
 {
+  // Scoped: a process-thread mark left on the global messenger leaks into later tests.
+  CScopedProcessThreadMessenger processThreadMessenger;
   CDVDClock clock;
   CTestRenderMsg renderMsg;
   CRenderManager manager(clock, &renderMsg);
 
-  CServiceBroker::GetAppMessenger()->SetProcessThread(
-      std::this_thread::get_id());
   ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
 
   VideoPicture picture;
@@ -7267,10 +7269,11 @@ TEST(TestRenderManagerConfigure, MetadataOnlyDifferenceUsesExistingRenderer)
 
 TEST(TestRenderManagerConfigure, PublishesConfiguredRendererMethodWithExecutionLifetime)
 {
+  // Scoped: a process-thread mark left on the global messenger leaks into later tests.
+  CScopedProcessThreadMessenger processThreadMessenger;
   CDVDClock clock;
   CTestRenderMsg renderMsg;
   CRenderManager manager(clock, &renderMsg);
-  CServiceBroker::GetAppMessenger()->SetProcessThread(std::this_thread::get_id());
 
   VideoPicture picture;
   CTestRenderManagerFlushAccess::PrepareRenderThreadConfigurationForTest(
@@ -7303,11 +7306,12 @@ TEST(TestRenderManagerConfigure, PublishesConfiguredRendererMethodWithExecutionL
 TEST(TestRenderManagerConfigure,
      ReplacementRendererInheritsUnchangedCanonicalSourceLifetimeBeforePublication)
 {
+  // Scoped: a process-thread mark left on the global messenger leaks into later tests.
+  CScopedProcessThreadMessenger processThreadMessenger;
   CDVDClock clock;
   clock.SetTimelineGeneration(3);
   CTestRenderMsg renderMsg;
   CRenderManager manager(clock, &renderMsg);
-  CServiceBroker::GetAppMessenger()->SetProcessThread(std::this_thread::get_id());
 
   VideoPicture picture;
   picture.iWidth = 1920;
