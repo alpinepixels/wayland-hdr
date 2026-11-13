@@ -59,6 +59,41 @@ private:
 };
 } // namespace
 
+std::optional<std::array<uint64_t, 12>> MakeSdrVideoWsiSubmissionFacts(
+    const VulkanCompletedSdrOutput& output,
+    uint64_t feedbackIdentity,
+    const VulkanWaylandAcquiredImage& acquired,
+    const VulkanWaylandPresentOperation& operation) noexcept
+{
+  if (!output.videoSourceIdentity ||
+      !output.videoSourceIdentity->IsPresentationAdmissible() || feedbackIdentity == 0 ||
+      !acquired.IsValid() || operation.enqueue != VulkanWaylandPresentEnqueueDisposition::ENQUEUED ||
+      !operation.identity.IsValid() ||
+      operation.identity.swapchainGeneration != acquired.swapchainGeneration ||
+      operation.identity.imageGeneration != acquired.imageGeneration)
+    return std::nullopt;
+
+  const auto& source = *output.videoSourceIdentity;
+  const uint64_t resultAndFenceFacts = static_cast<uint32_t>(operation.result) |
+                                       (static_cast<uint64_t>(acquired.acquireFence != VK_NULL_HANDLE)
+                                        << 32U) |
+                                       (static_cast<uint64_t>(acquired.acquireSemaphore != VK_NULL_HANDLE)
+                                        << 33U) |
+                                       (static_cast<uint64_t>(operation.releaseFenceRequired) << 34U);
+  return std::array<uint64_t, 12>{source.epoch,
+                                  source.sequence,
+                                  source.timelineGeneration,
+                                  0, // Generic SDR publication has no work-ticket field.
+                                  0,
+                                  feedbackIdentity,
+                                  operation.identity.serial,
+                                  operation.identity.surfaceGeneration,
+                                  operation.identity.swapchainGeneration,
+                                  acquired.index,
+                                  operation.identity.imageGeneration,
+                                  resultAndFenceFacts};
+}
+
 VulkanWaylandPresentationExecutor::VulkanWaylandPresentationExecutor(
     VulkanCompletedSdrOutputPublication& publication,
     VulkanWaylandSwapchain& swapchain,
@@ -366,6 +401,17 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
                                             beforeNativePresent);
   const auto* presentedOutput =
       m_publication && m_publication->Current() ? &*m_publication->Current() : nullptr;
+  if (KODI::UTILS::FlightRecorderIsEnabled() && presentedOutput && m_read.IsValid() &&
+      presentedOutput->view.handle == m_read.Handle())
+  {
+    if (const auto facts = MakeSdrVideoWsiSubmissionFacts(
+            *presentedOutput, m_presentationFeedbackIdentity, m_acquired, presentOperation))
+    {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::SUBMIT,
+          static_cast<uint16_t>(presentOperation.result), 112, *facts);
+    }
+  }
   if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() && presentedOutput &&
       presentedOutput->guiContentIdentity && m_presentationFeedbackIdentity != 0 &&
       KODI::UTILS::ShouldRecordFlightGuiNavigationSnapshotSample(

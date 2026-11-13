@@ -4,7 +4,9 @@
 #include "VulkanCommandPool.h"
 #include "VulkanWaylandFrameLifecycle.h"
 
+#include <array>
 #include <functional>
+#include <optional>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -74,6 +76,16 @@ struct VulkanWaylandPresentationNativeApi
   PFN_vkCmdPipelineBarrier cmdPipelineBarrier{vkCmdPipelineBarrier};
   PFN_vkCmdCopyImage cmdCopyImage{vkCmdCopyImage};
 };
+
+//! Build the reason-112 source-to-WSI facts for the generic SDR presenter.
+//! The completed SDR publication has exact source identity but does not carry a work ticket;
+//! ticket fields are therefore intentionally zero. A null result means the operation cannot
+//! establish an exact source-correlated native submission.
+[[nodiscard]] std::optional<std::array<uint64_t, 12>> MakeSdrVideoWsiSubmissionFacts(
+    const VulkanCompletedSdrOutput& output,
+    uint64_t feedbackIdentity,
+    const VulkanWaylandAcquiredImage& acquired,
+    const VulkanWaylandPresentOperation& operation) noexcept;
 
 //! Exact encoded-output copy and presentation transaction for one WSI image.
 class VulkanWaylandPresentationExecutor final
