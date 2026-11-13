@@ -639,9 +639,12 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
       feedback.result == NativePresentationFeedback::Result::PRESENTED ? "PRESENTED"
                                                                        : "DISCARDED");
   // The owner thread consumes this queue from its render pass. A pass that is waiting for this
-  // feedback before it may submit again reports itself idle, so the handoff must wake it.
-  if (const auto port = CServiceBroker::GetAppPort())
-    port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_FEEDBACK, feedback.feedbackId);
+  // feedback before it may submit again reports itself idle, so the handoff must wake it. Any
+  // other owner, in particular one gated on a frame callback, consumes the queue on its next
+  // pass and is not woken for it.
+  if (m_ownerAwaitingPresentationFeedback.load(std::memory_order_acquire))
+    if (const auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_FEEDBACK, feedback.feedbackId);
 }
 
 void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
@@ -1528,6 +1531,9 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
                          ? m_prepareFrameCallbackForTesting(completedCallbackGeneration)
                          : QueryFrameCallbackForRender(completedCallbackGeneration);
   static_cast<void>(RecordRenderFrameCallbackPermission(ready, completedCallbackGeneration));
+  // An owner gated on a frame callback waits for that callback, not for presentation feedback.
+  if (!ready)
+    m_ownerAwaitingPresentationFeedback.store(false, std::memory_order_release);
 
   // A previously committed frame callback may legitimately still be pending after a drawable
   // replacement request. Its draw hint cannot be a prerequisite for closing the obsolete
@@ -5214,6 +5220,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       m_idlePresentRender == IdlePresentWait::PRESENTATION_RELEASE
           ? static_cast<uint64_t>(std::max<int64_t>(m_latchWindowReleaseDelayNs, 0))
           : 0;
+  m_ownerAwaitingPresentationFeedback.store(
+      m_idlePresentRender == IdlePresentWait::PRESENTATION_FEEDBACK, std::memory_order_release);
 
   // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
   // NORMAL native progression is owned by this Wayland pacing boundary.
