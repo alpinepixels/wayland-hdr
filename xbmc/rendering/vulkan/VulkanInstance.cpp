@@ -170,6 +170,11 @@ VulkanBackendCreationResult CreateVulkanBackendFoundation(
     enabledExtensions.emplace_back(SurfaceCapabilities2ExtensionName);
     enabledExtensions.emplace_back(SurfaceMaintenance1ExtensionName);
   }
+  // The Wayland swapchain presents with VK_COLOR_SPACE_PASS_THROUGH_EXT (the compositor's colour
+  // management owns the transfer), which is only a valid colour space with this extension.
+  if (HasExtension(api.enumerateInstanceExtensionProperties,
+                   VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+    enabledExtensions.emplace_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
   VkApplicationInfo applicationInfo{};
   applicationInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
   applicationInfo.pApplicationName = "Kodi Vulkan foundation";

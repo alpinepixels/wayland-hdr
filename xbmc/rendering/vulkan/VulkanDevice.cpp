@@ -115,8 +115,9 @@ void VulkanTerminalDeviceTeardownAuthority::Consume() noexcept
   m_result = VK_NOT_READY;
 }
 
-VulkanEnabledFeatureChain::VulkanEnabledFeatureChain(
-    bool swapchainMaintenance1Enabled, VkVideoCodecOperationFlagsKHR videoCodecOperations) noexcept
+VulkanEnabledFeatureChain::VulkanEnabledFeatureChain(bool swapchainMaintenance1Enabled,
+                                                     VkVideoCodecOperationFlagsKHR videoCodecOperations,
+                                                     bool synchronization2Enabled) noexcept
 {
   features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -127,6 +128,7 @@ VulkanEnabledFeatureChain::VulkanEnabledFeatureChain(
   swapchainMaintenance1.swapchainMaintenance1 = swapchainMaintenance1Enabled ? VK_TRUE : VK_FALSE;
   vulkan13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
   vulkan13.dynamicRendering = VK_TRUE;
+  vulkan13.synchronization2 = synchronization2Enabled ? VK_TRUE : VK_FALSE;
   videoVP9.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR;
   videoVP9.videoDecodeVP9 =
       (videoCodecOperations & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) ? VK_TRUE : VK_FALSE;
@@ -510,8 +512,11 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
   deviceProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
   deviceProperties.pNext = &timelineProperties;
   api.getProperties2(selected.handle, &deviceProperties);
-  auto enabledFeatureChain =
-      std::make_shared<VulkanEnabledFeatureChain>(enableSwapchainPresentFence, availableOperations);
+  // FFmpeg's Vulkan decoder records synchronization2 barriers and submissions on this device
+  // (it receives this feature chain), so enable the feature wherever the device supports it.
+  const bool enableSynchronization2 = supported13.synchronization2 == VK_TRUE;
+  auto enabledFeatureChain = std::make_shared<VulkanEnabledFeatureChain>(
+      enableSwapchainPresentFence, availableOperations, enableSynchronization2);
   std::vector<uint32_t> requestedFamilies{queues.graphicsFamily};
   if (queues.presentFamily != queues.graphicsFamily)
     requestedFamilies.push_back(queues.presentFamily);

@@ -58,7 +58,8 @@ struct VulkanDeviceCapabilitySnapshot
 struct VulkanEnabledFeatureChain
 {
   VulkanEnabledFeatureChain(bool swapchainMaintenance1Enabled = false,
-                            VkVideoCodecOperationFlagsKHR videoCodecOperations = 0) noexcept;
+                            VkVideoCodecOperationFlagsKHR videoCodecOperations = 0,
+                            bool synchronization2Enabled = false) noexcept;
   VulkanEnabledFeatureChain(const VulkanEnabledFeatureChain&) = delete;
   VulkanEnabledFeatureChain& operator=(const VulkanEnabledFeatureChain&) = delete;
   VulkanEnabledFeatureChain(VulkanEnabledFeatureChain&&) = delete;
