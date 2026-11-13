@@ -24146,11 +24146,30 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_FALSE(mutablePqVideoCandidate->FrameCoordinator()
                                ->HasPreparedVideoGuiOutput())
                   << "normal owner progression must consume the exact prepared result";
-              EXPECT_EQ(mutablePqVideoCandidate->CompositionGraph()->Executor()
-                            .SubmissionCount(),
-                        selectedBCurrentCompositionSubmissions)
-                  << "B's selected output must reuse the prepared composition, not submit a "
-                     "second current-source composition";
+              if (qualifyGuiSnapshotSupersession)
+              {
+                // The GUI advanced after B was prepared. Presenting B's prepared composition
+                // would show an older GUI than the frame before it, so selection retires it and
+                // composes B's already published video target with the current GUI instead.
+                EXPECT_EQ(mutablePqVideoCandidate->CompositionGraph()->Executor()
+                              .SubmissionCount(),
+                          selectedBCurrentCompositionSubmissions + 1)
+                    << "B's selected output must be composed with the current GUI once the GUI "
+                       "has superseded the prepared snapshot";
+                const auto currentGui =
+                    mutablePqVideoCandidate->GuiGraph()->Targets().CurrentContentIdentity();
+                ASSERT_TRUE(currentGui);
+                EXPECT_EQ(output.guiContentIdentity, std::optional{*currentGui})
+                    << "B must be presented with the current GUI content, never an older one";
+              }
+              else
+              {
+                EXPECT_EQ(mutablePqVideoCandidate->CompositionGraph()->Executor()
+                              .SubmissionCount(),
+                          selectedBCurrentCompositionSubmissions)
+                    << "B's selected output must reuse the prepared composition, not submit a "
+                       "second current-source composition";
+              }
               EXPECT_EQ(mutablePqVideoCandidate->CompositionGraph()->PreparationExecutor()
                             .SubmissionCount(),
                         queuedBPreparationCompositionSubmissions)
