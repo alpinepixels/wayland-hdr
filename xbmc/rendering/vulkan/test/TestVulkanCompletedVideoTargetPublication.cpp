@@ -664,6 +664,77 @@ TEST(VulkanCompletedVideoTargetPublicationTest, StableReadIsRetainedAndReconcile
   EXPECT_FALSE(fixture.pool.HasUnresolved());
 }
 
+// A GUI refresh can borrow the same completed video picture again after the previous
+// composition submits. These are independent GPU reads, not repeated ownership of a
+// renderer work ticket or a request to advance the video scheduler.
+TEST(VulkanCompletedVideoTargetPublicationTest,
+     RepeatedSameSourceReadsRetainTargetUntilBothGpuCompletions)
+{
+  Fixture fixture;
+  const auto reservation = fixture.pool.Reserve(fixture.slot, fixture.source, {},
+                                                [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservation.IsAccepted());
+  const RendererWorkIdentity work{fixture.slot, fixture.resource, 9, {}};
+  ASSERT_TRUE(fixture.pool.Commit(reservation, work));
+  Complete(fixture, *reservation.target, work);
+
+  VulkanCompletedVideoTargetPublication publication;
+  ASSERT_EQ(publication.Publish(fixture.pool, *reservation.target,
+                                Candidate(fixture, *reservation.target, work),
+                                VideoSourceLifetimeIdentity::FromPicture(fixture.source)),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+  auto completion = fixture.MakeCompletion();
+  ASSERT_TRUE(completion);
+
+  VulkanCompletedVideoTargetReadLease first;
+  ASSERT_EQ(publication.AcquireStableRead(Context(), fixture.source, *completion, first),
+            VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  const auto targetGeneration = first.TargetGeneration();
+  const auto imageGeneration = first.ImageGeneration();
+  // A provisional read has not yet been submitted to the GPU. It must not
+  // admit an overlapping read that could violate the image layout transition.
+  VulkanCompletedVideoTargetReadLease premature;
+  EXPECT_NE(publication.AcquireStableRead(Context(), fixture.source, *completion, premature),
+            VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  VulkanCompletionToken firstToken;
+  ASSERT_EQ(completion->IssueMarker(firstToken), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(first.MarkReadPending(firstToken), VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+
+  // The first GPU read is still in flight. A second GUI composition may borrow
+  // the same completed video picture, with its own independently tracked use.
+  VulkanCompletedVideoTargetReadLease second;
+  ASSERT_EQ(publication.AcquireStableRead(Context(), fixture.source, *completion, second),
+            VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  EXPECT_EQ(second.TargetGeneration(), targetGeneration);
+  EXPECT_EQ(second.ImageGeneration(), imageGeneration);
+  EXPECT_EQ(second.View().source, fixture.source);
+  VulkanCompletionToken secondToken;
+  ASSERT_EQ(completion->IssueMarker(secondToken), VulkanCompletionIssueStatus::SUCCESS);
+  EXPECT_LT(firstToken.timelineValue, secondToken.timelineValue);
+  ASSERT_EQ(second.MarkReadPending(secondToken), VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+
+  // Retiring the source closes admission but must not recycle its target while
+  // either previously submitted composition is still using that image.
+  ASSERT_TRUE(publication.RetireSource(fixture.source));
+  VulkanCompletedVideoTargetReadLease rejected;
+  EXPECT_NE(publication.AcquireStableRead(Context(), fixture.source, *completion, rejected),
+            VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  fixture.pool.Reclaim(Context());
+  EXPECT_NE(fixture.pool.Find(work), nullptr);
+
+  fixture.stateValue.counter = firstToken.timelineValue;
+  EXPECT_EQ(publication.PollReadCompletions(), VulkanCompletedVideoTargetReadStatus::PENDING);
+  fixture.pool.Reclaim(Context());
+  EXPECT_NE(fixture.pool.Find(work), nullptr)
+      << "the second GPU reader still owns the retired video target";
+
+  fixture.stateValue.counter = secondToken.timelineValue;
+  EXPECT_EQ(publication.PollReadCompletions(), VulkanCompletedVideoTargetReadStatus::COMPLETE);
+  fixture.pool.Reclaim(Context());
+  EXPECT_EQ(fixture.pool.Find(work), nullptr)
+      << "retired target must become reclaimable after both exact read completions";
+}
+
 TEST(VulkanCompletedVideoTargetPublicationTest, StaleCurrentAndWrongAuthorityAreRejected)
 {
   Fixture fixture;
