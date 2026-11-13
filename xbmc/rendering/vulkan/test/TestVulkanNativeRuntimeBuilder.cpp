@@ -4640,8 +4640,12 @@ TEST(VulkanNativeRuntimeBuilderTest,
     input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
     input.videoExpected = true;
     input.videoFrame = MakeCanonicalVideoFrame(bundle, source, videoGraph.get());
-    ASSERT_EQ(coordinator.Advance(input),
+    EXPECT_EQ(coordinator.HasEligibleCurrentGuiRefresh(input), sameSourceGuiRefresh);
+    ASSERT_EQ(sameSourceGuiRefresh ? coordinator.ProgressCurrentGuiRefresh(input)
+                                   : coordinator.Advance(input),
               VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    EXPECT_FALSE(coordinator.HasEligibleCurrentGuiRefresh(input))
+        << "pending composition must block another refresh";
     EXPECT_FALSE(bundle.GuiGraph()->Frame().HasUnconsumedCompletedLease());
     EXPECT_EQ(coordinator.LastAcceptedCompositionMode(),
               VulkanCompositionMode::VIDEO_GUI);
@@ -4681,6 +4685,8 @@ TEST(VulkanNativeRuntimeBuilderTest,
     EXPECT_TRUE(bundle.OutputGraph()->Publication().Retire());
     EXPECT_EQ(bundle.OutputGraph()->Targets().State(0), VulkanOutputTargetState::FREE);
     EXPECT_FALSE(coordinator.HasUnconsumedAcceptedVideoInput(input));
+    EXPECT_FALSE(coordinator.HasEligibleCurrentGuiRefresh(input))
+        << "unchanged GUI content must not generate a duplicate refresh";
   };
 
   VulkanOutputTargetHandle firstOutputHandle;
@@ -4732,7 +4738,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   VulkanOutputTargetHandle secondOutputHandle;
   VulkanCompositionTargetIdentity secondCompositionIdentity;
   uint64_t secondCompositionCompletionValue{};
-  runVideoGuiTransaction(sourceNext, 2, secondOutputHandle, secondCompositionIdentity,
+  runVideoGuiTransaction(sourceNext, 3, secondOutputHandle, secondCompositionIdentity,
                          secondCompositionCompletionValue);
   EXPECT_TRUE(secondOutputHandle.IsValid());
   EXPECT_NE(secondOutputHandle.targetGeneration, firstOutputHandle.targetGeneration);
@@ -4745,7 +4751,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(secondCompositionIdentity.targetGeneration, firstCompositionIdentity.targetGeneration);
   EXPECT_EQ(secondCompositionIdentity.slotGeneration, firstCompositionIdentity.slotGeneration);
   EXPECT_NE(secondCompositionCompletionValue, firstCompositionCompletionValue);
-  EXPECT_EQ(state.outputDrawCalls, 2U);
+  EXPECT_EQ(state.outputDrawCalls, 3U);
   EXPECT_EQ(coordinator.State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   auto geometryOnlyInput = GuiOnlyFrameInput(bundle);
   geometryOnlyInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;

@@ -1288,7 +1288,12 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
   const VulkanGuiCurrentContentIdentity guiContentIdentity{
       guiView.Identity(), guiView.ContentGeneration(), guiView.ImageGeneration(),
       guiView.NavigationMutationIdentity(), guiView.InputIdentity(),
-      guiView.ApplicationIteration()};
+      guiView.ApplicationIteration(), guiView.NavigationEventWatermark(),
+      guiView.WatermarkInputIdentity(), guiView.WatermarkApplicationIteration()};
+  EXPECT_EQ(guiContentIdentity.navigationEventWatermark, navigationMutationIdentity);
+  EXPECT_EQ(guiContentIdentity.watermarkInputIdentity, navigationInputIdentity);
+  EXPECT_EQ(guiContentIdentity.watermarkApplicationIteration,
+            navigationApplicationIteration);
   EXPECT_EQ(guiView.NavigationMutationIdentity(), navigationMutationIdentity);
   EXPECT_EQ(guiView.InputIdentity(), navigationInputIdentity);
   EXPECT_EQ(guiView.ApplicationIteration(), navigationApplicationIteration);
@@ -1354,6 +1359,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
             guiContentIdentity.contentGeneration);
   EXPECT_EQ(completedComposition->guiContentIdentity->navigationMutationIdentity,
             navigationMutationIdentity);
+  EXPECT_EQ(*completedComposition->guiContentIdentity, guiContentIdentity)
+      << "completed composition must preserve full navigation watermark provenance";
   ASSERT_TRUE(completedComposition->signalEnvelope.IsKnown());
   ASSERT_TRUE(completedComposition->signalEnvelope.IsAssociatedWith(
       completedComposition->view.identity.targetGeneration));
