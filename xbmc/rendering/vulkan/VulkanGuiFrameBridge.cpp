@@ -102,6 +102,12 @@ VulkanGuiFrameStatus VulkanGuiFrameBridge::BeginFrame() noexcept
                           before, State(), m_pool != nullptr, false, false, 0, 0, 1, false);
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   }
+  // The executor holds one frame at a time and is reconciled by Poll, which otherwise runs only
+  // during native frame progression. A previous frame whose GPU work has finished since then
+  // would still read as pending and refuse this frame until the next pass. Reconcile it first;
+  // Poll is idempotent lifetime reconciliation and leaves a completed lease for its taker.
+  if (State() == VulkanGuiFrameExecutorState::FRAME_PENDING)
+    static_cast<void>(Poll());
   const auto result = m_pool ? m_consumer->BeginFrame(*m_pool) : m_consumer->BeginFrame();
   RecordGuiBridgeReturn(1, static_cast<uint64_t>(result), before, State(), m_pool != nullptr,
                         m_completedLease && m_completedLease->IsValid(), false, 0, 0,
