@@ -50,6 +50,29 @@ bool ShouldLogSignalEnvelopeFailure(const SignalEnvelopeFailureKey& key)
   return true;
 }
 
+using SignalEnvelopeContractDiagnosticKey = std::array<uint64_t, 128>;
+
+bool ShouldLogSignalEnvelopeContractFailure(const SignalEnvelopeContractDiagnosticKey& key)
+{
+  // Cache source-contract facts, not picture sequence: the first rejection captures the exact
+  // frame identity, while unchanged per-frame failures do not flood the Kodi log. A changed
+  // encoding/import/output contract or rejection gate remains observable.
+  static std::mutex mutex;
+  static std::array<SignalEnvelopeContractDiagnosticKey, 16> recent{};
+  static std::array<bool, 16> occupied{};
+  static std::size_t next{};
+  std::scoped_lock lock{mutex};
+  for (std::size_t index = 0; index < recent.size(); ++index)
+  {
+    if (occupied[index] && recent[index] == key)
+      return false;
+  }
+  recent[next] = key;
+  occupied[next] = true;
+  next = (next + 1) % recent.size();
+  return true;
+}
+
 const char* SignalEnvelopeFirstFailedGate(
     const KODI::VIDEO::VideoSignalEnvelopePolicyDecision& policy,
     const KODI::VIDEO::VideoSourceColorState& source,
@@ -61,6 +84,56 @@ const char* SignalEnvelopeFirstFailedGate(
 {
   using KODI::VIDEO::VideoSignalEnvelopeQualificationFailure;
   const auto& diagnostics = policy.diagnostics;
+  if (source.classification == KODI::VIDEO::VideoSourceClassification::SDR &&
+      diagnostics.failure == VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID)
+  {
+    const auto& layout = source.layout;
+    if (!diagnostics.sourcePrimariesBt709)
+      return "SOURCE_PRIMARIES_NOT_BT709";
+    if (!diagnostics.sourceTransferBt709)
+      return "SOURCE_TRANSFER_NOT_BT709";
+    const auto organization = layout.pixelStructure.organization;
+    if (organization == KODI::VIDEO::VideoSourcePixelOrganization::RGB)
+    {
+      if (source.encoding.matrix != AVCOL_SPC_RGB)
+        return "RGB_MATRIX_NOT_RGB";
+      if (source.encoding.range != KODI::VIDEO::VideoColorRange::FULL)
+        return "RGB_RANGE_NOT_FULL";
+      if (layout.pixelStructure.alpha.presence !=
+          KODI::VIDEO::VideoSourceAlphaPresence::ABSENT)
+        return "RGB_ALPHA_NOT_ABSENT";
+      if (gain.maximumGain < 1.0)
+        return "RGB_RECONSTRUCTION_GAIN_BELOW_ONE";
+      return "UNCLASSIFIED_RGB_SOURCE_INTERVAL_GATE";
+    }
+    if (organization != KODI::VIDEO::VideoSourcePixelOrganization::YUV)
+      return "SOURCE_PIXEL_ORGANIZATION_UNSUPPORTED";
+    if (!diagnostics.sourceMatrixBt709)
+      return "YUV_MATRIX_NOT_BT709";
+    if (!diagnostics.sourceAlphaAbsent)
+      return "YUV_ALPHA_NOT_ABSENT";
+    if (!diagnostics.sourceSampleDepthSupported)
+      return "SAMPLE_DEPTH_OUTSIDE_8_TO_16";
+    if (!diagnostics.sourceStorageRepresentationSupported)
+      return "STORAGE_DEPTH_NOT_CANONICAL";
+    if (!diagnostics.sourcePackingStructurallyValid)
+      return "SOURCE_PACKING_INVALID";
+    if (!diagnostics.sourcePackingSampleDepthMatches)
+      return "PACKING_SAMPLE_DEPTH_MISMATCH";
+    if (!diagnostics.sourceStorageMatchesPacking)
+      return "PACKING_STORAGE_DEPTH_MISMATCH";
+    if (!diagnostics.sourceBitShiftSupported)
+    {
+      if (!KODI::VIDEO::HasExactImportedPacking(source, request.importedLayout))
+        return "IMPORTED_PACKING_MISMATCH";
+      return "HARDWARE_PACKING_NOT_SUPPORTED_FOR_SDR";
+    }
+    if (!diagnostics.sourceAlignmentSupported)
+      return "SOURCE_ALIGNMENT_NOT_SUPPORTED";
+    if (!diagnostics.sourceRangeSupported)
+      return "SOURCE_RANGE_UNKNOWN";
+    return "UNCLASSIFIED_SDR_SOURCE_INTERVAL_GATE";
+  }
   switch (diagnostics.failure)
   {
     case VideoSignalEnvelopeQualificationFailure::REQUEST_INVALID:
@@ -1046,6 +1119,60 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       picture.identity, resources.primary, executionWithImportedLayout, field);
   executePrimarySpan.SetResult(static_cast<uint16_t>(render.status));
   executePrimarySpan.Finish();
+  if (color.scanMode == SourceScanMode::INTERLACED &&
+      render.status == LibplaceboOperationStatus::UNSUPPORTED)
+  {
+    // The source sequence advances on every refused picture. Keep one first failure per
+    // runtime/timeline/predicate on this producer thread and report repeated attempts only
+    // when the reason changes. This observes the executor result without changing it.
+    struct FieldFailureObservation
+    {
+      uint64_t epoch{};
+      uint64_t timeline{};
+      uint64_t runtime{};
+      std::string_view predicate;
+      uint64_t repeats{};
+    };
+    static thread_local FieldFailureObservation last;
+    const auto predicate = render.rejectionPredicate.empty()
+                               ? std::string_view{"EXECUTOR_UNSUPPORTED_UNATTRIBUTED"}
+                               : render.rejectionPredicate;
+    if (last.epoch != picture.identity.epoch ||
+        last.timeline != picture.identity.timelineGeneration ||
+        last.runtime != runtimeGeneration || last.predicate != predicate)
+    {
+      CLog::LogF(LOGWARNING,
+                 "VULKAN-INTERLACED-EXECUTOR-REJECTION boundary=EXECUTE_PRIMARY "
+                 "predicate={} status={} firstSource={}:{}:{} runtime={} "
+                 "scan={} sourceScan={}/{} field={}/{} hardware={} pixelFormat={} "
+                 "sampleDepth={} storageDepth={} importedPlanes={} targetGeneration={} "
+                 "previousRepeated={}",
+                 predicate, static_cast<int>(render.status), picture.identity.epoch,
+                 picture.identity.sequence, picture.identity.timelineGeneration,
+                 runtimeGeneration, static_cast<int>(color.scanMode),
+                 static_cast<int>(picture.sourceScanState.scan),
+                 static_cast<int>(picture.sourceScanState.fieldOrder),
+                 static_cast<int>(field.field), static_cast<int>(field.pass),
+                 picture.vulkanDecodedPicture != nullptr,
+                 static_cast<int>(picture.sourceColorState.layout.pixelFormat),
+                 picture.sourceColorState.layout.sampleDepth,
+                 picture.sourceColorState.layout.storageDepth,
+                 importedLayoutForDiagnostics.planes.size(),
+                 targetReservation.target->Descriptor().identity.targetGeneration,
+                 last.repeats);
+      last = {picture.identity.epoch, picture.identity.timelineGeneration,
+              runtimeGeneration, predicate, 0};
+    }
+    else
+    {
+      ++last.repeats;
+      if (last.repeats == 16 || last.repeats == 256 || last.repeats == 1024)
+        CLog::LogF(LOGWARNING,
+                   "VULKAN-INTERLACED-EXECUTOR-REJECTION repeated={} predicate={} "
+                   "sourceGeneration={}:{} runtime={}",
+                   last.repeats, predicate, last.epoch, last.timeline, last.runtime);
+    }
+  }
   if (render.status == LibplaceboOperationStatus::INVALID_REQUEST)
   {
     RecordInvalidRequest(picture, execution, color, runtimeGeneration,
@@ -1129,6 +1256,194 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       color.processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_SKIP;
   const uint64_t resolvedTargetGeneration =
       targetReservation.target->Descriptor().identity.targetGeneration;
+  if (picture.sourceColorState.classification == VideoSourceClassification::SDR &&
+      policy.diagnostics.failure == VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID)
+  {
+    const auto& source = picture.sourceColorState;
+    const auto& layout = source.layout;
+    const auto& imported = importedLayoutForDiagnostics;
+    const auto& importedContract = colorWithImportedLayout.importedLayout;
+    const char* const firstFailedGate =
+        SignalEnvelopeFirstFailedGate(policy, source, colorWithImportedLayout,
+                                      render.reconstructionGain, width, height,
+                                      field.field == RendererFieldSelection::FULL &&
+                                          field.pass == RendererFieldPass::FRAME);
+    SignalEnvelopeContractDiagnosticKey key{};
+    std::size_t keyIndex{};
+    const auto appendKey = [&key, &keyIndex](uint64_t value)
+    {
+      if (keyIndex < key.size())
+        key[keyIndex++] = value;
+    };
+    appendKey(static_cast<uint64_t>(policy.diagnostics.failure));
+    appendKey(PredicateCode(firstFailedGate));
+    appendKey(static_cast<uint64_t>(source.classification));
+    appendKey(static_cast<uint64_t>(picture.pixelFormat));
+    appendKey(static_cast<uint64_t>(picture.color_primaries));
+    appendKey(static_cast<uint64_t>(picture.m_originalColorPrimaries));
+    appendKey(static_cast<uint64_t>(picture.color_transfer));
+    appendKey(static_cast<uint64_t>(picture.color_space));
+    appendKey(picture.color_range);
+    appendKey(picture.colorBits);
+    appendKey(picture.iWidth);
+    appendKey(picture.iHeight);
+    appendKey(static_cast<uint64_t>(source.encoding.primaries));
+    appendKey(static_cast<uint64_t>(source.encoding.transfer));
+    appendKey(static_cast<uint64_t>(source.encoding.matrix));
+    appendKey(static_cast<uint64_t>(source.encoding.range));
+    appendKey(static_cast<uint64_t>(source.encodingProvenance.primaries));
+    appendKey(static_cast<uint64_t>(source.encodingProvenance.transfer));
+    appendKey(static_cast<uint64_t>(source.encodingProvenance.matrix));
+    appendKey(static_cast<uint64_t>(source.encodingProvenance.range));
+    appendKey(static_cast<uint64_t>(layout.kind));
+    appendKey(static_cast<uint64_t>(layout.pixelFormat));
+    appendKey(static_cast<uint64_t>(layout.pixelStructure.organization));
+    appendKey(static_cast<uint64_t>(layout.pixelStructure.alpha.presence));
+    appendKey(layout.sampleDepth);
+    appendKey(layout.storageDepth);
+    appendKey(layout.pixelStructure.planeCount);
+    appendKey(layout.pixelStructure.componentCount);
+    appendKey(layout.packing.sampleDepth);
+    appendKey(layout.packing.storageDepth);
+    appendKey(layout.packing.bitShift);
+    appendKey(static_cast<uint64_t>(layout.packing.alignment));
+    appendKey(layout.decodedWidth);
+    appendKey(layout.decodedHeight);
+    appendKey(layout.codedWidth);
+    appendKey(layout.codedHeight);
+    appendKey(layout.visibleWidth);
+    appendKey(layout.visibleHeight);
+    appendKey(layout.cropLeft);
+    appendKey(layout.cropTop);
+    appendKey(layout.cropRight);
+    appendKey(layout.cropBottom);
+    appendKey(static_cast<uint64_t>(imported.sourceLayoutKind));
+    appendKey(imported.decodedWidth);
+    appendKey(imported.decodedHeight);
+    appendKey(imported.sampleDepth);
+    appendKey(imported.storageDepth);
+    appendKey(imported.bitShift);
+    appendKey(imported.planes.size());
+    appendKey(importedContract.packing.sampleDepth);
+    appendKey(importedContract.packing.storageDepth);
+    appendKey(importedContract.packing.bitShift);
+    appendKey(static_cast<uint64_t>(importedContract.packing.alignment));
+    for (const auto& plane : imported.planes)
+    {
+      appendKey(plane.width);
+      appendKey(plane.height);
+      appendKey(plane.componentCount);
+      for (const auto mapping : plane.componentMapping)
+        appendKey(static_cast<uint64_t>(static_cast<int64_t>(mapping)));
+    }
+    appendKey(static_cast<uint64_t>(color.execution));
+    appendKey(static_cast<uint64_t>(color.disposition));
+    appendKey(static_cast<uint64_t>(color.safeFallbackExecution));
+    appendKey(static_cast<uint64_t>(color.processing.path));
+    appendKey(static_cast<uint64_t>(color.processing.dolbyVisionReshape));
+    appendKey(static_cast<uint64_t>(color.processing.toneMap));
+    appendKey(static_cast<uint64_t>(color.processing.dynamicMetadata));
+    appendKey(static_cast<uint64_t>(color.desiredOutput.encoding));
+    appendKey(static_cast<uint64_t>(color.desiredOutput.mode));
+    appendKey(static_cast<uint64_t>(color.desiredOutput.renderTarget.mode));
+    appendKey(color.displayGeneration);
+    appendKey(color.settingsGeneration);
+    appendKey(color.outputEnvironment ? color.outputEnvironment->displayGeneration : 0);
+    appendKey(color.outputEnvironment ? color.outputEnvironment->settingsGeneration : 0);
+    appendKey(resolvedTargetGeneration);
+    appendKey(width);
+    appendKey(height);
+
+    if (ShouldLogSignalEnvelopeContractFailure(key))
+    {
+      const auto importedPlaneComponent = [&imported](std::size_t plane, std::size_t component)
+      {
+        return plane < imported.planes.size()
+                   ? imported.planes[plane].componentMapping[component]
+                   : -1;
+      };
+      CLog::Log(
+          LOGERROR,
+          "VULKAN-SDR-SOURCE-ENVELOPE-REJECT source={}:{}:{} failure={} firstFailedGate={} "
+          "pictureFormat={} pictureColor=primaries:{}/original:{},transfer:{},matrix:{},rangeFlag:{},"
+          "bits:{} pictureSize={}x{} normalizedEncoding={}/{}/{}/{} encodingOrigin={}/{}/{}/{} "
+          "sourceLayout=kind:{},format:{},organization:{},alpha:{},sampleDepth:{},storageDepth:{},"
+          "pixelPlanes:{},pixelComponents:{},packing:{}/{}/{}/{} decoded={}x{} coded={}x{} "
+          "visible={}x{} crop={},{},{},{} imported=kind:{},extent:{}x{},sampleDepth:{},"
+          "storageDepth:{},bitShift:{},planeCount:{},packing:{}/{}/{}/{} "
+          "p0={}x{}:c{}:map{}/{}/{}/{} p1={}x{}:c{}:map{}/{}/{}/{} "
+          "p2={}x{}:c{}:map{}/{}/{}/{} p3={}x{}:c{}:map{}/{}/{}/{} "
+          "importedValid={} sourcePackingMatches={} output={}/{}/{} execution={}/{}/{} "
+          "displayGeneration={}/{} settingsGeneration={}/{} targetGeneration={} renderExtent={}x{} "
+          "evaluated=primariesBt709:{},transferBt709:{},organizationYuv:{},matrixBt709:{},"
+          "alphaAbsent:{},sampleDepthSupported:{},storageRepresentationSupported:{},"
+          "packingValid:{},packingSampleMatches:{},storagePackingMatches:{},"
+          "importedPackingSupported:{},alignmentSupported:{},rangeSupported:{} "
+          "sourceComponentIntervalValid={} lumaCodes={}..{} chromaCodes={}..{}",
+          picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+          VideoSignalEnvelopeQualificationFailureName(policy.diagnostics.failure), firstFailedGate,
+          static_cast<int>(picture.pixelFormat), static_cast<int>(picture.color_primaries),
+          static_cast<int>(picture.m_originalColorPrimaries),
+          static_cast<int>(picture.color_transfer), static_cast<int>(picture.color_space),
+          picture.color_range, picture.colorBits, picture.iWidth, picture.iHeight,
+          static_cast<int>(source.encoding.primaries), static_cast<int>(source.encoding.transfer),
+          static_cast<int>(source.encoding.matrix), static_cast<int>(source.encoding.range),
+          static_cast<int>(source.encodingProvenance.primaries),
+          static_cast<int>(source.encodingProvenance.transfer),
+          static_cast<int>(source.encodingProvenance.matrix),
+          static_cast<int>(source.encodingProvenance.range), static_cast<int>(layout.kind),
+          static_cast<int>(layout.pixelFormat), static_cast<int>(layout.pixelStructure.organization),
+          static_cast<int>(layout.pixelStructure.alpha.presence), layout.sampleDepth,
+          layout.storageDepth, layout.pixelStructure.planeCount, layout.pixelStructure.componentCount,
+          layout.packing.sampleDepth, layout.packing.storageDepth, layout.packing.bitShift,
+          static_cast<int>(layout.packing.alignment), layout.decodedWidth, layout.decodedHeight,
+          layout.codedWidth, layout.codedHeight, layout.visibleWidth, layout.visibleHeight,
+          layout.cropLeft, layout.cropTop, layout.cropRight, layout.cropBottom,
+          static_cast<int>(imported.sourceLayoutKind), imported.decodedWidth, imported.decodedHeight,
+          imported.sampleDepth, imported.storageDepth, imported.bitShift, imported.planes.size(),
+          importedContract.packing.sampleDepth, importedContract.packing.storageDepth,
+          importedContract.packing.bitShift, static_cast<int>(importedContract.packing.alignment),
+          PlaneWidth(&imported, 0), PlaneHeight(&imported, 0),
+          imported.planes.size() > 0 ? imported.planes[0].componentCount : 0,
+          importedPlaneComponent(0, 0), importedPlaneComponent(0, 1),
+          importedPlaneComponent(0, 2), importedPlaneComponent(0, 3),
+          PlaneWidth(&imported, 1), PlaneHeight(&imported, 1),
+          imported.planes.size() > 1 ? imported.planes[1].componentCount : 0,
+          importedPlaneComponent(1, 0), importedPlaneComponent(1, 1),
+          importedPlaneComponent(1, 2), importedPlaneComponent(1, 3),
+          PlaneWidth(&imported, 2), PlaneHeight(&imported, 2),
+          imported.planes.size() > 2 ? imported.planes[2].componentCount : 0,
+          importedPlaneComponent(2, 0), importedPlaneComponent(2, 1),
+          importedPlaneComponent(2, 2), importedPlaneComponent(2, 3),
+          PlaneWidth(&imported, 3), PlaneHeight(&imported, 3),
+          imported.planes.size() > 3 ? imported.planes[3].componentCount : 0,
+          importedPlaneComponent(3, 0), importedPlaneComponent(3, 1),
+          importedPlaneComponent(3, 2), importedPlaneComponent(3, 3),
+          importedContract.IsStructurallyValid(),
+          KODI::VIDEO::HasExactImportedPacking(source, importedContract),
+          static_cast<int>(color.desiredOutput.encoding), static_cast<int>(color.desiredOutput.mode),
+          static_cast<int>(color.desiredOutput.renderTarget.mode), static_cast<int>(color.execution),
+          static_cast<int>(color.disposition), static_cast<int>(color.processing.path),
+          color.displayGeneration,
+          color.outputEnvironment ? color.outputEnvironment->displayGeneration : 0,
+          color.settingsGeneration,
+          color.outputEnvironment ? color.outputEnvironment->settingsGeneration : 0,
+          resolvedTargetGeneration, width, height, policy.diagnostics.sourcePrimariesBt709,
+          policy.diagnostics.sourceTransferBt709, policy.diagnostics.sourceOrganizationYuv,
+          policy.diagnostics.sourceMatrixBt709, policy.diagnostics.sourceAlphaAbsent,
+          policy.diagnostics.sourceSampleDepthSupported,
+          policy.diagnostics.sourceStorageRepresentationSupported,
+          policy.diagnostics.sourcePackingStructurallyValid,
+          policy.diagnostics.sourcePackingSampleDepthMatches,
+          policy.diagnostics.sourceStorageMatchesPacking,
+          policy.diagnostics.sourceBitShiftSupported,
+          policy.diagnostics.sourceAlignmentSupported, policy.diagnostics.sourceRangeSupported,
+          policy.diagnostics.sourceComponentIntervalValid,
+          policy.diagnostics.lumaCodeInterval.minimum, policy.diagnostics.lumaCodeInterval.maximum,
+          policy.diagnostics.chromaCodeInterval.minimum,
+          policy.diagnostics.chromaCodeInterval.maximum);
+    }
+  }
   if (p81DirectBaseRequest && !policy.envelope.IsKnown() &&
       ShouldLogSignalEnvelopeFailure(
           {picture.identity.epoch, picture.identity.sequence,

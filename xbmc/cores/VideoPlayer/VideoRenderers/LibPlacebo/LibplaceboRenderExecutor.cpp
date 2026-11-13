@@ -240,7 +240,15 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       (color && mandatoryEnhancement != policyResidualFel) ||
       (color && !IsS083DolbyVisionProcessingAdmitted(*color) && !policyResidualFel))
   {
-    return {{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+    LibplaceboRenderResult result{{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+    result.rejectionPredicate = !execution.IsGenerationQualified()
+                                    ? "EXECUTION_NOT_GENERATION_QUALIFIED"
+                                : color == nullptr && direct == nullptr
+                                    ? "EXECUTION_REQUEST_ABSENT"
+                                : color && mandatoryEnhancement != policyResidualFel
+                                    ? "MANDATORY_ENHANCEMENT_MISMATCH"
+                                    : "COLOR_PROCESSING_NOT_ADMITTED";
+    return result;
   }
 
   const auto scanMode = color ? color->scanMode : direct->scanMode;
@@ -255,7 +263,11 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
         fieldRealization.pass == RendererFieldPass::FIELD1));
 
   if (!exactFieldExecution)
-    return {{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+  {
+    LibplaceboRenderResult result{{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+    result.rejectionPredicate = "FIELD_REALIZATION_SCAN_MISMATCH";
+    return result;
+  }
 
   const auto snapshot = backend.Snapshot();
 
@@ -442,6 +454,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                      ? LibplaceboOperationStatus::UNSUPPORTED
                                      : LibplaceboOperationStatus::INVALID_REQUEST,
                                  std::nullopt};
+    if (result.status == LibplaceboOperationStatus::UNSUPPORTED)
+      result.rejectionPredicate = "SOURCE_FRAME_FIELD_REALIZATION_UNSUPPORTED";
     if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
     {
       result.rejectionPredicate = source.rejectionPredicate
@@ -488,6 +502,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                            ? LibplaceboOperationStatus::STALE_TARGET
                                            : LibplaceboOperationStatus::INVALID_REQUEST,
                                  std::nullopt};
+    if (result.status == LibplaceboOperationStatus::UNSUPPORTED)
+      result.rejectionPredicate = "TARGET_PROCESSING_UNSUPPORTED";
     if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
     {
       result.rejectionPredicate = "TARGET_FRAME_BUILD_REJECTED";
@@ -524,6 +540,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                      ? LibplaceboOperationStatus::UNSUPPORTED
                                      : LibplaceboOperationStatus::INVALID_REQUEST,
                                  std::nullopt};
+    if (result.status == LibplaceboOperationStatus::UNSUPPORTED)
+      result.rejectionPredicate = "RENDER_PARAMS_PROCESSING_UNSUPPORTED";
     if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
     {
       result.rejectionPredicate = "RENDER_PARAMS_BUILD_REJECTED";

@@ -89,7 +89,7 @@ struct LibplaceboRenderResult
   KODI::VIDEO::VideoSignalContainmentQualification outputDomainContainment;
   bool hdr10ContainmentConfigured{};
   bool outputDomainContainmentConfigured{};
-  // Diagnostic-only attribution for the first INVALID_REQUEST boundary. This is a
+  // Diagnostic-only attribution for the first rejected execution boundary. This is a
   // string literal owned by the rejecting source path and carries no authority.
   std::string_view rejectionPredicate{};
   uint16_t rejectionBoundary{};

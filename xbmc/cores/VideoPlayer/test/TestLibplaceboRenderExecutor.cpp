@@ -586,6 +586,7 @@ TEST(LibplaceboRenderExecutorTest,
 {
   g_render = {};
   Scene scene;
+  SetInterlacedBobRequirement(scene.request);
   CompletionProvider completion;
   CLibplaceboRenderExecutor executor;
 
@@ -637,6 +638,45 @@ TEST(LibplaceboRenderExecutorTest,
   EXPECT_EQ(g_render.sourceFirstField, PL_FIELD_TOP);
   EXPECT_TRUE(g_render.hasDeinterlaceParams);
   EXPECT_TRUE(g_render.usesBob);
+}
+
+TEST(LibplaceboRenderExecutorTest,
+     InterlacedDirectFullFrameReportsExactFieldRouteRejection)
+{
+  g_render = {};
+  Scene scene;
+  SetInterlacedBobRequirement(scene.request);
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  DirectVideoExecutionAuthorization direct;
+  direct.identity = scene.request.identity;
+  direct.handle = scene.request.handle;
+  direct.source = scene.request.source;
+  direct.desiredOutput = scene.request.desiredOutput;
+  direct.disposition = PolicyDisposition::SUPPORTED;
+  direct.execution = ColorExecutionDisposition::DIRECT;
+  direct.safeFallbackExecution = SafeFallbackExecution::NONE;
+  direct.reason = PolicyReason::NONE;
+  direct.rendererGeneration = scene.request.rendererGeneration;
+  direct.rendererExecutionGeneration = scene.request.rendererExecutionGeneration;
+  direct.displayGeneration = scene.request.displayGeneration;
+  direct.settingsGeneration = scene.request.settingsGeneration;
+  direct.scanMode = SourceScanMode::INTERLACED;
+  direct.fieldRequirement = scene.request.fieldRequirement;
+  direct.visibleCrop = scene.request.visibleCrop;
+  direct.displayPeakLuminanceNits = scene.request.displayPeakLuminanceNits;
+  ASSERT_TRUE(direct.IsGenerationQualified());
+
+  const auto result = executor.ExecutePrimary(
+      scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
+      direct.identity, scene.resources.primary, QualifiedVideoExecution::Direct(direct),
+      {RendererFieldSelection::FULL, RendererFieldPass::FRAME});
+
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED);
+  EXPECT_EQ(result.rejectionPredicate, "FIELD_REALIZATION_SCAN_MISMATCH");
+  EXPECT_FALSE(result.completion.has_value());
+  EXPECT_EQ(g_render.renders, 0U);
 }
 
 TEST(LibplaceboRenderExecutorTest,
