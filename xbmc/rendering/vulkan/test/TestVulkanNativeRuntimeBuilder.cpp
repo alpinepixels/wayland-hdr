@@ -31,6 +31,7 @@
 #include "guilib/Texture.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
+#include "utils/FlightRecorder.h"
 #include "utils/TimeUtils.h"
 
 #include <algorithm>
@@ -92,6 +93,7 @@ bool g_qualifyNativeSdrVideoPromotion{false};
 bool g_qualifyNativeSdrVideoSupersession{false};
 bool g_qualifyNativeSdrFailureParking{false};
 bool g_qualifyActiveSdrDirectAdmissionWithoutTicket{false};
+bool g_qualifyQueuedGuiWatermarkProvenance{false};
 
 std::vector<uint8_t> MakeHdr10PlusT35Payload(uint8_t applicationVersion)
 {
@@ -8401,6 +8403,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   uint32_t queuedBPreparationCompositionSubmissions{};
   uint32_t selectedBCurrentCompositionSubmissions{};
   std::optional<VideoPresentationPreparationSnapshot> futureBPreparationSnapshot;
+  std::optional<VulkanGuiCurrentContentIdentity> queuedGuiIdentityUnderTest;
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> futureBRenderedWork;
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererPreparationReadIdentity>
       futureBPreparationReadIdentity;
@@ -21692,9 +21695,39 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     : std::nullopt;
             auto* const coordinator = mutablePqVideoCandidate->FrameCoordinator();
             ASSERT_NE(coordinator, nullptr);
+            if (g_qualifyQueuedGuiWatermarkProvenance)
+            {
+              ASSERT_TRUE(KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled());
+              KODI::UTILS::ClearCurrentFlightGuiNavigationProvenance();
+              KODI::UTILS::SetCurrentFlightGuiNavigationMutationIdentity(62001, 62002, 62003);
+              ASSERT_TRUE(SubmitEmptyGuiFrame(*mutablePqVideoCandidate))
+                  << "the actual GUI frame producer must materialize the requested watermark";
+              state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+              ASSERT_EQ(mutablePqVideoCandidate->GuiGraph()->Frame().Poll(),
+                        VulkanGuiConsumerStatus::RECORDED)
+                  << "the GUI target must cross its normal completion/publication boundary "
+                     "before queued preparation leases it";
+            }
             auto queuedGuiProbe = mutablePqVideoCandidate->GuiGraph()->Frame().AcquireCurrentLease();
             ASSERT_TRUE(queuedGuiProbe);
             const auto queuedGuiView = queuedGuiProbe->View();
+            if (g_qualifyQueuedGuiWatermarkProvenance)
+            {
+              queuedGuiIdentityUnderTest = VulkanGuiCurrentContentIdentity{
+                  queuedGuiView.Identity(), queuedGuiView.ContentGeneration(),
+                  queuedGuiView.ImageGeneration(), queuedGuiView.NavigationMutationIdentity(),
+                  queuedGuiView.InputIdentity(), queuedGuiView.ApplicationIteration(),
+                  queuedGuiView.NavigationEventWatermark(), queuedGuiView.WatermarkInputIdentity(),
+                  queuedGuiView.WatermarkApplicationIteration()};
+              ASSERT_TRUE(queuedGuiIdentityUnderTest->IsValid());
+              EXPECT_EQ(queuedGuiIdentityUnderTest->navigationEventWatermark, 62001U);
+              EXPECT_EQ(queuedGuiIdentityUnderTest->watermarkInputIdentity, 62002U);
+              EXPECT_EQ(queuedGuiIdentityUnderTest->watermarkApplicationIteration, 62003U);
+              EXPECT_NE(queuedGuiIdentityUnderTest->navigationEventWatermark,
+                        queuedGuiIdentityUnderTest->watermarkInputIdentity);
+              EXPECT_NE(queuedGuiIdentityUnderTest->watermarkInputIdentity,
+                        queuedGuiIdentityUnderTest->watermarkApplicationIteration);
+            }
             const auto queuedGuiEnvelope = queuedGuiView.SignalEnvelope();
             const auto queuedGuiReferenceWhite =
                 mutablePqVideoCandidate->GuiReferenceWhiteNits();
@@ -23167,6 +23200,28 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_TRUE(coordinator->HasPreparedVideoGuiOutput());
             const auto* const preparedBComposition = coordinator->PreparedVideoGuiOutput();
             ASSERT_NE(preparedBComposition, nullptr);
+            if (g_qualifyQueuedGuiWatermarkProvenance)
+            {
+              ASSERT_TRUE(queuedGuiIdentityUnderTest);
+              ASSERT_TRUE(preparedBComposition->guiContentIdentity);
+              EXPECT_EQ(preparedBComposition->guiContentIdentity,
+                        queuedGuiIdentityUnderTest)
+                  << "the completed composition must retain all nine fields from the exact GUI "
+                     "snapshot consumed by queued preparation";
+              EXPECT_EQ(preparedBComposition->guiContentIdentity->navigationEventWatermark,
+                        62001U);
+              EXPECT_EQ(preparedBComposition->guiContentIdentity->watermarkInputIdentity,
+                        62002U);
+              EXPECT_EQ(preparedBComposition->guiContentIdentity->watermarkApplicationIteration,
+                        62003U);
+              auto mismatchedWatermark = *queuedGuiIdentityUnderTest;
+              ++mismatchedWatermark.watermarkInputIdentity;
+              EXPECT_NE(mismatchedWatermark, *queuedGuiIdentityUnderTest);
+              EXPECT_NE(preparedBComposition->guiContentIdentity,
+                        std::optional{mismatchedWatermark})
+                  << "exact snapshot identity rejects deliberately mismatched watermark "
+                     "provenance";
+            }
             ASSERT_EQ(preparedBComposition->videoSourceIdentity,
                       std::optional{futureBPreparationSnapshot->workTicket.source});
             ASSERT_EQ(preparedBComposition->workTicket,
@@ -24124,6 +24179,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_EQ(coordinator->InputVideoWorkTicketForDiagnostics(),
                         std::optional{issue.ticket});
               preparedVideoGuiAdoptedByOwner = true;
+              if (g_qualifyQueuedGuiWatermarkProvenance)
+              {
+                const auto* const adoptedComposition =
+                    mutablePqVideoCandidate->FrameCoordinator()
+                        ->CompletedCompositionForDiagnostics();
+                ASSERT_NE(adoptedComposition, nullptr);
+                ASSERT_TRUE(adoptedComposition->guiContentIdentity);
+                EXPECT_EQ(adoptedComposition->guiContentIdentity, queuedGuiIdentityUnderTest)
+                    << "adoption must preserve the same nine-field GUI identity";
+                EXPECT_EQ(adoptedComposition->videoSourceIdentity,
+                          std::optional{futureBPreparationSnapshot->workTicket.source});
+                EXPECT_EQ(adoptedComposition->workTicket,
+                          std::optional{futureBPreparationSnapshot->workTicket});
+              }
               GTEST_LOG_(INFO) << "H4_PREPARED_VIDEO_GUI_ADOPTED_BY_OWNER source="
                                << issue.source.epoch << ':' << issue.source.sequence << ':'
                                << issue.source.timelineGeneration << " ticket="
@@ -26950,6 +27019,27 @@ TEST(VulkanNativeRuntimeBuilderTest,
 TEST(VulkanNativeRuntimeBuilderTest,
      QueuedFutureTUsesProductionOwnerBridgeBeforeSelection)
 {
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      0, true, false, false, false, false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
+      false, true, false, 0, 0, false, true, false, false, true);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     QueuedVideoGuiPreparationPreservesAllNavigationWatermarkIdentityThroughAdoption)
+{
+  if (!KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled())
+    GTEST_SKIP() << "run with the GUI_NAVIGATION recorder profile to materialize watermark "
+                    "provenance through the production GUI target path";
+  struct ResetProvenanceQualification
+  {
+    ~ResetProvenanceQualification()
+    {
+      KODI::UTILS::ClearCurrentFlightGuiNavigationProvenance();
+      g_qualifyQueuedGuiWatermarkProvenance = false;
+    }
+  } reset;
+  g_qualifyQueuedGuiWatermarkProvenance = true;
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       0, true, false, false, false, false, false, false, false, false, false, false, false,
       false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,

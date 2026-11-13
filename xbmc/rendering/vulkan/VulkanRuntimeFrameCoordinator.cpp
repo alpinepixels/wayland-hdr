@@ -338,9 +338,13 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
   const auto guiIdentity = guiView.Identity();
   const auto guiContentGeneration = guiView.ContentGeneration();
   const auto guiImageGeneration = guiView.ImageGeneration();
+  // Capture the complete immutable GUI identity. Navigation watermark provenance is part
+  // of equality; omitting it makes a valid navigated snapshot appear to lose authority.
   const VulkanGuiCurrentContentIdentity guiContent{
       guiIdentity, guiContentGeneration, guiImageGeneration,
-      guiView.NavigationMutationIdentity(), guiView.InputIdentity(), guiView.ApplicationIteration()};
+      guiView.NavigationMutationIdentity(), guiView.InputIdentity(), guiView.ApplicationIteration(),
+      guiView.NavigationEventWatermark(), guiView.WatermarkInputIdentity(),
+      guiView.WatermarkApplicationIteration()};
   const auto guiSignalEnvelope = guiView.SignalEnvelope();
 
   VulkanCompositionFrameInput compositionInput{
