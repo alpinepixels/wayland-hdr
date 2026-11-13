@@ -1685,8 +1685,12 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
     return false;
   const int64_t releaseNs =
       m_latchWindowTarget->targetVblankNs - refreshNs + RELEASE_AFTER_VBLANK_NS;
-  // Past the release, or a target too far ahead to be a current selection: submit now.
-  if (nowNs >= releaseNs || releaseNs - nowNs > 2 * refreshNs)
+  // Past the release, or a target too far ahead to be a current selection: submit now. Selection
+  // plans targets its submit margin ahead, and the margin follows the learned preparation time,
+  // which lags a drop in that time (closing the OSD shortens VIDEO_GUI preparation). Allow for
+  // the margin, or every frame planned with the lagging margin is submitted unheld and lands a
+  // vblank early.
+  if (nowNs >= releaseNs || releaseNs - nowNs > SelectionSubmitMarginNs(refreshNs) + 2 * refreshNs)
     return false;
   ++m_latchWindowTarget->holds;
   m_latchWindowReleaseDelayNs = releaseNs - nowNs;
