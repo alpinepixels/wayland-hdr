@@ -1165,7 +1165,12 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   // A Vulkan successor target may require a full retained-image reconstruction.
   // BeginGuiComposite acquires that target, so consume this request here—before
   // GUIWindowManager::Render computes/uses its dirty-region list.
-  if (guiEnabled && renderSystem->ConsumeGuiReconstructionRequest())
+  // With buffer age 0 that Render already redraws the whole target, so the request needs nothing
+  // more. MarkDirty would also mark every window dirty for the next Process; since every pooled
+  // target acquisition requests reconstruction, each GUI render would then force the next one.
+  const bool guiReconstructionRequested =
+      guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
+  if (guiReconstructionRequested && CServiceBroker::GetWinSystem()->GetBufferAge() != 0)
     CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
