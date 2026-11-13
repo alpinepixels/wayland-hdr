@@ -4134,6 +4134,12 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       !m_pqSurfaceActivation.HasTransition();
   // This is a bounded, exact retry edge for the initial SDR GUI candidate only. It does not
   // create presentation feedback or call the native presenter until the held output exists.
+  // What it waits for is GPU completion of that output, so the application owner waits on the
+  // foundation timeline (IdlePresentWait::OUTPUT) and retries. It must not request a frame
+  // callback: the surface has never shown a buffer, and a compositor sends the callback of a
+  // buffer-less commit to an unmapped surface only when something else repaints the output. On a
+  // still screen it never arrives, the render gate then refuses every later pass, and startup
+  // stalls before the first frame.
   const bool retryFirstCandidateAfterFrameCallback =
       frameCallbackReady && firstCandidateSdrOutputPending;
   const bool frameCallbackCanBeArmed = runtime && presentationTarget &&
@@ -4260,7 +4266,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // this exact request below instead of waiting forever for a nonexistent wl_surface.commit.
   const bool armNativeFrameCallback =
       (frameCallbackReady || bootstrapFirstCandidateFrameCallback) &&
-      frameCallbackCanBeArmed;
+      frameCallbackCanBeArmed && !retryFirstCandidateAfterFrameCallback;
   if (armNativeFrameCallback)
   {
     if (m_armFrameCallbackForTesting)
@@ -4277,7 +4283,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   bool latchWindowHeld{};
   if (retryFirstCandidateAfterFrameCallback)
   {
-    disposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition::WAITING_FOR_FRAME_CALLBACK;
+    // Nothing is committed until the candidate output exists; see the retry edge above.
+    disposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
   }
   else if (firstCandidatePresentation && presentationFeedbackId == 0)
   {
@@ -5200,8 +5207,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   }
 
   if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE ||
-      retryAfterFrameCallback || retryFirstCandidateAfterFrameCallback ||
-      bootstrapFirstCandidateFrameCallback)
+      retryAfterFrameCallback || bootstrapFirstCandidateFrameCallback)
   {
     const auto commitSurface = GetPresentationSurfaceIdentity();
     const auto issuedUnset = m_pqSurfaceActivation.SdrDescriptionSettlement();
@@ -5292,7 +5298,9 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   const bool sdrOutputInFlight = pqReadiness == PqFrameReadiness::NOT_PQ && runtime &&
                                  runtime->OutputGraph() &&
                                  runtime->OutputGraph()->Executor().HasOutputLease();
-  m_idlePresentRender = !steadyStateIdlePass ? IdlePresentWait::NONE
+  // The first candidate's retry waits for its GPU output, the same event as an output wait.
+  m_idlePresentRender = retryFirstCandidateAfterFrameCallback ? IdlePresentWait::OUTPUT
+                        : !steadyStateIdlePass ? IdlePresentWait::NONE
                         : latchWindowHeld    ? IdlePresentWait::PRESENTATION_RELEASE
                         : sdrOutputInFlight  ? IdlePresentWait::OUTPUT
                         : presentationFeedbackId != 0 ? IdlePresentWait::PRESENTATION_FEEDBACK

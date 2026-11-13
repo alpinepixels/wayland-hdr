@@ -10086,8 +10086,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         system, nativeSnapshot.surfaceIdentity, nativeSnapshot.geometry);
 
     // Reproduce the first-window SDR candidate while its real GUI/PQ-independent SDR
-    // composition is still GPU-pending. Each completed compositor callback permits exactly
-    // one owner/render opportunity; pending callbacks do not call BeginRender or PresentRender.
+    // composition is still GPU-pending. The retry waits for that GPU output, never for a
+    // compositor callback: the surface has shown no buffer yet, so a callback requested by a
+    // buffer-less commit may never be delivered, and the render gate would then refuse every
+    // later pass. The owner instead waits on GPU progress (IdlePresentWait::OUTPUT).
     bool callbackReady = true;
     uint64_t callbackGeneration = 120;
     WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
@@ -10143,17 +10145,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     ASSERT_TRUE(system.PrepareRenderFrame());
     system.PresentRender(true, false);
     EXPECT_EQ(state.lastTimelineSignalValue, signalsBeforePresent)
-        << "callback-only retry must not submit duplicate GUI/PQ work";
+        << "the output retry must not submit duplicate GUI/PQ work";
     ASSERT_TRUE(activeRuntime->FrameCoordinator()->HasPendingGuiOnlySdr())
         << "the test must reach the authentic pending first-candidate SDR transaction";
     EXPECT_EQ(state.presents, 0U);
     EXPECT_EQ(feedbackRequests, 0U)
         << "no feedback may be created before the exact candidate output exists";
     EXPECT_EQ(associatedFeedback, 0U);
-    EXPECT_EQ(callbackArms, 1U);
+    EXPECT_EQ(callbackArms, 0U)
+        << "a callback for the never-shown surface may never arrive";
     EXPECT_EQ(callbackCancels, 0U);
-    EXPECT_EQ(callbackOnlyCommits, 1U)
-        << "the no-buffer commit schedules a compositor callback, not FPA feedback";
+    EXPECT_EQ(callbackOnlyCommits, 0U) << "nothing is committed before the candidate output";
+    EXPECT_EQ(system.ConsumeIdlePresentRender(), IdlePresentWait::OUTPUT)
+        << "the owner waits on GPU progress for the candidate output";
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
               VulkanRuntimeGenerationController::FirstPresentationAttemptState::READY);
     auto pta = system.GetPresentationTargetAuthority().Snapshot();
@@ -10174,10 +10178,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(state.presents, presentationsWhilePending);
     }
 
-    // Model successive exact callback completions with the GPU token still pending. One
-    // callback permits one reconciliation and one replacement callback-only commit, never a
-    // tight owner loop or a duplicated presentation attempt.
-    for (unsigned int callback = 0; callback < 2; ++callback)
+    // Model successive owner passes with the GPU token still pending. Each pass makes one
+    // reconciliation and reports an output wait, never a callback request, a commit, a tight
+    // owner loop or a duplicated presentation attempt.
+    for (unsigned int pass = 0; pass < 2; ++pass)
     {
       callbackReady = true;
       ++callbackGeneration;
@@ -10185,21 +10189,22 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       system.PresentRender(true, false);
       EXPECT_EQ(state.presents, 0U);
       EXPECT_EQ(feedbackRequests, 0U);
-      EXPECT_EQ(callbackArms, callback + 2);
-      EXPECT_EQ(callbackOnlyCommits, callback + 2);
+      EXPECT_EQ(callbackArms, 0U);
+      EXPECT_EQ(callbackOnlyCommits, 0U);
       EXPECT_EQ(callbackCancels, 0U);
+      EXPECT_EQ(system.ConsumeIdlePresentRender(), IdlePresentWait::OUTPUT);
       EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
                 VulkanRuntimeGenerationController::FirstPresentationAttemptState::READY);
     }
 
-    // The pending state remains exact after several callback opportunities. The separate
-    // completed-output positive below exercises the same candidate authority through native
-    // submission; this branch specifically guards against callback-driven owner-loop spinning.
+    // The pending state remains exact after several owner passes. The separate completed-output
+    // positive below exercises the same candidate authority through native submission; this
+    // branch guards against both a callback dependency and owner-loop spinning.
     EXPECT_EQ(feedbackRequests, 0U);
     EXPECT_EQ(state.presents, 0U);
     EXPECT_EQ(callbackCancels, 0U);
-    EXPECT_EQ(callbackArms, 3U);
-    EXPECT_EQ(callbackOnlyCommits, 3U);
+    EXPECT_EQ(callbackArms, 0U);
+    EXPECT_EQ(callbackOnlyCommits, 0U);
     EXPECT_TRUE(activeRuntime->FrameCoordinator()->HasPendingGuiOnlySdr());
     return;
   }
@@ -29426,7 +29431,7 @@ TEST(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
-     InitialSdrCandidateWaitsForExactOutputCallbackBeforeCreatingFeedback)
+     InitialSdrCandidateWaitsOnGpuForExactOutputBeforeCreatingFeedback)
 {
   ASSERT_NE(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY);
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(-4);
