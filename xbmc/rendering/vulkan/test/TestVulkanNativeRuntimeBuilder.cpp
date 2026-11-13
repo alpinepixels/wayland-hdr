@@ -31,8 +31,8 @@
 #include "guilib/Texture.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
-#include "utils/FlightRecorder.h"
 #include "utils/TimeUtils.h"
+#include "utils/FlightRecorder.h"
 
 #include <algorithm>
 #include <array>
