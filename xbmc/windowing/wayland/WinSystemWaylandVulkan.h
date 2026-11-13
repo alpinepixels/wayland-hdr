@@ -565,8 +565,16 @@ private:
     int64_t targetVblankNs{};
     bool submitted{};
     uint32_t holds{};
+    //! Presentation-clock time of the selection, and whether its preparation time was sampled.
+    int64_t selectedNs{};
+    bool preparationSampled{};
   };
   std::optional<LatchWindowTarget> m_latchWindowTarget;
+  //! Learned time from a frame's selection until its output is presentable (fast rise, slow
+  //! decay). Selection plans its target vblank with it, so a target the output cannot reach in
+  //! time is never chosen. 0 until measured.
+  std::atomic<int64_t> m_selectionPreparationNs{0};
+  [[nodiscard]] int64_t SelectionSubmitMarginNs(int64_t refreshNs) const noexcept;
   //! Owner-thread report of the last PresentRender; see ConsumeIdlePresentRender().
   IdlePresentWait m_idlePresentRender{IdlePresentWait::NONE};
   //! With IdlePresentWait::PRESENTATION_RELEASE: time from the end of that pass to the release.

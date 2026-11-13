@@ -1572,6 +1572,18 @@ constexpr int64_t SELECTION_SUBMIT_MARGIN_NS = 2'000'000;
 constexpr int64_t SELECTION_DEFAULT_LATCH_LEAD_NS = 5'000'000;
 } // namespace
 
+int64_t CWinSystemWaylandVulkan::SelectionSubmitMarginNs(int64_t refreshNs) const noexcept
+{
+  // The margin is the time a selected frame needs before it can be submitted. A fixed 2 ms suits
+  // the PQ path; the SDR path composes and runs its output pass first, which can take longer than
+  // a refresh at high rates. Plan with the measured time, never less than the fixed floor.
+  constexpr int64_t PREPARATION_GUARD_NS = 1'000'000;
+  const int64_t learnedNs = m_selectionPreparationNs.load(std::memory_order_acquire);
+  if (learnedNs <= 0)
+    return SELECTION_SUBMIT_MARGIN_NS;
+  return std::clamp(learnedNs + PREPARATION_GUARD_NS, SELECTION_SUBMIT_MARGIN_NS, 3 * refreshNs);
+}
+
 int64_t CWinSystemWaylandVulkan::SelectionLatchLeadNs(int64_t refreshNs) const noexcept
 {
   const int64_t learnedLeadNs = m_presentationLatchLeadNs.load(std::memory_order_acquire);
@@ -1591,8 +1603,8 @@ std::optional<uint64_t> CWinSystemWaylandVulkan::NextSelectionStepDelayNs() cons
     return std::nullopt;
   const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
   const auto stepNs = KODI::WINDOWING::WAYLAND::ComputeNextLatchTargetStepNs(
-      {presentedNs, refreshNs}, nowNs, SelectionLatchLeadNs(refreshNs), SELECTION_SUBMIT_MARGIN_NS,
-      SELECTION_MAXIMUM_SAMPLE_AGE_NS);
+      {presentedNs, refreshNs}, nowNs, SelectionLatchLeadNs(refreshNs),
+      SelectionSubmitMarginNs(refreshNs), SELECTION_MAXIMUM_SAMPLE_AGE_NS);
   if (!stepNs || *stepNs <= nowNs)
     return std::nullopt;
   return static_cast<uint64_t>(*stepNs - nowNs);
@@ -1620,7 +1632,7 @@ float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
     const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
     const auto targetVblankNs = KODI::WINDOWING::WAYLAND::ComputeLatchTargetedVblankNs(
         {presentedNs, refreshNs}, nowNs, SelectionLatchLeadNs(refreshNs),
-        SELECTION_SUBMIT_MARGIN_NS, SELECTION_MAXIMUM_SAMPLE_AGE_NS);
+        SelectionSubmitMarginNs(refreshNs), SELECTION_MAXIMUM_SAMPLE_AGE_NS);
     if (targetVblankNs)
     {
       m_selectedTargetVblankNs.store(*targetVblankNs, std::memory_order_relaxed);
@@ -1656,6 +1668,19 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
   if (refreshNs <= 0 || presentedNs <= 0 || clock_gettime(clockId, &now) != 0)
     return false;
   const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+  // The first time this target's output is presentable measures how long preparation took.
+  if (!m_latchWindowTarget->preparationSampled && m_latchWindowTarget->selectedNs > 0)
+  {
+    m_latchWindowTarget->preparationSampled = true;
+    const int64_t sampleNs = nowNs - m_latchWindowTarget->selectedNs;
+    if (sampleNs > 0 && sampleNs <= 4 * refreshNs)
+    {
+      const int64_t learnedNs = m_selectionPreparationNs.load(std::memory_order_relaxed);
+      m_selectionPreparationNs.store(
+          sampleNs >= learnedNs ? sampleNs : learnedNs - (learnedNs - sampleNs) / 32,
+          std::memory_order_release);
+    }
+  }
   if (nowNs - presentedNs > MAXIMUM_SAMPLE_AGE_NS)
     return false;
   const int64_t releaseNs =
@@ -6412,7 +6437,14 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
     const int64_t selectedTargetVblankNs = m_selectedTargetVblankNs.load(std::memory_order_relaxed);
     if (selectedSource && !retainedNearDueSelected &&
         m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) && selectedTargetVblankNs > 0)
+    {
       m_latchWindowTarget = LatchWindowTarget{*selectedSource, selectedTargetVblankNs};
+      timespec selectedAt{};
+      if (clock_gettime(static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire)),
+                        &selectedAt) == 0)
+        m_latchWindowTarget->selectedNs =
+            static_cast<int64_t>(selectedAt.tv_sec) * 1'000'000'000 + selectedAt.tv_nsec;
+    }
     else
       m_latchWindowTarget.reset();
     const auto* const selectedTarget = selectedSource && runtime->VideoGraph()
