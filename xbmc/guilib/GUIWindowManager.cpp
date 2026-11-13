@@ -1023,6 +1023,9 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
   CGUIMessage msg(GUI_MSG_WINDOW_INIT, 0, 0, currentWindow, iWindowID);
   msg.SetStringParams(params);
   pNewWindow->OnMessage(msg);
+  // The new window may draw nothing over what the previous one drew (fullscreen video), so its
+  // own dirty regions cannot be relied on to replace it. Invalidate, as closing a modal does.
+  MarkDirty();
 //  CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetPreviousWindow(WINDOW_INVALID);
 }
 
@@ -1426,6 +1429,7 @@ void CGUIWindowManager::MarkDirty(const CRect& rect)
          KODI::UTILS::CurrentFlightInputIdentity(), 1, 0, 0, 0, 0, 0, 0, 0});
   }
   m_tracker.MarkDirtyRegion(CDirtyRegion(rect));
+  m_pendingInvalidation.store(true, std::memory_order_release);
 
   CGUIWindow* pWindow = GetWindow(GetActiveWindow());
   if (pWindow)
@@ -1553,6 +1557,7 @@ bool CGUIWindowManager::Render()
     m_tracker.CleanMarkedRegions(10);
 
   CDirtyRegionList dirtyRegions = m_tracker.GetDirtyRegions();
+  m_pendingInvalidation.store(false, std::memory_order_release);
 
   const auto* videoOsd = GetDialog(WINDOW_DIALOG_VIDEO_OSD);
   const bool videoOsdVisible = videoOsd && videoOsd->IsDialogRunning();
@@ -1794,10 +1799,18 @@ void CGUIWindowManager::DeInitialize()
 void CGUIWindowManager::RemoveDialog(int id)
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
-  m_activeDialogs.erase(std::remove_if(m_activeDialogs.begin(), m_activeDialogs.end(),
-                                       [id](const std::shared_ptr<CGUIWindow>& dialog)
-                                       { return dialog->GetID() == id; }),
-                        m_activeDialogs.end());
+  const auto removed =
+      std::remove_if(m_activeDialogs.begin(), m_activeDialogs.end(),
+                     [id](const std::shared_ptr<CGUIWindow>& dialog)
+                     { return dialog->GetID() == id; });
+  if (removed == m_activeDialogs.end())
+    return;
+  m_activeDialogs.erase(removed, m_activeDialogs.end());
+
+  // A removed dialog no longer takes part in Process, so nothing else invalidates the area it
+  // last drew. Invalidate here, on every close path (the ActivateWindow modal path also does this
+  // after Open returns).
+  MarkDirty();
 }
 
 bool CGUIWindowManager::HasModalDialog(bool ignoreClosing) const

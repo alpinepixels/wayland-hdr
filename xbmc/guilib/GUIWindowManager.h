@@ -15,6 +15,7 @@
 #include "guilib/WindowIDs.h"
 #include "messaging/IMessageTarget.h"
 
+#include <atomic>
 #include <deque>
 #include <list>
 #include <memory>
@@ -106,7 +107,14 @@ public:
    *   to run; used by the dirty-driven skip in CApplication::FrameMove
    *   (currently gated to D2P plane and HDR GUI compositing FBO contexts).
    */
-  bool HasDirtyRegions() const { return !m_dirtyregions.empty(); }
+  //! True when this pass's Process reported dirty regions, or when an explicit invalidation
+  //! (MarkDirty) has not yet been consumed by Render. Removing content (a dialog closing, a window
+  //! with nothing to draw replacing another) is reported only through MarkDirty, so callers that
+  //! skip clean GUI frames must see it too.
+  bool HasDirtyRegions() const
+  {
+    return !m_dirtyregions.empty() || m_pendingInvalidation.load(std::memory_order_acquire);
+  }
 
   /*! \brief Rendering of the current window and any dialogs
    Render is called every frame to draw the current window and any dialogs.
@@ -329,4 +337,6 @@ private:
 
   CDirtyRegionList m_dirtyregions;
   CDirtyRegionTracker m_tracker;
+  //! Set by MarkDirty, cleared when Render consumes the tracker.
+  std::atomic<bool> m_pendingInvalidation{false};
 };
