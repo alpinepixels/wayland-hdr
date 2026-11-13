@@ -211,6 +211,25 @@ public:
   //! an admission token.
   [[nodiscard]] bool HasUnconsumedAcceptedVideoInput(
       const VulkanRuntimeFrameInput& input) const noexcept;
+  //! A GUI-content change is not a new decoded video input. This separate, read-only
+  //! gate recognizes a refresh of the *same* exact current video target/ticket when the
+  //! coordinator is idle and new immutable GUI content is available. The runtime owner
+  //! still supplies physical-output eligibility; this grants no presentation permit.
+  [[nodiscard]] bool HasEligibleCurrentGuiRefresh(
+      const VulkanRuntimeFrameInput& input) const noexcept;
+  //! Start only a gate-qualified same-video GUI refresh. Ordinary video, candidate and
+  //! drain admissions continue through ProgressAccepted without changing their meaning.
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressCurrentGuiRefresh(
+      const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Read-only source/ticket provenance for a completed VIDEO_GUI transaction. A queued
+  //! preparation becomes the accepted baseline at adoption, even though StartImpl is skipped.
+  [[nodiscard]] bool HasExactVideoGuiBaselineForDiagnostics(
+      const VideoPictureIdentity& source,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+  {
+    return m_lastVideoGuiTransaction && m_lastVideoGuiTransaction->source == source &&
+           m_lastVideoGuiTransaction->workTicket == std::optional{ticket};
+  }
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Reconcile(
       uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   //! Reconcile only accepted work after the runtime owner revokes an unpresented candidate.

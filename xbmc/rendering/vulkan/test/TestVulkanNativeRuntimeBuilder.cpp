@@ -1492,7 +1492,9 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
                             KODI::VIDEO::GuiColorTransfer::LINEAR,
                             KODI::VIDEO::GuiColorDomainQualification::QUALIFIED},
                         float maximumLinearComponent = 1.0F,
-                        float referenceWhiteNits = 203.0F)
+                        float referenceWhiteNits = 203.0F,
+                        std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket =
+                            std::nullopt)
 {
   auto& producer = graph.Producer();
   const auto context = graph.ExecutionContext();
@@ -1563,7 +1565,7 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
           targetGeneration),
       {KODI::VIDEO::LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE, workGeneration,
        workGeneration},
-      std::nullopt};
+      std::move(workTicket)};
   return producer.Publication().Publish(
              producer.TargetPool(), target, candidate,
              VideoSourceLifetimeIdentity::FromPicture(source)) ==
@@ -4583,13 +4585,51 @@ TEST(VulkanNativeRuntimeBuilderTest,
 
   const VideoPictureIdentity sourceN{1, 101, 1};
   const VideoPictureIdentity sourceNext{1, 102, 1};
-  ASSERT_TRUE(PublishVideoTarget(*videoGraph, *bundle.Foundation(), sourceN, 1, 0));
+  // This legacy SDR fixture previously published ticket-less targets. G2's
+  // current-video refresh predicate intentionally rejects those. Give only
+  // this fixture structurally valid, exact source-matched work provenance;
+  // the test does not manufacture a live RenderManager presentation permit.
+  auto fixtureWorkTicket = [&](const VideoPictureIdentity& source,
+                               uint64_t workGeneration,
+                               std::size_t slotIndex)
+  {
+    KODI::VIDEO::VideoPresentationWorkTicket ticket;
+    ticket.identity = {1, workGeneration};
+    ticket.source = source;
+    ticket.handle = RenderFrameHandle{static_cast<int>(slotIndex), workGeneration};
+    ticket.timelineGeneration = source.timelineGeneration;
+    ticket.schedulerLifecycleGeneration = 1;
+    ticket.rendererLifecycleGeneration = 1;
+    ticket.rendererExecutionGeneration = 7;
+    ticket.runtimeOwnerIdentity = bundle.OwnerInstanceIdentity().value;
+    ticket.runtimeGeneration = bundle.Generation();
+    ticket.executionContextGeneration =
+        bundle.CompositionGraph()->ExecutionContext().contextGeneration;
+    ticket.presentationTargetGeneration = bundle.OutputPresentationTargetGeneration();
+    ticket.presentationTargetIdentity = bundle.OutputPresentationTargetIdentity();
+    ticket.outputPolicyAuthorityIdentity = 1;
+    ticket.outputPolicyGeneration = 1;
+    ticket.rendererPolicyGeneration = 1;
+    ticket.displayPolicyGeneration = 1;
+    ticket.settingsPolicyGeneration = 1;
+    return ticket;
+  };
+  const auto ticketN = fixtureWorkTicket(sourceN, 1, 0);
+  const auto ticketNext = fixtureWorkTicket(sourceNext, 2, 1);
+  ASSERT_TRUE(ticketN.IsValid());
+  ASSERT_TRUE(ticketNext.IsValid());
+  ASSERT_TRUE(PublishVideoTarget(*videoGraph, *bundle.Foundation(), sourceN, 1, 0,
+                                 {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+                                  KODI::VIDEO::GuiColorTransfer::LINEAR,
+                                  KODI::VIDEO::GuiColorDomainQualification::QUALIFIED},
+                                 1.0F, 203.0F, ticketN));
 
   auto runVideoGuiTransaction = [&](const VideoPictureIdentity& source,
                                     uint64_t expectedDrawCount,
                                     VulkanOutputTargetHandle& outputHandle,
                                     VulkanCompositionTargetIdentity& compositionIdentity,
-                                    uint64_t& compositionCompletionValue)
+                                    uint64_t& compositionCompletionValue,
+                                    bool sameSourceGuiRefresh = false)
   {
     ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
     state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
@@ -4650,7 +4690,40 @@ TEST(VulkanNativeRuntimeBuilderTest,
                          firstCompositionCompletionValue);
   ASSERT_TRUE(firstOutputHandle.IsValid());
 
-  ASSERT_TRUE(PublishVideoTarget(*videoGraph, *bundle.Foundation(), sourceNext, 2, 1));
+  // G2: the renderer has *not* decoded or selected a new picture. A new
+  // immutable GUI image must nevertheless compose against sourceN and produce
+  // a second, distinct output, without rewriting the video input identity.
+  auto unchangedVideo = GuiOnlyFrameInput(bundle);
+  unchangedVideo.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  unchangedVideo.videoExpected = true;
+  unchangedVideo.videoFrame = MakeCanonicalVideoFrame(bundle, sourceN, videoGraph.get());
+  EXPECT_FALSE(coordinator.HasUnconsumedAcceptedVideoInput(unchangedVideo));
+  EXPECT_FALSE(coordinator.HasEligibleCurrentGuiRefresh(unchangedVideo));
+  const auto submittedBeforeRefresh = bundle.CompositionGraph()->Executor().SubmissionCount();
+  EXPECT_EQ(coordinator.ProgressCurrentGuiRefresh(unchangedVideo),
+            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submittedBeforeRefresh)
+      << "a repeated content identity must not borrow or submit a duplicate";
+  auto wrongMode = unchangedVideo;
+  wrongMode.compositionMode = VulkanCompositionMode::VIDEO_ONLY;
+  EXPECT_FALSE(coordinator.HasEligibleCurrentGuiRefresh(wrongMode));
+  auto noTicket = unchangedVideo;
+  noTicket.videoFrame->workTicket.reset();
+  EXPECT_FALSE(coordinator.HasEligibleCurrentGuiRefresh(noTicket));
+  VulkanOutputTargetHandle refreshedOutputHandle;
+  VulkanCompositionTargetIdentity refreshedCompositionIdentity;
+  uint64_t refreshedCompletionValue{};
+  runVideoGuiTransaction(sourceN, 2, refreshedOutputHandle, refreshedCompositionIdentity,
+                         refreshedCompletionValue, true);
+  EXPECT_NE(refreshedOutputHandle.targetGeneration, firstOutputHandle.targetGeneration);
+  EXPECT_NE(refreshedCompletionValue, firstCompositionCompletionValue);
+  EXPECT_EQ(videoGraph->Producer().Publication().Current()->source, sourceN);
+
+  ASSERT_TRUE(PublishVideoTarget(*videoGraph, *bundle.Foundation(), sourceNext, 2, 1,
+                                 {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+                                  KODI::VIDEO::GuiColorTransfer::LINEAR,
+                                  KODI::VIDEO::GuiColorDomainQualification::QUALIFIED},
+                                 1.0F, 203.0F, ticketNext));
   auto nextInput = GuiOnlyFrameInput(bundle);
   nextInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
   nextInput.videoExpected = true;
@@ -4703,6 +4776,158 @@ TEST(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(publishedVideoSource.timelineGeneration, sourceNext.timelineGeneration);
 
   videoGraph.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+// G3: a GUI mutation against the same CURRENT HDR picture must enter the real
+// ACTIVE runtime's VIDEO_GUI -> PQ output path without inventing a decoded frame
+// or bypassing source/ticket checks. This fixture consumes the completed PQ
+// publication using its exact lease; it does not forge a Wayland present permit.
+TEST(VulkanNativeRuntimeBuilderTest,
+     ActivePqCurrentGuiRefreshPublishesTwoExactSameSourceOutputs)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  TEST::NativeGraphState state;
+  CWinSystemWaylandVulkan system;
+  auto result = BuildGuiOnlyPqRuntime(state, system);
+  ASSERT_TRUE(result.Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_NE(bundle.PqOutputGraph(), nullptr);
+  ASSERT_EQ(bundle.WaylandTarget()->CommitPresentation(1),
+            VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  ASSERT_TRUE(TEST::VulkanRuntimeBundleTestAccess::SimulateActiveWithInjectedPqTarget(bundle));
+  // The simulated ACTIVE helper bypasses production RealizeOutput and therefore
+  // does not initialise the bundle's realization generation. Mirror the exact
+  // committed Wayland swapchain identity before running active frame work.
+  ASSERT_NE(bundle.SwapchainGeneration(), 0U);
+  TEST::VulkanRuntimeBundleTestAccess::SetOutputTransformForTest(
+      bundle, bundle.OutputTransform(), bundle.OutputTransformGeneration(),
+      bundle.SwapchainGeneration());
+  ASSERT_EQ(bundle.RealizationGeneration(), bundle.SwapchainGeneration());
+  ASSERT_TRUE(bundle.Activate());
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  ASSERT_EQ(bundle.AttachVideoGraph(VideoGraphAttachRequest()).disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  ASSERT_NE(bundle.VideoGraph(), nullptr);
+
+  const VideoPictureIdentity source{8, 71, 4};
+  KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  ticket.identity = {1, 71};
+  ticket.source = source;
+  ticket.handle = RenderFrameHandle{0, 71};
+  ticket.timelineGeneration = source.timelineGeneration;
+  ticket.schedulerLifecycleGeneration = 1;
+  ticket.rendererLifecycleGeneration = 1;
+  ticket.rendererExecutionGeneration = 7;
+  ticket.runtimeOwnerIdentity = bundle.OwnerInstanceIdentity().value;
+  ticket.runtimeGeneration = bundle.Generation();
+  ticket.executionContextGeneration =
+      bundle.CompositionGraph()->ExecutionContext().contextGeneration;
+  ticket.presentationTargetGeneration = bundle.OutputPresentationTargetGeneration();
+  ticket.presentationTargetIdentity = bundle.OutputPresentationTargetIdentity();
+  ticket.outputPolicyAuthorityIdentity = 1;
+  ticket.outputPolicyGeneration = 1;
+  ticket.rendererPolicyGeneration = 1;
+  ticket.displayPolicyGeneration = 1;
+  ticket.settingsPolicyGeneration = 1;
+  ASSERT_TRUE(ticket.IsValid());
+  const KODI::VIDEO::GuiCompositionColorDomain hdrDomain{
+      KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT2020,
+      KODI::VIDEO::GuiColorTransfer::LINEAR,
+      KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  ASSERT_TRUE(PublishVideoTarget(
+      *bundle.VideoGraph(), *bundle.Foundation(), source, 71, 0, hdrDomain,
+      KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
+          static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS)),
+      KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT, ticket));
+  const auto frame = MakeCanonicalVideoFrame(bundle, source);
+  ASSERT_TRUE(frame.IsValid());
+  ASSERT_EQ(frame.workTicket, std::optional{ticket});
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, frame));
+
+  auto progressToPqPublication = [&]() {
+    for (int pass = 0; pass < 24 && !bundle.PqOutputGraph()->Publication().HasCurrent(); ++pass)
+    {
+      state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+      static_cast<void>(bundle.ProgressNativeFrameWork(
+          VulkanNativeProgressOrigin::RENDERER_BEGIN));
+    }
+    return bundle.PqOutputGraph()->Publication().HasCurrent();
+  };
+  auto consumeCompletedPq = [&]() -> uint64_t {
+    auto output = bundle.PqOutputGraph()->Publication().Take();
+    if (!output || !output->IsValid())
+    {
+      ADD_FAILURE() << "expected an exact completed PQ output";
+      return 0;
+    }
+    EXPECT_EQ(output->videoSourceIdentity, std::optional{source});
+    EXPECT_EQ(output->workTicket, std::optional{ticket});
+    const auto generation = output->publicationGeneration;
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    EXPECT_EQ(output->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+    return generation;
+  };
+
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  ASSERT_TRUE(progressToPqPublication());
+  EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_TRUE(bundle.FrameCoordinator()->HasExactVideoGuiBaselineForDiagnostics(source, ticket));
+  const auto firstOutputGeneration = consumeCompletedPq();
+  ASSERT_NE(firstOutputGeneration, 0U);
+  const auto firstCompositionCount = bundle.CompositionGraph()->Executor().SubmissionCount();
+  EXPECT_EQ(bundle.PresentedVideoSourceIdentity(), std::optional{source});
+
+  // No new immutable GUI content: the renderer cannot create duplicate PQ work.
+  static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN));
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), firstCompositionCount);
+  EXPECT_FALSE(bundle.PqOutputGraph()->Publication().HasCurrent());
+
+  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+  ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  auto sameSourceInput = GuiOnlyFrameInput(bundle);
+  // The generic GUI-only helper constructs a synthetic SDR transform. This fixture
+  // runs the ACTIVE PQ runtime, whose accepted VIDEO_GUI baseline carries the
+  // negotiated output transform and exact output/realization generations.
+  // Probe refresh eligibility using those same runtime-owned values, rather than
+  // fabricating a generation mismatch that the production gate must reject.
+  sameSourceInput.outputTransform = bundle.OutputTransform();
+  sameSourceInput.outputTransformGeneration = bundle.OutputTransformGeneration();
+  sameSourceInput.realizationGeneration = bundle.RealizationGeneration();
+  ASSERT_TRUE(sameSourceInput.outputTransform.IsValid());
+  ASSERT_NE(sameSourceInput.outputTransformGeneration, 0U);
+  ASSERT_NE(sameSourceInput.realizationGeneration, 0U);
+  sameSourceInput.videoExpected = true;
+  sameSourceInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  sameSourceInput.videoFrame = frame;
+  ASSERT_FALSE(bundle.FrameCoordinator()->HasUnconsumedAcceptedVideoInput(sameSourceInput));
+  ASSERT_TRUE(bundle.FrameCoordinator()->HasEligibleCurrentGuiRefresh(sameSourceInput));
+  auto wrongTicket = sameSourceInput;
+  ++wrongTicket.videoFrame->workTicket->identity.value;
+  EXPECT_FALSE(bundle.FrameCoordinator()->HasEligibleCurrentGuiRefresh(wrongTicket));
+  auto staleTransform = sameSourceInput;
+  ++staleTransform.outputTransformGeneration;
+  EXPECT_FALSE(bundle.FrameCoordinator()->HasEligibleCurrentGuiRefresh(staleTransform));
+  static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN));
+  EXPECT_FALSE(bundle.FrameCoordinator()->HasEligibleCurrentGuiRefresh(sameSourceInput))
+      << "an already-submitted GUI refresh cannot be admitted again";
+  ASSERT_TRUE(progressToPqPublication());
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(),
+            firstCompositionCount + 1);
+  EXPECT_EQ(bundle.PresentedVideoSourceIdentity(), std::optional{source})
+      << "a GUI refresh does not advance RenderManager video identity";
+  const auto secondOutputGeneration = consumeCompletedPq();
+  EXPECT_GT(secondOutputGeneration, firstOutputGeneration);
+  EXPECT_FALSE(bundle.FrameCoordinator()->HasEligibleCurrentGuiRefresh(sameSourceInput));
+
+  // The fixture consumes already-completed outputs, not WSI feedback; presentation
+  // eligibility remains owned by the existing Wayland/PQ presentation path.
+  EXPECT_EQ(state.presents, 0U);
+  result.bundle.reset();
   g_videoGraphAttachState = nullptr;
 }
 
@@ -24193,6 +24418,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 EXPECT_EQ(adoptedComposition->workTicket,
                           std::optional{futureBPreparationSnapshot->workTicket});
               }
+              EXPECT_TRUE(coordinator->HasExactVideoGuiBaselineForDiagnostics(issue.source,
+                                                                              issue.ticket))
+                  << "adopted speculative VIDEO_GUI must seed G2's exact current-source "
+                     "GUI-refresh baseline without running StartImpl again";
               GTEST_LOG_(INFO) << "H4_PREPARED_VIDEO_GUI_ADOPTED_BY_OWNER source="
                                << issue.source.epoch << ':' << issue.source.sequence << ':'
                                << issue.source.timelineGeneration << " ticket="

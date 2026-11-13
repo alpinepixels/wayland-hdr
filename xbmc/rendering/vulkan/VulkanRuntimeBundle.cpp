@@ -3302,8 +3302,20 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
           "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=PROGRESS_ACCEPTED "
           "stateBefore={}",
           static_cast<int>(m_frameCoordinator->State()));
-    const auto status = m_frameCoordinator->ProgressAccepted(input,
-                                                              diagnosticOpportunityIdentity);
+      // Only the ACTIVE normal owner may admit a same-source GUI refresh. Keep
+      // source changes, candidate execution and drain on the existing video-input
+      // path; neither this check nor the refresh issues a native presentation.
+      const bool currentGuiRefresh =
+          mode == NativeFrameProgressMode::NORMAL && IsActive() &&
+          origin == VulkanNativeProgressOrigin::RENDERER_BEGIN &&
+          m_native.pqOutput && !videoOnly &&
+          !m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input) &&
+          m_frameCoordinator->HasEligibleCurrentGuiRefresh(input);
+      const auto status =
+          currentGuiRefresh
+              ? m_frameCoordinator->ProgressCurrentGuiRefresh(
+                    input, diagnosticOpportunityIdentity)
+              : m_frameCoordinator->ProgressAccepted(input, diagnosticOpportunityIdentity);
       if (progressFlightEnabled)
       {
         progressFlags |= uint64_t{1} << 11;

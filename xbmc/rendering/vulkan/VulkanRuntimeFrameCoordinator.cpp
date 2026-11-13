@@ -598,9 +598,20 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
   const auto adoptedGuiContentGeneration = prepared.guiContent.contentGeneration;
   const auto adoptedSource = snapshot.workTicket.source;
   const auto adoptedTicket = snapshot.workTicket.identity.value;
+  // A prepared composition becomes the accepted current VIDEO_GUI transaction here,
+  // without executing StartImpl(). G2's independent same-video GUI refresh gate reads
+  // this baseline to distinguish new GUI content from the adopted snapshot. Carry the
+  // exact prepared GUI lineage across the ownership transfer; do not substitute the
+  // GUI content that happens to be current at adoption time.
+  const LastVideoGuiTransaction adoptedTransaction{
+      frame.source, frame.workTicket, frame.placement, prepared.guiContent.target,
+      prepared.guiContent.contentGeneration, frame.rendererExecutionGeneration,
+      frame.runtimeGeneration, selectedInput.outputTransformGeneration,
+      selectedInput.realizationGeneration};
   m_compositionTarget.emplace(std::move(*prepared.completed));
   m_preparedVideoGui.reset();
   m_input = selectedInput;
+  m_lastVideoGuiTransaction = adoptedTransaction;
   m_lastAcceptedCompositionMode = VulkanCompositionMode::VIDEO_GUI;
   m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE;
   KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
@@ -635,6 +646,70 @@ bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
          candidate.rendererExecutionGeneration != accepted.rendererExecutionGeneration ||
          candidate.runtimeGeneration != accepted.runtimeGeneration ||
          candidate.workTicket != accepted.workTicket;
+}
+
+bool VulkanRuntimeFrameCoordinator::HasEligibleCurrentGuiRefresh(
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  // This is deliberately not part of HasUnconsumedAcceptedVideoInput: drain and
+  // candidate execution use that video-only contract. GUI mutation is independently
+  // eligible only after a successful VIDEO_GUI transaction against this exact source.
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui || !m_video ||
+      !m_composition || (!m_pqOutput && !m_output) || m_pendingVideo || m_preparedVideoGui ||
+      !m_lastVideoGuiTransaction || !m_input.videoFrame || !input.videoExpected ||
+      input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !input.videoFrame ||
+      !input.videoFrame->IsValid() || !input.videoFrame->workTicket ||
+      !input.outputTransform.IsValid())
+    return false;
+
+  const auto& frame = *input.videoFrame;
+  const auto& accepted = *m_input.videoFrame;
+  const auto& previous = *m_lastVideoGuiTransaction;
+  if (m_lastAcceptedCompositionMode != VulkanCompositionMode::VIDEO_GUI ||
+      frame.source != accepted.source || frame.workTicket != accepted.workTicket ||
+      frame.source != previous.source || frame.workTicket != previous.workTicket ||
+      frame.placement != previous.placement ||
+      frame.rendererExecutionGeneration != previous.rendererExecutionGeneration ||
+      frame.runtimeGeneration != previous.runtimeGeneration ||
+      input.outputTransformGeneration != previous.outputTransformGeneration ||
+      input.realizationGeneration != previous.realizationGeneration ||
+      frame.rendererExecutionGeneration == 0 || frame.runtimeGeneration == 0 ||
+      input.outputTransformGeneration == 0 || input.realizationGeneration == 0 ||
+      !frame.geometry)
+    return false;
+
+  // Being resource-readable does not grant output authority. Recheck the
+  // producer's *exact* current video target before acquiring any GUI/video lease.
+  const auto* target = m_video->Producer().Publication().FindExact(frame.source);
+  if (!target || !target->IsStructurallyValid() ||
+      target->workTicket != frame.workTicket ||
+      !target->IsCurrentFor(m_composition->ExecutionContext(), frame.source,
+                            frame.geometry->compositionResourceIdentity.targetGeneration,
+                            frame.geometry->compositionResourceIdentity.imageGeneration))
+    return false;
+
+  // The GUI target's lease slotGeneration changes on each borrow and is not
+  // content identity. A different physical GUI target, or a newer completed
+  // content generation on the same target, is a new immutable snapshot.
+  const auto gui = m_gui->Targets().CurrentContentIdentity();
+  if (!gui || gui->target.executionContext != m_composition->ExecutionContext())
+    return false;
+  const auto& prior = previous.guiTarget;
+  const bool sameBacking = gui->target.poolGeneration == prior.poolGeneration &&
+                           gui->target.slot == prior.slot &&
+                           gui->target.executionContext == prior.executionContext &&
+                           gui->target.targetGeneration == prior.targetGeneration;
+  return !sameBacking || gui->contentGeneration > previous.guiContentGeneration;
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressCurrentGuiRefresh(
+    const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity) noexcept
+{
+  if (!HasEligibleCurrentGuiRefresh(input))
+    return m_state;
+  // StartImpl retains all nine GUI provenance fields and uses the original
+  // completed-video stable read, composition and PQ output-lease contracts.
+  return ProgressAccepted(input, diagnosticOpportunityIdentity);
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
