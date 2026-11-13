@@ -32,7 +32,7 @@ namespace KODI::VIDEO
 // gate's supported storage/shift/alignment contract changes so a host capture
 // can identify the exact resolver contract that produced it.
 inline constexpr char VIDEO_SIGNAL_ENVELOPE_PACKING_POLICY_VERSION[] =
-    "YUV_IMPORTED_PACKING_EXACT_SOFTWARE_LSB_HARDWARE_P010_V2";
+    "YUV_IMPORTED_PACKING_EXACT_SOFTWARE_LSB_HARDWARE_NV12_P010_V3";
 
 enum class LinearSignalEnvelopePolicyKind
 {
@@ -1242,17 +1242,21 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
     diagnostics.sourceHardwareImportLayoutEvaluated =
         source.layout.kind == VideoSourceLayoutKind::HARDWARE_PLANES;
     const bool importedPackingMatches = HasExactImportedPacking(source, request.importedLayout);
+    const bool exactHardwareNV12Layout =
+        IsExactHardwareEightInEightNV12Representation(source, request.importedLayout);
     const bool exactHardwareP010Layout =
         IsExactHardwareTenInSixteenP010Representation(source, request.importedLayout);
     diagnostics.sourceHardwareImportLayoutValid =
-        source.layout.kind != VideoSourceLayoutKind::HARDWARE_PLANES || exactHardwareP010Layout;
+        source.layout.kind != VideoSourceLayoutKind::HARDWARE_PLANES || exactHardwareNV12Layout ||
+        exactHardwareP010Layout;
     diagnostics.sourceBitShiftSupportedEvaluated = true;
     const bool softwareLsbPacking =
         source.layout.kind == VideoSourceLayoutKind::SOFTWARE_PLANES &&
         source.layout.packing.bitShift == 0 &&
         source.layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED;
     const bool supportedImportedPacking = importedPackingMatches &&
-                                          (softwareLsbPacking || exactHardwareP010Layout);
+                                          (softwareLsbPacking || exactHardwareNV12Layout ||
+                                           exactHardwareP010Layout);
     diagnostics.sourceBitShiftSupported = supportedImportedPacking;
     diagnostics.sourceAlignmentSupportedEvaluated = true;
     diagnostics.sourceAlignmentSupported = supportedImportedPacking;

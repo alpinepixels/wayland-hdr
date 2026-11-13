@@ -199,6 +199,17 @@ VideoSourceColorState HardwareP010SdrSource(VideoColorRange range)
   return source;
 }
 
+VideoSourceColorState HardwareNv12SdrSource(uint32_t width = 7680, uint32_t height = 4320)
+{
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                                          VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto source = BuildUnknownVideoSourceColorState(width, height, width, height, AV_PIX_FMT_NV12,
+                                                  encoding);
+  source.classification = VideoSourceClassification::SDR;
+  source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  return source;
+}
+
 VideoSignalContainmentQualification Hdr10ContainmentEvidence(const VideoColorRenderRequest& request,
                                                              uint64_t targetGeneration,
                                                              uint64_t operationGeneration)
@@ -938,7 +949,7 @@ TEST(TestVulkanSignalEnvelopePolicy, HostShapeTenBitLsbInSixteenBitSourceQualifi
 {
   const auto source = HostShapeTenBitYuvSource();
   EXPECT_STREQ(VIDEO_SIGNAL_ENVELOPE_PACKING_POLICY_VERSION,
-               "YUV_IMPORTED_PACKING_EXACT_SOFTWARE_LSB_HARDWARE_P010_V2");
+               "YUV_IMPORTED_PACKING_EXACT_SOFTWARE_LSB_HARDWARE_NV12_P010_V3");
   ASSERT_TRUE(source.IsStructurallyValid());
   ASSERT_TRUE(source.layout.packing.IsStructurallyValid());
 
@@ -1174,6 +1185,174 @@ TEST(TestVulkanSignalEnvelopePolicy, ExactHardwareP010SdrPackingQualifies)
   EXPECT_EQ(decision.diagnostics.lumaCodeInterval.maximum, 940.0);
   EXPECT_EQ(decision.diagnostics.chromaCodeInterval.minimum, 64.0);
   EXPECT_EQ(decision.diagnostics.chromaCodeInterval.maximum, 960.0);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, ExactEightKHardwareNv12SdrPackingQualifies)
+{
+  const auto source = HardwareNv12SdrSource();
+  ASSERT_TRUE(source.IsStructurallyValid());
+  ASSERT_TRUE(source.layout.packing.IsStructurallyValid());
+  ASSERT_TRUE(source.layout.pixelStructure.IsStructurallyValid());
+  EXPECT_EQ(source.layout.pixelFormat, AV_PIX_FMT_NV12);
+  EXPECT_EQ(source.layout.decodedWidth, 7680U);
+  EXPECT_EQ(source.layout.decodedHeight, 4320U);
+  EXPECT_EQ(source.layout.pixelStructure.organization, VideoSourcePixelOrganization::YUV);
+  EXPECT_TRUE(source.layout.pixelStructure.chromaSubsampling.applicable);
+  EXPECT_EQ(source.layout.pixelStructure.chromaSubsampling.widthShift, 1);
+  EXPECT_EQ(source.layout.pixelStructure.chromaSubsampling.heightShift, 1);
+  EXPECT_EQ(source.layout.pixelStructure.alpha.presence, VideoSourceAlphaPresence::ABSENT);
+  EXPECT_EQ(source.layout.sampleDepth, 8);
+  EXPECT_EQ(source.layout.storageDepth, 8);
+  EXPECT_EQ(source.layout.packing.sampleDepth, 8);
+  EXPECT_EQ(source.layout.packing.storageDepth, 8);
+  EXPECT_EQ(source.layout.packing.bitShift, 0);
+  EXPECT_EQ(source.layout.packing.alignment, VideoSamplePacking::LSB_ALIGNED);
+
+  const auto request = QualifiedSdrRequest(source);
+  ASSERT_TRUE(IsExactHardwareEightInEightNV12Representation(source, request.importedLayout));
+  ASSERT_EQ(request.importedLayout.importedTextureCount, 2);
+  EXPECT_EQ(request.importedLayout.planes[0].componentCount, 1);
+  EXPECT_EQ(request.importedLayout.planes[0].widthShift, 0);
+  EXPECT_EQ(request.importedLayout.planes[0].heightShift, 0);
+  EXPECT_EQ(request.importedLayout.planes[1].componentCount, 2);
+  EXPECT_EQ(request.importedLayout.planes[1].widthShift, 1);
+  EXPECT_EQ(request.importedLayout.planes[1].heightShift, 1);
+
+  const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 7680, 4320,
+                                                         true, 18);
+  ASSERT_TRUE(decision.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure)
+      << " hardwareLayout=" << decision.diagnostics.sourceHardwareImportLayoutValid
+      << " shift=" << decision.diagnostics.sourceBitShiftSupported
+      << " alignment=" << decision.diagnostics.sourceAlignmentSupported;
+  EXPECT_TRUE(decision.diagnostics.sourceHardwareImportLayoutValid);
+  EXPECT_TRUE(decision.diagnostics.sourceComponentIntervalValid);
+  EXPECT_TRUE(decision.diagnostics.sourceBitShiftSupported);
+  EXPECT_TRUE(decision.diagnostics.sourceAlignmentSupported);
+  EXPECT_TRUE(decision.diagnostics.sourceRangeSupported);
+  EXPECT_TRUE(decision.envelope.IsKnown());
+  EXPECT_EQ(decision.diagnostics.lumaCodeInterval.minimum, 16.0);
+  EXPECT_EQ(decision.diagnostics.lumaCodeInterval.maximum, 235.0);
+  EXPECT_EQ(decision.diagnostics.chromaCodeInterval.minimum, 16.0);
+  EXPECT_EQ(decision.diagnostics.chromaCodeInterval.maximum, 240.0);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, HardwareNv12NearMissLayoutsAndSourceFactsFailClosed)
+{
+  const auto canonical = HardwareNv12SdrSource();
+  const auto assertRejected = [](VideoSourceColorState source, const char* label,
+                                 bool representationMustReject = true)
+  {
+    auto request = QualifiedSdrRequest(source);
+    const auto decision = ResolveVideoSignalEnvelopePolicy(
+        source, request, GainEvidence, source.layout.visibleWidth, source.layout.visibleHeight,
+        true, 18);
+    if (representationMustReject)
+    {
+      EXPECT_FALSE(IsExactHardwareEightInEightNV12Representation(source, request.importedLayout))
+          << label;
+    }
+    EXPECT_FALSE(decision.IsQualified()) << label;
+    EXPECT_FALSE(decision.envelope.IsKnown()) << label;
+  };
+
+  auto wrongFormat = canonical;
+  wrongFormat.layout.pixelFormat = AV_PIX_FMT_YUV420P;
+  assertRejected(wrongFormat, "wrong-source-format");
+
+  auto wrongChroma = canonical;
+  wrongChroma.layout.pixelStructure.chromaSubsampling.widthShift = 0;
+  assertRejected(wrongChroma, "wrong-source-chroma-subsampling");
+
+  auto wrongComponentPlane = canonical;
+  wrongComponentPlane.layout.pixelStructure.components[1].planeIndex = 0;
+  assertRejected(wrongComponentPlane, "wrong-component-plane");
+
+  auto wrongDepth = canonical;
+  wrongDepth.layout.sampleDepth = 10;
+  wrongDepth.layout.storageDepth = 16;
+  wrongDepth.layout.packing = {10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
+  assertRejected(wrongDepth, "unsupported-depth-and-storage");
+
+  auto nonzeroShift = canonical;
+  nonzeroShift.layout.packing.bitShift = 1;
+  assertRejected(nonzeroShift, "nonzero-shift");
+
+  auto wrongAlignment = canonical;
+  wrongAlignment.layout.packing.alignment = VideoSamplePacking::MSB_ALIGNED;
+  assertRejected(wrongAlignment, "unsupported-alignment");
+
+  auto wrongRange = canonical;
+  wrongRange.encoding.range = VideoColorRange::UNKNOWN;
+  assertRejected(wrongRange, "unknown-range", false);
+
+  auto wrongPrimaries = canonical;
+  wrongPrimaries.encoding.primaries = AVCOL_PRI_BT2020;
+  assertRejected(wrongPrimaries, "wrong-primaries", false);
+
+  auto wrongTransfer = canonical;
+  wrongTransfer.encoding.transfer = AVCOL_TRC_SMPTE2084;
+  assertRejected(wrongTransfer, "wrong-transfer", false);
+
+  auto wrongMatrix = canonical;
+  wrongMatrix.encoding.matrix = AVCOL_SPC_SMPTE170M;
+  assertRejected(wrongMatrix, "wrong-matrix", false);
+
+  auto unexpectedAlpha = canonical;
+  unexpectedAlpha.layout.pixelStructure.alpha = {VideoSourceAlphaPresence::PRESENT,
+                                                 VideoSourceAlphaAssociation::STRAIGHT};
+  assertRejected(unexpectedAlpha, "unexpected-alpha");
+
+  auto wrongSourcePlaneCount = canonical;
+  wrongSourcePlaneCount.layout.planeCount = 1;
+  assertRejected(wrongSourcePlaneCount, "wrong-source-plane-count");
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, HardwareNv12RejectsImportedTopologyAndIdentityDrift)
+{
+  const auto source = HardwareNv12SdrSource();
+  auto request = QualifiedSdrRequest(source);
+  auto reject = [&]
+  {
+    const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 7680,
+                                                           4320, true, 18);
+    EXPECT_FALSE(decision.IsQualified());
+    EXPECT_FALSE(decision.envelope.IsKnown());
+    EXPECT_EQ(decision.diagnostics.failure,
+              VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
+  };
+
+  request.importedLayout.importedTextureCount = 1;
+  request.importedLayout.libplaceboPlaneCount = 1;
+  reject();
+
+  request = QualifiedSdrRequest(source);
+  request.importedLayout.planes[1].componentCount = 1;
+  reject();
+
+  request = QualifiedSdrRequest(source);
+  request.importedLayout.planes[1].widthShift = 0;
+  reject();
+
+  request = QualifiedSdrRequest(source);
+  request.importedLayout.packing.storageDepth = 16;
+  reject();
+
+  request = QualifiedSdrRequest(source);
+  request.identity.sequence = 0;
+  const auto invalidIdentity = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 7680,
+                                                                4320, true, 18);
+  EXPECT_FALSE(invalidIdentity.IsQualified());
+  EXPECT_EQ(invalidIdentity.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::REQUEST_INVALID);
+
+  request = QualifiedSdrRequest(source);
+  request.outputEnvironment->displayGeneration++;
+  const auto staleEnvironment = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence,
+                                                                 7680, 4320, true, 18);
+  EXPECT_FALSE(staleEnvironment.IsQualified());
+  EXPECT_EQ(staleEnvironment.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::GENERATION_MISMATCH);
 }
 
 TEST(TestVulkanSignalEnvelopePolicy, HardwareP010SdrRejectsMismatchedImporterPacking)

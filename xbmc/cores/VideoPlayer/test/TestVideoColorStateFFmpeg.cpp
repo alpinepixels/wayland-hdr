@@ -14,6 +14,7 @@
 #include "cores/VideoPlayer/DVDStreamInfo.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
+#include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 
 extern "C"
 {
@@ -1425,6 +1426,58 @@ TEST(TestVideoColorStateFFmpeg, VaapiP010Hdr10FrameProducesExactHardwareImportQu
   const auto qualified = KODI::VIDEO::LIBPLACEBO::ToQualifiedImportedLayout(*imported);
   ASSERT_TRUE(qualified);
   EXPECT_TRUE(IsExactHardwareTenInSixteenP010Import(source, *qualified));
+}
+
+TEST(TestVideoColorStateFFmpeg,
+     VulkanVideoNv12FrameNormalizesToExactHardwareImportQualification)
+{
+  FrameContext input;
+  input.frame->width = 7680;
+  input.frame->height = 4320;
+  input.frame->format = AV_PIX_FMT_VULKAN;
+  input.frame->color_primaries = AVCOL_PRI_BT709;
+  input.frame->color_trc = AVCOL_TRC_BT709;
+  input.frame->colorspace = AVCOL_SPC_BT709;
+  input.frame->color_range = AVCOL_RANGE_UNSPECIFIED;
+  input.codec->coded_width = 7680;
+  input.codec->coded_height = 4320;
+  input.codec->sw_pix_fmt = AV_PIX_FMT_NV12;
+
+  AVBufferRef* framesRef = av_buffer_allocz(sizeof(AVHWFramesContext));
+  ASSERT_NE(framesRef, nullptr);
+  auto* framesContext = reinterpret_cast<AVHWFramesContext*>(framesRef->data);
+  framesContext->format = AV_PIX_FMT_VULKAN;
+  framesContext->sw_format = AV_PIX_FMT_NV12;
+  input.frame->hw_frames_ctx = framesRef;
+
+  const VideoSourceColorState source =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_TRUE(source.IsStructurallyValid());
+  EXPECT_EQ(source.classification, VideoSourceClassification::SDR);
+  EXPECT_EQ(source.encoding.primaries, AVCOL_PRI_BT709);
+  EXPECT_EQ(source.encoding.transfer, AVCOL_TRC_BT709);
+  EXPECT_EQ(source.encoding.matrix, AVCOL_SPC_BT709);
+  EXPECT_EQ(source.encoding.range, VideoColorRange::LIMITED);
+  EXPECT_EQ(source.encodingProvenance.range, VideoColorFactOrigin::DEFAULTED_YUV_RANGE);
+  EXPECT_EQ(source.layout.kind, VideoSourceLayoutKind::HARDWARE_PLANES);
+  EXPECT_EQ(source.layout.pixelFormat, AV_PIX_FMT_NV12);
+  EXPECT_EQ(source.layout.sampleDepth, 8);
+  EXPECT_EQ(source.layout.storageDepth, 8);
+  EXPECT_EQ(source.layout.packing.bitShift, 0);
+  EXPECT_EQ(source.layout.packing.alignment, VideoSamplePacking::LSB_ALIGNED);
+  ASSERT_EQ(source.layout.pixelStructure.planeCount, 2);
+  ASSERT_EQ(source.layout.pixelStructure.componentCount, 3);
+  EXPECT_EQ(source.layout.pixelStructure.planes[0].componentCount, 1);
+  EXPECT_EQ(source.layout.pixelStructure.planes[1].componentCount, 2);
+
+  const auto decoded = DescribeDecodedImage(source.layout);
+  ASSERT_TRUE(decoded.has_value());
+  const auto imported =
+      KODI::VIDEO::LIBPLACEBO::DescribeLibplaceboImportedResourceLayout(*decoded);
+  ASSERT_TRUE(imported.has_value());
+  const auto qualified = KODI::VIDEO::LIBPLACEBO::ToQualifiedImportedLayout(*imported);
+  ASSERT_TRUE(qualified.has_value());
+  EXPECT_TRUE(IsExactHardwareEightInEightNV12Representation(source, *qualified));
 }
 
 TEST(TestVideoColorStateFFmpeg, NonFfmpegProducerGetsDeterministicUnknownState)

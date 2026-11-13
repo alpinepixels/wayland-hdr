@@ -7,6 +7,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 #include "rendering/vulkan/VulkanLibplaceboProducerBundle.h"
+#include "rendering/vulkan/decode/VulkanDecodedPicture.h"
 
 #include <cmath>
 #include <limits>
@@ -18,6 +19,8 @@
 extern "C"
 {
 #include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vulkan.h>
 }
 
 using namespace KODI::RENDERING;
@@ -67,6 +70,63 @@ struct State
 };
 
 State* g_state{};
+
+void FreeTestVulkanFramesContext(void*, uint8_t* data)
+{
+  auto* frames = reinterpret_cast<AVHWFramesContext*>(data);
+  av_freep(&frames->hwctx);
+  av_free(data);
+}
+
+std::shared_ptr<KODI::RENDERING::VULKAN::DECODE::VulkanDecodedPicture>
+MakeVulkanDecodedNv12Picture()
+{
+  auto* frames = static_cast<AVHWFramesContext*>(av_mallocz(sizeof(AVHWFramesContext)));
+  if (!frames)
+    return {};
+  auto* vkFrames = static_cast<AVVulkanFramesContext*>(av_mallocz(sizeof(AVVulkanFramesContext)));
+  if (!vkFrames)
+  {
+    av_free(frames);
+    return {};
+  }
+  frames->hwctx = vkFrames;
+  frames->sw_format = AV_PIX_FMT_NV12;
+  frames->width = 16;
+  frames->height = 8;
+  vkFrames->format[0] = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+  AVBufferRef* framesRef = av_buffer_create(reinterpret_cast<uint8_t*>(frames), sizeof(*frames),
+                                            FreeTestVulkanFramesContext, nullptr, 0);
+  if (!framesRef)
+  {
+    FreeTestVulkanFramesContext(nullptr, reinterpret_cast<uint8_t*>(frames));
+    return {};
+  }
+
+  AVFrame* frame = av_frame_alloc();
+  if (!frame)
+  {
+    av_buffer_unref(&framesRef);
+    return {};
+  }
+  frame->format = AV_PIX_FMT_VULKAN;
+  frame->width = 16;
+  frame->height = 8;
+  frame->hw_frames_ctx = framesRef;
+  frame->buf[0] = av_buffer_allocz(sizeof(AVVkFrame));
+  if (!frame->buf[0])
+  {
+    av_frame_free(&frame);
+    return {};
+  }
+  frame->data[0] = frame->buf[0]->data;
+  auto* vkFrame = reinterpret_cast<AVVkFrame*>(frame->data[0]);
+  vkFrame->img[0] = reinterpret_cast<VkImage>(uintptr_t{0x901});
+  vkFrame->sem[0] = reinterpret_cast<VkSemaphore>(uintptr_t{0x902});
+  auto picture = KODI::RENDERING::VULKAN::DECODE::VulkanDecodedPicture::Retain(frame);
+  av_frame_free(&frame);
+  return picture;
+}
 
 pl_log CreateLog(int, const pl_log_params*) { return &g_state->log; }
 void DestroyLog(pl_log*) {}
@@ -353,6 +413,16 @@ public:
                 imported.layout.planes[index].componentMapping.end(),
                 std::begin(plane.plane.component_mapping));
     }
+    if (Kind() == LibplaceboFrameImporterKind::VULKAN_FRAME)
+    {
+      // Vulkan importers expose planes through the mapped frame contract;
+      // the source-frame builder intentionally rejects a Vulkan-kind bundle
+      // that only carries generic software-style plane entries.
+      imported.mappedFrame = std::make_unique<pl_frame>();
+      imported.mappedFrame->num_planes = static_cast<int>(imported.planes.size());
+      for (std::size_t index = 0; index < imported.planes.size(); ++index)
+        imported.mappedFrame->planes[index] = imported.planes[index].plane;
+    }
     return {LibplaceboOperationStatus::SUCCESS, std::move(imported)};
   }
   LibplaceboFrameImportAdmission CanImportSecondary(
@@ -615,6 +685,26 @@ VideoColorRenderRequest YuvDirectRequest()
   request.importedLayout.libplaceboPlaneCount = 3;
   request.importedLayout.planes = {{{1, 0, 0}, {1, 1, 1}, {1, 1, 1}}};
   request.importedLayout.packing = request.source.layout.packing;
+  return request;
+}
+
+VideoColorRenderRequest HardwareNv12DirectRequest()
+{
+  auto request = YuvDirectRequest();
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                                          VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  request.source = BuildUnknownVideoSourceColorState(16, 8, 16, 8, AV_PIX_FMT_NV12, encoding);
+  request.source.classification = VideoSourceClassification::SDR;
+  request.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  request.visibleCrop = {};
+  request.importedLayout = {};
+  request.importedLayout.packing = request.source.layout.packing;
+  request.importedLayout.importedTextureCount = 2;
+  request.importedLayout.libplaceboPlaneCount = 2;
+  request.importedLayout.planes[0] = {1, 0, 0};
+  request.importedLayout.planes[1] = {2, 1, 1};
+  request.outputEnvironment->displayGeneration = request.displayGeneration;
+  request.outputEnvironment->settingsGeneration = request.settingsGeneration;
   return request;
 }
 
@@ -1714,6 +1804,84 @@ TEST(VulkanLibplaceboProducerBundleTest,
   EXPECT_FLOAT_EQ(published->signalEnvelope.minimumLinearComponent, 0.0F);
   EXPECT_GT(published->signalEnvelope.maximumLinearComponent, 1.0F);
   EXPECT_TRUE(std::isfinite(published->signalEnvelope.maximumLinearComponent));
+  bundle.reset();
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     HardwareNv12DirectProducerPublishesKnownSourceEnvelopeAfterCompletion)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto created = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+  ASSERT_TRUE(created.Succeeded());
+  auto bundle = std::move(created.bundle);
+  auto color = HardwareNv12DirectRequest();
+  RendererColorCapabilities rendererCapabilities;
+  rendererCapabilities.generation = color.rendererGeneration;
+  rendererCapabilities.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  rendererCapabilities.renderTargetMode = bundle->ColorMode();
+  DisplayColorCapabilities displayCapabilities;
+  displayCapabilities.generation = color.displayGeneration;
+  displayCapabilities.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  VideoColorPolicySettings policySettings;
+  policySettings.generation = color.settingsGeneration;
+  const auto policy = ResolveVideoColorPolicy(
+      {color.source, SourceScanMode::PROGRESSIVE}, rendererCapabilities, displayCapabilities,
+      policySettings);
+  ASSERT_EQ(policy.execution, ColorExecutionDisposition::DIRECT);
+  color.processing = policy.processing;
+  color.desiredOutput = policy.desiredOutput;
+  color.disposition = policy.disposition;
+  color.execution = policy.execution;
+  color.safeFallbackExecution = policy.safeFallbackExecution;
+  color.reason = policy.reason;
+  SourceImporter importer;
+  importer.kind = LibplaceboFrameImporterKind::VULKAN_FRAME;
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+  picture.vulkanDecodedPicture = MakeVulkanDecodedNv12Picture();
+  ASSERT_NE(picture.vulkanDecodedPicture, nullptr);
+  const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                      RendererFieldPass::FRAME};
+
+  ASSERT_TRUE(color.IsGenerationQualified());
+  ASSERT_TRUE(DirectExecution(color).IsGenerationQualified());
+  ASSERT_TRUE(IsExactHardwareEightInEightNV12Representation(color.source,
+                                                             color.importedLayout));
+  const auto render = bundle->ExecuteProduction(picture, DirectExecution(color), field, color,
+                                                importer, 16, 8);
+  ASSERT_EQ(render.status, LibplaceboOperationStatus::SUCCESS)
+      << "status=" << static_cast<int>(render.status)
+      << " rejection=" << render.rejectionPredicate
+      << " boundary=" << render.rejectionBoundary;
+  ASSERT_TRUE(render.work.IsValid());
+  ASSERT_TRUE(render.reconstructionGain.IsValid());
+  ASSERT_NE(bundle->Target(), nullptr);
+  const auto targetGeneration = bundle->Target()->Descriptor().identity.targetGeneration;
+  const auto envelope = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, render.reconstructionGain, 16, 8, true,
+      targetGeneration, {}, render.work.workGeneration);
+  ASSERT_TRUE(envelope.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(envelope.diagnostics.failure);
+  ASSERT_TRUE(envelope.envelope.IsKnown());
+
+  state.completionCounter = state.submittedMarker;
+  ASSERT_EQ(ReconcileAtIdentityLifetime(
+                *bundle, picture.identity,
+                {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+                 GuiColorDomainQualification::QUALIFIED})
+                .status,
+            RendererCompletionReconcileStatus::SUCCESS);
+  const auto publication = bundle->Publication().Current();
+  ASSERT_TRUE(publication);
+  EXPECT_EQ(publication->source, picture.identity);
+  EXPECT_TRUE(publication->signalEnvelope.IsKnown());
+  EXPECT_TRUE(publication->signalEnvelope.IsAssociatedWith(publication->targetGeneration));
+  EXPECT_EQ(publication->signalEnvelope.provenance,
+            LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT);
   bundle.reset();
   g_state = nullptr;
 }

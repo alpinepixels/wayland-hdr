@@ -68,6 +68,69 @@ struct VideoColorImportedLayout
          imported.packing.alignment == packing.alignment;
 }
 
+// This is execution-realization evidence for the canonical hardware NV12
+// representation. Keep it separate from generic 8-bit hardware YUV: the
+// source descriptor must describe Y in plane 0 and interleaved Cb/Cr in plane
+// 1, and the imported resource must retain that exact two-plane topology.
+// Actual libplacebo channel mapping and plane extents are checked later by
+// LibplaceboSourceFrameDescription/SourceFrameBuilder.
+[[nodiscard]] inline bool IsExactHardwareEightInEightNV12Representation(
+    const VideoSourceColorState& source, const VideoColorImportedLayout& imported) noexcept
+{
+  const auto& layout = source.layout;
+  const auto& structure = layout.pixelStructure;
+  if (!source.IsStructurallyValid() || layout.kind != VideoSourceLayoutKind::HARDWARE_PLANES ||
+      layout.pixelFormat != AV_PIX_FMT_NV12 ||
+      structure.organization != VideoSourcePixelOrganization::YUV ||
+      !structure.chromaSubsampling.applicable || structure.chromaSubsampling.widthShift != 1 ||
+      structure.chromaSubsampling.heightShift != 1 ||
+      structure.alpha.presence != VideoSourceAlphaPresence::ABSENT || layout.sampleDepth != 8 ||
+      layout.storageDepth != 8 || layout.packing.sampleDepth != 8 ||
+      layout.packing.storageDepth != 8 || layout.packing.bitShift != 0 ||
+      layout.packing.alignment != VideoSamplePacking::LSB_ALIGNED ||
+      !structure.IsStructurallyValid() || structure.planeCount != 2 ||
+      structure.componentCount != 3 || structure.planes[0].componentCount != 1 ||
+      structure.planes[0].widthShift != 0 || structure.planes[0].heightShift != 0 ||
+      structure.planes[1].componentCount != 2 || structure.planes[1].widthShift != 1 ||
+      structure.planes[1].heightShift != 1 || !HasExactImportedPacking(source, imported) ||
+      imported.importedTextureCount != 2 || imported.libplaceboPlaneCount != 2 ||
+      imported.planes[0].componentCount != 1 || imported.planes[0].widthShift != 0 ||
+      imported.planes[0].heightShift != 0 || imported.planes[1].componentCount != 2 ||
+      imported.planes[1].widthShift != 1 || imported.planes[1].heightShift != 1)
+    return false;
+
+  bool luma{};
+  bool chromaBlue{};
+  bool chromaRed{};
+  for (uint8_t index = 0; index < structure.componentCount; ++index)
+  {
+    const auto& component = structure.components[index];
+    if (component.sampleDepth != 8 || component.bitShift != 0)
+      return false;
+    switch (component.semantic)
+    {
+      case VideoSourceComponentSemantic::LUMA:
+        if (component.planeIndex != 0 || component.byteOffset != 0 || component.byteStep != 1)
+          return false;
+        luma = true;
+        break;
+      case VideoSourceComponentSemantic::CHROMA_BLUE:
+        if (component.planeIndex != 1 || component.byteOffset != 0 || component.byteStep != 2)
+          return false;
+        chromaBlue = true;
+        break;
+      case VideoSourceComponentSemantic::CHROMA_RED:
+        if (component.planeIndex != 1 || component.byteOffset != 1 || component.byteStep != 2)
+          return false;
+        chromaRed = true;
+        break;
+      default:
+        return false;
+    }
+  }
+  return luma && chromaBlue && chromaRed;
+}
+
 // This is execution-realization evidence for the one currently qualified
 // hardware P010 representation. Keep qualification expressed in canonical
 // source/import facts, never in an AVPixelFormat or DRM-format table.

@@ -1407,6 +1407,58 @@ TEST(LibplaceboSourceFrameBuilderTest,
 }
 
 TEST(LibplaceboSourceFrameBuilderTest,
+     HardwareNv12DescriptionRequiresExactLumaAndInterleavedChromaMapping)
+{
+  auto request = MakeRequest(AV_PIX_FMT_NV12);
+  request.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  request.source.layout.pixelStructure = *DescribeVideoSourcePixelStructure(AV_PIX_FMT_NV12);
+  ASSERT_TRUE(request.source.IsStructurallyValid());
+  const auto decoded = DescribeDecodedImage(request.source.layout);
+  ASSERT_TRUE(decoded.has_value());
+  const auto imported = DescribeLibplaceboImportedResourceLayout(*decoded);
+  ASSERT_TRUE(imported.has_value());
+  ASSERT_EQ(imported->planes.size(), 2U);
+  EXPECT_EQ(imported->planes[0].componentMapping[0], PL_CHANNEL_Y);
+  EXPECT_EQ(imported->planes[1].componentMapping[0], PL_CHANNEL_CB);
+  EXPECT_EQ(imported->planes[1].componentMapping[1], PL_CHANNEL_CR);
+
+  pl_frame frame{};
+  ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(request, *imported, frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_BT_709);
+  EXPECT_EQ(frame.repr.levels, PL_COLOR_LEVELS_LIMITED);
+  EXPECT_EQ(frame.repr.bits.sample_depth, 8);
+  EXPECT_EQ(frame.repr.bits.color_depth, 8);
+  EXPECT_EQ(frame.repr.bits.bit_shift, 0);
+  // The source-description function qualifies representation metadata and
+  // crop only. Physical plane bindings are installed by the importer/builder.
+  EXPECT_EQ(imported->planes[0].componentCount, 1);
+  EXPECT_EQ(imported->planes[0].componentMapping[0], PL_CHANNEL_Y);
+  EXPECT_EQ(imported->planes[1].componentCount, 2);
+  EXPECT_EQ(imported->planes[1].componentMapping[0], PL_CHANNEL_CB);
+  EXPECT_EQ(imported->planes[1].componentMapping[1], PL_CHANNEL_CR);
+
+  auto wrongMapping = *imported;
+  wrongMapping.planes[1].componentMapping[0] = PL_CHANNEL_CR;
+  wrongMapping.planes[1].componentMapping[1] = PL_CHANNEL_CB;
+  const char* predicate{};
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(request, wrongMapping, frame, &predicate),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+  ASSERT_NE(predicate, nullptr);
+  EXPECT_STREQ(predicate, "SOURCE_IMPORTED_COMPONENT_MAPPING_MISMATCH");
+
+  auto undersizedChroma = *imported;
+  undersizedChroma.planes[1].width = 7;
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(request, undersizedChroma, frame),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+
+  auto wrongChromaPlaneCount = *imported;
+  wrongChromaPlaneCount.planes[1].componentCount = 1;
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(request, wrongChromaPlaneCount, frame),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
      HardwareP010CodedPaddingPreservesVisibleCropAndRejectsUndersizedStorage)
 {
   auto request = MakeRequest(AV_PIX_FMT_P010LE);

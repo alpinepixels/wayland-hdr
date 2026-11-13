@@ -1,4 +1,5 @@
 #include "rendering/vulkan/VulkanCompletedVideoTargetPublication.h"
+#include "rendering/vulkan/VulkanRuntimeFrameCoordinator.h"
 
 #include <gtest/gtest.h>
 
@@ -25,7 +26,7 @@ GraphicsExecutionContextIdentity Context()
 struct State
 {
   VkPhysicalDeviceMemoryProperties memory{};
-  VkImageFormatProperties format{{4096, 4096, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0};
+  VkImageFormatProperties format{{8192, 8192, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0};
   VkMemoryRequirements requirements{4096, 256, 1};
   uint64_t counter{};
 };
@@ -142,9 +143,10 @@ struct Fixture
   }
   ~Fixture() { state = nullptr; }
 
-  std::unique_ptr<LibplaceboRenderTargetResource> MakeTarget()
+  std::unique_ptr<LibplaceboRenderTargetResource> MakeTarget(uint32_t width = 16,
+                                                             uint32_t height = 16)
   {
-    auto result = provider.Create(Backend(), {Context(), 16, 16});
+    auto result = provider.Create(Backend(), {Context(), width, height});
     return result.status == LibplaceboRenderTargetStatus::SUCCESS ? std::move(result.target)
                                                                     : nullptr;
   }
@@ -291,6 +293,121 @@ TEST(VulkanCompletedVideoTargetPublicationTest, PublishesExactPoolTargetAndIsIde
             IsolatedTargetReservationStatus::ACCEPTED);
   publication.Invalidate();
   EXPECT_FALSE(publication.Current());
+}
+
+TEST(VulkanCompletedVideoTargetPublicationTest,
+     CompletedEightKTargetFindsExactSourceAndMapsCanonicallyToFourKDrawable)
+{
+  Fixture fixture;
+  constexpr uint32_t sourceWidth = 7680;
+  constexpr uint32_t sourceHeight = 4320;
+  constexpr uint32_t drawableWidth = 3840;
+  constexpr uint32_t drawableHeight = 2161;
+  fixture.stateValue.requirements.size =
+      static_cast<VkDeviceSize>(sourceWidth) * sourceHeight * 8;
+
+  const auto reservation = fixture.pool.Reserve(
+      fixture.slot, fixture.source, {}, [&] { return fixture.MakeTarget(sourceWidth, sourceHeight); });
+  ASSERT_TRUE(reservation.IsAccepted());
+  const RendererWorkIdentity work{fixture.slot, fixture.resource, 32, {}};
+  ASSERT_TRUE(fixture.pool.Commit(reservation, work));
+  Complete(fixture, *reservation.target, work);
+
+  VulkanCompletedVideoTargetPublication publication;
+  const auto candidate = Candidate(fixture, *reservation.target, work);
+  ASSERT_EQ(publication.Publish(fixture.pool, *reservation.target, candidate,
+                                VideoSourceLifetimeIdentity::FromPicture(fixture.source)),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+  const auto* exact = publication.FindExact(fixture.source);
+  ASSERT_NE(exact, nullptr);
+  ASSERT_TRUE(exact->IsStructurallyValid());
+  EXPECT_EQ(exact->source, fixture.source);
+  EXPECT_EQ(exact->extent.width, sourceWidth);
+  EXPECT_EQ(exact->extent.height, sourceHeight);
+  EXPECT_EQ(exact->targetGeneration, reservation.target->Descriptor().identity.targetGeneration);
+  EXPECT_EQ(exact->imageGeneration,
+            GetVulkanLibplaceboRenderTargetPhysicalResource(*reservation.target)->ImageGeneration());
+
+  VideoSourceGeometry sourceGeometry;
+  sourceGeometry.frame = fixture.source;
+  sourceGeometry.layout.kind = VideoSourceLayoutKind::PLATFORM_OPAQUE;
+  sourceGeometry.layout.decodedWidth = sourceWidth;
+  sourceGeometry.layout.decodedHeight = sourceHeight;
+  sourceGeometry.layout.visibleWidth = sourceWidth;
+  sourceGeometry.layout.visibleHeight = sourceHeight;
+  sourceGeometry.layout.codedWidth = sourceWidth;
+  sourceGeometry.layout.codedHeight = sourceHeight;
+  sourceGeometry.sampleAspectRatio = {1, 1, VideoSourceFactOrigin::CODEC};
+  sourceGeometry.orientationOrigin = VideoSourceFactOrigin::DEFAULTED;
+  const VideoSemanticGeometrySnapshot semantic{
+      {0.0, 0.0, sourceWidth, sourceHeight},
+      {0.0, 0.0, drawableWidth, drawableHeight},
+      {0.0, 0.0, drawableWidth, drawableHeight},
+      VideoQuarterTurn::DEG_0,
+      VideoSpatialWarp::LINEAR,
+      {9}};
+  const auto geometryPublication =
+      MakeVideoPresentationGeometryPublication(sourceGeometry, semantic);
+  ASSERT_TRUE(geometryPublication);
+
+  auto workTicket = Ticket(fixture);
+  auto targetIdentity = workTicket.presentationTargetIdentity;
+  targetIdentity.drawable.value = 3;
+  workTicket.presentationTargetIdentity = targetIdentity;
+  workTicket.presentationTargetGeneration = 6;
+  ASSERT_TRUE(workTicket.IsValid());
+  const CompositionResourceGeometry resource{
+      {exact->targetGeneration, exact->imageGeneration}, {exact->extent.width, exact->extent.height}};
+
+  const auto resolved = ResolveVulkanRuntimeVideoFrame(
+      *geometryPublication, workTicket.rendererExecutionGeneration, workTicket.runtimeGeneration,
+      targetIdentity, PresentationTargetGeneration{6}, {drawableWidth, drawableHeight}, resource,
+      workTicket);
+  ASSERT_TRUE(resolved);
+  EXPECT_TRUE(resolved->IsValid());
+  EXPECT_EQ(resolved->source, fixture.source);
+  ASSERT_TRUE(resolved->geometry);
+  EXPECT_EQ(resolved->geometry->compositionResourceExtent,
+            (PixelExtent{sourceWidth, sourceHeight}));
+  EXPECT_EQ(resolved->geometry->targetExtent, (PixelExtent{drawableWidth, drawableHeight}));
+  EXPECT_EQ(resolved->geometry->compositionResourceIdentity.targetGeneration,
+            exact->targetGeneration);
+  EXPECT_EQ(resolved->geometry->compositionResourceIdentity.imageGeneration,
+            exact->imageGeneration);
+  EXPECT_EQ(resolved->geometry->targetIdentity, targetIdentity);
+  EXPECT_EQ(resolved->geometry->targetGeneration, (PresentationTargetGeneration{6}));
+  EXPECT_EQ(resolved->placement.source.width, static_cast<float>(sourceWidth));
+  EXPECT_EQ(resolved->placement.source.height, static_cast<float>(sourceHeight));
+  EXPECT_EQ(resolved->placement.destination.width, static_cast<float>(drawableWidth));
+  EXPECT_EQ(resolved->placement.destination.height, static_cast<float>(drawableHeight));
+
+  auto wrongSource = fixture.source;
+  ++wrongSource.sequence;
+  EXPECT_EQ(publication.FindExact(wrongSource), nullptr);
+  auto wrongSourceTicket = workTicket;
+  ++wrongSourceTicket.source.sequence;
+  EXPECT_FALSE(ResolveVulkanRuntimeVideoFrame(
+      *geometryPublication, workTicket.rendererExecutionGeneration, workTicket.runtimeGeneration,
+      targetIdentity, PresentationTargetGeneration{6}, {drawableWidth, drawableHeight}, resource,
+      wrongSourceTicket));
+
+  auto wrongResourceExtent = resource;
+  --wrongResourceExtent.extent.height;
+  EXPECT_FALSE(ResolveVulkanRuntimeVideoFrame(
+      *geometryPublication, workTicket.rendererExecutionGeneration, workTicket.runtimeGeneration,
+      targetIdentity, PresentationTargetGeneration{6}, {drawableWidth, drawableHeight},
+      wrongResourceExtent, workTicket));
+
+  auto wrongTargetIdentity = targetIdentity;
+  ++wrongTargetIdentity.drawable.value;
+  EXPECT_FALSE(ResolveVulkanRuntimeVideoFrame(
+      *geometryPublication, workTicket.rendererExecutionGeneration, workTicket.runtimeGeneration,
+      wrongTargetIdentity, PresentationTargetGeneration{6}, {drawableWidth, drawableHeight},
+      resource, workTicket));
+  EXPECT_FALSE(ResolveVulkanRuntimeVideoFrame(
+      *geometryPublication, workTicket.rendererExecutionGeneration, workTicket.runtimeGeneration,
+      targetIdentity, PresentationTargetGeneration{7}, {drawableWidth, drawableHeight}, resource,
+      workTicket));
 }
 
 TEST(VulkanCompletedVideoTargetPublicationTest,
