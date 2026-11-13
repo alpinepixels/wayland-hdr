@@ -1206,7 +1206,10 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
 
     m_lastRenderTime = std::chrono::steady_clock::now();
     if (guiRenderExecuted)
+    {
       m_lastGuiRenderExecutionTime = m_lastRenderTime;
+      m_lastGuiRenderedFrameTime = CTimeUtils::GetFrameTime();
+    }
   }
 
   if (compositing)
@@ -2017,6 +2020,16 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
     if (!m_skipGuiRender && appPlayer->IsRenderingVideoLayer() &&
         CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo() &&
         !windowManager.HasVisibleModalDialog() && !windowManager.HasDirtyRegions())
+      m_skipGuiRender = true;
+    // Several render passes can run in one refresh, and the GUI frame clock advances once per
+    // refresh. A pass whose frame time is the one last rendered, with nothing dirtied since,
+    // would draw the identical frame again; the video layer keeps composing the retained GUI
+    // instead. Unlike the skip above this holds with dialogs open: every new frame time still
+    // renders, so animations and opening windows advance each refresh, and anything that changes
+    // the GUI within a refresh (input, an explicit invalidation) reports dirty and renders.
+    if (!m_skipGuiRender && appPlayer->IsRenderingVideoLayer() &&
+        m_lastGuiRenderedFrameTime == CTimeUtils::GetFrameTime() &&
+        !windowManager.HasDirtyRegions())
       m_skipGuiRender = true;
     {
       KODI::UTILS::FlightDiagnosticSpan guiFrameMoveSpan(

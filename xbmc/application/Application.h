@@ -21,6 +21,7 @@
 #include "utils/Stopwatch.h"
 #include "windowing/Resolution.h"
 
+#include <optional>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -235,6 +236,8 @@ protected:
   std::chrono::time_point<std::chrono::steady_clock> m_lastGuiRenderExecutionTime;
   //! The active window when the window manager last processed the GUI; see RenderFrame().
   int m_lastProcessedActiveWindow{-1};
+  //! GUI frame time of the last executed GUI render; see the same-frame-time skip in FrameMove.
+  std::optional<unsigned int> m_lastGuiRenderedFrameTime;
   bool m_skipGuiRender = false;
 
   std::unique_ptr<MUSIC_INFO::CMusicInfoScanner> m_musicInfoScanner;
