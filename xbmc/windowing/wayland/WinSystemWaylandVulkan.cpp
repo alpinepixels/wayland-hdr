@@ -5213,8 +5213,16 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // submission is refused the output is ready and only the previous feedback is outstanding.
   // Without one, the pass never had an output to submit and is waiting for it to be published.
   // A held output is ready and released at a known time, which nothing else signals.
+  // SDR output still executing under its lease is not ready, whatever the feedback request says:
+  // it becomes presentable when the GPU completes it, well before the next feedback. Waiting for
+  // feedback there defers its reconcile and submission by a refresh, and with one output target
+  // the next composition with it, which halves the frame rate until the pass order shifts back.
+  const bool sdrOutputInFlight = pqReadiness == PqFrameReadiness::NOT_PQ && runtime &&
+                                 runtime->OutputGraph() &&
+                                 runtime->OutputGraph()->Executor().HasOutputLease();
   m_idlePresentRender = !steadyStateIdlePass ? IdlePresentWait::NONE
                         : latchWindowHeld    ? IdlePresentWait::PRESENTATION_RELEASE
+                        : sdrOutputInFlight  ? IdlePresentWait::OUTPUT
                         : presentationFeedbackId != 0 ? IdlePresentWait::PRESENTATION_FEEDBACK
                                                       : IdlePresentWait::OUTPUT;
   m_idlePresentReleaseDelayNs =
