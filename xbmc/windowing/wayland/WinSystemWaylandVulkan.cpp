@@ -4445,11 +4445,23 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
              presentationFeedbackId, static_cast<uint64_t>(pqReadiness),
              static_cast<uint64_t>(m_pqSurfaceActivation.Phase())});
       }
+      // SDR video is presented from the completed SDR output publication by the same
+      // target-qualified call below. Hold a newly selected source there exactly as for PQ, so it
+      // lands on the vblank its selection targeted rather than wherever its output completes.
+      const auto sdrVideoSource = [&]() -> std::optional<VideoPictureIdentity> {
+        if (selectedPqOutput.available || pqReadiness != PqFrameReadiness::NOT_PQ ||
+            firstCandidatePresentation || !runtime->HasCompletedVideoSdrOutputForPresentation())
+          return std::nullopt;
+        const auto& current = runtime->OutputGraph()->Publication().Current();
+        return current ? current->videoSourceIdentity : std::nullopt;
+      }();
+      if (!latchWindowHeld && sdrVideoSource)
+        latchWindowHeld = ShouldHoldVideoOutputForLatchWindow(*sdrVideoSource);
       const auto latchWindowSource =
           selectedPqOutput.available && runtime->PqPresentationGraph() &&
                   runtime->PqPresentationGraph()->ReadyOutput()
               ? runtime->PqPresentationGraph()->ReadyOutput()->videoSourceIdentity
-              : std::nullopt;
+              : sdrVideoSource;
       disposition = firstCandidatePresentation && !firstFeedbackAssociated
                         ? VulkanRuntimeBundle::VulkanNativePresentationDisposition::
                               DEFER_SURFACE_COMMIT
