@@ -252,7 +252,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   }
 
   const auto scanMode = color ? color->scanMode : direct->scanMode;
-  const bool exactFieldExecution =
+  const auto& fieldRequirement = color ? color->fieldRequirement : direct->fieldRequirement;
+  bool exactFieldExecution =
       (scanMode == KODI::VIDEO::SourceScanMode::PROGRESSIVE &&
        fieldRealization.field == RendererFieldSelection::FULL &&
        fieldRealization.pass == RendererFieldPass::FRAME) ||
@@ -261,11 +262,46 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
         fieldRealization.field == RendererFieldSelection::BOTTOM) &&
        (fieldRealization.pass == RendererFieldPass::FIELD0 ||
         fieldRealization.pass == RendererFieldPass::FIELD1));
+  const char* fieldRejection = "FIELD_REALIZATION_SCAN_MISMATCH";
+
+  if (scanMode == KODI::VIDEO::SourceScanMode::INTERLACED &&
+      fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
+  {
+    if (!fieldRequirement.HasCompleteRequiredFieldFacts())
+    {
+      exactFieldExecution = false;
+      fieldRejection = "FIELD_REQUIREMENT_INCOMPLETE";
+    }
+    else if (fieldRealization.pass != RendererFieldPass::FIELD0 &&
+             fieldRealization.pass != RendererFieldPass::FIELD1)
+    {
+      exactFieldExecution = false;
+      fieldRejection = "BOB_PASS_IDENTITY_MISSING";
+    }
+    else
+    {
+      const uint8_t ordinal = fieldRealization.pass == RendererFieldPass::FIELD0 ? 0 : 1;
+      const auto sample = KODI::VIDEO::ResolveVideoFieldExecutionSample(
+          fieldRequirement, presentation, ordinal);
+      if (!sample)
+      {
+        exactFieldExecution = false;
+        fieldRejection = "FIELD_REQUIREMENT_SOURCE_MISMATCH";
+      }
+      else
+      {
+        const bool selectedTop = fieldRealization.field == RendererFieldSelection::TOP;
+        exactFieldExecution = exactFieldExecution && selectedTop == sample->IsTopField();
+        if (!exactFieldExecution)
+          fieldRejection = "FIELD_REALIZATION_FIELD_ORDER_MISMATCH";
+      }
+    }
+  }
 
   if (!exactFieldExecution)
   {
     LibplaceboRenderResult result{{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
-    result.rejectionPredicate = "FIELD_REALIZATION_SCAN_MISMATCH";
+    result.rejectionPredicate = fieldRejection;
     return result;
   }
 

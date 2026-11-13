@@ -215,6 +215,7 @@ public:
     STALE_COLOR_POLICY,
     COLOR_POLICY_REJECTED,
     QUALIFIED_EXECUTION_REJECTED,
+    FIELD_EXECUTION_UNQUALIFIED,
     INCONSISTENT_COLOR_POLICY,
     INVALID_COLOR_RENDER_REQUEST,
     STALE_RESERVATION,
@@ -1024,6 +1025,7 @@ protected:
     KODI::VIDEO::VideoSourceScanState sourceScanState;
     KODI::VIDEO::VideoExecutionScanState executionScanState;
     KODI::VIDEO::VideoSourceTemporalState sourceTemporalState;
+    KODI::VIDEO::VideoFieldProcessingRequirement fieldRequirement;
     KODI::VIDEO::VideoSourceDisplayGeometryState sourceDisplayGeometry;
     std::string stereoMode;
     KODI::VIDEO::VideoColorPolicyResult colorPolicy;

@@ -480,7 +480,7 @@ void SetInterlacedBobRequirement(VideoColorRenderRequest& request, bool topFirst
   request.fieldRequirement = MakeVideoFieldProcessingRequirement(
       sourceScan, MakeVideoExecutionScanStateFromSource(sourceScan),
       MakeVideoSourceTemporalState(30000, 1001, false, false, 0),
-      VideoScanDeinterlaceIntent::RENDER_BOB);
+      VideoScanDeinterlaceIntent::RENDER_BOB, request.identity, 0);
 }
 } // namespace
 
@@ -532,7 +532,7 @@ TEST(LibplaceboRenderExecutorTest,
 }
 
 TEST(LibplaceboRenderExecutorTest,
-     FieldRealizationBottomField1ReachesSecondBobFieldContract)
+     FieldRealizationBottomFirstField0ReachesBobFieldContract)
 {
   g_render = {};
   Scene scene;
@@ -544,7 +544,7 @@ TEST(LibplaceboRenderExecutorTest,
       QualifiedVideoExecution::Process(scene.request);
   const RendererFieldRealizationIdentity realization{
       RendererFieldSelection::BOTTOM,
-      RendererFieldPass::FIELD1};
+      RendererFieldPass::FIELD0};
 
   const auto result =
       executor.ExecutePrimary(scene.backend,
@@ -569,13 +569,38 @@ TEST(LibplaceboRenderExecutorTest,
   EXPECT_EQ(result.work.fieldRealization.field,
             RendererFieldSelection::BOTTOM);
   EXPECT_EQ(result.work.fieldRealization.pass,
-            RendererFieldPass::FIELD1);
+            RendererFieldPass::FIELD0);
 
   EXPECT_EQ(g_render.sourceField, PL_FIELD_BOTTOM);
+  EXPECT_EQ(g_render.sourceFirstField, PL_FIELD_BOTTOM);
 
-  // BOTTOM/FIELD1 means TOP was the temporal first field for this Bob pair.
-  EXPECT_EQ(g_render.sourceFirstField, PL_FIELD_TOP);
+  EXPECT_TRUE(g_render.hasDeinterlaceParams);
+  EXPECT_TRUE(g_render.usesBob);
+}
 
+TEST(LibplaceboRenderExecutorTest,
+     FieldRealizationBottomFirstField1ReachesSecondBobFieldContract)
+{
+  g_render = {};
+  Scene scene;
+  SetInterlacedBobRequirement(scene.request, false);
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const auto result = executor.ExecutePrimary(
+      scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
+      scene.request.identity, scene.resources.primary,
+      QualifiedVideoExecution::Process(scene.request),
+      {RendererFieldSelection::TOP, RendererFieldPass::FIELD1});
+
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.completion.has_value());
+  ASSERT_EQ(g_render.renders, 1U);
+  EXPECT_EQ(result.work.fieldRealization.field, RendererFieldSelection::TOP);
+  EXPECT_EQ(result.work.fieldRealization.pass, RendererFieldPass::FIELD1);
+  EXPECT_EQ(g_render.sourceField, PL_FIELD_TOP);
+  // TOP/FIELD1 means BOTTOM was the temporal first field for this pair.
+  EXPECT_EQ(g_render.sourceFirstField, PL_FIELD_BOTTOM);
   EXPECT_TRUE(g_render.hasDeinterlaceParams);
   EXPECT_TRUE(g_render.usesBob);
 }
@@ -674,7 +699,53 @@ TEST(LibplaceboRenderExecutorTest,
       {RendererFieldSelection::FULL, RendererFieldPass::FRAME});
 
   EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED);
-  EXPECT_EQ(result.rejectionPredicate, "FIELD_REALIZATION_SCAN_MISMATCH");
+  EXPECT_EQ(result.rejectionPredicate, "BOB_PASS_IDENTITY_MISSING");
+  EXPECT_FALSE(result.completion.has_value());
+  EXPECT_EQ(g_render.renders, 0U);
+}
+
+TEST(LibplaceboRenderExecutorTest,
+     BobRejectsFieldParityThatDisagreesWithExactSourceDominance)
+{
+  g_render = {};
+  Scene scene;
+  SetInterlacedBobRequirement(scene.request, true);
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const auto result = executor.ExecutePrimary(
+      scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
+      scene.request.identity, scene.resources.primary,
+      QualifiedVideoExecution::Process(scene.request),
+      {RendererFieldSelection::BOTTOM, RendererFieldPass::FIELD0});
+
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED);
+  EXPECT_EQ(result.rejectionPredicate, "FIELD_REALIZATION_FIELD_ORDER_MISMATCH");
+  EXPECT_FALSE(result.completion.has_value());
+  EXPECT_EQ(g_render.renders, 0U);
+}
+
+TEST(LibplaceboRenderExecutorTest, BobRejectsMissingExactFieldTimesBeforeRender)
+{
+  g_render = {};
+  Scene scene;
+  SetInterlacedBobRequirement(scene.request, true);
+  scene.request.fieldRequirement.fieldTimestamps.reset();
+  scene.request.fieldRequirement.fieldTimestampAvailability =
+      KODI::VIDEO::VideoFieldFactsAvailability::NOT_PROVIDED;
+  scene.request.fieldRequirement.fieldTimestampOrigin =
+      KODI::VIDEO::VideoFieldFactsOrigin::NONE;
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const auto result = executor.ExecutePrimary(
+      scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
+      scene.request.identity, scene.resources.primary,
+      QualifiedVideoExecution::Process(scene.request),
+      {RendererFieldSelection::TOP, RendererFieldPass::FIELD0});
+
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED);
+  EXPECT_EQ(result.rejectionPredicate, "FIELD_REQUIREMENT_INCOMPLETE");
   EXPECT_FALSE(result.completion.has_value());
   EXPECT_EQ(g_render.renders, 0U);
 }

@@ -16,6 +16,7 @@
 
 #include <cassert>
 #include <bit>
+#include <cmath>
 
 /* to use the same as player */
 #include "../VideoPlayer/DVDClock.h"
@@ -97,6 +98,7 @@ const char* Vd5SubmissionResultName(CRenderManager::PictureSubmissionResult resu
     case Result::STALE_COLOR_POLICY: return "STALE_COLOR_POLICY";
     case Result::COLOR_POLICY_REJECTED: return "COLOR_POLICY_REJECTED";
     case Result::QUALIFIED_EXECUTION_REJECTED: return "QUALIFIED_EXECUTION_REJECTED";
+    case Result::FIELD_EXECUTION_UNQUALIFIED: return "FIELD_EXECUTION_UNQUALIFIED";
     case Result::INCONSISTENT_COLOR_POLICY: return "INCONSISTENT_COLOR_POLICY";
     case Result::INVALID_COLOR_RENDER_REQUEST: return "INVALID_COLOR_RENDER_REQUEST";
     case Result::STALE_RESERVATION: return "STALE_RESERVATION";
@@ -10607,20 +10609,15 @@ void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
     return result;
   };
 
-  if (snapshot.step == PRESENT_FRAME)
-  {
-    if (snapshot.current.presentField == FS_BOT)
-      realization = renderUpdate(clear, flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha);
-    else
-      realization = renderUpdate(clear, flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha);
-  }
-  else
-  {
-    if (snapshot.current.presentField == FS_TOP)
-      realization = renderUpdate(clear, flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha);
-    else
-      realization = renderUpdate(clear, flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha);
-  }
+  const uint8_t ordinal = snapshot.step == PRESENT_FRAME ? 0 : 1;
+  const auto fieldSample = KODI::VIDEO::ResolveVideoFieldExecutionSample(
+      snapshot.current.fieldRequirement, snapshot.current.identity, ordinal);
+  if (!fieldSample)
+    return;
+
+  const unsigned int fieldFlag = fieldSample->IsTopField() ? RENDER_FLAG_TOP : RENDER_FLAG_BOT;
+  const unsigned int passFlag = ordinal == 0 ? RENDER_FLAG_FIELD0 : RENDER_FLAG_FIELD1;
+  realization = renderUpdate(clear, flags | fieldFlag | passFlag, alpha);
 
   static_cast<void>(HandleRendererFrameRealizationResult(realization));
   CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
@@ -11554,7 +11551,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     const int diagnosticLevel =
         result == PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED ||
                 result == PictureSubmissionResult::RUNTIME_PREPARATION_PENDING ||
-                result == PictureSubmissionResult::RUNTIME_TRANSITION_PENDING
+                result == PictureSubmissionResult::RUNTIME_TRANSITION_PENDING ||
+                result == PictureSubmissionResult::FIELD_EXECUTION_UNQUALIFIED
             ? LOGDEBUG
             : LOGWARNING;
     KODI_VULKAN_DIAGNOSTIC_LOGF(
@@ -11817,9 +11815,18 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     fieldDeinterlaceIntent = KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BLEND;
   else if (deintMethod == EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB)
     fieldDeinterlaceIntent = KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB;
-  const auto fieldRequirement = KODI::VIDEO::MakeVideoFieldProcessingRequirement(
+  std::optional<double> exactFramePtsTicks;
+  if (picture.pts != DVD_NOPTS_VALUE && std::isfinite(picture.pts))
+    exactFramePtsTicks = picture.pts;
+  auto fieldRequirement = KODI::VIDEO::MakeVideoFieldProcessingRequirement(
       picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
-      fieldDeinterlaceIntent);
+      fieldDeinterlaceIntent, picture.identity, exactFramePtsTicks);
+  if (fieldDeinterlaceIntent == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB &&
+      !fieldRequirement.HasCompleteRequiredFieldFacts())
+  {
+    CancelSubmission(*reservedFrame);
+    return rejectSubmission(PictureSubmissionResult::FIELD_EXECUTION_UNQUALIFIED);
+  }
 
   PresentationFrame submittingFrame = PresentationFrame::Create(
       picture.identity, picture.sourcePacketSequence, handle, picture.sourceColorState,
@@ -11830,6 +11837,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       {picture.hasDisplayMetadata, picture.displayMetadata, picture.hasLightMetadata,
        picture.lightMetadata},
       picture.sourceCodedFormat);
+  submittingFrame.fieldRequirement = fieldRequirement;
   m_slots[index].presentation = submittingFrame;
 
   const auto semanticCandidate = KODI::VIDEO::BuildVideoColorSemanticCandidate(
@@ -11966,7 +11974,40 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
     if (renderer)
     {
-      if (qualifiedExecution)
+      wantsDoublePass = renderer->WantsDoublePass();
+
+      const auto resolvedFieldRequirement =
+          KODI::VIDEO::MakeResolvedVideoFieldProcessingRequirement(
+              picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
+              fieldDeinterlaceIntent, wantsDoublePass, picture.identity, exactFramePtsTicks);
+      if (!resolvedFieldRequirement || !executionScanMode ||
+          !resolvedFieldRequirement->IsStructurallyValidFor(picture.identity,
+                                                            *executionScanMode) ||
+          (resolvedFieldRequirement->deinterlace ==
+               KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB &&
+           !resolvedFieldRequirement->HasCompleteRequiredFieldFacts()))
+      {
+        qualifiedExecutionRejected = true;
+        submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                      RendererSubmissionDisposition::CALLER_RETAINED};
+      }
+      else
+      {
+        fieldRequirement = *resolvedFieldRequirement;
+        submittingFrame.fieldRequirement = fieldRequirement;
+        if (qualifiedExecution)
+        {
+          if (auto* process = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(
+                  &qualifiedExecution->value))
+            process->fieldRequirement = fieldRequirement;
+          else if (auto* direct = std::get_if<
+                       KODI::VIDEO::DirectVideoExecutionAuthorization>(
+                       &qualifiedExecution->value))
+            direct->fieldRequirement = fieldRequirement;
+        }
+      }
+
+      if (qualifiedExecution && !qualifiedExecutionRejected)
       {
         if (auto* direct = std::get_if<KODI::VIDEO::DirectVideoExecutionAuthorization>(
                 &qualifiedExecution->value))
@@ -11999,8 +12040,6 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                         RendererSubmissionDisposition::CALLER_RETAINED};
         }
       }
-
-      wantsDoublePass = renderer->WantsDoublePass();
 
       std::optional<KODI::VIDEO::OutputImageDescriptionContract> outputImageDescription;
       if (submittingFrame.colorPolicy.outputEnvironment &&
@@ -12125,11 +12164,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
       }
 
-      signalSubmissionCalled = true;
-      signalSubmission = renderer->SubmitColorOutputSignalForRuntimeRequest(
-          submittingFrame.colorPolicy.desiredOutput,
-          outputImageDescription ? &*outputImageDescription : nullptr,
-          currentApplicationRequest ? &*currentApplicationRequest : nullptr);
+      if (!qualifiedExecutionRejected)
+      {
+        signalSubmissionCalled = true;
+        signalSubmission = renderer->SubmitColorOutputSignalForRuntimeRequest(
+            submittingFrame.colorPolicy.desiredOutput,
+            outputImageDescription ? &*outputImageDescription : nullptr,
+            currentApplicationRequest ? &*currentApplicationRequest : nullptr);
+      }
       const bool signalAccepted =
           signalSubmission == KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED;
       const bool legacyDirectCompatibility =
@@ -12276,7 +12318,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           }
         }
       }
-      else
+      else if (!qualifiedExecutionRejected)
       {
         const auto* const executionIdentity =
             qualifiedExecution ? qualifiedExecution->Identity() : nullptr;
@@ -12753,6 +12795,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       displayField, presentmethod, request, submittingFrame.colorPolicy, submissionDisposition,
       submittingFrame.qualifiedResources, submittingFrame.captureSourceMetadata,
       submittingFrame.sourceCodedFormat);
+  queuedFrame.fieldRequirement = submittingFrame.fieldRequirement;
   // The work ticket was minted after renderer admission, while the slot was SUBMITTING.
   // Preserve that exact authority when the accepted submission becomes QUEUED; otherwise the
   // completed Vulkan target carries a ticket that the scheduler-current frame has lost.

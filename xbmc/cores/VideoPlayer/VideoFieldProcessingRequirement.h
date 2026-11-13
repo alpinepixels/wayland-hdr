@@ -10,8 +10,12 @@
 #include "VideoExecutionScanState.h"
 #include "VideoScanPresentationPolicy.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <limits>
+#include <numeric>
 #include <optional>
 
 namespace KODI::VIDEO
@@ -23,6 +27,26 @@ enum class VideoFieldFactsAvailability
   NOT_PROVIDED,
   PROVIDED,
 };
+
+enum class VideoFieldFactsOrigin
+{
+  NONE,
+  SOURCE_SCAN_ORDER,
+  FRAME_PTS_AND_FIXED_CADENCE,
+};
+
+[[nodiscard]] constexpr bool IsDefinedVideoFieldFactsOrigin(
+    VideoFieldFactsOrigin value) noexcept
+{
+  switch (value)
+  {
+    case VideoFieldFactsOrigin::NONE:
+    case VideoFieldFactsOrigin::SOURCE_SCAN_ORDER:
+    case VideoFieldFactsOrigin::FRAME_PTS_AND_FIXED_CADENCE:
+      return true;
+  }
+  return false;
+}
 
 enum class VideoFieldOutputCadence
 {
@@ -77,11 +101,10 @@ struct VideoFieldSampleIdentity
 {
   VideoPictureIdentity picture;
   uint8_t ordinal{0};
-  VideoSourceFieldOrder order{VideoSourceFieldOrder::UNKNOWN};
 
-  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  [[nodiscard]] constexpr bool IsStructurallyValid() const noexcept
   {
-    return picture.IsValid() && ordinal < 2 && order != VideoSourceFieldOrder::UNKNOWN;
+    return picture.IsValid() && ordinal < 2;
   }
 };
 
@@ -97,26 +120,30 @@ struct VideoFieldSequencePair
   }
 
   [[nodiscard]] bool IsStructurallyValidFor(
-      const VideoPictureIdentity& presentation) const noexcept
+      const VideoPictureIdentity& presentation,
+      VideoSourceFieldOrder expectedOrder) const noexcept
   {
     const auto& first = fields[0];
     const auto& second = fields[1];
     return first.IsStructurallyValid() && second.IsStructurallyValid() &&
            SamePicture(first.picture, presentation) && SamePicture(second.picture, presentation) &&
-           first.order != second.order && first.ordinal != second.ordinal;
+           expectedOrder != VideoSourceFieldOrder::UNKNOWN && first.ordinal == 0 &&
+           second.ordinal == 1;
   }
 };
 
 struct VideoFieldTimestamp
 {
   int64_t ticks{0};
-  int32_t timeBaseNumerator{0};
-  int32_t timeBaseDenominator{0};
+  int64_t timeBaseNumerator{0};
+  int64_t timeBaseDenominator{0};
 
   [[nodiscard]] constexpr bool IsStructurallyValid() const noexcept
   {
     return timeBaseNumerator > 0 && timeBaseDenominator > 0;
   }
+
+  [[nodiscard]] constexpr bool operator==(const VideoFieldTimestamp&) const noexcept = default;
 };
 
 struct VideoFieldTimestampPair
@@ -130,14 +157,115 @@ struct VideoFieldTimestampPair
            fields[0].timeBaseDenominator == fields[1].timeBaseDenominator &&
            fields[0].ticks < fields[1].ticks;
   }
+
+  [[nodiscard]] constexpr bool operator==(const VideoFieldTimestampPair&) const noexcept = default;
+
+  [[nodiscard]] bool MatchesFixedCadence(const VideoSourceTemporalState& temporal) const noexcept
+  {
+    if (!IsStructurallyValid() || !temporal.HasStableCadence() ||
+        temporal.frameRepeatPict != 0 ||
+        temporal.nominalRate.rate > std::numeric_limits<int64_t>::max() / 2)
+      return false;
+
+    const int64_t doubledRate = temporal.nominalRate.rate * 2;
+    if (fields[0].ticks < 0 &&
+        fields[1].ticks > std::numeric_limits<int64_t>::max() + fields[0].ticks)
+      return false;
+    const int64_t delta = fields[1].ticks - fields[0].ticks;
+    if (delta <= 0 || fields[0].timeBaseNumerator >
+                          std::numeric_limits<int64_t>::max() / delta)
+      return false;
+    const int64_t deltaNumerator = delta * fields[0].timeBaseNumerator;
+    if (deltaNumerator > std::numeric_limits<int64_t>::max() / doubledRate ||
+        fields[0].timeBaseDenominator >
+            std::numeric_limits<int64_t>::max() / temporal.nominalRate.scale)
+      return false;
+
+    return deltaNumerator * doubledRate ==
+           fields[0].timeBaseDenominator * temporal.nominalRate.scale;
+  }
+};
+
+[[nodiscard]] inline bool CheckedMultiplyPositive(int64_t left,
+                                                   int64_t right,
+                                                   int64_t& result) noexcept;
+
+[[nodiscard]] inline std::optional<VideoFieldTimestampPair> MakeExactBobFieldTimestamps(
+    const VideoSourceTemporalState& temporal,
+    double framePtsTicks) noexcept
+{
+  // VideoPicture::pts is in DVD_TIME_BASE units (microseconds). Choose a
+  // common rational timebase that exactly represents both that clock and the
+  // half-frame cadence. Fractional microsecond PTS values are accepted only
+  // when they map unambiguously to this common timebase.
+  constexpr int64_t ptsTimebase = 1'000'000;
+  constexpr double kInt64LowerBound = -0x1p63;
+  constexpr double kInt64UpperBoundExclusive = 0x1p63;
+  if (!std::isfinite(framePtsTicks) || !temporal.HasStableCadence() ||
+      temporal.frameRepeatPict != 0 ||
+      temporal.nominalRate.rate > std::numeric_limits<int64_t>::max() / 2)
+    return std::nullopt;
+
+  const int64_t doubledRate = temporal.nominalRate.rate * 2;
+  const int64_t divisor = std::gcd(ptsTimebase, doubledRate);
+  int64_t commonTimebase{};
+  if (!CheckedMultiplyPositive(ptsTimebase / divisor, doubledRate, commonTimebase))
+    return std::nullopt;
+
+  const double scaledPts =
+      framePtsTicks * (static_cast<double>(commonTimebase) / ptsTimebase);
+  if (!std::isfinite(scaledPts) || scaledPts < kInt64LowerBound ||
+      scaledPts >= kInt64UpperBoundExclusive)
+    return std::nullopt;
+
+  const double roundedPts = std::round(scaledPts);
+  const double representationTolerance =
+      4.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(scaledPts));
+  if (roundedPts < kInt64LowerBound || roundedPts >= kInt64UpperBoundExclusive ||
+      std::abs(scaledPts - roundedPts) > representationTolerance)
+    return std::nullopt;
+
+  int64_t fieldIntervalTicks{};
+  if (!CheckedMultiplyPositive(commonTimebase / doubledRate,
+                               temporal.nominalRate.scale, fieldIntervalTicks) ||
+      fieldIntervalTicks == 0)
+    return std::nullopt;
+
+  const int64_t firstTicks = static_cast<int64_t>(roundedPts);
+  if (firstTicks > std::numeric_limits<int64_t>::max() - fieldIntervalTicks)
+    return std::nullopt;
+
+  return VideoFieldTimestampPair{{VideoFieldTimestamp{firstTicks, 1, commonTimebase},
+                                  VideoFieldTimestamp{firstTicks + fieldIntervalTicks, 1,
+                                                      commonTimebase}}};
+}
+
+struct VideoFieldExecutionSample
+{
+  VideoFieldSampleIdentity identity;
+  VideoSourceFieldOrder sourceOrder{VideoSourceFieldOrder::UNKNOWN};
+  VideoFieldTimestamp timestamp;
+
+  [[nodiscard]] constexpr bool IsTopField() const noexcept
+  {
+    return (identity.ordinal == 0 && sourceOrder == VideoSourceFieldOrder::TOP_FIRST) ||
+           (identity.ordinal == 1 && sourceOrder == VideoSourceFieldOrder::BOTTOM_FIRST);
+  }
+
+  [[nodiscard]] constexpr bool IsStructurallyValid() const noexcept
+  {
+    return identity.IsStructurallyValid() && sourceOrder != VideoSourceFieldOrder::UNKNOWN &&
+           timestamp.IsStructurallyValid();
+  }
 };
 
 /*!
  * Immutable field-processing requirements attached to one canonical video
  * execution request. The scan/cadence values are source facts already owned
- * by the exact VideoPicture. Optional field-pair and per-field timestamp
- * payloads are only populated when a decoder actually supplies those facts;
- * their availability is never inferred from frame PTS or field order.
+ * by the exact VideoPicture. Bob's field pair is derived from its immutable
+ * identity and qualified dominance. For fixed-rate sources without repeated
+ * pictures, exact field timestamps can be derived from source PTS and the
+ * rational cadence. Variable-rate or ambiguous timing remains unavailable.
  */
 struct VideoFieldProcessingRequirement
 {
@@ -150,10 +278,13 @@ struct VideoFieldProcessingRequirement
   bool fieldPairRequired{false};
   VideoFieldFactsAvailability fieldSequenceAvailability{
       VideoFieldFactsAvailability::NOT_PROVIDED};
+  VideoFieldFactsOrigin fieldSequenceOrigin{VideoFieldFactsOrigin::NONE};
   std::optional<VideoFieldSequencePair> fieldSequence;
   bool fieldTimestampsRequired{false};
+  std::optional<double> sourceFramePtsTicks;
   VideoFieldFactsAvailability fieldTimestampAvailability{
       VideoFieldFactsAvailability::NOT_PROVIDED};
+  VideoFieldFactsOrigin fieldTimestampOrigin{VideoFieldFactsOrigin::NONE};
   std::optional<VideoFieldTimestampPair> fieldTimestamps;
 
   [[nodiscard]] bool IsStructurallyValidFor(const VideoPictureIdentity& identity,
@@ -164,6 +295,8 @@ struct VideoFieldProcessingRequirement
 
     if (!IsDefinedVideoFieldFactsAvailability(fieldSequenceAvailability) ||
         !IsDefinedVideoFieldFactsAvailability(fieldTimestampAvailability) ||
+        !IsDefinedVideoFieldFactsOrigin(fieldSequenceOrigin) ||
+        !IsDefinedVideoFieldFactsOrigin(fieldTimestampOrigin) ||
         !IsDefinedVideoFieldOutputCadence(outputCadence) ||
         !IsDefinedVideoScanDeinterlaceIntent(deinterlace) || !identity.IsValid() ||
         !sourceScan.IsStructurallyValid() ||
@@ -181,6 +314,12 @@ struct VideoFieldProcessingRequirement
     if (sequenceProvided != fieldSequence.has_value() ||
         timestampProvided != fieldTimestamps.has_value())
       return false;
+    if ((sequenceProvided && !fieldPairRequired) ||
+        (timestampProvided && !fieldTimestampsRequired))
+      return false;
+    if (sequenceProvided != (fieldSequenceOrigin != VideoFieldFactsOrigin::NONE) ||
+        timestampProvided != (fieldTimestampOrigin != VideoFieldFactsOrigin::NONE))
+      return false;
 
     if (fieldSequenceAvailability == VideoFieldFactsAvailability::NOT_APPLICABLE ||
         fieldTimestampAvailability == VideoFieldFactsAvailability::NOT_APPLICABLE)
@@ -190,9 +329,22 @@ struct VideoFieldProcessingRequirement
         return false;
     }
 
-    if (fieldSequence && !fieldSequence->IsStructurallyValidFor(identity))
+    if (fieldSequence &&
+        (!fieldSequence->IsStructurallyValidFor(identity, sourceScan.fieldOrder) ||
+         fieldSequenceOrigin != VideoFieldFactsOrigin::SOURCE_SCAN_ORDER))
       return false;
-    if (fieldTimestamps && !fieldTimestamps->IsStructurallyValid())
+    if (fieldTimestamps)
+    {
+      if (!sourceFramePtsTicks ||
+          fieldTimestampOrigin != VideoFieldFactsOrigin::FRAME_PTS_AND_FIXED_CADENCE)
+        return false;
+      const auto expected = MakeExactBobFieldTimestamps(sourceTemporal, *sourceFramePtsTicks);
+      if (!expected || *expected != *fieldTimestamps ||
+          !fieldTimestamps->MatchesFixedCadence(sourceTemporal))
+        return false;
+    }
+    else if (sourceFramePtsTicks &&
+             (!fieldTimestampsRequired || !std::isfinite(*sourceFramePtsTicks)))
       return false;
 
     if (fieldPairRequired &&
@@ -207,7 +359,8 @@ struct VideoFieldProcessingRequirement
     if ((deinterlace == VideoScanDeinterlaceIntent::RENDER_BOB ||
          deinterlace == VideoScanDeinterlaceIntent::RENDER_BLEND) &&
         (sourceScan.scan != VideoSourceScanType::INTERLACED ||
-         executionScan.scan != VideoSourceScanType::INTERLACED))
+         executionScan.scan != VideoSourceScanType::INTERLACED ||
+         sourceScan.fieldOrder != executionScan.fieldOrder))
       return false;
 
     if (executionScan.scan == VideoSourceScanType::INTERLACED &&
@@ -286,6 +439,107 @@ struct VideoFieldProcessingRequirement
     requirement.outputCadence = VideoFieldOutputCadence::UNKNOWN;
 
   return requirement;
+}
+
+[[nodiscard]] inline bool CheckedMultiplyPositive(int64_t left,
+                                                   int64_t right,
+                                                   int64_t& result) noexcept
+{
+  if (left < 0 || right <= 0 || left > std::numeric_limits<int64_t>::max() / right)
+    return false;
+  result = left * right;
+  return true;
+}
+
+[[nodiscard]] inline VideoFieldProcessingRequirement MakeVideoFieldProcessingRequirement(
+    const VideoSourceScanState& sourceScan,
+    const VideoExecutionScanState& executionScan,
+    const VideoSourceTemporalState& sourceTemporal,
+    VideoScanDeinterlaceIntent deinterlace,
+    const VideoPictureIdentity& identity,
+    std::optional<double> framePtsTicks) noexcept
+{
+  auto requirement = MakeVideoFieldProcessingRequirement(sourceScan, executionScan,
+                                                          sourceTemporal, deinterlace);
+  if (!identity.IsValid() || !sourceScan.HasQualifiedFieldOrder() ||
+      !requirement.fieldPairRequired)
+    return requirement;
+
+  requirement.fieldSequence = VideoFieldSequencePair{{
+      VideoFieldSampleIdentity{identity, 0}, VideoFieldSampleIdentity{identity, 1}}};
+  requirement.fieldSequenceAvailability = VideoFieldFactsAvailability::PROVIDED;
+  requirement.fieldSequenceOrigin = VideoFieldFactsOrigin::SOURCE_SCAN_ORDER;
+
+  if (requirement.fieldTimestampsRequired && framePtsTicks)
+  {
+    requirement.sourceFramePtsTicks = framePtsTicks;
+    requirement.fieldTimestamps = MakeExactBobFieldTimestamps(sourceTemporal, *framePtsTicks);
+    if (requirement.fieldTimestamps)
+    {
+      requirement.fieldTimestampAvailability = VideoFieldFactsAvailability::PROVIDED;
+      requirement.fieldTimestampOrigin = VideoFieldFactsOrigin::FRAME_PTS_AND_FIXED_CADENCE;
+    }
+  }
+
+  return requirement;
+}
+
+[[nodiscard]] inline std::optional<VideoScanDeinterlaceIntent>
+ResolveVideoFieldProcessingIntent(const VideoExecutionScanState& executionScan,
+                                  VideoScanDeinterlaceIntent requested,
+                                  bool wantsDoublePass) noexcept
+{
+  const auto decision = ResolveVideoScanPresentationPolicy(
+      executionScan.ToPolicyScanState(), requested, wantsDoublePass);
+  if (!decision.IsResolved())
+    return std::nullopt;
+
+  switch (decision.method)
+  {
+    case VideoScanPresentationMethod::BOB:
+      return VideoScanDeinterlaceIntent::RENDER_BOB;
+    case VideoScanPresentationMethod::BLEND:
+      return VideoScanDeinterlaceIntent::RENDER_BLEND;
+    case VideoScanPresentationMethod::SINGLE:
+      return VideoScanDeinterlaceIntent::NONE;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] inline std::optional<VideoFieldProcessingRequirement>
+MakeResolvedVideoFieldProcessingRequirement(
+    const VideoSourceScanState& sourceScan,
+    const VideoExecutionScanState& executionScan,
+    const VideoSourceTemporalState& sourceTemporal,
+    VideoScanDeinterlaceIntent requested,
+    bool wantsDoublePass,
+    const VideoPictureIdentity& identity,
+    std::optional<double> framePtsTicks) noexcept
+{
+  const auto selected =
+      ResolveVideoFieldProcessingIntent(executionScan, requested, wantsDoublePass);
+  if (!selected)
+    return std::nullopt;
+
+  return MakeVideoFieldProcessingRequirement(sourceScan, executionScan, sourceTemporal,
+                                              *selected, identity, framePtsTicks);
+}
+
+[[nodiscard]] inline std::optional<VideoFieldExecutionSample> ResolveVideoFieldExecutionSample(
+    const VideoFieldProcessingRequirement& requirement,
+    const VideoPictureIdentity& identity,
+    uint8_t ordinal) noexcept
+{
+  if (ordinal > 1 || requirement.deinterlace != VideoScanDeinterlaceIntent::RENDER_BOB ||
+      !requirement.IsStructurallyValidFor(identity, SourceScanMode::INTERLACED) ||
+      !requirement.HasCompleteRequiredFieldFacts() || !requirement.fieldSequence ||
+      !requirement.fieldTimestamps)
+    return std::nullopt;
+
+  VideoFieldExecutionSample sample{requirement.fieldSequence->fields[ordinal],
+                                   requirement.sourceScan.fieldOrder,
+                                   requirement.fieldTimestamps->fields[ordinal]};
+  return sample.IsStructurallyValid() ? std::optional{sample} : std::nullopt;
 }
 
 } // namespace KODI::VIDEO

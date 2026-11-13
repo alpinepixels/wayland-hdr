@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 using namespace KODI::VIDEO;
 
 TEST(TestVideoFieldProcessingRequirement, ProgressiveContractHasNoFieldPayload)
@@ -55,14 +57,7 @@ TEST(TestVideoFieldProcessingRequirement, ExplicitPairAndFieldTimestampsAreRepre
   const auto execution = MakeVideoExecutionScanStateFromSource(source);
   auto requirement = MakeVideoFieldProcessingRequirement(
       source, execution, MakeVideoSourceTemporalState(25, 1, false, false, 0),
-      VideoScanDeinterlaceIntent::RENDER_BOB);
-  requirement.fieldSequenceAvailability = VideoFieldFactsAvailability::PROVIDED;
-  requirement.fieldSequence = VideoFieldSequencePair{{
-      VideoFieldSampleIdentity{{4, 9, 12}, 0, VideoSourceFieldOrder::BOTTOM_FIRST},
-      VideoFieldSampleIdentity{{4, 9, 12}, 1, VideoSourceFieldOrder::TOP_FIRST}}};
-  requirement.fieldTimestampAvailability = VideoFieldFactsAvailability::PROVIDED;
-  requirement.fieldTimestamps = VideoFieldTimestampPair{{
-      VideoFieldTimestamp{0, 1, 25}, VideoFieldTimestamp{1, 1, 25}}};
+      VideoScanDeinterlaceIntent::RENDER_BOB, VideoPictureIdentity{4, 9, 12}, 0.0);
 
   EXPECT_TRUE(requirement.IsStructurallyValidFor({4, 9, 12}, SourceScanMode::INTERLACED));
   EXPECT_TRUE(requirement.HasCompleteRequiredFieldFacts());
@@ -74,11 +69,167 @@ TEST(TestVideoFieldProcessingRequirement, ExplicitPairAndFieldTimestampsAreRepre
   EXPECT_FALSE(requirement.IsStructurallyValidFor({4, 9, 12}, SourceScanMode::INTERLACED));
 
   requirement.fieldSequence->fields[1].picture = {4, 9, 12};
+  requirement.fieldSequence->fields[1].ordinal = 0;
+  EXPECT_FALSE(requirement.IsStructurallyValidFor({4, 9, 12}, SourceScanMode::INTERLACED));
+  requirement.fieldSequence->fields[1].ordinal = 1;
   requirement.fieldTimestamps->fields[1].ticks = 0;
   EXPECT_FALSE(requirement.fieldTimestamps->IsStructurallyValid());
 
-  requirement.fieldTimestamps->fields[1] = {1, 1, 50};
+  requirement.fieldTimestamps->fields[1] = {1, 2, 50};
   EXPECT_FALSE(requirement.fieldTimestamps->IsStructurallyValid());
+}
+
+TEST(TestVideoFieldProcessingRequirement, BobTffAndBffHaveExactPictureIdentityAndFieldOrder)
+{
+  for (const auto order : {VideoSourceFieldOrder::TOP_FIRST,
+                           VideoSourceFieldOrder::BOTTOM_FIRST})
+  {
+    const auto source = MakeVideoSourceScanStateFromFrame(
+        true, order == VideoSourceFieldOrder::TOP_FIRST);
+    const auto identity = VideoPictureIdentity{7, 31, 4};
+    const auto requirement = MakeVideoFieldProcessingRequirement(
+        source, MakeVideoExecutionScanStateFromSource(source),
+        MakeVideoSourceTemporalState(25, 1, false, false, 0),
+        VideoScanDeinterlaceIntent::RENDER_BOB, identity, 10'000'000);
+
+    ASSERT_TRUE(requirement.IsStructurallyValidFor(identity, SourceScanMode::INTERLACED));
+    ASSERT_TRUE(requirement.HasCompleteRequiredFieldFacts());
+    const auto first = ResolveVideoFieldExecutionSample(requirement, identity, 0);
+    const auto second = ResolveVideoFieldExecutionSample(requirement, identity, 1);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(first->identity.ordinal, 0);
+    EXPECT_EQ(second->identity.ordinal, 1);
+    EXPECT_EQ(first->sourceOrder, order);
+    EXPECT_EQ(second->sourceOrder, order);
+    EXPECT_EQ(first->IsTopField(), order == VideoSourceFieldOrder::TOP_FIRST);
+    EXPECT_EQ(second->IsTopField(), order == VideoSourceFieldOrder::BOTTOM_FIRST);
+    EXPECT_EQ(first->timestamp.ticks, 10'000'000);
+    EXPECT_EQ(second->timestamp.ticks, 10'020'000);
+    EXPECT_EQ(first->timestamp.timeBaseDenominator, 1'000'000);
+  }
+}
+
+TEST(TestVideoFieldProcessingRequirement, Bob5994UsesExactRationalFieldInterval)
+{
+  const auto source = MakeVideoSourceScanStateFromFrame(true, true);
+  const auto identity = VideoPictureIdentity{7, 32, 4};
+  const auto requirement = MakeVideoFieldProcessingRequirement(
+      source, MakeVideoExecutionScanStateFromSource(source),
+      MakeVideoSourceTemporalState(30000, 1001, false, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB, identity, 0);
+
+  ASSERT_TRUE(requirement.HasCompleteRequiredFieldFacts());
+  ASSERT_TRUE(requirement.fieldTimestamps);
+  EXPECT_EQ(requirement.fieldTimestamps->fields[0].ticks, 0);
+  EXPECT_EQ(requirement.fieldTimestamps->fields[1].ticks, 50'050);
+  EXPECT_EQ(requirement.fieldTimestamps->fields[0].timeBaseDenominator, 3'000'000);
+  EXPECT_TRUE(requirement.fieldTimestamps->MatchesFixedCadence(requirement.sourceTemporal));
+
+  const auto fractionalPts = MakeExactBobFieldTimestamps(
+      requirement.sourceTemporal, 33'366.666666666664);
+  ASSERT_TRUE(fractionalPts);
+  EXPECT_EQ(fractionalPts->fields[0].ticks, 100'100);
+  EXPECT_EQ(fractionalPts->fields[1].ticks, 150'150);
+}
+
+TEST(TestVideoFieldProcessingRequirement, RendererDoublePassResolvesOtherIntentToBob)
+{
+  const auto source = MakeVideoSourceScanStateFromFrame(true, false);
+  const auto execution = MakeVideoExecutionScanStateFromSource(source);
+  const auto temporal = MakeVideoSourceTemporalState(30000, 1001, false, false, 0);
+  const auto identity = VideoPictureIdentity{7, 34, 4};
+
+  const auto bob = MakeResolvedVideoFieldProcessingRequirement(
+      source, execution, temporal, VideoScanDeinterlaceIntent::OTHER, true, identity,
+      33'366.666666666664);
+  ASSERT_TRUE(bob);
+  EXPECT_EQ(bob->deinterlace, VideoScanDeinterlaceIntent::RENDER_BOB);
+  EXPECT_EQ(bob->outputCadence, VideoFieldOutputCadence::FIELD_RATE);
+  EXPECT_TRUE(bob->HasCompleteRequiredFieldFacts());
+  EXPECT_TRUE(bob->IsStructurallyValidFor(identity, SourceScanMode::INTERLACED));
+  const auto firstBobField = ResolveVideoFieldExecutionSample(*bob, identity, 0);
+  const auto secondBobField = ResolveVideoFieldExecutionSample(*bob, identity, 1);
+  ASSERT_TRUE(firstBobField);
+  ASSERT_TRUE(secondBobField);
+  EXPECT_FALSE(firstBobField->IsTopField());
+  EXPECT_TRUE(secondBobField->IsTopField());
+
+  const auto single = MakeResolvedVideoFieldProcessingRequirement(
+      source, execution, temporal, VideoScanDeinterlaceIntent::OTHER, false, identity,
+      33'366.666666666664);
+  ASSERT_TRUE(single);
+  EXPECT_EQ(single->deinterlace, VideoScanDeinterlaceIntent::NONE);
+  EXPECT_EQ(single->outputCadence, VideoFieldOutputCadence::SOURCE_PICTURE_RATE);
+  EXPECT_FALSE(single->fieldPairRequired);
+
+  auto unknownOrder = source;
+  unknownOrder.fieldOrder = VideoSourceFieldOrder::UNKNOWN;
+  unknownOrder.fieldOrderOrigin = VideoSourceFactOrigin::UNRESOLVED;
+  const auto unknownExecution = MakeVideoExecutionScanStateFromSource(unknownOrder);
+  EXPECT_FALSE(MakeResolvedVideoFieldProcessingRequirement(
+      unknownOrder, unknownExecution, temporal, VideoScanDeinterlaceIntent::OTHER, true,
+      identity, 33'366.666666666664));
+}
+
+TEST(TestVideoFieldProcessingRequirement, BobTimestampMustRemainBoundToExactSourcePts)
+{
+  const auto source = MakeVideoSourceScanStateFromFrame(true, true);
+  const auto identity = VideoPictureIdentity{7, 35, 4};
+  auto requirement = MakeVideoFieldProcessingRequirement(
+      source, MakeVideoExecutionScanStateFromSource(source),
+      MakeVideoSourceTemporalState(25, 1, false, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB, identity, 10'000'000.0);
+  ASSERT_TRUE(requirement.IsStructurallyValidFor(identity, SourceScanMode::INTERLACED));
+
+  requirement.fieldTimestamps->fields[0].ticks += 1;
+  requirement.fieldTimestamps->fields[1].ticks += 1;
+  EXPECT_TRUE(requirement.fieldTimestamps->MatchesFixedCadence(requirement.sourceTemporal));
+  EXPECT_FALSE(requirement.IsStructurallyValidFor(identity, SourceScanMode::INTERLACED));
+}
+
+TEST(TestVideoFieldProcessingRequirement, BobRequiresExactIdentityPtsAndStableCadence)
+{
+  const auto source = MakeVideoSourceScanStateFromFrame(true, true);
+  const auto execution = MakeVideoExecutionScanStateFromSource(source);
+  const auto stable = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+  const auto identity = VideoPictureIdentity{7, 33, 4};
+
+  auto requirement = MakeVideoFieldProcessingRequirement(
+      source, execution, stable, VideoScanDeinterlaceIntent::RENDER_BOB,
+      VideoPictureIdentity{}, 0);
+  EXPECT_FALSE(requirement.HasCompleteRequiredFieldFacts());
+
+  requirement = MakeVideoFieldProcessingRequirement(
+      source, execution, stable, VideoScanDeinterlaceIntent::RENDER_BOB, identity,
+      std::nullopt);
+  EXPECT_FALSE(requirement.HasCompleteRequiredFieldFacts());
+
+  requirement = MakeVideoFieldProcessingRequirement(
+      source, execution, MakeVideoSourceTemporalState(25, 1, true, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB, identity, 0);
+  EXPECT_FALSE(requirement.HasCompleteRequiredFieldFacts());
+
+  requirement = MakeVideoFieldProcessingRequirement(
+      source, execution, MakeVideoSourceTemporalState(25, 1, false, false, 1),
+      VideoScanDeinterlaceIntent::RENDER_BOB, identity, 0);
+  EXPECT_FALSE(requirement.HasCompleteRequiredFieldFacts());
+}
+
+TEST(TestVideoFieldProcessingRequirement, BobTimestampArithmeticRejectsOverflowAndWrongCadence)
+{
+  const auto temporal = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+  EXPECT_FALSE(MakeExactBobFieldTimestamps(
+      temporal, std::numeric_limits<int64_t>::max()));
+
+  VideoFieldTimestampPair overflowing{{
+      VideoFieldTimestamp{std::numeric_limits<int64_t>::min(), 1, 1},
+      VideoFieldTimestamp{std::numeric_limits<int64_t>::max(), 1, 1}}};
+  EXPECT_FALSE(overflowing.MatchesFixedCadence(temporal));
+
+  VideoFieldTimestampPair wrongCadence{{VideoFieldTimestamp{0, 1, 1},
+                                         VideoFieldTimestamp{19'999, 1, 1}}};
+  EXPECT_FALSE(wrongCadence.MatchesFixedCadence(temporal));
 }
 
 TEST(TestVideoFieldProcessingRequirement, RejectsMalformedAndMismatchedFieldContract)
@@ -113,5 +264,12 @@ TEST(TestVideoFieldProcessingRequirement, RejectsMalformedAndMismatchedFieldCont
       MakeVideoSourceTemporalState(25, 1, false, false, 0),
       VideoScanDeinterlaceIntent::RENDER_BLEND);
   requirement.fieldSequenceAvailability = static_cast<VideoFieldFactsAvailability>(99);
+  EXPECT_FALSE(requirement.IsStructurallyValidFor({4, 9, 12}, SourceScanMode::INTERLACED));
+
+  auto mismatchedExecution = MakeVideoExecutionScanStateFromSource(source);
+  mismatchedExecution.fieldOrder = VideoSourceFieldOrder::BOTTOM_FIRST;
+  requirement = MakeVideoFieldProcessingRequirement(
+      source, mismatchedExecution, MakeVideoSourceTemporalState(25, 1, false, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB);
   EXPECT_FALSE(requirement.IsStructurallyValidFor({4, 9, 12}, SourceScanMode::INTERLACED));
 }

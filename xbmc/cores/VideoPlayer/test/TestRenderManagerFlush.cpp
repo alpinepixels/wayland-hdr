@@ -7744,7 +7744,8 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
       KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
           picture.sourceScanState);
   picture.sourceTemporalState =
-      KODI::VIDEO::MakeVideoSourceTemporalState(30000, 1001, false, false, 1);
+      KODI::VIDEO::MakeVideoSourceTemporalState(30000, 1001, false, false, 0);
+  picture.pts = 0.0;
   picture.identity = {1, 7, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -7814,12 +7815,38 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.executionScan.scan,
             KODI::VIDEO::VideoSourceScanType::INTERLACED);
   EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.sourceTemporal.frameRepeatPict,
-            1);
+            0);
   EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.deinterlace,
             KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB);
   EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.outputCadence,
             KODI::VIDEO::VideoFieldOutputCadence::FIELD_RATE);
-  EXPECT_FALSE(renderer.submittedColorRequest->fieldRequirement.HasCompleteRequiredFieldFacts());
+  ASSERT_TRUE(renderer.submittedColorRequest->fieldRequirement.HasCompleteRequiredFieldFacts());
+  ASSERT_TRUE(renderer.submittedColorRequest->fieldRequirement.fieldSequence);
+  ASSERT_TRUE(renderer.submittedColorRequest->fieldRequirement.fieldTimestamps);
+  EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.fieldSequence->fields[0].ordinal, 0);
+  EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.fieldSequence->fields[1].ordinal, 1);
+  EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.fieldTimestamps->fields[1].ticks,
+            50'050);
+
+  VideoPicture repeatedPicture;
+  repeatedPicture.sourceScanState = picture.sourceScanState;
+  repeatedPicture.executionScanState = picture.executionScanState;
+  repeatedPicture.identity = {1, 8, 1};
+  repeatedPicture.sourceColorState = picture.sourceColorState;
+  repeatedPicture.pts = 0.0;
+  repeatedPicture.sourceTemporalState =
+      KODI::VIDEO::MakeVideoSourceTemporalState(30000, 1001, false, false, 1);
+  const auto repeatedReservation = manager.ReservePresentation(repeatedPicture.identity);
+  ASSERT_TRUE(repeatedReservation);
+  const int submissionsBeforeRejectedBob = renderer.submissionCalls;
+  const auto repeatedOutcome = manager.AddVideoPicture(
+      repeatedPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
+      CRenderManager::PresentationRequestType::NORMAL, *repeatedReservation, policy);
+  EXPECT_EQ(repeatedOutcome.result,
+            CRenderManager::PictureSubmissionResult::FIELD_EXECUTION_UNQUALIFIED);
+  EXPECT_EQ(renderer.submissionCalls, submissionsBeforeRejectedBob)
+      << "incomplete field timing must be rejected before backend ownership is acquired";
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, repeatedReservation->handle.index));
   EXPECT_EQ(renderer.configureCalls, 0);
   EXPECT_EQ(renderer.flushCalls, 0);
 
