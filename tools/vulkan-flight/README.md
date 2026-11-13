@@ -139,9 +139,13 @@ pixels.
 metadata status/role/payload-length record, and contributor identities,
 signal-envelope decision, producer work spans, libplacebo execution, PQ output submission and
 completion, WSI submission and PRESENTED/DISCARDED feedback, and lifecycle/rejection/revocation
-transitions. It filters known unchanged poll records before reserving slots: Wayland reason 283,
+transitions. It also requires the sparse composition-start, exact video-frame resolution,
+frame-transfer, and paired resolution-state observations (reasons 245–248), deduplicated by
+source/ticket/target/generation/result before slot reservation. It filters known unchanged poll
+records before reserving slots: Wayland reason 283,
 RUNTIME reason 260 inventories, producer pool/reader/queue-lock observations, and
-VIDEO_DIAGNOSTIC reasons 240–249. It does not filter rejection or revocation records. The
+VIDEO_DIAGNOSTIC owner-opportunity polls (reasons 240–244 and 249). It does not filter rejection
+or revocation records. The
 collector requires every positive lineage family to appear and rejects any overwrite or loss; a
 healthy capture need not emit a failure record.
 

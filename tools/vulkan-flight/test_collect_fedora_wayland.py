@@ -44,9 +44,9 @@ class CollectorTest(unittest.TestCase):
             "if profile_name=='GUI_NAVIGATION':\n"
             " records += [{'component':21,'event':12,'reason':23},{'component':21,'event':12,'reason':42},{'component':21,'event':12,'reason':43},{'component':13,'event':12,'reason':44},{'component':13,'event':3,'reason':45},{'component':13,'event':4,'reason':46},{'component':5,'event':3,'reason':47},{'component':5,'event':4,'reason':48},{'component':6,'event':3,'reason':49},{'component':6,'event':4,'reason':0},{'component':6,'event':5,'reason':0}]\n"
             "if profile_name=='VIDEO_QUALIFICATION':\n"
-            " records += [{'component':2,'event':12,'reason':500},{'component':2,'event':12,'reason':501},{'component':2,'event':12,'reason':502},{'component':15,'event':13,'reason':28},{'component':18,'event':3,'reason':1},{'component':5,'event':3,'reason':0},{'component':5,'event':4,'reason':0},{'component':6,'event':3,'reason':112},{'component':6,'event':4,'reason':0}]\n"
+            " records += [{'component':2,'event':12,'reason':500},{'component':2,'event':12,'reason':501},{'component':2,'event':12,'reason':502},{'component':15,'event':13,'reason':28},{'component':16,'event':12,'reason':245},{'component':16,'event':12,'reason':246},{'component':16,'event':12,'reason':247},{'component':16,'event':12,'reason':248},{'component':18,'event':3,'reason':1},{'component':5,'event':3,'reason':0},{'component':5,'event':4,'reason':0},{'component':6,'event':3,'reason':112,'facts':[2,123,7,0,0,44,901,5,7,2,31,0]},{'component':6,'event':4,'reason':0}]\n"
             "if profile_name=='AV_STARTUP_QUALIFICATION':\n"
-            " records += [{'component':2,'event':12,'reason':500},{'component':2,'event':12,'reason':501},{'component':2,'event':12,'reason':502},{'component':15,'event':13,'reason':28},{'component':18,'event':3,'reason':1},{'component':5,'event':3,'reason':0},{'component':5,'event':4,'reason':0},{'component':6,'event':3,'reason':112},{'component':6,'event':4,'reason':0},{'component':14,'event':12,'reason':600},{'component':14,'event':12,'reason':601},{'component':14,'event':3,'reason':602},{'component':8,'event':12,'reason':603},{'component':8,'event':12,'reason':604},{'component':8,'event':1,'reason':605},{'component':8,'event':1,'reason':606},{'component':8,'event':3,'reason':607},{'component':8,'event':1,'reason':608},{'component':8,'event':1,'reason':609},{'component':8,'event':3,'reason':10},{'component':8,'event':3,'reason':20},{'component':8,'event':3,'reason':22},{'component':8,'event':1,'reason':610,'facts':[700,701,23,702,2,8589934595,0,3,8589934595,1,4294967296,123456]},{'component':8,'event':12,'reason':610,'facts':[700,701,23,702,2,8589934595,1,3,8589934595,1,4294967296,123456]},{'component':8,'event':12,'reason':611},{'component':8,'event':12,'reason':612},{'component':8,'event':12,'reason':613,'result':1,'facts':[4,12,34,7,3,4]}]\n"
+            " records += [{'component':2,'event':12,'reason':500},{'component':2,'event':12,'reason':501},{'component':2,'event':12,'reason':502},{'component':15,'event':13,'reason':28},{'component':16,'event':12,'reason':245},{'component':16,'event':12,'reason':246},{'component':16,'event':12,'reason':247},{'component':16,'event':12,'reason':248},{'component':18,'event':3,'reason':1},{'component':5,'event':3,'reason':0},{'component':5,'event':4,'reason':0},{'component':6,'event':3,'reason':112,'facts':[2,123,7,0,0,44,901,5,7,2,31,0]},{'component':6,'event':4,'reason':0},{'component':14,'event':12,'reason':600},{'component':14,'event':12,'reason':601},{'component':14,'event':3,'reason':602},{'component':8,'event':12,'reason':603},{'component':8,'event':12,'reason':604},{'component':8,'event':1,'reason':605},{'component':8,'event':1,'reason':606},{'component':8,'event':3,'reason':607},{'component':8,'event':1,'reason':608},{'component':8,'event':1,'reason':609},{'component':8,'event':3,'reason':10},{'component':8,'event':3,'reason':20},{'component':8,'event':3,'reason':22},{'component':8,'event':1,'reason':610,'facts':[700,701,23,702,2,8589934595,0,3,8589934595,1,4294967296,123456]},{'component':8,'event':12,'reason':610,'facts':[700,701,23,702,2,8589934595,1,3,8589934595,1,4294967296,123456]},{'component':8,'event':12,'reason':611},{'component':8,'event':12,'reason':612},{'component':8,'event':12,'reason':613,'result':1,'facts':[4,12,34,7,3,4]}]\n"
             "if os.environ.get('KODI_STUB_NO_RECORDER')=='1': sys.exit(0)\n"
             "omit=os.environ.get('KODI_STUB_OMIT_GUI_NAV_FAMILY')\n"
             "records=[r for r in records if str(r.get('reason'))!=omit]\n"
@@ -344,6 +344,8 @@ class CollectorTest(unittest.TestCase):
         )
         self.assertEqual(dry_run.returncode, 0, dry_run.stdout + dry_run.stderr)
         for family in ("FQ_AUTHORIZED_OPERATION", "VIDEO_CONTRIBUTOR", "FQ_SIGNAL_ENVELOPE", "VIDEO_PRODUCER_WORK",
+                       "VIDEO_COMPOSITION_START", "VIDEO_FRAME_INPUT_RESOLUTION",
+                       "VIDEO_FRAME_INPUT_TRANSFER", "VIDEO_FRAME_INPUT_STATE",
                        "LIBPLACEBO_SUBMISSION", "PQ_OUTPUT_SUBMISSION", "WSI_SUBMISSION",
                        "WSI_FEEDBACK"):
             self.assertIn(f"event_family={family} enabled=yes", dry_run.stdout)
@@ -365,9 +367,11 @@ class CollectorTest(unittest.TestCase):
         self.assertIn("qualification-summary.json", archive_listing)
         integrity = (evidence / "kodi/recorder-integrity.txt").read_text()
         self.assertIn("capture_qualification=RECORDER_INTEGRITY_AND_VIDEO_TRACE_VALID", integrity)
-        self.assertIn("attempted=1010 selected=10 recorded=10", integrity)
+        self.assertIn("attempted=1014 selected=14 recorded=14", integrity)
         self.assertIn("filtered=1000 overwritten=0", integrity)
         for family in ("FQ_AUTHORIZED_OPERATION", "VIDEO_CONTRIBUTOR", "FQ_SIGNAL_ENVELOPE", "VIDEO_PRODUCER_WORK",
+                       "VIDEO_COMPOSITION_START", "VIDEO_FRAME_INPUT_RESOLUTION",
+                       "VIDEO_FRAME_INPUT_TRANSFER", "VIDEO_FRAME_INPUT_STATE",
                        "LIBPLACEBO_SUBMISSION", "PQ_OUTPUT_SUBMISSION", "WSI_SUBMISSION",
                        "WSI_FEEDBACK"):
             self.assertRegex(integrity, rf"video_qualification_family={family} count=[1-9]")
@@ -399,7 +403,9 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(dry_run.returncode, 0, dry_run.stdout + dry_run.stderr)
         for family in (
             "FQ_AUTHORIZED_OPERATION", "VIDEO_CONTRIBUTOR", "FQ_SIGNAL_ENVELOPE",
-            "VIDEO_PRODUCER_WORK", "LIBPLACEBO_SUBMISSION", "PQ_OUTPUT_SUBMISSION",
+            "VIDEO_PRODUCER_WORK", "VIDEO_COMPOSITION_START", "VIDEO_FRAME_INPUT_RESOLUTION",
+            "VIDEO_FRAME_INPUT_TRANSFER", "VIDEO_FRAME_INPUT_STATE",
+            "LIBPLACEBO_SUBMISSION", "PQ_OUTPUT_SUBMISSION",
             "WSI_SUBMISSION", "WSI_FEEDBACK", "AV_CLOCK_FRONTIER", "AUDIO_DEMUX",
             "AUDIO_CODEC_OUTPUT", "AUDIO_ACTIVEAE", "AUDIO_SINK_HANDOFF",
             "AUDIO_BACKEND", "AUDIO_PHYSICAL_RECEIPT", "AUDIO_SYNC_CORRECTION",
@@ -417,7 +423,7 @@ class CollectorTest(unittest.TestCase):
         evidence = self.evidence_dir(result.stdout)
         integrity = (evidence / "kodi/recorder-integrity.txt").read_text()
         self.assertIn("capture_qualification=RECORDER_INTEGRITY_AND_AV_STARTUP_TRACE_VALID", integrity)
-        self.assertIn("attempted=5028 selected=28 recorded=28", integrity)
+        self.assertIn("attempted=5032 selected=32 recorded=32", integrity)
         self.assertIn("filtered=5000 overwritten=0", integrity)
         barrier_records = [
             json.loads(line)

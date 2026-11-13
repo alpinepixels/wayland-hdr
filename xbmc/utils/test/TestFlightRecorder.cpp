@@ -503,6 +503,15 @@ TEST(TestFlightRecorder, VideoQualificationProfilePreservesLineageAndFiltersKnow
   EXPECT_FALSE(allows(FlightComponent::RUNTIME, FlightEvent::STATE, 260));
   EXPECT_FALSE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 41));
   EXPECT_TRUE(allows(FlightComponent::VIDEO_PRODUCER, FlightEvent::STATE, 47));
+
+  // Exact video-to-output handoff observations are retained; adjacent owner polling remains out.
+  for (uint16_t reason = 240; reason <= 249; ++reason)
+  {
+    const bool expected = reason >= 245 && reason <= 248;
+    EXPECT_EQ(expected, allows(FlightComponent::VIDEO_DIAGNOSTIC, FlightEvent::STATE, reason))
+        << "reason=" << reason;
+  }
+  EXPECT_FALSE(allows(FlightComponent::VIDEO_DIAGNOSTIC, FlightEvent::SUBMIT, 246));
 }
 
 TEST(TestFlightRecorder, AvStartupProfileKeepsAudioAndVideoEdgesButFiltersRepeatedPolls)
@@ -1046,6 +1055,36 @@ TEST(TestFlightRecorder, StateChangeDeduplicatorSuppressesRepeatsAndKeepsIdentit
                                          candidateAppeared));
 }
 
+TEST(TestFlightRecorder, OwnerTransferDeduplicatorKeepsIndependentAbaState)
+{
+  using Deduplicator = KODI::UTILS::FlightRecorderOwnerTransitionDeduplicator;
+  Deduplicator deduplicator;
+  Deduplicator::Key ownerA{};
+  ownerA[0] = 10; // Exact current source/target state; opportunity ID is absent.
+  Deduplicator::Key ownerB{};
+  ownerB[0] = 20;
+
+  EXPECT_TRUE(deduplicator.ShouldRecord(3, ownerA));
+  EXPECT_TRUE(deduplicator.ShouldRecord(4, ownerB));
+  EXPECT_FALSE(deduplicator.ShouldRecord(3, ownerA)); // A/B/A is unchanged for owner 3.
+  EXPECT_FALSE(deduplicator.ShouldRecord(4, ownerB));
+
+  auto nextSourceA = ownerA;
+  ++nextSourceA[0];
+  EXPECT_TRUE(deduplicator.ShouldRecord(3, nextSourceA));
+  EXPECT_FALSE(deduplicator.ShouldRecord(4, ownerB));
+
+  // The fixed-capacity cache evicts an old owner by LRU. Re-observation after eviction may
+  // produce an extra record, but a changed identity is never hidden by another owner's traffic.
+  for (uint64_t owner = 10; owner < 10 + Deduplicator::OWNER_COUNT; ++owner)
+  {
+    Deduplicator::Key key{};
+    key[0] = owner;
+    EXPECT_TRUE(deduplicator.ShouldRecord(owner, key));
+  }
+  EXPECT_TRUE(deduplicator.ShouldRecord(3, ownerA));
+}
+
 TEST(TestFlightRecorder, ConcurrentReservationsRemainUniqueAndLossIsExact)
 {
   constexpr uint64_t capacity = 1000;
@@ -1304,7 +1343,7 @@ TEST(TestFlightRecorder, VideoQualificationFiltersPollingAndPersistsDistinctLoss
     static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER", basePath.c_str(), 1));
     static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_SIDECAR", sidecarPath.c_str(), 1));
     static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_REQUIRE_SIDECAR", "1", 1));
-    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "16", 1));
+    static_cast<void>(setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "20", 1));
     static_cast<void>(setenv("KODI_VULKAN_FLIGHT_PROFILE", "VIDEO_QUALIFICATION", 1));
     execl("/proc/self/exe", "kodi-test", "--flight-recorder-video-qualification-child",
           static_cast<char*>(nullptr));
@@ -1317,7 +1356,7 @@ TEST(TestFlightRecorder, VideoQualificationFiltersPollingAndPersistsDistinctLoss
 
   std::ifstream input(sidecarPath, std::ios::binary);
   ASSERT_TRUE(input.good());
-  std::array<char, 80 + 16 * 136> bytes{};
+  std::array<char, 80 + 20 * 136> bytes{};
   input.read(bytes.data(), bytes.size());
   ASSERT_EQ(static_cast<std::streamsize>(bytes.size()), input.gcount());
   uint32_t version{}, profile{}, profileValid{};
@@ -1332,18 +1371,19 @@ TEST(TestFlightRecorder, VideoQualificationFiltersPollingAndPersistsDistinctLoss
   std::memcpy(&profile, bytes.data() + 72, sizeof(profile));
   std::memcpy(&profileValid, bytes.data() + 76, sizeof(profileValid));
   EXPECT_EQ(4u, version);
-  EXPECT_EQ(16u, capacity);
-  EXPECT_EQ(7u, selected);
-  EXPECT_EQ(7u, highestOccupancy);
+  EXPECT_EQ(20u, capacity);
+  EXPECT_EQ(17u, selected);
+  EXPECT_EQ(17u, highestOccupancy);
   EXPECT_EQ(0u, overwritten);
   EXPECT_EQ(0u, failures);
-  EXPECT_EQ(1000u, filtered);
+  EXPECT_EQ(1006u, filtered);
   EXPECT_EQ(static_cast<uint32_t>(FlightRecorderProfile::VIDEO_QUALIFICATION), profile);
   EXPECT_EQ(1u, profileValid);
 
   bool hasOperation{}, hasEnvelope{}, hasContributor{}, hasProducerBegin{}, hasProducerEnd{},
       hasFailure{};
-  for (std::size_t slot = 0; slot < 16; ++slot)
+  std::array<uint32_t, 4> handoffReasonCounts{};
+  for (std::size_t slot = 0; slot < 20; ++slot)
   {
     const std::size_t offset = 80 + slot * 136;
     uint16_t component{}, event{}, reason{};
@@ -1368,6 +1408,9 @@ TEST(TestFlightRecorder, VideoQualificationFiltersPollingAndPersistsDistinctLoss
                       event == static_cast<uint16_t>(FlightEvent::SPAN_END) && reason == 28;
     hasFailure |= component == static_cast<uint16_t>(FlightComponent::VIDEO_RENDERER) &&
                   event == static_cast<uint16_t>(FlightEvent::REJECT) && reason == 3;
+    if (component == static_cast<uint16_t>(FlightComponent::VIDEO_DIAGNOSTIC) &&
+        event == static_cast<uint16_t>(FlightEvent::STATE) && reason >= 245 && reason <= 248)
+      ++handoffReasonCounts[reason - 245];
   }
   EXPECT_TRUE(hasOperation);
   EXPECT_TRUE(hasEnvelope);
@@ -1375,12 +1418,13 @@ TEST(TestFlightRecorder, VideoQualificationFiltersPollingAndPersistsDistinctLoss
   EXPECT_TRUE(hasProducerBegin);
   EXPECT_TRUE(hasProducerEnd);
   EXPECT_TRUE(hasFailure);
+  EXPECT_EQ((std::array<uint32_t, 4>{2, 3, 3, 2}), handoffReasonCounts);
   std::ifstream jsonl(basePath);
   std::string header;
   ASSERT_TRUE(std::getline(jsonl, header));
-  EXPECT_NE(std::string::npos, header.find("\"filtered\":1000"));
-  EXPECT_NE(std::string::npos, header.find("\"attempted\":1007"));
-  EXPECT_NE(std::string::npos, header.find("\"selected\":7"));
+  EXPECT_NE(std::string::npos, header.find("\"filtered\":1006"));
+  EXPECT_NE(std::string::npos, header.find("\"attempted\":1023"));
+  EXPECT_NE(std::string::npos, header.find("\"selected\":17"));
   std::remove(basePath.c_str());
   std::remove(sidecarPath.c_str());
 }

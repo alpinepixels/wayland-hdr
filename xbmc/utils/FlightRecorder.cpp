@@ -106,6 +106,7 @@ struct GuiNavigationSnapshotSampleState
 // state changes. Keep only the last observation for each of these fixed diagnostic streams on
 // the producing thread. This is diagnostic-only, allocation-free and never serializes producers.
 thread_local FlightRecorderTransitionDeduplicator g_qualificationObservationDeduplicator;
+thread_local FlightRecorderOwnerTransitionDeduplicator g_videoFrameInputTransferDeduplicator;
 thread_local std::array<GuiNavigationSnapshotSampleState,
                         static_cast<std::size_t>(FlightGuiNavigationTraceStage::COUNT)>
     g_guiNavigationSnapshotSampleState{};
@@ -200,6 +201,22 @@ bool IsRepeatedQualificationObservation(FlightRecorderProfile profile,
     // source, target, executor and completion identities and changes whenever the state does.
     for (std::size_t i = 2; i < facts.size(); ++i)
       append(facts[i]);
+  }
+  else if (component == FlightComponent::VIDEO_DIAGNOSTIC &&
+           event == FlightEvent::STATE && reason >= 245 && reason <= 248)
+  {
+    // These four owner observations identify composition admission, exact-frame resolution,
+    // frame transfer, and the paired resolution state. Their opportunity IDs are deliberately
+    // excluded; all source, ticket, target, generation, and result fields remain in the key.
+    // COMPOSITION_START_DECISION has both a transaction and opportunity prefix; the other
+    // records have only the opportunity prefix. Transfer observations are keyed per runtime
+    // owner so A/B/A interleaving cannot defeat unchanged-state suppression.
+    slot = 14 + reason - 245;
+    const std::size_t firstIdentityFact = (reason == 245 || reason == 247) ? 2 : 1;
+    for (std::size_t i = firstIdentityFact; i < facts.size(); ++i)
+      append(facts[i]);
+    if (reason == 247)
+      return !g_videoFrameInputTransferDeduplicator.ShouldRecord(facts[1], key);
   }
   else
     return false;
@@ -540,7 +557,11 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
       return false; // Pool/reader census and queue-lock observations, not source work transitions.
     if (component == FlightComponent::VIDEO_DIAGNOSTIC && event == FlightEvent::STATE &&
         reason >= 240 && reason <= 249)
-      return false; // Repeated owner-opportunity snapshots; exact source work spans remain.
+    {
+      if (reason >= 245 && reason <= 248)
+        return true; // Sparse source-aware handoff observations; unchanged opportunities dedup.
+      return false; // Per-refresh polling snapshots remain excluded.
+    }
     return FlightRecorderProfileAllows(FlightRecorderProfile::SLOT_ADMISSION, component, event,
                                        reason);
   }

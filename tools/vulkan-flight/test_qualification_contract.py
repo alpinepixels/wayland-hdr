@@ -31,16 +31,34 @@ class QualificationContractTest(unittest.TestCase):
             {"component": 2, "event": 12, "reason": 501},
             {"component": 2, "event": 12, "reason": 502},
             {"component": 15, "event": 13},
+            {"component": 16, "event": 12, "reason": 245},
+            {"component": 16, "event": 12, "reason": 246},
+            {"component": 16, "event": 12, "reason": 247},
+            {"component": 16, "event": 12, "reason": 248},
             {"component": 18},
             {"component": 5, "event": 3},
             {"component": 5, "event": 4},
-            {"component": 6, "event": 3, "reason": 112},
+            {"component": 6, "event": 3, "reason": 112,
+             "facts": [2, 123, 7, 0, 0, 44, 901, 5, 7, 2, 31, 0]},
             {"component": 6, "event": 4, "reason": 0},
         ]
         counts = count_families(events, VIDEO_FAMILIES)
         self.assertEqual(set(counts), set(VIDEO_FAMILIES))
         self.assertTrue(all(value == (2 if name == "PQ_OUTPUT_SUBMISSION" else 1)
                             for name, value in counts.items()), counts)
+
+    def test_wsi_submission_requires_source_feedback_and_exact_native_identity(self):
+        valid_sdr = {"component": 6, "event": 3, "reason": 112,
+                     "facts": [2, 123, 7, 0, 0, 44, 901, 5, 7, 2, 31, 0]}
+        self.assertEqual(1, VIDEO_FAMILIES["WSI_SUBMISSION"](valid_sdr))
+
+        missing_source = {**valid_sdr, "facts": [0, 123, 7, 0, 0, 44, 901, 5, 7, 2, 31, 0]}
+        missing_feedback = {**valid_sdr, "facts": [2, 123, 7, 0, 0, 0, 901, 5, 7, 2, 31, 0]}
+        missing_serial = {**valid_sdr, "facts": [2, 123, 7, 0, 0, 44, 0, 5, 7, 2, 31, 0]}
+        not_submitted = {**valid_sdr, "event": 6}
+        malformed = {**valid_sdr, "facts": [2, 123, 7]}
+        for event in (missing_source, missing_feedback, missing_serial, not_submitted, malformed):
+            self.assertEqual(0, VIDEO_FAMILIES["WSI_SUBMISSION"](event), event)
 
 
 if __name__ == "__main__":

@@ -966,7 +966,8 @@ PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 - "$OUT/kodi/vulkan-
 import json, os, struct, sys
 from qualification_contract import (AV_FAMILIES, AV_REQUIRED_FAMILIES,
                                     AV_REQUIRED_WHEN_EXERCISED, VIDEO_FAMILIES,
-                                    barrier_status, missing_families)
+                                    barrier_status, missing_families,
+                                    sidecar_copy_is_complete)
 trace_path, sidecar_path, copy_status_path, requested_profile, navigation_performed = sys.argv[1:6]
 provenance_path, provenance_verification_path = sys.argv[6:8]
 non_qualification = len(sys.argv) > 8 and sys.argv[8] == "1"
@@ -1064,7 +1065,7 @@ except (OSError, struct.error):
     reasons.append("SIDECAR_MISSING_OR_MALFORMED")
 try:
     copy_status=open(copy_status_path, encoding="utf-8").read()
-    if "sidecar_state=VALID" not in copy_status or "copy_complete=true" not in copy_status:
+    if not sidecar_copy_is_complete(copy_status):
         reasons.append("SIDECAR_COPY_INCOMPLETE")
 except OSError:
     reasons.append("SIDECAR_COPY_STATUS_MISSING")

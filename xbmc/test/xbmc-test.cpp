@@ -161,6 +161,47 @@ int main(int argc, char **argv)
       KODI::UTILS::RecordFlightEvent(KODI::UTILS::FlightComponent::VIDEO_RENDERER,
                                      KODI::UTILS::FlightEvent::REJECT, 1, 3,
                                      {1, 23, 3});
+      const auto recordHandoff = [](uint16_t reason, uint16_t result,
+                                    std::array<uint64_t, 12> facts)
+      {
+        KODI::UTILS::RecordFlightEvent(KODI::UTILS::FlightComponent::VIDEO_DIAGNOSTIC,
+                                       KODI::UTILS::FlightEvent::STATE, result, reason, facts);
+      };
+      std::array<uint64_t, 12> compositionStart{1, 2, 9, 10, 3, 4, 5, 1, 1, 1, 0, 1};
+      recordHandoff(245, 0, compositionStart);
+      compositionStart[1]++;
+      recordHandoff(245, 0, compositionStart); // Opportunity/transaction IDs are not identity.
+      compositionStart[3]++;
+      recordHandoff(245, 0, compositionStart); // A new source sequence is retained.
+
+      std::array<uint64_t, 12> resolution{1, 3, 4, 9, 10, 3, 7, 8, 4, 5, 6, 7};
+      recordHandoff(246, 0, resolution);
+      resolution[0]++;
+      recordHandoff(246, 0, resolution); // Repeated exact resolution under a new opportunity.
+      resolution[4]++;
+      recordHandoff(246, 0, resolution); // A subsequent exact source is retained.
+      resolution[4]--;
+      recordHandoff(246, 1, resolution); // A changed resolution result is retained.
+
+      std::array<uint64_t, 12> transfer{1, 3, 4, 1, 1, 8, 9, 3, 1, 9, 10, 3};
+      recordHandoff(247, 1, transfer);
+      transfer[0]++;
+      recordHandoff(247, 1, transfer);
+      auto otherOwnerTransfer = transfer;
+      otherOwnerTransfer[1] = 4;
+      recordHandoff(247, 1, otherOwnerTransfer);
+      ++transfer[0];
+      recordHandoff(247, 1, transfer); // A/B/A: unchanged owner 3 remains suppressed.
+      transfer[10]++;
+      recordHandoff(247, 1, transfer); // Transfer of a different source is retained.
+      ++otherOwnerTransfer[0];
+      recordHandoff(247, 1, otherOwnerTransfer); // Owner 4's unchanged state is also suppressed.
+
+      std::array<uint64_t, 12> resolutionState{1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 6, 4};
+      recordHandoff(248, 1, resolutionState);
+      resolutionState[0]++;
+      recordHandoff(248, 1, resolutionState);
+      recordHandoff(248, 2, resolutionState); // Changed state/result is retained.
       return EXIT_SUCCESS;
     }
     if (std::strcmp(argv[1], "--flight-recorder-transition-volume-child") == 0)

@@ -11,11 +11,38 @@ VIDEO_FAMILIES = {
     "VIDEO_CONTRIBUTOR": lambda e: e.get("component") == 2 and e.get("event") == 12 and e.get("reason") == 501,
     "FQ_SIGNAL_ENVELOPE": lambda e: e.get("component") == 2 and e.get("event") == 12 and e.get("reason") == 502,
     "VIDEO_PRODUCER_WORK": lambda e: e.get("component") == 15 and e.get("event") in (13, 14),
+    "VIDEO_COMPOSITION_START": lambda e: e.get("component") == 16 and e.get("event") == 12 and e.get("reason") == 245,
+    "VIDEO_FRAME_INPUT_RESOLUTION": lambda e: e.get("component") == 16 and e.get("event") == 12 and e.get("reason") == 246,
+    "VIDEO_FRAME_INPUT_TRANSFER": lambda e: e.get("component") == 16 and e.get("event") == 12 and e.get("reason") == 247,
+    "VIDEO_FRAME_INPUT_STATE": lambda e: e.get("component") == 16 and e.get("event") == 12 and e.get("reason") == 248,
     "LIBPLACEBO_SUBMISSION": lambda e: e.get("component") == 18,
     "PQ_OUTPUT_SUBMISSION": lambda e: e.get("component") == 5 and e.get("event") in (3, 4),
-    "WSI_SUBMISSION": lambda e: e.get("component") == 6 and e.get("reason") == 112 and e.get("event") == 3,
+    "WSI_SUBMISSION": lambda e: _has_exact_wsi_submission_identity(e),
     "WSI_FEEDBACK": lambda e: e.get("component") == 6 and e.get("reason") == 0 and e.get("event") in (4, 5),
 }
+
+
+def _has_exact_wsi_submission_identity(event: dict) -> bool:
+    """Require a source, feedback ID and exact enqueued WSI operation tuple.
+
+    Generic SDR publications do not carry work tickets, so facts[3:5] may be zero. A source
+    identity and the feedback/WSI operation identities must still be present to qualify.
+    """
+    if (event.get("component") != 6 or event.get("reason") != 112 or
+            event.get("event") != 3):
+        return False
+    facts = event.get("facts")
+    return (isinstance(facts, list) and len(facts) >= 11 and
+            all(type(facts[index]) is int and facts[index] > 0
+                for index in (0, 1, 2, 5, 6, 7, 8, 10)))
+
+
+def sidecar_copy_is_complete(status: str) -> bool:
+    """Accept the collector's boolean spellings for a validated complete sidecar copy."""
+    fields = dict(line.split("=", 1) for line in status.splitlines() if "=" in line)
+    return fields.get("sidecar_state") == "VALID" and fields.get("copy_complete", "").lower() in {
+        "1", "true"
+    }
 
 AV_FAMILIES = {
     "AV_TIMELINE": lambda e: e.get("component") == 14 and e.get("reason") == 600,

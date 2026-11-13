@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from validate_capture import validate_archive, validate_summary
+from qualification_contract import sidecar_copy_is_complete
 
 
 HEAD = "86a527f84c4e07ce1b834f41221629bd66b8f733"
@@ -26,6 +27,14 @@ def complete_summary():
 
 
 class CaptureValidationTest(unittest.TestCase):
+    def test_sidecar_copy_status_accepts_both_collector_boolean_spellings(self):
+        self.assertTrue(sidecar_copy_is_complete("sidecar_state=VALID\ncopy_complete=true\n"))
+        self.assertTrue(sidecar_copy_is_complete("sidecar_state=VALID\ncopy_complete=1\n"))
+        self.assertFalse(sidecar_copy_is_complete("sidecar_state=VALID\ncopy_complete=0\n"))
+        self.assertFalse(
+            sidecar_copy_is_complete("sidecar_state=INCOMPLETE_OR_INVALID\ncopy_complete=1\n")
+        )
+
     def make_archive(self, root, summary=None, binary_sha=EXECUTABLE_SHA,
                      barrier_event=None):
         root = Path(root)
@@ -43,8 +52,13 @@ class CaptureValidationTest(unittest.TestCase):
                 {"seq": 4, "component": 2, "event": 12, "reason": 502},
                 {"seq": 5, "component": 18, "event": 3},
                 {"seq": 6, "component": 5, "event": 3},
-                {"seq": 7, "component": 6, "event": 3, "reason": 112},
+                {"seq": 7, "component": 6, "event": 3, "reason": 112,
+                 "facts": [2, 123, 7, 0, 0, 44, 901, 5, 7, 2, 31, 0]},
                 {"seq": 8, "component": 6, "event": 4, "reason": 0},
+                {"seq": 9, "component": 16, "event": 12, "reason": 245},
+                {"seq": 10, "component": 16, "event": 12, "reason": 246},
+                {"seq": 11, "component": 16, "event": 12, "reason": 247},
+                {"seq": 12, "component": 16, "event": 12, "reason": 248},
             ]
             summary["event_count"] = len(trace_events)
         elif summary.get("profile") == "AV_STARTUP_QUALIFICATION":
@@ -57,7 +71,8 @@ class CaptureValidationTest(unittest.TestCase):
                 {"seq": 5, "component": 18, "event": 3},
                 {"seq": 6, "component": 5, "event": 3},
                 {"seq": 7, "component": 5, "event": 4},
-                {"seq": 8, "component": 6, "event": 3, "reason": 112},
+                {"seq": 8, "component": 6, "event": 3, "reason": 112,
+                 "facts": [2, 123, 7, 0, 0, 44, 901, 5, 7, 2, 31, 0]},
                 {"seq": 9, "component": 6, "event": 4, "reason": 0},
                 {"seq": 10, "component": 14, "event": 12, "reason": 600},
                 {"seq": 11, "component": 14, "event": 12, "reason": 601},
@@ -76,6 +91,10 @@ class CaptureValidationTest(unittest.TestCase):
                 {"seq": 24, "component": 8, "event": 12, "reason": 611},
                 {"seq": 25, "component": 8, "event": 12, "reason": 612},
                 {"seq": 26, "component": 8, "event": 12, "reason": 613},
+                {"seq": 27, "component": 16, "event": 12, "reason": 245},
+                {"seq": 28, "component": 16, "event": 12, "reason": 246},
+                {"seq": 29, "component": 16, "event": 12, "reason": 247},
+                {"seq": 30, "component": 16, "event": 12, "reason": 248},
             ]
             if barrier_event is not None:
                 trace_events.append({"seq": len(trace_events) + 1, "component": 8,

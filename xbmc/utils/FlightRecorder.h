@@ -724,11 +724,13 @@ enum class FlightPqActivationGate : uint16_t
 // 288/289 record the pre-issue Begin/Validate callback's first failed authoritative stage against
 // the exact permit, active/preparing presentation-target generations, runtime identity and ticket.
 
-// WAYLAND_PRESENT reason 112 joins a source/ticket and feedback ID to the exact
-// vkQueuePresentKHR operation. facts[0..4] are source/ticket, [5] feedback ID, [6] Vulkan
-// present serial, [7..10] surface/swapchain/image index/image generation, and [11] the low 32-bit
-// VkResult plus acquire-fence/semaphore and release-fence-required bits 32..34. This local serial
-// is not a wl_surface commit ID; the Vulkan WSI implementation does not expose that ID.
+// WAYLAND_PRESENT reason 112 joins a source/ticket (when carried by that output owner) and
+// feedback ID to the exact vkQueuePresentKHR operation. facts[0..4] are source/ticket, [5]
+// feedback ID, [6] Vulkan present serial, [7..10] surface/swapchain/image index/image generation,
+// and [11] the low 32-bit VkResult plus acquire-fence/semaphore and release-fence-required bits
+// 32..34. The generic SDR publication carries exact source identity but no work-ticket field, so
+// its ticket facts are zero rather than inferred. This local serial is not a wl_surface commit ID;
+// the Vulkan WSI implementation does not expose that ID.
 // RENDER_MANAGER reason 11 / SPAN_END records one FrameMove owner iteration. facts are frame-move
 // count, duration ns, CURRENT S/I/G, queued count and front S/I/G/PTS, presentstep, then packed
 // FREE/RETIRING slot counts (low/high 32 bits). Scheduler decision type/reason and clock/PTS are
@@ -1213,6 +1215,64 @@ public:
 
 private:
   std::array<std::optional<Key>, SLOT_COUNT> m_keys;
+};
+
+// Fixed-capacity state-change suppression for observations interleaved across independent
+// runtime owners. Eviction can only cause an extra diagnostic record; it cannot suppress a
+// changed owner state. This is diagnostic-only and carries no playback or resource authority.
+class FlightRecorderOwnerTransitionDeduplicator
+{
+public:
+  static constexpr std::size_t OWNER_COUNT = 16;
+  using Key = std::array<uint64_t, 16>;
+
+  [[nodiscard]] bool ShouldRecord(uint64_t owner, const Key& key) noexcept
+  {
+    Entry* available{};
+    Entry* leastRecentlyUsed{};
+    for (auto& entry : m_entries)
+    {
+      if (entry.occupied && entry.owner == owner)
+      {
+        if (entry.key == key)
+        {
+          entry.age = ++m_clock;
+          return false;
+        }
+        entry.key = key;
+        entry.age = ++m_clock;
+        return true;
+      }
+      if (!entry.occupied && !available)
+        available = &entry;
+      if (entry.occupied && (!leastRecentlyUsed || entry.age < leastRecentlyUsed->age))
+        leastRecentlyUsed = &entry;
+    }
+
+    Entry* entry = available ? available : leastRecentlyUsed;
+    if (!entry)
+      return true;
+    *entry = Entry{owner, key, ++m_clock, true};
+    return true;
+  }
+
+  void ResetAll() noexcept
+  {
+    m_entries = {};
+    m_clock = 0;
+  }
+
+private:
+  struct Entry
+  {
+    uint64_t owner{};
+    Key key{};
+    uint64_t age{};
+    bool occupied{};
+  };
+
+  std::array<Entry, OWNER_COUNT> m_entries{};
+  uint64_t m_clock{};
 };
 
 // OWNER_PROGRESS may suppress repeated selection snapshots for one unchanged exact PQ output.
