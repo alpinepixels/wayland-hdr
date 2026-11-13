@@ -449,7 +449,8 @@ private:
   void RetirePresentationTargetsAfterSurfaceDestruction() noexcept;
   [[nodiscard]] bool UpdateRuntimeRecipeForVideoOutputTransition(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
-      const KODI::VIDEO::VideoOutputColorState* desiredOutput) noexcept;
+      const KODI::VIDEO::VideoOutputColorState* desiredOutput,
+      std::optional<VideoPictureIdentity> authorizedSource = std::nullopt) noexcept;
   void UnregisterOutputEnvironmentSettingsCallback() noexcept;
   //! The compositor latch lead frame selection plans for: learned, or a default before then.
   [[nodiscard]] int64_t SelectionLatchLeadNs(int64_t refreshNs) const noexcept;

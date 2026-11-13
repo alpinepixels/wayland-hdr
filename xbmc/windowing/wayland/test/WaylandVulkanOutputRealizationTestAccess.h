@@ -220,6 +220,13 @@ public:
            system.m_runtimeController->SetRecipe(system.m_runtimeRecipe);
   }
 
+  static bool TryControllerRecipeForTesting(
+      CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe)
+  {
+    return system.m_runtimeController && system.m_runtimeController->SetRecipe(recipe);
+  }
+
   static void SetCandidateImageDescriptionAuthorityForTesting(
       CWinSystemWaylandVulkan& system,
       WaylandCandidateImageDescriptionAuthoritySnapshot authority)
@@ -1168,6 +1175,20 @@ public:
                          PresentationTargetCoordinatorResult::ACCEPTED;
   }
 
+  static std::optional<KODI::VIDEO::PresentationTargetGeneration>
+  BeginPreparingPresentationTargetForTesting(
+      CWinSystemWaylandVulkan& system,
+      const KODI::VIDEO::PresentationTargetIdentity& identity)
+  {
+    return system.GetPresentationTargetAuthority().BeginPreparing(identity);
+  }
+
+  static KODI::VIDEO::PresentationTargetCoordinatorSnapshot PresentationTargetSnapshot(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.GetPresentationTargetAuthority().Snapshot();
+  }
+
   static void ClearVideoRuntimeIntentAfterRendererShutdown(CWinSystemWaylandVulkan& system)
   {
     system.ClearVideoRuntimeIntentAfterRendererShutdown();
@@ -1195,9 +1216,10 @@ public:
   static bool ApplyVideoOutputTransition(
       CWinSystemWaylandVulkan& system,
       KODI::VIDEO::OutputTransitionCorrelation correlation,
-      const KODI::VIDEO::VideoOutputColorState* output)
+      const KODI::VIDEO::VideoOutputColorState* output,
+      std::optional<VideoPictureIdentity> authorizedSource = std::nullopt)
   {
-    return system.UpdateRuntimeRecipeForVideoOutputTransition(correlation, output);
+    return system.UpdateRuntimeRecipeForVideoOutputTransition(correlation, output, authorizedSource);
   }
 
   static std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeBundle::OutputRealizationInput>

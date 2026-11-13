@@ -262,6 +262,99 @@ TEST(VulkanNativeOutputPolicyTest,
   EXPECT_EQ(sdrRecipe.outputPolicy.generation, initial.generation + 2);
 }
 
+TEST(VulkanNativeOutputPolicyTest, NewSdrSourceReconcilesOldPreparationBeforeCorrelation)
+{
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::InstallRuntimeRecipeController(system));
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishActiveSdrPresentationTarget(system));
+
+  const auto staleTargetIdentity = TEST::PresentationIdentity({1}, {3});
+  const auto staleTargetGeneration =
+      WaylandVulkanOutputRealizationTestAccess::BeginPreparingPresentationTargetForTesting(
+          system, staleTargetIdentity);
+  ASSERT_TRUE(staleTargetGeneration);
+  const auto targetsBefore =
+      WaylandVulkanOutputRealizationTestAccess::PresentationTargetSnapshot(system);
+  ASSERT_TRUE(targetsBefore.active);
+  ASSERT_TRUE(targetsBefore.preparing);
+  EXPECT_EQ(targetsBefore.preparing->generation, *staleTargetGeneration);
+  EXPECT_EQ(targetsBefore.preparing->identity, staleTargetIdentity);
+
+  auto recipe = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+  recipe.outputEnvironment = TEST::OutputEnvironment(6, 5);
+  recipe.videoRequest = VulkanLibplaceboProducerBundleRequest{};
+  VulkanVideoOutputPreparationIntent old;
+  old.sourceIdentity = {12, 208, 16};
+  old.intentGeneration = 7;
+  old.rendererLifecycleGeneration = 1;
+  old.rendererExecutionGeneration = 1;
+  old.rendererPolicyGeneration = 1;
+  old.displayPolicyGeneration = 6;
+  old.settingsPolicyGeneration = 5;
+  old.outputPolicyAuthorityIdentity = recipe.outputPolicy.authorityIdentity;
+  old.outputPolicyGeneration = recipe.outputPolicy.generation;
+  old.presentationTargetGeneration = *staleTargetGeneration;
+  old.presentationTargetIdentity = staleTargetIdentity;
+  old.desiredEncoding = OutputEncoding::SDR_BT709;
+  old.desiredMode = VideoOutputMode::SDR;
+  old.outputImageDescription = OutputImageDescriptionContract{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, {}};
+  old.desiredOutputState.encoding = OutputEncoding::SDR_BT709;
+  old.desiredOutputState.mode = VideoOutputMode::SDR;
+  old.desiredOutputState.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  ASSERT_TRUE(old.IsValid());
+  recipe.videoOutputPreparationIntent = old;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(system, recipe));
+
+  // The flight's display/settings refresh precedes the new source's output request.
+  recipe.outputEnvironment = TEST::OutputEnvironment(7, 6);
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(system, recipe));
+
+  VideoOutputColorState output = old.desiredOutputState;
+  const OutputTransitionCorrelation newCorrelation{{1}, 8};
+  const VideoPictureIdentity newSource{14, 1, 19};
+  auto unreconciledRecipe = recipe;
+  unreconciledRecipe.outputTransitionCorrelation = newCorrelation;
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::TryControllerRecipeForTesting(
+      system, unreconciledRecipe))
+      << "SetRecipe must keep rejecting a new correlation paired with the old preparation intent";
+  auto controllerBeforeCorrection =
+      WaylandVulkanOutputRealizationTestAccess::RuntimeControllerRecipeIdentity(system);
+  EXPECT_FALSE(controllerBeforeCorrection.correlationPresent);
+  EXPECT_TRUE(controllerBeforeCorrection.preparationPresent);
+
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::ApplyVideoOutputTransition(
+      system, newCorrelation, &output, newSource));
+  const auto& accepted = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+  EXPECT_EQ(accepted.outputTransitionCorrelation, newCorrelation);
+  EXPECT_FALSE(accepted.videoOutputPreparationIntent);
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RecipeUpdatePending(system));
+  const auto controllerIdentity =
+      WaylandVulkanOutputRealizationTestAccess::RuntimeControllerRecipeIdentity(system);
+  EXPECT_TRUE(controllerIdentity.correlationPresent);
+  EXPECT_EQ(controllerIdentity.correlationLifetime, 1U);
+  EXPECT_EQ(controllerIdentity.correlationGeneration, 8U);
+  EXPECT_FALSE(controllerIdentity.preparationPresent);
+
+  const auto targetsAfter =
+      WaylandVulkanOutputRealizationTestAccess::PresentationTargetSnapshot(system);
+  ASSERT_TRUE(targetsAfter.active);
+  EXPECT_EQ(targetsAfter.active->identity, targetsBefore.active->identity)
+      << "source requalification cannot replace the physical active target";
+  EXPECT_EQ(targetsAfter.active->generation, targetsBefore.active->generation);
+  EXPECT_EQ(targetsAfter.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_FALSE(targetsAfter.preparing)
+      << "the exact old SDR preparation target must be canceled before the new correlation";
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::AbandonedVideoPreparationTarget(system),
+            (std::array<uint64_t, 3>{}));
+}
+
 TEST(VulkanNativeOutputPolicyTest,
      NativeSdrVideoActivationAuthorityRequiresExactSdrDomainFacts)
 {

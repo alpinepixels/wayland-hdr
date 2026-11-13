@@ -1198,7 +1198,8 @@ bool CWinSystemWaylandVulkan::CompleteAbandonedVideoPreparationCancellation() no
 
 bool CWinSystemWaylandVulkan::UpdateRuntimeRecipeForVideoOutputTransition(
     KODI::VIDEO::OutputTransitionCorrelation correlation,
-    const KODI::VIDEO::VideoOutputColorState* desiredOutput) noexcept
+    const KODI::VIDEO::VideoOutputColorState* desiredOutput,
+    std::optional<VideoPictureIdentity> authorizedSource) noexcept
 {
   using namespace KODI::VIDEO;
   if (!correlation.IsValid() || !CheckRuntimeOwnerThread())
@@ -1211,6 +1212,33 @@ bool CWinSystemWaylandVulkan::UpdateRuntimeRecipeForVideoOutputTransition(
   const auto previousSourceIdentity = desiredRecipe.videoOutputPreparationIntent
                                           ? desiredRecipe.videoOutputPreparationIntent->sourceIdentity
                                           : VideoPictureIdentity{};
+  // A coordinator request for a different SDR source supersedes the old pre-correlation
+  // preparation intent. That intent cannot be carried into SetRecipe with the new correlation;
+  // only the candidate-arm path may publish an intent and its exact correlation together.
+  // Keep the physical active target untouched and delegate cancellation of an exact PREPARING
+  // target to the existing presentation-target owner.
+  const bool staleSdrIntent =
+      authorizedSource && authorizedSource->IsPresentationAdmissible() &&
+      desiredOutput && IsVideoColorOutputStateValid(*desiredOutput) &&
+      desiredOutput->encoding == OutputEncoding::SDR_BT709 &&
+      desiredOutput->mode == VideoOutputMode::SDR &&
+      desiredRecipe.videoOutputPreparationIntent &&
+      desiredRecipe.videoOutputPreparationIntent->IsValid() &&
+      desiredRecipe.videoOutputPreparationIntent->desiredEncoding == OutputEncoding::SDR_BT709 &&
+      desiredRecipe.videoOutputPreparationIntent->desiredMode == VideoOutputMode::SDR &&
+      desiredRecipe.videoOutputPreparationIntent->sourceIdentity != *authorizedSource;
+  if (staleSdrIntent)
+  {
+    const auto& oldIntent = *desiredRecipe.videoOutputPreparationIntent;
+    const AbandonedVideoPreparationTarget abandoned{oldIntent.presentationTargetGeneration,
+                                                   oldIntent.presentationTargetIdentity};
+    if (m_abandonedVideoPreparationTarget &&
+        (m_abandonedVideoPreparationTarget->generation != abandoned.generation ||
+         m_abandonedVideoPreparationTarget->identity != abandoned.identity))
+      return false;
+    m_abandonedVideoPreparationTarget = abandoned;
+    desiredRecipe.videoOutputPreparationIntent.reset();
+  }
   desiredRecipe.outputTransitionCorrelation = correlation;
 
   if (desiredOutput && IsVideoColorOutputStateValid(*desiredOutput))
@@ -1258,6 +1286,8 @@ bool CWinSystemWaylandVulkan::UpdateRuntimeRecipeForVideoOutputTransition(
       correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration);
   m_runtimeRecipe = std::move(desiredRecipe);
   m_runtimeRecipeUpdatePending = !recipePublished;
+  if (recipePublished && staleSdrIntent && !CompleteAbandonedVideoPreparationCancellation())
+    m_runtimeRecipeUpdatePending = true;
   KODI_VULKAN_DIAGNOSTIC_LOG(
       recipePublished ? LOGINFO : LOGWARNING,
       "VULKAN-VIDEO-POLICY transition correlation={}:{} outputPolicy={}/{} recipeStatus={} retryPending={}",
@@ -14055,7 +14085,8 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
     }
   }
 
-  if (!UpdateRuntimeRecipeForVideoOutputTransition(correlation, desiredOutput))
+  if (!UpdateRuntimeRecipeForVideoOutputTransition(correlation, desiredOutput,
+                                                   authorization.identity))
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGWARNING,
         "WAYLAND-VULKAN output transition recipe remains pending coordinator_lifetime={} "
