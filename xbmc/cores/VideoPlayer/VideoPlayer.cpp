@@ -874,6 +874,24 @@ void CVideoPlayer::DispatchOutputAuthorityInvalidation(
     renderManager.NotifyOutputAdapterChange();
 }
 
+namespace
+{
+// The window system owns the output authorities shared across player
+// lifetimes. Without one (headless/test construction) the render manager
+// owns its own, as its two-argument constructor already provides. Both
+// branches are prvalues, so the member is initialised in place.
+CRenderManager MakePlayerRenderManager(CDVDClock& clock, IRenderMsg* player)
+{
+  CWinSystemBase* const system = CServiceBroker::GetWinSystem();
+  return system != nullptr
+             ? CRenderManager(clock, player, system->GetPresentationTargetAuthority(),
+                              system->GetVideoColorPolicyAuthority(),
+                              system->GetVideoOutputPreparationAuthority(),
+                              system->GetVideoOutputTransitionService())
+             : CRenderManager(clock, player);
+}
+} // namespace
+
 CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   : IPlayer(callback),
     CThread("VideoPlayer"),
@@ -889,12 +907,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
     m_pDemuxer(nullptr),
     m_pSubtitleDemuxer(nullptr),
     m_pCCDemuxer(nullptr),
-    m_renderManager(m_clock,
-                    this,
-                    CServiceBroker::GetWinSystem()->GetPresentationTargetAuthority(),
-                    CServiceBroker::GetWinSystem()->GetVideoColorPolicyAuthority(),
-                    CServiceBroker::GetWinSystem()->GetVideoOutputPreparationAuthority(),
-                    CServiceBroker::GetWinSystem()->GetVideoOutputTransitionService())
+    m_renderManager(MakePlayerRenderManager(m_clock, this))
 {
   m_players_created = false;
 
