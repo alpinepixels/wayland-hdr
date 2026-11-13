@@ -102,6 +102,11 @@ public:
   {
     return m_frameCallback ? FrameCallbackTraceGeneration() : 0;
   }
+  //! True while a frame callback requested in the last 50 ms (the callback wait's own bound) is
+  //! outstanding. Its completion wakes the application owner, which cannot draw before then, so
+  //! input that only matters to the next frame (pointer motion) need not wake it separately.
+  //! Safe from any thread.
+  [[nodiscard]] bool IsFrameCallbackWakeImminent() const noexcept;
 
   bool CreateNewWindow(const std::string& name,
                        bool fullScreen,
@@ -543,6 +548,8 @@ private:
   // an earlier request cannot signal readiness for a later request; the generation itself does
   // not grant presentation permission.
   std::atomic<uint64_t> m_frameCallbackGeneration{};
+  //! Steady-clock time the outstanding frame callback was requested; 0 when none is outstanding.
+  std::atomic<int64_t> m_frameCallbackOutstandingSinceNs{};
   bool m_renderFrameCallbackGateEvaluated{};
   bool m_renderFrameCallbackPermission{};
   uint64_t m_renderFrameCallbackGeneration{};

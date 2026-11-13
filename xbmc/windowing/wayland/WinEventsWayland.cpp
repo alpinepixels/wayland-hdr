@@ -8,6 +8,8 @@
 
 #include "WinEventsWayland.h"
 
+#include "WinSystemWayland.h"
+
 #include "ServiceBroker.h"
 #include "application/AppInboundProtocol.h"
 #include "threads/CriticalSection.h"
@@ -669,7 +671,12 @@ void CWinEventsWayland::MessagePush(XBMC_Event* ev)
   const uint64_t arrivalNs = recording ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
   std::unique_lock lock(m_queueMutex);
   const uint64_t repeatOrdinal = KODI::UTILS::CurrentFlightKeyRepeatOrdinal();
-  m_queue.push({*ev, diagnosticIdentity, arrivalNs, repeatOrdinal});
+  // Pointer motion carries an absolute position, so a newer motion replaces one not yet consumed.
+  const bool motion = ev->type == XBMC_MOUSEMOTION;
+  if (motion && !m_queue.empty() && m_queue.back().event.type == XBMC_MOUSEMOTION)
+    m_queue.back() = {*ev, diagnosticIdentity, arrivalNs, repeatOrdinal};
+  else
+    m_queue.push({*ev, diagnosticIdentity, arrivalNs, repeatOrdinal});
   if (recording)
   {
     const bool keyboardEvent = ev->type == XBMC_KEYDOWN || ev->type == XBMC_KEYUP;
@@ -683,6 +690,15 @@ void CWinEventsWayland::MessagePush(XBMC_Event* ev)
          keyboardEvent ? static_cast<uint64_t>(ev->key.keysym.mod) : 0, repeatOrdinal, 0, 0});
   }
   lock.unlock();
+  // Motion only changes the next frame. While a frame callback is outstanding the owner cannot
+  // draw that frame, and the callback wakes it; the queued motion is consumed then. Keys, buttons
+  // and everything else wake the owner at once.
+  if (motion)
+  {
+    const auto* const winSystem = dynamic_cast<const CWinSystemWayland*>(CServiceBroker::GetWinSystem());
+    if (winSystem && winSystem->IsFrameCallbackWakeImminent())
+      return;
+  }
   if (auto port = CServiceBroker::GetAppPort())
     port->NotifyWorkAvailable(ApplicationWakeReason::WAYLAND_INPUT, diagnosticIdentity);
 }

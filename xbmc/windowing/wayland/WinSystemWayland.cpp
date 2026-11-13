@@ -265,6 +265,7 @@ bool CWinSystemWayland::DestroyWindowSystem()
         116, {FrameCallbackTraceGeneration(), surface ? surface->generation : 0, 1});
   }
   m_frameCallback = wayland::callback_t{};
+  m_frameCallbackOutstandingSinceNs.store(0, std::memory_order_release);
   m_screenSaverManager.reset();
 
   m_seatInputProcessing.reset();
@@ -2365,12 +2366,25 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       }
       m_frameCallback = {};
       m_frameCallbackEvent.Reset();
+      m_frameCallbackOutstandingSinceNs.store(0, std::memory_order_release);
     }
   }
 
   RequestFrameCallback();
   }
   return feedbackId;
+}
+
+bool CWinSystemWayland::IsFrameCallbackWakeImminent() const noexcept
+{
+  constexpr int64_t CALLBACK_WAKE_HORIZON_NS = 50'000'000;
+  const int64_t since = m_frameCallbackOutstandingSinceNs.load(std::memory_order_acquire);
+  if (since == 0)
+    return false;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  return now - since < CALLBACK_WAKE_HORIZON_NS;
 }
 
 void CWinSystemWayland::RequestFrameCallback()
@@ -2383,6 +2397,11 @@ void CWinSystemWayland::RequestFrameCallback()
       m_frameCallbackGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
   m_frameCallbackEvent.Reset();
   m_frameCallback = m_surface.frame();
+  m_frameCallbackOutstandingSinceNs.store(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count(),
+      std::memory_order_release);
   if (KODI::UTILS::FlightRecorderIsEnabled())
   {
     const auto surface = GetPresentationSurfaceIdentity();
@@ -2397,6 +2416,7 @@ void CWinSystemWayland::RequestFrameCallback()
   m_frameCallback.on_done() = [this, frameCallbackTraceGeneration,
                                callbackSurfaceGeneration, appPort](std::uint32_t callbackTimeMs)
   {
+    m_frameCallbackOutstandingSinceNs.store(0, std::memory_order_release);
     const auto currentSurface = GetPresentationSurfaceIdentity();
     const bool requestStillCurrent = currentSurface &&
         IsWaylandFrameCallbackCompletionCurrent(
@@ -2439,6 +2459,7 @@ void CWinSystemWayland::InvalidateFrameCallback(uint64_t reason, bool wakeApplic
   }
   m_frameCallback = {};
   m_frameCallbackEvent.Reset();
+  m_frameCallbackOutstandingSinceNs.store(0, std::memory_order_release);
   // A render permit is scoped to the callback/surface lifetime that produced it. Shutdown and
   // surface replacement must not leave previously observed permission consumable.
   m_renderFrameCallbackGateEvaluated = false;
@@ -2486,6 +2507,7 @@ bool CWinSystemWayland::PrepareFrameCallbackNonBlocking(uint64_t* completedCallb
     }
     m_frameCallback = {};
     m_frameCallbackEvent.Reset();
+    m_frameCallbackOutstandingSinceNs.store(0, std::memory_order_release);
   }
 
   // Render admission never requests the next callback: a deferred native frame might not
