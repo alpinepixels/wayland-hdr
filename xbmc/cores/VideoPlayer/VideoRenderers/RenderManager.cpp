@@ -14632,7 +14632,8 @@ void CRenderManager::PrepareNextRender()
       }
       else if (clock.absoluteTime - diagnostic.windowStart >= DVD_TIME_BASE)
       {
-        CLog::Log(LOGINFO,
+        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGINFO,
                   "CADENCE-HOLD eligible={} anchored={} side={} samples={} phaseMinMs={:.3f} "
                   "phaseMaxMs={:.3f} heldPasses={} maxOffsetMs={:.3f} crossings={} "
                   "periodMs={:.3f}",

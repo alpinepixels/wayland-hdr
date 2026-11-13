@@ -2344,7 +2344,8 @@ int CApplication::Run()
       const auto summaryNow = std::chrono::steady_clock::now();
       if (summaryNow - idlePresentSummaryTime >= std::chrono::seconds(1))
       {
-        CLog::Log(LOGINFO,
+        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGINFO,
                   "APP-IDLE-PRESENT-WAIT outputWaits={} outputEndedByGpuProgress={} "
                   "outputEndedByBound={} outputBoundMs={} outputPollFallbacks={} "
                   "outputPollMs={} feedbackWaits={} feedbackEndedByWake={} "
@@ -2377,7 +2378,8 @@ int CApplication::Run()
         const auto endPhase = progressedEndPhaseNs.Summarise();
         const auto outputWait = outputWaitNs.Summarise();
         const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1'000'000.0; };
-        CLog::Log(LOGINFO,
+        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGINFO,
                   "APP-PASS-BUDGET refreshMs={:.3f} progressedPasses={} "
                   "progressedMs={:.3f}/{:.3f}/{:.3f} progressedEndPhaseMs={:.3f}/{:.3f}/{:.3f} "
                   "lateProgressed={} idlePasses={} feedbackPasses={} idleMs={:.3f}/{:.3f}/{:.3f} "

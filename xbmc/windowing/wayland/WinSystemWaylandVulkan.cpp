@@ -564,7 +564,8 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
       m_presentationLatchLeadNs.store(leadNs, std::memory_order_release);
       if (std::abs(leadNs - m_presentationLatchLoggedLeadNs) >= 250'000)
       {
-        CLog::Log(LOGINFO,
+        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGINFO,
                   "PRESENTATION-LATCH leadMs={:.3f} upperMs={:.3f} missedSamples={} "
                   "hitSamples={} observations={} refreshMs={:.3f}",
                   static_cast<double>(leadNs) / 1'000'000.0,
