@@ -113,7 +113,16 @@ public:
   //! skip clean GUI frames must see it too.
   bool HasDirtyRegions() const
   {
-    return !m_dirtyregions.empty() || m_pendingInvalidation.load(std::memory_order_acquire);
+    return !m_dirtyregions.empty() || HasPendingInvalidation();
+  }
+
+  //! True when something changed the GUI on purpose since the last Render: an explicit
+  //! invalidation (MarkDirty) or input handled by OnAction. Unlike HasDirtyRegions this excludes
+  //! changes Process finds on its own each pass (labels and progress following the player clock),
+  //! which a renderer that draws once per frame time can leave for the next frame time.
+  bool HasPendingInvalidation() const
+  {
+    return m_pendingInvalidation.load(std::memory_order_acquire);
   }
 
   /*! \brief Rendering of the current window and any dialogs
@@ -337,6 +346,7 @@ private:
 
   CDirtyRegionList m_dirtyregions;
   CDirtyRegionTracker m_tracker;
-  //! Set by MarkDirty, cleared when Render consumes the tracker.
-  std::atomic<bool> m_pendingInvalidation{false};
+  //! Set by MarkDirty and by input reaching OnAction, cleared when Render consumes the tracker.
+  //! Mutable because OnAction is const.
+  mutable std::atomic<bool> m_pendingInvalidation{false};
 };

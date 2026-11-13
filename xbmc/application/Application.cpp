@@ -2027,14 +2027,17 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
         !windowManager.HasVisibleModalDialog() && !windowManager.HasDirtyRegions())
       m_skipGuiRender = true;
     // Several render passes can run in one refresh, and the GUI frame clock advances once per
-    // refresh. A pass whose frame time is the one last rendered, with nothing dirtied since,
-    // would draw the identical frame again; the video layer keeps composing the retained GUI
-    // instead. Unlike the skip above this holds with dialogs open: every new frame time still
-    // renders, so animations and opening windows advance each refresh, and anything that changes
-    // the GUI within a refresh (input, an explicit invalidation) reports dirty and renders.
+    // refresh. Only one GUI frame per refresh can be shown, so a pass whose frame time is the one
+    // last rendered draws nothing new worth showing; the video layer keeps composing the retained
+    // GUI instead. Unlike the skip above this holds with dialogs open: every new frame time still
+    // renders, so animations and opening windows advance each refresh. Only a change made on
+    // purpose within the refresh (input, an explicit invalidation) renders again. Dirty regions
+    // Process finds on its own do not: an OSD whose labels and progress follow the player clock
+    // reports dirty on every pass, which re-rendered the GUI several times per refresh. Those
+    // regions stay in the tracker and are drawn at the next frame time.
     if (!m_skipGuiRender && appPlayer->IsRenderingVideoLayer() &&
         m_lastGuiRenderedFrameTime == CTimeUtils::GetFrameTime() &&
-        !windowManager.HasDirtyRegions())
+        !windowManager.HasPendingInvalidation())
       m_skipGuiRender = true;
     {
       KODI::UTILS::FlightDiagnosticSpan guiFrameMoveSpan(

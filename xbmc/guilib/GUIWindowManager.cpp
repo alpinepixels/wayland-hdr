@@ -1265,6 +1265,10 @@ int CGUIWindowManager::GetMessageMask()
 
 bool CGUIWindowManager::OnAction(const CAction &action) const
 {
+  // Input is an explicit change: whatever it does to the GUI should be drawn in this pass, even
+  // when this frame time has already been rendered (see HasPendingInvalidation).
+  m_pendingInvalidation.store(true, std::memory_order_release);
+
   auto actionId = action.GetID();
   if (actionId == ACTION_GESTURE_BEGIN)
   {
