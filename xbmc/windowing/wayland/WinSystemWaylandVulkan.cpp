@@ -10916,6 +10916,7 @@ void CWinSystemWaylandVulkan::OutputExecutionPublished(
   using namespace KODI::VIDEO;
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
   const auto policy = candidate.OutputPolicy();
+  const auto request = candidate.RuntimeOutputRequestProvenance();
   const bool exactPreparing = hostTicket.presentation && presentation.preparing &&
                               presentation.preparing->generation ==
                                   hostTicket.presentation->generation &&
@@ -10942,8 +10943,10 @@ void CWinSystemWaylandVulkan::OutputExecutionPublished(
     const auto candidateEnvironment = candidate.OutputEnvironment();
     const auto candidateRuntimeIdentity = reservation.physicalPlan.candidateRuntimeIdentity;
     const auto* const wayland = candidate.WaylandTarget();
+    const bool requestMatches = request && request->IsValid() && *request == scope.request &&
+                                request->participants == RuntimeOutputParticipants::GUI_ONLY;
     candidatePreparationValid = (hdr || sdr) && scope.IsValid() && hostTicket.presentation &&
-        scope.request.participants == RuntimeOutputParticipants::GUI_ONLY && policy &&
+        requestMatches && policy &&
         policy->encoding == expectedEncoding && policy->outputPrimaries == expectedPrimaries &&
         scope.runtimeCandidateOwner == candidate.OwnerInstanceIdentity() &&
         scope.runtimeGeneration == candidate.Generation() &&
@@ -10975,20 +10978,25 @@ void CWinSystemWaylandVulkan::OutputExecutionPublished(
              : sdr && !candidate.CandidateImageDescription() && !candidate.PqOutputContract() &&
                    scope.imageDescriptionResourceGeneration == 0);
   }
-  else if (policy &&
-           (policy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ ||
-            policy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR))
+  else if (request && request->IsValid() &&
+           request->participants == RuntimeOutputParticipants::VIDEO_GUI)
   {
-    // VIDEO_GUI activation has a source-bound preparation authority in either supported output
-    // domain. Its domain-specific qualification remains separate from the common physical
-    // first-presentation lifecycle.
+    // Only an explicitly VIDEO_GUI candidate requires source-bound promotion. Output encoding
+    // does not identify its participants; an SDR/PQ GUI_ONLY successor is handled above with
+    // its exact RuntimeOutputCandidateScope.
     const auto scope = GetVideoOutputPreparationAuthority().CandidateScope();
     const auto domain = scope ? ExpectedVideoGuiDomainContract(scope->desiredOutputState.encoding,
                                                                scope->desiredOutputState.mode)
                               : std::nullopt;
-    candidatePreparationValid = scope && hostTicket.presentation && reservation.IsValid() &&
+    const auto expectedRequestDomain =
+        domain && domain->imageDescriptionResourceRequired ? RuntimeOutputDomain::HDR
+                                                           : RuntimeOutputDomain::SDR;
+    candidatePreparationValid = policy && scope && hostTicket.presentation &&
+        request->domain == expectedRequestDomain &&
         domain && domain->surfaceEncoding == policy->encoding &&
         domain->primaries == policy->outputPrimaries &&
+        reservation.IsValid() &&
+        candidate.OutputTransitionProvenance() == reservation.correlation &&
         scope->runtimeCandidateOwner == candidate.OwnerInstanceIdentity() &&
         scope->runtimeGeneration == candidate.Generation() &&
         scope->outputPolicy == OutputPolicyGenerationIdentity{policy->authorityIdentity,
@@ -11001,8 +11009,16 @@ void CWinSystemWaylandVulkan::OutputExecutionPublished(
              : !candidate.CandidateImageDescription() && !candidate.PqOutputContract()) &&
         GetVideoOutputPreparationAuthority().CandidateCorrelation(*scope) ==
             reservation.correlation &&
+        scope->presentationGeneration.value == candidate.OutputPresentationTargetGeneration() &&
+        scope->presentationIdentity == candidate.OutputPresentationTargetIdentity() &&
         scope->presentationGeneration == hostTicket.presentation->generation &&
         scope->presentationIdentity == hostTicket.presentation->identity;
+  }
+  else
+  {
+    // A deferred output publication must be classified by an exact GUI_ONLY candidate scope or
+    // immutable VIDEO_GUI request. Do not infer VIDEO_GUI merely from PQ/SDR surface encoding.
+    candidatePreparationValid = false;
   }
 
   if (!CheckRuntimeOwnerThread() || !exactPreparing || !candidatePreparationValid)
@@ -11624,6 +11640,7 @@ void CWinSystemWaylandVulkan::OutputActivationCommitted(
 {
   const bool ownerThread = CheckRuntimeOwnerThread();
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  const auto request = candidate.RuntimeOutputRequestProvenance();
   if (ownerThread && !reservation.IsValid() && hostTicket.presentation &&
       !hostTicket.presentation->reaffirmsActive &&
       !hostTicket.presentation->expectedActive && presentation.preparing &&
@@ -11659,16 +11676,20 @@ void CWinSystemWaylandVulkan::OutputActivationCommitted(
   }
 
   const auto candidatePolicy = candidate.OutputPolicy();
-  if (candidatePolicy &&
-      (candidatePolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ ||
-       candidatePolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR))
+  if (request && request->IsValid() &&
+      request->participants == KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI)
   {
     const auto scope = GetVideoOutputPreparationAuthority().CandidateScope();
     const auto presentation = GetPresentationTargetAuthority().Snapshot();
     const auto domain = scope ? ExpectedVideoGuiDomainContract(scope->desiredOutputState.encoding,
                                                                scope->desiredOutputState.mode)
                               : std::nullopt;
-    if (!reservation.IsValid() || !scope || !domain ||
+    const auto expectedRequestDomain =
+        domain && domain->imageDescriptionResourceRequired
+            ? KODI::WINDOWING::RuntimeOutputDomain::HDR
+            : KODI::WINDOWING::RuntimeOutputDomain::SDR;
+    if (!candidatePolicy || !reservation.IsValid() || !scope || !domain ||
+        request->domain != expectedRequestDomain ||
         domain->surfaceEncoding != candidatePolicy->encoding ||
         domain->primaries != candidatePolicy->outputPrimaries ||
         scope->runtimeCandidateOwner != candidate.OwnerInstanceIdentity() ||
@@ -11678,6 +11699,7 @@ void CWinSystemWaylandVulkan::OutputActivationCommitted(
              : scope->imageDescriptionResourceGeneration != 0) ||
         GetVideoOutputPreparationAuthority().CandidateCorrelation(*scope) !=
             reservation.correlation ||
+        candidate.OutputTransitionProvenance() != reservation.correlation ||
         !presentation.active || presentation.active->generation != scope->presentationGeneration ||
         presentation.active->identity != scope->presentationIdentity)
     {
@@ -11702,6 +11724,30 @@ void CWinSystemWaylandVulkan::OutputActivationCommitted(
         m_runtimeController->RequestShutdown();
       return;
     }
+  }
+  else if (request &&
+           request->participants != KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY)
+  {
+    CLog::Log(LOGFATAL,
+              "WAYLAND-VULKAN committed output candidate has an unknown participant type; "
+              "requesting fail-closed shutdown");
+    if (m_runtimeController)
+      m_runtimeController->RequestShutdown();
+    return;
+  }
+  else if (!request &&
+           (candidate.VideoGraph() || candidate.OutputTransitionProvenance() ||
+            reservation.IsValid()))
+  {
+    // A request-less initial GUI runtime is the only common-path case without participant
+    // provenance. A video graph or transition identity makes this a candidate handoff; missing
+    // participant identity must not silently downgrade it to GUI_ONLY.
+    CLog::Log(LOGFATAL,
+              "WAYLAND-VULKAN committed transition candidate lacks participant provenance; "
+              "requesting fail-closed shutdown");
+    if (m_runtimeController)
+      m_runtimeController->RequestShutdown();
+    return;
   }
 
   // The conductor now records the physical target role. Publish corresponding preparation

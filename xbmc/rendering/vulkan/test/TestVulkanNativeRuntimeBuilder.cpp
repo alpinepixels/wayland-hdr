@@ -7683,6 +7683,9 @@ TEST(VulkanNativeRuntimeBuilderTest,
 
   TEST::NativeGraphState state;
   auto recipe = TEST::GuiOnlyRecipe();
+  recipe.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+      1, KODI::WINDOWING::RuntimeOutputDomain::SDR,
+      KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
   constexpr VkExtent2D extent2{2259, 1271};
   constexpr VkExtent2D extent3{3840, 2161};
   auto runtime2 = TEST::BuildGuiOnlyRuntime(state, 2, recipe, extent2);
@@ -8100,6 +8103,59 @@ TEST(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(finalPresentation.preparing);
   EXPECT_EQ(finalPresentation.active->identity, identity2);
   EXPECT_EQ(finalPresentation.preparing->identity, *pqIdentity);
+}
+
+TEST(VulkanNativeRuntimeBuilderTest,
+     SdrVideoGuiRequestWithoutExactSourceAuthorityFailsClosedAtActivation)
+{
+  namespace VTEST = KODI::RENDERING::VULKAN::TEST;
+  using namespace KODI::WINDOWING;
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  VTEST::NativeGraphState state;
+  auto recipe = VTEST::GuiOnlyRecipe();
+  auto built = VTEST::BuildGuiOnlyRuntime(state, 2, recipe, {2259, 1271});
+  ASSERT_TRUE(built.Succeeded());
+  ASSERT_NE(built.bundle, nullptr);
+  ASSERT_FALSE(built.bundle->RuntimeOutputRequestProvenance());
+
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+  ASSERT_TRUE(PublishOutputEnvironment(system, recipe));
+  const auto candidateIdentity = built.bundle->OutputPresentationTargetIdentity();
+  ASSERT_TRUE(candidateIdentity.IsValid());
+  ASSERT_EQ(system.PublishGuiPresentationTarget(candidateIdentity.surface,
+                                                 PresentationDrawableGeneration{1}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(system.PublishGuiPresentationTarget(candidateIdentity.surface,
+                                                 candidateIdentity.drawable),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  const auto hostTicket = system.PrepareHostActivation(*built.bundle);
+  ASSERT_TRUE(hostTicket);
+  ASSERT_TRUE(hostTicket->presentation);
+  // Inject a VIDEO_GUI candidate claim after the generic host ticket is formed. This represents
+  // malformed/stale candidate classification reaching the final activation boundary without
+  // its source scope or transition reservation.
+  ASSERT_TRUE(built.bundle->SetRuntimeOutputRequestProvenance(
+      RuntimeOutputRequest{17, RuntimeOutputDomain::SDR, RuntimeOutputParticipants::VIDEO_GUI}));
+  ASSERT_TRUE(built.bundle->CommitPresentation(nullptr).Succeeded());
+  system.CommitHostActivation(*hostTicket);
+  ASSERT_TRUE(built.bundle->IsActive());
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::InstallCommittedRuntime(
+      system, std::move(built.bundle)));
+  auto* const candidate = system.RuntimeBundle();
+  ASSERT_NE(candidate, nullptr);
+
+  // Model the exact target becoming physically ACTIVE. The VIDEO_GUI request has no matching
+  // source preparation scope or transition reservation, so activation must fail closed instead
+  // of being treated as ordinary SDR GUI adoption.
+  ASSERT_EQ(system.GetPresentationTargetAuthority().CommitActivation(*hostTicket->presentation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  system.OutputActivationCommitted(nullptr, *candidate, {}, *hostTicket);
+  EXPECT_EQ(system.RuntimeBundle(), nullptr);
 }
 
 TEST(VulkanNativeRuntimeBuilderTest,
