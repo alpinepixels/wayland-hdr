@@ -108,6 +108,10 @@ enum class IdlePresentWait
   //! An output is ready but may not be submitted until the previous submission's presentation
   //! feedback arrives. The feedback handoff notifies the application port.
   PRESENTATION_FEEDBACK,
+  //! An output is ready but is held until a known time, so that it is shown on the vblank it was
+  //! selected for. Nothing notifies the application port at that time: wait for at most
+  //! IdlePresentReleaseDelayNs().
+  PRESENTATION_RELEASE,
 };
 
 //! Outcome of CWinSystemBase::WaitForIdlePresentProgress().
@@ -165,6 +169,10 @@ public:
     return IdlePresentWait::NONE;
   }
 
+  //! After a pass reported IdlePresentWait::PRESENTATION_RELEASE: nanoseconds from the end of
+  //! that pass until its held output may be submitted. Grants no rendering permission.
+  [[nodiscard]] virtual uint64_t IdlePresentReleaseDelayNs() const noexcept { return 0; }
+
   //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
   //! bound expires. Use only after a pass reported IdlePresentWait::OUTPUT: every step that
   //! publishes the next output ends in GPU completion, which no thread reports to the
@@ -173,6 +181,31 @@ public:
       uint64_t /*boundNanoseconds*/) noexcept
   {
     return IdlePresentProgressWait::UNAVAILABLE;
+  }
+
+  //! Position within the display refresh: nanoseconds since the most recent vblank on the
+  //! presented grid, and the refresh interval. Empty when the backend does not observe
+  //! presentation timing. The GUI frame clock aligns its steps to this grid; it grants no pacing
+  //! or rendering authority.
+  struct PresentationRefreshPhase
+  {
+    int64_t sinceVblankNs{0};
+    int64_t refreshNs{0};
+  };
+  [[nodiscard]] virtual std::optional<PresentationRefreshPhase> GetPresentationRefreshPhase()
+      const noexcept
+  {
+    return std::nullopt;
+  }
+
+  //! Nanoseconds until frame selection can next change, when the backend anchors selection to the
+  //! display (see GetFrameLatencyAdjustment()): the anchored display time is constant between
+  //! these steps, so a pass that found no new frame to show finds none before the next step
+  //! unless other work completes. Empty when selection is not anchored. Grants no rendering
+  //! permission.
+  [[nodiscard]] virtual std::optional<uint64_t> NextSelectionStepDelayNs() const noexcept
+  {
+    return std::nullopt;
   }
 
   //! Diagnostic-only identity for the exact frame callback that made PrepareRenderFrame defer.

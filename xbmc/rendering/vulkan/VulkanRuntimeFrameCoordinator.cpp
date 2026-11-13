@@ -560,6 +560,37 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
       prepared.completed->guiContentIdentity != std::optional{prepared.guiContent})
     return false;
 
+  // The snapshot stays valid, but presenting it must not move the GUI back in time. The
+  // composition is prepared well ahead of its vblank, and while the GUI animates, same-video GUI
+  // refreshes present newer GUI content in the meantime; showing this composition would show an
+  // older GUI for one refresh and then jump forward again, once per video frame. When the GUI has
+  // moved on, retire the prepared composition instead: the selected frame's video target is
+  // already published, so the ordinary VIDEO_GUI transaction composes it with the current GUI.
+  // While the GUI is still, nothing has superseded the snapshot and it is adopted as before.
+  const auto currentGui = m_gui->Targets().CurrentContentIdentity();
+  const bool guiSuperseded =
+      currentGui &&
+      currentGui->target.poolGeneration == prepared.guiContent.target.poolGeneration &&
+      currentGui->target.executionContext == prepared.guiContent.target.executionContext &&
+      currentGui->contentGeneration > prepared.guiContent.contentGeneration;
+  if (guiSuperseded)
+  {
+    // A lease that cannot be released yet keeps the prepared composition and its old behaviour.
+    if (prepared.completed->lease.ReleaseCompleted() == VulkanCompositionTargetPoolStatus::ACQUIRED)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+          "VULKAN-VIDEO-PREPARATION phase=CANCELLED result=RETIRED reason=GUI_CONTENT_SUPERSEDED "
+          "source={}:{}:{} ticket={} preparedGuiContentGeneration={} "
+          "currentGuiContentGeneration={}",
+          snapshot.workTicket.source.epoch, snapshot.workTicket.source.sequence,
+          snapshot.workTicket.source.timelineGeneration, snapshot.workTicket.identity.value,
+          prepared.guiContent.contentGeneration, currentGui->contentGeneration);
+      m_preparedVideoGui.reset();
+      return false;
+    }
+  }
+
   const auto adoptedGuiContentGeneration = prepared.guiContent.contentGeneration;
   const auto adoptedSource = snapshot.workTicket.source;
   const auto adoptedTicket = snapshot.workTicket.identity.value;

@@ -925,6 +925,10 @@ public:
   //! SurfaceView, the Amlogic video layer. Such a renderer must produce its
   //! own capture frame; every other renderer is served by reading the framebuffer.
   virtual bool VideoBypassesFramebuffer() { return !IsGuiLayer(); }
+  //! True when video is composed separately from the GUI framebuffer, so the GUI need not be
+  //! redrawn for every video frame: a hardware video plane, or a backend that composes video
+  //! with a retained GUI target. Published as the player's video-layer state, which lets the
+  //! GUI skip clean frames. Capture is decided by VideoBypassesFramebuffer(), not by this.
   virtual bool HasVideoPlane() { return VideoBypassesFramebuffer(); }
   //! \brief Render this renderer's video frame for screencap into result.
   //! Overridden by renderers whose VideoBypassesFramebuffer() is true.

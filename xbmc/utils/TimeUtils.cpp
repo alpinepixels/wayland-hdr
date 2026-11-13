@@ -13,6 +13,10 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
+#include <algorithm>
+#include <cmath>
+#include <optional>
+
 #if defined(TARGET_DARWIN)
 #include <mach/mach_time.h>
 #include <CoreVideo/CVHostTime.h>
@@ -60,21 +64,90 @@ int64_t CurrentHostFrequency(void)
 }
 
 unsigned int CTimeUtils::frameTime = 0;
+int64_t CTimeUtils::frameTimeNs = 0;
+
+int64_t CTimeUtils::NextFrameTimeNs(int64_t frameTimeNs, int64_t nowNs, int64_t stepNs)
+{
+  if (stepNs <= 0 || frameTimeNs >= nowNs)
+    return frameTimeNs;
+  const int64_t steps = (nowNs - frameTimeNs + stepNs - 1) / stepNs;
+  return frameTimeNs + steps * stepNs;
+}
+
+double CTimeUtils::passPhaseCos = 1.0;
+double CTimeUtils::passPhaseSin = 0.0;
+bool CTimeUtils::passPhaseKnown = false;
+
+int64_t CTimeUtils::PassClusterTimeNs(int64_t nowNs,
+                                      int64_t sinceVblankNs,
+                                      int64_t refreshNs,
+                                      int64_t meanPhaseNs)
+{
+  if (refreshNs <= 0 || sinceVblankNs < 0 || sinceVblankNs >= refreshNs)
+    return nowNs;
+  // Offset of this pass from the typical phase, wrapped to [-refresh/2, refresh/2).
+  int64_t offsetNs = (sinceVblankNs - meanPhaseNs) % refreshNs;
+  if (offsetNs < 0)
+    offsetNs += refreshNs;
+  if (offsetNs >= refreshNs - refreshNs / 2)
+    offsetNs -= refreshNs;
+  return nowNs - offsetNs;
+}
 
 void CTimeUtils::UpdateFrameTime(bool flip)
 {
-  auto now = std::chrono::steady_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime);
-
-  unsigned int currentTime = duration.count();
-  unsigned int last = frameTime;
-  while (frameTime < currentTime)
+  // The frame time advances in whole refreshes. A refresh used to be counted in whole
+  // milliseconds, which truncates 8.33 ms to 8 ms at 120 Hz (16.67 to 16 at 60 Hz): the frame
+  // time then fell a step behind every 25 refreshes and caught up with a double step, so GUI
+  // animations jumped about five times a second at 120 Hz. Counting in nanoseconds keeps every
+  // advance to one refresh; only the reported milliseconds are rounded.
+  //
+  // Several render passes can run per refresh. A step boundary that falls among the passes of a
+  // refresh gives one presented frame a repeated animation position and the next a skipped one.
+  // Where the display grid is known, the boundary is instead placed half a refresh from where the
+  // passes actually run, learned as a running mean of their phase: SDR presents from a pass
+  // mid-refresh, PQ around the vblank, so no fixed boundary suits both. Every pass of a refresh
+  // then gets the same time and consecutive refreshes differ by exactly one refresh. The steady
+  // clock and the presentation clock are both the monotonic clock, so the phase applies directly.
+  const auto now = std::chrono::steady_clock::now();
+  const int64_t nowNs =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now - startTime).count();
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  const auto phase = winSystem ? winSystem->GetPresentationRefreshPhase() : std::nullopt;
+  if (phase && phase->refreshNs > 0)
   {
-    frameTime += (unsigned int)(1000 / CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
-    // observe wrap around
-    if (frameTime < last)
-      break;
+    constexpr double PI = 3.14159265358979323846;
+    constexpr double PHASE_SMOOTHING = 0.05;
+    const double refresh = static_cast<double>(phase->refreshNs);
+    const double angle = 2.0 * PI * static_cast<double>(phase->sinceVblankNs) / refresh;
+    if (!passPhaseKnown)
+    {
+      passPhaseCos = std::cos(angle);
+      passPhaseSin = std::sin(angle);
+      passPhaseKnown = true;
+    }
+    else
+    {
+      passPhaseCos += PHASE_SMOOTHING * (std::cos(angle) - passPhaseCos);
+      passPhaseSin += PHASE_SMOOTHING * (std::sin(angle) - passPhaseSin);
+    }
+    double meanAngle = std::atan2(passPhaseSin, passPhaseCos);
+    if (meanAngle < 0.0)
+      meanAngle += 2.0 * PI;
+    const auto meanPhaseNs = static_cast<int64_t>(meanAngle / (2.0 * PI) * refresh);
+    // Never step back, including when the grid first becomes known.
+    frameTimeNs = std::max(frameTimeNs, PassClusterTimeNs(nowNs, phase->sinceVblankNs,
+                                                          phase->refreshNs, meanPhaseNs));
   }
+  else
+  {
+    const float fps = winSystem ? winSystem->GetGfxContext().GetFPS() : 0.0f;
+    const int64_t stepNs =
+        fps > 0.0f ? static_cast<int64_t>(1'000'000'000.0 / static_cast<double>(fps) + 0.5) : 0;
+    frameTimeNs = NextFrameTimeNs(frameTimeNs, nowNs, stepNs);
+  }
+  // Milliseconds since start, wrapping as the unsigned value always has.
+  frameTime = static_cast<unsigned int>(frameTimeNs / 1'000'000);
 }
 
 unsigned int CTimeUtils::GetFrameTime()

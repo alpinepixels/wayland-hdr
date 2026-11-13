@@ -51,6 +51,18 @@ TEST(VulkanVideoRendererTest, UsesTheNonGuiSinglePlaneRenderRoute)
   EXPECT_FALSE(renderer.VideoBypassesFramebuffer());
 }
 
+TEST(VulkanVideoRendererTest, ReportsSeparatelyComposedVideoSoTheGuiCanSkipCleanFrames)
+{
+  auto token = std::make_shared<std::atomic_bool>(true);
+  auto* graph = reinterpret_cast<VulkanRuntimeVideoGraph*>(static_cast<uintptr_t>(1));
+  VulkanVideoRenderer renderer(*graph, token);
+
+  // Video is composed with the retained GUI target, so the GUI need not redraw per video
+  // frame; capture still reads the framebuffer.
+  EXPECT_TRUE(renderer.HasVideoPlane());
+  EXPECT_FALSE(renderer.VideoBypassesFramebuffer());
+}
+
 TEST(VulkanVideoRendererTest, MapsProducerCapacityToRenderManagerCapacity)
 {
   // RenderManager reserves index zero; the producer capacity supplies the

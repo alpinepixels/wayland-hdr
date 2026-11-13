@@ -298,23 +298,43 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
                      m_swapchain->Image(m_acquired.index), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                      &region);
 
+  // Return the source to the shader-read layout its publication records once this submission
+  // completes (CommitReadLayout below). Without this barrier the image stays in
+  // TRANSFER_SRC_OPTIMAL while every later reader transitions or samples it as
+  // SHADER_READ_ONLY_OPTIMAL, so its content is undefined to them. The PQ presenter does the same.
+  VulkanImageLayoutBarrierIntent sourceFromCopy{};
   VulkanImageLayoutBarrierIntent presentIntent{};
-  if (!GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+  if (!GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                          sourceFromCopy) ||
+      !GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, presentIntent))
   {
     static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
-  barriers[0].srcAccessMask = presentIntent.srcAccess;
-  barriers[0].dstAccessMask = presentIntent.dstAccess;
-  barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-  barriers[0].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  barriers[0].srcAccessMask = sourceFromCopy.srcAccess;
+  barriers[0].dstAccessMask = sourceFromCopy.dstAccess;
+  barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  barriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barriers[0].image = m_swapchain->Image(m_acquired.index);
-  m_api.cmdPipelineBarrier(m_recording.commandBuffer, presentIntent.srcStage, presentIntent.dstStage,
-                           0, 0, nullptr, 0, nullptr, 1, barriers);
+  barriers[0].image = source.image;
+  barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  barriers[1].srcAccessMask = presentIntent.srcAccess;
+  barriers[1].dstAccessMask = presentIntent.dstAccess;
+  barriers[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  barriers[1].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barriers[1].image = m_swapchain->Image(m_acquired.index);
+  barriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  m_api.cmdPipelineBarrier(m_recording.commandBuffer,
+                           sourceFromCopy.srcStage | presentIntent.srcStage,
+                           sourceFromCopy.dstStage | presentIntent.dstStage, 0, 0, nullptr, 0,
+                           nullptr, 2, barriers);
 
   if (m_commandPool->End(m_recording, m_identity) != VulkanCommandEndStatus::SUCCESS)
   {

@@ -9,6 +9,99 @@
 
 using namespace KODI::WINDOWING::WAYLAND;
 
+TEST(TestPresentationFeedbackTiming, LatchTargetIsFirstVblankStillReachable)
+{
+  constexpr int64_t refresh = 8'333'333;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  constexpr int64_t lead = 5'000'000;
+  constexpr int64_t margin = 2'000'000;
+  // 1 ms after a vblank: the next vblank's latch is 2.33 ms away, more than the margin.
+  EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, 1'001'000'000, lead, margin, 250'000'000),
+            1'000'000'000 + refresh);
+  // 6.4 ms after a vblank (just after the compositor's latch): the vblank after next.
+  EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, 1'006'400'000, lead, margin, 250'000'000),
+            1'000'000'000 + 2 * refresh);
+  // Exactly reachable counts as reachable.
+  EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, 1'000'000'000 + refresh - lead - margin, lead,
+                                         margin, 250'000'000),
+            1'000'000'000 + refresh);
+  EXPECT_FALSE(ComputeLatchTargetedVblankNs(sample, 1'300'000'000, lead, margin, 250'000'000));
+  EXPECT_FALSE(ComputeLatchTargetedVblankNs({0, refresh}, 1'000'000'000, lead, margin, 250'000'000));
+}
+
+TEST(TestPresentationFeedbackTiming, LatchEstimatorLearnsFromMissedVblanks)
+{
+  constexpr int64_t refresh = 8'333'333;
+  CPresentationLatchEstimator estimator;
+  EXPECT_FALSE(estimator.RequiredLeadNs(refresh));
+
+  // A compositor latching 4.5 ms before each vblank. Submissions with at least 4.5 ms of lead are
+  // shown on the next vblank; later ones are shown one vblank later.
+  int64_t vblank = 1'000'000'000;
+  for (int i = 0; i < 400; ++i)
+  {
+    vblank += 5 * refresh;
+    const int64_t leadToVblank = 1'000'000 + (i * 397'000) % 7'000'000; // 1 ms .. 8 ms
+    const int64_t submitted = vblank - leadToVblank;
+    const int64_t presented = leadToVblank >= 4'500'000 ? vblank : vblank + refresh;
+    EXPECT_TRUE(estimator.Observe(submitted, presented, refresh));
+  }
+  const auto lead = estimator.RequiredLeadNs(refresh);
+  ASSERT_TRUE(lead);
+  EXPECT_GT(*lead, 4'500'000);
+  EXPECT_LT(*lead, 4'500'000 + CPresentationLatchEstimator::GUARD_NS + 1);
+}
+
+TEST(TestPresentationFeedbackTiming, LatchEstimatorIgnoresQueuedPresentationsAndOneOutlier)
+{
+  constexpr int64_t refresh = 8'333'333;
+  CPresentationLatchEstimator estimator;
+  // Waited behind earlier work: not a latch observation.
+  EXPECT_FALSE(estimator.Observe(1'000'000'000, 1'000'000'000 + 3 * refresh, refresh));
+  EXPECT_FALSE(estimator.RequiredLeadNs(refresh));
+
+  // Typical misses up to 4 ms, plus one 8 ms compositor stall.
+  int64_t vblank = 2'000'000'000;
+  for (int64_t miss : {3'000'000, 4'000'000, 2'000'000, 8'000'000, 3'500'000})
+  {
+    vblank += 5 * refresh;
+    ASSERT_TRUE(estimator.Observe(vblank - refresh - miss, vblank, refresh));
+  }
+  EXPECT_EQ(estimator.RequiredLeadNs(refresh), 4'000'000 + CPresentationLatchEstimator::GUARD_NS);
+
+  estimator.Reset();
+  EXPECT_FALSE(estimator.RequiredLeadNs(refresh));
+  EXPECT_EQ(estimator.Observations(), 0u);
+}
+
+TEST(TestPresentationFeedbackTiming, LatchEstimatorClampsToTheRefresh)
+{
+  constexpr int64_t refresh = 8'333'333;
+  CPresentationLatchEstimator estimator;
+  for (int i = 0; i < 3; ++i)
+    ASSERT_TRUE(estimator.Observe(1'000'000'000 + i * 10 * refresh,
+                                  1'000'000'000 + i * 10 * refresh + 2 * refresh, refresh));
+  EXPECT_EQ(estimator.RequiredLeadNs(refresh), refresh - CPresentationLatchEstimator::GUARD_NS);
+}
+
+TEST(TestPresentationFeedbackTiming, RefreshPhaseIsTimeSinceLatestGridVblank)
+{
+  const PresentedVblankSample sample{1'000'000'000, 8'333'333};
+  EXPECT_EQ(ComputeRefreshPhaseNs(sample, 1'000'000'000, 250'000'000), 0);
+  EXPECT_EQ(ComputeRefreshPhaseNs(sample, 1'000'000'000 + 2'000'000, 250'000'000), 2'000'000);
+  EXPECT_EQ(ComputeRefreshPhaseNs(sample, 1'000'000'000 + 3 * 8'333'333 + 500, 250'000'000), 500);
+  // A clock read just before the sampled vblank wraps into the previous refresh.
+  EXPECT_EQ(ComputeRefreshPhaseNs(sample, 1'000'000'000 - 1'000, 250'000'000), 8'333'333 - 1'000);
+}
+
+TEST(TestPresentationFeedbackTiming, RefreshPhaseRejectsStaleOrMalformedSamples)
+{
+  EXPECT_FALSE(ComputeRefreshPhaseNs({1'000'000'000, 8'333'333}, 1'300'000'000, 250'000'000));
+  EXPECT_FALSE(ComputeRefreshPhaseNs({1'000'000'000, 0}, 1'000'000'000, 250'000'000));
+  EXPECT_FALSE(ComputeRefreshPhaseNs({0, 8'333'333}, 1'000'000'000, 250'000'000));
+  EXPECT_FALSE(ComputeRefreshPhaseNs({1'000'000'000, 8'333'333}, 1'000'000'000, 0));
+}
+
 TEST(TestPresentationFeedbackTiming, FirstSampleEstablishesOneVblank)
 {
   EXPECT_EQ(EvaluatePresentationMsc(0, 0).state, PresentationMscState::FIRST);
@@ -126,4 +219,46 @@ TEST(TestPresentationFeedbackTiming, VblankAnchorRoundsToNearestVblankBeforeTheS
       ComputeVblankAnchoredDisplayLatencyNs({VBLANK_NS, REFRESH_NS}, earlier, 0, MAX_AGE_NS);
   ASSERT_TRUE(earlierLatency);
   EXPECT_EQ(earlier + *earlierLatency, VBLANK_NS - REFRESH_NS + REFRESH_NS / 2);
+}
+
+TEST(TestPresentationFeedbackTiming, LatchEstimatorBoundsLeadFromCatches)
+{
+  constexpr int64_t refresh = 8'333'333;
+  constexpr int64_t vblank = 2'000'000'000;
+  CPresentationLatchEstimator estimator;
+  // Caught 6.0 ms and 4.8 ms before the vblank it was shown on.
+  ASSERT_TRUE(estimator.Observe(vblank - 6'000'000, vblank, refresh));
+  EXPECT_FALSE(estimator.UpperBoundLeadNs());
+  ASSERT_TRUE(estimator.Observe(vblank + refresh - 4'800'000, vblank + refresh, refresh));
+  ASSERT_TRUE(estimator.UpperBoundLeadNs());
+  EXPECT_EQ(*estimator.UpperBoundLeadNs(), 6'000'000);
+  // One mistimed catch at 1 ms cannot set the bound alone: the second smallest is used.
+  ASSERT_TRUE(estimator.Observe(vblank + 2 * refresh - 1'000'000, vblank + 2 * refresh, refresh));
+  EXPECT_EQ(*estimator.UpperBoundLeadNs(), 4'800'000);
+  // A miss does not change the bound.
+  ASSERT_TRUE(estimator.Observe(vblank + 2 * refresh - 2'000'000, vblank + 3 * refresh, refresh));
+  EXPECT_EQ(*estimator.UpperBoundLeadNs(), 4'800'000);
+  EXPECT_EQ(estimator.HitSamples(), 3U);
+  estimator.Reset();
+  EXPECT_FALSE(estimator.UpperBoundLeadNs());
+}
+
+TEST(TestPresentationFeedbackTiming, LatchTargetStepIsWhenTheTargetNextAdvances)
+{
+  constexpr int64_t refresh = 8'333'333;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  constexpr int64_t lead = 5'000'000;
+  constexpr int64_t margin = 2'000'000;
+  constexpr int64_t age = 250'000'000;
+  const int64_t now = 1'001'000'000;
+  const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+  const auto step = ComputeNextLatchTargetStepNs(sample, now, lead, margin, age);
+  ASSERT_TRUE(target && step);
+  EXPECT_GT(*step, now);
+  // The target holds until just before the step and advances by one refresh at it.
+  EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, *step - 1, lead, margin, age), *target);
+  EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, *step, lead, margin, age), *target + refresh);
+  // From the step, the next step is one refresh later.
+  EXPECT_EQ(ComputeNextLatchTargetStepNs(sample, *step, lead, margin, age), *step + refresh);
+  EXPECT_FALSE(ComputeNextLatchTargetStepNs(sample, 1'000'000'000 + age + 1, lead, margin, age));
 }

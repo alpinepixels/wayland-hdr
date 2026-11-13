@@ -19,6 +19,7 @@
 #include "settings/SettingsContainer.h"
 #include "settings/lib/Setting.h"
 #include "settings/lib/SettingsManager.h"
+#include "utils/AsyncLogFileSink.h"
 #include "utils/Map.h"
 #include "utils/FlightRecorder.h"
 #include "utils/StringUtils.h"
@@ -173,7 +174,10 @@ void CLog::Initialize(const std::string& path)
       m_platform->GetLogFilename(filePath), false);
   basicFileSink->set_pattern(LogPattern);
   duplicateFilterSink->add_sink(basicFileSink);
-  m_fileSink = duplicateFilterSink;
+  // Every message is flushed (flush_on above), so file writes would otherwise run on the
+  // thread that logged; a filesystem stall such as a writeback or journal commit then stalled
+  // the render and presentation threads with it. The writer thread owns the file's I/O.
+  m_fileSink = std::make_shared<KODI::UTILS::CAsyncLogFileSink>(duplicateFilterSink);
 
   // add it to the existing sinks
   m_sinks->add_sink(m_fileSink);
@@ -200,8 +204,11 @@ void CLog::Deinitialize()
   // flush the file sink
   m_fileSink->flush();
 
-  // remove and destroy the file sink
+  // remove the file sink, then deliver everything it still queues before destroying it
   m_sinks->remove_sink(m_fileSink);
+  if (const auto asyncFileSink =
+          std::dynamic_pointer_cast<KODI::UTILS::CAsyncLogFileSink>(m_fileSink))
+    asyncFileSink->Stop();
   m_fileSink.reset();
 }
 

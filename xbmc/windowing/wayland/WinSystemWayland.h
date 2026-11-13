@@ -202,6 +202,9 @@ public:
     // replaced before the compositor sends this callback.
     PresentationSurfaceIdentity surfaceIdentityAtSubmission;
     std::optional<WaylandSdrPresentationBinding> sdrPresentationBinding;
+    //! Presentation-clock time at which this presentation was prepared for its surface commit.
+    //! Zero when unknown.
+    timespec submissionTime{};
 
     NativePresentationFeedback() = default;
     NativePresentationFeedback(uint64_t feedbackId_,

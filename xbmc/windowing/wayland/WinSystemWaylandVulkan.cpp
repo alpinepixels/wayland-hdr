@@ -543,6 +543,41 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
                                   feedback.timestamp.tv_nsec,
                               std::memory_order_release);
     m_presentedRefreshNs.store(feedback.refreshInterval, std::memory_order_release);
+
+    // Learn the compositor's latch from when this presentation was submitted and where it landed.
+    const int64_t refreshNs = static_cast<int64_t>(feedback.refreshInterval);
+    if (refreshNs != m_presentationLatchRefreshNs)
+    {
+      m_presentationLatchEstimator.Reset();
+      m_presentationLatchRefreshNs = refreshNs;
+      m_presentationLatchLoggedLeadNs = 0;
+    }
+    const int64_t submittedNs = static_cast<int64_t>(feedback.submissionTime.tv_sec) * 1'000'000'000 +
+                                feedback.submissionTime.tv_nsec;
+    const int64_t presentedNs = static_cast<int64_t>(feedback.timestamp.tv_sec) * 1'000'000'000 +
+                                feedback.timestamp.tv_nsec;
+    if (m_presentationLatchEstimator.Observe(submittedNs, presentedNs, refreshNs))
+    {
+      m_presentationLatchUpperLeadNs.store(
+          m_presentationLatchEstimator.UpperBoundLeadNs().value_or(0), std::memory_order_release);
+      const int64_t leadNs = m_presentationLatchEstimator.RequiredLeadNs(refreshNs).value_or(0);
+      m_presentationLatchLeadNs.store(leadNs, std::memory_order_release);
+      if (std::abs(leadNs - m_presentationLatchLoggedLeadNs) >= 250'000)
+      {
+        CLog::Log(LOGINFO,
+                  "PRESENTATION-LATCH leadMs={:.3f} upperMs={:.3f} missedSamples={} "
+                  "hitSamples={} observations={} refreshMs={:.3f}",
+                  static_cast<double>(leadNs) / 1'000'000.0,
+                  static_cast<double>(
+                      m_presentationLatchEstimator.UpperBoundLeadNs().value_or(0)) /
+                      1'000'000.0,
+                  m_presentationLatchEstimator.MissedSamples(),
+                  m_presentationLatchEstimator.HitSamples(),
+                  m_presentationLatchEstimator.Observations(),
+                  static_cast<double>(refreshNs) / 1'000'000.0);
+        m_presentationLatchLoggedLeadNs = leadNs;
+      }
+    }
   }
 
   std::lock_guard lock(m_firstPresentationFeedbackMutex);
@@ -1522,6 +1557,40 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
   return ready;
 }
 
+namespace
+{
+// Shared by frame selection and its step timing; see GetFrameLatencyAdjustment().
+constexpr int64_t SELECTION_MAXIMUM_SAMPLE_AGE_NS = 250'000'000;
+constexpr int64_t SELECTION_SUBMIT_MARGIN_NS = 2'000'000;
+constexpr int64_t SELECTION_DEFAULT_LATCH_LEAD_NS = 5'000'000;
+} // namespace
+
+int64_t CWinSystemWaylandVulkan::SelectionLatchLeadNs(int64_t refreshNs) const noexcept
+{
+  const int64_t learnedLeadNs = m_presentationLatchLeadNs.load(std::memory_order_acquire);
+  return learnedLeadNs > 0 ? learnedLeadNs
+                           : std::min(SELECTION_DEFAULT_LATCH_LEAD_NS, refreshNs * 3 / 4);
+}
+
+std::optional<uint64_t> CWinSystemWaylandVulkan::NextSelectionStepDelayNs() const noexcept
+{
+  if (!m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed))
+    return std::nullopt;
+  const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
+  const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
+  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  timespec now{};
+  if (refreshNs <= 0 || presentedNs <= 0 || clock_gettime(clockId, &now) != 0)
+    return std::nullopt;
+  const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+  const auto stepNs = KODI::WINDOWING::WAYLAND::ComputeNextLatchTargetStepNs(
+      {presentedNs, refreshNs}, nowNs, SelectionLatchLeadNs(refreshNs), SELECTION_SUBMIT_MARGIN_NS,
+      SELECTION_MAXIMUM_SAMPLE_AGE_NS);
+  if (!stepNs || *stepNs <= nowNs)
+    return std::nullopt;
+  return static_cast<uint64_t>(*stepNs - nowNs);
+}
+
 float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
 {
   // The render manager selects frames against media time plus display latency minus this
@@ -1529,7 +1598,10 @@ float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
   // PresentRender per presented frame. This backend runs several render passes per refresh, so
   // that would make the selection depend on when each pass happened to run. Anchor the selection
   // to the presented vblank grid instead; fall back only while no recent feedback exists.
-  constexpr int64_t MAXIMUM_SAMPLE_AGE_NS = 250'000'000;
+  //
+  // The target is the vblank a submission made now can still reach: with FIFO and no commit-time
+  // request, that is the first vblank whose compositor latch has not passed. The latch is learned
+  // from feedback; until it is known, a conservative default lead is used.
   const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
   const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
   const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
@@ -1539,17 +1611,79 @@ float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
     // The same latency the render manager adds, so the two cancel and leave the anchored target.
     const float displayLatencyMs = GetGfxContext().GetDisplayLatency();
     const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
-    const auto anchoredNs = KODI::WINDOWING::WAYLAND::ComputeVblankAnchoredDisplayLatencyNs(
-        {presentedNs, refreshNs}, nowNs, static_cast<int64_t>(displayLatencyMs * 1'000'000.0f),
-        MAXIMUM_SAMPLE_AGE_NS);
-    if (anchoredNs)
+    const auto targetVblankNs = KODI::WINDOWING::WAYLAND::ComputeLatchTargetedVblankNs(
+        {presentedNs, refreshNs}, nowNs, SelectionLatchLeadNs(refreshNs),
+        SELECTION_SUBMIT_MARGIN_NS, SELECTION_MAXIMUM_SAMPLE_AGE_NS);
+    if (targetVblankNs)
     {
+      m_selectedTargetVblankNs.store(*targetVblankNs, std::memory_order_relaxed);
       m_frameLatencyRefreshAnchored.store(true, std::memory_order_relaxed);
-      return displayLatencyMs - static_cast<float>(*anchoredNs) / 1'000'000.0f;
+      // Select for the middle of the targeted vblank's display interval, as before.
+      const int64_t anchoredNs = *targetVblankNs + refreshNs / 2 - nowNs;
+      return displayLatencyMs - static_cast<float>(anchoredNs) / 1'000'000.0f;
     }
   }
   m_frameLatencyRefreshAnchored.store(false, std::memory_order_relaxed);
   return CWinSystemWayland::GetFrameLatencyAdjustment();
+}
+
+bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
+    const VideoPictureIdentity& source) noexcept
+{
+  // Selection chose this frame for a target vblank. Without a commit-time request the compositor
+  // shows a submission on the first vblank whose latch it precedes, and its latch moves by a
+  // fraction of a millisecond between vblanks. A frame submitted near the latch ahead of its
+  // target is therefore shown a refresh early or on time by chance. Release it just after the
+  // vblank ahead of its target instead: that vblank's latch has certainly passed then, and the
+  // target's own latch is most of a refresh away. The application owner waits for the release
+  // (IdlePresentWait::PRESENTATION_RELEASE); no compositor event marks it.
+  constexpr int64_t MAXIMUM_SAMPLE_AGE_NS = 250'000'000;
+  constexpr int64_t RELEASE_AFTER_VBLANK_NS = 200'000;
+  if (!m_latchWindowTarget || m_latchWindowTarget->submitted ||
+      m_latchWindowTarget->source != source)
+    return false;
+  const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
+  const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
+  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  timespec now{};
+  if (refreshNs <= 0 || presentedNs <= 0 || clock_gettime(clockId, &now) != 0)
+    return false;
+  const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+  if (nowNs - presentedNs > MAXIMUM_SAMPLE_AGE_NS)
+    return false;
+  const int64_t releaseNs =
+      m_latchWindowTarget->targetVblankNs - refreshNs + RELEASE_AFTER_VBLANK_NS;
+  // Past the release, or a target too far ahead to be a current selection: submit now.
+  if (nowNs >= releaseNs || releaseNs - nowNs > 2 * refreshNs)
+    return false;
+  ++m_latchWindowTarget->holds;
+  m_latchWindowReleaseDelayNs = releaseNs - nowNs;
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGDEBUG,
+      "PRESENTATION-LATCH-HOLD source={}:{}:{} targetInMs={:.3f} releaseInMs={:.3f} holds={}",
+      source.epoch, source.sequence, source.timelineGeneration,
+      static_cast<double>(m_latchWindowTarget->targetVblankNs - nowNs) / 1'000'000.0,
+      static_cast<double>(releaseNs - nowNs) / 1'000'000.0, m_latchWindowTarget->holds);
+  return true;
+}
+
+std::optional<CWinSystemBase::PresentationRefreshPhase>
+CWinSystemWaylandVulkan::GetPresentationRefreshPhase() const noexcept
+{
+  // The same presented-vblank sample that anchors frame selection, read without side effects.
+  constexpr int64_t MAXIMUM_SAMPLE_AGE_NS = 250'000'000;
+  const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
+  const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
+  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  timespec now{};
+  if (refreshNs <= 0 || presentedNs <= 0 || clock_gettime(clockId, &now) != 0)
+    return std::nullopt;
+  const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+  const auto phase = KODI::WINDOWING::WAYLAND::ComputeRefreshPhaseNs(
+      {presentedNs, refreshNs}, nowNs, MAXIMUM_SAMPLE_AGE_NS);
+  if (!phase)
+    return std::nullopt;
+  return PresentationRefreshPhase{*phase, refreshNs};
 }
 
 IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
@@ -4073,6 +4207,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
           ? VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT
           : VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE;
   bool firstFeedbackAssociatedForTrace{};
+  bool latchWindowHeld{};
   if (retryFirstCandidateAfterFrameCallback)
   {
     disposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition::WAITING_FOR_FRAME_CALLBACK;
@@ -4196,8 +4331,15 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
               m_pqOutputSelectionFlightDiagnostics, 0,
               KODI::UTILS::FlightComponent::OUTPUT_SLOT,
               KODI::UTILS::FlightEvent::SELECT, 1, 208, selectedPqOutput.facts);
-          if (selectedOutput->videoSourceIdentity && selectedOutput->workTicket &&
-              m_renderManager && presentationFeedbackId != 0)
+          // A video frame held for its release takes no permit this pass; the application owner
+          // runs the next pass at the release.
+          latchWindowHeld = !firstCandidatePresentation && selectedOutput->videoSourceIdentity &&
+                            pqReadiness == PqFrameReadiness::STEADY_STATE &&
+                            !m_pqSurfaceActivation.HasTransition() &&
+                            ShouldHoldVideoOutputForLatchWindow(
+                                *selectedOutput->videoSourceIdentity);
+          if (!latchWindowHeld && selectedOutput->videoSourceIdentity &&
+              selectedOutput->workTicket && m_renderManager && presentationFeedbackId != 0)
           {
             const auto& outputHandle = selectedOutput->view.handle;
             const KODI::VIDEO::VideoPresentationOutputIdentity outputIdentity{
@@ -4296,9 +4438,16 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
              presentationFeedbackId, static_cast<uint64_t>(pqReadiness),
              static_cast<uint64_t>(m_pqSurfaceActivation.Phase())});
       }
+      const auto latchWindowSource =
+          selectedPqOutput.available && runtime->PqPresentationGraph() &&
+                  runtime->PqPresentationGraph()->ReadyOutput()
+              ? runtime->PqPresentationGraph()->ReadyOutput()->videoSourceIdentity
+              : std::nullopt;
       disposition = firstCandidatePresentation && !firstFeedbackAssociated
                         ? VulkanRuntimeBundle::VulkanNativePresentationDisposition::
                               DEFER_SURFACE_COMMIT
+                        : latchWindowHeld
+                        ? VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE
                         : ([&] {
                             m_wsiEligibilityTraceIdentity +=
                                 KODI::UTILS::FlightRecorderIsEnabled() ? 1 : 0;
@@ -4476,6 +4625,10 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                             }
                             return outcome.presentation;
                           })();
+      if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+          m_latchWindowTarget && latchWindowSource &&
+          m_latchWindowTarget->source == *latchWindowSource)
+        m_latchWindowTarget->submitted = true;
       // Report the result against the exact source-less publication selected by the shared
       // target-qualified presenter, regardless of which legitimate owner route published it.
       // A PresentRender identity here identifies this presentation decision only; publication
@@ -4748,6 +4901,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   const char* presenterReason =
       bootstrapFirstCandidateFrameCallback ? "BOOTSTRAPPING_INITIAL_FRAME_CALLBACK" :
       retryFirstCandidateAfterFrameCallback ? "WAITING_FOR_FIRST_CANDIDATE_OUTPUT" :
+      latchWindowHeld ? "HOLDING_FOR_LATCH_WINDOW" :
       retryAfterFrameCallback ? "WAITING_FOR_WSI_IMAGE_FRAME_CALLBACK" :
       !runtime ? "EXACT_RUNTIME_NOT_RESOLVED" :
       !selectedTarget ? "PRESENTATION_TARGET_NOT_SELECTED" :
@@ -5051,10 +5205,15 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // A pass that reached native submission creates a presentation-feedback request; when that
   // submission is refused the output is ready and only the previous feedback is outstanding.
   // Without one, the pass never had an output to submit and is waiting for it to be published.
-  m_idlePresentRender = !steadyStateIdlePass
-                            ? IdlePresentWait::NONE
-                            : presentationFeedbackId != 0 ? IdlePresentWait::PRESENTATION_FEEDBACK
-                                                          : IdlePresentWait::OUTPUT;
+  // A held output is ready and released at a known time, which nothing else signals.
+  m_idlePresentRender = !steadyStateIdlePass ? IdlePresentWait::NONE
+                        : latchWindowHeld    ? IdlePresentWait::PRESENTATION_RELEASE
+                        : presentationFeedbackId != 0 ? IdlePresentWait::PRESENTATION_FEEDBACK
+                                                      : IdlePresentWait::OUTPUT;
+  m_idlePresentReleaseDelayNs =
+      m_idlePresentRender == IdlePresentWait::PRESENTATION_RELEASE
+          ? static_cast<uint64_t>(std::max<int64_t>(m_latchWindowReleaseDelayNs, 0))
+          : 0;
 
   // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
   // NORMAL native progression is owned by this Wayland pacing boundary.
@@ -5728,7 +5887,11 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
   // A completed source-bearing T may outlive the scheduler-current role of its
   // frame. Prefer that exact retained near-due source before allowing a newer
   // frame to occupy the single PQ publication, but only while the normal
-  // coordinator and output graph are idle and have genuine capacity.
+  // coordinator and output graph are idle and have genuine capacity, and only
+  // while that source is not already the runtime's presented source. The
+  // scheduler keeps every superseded frame as its retained (PRESENT_PAST) frame;
+  // re-selecting the one just presented produces no new output and keeps the
+  // newly selected frame from adopting its prepared T until a later pass.
   if (runtime->FrameCoordinator() && runtime->PqOutputGraph() && runtime->VideoGraph() &&
       runtime->PqOutputGraph()->CanAcceptComposition() &&
       !runtime->PqOutputGraph()->Publication().Current() &&
@@ -5744,7 +5907,9 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
                                         ? runtime->VideoGraph()->Producer().Publication().FindExact(
                                               retained->identity)
                                         : nullptr;
-    if (retained && retained->workTicket &&
+    const bool retainedAlreadyPresented =
+        retained && previousRuntimeSource == std::optional{retained->identity};
+    if (retained && retained->workTicket && !retainedAlreadyPresented &&
         retained->presentationEligibility ==
             KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE &&
         retained->presentationEligibilityReason ==
@@ -6213,6 +6378,14 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
   const auto selectedSource = videoFrame ? std::optional{videoFrame->source} : std::nullopt;
   if (previousRuntimeSource != selectedSource)
   {
+    // The vblank this selection targeted belongs to the newly selected frame. A retained near-due
+    // frame is already late, and an unanchored selection has no target: neither is held.
+    const int64_t selectedTargetVblankNs = m_selectedTargetVblankNs.load(std::memory_order_relaxed);
+    if (selectedSource && !retainedNearDueSelected &&
+        m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) && selectedTargetVblankNs > 0)
+      m_latchWindowTarget = LatchWindowTarget{*selectedSource, selectedTargetVblankNs};
+    else
+      m_latchWindowTarget.reset();
     const auto* const selectedTarget = selectedSource && runtime->VideoGraph()
                                            ? runtime->VideoGraph()->Producer().Publication().FindExact(
                                                  *selectedSource)

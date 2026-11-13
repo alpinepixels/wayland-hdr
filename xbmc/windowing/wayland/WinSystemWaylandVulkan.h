@@ -8,6 +8,7 @@
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
 #include "rendering/vulkan/VulkanPqSurfaceActivation.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
+#include "windowing/wayland/PresentationFeedbackTiming.h"
 #include "windowing/wayland/WinSystemWayland.h"
 #include "settings/lib/ISettingCallback.h"
 #include "utils/VulkanDiagnosticKeys.h"
@@ -117,9 +118,21 @@ public:
   bool InitRenderSystem() override;
   [[nodiscard]] bool PrepareRenderFrame() override;
   float GetFrameLatencyAdjustment() override;
+  //! The GUI is drawn into pooled offscreen targets, not a swapchain whose previous frames are
+  //! known to be intact, so no earlier content can be relied on: a partial redraw would leave
+  //! whatever the reused target held outside the dirty regions. Report undefined content, so
+  //! the window manager redraws the whole GUI whenever it draws.
+  int GetBufferAge() override { return 0; }
   bool IsFrameLatencyAdjustmentRefreshAnchored() const override
   {
     return m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::optional<PresentationRefreshPhase> GetPresentationRefreshPhase()
+      const noexcept override;
+  [[nodiscard]] std::optional<uint64_t> NextSelectionStepDelayNs() const noexcept override;
+  [[nodiscard]] uint64_t IdlePresentReleaseDelayNs() const noexcept override
+  {
+    return m_idlePresentReleaseDelayNs;
   }
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds) noexcept override;
@@ -438,6 +451,10 @@ private:
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       const KODI::VIDEO::VideoOutputColorState* desiredOutput) noexcept;
   void UnregisterOutputEnvironmentSettingsCallback() noexcept;
+  //! The compositor latch lead frame selection plans for: learned, or a default before then.
+  [[nodiscard]] int64_t SelectionLatchLeadNs(int64_t refreshNs) const noexcept;
+  [[nodiscard]] bool ShouldHoldVideoOutputForLatchWindow(
+      const VideoPictureIdentity& source) noexcept;
   void PublishCurrentVideoFrame(bool* reconciledCurrentT = nullptr,
                                 bool recordCurrentTReconciliation = false) noexcept;
   enum class OutputPreparationFactsStatus
@@ -529,8 +546,33 @@ private:
   std::atomic<uint32_t> m_presentedClockId{0};
   //! Whether the last GetFrameLatencyAdjustment() used the presented vblank anchor.
   std::atomic<bool> m_frameLatencyRefreshAnchored{false};
+  //! Compositor latch learned from presentation feedback; written only by the Wayland event
+  //! thread. The lead to plan for is published through m_presentationLatchLeadNs (0 = unknown).
+  KODI::WINDOWING::WAYLAND::CPresentationLatchEstimator m_presentationLatchEstimator;
+  int64_t m_presentationLatchRefreshNs{0};
+  int64_t m_presentationLatchLoggedLeadNs{0};
+  std::atomic<int64_t> m_presentationLatchLeadNs{0};
+  //! A lead the latch is known to be shorter than, from presentations that caught their vblank
+  //! (0 = unknown). Published by the Wayland event thread.
+  std::atomic<int64_t> m_presentationLatchUpperLeadNs{0};
+  //! Vblank the latest frame selection targeted, on the presentation clock (0 = none).
+  std::atomic<int64_t> m_selectedTargetVblankNs{0};
+  //! The vblank the current video frame was selected for, until that frame is submitted. Owner
+  //! thread only; see ShouldHoldVideoOutputForLatchWindow().
+  struct LatchWindowTarget
+  {
+    VideoPictureIdentity source;
+    int64_t targetVblankNs{};
+    bool submitted{};
+    uint32_t holds{};
+  };
+  std::optional<LatchWindowTarget> m_latchWindowTarget;
   //! Owner-thread report of the last PresentRender; see ConsumeIdlePresentRender().
   IdlePresentWait m_idlePresentRender{IdlePresentWait::NONE};
+  //! With IdlePresentWait::PRESENTATION_RELEASE: time from the end of that pass to the release.
+  uint64_t m_idlePresentReleaseDelayNs{0};
+  //! Owner thread: the release delay computed by the latest latch-window hold.
+  int64_t m_latchWindowReleaseDelayNs{0};
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
   KODI::CSignalRegistration m_nativePresentationFeedbackRegistration;
   std::vector<uint64_t> m_lastSuccessorGateDiagnostic;

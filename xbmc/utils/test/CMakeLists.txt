@@ -2,6 +2,7 @@ set(SOURCES TestAlarmClock.cpp
             TestAliasShortcutUtils.cpp
             TestArchive.cpp
             TestArtUtils.cpp
+            TestAsyncLogFileSink.cpp
             TestBase64.cpp
             TestBitstreamConverter.cpp
             TestBitstreamStats.cpp
@@ -39,6 +40,7 @@ set(SOURCES TestAlarmClock.cpp
             TestMime.cpp
             TestMp4ChplReader.cpp
             TestPOUtils.cpp
+            TestRefreshPassBudget.cpp
             TestRegExp.cpp
             TestRingBuffer.cpp
             TestRssReader.cpp
@@ -50,6 +52,7 @@ set(SOURCES TestAlarmClock.cpp
             TestStreamDetails.cpp
             TestStreamUtils.cpp
             TestStringUtils.cpp
+            TestTimeUtilsFrameTime.cpp
             TestSystemInfo.cpp
             TestURIUtils.cpp
             TestUrlOptions.cpp

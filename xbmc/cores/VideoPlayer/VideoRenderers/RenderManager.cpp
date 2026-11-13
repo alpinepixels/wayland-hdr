@@ -5476,8 +5476,7 @@ bool CRenderManager::Configure()
 
         configuredRenderer->SetBufferSize(queueSize);
         configuredRenderer->Update();
-        const bool videoBypassesFramebuffer = configuredRenderer->VideoBypassesFramebuffer();
-        hasVideoPlane = videoBypassesFramebuffer;
+        hasVideoPlane = configuredRenderer->HasVideoPlane();
       }
     }
   }

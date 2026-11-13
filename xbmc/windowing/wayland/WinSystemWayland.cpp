@@ -2167,11 +2167,13 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       bool nativeAuthorityBound{};
       PresentationSurfaceIdentity surfaceIdentityAtSubmission;
       std::optional<WaylandSdrPresentationBinding> sdrPresentationBinding;
+      timespec submissionTime{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
         protocolFeedbackId = iter->feedbackId;
         surfaceIdentityAtSubmission = iter->surfaceIdentityAtSubmission;
         sdrPresentationBinding = iter->sdrPresentationBinding;
+        submissionTime = iter->submissionTime;
         nativeAuthorityBound = iter->nativePresentationAuthorityBound;
         if (iter->nativePresentationAuthorityBound)
         {
@@ -2207,13 +2209,15 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       }
       if (correlatedFeedbackId != 0)
       {
-        m_nativePresentationFeedbackHandlers.Invoke(NativePresentationFeedback{
+        NativePresentationFeedback presented{
             correlatedFeedbackId, authorityIdentity,
             NativePresentationFeedback::Result::PRESENTED, tv, refresh, msc,
             static_cast<uint32_t>(flags), static_cast<uint32_t>(m_presentationClock),
             m_presentationClockKnown, callbackArrivalMonotonicNs,
             diagnosticOpportunityIdentity, surfaceIdentityAtSubmission,
-            sdrPresentationBinding});
+            sdrPresentationBinding};
+        presented.submissionTime = submissionTime;
+        m_nativePresentationFeedbackHandlers.Invoke(presented);
       }
 
       iter->latency = latency / 1e9f; // nanoseconds to seconds

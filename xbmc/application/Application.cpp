@@ -164,6 +164,7 @@
 #include "win32util.h"
 #endif
 #include "windowing/GraphicContext.h"
+#include "utils/RefreshPassBudget.h"
 #include "windowing/WinSystem.h"
 #include "windowing/WindowSystemFactory.h"
 #if defined(TARGET_ANDROID)
@@ -1141,7 +1142,15 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   }
 
   // render gui layer
-  const bool guiWillRender = guiEnabled && (forceGuiReconstruction || !m_skipGuiRender);
+  // A window activated after this iteration's GUI processing (input and messages are handled
+  // after it) has not been processed yet: its controls have no visibility or layout for this
+  // frame, so rendering it now produces a frame with the window's clear and nothing drawn, shown
+  // as a dark flash (or bare video under the GUI). Wait one pass; the next iteration processes
+  // the window first, and the dirty state is kept until then.
+  const bool activeWindowUnprocessed =
+      CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() != m_lastProcessedActiveWindow;
+  const bool guiWillRender = guiEnabled && !activeWindowUnprocessed &&
+                             (forceGuiReconstruction || !m_skipGuiRender);
   const auto guiCompositeDisposition =
       CServiceBroker::GetWinSystem()->BeginGuiComposite(guiWillRender);
   KODI::UTILS::RecordFlightEvent(
@@ -1196,6 +1205,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
     CServiceBroker::GetGUI()->GetWindowManager().AfterRender();
 
     m_lastRenderTime = std::chrono::steady_clock::now();
+    if (guiRenderExecuted)
+      m_lastGuiRenderExecutionTime = m_lastRenderTime;
   }
 
   if (compositing)
@@ -1276,6 +1287,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
       return RenderIterationResult::AWAITING_OUTPUT;
     case IdlePresentWait::PRESENTATION_FEEDBACK:
       return RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
+    case IdlePresentWait::PRESENTATION_RELEASE:
+      return RenderIterationResult::AWAITING_PRESENTATION_RELEASE;
     case IdlePresentWait::NONE:
       break;
   }
@@ -1989,13 +2002,21 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
            static_cast<uint64_t>(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow()), 0,
            0, 0, 0, 0, 0, 0});
       CServiceBroker::GetGUI()->GetWindowManager().Process(CTimeUtils::GetFrameTime());
+      m_lastProcessedActiveWindow = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
     }
 
     // Dirty-driven skip: on paths with a persistent framebuffer (D2P plane or
     // HDR GUI compositing FBO), skip Render when no controls dirtied themselves
     // this frame. The persistence keeps the previous OSD on screen for free.
+    //
+    // Only for fullscreen video with nothing over it. Windows and dialogs do not all report
+    // their changes as dirty regions: a window opening while its content is still being built
+    // can stay part-way through its opening animation until input marks it dirty. Fullscreen
+    // video with no dialog is where the skip saves the most, and it has no such content.
+    auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
     if (!m_skipGuiRender && appPlayer->IsRenderingVideoLayer() &&
-        !CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions())
+        CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo() &&
+        !windowManager.HasVisibleModalDialog() && !windowManager.HasDirtyRegions())
       m_skipGuiRender = true;
     {
       KODI::UTILS::FlightDiagnosticSpan guiFrameMoveSpan(
@@ -2070,7 +2091,22 @@ int CApplication::Run()
   uint64_t idleOutputPollFallbacks = 0;
   uint64_t idleFeedbackWaits = 0;
   uint64_t idleFeedbackWaitsNotified = 0;
+  uint64_t idleFeedbackWaitsGuiIdle = 0;
+  uint64_t idleReleaseWaits = 0;
+  uint64_t idleOutputWaitsToSelectionStep = 0;
   auto idlePresentSummaryTime = std::chrono::steady_clock::now();
+  // Diagnostic budget of render-loop passes: what each kind of pass costs, where in the refresh
+  // the passes that made progress ended, and how long output waits lasted. It changes nothing;
+  // it measures what a refresh-deadline schedule would need to budget for.
+  KODI::UTILS::CRefreshPassBudgetSamples progressedPassNs;
+  KODI::UTILS::CRefreshPassBudgetSamples idlePassNs;
+  KODI::UTILS::CRefreshPassBudgetSamples progressedEndPhaseNs;
+  KODI::UTILS::CRefreshPassBudgetSamples outputWaitNs;
+  uint64_t budgetFeedbackPasses = 0;
+  uint64_t budgetCallbackPasses = 0;
+  uint64_t budgetLateProgressedPasses = 0;
+  int64_t budgetRefreshNs = 0;
+  auto passBudgetSummaryTime = std::chrono::steady_clock::now();
 
   // Run the app
   while (!m_bStop)
@@ -2084,6 +2120,7 @@ int CApplication::Run()
     // Animate and render a frame
 
     lastFrameTime = std::chrono::steady_clock::now();
+    const auto passStartTime = lastFrameTime;
     KODI::UTILS::FlightDiagnosticSpan processSpan(
         KODI::UTILS::FlightGuiPathReason::APPLICATION_PROCESS, {m_bStop, 0, 0, 0, 0, 0, 0, 0, 0});
     {
@@ -2102,18 +2139,58 @@ int CApplication::Run()
     bool frameCallbackPending = false;
     bool idlePresentPass = false;
     bool idleAwaitingOutput = false;
+    bool idleAwaitingRelease = false;
     uint64_t pendingFrameCallbackIdentity = 0;
     if (renderGUI && !m_bStop)
     {
       const RenderIterationResult renderResult = RenderFrame();
       frameCallbackPending = renderResult == RenderIterationResult::FRAME_CALLBACK_PENDING;
       idleAwaitingOutput = renderResult == RenderIterationResult::AWAITING_OUTPUT;
-      idlePresentPass = idleAwaitingOutput ||
+      idleAwaitingRelease = renderResult == RenderIterationResult::AWAITING_PRESENTATION_RELEASE;
+      idlePresentPass = idleAwaitingOutput || idleAwaitingRelease ||
                         renderResult == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
       if (frameCallbackPending)
       {
         if (const auto* const winSystem = CServiceBroker::GetWinSystem())
           pendingFrameCallbackIdentity = winSystem->PendingFrameCallbackDiagnosticIdentity();
+      }
+
+      const auto* const budgetWinSystem = CServiceBroker::GetWinSystem();
+      const auto refreshPhase =
+          budgetWinSystem ? budgetWinSystem->GetPresentationRefreshPhase() : std::nullopt;
+      if (refreshPhase)
+      {
+        const int64_t passNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - passStartTime)
+                                   .count();
+        budgetRefreshNs = refreshPhase->refreshNs;
+        switch (renderResult)
+        {
+          case RenderIterationResult::PROGRESSED:
+          {
+            progressedPassNs.Add(passNs);
+            progressedEndPhaseNs.Add(refreshPhase->sinceVblankNs);
+            // Ended in the last millisecond before the next vblank: too late for most
+            // compositors to latch for that refresh.
+            constexpr int64_t LATE_WINDOW_NS = 1'000'000;
+            if (refreshPhase->refreshNs - refreshPhase->sinceVblankNs < LATE_WINDOW_NS)
+              ++budgetLateProgressedPasses;
+            break;
+          }
+          case RenderIterationResult::AWAITING_OUTPUT:
+            idlePassNs.Add(passNs);
+            break;
+          case RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK:
+            idlePassNs.Add(passNs);
+            ++budgetFeedbackPasses;
+            break;
+          case RenderIterationResult::AWAITING_PRESENTATION_RELEASE:
+            idlePassNs.Add(passNs);
+            break;
+          case RenderIterationResult::FRAME_CALLBACK_PENDING:
+            ++budgetCallbackPasses;
+            break;
+        }
       }
     }
     else if (!renderGUI)
@@ -2132,17 +2209,54 @@ int CApplication::Run()
     constexpr uint64_t IDLE_OUTPUT_PROGRESS_BOUND_NS = 2'000'000;
     constexpr float IDLE_FEEDBACK_BOUND_MS = 1.0f;
     constexpr float IDLE_OUTPUT_POLL_MS = 0.25f;
+    // Presentation feedback wakes the port once per refresh, so while nothing else can change, a
+    // feedback wait needs no shorter bound than one refresh: it only limits the cost of a lost
+    // wake. The GUI is the exception. Its animations advance in FrameMove() and its next frame
+    // is drawn by the passes that run while feedback is pending; a refresh-long wait would start
+    // that work only when the feedback arrives, too late for the next vblank. So the long bound
+    // applies only after the GUI has drawn nothing for GUI_ACTIVE_HOLD, which also spans GUI
+    // that redraws intermittently. Input and messages wake the port either way.
+    constexpr auto GUI_ACTIVE_HOLD = std::chrono::milliseconds(250);
+    constexpr float IDLE_FEEDBACK_MAXIMUM_BOUND_MS = 50.0f;
+    const bool guiActive =
+        std::chrono::steady_clock::now() - m_lastGuiRenderExecutionTime < GUI_ACTIVE_HOLD;
+    const float displayRefreshHz = CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
+    const float idleFeedbackBoundMs =
+        !guiActive && displayRefreshHz > 0.0f
+            ? std::min(1000.0f / displayRefreshHz, IDLE_FEEDBACK_MAXIMUM_BOUND_MS)
+            : IDLE_FEEDBACK_BOUND_MS;
     bool idleOutputProgressWaited = false;
     if (idleAwaitingOutput && !m_bStop)
     {
+      // While a frame is displayed and the GUI is idle, the next output is the next frame, and
+      // selection cannot choose it before the backend's next selection step. Waiting only the
+      // short bound would wake the owner several times per refresh for nothing; wait for the
+      // step instead. GPU progress still ends the wait at once. The bound is also the latency of
+      // input that arrives during the wait, so it stays short while the GUI is active.
+      constexpr uint64_t SELECTION_STEP_GUARD_NS = 100'000;
+      constexpr uint64_t IDLE_OUTPUT_MAXIMUM_BOUND_NS = 20'000'000;
+      uint64_t outputBoundNs = IDLE_OUTPUT_PROGRESS_BOUND_NS;
+      if (!guiActive)
+      {
+        if (const auto step = CServiceBroker::GetWinSystem()->NextSelectionStepDelayNs())
+        {
+          outputBoundNs = std::clamp(*step + SELECTION_STEP_GUARD_NS,
+                                     IDLE_OUTPUT_PROGRESS_BOUND_NS, IDLE_OUTPUT_MAXIMUM_BOUND_NS);
+          ++idleOutputWaitsToSelectionStep;
+        }
+      }
+      const auto outputWaitStart = std::chrono::steady_clock::now();
       const auto progress =
-          CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(IDLE_OUTPUT_PROGRESS_BOUND_NS);
+          CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(outputBoundNs);
       if (progress != IdlePresentProgressWait::UNAVAILABLE)
       {
         idleOutputProgressWaited = true;
         ++idleOutputWaits;
         if (progress == IdlePresentProgressWait::PROGRESSED)
           ++idleOutputWaitsProgressed;
+        outputWaitNs.Add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - outputWaitStart)
+                             .count());
       }
     }
 
@@ -2159,11 +2273,19 @@ int CApplication::Run()
       // submission.
       const float deadlineMs =
           std::max(0.0f, PROCESS_SLOW_DEADLINE_MS - m_slowTimer.GetElapsedMilliseconds());
+      // A held output is released at a known time and nothing wakes the port for it, so the wait
+      // ends exactly then.
+      const float releaseMs =
+          idleAwaitingRelease
+              ? static_cast<float>(CServiceBroker::GetWinSystem()->IdlePresentReleaseDelayNs()) /
+                    1'000'000.0f
+              : 0.0f;
       const float remainingMs =
           frameCallbackPending
               ? deadlineMs
-              : std::min(deadlineMs,
-                         idleAwaitingOutput ? IDLE_OUTPUT_POLL_MS : IDLE_FEEDBACK_BOUND_MS);
+              : std::min(deadlineMs, idleAwaitingOutput    ? IDLE_OUTPUT_POLL_MS
+                                     : idleAwaitingRelease ? releaseMs
+                                                           : idleFeedbackBoundMs);
       const uint64_t waitStartNs =
           KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
       if (waitStartNs != 0)
@@ -2182,11 +2304,15 @@ int CApplication::Run()
       {
         if (idleAwaitingOutput)
           ++idleOutputPollFallbacks;
+        else if (idleAwaitingRelease)
+          ++idleReleaseWaits;
         else
         {
           ++idleFeedbackWaits;
           if (workNotified)
             ++idleFeedbackWaitsNotified;
+          if (!guiActive)
+            ++idleFeedbackWaitsGuiIdle;
         }
       }
       if (waitStartNs != 0)
@@ -2222,18 +2348,55 @@ int CApplication::Run()
                   "APP-IDLE-PRESENT-WAIT outputWaits={} outputEndedByGpuProgress={} "
                   "outputEndedByBound={} outputBoundMs={} outputPollFallbacks={} "
                   "outputPollMs={} feedbackWaits={} feedbackEndedByWake={} "
-                  "feedbackEndedByBound={} feedbackBoundMs={}",
+                  "feedbackEndedByBound={} feedbackBoundMs={} feedbackWaitsGuiIdle={} "
+                  "releaseWaits={} outputWaitsToSelectionStep={}",
                   idleOutputWaits, idleOutputWaitsProgressed,
                   idleOutputWaits - idleOutputWaitsProgressed,
                   IDLE_OUTPUT_PROGRESS_BOUND_NS / 1'000'000, idleOutputPollFallbacks,
                   IDLE_OUTPUT_POLL_MS, idleFeedbackWaits, idleFeedbackWaitsNotified,
-                  idleFeedbackWaits - idleFeedbackWaitsNotified, IDLE_FEEDBACK_BOUND_MS);
+                  idleFeedbackWaits - idleFeedbackWaitsNotified, IDLE_FEEDBACK_BOUND_MS,
+                  idleFeedbackWaitsGuiIdle, idleReleaseWaits, idleOutputWaitsToSelectionStep);
         idleOutputWaits = 0;
         idleOutputWaitsProgressed = 0;
         idleOutputPollFallbacks = 0;
         idleFeedbackWaits = 0;
         idleFeedbackWaitsNotified = 0;
+        idleFeedbackWaitsGuiIdle = 0;
+        idleReleaseWaits = 0;
+        idleOutputWaitsToSelectionStep = 0;
         idlePresentSummaryTime = summaryNow;
+      }
+    }
+    if (budgetRefreshNs > 0)
+    {
+      const auto summaryNow = std::chrono::steady_clock::now();
+      if (summaryNow - passBudgetSummaryTime >= std::chrono::seconds(1))
+      {
+        const auto progressed = progressedPassNs.Summarise();
+        const auto idle = idlePassNs.Summarise();
+        const auto endPhase = progressedEndPhaseNs.Summarise();
+        const auto outputWait = outputWaitNs.Summarise();
+        const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1'000'000.0; };
+        CLog::Log(LOGINFO,
+                  "APP-PASS-BUDGET refreshMs={:.3f} progressedPasses={} "
+                  "progressedMs={:.3f}/{:.3f}/{:.3f} progressedEndPhaseMs={:.3f}/{:.3f}/{:.3f} "
+                  "lateProgressed={} idlePasses={} feedbackPasses={} idleMs={:.3f}/{:.3f}/{:.3f} "
+                  "callbackPasses={} outputWaits={} outputWaitMs={:.3f}/{:.3f}/{:.3f}",
+                  ms(budgetRefreshNs), progressed.count, ms(progressed.p50Ns),
+                  ms(progressed.p95Ns), ms(progressed.maxNs), ms(endPhase.p50Ns),
+                  ms(endPhase.p95Ns), ms(endPhase.maxNs), budgetLateProgressedPasses, idle.count,
+                  budgetFeedbackPasses, ms(idle.p50Ns), ms(idle.p95Ns), ms(idle.maxNs),
+                  budgetCallbackPasses, outputWait.count, ms(outputWait.p50Ns),
+                  ms(outputWait.p95Ns), ms(outputWait.maxNs));
+        progressedPassNs.Clear();
+        idlePassNs.Clear();
+        progressedEndPhaseNs.Clear();
+        outputWaitNs.Clear();
+        budgetFeedbackPasses = 0;
+        budgetCallbackPasses = 0;
+        budgetLateProgressedPasses = 0;
+        budgetRefreshNs = 0;
+        passBudgetSummaryTime = summaryNow;
       }
     }
     iterationSpan.SetResult(m_bStop ? 0 : 1);

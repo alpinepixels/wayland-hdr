@@ -5,8 +5,12 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <functional>
 #include <limits>
 #include <optional>
 
@@ -121,6 +125,153 @@ inline std::optional<int64_t> ComputeVblankAnchoredDisplayLatencyNs(
   const int64_t targetNs =
       sample.presentedNs + vblanks * sample.refreshNs + sample.refreshNs / 2;
   return targetNs - nowNs;
+}
+
+// With FIFO presentation and no commit-time request, a presentation is shown on the first vblank
+// whose compositor latch comes after its submission; the latch precedes each vblank by a lead the
+// compositor chooses. Returns the first vblank on the presented grid that a submission made
+// submitMarginNs from now can still reach. Nullopt under the same rules as the anchored latency.
+inline std::optional<int64_t> ComputeLatchTargetedVblankNs(const PresentedVblankSample& sample,
+                                                           int64_t nowNs,
+                                                           int64_t requiredLeadNs,
+                                                           int64_t submitMarginNs,
+                                                           int64_t maximumSampleAgeNs)
+{
+  if (sample.refreshNs <= 0 || sample.presentedNs <= 0 || maximumSampleAgeNs <= 0)
+    return std::nullopt;
+  if (nowNs - sample.presentedNs > maximumSampleAgeNs)
+    return std::nullopt;
+
+  const int64_t earliest =
+      nowNs + std::max<int64_t>(submitMarginNs, 0) + std::max<int64_t>(requiredLeadNs, 0);
+  const int64_t offset = earliest - sample.presentedNs;
+  // Smallest k with presentedNs + k * refreshNs >= earliest (ceiling, correct for negatives).
+  int64_t vblanks = offset / sample.refreshNs;
+  if (offset > 0 && offset % sample.refreshNs != 0)
+    ++vblanks;
+  return sample.presentedNs + vblanks * sample.refreshNs;
+}
+
+// The time at which ComputeLatchTargetedVblankNs() next returns a later vblank: the target stays
+// the first vblank at or after now + margin + lead until that sum passes it. Nullopt under the
+// same rules.
+inline std::optional<int64_t> ComputeNextLatchTargetStepNs(const PresentedVblankSample& sample,
+                                                           int64_t nowNs,
+                                                           int64_t requiredLeadNs,
+                                                           int64_t submitMarginNs,
+                                                           int64_t maximumSampleAgeNs)
+{
+  const auto target = ComputeLatchTargetedVblankNs(sample, nowNs, requiredLeadNs, submitMarginNs,
+                                                   maximumSampleAgeNs);
+  if (!target)
+    return std::nullopt;
+  return *target - std::max<int64_t>(submitMarginNs, 0) - std::max<int64_t>(requiredLeadNs, 0) + 1;
+}
+
+//! Learns how long before a vblank a presentation must be submitted to be shown on it.
+//!
+//! A presentation shown at vblank V that was submitted before the previous vblank V - refresh was
+//! ready in time for that vblank but missed its latch: the compositor's lead is longer than that
+//! margin. Frames targeted correctly produce such observations continuously, so the estimate
+//! follows the compositor without deliberate misses. The largest misses are kept over a window;
+//! the second largest is used, so one outlier (a compositor stall) cannot set it alone.
+//!
+//! A presentation shown on the first vblank after its submission caught that vblank's latch: the
+//! lead is shorter than that margin. Misses can be inflated by queueing behind earlier work, but a
+//! catch cannot, so the smallest catches bound the lead from above with certainty.
+class CPresentationLatchEstimator
+{
+public:
+  static constexpr std::size_t WINDOW = 64;
+  static constexpr int64_t GUARD_NS = 500'000;
+
+  void Reset()
+  {
+    m_count = 0;
+    m_next = 0;
+    m_hitCount = 0;
+    m_hitNext = 0;
+    m_observations = 0;
+  }
+
+  //! Times on the presentation clock. Returns whether the observation was usable.
+  bool Observe(int64_t submittedNs, int64_t presentedNs, int64_t refreshNs)
+  {
+    if (refreshNs <= 0 || submittedNs <= 0 || presentedNs <= submittedNs)
+      return false;
+    // More than two refreshes means it waited behind earlier work, not on a latch.
+    if (presentedNs - submittedNs > 2 * refreshNs)
+      return false;
+    ++m_observations;
+    const int64_t previousVblank = presentedNs - refreshNs;
+    if (submittedNs < previousVblank)
+    {
+      m_missedLeads[m_next] = previousVblank - submittedNs;
+      m_next = (m_next + 1) % WINDOW;
+      m_count = std::min(m_count + 1, WINDOW);
+    }
+    else
+    {
+      m_hitLeads[m_hitNext] = presentedNs - submittedNs;
+      m_hitNext = (m_hitNext + 1) % WINDOW;
+      m_hitCount = std::min(m_hitCount + 1, WINDOW);
+    }
+    return true;
+  }
+
+  //! Lead to plan for, or nullopt before any latch miss has been observed.
+  [[nodiscard]] std::optional<int64_t> RequiredLeadNs(int64_t refreshNs) const
+  {
+    if (m_count == 0 || refreshNs <= 2 * GUARD_NS)
+      return std::nullopt;
+    std::array<int64_t, WINDOW> sorted{};
+    std::copy_n(m_missedLeads.begin(), m_count, sorted.begin());
+    std::sort(sorted.begin(), sorted.begin() + m_count, std::greater<>());
+    const int64_t observed = m_count >= 2 ? sorted[1] : sorted[0];
+    return std::clamp<int64_t>(observed + GUARD_NS, GUARD_NS, refreshNs - GUARD_NS);
+  }
+
+  //! A lead the latch is known to be shorter than: the second-smallest margin that still caught
+  //! its vblank, so one mistimed feedback cannot set it alone. Nullopt before two catches.
+  [[nodiscard]] std::optional<int64_t> UpperBoundLeadNs() const
+  {
+    if (m_hitCount < 2)
+      return std::nullopt;
+    std::array<int64_t, WINDOW> sorted{};
+    std::copy_n(m_hitLeads.begin(), m_hitCount, sorted.begin());
+    std::sort(sorted.begin(), sorted.begin() + m_hitCount);
+    return sorted[1];
+  }
+
+  [[nodiscard]] uint64_t Observations() const { return m_observations; }
+  [[nodiscard]] std::size_t MissedSamples() const { return m_count; }
+  [[nodiscard]] std::size_t HitSamples() const { return m_hitCount; }
+
+private:
+  std::array<int64_t, WINDOW> m_missedLeads{};
+  std::size_t m_count{0};
+  std::size_t m_next{0};
+  std::array<int64_t, WINDOW> m_hitLeads{};
+  std::size_t m_hitCount{0};
+  std::size_t m_hitNext{0};
+  uint64_t m_observations{0};
+};
+
+// Time since the most recent vblank on the presented grid, in [0, refreshNs). Diagnostic only:
+// the same sample and age rule as ComputeVblankAnchoredDisplayLatencyNs().
+inline std::optional<int64_t> ComputeRefreshPhaseNs(const PresentedVblankSample& sample,
+                                                    int64_t nowNs,
+                                                    int64_t maximumSampleAgeNs)
+{
+  if (sample.refreshNs <= 0 || sample.presentedNs <= 0 || maximumSampleAgeNs <= 0)
+    return std::nullopt;
+  if (nowNs - sample.presentedNs > maximumSampleAgeNs)
+    return std::nullopt;
+
+  int64_t phase = (nowNs - sample.presentedNs) % sample.refreshNs;
+  if (phase < 0)
+    phase += sample.refreshNs;
+  return phase;
 }
 
 } // namespace KODI::WINDOWING::WAYLAND

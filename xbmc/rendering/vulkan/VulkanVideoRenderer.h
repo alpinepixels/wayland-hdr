@@ -40,6 +40,10 @@ public:
   // legacy GUI-layer renderer nor an independent hardware video plane.
   bool IsGuiLayer() override { return false; }
   bool VideoBypassesFramebuffer() override { return false; }
+  // The runtime composes each video frame with the retained GUI target, so the GUI does not
+  // have to be redrawn when only the video advances. Reporting a video layer lets the GUI skip
+  // clean frames instead of redrawing the whole screen every render pass.
+  bool HasVideoPlane() override { return true; }
   void AddVideoPicture(const VideoPicture&, int) override {}
   void AddVideoPicture(const VideoPicture&, const RenderFrameHandle&) override {}
   RendererSubmissionResult SubmitVideoPicture(

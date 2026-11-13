@@ -230,6 +230,11 @@ protected:
   bool m_cancelPlayback{false};
 
   std::chrono::time_point<std::chrono::steady_clock> m_lastRenderTime;
+  //! When a render pass last drew GUI content. While the GUI keeps changing, the owner loop must
+  //! keep running passes during a presentation-feedback wait: they produce its next frame.
+  std::chrono::time_point<std::chrono::steady_clock> m_lastGuiRenderExecutionTime;
+  //! The active window when the window manager last processed the GUI; see RenderFrame().
+  int m_lastProcessedActiveWindow{-1};
   bool m_skipGuiRender = false;
 
   std::unique_ptr<MUSIC_INFO::CMusicInfoScanner> m_musicInfoScanner;
@@ -256,6 +261,8 @@ private:
     //! in what ends the wait: see IdlePresentWait.
     AWAITING_OUTPUT,
     AWAITING_PRESENTATION_FEEDBACK,
+    //! An output is held until a known time; see IdlePresentWait::PRESENTATION_RELEASE.
+    AWAITING_PRESENTATION_RELEASE,
   };
 
   [[nodiscard]] RenderIterationResult RenderFrame();
