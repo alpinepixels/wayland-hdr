@@ -107,6 +107,25 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus RecordDraw(const VulkanGuiDrawRequest&, VulkanGuiTextureBindingLease) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus RecordDraw(
       const VulkanGuiDrawRequest&, VulkanGuiTexturePendingDependencyLease) noexcept;
+  //! Diffuse (mask) draws: the request must carry hasDiffuse. Both leases are
+  //! retained by this frame exactly as a primary lease is, so a pending diffuse
+  //! upload joins the frame's submission dependencies.
+  [[nodiscard]] VulkanGuiFrameStatus RecordDraw(const VulkanGuiDrawRequest&,
+                                                VulkanGuiTextureBindingLease primary,
+                                                VulkanGuiTextureBindingLease diffuse) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordDraw(
+      const VulkanGuiDrawRequest&, VulkanGuiTextureBindingLease primary,
+      VulkanGuiTexturePendingDependencyLease diffuse) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordDraw(
+      const VulkanGuiDrawRequest&, VulkanGuiTexturePendingDependencyLease primary,
+      VulkanGuiTextureBindingLease diffuse) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordDraw(
+      const VulkanGuiDrawRequest&, VulkanGuiTexturePendingDependencyLease primary,
+      VulkanGuiTexturePendingDependencyLease diffuse) noexcept;
+  [[nodiscard]] bool SupportsDiffuse() const noexcept
+  {
+    return m_pipelines && m_pipelines->SupportsDiffuse();
+  }
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] bool CancelFrame() noexcept;
   //! Terminal-only containment/drain before graph-owned parents are destroyed.
@@ -122,10 +141,22 @@ public:
 
 private:
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame(bool allowEmpty) noexcept;
-  [[nodiscard]] VulkanGuiFrameStatus RecordDrawImpl(const VulkanGuiDrawRequest&,
-                                                    VkDescriptorSet descriptorSet,
-                                                    const GraphicsExecutionContextIdentity&,
-                                                    bool validLease) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordDrawImpl(
+      const VulkanGuiDrawRequest&,
+      VkDescriptorSet descriptorSet,
+      const GraphicsExecutionContextIdentity&,
+      bool validLease,
+      VkDescriptorSet diffuseDescriptorSet = VK_NULL_HANDLE,
+      const GraphicsExecutionContextIdentity* diffuseContext = nullptr) noexcept;
+  template<typename Primary, typename Diffuse>
+  [[nodiscard]] VulkanGuiFrameStatus RecordDiffuseDraw(const VulkanGuiDrawRequest&,
+                                                       Primary primary,
+                                                       Diffuse diffuse) noexcept;
+  void Retain(VulkanGuiTextureBindingLease&& lease) { m_leases.push_back(std::move(lease)); }
+  void Retain(VulkanGuiTexturePendingDependencyLease&& lease)
+  {
+    m_pendingDependencyLeases.push_back(std::move(lease));
+  }
   void Contain() noexcept;
   [[nodiscard]] VulkanGuiGeometryArenaStatus ReserveGeometry(
       const VulkanGuiGeometryRequest& request,

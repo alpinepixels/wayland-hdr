@@ -106,6 +106,10 @@ VulkanCompletionToken Token(uint64_t value)
 {
   return {Identity(), {3, 0}, reinterpret_cast<VkSemaphore>(0x51), value, 0};
 }
+constexpr VkDeviceSize QuadVertexBytes = sizeof(VulkanGuiVertex) * 4;
+constexpr VkDeviceSize QuadBytes = QuadVertexBytes + sizeof(uint16_t) * 6;
+constexpr VkDeviceSize AlignedQuadBytes =
+    (QuadBytes + alignof(VulkanGuiVertex) - 1) & ~(VkDeviceSize{alignof(VulkanGuiVertex)} - 1);
 } // namespace
 
 TEST(VulkanGuiGeometryArenaTest, MultipleDrawsSuballocateOnePersistentBufferAndMemory)
@@ -125,9 +129,9 @@ TEST(VulkanGuiGeometryArenaTest, MultipleDrawsSuballocateOnePersistentBufferAndM
   EXPECT_EQ(first.buffer, second.buffer);
   EXPECT_EQ(first.arenaGeneration, second.arenaGeneration);
   EXPECT_EQ(first.vertexOffset, 0U);
-  EXPECT_EQ(second.vertexOffset, 76U);
-  EXPECT_EQ(first.indexOffset, 64U);
-  EXPECT_EQ(second.indexOffset, 140U);
+  EXPECT_EQ(second.vertexOffset, AlignedQuadBytes);
+  EXPECT_EQ(first.indexOffset, QuadVertexBytes);
+  EXPECT_EQ(second.indexOffset, AlignedQuadBytes + QuadVertexBytes);
   EXPECT_EQ(local.bufferCreates, 1);
   EXPECT_EQ(local.memoryAllocations, 1);
   EXPECT_EQ(local.maps, 1);
@@ -156,7 +160,7 @@ TEST(VulkanGuiGeometryArenaTest, ExactCompletionIsRequiredBeforeFrameRangesCanBe
   VulkanGuiGeometryAllocation blocked;
   EXPECT_EQ(arena->Reserve({Identity()}, blocked), VulkanGuiGeometryArenaStatus::INVALID_STATE);
   EXPECT_FALSE(arena->Complete(Token(16)));
-  EXPECT_EQ(arena->Used(), 76U);
+  EXPECT_EQ(arena->Used(), QuadBytes);
   ASSERT_TRUE(arena->Complete(Token(17)));
   EXPECT_FALSE(arena->IsPending());
   EXPECT_EQ(arena->Used(), 0U);
@@ -183,7 +187,7 @@ TEST(VulkanGuiGeometryArenaTest, CapacityExhaustionIsExplicitAndCannotOverwriteL
   arena->CommitSubmission(Token(18));
   EXPECT_EQ(arena->Reserve({Identity()}, second), VulkanGuiGeometryArenaStatus::INVALID_STATE);
   EXPECT_FALSE(arena->Complete(Token(19)));
-  EXPECT_EQ(arena->Used(), 76U);
+  EXPECT_EQ(arena->Used(), QuadBytes);
   ASSERT_TRUE(arena->Complete(Token(18)));
   ASSERT_EQ(arena->Reserve({Identity()}, second), VulkanGuiGeometryArenaStatus::SUCCESS);
   EXPECT_EQ(second.vertexOffset, first.vertexOffset);

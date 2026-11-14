@@ -1,8 +1,11 @@
 #include "VulkanGuiPipelineSet.h"
 
 #include "VulkanGuiGeometryBuffer.h"
+#include "VulkanGuiDiffuseShaderSet.h"
 #include "VulkanGuiShaderSet.h"
 #include "VulkanGuiWorkingTargetContract.h"
+
+#include <cstddef>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -10,21 +13,26 @@ namespace
 {
 VulkanGraphicsPipelineResult MakePipeline(const VulkanDevice& device,
                                            const VulkanGuiPipelineSetRequest& request,
-                                           VkPipelineColorBlendAttachmentState blend)
+                                           VkPipelineColorBlendAttachmentState blend,
+                                           bool diffuse = false)
 {
   const VkVertexInputBindingDescription binding{0, sizeof(VulkanGuiVertex), VK_VERTEX_INPUT_RATE_VERTEX};
-  const VkVertexInputAttributeDescription attributes[2] = {
-      {0, 0, VK_FORMAT_R32G32_SFLOAT, 0},
-      {1, 0, VK_FORMAT_R32G32_SFLOAT, sizeof(float) * 2}};
-  const VkDescriptorSetLayout setLayouts[] = {request.descriptorSetLayout};
+  const VkVertexInputAttributeDescription attributes[3] = {
+      {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(VulkanGuiVertex, x)},
+      {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(VulkanGuiVertex, u)},
+      {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(VulkanGuiVertex, diffuseU)}};
+  // Every GUI texture lease is allocated from the one per-texture layout, so a
+  // diffuse draw binds the primary lease at set 0 and the diffuse lease at set 1.
+  const VkDescriptorSetLayout setLayouts[] = {request.descriptorSetLayout,
+                                              request.descriptorSetLayout};
   const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
   VulkanGraphicsPipelineRequest pipelineRequest{request.executionContext,
                                                 request.colorFormat,
-                                                request.vertexShader,
-                                                request.fragmentShader,
+                                                diffuse ? request.diffuseVertexShader : request.vertexShader,
+                                                diffuse ? request.diffuseFragmentShader : request.fragmentShader,
                                                 std::span<const VkVertexInputBindingDescription>(&binding, 1),
-                                                std::span<const VkVertexInputAttributeDescription>(attributes, 2),
-                                                std::span<const VkDescriptorSetLayout>(setLayouts, 1),
+                                                std::span<const VkVertexInputAttributeDescription>(attributes, diffuse ? 3 : 2),
+                                                std::span<const VkDescriptorSetLayout>(setLayouts, diffuse ? 2 : 1),
                                                 std::span<const VkPushConstantRange>(&push, 1),
                                                 blend,
                                                 true};
@@ -72,9 +80,30 @@ VulkanGuiPipelineSetStatus CreateVulkanGuiPipelineSet(
   auto third = MakePipeline(device, request, hdrAccumulator);
   if (third.status != VulkanGraphicsPipelineStatus::SUCCESS || !third.pipeline)
     return VulkanGuiPipelineSetStatus::HDR_ACCUMULATOR_PIPELINE_FAILED;
-  result = std::unique_ptr<VulkanGuiPipelineSet>(
-      new VulkanGuiPipelineSet(request.executionContext, std::move(first.pipeline),
-                               std::move(second.pipeline), std::move(third.pipeline)));
+  // The diffuse variants are optional so injected test pipelines keep their
+  // exact three-pipeline shape. When requested they are part of the same
+  // atomic set: any failure releases everything created so far.
+  VulkanGraphicsPipelineResult diffuseOpaque;
+  VulkanGraphicsPipelineResult diffuseAccumulator;
+  VulkanGraphicsPipelineResult diffuseHdrAccumulator;
+  if (!request.diffuseVertexShader.empty() && !request.diffuseFragmentShader.empty())
+  {
+    diffuseOpaque = MakePipeline(device, request, opaque, true);
+    if (diffuseOpaque.status != VulkanGraphicsPipelineStatus::SUCCESS || !diffuseOpaque.pipeline)
+      return VulkanGuiPipelineSetStatus::DIFFUSE_PIPELINE_FAILED;
+    diffuseAccumulator = MakePipeline(device, request, accumulator, true);
+    if (diffuseAccumulator.status != VulkanGraphicsPipelineStatus::SUCCESS ||
+        !diffuseAccumulator.pipeline)
+      return VulkanGuiPipelineSetStatus::DIFFUSE_PIPELINE_FAILED;
+    diffuseHdrAccumulator = MakePipeline(device, request, hdrAccumulator, true);
+    if (diffuseHdrAccumulator.status != VulkanGraphicsPipelineStatus::SUCCESS ||
+        !diffuseHdrAccumulator.pipeline)
+      return VulkanGuiPipelineSetStatus::DIFFUSE_PIPELINE_FAILED;
+  }
+  result = std::unique_ptr<VulkanGuiPipelineSet>(new VulkanGuiPipelineSet(
+      request.executionContext, std::move(first.pipeline), std::move(second.pipeline),
+      std::move(third.pipeline), std::move(diffuseOpaque.pipeline),
+      std::move(diffuseAccumulator.pipeline), std::move(diffuseHdrAccumulator.pipeline)));
   return VulkanGuiPipelineSetStatus::SUCCESS;
 }
 
@@ -86,7 +115,8 @@ VulkanGuiPipelineSetStatus CreateProductionVulkanGuiPipelineSet(
 {
   const VulkanGuiPipelineSetRequest request{
       device.ExecutionContext(), VulkanGuiWorkingTargetContract::FORMAT, descriptorSetLayout,
-      VulkanGuiShaderSet::Vertex(), VulkanGuiShaderSet::Fragment(), api};
+      VulkanGuiShaderSet::Vertex(), VulkanGuiShaderSet::Fragment(), api,
+      VulkanGuiDiffuseShaderSet::Vertex(), VulkanGuiDiffuseShaderSet::Fragment()};
   return CreateVulkanGuiPipelineSet(device, request, result);
 }
 
@@ -98,5 +128,11 @@ void VulkanGuiPipelineSet::AbandonForDeviceTeardown() noexcept
     m_accumulator->AbandonForDeviceTeardown();
   if (m_hdrAccumulator)
     m_hdrAccumulator->AbandonForDeviceTeardown();
+  if (m_diffuseOpaque)
+    m_diffuseOpaque->AbandonForDeviceTeardown();
+  if (m_diffuseAccumulator)
+    m_diffuseAccumulator->AbandonForDeviceTeardown();
+  if (m_diffuseHdrAccumulator)
+    m_diffuseHdrAccumulator->AbandonForDeviceTeardown();
 }
 } // namespace KODI::RENDERING::VULKAN

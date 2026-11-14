@@ -237,9 +237,57 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDraw(
   return status;
 }
 
+template<typename Primary, typename Diffuse>
+VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDiffuseDraw(const VulkanGuiDrawRequest& request,
+                                                               Primary primary,
+                                                               Diffuse diffuse) noexcept
+{
+  if (!request.hasDiffuse || !primary.IsValid() || !diffuse.IsValid())
+    return RecordDrawImpl(request, VK_NULL_HANDLE, {}, false);
+  const auto& diffuseContext = diffuse.ExecutionContext();
+  const auto status = RecordDrawImpl(request, primary.DescriptorSet(), primary.ExecutionContext(),
+                                     true, diffuse.DescriptorSet(), &diffuseContext);
+  if (status == VulkanGuiFrameStatus::SUCCESS)
+  {
+    Retain(std::move(primary));
+    Retain(std::move(diffuse));
+  }
+  return status;
+}
+
+VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDraw(
+    const VulkanGuiDrawRequest& request, VulkanGuiTextureBindingLease primary,
+    VulkanGuiTextureBindingLease diffuse) noexcept
+{
+  return RecordDiffuseDraw(request, std::move(primary), std::move(diffuse));
+}
+
+VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDraw(
+    const VulkanGuiDrawRequest& request, VulkanGuiTextureBindingLease primary,
+    VulkanGuiTexturePendingDependencyLease diffuse) noexcept
+{
+  return RecordDiffuseDraw(request, std::move(primary), std::move(diffuse));
+}
+
+VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDraw(
+    const VulkanGuiDrawRequest& request, VulkanGuiTexturePendingDependencyLease primary,
+    VulkanGuiTextureBindingLease diffuse) noexcept
+{
+  return RecordDiffuseDraw(request, std::move(primary), std::move(diffuse));
+}
+
+VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDraw(
+    const VulkanGuiDrawRequest& request, VulkanGuiTexturePendingDependencyLease primary,
+    VulkanGuiTexturePendingDependencyLease diffuse) noexcept
+{
+  return RecordDiffuseDraw(request, std::move(primary), std::move(diffuse));
+}
+
 VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDrawImpl(
     const VulkanGuiDrawRequest& request, VkDescriptorSet descriptorSet,
-    const GraphicsExecutionContextIdentity& leaseContext, bool validLease) noexcept
+    const GraphicsExecutionContextIdentity& leaseContext, bool validLease,
+    VkDescriptorSet diffuseDescriptorSet,
+    const GraphicsExecutionContextIdentity* diffuseContext) noexcept
 {
   const auto stateBefore = m_state;
   const auto targetGeneration = m_target ? m_target->ImageGeneration() : 0;
@@ -251,7 +299,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDrawImpl(
                             static_cast<uint64_t>(m_state), 5, 0, false);
     return VulkanGuiFrameStatus::INVALID_STATE;
   }
-  if (leaseContext != m_identity)
+  if (leaseContext != m_identity || (diffuseContext && *diffuseContext != m_identity))
   {
     RecordGuiExecutorReturn(201, static_cast<uint64_t>(VulkanGuiFrameStatus::INVALID_EXECUTION_DOMAIN),
                             stateBefore, m_state, targetGeneration, m_sequence, 0, 201,
@@ -261,8 +309,9 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDrawImpl(
   }
   VulkanGuiGeometryRequest geometryRequest{m_identity};
   for (std::size_t i = 0; i < request.vertices.size(); ++i)
-    geometryRequest.vertices[i] = {request.vertices[i].x, request.vertices[i].y,
-                                   request.vertices[i].u, request.vertices[i].v};
+    geometryRequest.vertices[i] = {request.vertices[i].x,        request.vertices[i].y,
+                                   request.vertices[i].u,        request.vertices[i].v,
+                                   request.vertices[i].diffuseU, request.vertices[i].diffuseV};
   VulkanGuiGeometryAllocation geometry;
   const auto allocation = ReserveGeometry(geometryRequest, geometry);
   if (allocation != VulkanGuiGeometryArenaStatus::SUCCESS)
@@ -278,7 +327,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDrawImpl(
   }
   const auto status = RecordVulkanGuiDrawDescriptor(
       m_recording.commandBuffer, m_target->Image()->Extent(), request, descriptorSet, validLease,
-      *m_pipelines, geometry, m_api);
+      *m_pipelines, geometry, m_api, diffuseDescriptorSet);
   if (status != VulkanGuiDrawRecordStatus::SUCCESS)
   {
     const auto result = status == VulkanGuiDrawRecordStatus::GEOMETRY_CREATION_FAILED ||

@@ -16,6 +16,9 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
   {
     return VulkanGuiDrawRecordStatus::INVALID_REQUEST;
   }
+  // The single-draw geometry-buffer path has no diffuse lease to bind.
+  if (request.hasDiffuse)
+    return VulkanGuiDrawRecordStatus::INVALID_REQUEST;
   if (request.hasClip && (request.clip.x2 <= request.clip.x1 || request.clip.y2 <= request.clip.y1))
   {
     return VulkanGuiDrawRecordStatus::EMPTY_CLIP;
@@ -77,12 +80,16 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
 VulkanGuiDrawRecordStatus RecordVulkanGuiDrawDescriptor(
     VkCommandBuffer commandBuffer, VkExtent2D extent, const VulkanGuiDrawRequest& request,
     VkDescriptorSet descriptorSet, bool validLease, const VulkanGuiPipelineSet& pipelines,
-    VulkanGuiGeometryAllocation& geometry, const VulkanGuiOffscreenDrawNativeApi& api) noexcept
+    VulkanGuiGeometryAllocation& geometry, const VulkanGuiOffscreenDrawNativeApi& api,
+    VkDescriptorSet diffuseDescriptorSet) noexcept
 {
   if (!geometry.IsValid() || geometry.arenaGeneration == 0 || !validLease ||
       descriptorSet == VK_NULL_HANDLE || !api.bindPipeline || !api.setViewport || !api.setScissor ||
       !api.bindVertexBuffers || !api.bindIndexBuffer || !api.bindDescriptorSets ||
       !api.pushConstants || !api.drawIndexed)
+    return VulkanGuiDrawRecordStatus::INVALID_REQUEST;
+  if (request.hasDiffuse != (diffuseDescriptorSet != VK_NULL_HANDLE) ||
+      (request.hasDiffuse && !pipelines.SupportsDiffuse()))
     return VulkanGuiDrawRecordStatus::INVALID_REQUEST;
   if (request.hasClip && (request.clip.x2 <= request.clip.x1 || request.clip.y2 <= request.clip.y1))
     return VulkanGuiDrawRecordStatus::EMPTY_CLIP;
@@ -99,11 +106,13 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDrawDescriptor(
       return VulkanGuiDrawRecordStatus::EMPTY_CLIP;
     scissor = {{x1, y1}, {static_cast<uint32_t>(x2 - x1), static_cast<uint32_t>(y2 - y1)}};
   }
-  const auto& pipeline = request.blendPolicy == GUITextureBlendPolicy::OPAQUE
-                             ? pipelines.Opaque()
-                         : request.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER
-                             ? pipelines.HdrAccumulator()
-                             : pipelines.Accumulator();
+  const bool hdr = request.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER;
+  const bool opaque = request.blendPolicy == GUITextureBlendPolicy::OPAQUE;
+  const auto& pipeline =
+      request.hasDiffuse
+          ? (opaque ? pipelines.DiffuseOpaque()
+                    : hdr ? pipelines.DiffuseHdrAccumulator() : pipelines.DiffuseAccumulator())
+          : (opaque ? pipelines.Opaque() : hdr ? pipelines.HdrAccumulator() : pipelines.Accumulator());
   api.bindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Pipeline());
   const VkViewport viewport{0.0F, static_cast<float>(extent.height), static_cast<float>(extent.width),
                             -static_cast<float>(extent.height), 0.0F, 1.0F};
@@ -112,8 +121,9 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDrawDescriptor(
   const VkDeviceSize vertexOffset = geometry.vertexOffset;
   api.bindVertexBuffers(commandBuffer, 0, 1, &geometry.buffer, &vertexOffset);
   api.bindIndexBuffer(commandBuffer, geometry.buffer, geometry.indexOffset, VK_INDEX_TYPE_UINT16);
-  api.bindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Layout(), 0, 1,
-                         &descriptorSet, 0, nullptr);
+  const VkDescriptorSet descriptors[] = {descriptorSet, diffuseDescriptorSet};
+  api.bindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Layout(), 0,
+                         request.hasDiffuse ? 2 : 1, descriptors, 0, nullptr);
   const auto color = request.color;
   const VulkanGuiPushConstants push{{static_cast<float>((color >> 16) & 0xff) / 255.0F,
                                      static_cast<float>((color >> 8) & 0xff) / 255.0F,

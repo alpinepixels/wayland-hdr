@@ -118,8 +118,11 @@ inline void VKAPI_PTR PipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkP
 inline VkResult VKAPI_PTR CreatePool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* p)
 { *p = Pool; return VK_SUCCESS; }
 inline void VKAPI_PTR DestroyPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*) {}
-inline VkResult VKAPI_PTR AllocateBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* p)
-{ *p = Buffer; return VK_SUCCESS; }
+// VulkanCommandPool allocates every slot in one call. Fill all of them: writing only p[0]
+// left slots 1..N null, so any second concurrent recording in one pool (for example two
+// GUI texture uploads in flight in the same frame) failed at End with an invalid recording.
+inline VkResult VKAPI_PTR AllocateBuffers(VkDevice, const VkCommandBufferAllocateInfo* i, VkCommandBuffer* p)
+{ for (uint32_t n = 0; n < i->commandBufferCount; ++n) p[n] = Buffer; return VK_SUCCESS; }
 inline VkResult VKAPI_PTR ResetBuffer(VkCommandBuffer, VkCommandBufferResetFlags) { return VK_SUCCESS; }
 inline VkResult VKAPI_PTR BeginBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*)
 { g_state->events.emplace_back("CommandPool::Begin"); return g_state->beginResult; }

@@ -54,6 +54,8 @@ struct State
   VkIndexType indexType{};
   VkPipelineLayout descriptorLayout{};
   VkDescriptorSet descriptorSet{};
+  uint32_t descriptorSetCount{};
+  VkDescriptorSet secondDescriptorSet{};
   VkPipelineBindPoint descriptorPoint{};
   uint32_t pushStages{};
   uint32_t pushOffset{};
@@ -398,7 +400,7 @@ void VKAPI_PTR BindDescriptorGui(VkCommandBuffer,
                                  VkPipelineBindPoint p,
                                  VkPipelineLayout l,
                                  uint32_t,
-                                 uint32_t,
+                                 uint32_t count,
                                  const VkDescriptorSet* s,
                                  uint32_t,
                                  const uint32_t*)
@@ -407,6 +409,8 @@ void VKAPI_PTR BindDescriptorGui(VkCommandBuffer,
   state->descriptorPoint = p;
   state->descriptorLayout = l;
   state->descriptorSet = *s;
+  state->descriptorSetCount = count;
+  state->secondDescriptorSet = count > 1 ? s[1] : VK_NULL_HANDLE;
 }
 void VKAPI_PTR PushGui(VkCommandBuffer,
                        VkPipelineLayout,
@@ -2398,6 +2402,76 @@ TEST_F(VulkanGuiOffscreenDrawTest, PendingDependencyDrawsWhileUnsupportedItemInv
   EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"),
             1);
   EXPECT_FALSE(consumer->TakeCompletedTarget().has_value());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerRecordsDiffuseItemWithPrimaryAndDiffuseSets)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  std::unique_ptr<VulkanGuiPipelineSet> diffusePipelines;
+  VulkanDevice device(reinterpret_cast<VkInstance>(0x10),
+                      reinterpret_cast<VkPhysicalDevice>(0x11), Device, nullptr, 3, 3, Queue,
+                      Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
+                      {TEST::BeginRendering, TEST::EndRendering});
+  static const std::array<uint32_t, 4> words{0x07230203, 1, 2, 3};
+  VulkanGuiPipelineSetRequest pipelineRequest{Identity(),
+                                               VulkanGuiWorkingTargetContract::FORMAT,
+                                               reinterpret_cast<VkDescriptorSetLayout>(0xe2),
+                                               words,
+                                               words,
+                                               PipelineApi(),
+                                               words,
+                                               words};
+  ASSERT_EQ(CreateVulkanGuiPipelineSet(device, pipelineRequest, diffusePipelines),
+            VulkanGuiPipelineSetStatus::SUCCESS);
+  ASSERT_TRUE(diffusePipelines && diffusePipelines->SupportsDiffuse());
+  VulkanGuiConsumer diffuseConsumer(
+      *resolver, MakeTarget(Identity(), VulkanGuiWorkingTargetContract::FORMAT),
+      std::move(diffusePipelines), reinterpret_cast<VkPhysicalDevice>(0x11), Device, *pool,
+      *completion, Identity(), GeometryApi(), GuiDrawApi());
+  ASSERT_EQ(diffuseConsumer.State(), VulkanGuiFrameExecutorState::READY);
+  state->command.counter = completion->LastAllocatedValue();
+  state->command.events.clear();
+
+  ConsumerSourceTexture source;
+  ConsumerSourceTexture mask;
+  ASSERT_EQ(diffuseConsumer.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  // Each source on its own first: both become pending upload dependencies of
+  // this frame through the ordinary single-texture path.
+  ASSERT_EQ(diffuseConsumer.ConsumeDrawItem(ConsumerItem(source)),
+            VulkanGuiConsumerStatus::RECORDED)
+      << "primary source alone";
+  ASSERT_EQ(diffuseConsumer.ConsumeDrawItem(ConsumerItem(mask)),
+            VulkanGuiConsumerStatus::RECORDED)
+      << "mask source alone (second distinct upload in one frame)";
+  auto item = ConsumerItem(source);
+  item.diffuse = &mask;
+  for (auto& vertex : item.quads[0].vertices)
+  {
+    vertex.diffuseU = vertex.u * 0.5F;
+    vertex.diffuseV = vertex.v * 0.5F;
+  }
+  ASSERT_EQ(diffuseConsumer.ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED)
+      << "diffuse item with both sources pending";
+  // The primary texture is bound at set 0 and the mask at set 1 of the diffuse
+  // pipeline; both sources are owned by the one live association.
+  EXPECT_EQ(state->descriptorSetCount, 2U);
+  EXPECT_NE(state->secondDescriptorSet, VK_NULL_HANDLE);
+  EXPECT_NE(state->secondDescriptorSet, state->descriptorSet);
+  EXPECT_EQ(diffuseConsumer.AssociationCount(), 2U);
+
+  // A plain item in the same frame still binds exactly one set.
+  ASSERT_EQ(diffuseConsumer.ConsumeDrawItem(ConsumerItem(source)),
+            VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_EQ(state->descriptorSetCount, 1U);
+
+  ASSERT_EQ(diffuseConsumer.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"),
+            4);
+  EXPECT_TRUE(diffuseConsumer.MaterializationComplete());
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(diffuseConsumer.Poll(), VulkanGuiConsumerStatus::RECORDED);
+  const auto completed = diffuseConsumer.TakeCompletedTarget();
+  ASSERT_TRUE(completed && completed->target);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest,

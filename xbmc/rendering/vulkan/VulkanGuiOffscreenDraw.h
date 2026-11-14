@@ -20,6 +20,8 @@ struct VulkanGuiDrawVertex
   float y{};
   float u{};
   float v{};
+  float diffuseU{};
+  float diffuseV{};
 };
 
 struct VulkanGuiDrawRequest
@@ -32,6 +34,9 @@ struct VulkanGuiDrawRequest
   bool hasClip{false};
   CRect clip;
   GUITextureBlendPolicy blendPolicy{GUITextureBlendPolicy::OPAQUE};
+  //! The draw samples a second (diffuse/mask) texture at diffuseU/diffuseV and
+  //! must be recorded with a diffuse descriptor set on the diffuse pipelines.
+  bool hasDiffuse{false};
 };
 
 enum class VulkanGuiOffscreenDrawState

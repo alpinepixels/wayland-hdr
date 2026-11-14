@@ -168,8 +168,13 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   set(VULKAN_GUI_SHADER_CHECK_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated-vulkan-gui-shaders)
   set(VULKAN_COMPOSITION_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated-vulkan-composition-shaders)
   set(VULKAN_COMPOSITION_SHADER_HEADER ${VULKAN_COMPOSITION_SHADER_DIR}/VulkanCompositionShaderSet.h)
+  # The diffuse (mask) GUI shader pair is generated with the composition set so
+  # every target that already depends on vulkan_composition_shader_assets and
+  # includes this directory (including the host qualifications that compile
+  # VulkanGuiPipelineSet.cpp directly) receives it without a new edge.
+  set(VULKAN_GUI_DIFFUSE_SHADER_HEADER ${VULKAN_COMPOSITION_SHADER_DIR}/VulkanGuiDiffuseShaderSet.h)
   add_custom_command(
-    OUTPUT ${VULKAN_COMPOSITION_SHADER_HEADER}
+    OUTPUT ${VULKAN_COMPOSITION_SHADER_HEADER} ${VULKAN_GUI_DIFFUSE_SHADER_HEADER}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${VULKAN_COMPOSITION_SHADER_DIR}
     COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.3
             -o ${VULKAN_COMPOSITION_SHADER_DIR}/vulkan_composition.vert.spv
@@ -182,8 +187,22 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
             -DINPUT_FRAGMENT=${VULKAN_COMPOSITION_SHADER_DIR}/vulkan_composition.frag.spv
             -DOUTPUT=${VULKAN_COMPOSITION_SHADER_HEADER}
             -P ${CMAKE_SOURCE_DIR}/cmake/scripts/GenerateVulkanShaderHeader.cmake
+    COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.3
+            -o ${VULKAN_COMPOSITION_SHADER_DIR}/vulkan_gui_textured_diffuse.vert.spv
+            ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_gui_textured_diffuse.vert
+    COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.3
+            -o ${VULKAN_COMPOSITION_SHADER_DIR}/vulkan_gui_textured_diffuse.frag.spv
+            ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_gui_textured_diffuse.frag
+    COMMAND ${CMAKE_COMMAND}
+            -DINPUT_VERTEX=${VULKAN_COMPOSITION_SHADER_DIR}/vulkan_gui_textured_diffuse.vert.spv
+            -DINPUT_FRAGMENT=${VULKAN_COMPOSITION_SHADER_DIR}/vulkan_gui_textured_diffuse.frag.spv
+            -DOUTPUT=${VULKAN_GUI_DIFFUSE_SHADER_HEADER}
+            -DNAME=VulkanGuiDiffuseShaderSet
+            -P ${CMAKE_SOURCE_DIR}/cmake/scripts/GenerateVulkanShaderHeader.cmake
     DEPENDS ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_composition.vert
             ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_composition.frag
+            ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_gui_textured_diffuse.vert
+            ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_gui_textured_diffuse.frag
             ${CMAKE_SOURCE_DIR}/cmake/scripts/GenerateVulkanShaderHeader.cmake
     VERBATIM)
   add_custom_target(vulkan_composition_shader_assets DEPENDS ${VULKAN_COMPOSITION_SHADER_HEADER})

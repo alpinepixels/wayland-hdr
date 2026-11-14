@@ -57,6 +57,8 @@ uint16_t GuiConsumerReturnSite(const char* reason) noexcept
   if (std::strcmp(reason, "geometry_arena_capacity_exhausted") == 0) return 15;
   if (std::strcmp(reason, "record_draw_failed") == 0) return 16;
   if (std::strcmp(reason, "resolver_status") == 0) return 17;
+  if (std::strcmp(reason, "diffuse_resolver_status") == 0) return 18;
+  if (std::strcmp(reason, "diffuse_resolved_lease_invalid") == 0) return 19;
   return 0;
 }
 
@@ -399,14 +401,18 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
   // frame even though no draw command can be recorded for it.
   if (item.quads.empty())
     return finish(VulkanGuiConsumerStatus::RECORDED);
-  if (item.diffuse)
+  // Diffuse (mask) textures are drawn by the pipeline set's diffuse variants.
+  // A set built without them (injected test pipelines) still rejects the item
+  // so the frame is marked incomplete rather than drawn without its mask.
+  if (item.diffuse && !m_frame.SupportsDiffuse())
     return finish(VulkanGuiConsumerStatus::UNSUPPORTED, "diffuse_texture_unsupported");
   for (const auto& quad : item.quads)
   {
     for (const auto& vertex : quad.vertices)
     {
       if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) || !std::isfinite(vertex.z) ||
-          !std::isfinite(vertex.u) || !std::isfinite(vertex.v))
+          !std::isfinite(vertex.u) || !std::isfinite(vertex.v) ||
+          (item.diffuse && (!std::isfinite(vertex.diffuseU) || !std::isfinite(vertex.diffuseV))))
         return finish(VulkanGuiConsumerStatus::FAILED, "non_finite_vertex");
     }
   }
@@ -458,6 +464,26 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
   if (!snapshot || snapshot->SourceColorDomain() != item.sourceColorDomain)
     return finish(VulkanGuiConsumerStatus::UNSUPPORTED, "texture_snapshot_color_domain_mismatch");
 
+  // The diffuse texture is resolved through the same live association as the
+  // primary: it becomes READY or a pending upload dependency of this frame, and
+  // any other outcome leaves the frame incomplete exactly as a primary would.
+  VulkanGuiTextureResolveResult diffuseResolved;
+  bool diffusePendingDependency = false;
+  if (item.diffuse)
+  {
+    diffuseResolved = m_association.ResolveForDraw(*item.diffuse);
+    if (diffuseResolved.status != VulkanGuiTextureResolveStatus::READY &&
+        diffuseResolved.status != VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY)
+      return finish(ResolveStatus(diffuseResolved.status), "diffuse_resolver_status",
+                    static_cast<int>(diffuseResolved.status));
+    diffusePendingDependency =
+        diffuseResolved.status == VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY;
+    if ((diffusePendingDependency && !diffuseResolved.dependencyLease.IsValid()) ||
+        (!diffusePendingDependency && !diffuseResolved.lease.IsValid()))
+      return finish(VulkanGuiConsumerStatus::FAILED, "diffuse_resolved_lease_invalid",
+                    static_cast<int>(diffuseResolved.status));
+  }
+
   VulkanGuiDrawRequest request;
   request.color = item.color;
   request.sourceColorDomain = item.sourceColorDomain;
@@ -465,16 +491,25 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
   request.hasClip = item.hasClip;
   request.clip = item.clip;
   request.blendPolicy = item.blendPolicy;
+  request.hasDiffuse = item.diffuse != nullptr;
+  const auto recordWith = [&](const auto& primaryLease) {
+    if (!request.hasDiffuse)
+      return m_frame.RecordDraw(request, primaryLease.Clone());
+    return diffusePendingDependency
+               ? m_frame.RecordDraw(request, primaryLease.Clone(),
+                                    diffuseResolved.dependencyLease.Clone())
+               : m_frame.RecordDraw(request, primaryLease.Clone(), diffuseResolved.lease.Clone());
+  };
   for (const auto& quad : item.quads)
   {
     for (size_t i = 0; i < request.vertices.size(); ++i)
     {
-      request.vertices[i] = {quad.vertices[i].x, quad.vertices[i].y, quad.vertices[i].u,
-                             quad.vertices[i].v};
+      request.vertices[i] = {quad.vertices[i].x,        quad.vertices[i].y,
+                             quad.vertices[i].u,        quad.vertices[i].v,
+                             quad.vertices[i].diffuseU, quad.vertices[i].diffuseV};
     }
-    const auto drawStatus = pendingDependency
-                                ? m_frame.RecordDraw(request, resolved.dependencyLease.Clone())
-                                : m_frame.RecordDraw(request, resolved.lease.Clone());
+    const auto drawStatus = pendingDependency ? recordWith(resolved.dependencyLease)
+                                              : recordWith(resolved.lease);
     if (drawStatus != VulkanGuiFrameStatus::SUCCESS)
       return finish(VulkanGuiConsumerStatus::FAILED,
                     drawStatus == VulkanGuiFrameStatus::GEOMETRY_CAPACITY_EXHAUSTED

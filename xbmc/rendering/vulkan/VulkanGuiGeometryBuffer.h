@@ -17,6 +17,10 @@ struct VulkanGuiVertex
   float y{};
   float u{};
   float v{};
+  //! Diffuse (mask) texture coordinates. Read only by the diffuse pipelines;
+  //! the primary pipelines bind the same stride and ignore these.
+  float diffuseU{};
+  float diffuseV{};
 };
 
 struct VulkanGuiGeometryRequest

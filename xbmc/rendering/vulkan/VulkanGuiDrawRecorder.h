@@ -35,10 +35,13 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
     VulkanGuiGeometryAllocation& geometry,
     const VulkanGuiOffscreenDrawNativeApi& api) noexcept;
 
+//! Records one GUI quad. A request with hasDiffuse must supply the diffuse
+//! lease's descriptor set; it is bound at set 1 of the diffuse pipelines.
 VulkanGuiDrawRecordStatus RecordVulkanGuiDrawDescriptor(
     VkCommandBuffer commandBuffer, VkExtent2D extent, const VulkanGuiDrawRequest& request,
     VkDescriptorSet descriptorSet, bool validLease, const VulkanGuiPipelineSet& pipelines,
-    VulkanGuiGeometryAllocation& geometry, const VulkanGuiOffscreenDrawNativeApi& api) noexcept;
+    VulkanGuiGeometryAllocation& geometry, const VulkanGuiOffscreenDrawNativeApi& api,
+    VkDescriptorSet diffuseDescriptorSet = VK_NULL_HANDLE) noexcept;
 
 VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
     VkCommandBuffer commandBuffer,
