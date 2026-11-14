@@ -15,8 +15,6 @@ const VkSurfaceKHR Surface = reinterpret_cast<VkSurfaceKHR>(0x32);
 const VkSwapchainKHR Swapchain = reinterpret_cast<VkSwapchainKHR>(0x33);
 const VkImage Image0 = reinterpret_cast<VkImage>(0x34);
 const VkImage Image1 = reinterpret_cast<VkImage>(0x35);
-const VkImageView View0 = reinterpret_cast<VkImageView>(0x36);
-const VkImageView View1 = reinterpret_cast<VkImageView>(0x37);
 const VkSemaphore Sem0 = reinterpret_cast<VkSemaphore>(0x38);
 const VkSemaphore Sem1 = reinterpret_cast<VkSemaphore>(0x39);
 const VkSwapchainKHR OldSwapchain = reinterpret_cast<VkSwapchainKHR>(0x3a);
@@ -85,13 +83,6 @@ VKAPI_ATTR VkResult VKAPI_CALL GetImages(VkDevice, VkSwapchainKHR, uint32_t* cou
   images[1] = Image1;
   return VK_SUCCESS;
 }
-VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice, const VkImageViewCreateInfo* info,
-                                          const VkAllocationCallbacks*, VkImageView* out)
-{
-  *out = info->image == Image0 ? View0 : View1;
-  return VK_SUCCESS;
-}
-VKAPI_ATTR void VKAPI_CALL DestroyView(VkDevice, VkImageView, const VkAllocationCallbacks*) {}
 VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*,
                                                 const VkAllocationCallbacks*, VkSemaphore* out)
 {
@@ -148,8 +139,8 @@ VKAPI_ATTR VkResult VKAPI_CALL ReleaseImages(VkDevice, const VkReleaseSwapchainI
 
 VulkanWaylandSwapchainNativeApi NativeApi(bool withPresentFence = false)
 {
-  VulkanWaylandSwapchainNativeApi api{CreateSwapchain, DestroySwapchain, GetImages, CreateView,
-                                      DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+  VulkanWaylandSwapchainNativeApi api{CreateSwapchain, DestroySwapchain, GetImages,
+                                      CreateSemaphore, DestroySemaphore, Acquire,
                                       Present};
   if (withPresentFence)
   {
@@ -209,8 +200,8 @@ TEST(TestVulkanWaylandSwapchain, CreatesExactGenerationOwnedImagesAndSemaphores)
   lastOldSwapchain = VK_NULL_HANDLE;
   createSwapchainResult = VK_SUCCESS;
   VulkanWaylandSwapchain swapchain;
-  ASSERT_EQ(swapchain.Create(Request(), {CreateSwapchain, DestroySwapchain, GetImages, CreateView,
-                                         DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+  ASSERT_EQ(swapchain.Create(Request(), {CreateSwapchain, DestroySwapchain, GetImages,
+                                         CreateSemaphore, DestroySemaphore, Acquire,
                                          Present}),
             VulkanWaylandSwapchainStatus::SUCCESS);
   EXPECT_EQ(lastOldSwapchain, OldSwapchain);
@@ -226,7 +217,6 @@ TEST(TestVulkanWaylandSwapchain, CreatesExactGenerationOwnedImagesAndSemaphores)
   EXPECT_EQ(lastPresentMode, VK_PRESENT_MODE_FIFO_KHR);
   EXPECT_EQ(swapchain.ImageCount(), 2U);
   EXPECT_EQ(swapchain.Image(1), Image1);
-  EXPECT_EQ(swapchain.ImageView(1), View1);
   EXPECT_EQ(swapchain.ImageGeneration(1), 2U);
   VulkanWaylandAcquiredImage acquired;
   EXPECT_EQ(swapchain.Acquire(0, VK_NULL_HANDLE, 0, acquired),
@@ -405,8 +395,8 @@ TEST(TestVulkanWaylandSwapchain, CreatesExactPackedTenBitPqRepresentation)
   request.graphicsFamily = 2;
   request.presentFamily = 5;
   VulkanWaylandSwapchain swapchain;
-  ASSERT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages, CreateView,
-                                       DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+  ASSERT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages,
+                                       CreateSemaphore, DestroySemaphore, Acquire,
                                        Present}),
             VulkanWaylandSwapchainStatus::SUCCESS);
   EXPECT_EQ(lastFormat, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
@@ -427,8 +417,8 @@ TEST(TestVulkanWaylandSwapchain, RejectsAlternatePackedFormatForPqContract)
   request.presentationContract = PqContract();
   request.presentationRepresentation = PqRepresentation(request.extent);
   VulkanWaylandSwapchain swapchain;
-  EXPECT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages, CreateView,
-                                       DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+  EXPECT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages,
+                                       CreateSemaphore, DestroySemaphore, Acquire,
                                        Present}),
             VulkanWaylandSwapchainStatus::INVALID_REQUEST);
 }
@@ -441,8 +431,8 @@ TEST(TestVulkanWaylandSwapchain, PqRequiresOpaqueCompositeAlpha)
   request.presentationRepresentation = PqRepresentation(request.extent);
   request.capabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
   VulkanWaylandSwapchain swapchain;
-  EXPECT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages, CreateView,
-                                       DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+  EXPECT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages,
+                                       CreateSemaphore, DestroySemaphore, Acquire,
                                        Present}),
             VulkanWaylandSwapchainStatus::OPAQUE_COMPOSITE_UNSUPPORTED);
 }
@@ -452,8 +442,8 @@ TEST(TestVulkanWaylandSwapchain, RejectsMissingTransferDestinationUsage)
   auto request = Request();
   request.capabilities.supportedUsageFlags = 0;
   VulkanWaylandSwapchain swapchain;
-  EXPECT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages, CreateView,
-                                       DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+  EXPECT_EQ(swapchain.Create(request, {CreateSwapchain, DestroySwapchain, GetImages,
+                                       CreateSemaphore, DestroySemaphore, Acquire,
                                        Present}),
             VulkanWaylandSwapchainStatus::TRANSFER_DESTINATION_UNSUPPORTED);
 }
@@ -462,8 +452,8 @@ TEST(TestVulkanWaylandSwapchain, PreservesNativeCreateFailureForRollbackDiagnost
 {
   createSwapchainResult = VK_ERROR_OUT_OF_DATE_KHR;
   VulkanWaylandSwapchain swapchain;
-  EXPECT_EQ(swapchain.Create(Request(), {CreateSwapchain, DestroySwapchain, GetImages, CreateView,
-                                         DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+  EXPECT_EQ(swapchain.Create(Request(), {CreateSwapchain, DestroySwapchain, GetImages,
+                                         CreateSemaphore, DestroySemaphore, Acquire,
                                          Present}),
             VulkanWaylandSwapchainStatus::CREATE_FAILED);
   EXPECT_EQ(swapchain.LastCreateResult(), VK_ERROR_OUT_OF_DATE_KHR);

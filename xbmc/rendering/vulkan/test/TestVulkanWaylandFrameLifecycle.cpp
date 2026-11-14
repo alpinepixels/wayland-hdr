@@ -11,7 +11,6 @@ const VkDevice Device = reinterpret_cast<VkDevice>(0x71);
 const VkSurfaceKHR Surface = reinterpret_cast<VkSurfaceKHR>(0x72);
 const VkSwapchainKHR Swapchain = reinterpret_cast<VkSwapchainKHR>(0x73);
 const VkImage Image0 = reinterpret_cast<VkImage>(0x74);
-const VkImageView View0 = reinterpret_cast<VkImageView>(0x75);
 const VkSemaphore AcquireSemaphore = reinterpret_cast<VkSemaphore>(0x76);
 const VkSemaphore RenderSemaphore = reinterpret_cast<VkSemaphore>(0x77);
 const VkQueue Queue = reinterpret_cast<VkQueue>(0x78);
@@ -49,13 +48,6 @@ VKAPI_ATTR VkResult VKAPI_CALL GetImages(VkDevice, VkSwapchainKHR, uint32_t* cou
   images[0] = Image0;
   return VK_SUCCESS;
 }
-VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice, const VkImageViewCreateInfo*,
-                                          const VkAllocationCallbacks*, VkImageView* out)
-{
-  *out = View0;
-  return VK_SUCCESS;
-}
-VKAPI_ATTR void VKAPI_CALL DestroyView(VkDevice, VkImageView, const VkAllocationCallbacks*) {}
 VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*,
                                                 const VkAllocationCallbacks*, VkSemaphore* out)
 {
@@ -125,8 +117,8 @@ VulkanWaylandSwapchain MakeSwapchain(uint64_t generation = 3, bool presentFence 
   request.presentFenceEnabled = presentFence;
   request.acquiredImageReleaseEnabled = hostAcquire;
   request.hostObservableAcquire = hostAcquire;
-  VulkanWaylandSwapchainNativeApi api{CreateSwapchain, DestroySwapchain, GetImages, CreateView,
-                                      DestroyView, CreateSemaphore, DestroySemaphore, Acquire,
+  VulkanWaylandSwapchainNativeApi api{CreateSwapchain, DestroySwapchain, GetImages,
+                                      CreateSemaphore, DestroySemaphore, Acquire,
                                       Present};
   if (presentFence || hostAcquire)
   {

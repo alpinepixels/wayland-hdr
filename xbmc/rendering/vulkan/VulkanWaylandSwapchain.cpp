@@ -101,7 +101,6 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
       request.presentMode != VK_PRESENT_MODE_FIFO_KHR ||
       api.createSwapchain == nullptr ||
       api.destroySwapchain == nullptr || api.getSwapchainImages == nullptr ||
-      api.createImageView == nullptr || api.destroyImageView == nullptr ||
       api.createSemaphore == nullptr || api.destroySemaphore == nullptr ||
       (request.hostObservableAcquire &&
        (api.createFence == nullptr || api.destroyFence == nullptr || api.resetFences == nullptr ||
@@ -219,26 +218,14 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
 
   std::vector<ImageRecord> records;
   records.reserve(count);
+  // The images are only ever written by transfers (the presentation contract requires exactly
+  // VK_IMAGE_USAGE_TRANSFER_DST_BIT), so they get no image views: a view needs a sampled, storage
+  // or attachment usage (VUID-VkImageViewCreateInfo-image-04441).
   for (const auto image : images)
   {
-    VkImageViewCreateInfo viewInfo{};
-    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    viewInfo.image = image;
-    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = request.format;
-    viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    viewInfo.subresourceRange.levelCount = 1;
-    viewInfo.subresourceRange.layerCount = 1;
     ImageRecord record;
     record.image = image;
     record.generation = static_cast<uint64_t>(records.size()) + 1;
-    if (api.createImageView(request.device, &viewInfo, nullptr, &record.view) != VK_SUCCESS)
-    {
-      for (const auto& created : records)
-        api.destroyImageView(request.device, created.view, nullptr);
-      api.destroySwapchain(request.device, swapchain, nullptr);
-      return VulkanWaylandSwapchainStatus::IMAGE_VIEW_FAILED;
-    }
     VkSemaphoreCreateInfo semaphoreInfo{};
     semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
     if (api.createSemaphore(request.device, &semaphoreInfo, nullptr, &record.acquireSemaphore) !=
@@ -248,12 +235,10 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
     {
       if (record.acquireSemaphore != VK_NULL_HANDLE)
         api.destroySemaphore(request.device, record.acquireSemaphore, nullptr);
-      api.destroyImageView(request.device, record.view, nullptr);
       for (const auto& created : records)
       {
         api.destroySemaphore(request.device, created.acquireSemaphore, nullptr);
         api.destroySemaphore(request.device, created.renderFinishedSemaphore, nullptr);
-        api.destroyImageView(request.device, created.view, nullptr);
       }
       api.destroySwapchain(request.device, swapchain, nullptr);
       return VulkanWaylandSwapchainStatus::SYNCHRONIZATION_FAILED;
@@ -269,7 +254,6 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
       {
         api.destroySemaphore(request.device, record.acquireSemaphore, nullptr);
         api.destroySemaphore(request.device, record.renderFinishedSemaphore, nullptr);
-        api.destroyImageView(request.device, record.view, nullptr);
         for (const auto& created : records)
         {
           if (created.acquireFence != VK_NULL_HANDLE)
@@ -278,7 +262,6 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
             api.destroyFence(request.device, created.presentFence, nullptr);
           api.destroySemaphore(request.device, created.acquireSemaphore, nullptr);
           api.destroySemaphore(request.device, created.renderFinishedSemaphore, nullptr);
-          api.destroyImageView(request.device, created.view, nullptr);
         }
         api.destroySwapchain(request.device, swapchain, nullptr);
         return VulkanWaylandSwapchainStatus::SYNCHRONIZATION_FAILED;
@@ -294,7 +277,6 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
         api.destroyFence(request.device, record.acquireFence, nullptr);
         api.destroySemaphore(request.device, record.acquireSemaphore, nullptr);
         api.destroySemaphore(request.device, record.renderFinishedSemaphore, nullptr);
-        api.destroyImageView(request.device, record.view, nullptr);
         for (const auto& created : records)
         {
           if (created.acquireFence != VK_NULL_HANDLE)
@@ -303,7 +285,6 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
             api.destroyFence(request.device, created.presentFence, nullptr);
           api.destroySemaphore(request.device, created.acquireSemaphore, nullptr);
           api.destroySemaphore(request.device, created.renderFinishedSemaphore, nullptr);
-          api.destroyImageView(request.device, created.view, nullptr);
         }
         api.destroySwapchain(request.device, swapchain, nullptr);
         return VulkanWaylandSwapchainStatus::SYNCHRONIZATION_FAILED;
@@ -351,8 +332,6 @@ void VulkanWaylandSwapchain::Destroy() noexcept
         m_api.destroyFence(m_device, image.acquireFence, nullptr);
       if (image.presentFence != VK_NULL_HANDLE && m_api.destroyFence)
         m_api.destroyFence(m_device, image.presentFence, nullptr);
-      if (image.view != VK_NULL_HANDLE && m_api.destroyImageView)
-        m_api.destroyImageView(m_device, image.view, nullptr);
     }
     if (m_swapchain != VK_NULL_HANDLE && m_api.destroySwapchain)
       m_api.destroySwapchain(m_device, m_swapchain, nullptr);
@@ -379,11 +358,6 @@ void VulkanWaylandSwapchain::Destroy() noexcept
 VkImage VulkanWaylandSwapchain::Image(uint32_t index) const noexcept
 {
   return index < m_images.size() ? m_images[index].image : VK_NULL_HANDLE;
-}
-
-VkImageView VulkanWaylandSwapchain::ImageView(uint32_t index) const noexcept
-{
-  return index < m_images.size() ? m_images[index].view : VK_NULL_HANDLE;
 }
 
 uint64_t VulkanWaylandSwapchain::ImageGeneration(uint32_t index) const noexcept

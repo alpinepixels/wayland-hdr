@@ -667,9 +667,8 @@ inline VulkanNativeRuntimeApis NativeApis()
   VulkanNativeRuntimeApis apis;
   apis.surface = {CreateWaylandSurface, DestroyWaylandSurface};
   apis.surfaceFacts = {SurfaceCapabilities, SurfaceFormats};
-  apis.swapchain = {CreateSwapchain, DestroySwapchain, SwapchainImages, CreateImageView,
-                    DestroyImageView, CreateTestSemaphore, DestroyTestSemaphore,
-                    AcquireNextImage, QueuePresent};
+  apis.swapchain = {CreateSwapchain, DestroySwapchain, SwapchainImages, CreateTestSemaphore,
+                    DestroyTestSemaphore, AcquireNextImage, QueuePresent};
   apis.swapchain.createFence = CreatePresentFence;
   apis.swapchain.destroyFence = DestroyPresentFence;
   apis.swapchain.resetFences = ResetPresentFences;

@@ -41,8 +41,6 @@ struct VulkanWaylandSwapchainNativeApi
   PFN_vkCreateSwapchainKHR createSwapchain{vkCreateSwapchainKHR};
   PFN_vkDestroySwapchainKHR destroySwapchain{vkDestroySwapchainKHR};
   PFN_vkGetSwapchainImagesKHR getSwapchainImages{vkGetSwapchainImagesKHR};
-  PFN_vkCreateImageView createImageView{vkCreateImageView};
-  PFN_vkDestroyImageView destroyImageView{vkDestroyImageView};
   PFN_vkCreateSemaphore createSemaphore{vkCreateSemaphore};
   PFN_vkDestroySemaphore destroySemaphore{vkDestroySemaphore};
   PFN_vkAcquireNextImageKHR acquireNextImage{vkAcquireNextImageKHR};
@@ -65,7 +63,6 @@ enum class VulkanWaylandSwapchainStatus
   OPAQUE_COMPOSITE_UNSUPPORTED,
   CREATE_FAILED,
   IMAGE_QUERY_FAILED,
-  IMAGE_VIEW_FAILED,
   SYNCHRONIZATION_FAILED,
 };
 
@@ -206,7 +203,6 @@ public:
   }
   [[nodiscard]] std::size_t ImageCount() const noexcept { return m_images.size(); }
   [[nodiscard]] VkImage Image(uint32_t index) const noexcept;
-  [[nodiscard]] VkImageView ImageView(uint32_t index) const noexcept;
   [[nodiscard]] uint64_t ImageGeneration(uint32_t index) const noexcept;
   [[nodiscard]] VkSemaphore AcquireSemaphore(uint32_t index) const noexcept;
   [[nodiscard]] VkFence AcquireFence(uint32_t index) const noexcept;
@@ -248,7 +244,6 @@ private:
   struct ImageRecord
   {
     VkImage image{};
-    VkImageView view{};
     VkSemaphore acquireSemaphore{};
     VkSemaphore renderFinishedSemaphore{};
     VkFence acquireFence{};

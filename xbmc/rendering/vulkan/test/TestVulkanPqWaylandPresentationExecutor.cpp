@@ -17,7 +17,6 @@ const VkPhysicalDevice Physical = reinterpret_cast<VkPhysicalDevice>(0x111);
 const VkSurfaceKHR Surface = reinterpret_cast<VkSurfaceKHR>(0x112);
 const VkSwapchainKHR SwapchainHandle = reinterpret_cast<VkSwapchainKHR>(0x113);
 const VkImage SwapchainImage = reinterpret_cast<VkImage>(0x114);
-const VkImageView SwapchainView = reinterpret_cast<VkImageView>(0x115);
 const VkSemaphore AcquireSemaphore = reinterpret_cast<VkSemaphore>(0x116);
 const VkSemaphore RenderSemaphore = reinterpret_cast<VkSemaphore>(0x117);
 const VkQueue Queue = reinterpret_cast<VkQueue>(0x118);
@@ -129,15 +128,6 @@ VKAPI_ATTR VkResult VKAPI_CALL GetImages(VkDevice, VkSwapchainKHR, uint32_t* cou
   images[0] = SwapchainImage;
   return VK_SUCCESS;
 }
-VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice,
-                                          const VkImageViewCreateInfo*,
-                                          const VkAllocationCallbacks*,
-                                          VkImageView* out)
-{
-  *out = SwapchainView;
-  return VK_SUCCESS;
-}
-VKAPI_ATTR void VKAPI_CALL DestroyView(VkDevice, VkImageView, const VkAllocationCallbacks*) {}
 VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice,
                                                 const VkSemaphoreCreateInfo*,
                                                 const VkAllocationCallbacks*,
@@ -260,8 +250,8 @@ VulkanWaylandSwapchain MakeSwapchain(bool hostObservableAcquire = false)
   request.presentationRepresentation = PqRepresentation(request.extent);
   request.acquiredImageReleaseEnabled = hostObservableAcquire;
   request.hostObservableAcquire = hostObservableAcquire;
-  VulkanWaylandSwapchainNativeApi api{CreateSwapchain, DestroySwapchain, GetImages, CreateView,
-                                      DestroyView, CreateSemaphore, DestroySemaphore, AcquireImage,
+  VulkanWaylandSwapchainNativeApi api{CreateSwapchain, DestroySwapchain, GetImages,
+                                      CreateSemaphore, DestroySemaphore, AcquireImage,
                                       PresentImage};
   if (hostObservableAcquire)
   {
