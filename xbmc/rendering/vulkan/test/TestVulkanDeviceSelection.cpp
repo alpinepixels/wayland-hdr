@@ -105,4 +105,63 @@ TEST(VulkanDeviceSelection, DrmNumbersUseTheCommonCanonicalMapping)
   ASSERT_TRUE(result.Succeeded());
   EXPECT_EQ(result.selected->canonicalIdentity, expected);
 }
+TEST(VulkanDeviceSelection, OffloadTakesTheFirstProvenDeviceInEnumerationOrder)
+{
+  auto unproven = Candidate(0, 9);
+  unproven.drmExtensionAdvertised = false;
+  const auto result = SelectPhysicalDevice({unproven, Candidate(22, 2), Candidate(11, 1)},
+                                           std::nullopt, VulkanDevicePlacement::OFFLOAD);
+  ASSERT_TRUE(result.Succeeded());
+  EXPECT_EQ(result.status, VulkanDeviceSelectionStatus::SUCCESS_OFFLOAD_FIRST_PROVEN);
+  EXPECT_EQ(result.selected->canonicalIdentity, GraphicsPhysicalDeviceIdentity{22});
+}
+
+TEST(VulkanDeviceSelection, OffloadWithASingleVisibleDeviceUsesIt)
+{
+  // prime-run hides the integrated GPU (NVIDIA_only), leaving only the discrete one.
+  const auto result =
+      SelectPhysicalDevice({Candidate(22, 2)}, std::nullopt, VulkanDevicePlacement::OFFLOAD);
+  ASSERT_TRUE(result.Succeeded());
+  EXPECT_EQ(result.status, VulkanDeviceSelectionStatus::SUCCESS_SINGLE_PROVEN_DEVICE);
+  EXPECT_EQ(result.selected->canonicalIdentity, GraphicsPhysicalDeviceIdentity{22});
+}
+
+TEST(VulkanDeviceSelection, OffloadStillFailsClosedWithoutProvenDevices)
+{
+  auto candidate = Candidate(11, 1);
+  candidate.hasRender = false;
+  const auto result =
+      SelectPhysicalDevice({candidate}, std::nullopt, VulkanDevicePlacement::OFFLOAD);
+  EXPECT_FALSE(result.Succeeded());
+  EXPECT_EQ(result.status, VulkanDeviceSelectionStatus::NO_PROVEN_DRM_IDENTITY);
+}
+
+TEST(VulkanDeviceSelection, PlacementResolvesFromTheStandardOffloadRequests)
+{
+  EXPECT_EQ(ResolveVulkanDevicePlacement(nullptr, nullptr),
+            VulkanDevicePlacement::FOLLOW_COMPOSITOR);
+  EXPECT_EQ(ResolveVulkanDevicePlacement("", ""), VulkanDevicePlacement::FOLLOW_COMPOSITOR);
+  EXPECT_EQ(ResolveVulkanDevicePlacement("0", "0"), VulkanDevicePlacement::FOLLOW_COMPOSITOR);
+  EXPECT_EQ(ResolveVulkanDevicePlacement("1", nullptr), VulkanDevicePlacement::OFFLOAD);
+  EXPECT_EQ(ResolveVulkanDevicePlacement("pci-0000_01_00_0", nullptr),
+            VulkanDevicePlacement::OFFLOAD);
+  EXPECT_EQ(ResolveVulkanDevicePlacement(nullptr, "1"), VulkanDevicePlacement::OFFLOAD);
+}
+
+TEST(VulkanDeviceSelection, OffloadDropsTheCompositorRenderRequirement)
+{
+  const GraphicsPhysicalDeviceIdentity compositor{11};
+  EXPECT_EQ(RequiredRenderDeviceIdentity(VulkanDevicePlacement::FOLLOW_COMPOSITOR, compositor),
+            std::optional<GraphicsPhysicalDeviceIdentity>{compositor});
+  EXPECT_FALSE(RequiredRenderDeviceIdentity(VulkanDevicePlacement::OFFLOAD, compositor));
+}
+
+TEST(VulkanDeviceSelection, FollowingTheCompositorIgnoresEnumerationOrder)
+{
+  const auto result = SelectPhysicalDevice({Candidate(22, 2), Candidate(11, 1)},
+                                           GraphicsPhysicalDeviceIdentity{11},
+                                           VulkanDevicePlacement::FOLLOW_COMPOSITOR);
+  ASSERT_TRUE(result.Succeeded());
+  EXPECT_EQ(result.selected->canonicalIdentity, GraphicsPhysicalDeviceIdentity{11});
+}
 } // namespace

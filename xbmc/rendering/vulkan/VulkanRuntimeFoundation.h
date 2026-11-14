@@ -39,6 +39,7 @@ struct VulkanRuntimeFoundationInput
   VulkanNativeApi instanceApi;
   VulkanDeviceNativeApi deviceApi;
   std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity;
+  VulkanDevicePlacement placement{VulkanDevicePlacement::FOLLOW_COMPOSITOR};
   wl_display* display{};
   std::size_t commandCapacity{32};
   VulkanCompletionApi completionApi;

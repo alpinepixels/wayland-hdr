@@ -126,7 +126,8 @@ VulkanNativeApi SystemVulkanNativeApi()
 
 VulkanBackendCreationResult CreateVulkanBackendFoundation(
     const VulkanNativeApi& api,
-    std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity)
+    std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity,
+    VulkanDevicePlacement placement)
 {
   VulkanBackendCreationResult result;
   if (!api.enumerateInstanceVersion || !api.enumerateInstanceExtensionProperties ||
@@ -257,7 +258,7 @@ VulkanBackendCreationResult CreateVulkanBackendFoundation(
     candidates.push_back(std::move(candidate));
   }
 
-  result.deviceSelection = SelectPhysicalDevice(candidates, expectedIdentity);
+  result.deviceSelection = SelectPhysicalDevice(candidates, expectedIdentity, placement);
   result.status = VulkanInstanceStatus::SUCCESS;
   return result;
 }

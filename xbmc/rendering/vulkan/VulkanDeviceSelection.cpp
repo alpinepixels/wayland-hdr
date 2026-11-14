@@ -6,13 +6,46 @@
 #include "VulkanDeviceSelection.h"
 
 #include <algorithm>
+#include <string_view>
 
 namespace KODI::RENDERING::VULKAN
 {
 
+const char* VulkanDevicePlacementName(VulkanDevicePlacement placement) noexcept
+{
+  switch (placement)
+  {
+    case VulkanDevicePlacement::FOLLOW_COMPOSITOR:
+      return "FOLLOW_COMPOSITOR";
+    case VulkanDevicePlacement::OFFLOAD:
+      return "OFFLOAD";
+  }
+  return "UNKNOWN";
+}
+
+VulkanDevicePlacement ResolveVulkanDevicePlacement(const char* driPrime,
+                                                   const char* nvPrimeRenderOffload) noexcept
+{
+  const std::string_view dri = driPrime ? driPrime : "";
+  const std::string_view nv = nvPrimeRenderOffload ? nvPrimeRenderOffload : "";
+  if ((!dri.empty() && dri != "0") || nv == "1")
+    return VulkanDevicePlacement::OFFLOAD;
+  return VulkanDevicePlacement::FOLLOW_COMPOSITOR;
+}
+
+std::optional<GraphicsPhysicalDeviceIdentity> RequiredRenderDeviceIdentity(
+    VulkanDevicePlacement placement,
+    std::optional<GraphicsPhysicalDeviceIdentity> compositorIdentity) noexcept
+{
+  if (placement == VulkanDevicePlacement::OFFLOAD)
+    return std::nullopt;
+  return compositorIdentity;
+}
+
 VulkanDeviceSelectionResult SelectPhysicalDevice(
     const std::vector<VulkanPhysicalDeviceCandidate>& candidates,
-    std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity)
+    std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity,
+    VulkanDevicePlacement placement)
 {
   VulkanDeviceSelectionResult result;
   if (candidates.empty())
@@ -64,6 +97,13 @@ VulkanDeviceSelectionResult SelectPhysicalDevice(
   if (proven.empty())
   {
     result.status = VulkanDeviceSelectionStatus::NO_PROVEN_DRM_IDENTITY;
+    return result;
+  }
+  if (proven.size() != 1 && placement == VulkanDevicePlacement::OFFLOAD)
+  {
+    // Enumeration order carries the offload choice (Mesa device-select, NVIDIA optimus layer).
+    result.selected = *proven.front();
+    result.status = VulkanDeviceSelectionStatus::SUCCESS_OFFLOAD_FIRST_PROVEN;
     return result;
   }
   if (proven.size() != 1)

@@ -98,6 +98,7 @@ struct VulkanBackendCreationResult
 
 [[nodiscard]] VulkanBackendCreationResult CreateVulkanBackendFoundation(
     const VulkanNativeApi& api,
-    std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity);
+    std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity,
+    VulkanDevicePlacement placement = VulkanDevicePlacement::FOLLOW_COMPOSITOR);
 
 } // namespace KODI::RENDERING::VULKAN

@@ -20,12 +20,38 @@ enum class VulkanDeviceSelectionStatus
 {
   SUCCESS_EXPECTED_MATCH,
   SUCCESS_SINGLE_PROVEN_DEVICE,
+  SUCCESS_OFFLOAD_FIRST_PROVEN,
   NO_PHYSICAL_DEVICES,
   EXPECTED_IDENTITY_INVALID,
   EXPECTED_IDENTITY_NOT_FOUND,
   NO_PROVEN_DRM_IDENTITY,
   AMBIGUOUS_PROVEN_DEVICES,
 };
+
+// Who decides which GPU Kodi renders on.
+//  FOLLOW_COMPOSITOR: render on the GPU the compositor reports (dmabuf feedback). Default.
+//  OFFLOAD: the user asked for render offload (DRI_PRIME / __NV_PRIME_RENDER_OFFLOAD, as set by
+//           prime-run or the desktop's "run on discrete GPU"). The compositor's GPU is then not a
+//           render requirement; the loader/layers express the user's choice through enumeration
+//           order, so the first DRM-proven device wins. The WSI copies frames to the compositor's
+//           GPU (PRIME), so presentation still works.
+enum class VulkanDevicePlacement
+{
+  FOLLOW_COMPOSITOR,
+  OFFLOAD,
+};
+
+[[nodiscard]] const char* VulkanDevicePlacementName(VulkanDevicePlacement placement) noexcept;
+
+// Reads the standard offload requests. Arguments are the raw environment values (may be null).
+[[nodiscard]] VulkanDevicePlacement ResolveVulkanDevicePlacement(
+    const char* driPrime, const char* nvPrimeRenderOffload) noexcept;
+
+// The render-device requirement that follows from the placement: the compositor's GPU when
+// following the compositor, none when offloading.
+[[nodiscard]] std::optional<GraphicsPhysicalDeviceIdentity> RequiredRenderDeviceIdentity(
+    VulkanDevicePlacement placement,
+    std::optional<GraphicsPhysicalDeviceIdentity> compositorIdentity) noexcept;
 
 struct VulkanPhysicalDeviceCandidate
 {
@@ -49,6 +75,7 @@ struct VulkanDeviceSelectionResult
 
 [[nodiscard]] VulkanDeviceSelectionResult SelectPhysicalDevice(
     const std::vector<VulkanPhysicalDeviceCandidate>& candidates,
-    std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity);
+    std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity,
+    VulkanDevicePlacement placement = VulkanDevicePlacement::FOLLOW_COMPOSITOR);
 
 } // namespace KODI::RENDERING::VULKAN

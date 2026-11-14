@@ -38,6 +38,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -208,7 +209,10 @@ std::optional<VulkanNativeRuntimeAdmissionFacts> BuildNativeCoreAdmissionFacts(
   VulkanNativeRuntimeAdmissionFacts facts;
   facts.foundation.instanceApi = SystemVulkanNativeApi();
   facts.foundation.deviceApi = SystemVulkanDeviceNativeApi();
-  facts.foundation.expectedIdentity = snapshot.graphicsDeviceIdentity;
+  facts.foundation.placement = ResolveVulkanDevicePlacement(
+      std::getenv("DRI_PRIME"), std::getenv("__NV_PRIME_RENDER_OFFLOAD"));
+  facts.foundation.expectedIdentity =
+      RequiredRenderDeviceIdentity(facts.foundation.placement, snapshot.graphicsDeviceIdentity);
   facts.foundation.display = snapshot.display;
   facts.foundation.commandCapacity = 32;
   facts.surface = snapshot.surface;

@@ -2,6 +2,7 @@
 
 #include "utils/log.h"
 
+#include <string>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -30,7 +31,7 @@ VulkanRuntimeFoundation::Create(const VulkanRuntimeFoundationInput& input)
   if (input.display == nullptr || input.commandCapacity == 0)
     return {VulkanRuntimeFoundationStatus::INVALID_INPUT, nullptr};
 
-  auto backend = CreateVulkanBackendFoundation(input.instanceApi, input.expectedIdentity);
+  auto backend = CreateVulkanBackendFoundation(input.instanceApi, input.expectedIdentity, input.placement);
   if (!backend.Succeeded())
   {
     CLog::Log(LOGERROR,
@@ -39,6 +40,15 @@ VulkanRuntimeFoundation::Create(const VulkanRuntimeFoundationInput& input)
               backend.diagnostic);
     return {VulkanRuntimeFoundationStatus::INSTANCE_FAILED, nullptr};
   }
+  CLog::Log(LOGINFO,
+            "VulkanRuntimeFoundation: render device=\"{}\" vendor=0x{:04x} identity={} "
+            "placement={} required={} selection status={}",
+            backend.deviceSelection.selected->deviceName,
+            backend.deviceSelection.selected->vendorId,
+            backend.deviceSelection.selected->canonicalIdentity.value,
+            VulkanDevicePlacementName(input.placement),
+            input.expectedIdentity ? std::to_string(input.expectedIdentity->value) : "none",
+            static_cast<int>(backend.deviceSelection.status));
 
   const auto identity = GraphicsExecutionContextIdentity{
       GraphicsBackendType::VULKAN, backend.deviceSelection.selected->canonicalIdentity, 0};
