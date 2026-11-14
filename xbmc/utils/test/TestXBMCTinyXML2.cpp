@@ -49,9 +49,10 @@ TEST(TestXBMCTinyXML2, ParseFromChar)
   CXBMCTinyXML2 doc;
   std::string testfile = XBMC_REF_FILE_PATH("/xbmc/utils/test/CXBMCTinyXML-test.xml");
   bool load = doc.LoadFile(testfile);
-  EXPECT_TRUE(load);
+  ASSERT_TRUE(load) << testfile;
 
   auto* root = doc.RootElement();
+  ASSERT_NE(nullptr, root);
   bool rootval = (strcmp(root->Value(), "details") == 0);
   EXPECT_TRUE(rootval);
   if (root && rootval)

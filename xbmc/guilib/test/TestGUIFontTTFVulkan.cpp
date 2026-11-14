@@ -202,11 +202,9 @@ TEST(GUIFontTTFVulkan, AtlasMutationReplacesSnapshotAndUploadsLatestPixels)
   ASSERT_NE(firstSnapshot, 0U);
   EXPECT_EQ(fixture.resolver->State(firstSnapshot), VulkanGuiTextureResolverEntryState::UPLOAD_PENDING);
 
-  fixture.state.command.counter = 1;
+  // The upload is pending until its submission completes, then publishes READY.
   EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::PENDING);
-  fixture.state.command.counter = 2;
-  EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::PENDING);
-  fixture.state.command.counter = 3;
+  fixture.Complete();
   EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::READY);
   auto firstReady = fixture.association.Resolve(atlas);
   ASSERT_EQ(firstReady.status, VulkanGuiTextureResolveStatus::READY);
@@ -230,11 +228,9 @@ TEST(GUIFontTTFVulkan, AtlasMutationReplacesSnapshotAndUploadsLatestPixels)
   EXPECT_EQ(secondPixels.Pixels()[(0U * 4U + 1U) * 4U + 3U], 0x72);
   EXPECT_EQ(immutableFirstPixels.Pixels()[(0U * 4U + 1U) * 4U + 3U], 0);
 
-  fixture.state.command.counter = 4;
+  // The upload is pending until its submission completes, then publishes READY.
   EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::PENDING);
-  fixture.state.command.counter = 5;
-  EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::PENDING);
-  fixture.state.command.counter = 6;
+  fixture.Complete();
   EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::READY);
   auto secondReady = fixture.association.Resolve(atlas);
   ASSERT_EQ(secondReady.status, VulkanGuiTextureResolveStatus::READY);
@@ -256,11 +252,9 @@ TEST(GUIFontTTFVulkan, AtlasMutationReplacesSnapshotAndUploadsLatestPixels)
   EXPECT_NE(batchedSnapshot, secondSnapshot);
   EXPECT_EQ(fixture.state.imageCreates, firstUploadCount + 2);
 
-  fixture.state.command.counter = 7;
+  // The upload is pending until its submission completes, then publishes READY.
   EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::PENDING);
-  fixture.state.command.counter = 8;
-  EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::PENDING);
-  fixture.state.command.counter = 9;
+  fixture.Complete();
   EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::READY);
   EXPECT_EQ(fixture.resolver->State(batchedSnapshot), VulkanGuiTextureResolverEntryState::READY);
   EXPECT_EQ(fixture.association.Resolve(atlas).status, VulkanGuiTextureResolveStatus::READY);
@@ -284,11 +278,9 @@ TEST(GUIFontTTFVulkan, AtlasMutationReplacesSnapshotAndUploadsLatestPixels)
   EXPECT_EQ(resizedPixels.Extent().height, 8U);
   EXPECT_EQ(resizedPixels.Pixels()[(0U * 4U + 3U) * 4U + 3U], 0x94);
 
-  fixture.state.command.counter = 10;
+  // The upload is pending until its submission completes, then publishes READY.
   EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::PENDING);
-  fixture.state.command.counter = 11;
-  EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::PENDING);
-  fixture.state.command.counter = 12;
+  fixture.Complete();
   EXPECT_EQ(fixture.association.Poll(), VulkanGuiTextureResolverPollStatus::READY);
   EXPECT_EQ(fixture.resolver->State(resizedSnapshot), VulkanGuiTextureResolverEntryState::READY);
   EXPECT_EQ(fixture.association.Resolve(resizedAtlas).status, VulkanGuiTextureResolveStatus::READY);

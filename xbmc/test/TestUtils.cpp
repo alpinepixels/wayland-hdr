@@ -79,7 +79,9 @@ std::string CXBMCTestUtils::ReferenceFilePath(const std::string& path)
 
 bool CXBMCTestUtils::SetReferenceFileBasePath()
 {
-  std::string xbmcPath = CUtil::GetHomePath();
+  // Reference data is exported next to the test binary. Do not inherit the shell's KODI_HOME,
+  // which normally points at an installed Kodi; KODI_TEST_HOME can still select another tree.
+  std::string xbmcPath = CUtil::GetHomePath("KODI_TEST_HOME");
   if (xbmcPath.empty())
     return false;
 
