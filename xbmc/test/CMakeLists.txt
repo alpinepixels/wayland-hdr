@@ -25,6 +25,7 @@ set(HEADERS TestBasicEnvironment.h
 if("wayland" IN_LIST CORE_PLATFORM_NAME_LC)
   list(APPEND SOURCES ../windowing/wayland/test/TestColorManagementCapabilities.cpp
                       ../windowing/wayland/test/TestPixelRatio.cpp
+                      ../windowing/wayland/test/TestFullscreenBufferExtent.cpp
                       ../windowing/wayland/test/TestEglSurfaceCapabilities.cpp
                       ../windowing/wayland/test/TestImageDescriptionPreparation.cpp
                       ../windowing/wayland/test/TestActivationMailboxAuthorityTarget.cpp

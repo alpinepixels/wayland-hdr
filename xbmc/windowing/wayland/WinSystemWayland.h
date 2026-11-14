@@ -483,6 +483,8 @@ private:
                        double scale,
                        IShellSurface::StateBitset state,
                        bool sizeIncludesDecoration);
+  //! Native pixel extent of the output a fullscreen surface covers, if known.
+  std::optional<CSizeInt> FullscreenOutputExtent();
   struct SizeUpdateInformation
   {
     bool surfaceSizeChanged : 1;

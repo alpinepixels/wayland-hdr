@@ -367,6 +367,8 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
       m_surfaceOutputs.emplace(output);
       lock.unlock();
       UpdateDisplayOutputAuthority();
+      if (m_viewport)
+        WinSystemWaylandProtocol::QueueOutputGeometry(m_protocol);
       if (m_colorManager)
         static_cast<void>(
             m_colorManager->SetOutput(output->GetGlobalName(), output->GetWaylandOutput()));
@@ -392,6 +394,8 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
           replacementOutput = *m_surfaceOutputs.begin();
       }
       UpdateDisplayOutputAuthority();
+      if (m_viewport)
+        WinSystemWaylandProtocol::QueueOutputGeometry(m_protocol);
 
       if (m_colorManager && m_colorManager->UnsetOutput(output->GetGlobalName()) &&
           replacementOutput)
@@ -1182,6 +1186,7 @@ void CWinSystemWayland::ProcessMessages()
   int skippedConfigures{-1};
   double newScale{m_scale};
   bool receivedBufferScale{};
+  bool outputGeometryChanged{};
 
   while (m_protocol.ReceiveOutMessage(&message))
   {
@@ -1230,6 +1235,9 @@ void CWinSystemWayland::ProcessMessages()
         receivedBufferScale = WinSystemWaylandProtocol::ReadBufferScale(
                                   *message, m_surface.can_set_buffer_scale(), newScale) ||
                               receivedBufferScale;
+        break;
+      case WinSystemWaylandProtocol::OUTPUT_GEOMETRY:
+        outputGeometryChanged = true;
         break;
       case WinSystemWaylandProtocol::OUTPUT_AUTHORITY_INVALIDATION:
       {
@@ -1309,6 +1317,15 @@ void CWinSystemWayland::ProcessMessages()
                 "WAYLAND_RUNTIME_STATE BUFFER_SCALE consumed old_scale={} new_scale={}",
                 m_scale, newScale);
     SetResolutionInternal(m_configuredSize, newScale, m_shellSurfaceState, true, false);
+  }
+  // The surface entered or left an output without a configure or scale change. A fullscreen
+  // buffer follows the output it covers, so re-derive the geometry when that changes it.
+  else if (outputGeometryChanged && !m_configuredSize.IsZero() &&
+           CalculateSizes(m_configuredSize, m_scale, m_shellSurfaceState, true).bufferSize !=
+               m_bufferSize)
+  {
+    CLog::Log(LOGINFO, "WAYLAND_RUNTIME_STATE OUTPUT_GEOMETRY re-deriving buffer geometry");
+    SetResolutionInternal(m_configuredSize, m_scale, m_shellSurfaceState, true, false);
   }
   else if (receivedBufferScale)
   {
@@ -1572,7 +1589,51 @@ CWinSystemWayland::Sizes CWinSystemWayland::CalculateSizes(CSizeInt size,
 
   result.bufferSize = WinSystemWaylandProtocol::ScaleExtent(result.surfaceSize, scale);
 
+  // With viewport scaling the buffer extent is free; give a fullscreen surface the output's own
+  // pixel grid instead of the rounded logical x scale approximation of it.
+  if (m_viewport && state.test(IShellSurface::STATE_FULLSCREEN))
+  {
+    if (const auto native = FullscreenOutputExtent())
+    {
+      const auto fullscreen =
+          WinSystemWaylandProtocol::FullscreenBufferExtent(result.surfaceSize, scale, *native);
+      if (fullscreen != result.bufferSize)
+      {
+        CLog::Log(LOGINFO,
+                  "WAYLAND fullscreen buffer uses the native output extent {}x{} (scaled {}x{} "
+                  "from {}x{} at {})",
+                  fullscreen.Width(), fullscreen.Height(), result.bufferSize.Width(),
+                  result.bufferSize.Height(), result.surfaceSize.Width(),
+                  result.surfaceSize.Height(), scale);
+        result.bufferSize = fullscreen;
+      }
+    }
+  }
+
   return result;
+}
+
+std::optional<CSizeInt> CWinSystemWayland::FullscreenOutputExtent()
+{
+  // The display output authority observes the one output the surface is on. Until the surface
+  // has entered an output (enter follows the first commit), the output Kodi asked to be
+  // fullscreen on is the intent; the authority update re-derives the geometry if they differ.
+  if (m_displayOutputSnapshot && m_displayOutputSnapshot->currentMode)
+    return m_displayOutputSnapshot->currentMode->pixelExtent;
+  if (m_lastSetOutput)
+  {
+    if (const auto output = FindOutputByWaylandOutput(m_lastSetOutput))
+    {
+      try
+      {
+        return output->GetCurrentMode().size;
+      }
+      catch (const std::exception&)
+      {
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 
