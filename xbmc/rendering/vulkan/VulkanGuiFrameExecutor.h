@@ -107,6 +107,8 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus RecordDraw(const VulkanGuiDrawRequest&, VulkanGuiTextureBindingLease) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus RecordDraw(
       const VulkanGuiDrawRequest&, VulkanGuiTexturePendingDependencyLease) noexcept;
+  //! RecordDraw returns NO_WORK for a draw whose clip covers no target pixel: nothing was
+  //! recorded, no lease is retained, and the draw is complete.
   //! Diffuse (mask) draws: the request must carry hasDiffuse. Both leases are
   //! retained by this frame exactly as a primary lease is, so a pending diffuse
   //! upload joins the frame's submission dependencies.

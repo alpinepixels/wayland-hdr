@@ -328,10 +328,20 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDrawImpl(
   const auto status = RecordVulkanGuiDrawDescriptor(
       m_recording.commandBuffer, m_target->Image()->Extent(), request, descriptorSet, validLease,
       *m_pipelines, geometry, m_api, diffuseDescriptorSet);
+  // A clip that covers no target pixel once rounded to the scissor grid (a label scrolled off
+  // the edge, a sliver clip at the boundary) draws nothing, exactly as a GL scissor would. That
+  // is a complete result for this draw, not a failure: report NO_WORK so the frame stays whole.
+  if (status == VulkanGuiDrawRecordStatus::EMPTY_CLIP)
+  {
+    RecordGuiExecutorReturn(206, static_cast<uint64_t>(VulkanGuiFrameStatus::NO_WORK),
+                            stateBefore, m_state, targetGeneration, m_sequence, 0, 206,
+                            static_cast<uint64_t>(VulkanGuiDrawRecordStatus::SUCCESS),
+                            static_cast<uint64_t>(status), 6, 2, false);
+    return VulkanGuiFrameStatus::NO_WORK;
+  }
   if (status != VulkanGuiDrawRecordStatus::SUCCESS)
   {
-    const auto result = status == VulkanGuiDrawRecordStatus::GEOMETRY_CREATION_FAILED ||
-                                status == VulkanGuiDrawRecordStatus::EMPTY_CLIP
+    const auto result = status == VulkanGuiDrawRecordStatus::GEOMETRY_CREATION_FAILED
                             ? VulkanGuiFrameStatus::DRAW_FAILED
                             : VulkanGuiFrameStatus::INVALID_EXECUTOR;
     RecordGuiExecutorReturn(204, static_cast<uint64_t>(result), stateBefore, m_state,

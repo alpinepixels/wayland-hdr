@@ -2404,6 +2404,27 @@ TEST_F(VulkanGuiOffscreenDrawTest, PendingDependencyDrawsWhileUnsupportedItemInv
   EXPECT_FALSE(consumer->TakeCompletedTarget().has_value());
 }
 
+TEST_F(VulkanGuiOffscreenDrawTest, ClipCoveringNoTargetPixelIsACompleteNoOp)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  ConsumerSourceTexture source;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  // A sub-pixel clip on the bottom edge of the 64x32 target, as a fading label scrolled past
+  // the screen edge produces: it rounds to an empty scissor and must draw nothing, not fail.
+  auto sliver = ConsumerItem(source);
+  sliver.hasClip = true;
+  sliver.clip = {0.0F, 31.61F, 64.0F, 32.0F};
+  EXPECT_EQ(consumer->ConsumeDrawItem(sliver), VulkanGuiConsumerStatus::RECORDED);
+  // A visible item in the same frame still draws.
+  ASSERT_EQ(consumer->ConsumeDrawItem(ConsumerItem(source)), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_TRUE(consumer->MaterializationComplete());
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"),
+            1);
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+}
+
 TEST_F(VulkanGuiOffscreenDrawTest, ConsumerRecordsDiffuseItemWithPrimaryAndDiffuseSets)
 {
   ScopedVulkanGuiTextureTestServices services;

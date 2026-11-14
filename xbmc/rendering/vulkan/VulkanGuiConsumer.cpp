@@ -510,6 +510,9 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
     }
     const auto drawStatus = pendingDependency ? recordWith(resolved.dependencyLease)
                                               : recordWith(resolved.lease);
+    // NO_WORK: this quad's clip covers no target pixel, so it legitimately draws nothing.
+    if (drawStatus == VulkanGuiFrameStatus::NO_WORK)
+      continue;
     if (drawStatus != VulkanGuiFrameStatus::SUCCESS)
       return finish(VulkanGuiConsumerStatus::FAILED,
                     drawStatus == VulkanGuiFrameStatus::GEOMETRY_CAPACITY_EXHAUSTED
