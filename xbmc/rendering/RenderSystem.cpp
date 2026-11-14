@@ -101,13 +101,27 @@ void CRenderSystemBase::ShowSplash(const std::string& message)
   CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderingResolution(res, true);
 
   //render splash image
-  BeginRender();
+  const bool begun = BeginRender();
 
-  m_splashImage->AllocResources();
-  m_splashImage->Render();
-  m_splashImage->FreeResources();
+  // The splash is GUI work like any other: admit it through the same composite bracket
+  // CApplication::Render uses. A window system that renders the GUI into its own target (the
+  // Wayland Vulkan GUI frame, the HDR GUI FBO) only accepts GUI draws inside that bracket; outside
+  // it the splash draws reach no target. As in CApplication::Render, a frame that did not begin
+  // or a blocked GUI target draws nothing this time; the next splash update draws again.
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  const auto composite = begun ? winSystem->BeginGuiComposite(true)
+                               : GuiCompositeRenderDisposition::BLOCKED;
+  const bool compositing = composite == GuiCompositeRenderDisposition::COMPOSITED;
+  const bool drawSplash = composite != GuiCompositeRenderDisposition::BLOCKED;
 
-  if (!message.empty())
+  if (drawSplash)
+  {
+    m_splashImage->AllocResources();
+    m_splashImage->Render();
+    m_splashImage->FreeResources();
+  }
+
+  if (drawSplash && !message.empty())
   {
     if (!m_splashMessageLayout)
     {
@@ -128,6 +142,13 @@ void CRenderSystemBase::ShowSplash(const std::string& message)
       float y = height - textHeight - 100;
       m_splashMessageLayout->RenderOutline(width/2, y, 0, 0xFF000000, XBFONT_CENTER_X, width);
     }
+  }
+
+  if (compositing)
+  {
+    winSystem->ObserveGuiRenderExecution(drawSplash);
+    winSystem->EndGuiComposite();
+    winSystem->CompositeGui();
   }
 
   //show it on screen
