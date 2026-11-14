@@ -1957,7 +1957,11 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
 
       // Calculate a window size between 2 and 10ms, 4 continuous requests let the window grow by 1ms
       // When not playing video we allow it to increase to 80ms
-      unsigned int max_sleep = 10;
+      // While video plays the owner admits script threads during its idle waits, so this door is
+      // only a fallback for calls arriving mid-pass. Keep it at the minimum: a grown window (up to
+      // 10 ms after a burst of script calls) delays frame selection by more than a refresh at
+      // high refresh rates and shows as a frame held one refresh too long.
+      unsigned int max_sleep = 2;
       if (!appPlayer->IsPlayingVideo() || appPlayer->IsPausedPlayback())
         max_sleep = 80;
       unsigned int sleepTime = std::max(static_cast<unsigned int>(2),
@@ -2241,6 +2245,17 @@ int CApplication::Run()
     constexpr float IDLE_FEEDBACK_MAXIMUM_BOUND_MS = 50.0f;
     const bool guiActive =
         std::chrono::steady_clock::now() - m_lastGuiRenderExecutionTime < GUI_ACTIVE_HOLD;
+    // The owner holds the GUI guards for its whole iteration and otherwise opens them only in
+    // FrameMove()'s external-call door at the start of the next pass. Script threads that queued
+    // meanwhile then make FrameMove() sleep straight after a wait, delaying frame selection and
+    // the release of held frames. The idle waits below touch no GUI state, so let those threads
+    // take their turn during them, as Process() does for script handoff.
+    const auto admittingScriptThreads = [this](auto&& wait)
+    {
+      CSingleExit exitGfx(CServiceBroker::GetWinSystem()->GetGfxContext());
+      CSingleExit exitFrameMove(m_frameMoveGuard);
+      return wait();
+    };
     const float displayRefreshHz = CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
     const float idleFeedbackBoundMs =
         !guiActive && displayRefreshHz > 0.0f
@@ -2267,8 +2282,9 @@ int CApplication::Run()
         }
       }
       const auto outputWaitStart = std::chrono::steady_clock::now();
-      const auto progress =
-          CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(outputBoundNs);
+      const auto progress = admittingScriptThreads(
+          [outputBoundNs]
+          { return CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(outputBoundNs); });
       if (progress != IdlePresentProgressWait::UNAVAILABLE)
       {
         idleOutputProgressWaited = true;
@@ -2318,17 +2334,12 @@ int CApplication::Run()
              static_cast<uint64_t>(m_bStop), 1,
              appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
              pendingFrameCallbackIdentity});
-      // The owner holds the GUI guards for its whole iteration and only opens FrameMove()'s
-      // external-call door at the start of the next pass. Script threads that queued during
-      // this idle wait would then make FrameMove() sleep (2-10 ms) straight after a held frame's
-      // release, delaying its submission past the compositor latch. This wait only observes
-      // the wake port, so let them take their turn now, as Process() does for script handoff.
-      const auto wakeResult = [&] {
-        CSingleExit exitGfx(CServiceBroker::GetWinSystem()->GetGfxContext());
-        CSingleExit exitFrameMove(m_frameMoveGuard);
-        return appWakePort->WorkAvailable().WaitForChangeForDetailed(
-            wakeGeneration, std::chrono::duration<float, std::milli>{remainingMs});
-      }();
+      const auto wakeResult = admittingScriptThreads(
+          [&]
+          {
+            return appWakePort->WorkAvailable().WaitForChangeForDetailed(
+                wakeGeneration, std::chrono::duration<float, std::milli>{remainingMs});
+          });
       const bool workNotified = wakeResult.notified;
       if (idlePresentPass)
       {
