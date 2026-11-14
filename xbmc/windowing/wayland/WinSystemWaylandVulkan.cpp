@@ -4146,12 +4146,12 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                        (!m_prepareFramePresentationForTesting ||
                                         m_armFrameCallbackForTesting) &&
                                        GetPresentationSurfaceIdentity().has_value();
-  // The initial candidate is the only source of the first compositor callback. If no callback
-  // is outstanding yet, schedule one callback-only commit so Wayland can grant readiness. This
-  // does not authorize feedback creation or native submission; those remain gated by the exact
-  // callback permission consumed above.
-  const bool bootstrapFirstCandidateFrameCallback = firstCandidatePresentation &&
-      !frameCallbackReady && !HasFrameCallbackTraceRequest() && frameCallbackCanBeArmed;
+  // A pass that reaches the first candidate without callback permission has not been through
+  // the render gate (the startup splash, or a pass whose permission a surface replacement
+  // revoked). It only defers. It must not request a callback to obtain permission: with none
+  // outstanding the gate is already open for the next application pass, and the callback of a
+  // buffer-less commit to the never-shown surface may never be delivered, which would close the
+  // gate for good and stall startup before the first frame.
   if (KODI::UTILS::FlightRecorderIsEnabled() && (pqSelected || firstCandidatePresentation))
   {
     const auto descriptionOwner = runtime
@@ -4265,8 +4265,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // presenter can commit its surface. If the attempt is deferred without a commit, cancel
   // this exact request below instead of waiting forever for a nonexistent wl_surface.commit.
   const bool armNativeFrameCallback =
-      (frameCallbackReady || bootstrapFirstCandidateFrameCallback) &&
-      frameCallbackCanBeArmed && !retryFirstCandidateAfterFrameCallback;
+      frameCallbackReady && frameCallbackCanBeArmed && !retryFirstCandidateAfterFrameCallback;
   if (armNativeFrameCallback)
   {
     if (m_armFrameCallbackForTesting)
@@ -4985,7 +4984,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
           ? runtime->WaylandTarget()->Target().Identity().swapchainGeneration
           : 0;
   const char* presenterReason =
-      bootstrapFirstCandidateFrameCallback ? "BOOTSTRAPPING_INITIAL_FRAME_CALLBACK" :
       retryFirstCandidateAfterFrameCallback ? "WAITING_FOR_FIRST_CANDIDATE_OUTPUT" :
       latchWindowHeld ? "HOLDING_FOR_LATCH_WINDOW" :
       retryAfterFrameCallback ? "WAITING_FOR_WSI_IMAGE_FRAME_CALLBACK" :
@@ -5015,8 +5013,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     Decision decision = Decision::OTHER;
     if (!runtime && presentation.active)
       decision = Decision::ACTIVE_RUNTIME_MISSING;
-    else if (bootstrapFirstCandidateFrameCallback)
-      decision = Decision::FIRST_CANDIDATE_CALLBACK_BOOTSTRAP;
     else if (retryFirstCandidateAfterFrameCallback)
       decision = Decision::FIRST_CANDIDATE_OUTPUT_CALLBACK_RETRY;
     else if (retryAfterFrameCallback)
@@ -5197,7 +5193,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // Never replace native presentation feedback or WSI-release ownership with this hint.
   if (armNativeFrameCallback &&
       disposition != VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
-      !bootstrapFirstCandidateFrameCallback &&
       !retryAfterFrameCallback && !retryFirstCandidateAfterFrameCallback)
   {
     if (m_cancelFrameCallbackForTesting)
@@ -5207,7 +5202,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   }
 
   if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE ||
-      retryAfterFrameCallback || bootstrapFirstCandidateFrameCallback)
+      retryAfterFrameCallback)
   {
     const auto commitSurface = GetPresentationSurfaceIdentity();
     const auto issuedUnset = m_pqSurfaceActivation.SdrDescriptionSettlement();
@@ -5282,8 +5277,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   const bool steadyStateIdlePass =
       disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE &&
       runtime != nullptr && !firstCandidatePresentation && !retryAfterFrameCallback &&
-      !retryFirstCandidateAfterFrameCallback && !bootstrapFirstCandidateFrameCallback &&
-      m_runtimeController &&
+      !retryFirstCandidateAfterFrameCallback && m_runtimeController &&
       m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
       m_runtimeController->LatestRequestedGeneration() <=
           m_runtimeController->AdmittedGeneration();

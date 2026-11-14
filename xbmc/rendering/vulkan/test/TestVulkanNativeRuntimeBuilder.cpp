@@ -9935,9 +9935,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(state.presents, 0U)
         << "the fresh successor must wait for its own callback permission";
     EXPECT_EQ(supersededFeedbackRequests, 0U)
-        << "callback bootstrap cannot allocate first-presentation feedback";
-    EXPECT_EQ(supersededCallbackArms, 1U);
-    EXPECT_EQ(supersededCallbackCommits, 1U);
+        << "a pass without callback permission cannot allocate first-presentation feedback";
+    EXPECT_EQ(supersededCallbackArms, 0U)
+        << "the successor's gate opens on the next pass; it needs no callback of its own";
+    EXPECT_EQ(supersededCallbackCommits, 0U);
 
     replacementCallbackReady = true;
     ASSERT_TRUE(system.PrepareRenderFrame());
@@ -10011,9 +10012,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   if (shutdownRace == -6)
   {
     // Startup can reach its exact first-presentation candidate before the application has
-    // consumed any frame-callback permission. With no callback outstanding, the owner must
-    // bootstrap one callback-only surface commit; it must not fabricate feedback or submit a
-    // native image until the callback opens the ordinary presentation gate.
+    // consumed any frame-callback permission. The pass defers: it must not fabricate feedback,
+    // submit a native image, or request a callback. With none outstanding the gate is already
+    // open for the next application pass, while the callback of a buffer-less commit to the
+    // never-shown surface may never be delivered and would close the gate for good.
     // Install the exact surface and geometry represented by the native runtime snapshot. The
     // production callback arm is correctly refused without a current Wayland surface identity;
     // leaving this out would test an impossible platform state rather than startup liveness.
@@ -10050,15 +10052,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
     system.PresentRender(true, false);
     EXPECT_EQ(state.presents, 0U)
-        << "callback bootstrap must not submit before callback permission";
+        << "a pass without callback permission must not submit";
     EXPECT_EQ(feedbackRequests, 0U)
         << "feedback belongs to an actual native presentation attempt";
-    EXPECT_EQ(callbackArms, 1U)
-        << "the no-callback startup candidate must arm one exact callback";
-    EXPECT_EQ(callbackCancels, 0U)
-        << "the bootstrap callback must remain pending through its callback-only commit";
-    EXPECT_EQ(callbackOnlyCommits, 1U)
-        << "the armed callback needs a surface commit to become deliverable";
+    EXPECT_EQ(callbackArms, 0U)
+        << "a callback for the never-shown surface may never arrive";
+    EXPECT_EQ(callbackCancels, 0U);
+    EXPECT_EQ(callbackOnlyCommits, 0U) << "nothing is committed before the first presentation";
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
               VulkanRuntimeGenerationController::FirstPresentationAttemptState::READY);
 
