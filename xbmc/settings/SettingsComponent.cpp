@@ -113,9 +113,16 @@ bool InitDirectoriesLinux(UserDirectoriesLocation loc)
   if (getenv("KODI_BINADDON_PATH"))
     binaddonAltDir = getenv("KODI_BINADDON_PATH");
 
-  const std::string appBinPath = CUtil::GetHomePath(envAppBinHome);
+  // Tests run from the build tree, next to the reference data exported there. Neither the
+  // shell's KODI_HOME / KODI_BIN_HOME nor an installed Kodi at INSTALL_PATH may redirect them:
+  // both usually name an installed, read-only Kodi. KODI_TEST_HOME selects another tree.
+  const bool testLocation = loc == UserDirectoriesLocation::TEST;
+  const std::string appBinPath =
+      CUtil::GetHomePath(testLocation ? "KODI_TEST_HOME" : envAppBinHome);
+  if (testLocation)
+    appPath = appBinPath;
   // overridden by user
-  if (getenv(envAppHome))
+  else if (getenv(envAppHome))
     appPath = getenv(envAppHome);
   else
   {
