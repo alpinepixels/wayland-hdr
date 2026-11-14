@@ -1123,3 +1123,30 @@ TEST(LibplaceboRendererSlotsTest, ShutdownContainsUnimportedResourcesWithoutForg
   EXPECT_TRUE(reused.handle.generation > first.handle.generation ||
               reused.handle.index != first.handle.index);
 }
+
+TEST(LibplaceboRendererSlotsTest, OneSourceHandleCanOwnTwoIndependentFieldExecutions)
+{
+  CLibplaceboRendererSlots slots(2);
+  const auto resources = SinglePrimary();
+  const auto first = slots.ReserveCurrentExecution(resources, Context());
+  const auto second = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(first.IsAccepted());
+  ASSERT_TRUE(second.IsAccepted());
+  EXPECT_NE(first.handle, second.handle);
+
+  const auto firstSnapshot = slots.Snapshot(first.handle);
+  const auto secondSnapshot = slots.Snapshot(second.handle);
+  ASSERT_TRUE(firstSnapshot);
+  ASSERT_TRUE(secondSnapshot);
+  EXPECT_EQ(firstSnapshot->presentationIdentity, resources.presentationIdentity);
+  EXPECT_EQ(secondSnapshot->presentationIdentity, resources.presentationIdentity);
+  EXPECT_EQ(firstSnapshot->resources.primary.primaryHandle, resources.primary.primaryHandle);
+  EXPECT_EQ(secondSnapshot->resources.primary.primaryHandle, resources.primary.primaryHandle);
+
+  const auto matching = slots.FindSlotsForPresentation(*resources.primary.primaryHandle, Context());
+  ASSERT_EQ(matching.size(), 2U);
+  EXPECT_EQ(matching[0], first.handle);
+  EXPECT_EQ(matching[1], second.handle);
+  EXPECT_EQ(slots.FindSlotForPresentation(*resources.primary.primaryHandle, Context()),
+            first.handle);
+}

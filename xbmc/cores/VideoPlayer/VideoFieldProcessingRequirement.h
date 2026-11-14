@@ -17,6 +17,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <utility>
 
 namespace KODI::VIDEO
 {
@@ -102,6 +103,8 @@ struct VideoFieldSampleIdentity
   VideoPictureIdentity picture;
   uint8_t ordinal{0};
 
+  [[nodiscard]] constexpr bool operator==(const VideoFieldSampleIdentity&) const noexcept = default;
+
   [[nodiscard]] constexpr bool IsStructurallyValid() const noexcept
   {
     return picture.IsValid() && ordinal < 2;
@@ -111,6 +114,8 @@ struct VideoFieldSampleIdentity
 struct VideoFieldSequencePair
 {
   std::array<VideoFieldSampleIdentity, 2> fields{};
+
+  [[nodiscard]] constexpr bool operator==(const VideoFieldSequencePair&) const noexcept = default;
 
   [[nodiscard]] static constexpr bool SamePicture(const VideoPictureIdentity& left,
                                                    const VideoPictureIdentity& right) noexcept
@@ -246,6 +251,8 @@ struct VideoFieldExecutionSample
   VideoSourceFieldOrder sourceOrder{VideoSourceFieldOrder::UNKNOWN};
   VideoFieldTimestamp timestamp;
 
+  [[nodiscard]] constexpr bool operator==(const VideoFieldExecutionSample&) const noexcept = default;
+
   [[nodiscard]] constexpr bool IsTopField() const noexcept
   {
     return (identity.ordinal == 0 && sourceOrder == VideoSourceFieldOrder::TOP_FIRST) ||
@@ -286,6 +293,8 @@ struct VideoFieldProcessingRequirement
       VideoFieldFactsAvailability::NOT_PROVIDED};
   VideoFieldFactsOrigin fieldTimestampOrigin{VideoFieldFactsOrigin::NONE};
   std::optional<VideoFieldTimestampPair> fieldTimestamps;
+
+  [[nodiscard]] bool operator==(const VideoFieldProcessingRequirement&) const noexcept = default;
 
   [[nodiscard]] bool IsStructurallyValidFor(const VideoPictureIdentity& identity,
                                              SourceScanMode scanMode) const noexcept
@@ -540,6 +549,55 @@ MakeResolvedVideoFieldProcessingRequirement(
                                    requirement.sourceScan.fieldOrder,
                                    requirement.fieldTimestamps->fields[ordinal]};
   return sample.IsStructurallyValid() ? std::optional{sample} : std::nullopt;
+}
+
+/*!
+ * \brief Immutable identity of one qualified output operation derived from a source picture.
+ *
+ * Both Bob outputs retain the same decoded source identity and differ by their exact field
+ * sample. The complete qualification travels with the operation so a backend cannot replace
+ * field order, cadence, or timestamp after RenderManager selects it.
+ */
+struct VideoFieldOutputOperationIdentity
+{
+  VideoPictureIdentity source;
+  uint64_t rendererExecutionGeneration{};
+  uint64_t runtimeGeneration{};
+  VideoFieldProcessingRequirement qualification;
+  VideoFieldExecutionSample sample;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    if (!source.IsPresentationAdmissible() || rendererExecutionGeneration == 0 ||
+        runtimeGeneration == 0 ||
+        !qualification.IsStructurallyValidFor(source, SourceScanMode::INTERLACED) ||
+        !qualification.HasCompleteRequiredFieldFacts() ||
+        qualification.deinterlace != VideoScanDeinterlaceIntent::RENDER_BOB ||
+        !sample.IsStructurallyValid() || sample.identity.picture != source)
+      return false;
+
+    const auto exact = ResolveVideoFieldExecutionSample(qualification, source,
+                                                         sample.identity.ordinal);
+    return exact && *exact == sample;
+  }
+
+  [[nodiscard]] bool operator==(const VideoFieldOutputOperationIdentity&) const noexcept = default;
+};
+
+[[nodiscard]] inline std::optional<VideoFieldOutputOperationIdentity>
+MakeVideoFieldOutputOperationIdentity(const VideoFieldProcessingRequirement& qualification,
+                                      const VideoPictureIdentity& source,
+                                      uint64_t rendererExecutionGeneration,
+                                      uint64_t runtimeGeneration,
+                                      uint8_t ordinal) noexcept
+{
+  const auto sample = ResolveVideoFieldExecutionSample(qualification, source, ordinal);
+  if (!sample)
+    return std::nullopt;
+
+  VideoFieldOutputOperationIdentity identity{source, rendererExecutionGeneration,
+                                             runtimeGeneration, qualification, *sample};
+  return identity.IsValid() ? std::optional{std::move(identity)} : std::nullopt;
 }
 
 } // namespace KODI::VIDEO

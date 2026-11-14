@@ -133,6 +133,47 @@ TEST(TestVideoFieldProcessingRequirement, Bob5994UsesExactRationalFieldInterval)
   EXPECT_EQ(fractionalPts->fields[1].ticks, 150'150);
 }
 
+TEST(TestVideoFieldProcessingRequirement, FieldOutputOperationsKeepSourceAndFieldIdentityExact)
+{
+  const VideoPictureIdentity source{7, 44, 9};
+  const auto scan = MakeVideoSourceScanStateFromFrame(true, false);
+  const auto requirement = MakeVideoFieldProcessingRequirement(
+      scan, MakeVideoExecutionScanStateFromSource(scan),
+      MakeVideoSourceTemporalState(25, 1, false, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB, source, 2'000'000);
+
+  const auto first = MakeVideoFieldOutputOperationIdentity(requirement, source, 13, 27, 0);
+  const auto second = MakeVideoFieldOutputOperationIdentity(requirement, source, 13, 27, 1);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  EXPECT_TRUE(first->IsValid());
+  EXPECT_TRUE(second->IsValid());
+  EXPECT_EQ(first->source, source);
+  EXPECT_EQ(second->source, source);
+  EXPECT_EQ(first->sample.identity.ordinal, 0);
+  EXPECT_EQ(second->sample.identity.ordinal, 1);
+  EXPECT_FALSE(first->sample.IsTopField());
+  EXPECT_TRUE(second->sample.IsTopField());
+  EXPECT_NE(first->sample.timestamp, second->sample.timestamp);
+  EXPECT_EQ(first->qualification, requirement);
+  EXPECT_NE(*first, *second);
+
+  auto staleSource = *first;
+  staleSource.source.sequence++;
+  EXPECT_FALSE(staleSource.IsValid());
+  auto staleRenderer = *first;
+  staleRenderer.rendererExecutionGeneration++;
+  EXPECT_TRUE(staleRenderer.IsValid());
+  EXPECT_NE(staleRenderer, *first);
+  auto alteredTimestamp = *first;
+  alteredTimestamp.sample.timestamp.ticks++;
+  EXPECT_FALSE(alteredTimestamp.IsValid());
+  auto alteredQualification = *first;
+  alteredQualification.qualification.sourceTemporal.nominalRate.rate = 50;
+  EXPECT_FALSE(alteredQualification.IsValid());
+  EXPECT_FALSE(MakeVideoFieldOutputOperationIdentity(requirement, source, 13, 27, 2));
+}
+
 TEST(TestVideoFieldProcessingRequirement, RendererDoublePassResolvesOtherIntentToBob)
 {
   const auto source = MakeVideoSourceScanStateFromFrame(true, false);

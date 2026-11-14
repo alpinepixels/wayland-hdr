@@ -189,9 +189,14 @@ public:
 
   void Invalidate();
   [[nodiscard]] bool RetireSource(const VideoPictureIdentity& source);
+  [[nodiscard]] bool RetireOutput(
+      const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation);
 
   [[nodiscard]] const VulkanCompletedVideoTarget* FindExact(
       const VideoPictureIdentity& source) const noexcept;
+  [[nodiscard]] const VulkanCompletedVideoTarget* FindExact(
+      const VideoPictureIdentity& source,
+      const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation) const noexcept;
   //! Exact completed publication eligible for the supplied semantic CURRENT identity.
   //! This is a read-only lookup: it neither reconciles producer work nor changes publication.
   [[nodiscard]] const VulkanCompletedVideoTarget* FindExactCurrent(
@@ -200,6 +205,23 @@ public:
     if (!current.IsCurrent() || !current.workTicket)
       return nullptr;
     const auto* const target = FindExact(current.identity);
+    return target && target->IsStructurallyValid() && target->source == current.identity &&
+                   target->workTicket == current.workTicket
+               ? target
+               : nullptr;
+  }
+
+  [[nodiscard]] const VulkanCompletedVideoTarget* FindExactCurrent(
+      const KODI::VIDEO::VideoPresentationInfo& current,
+      const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation) const noexcept
+  {
+    if (!current.IsCurrent() || !current.workTicket || !operation.IsValid() ||
+        current.identity != operation.source ||
+        current.workTicket->rendererExecutionGeneration !=
+            operation.rendererExecutionGeneration ||
+        current.workTicket->runtimeGeneration != operation.runtimeGeneration)
+      return nullptr;
+    const auto* const target = FindExact(current.identity, operation);
     return target && target->IsStructurallyValid() && target->source == current.identity &&
                    target->workTicket == current.workTicket
                ? target
@@ -224,6 +246,11 @@ public:
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquireStableRead(
       const GraphicsExecutionContextIdentity& context,
       const VideoPictureIdentity& source,
+      VulkanCompletionAuthority& completion,
+      VulkanCompletedVideoTargetReadLease& lease) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquireStableReadForOutput(
+      const GraphicsExecutionContextIdentity& context,
+      const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation,
       VulkanCompletionAuthority& completion,
       VulkanCompletedVideoTargetReadLease& lease) noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquirePreparationRead(
@@ -289,6 +316,12 @@ private:
   };
 
   void AbandonRead(VulkanCompletedVideoTargetReadLease& lease) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquireStableReadImpl(
+      const GraphicsExecutionContextIdentity& context,
+      const VideoPictureIdentity& source,
+      const KODI::VIDEO::VideoFieldOutputOperationIdentity* operation,
+      VulkanCompletionAuthority& completion,
+      VulkanCompletedVideoTargetReadLease& lease) noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus ReleasePreparationRead(
       VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus MarkPreparationReadPending(

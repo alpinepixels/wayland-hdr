@@ -130,6 +130,8 @@ struct VideoSourceScanState
   VideoSourceFactOrigin scanOrigin{VideoSourceFactOrigin::UNRESOLVED};
   VideoSourceFactOrigin fieldOrderOrigin{VideoSourceFactOrigin::UNRESOLVED};
 
+  [[nodiscard]] constexpr bool operator==(const VideoSourceScanState&) const noexcept = default;
+
   [[nodiscard]] constexpr bool IsStructurallyValid() const noexcept
   {
     const bool scanResolved =
@@ -231,6 +233,8 @@ struct VideoSourceRationalRate
   int64_t scale{0};
   VideoSourceFactOrigin origin{VideoSourceFactOrigin::UNRESOLVED};
 
+  [[nodiscard]] constexpr bool operator==(const VideoSourceRationalRate&) const noexcept = default;
+
   [[nodiscard]] constexpr bool IsStructurallyValid() const noexcept
   {
     const bool resolved = rate > 0 && scale > 0;
@@ -279,6 +283,8 @@ struct VideoSourceTemporalState
   int frameRepeatPict{0};
   VideoSourceFactOrigin frameRepeatPictOrigin{
       VideoSourceFactOrigin::UNRESOLVED};
+
+  [[nodiscard]] constexpr bool operator==(const VideoSourceTemporalState&) const noexcept = default;
 
   [[nodiscard]] constexpr bool IsStructurallyValid() const noexcept
   {

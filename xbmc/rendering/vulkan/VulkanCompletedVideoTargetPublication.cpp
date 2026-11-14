@@ -179,7 +179,33 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
     const VulkanCompletedVideoTargetCandidate& candidate,
     const VideoSourceLifetimeIdentity& currentLifetime)
 {
+  if (candidate.work.fieldRealization.outputOperation)
+  {
+    const auto& operation = *candidate.work.fieldRealization.outputOperation;
+    if (!operation.IsValid() || operation.source != candidate.source)
+      return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
+    const auto existingOperation = std::find_if(
+        m_retained.cbegin(), m_retained.cend(), [&](const RetainedPublication& entry)
+        {
+          return entry.target.fieldOutputOperation == operation;
+        });
+    if (existingOperation != m_retained.cend())
+    {
+      const bool samePublication = existingOperation->work == candidate.work &&
+                                   existingOperation->target.targetGeneration ==
+                                       candidate.targetGeneration &&
+                                   existingOperation->target.imageGeneration ==
+                                       candidate.imageGeneration &&
+                                   existingOperation->target.producerCompletion.semaphore ==
+                                       candidate.producerCompletion.semaphore &&
+                                   existingOperation->target.producerCompletion.timelineValue ==
+                                       candidate.producerCompletion.timelineValue;
+      return samePublication ? VulkanCompletedVideoTargetPublicationStatus::ALREADY_CURRENT
+                             : VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
+    }
+  }
   if (m_current && SameSource(m_current->source, candidate.source) &&
+      m_current->fieldOutputOperation == candidate.work.fieldRealization.outputOperation &&
       m_current->producerCompletion.semaphore == candidate.producerCompletion.semaphore &&
       m_current->producerCompletion.timelineValue == candidate.producerCompletion.timelineValue)
     return VulkanCompletedVideoTargetPublicationStatus::ALREADY_CURRENT;
@@ -240,7 +266,8 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
                                        candidate.signalEnvelope,
                                        candidate.producerCompletion,
                                        candidate.signalEnvelopePolicy,
-                                       candidate.workTicket};
+                                       candidate.workTicket,
+                                       candidate.work.fieldRealization.outputOperation};
   if (!completed.IsStructurallyValid())
     return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
   if (!pool.PromoteStable(candidate.work,
@@ -249,7 +276,13 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
 
   m_pool = &pool;
   m_retained.push_back({completed, candidate.work, &pool});
-  m_current = std::move(completed);
+  // CURRENT's legacy accessor is source-only and several established runtime
+  // consumers still use it without an operation selector. A field result must
+  // therefore never become an implicit choice for those consumers.
+  if (completed.fieldOutputOperation)
+    m_current.reset();
+  else
+    m_current = std::move(completed);
   return VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
 }
 
@@ -349,7 +382,8 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
                                        candidate.signalEnvelope,
                                        candidate.producerCompletion,
                                        candidate.signalEnvelopePolicy,
-                                       candidate.workTicket};
+                                       candidate.workTicket,
+                                       candidate.work.fieldRealization.outputOperation};
   if (!completed.IsStructurallyValid())
     return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
   m_retained.push_back({completed, candidate.work, &pool});
@@ -410,21 +444,26 @@ bool VulkanCompletedVideoTargetPublication::RetireSource(
       m_retained.size(), m_current ? m_current->source.epoch : 0,
       m_current ? m_current->source.sequence : 0,
       m_current ? m_current->source.timelineGeneration : 0);
-  const auto retained = std::find_if(m_retained.begin(), m_retained.end(),
-                                     [&](const RetainedPublication& entry)
-                                     { return SameSource(entry.target.source, source); });
   const bool hasPrepared = m_prepared && SameSource(m_prepared->candidate.source, source);
-  if (retained == m_retained.end() && !hasPrepared)
+  const bool hasRetained = std::any_of(m_retained.begin(), m_retained.end(),
+                                      [&](const RetainedPublication& entry)
+                                      { return SameSource(entry.target.source, source); });
+  if (!hasRetained && !hasPrepared)
     return false;
 
-  if (retained != m_retained.end())
+  for (auto retained = m_retained.begin(); retained != m_retained.end();)
   {
+    if (!SameSource(retained->target.source, source))
+    {
+      ++retained;
+      continue;
+    }
     if (retained->pool)
       retained->pool->InvalidateStable(retained->work);
-    if (m_current && SameSource(m_current->source, source))
-      m_current.reset();
-    m_retained.erase(retained);
+    retained = m_retained.erase(retained);
   }
+  if (m_current && SameSource(m_current->source, source))
+    m_current.reset();
   if (hasPrepared)
   {
     if (m_pool)
@@ -437,12 +476,59 @@ bool VulkanCompletedVideoTargetPublication::RetireSource(
   return true;
 }
 
+bool VulkanCompletedVideoTargetPublication::RetireOutput(
+    const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation)
+{
+  if (!operation.IsValid())
+    return false;
+  const auto retained = std::find_if(m_retained.begin(), m_retained.end(),
+                                     [&](const RetainedPublication& entry)
+                                     {
+                                       return entry.target.fieldOutputOperation == operation;
+                                     });
+  if (retained == m_retained.end())
+    return false;
+
+  if (retained->pool)
+    retained->pool->InvalidateStable(retained->work);
+  const bool wasCurrent = m_current && m_current->fieldOutputOperation == operation;
+  m_retained.erase(retained);
+  if (wasCurrent)
+  {
+    m_current.reset();
+    if (!m_retained.empty())
+      m_current = m_retained.back().target;
+  }
+  if (m_retained.empty() && !m_prepared && m_pendingReads.empty() &&
+      m_pendingPreparationReads.empty() && !m_preparationReadActive)
+    m_pool = nullptr;
+  return true;
+}
+
 const VulkanCompletedVideoTarget* VulkanCompletedVideoTargetPublication::FindExact(
     const VideoPictureIdentity& source) const noexcept
 {
   const auto retained = std::find_if(m_retained.cbegin(), m_retained.cend(),
                                      [&](const RetainedPublication& entry)
-                                     { return SameSource(entry.target.source, source); });
+                                     {
+                                       return SameSource(entry.target.source, source) &&
+                                              !entry.target.fieldOutputOperation;
+                                     });
+  return retained == m_retained.cend() ? nullptr : &retained->target;
+}
+
+const VulkanCompletedVideoTarget* VulkanCompletedVideoTargetPublication::FindExact(
+    const VideoPictureIdentity& source,
+    const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation) const noexcept
+{
+  if (!operation.IsValid() || operation.source != source)
+    return nullptr;
+  const auto retained = std::find_if(m_retained.cbegin(), m_retained.cend(),
+                                     [&](const RetainedPublication& entry)
+                                     {
+                                       return SameSource(entry.target.source, source) &&
+                                              entry.target.fieldOutputOperation == operation;
+                                     });
   return retained == m_retained.cend() ? nullptr : &retained->target;
 }
 
@@ -452,12 +538,42 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Acqu
     VulkanCompletionAuthority& completion,
     VulkanCompletedVideoTargetReadLease& lease) noexcept
 {
+  return AcquireStableReadImpl(context, source, nullptr, completion, lease);
+}
+
+VulkanCompletedVideoTargetReadStatus
+VulkanCompletedVideoTargetPublication::AcquireStableReadForOutput(
+    const GraphicsExecutionContextIdentity& context,
+    const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation,
+    VulkanCompletionAuthority& completion,
+    VulkanCompletedVideoTargetReadLease& lease) noexcept
+{
+  if (!operation.IsValid())
+  {
+    lease = {};
+    return VulkanCompletedVideoTargetReadStatus::INVALID_CURRENT;
+  }
+  return AcquireStableReadImpl(context, operation.source, &operation, completion, lease);
+}
+
+VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::AcquireStableReadImpl(
+    const GraphicsExecutionContextIdentity& context,
+    const VideoPictureIdentity& source,
+    const KODI::VIDEO::VideoFieldOutputOperationIdentity* operation,
+    VulkanCompletionAuthority& completion,
+    VulkanCompletedVideoTargetReadLease& lease) noexcept
+{
   lease = {};
   if (!m_pool)
     return VulkanCompletedVideoTargetReadStatus::INVALID_CURRENT;
   const auto retained = std::find_if(m_retained.begin(), m_retained.end(),
                                      [&](const RetainedPublication& entry)
-                                     { return SameSource(entry.target.source, source); });
+                                     {
+                                       return SameSource(entry.target.source, source) &&
+                                              entry.target.fieldOutputOperation ==
+                                                  (operation ? std::optional{*operation}
+                                                             : std::nullopt);
+                                     });
   if (retained == m_retained.end())
     return m_retained.empty() ? VulkanCompletedVideoTargetReadStatus::INVALID_CURRENT
                               : VulkanCompletedVideoTargetReadStatus::STALE_SOURCE;
@@ -581,7 +697,8 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Acqu
                                       candidate.signalEnvelope,
                                       candidate.producerCompletion,
                                       candidate.signalEnvelopePolicy,
-                                      candidate.workTicket};
+                                      candidate.workTicket,
+                                      candidate.work.fieldRealization.outputOperation};
   if (!prepared.IsStructurallyValid())
   {
     static_cast<void>(targetLease.Cancel());

@@ -409,6 +409,23 @@ std::optional<RendererSlotHandle> CLibplaceboRendererSlots::FindSlotForPresentat
   return std::nullopt;
 }
 
+std::vector<RendererSlotHandle> CLibplaceboRendererSlots::FindSlotsForPresentation(
+    const RenderFrameHandle& presentationHandle,
+    const GraphicsExecutionContextIdentity& context) const
+{
+  std::vector<RendererSlotHandle> handles;
+  for (const auto& record : m_slots)
+  {
+    if (!record.occupancy || record.state == RendererSlotLifecycleState::FREE)
+      continue;
+    const auto& slot = *record.occupancy;
+    if (slot.executionContext == context &&
+        slot.resources.primary.primaryHandle == presentationHandle)
+      handles.push_back(slot.handle);
+  }
+  return handles;
+}
+
 void CLibplaceboRendererSlots::ClearStagedSubmission(
     const RendererSlotHandle& handle, const GraphicsExecutionContextIdentity& context)
 {

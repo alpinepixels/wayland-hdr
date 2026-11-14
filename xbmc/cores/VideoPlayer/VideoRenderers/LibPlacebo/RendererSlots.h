@@ -356,6 +356,9 @@ public:
   [[nodiscard]] std::optional<RendererSlotHandle> FindSlotForPresentation(
       const RenderFrameHandle& presentationHandle,
       const GraphicsExecutionContextIdentity& context) const;
+  [[nodiscard]] std::vector<RendererSlotHandle> FindSlotsForPresentation(
+      const RenderFrameHandle& presentationHandle,
+      const GraphicsExecutionContextIdentity& context) const;
   void ClearStagedSubmission(const RendererSlotHandle& handle,
                              const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] RendererSlotTransitionStatus RetireImportedResource(

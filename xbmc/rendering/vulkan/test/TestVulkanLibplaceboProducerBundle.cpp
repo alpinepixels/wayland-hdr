@@ -67,6 +67,9 @@ struct State
   VkResult counterResult{VK_SUCCESS};
   pl_fmt_t targetFormat{};
   pl_tex_t targetTexture{};
+  uintptr_t targetImageCount{};
+  uintptr_t targetMemoryCount{};
+  uintptr_t targetViewCount{};
 };
 
 State* g_state{};
@@ -263,7 +266,7 @@ VKAPI_ATTR void VKAPI_CALL GetMemory(VkPhysicalDevice,
 VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice, const VkImageCreateInfo*,
                                             const VkAllocationCallbacks*, VkImage* output)
 {
-  *output = reinterpret_cast<VkImage>(0x101);
+  *output = reinterpret_cast<VkImage>(uintptr_t{0x101} + g_state->targetImageCount++);
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice, VkImage, const VkAllocationCallbacks*) {}
@@ -274,7 +277,7 @@ VKAPI_ATTR void VKAPI_CALL GetRequirements(VkDevice, VkImage, VkMemoryRequiremen
 VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice, const VkMemoryAllocateInfo*,
                                         const VkAllocationCallbacks*, VkDeviceMemory* output)
 {
-  *output = reinterpret_cast<VkDeviceMemory>(0x102);
+  *output = reinterpret_cast<VkDeviceMemory>(uintptr_t{0x102} + g_state->targetMemoryCount++);
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL Free(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
@@ -285,7 +288,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Bind(VkDevice, VkImage, VkDeviceMemory, VkDeviceS
 VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice, const VkImageViewCreateInfo*,
                                           const VkAllocationCallbacks*, VkImageView* output)
 {
-  *output = reinterpret_cast<VkImageView>(0x103);
+  *output = reinterpret_cast<VkImageView>(uintptr_t{0x103} + g_state->targetViewCount++);
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL DestroyView(VkDevice, VkImageView, const VkAllocationCallbacks*) {}
@@ -1180,6 +1183,194 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   EXPECT_EQ(state.rendererDestroyCalls, 1)
       << "the renderer is destroyed once when its owning producer bundle ends";
   EXPECT_EQ(importer.releases, 2);
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     ExecuteProductionCarriesExactBobOutputOperationIntoRendererWork)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto request = MakeRequest(device);
+  auto result = VulkanLibplaceboProducerBundle::Create(request);
+  ASSERT_TRUE(result.Succeeded());
+  auto bundle = std::move(result.bundle);
+  SourceImporter importer;
+
+  auto color = Request();
+  color.scanMode = SourceScanMode::INTERLACED;
+  const auto sourceScan = MakeVideoSourceScanStateFromFrame(true, true);
+  color.fieldRequirement = MakeVideoFieldProcessingRequirement(
+      sourceScan, MakeVideoExecutionScanStateFromSource(sourceScan),
+      MakeVideoSourceTemporalState(25, 1, false, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB, color.identity, 2'000'000);
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+
+  const RendererFieldRealizationIdentity field{RendererFieldSelection::TOP,
+                                                RendererFieldPass::FIELD0};
+  const auto rendered = bundle->ExecuteProduction(
+      picture, QualifiedVideoExecution::Process(color), field, color, importer, 320, 180, 47);
+  ASSERT_EQ(rendered.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(rendered.work.fieldRealization.outputOperation);
+  const auto expected = MakeVideoFieldOutputOperationIdentity(
+      color.fieldRequirement, picture.identity, color.rendererExecutionGeneration, 47, 0);
+  ASSERT_TRUE(expected);
+  EXPECT_EQ(rendered.work.fieldRealization.outputOperation, expected);
+  EXPECT_EQ(rendered.work.fieldRealization.pass, RendererFieldPass::FIELD0);
+  EXPECT_EQ(rendered.work.fieldRealization.field, RendererFieldSelection::TOP);
+  EXPECT_EQ(rendered.work.resource.primaryHandle, color.handle);
+  EXPECT_EQ(state.renderCalls, 1U);
+
+  bundle.reset();
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     ExecuteProductionRejectsFieldOutputWhoseParityDisagreesWithQualifiedSample)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto request = MakeRequest(device);
+  auto result = VulkanLibplaceboProducerBundle::Create(request);
+  ASSERT_TRUE(result.Succeeded());
+  auto bundle = std::move(result.bundle);
+  SourceImporter importer;
+
+  auto color = Request();
+  color.scanMode = SourceScanMode::INTERLACED;
+  const auto sourceScan = MakeVideoSourceScanStateFromFrame(true, true);
+  color.fieldRequirement = MakeVideoFieldProcessingRequirement(
+      sourceScan, MakeVideoExecutionScanStateFromSource(sourceScan),
+      MakeVideoSourceTemporalState(25, 1, false, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB, color.identity, 2'000'000);
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+
+  const RendererFieldRealizationIdentity mismatched{RendererFieldSelection::BOTTOM,
+                                                     RendererFieldPass::FIELD0};
+  const auto rejected = bundle->ExecuteProduction(
+      picture, QualifiedVideoExecution::Process(color), mismatched, color, importer, 320, 180, 47);
+  EXPECT_EQ(rejected.status, LibplaceboOperationStatus::INVALID_REQUEST);
+  EXPECT_EQ(rejected.rejectionPredicate, "FIELD_OUTPUT_OPERATION_NOT_QUALIFIED");
+  EXPECT_EQ(state.renderCalls, 0U);
+
+  bundle.reset();
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest,
+     ExecutesAndPublishesBothBobOperationsBeforeRetiringTheirSharedSource)
+{
+  State state;
+  g_state = &state;
+  auto device = MakeDevice();
+  auto request = MakeRequest(device);
+  request.targetPoolCapacity = 2;
+  auto result = VulkanLibplaceboProducerBundle::Create(request);
+  ASSERT_TRUE(result.Succeeded());
+  auto bundle = std::move(result.bundle);
+  SourceImporter importer;
+
+  auto color = Request();
+  color.scanMode = SourceScanMode::INTERLACED;
+  const auto sourceScan = MakeVideoSourceScanStateFromFrame(true, true);
+  color.fieldRequirement = MakeVideoFieldProcessingRequirement(
+      sourceScan, MakeVideoExecutionScanStateFromSource(sourceScan),
+      MakeVideoSourceTemporalState(25, 1, false, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB, color.identity, 2'000'000);
+  ASSERT_TRUE(color.fieldRequirement.HasCompleteRequiredFieldFacts());
+  VideoPicture picture;
+  picture.identity = color.identity;
+  picture.sourceColorState = color.source;
+
+  const auto field0Operation = MakeVideoFieldOutputOperationIdentity(
+      color.fieldRequirement, picture.identity, color.rendererExecutionGeneration,
+      47, 0);
+  const auto field1Operation = MakeVideoFieldOutputOperationIdentity(
+      color.fieldRequirement, picture.identity, color.rendererExecutionGeneration,
+      47, 1);
+  ASSERT_TRUE(field0Operation);
+  ASSERT_TRUE(field1Operation);
+  EXPECT_TRUE(field0Operation->sample.IsTopField());
+  EXPECT_FALSE(field1Operation->sample.IsTopField());
+  EXPECT_EQ(field0Operation->sample.timestamp, color.fieldRequirement.fieldTimestamps->fields[0]);
+  EXPECT_EQ(field1Operation->sample.timestamp, color.fieldRequirement.fieldTimestamps->fields[1]);
+  EXPECT_LT(field0Operation->sample.timestamp.ticks, field1Operation->sample.timestamp.ticks);
+
+  const auto execution = QualifiedVideoExecution::Process(color);
+  const GuiCompositionColorDomain outputColor{GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                               GuiColorTransfer::LINEAR,
+                                               GuiColorDomainQualification::QUALIFIED};
+  const RendererFieldRealizationIdentity field0{RendererFieldSelection::TOP,
+                                                 RendererFieldPass::FIELD0,
+                                                 field0Operation};
+  const auto first = bundle->ExecuteProduction(picture, execution, field0, color, importer,
+                                                320, 180, 47);
+  ASSERT_EQ(first.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_EQ(first.work.fieldRealization.outputOperation, field0Operation);
+  const auto firstMarker = state.submittedMarker;
+  ASSERT_NE(firstMarker, 0U);
+  state.completionCounter = firstMarker;
+  const auto firstCompletion = ReconcileAtIdentityLifetime(*bundle, picture.identity, outputColor);
+  ASSERT_EQ(firstCompletion.status, RendererCompletionReconcileStatus::SUCCESS);
+  const auto* firstTarget = bundle->Publication().FindExact(picture.identity, *field0Operation);
+  ASSERT_NE(firstTarget, nullptr);
+  const auto firstTargetGeneration = firstTarget->targetGeneration;
+  const auto firstImageGeneration = firstTarget->imageGeneration;
+  const auto firstImage = firstTarget->image;
+
+  const RendererFieldRealizationIdentity field1{RendererFieldSelection::BOTTOM,
+                                                 RendererFieldPass::FIELD1,
+                                                 field1Operation};
+  const auto second = bundle->ExecuteProduction(picture, execution, field1, color, importer,
+                                                 320, 180, 47);
+  ASSERT_EQ(second.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_EQ(second.work.fieldRealization.outputOperation, field1Operation);
+  EXPECT_NE(second.work.slot, first.work.slot);
+  const auto secondMarker = state.submittedMarker;
+  ASSERT_GT(secondMarker, firstMarker);
+  state.completionCounter = secondMarker;
+  const auto secondCompletion = ReconcileAtIdentityLifetime(*bundle, picture.identity, outputColor);
+  ASSERT_EQ(secondCompletion.status, RendererCompletionReconcileStatus::SUCCESS);
+
+  const auto* publishedField0 = bundle->Publication().FindExact(picture.identity, *field0Operation);
+  const auto* publishedField1 = bundle->Publication().FindExact(picture.identity, *field1Operation);
+  ASSERT_NE(publishedField0, nullptr);
+  ASSERT_NE(publishedField1, nullptr);
+  EXPECT_EQ(publishedField0->source, picture.identity);
+  EXPECT_EQ(publishedField1->source, picture.identity);
+  EXPECT_EQ(publishedField0->fieldOutputOperation, field0Operation);
+  EXPECT_EQ(publishedField1->fieldOutputOperation, field1Operation);
+  EXPECT_NE(publishedField0->targetGeneration, publishedField1->targetGeneration);
+  EXPECT_NE(publishedField0->imageGeneration, publishedField1->imageGeneration);
+  EXPECT_NE(publishedField0->image, publishedField1->image);
+  EXPECT_EQ(publishedField0->targetGeneration, firstTargetGeneration);
+  EXPECT_EQ(publishedField0->imageGeneration, firstImageGeneration);
+  EXPECT_EQ(publishedField0->image, firstImage);
+  EXPECT_EQ(publishedField0->workTicket, publishedField1->workTicket);
+  EXPECT_EQ(bundle->Publication().FindExact(picture.identity), nullptr)
+      << "source-only lookup cannot choose a field output";
+  EXPECT_EQ(state.sourceImportCalls, 2);
+  EXPECT_EQ(importer.releases, 0)
+      << "the original source stays imported while both field work records are live";
+  ASSERT_EQ(bundle->Slots().FindSlotsForPresentation(color.handle, device.ExecutionContext()).size(),
+            2U);
+
+  ASSERT_EQ(bundle->RetireRendererFrame(color.handle, RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  EXPECT_EQ(bundle->Publication().FindExact(picture.identity, *field0Operation), nullptr);
+  EXPECT_EQ(bundle->Publication().FindExact(picture.identity, *field1Operation), nullptr);
+  EXPECT_EQ(bundle->ReleaseRendererFrame(color.handle, importer, importer),
+            RendererReleaseStatus::RELEASED);
+  EXPECT_EQ(importer.releases, 2);
+  EXPECT_TRUE(bundle->Slots().FindSlotsForPresentation(color.handle, device.ExecutionContext()).empty());
+
+  bundle.reset();
   g_state = nullptr;
 }
 

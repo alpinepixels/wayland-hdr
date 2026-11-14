@@ -690,6 +690,44 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     return result;
   }
 
+  // A Vulkan Bob output is one exact operation derived from the same decoded
+  // source picture. Carry that central qualification and its selected sample
+  // into RendererWorkIdentity before target reservation; never infer parity
+  // or timing from Vulkan-specific facts here.
+  if (field.pass == RendererFieldPass::FIELD0 || field.pass == RendererFieldPass::FIELD1)
+  {
+    const uint8_t ordinal = field.pass == RendererFieldPass::FIELD0 ? 0 : 1;
+    const auto operation = MakeVideoFieldOutputOperationIdentity(
+        color.fieldRequirement, picture.identity, execution.RendererExecutionGeneration(),
+        runtimeGeneration, ordinal);
+    if (!operation ||
+        field.field != (operation->sample.IsTopField() ? RendererFieldSelection::TOP
+                                                       : RendererFieldSelection::BOTTOM) ||
+        (field.outputOperation && *field.outputOperation != *operation))
+    {
+      RecordInvalidRequest(picture, execution, color, runtimeGeneration,
+                           "FIELD_OUTPUT_OPERATION_NOT_QUALIFIED",
+                           static_cast<uint16_t>(
+                               KODI::UTILS::FlightVideoInvalidRequestBoundary::PRODUCER_INITIAL_GUARD),
+                           static_cast<uint16_t>(LibplaceboOperationStatus::INVALID_REQUEST), nullptr,
+                           nullptr);
+      auto result = invalid(LibplaceboOperationStatus::INVALID_REQUEST);
+      result.rejectionPredicate = "FIELD_OUTPUT_OPERATION_NOT_QUALIFIED";
+      result.rejectionBoundary = static_cast<uint16_t>(
+          KODI::UTILS::FlightVideoInvalidRequestBoundary::PRODUCER_INITIAL_GUARD);
+      return result;
+    }
+    field.outputOperation = *operation;
+  }
+  else if (field.outputOperation)
+  {
+    auto result = invalid(LibplaceboOperationStatus::INVALID_REQUEST);
+    result.rejectionPredicate = "FRAME_ROUTE_CARRIES_FIELD_OUTPUT_OPERATION";
+    result.rejectionBoundary = static_cast<uint16_t>(
+        KODI::UTILS::FlightVideoInvalidRequestBoundary::PRODUCER_INITIAL_GUARD);
+    return result;
+  }
+
   m_runtimeGeneration = runtimeGeneration;
 
   const auto snapshot = m_backend->Snapshot();
@@ -1896,27 +1934,46 @@ RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRende
   if (!backend.IsReady())
     return RendererRetirementNotificationStatus::CONTEXT_UNAVAILABLE;
 
-  const auto slot = m_slots->FindSlotForPresentation(handle, backend.executionContext);
-  if (!slot)
+  const auto slots = m_slots->FindSlotsForPresentation(handle, backend.executionContext);
+  if (slots.empty())
     return RendererRetirementNotificationStatus::STALE_HANDLE;
-  const auto snapshot = m_slots->Snapshot(*slot);
-  if (!snapshot)
-    return RendererRetirementNotificationStatus::STALE_HANDLE;
-
-  const auto status = m_slots->Retire(*slot, backend.executionContext);
-  if (status == RendererSlotTransitionStatus::ACCEPTED)
+  std::optional<VideoPictureIdentity> source;
+  for (const auto& slot : slots)
   {
-    static_cast<void>(m_publication.RetireSource(snapshot->presentationIdentity));
-    ReclaimTargets();
-    return RendererRetirementNotificationStatus::ACCEPTED;
+    const auto snapshot = m_slots->Snapshot(slot);
+    if (!snapshot || snapshot->resources.presentationIdentity != snapshot->presentationIdentity ||
+        snapshot->resources.primary.primaryHandle != handle ||
+        (source && *source != snapshot->presentationIdentity))
+      return RendererRetirementNotificationStatus::STALE_HANDLE;
+    source = snapshot->presentationIdentity;
   }
-  if (status == RendererSlotTransitionStatus::ALREADY_RETIRING)
-    return RendererRetirementNotificationStatus::ALREADY_RETIRING;
 
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
-             "VULKAN-VIDEO renderer retirement rejected handle={} reason={} status={}",
-             handle.ToString(), static_cast<int>(reason), static_cast<int>(status));
-  return RendererRetirementNotificationStatus::BACKEND_ERROR;
+  bool newlyRetired = false;
+  for (const auto& slot : slots)
+  {
+    const auto status = m_slots->Retire(slot, backend.executionContext);
+    if (status == RendererSlotTransitionStatus::ACCEPTED)
+    {
+      newlyRetired = true;
+      continue;
+    }
+    if (status == RendererSlotTransitionStatus::ALREADY_RETIRING)
+      continue;
+
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
+               "VULKAN-VIDEO renderer retirement rejected handle={} slot={}:{} reason={} status={}",
+               handle.ToString(), slot.index, slot.generation, static_cast<int>(reason),
+               static_cast<int>(status));
+    return RendererRetirementNotificationStatus::BACKEND_ERROR;
+  }
+  if (newlyRetired)
+  {
+    if (source)
+      static_cast<void>(m_publication.RetireSource(*source));
+    ReclaimTargets();
+  }
+  return newlyRetired ? RendererRetirementNotificationStatus::ACCEPTED
+                      : RendererRetirementNotificationStatus::ALREADY_RETIRING;
 }
 
 RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
@@ -1931,82 +1988,85 @@ RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
   const auto backend = m_backend->Snapshot();
   if (!backend.IsReady())
     return RendererReleaseStatus::SYNC_ERROR;
-  const auto slot = m_slots->FindSlotForPresentation(handle, backend.executionContext);
-  if (!slot)
+  const auto slots = m_slots->FindSlotsForPresentation(handle, backend.executionContext);
+  if (slots.empty())
     return RendererReleaseStatus::STALE_HANDLE;
-  const auto snapshot = m_slots->Snapshot(*slot);
-  if (!snapshot || snapshot->resourceStates.empty())
-    return RendererReleaseStatus::BACKEND_ERROR;
 
   bool pending{false};
-  for (const auto& resource : snapshot->resourceStates)
+  for (const auto& slot : slots)
   {
-    if (resource.state == RendererResourceLifecycleState::TERMINAL)
-      continue;
-
-    if (resource.state == RendererResourceLifecycleState::NOT_IMPORTED ||
-        !resource.retirementImporterKind)
+    const auto snapshot = m_slots->Snapshot(slot);
+    if (!snapshot || snapshot->resourceStates.empty())
+      return RendererReleaseStatus::BACKEND_ERROR;
+    for (const auto& resource : snapshot->resourceStates)
     {
-      const auto terminalized =
-          m_slots->TerminalizeResource(*slot, resource.lease, backend.executionContext);
-      if (terminalized == RendererSlotTransitionStatus::ACCEPTED ||
-          terminalized == RendererSlotTransitionStatus::ALREADY_TERMINAL)
+      if (resource.state == RendererResourceLifecycleState::TERMINAL)
         continue;
-      if (terminalized == RendererSlotTransitionStatus::PENDING_COMPLETION ||
-          terminalized == RendererSlotTransitionStatus::PENDING_RESOURCE_BORROW)
+
+      if (resource.state == RendererResourceLifecycleState::NOT_IMPORTED ||
+          !resource.retirementImporterKind)
+      {
+        const auto terminalized =
+            m_slots->TerminalizeResource(slot, resource.lease, backend.executionContext);
+        if (terminalized == RendererSlotTransitionStatus::ACCEPTED ||
+            terminalized == RendererSlotTransitionStatus::ALREADY_TERMINAL)
+          continue;
+        if (terminalized == RendererSlotTransitionStatus::PENDING_COMPLETION ||
+            terminalized == RendererSlotTransitionStatus::PENDING_RESOURCE_BORROW)
+        {
+          pending = true;
+          continue;
+        }
+        return RendererReleaseStatus::SYNC_ERROR;
+      }
+
+      ILibplaceboFrameImporter* importer{};
+      // Dispatch retirement through the importer that attached and owns the
+      // complete source lifetime. The imported bundle's importerKind describes
+      // its inner realization (for example EXTERNAL_IMAGE for VAAPI DMA-BUF).
+      switch (*resource.retirementImporterKind)
+      {
+        case LibplaceboFrameImporterKind::SOFTWARE:
+          importer = &softwareImporter;
+          break;
+        case LibplaceboFrameImporterKind::VAAPI:
+          importer = &vaapiImporter;
+          break;
+        case LibplaceboFrameImporterKind::VULKAN_FRAME:
+          importer = vulkanImporter;
+          if (importer == nullptr)
+            return RendererReleaseStatus::SYNC_ERROR;
+          break;
+        case LibplaceboFrameImporterKind::UNKNOWN:
+        case LibplaceboFrameImporterKind::EXTERNAL_IMAGE:
+          return RendererReleaseStatus::SYNC_ERROR;
+      }
+
+      const auto retired =
+          m_slots->RetireImportedResource(slot, resource.lease, backend, *importer);
+      if (resource.retirementImporterKind == LibplaceboFrameImporterKind::VULKAN_FRAME)
+      {
+        const bool terminal = retired == RendererSlotTransitionStatus::ACCEPTED ||
+                              retired == RendererSlotTransitionStatus::ALREADY_TERMINAL;
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
+            terminal ? LOGINFO : LOGDEBUG,
+            "VD5-RETIRE requested={} handle={} slot={}:{} activeBorrows={} outstandingWork={} "
+            "unmapCount={} terminal={} status={}",
+            resource.retirementRequested, handle.ToString(), slot.index, slot.generation,
+            resource.activeBorrows, resource.outstandingWork.size(), terminal ? 1 : 0, terminal,
+            static_cast<int>(retired));
+      }
+      if (retired == RendererSlotTransitionStatus::ACCEPTED ||
+          retired == RendererSlotTransitionStatus::ALREADY_TERMINAL)
+        continue;
+      if (retired == RendererSlotTransitionStatus::PENDING_COMPLETION ||
+          retired == RendererSlotTransitionStatus::PENDING_RESOURCE_BORROW)
       {
         pending = true;
         continue;
       }
       return RendererReleaseStatus::SYNC_ERROR;
     }
-
-    ILibplaceboFrameImporter* importer{};
-    // Dispatch retirement through the importer that attached and owns the
-    // complete source lifetime. The imported bundle's importerKind describes
-    // its inner realization (for example EXTERNAL_IMAGE for VAAPI DMA-BUF).
-    switch (*resource.retirementImporterKind)
-    {
-      case LibplaceboFrameImporterKind::SOFTWARE:
-        importer = &softwareImporter;
-        break;
-      case LibplaceboFrameImporterKind::VAAPI:
-        importer = &vaapiImporter;
-        break;
-      case LibplaceboFrameImporterKind::VULKAN_FRAME:
-        importer = vulkanImporter;
-        if (importer == nullptr)
-          return RendererReleaseStatus::SYNC_ERROR;
-        break;
-      case LibplaceboFrameImporterKind::UNKNOWN:
-      case LibplaceboFrameImporterKind::EXTERNAL_IMAGE:
-        return RendererReleaseStatus::SYNC_ERROR;
-    }
-
-    const auto retired =
-        m_slots->RetireImportedResource(*slot, resource.lease, backend, *importer);
-    if (resource.retirementImporterKind == LibplaceboFrameImporterKind::VULKAN_FRAME)
-    {
-      const bool terminal = retired == RendererSlotTransitionStatus::ACCEPTED ||
-                            retired == RendererSlotTransitionStatus::ALREADY_TERMINAL;
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
-          terminal ? LOGINFO : LOGDEBUG,
-          "VD5-RETIRE requested={} handle={} activeBorrows={} outstandingWork={} "
-          "unmapCount={} terminal={} status={}",
-          resource.retirementRequested, handle.ToString(), resource.activeBorrows,
-          resource.outstandingWork.size(), terminal ? 1 : 0, terminal,
-          static_cast<int>(retired));
-    }
-    if (retired == RendererSlotTransitionStatus::ACCEPTED ||
-        retired == RendererSlotTransitionStatus::ALREADY_TERMINAL)
-      continue;
-    if (retired == RendererSlotTransitionStatus::PENDING_COMPLETION ||
-        retired == RendererSlotTransitionStatus::PENDING_RESOURCE_BORROW)
-    {
-      pending = true;
-      continue;
-    }
-    return RendererReleaseStatus::SYNC_ERROR;
   }
 
   return pending ? RendererReleaseStatus::PENDING : RendererReleaseStatus::RELEASED;

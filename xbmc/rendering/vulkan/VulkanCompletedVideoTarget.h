@@ -5,6 +5,7 @@
 #include "cores/VideoPlayer/VideoSignalEnvelope.h"
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
+#include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
 #include "rendering/GraphicsExecutionContext.h"
 #include "rendering/vulkan/VulkanCompletionAuthority.h"
 
@@ -33,6 +34,9 @@ struct VulkanCompletedVideoTarget
   VulkanCompletionToken producerCompletion;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity signalEnvelopePolicy;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
+  // Present only for a colour-qualified Bob field output. The decoded source
+  // identity remains unchanged; this distinguishes its two rendered samples.
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
@@ -53,7 +57,13 @@ struct VulkanCompletedVideoTarget
             (signalEnvelopePolicy.IsQualified() && signalEnvelope.IsKnown())) &&
            (!workTicket || (workTicket->IsValid() && workTicket->source == source &&
                             workTicket->executionContextGeneration ==
-                                executionContext.contextGeneration));
+                                executionContext.contextGeneration)) &&
+           (!fieldOutputOperation ||
+            (fieldOutputOperation->IsValid() && fieldOutputOperation->source == source &&
+             (!workTicket ||
+              (fieldOutputOperation->rendererExecutionGeneration ==
+                   workTicket->rendererExecutionGeneration &&
+               fieldOutputOperation->runtimeGeneration == workTicket->runtimeGeneration))));
   }
 
   [[nodiscard]] bool IsCurrentFor(const GraphicsExecutionContextIdentity& context,
@@ -61,7 +71,31 @@ struct VulkanCompletedVideoTarget
                                   uint64_t currentTargetGeneration,
                                   uint64_t currentImageGeneration) const noexcept
   {
-    return IsStructurallyValid() && executionContext == context && source.epoch == currentSource.epoch &&
+    return !fieldOutputOperation &&
+           IsCurrentFor(context, currentSource, currentTargetGeneration, currentImageGeneration,
+                        false);
+  }
+
+  [[nodiscard]] bool IsCurrentFor(
+      const GraphicsExecutionContextIdentity& context,
+      const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation,
+      uint64_t currentTargetGeneration,
+      uint64_t currentImageGeneration) const noexcept
+  {
+    return fieldOutputOperation == operation && operation.source == source &&
+           IsCurrentFor(context, operation.source, currentTargetGeneration,
+                        currentImageGeneration, true);
+  }
+
+private:
+  [[nodiscard]] bool IsCurrentFor(const GraphicsExecutionContextIdentity& context,
+                                  const VideoPictureIdentity& currentSource,
+                                  uint64_t currentTargetGeneration,
+                                  uint64_t currentImageGeneration,
+                                  bool allowFieldOperation) const noexcept
+  {
+    return (!fieldOutputOperation || allowFieldOperation) && IsStructurallyValid() &&
+           executionContext == context && source.epoch == currentSource.epoch &&
            source.sequence == currentSource.sequence &&
            source.timelineGeneration == currentSource.timelineGeneration &&
            targetGeneration == currentTargetGeneration && imageGeneration == currentImageGeneration;
@@ -87,6 +121,7 @@ struct VulkanCompletedVideoTargetView
   KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity signalEnvelopePolicy;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
@@ -106,7 +141,13 @@ struct VulkanCompletedVideoTargetView
             (signalEnvelopePolicy.IsQualified() && signalEnvelope.IsKnown())) &&
            (!workTicket || (workTicket->IsValid() && workTicket->source == source &&
                             workTicket->executionContextGeneration ==
-                                executionContext.contextGeneration));
+                                executionContext.contextGeneration)) &&
+           (!fieldOutputOperation ||
+            (fieldOutputOperation->IsValid() && fieldOutputOperation->source == source &&
+             (!workTicket ||
+              (fieldOutputOperation->rendererExecutionGeneration ==
+                   workTicket->rendererExecutionGeneration &&
+               fieldOutputOperation->runtimeGeneration == workTicket->runtimeGeneration))));
   }
 };
 
@@ -117,6 +158,6 @@ struct VulkanCompletedVideoTargetView
           target.consumerLayout, target.executionContext, target.source, target.targetGeneration,
           target.imageGeneration, target.usage, target.color, target.referenceWhiteIsSdr,
           target.alphaOpaque, target.signalEnvelope, target.signalEnvelopePolicy,
-          target.workTicket};
+          target.workTicket, target.fieldOutputOperation};
 }
 } // namespace KODI::RENDERING::VULKAN

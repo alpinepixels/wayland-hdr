@@ -7,9 +7,11 @@
 
 #include "PresentationResources.h"
 #include "RendererSlotHandle.h"
+#include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -46,6 +48,17 @@ struct RendererFieldRealizationIdentity
 {
   RendererFieldSelection field{RendererFieldSelection::FULL};
   RendererFieldPass pass{RendererFieldPass::FRAME};
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> outputOperation;
+
+  constexpr RendererFieldRealizationIdentity() noexcept = default;
+  RendererFieldRealizationIdentity(
+      RendererFieldSelection fieldIn,
+      RendererFieldPass passIn,
+      std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> outputOperationIn =
+          std::nullopt) noexcept
+    : field(fieldIn), pass(passIn), outputOperation(std::move(outputOperationIn))
+  {
+  }
 
   [[nodiscard]] constexpr bool IsValid() const noexcept
   {
@@ -67,14 +80,26 @@ struct RendererFieldRealizationIdentity
     return false;
   }
 
-  [[nodiscard]] constexpr bool operator==(
-      const RendererFieldRealizationIdentity& other) const noexcept
+  [[nodiscard]] bool IsQualifiedOutputOperationValid() const noexcept
   {
-    return field == other.field && pass == other.pass;
+    if (!outputOperation)
+      return true;
+    if (!outputOperation->IsValid() ||
+        (pass != RendererFieldPass::FIELD0 && pass != RendererFieldPass::FIELD1))
+      return false;
+
+    const uint8_t expectedOrdinal = pass == RendererFieldPass::FIELD0 ? 0 : 1;
+    const bool expectedTop = outputOperation->sample.IsTopField();
+    return outputOperation->sample.identity.ordinal == expectedOrdinal &&
+           field == (expectedTop ? RendererFieldSelection::TOP : RendererFieldSelection::BOTTOM);
   }
 
-  [[nodiscard]] constexpr bool operator!=(
-      const RendererFieldRealizationIdentity& other) const noexcept
+  [[nodiscard]] bool operator==(const RendererFieldRealizationIdentity& other) const noexcept
+  {
+    return field == other.field && pass == other.pass && outputOperation == other.outputOperation;
+  }
+
+  [[nodiscard]] bool operator!=(const RendererFieldRealizationIdentity& other) const noexcept
   {
     return !(*this == other);
   }
@@ -118,8 +143,8 @@ struct RendererWorkIdentity
 
   [[nodiscard]] bool IsValid() const
   {
-    return slot.IsValid() && resource.IsStructurallyValid() &&
-           workGeneration != 0 && fieldRealization.IsValid();
+    return slot.IsValid() && resource.IsStructurallyValid() && workGeneration != 0 &&
+           fieldRealization.IsValid() && fieldRealization.IsQualifiedOutputOperationValid();
   }
 
   [[nodiscard]] bool operator==(const RendererWorkIdentity& other) const

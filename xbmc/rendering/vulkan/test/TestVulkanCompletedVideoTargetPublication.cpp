@@ -29,6 +29,9 @@ struct State
   VkImageFormatProperties format{{8192, 8192, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0};
   VkMemoryRequirements requirements{4096, 256, 1};
   uint64_t counter{};
+  uintptr_t imageCount{};
+  uintptr_t memoryCount{};
+  uintptr_t viewCount{};
 };
 
 State* state{};
@@ -46,7 +49,7 @@ VKAPI_ATTR void VKAPI_CALL GetMemory(VkPhysicalDevice, VkPhysicalDeviceMemoryPro
 VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice, const VkImageCreateInfo*,
                                             const VkAllocationCallbacks*, VkImage* image)
 {
-  *image = Image;
+  *image = reinterpret_cast<VkImage>(uintptr_t{0x31} + state->imageCount++);
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice, VkImage, const VkAllocationCallbacks*) {}
@@ -57,7 +60,7 @@ VKAPI_ATTR void VKAPI_CALL GetRequirements(VkDevice, VkImage, VkMemoryRequiremen
 VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice, const VkMemoryAllocateInfo*,
                                          const VkAllocationCallbacks*, VkDeviceMemory* memory)
 {
-  *memory = Memory;
+  *memory = reinterpret_cast<VkDeviceMemory>(uintptr_t{0x41} + state->memoryCount++);
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL Free(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
@@ -68,7 +71,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Bind(VkDevice, VkImage, VkDeviceMemory, VkDeviceS
 VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice, const VkImageViewCreateInfo*,
                                            const VkAllocationCallbacks*, VkImageView* view)
 {
-  *view = View;
+  *view = reinterpret_cast<VkImageView>(uintptr_t{0x51} + state->viewCount++);
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL DestroyView(VkDevice, VkImageView, const VkAllocationCallbacks*) {}
@@ -455,6 +458,130 @@ TEST(VulkanCompletedVideoTargetPublicationTest,
       << "retiring A must not release the newer publication in pool B";
   EXPECT_TRUE(publication.Current());
   ASSERT_EQ(publication.Current()->source, sourceB);
+}
+
+TEST(VulkanCompletedVideoTargetPublicationTest,
+     RetainsAndResolvesBothBobOutputsForOneExactSource)
+{
+  Fixture fixture;
+  const auto source = fixture.source;
+  const auto sourceScan = MakeVideoSourceScanStateFromFrame(true, true);
+  const auto qualification = MakeVideoFieldProcessingRequirement(
+      sourceScan, MakeVideoExecutionScanStateFromSource(sourceScan),
+      MakeVideoSourceTemporalState(25, 1, false, false, 0),
+      VideoScanDeinterlaceIntent::RENDER_BOB, source, 2'000'000);
+  const auto field0 = MakeVideoFieldOutputOperationIdentity(qualification, source, 17, 23, 0);
+  const auto field1 = MakeVideoFieldOutputOperationIdentity(qualification, source, 17, 23, 1);
+  ASSERT_TRUE(field0);
+  ASSERT_TRUE(field1);
+  ASSERT_NE(*field0, *field1);
+
+  const auto realizationFor = [](const VideoFieldOutputOperationIdentity& operation,
+                                 RendererFieldPass pass)
+  {
+    return RendererFieldRealizationIdentity{
+        operation.sample.IsTopField() ? RendererFieldSelection::TOP
+                                      : RendererFieldSelection::BOTTOM,
+        pass, operation};
+  };
+  const auto realization0 = realizationFor(*field0, RendererFieldPass::FIELD0);
+  const auto realization1 = realizationFor(*field1, RendererFieldPass::FIELD1);
+  ASSERT_TRUE(realization0.IsQualifiedOutputOperationValid());
+  ASSERT_TRUE(realization1.IsQualifiedOutputOperationValid());
+
+  const auto reservation0 = fixture.pool.Reserve(
+      fixture.slot, source, realization0, [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservation0.IsAccepted());
+  const RendererWorkIdentity work0{fixture.slot, fixture.resource, 41, realization0};
+  ASSERT_TRUE(fixture.pool.Commit(reservation0, work0));
+  Complete(fixture, *reservation0.target, work0, source);
+
+  const auto reservation1 = fixture.pool.Reserve(
+      fixture.slot, source, realization1, [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservation1.IsAccepted());
+  const RendererWorkIdentity work1{fixture.slot, fixture.resource, 42, realization1};
+  ASSERT_TRUE(fixture.pool.Commit(reservation1, work1));
+  Complete(fixture, *reservation1.target, work1, source);
+
+  VulkanCompletedVideoTargetPublication publication;
+  auto ticket = Ticket(fixture);
+  ticket.rendererExecutionGeneration = 17;
+  ticket.runtimeGeneration = 23;
+  auto candidate0 = Candidate(fixture, *reservation0.target, work0, source);
+  candidate0.workTicket = ticket;
+  auto candidate1 = Candidate(fixture, *reservation1.target, work1, source);
+  candidate1.workTicket = ticket;
+  ASSERT_EQ(publication.Publish(fixture.pool, *reservation0.target,
+                                candidate0,
+                                VideoSourceLifetimeIdentity::FromPicture(source)),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+  ASSERT_EQ(publication.Publish(fixture.pool, *reservation1.target,
+                                candidate1,
+                                VideoSourceLifetimeIdentity::FromPicture(source)),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+
+  const auto* exact0 = publication.FindExact(source, *field0);
+  const auto* exact1 = publication.FindExact(source, *field1);
+  ASSERT_NE(exact0, nullptr);
+  ASSERT_NE(exact1, nullptr);
+  EXPECT_NE(exact0, exact1);
+  EXPECT_EQ(exact0->fieldOutputOperation, field0);
+  EXPECT_EQ(exact1->fieldOutputOperation, field1);
+  EXPECT_EQ(exact0->source, source);
+  EXPECT_EQ(exact1->source, source);
+  EXPECT_NE(exact0->targetGeneration, exact1->targetGeneration);
+  EXPECT_NE(exact0->imageGeneration, exact1->imageGeneration);
+  EXPECT_NE(exact0->image, exact1->image);
+  EXPECT_EQ(publication.FindExact(source), nullptr)
+      << "source-only consumers must not choose either of two field outputs implicitly";
+  EXPECT_TRUE(exact0->IsCurrentFor(Context(), *field0, exact0->targetGeneration,
+                                   exact0->imageGeneration));
+  EXPECT_FALSE(exact0->IsCurrentFor(Context(), source, exact0->targetGeneration,
+                                    exact0->imageGeneration));
+  VideoPresentationInfo current;
+  current.valid = true;
+  current.current = true;
+  current.identity = source;
+  current.handle = ticket.handle;
+  current.workTicket = ticket;
+  EXPECT_EQ(publication.FindExactCurrent(current), nullptr)
+      << "the source-only current lookup cannot choose a Bob sample implicitly";
+  EXPECT_EQ(publication.FindExactCurrent(current, *field0), exact0);
+  EXPECT_EQ(publication.FindExactCurrent(current, *field1), exact1);
+  EXPECT_FALSE(publication.Current())
+      << "legacy source-only CURRENT cannot implicitly select a Bob output";
+
+  auto completion = fixture.MakeCompletion();
+  ASSERT_TRUE(completion);
+  VulkanCompletedVideoTargetReadLease field0Read;
+  ASSERT_EQ(publication.AcquireStableReadForOutput(Context(), *field0, *completion, field0Read),
+            VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  EXPECT_EQ(field0Read.View().fieldOutputOperation, field0);
+  VulkanCompletedVideoTargetReadLease ambiguousRead;
+  EXPECT_EQ(publication.AcquireStableRead(Context(), source, *completion, ambiguousRead),
+            VulkanCompletedVideoTargetReadStatus::STALE_SOURCE);
+
+  VulkanCompletionToken readCompletion;
+  ASSERT_EQ(completion->IssueMarker(readCompletion), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(field0Read.MarkReadPending(readCompletion), VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  ASSERT_TRUE(publication.RetireOutput(*field0));
+  EXPECT_EQ(publication.FindExact(source, *field0), nullptr);
+  EXPECT_NE(publication.FindExact(source, *field1), nullptr);
+  EXPECT_FALSE(publication.Current());
+  fixture.pool.Reclaim(Context());
+  EXPECT_NE(fixture.pool.Find(work0), nullptr)
+      << "the exact source target remains owned until its recorded read completes";
+
+  fixture.stateValue.counter = readCompletion.timelineValue;
+  EXPECT_EQ(publication.PollReadCompletions(), VulkanCompletedVideoTargetReadStatus::COMPLETE);
+  fixture.pool.Reclaim(Context());
+  EXPECT_EQ(fixture.pool.Find(work0), nullptr);
+  EXPECT_NE(fixture.pool.Find(work1), nullptr);
+
+  ASSERT_TRUE(publication.RetireSource(source));
+  EXPECT_EQ(publication.FindExact(source, *field1), nullptr);
+  fixture.pool.Reclaim(Context());
+  EXPECT_EQ(fixture.pool.Find(work1), nullptr);
 }
 
 TEST(VulkanCompletedVideoTargetPublicationTest,

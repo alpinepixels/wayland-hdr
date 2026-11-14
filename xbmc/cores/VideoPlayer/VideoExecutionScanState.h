@@ -36,6 +36,8 @@ struct VideoExecutionScanState
   VideoSourceFactOrigin scanOrigin{VideoSourceFactOrigin::UNRESOLVED};
   VideoSourceFactOrigin fieldOrderOrigin{VideoSourceFactOrigin::UNRESOLVED};
 
+  [[nodiscard]] constexpr bool operator==(const VideoExecutionScanState&) const noexcept = default;
+
   constexpr VideoSourceScanState ToPolicyScanState() const noexcept
   {
     VideoSourceScanState state{};
