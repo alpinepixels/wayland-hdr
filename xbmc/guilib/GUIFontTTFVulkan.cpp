@@ -30,16 +30,6 @@ public:
   void BindToUnit(unsigned int) override {}
 };
 
-unsigned int PackColor(const SVertex& vertex)
-{
-#ifdef HAS_DX
-  return 0xffffffff;
-#else
-  return (static_cast<unsigned int>(vertex.a) << 24) |
-         (static_cast<unsigned int>(vertex.r) << 16) |
-         (static_cast<unsigned int>(vertex.g) << 8) | static_cast<unsigned int>(vertex.b);
-#endif
-}
 } // namespace
 
 CGUIFontTTFVulkan::CGUIFontTTFVulkan(const std::string& fontIdent) : CGUIFontTTF(fontIdent)
@@ -90,7 +80,6 @@ void CGUIFontTTFVulkan::LastEnd()
     GUITextureDrawItem item;
     item.texture = m_texture.get();
     item.diagnosticPrimitive = GUITextureDrawDiagnosticPrimitive::FONT_GLYPHS;
-    item.color = vertices.empty() ? 0xffffffff : PackColor(vertices.front());
     item.depth = GUIFontTTFVulkanGeometry::DrawDepth(translated.m_transform);
     item.clip = GUIFontTTFVulkanGeometry::TransformClip(translated.m_transform,
                                                         translated.m_clip);
@@ -100,28 +89,35 @@ void CGUIFontTTFVulkan::LastEnd()
     item.blendPolicy = ResolveGUITextureBlendPolicy(
         true, winSystem && winSystem->IsHdrComposite());
 
-    for (size_t offset = 0; offset + 3 < vertices.size(); offset += 4)
+    // One draw item per run of same-coloured glyphs: a label's [COLOR] runs (a coloured
+    // "SIZE:" followed by a white value) must keep their own colours, as each GL glyph vertex does.
+    for (const auto& [runBegin, runEnd] : GUIFontTTFVulkanGeometry::GlyphColorRuns(vertices))
     {
-      GUITextureDrawQuad quad;
-      for (size_t i = 0; i != 4; ++i)
+      item.quads.clear();
+      item.color = GUIFontTTFVulkanGeometry::PackVertexColor(vertices[runBegin]);
+      for (size_t offset = runBegin; offset + 3 < runEnd; offset += 4)
       {
-        const auto& source = vertices[offset + GUIFontTTFVulkanGeometry::VULKAN_QUAD_SOURCE_ORDER[i]];
-        auto& destination = quad.vertices[i];
-        const auto finalVertex = GUIFontTTFVulkanGeometry::TransformVertex(
-            translated.m_transform, source.x, source.y, translated.m_translateX,
-            translated.m_translateY, translated.m_offsetX, translated.m_offsetY);
-        destination.x = finalVertex.x;
-        destination.y = finalVertex.y;
-        destination.z = finalVertex.z;
-        destination.u = source.u;
-        destination.v = source.v;
+        GUITextureDrawQuad quad;
+        for (size_t i = 0; i != 4; ++i)
+        {
+          const auto& source = vertices[offset + GUIFontTTFVulkanGeometry::VULKAN_QUAD_SOURCE_ORDER[i]];
+          auto& destination = quad.vertices[i];
+          const auto finalVertex = GUIFontTTFVulkanGeometry::TransformVertex(
+              translated.m_transform, source.x, source.y, translated.m_translateX,
+              translated.m_translateY, translated.m_offsetX, translated.m_offsetY);
+          destination.x = finalVertex.x;
+          destination.y = finalVertex.y;
+          destination.z = finalVertex.z;
+          destination.u = source.u;
+          destination.v = source.v;
+        }
+        quad.textureRect = CRect(0.0f, 0.0f, 1.0f, 1.0f);
+        quad.diffuseRect = quad.textureRect;
+        item.quads.push_back(quad);
       }
-      quad.textureRect = CRect(0.0f, 0.0f, 1.0f, 1.0f);
-      quad.diffuseRect = quad.textureRect;
-      item.quads.push_back(quad);
+      if (!item.quads.empty())
+        CGUITextureVulkan::SubmitDrawItem(item);
     }
-    if (!item.quads.empty())
-      CGUITextureVulkan::SubmitDrawItem(item);
   }
 }
 

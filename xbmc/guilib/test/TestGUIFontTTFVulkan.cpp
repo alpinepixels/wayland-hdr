@@ -475,6 +475,45 @@ TEST(GUIFontTTFVulkan, StripVerticesBecomeCanonicalQuadAndPreserveUvs)
   EXPECT_FLOAT_EQ(firstTriangleArea + secondTriangleArea, 100.0F);
 }
 
+TEST(GUIFontTTFVulkan, ColorRunsSplitGlyphsWhereTheGlyphColourChanges)
+{
+  // "SIZE: 3.45": a coloured label run, a white value run, then the label colour again.
+  const auto glyph = [](unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
+    SVertex vertex{};
+    vertex.r = r;
+    vertex.g = g;
+    vertex.b = b;
+    vertex.a = a;
+    return std::array<SVertex, 4>{vertex, vertex, vertex, vertex};
+  };
+  std::vector<SVertex> vertices;
+  for (const auto& g : {glyph(0xff, 0x40, 0, 0xff), glyph(0xff, 0x40, 0, 0xff),
+                        glyph(0xff, 0xff, 0xff, 0xff), glyph(0xff, 0xff, 0xff, 0xff),
+                        glyph(0xff, 0xff, 0xff, 0xff), glyph(0xff, 0x40, 0, 0xff)})
+    vertices.insert(vertices.end(), g.begin(), g.end());
+
+  const auto runs = GUIFontTTFVulkanGeometry::GlyphColorRuns(vertices);
+  ASSERT_EQ(runs.size(), 3U);
+  EXPECT_EQ(runs[0], std::make_pair(size_t{0}, size_t{8}));
+  EXPECT_EQ(runs[1], std::make_pair(size_t{8}, size_t{20}));
+  EXPECT_EQ(runs[2], std::make_pair(size_t{20}, size_t{24}));
+  EXPECT_EQ(GUIFontTTFVulkanGeometry::PackVertexColor(vertices[runs[0].first]), 0xffff4000U);
+  EXPECT_EQ(GUIFontTTFVulkanGeometry::PackVertexColor(vertices[runs[1].first]), 0xffffffffU);
+
+  // Alpha is part of the colour: a fading run is its own item.
+  std::vector<SVertex> fading;
+  for (const auto& g : {glyph(0xff, 0xff, 0xff, 0xff), glyph(0xff, 0xff, 0xff, 0x80)})
+    fading.insert(fading.end(), g.begin(), g.end());
+  EXPECT_EQ(GUIFontTTFVulkanGeometry::GlyphColorRuns(fading).size(), 2U);
+
+  // A single-colour label is one run; a partial trailing glyph is ignored.
+  std::vector<SVertex> single(vertices.begin() + 8, vertices.begin() + 20);
+  single.push_back(single.front());
+  ASSERT_EQ(GUIFontTTFVulkanGeometry::GlyphColorRuns(single).size(), 1U);
+  EXPECT_EQ(GUIFontTTFVulkanGeometry::GlyphColorRuns(single)[0].second, 12U);
+  EXPECT_TRUE(GUIFontTTFVulkanGeometry::GlyphColorRuns({}).empty());
+}
+
 TEST(GUIFontTTFVulkan, ClipUsesCapturedTransformAndScissorAfterContextChanges)
 {
   CGraphicContext context;

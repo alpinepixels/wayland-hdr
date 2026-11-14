@@ -75,6 +75,36 @@ inline constexpr std::array<size_t, 4> VULKAN_QUAD_SOURCE_ORDER{0, 2, 3, 1};
 {
   return transform.depth;
 }
+
+//! Packed ARGB of one glyph vertex. Every vertex of a glyph carries that glyph's colour.
+[[nodiscard]] inline unsigned int PackVertexColor(const SVertex& vertex)
+{
+#ifdef HAS_DX
+  return 0xffffffff;
+#else
+  return (static_cast<unsigned int>(vertex.a) << 24) |
+         (static_cast<unsigned int>(vertex.r) << 16) |
+         (static_cast<unsigned int>(vertex.g) << 8) | static_cast<unsigned int>(vertex.b);
+#endif
+}
+
+//! Splits a glyph vertex stream (four vertices per glyph) into runs of consecutive glyphs of one
+//! colour, as [begin, end) vertex ranges. A label with [COLOR] runs has a different colour per
+//! glyph run; a GUI draw item has one colour, so each run becomes its own item, in order.
+[[nodiscard]] inline std::vector<std::pair<size_t, size_t>> GlyphColorRuns(
+    const std::vector<SVertex>& vertices)
+{
+  std::vector<std::pair<size_t, size_t>> runs;
+  for (size_t offset = 0; offset + 3 < vertices.size(); offset += 4)
+  {
+    if (runs.empty() ||
+        PackVertexColor(vertices[runs.back().first]) != PackVertexColor(vertices[offset]))
+      runs.emplace_back(offset, offset + 4);
+    else
+      runs.back().second = offset + 4;
+  }
+  return runs;
+}
 } // namespace GUIFontTTFVulkanGeometry
 
 class CGUIFontTTFVulkan final : public CGUIFontTTF
