@@ -34,7 +34,11 @@ struct VulkanLibplaceboProducerBundleRequest
   VulkanDevice* device{};
   VulkanCompletionAuthority* completion{};
   uint32_t completionCapacity{8};
-  uint32_t targetPoolCapacity{2};
+  // Three targets give RenderManager past + current + queued slots, so an output that completes
+  // up to one frame late is still presentable through the bounded PRESENT_PAST retention
+  // (SCHEDULER_RETAINED_NEAR_DUE). With two, a GPU whose per-frame render time exceeds the
+  // frame period never produces an eligible output and first presentation stalls.
+  uint32_t targetPoolCapacity{3};
   KODI::VIDEO::LIBPLACEBO::LibplaceboRendererApi rendererApi{};
   VulkanLibplaceboApi backendApi{};
   VulkanCompletionApi completionApi{};
