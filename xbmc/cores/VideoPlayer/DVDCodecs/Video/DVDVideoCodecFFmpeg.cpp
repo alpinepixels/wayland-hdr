@@ -3318,8 +3318,13 @@ unsigned CDVDVideoCodecFFmpeg::GetAllowedReferences()
 {
   if (m_pHardware)
     return m_pHardware->GetAllowedReferences();
-  else
-    return 0;
+  // The Vulkan decode route is owned by the session, not an IHardwareDecoder. Its frames come
+  // from FFmpeg's on-demand Vulkan frame pool, so like VAAPI it can let the renderer retain
+  // decoded pictures beyond the two-slot minimum. Without this the render queue is capped at
+  // current + queued and has no PRESENT_PAST slot for an output that completes late.
+  if (m_vulkanDecodeSession && m_vulkanDecodeSession->selected)
+    return 4;
+  return 0;
 }
 
 bool CDVDVideoCodecFFmpeg::GetCodecStats(double& pts, int& droppedFrames, int& skippedPics)
