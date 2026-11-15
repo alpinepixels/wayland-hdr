@@ -1,52 +1,239 @@
 #include "VulkanNativeRuntimeTestSupport.h"
 
-void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-    int shutdownRace, bool qualifyNativeVideoAdmission = false, bool initialPqStartup = false,
-    bool initialTargetGenerationAhead = false,
-    bool refreshVideoIntentBeforeFirstCurrent = false,
-    bool omitProcessingIntentForLivenessTest = false,
-    bool sameIntentGenerationRefresh = false,
-    bool continueAfterIntentRefresh = false,
-    bool changeTargetContractForRefresh = false,
-    bool stopAfterVideoCandidateArm = false,
-    bool deferCandidateDescriptionReady = false,
-    bool advanceIntentAfterFrameAdmission = false,
-    bool candidateIntentLagsFrameAtAdmission = false,
-    bool qualifyGuiAfterBlockedActivationPreflight = false,
-    bool qualifyGuiAfterDiscardRecovery = false,
-    bool qualifyAuthoritativeInvalidationCancellation = false,
-    bool qualifyRendererReconfigureBaseline = false,
-    bool qualifyNativeVideoAdmissionAtStartup = false,
-    bool qualifyHdr10IntentAfterStartupAdmission = false,
-    bool qualifyPlatformPresentationResetBaseline = false,
-    bool qualifyPresentationPermitRevocation = false,
-    bool qualifyPresentationPermitFlushRevocation = false,
-    VkResult queuePresentResultForPermitTest = VK_SUCCESS,
-    bool qualifyIssueThenResolveRevocation = false,
-    bool qualifyDistinctSourceOrdering = false,
-    bool qualifyTimelineReplacementWithOutstandingWsi = false,
-    bool qualifyAsyncRetainedNearDueOutput = false,
-    bool qualifySupersededAOutputThenProgressB = false,
-    std::size_t continuousFrameCount = 0,
-    unsigned int delayedGpuCompletionOwnerPasses = 0,
-    bool qualifyClockedLatePqRevocation = false,
-    bool qualifyFutureTBeforeCurrentSelection = false,
-    bool qualifyAsyncCompositionPqChain = false,
-    bool qualifyQueuedVideoGuiCancellation = false,
-    bool qualifyProductionQueuedPreparationBridge = false,
-    bool qualifyCurrentPqProgressDuringQueuedPreparation = false,
-    bool qualifyPresentRenderLateTProgression = false,
-    bool qualifyLateTDuringVideoReplacement = false,
-    bool qualifyPrepublishedCurrentTBeforeLatePresent = false,
-    bool qualifyPendingCurrentTBlockedAtLatePresent = false,
-    unsigned int firstPresentationSourceAdvances = 0,
-    bool qualifyHeldBMailboxHandoff = false,
-    std::size_t heldBMailboxTargetCount = 2,
-    bool qualifyNonblockingCallbackGate = false,
-    bool qualifyGuiSnapshotSupersession = false,
-    bool qualifyStopBaselineAdoption = false,
-    bool qualifyStablePromotedGuiRuntime = false)
+namespace
 {
+enum class JoinedScenarioMode
+{
+  NORMAL,
+  INITIAL_GUI_ONLY_CALLBACK_BOOTSTRAP,
+  INITIAL_SDR_CANDIDATE_WAITS_FOR_GPU_OUTPUT,
+  STEADY_SDR_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+  STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+  READY_GUI_ONLY_PQ_BEFORE_CALLBACK_PACING,
+  SHUTDOWN_CANCELS_EXACT_PQ_ACTIVATION,
+  SHUTDOWN_AFTER_DISCARDED_INITIAL_FEEDBACK,
+  PRESENTED_FEEDBACK_WINS_INITIAL_SHUTDOWN,
+  SHUTDOWN_AFTER_RETRY_CANCELLATION,
+  SHUTDOWN_AFTER_RETRY_DISCARD,
+  PRESENTED_FEEDBACK_WINS_AFTER_RETRIES,
+  SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK,
+  SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK,
+  CLAIMED_INITIAL_FPA_SUPERSEDED_BEFORE_SUBMISSION,
+  DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA,
+  CLAIMED_INITIAL_PQ_SUPERSEDED_BEFORE_SUBMISSION,
+  SUBMITTED_INITIAL_PQ_NOT_REVOKED_BY_DRAWABLE_SUPERSESSION,
+  PENDING_INITIAL_GUI_MATERIALIZATION_SUPERSEDED,
+  COMPLETED_INITIAL_GUI_MATERIALIZATION_SUPPRESSED_ON_SUPERSESSION,
+  SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION,
+};
+
+struct VideoAdmissionScenario
+{
+  bool qualifyNativeVideoAdmission{false};
+};
+struct StartupScenario
+{
+  bool initialPqStartup{false};
+  bool initialTargetGenerationAhead{false};
+  bool qualifyNativeVideoAdmissionAtStartup{false};
+  bool qualifyHdr10IntentAfterStartupAdmission{false};
+};
+struct IntentRefreshScenario
+{
+  bool refreshVideoIntentBeforeFirstCurrent{false};
+  bool omitProcessingIntentForLivenessTest{false};
+  bool sameIntentGenerationRefresh{false};
+  bool continueAfterIntentRefresh{false};
+  bool changeTargetContractForRefresh{false};
+};
+struct CandidateProgressScenario
+{
+  bool stopAfterVideoCandidateArm{false};
+  bool deferCandidateDescriptionReady{false};
+  bool advanceIntentAfterFrameAdmission{false};
+  bool candidateIntentLagsFrameAtAdmission{false};
+};
+struct GuiRecoveryScenario
+{
+  bool qualifyGuiAfterBlockedActivationPreflight{false};
+  bool qualifyGuiAfterDiscardRecovery{false};
+  bool qualifyAuthoritativeInvalidationCancellation{false};
+  bool qualifyGuiSnapshotSupersession{false};
+  bool qualifyStopBaselineAdoption{false};
+  bool qualifyStablePromotedGuiRuntime{false};
+};
+struct OutputEnvironmentScenario
+{
+  bool qualifyRendererReconfigureBaseline{false};
+  bool qualifyPlatformPresentationResetBaseline{false};
+};
+struct PresentationPermitScenario
+{
+  bool qualifyPresentationPermitRevocation{false};
+  bool qualifyPresentationPermitFlushRevocation{false};
+  VkResult queuePresentResultForPermitTest{VK_SUCCESS};
+  bool qualifyIssueThenResolveRevocation{false};
+};
+struct FrameOrderingScenario
+{
+  bool qualifyDistinctSourceOrdering{false};
+  bool qualifyTimelineReplacementWithOutstandingWsi{false};
+  bool qualifyAsyncRetainedNearDueOutput{false};
+  bool qualifySupersededAOutputThenProgressB{false};
+};
+struct ExecutionProgressScenario
+{
+  std::size_t continuousFrameCount{0};
+  unsigned int delayedGpuCompletionOwnerPasses{0};
+  bool qualifyClockedLatePqRevocation{false};
+};
+struct CompositionProgressScenario
+{
+  bool qualifyFutureTBeforeCurrentSelection{false};
+  bool qualifyAsyncCompositionPqChain{false};
+  bool qualifyQueuedVideoGuiCancellation{false};
+  bool qualifyProductionQueuedPreparationBridge{false};
+  bool qualifyCurrentPqProgressDuringQueuedPreparation{false};
+  bool qualifyPresentRenderLateTProgression{false};
+  bool qualifyLateTDuringVideoReplacement{false};
+  bool qualifyPrepublishedCurrentTBeforeLatePresent{false};
+  bool qualifyPendingCurrentTBlockedAtLatePresent{false};
+};
+struct FirstPresentationScenario
+{
+  unsigned int firstPresentationSourceAdvances{0};
+};
+struct MailboxHandoffScenario
+{
+  bool qualifyHeldBMailboxHandoff{false};
+  std::size_t heldBMailboxTargetCount{2};
+};
+struct CallbackPermissionScenario
+{
+  bool qualifyNonblockingCallbackGate{false};
+};
+struct JoinedScenarioConfiguration
+{
+  JoinedScenarioMode mode{JoinedScenarioMode::NORMAL};
+  VideoAdmissionScenario videoAdmission{};
+  StartupScenario startup{};
+  IntentRefreshScenario intentRefresh{};
+  CandidateProgressScenario candidate{};
+  GuiRecoveryScenario guiRecovery{};
+  OutputEnvironmentScenario outputEnvironment{};
+  PresentationPermitScenario presentationPermit{};
+  FrameOrderingScenario frameOrdering{};
+  ExecutionProgressScenario executionProgress{};
+  CompositionProgressScenario compositionProgress{};
+  FirstPresentationScenario firstPresentation{};
+  MailboxHandoffScenario mailbox{};
+  CallbackPermissionScenario callback{};
+};
+
+// The old integer selector used >= 4 for this retry loop. Keep its exact scenario set explicit;
+// later supersession modes also satisfy that legacy condition when they reach this point.
+constexpr bool HasRetryPresentationBeforeFinalOutcome(JoinedScenarioMode mode)
+{
+  switch (mode)
+  {
+    case JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_CANCELLATION:
+    case JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_DISCARD:
+    case JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_AFTER_RETRIES:
+    case JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK:
+    case JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK:
+    case JoinedScenarioMode::CLAIMED_INITIAL_FPA_SUPERSEDED_BEFORE_SUBMISSION:
+    case JoinedScenarioMode::DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA:
+    case JoinedScenarioMode::CLAIMED_INITIAL_PQ_SUPERSEDED_BEFORE_SUBMISSION:
+    case JoinedScenarioMode::SUBMITTED_INITIAL_PQ_NOT_REVOKED_BY_DRAWABLE_SUPERSESSION:
+    case JoinedScenarioMode::PENDING_INITIAL_GUI_MATERIALIZATION_SUPERSEDED:
+    case JoinedScenarioMode::COMPLETED_INITIAL_GUI_MATERIALIZATION_SUPPRESSED_ON_SUPERSESSION:
+    case JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION:
+      return true;
+    default:
+      return false;
+  }
+}
+} // namespace
+
+void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+    const JoinedScenarioConfiguration& scenario)
+{
+  const JoinedScenarioMode scenarioMode = scenario.mode;
+  const auto qualifyNativeVideoAdmission = scenario.videoAdmission.qualifyNativeVideoAdmission;
+  const auto initialPqStartup = scenario.startup.initialPqStartup;
+  const auto initialTargetGenerationAhead = scenario.startup.initialTargetGenerationAhead;
+  const auto refreshVideoIntentBeforeFirstCurrent =
+      scenario.intentRefresh.refreshVideoIntentBeforeFirstCurrent;
+  const auto omitProcessingIntentForLivenessTest =
+      scenario.intentRefresh.omitProcessingIntentForLivenessTest;
+  const auto sameIntentGenerationRefresh = scenario.intentRefresh.sameIntentGenerationRefresh;
+  const auto continueAfterIntentRefresh = scenario.intentRefresh.continueAfterIntentRefresh;
+  const auto changeTargetContractForRefresh = scenario.intentRefresh.changeTargetContractForRefresh;
+  const auto stopAfterVideoCandidateArm = scenario.candidate.stopAfterVideoCandidateArm;
+  const auto deferCandidateDescriptionReady = scenario.candidate.deferCandidateDescriptionReady;
+  const auto advanceIntentAfterFrameAdmission = scenario.candidate.advanceIntentAfterFrameAdmission;
+  const auto candidateIntentLagsFrameAtAdmission =
+      scenario.candidate.candidateIntentLagsFrameAtAdmission;
+  const auto qualifyGuiAfterBlockedActivationPreflight =
+      scenario.guiRecovery.qualifyGuiAfterBlockedActivationPreflight;
+  const auto qualifyGuiAfterDiscardRecovery = scenario.guiRecovery.qualifyGuiAfterDiscardRecovery;
+  const auto qualifyAuthoritativeInvalidationCancellation =
+      scenario.guiRecovery.qualifyAuthoritativeInvalidationCancellation;
+  const auto qualifyRendererReconfigureBaseline =
+      scenario.outputEnvironment.qualifyRendererReconfigureBaseline;
+  const auto qualifyNativeVideoAdmissionAtStartup =
+      scenario.startup.qualifyNativeVideoAdmissionAtStartup;
+  const auto qualifyHdr10IntentAfterStartupAdmission =
+      scenario.startup.qualifyHdr10IntentAfterStartupAdmission;
+  const auto qualifyPlatformPresentationResetBaseline =
+      scenario.outputEnvironment.qualifyPlatformPresentationResetBaseline;
+  const auto qualifyPresentationPermitRevocation =
+      scenario.presentationPermit.qualifyPresentationPermitRevocation;
+  const auto qualifyPresentationPermitFlushRevocation =
+      scenario.presentationPermit.qualifyPresentationPermitFlushRevocation;
+  const auto queuePresentResultForPermitTest =
+      scenario.presentationPermit.queuePresentResultForPermitTest;
+  const auto qualifyIssueThenResolveRevocation =
+      scenario.presentationPermit.qualifyIssueThenResolveRevocation;
+  const auto qualifyDistinctSourceOrdering = scenario.frameOrdering.qualifyDistinctSourceOrdering;
+  const auto qualifyTimelineReplacementWithOutstandingWsi =
+      scenario.frameOrdering.qualifyTimelineReplacementWithOutstandingWsi;
+  const auto qualifyAsyncRetainedNearDueOutput =
+      scenario.frameOrdering.qualifyAsyncRetainedNearDueOutput;
+  const auto qualifySupersededAOutputThenProgressB =
+      scenario.frameOrdering.qualifySupersededAOutputThenProgressB;
+  const auto continuousFrameCount = scenario.executionProgress.continuousFrameCount;
+  const auto delayedGpuCompletionOwnerPasses =
+      scenario.executionProgress.delayedGpuCompletionOwnerPasses;
+  const auto qualifyClockedLatePqRevocation =
+      scenario.executionProgress.qualifyClockedLatePqRevocation;
+  const auto qualifyFutureTBeforeCurrentSelection =
+      scenario.compositionProgress.qualifyFutureTBeforeCurrentSelection;
+  const auto qualifyAsyncCompositionPqChain =
+      scenario.compositionProgress.qualifyAsyncCompositionPqChain;
+  const auto qualifyQueuedVideoGuiCancellation =
+      scenario.compositionProgress.qualifyQueuedVideoGuiCancellation;
+  const auto qualifyProductionQueuedPreparationBridge =
+      scenario.compositionProgress.qualifyProductionQueuedPreparationBridge;
+  const auto qualifyCurrentPqProgressDuringQueuedPreparation =
+      scenario.compositionProgress.qualifyCurrentPqProgressDuringQueuedPreparation;
+  const auto qualifyPresentRenderLateTProgression =
+      scenario.compositionProgress.qualifyPresentRenderLateTProgression;
+  const auto qualifyLateTDuringVideoReplacement =
+      scenario.compositionProgress.qualifyLateTDuringVideoReplacement;
+  const auto qualifyPrepublishedCurrentTBeforeLatePresent =
+      scenario.compositionProgress.qualifyPrepublishedCurrentTBeforeLatePresent;
+  const auto qualifyPendingCurrentTBlockedAtLatePresent =
+      scenario.compositionProgress.qualifyPendingCurrentTBlockedAtLatePresent;
+  const auto firstPresentationSourceAdvances =
+      scenario.firstPresentation.firstPresentationSourceAdvances;
+  const auto qualifyHeldBMailboxHandoff = scenario.mailbox.qualifyHeldBMailboxHandoff;
+  const auto heldBMailboxTargetCount = scenario.mailbox.heldBMailboxTargetCount;
+  const auto qualifyNonblockingCallbackGate = scenario.callback.qualifyNonblockingCallbackGate;
+  const auto qualifyGuiSnapshotSupersession = scenario.guiRecovery.qualifyGuiSnapshotSupersession;
+  const auto qualifyStopBaselineAdoption = scenario.guiRecovery.qualifyStopBaselineAdoption;
+  const auto qualifyStablePromotedGuiRuntime = scenario.guiRecovery.qualifyStablePromotedGuiRuntime;
+
   namespace VTEST = KODI::RENDERING::VULKAN::TEST;
   using namespace KODI::VIDEO;
   using namespace KODI::WINDOWING;
@@ -108,7 +295,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   // no separate GUI_COMPOSITE binding. Both snapshot and terminal observations must use the same
   // coordinator state, as they do through ColorManager in production.
   std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> guiRetirementCoordinator;
-  if (shutdownRace == 10)
+  if (scenarioMode == JoinedScenarioMode::DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA)
   {
     guiRetirementCoordinator =
         std::make_shared<KODI::WINDOWING::WAYLAND::CWaylandActiveOutputTransactionCoordinator>();
@@ -353,7 +540,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     const auto swapchainsBeforeGuiPq = state.swapchainCreates;
     WaylandVulkanOutputRealizationTestAccess::UseProductionBaseRenderForTesting(system);
 
-    if (shutdownRace == 13 || shutdownRace == 14 || shutdownRace == 15)
+    if (scenarioMode == JoinedScenarioMode::PENDING_INITIAL_GUI_MATERIALIZATION_SUPERSEDED || scenarioMode == JoinedScenarioMode::COMPLETED_INITIAL_GUI_MATERIALIZATION_SUPPRESSED_ON_SUPERSESSION || scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION)
     {
       // Hold the initial GUI materialization completion, then supersede its exact drawable while
       // the submitted pool transaction is still pending.
@@ -374,13 +561,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_FALSE(obsoleteRuntime->HasCompletedPqOutputForPresentation());
 
       uint64_t obsoleteCompositionSignal{};
-      if (shutdownRace == 14 || shutdownRace == 15)
+      if (scenarioMode == JoinedScenarioMode::COMPLETED_INITIAL_GUI_MATERIALIZATION_SUPPRESSED_ON_SUPERSESSION || scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION)
       {
         state.completedValue = materializationSignal;
         ASSERT_EQ(obsoleteRuntime->GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
         ASSERT_TRUE(obsoleteRuntime->GuiGraph()->Frame().HasDefinedContent());
         ASSERT_TRUE(obsoleteRuntime->GuiGraph()->Frame().HasUnconsumedCompletedLease());
-        if (shutdownRace == 15)
+        if (scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION)
         {
           auto obsoleteGuiInput = GuiOnlyFrameInput(*obsoleteRuntime);
           ASSERT_TRUE(obsoleteRuntime->OutputEnvironment());
@@ -422,7 +609,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
       // The next ordinary owner-thread progression revokes execution and enters QUIESCING while
       // the old materialization is still pending.
-      if (shutdownRace == 15)
+      if (scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION)
         state.completedValue = obsoleteCompositionSignal;
       else
         state.completedValue = materializationSignal;
@@ -741,12 +928,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(state.swapchainCreates, swapchainsBeforeGuiPq);
     EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
         system, *startupFpa));
-    if (shutdownRace == 11 || shutdownRace == 12)
+    if (scenarioMode == JoinedScenarioMode::CLAIMED_INITIAL_PQ_SUPERSEDED_BEFORE_SUBMISSION || scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_PQ_NOT_REVOKED_BY_DRAWABLE_SUPERSESSION)
     {
       // PQ uses its dedicated presentation graph; the first target can therefore be superseded
       // after the FPA was claimed. Only the no-feedback/no-submit case is revocable.
       ASSERT_TRUE(activeRuntime->PqOutputGraph()->Publication().Current());
-      const bool submitted = shutdownRace == 12;
+      const bool submitted = scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_PQ_NOT_REVOKED_BY_DRAWABLE_SUPERSESSION;
       WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
           system, [](bool, bool) { return uint64_t{0}; },
           [](uint64_t, uint64_t) { return false; },
@@ -956,7 +1143,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   }
   ASSERT_TRUE(activeRuntime->OutputGraph()->Publication().Current())
       << "initial GUI-only candidate must produce an output before first present";
-  if (shutdownRace == 10)
+  if (scenarioMode == JoinedScenarioMode::DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA)
   {
     // The direct initial SDR GUI_ONLY route has no output-transition correlation, so production
     // does not publish a VideoOutputShadow GUI_COMPOSITE binding for D1. Its exact GUI resource is
@@ -1003,7 +1190,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
            "physical GUI targets remain owned by its runtime target pool and execution record";
   }
 
-  if (shutdownRace == 9 || shutdownRace == 10)
+  if (scenarioMode == JoinedScenarioMode::CLAIMED_INITIAL_FPA_SUPERSEDED_BEFORE_SUBMISSION || scenarioMode == JoinedScenarioMode::DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA)
   {
     // PresentRender claims the real no-predecessor FPA before it can allocate a Wayland feedback
     // ID. A zero ID means no native presentation was submitted, so an authoritative drawable
@@ -1054,7 +1241,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasClaimedFirstPresentationAuthority(
         system));
     EXPECT_EQ(state.presents, 0U);
-    if (shutdownRace == 9)
+    if (scenarioMode == JoinedScenarioMode::CLAIMED_INITIAL_FPA_SUPERSEDED_BEFORE_SUBMISSION)
       return;
 
     // Continue the real controller after the authoritative D1→D2 supersession. The stale D1
@@ -1469,7 +1656,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << "the exact callback readiness transition should reopen one render pass";
   }
   WaylandVulkanOutputRealizationTestAccess::SetMainSurfaceCommitForTesting(system, [] {});
-  if (shutdownRace == -6)
+  if (scenarioMode == JoinedScenarioMode::INITIAL_GUI_ONLY_CALLBACK_BOOTSTRAP)
   {
     // Startup can reach its exact first-presentation candidate before the application has
     // consumed any frame-callback permission. The pass defers: it must not fabricate feedback,
@@ -1538,7 +1725,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     initialGuiOnlyOutputHandle = ready->view.handle;
     initialGuiOnlyPublicationGeneration = ready->publicationGeneration;
   }
-  if (shutdownRace == -4)
+  if (scenarioMode == JoinedScenarioMode::INITIAL_SDR_CANDIDATE_WAITS_FOR_GPU_OUTPUT)
   {
     ASSERT_FALSE(initialPqStartup);
     ASSERT_TRUE(activeRuntime->FrameCoordinator());
@@ -3087,9 +3274,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   // Signal that exact predecessor image release before the later PQ successor attempts
   // destructive surface activation.
   state.presentFenceStatus = VK_SUCCESS;
-  if (shutdownRace == -1 || shutdownRace == -2 || shutdownRace == -3)
+  if (scenarioMode == JoinedScenarioMode::READY_GUI_ONLY_PQ_BEFORE_CALLBACK_PACING || scenarioMode == JoinedScenarioMode::STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY || scenarioMode == JoinedScenarioMode::STEADY_SDR_NO_IMAGE_ACQUIRE_CALLBACK_RETRY)
   {
-    if (shutdownRace == -3)
+    if (scenarioMode == JoinedScenarioMode::STEADY_SDR_NO_IMAGE_ACQUIRE_CALLBACK_RETRY)
     {
       ASSERT_FALSE(initialPqStartup);
       WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
@@ -3164,7 +3351,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     ASSERT_NE(freshReady, nullptr);
     ASSERT_NE(freshReady->view.handle, *initialGuiOnlyOutputHandle);
 
-    if (shutdownRace == -2)
+    if (scenarioMode == JoinedScenarioMode::STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY)
     {
       QualifySteadyStateNoImageCallbackRetry(system, state, startupPresentCount);
       return;
@@ -7645,7 +7832,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       system, *firstPresentation));
 
   uint64_t submittedFeedbackId = firstFeedbackId + 1;
-  if (shutdownRace >= 4)
+  if (HasRetryPresentationBeforeFinalOutcome(scenarioMode))
   {
     // Exercise shutdown after two exact retryable attempt failures. The authority, candidate,
     // reservation and predecessor lineage must remain the same; only feedback identity changes.
@@ -7681,11 +7868,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               std::optional{newerDesired.request});
   }
 
-  if (shutdownRace != 0)
+  if (scenarioMode != JoinedScenarioMode::NORMAL)
   {
-    const bool discardWins = shutdownRace == 2 || shutdownRace == 5;
-    const bool presentedWins = shutdownRace == 3 || shutdownRace == 6 || shutdownRace == 7;
-    if ((discardWins || presentedWins) && shutdownRace != 7 && shutdownRace != 8)
+    const bool discardWins = scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_DISCARDED_INITIAL_FEEDBACK || scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_DISCARD;
+    const bool presentedWins = scenarioMode == JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_INITIAL_SHUTDOWN || scenarioMode == JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_AFTER_RETRIES || scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK;
+    if ((discardWins || presentedWins) && scenarioMode != JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK && scenarioMode != JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK)
     {
       const auto outcome = discardWins
                                ? CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED
@@ -7695,13 +7882,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    {}, 16666667, 1});
       WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
     }
-    if (shutdownRace == 7 || shutdownRace == 8)
+    if (scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK || scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK)
       cancelFeedbackSucceeds = false;
     WaylandVulkanOutputRealizationTestAccess::RequestRuntimeShutdown(system);
     const auto shutdownProgress =
         WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
 
-    if (shutdownRace == 7 || shutdownRace == 8)
+    if (scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK || scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK)
     {
       // Native terminal ownership has beaten cancellation, but its immutable callback record
       // has not arrived yet. The controller must remain pending rather than infer an outcome.
@@ -7717,7 +7904,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(beforeEvidence.preparing->generation,
                 firstPresentation->candidateTarget.generation);
 
-      const auto outcome = shutdownRace == 7
+      const auto outcome = scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK
                                ? CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED
                                : CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED;
       WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
@@ -7813,7 +8000,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           });
       ASSERT_NE(candidateTargetBinding, abandonedBindings.end());
       EXPECT_EQ(candidateTargetBinding->lifecycle, OutputOwnerBindingLifecycle::TERMINAL);
-      if (shutdownRace == 1 || shutdownRace == 4)
+      if (scenarioMode == JoinedScenarioMode::SHUTDOWN_CANCELS_EXACT_PQ_ACTIVATION || scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_CANCELLATION)
       {
         EXPECT_EQ(cancelledFeedbackId, submittedFeedbackId);
         EXPECT_EQ(cancelledAuthority, firstPresentation->feedbackProvenanceIdentity);
@@ -7822,8 +8009,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 std::optional{newerDesired.request});
       EXPECT_FALSE(transitionService.Mailbox().ActivationDeferred());
       EXPECT_FALSE(transitionService.IsOutputActivationCurrent(firstPresentation->reservation));
-      if (shutdownRace == 1 || shutdownRace == 2 || shutdownRace == 4 || shutdownRace == 5 ||
-          shutdownRace == 8)
+      if (scenarioMode == JoinedScenarioMode::SHUTDOWN_CANCELS_EXACT_PQ_ACTIVATION || scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_DISCARDED_INITIAL_FEEDBACK || scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_CANCELLATION || scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_DISCARD ||
+          scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK)
       {
         // Successful cancellation and exact DISCARDED both close attempt identity. Later
         // terminal results for that identity must be harmless and cannot reopen the FPA.
@@ -8168,7 +8355,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   ASSERT_TRUE(afterReap.terminal);
   EXPECT_EQ(afterReap.terminal->generation, retiringGeneration);
 
-  if (shutdownRace == 0)
+  if (scenarioMode == JoinedScenarioMode::NORMAL)
   {
     // The superseding application preference was deliberately queued while the exact PQ
     // first-present transaction was unresolved. Once that transaction and predecessor
@@ -19409,7 +19596,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19420,9 +19609,13 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     ~ResetQualificationFlag() { g_qualifyOwnPendingVideoTransitionAdmission = false; }
   } reset;
   g_qualifyOwnPendingVideoTransitionAdmission = true;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .qualifyNativeVideoAdmissionAtStartup = true,
+          .qualifyHdr10IntentAfterStartupAdmission = true,
+      },
+  });
   EXPECT_FALSE(g_qualifyOwnPendingVideoTransitionAdmission)
       << "the joined production HDR startup path must reach the current-ticket admission branch";
 }
@@ -19430,15 +19623,20 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      InitialGuiOnlyPresentationBootstrapsCallbackBeforeExactNativeSubmission)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(-6);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::INITIAL_GUI_ONLY_CALLBACK_BOOTSTRAP,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      RendererReconfigurePreservesExactActiveSdrOutputBaseline)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19450,9 +19648,12 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     ~ResetQualificationFlag() { g_qualifyReconfigurePendingBobRetry = false; }
   } reset;
   g_qualifyReconfigurePendingBobRetry = true;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19469,99 +19670,172 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   } reset;
   g_qualifyReconfigurePendingBobRetry = true;
   g_qualifyCollectorSdrVideoGuiCorrelation = true;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      PlatformPresentationResetRetainsExactActiveSdrOutputBaseline)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, true, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+          .qualifyPlatformPresentationResetBaseline = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      RendererReconfigurePreservesExactActivePqGuiOutputBaseline)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, true, true, false, false, false, false, false, false, false, false, false,
-      false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      PlatformPresentationResetRetainsExactActivePqGuiOutputBaseline)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, true, true, false, false, false, false, false, false, false, false, false,
-      false, false, false, true, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+          .qualifyPlatformPresentationResetBaseline = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      BlockedGuiOnlyPqActivationKeepsSdrGuiExecutingAndPresenting)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .guiRecovery = {
+          .qualifyGuiAfterBlockedActivationPreflight = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      RequalifyingMailboxInvalidationCancelsParkedPqCandidateAndPreservesSdrGui)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      true, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .guiRecovery = {
+          .qualifyGuiAfterBlockedActivationPreflight = true,
+          .qualifyAuthoritativeInvalidationCancellation = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      DiscardedGuiOnlyPqFirstPresentAllowsFreshGuiExecutionBeforeExactRetry)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .guiRecovery = {
+          .qualifyGuiAfterDiscardRecovery = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      InitialForcedHdrStartupReachesInitialPresentationHandoffBeforePhysicalPromotion)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ClaimedInitialPqPresentationCanBeSupersededBeforeNativeSubmission)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(11, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::CLAIMED_INITIAL_PQ_SUPERSEDED_BEFORE_SUBMISSION,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      SubmittedInitialPqPresentationCannotBeRevokedByDrawableSupersession)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(12, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::SUBMITTED_INITIAL_PQ_NOT_REVOKED_BY_DRAWABLE_SUPERSESSION,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      PendingInitialGuiMaterializationDrainsObsoleteDrawableAndBuildsLatestSuccessor)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(13, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::PENDING_INITIAL_GUI_MATERIALIZATION_SUPERSEDED,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      CompletedInitialGuiMaterializationIsSuppressedBeforeCompositionOnSupersession)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(14, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::COMPLETED_INITIAL_GUI_MATERIALIZATION_SUPPRESSED_ON_SUPERSESSION,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      SubmittedInitialGuiCompositionIsDrainedWithoutStaleOutputOnSupersession)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(15, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionUsesQualifiedFakeProducerFixture)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19569,7 +19843,12 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 {
   ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
       << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19580,9 +19859,15 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   // Exercise the existing startup-native-video admission seam as well as the joined PQ/native
   // path. VIDEO_ONLY composition-mode and source/ticket assertions live at the exact production
   // coordinator/output boundaries in the shared fixture.
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .startup = {
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, VideoRuntimePqTargetCapacityIsModeScoped)
@@ -19633,10 +19918,21 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 {
   ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
       << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, false, false, 2, 0, false, false, false, false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+      },
+      .executionProgress = {
+          .continuousFrameCount = 2,
+      },
+      .compositionProgress = {
+          .qualifyPresentRenderLateTProgression = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19644,10 +19940,22 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 {
   ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
       << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, false, false, 2, 0, false, false, false, false, false, false, true, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+      },
+      .executionProgress = {
+          .continuousFrameCount = 2,
+      },
+      .compositionProgress = {
+          .qualifyPresentRenderLateTProgression = true,
+          .qualifyPrepublishedCurrentTBeforeLatePresent = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19655,33 +19963,50 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 {
   ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
       << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, false, false, 2, 0, false, false, false, false, false, false, true, false, false,
-      true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+      },
+      .executionProgress = {
+          .continuousFrameCount = 2,
+      },
+      .compositionProgress = {
+          .qualifyPresentRenderLateTProgression = true,
+          .qualifyPendingCurrentTBlockedAtLatePresent = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      SdrGuiPresentationWaitsForNonblockingWaylandCallbackPermission)
 {
   ASSERT_NE(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY);
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, false,
-      false, false, false, 0, 0, false, false, false, false, false, false, false, false, false,
-      false, 0, false, 2, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .callback = {
+          .qualifyNonblockingCallbackGate = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      HdrGuiPresentationWaitsForNonblockingWaylandCallbackPermission)
 {
   ASSERT_NE(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY);
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, true, true, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, false,
-      false, false, false, 0, 0, false, false, false, false, false, false, false, false, false,
-      false, 0, false, 2, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+      .callback = {
+          .qualifyNonblockingCallbackGate = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19689,12 +20014,15 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 {
   ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
       << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true,
-      false, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, VK_SUCCESS,
-      false, false, false, false, false, 0, 0,
-      false, false, false, false, false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .compositionProgress = {
+          .qualifyLateTDuringVideoReplacement = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActiveSdrGuiBaseline)
@@ -19705,17 +20033,27 @@ TEST_F(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActiveSdrGui
     ~ResetQualificationFlag() { g_qualifyActiveSdrDirectAdmissionWithoutTicket = false; }
   } reset;
   g_qualifyActiveSdrDirectAdmissionWithoutTicket = true;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActivePqGuiBaseline)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, true, true, false, false, false, false, false, false, false, false, false,
-      false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19733,9 +20071,14 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   g_qualifyOwnPendingVideoTransitionAdmission = true;
   g_qualifyNativeSdrVideoPreparationBesidePq = true;
 
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, true, true, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, true, false);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19754,9 +20097,14 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   g_qualifyNativeSdrVideoPreparationBesidePq = true;
   g_qualifyNativeSdrFailureParking = true;
 
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, true, true, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, true, false);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19780,9 +20128,14 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   g_qualifyNativeSdrVideoPreparationBesidePq = true;
   g_qualifyNativeSdrVideoPromotion = true;
 
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, true, true, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, true, false);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19801,9 +20154,14 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   g_qualifyNativeSdrVideoPreparationBesidePq = true;
   g_qualifyNativeSdrVideoPromotion = true;
 
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, true, true, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, true, false);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19822,54 +20180,96 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   g_qualifyNativeSdrVideoPreparationBesidePq = true;
   g_qualifyNativeSdrVideoSupersession = true;
 
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, true, true, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, true, false);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, ActiveSdrGuiAdmitsQualifiedHdr10SourceIntent)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, true, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+      .guiRecovery = {
+          .qualifyAuthoritativeInvalidationCancellation = true,
+      },
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoGuiCompositionSubmitsPqWithExactPendingCompositionTimelineWait)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, false,
-      false, false, false, 0, 0, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .compositionProgress = {
+          .qualifyAsyncCompositionPqChain = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ActiveHdrVideoProducesBWhileAFeedbackOutstanding)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      NearDueAsyncVideoOutputRemainsEligibleAfterSchedulerAdvances)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedNearDueOutput = true,
+          .qualifySupersededAOutputThenProgressB = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      QueuedFutureTUsesProductionOwnerBridgeBeforeSelection)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, true, false, 0, 0, false, true, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedNearDueOutput = true,
+      },
+      .compositionProgress = {
+          .qualifyFutureTBeforeCurrentSelection = true,
+          .qualifyProductionQueuedPreparationBridge = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -19887,276 +20287,556 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     }
   } reset;
   g_qualifyQueuedGuiWatermarkProvenance = true;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, true, false, 0, 0, false, true, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedNearDueOutput = true,
+      },
+      .compositionProgress = {
+          .qualifyFutureTBeforeCurrentSelection = true,
+          .qualifyProductionQueuedPreparationBridge = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      SupersededGuiGenerationDoesNotCancelImmutableQueuedVideoGuiComposition)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, true, false, 0, 0, false, true, false, false, true, false, false, false, false,
-      false, 0, false, 2, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .guiRecovery = {
+          .qualifyGuiSnapshotSupersession = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedNearDueOutput = true,
+      },
+      .compositionProgress = {
+          .qualifyFutureTBeforeCurrentSelection = true,
+          .qualifyProductionQueuedPreparationBridge = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      CurrentPqContinuesWhileQueuedVideoGuiPreparationOwnsItsTarget)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, true, false, 0, 0, false, true, false, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedNearDueOutput = true,
+      },
+      .compositionProgress = {
+          .qualifyFutureTBeforeCurrentSelection = true,
+          .qualifyProductionQueuedPreparationBridge = true,
+          .qualifyCurrentPqProgressDuringQueuedPreparation = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoStopDrainsRevokedQueuedVideoGuiAfterExactCompletionWithoutRenderManager)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, true, false, 0, 0, false, true, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedNearDueOutput = true,
+      },
+      .compositionProgress = {
+          .qualifyFutureTBeforeCurrentSelection = true,
+          .qualifyQueuedVideoGuiCancellation = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoStopExplicitPhysicalBaselineAdoptionCanPromoteGuiSuccessor)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, true, false, 0, 0, false, true, false, true, false, false, false, false, false,
-      false, 0, false, 2, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .guiRecovery = {
+          .qualifyStopBaselineAdoption = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedNearDueOutput = true,
+      },
+      .compositionProgress = {
+          .qualifyFutureTBeforeCurrentSelection = true,
+          .qualifyQueuedVideoGuiCancellation = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoStopPromotedSdrRuntimeSurvivesUnchangedOwnerProgression)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, true, false, 0, 0, false, true, false, true, false, false, false, false, false,
-      false, 0, false, 2, false, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .guiRecovery = {
+          .qualifyStopBaselineAdoption = true,
+          .qualifyStablePromotedGuiRuntime = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedNearDueOutput = true,
+      },
+      .compositionProgress = {
+          .qualifyFutureTBeforeCurrentSelection = true,
+          .qualifyQueuedVideoGuiCancellation = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      SchedulerDroppedVideoOutputRetiresAndAllowsBToReachNativeSubmission)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifySupersededAOutputThenProgressB = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      PublishedAAndCompletedBMailboxHandoffReachesExactNativeSubmission)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, false, true, 0, 0, false, false, false, false, false, false, false, false,
-      false, false, 0, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifySupersededAOutputThenProgressB = true,
+      },
+      .mailbox = {
+          .qualifyHeldBMailboxHandoff = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      OneTargetPublishedAAndCompletedBMailboxHandoffSerializesUntilAIsRetired)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, false, true, 0, 0, false, false, false, false, false, false, false, false,
-      false, false, 0, true, 1);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifySupersededAOutputThenProgressB = true,
+      },
+      .mailbox = {
+          .qualifyHeldBMailboxHandoff = true,
+          .heldBMailboxTargetCount = 1,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ContinuousSchedulerPqPlaybackPresentsTwelveDistinctSources)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, false, false, 12);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+      },
+      .executionProgress = {
+          .continuousFrameCount = 12,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ContinuousSchedulerPqPlaybackPresentsTwelveSourcesWithDelayedExactCompletion)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, false, false, 12, 2);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+      },
+      .executionProgress = {
+          .continuousFrameCount = 12,
+          .delayedGpuCompletionOwnerPasses = 2,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ContinuousSchedulerPqPlaybackRecoversAfterRepeatedExactLateCompletionDrops)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      false, false, true, 6, 0, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifySupersededAOutputThenProgressB = true,
+      },
+      .executionProgress = {
+          .continuousFrameCount = 6,
+          .qualifyClockedLatePqRevocation = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      TimelineReplacementRetainsSubmittedAUntilExactWsiReleaseAndPresentsB)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false, false, VK_SUCCESS, false, true,
-      true, false, false, 3);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyTimelineReplacementWithOutstandingWsi = true,
+      },
+      .executionProgress = {
+          .continuousFrameCount = 3,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, ReservedVideoPresentationPermitRejectsSchedulerAdvance)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, true, true, true, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+      .guiRecovery = {
+          .qualifyAuthoritativeInvalidationCancellation = true,
+      },
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+          .qualifyPlatformPresentationResetBaseline = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, ReservedVideoPresentationPermitRejectsRendererReconfigure)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, true, true, true, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+      .guiRecovery = {
+          .qualifyAuthoritativeInvalidationCancellation = true,
+      },
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+          .qualifyPlatformPresentationResetBaseline = true,
+      },
+      .presentationPermit = {
+          .qualifyPresentationPermitRevocation = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, VideoPresentationPermitDefinitiveQueueFailureTerminates)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, true, true, true, false, false, false, false, VK_ERROR_OUT_OF_HOST_MEMORY);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+      .guiRecovery = {
+          .qualifyAuthoritativeInvalidationCancellation = true,
+      },
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+      },
+      .presentationPermit = {
+          .queuePresentResultForPermitTest = VK_ERROR_OUT_OF_HOST_MEMORY,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, VideoPresentationPermitUncertainQueueOutcomeCanResolve)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, true, true, true, false, false, false, false, VK_ERROR_DEVICE_LOST);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+      .guiRecovery = {
+          .qualifyAuthoritativeInvalidationCancellation = true,
+      },
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+      },
+      .presentationPermit = {
+          .queuePresentResultForPermitTest = VK_ERROR_DEVICE_LOST,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoPresentationPermitRetainsIssueAcrossSchedulerRevocationUntilDefiniteFailure)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, false, false, false, false, false, false, false, false, false, false, false, false,
-      false, false, true, true, true, false, true, false, false, VK_SUCCESS, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .startup = {
+          .qualifyNativeVideoAdmissionAtStartup = true,
+      },
+      .guiRecovery = {
+          .qualifyAuthoritativeInvalidationCancellation = true,
+      },
+      .outputEnvironment = {
+          .qualifyRendererReconfigureBaseline = true,
+          .qualifyPlatformPresentationResetBaseline = true,
+      },
+      .presentationPermit = {
+          .qualifyIssueThenResolveRevocation = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      CandidateFrameCompletesExactPqPresentationWhenIntentRefreshLagsAdmission)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .candidate = {
+          .candidateIntentLagsFrameAtAdmission = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      StagedVideoExecutionSurvivesNewPictureIntentBeforeFirstCurrentFrame)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true, false, false,
-                                                                        true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .intentRefresh = {
+          .refreshVideoIntentBeforeFirstCurrent = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ExactSourceRequirementRefreshRecoversCandidateThroughPresentedPromotion)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, true, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .intentRefresh = {
+          .refreshVideoIntentBeforeFirstCurrent = true,
+          .continueAfterIntentRefresh = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      StagedNativeHdrVideoExecutionSurvivesIntentRefreshWithoutProcessingIntent)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true, false, false,
-                                                                        true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .intentRefresh = {
+          .refreshVideoIntentBeforeFirstCurrent = true,
+          .omitProcessingIntentForLivenessTest = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      StagedNativeHdrVideoExecutionSurvivesSameGenerationFrameRefresh)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true, false, false,
-                                                                        true, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .intentRefresh = {
+          .refreshVideoIntentBeforeFirstCurrent = true,
+          .omitProcessingIntentForLivenessTest = true,
+          .sameIntentGenerationRefresh = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      SameGenerationTargetContractChangeRevokesStagedHdrVideoCandidate)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true, false, false,
-                                                                        true, true, true, false,
-                                                                        true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .intentRefresh = {
+          .refreshVideoIntentBeforeFirstCurrent = true,
+          .omitProcessingIntentForLivenessTest = true,
+          .sameIntentGenerationRefresh = true,
+          .changeTargetContractForRefresh = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      SameGenerationHdrCandidateRefreshReachesExactVideoGeometryConsumption)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(0, true, false, false,
-                                                                        true, false, false, true,
-                                                                        false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .intentRefresh = {
+          .refreshVideoIntentBeforeFirstCurrent = true,
+          .continueAfterIntentRefresh = true,
+      },
+      .candidate = {
+          .stopAfterVideoCandidateArm = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      AdmittedFrameCompletesExactCandidateOutputAfterNextIntentAdvances)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, true, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .candidate = {
+          .stopAfterVideoCandidateArm = true,
+          .advanceIntentAfterFrameAdmission = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      AdmittedFrameWithAdvancedIntentReachesExactFirstPresentation)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .candidate = {
+          .advanceIntentAfterFrameAdmission = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      CommittedVideoCandidateQualificationSurvivesNormalCurrentAdvance)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, VK_SUCCESS, false,
-      false, false, false, false, 0, 0, false, false,
-      false, false, false, false, false, false, false, false,
-      1);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .firstPresentation = {
+          .firstPresentationSourceAdvances = 1,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      DurableFirstPresentationCandidateRejectsStaleOutputsAcrossTwoSourceAdvances)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, VK_SUCCESS, false,
-      false, false, false, false, 0, 0, false, false,
-      false, false, false, false, false, false, false, false,
-      2);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .firstPresentation = {
+          .firstPresentationSourceAdvances = 2,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ArmedVideoCandidateSurvivesThreeRoutineSourcesThroughPromotionAndRetirement)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false,
-      false, false, false, false, false, false, false, false,
-      false, false, false, false, false, false, VK_SUCCESS, false,
-      false, false, false, false, 0, 0, false, false,
-      false, false, false, false, false, false, false, false,
-      3);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .firstPresentation = {
+          .firstPresentationSourceAdvances = 3,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      AsyncCandidateImageDescriptionReadinessPublishesExactMetadataAndCompletesHdrOutput)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, true, false, false, true, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .intentRefresh = {
+          .refreshVideoIntentBeforeFirstCurrent = true,
+          .continueAfterIntentRefresh = true,
+      },
+      .candidate = {
+          .stopAfterVideoCandidateArm = true,
+          .deferCandidateDescriptionReady = true,
+      },
+  });
 }
 
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ClaimedInitialFirstPresentationCanBeSupersededBeforeNativeSubmission)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(9);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::CLAIMED_INITIAL_FPA_SUPERSEDED_BEFORE_SUBMISSION,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -20164,61 +20844,85 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 {
   // -1 selects the focused post-promotion GUI_ONLY callback-gate scenario inside the joined
   // application/runtime/WSI fixture. The first candidate path is still exercised unchanged.
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(-1, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::READY_GUI_ONLY_PQ_BEFORE_CALLBACK_PACING,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      DrawableSupersessionRefreshesInitialFirstPresentationAuthority)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(10);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ShutdownCancelsExactOutstandingGuiOnlyPqActivation)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(1);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::SHUTDOWN_CANCELS_EXACT_PQ_ACTIVATION,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ShutdownConsumesDiscardedFeedbackBeforeAbandoningGuiOnlyPqActivation)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(2);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::SHUTDOWN_AFTER_DISCARDED_INITIAL_FEEDBACK,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      PresentedFeedbackWinsShutdownRaceForGuiOnlyPqActivation)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(3);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_INITIAL_SHUTDOWN,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ShutdownAfterPresentationRetriesCancelsOnlyCurrentAttempt)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(4);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_CANCELLATION,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ShutdownAfterPresentationRetriesConsumesCurrentDiscard)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(5);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_DISCARD,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      PresentedFeedbackWinsShutdownAfterPresentationRetries)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(6);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_AFTER_RETRIES,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ShutdownWaitsForWonPresentedEvidenceThatHasNotReachedOwnerQueue)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(7);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ShutdownWaitsForWonDiscardEvidenceThatHasNotReachedOwnerQueue)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(8);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -20720,26 +21424,43 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      SteadyStateSdrNoImageAcquireWaitsForCallbackBeforeSingleRetry)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(-3);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::STEADY_SDR_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      SteadyStatePqNoImageAcquireWaitsForCallbackBeforeSingleRetry)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(-2, false, true, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+      .startup = {
+          .initialPqStartup = true,
+          .initialTargetGenerationAhead = true,
+      },
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      InitialSdrCandidateWaitsOnGpuForExactOutputBeforeCreatingFeedback)
 {
   ASSERT_NE(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY);
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(-4);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::INITIAL_SDR_CANDIDATE_WAITS_FOR_GPU_OUTPUT,
+  });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      BlockedActivationGateReleasesMailboxDeferralBeforePlayerStopInvalidation)
 {
-  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
-      0, true, false, false, false, false, false, false, false, false, false, false, false,
-      true, false, true);
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .guiRecovery = {
+          .qualifyGuiAfterBlockedActivationPreflight = true,
+          .qualifyAuthoritativeInvalidationCancellation = true,
+      },
+  });
 }
