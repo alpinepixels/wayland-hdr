@@ -111,6 +111,11 @@ function(core_add_test_library name)
 
     set(test_archives ${test_archives} ${name} CACHE STRING "" FORCE)
 
+    # Same dependency propagation as core_add_library: without it a test that
+    # includes a dependency's headers (e.g. libplacebo from an explicit prefix)
+    # silently compiles against whatever copy is on the system include path.
+    core_target_link_libraries(${name})
+
     if(NOT MSVC)
       target_compile_options(${name} PUBLIC ${CORE_COMPILE_OPTIONS})
     endif()
