@@ -1,5 +1,7 @@
 #include "VulkanNativeRuntimeTestSupport.h"
 
+#include <array>
+
 namespace
 {
 enum class JoinedScenarioMode
@@ -170,6 +172,174 @@ constexpr bool HasRetryPresentationBeforeFinalOutcome(JoinedScenarioMode mode)
       return false;
   }
 }
+
+enum class InitialPqSupersessionCase
+{
+  NONE,
+  CLAIMED_BEFORE_SUBMISSION,
+  SUBMITTED,
+};
+
+constexpr InitialPqSupersessionCase ResolveInitialPqSupersessionCase(JoinedScenarioMode mode)
+{
+  switch (mode)
+  {
+    case JoinedScenarioMode::CLAIMED_INITIAL_PQ_SUPERSEDED_BEFORE_SUBMISSION:
+      return InitialPqSupersessionCase::CLAIMED_BEFORE_SUBMISSION;
+    case JoinedScenarioMode::SUBMITTED_INITIAL_PQ_NOT_REVOKED_BY_DRAWABLE_SUPERSESSION:
+      return InitialPqSupersessionCase::SUBMITTED;
+    default:
+      return InitialPqSupersessionCase::NONE;
+  }
+}
+
+enum class InitialFpaSupersessionCase
+{
+  NONE,
+  CLAIMED,
+  DRAWABLE_REFRESH,
+};
+
+constexpr InitialFpaSupersessionCase ResolveInitialFpaSupersessionCase(JoinedScenarioMode mode)
+{
+  switch (mode)
+  {
+    case JoinedScenarioMode::CLAIMED_INITIAL_FPA_SUPERSEDED_BEFORE_SUBMISSION:
+      return InitialFpaSupersessionCase::CLAIMED;
+    case JoinedScenarioMode::DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA:
+      return InitialFpaSupersessionCase::DRAWABLE_REFRESH;
+    default:
+      return InitialFpaSupersessionCase::NONE;
+  }
+}
+
+enum class GuiMaterializationSupersessionCase
+{
+  NONE,
+  PENDING,
+  COMPLETED,
+  COMPOSITION_SUBMITTED,
+};
+
+constexpr GuiMaterializationSupersessionCase ResolveGuiMaterializationSupersessionCase(
+    JoinedScenarioMode mode)
+{
+  switch (mode)
+  {
+    case JoinedScenarioMode::PENDING_INITIAL_GUI_MATERIALIZATION_SUPERSEDED:
+      return GuiMaterializationSupersessionCase::PENDING;
+    case JoinedScenarioMode::COMPLETED_INITIAL_GUI_MATERIALIZATION_SUPPRESSED_ON_SUPERSESSION:
+      return GuiMaterializationSupersessionCase::COMPLETED;
+    case JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION:
+      return GuiMaterializationSupersessionCase::COMPOSITION_SUBMITTED;
+    default:
+      return GuiMaterializationSupersessionCase::NONE;
+  }
+}
+
+enum class CallbackPacingCase
+{
+  NONE,
+  READY_GUI_ONLY_PQ,
+  STEADY_SDR,
+  STEADY_PQ,
+};
+
+constexpr CallbackPacingCase ResolveCallbackPacingCase(JoinedScenarioMode mode)
+{
+  switch (mode)
+  {
+    case JoinedScenarioMode::READY_GUI_ONLY_PQ_BEFORE_CALLBACK_PACING:
+      return CallbackPacingCase::READY_GUI_ONLY_PQ;
+    case JoinedScenarioMode::STEADY_SDR_NO_IMAGE_ACQUIRE_CALLBACK_RETRY:
+      return CallbackPacingCase::STEADY_SDR;
+    case JoinedScenarioMode::STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY:
+      return CallbackPacingCase::STEADY_PQ;
+    default:
+      return CallbackPacingCase::NONE;
+  }
+}
+
+enum class ShutdownFeedbackCase
+{
+  NONE,
+  CANCEL_INITIAL,
+  DISCARD_INITIAL,
+  PRESENTED_INITIAL,
+  CANCEL_AFTER_RETRIES,
+  DISCARD_AFTER_RETRIES,
+  PRESENTED_AFTER_RETRIES,
+  WAIT_PRESENTED_CALLBACK,
+  WAIT_DISCARDED_CALLBACK,
+};
+
+constexpr ShutdownFeedbackCase ResolveShutdownFeedbackCase(JoinedScenarioMode mode)
+{
+  switch (mode)
+  {
+    case JoinedScenarioMode::SHUTDOWN_CANCELS_EXACT_PQ_ACTIVATION:
+      return ShutdownFeedbackCase::CANCEL_INITIAL;
+    case JoinedScenarioMode::SHUTDOWN_AFTER_DISCARDED_INITIAL_FEEDBACK:
+      return ShutdownFeedbackCase::DISCARD_INITIAL;
+    case JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_INITIAL_SHUTDOWN:
+      return ShutdownFeedbackCase::PRESENTED_INITIAL;
+    case JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_CANCELLATION:
+      return ShutdownFeedbackCase::CANCEL_AFTER_RETRIES;
+    case JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_DISCARD:
+      return ShutdownFeedbackCase::DISCARD_AFTER_RETRIES;
+    case JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_AFTER_RETRIES:
+      return ShutdownFeedbackCase::PRESENTED_AFTER_RETRIES;
+    case JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK:
+      return ShutdownFeedbackCase::WAIT_PRESENTED_CALLBACK;
+    case JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK:
+      return ShutdownFeedbackCase::WAIT_DISCARDED_CALLBACK;
+    default:
+      return ShutdownFeedbackCase::NONE;
+  }
+}
+
+constexpr bool IsDiscardShutdownFeedback(ShutdownFeedbackCase scenario)
+{
+  return scenario == ShutdownFeedbackCase::DISCARD_INITIAL ||
+         scenario == ShutdownFeedbackCase::DISCARD_AFTER_RETRIES ||
+         scenario == ShutdownFeedbackCase::WAIT_DISCARDED_CALLBACK;
+}
+
+constexpr bool IsPresentedShutdownOutcome(ShutdownFeedbackCase scenario)
+{
+  return scenario == ShutdownFeedbackCase::PRESENTED_INITIAL ||
+         scenario == ShutdownFeedbackCase::PRESENTED_AFTER_RETRIES ||
+         scenario == ShutdownFeedbackCase::WAIT_PRESENTED_CALLBACK;
+}
+
+constexpr bool DeliversShutdownFeedbackBeforeRequest(ShutdownFeedbackCase scenario)
+{
+  return scenario == ShutdownFeedbackCase::DISCARD_INITIAL ||
+         scenario == ShutdownFeedbackCase::PRESENTED_INITIAL ||
+         scenario == ShutdownFeedbackCase::DISCARD_AFTER_RETRIES ||
+         scenario == ShutdownFeedbackCase::PRESENTED_AFTER_RETRIES;
+}
+
+constexpr bool WaitsForShutdownCallback(ShutdownFeedbackCase scenario)
+{
+  return scenario == ShutdownFeedbackCase::WAIT_PRESENTED_CALLBACK ||
+         scenario == ShutdownFeedbackCase::WAIT_DISCARDED_CALLBACK;
+}
+
+constexpr bool CancelsShutdownFeedback(ShutdownFeedbackCase scenario)
+{
+  return scenario == ShutdownFeedbackCase::CANCEL_INITIAL ||
+         scenario == ShutdownFeedbackCase::CANCEL_AFTER_RETRIES;
+}
+
+constexpr bool VerifiesLateShutdownFeedbackIsIgnored(ShutdownFeedbackCase scenario)
+{
+  return scenario == ShutdownFeedbackCase::CANCEL_INITIAL ||
+         scenario == ShutdownFeedbackCase::DISCARD_INITIAL ||
+         scenario == ShutdownFeedbackCase::CANCEL_AFTER_RETRIES ||
+         scenario == ShutdownFeedbackCase::DISCARD_AFTER_RETRIES ||
+         scenario == ShutdownFeedbackCase::WAIT_DISCARDED_CALLBACK;
+}
 } // namespace
 
 void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
@@ -177,6 +347,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     JoinedScenarioObservations* observations = nullptr)
 {
   const JoinedScenarioMode scenarioMode = scenario.mode;
+  const auto initialPqSupersession = ResolveInitialPqSupersessionCase(scenarioMode);
+  const auto initialFpaSupersession = ResolveInitialFpaSupersessionCase(scenarioMode);
+  const auto guiMaterializationSupersession =
+      ResolveGuiMaterializationSupersessionCase(scenarioMode);
+  const auto callbackPacing = ResolveCallbackPacingCase(scenarioMode);
+  const auto shutdownFeedback = ResolveShutdownFeedbackCase(scenarioMode);
   const auto qualifyNativeVideoAdmission = scenario.videoAdmission.qualifyNativeVideoAdmission;
   const auto qualifyActiveSdrDirectAdmissionWithoutTicket =
       scenario.videoAdmission.qualifyActiveSdrDirectAdmissionWithoutTicket;
@@ -326,7 +502,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   // no separate GUI_COMPOSITE binding. Both snapshot and terminal observations must use the same
   // coordinator state, as they do through ColorManager in production.
   std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> guiRetirementCoordinator;
-  if (scenarioMode == JoinedScenarioMode::DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA)
+  if (initialFpaSupersession == InitialFpaSupersessionCase::DRAWABLE_REFRESH)
   {
     guiRetirementCoordinator =
         std::make_shared<KODI::WINDOWING::WAYLAND::CWaylandActiveOutputTransactionCoordinator>();
@@ -571,7 +747,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     const auto swapchainsBeforeGuiPq = state.swapchainCreates;
     WaylandVulkanOutputRealizationTestAccess::UseProductionBaseRenderForTesting(system);
 
-    if (scenarioMode == JoinedScenarioMode::PENDING_INITIAL_GUI_MATERIALIZATION_SUPERSEDED || scenarioMode == JoinedScenarioMode::COMPLETED_INITIAL_GUI_MATERIALIZATION_SUPPRESSED_ON_SUPERSESSION || scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION)
+    if (guiMaterializationSupersession != GuiMaterializationSupersessionCase::NONE)
     {
       // Hold the initial GUI materialization completion, then supersede its exact drawable while
       // the submitted pool transaction is still pending.
@@ -592,13 +768,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_FALSE(obsoleteRuntime->HasCompletedPqOutputForPresentation());
 
       uint64_t obsoleteCompositionSignal{};
-      if (scenarioMode == JoinedScenarioMode::COMPLETED_INITIAL_GUI_MATERIALIZATION_SUPPRESSED_ON_SUPERSESSION || scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION)
+      if (guiMaterializationSupersession == GuiMaterializationSupersessionCase::COMPLETED ||
+          guiMaterializationSupersession ==
+              GuiMaterializationSupersessionCase::COMPOSITION_SUBMITTED)
       {
         state.completedValue = materializationSignal;
         ASSERT_EQ(obsoleteRuntime->GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
         ASSERT_TRUE(obsoleteRuntime->GuiGraph()->Frame().HasDefinedContent());
         ASSERT_TRUE(obsoleteRuntime->GuiGraph()->Frame().HasUnconsumedCompletedLease());
-        if (scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION)
+        if (guiMaterializationSupersession ==
+            GuiMaterializationSupersessionCase::COMPOSITION_SUBMITTED)
         {
           auto obsoleteGuiInput = GuiOnlyFrameInput(*obsoleteRuntime);
           ASSERT_TRUE(obsoleteRuntime->OutputEnvironment());
@@ -640,7 +819,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
       // The next ordinary owner-thread progression revokes execution and enters QUIESCING while
       // the old materialization is still pending.
-      if (scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION)
+      if (guiMaterializationSupersession ==
+          GuiMaterializationSupersessionCase::COMPOSITION_SUBMITTED)
         state.completedValue = obsoleteCompositionSignal;
       else
         state.completedValue = materializationSignal;
@@ -959,12 +1139,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(state.swapchainCreates, swapchainsBeforeGuiPq);
     EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
         system, *startupFpa));
-    if (scenarioMode == JoinedScenarioMode::CLAIMED_INITIAL_PQ_SUPERSEDED_BEFORE_SUBMISSION || scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_PQ_NOT_REVOKED_BY_DRAWABLE_SUPERSESSION)
+    if (initialPqSupersession != InitialPqSupersessionCase::NONE)
     {
       // PQ uses its dedicated presentation graph; the first target can therefore be superseded
       // after the FPA was claimed. Only the no-feedback/no-submit case is revocable.
       ASSERT_TRUE(activeRuntime->PqOutputGraph()->Publication().Current());
-      const bool submitted = scenarioMode == JoinedScenarioMode::SUBMITTED_INITIAL_PQ_NOT_REVOKED_BY_DRAWABLE_SUPERSESSION;
+      const bool submitted =
+          initialPqSupersession == InitialPqSupersessionCase::SUBMITTED;
       WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
           system, [](bool, bool) { return uint64_t{0}; },
           [](uint64_t, uint64_t) { return false; },
@@ -1174,7 +1355,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   }
   ASSERT_TRUE(activeRuntime->OutputGraph()->Publication().Current())
       << "initial GUI-only candidate must produce an output before first present";
-  if (scenarioMode == JoinedScenarioMode::DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA)
+  if (initialFpaSupersession == InitialFpaSupersessionCase::DRAWABLE_REFRESH)
   {
     // The direct initial SDR GUI_ONLY route has no output-transition correlation, so production
     // does not publish a VideoOutputShadow GUI_COMPOSITE binding for D1. Its exact GUI resource is
@@ -1221,7 +1402,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
            "physical GUI targets remain owned by its runtime target pool and execution record";
   }
 
-  if (scenarioMode == JoinedScenarioMode::CLAIMED_INITIAL_FPA_SUPERSEDED_BEFORE_SUBMISSION || scenarioMode == JoinedScenarioMode::DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA)
+  if (initialFpaSupersession != InitialFpaSupersessionCase::NONE)
   {
     // PresentRender claims the real no-predecessor FPA before it can allocate a Wayland feedback
     // ID. A zero ID means no native presentation was submitted, so an authoritative drawable
@@ -1272,7 +1453,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasClaimedFirstPresentationAuthority(
         system));
     EXPECT_EQ(state.presents, 0U);
-    if (scenarioMode == JoinedScenarioMode::CLAIMED_INITIAL_FPA_SUPERSEDED_BEFORE_SUBMISSION)
+    if (initialFpaSupersession == InitialFpaSupersessionCase::CLAIMED)
       return;
 
     // Continue the real controller after the authoritative D1→D2 supersession. The stale D1
@@ -3083,9 +3264,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   // Signal that exact predecessor image release before the later PQ successor attempts
   // destructive surface activation.
   state.presentFenceStatus = VK_SUCCESS;
-  if (scenarioMode == JoinedScenarioMode::READY_GUI_ONLY_PQ_BEFORE_CALLBACK_PACING || scenarioMode == JoinedScenarioMode::STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY || scenarioMode == JoinedScenarioMode::STEADY_SDR_NO_IMAGE_ACQUIRE_CALLBACK_RETRY)
+  if (callbackPacing != CallbackPacingCase::NONE)
   {
-    if (scenarioMode == JoinedScenarioMode::STEADY_SDR_NO_IMAGE_ACQUIRE_CALLBACK_RETRY)
+    if (callbackPacing == CallbackPacingCase::STEADY_SDR)
     {
       ASSERT_FALSE(initialPqStartup);
       WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
@@ -3160,7 +3341,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     ASSERT_NE(freshReady, nullptr);
     ASSERT_NE(freshReady->view.handle, *initialGuiOnlyOutputHandle);
 
-    if (scenarioMode == JoinedScenarioMode::STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY)
+    if (callbackPacing == CallbackPacingCase::STEADY_PQ)
     {
       QualifySteadyStateNoImageCallbackRetry(system, state, startupPresentCount);
       return;
@@ -7681,9 +7862,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
   if (scenarioMode != JoinedScenarioMode::NORMAL)
   {
-    const bool discardWins = scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_DISCARDED_INITIAL_FEEDBACK || scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_DISCARD;
-    const bool presentedWins = scenarioMode == JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_INITIAL_SHUTDOWN || scenarioMode == JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_AFTER_RETRIES || scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK;
-    if ((discardWins || presentedWins) && scenarioMode != JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK && scenarioMode != JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK)
+    const bool discardWins = IsDiscardShutdownFeedback(shutdownFeedback) &&
+                             !WaitsForShutdownCallback(shutdownFeedback);
+    const bool presentedWins = IsPresentedShutdownOutcome(shutdownFeedback);
+    if (DeliversShutdownFeedbackBeforeRequest(shutdownFeedback))
     {
       const auto outcome = discardWins
                                ? CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED
@@ -7693,13 +7875,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    {}, 16666667, 1});
       WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
     }
-    if (scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK || scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK)
+    if (WaitsForShutdownCallback(shutdownFeedback))
       cancelFeedbackSucceeds = false;
     WaylandVulkanOutputRealizationTestAccess::RequestRuntimeShutdown(system);
     const auto shutdownProgress =
         WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
 
-    if (scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK || scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK)
+    if (WaitsForShutdownCallback(shutdownFeedback))
     {
       // Native terminal ownership has beaten cancellation, but its immutable callback record
       // has not arrived yet. The controller must remain pending rather than infer an outcome.
@@ -7715,7 +7897,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(beforeEvidence.preparing->generation,
                 firstPresentation->candidateTarget.generation);
 
-      const auto outcome = scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK
+      const auto outcome =
+          shutdownFeedback == ShutdownFeedbackCase::WAIT_PRESENTED_CALLBACK
                                ? CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED
                                : CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED;
       WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
@@ -7811,7 +7994,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           });
       ASSERT_NE(candidateTargetBinding, abandonedBindings.end());
       EXPECT_EQ(candidateTargetBinding->lifecycle, OutputOwnerBindingLifecycle::TERMINAL);
-      if (scenarioMode == JoinedScenarioMode::SHUTDOWN_CANCELS_EXACT_PQ_ACTIVATION || scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_CANCELLATION)
+      if (CancelsShutdownFeedback(shutdownFeedback))
       {
         EXPECT_EQ(cancelledFeedbackId, submittedFeedbackId);
         EXPECT_EQ(cancelledAuthority, firstPresentation->feedbackProvenanceIdentity);
@@ -7820,8 +8003,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 std::optional{newerDesired.request});
       EXPECT_FALSE(transitionService.Mailbox().ActivationDeferred());
       EXPECT_FALSE(transitionService.IsOutputActivationCurrent(firstPresentation->reservation));
-      if (scenarioMode == JoinedScenarioMode::SHUTDOWN_CANCELS_EXACT_PQ_ACTIVATION || scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_DISCARDED_INITIAL_FEEDBACK || scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_CANCELLATION || scenarioMode == JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_DISCARD ||
-          scenarioMode == JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK)
+      if (VerifiesLateShutdownFeedbackIsIgnored(shutdownFeedback))
       {
         // Successful cancellation and exact DISCARDED both close attempt identity. Later
         // terminal results for that identity must be harmless and cannot reopen the FPA.
@@ -21206,4 +21388,243 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
           .qualifyAuthoritativeInvalidationCancellation = true,
       },
   });
+}
+
+namespace
+{
+struct JoinedModeDecisionExpectation
+{
+  JoinedScenarioMode mode;
+  bool retryBeforeFinalOutcome{false};
+  InitialPqSupersessionCase initialPq{InitialPqSupersessionCase::NONE};
+  InitialFpaSupersessionCase initialFpa{InitialFpaSupersessionCase::NONE};
+  GuiMaterializationSupersessionCase guiMaterialization{GuiMaterializationSupersessionCase::NONE};
+  CallbackPacingCase callbackPacing{CallbackPacingCase::NONE};
+  ShutdownFeedbackCase shutdown{ShutdownFeedbackCase::NONE};
+  bool discardFeedback{false};
+  bool presentedOutcome{false};
+  bool deliverBeforeShutdown{false};
+  bool waitForCallback{false};
+  bool cancelFeedback{false};
+  bool ignoreLateFeedback{false};
+};
+
+constexpr std::array<JoinedModeDecisionExpectation, 21> kJoinedModeDecisionExpectations{{
+    {.mode = JoinedScenarioMode::NORMAL},
+    {.mode = JoinedScenarioMode::INITIAL_GUI_ONLY_CALLBACK_BOOTSTRAP},
+    {.mode = JoinedScenarioMode::INITIAL_SDR_CANDIDATE_WAITS_FOR_GPU_OUTPUT},
+    {.mode = JoinedScenarioMode::STEADY_SDR_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+     .callbackPacing = CallbackPacingCase::STEADY_SDR},
+    {.mode = JoinedScenarioMode::STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+     .callbackPacing = CallbackPacingCase::STEADY_PQ},
+    {.mode = JoinedScenarioMode::READY_GUI_ONLY_PQ_BEFORE_CALLBACK_PACING,
+     .callbackPacing = CallbackPacingCase::READY_GUI_ONLY_PQ},
+    {.mode = JoinedScenarioMode::SHUTDOWN_CANCELS_EXACT_PQ_ACTIVATION,
+     .shutdown = ShutdownFeedbackCase::CANCEL_INITIAL,
+     .cancelFeedback = true,
+     .ignoreLateFeedback = true},
+    {.mode = JoinedScenarioMode::SHUTDOWN_AFTER_DISCARDED_INITIAL_FEEDBACK,
+     .shutdown = ShutdownFeedbackCase::DISCARD_INITIAL,
+     .discardFeedback = true,
+     .deliverBeforeShutdown = true,
+     .ignoreLateFeedback = true},
+    {.mode = JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_INITIAL_SHUTDOWN,
+     .shutdown = ShutdownFeedbackCase::PRESENTED_INITIAL,
+     .presentedOutcome = true,
+     .deliverBeforeShutdown = true},
+    {.mode = JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_CANCELLATION,
+     .retryBeforeFinalOutcome = true,
+     .shutdown = ShutdownFeedbackCase::CANCEL_AFTER_RETRIES,
+     .cancelFeedback = true,
+     .ignoreLateFeedback = true},
+    {.mode = JoinedScenarioMode::SHUTDOWN_AFTER_RETRY_DISCARD,
+     .retryBeforeFinalOutcome = true,
+     .shutdown = ShutdownFeedbackCase::DISCARD_AFTER_RETRIES,
+     .discardFeedback = true,
+     .deliverBeforeShutdown = true,
+     .ignoreLateFeedback = true},
+    {.mode = JoinedScenarioMode::PRESENTED_FEEDBACK_WINS_AFTER_RETRIES,
+     .retryBeforeFinalOutcome = true,
+     .shutdown = ShutdownFeedbackCase::PRESENTED_AFTER_RETRIES,
+     .presentedOutcome = true,
+     .deliverBeforeShutdown = true},
+    {.mode = JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_PRESENTED_CALLBACK,
+     .retryBeforeFinalOutcome = true,
+     .shutdown = ShutdownFeedbackCase::WAIT_PRESENTED_CALLBACK,
+     .presentedOutcome = true,
+     .waitForCallback = true},
+    {.mode = JoinedScenarioMode::SHUTDOWN_WAITS_FOR_WON_DISCARD_CALLBACK,
+     .retryBeforeFinalOutcome = true,
+     .shutdown = ShutdownFeedbackCase::WAIT_DISCARDED_CALLBACK,
+     .discardFeedback = true,
+     .waitForCallback = true,
+     .ignoreLateFeedback = true},
+    {.mode = JoinedScenarioMode::CLAIMED_INITIAL_FPA_SUPERSEDED_BEFORE_SUBMISSION,
+     .retryBeforeFinalOutcome = true,
+     .initialFpa = InitialFpaSupersessionCase::CLAIMED},
+    {.mode = JoinedScenarioMode::DRAWABLE_SUPERSESSION_REFRESHES_INITIAL_FPA,
+     .retryBeforeFinalOutcome = true,
+     .initialFpa = InitialFpaSupersessionCase::DRAWABLE_REFRESH},
+    {.mode = JoinedScenarioMode::CLAIMED_INITIAL_PQ_SUPERSEDED_BEFORE_SUBMISSION,
+     .retryBeforeFinalOutcome = true,
+     .initialPq = InitialPqSupersessionCase::CLAIMED_BEFORE_SUBMISSION},
+    {.mode = JoinedScenarioMode::SUBMITTED_INITIAL_PQ_NOT_REVOKED_BY_DRAWABLE_SUPERSESSION,
+     .retryBeforeFinalOutcome = true,
+     .initialPq = InitialPqSupersessionCase::SUBMITTED},
+    {.mode = JoinedScenarioMode::PENDING_INITIAL_GUI_MATERIALIZATION_SUPERSEDED,
+     .retryBeforeFinalOutcome = true,
+     .guiMaterialization = GuiMaterializationSupersessionCase::PENDING},
+    {.mode = JoinedScenarioMode::COMPLETED_INITIAL_GUI_MATERIALIZATION_SUPPRESSED_ON_SUPERSESSION,
+     .retryBeforeFinalOutcome = true,
+     .guiMaterialization = GuiMaterializationSupersessionCase::COMPLETED},
+    {.mode = JoinedScenarioMode::SUBMITTED_INITIAL_GUI_COMPOSITION_DRAINED_ON_SUPERSESSION,
+     .retryBeforeFinalOutcome = true,
+     .guiMaterialization = GuiMaterializationSupersessionCase::COMPOSITION_SUBMITTED},
+}};
+} // namespace
+
+TEST(JoinedScenarioDecisionTest, PreservesEveryModeClassification)
+{
+  for (const auto& expected : kJoinedModeDecisionExpectations)
+  {
+    SCOPED_TRACE(static_cast<int>(expected.mode));
+    EXPECT_EQ(HasRetryPresentationBeforeFinalOutcome(expected.mode),
+              expected.retryBeforeFinalOutcome);
+    EXPECT_EQ(ResolveInitialPqSupersessionCase(expected.mode), expected.initialPq);
+    EXPECT_EQ(ResolveInitialFpaSupersessionCase(expected.mode), expected.initialFpa);
+    EXPECT_EQ(ResolveGuiMaterializationSupersessionCase(expected.mode),
+              expected.guiMaterialization);
+    EXPECT_EQ(ResolveCallbackPacingCase(expected.mode), expected.callbackPacing);
+
+    const auto shutdown = ResolveShutdownFeedbackCase(expected.mode);
+    EXPECT_EQ(shutdown, expected.shutdown);
+    EXPECT_EQ(IsDiscardShutdownFeedback(shutdown), expected.discardFeedback);
+    EXPECT_EQ(IsPresentedShutdownOutcome(shutdown), expected.presentedOutcome);
+    EXPECT_EQ(DeliversShutdownFeedbackBeforeRequest(shutdown), expected.deliverBeforeShutdown);
+    EXPECT_EQ(WaitsForShutdownCallback(shutdown), expected.waitForCallback);
+    EXPECT_EQ(CancelsShutdownFeedback(shutdown), expected.cancelFeedback);
+    EXPECT_EQ(VerifiesLateShutdownFeedbackIsIgnored(shutdown), expected.ignoreLateFeedback);
+  }
+}
+
+TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverrides)
+{
+  const JoinedScenarioConfiguration defaults{};
+  EXPECT_EQ(defaults.mode, JoinedScenarioMode::NORMAL);
+  const auto expectDisabled = [](bool enabled, const char* field)
+  { EXPECT_FALSE(enabled) << field; };
+  expectDisabled(defaults.videoAdmission.qualifyNativeVideoAdmission,
+                 "videoAdmission.qualifyNativeVideoAdmission");
+  expectDisabled(defaults.videoAdmission.qualifyActiveSdrDirectAdmissionWithoutTicket,
+                 "videoAdmission.qualifyActiveSdrDirectAdmissionWithoutTicket");
+  expectDisabled(defaults.startup.initialPqStartup, "startup.initialPqStartup");
+  expectDisabled(defaults.startup.initialTargetGenerationAhead,
+                 "startup.initialTargetGenerationAhead");
+  expectDisabled(defaults.startup.qualifyNativeVideoAdmissionAtStartup,
+                 "startup.qualifyNativeVideoAdmissionAtStartup");
+  expectDisabled(defaults.startup.qualifyHdr10IntentAfterStartupAdmission,
+                 "startup.qualifyHdr10IntentAfterStartupAdmission");
+  expectDisabled(defaults.startup.qualifyOwnPendingVideoTransitionAdmission,
+                 "startup.qualifyOwnPendingVideoTransitionAdmission");
+  expectDisabled(defaults.nativeSdrSuccessor.qualifyPreparationBesidePq,
+                 "nativeSdrSuccessor.qualifyPreparationBesidePq");
+  expectDisabled(defaults.nativeSdrSuccessor.qualifyPromotion,
+                 "nativeSdrSuccessor.qualifyPromotion");
+  expectDisabled(defaults.nativeSdrSuccessor.qualifySupersession,
+                 "nativeSdrSuccessor.qualifySupersession");
+  expectDisabled(defaults.nativeSdrSuccessor.qualifyFailureParking,
+                 "nativeSdrSuccessor.qualifyFailureParking");
+  expectDisabled(defaults.intentRefresh.refreshVideoIntentBeforeFirstCurrent,
+                 "intentRefresh.refreshVideoIntentBeforeFirstCurrent");
+  expectDisabled(defaults.intentRefresh.omitProcessingIntentForLivenessTest,
+                 "intentRefresh.omitProcessingIntentForLivenessTest");
+  expectDisabled(defaults.intentRefresh.sameIntentGenerationRefresh,
+                 "intentRefresh.sameIntentGenerationRefresh");
+  expectDisabled(defaults.intentRefresh.continueAfterIntentRefresh,
+                 "intentRefresh.continueAfterIntentRefresh");
+  expectDisabled(defaults.intentRefresh.changeTargetContractForRefresh,
+                 "intentRefresh.changeTargetContractForRefresh");
+  expectDisabled(defaults.candidate.stopAfterVideoCandidateArm,
+                 "candidate.stopAfterVideoCandidateArm");
+  expectDisabled(defaults.candidate.deferCandidateDescriptionReady,
+                 "candidate.deferCandidateDescriptionReady");
+  expectDisabled(defaults.candidate.advanceIntentAfterFrameAdmission,
+                 "candidate.advanceIntentAfterFrameAdmission");
+  expectDisabled(defaults.candidate.candidateIntentLagsFrameAtAdmission,
+                 "candidate.candidateIntentLagsFrameAtAdmission");
+  expectDisabled(defaults.guiRecovery.qualifyGuiAfterBlockedActivationPreflight,
+                 "guiRecovery.qualifyGuiAfterBlockedActivationPreflight");
+  expectDisabled(defaults.guiRecovery.qualifyGuiAfterDiscardRecovery,
+                 "guiRecovery.qualifyGuiAfterDiscardRecovery");
+  expectDisabled(defaults.guiRecovery.qualifyAuthoritativeInvalidationCancellation,
+                 "guiRecovery.qualifyAuthoritativeInvalidationCancellation");
+  expectDisabled(defaults.guiRecovery.qualifyGuiSnapshotSupersession,
+                 "guiRecovery.qualifyGuiSnapshotSupersession");
+  expectDisabled(defaults.guiRecovery.qualifyStopBaselineAdoption,
+                 "guiRecovery.qualifyStopBaselineAdoption");
+  expectDisabled(defaults.guiRecovery.qualifyStablePromotedGuiRuntime,
+                 "guiRecovery.qualifyStablePromotedGuiRuntime");
+  expectDisabled(defaults.guiRecovery.qualifyQueuedGuiWatermarkProvenance,
+                 "guiRecovery.qualifyQueuedGuiWatermarkProvenance");
+  expectDisabled(defaults.outputEnvironment.qualifyRendererReconfigureBaseline,
+                 "outputEnvironment.qualifyRendererReconfigureBaseline");
+  expectDisabled(defaults.outputEnvironment.qualifyPlatformPresentationResetBaseline,
+                 "outputEnvironment.qualifyPlatformPresentationResetBaseline");
+  expectDisabled(defaults.outputEnvironment.qualifyReconfigurePendingBobRetry,
+                 "outputEnvironment.qualifyReconfigurePendingBobRetry");
+  expectDisabled(defaults.presentationPermit.qualifyPresentationPermitRevocation,
+                 "presentationPermit.qualifyPresentationPermitRevocation");
+  expectDisabled(defaults.presentationPermit.qualifyPresentationPermitFlushRevocation,
+                 "presentationPermit.qualifyPresentationPermitFlushRevocation");
+  expectDisabled(defaults.presentationPermit.qualifyIssueThenResolveRevocation,
+                 "presentationPermit.qualifyIssueThenResolveRevocation");
+  expectDisabled(defaults.frameOrdering.qualifyDistinctSourceOrdering,
+                 "frameOrdering.qualifyDistinctSourceOrdering");
+  expectDisabled(defaults.frameOrdering.qualifyTimelineReplacementWithOutstandingWsi,
+                 "frameOrdering.qualifyTimelineReplacementWithOutstandingWsi");
+  expectDisabled(defaults.frameOrdering.qualifyAsyncRetainedNearDueOutput,
+                 "frameOrdering.qualifyAsyncRetainedNearDueOutput");
+  expectDisabled(defaults.frameOrdering.qualifySupersededAOutputThenProgressB,
+                 "frameOrdering.qualifySupersededAOutputThenProgressB");
+  expectDisabled(defaults.executionProgress.qualifyClockedLatePqRevocation,
+                 "executionProgress.qualifyClockedLatePqRevocation");
+  expectDisabled(defaults.compositionProgress.qualifyFutureTBeforeCurrentSelection,
+                 "compositionProgress.qualifyFutureTBeforeCurrentSelection");
+  expectDisabled(defaults.compositionProgress.qualifyAsyncCompositionPqChain,
+                 "compositionProgress.qualifyAsyncCompositionPqChain");
+  expectDisabled(defaults.compositionProgress.qualifyQueuedVideoGuiCancellation,
+                 "compositionProgress.qualifyQueuedVideoGuiCancellation");
+  expectDisabled(defaults.compositionProgress.qualifyProductionQueuedPreparationBridge,
+                 "compositionProgress.qualifyProductionQueuedPreparationBridge");
+  expectDisabled(defaults.compositionProgress.qualifyCurrentPqProgressDuringQueuedPreparation,
+                 "compositionProgress.qualifyCurrentPqProgressDuringQueuedPreparation");
+  expectDisabled(defaults.compositionProgress.qualifyPresentRenderLateTProgression,
+                 "compositionProgress.qualifyPresentRenderLateTProgression");
+  expectDisabled(defaults.compositionProgress.qualifyLateTDuringVideoReplacement,
+                 "compositionProgress.qualifyLateTDuringVideoReplacement");
+  expectDisabled(defaults.compositionProgress.qualifyPrepublishedCurrentTBeforeLatePresent,
+                 "compositionProgress.qualifyPrepublishedCurrentTBeforeLatePresent");
+  expectDisabled(defaults.compositionProgress.qualifyPendingCurrentTBlockedAtLatePresent,
+                 "compositionProgress.qualifyPendingCurrentTBlockedAtLatePresent");
+  expectDisabled(defaults.mailbox.qualifyHeldBMailboxHandoff, "mailbox.qualifyHeldBMailboxHandoff");
+  expectDisabled(defaults.callback.qualifyNonblockingCallbackGate,
+                 "callback.qualifyNonblockingCallbackGate");
+  EXPECT_EQ(defaults.presentationPermit.queuePresentResultForPermitTest, VK_SUCCESS);
+  EXPECT_EQ(defaults.executionProgress.continuousFrameCount, 0U);
+  EXPECT_EQ(defaults.executionProgress.delayedGpuCompletionOwnerPasses, 0U);
+  EXPECT_EQ(defaults.firstPresentation.firstPresentationSourceAdvances, 0U);
+  EXPECT_EQ(defaults.mailbox.heldBMailboxTargetCount, 2U);
+
+  const JoinedScenarioConfiguration override{
+      .mode = JoinedScenarioMode::STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+      .presentationPermit = {.queuePresentResultForPermitTest = VK_ERROR_DEVICE_LOST},
+      .executionProgress = {.continuousFrameCount = 12, .delayedGpuCompletionOwnerPasses = 2},
+      .mailbox = {.qualifyHeldBMailboxHandoff = true, .heldBMailboxTargetCount = 1},
+  };
+  EXPECT_EQ(ResolveCallbackPacingCase(override.mode), CallbackPacingCase::STEADY_PQ);
+  EXPECT_EQ(override.presentationPermit.queuePresentResultForPermitTest, VK_ERROR_DEVICE_LOST);
+  EXPECT_EQ(override.executionProgress.continuousFrameCount, 12U);
+  EXPECT_EQ(override.executionProgress.delayedGpuCompletionOwnerPasses, 2U);
+  EXPECT_TRUE(override.mailbox.qualifyHeldBMailboxHandoff);
+  EXPECT_EQ(override.mailbox.heldBMailboxTargetCount, 1U);
 }
