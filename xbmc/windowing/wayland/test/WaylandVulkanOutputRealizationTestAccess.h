@@ -66,12 +66,6 @@ public:
     return system.m_runtimeRecipe.outputTransitionCorrelation.has_value();
   }
 
-  static std::optional<KODI::VIDEO::OutputTransitionCorrelation>
-  RuntimeRecipeOutputTransitionCorrelation(const CWinSystemWaylandVulkan& system)
-  {
-    return system.m_runtimeRecipe.outputTransitionCorrelation;
-  }
-
   static bool RuntimeRecipeHasVideoRequest(const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeRecipe.videoRequest.has_value();
@@ -190,12 +184,6 @@ public:
       const CWinSystemWaylandVulkan& system)
   {
     return system.m_parkedNativeSdrVideoPreparation.has_value();
-  }
-
-  static void SetCompositionPoolGenerationForTesting(CWinSystemWaylandVulkan& system,
-                                                      uint64_t generation)
-  {
-    system.m_compositionPoolGeneration = generation;
   }
 
   static void UseProductionBaseRenderForTesting(CWinSystemWaylandVulkan& system)
@@ -879,16 +867,6 @@ public:
     const auto before = system.m_pendingRuntimeOutputRequest;
     system.ConsumeRuntimeOutputRequest();
     return before && !system.m_pendingRuntimeOutputRequest;
-  }
-
-  static bool AdmitStagedRuntimeOutputCandidate(CWinSystemWaylandVulkan& system)
-  {
-    const auto before = system.m_runtimeController
-                            ? system.m_runtimeController->StagedOutputRequestObservation()
-                            : std::nullopt;
-    system.AdmitStagedRuntimeOutputCandidate();
-    return before && system.m_runtimeController &&
-           system.m_runtimeController->StagedOutputRequestObservation().has_value();
   }
 
   static bool ArmStagedRuntimeOutputCandidate(

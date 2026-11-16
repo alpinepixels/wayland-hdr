@@ -210,17 +210,6 @@ private:
 class CTestVulkanNativeTransportAccess final
 {
 public:
-  static std::optional<KODI::VIDEO::VideoOutputAdapterPreparation>
-  CurrentOutputAdapterPreparation(CRenderManager& manager)
-  {
-    // Observe the same immutable adapter tuple used by RenderManager's output-command producer.
-    // Keep the renderer/lifecycle/scheduler lock order used by its publication paths.
-    std::unique_lock lifecycleLock(manager.m_rendererLifecycleMutex);
-    std::unique_lock stateLock(manager.m_statelock);
-    std::unique_lock presentationLock(manager.m_presentlock);
-    return manager.m_outputAdapterPreparation;
-  }
-
   static bool UnInit(CRenderManager& manager)
   {
     return manager.UnInit(CRenderManager::ProducersQuiesced{});
@@ -452,25 +441,6 @@ public:
   static void DrainOutputShadowMailbox(CRenderManager& manager)
   {
     manager.DrainOutputShadowMailbox();
-  }
-
-  static bool RevokeVideoOutputForPlatformStop(CRenderManager& manager)
-  {
-    KODI::VIDEO::CurrentOutputMailboxResult result;
-    {
-      std::lock_guard lock(manager.m_outputShadowMutex);
-      const auto provenance = KODI::VIDEO::CurrentOutputInvalidationProvenance::Capture(
-          manager.m_outputShadowObserver.Coordinator());
-      result = manager.m_outputAuthorizationMailbox.Invalidate(
-          KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT, provenance);
-    }
-    if (result != KODI::VIDEO::CurrentOutputMailboxResult::INVALIDATED)
-      return false;
-    manager.DrainOutputShadowMailbox();
-    std::lock_guard lock(manager.m_outputShadowMutex);
-    return manager.m_outputAuthorizationMailbox.Empty() &&
-           !manager.m_outputShadowObserver.Authorization() &&
-           !manager.m_outputShadowObserver.CurrentCommand();
   }
 
   static uint64_t OutputShadowQualificationGeneration(CRenderManager& manager)
