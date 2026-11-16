@@ -10,24 +10,13 @@
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoOutputWaitPolicy.h"
+#include "cores/VideoPlayer/test/VideoPlayerVideoTestAccess.h"
 
 #include <gtest/gtest.h>
 
 #include <memory>
 
 using namespace std::chrono_literals;
-
-class CTestVideoPlayerVideoAccess
-{
-public:
-  static void CompleteRetainedFirstPicture(CVideoPlayerVideo& video, double startupTimestamp)
-  {
-    video.m_syncState = IDVDStreamPlayer::SYNC_STARTING;
-    video.m_outputSate = CVideoPlayerVideo::OUTPUT_NORMAL;
-    video.m_pendingVideoStartTimestamp = startupTimestamp;
-    video.CompletePictureOutput();
-  }
-};
 
 namespace
 {

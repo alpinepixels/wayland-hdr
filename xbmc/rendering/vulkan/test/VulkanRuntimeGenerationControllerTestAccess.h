@@ -4,6 +4,7 @@
 
 #include <array>
 #include <memory>
+#include <string>
 
 namespace KODI::RENDERING::VULKAN::TEST
 {
@@ -29,6 +30,8 @@ public:
     int desiredEncoding{-1};
     uint64_t activeRuntimeGeneration{};
     int activeOutputEncoding{-1};
+    uint64_t outputEnvironmentDisplayGeneration{};
+    uint64_t outputEnvironmentSettingsGeneration{};
     bool activeCorrelationPresent{};
     uint64_t activeCorrelationLifetime{};
     uint64_t activeCorrelationGeneration{};
@@ -49,6 +52,10 @@ public:
     }
     identity.outputEncoding = static_cast<int>(recipe.outputPolicy.encoding);
     identity.outputPolicyGeneration = recipe.outputPolicy.generation;
+    identity.outputEnvironmentDisplayGeneration =
+        recipe.outputEnvironment.Identity().displayGeneration;
+    identity.outputEnvironmentSettingsGeneration =
+        recipe.outputEnvironment.Identity().settingsGeneration;
     if (recipe.outputTransitionCorrelation)
     {
       identity.correlationPresent = true;
@@ -183,6 +190,14 @@ public:
       const VulkanRuntimeGenerationController& controller)
   {
     return controller.m_stagedSuccessor ? controller.m_stagedSuccessor->candidate.get() : nullptr;
+  }
+
+  static uint64_t StagedExecutionOutstandingLeases(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_stagedSuccessor && controller.m_stagedSuccessor->executionRecord
+               ? controller.m_stagedSuccessor->executionRecord->OutstandingLeases()
+               : 0;
   }
 
   struct StagedOutputProgressionState

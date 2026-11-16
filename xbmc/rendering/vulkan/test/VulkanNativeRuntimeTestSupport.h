@@ -95,16 +95,6 @@ private:
   CRuntimeProgressGuiComponent m_component;
 };
 
-bool g_qualifyOwnPendingVideoTransitionAdmission{false};
-bool g_qualifyNativeSdrVideoPreparationBesidePq{false};
-bool g_qualifyNativeSdrVideoPromotion{false};
-bool g_qualifyNativeSdrVideoSupersession{false};
-bool g_qualifyNativeSdrFailureParking{false};
-bool g_qualifyActiveSdrDirectAdmissionWithoutTicket{false};
-bool g_qualifyQueuedGuiWatermarkProvenance{false};
-bool g_qualifyReconfigurePendingBobRetry{false};
-bool g_qualifyCollectorSdrVideoGuiCorrelation{false};
-
 std::vector<uint8_t> MakeHdr10PlusT35Payload(uint8_t applicationVersion)
 {
   AVDynamicHDRPlus metadata{};

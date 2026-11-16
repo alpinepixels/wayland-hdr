@@ -391,6 +391,25 @@ public:
                                      : nullptr;
   }
 
+  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* StagedCandidateIncludingStale(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::
+                         StagedSuccessorCandidateIncludingStale(*system.m_runtimeController)
+               : nullptr;
+  }
+
+  static uint64_t StagedExecutionOutstandingLeases(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::
+                         StagedExecutionOutstandingLeases(*system.m_runtimeController)
+               : 0;
+  }
+
   static bool CanPrepareDesiredRecipeBesideCurrentRuntime(CWinSystemWaylandVulkan& system)
   {
     if (!system.m_runtimeController)
@@ -912,6 +931,11 @@ public:
     return system.CheckRuntimeOwnerThread();
   }
 
+  static void RequestOutputEnvironmentRefresh(CWinSystemWaylandVulkan& system)
+  {
+    system.OnOutputEnvironmentMayHaveChanged();
+  }
+
   static std::optional<WaylandNativeSurfaceSnapshot> NativeSurfaceSnapshotForRuntime(
       const CWinSystemWaylandVulkan& system)
   {
@@ -1031,6 +1055,15 @@ public:
       const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeRecipe;
+  }
+
+  static std::optional<
+      KODI::RENDERING::VULKAN::VulkanRuntimePendingEnvironmentTransitionObservation>
+  PendingEnvironmentTransition(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? system.m_runtimeController->ObservePendingEnvironmentTransition()
+               : std::nullopt;
   }
 
   static bool RecipeUpdatePending(const CWinSystemWaylandVulkan& system)
