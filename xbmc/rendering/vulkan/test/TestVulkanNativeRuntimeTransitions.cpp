@@ -4,6 +4,27 @@
 
 namespace
 {
+class CScopedWinSystemRestore final
+{
+public:
+  CScopedWinSystemRestore() : m_previous(CServiceBroker::GetWinSystem()) {}
+  ~CScopedWinSystemRestore() { CServiceBroker::RegisterWinSystem(m_previous); }
+
+private:
+  CWinSystemBase* const m_previous;
+};
+
+struct JoinedNativeRuntimeFixtureState
+{
+  KODI::RENDERING::VULKAN::TEST::NativeGraphState nativeGraph;
+  std::optional<VideoGraphAttachState> videoAttachment;
+
+  VideoGraphAttachState& CreateVideoAttachment()
+  {
+    return videoAttachment.emplace();
+  }
+};
+
 enum class JoinedScenarioMode
 {
   NORMAL,
@@ -473,10 +494,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererPreparationReadIdentity>
       futureBPreparationReadIdentity;
 
-  VTEST::NativeGraphState state;
+  JoinedNativeRuntimeFixtureState fixtureState;
+  auto& state = fixtureState.nativeGraph;
   VTEST::g_nativeGraphState = &state;
   VTEST::g_state = &state.draw;
-  VideoGraphAttachState admissionState;
+  auto& admissionState = fixtureState.CreateVideoAttachment();
   struct AdmissionStateReset
   {
     bool armed{};
@@ -488,11 +510,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   } admissionStateReset;
   state.enableSwapchainMaintenance1 = true;
   state.presentFenceStatus = VK_NOT_READY;
-  struct RestoreProgressWinSystem
-  {
-    CWinSystemBase* previous{CServiceBroker::GetWinSystem()};
-    ~RestoreProgressWinSystem() { CServiceBroker::RegisterWinSystem(previous); }
-  } restoreProgressWinSystem;
+  CScopedWinSystemRestore restoreProgressWinSystem;
   CWinSystemWaylandVulkan system;
   CServiceBroker::RegisterWinSystem(&system);
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
@@ -2124,11 +2142,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         startupClock, &startupRenderMessage, system.GetPresentationTargetAuthority(),
         system.GetVideoColorPolicyAuthority(), system.GetVideoOutputPreparationAuthority(),
         startupTransitionService);
-    struct RestoreStartupWinSystem
-    {
-      CWinSystemBase* previous{CServiceBroker::GetWinSystem()};
-      ~RestoreStartupWinSystem() { CServiceBroker::RegisterWinSystem(previous); }
-    } restoreStartupWinSystem;
+    CScopedWinSystemRestore restoreStartupWinSystem;
     CServiceBroker::RegisterWinSystem(&system);
     WaylandVulkanOutputRealizationTestAccess::SetVideoProducerRequestForTesting(
         system, VideoGraphAttachRequest());
@@ -2237,11 +2251,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     CRenderManager renderManager(clock, &renderMessage, system.GetPresentationTargetAuthority(),
                                  system.GetVideoColorPolicyAuthority(),
                                  system.GetVideoOutputPreparationAuthority(), transitionService);
-    struct RestoreWinSystemForReconfigure
-    {
-      CWinSystemBase* previous{CServiceBroker::GetWinSystem()};
-      ~RestoreWinSystemForReconfigure() { CServiceBroker::RegisterWinSystem(previous); }
-    } restoreWinSystem;
+    CScopedWinSystemRestore restoreWinSystem;
     CServiceBroker::RegisterWinSystem(&system);
     CScopedVulkanTestProcessThread processThread;
     if (qualifyPlatformPresentationResetBaseline)
@@ -3398,11 +3408,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     CRenderManager renderManager(clock, &renderMessage, system.GetPresentationTargetAuthority(),
                                  system.GetVideoColorPolicyAuthority(),
                                  system.GetVideoOutputPreparationAuthority(), transitionService);
-    struct RestoreWinSystemForStartupAdmission
-    {
-      CWinSystemBase* previous{CServiceBroker::GetWinSystem()};
-      ~RestoreWinSystemForStartupAdmission() { CServiceBroker::RegisterWinSystem(previous); }
-    } restoreWinSystem;
+    CScopedWinSystemRestore restoreWinSystem;
     CServiceBroker::RegisterWinSystem(&system);
     WaylandVulkanOutputRealizationTestAccess::SetVideoProducerRequestForTesting(
         system, VideoGraphAttachRequest());
@@ -9888,11 +9894,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                          << static_cast<int>(observation.status);
       }
     };
-    struct RestoreWinSystem
-    {
-      CWinSystemBase* previous{CServiceBroker::GetWinSystem()};
-      ~RestoreWinSystem() { CServiceBroker::RegisterWinSystem(previous); }
-    } restoreWinSystem;
+    CScopedWinSystemRestore restoreWinSystem;
     CServiceBroker::RegisterWinSystem(&system);
     auto& graphicsContext = system.GetGfxContext();
     struct RestoreViewWindow
