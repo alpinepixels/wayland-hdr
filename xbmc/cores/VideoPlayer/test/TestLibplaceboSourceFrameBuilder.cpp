@@ -1642,6 +1642,74 @@ TEST(LibplaceboSourceFrameBuilderTest,
   EXPECT_STREQ(rejection, "SOFTWARE_ALLOCATION_MUST_MATCH_DECODED_EXTENT");
 }
 
+TEST(LibplaceboSourceFrameBuilderTest, SoftwareUploadOfCodedPaddedPictureUsesDecodedExtent)
+{
+  // A software H.264 1080 picture is 1088 coded rows; the software importer uploads exactly the
+  // 1080 decoded rows. The coded padding is not part of a software allocation.
+  ImportedSlot fixture;
+  auto request = fixture.request;
+  const auto structure = KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_GBRP10LE);
+  ASSERT_TRUE(structure.has_value());
+  request.source.classification = VideoSourceClassification::SDR;
+  request.source.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                             VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  request.source.layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  request.source.layout.pixelFormat = AV_PIX_FMT_GBRP10LE;
+  request.source.layout.planeCount = 3;
+  request.source.layout.sampleDepth = 10;
+  request.source.layout.storageDepth = 16;
+  request.source.layout.packing = {10, 16, 0, VideoSamplePacking::LSB_ALIGNED};
+  request.source.layout.pixelStructure = *structure;
+  request.source.layout.codedHeight = request.source.layout.decodedHeight + 8;
+  request.importedLayout = {};
+  request.importedLayout.importedTextureCount = 3;
+  request.importedLayout.libplaceboPlaneCount = 3;
+  request.importedLayout.planes[0] = {1, 0, 0};
+  request.importedLayout.planes[1] = {1, 0, 0};
+  request.importedLayout.planes[2] = {1, 0, 0};
+  request.importedLayout.packing = request.source.layout.packing;
+  ASSERT_TRUE(request.source.IsStructurallyValid());
+  ASSERT_TRUE(request.importedLayout.IsStructurallyValid());
+
+  LibplaceboImportedResourceLayout imported;
+  imported.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  imported.decodedWidth = request.source.layout.decodedWidth;
+  imported.decodedHeight = request.source.layout.decodedHeight;
+  imported.sampleDepth = 10;
+  imported.storageDepth = 16;
+  imported.bitShift = 0;
+  const auto width = request.source.layout.decodedWidth;
+  const auto height = request.source.layout.decodedHeight;
+  imported.planes = {
+      {0, width, height, 1, {PL_CHANNEL_G, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}},
+      {1, width, height, 1, {PL_CHANNEL_B, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}},
+      {2, width, height, 1, {PL_CHANNEL_R, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}},
+  };
+  ASSERT_TRUE(imported.IsStructurallyValid());
+
+  const auto describe = [&](const LibplaceboImportedResourceLayout& layout, const char** rejection)
+  {
+    pl_frame frame{};
+    frame.num_planes = 3;
+    frame.planes[0].components = 1;
+    frame.planes[0].component_mapping[0] = PL_CHANNEL_G;
+    frame.planes[1].components = 1;
+    frame.planes[1].component_mapping[0] = PL_CHANNEL_B;
+    frame.planes[2].components = 1;
+    frame.planes[2].component_mapping[0] = PL_CHANNEL_R;
+    return PopulateLibplaceboSourceFrameDescription(request, layout, frame, rejection);
+  };
+
+  const char* rejection = nullptr;
+  EXPECT_EQ(describe(imported, &rejection), LibplaceboSourceFrameDescriptionStatus::SUCCESS)
+      << (rejection ? rejection : "");
+
+  // The decoded extent itself is still enforced for every plane.
+  auto shortPlane = imported;
+  shortPlane.planes[2].height = height - 1;
+  EXPECT_NE(describe(shortPlane, &rejection), LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+}
+
 TEST(LibplaceboSourceFrameBuilderTest, DirectBuilderKeepsVisibleCropForQualifiedPaddedHardwareP010)
 {
   ImportedSlot fixture{AV_PIX_FMT_P010LE, false, LibplaceboFrameImporterKind::VULKAN_FRAME, 3840,

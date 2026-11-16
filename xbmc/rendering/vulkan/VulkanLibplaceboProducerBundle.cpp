@@ -435,7 +435,14 @@ VulkanLibplaceboProducerBundleResult VulkanLibplaceboProducerBundle::Create(
       bundle->m_executionDomain, request.completionCapacity, request.completionProviderApi);
   bundle->m_targetRealizer = std::make_unique<CVulkanLibplaceboRenderTargetProvider>(
       *request.device, request.targetApi);
-  bundle->m_targetPool = std::make_unique<CLibplaceboIsolatedTargetPool>(request.targetPoolCapacity);
+  // targetPoolCapacity is the producer's frame capacity: one renderer slot per in-flight frame,
+  // and RenderManager sizes its queue from it (PresentationBufferCapacity()). A Bob frame
+  // publishes one output per field from that single slot, each in its own target retained until
+  // the frame is released, so a full queue needs two targets per frame. The pool creates targets
+  // on demand, so progressive content still allocates only what it uses.
+  constexpr uint32_t maxOutputsPerFrame = 2;
+  bundle->m_targetPool =
+      std::make_unique<CLibplaceboIsolatedTargetPool>(request.targetPoolCapacity * maxOutputsPerFrame);
   bundle->m_slots = std::make_unique<CLibplaceboRendererSlots>(request.targetPoolCapacity);
   bundle->m_executor = std::make_unique<CLibplaceboRenderExecutor>();
   result.status = VulkanLibplaceboProducerBundleStatus::SUCCESS;
@@ -812,103 +819,169 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     return invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
   }
 
-  KODI::UTILS::FlightVideoSpan slotStageSpan{
-      KODI::UTILS::FlightVideoStage::PRODUCER_SLOT_STAGE, traceIdentity};
-  const auto staged = layeredResources
-                          ? m_slots->ReserveCurrentLayeredExecution(resources,
-                                                                    snapshot.executionContext)
-                          : m_slots->ReserveCurrentExecution(resources, snapshot.executionContext);
-  if (!staged.IsAccepted())
-  {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=SLOT_RESERVATION status=STALE_RESOURCE "
-               "reservationStatus={}({})",
-               AcquireStatusName(staged.status), static_cast<int>(staged.status));
-    return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
-  }
-  slotStageSpan.SetRendererSlot(staged.handle.index, staged.handle.generation);
-  const auto stageStatus = layeredResources
-                               ? m_slots->StageLayeredSubmission(
-                                     staged.handle, snapshot.executionContext, picture, execution,
-                                     std::move(*layeredResources))
-                               : m_slots->StageSubmission(
-                                     staged.handle, resources.primary, snapshot.executionContext,
-                                     picture, execution);
-  slotStageSpan.SetResult(static_cast<uint16_t>(stageStatus));
-  slotStageSpan.Finish();
-  if (stageStatus != RendererSlotStageStatus::ACCEPTED)
-  {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=STAGE_SUBMISSION status=STALE_RESOURCE "
-               "stageStatus={}({})",
-               StageStatusName(stageStatus), static_cast<int>(stageStatus));
-    static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
-    return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
-  }
-  traceIdentity.slotIndex = staged.handle.index;
-  traceIdentity.slotGeneration = staged.handle.generation;
+  // A Bob successor field (FIELD1) is a second pass over the same decoded picture. The slot
+  // that executed FIELD0 retains this frame's qualified execution and imported resource
+  // (CLibplaceboRendererSlots::retainedExecution) precisely so another field can execute
+  // "from the same imported resource without retaining or re-importing VideoPicture".
+  // Execute it there: reserving a second slot and re-importing would make every Bob frame
+  // occupy two slots, so a full RenderManager queue of first fields leaves no slot for any
+  // second field and playback deadlocks.
+  RendererSlotHandle retainedSlot;
+  const bool successorFieldFromRetainedSlot =
+      field.pass == RendererFieldPass::FIELD1 && !layeredResources && !mandatoryFel &&
+      m_slots->FindRetainedExecution(*execution.Handle(), snapshot.executionContext,
+                                     &retainedSlot) != nullptr;
 
-  LibplaceboFrameImportRequest importRequest{&picture, resources.primary, snapshot.executionContext,
-                                             snapshot, {}};
-  if (importer.Kind() == LibplaceboFrameImporterKind::SOFTWARE)
-    importRequest.readiness = ProducerReadinessEvidence::ContextOrdered(
-        resources.primary, snapshot.executionContext);
-  KODI::UTILS::FlightVideoSpan importAdmissionSpan{
-      KODI::UTILS::FlightVideoStage::IMPORT_ADMISSION, traceIdentity};
-  const auto admission = importer.CanImport(importRequest);
-  importAdmissionSpan.SetResult(static_cast<uint16_t>(admission));
-  importAdmissionSpan.Finish();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-VIDEO-SUBMIT stage=IMPORT_ADMISSION admission={}({}) importerKind={}({})",
-             ImportAdmissionName(admission), static_cast<int>(admission),
-             ImporterKindName(importer.Kind()), static_cast<int>(importer.Kind()));
-  if (admission != LibplaceboFrameImportAdmission::ACCEPTED)
+  RendererSlotAcquireResult staged;
+  std::optional<LibplaceboImportedResourceLayout> importedLayoutSource;
+  if (successorFieldFromRetainedSlot)
   {
-    static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
-    return invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+    const auto retainedSnapshot = m_slots->Snapshot(retainedSlot);
+    if (!retainedSnapshot ||
+        retainedSnapshot->presentationIdentity.epoch != picture.identity.epoch ||
+        retainedSnapshot->presentationIdentity.sequence != picture.identity.sequence ||
+        retainedSnapshot->presentationIdentity.timelineGeneration !=
+            picture.identity.timelineGeneration ||
+        retainedSnapshot->resources.primary != resources.primary)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+                 "VULKAN-VIDEO-SUBMIT stage=RETAINED_SLOT status=STALE_RESOURCE "
+                 "reason=RETAINED_SLOT_NOT_EXACT slot={}/{}",
+                 retainedSlot.index, retainedSlot.generation);
+      return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
+    }
+    // Read the exact imported layout under a temporary borrow; the executor acquires its own
+    // lifetime borrow for GPU issue, exactly as the field-aware OpenGL renderer does.
+    auto borrow = m_slots->AcquireImportedResourceBorrow(
+        retainedSlot, picture.identity, resources.primary, snapshot.executionContext);
+    if (!borrow.IsAccepted() || !borrow.borrow)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+                 "VULKAN-VIDEO-SUBMIT stage=RETAINED_SLOT status=STALE_RESOURCE "
+                 "reason=IMPORTED_RESOURCE_BORROW borrowStatus={} slot={}/{}",
+                 static_cast<int>(borrow.status), retainedSlot.index, retainedSlot.generation);
+      return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
+    }
+    importedLayoutSource = borrow.borrow->Bundle().layout;
+    staged = {RendererSlotAcquireStatus::ACCEPTED, retainedSlot};
+    traceIdentity.slotIndex = staged.handle.index;
+    traceIdentity.slotGeneration = staged.handle.generation;
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=RETAINED_SLOT status=ACCEPTED pass=FIELD1 "
+               "frame={}:{}:{} slot={}/{}",
+               picture.identity.epoch, picture.identity.sequence,
+               picture.identity.timelineGeneration, staged.handle.index,
+               staged.handle.generation);
   }
-  KODI::UTILS::FlightVideoSpan importSpan{
-      KODI::UTILS::FlightVideoStage::DECODED_FRAME_IMPORT, traceIdentity};
-  auto imported = importer.Import(importRequest);
-  importSpan.SetResult(static_cast<uint16_t>(imported.status));
-  importSpan.Finish();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-VIDEO-SUBMIT stage=IMPORT_RESULT status={}({}) importedPresent={}",
-             OperationStatusName(imported.status), static_cast<int>(imported.status),
-             imported.imported.has_value());
-  if (imported.status != LibplaceboOperationStatus::SUCCESS || !imported.imported)
+  else
   {
-    static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
-    return invalid(imported.status);
+    KODI::UTILS::FlightVideoSpan slotStageSpan{
+        KODI::UTILS::FlightVideoStage::PRODUCER_SLOT_STAGE, traceIdentity};
+    staged = layeredResources
+                            ? m_slots->ReserveCurrentLayeredExecution(resources,
+                                                                      snapshot.executionContext)
+                            : m_slots->ReserveCurrentExecution(resources, snapshot.executionContext);
+    if (!staged.IsAccepted())
+    {
+      // Every producer slot being in use is a capacity condition: a slot frees when its work
+      // completes or its frame is released. Report it as RETRY_LATER so the caller retains the
+      // operation (in particular a Bob second field, which is otherwise discarded) instead of
+      // treating the source as stale.
+      const bool capacity = staged.status == KODI::VIDEO::LIBPLACEBO::RendererSlotAcquireStatus::NO_FREE_SLOT;
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+                 "VULKAN-VIDEO-SUBMIT stage=SLOT_RESERVATION status={} "
+                 "reservationStatus={}({})",
+                 capacity ? "RETRY_LATER" : "STALE_RESOURCE",
+                 AcquireStatusName(staged.status), static_cast<int>(staged.status));
+      return invalid(capacity ? LibplaceboOperationStatus::RETRY_LATER
+                              : LibplaceboOperationStatus::STALE_RESOURCE);
+    }
+    slotStageSpan.SetRendererSlot(staged.handle.index, staged.handle.generation);
+    const auto stageStatus = layeredResources
+                                 ? m_slots->StageLayeredSubmission(
+                                       staged.handle, snapshot.executionContext, picture, execution,
+                                       std::move(*layeredResources))
+                                 : m_slots->StageSubmission(
+                                       staged.handle, resources.primary, snapshot.executionContext,
+                                       picture, execution);
+    slotStageSpan.SetResult(static_cast<uint16_t>(stageStatus));
+    slotStageSpan.Finish();
+    if (stageStatus != RendererSlotStageStatus::ACCEPTED)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+                 "VULKAN-VIDEO-SUBMIT stage=STAGE_SUBMISSION status=STALE_RESOURCE "
+                 "stageStatus={}({})",
+                 StageStatusName(stageStatus), static_cast<int>(stageStatus));
+      static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+      return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
+    }
+    traceIdentity.slotIndex = staged.handle.index;
+    traceIdentity.slotGeneration = staged.handle.generation;
+
+    LibplaceboFrameImportRequest importRequest{&picture, resources.primary, snapshot.executionContext,
+                                               snapshot, {}};
+    if (importer.Kind() == LibplaceboFrameImporterKind::SOFTWARE)
+      importRequest.readiness = ProducerReadinessEvidence::ContextOrdered(
+          resources.primary, snapshot.executionContext);
+    KODI::UTILS::FlightVideoSpan importAdmissionSpan{
+        KODI::UTILS::FlightVideoStage::IMPORT_ADMISSION, traceIdentity};
+    const auto admission = importer.CanImport(importRequest);
+    importAdmissionSpan.SetResult(static_cast<uint16_t>(admission));
+    importAdmissionSpan.Finish();
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=IMPORT_ADMISSION admission={}({}) importerKind={}({})",
+               ImportAdmissionName(admission), static_cast<int>(admission),
+               ImporterKindName(importer.Kind()), static_cast<int>(importer.Kind()));
+    if (admission != LibplaceboFrameImportAdmission::ACCEPTED)
+    {
+      static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+      return invalid(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+    }
+    KODI::UTILS::FlightVideoSpan importSpan{
+        KODI::UTILS::FlightVideoStage::DECODED_FRAME_IMPORT, traceIdentity};
+    auto imported = importer.Import(importRequest);
+    importSpan.SetResult(static_cast<uint16_t>(imported.status));
+    importSpan.Finish();
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+               "VULKAN-VIDEO-SUBMIT stage=IMPORT_RESULT status={}({}) importedPresent={}",
+               OperationStatusName(imported.status), static_cast<int>(imported.status),
+               imported.imported.has_value());
+    if (imported.status != LibplaceboOperationStatus::SUCCESS || !imported.imported)
+    {
+      static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+      return invalid(imported.status);
+    }
+
+    KODI::UTILS::FlightVideoSpan attachSpan{
+        KODI::UTILS::FlightVideoStage::IMPORTED_RESOURCE_ATTACH, traceIdentity};
+    const auto attachStatus = m_slots->AttachImportedResource(
+        staged.handle, resources.primary, snapshot.executionContext, *imported.imported, importer,
+        snapshot);
+    attachSpan.SetResult(static_cast<uint16_t>(attachStatus));
+    attachSpan.Finish();
+    if (picture.vulkanDecodedPicture)
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGINFO,
+          "VD5-IMPORT-ATTACH status={} importer=VULKAN_FRAME frame={}:{}:{} slot={}/{}",
+          attachStatus == RendererSlotImportStatus::ACCEPTED ? "success" : "failure",
+          picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+          staged.handle.index, staged.handle.generation);
+    if (attachStatus != RendererSlotImportStatus::ACCEPTED)
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+                 "VULKAN-VIDEO-SUBMIT stage=ATTACH_IMPORTED_RESOURCE status={}({})",
+                 ImportStatusName(attachStatus), static_cast<int>(attachStatus));
+      static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+      return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
+    }
+    importedLayoutSource = imported.imported->layout;
   }
 
-  const auto importedLayoutForDiagnostics = imported.imported->layout;
+  const auto importedLayoutForDiagnostics = *importedLayoutSource;
   const char* importedLayoutRejection{};
   const auto qualifiedImportedLayout =
-      KODI::VIDEO::LIBPLACEBO::ToQualifiedImportedLayout(imported.imported->layout,
+      KODI::VIDEO::LIBPLACEBO::ToQualifiedImportedLayout(importedLayoutForDiagnostics,
                                                           &importedLayoutRejection);
-  KODI::UTILS::FlightVideoSpan attachSpan{
-      KODI::UTILS::FlightVideoStage::IMPORTED_RESOURCE_ATTACH, traceIdentity};
-  const auto attachStatus = m_slots->AttachImportedResource(
-      staged.handle, resources.primary, snapshot.executionContext, *imported.imported, importer,
-      snapshot);
-  attachSpan.SetResult(static_cast<uint16_t>(attachStatus));
-  attachSpan.Finish();
-  if (picture.vulkanDecodedPicture)
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO,
-        "VD5-IMPORT-ATTACH status={} importer=VULKAN_FRAME frame={}:{}:{} slot={}/{}",
-        attachStatus == RendererSlotImportStatus::ACCEPTED ? "success" : "failure",
-        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
-        staged.handle.index, staged.handle.generation);
-  if (attachStatus != RendererSlotImportStatus::ACCEPTED)
-  {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=ATTACH_IMPORTED_RESOURCE status={}({})",
-               ImportStatusName(attachStatus), static_cast<int>(attachStatus));
-    static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
-    return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
-  }
 
   // Once any member of a layered set has been imported, pre-submit rollback
   // must terminalize/release the complete exact slot resource set. The
@@ -916,6 +989,10 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   // through the graph's software-frame importer.
   const auto rollbackImportedSet = [&]() noexcept
   {
+    // A successor field borrowed the frame's existing slot; the slot and its import belong to
+    // the frame and are released with it, never by a failed FIELD1 pass.
+    if (successorFieldFromRetainedSlot)
+      return true;
     const auto retired = m_slots->Retire(staged.handle, snapshot.executionContext);
     if (retired != RendererSlotTransitionStatus::ACCEPTED &&
         retired != RendererSlotTransitionStatus::ALREADY_RETIRING)
@@ -1229,7 +1306,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
              "completionPresent={}",
              OperationStatusName(render.status), static_cast<int>(render.status), render.work.IsValid(),
              render.completion.has_value());
-  m_slots->ClearStagedSubmission(staged.handle, snapshot.executionContext);
+  if (!successorFieldFromRetainedSlot)
+    m_slots->ClearStagedSubmission(staged.handle, snapshot.executionContext);
   if (!render.work.IsValid())
   {
     m_core.reset();

@@ -672,6 +672,38 @@ TEST_F(LibplaceboStaticColorExecutionTest, DefaultSamplerFamilyGainComesFromGene
   EXPECT_FALSE(builder.QualifyOneToOneSamplerFamily(unsupported).IsValid());
 }
 
+TEST_F(LibplaceboStaticColorExecutionTest, BobFieldPassAttestsLineAverageReconstruction)
+{
+  CLibplaceboRenderParamsBuilder builder;
+  auto frame = builder.Build(Request());
+  ASSERT_TRUE(frame.IsSuccess());
+  const auto whole = builder.QualifyOneToOneSamplerFamily(frame.prepared->Params());
+  ASSERT_TRUE(whole.IsValid());
+  EXPECT_EQ(whole.fieldOperation, VideoReconstructionFieldOperation::NONE);
+
+  auto field = builder.Build(Request(), {RendererFieldSelection::TOP, RendererFieldPass::FIELD0});
+  ASSERT_TRUE(field.IsSuccess());
+  ASSERT_NE(field.prepared->Params().deinterlace_params, nullptr);
+  EXPECT_EQ(field.prepared->Params().deinterlace_params->algo, PL_DEINTERLACE_BOB);
+  const auto bob = builder.QualifyOneToOneSamplerFamily(field.prepared->Params());
+  ASSERT_TRUE(bob.IsValid());
+  EXPECT_EQ(bob.fieldOperation, VideoReconstructionFieldOperation::BOB_LINE_AVERAGE);
+  EXPECT_DOUBLE_EQ(bob.maximumGain, whole.maximumGain);
+  EXPECT_NE(bob.qualificationIdentity, whole.qualificationIdentity);
+
+  // Any other field algorithm has no qualified envelope contract.
+  for (const auto algo : {PL_DEINTERLACE_WEAVE, PL_DEINTERLACE_YADIF, PL_DEINTERLACE_BWDIF})
+  {
+    pl_deinterlace_params other = pl_deinterlace_default_params;
+    other.algo = algo;
+    auto params = field.prepared->Params();
+    params.deinterlace_params = &other;
+    const auto diagnosis = builder.DiagnoseOneToOneSamplerFamily(params);
+    EXPECT_FALSE(diagnosis.IsValid());
+    EXPECT_EQ(diagnosis.failure, LibplaceboSamplerFamilyFailure::DEINTERLACE_ENABLED);
+  }
+}
+
 TEST_F(LibplaceboStaticColorExecutionTest,
        Hdr10ContainmentHookIsRouteScopedAndMoveStable)
 {

@@ -131,6 +131,11 @@ struct VideoPresentationInfo
   VideoPictureIdentity identity;
   RenderFrameHandle handle;
   std::optional<VideoPresentationWorkTicket> workTicket{};
+  // The immutable central Bob contract and the exact field selected by the
+  // RenderManager scheduler step. Vulkan may produce the pair independently,
+  // but output admission must consume this exact selected operation.
+  VideoFieldProcessingRequirement fieldRequirement;
+  std::optional<VideoFieldExecutionSample> selectedFieldSample;
   std::optional<VideoPresentationPermit> presentationPermit{};
   uint64_t sourcePacketSequence{0};
   // Player-owned exact snapshot of the streams which can be selected.
@@ -201,11 +206,22 @@ struct VideoPresentationPreparationSnapshot
 {
   VideoPresentationWorkTicket workTicket;
   VideoPresentationGeometryPublication geometry;
+  // A queued Bob candidate is prepared against FIELD0, the first operation
+  // authorized by its immutable source qualification. This grants no current
+  // or presentation authority.
+  std::optional<VideoFieldOutputOperationIdentity> fieldOutputOperation;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
     return workTicket.IsValid() && geometry.IsStructurallyValid() &&
-           geometry.frame == workTicket.source && geometry.source.frame == workTicket.source;
+           geometry.frame == workTicket.source && geometry.source.frame == workTicket.source &&
+           (!fieldOutputOperation ||
+            (fieldOutputOperation->IsValid() &&
+             fieldOutputOperation->source == workTicket.source &&
+             fieldOutputOperation->rendererExecutionGeneration ==
+                 workTicket.rendererExecutionGeneration &&
+             fieldOutputOperation->runtimeGeneration == workTicket.runtimeGeneration &&
+             fieldOutputOperation->sample.identity.ordinal == 0));
   }
 };
 

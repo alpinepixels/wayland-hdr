@@ -4,10 +4,45 @@
 #include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
 
 #include <cstdint>
+#include <optional>
 #include <vulkan/vulkan.h>
 
 namespace KODI::RENDERING::VULKAN
 {
+//! Who carries colour signalling for the Wayland surface, resolved from observed WSI capability
+//! (never from vendor identity). Kodi's ColorManager image description is the sole colour
+//! authority for the two Kodi-owned variants; the WSI must not describe the surface.
+enum class VulkanWaylandWsiColorAuthority
+{
+  //! VK_EXT_swapchain_colorspace offers VK_COLOR_SPACE_PASS_THROUGH_EXT: the WSI explicitly
+  //! leaves colour to the application (Mesa with Wayland colour management).
+  PASS_THROUGH_NONE,
+  //! VK_EXT_swapchain_colorspace is not enabled, so SRGB_NONLINEAR is the only colour space and
+  //! the application has no way to ask the WSI for colour signalling. Kodi never enables
+  //! VK_EXT_hdr_metadata, so the WSI has no reason to describe the surface either.
+  SRGB_UNMANAGED_NONE,
+  //! The WSI offers named HDR colour spaces (e.g. HDR10_ST2084) but no pass-through: colour is
+  //! signalled by the WSI itself (a Gamescope-style layer). Kodi must not attach its own image
+  //! description; this route is recognised but not yet qualified for activation.
+  WSI_MANAGED,
+};
+
+//! The swapchain colour space a Kodi-owned authority pairs with, or none when the WSI owns colour.
+[[nodiscard]] constexpr std::optional<VkColorSpaceKHR> KodiOwnedVulkanWaylandColorSpace(
+    VulkanWaylandWsiColorAuthority authority) noexcept
+{
+  switch (authority)
+  {
+    case VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE:
+      return VK_COLOR_SPACE_PASS_THROUGH_EXT;
+    case VulkanWaylandWsiColorAuthority::SRGB_UNMANAGED_NONE:
+      return VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    case VulkanWaylandWsiColorAuthority::WSI_MANAGED:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 enum class VulkanWaylandPresentationSignal
 {
   SDR,
@@ -15,7 +50,8 @@ enum class VulkanWaylandPresentationSignal
 };
 
 //! Typed signal/format pairing required before a Vulkan swapchain may be used by a renderer.
-//! PASS_THROUGH is only the Vulkan WSI pairing; the signal semantics come from these fields.
+//! The Vulkan colour space is only the WSI pairing selected by wsiColorAuthority; the signal
+//! semantics come from these fields and Kodi's image description.
 struct VulkanWaylandPresentationFormatContract
 {
   VulkanWaylandPresentationSignal signal{VulkanWaylandPresentationSignal::SDR};
@@ -27,10 +63,13 @@ struct VulkanWaylandPresentationFormatContract
   VkImageUsageFlags requiredImageUsage{VK_IMAGE_USAGE_TRANSFER_DST_BIT};
   bool alphaOpaque{true};
   bool requireOpaqueComposite{};
+  VulkanWaylandWsiColorAuthority wsiColorAuthority{
+      VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE};
 
   [[nodiscard]] bool IsValidFor(VkFormat format, VkColorSpaceKHR colorSpace) const noexcept
   {
-    if (colorSpace != VK_COLOR_SPACE_PASS_THROUGH_EXT || !alphaOpaque ||
+    const auto pairedColorSpace = KodiOwnedVulkanWaylandColorSpace(wsiColorAuthority);
+    if (!pairedColorSpace || colorSpace != *pairedColorSpace || !alphaOpaque ||
         requiredImageUsage != VK_IMAGE_USAGE_TRANSFER_DST_BIT)
       return false;
 

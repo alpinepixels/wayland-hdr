@@ -39,7 +39,9 @@ bool IsVulkanPqPresentationCompatible(const VulkanCompletedPqOutput& output,
          realization.channelDepth == 10 && realization.opaqueAlpha &&
          realization.executionContext == output.executionContext && swapchain.IsValid() &&
          swapchain.Format() == PQ_FORMAT &&
-         swapchain.ColorSpace() == VK_COLOR_SPACE_PASS_THROUGH_EXT &&
+         KodiOwnedVulkanWaylandColorSpace(realization.wsiColorAuthority) ==
+             swapchain.ColorSpace() &&
+         realization.colorSpace == swapchain.ColorSpace() &&
          swapchain.PresentationContract() == contract &&
          contract.IsValidFor(swapchain.Format(), swapchain.ColorSpace()) &&
          swapchain.CompositeAlpha() == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR &&
@@ -233,6 +235,7 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
         m_permit->output.executionContextGeneration == m_identity.contextGeneration &&
         m_permit->output.runtimeOwnerIdentity == m_candidate.value &&
         m_permit->output.runtimeGeneration == m_runtimeGeneration &&
+        m_permit->output.fieldOutputOperation == m_output->fieldOutputOperation &&
         m_permit->presentationTargetIdentity.IsValid() && m_permit->feedbackId != 0 &&
         m_permitCallbacks.context && m_permitCallbacks.beginIssue &&
         m_permitCallbacks.finishIssue && m_permitCallbacks.validateIssue &&

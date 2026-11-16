@@ -107,6 +107,20 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
   const bool outputTransformGenerationValid = request.outputTransformGeneration != 0;
   const bool realizationGenerationValid = request.realizationGeneration != 0;
   const bool descriptorValid = request.descriptorSet != VK_NULL_HANDLE;
+  const bool sourceIdentityValid =
+      !request.videoSourceIdentity || request.videoSourceIdentity->IsPresentationAdmissible();
+  const bool workTicketValid =
+      !request.workTicket ||
+      (request.videoSourceIdentity && request.workTicket->IsValid() &&
+       request.workTicket->source == *request.videoSourceIdentity);
+  const bool fieldOperationValid =
+      !request.fieldOutputOperation ||
+      (request.videoSourceIdentity && request.workTicket &&
+       request.fieldOutputOperation->IsValid() &&
+       request.fieldOutputOperation->source == *request.videoSourceIdentity &&
+       request.fieldOutputOperation->runtimeGeneration == request.workTicket->runtimeGeneration &&
+       request.fieldOutputOperation->rendererExecutionGeneration ==
+           request.workTicket->rendererExecutionGeneration);
   const bool sourceAuthorityMatch = authoritiesPresent &&
                                     m_sourcePool->ExecutionContext() == m_executionContext &&
                                     m_sourcePool->CompletionAuthority() == m_completion;
@@ -137,7 +151,8 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
                           transformEncodingValid && transformDepthValid &&
                           bt1886ParametersValid &&
                           outputTransformGenerationValid && realizationGenerationValid &&
-                          descriptorValid && sourceAuthorityMatch && outputAuthorityMatch &&
+                          descriptorValid && sourceIdentityValid && workTicketValid &&
+                          fieldOperationValid && sourceAuthorityMatch && outputAuthorityMatch &&
                           pipelineMatch;
   if (!validInput)
   {
@@ -615,12 +630,14 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Reconcile(
   VulkanCompletedSdrOutput output{std::move(m_outputLease),
                                   publishedView,
                                   m_request.sourceView.identity,
-                                  std::nullopt,
+                                  m_request.videoSourceIdentity,
                                   m_executionContext,
                                   m_request.outputTransformGeneration,
                                   m_request.realizationGeneration,
                                   m_token,
-                                  m_request.guiContentIdentity};
+                                  m_request.guiContentIdentity,
+                                  m_request.workTicket,
+                                  m_request.fieldOutputOperation};
   m_completed.emplace(std::move(output));
   m_state = VulkanSdrOutputExecutorStatus::COMPLETE;
   if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() &&

@@ -105,6 +105,42 @@ struct RendererFieldRealizationIdentity
   }
 };
 
+struct RendererFieldRealizationSequence
+{
+  RendererFieldRealizationIdentity first;
+  std::optional<RendererFieldRealizationIdentity> successor;
+};
+
+[[nodiscard]] inline std::optional<RendererFieldRealizationSequence>
+MakeRendererFieldRealizationSequence(
+    const KODI::VIDEO::VideoFieldProcessingRequirement& requirement,
+    const ::VideoPictureIdentity& source,
+    uint64_t rendererExecutionGeneration,
+    uint64_t runtimeGeneration) noexcept
+{
+  RendererFieldRealizationSequence result;
+  if (requirement.deinterlace != KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
+    return result;
+
+  if (!requirement.HasCompleteRequiredFieldFacts())
+    return std::nullopt;
+
+  const auto field0 = KODI::VIDEO::MakeVideoFieldOutputOperationIdentity(
+      requirement, source, rendererExecutionGeneration, runtimeGeneration, 0);
+  const auto field1 = KODI::VIDEO::MakeVideoFieldOutputOperationIdentity(
+      requirement, source, rendererExecutionGeneration, runtimeGeneration, 1);
+  if (!field0 || !field1)
+    return std::nullopt;
+
+  result.first = {field0->sample.IsTopField() ? RendererFieldSelection::TOP
+                                              : RendererFieldSelection::BOTTOM,
+                  RendererFieldPass::FIELD0, field0};
+  result.successor = RendererFieldRealizationIdentity{
+      field1->sample.IsTopField() ? RendererFieldSelection::TOP : RendererFieldSelection::BOTTOM,
+      RendererFieldPass::FIELD1, field1};
+  return result;
+}
+
 [[nodiscard]] constexpr std::optional<RendererFieldRealizationIdentity>
 MakeRendererFieldRealizationIdentity(bool top,
                                      bool bottom,

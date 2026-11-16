@@ -38,6 +38,7 @@ public:
   std::string GetVideoDecoderName();
   bool IsVideoHwDecoder();
   void SetVideoDeintMethod(const std::string &method);
+  EINTERLACEMETHOD ResolveVideoDeinterlacingMethod(EINTERLACEMETHOD configured) const;
   std::string GetVideoDeintMethod();
   void SetVideoPixelFormat(const std::string &pixFormat);
   std::string GetVideoPixelFormat();

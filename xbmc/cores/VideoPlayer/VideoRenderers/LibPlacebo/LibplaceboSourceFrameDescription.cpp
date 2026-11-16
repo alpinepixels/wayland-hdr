@@ -616,14 +616,24 @@ SourceGeometryValidation ValidateSourceGeometry(
     result.failure = "IMPORTED_BACKEND_LAYOUT_INVALID";
     return result;
   }
+  // The required per-plane extent is the allocation contract already established above for this
+  // layout kind: a hardware surface must contain the codec's coded extent, while a software
+  // upload is exactly the decoded picture (SOFTWARE_ALLOCATION_MUST_MATCH_DECODED_EXTENT) and
+  // never carries the codec's macroblock padding (for example 1080 decoded rows of a 1088-row
+  // coded H.264 frame). Requiring the coded extent of a software upload contradicts that rule
+  // and rejected every padded software frame.
+  const bool hardwarePlanes = layout.kind == VideoSourceLayoutKind::HARDWARE_PLANES;
+  const uint32_t requiredWidth = hardwarePlanes ? layout.codedWidth : layout.decodedWidth;
+  const uint32_t requiredHeight = hardwarePlanes ? layout.codedHeight : layout.decodedHeight;
   for (std::size_t index = 0; index < qualifiedImported->importedTextureCount; ++index)
   {
     const auto& plane = backend.planes[index];
     const auto& topology = qualifiedImported->planes[index];
-    if (plane.width < PlaneExtent(layout.codedWidth, topology.widthShift) ||
-        plane.height < PlaneExtent(layout.codedHeight, topology.heightShift))
+    if (plane.width < PlaneExtent(requiredWidth, topology.widthShift) ||
+        plane.height < PlaneExtent(requiredHeight, topology.heightShift))
     {
-      result.failure = "IMPORTED_PLANE_BELOW_CODED_EXTENT";
+      result.failure = hardwarePlanes ? "IMPORTED_PLANE_BELOW_CODED_EXTENT"
+                                      : "IMPORTED_PLANE_BELOW_DECODED_EXTENT";
       return result;
     }
   }

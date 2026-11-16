@@ -5459,13 +5459,26 @@ void CVideoPlayer::FlushBuffers(double pts,
   if (m_playSpeed == DVD_PLAYSPEED_NORMAL || m_playSpeed == DVD_PLAYSPEED_PAUSE ||
       m_processInfo->IsTempoAllowed(static_cast<float>(m_playSpeed) / DVD_PLAYSPEED_NORMAL))
   {
-    // make sure players are properly flushed, should put them in stalled state
-    auto msg = std::make_shared<CDVDMsgGeneralSynchronize>(
-        1s, SYNCSOURCE_AUDIO | SYNCSOURCE_VIDEO, m_timeline.Generation(), barrierTriggerIdentity,
-        CDVDMsgGeneralSynchronize::TriggerKind::PLAYBACK_FLUSH);
-    m_VideoPlayerAudio->SendMessage(msg, 1);
-    m_VideoPlayerVideo->SendMessage(msg, 1);
-    msg->Wait(m_bStop, 0);
+    // make sure players are properly flushed, should put them in stalled state.
+    // Only a player whose message queue is initialised can receive the barrier and arrive at
+    // it; an uninitialised queue drops the message (MSGQ_NOT_INITIALIZED). Requiring such a
+    // player made every flush of a video-only (or audio-only) stream wait out the full timeout.
+    // The participant set is therefore exactly the players that can take part.
+    const bool audioParticipates = m_VideoPlayerAudio->IsInited();
+    const bool videoParticipates = m_VideoPlayerVideo->IsInited();
+    const unsigned int barrierSources = (audioParticipates ? SYNCSOURCE_AUDIO : 0U) |
+                                        (videoParticipates ? SYNCSOURCE_VIDEO : 0U);
+    if (barrierSources != 0)
+    {
+      auto msg = std::make_shared<CDVDMsgGeneralSynchronize>(
+          1s, barrierSources, m_timeline.Generation(), barrierTriggerIdentity,
+          CDVDMsgGeneralSynchronize::TriggerKind::PLAYBACK_FLUSH);
+      if (audioParticipates)
+        m_VideoPlayerAudio->SendMessage(msg, 1);
+      if (videoParticipates)
+        m_VideoPlayerVideo->SendMessage(msg, 1);
+      msg->Wait(m_bStop, 0);
+    }
 
     // purge any pending PLAYER_STARTED messages
     m_messenger.Flush(CDVDMsg::PLAYER_STARTED);

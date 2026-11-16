@@ -23,6 +23,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.h"
+#include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
 #include "rendering/vulkan/test/VulkanNativeGraphTestFixture.h"
@@ -1045,12 +1046,13 @@ public:
   static KODI::VIDEO::VideoPresentationOutputIdentity ExactIssueOutput(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       uint64_t publicationGeneration,
-      uint64_t slot)
+      uint64_t slot,
+      std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation = std::nullopt)
   {
     return {ticket.identity, ticket.source, publicationGeneration, 1, slot,
             ticket.handle.generation, ticket.presentationTargetGeneration, 1,
             ticket.executionContextGeneration, ticket.runtimeOwnerIdentity,
-            ticket.runtimeGeneration};
+            ticket.runtimeGeneration, std::move(fieldOperation)};
   }
 
   static CRenderManager::PresentationFrame MakeSingleFieldPolicyFrame(
@@ -2141,6 +2143,28 @@ public:
     manager.m_slots[frame.handle.index].presentation = std::move(selected);
     manager.m_backendHandles[frame.handle.index] = frame.handle;
     manager.m_current = frame.handle;
+  }
+
+  static void SetBobFieldPresentStep(CRenderManager& manager, uint8_t ordinal)
+  {
+    manager.m_presentstep = ordinal == 0 ? CRenderManager::PRESENT_FRAME
+                                         : CRenderManager::PRESENT_FRAME2;
+    if (!manager.m_current.QueueIndexValid(manager.m_QueueSize))
+      return;
+    auto& current = manager.m_slots[manager.m_current.index].presentation;
+    if (!current || current->presentMethod != CRenderManager::PRESENT_METHOD_BOB ||
+        !current->workTicket)
+      return;
+    const auto sample = KODI::VIDEO::ResolveVideoFieldExecutionSample(
+        current->fieldRequirement, current->identity, ordinal);
+    if (!sample)
+      return;
+    current->selectedFieldSample = *sample;
+    current->selectedFieldOutputOperation =
+        KODI::VIDEO::MakeVideoFieldOutputOperationIdentity(
+            current->fieldRequirement, current->identity,
+            current->workTicket->rendererExecutionGeneration,
+            current->workTicket->runtimeGeneration, ordinal);
   }
 
   static void SetPast(CRenderManager& manager, const CRenderManager::PresentationFrame& frame)
@@ -16467,11 +16491,19 @@ TEST(TestRenderManagerSchedulerBoundary, ExactWorkOutputDispositionTracksNearDue
                                                            CRenderManager::PresentationRequestType::NORMAL,
                                                            CTestRenderManagerFlushAccess::SourceState(),
                                                            policy);
+  const auto sourceScan = MakeVideoSourceScanStateFromFrame(true, true);
+  current.sourceScanState = sourceScan;
+  current.executionScanState = MakeVideoExecutionScanStateFromSource(sourceScan);
+  current.sourceTemporalState = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+  current.fieldRequirement = MakeVideoFieldProcessingRequirement(
+      sourceScan, current.executionScanState, current.sourceTemporalState,
+      VideoScanDeinterlaceIntent::RENDER_BOB, current.identity, 0.0);
   const auto currentTicket =
       CTestRenderManagerFlushAccess::AttachIssueTicket(manager, current, 1);
   current.presentationEligibility = VideoPresentationEligibilityState::ELIGIBLE;
   current.presentationEligibilityReason = VideoPresentationEligibilityReason::SCHEDULER_CURRENT;
   CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  CTestRenderManagerFlushAccess::SetBobFieldPresentStep(manager, 0);
 
   auto next = CTestRenderManagerFlushAccess::MakeFrame(2, 142, 10.0, FS_BOT,
                                                         CTestRenderManagerFlushAccess::BlendMethod(),
@@ -16482,7 +16514,10 @@ TEST(TestRenderManagerSchedulerBoundary, ExactWorkOutputDispositionTracksNearDue
   CTestRenderManagerFlushAccess::SetQueued(manager, next);
 
   const auto currentOutput = CTestRenderManagerFlushAccess::ExactIssueOutput(
-      currentTicket, 1, static_cast<uint64_t>(current.handle.index));
+      currentTicket, 1, static_cast<uint64_t>(current.handle.index),
+      MakeVideoFieldOutputOperationIdentity(current.fieldRequirement, current.identity,
+                                            currentTicket.rendererExecutionGeneration,
+                                            currentTicket.runtimeGeneration, 0));
   ASSERT_EQ(manager.GetVideoPresentationOutputDisposition(currentTicket, currentOutput).state,
             VideoPresentationEligibilityState::ELIGIBLE);
 
@@ -16517,6 +16552,70 @@ TEST(TestRenderManagerSchedulerBoundary, ExactWorkOutputDispositionTracksNearDue
   const auto revoked = manager.GetVideoPresentationOutputDisposition(currentTicket, currentOutput);
   EXPECT_EQ(revoked.state, VideoPresentationEligibilityState::PERMANENTLY_INELIGIBLE);
   EXPECT_EQ(revoked.reason, VideoPresentationEligibilityReason::TIMELINE_INVALIDATED);
+}
+
+TEST(TestRenderManagerSchedulerBoundary, BobOutputAuthorityTracksSelectedFieldOperation)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 143, 0.0, FS_TOP, CTestRenderManagerFlushAccess::BobMethod());
+  const auto sourceScan = MakeVideoSourceScanStateFromFrame(true, true);
+  frame.sourceScanState = sourceScan;
+  frame.executionScanState = MakeVideoExecutionScanStateFromSource(sourceScan);
+  frame.sourceTemporalState = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+  frame.fieldRequirement = MakeVideoFieldProcessingRequirement(
+      frame.sourceScanState, frame.executionScanState, frame.sourceTemporalState,
+      VideoScanDeinterlaceIntent::RENDER_BOB, frame.identity, 0.0);
+  ASSERT_TRUE(frame.fieldRequirement.IsStructurallyValidFor(
+      frame.identity, SourceScanMode::INTERLACED));
+
+  const auto ticket = CTestRenderManagerFlushAccess::AttachIssueTicket(manager, frame, 1);
+  ASSERT_TRUE(ticket.IsValid());
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  const auto field0 = MakeVideoFieldOutputOperationIdentity(
+      frame.fieldRequirement, frame.identity, ticket.rendererExecutionGeneration,
+      ticket.runtimeGeneration, 0);
+  const auto field1 = MakeVideoFieldOutputOperationIdentity(
+      frame.fieldRequirement, frame.identity, ticket.rendererExecutionGeneration,
+      ticket.runtimeGeneration, 1);
+  ASSERT_TRUE(field0);
+  ASSERT_TRUE(field1);
+
+  CTestRenderManagerFlushAccess::SetBobFieldPresentStep(manager, 0);
+  const auto firstSelection = manager.GetVideoPresentationInfo();
+  ASSERT_TRUE(firstSelection.selectedFieldSample);
+  EXPECT_EQ(firstSelection.selectedFieldSample->identity.ordinal, 0);
+  const auto firstOutput = CTestRenderManagerFlushAccess::ExactIssueOutput(
+      ticket, 1, static_cast<uint64_t>(frame.handle.index), field0);
+  const auto wrongFirstOutput = CTestRenderManagerFlushAccess::ExactIssueOutput(
+      ticket, 2, static_cast<uint64_t>(frame.handle.index), field1);
+  EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticket, firstOutput).state,
+            VideoPresentationEligibilityState::ELIGIBLE);
+  EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticket, wrongFirstOutput).reason,
+            VideoPresentationEligibilityReason::OUTPUT_MISMATCH);
+
+  CTestRenderManagerFlushAccess::SetBobFieldPresentStep(manager, 1);
+  const auto secondSelection = manager.GetVideoPresentationInfo();
+  ASSERT_TRUE(secondSelection.selectedFieldSample);
+  EXPECT_EQ(secondSelection.selectedFieldSample->identity.ordinal, 1);
+  const auto secondOutput = CTestRenderManagerFlushAccess::ExactIssueOutput(
+      ticket, 3, static_cast<uint64_t>(frame.handle.index), field1);
+  const auto wrongSecondOutput = CTestRenderManagerFlushAccess::ExactIssueOutput(
+      ticket, 4, static_cast<uint64_t>(frame.handle.index), field0);
+  EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticket, secondOutput).state,
+            VideoPresentationEligibilityState::ELIGIBLE);
+  EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticket, wrongSecondOutput).reason,
+            VideoPresentationEligibilityReason::OUTPUT_MISMATCH);
+
+  const auto permit = manager.ReserveVideoPresentationPermit(ticket, secondOutput, 4501);
+  ASSERT_TRUE(permit) << "the exact second-field output may obtain the existing permit";
+  EXPECT_EQ(permit->output.fieldOutputOperation, field1);
+  EXPECT_FALSE(manager.ReserveVideoPresentationPermit(ticket, wrongSecondOutput, 4502));
 }
 
 TEST(TestRenderManagerSchedulerBoundary, ExactWorkOutputDispositionRejectsSchedulerDroppedFrame)

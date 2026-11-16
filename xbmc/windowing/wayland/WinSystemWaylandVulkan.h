@@ -111,6 +111,10 @@ public:
   [[nodiscard]] bool IsRuntimeOutputCandidateArmCurrent(
       const KODI::VIDEO::RuntimeOutputCandidateScope& scope,
       KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept override;
+  [[nodiscard]] bool IsSdrVideoGuiCandidateCorrelationCurrent(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      const KODI::WINDOWING::RuntimeOutputRequest& request,
+      KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept override;
   void OnRuntimeOutputRequestChanged(
       const KODI::WINDOWING::RuntimeOutputRequest& request) override;
   void OnRuntimeContentRequirementChanged(
@@ -191,6 +195,10 @@ public:
       CRenderManager& renderManager) override;
   bool OnVideoOutputPreparationRequested(
       const KODI::VIDEO::VideoOutputPreparationRequest& request) override;
+  bool IsPendingVideoOutputEnvironmentTransition(
+      const KODI::VIDEO::VideoColorRenderRequest& request,
+      const KODI::VIDEO::RendererOutputEnvironmentMismatchObservation& activeRuntime,
+      const KODI::WINDOWING::RuntimeOutputRequest& applicationRequest) const override;
   [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
@@ -372,6 +380,7 @@ private:
           settlement) noexcept;
 
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
+  void RequalifyPersistentPreparationForPendingEnvironmentSuccessor() noexcept;
   [[nodiscard]] bool IsExactTransferredSurfaceBindingForActiveSuccessor(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& predecessor,
       const KODI::VIDEO::OutputOwnerResourceBinding& binding) const noexcept;
@@ -608,6 +617,10 @@ private:
   uint64_t m_genericSdrPresentOpportunityIdentity{};
   uint16_t m_wsiEligibilityPqReadiness{};
   std::array<uint64_t, 8> m_lastFirstPresentRecoveryDiagnosticKey{};
+  // Candidate handoff diagnostics are emitted only when readiness/reason changes for the same
+  // exact transition and runtime target.
+  std::array<uint64_t, 8> m_lastCandidatePublicationDiagnosticKey{};
+  bool m_lastCandidatePublicationDiagnosticKeyValid{};
   std::optional<KODI::VIDEO::OutputEnvironmentIdentity>
       m_lastOutputEnvironmentDiagnosticIdentity;
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>

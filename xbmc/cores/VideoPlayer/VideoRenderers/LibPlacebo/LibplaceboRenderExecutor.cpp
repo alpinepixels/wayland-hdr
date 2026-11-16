@@ -1142,7 +1142,31 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   const auto* const qualificationParamsAddress = &params.prepared->Params();
   const auto samplerQualification =
       m_paramsBuilder.DiagnoseOneToOneSamplerFamily(*qualificationParamsAddress);
-  if (result.status == LibplaceboOperationStatus::SUCCESS && oneToOneFullFrame)
+  // The reconstruction evidence must describe the operation this work unit
+  // realised. A whole-frame pass may only carry whole-frame evidence; a
+  // RenderManager Bob scheduler pass (FIELD0/FIELD1) may only carry the Bob
+  // line-average evidence derived from the parameters handed to libplacebo.
+  // Both require the same one-to-one main-image geometry: Bob reconstructs the
+  // full frame height from one field, so the visible extent still maps 1:1.
+  const bool bobFieldPass =
+      (fieldRealization.field == RendererFieldSelection::TOP ||
+       fieldRealization.field == RendererFieldSelection::BOTTOM) &&
+      (fieldRealization.pass == RendererFieldPass::FIELD0 ||
+       fieldRealization.pass == RendererFieldPass::FIELD1);
+  const bool oneToOneBobField =
+      envelopeSource != nullptr && bobFieldPass && envelopeSource->layout.cropLeft == 0 &&
+      envelopeSource->layout.cropTop == 0 && envelopeSource->layout.cropRight == 0 &&
+      envelopeSource->layout.cropBottom == 0 &&
+      envelopeSource->layout.visibleWidth == target.Descriptor().width &&
+      envelopeSource->layout.visibleHeight == target.Descriptor().height;
+  const auto evidencedOperation = samplerQualification.evidence.fieldOperation;
+  const bool reconstructionEvidenceMatchesRealization =
+      (oneToOneFullFrame &&
+       evidencedOperation == KODI::VIDEO::VideoReconstructionFieldOperation::NONE) ||
+      (oneToOneBobField &&
+       evidencedOperation == KODI::VIDEO::VideoReconstructionFieldOperation::BOB_LINE_AVERAGE);
+  if (result.status == LibplaceboOperationStatus::SUCCESS &&
+      reconstructionEvidenceMatchesRealization)
     result.reconstructionGain = samplerQualification.evidence;
 
   const bool renderedEnvelopeRoute =

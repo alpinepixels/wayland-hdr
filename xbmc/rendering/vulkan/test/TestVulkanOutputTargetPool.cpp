@@ -192,7 +192,8 @@ TEST_F(VulkanOutputTargetPoolTest, PackedTenBitTargetCannotBePublishedAsComplete
   view.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   VulkanCompositionTargetIdentity source{1, 2, 3, 4, 5, TEST::Identity()};
   VulkanCompletedSdrOutput output{std::move(lease), view, source, std::nullopt,
-                                  TEST::Identity(), 1, 1, Marker(), std::nullopt};
+                                  TEST::Identity(), 1, 1, Marker(), std::nullopt,
+                                  std::nullopt, std::nullopt};
   EXPECT_FALSE(output.IsValid());
   VulkanCompletedSdrOutputPublication publication;
   EXPECT_FALSE(publication.Publish(std::move(output)));

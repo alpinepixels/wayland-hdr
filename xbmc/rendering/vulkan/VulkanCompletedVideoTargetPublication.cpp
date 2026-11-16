@@ -402,7 +402,9 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Acqu
   if (!preparationSnapshot.IsValid() || !m_prepared || m_pool != &pool ||
       m_preparationReadActive || !m_pendingPreparationReads.empty() ||
       m_prepared->candidate.source != preparationSnapshot.workTicket.source ||
-      m_prepared->candidate.workTicket != preparationSnapshot.workTicket)
+      m_prepared->candidate.workTicket != preparationSnapshot.workTicket ||
+      m_prepared->candidate.work.fieldRealization.outputOperation !=
+          preparationSnapshot.fieldOutputOperation)
     return VulkanCompletedVideoTargetReadStatus::STALE_SOURCE;
   auto* target = pool.Find(m_prepared->candidate.work);
   return target ? AcquirePreparationRead(pool, *target, m_prepared->candidate,
@@ -532,6 +534,21 @@ const VulkanCompletedVideoTarget* VulkanCompletedVideoTargetPublication::FindExa
   return retained == m_retained.cend() ? nullptr : &retained->target;
 }
 
+const VulkanCompletedVideoTarget* VulkanCompletedVideoTargetPublication::FindForOutputPreparation(
+    const VideoPictureIdentity& source) const noexcept
+{
+  if (const auto* const progressive = FindExact(source))
+    return progressive;
+  // Publications are retained in completion order; the newest field output is last.
+  const auto field = std::find_if(m_retained.crbegin(), m_retained.crend(),
+                                  [&](const RetainedPublication& entry)
+                                  {
+                                    return SameSource(entry.target.source, source) &&
+                                           entry.target.fieldOutputOperation.has_value();
+                                  });
+  return field == m_retained.crend() ? nullptr : &field->target;
+}
+
 VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::AcquireStableRead(
     const GraphicsExecutionContextIdentity& context,
     const VideoPictureIdentity& source,
@@ -636,6 +653,8 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Acqu
   if (!preparationSnapshot.IsValid() ||
       preparationSnapshot.geometry.frame != candidate.source ||
       !ticket.IsValid() || !candidate.workTicket || *candidate.workTicket != ticket ||
+      candidate.work.fieldRealization.outputOperation !=
+          preparationSnapshot.fieldOutputOperation ||
       candidate.source != ticket.source || !candidate.work.IsValid() ||
       !candidate.content.IsValid() || candidate.content.renderedWork != candidate.work ||
       !candidate.executionContext.IsValid() || candidate.executionContext != completion.ExecutionContext() ||

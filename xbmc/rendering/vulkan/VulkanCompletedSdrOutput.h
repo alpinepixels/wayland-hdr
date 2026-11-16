@@ -3,6 +3,8 @@
 #include "VulkanOutputTargetPool.h"
 #include "VulkanCompositionTargetPool.h"
 #include "VulkanGuiTargetPool.h"
+#include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
+#include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 
 #include <cstdint>
 #include <optional>
@@ -20,6 +22,8 @@ struct VulkanCompletedSdrOutput
   uint64_t realizationGeneration{};
   VulkanCompletionToken completion;
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -30,6 +34,14 @@ struct VulkanCompletedSdrOutput
            (!guiContentIdentity || guiContentIdentity->IsValid()) &&
            source.executionContext == executionContext && outputTransformGeneration != 0 &&
            realizationGeneration != 0 && completion.IsValid() &&
+           (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
+                            workTicket->source == *videoSourceIdentity)) &&
+           (!fieldOutputOperation ||
+            (videoSourceIdentity && workTicket && fieldOutputOperation->IsValid() &&
+             fieldOutputOperation->source == *videoSourceIdentity &&
+             fieldOutputOperation->runtimeGeneration == workTicket->runtimeGeneration &&
+             fieldOutputOperation->rendererExecutionGeneration ==
+                 workTicket->rendererExecutionGeneration)) &&
            completion.executionContext == executionContext &&
            view.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   }

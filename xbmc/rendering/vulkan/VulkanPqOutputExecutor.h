@@ -59,6 +59,7 @@ struct VulkanPqOutputRequest
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
   VulkanCompositionTargetReadLease pendingSourceRead;
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
 };
 
 struct VulkanPqOutputNativeApi

@@ -4,6 +4,9 @@
  */
 
 #include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
+#include "cores/VideoPlayer/Process/wayland/ProcessInfoWayland.h"
+#include "cores/VideoPlayer/VideoScanPresentationPolicyAdapter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererWork.h"
 
 #include <gtest/gtest.h>
 
@@ -211,6 +214,111 @@ TEST(TestVideoFieldProcessingRequirement, RendererDoublePassResolvesOtherIntentT
   EXPECT_FALSE(MakeResolvedVideoFieldProcessingRequirement(
       unknownOrder, unknownExecution, temporal, VideoScanDeinterlaceIntent::OTHER, true,
       identity, 33'366.666666666664));
+}
+
+TEST(TestVideoFieldProcessingRequirement,
+     VideoPlayerMethodResolutionUsesSupportedDefaultAndPreservesExplicitNone)
+{
+  VIDEOPLAYER::CProcessInfoWayland processInfo;
+  processInfo.ResetVideoCodecInfo();
+  processInfo.SetSwDeinterlacingMethods();
+
+  const CVideoSettings defaults;
+  ASSERT_EQ(defaults.m_InterlaceMethod, VS_INTERLACEMETHOD_AUTO);
+  EXPECT_FALSE(processInfo.Supports(VS_INTERLACEMETHOD_AUTO));
+  EXPECT_EQ(processInfo.GetDeinterlacingMethodDefault(), VS_INTERLACEMETHOD_DEINTERLACE);
+  EXPECT_TRUE(processInfo.Supports(VS_INTERLACEMETHOD_RENDER_BOB));
+  EXPECT_TRUE(processInfo.Supports(VS_INTERLACEMETHOD_RENDER_BLEND));
+
+  // This is the same resolver used by VideoPlayerVideo before AddVideoPicture.
+  EXPECT_EQ(processInfo.ResolveVideoDeinterlacingMethod(defaults.m_InterlaceMethod),
+            VS_INTERLACEMETHOD_DEINTERLACE);
+  EXPECT_EQ(processInfo.ResolveVideoDeinterlacingMethod(VS_INTERLACEMETHOD_NONE),
+            VS_INTERLACEMETHOD_NONE);
+  EXPECT_EQ(processInfo.ResolveVideoDeinterlacingMethod(VS_INTERLACEMETHOD_RENDER_BOB),
+            VS_INTERLACEMETHOD_RENDER_BOB);
+  EXPECT_EQ(processInfo.ResolveVideoDeinterlacingMethod(VS_INTERLACEMETHOD_MAX),
+            VS_INTERLACEMETHOD_DEINTERLACE);
+
+  EXPECT_EQ(ResolveVideoScanDeinterlaceIntent(VS_INTERLACEMETHOD_NONE),
+            VideoScanDeinterlaceIntent::NONE);
+  EXPECT_EQ(ResolveVideoScanDeinterlaceIntent(VS_INTERLACEMETHOD_RENDER_BOB),
+            VideoScanDeinterlaceIntent::RENDER_BOB);
+  EXPECT_EQ(ResolveVideoScanDeinterlaceIntent(VS_INTERLACEMETHOD_DEINTERLACE),
+            VideoScanDeinterlaceIntent::OTHER);
+}
+
+TEST(TestVideoFieldProcessingRequirement,
+     VideoPlayerDefaultMethodReachesExactVulkanBobOperations)
+{
+  VIDEOPLAYER::CProcessInfoWayland processInfo;
+  processInfo.ResetVideoCodecInfo();
+  processInfo.SetSwDeinterlacingMethods();
+  const CVideoSettings playerDefaults;
+  ASSERT_EQ(playerDefaults.m_InterlaceMethod, VS_INTERLACEMETHOD_AUTO);
+  const auto selectedMethod =
+      processInfo.ResolveVideoDeinterlacingMethod(playerDefaults.m_InterlaceMethod);
+  ASSERT_EQ(selectedMethod, VS_INTERLACEMETHOD_DEINTERLACE);
+  const auto intent = ResolveVideoScanDeinterlaceIntent(selectedMethod);
+  ASSERT_EQ(intent, VideoScanDeinterlaceIntent::OTHER);
+
+  const VideoPictureIdentity source{19, 42, 6};
+  const auto temporal = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+  for (const bool topFieldFirst : {true, false})
+  {
+    const auto sourceScan = MakeVideoSourceScanStateFromFrame(true, topFieldFirst);
+    const auto requirement = MakeResolvedVideoFieldProcessingRequirement(
+        sourceScan, MakeVideoExecutionScanStateFromSource(sourceScan), temporal, intent,
+        true /* Vulkan advertises the existing double-pass capability */, source, 2'000'000);
+    ASSERT_TRUE(requirement);
+    ASSERT_EQ(requirement->deinterlace, VideoScanDeinterlaceIntent::RENDER_BOB);
+    ASSERT_TRUE(requirement->HasCompleteRequiredFieldFacts());
+
+    const auto sequence = KODI::VIDEO::LIBPLACEBO::MakeRendererFieldRealizationSequence(
+        *requirement, source, 11, 23);
+    ASSERT_TRUE(sequence);
+    ASSERT_TRUE(sequence->successor);
+    ASSERT_TRUE(sequence->first.outputOperation);
+    ASSERT_TRUE(sequence->successor->outputOperation);
+    EXPECT_EQ(sequence->first.pass, KODI::VIDEO::LIBPLACEBO::RendererFieldPass::FIELD0);
+    EXPECT_EQ(sequence->successor->pass, KODI::VIDEO::LIBPLACEBO::RendererFieldPass::FIELD1);
+    EXPECT_EQ(sequence->first.outputOperation->source, source);
+    EXPECT_EQ(sequence->successor->outputOperation->source, source);
+    EXPECT_EQ(sequence->first.outputOperation->sample.identity.ordinal, 0);
+    EXPECT_EQ(sequence->successor->outputOperation->sample.identity.ordinal, 1);
+    EXPECT_EQ(sequence->first.outputOperation->sample.IsTopField(), topFieldFirst);
+    EXPECT_EQ(sequence->successor->outputOperation->sample.IsTopField(), !topFieldFirst);
+  }
+
+  // Explicit NONE remains single-output even though the backend supports Bob.
+  const auto explicitNone = processInfo.ResolveVideoDeinterlacingMethod(
+      EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE);
+  const auto noneRequirement = MakeResolvedVideoFieldProcessingRequirement(
+      MakeVideoSourceScanStateFromFrame(true, true),
+      MakeVideoExecutionScanStateFromSource(MakeVideoSourceScanStateFromFrame(true, true)),
+      temporal, ResolveVideoScanDeinterlaceIntent(explicitNone), true, source, 2'000'000);
+  ASSERT_TRUE(noneRequirement);
+  EXPECT_EQ(noneRequirement->deinterlace, VideoScanDeinterlaceIntent::NONE);
+  const auto noneSequence = KODI::VIDEO::LIBPLACEBO::MakeRendererFieldRealizationSequence(
+      *noneRequirement, source, 11, 23);
+  ASSERT_TRUE(noneSequence);
+  EXPECT_FALSE(noneSequence->successor);
+  EXPECT_EQ(noneSequence->first.field, KODI::VIDEO::LIBPLACEBO::RendererFieldSelection::FULL);
+
+  // An unsupported configured method still uses ProcessInfo's default, while a progressive
+  // decoded picture is resolved to one frame by the central scan policy.
+  const auto progressive = MakeVideoSourceScanStateFromFrame(false, false);
+  const auto progressiveRequirement = MakeResolvedVideoFieldProcessingRequirement(
+      progressive, MakeVideoExecutionScanStateFromSource(progressive), temporal, intent, true,
+      source, 2'000'000);
+  ASSERT_TRUE(progressiveRequirement);
+  EXPECT_EQ(progressiveRequirement->deinterlace, VideoScanDeinterlaceIntent::NONE);
+  const auto progressiveSequence = KODI::VIDEO::LIBPLACEBO::MakeRendererFieldRealizationSequence(
+      *progressiveRequirement, source, 11, 23);
+  ASSERT_TRUE(progressiveSequence);
+  EXPECT_FALSE(progressiveSequence->successor);
+  EXPECT_EQ(progressiveSequence->first.field,
+            KODI::VIDEO::LIBPLACEBO::RendererFieldSelection::FULL);
 }
 
 TEST(TestVideoFieldProcessingRequirement, BobTimestampMustRemainBoundToExactSourcePts)

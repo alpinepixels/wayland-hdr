@@ -31,6 +31,7 @@ namespace
 bool QuerySurfaceFacts(VkPhysicalDevice physicalDevice,
                        VkSurfaceKHR surface,
                        uint64_t generation,
+                       const VulkanInstance& instance,
                        VulkanWaylandSurfaceSnapshot& facts,
                        const VulkanWaylandSurfaceFactsNativeApi& api)
 {
@@ -49,6 +50,9 @@ bool QuerySurfaceFacts(VkPhysicalDevice physicalDevice,
     return false;
   facts.formats.resize(count);
   facts.generation = generation;
+  facts.colorSpaceExtension = instance.SwapchainColorSpaceEnabled()
+                                  ? VulkanSwapchainColorSpaceExtension::ENABLED
+                                  : VulkanSwapchainColorSpaceExtension::ABSENT;
   return facts.IsValid();
 }
 } // namespace
@@ -115,8 +119,8 @@ VulkanRuntimeWaylandTarget::CreateCore(const VulkanRuntimeWaylandTargetInput& in
       return {VulkanRuntimeWaylandTargetStatus::SURFACE_FAILED, nullptr};
   }
   if (!QuerySurfaceFacts(input.foundation.Device().PhysicalDevice(), surfaceDomain->Surface(),
-                         input.geometry.generation->value, result->m_surfaceFacts,
-                         input.surfaceFactsApi))
+                         input.geometry.generation->value, input.foundation.Instance(),
+                         result->m_surfaceFacts, input.surfaceFactsApi))
     return {VulkanRuntimeWaylandTargetStatus::SURFACE_FACTS_FAILED, nullptr};
   result->m_surface = std::move(surfaceDomain);
   if (result->m_foundation->Device().Capabilities().SwapchainImageReleaseEnabled() &&
@@ -225,7 +229,8 @@ bool VulkanRuntimeWaylandTarget::RevalidatePreparedPqPresentation() noexcept
     return false;
   VulkanWaylandSurfaceSnapshot current;
   if (!QuerySurfaceFacts(m_foundation->Device().PhysicalDevice(), m_surface->Surface(),
-                         m_surfaceFacts.generation, current, m_surfaceFactsApi))
+                         m_surfaceFacts.generation, m_foundation->Instance(), current,
+                         m_surfaceFactsApi))
   {
     m_lastPqPresentationFormatStatus = VulkanWaylandOutputRealizationStatus::SURFACE_FACTS_INVALID;
     return false;

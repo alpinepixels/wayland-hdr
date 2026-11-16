@@ -47,6 +47,7 @@ struct VulkanCompositionFrameInput
   // preparation may instead transfer the exact producer-owned, ticket-bound preparation read.
   // The executor treats both as GPU consumers and attaches the same exact completion token.
   std::optional<VulkanCompletedVideoTargetPreparationReadLease> preparationVideoLease{};
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
 };
 
 struct VulkanCompletedCompositionTarget
@@ -63,6 +64,7 @@ struct VulkanCompletedCompositionTarget
   VulkanCompletionToken producerCompletion;
   VulkanGpuCompletionDependency producerDependency;
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -75,7 +77,13 @@ struct VulkanCompletedCompositionTarget
            signalEnvelope.IsAssociatedWith(view.identity.targetGeneration) &&
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
            (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
-                            workTicket->source == *videoSourceIdentity));
+                            workTicket->source == *videoSourceIdentity)) &&
+           (!fieldOutputOperation ||
+            (videoSourceIdentity && workTicket && fieldOutputOperation->IsValid() &&
+             fieldOutputOperation->source == *videoSourceIdentity &&
+             fieldOutputOperation->rendererExecutionGeneration ==
+                 workTicket->rendererExecutionGeneration &&
+             fieldOutputOperation->runtimeGeneration == workTicket->runtimeGeneration));
   }
 };
 
@@ -96,6 +104,7 @@ struct VulkanPendingCompositionTarget
   VulkanCompletionToken producerCompletion;
   VulkanGpuCompletionDependency producerDependency;
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -109,7 +118,13 @@ struct VulkanPendingCompositionTarget
                 ? videoSourceIdentity->IsPresentationAdmissible() && workTicket &&
                       workTicket->IsValid() && workTicket->source == *videoSourceIdentity
                 : !workTicket && (mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
-                                  mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020));
+                                  mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020)) &&
+           (!fieldOutputOperation ||
+            (videoSourceIdentity && workTicket && fieldOutputOperation->IsValid() &&
+             fieldOutputOperation->source == *videoSourceIdentity &&
+             fieldOutputOperation->rendererExecutionGeneration ==
+                 workTicket->rendererExecutionGeneration &&
+             fieldOutputOperation->runtimeGeneration == workTicket->runtimeGeneration));
   }
 };
 

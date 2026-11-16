@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -32,6 +33,23 @@ enum class CandidateBuildReadiness
   READY,
   WAITING,
   FAILED,
+};
+
+//! Cross-thread observation that the owner accepted an environment-only successor recipe while
+//! an exact active runtime remains usable. This is retry evidence only; it carries no execution,
+//! target-use, activation, or presentation authority.
+struct VulkanRuntimePendingEnvironmentTransitionObservation
+{
+  KODI::VIDEO::OutputEnvironmentSnapshot desiredEnvironment;
+  VulkanNativeOutputPolicySnapshot outputPolicy;
+  KODI::WINDOWING::RuntimeOutputRequest runtimeOutputRequest;
+  KODI::WINDOWING::RuntimeOutputRequest activeRuntimeOutputRequest;
+  KODI::VIDEO::OutputOwnerInstanceIdentity activeOwner;
+  uint64_t activeRuntimeGeneration{};
+  KODI::VIDEO::OutputEnvironmentIdentity activeEnvironment;
+  KODI::VIDEO::PresentationTargetGeneration activeTargetGeneration;
+  KODI::VIDEO::PresentationTargetIdentity activeTargetIdentity;
+  uint64_t recipeRevision{};
 };
 
 //! Result of progressing the resources retained by a superseded runtime.
@@ -385,6 +403,16 @@ public:
   //! immediately before GUI-only ARM. This grants no physical presentation currentness.
   [[nodiscard]] virtual bool IsRuntimeOutputCandidateArmCurrent(
       const KODI::VIDEO::RuntimeOutputCandidateScope&,
+      KODI::VIDEO::OutputTransitionCorrelation) noexcept
+  {
+    return false;
+  }
+  //! Revalidates the exact coordinator transaction for a collector-owned SDR VIDEO_GUI
+  //! successor. This grants only the controller's correlation arm; it does not bind output
+  //! resources, make the coordinator READY, or authorize presentation.
+  [[nodiscard]] virtual bool IsSdrVideoGuiCandidateCorrelationCurrent(
+      const VulkanRuntimeBundle&,
+      const KODI::WINDOWING::RuntimeOutputRequest&,
       KODI::VIDEO::OutputTransitionCorrelation) noexcept
   {
     return false;
@@ -952,6 +980,14 @@ public:
       return nullptr;
     return m_activeExecutionRecord->Runtime();
   }
+  //! Lock-protected value snapshot. Video admission may use it only to retain an exact picture
+  //! while this controller-accepted environment successor is pending.
+  [[nodiscard]] std::optional<VulkanRuntimePendingEnvironmentTransitionObservation>
+  ObservePendingEnvironmentTransition() const noexcept
+  {
+    std::scoped_lock lock{m_pendingEnvironmentTransitionMutex};
+    return m_pendingEnvironmentTransition;
+  }
   //! Finds the committed bundle that owns the exact shared presentation target. The active
   //! runtime and its retained predecessor are the only eligible owners; staged candidates never
   //! stand in for the presentation authority's ACTIVE target.
@@ -1014,6 +1050,10 @@ public:
   //! accepted its PENDING correlation. No video intent or render-target identity is involved.
   [[nodiscard]] bool ArmStagedRuntimeOutputCandidate(
       const KODI::VIDEO::RuntimeOutputCandidateScope& scope,
+      KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept;
+  //! Arms only a fully qualified collector-SDR VIDEO_GUI candidate whose recipe and exact
+  //! current coordinator transaction already carry the same correlation.
+  [[nodiscard]] bool ArmStagedSdrVideoGuiCandidate(
       KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept;
   //! Selects the exact ARMED GUI-only output candidate as the execution route. This is
   //! deliberately separate from host/WSI activation and leaves PTA/coordinator state unchanged.
@@ -1214,6 +1254,7 @@ private:
   };
 
   VulkanRuntimeGenerationHost& m_host;
+  void RefreshPendingEnvironmentTransitionObservation() noexcept;
   std::shared_ptr<VulkanRuntimeExecutionAuthority> m_executionAuthority;
   VulkanRuntimeGenerationState m_state;
   VulkanNativeRuntimeRecipe m_recipe;
@@ -1243,6 +1284,16 @@ private:
   std::vector<uint64_t> m_lastStageGateDiagnostic;
   std::vector<uint64_t> m_lastRetainedReapDiagnostic;
   std::vector<uint64_t> m_lastBeginRenderDiagnostic;
+  bool m_lastBeginRenderRefused{false};
   std::vector<uint64_t> m_lastStagedSuccessorRetirementDiagnostic;
+  mutable std::mutex m_pendingEnvironmentTransitionMutex;
+  std::optional<VulkanRuntimePendingEnvironmentTransitionObservation>
+      m_pendingEnvironmentTransition;
+  std::array<uint64_t, 18> m_pendingEnvironmentTransitionStateKey{};
+  bool m_pendingEnvironmentTransitionStateKeyValid{};
+  // Diagnostic-only key: report an eligible SDR GUI_ONLY -> VIDEO_GUI environment successor
+  // once per exact request/environment/runtime identity, not once per advancing video recipe.
+  std::array<uint64_t, 11> m_lastSdrVideoSuccessorDiagnosticKey{};
+  bool m_lastSdrVideoSuccessorDiagnosticKeyValid{};
 };
 } // namespace KODI::RENDERING::VULKAN

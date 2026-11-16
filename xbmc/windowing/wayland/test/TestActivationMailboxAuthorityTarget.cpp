@@ -1577,6 +1577,23 @@ TEST(TestWaylandActivationMailboxAuthorityTarget, ExactSurfaceRequestIsAccepted)
   EXPECT_EQ(result.status, WaylandActivationMailboxStatus::ACCEPTED);
 }
 
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     SubmitSurfaceAcceptsMissingOutputLifetimeGeneration)
+{
+  CWaylandActivationMailboxAuthorityTarget mailbox{
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX};
+
+  EXPECT_EQ(mailbox.SubmitSurface(Authorization(), 12, 0, 14),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+
+  const auto snapshot = mailbox.GetMailboxSnapshot();
+  ASSERT_TRUE(snapshot.currentRequest.has_value());
+  EXPECT_EQ(snapshot.currentRequest->surfaceLifetimeToken, 12U);
+  EXPECT_EQ(snapshot.currentRequest->outputLifetimeGeneration, 0U);
+  EXPECT_EQ(snapshot.currentRequest->bindingGeneration, 14U);
+  EXPECT_TRUE(snapshot.currentRequest->IsValid());
+}
+
 TEST(TestWaylandActivationMailboxAuthorityTarget, ExactImageDescriptionRequestIsAccepted)
 {
   const auto request = ImageRequest();
@@ -1592,11 +1609,37 @@ TEST(TestWaylandActivationMailboxAuthorityTarget, WrongMailboxOperationFailsClos
   EXPECT_FALSE(request.IsValid());
 }
 
-TEST(TestWaylandActivationMailboxAuthorityTarget, ZeroRequiredGenerationFailsClosed)
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     SurfaceRequestDoesNotRequireOutputLifetimeGeneration)
 {
   auto request = SurfaceRequest();
   request.outputLifetimeGeneration = 0;
+
+  auto current = Qualification(request);
+  current.outputLifetimeGeneration = 0;
+
+  EXPECT_TRUE(request.IsValid());
+  EXPECT_TRUE(current.IsValidFor(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX));
+
+  const auto result = ValidateActivationMailboxRequest(request, current);
+  EXPECT_TRUE(result.IsValid());
+  EXPECT_EQ(result.status, WaylandActivationMailboxStatus::ACCEPTED);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ImageDescriptionRequestStillRequiresOutputLifetimeGeneration)
+{
+  auto request = ImageRequest();
+  request.outputLifetimeGeneration = 0;
+
   EXPECT_FALSE(request.IsValid());
+
+  auto current = Qualification(ImageRequest());
+  current.outputLifetimeGeneration = 0;
+
+  EXPECT_FALSE(current.IsValidFor(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX));
 }
 
 TEST(TestWaylandActivationMailboxAuthorityTarget, StaleMailboxRequestGenerationIsRejected)

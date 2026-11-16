@@ -266,6 +266,10 @@ private:
     AWAITING_PRESENTATION_FEEDBACK,
     //! An output is held until a known time; see IdlePresentWait::PRESENTATION_RELEASE.
     AWAITING_PRESENTATION_RELEASE,
+    //! The backend refused to begin a frame while in steady state, so nothing was rendered or
+    //! presented. What it waits for is owner-progressed backend state (GPU completion,
+    //! retirement), not the next frame, so the wait is a short GPU-progress wait.
+    AWAITING_RENDER_ADMISSION,
   };
 
   [[nodiscard]] RenderIterationResult RenderFrame();

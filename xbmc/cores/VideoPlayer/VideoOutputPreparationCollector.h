@@ -268,11 +268,16 @@ enum class VideoGuiTargetNomination
 
 //! Classifies whether a qualified VIDEO_GUI preparation request needs a fresh physical target.
 //! This is route selection only; it grants no target, execution or presentation authority.
+//! activeOutputEnvironmentCurrent states whether the active runtime was realized for the
+//! currently published output environment. A same-domain SDR runtime realized for an older
+//! environment (for example before a display mode change) cannot execute environment-exact
+//! video, so it is replaced through the same successor route as a cross-domain change.
 [[nodiscard]] inline VideoGuiTargetNomination ClassifyVideoGuiTargetNomination(
     const VideoGuiOutputDomainContract& desired,
     const KODI::WINDOWING::RuntimeOutputRequest& applicationRequest,
     OutputSurfaceEncoding activeEncoding,
-    OutputColorPrimaries activePrimaries) noexcept
+    OutputColorPrimaries activePrimaries,
+    bool activeOutputEnvironmentCurrent) noexcept
 {
   using KODI::WINDOWING::RuntimeOutputDomain;
   using KODI::WINDOWING::RuntimeOutputParticipants;
@@ -286,7 +291,8 @@ enum class VideoGuiTargetNomination
       return VideoGuiTargetNomination::REJECT;
     if (activeEncoding == OutputSurfaceEncoding::SDR &&
         activePrimaries == OutputColorPrimaries::BT709)
-      return VideoGuiTargetNomination::REUSE_ACTIVE_DOMAIN;
+      return activeOutputEnvironmentCurrent ? VideoGuiTargetNomination::REUSE_ACTIVE_DOMAIN
+                                            : VideoGuiTargetNomination::NOMINATE_SUCCESSOR;
     if (activeEncoding == OutputSurfaceEncoding::PQ &&
         activePrimaries == OutputColorPrimaries::BT2020)
       return VideoGuiTargetNomination::NOMINATE_SUCCESSOR;

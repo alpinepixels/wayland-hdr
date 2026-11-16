@@ -1,4 +1,5 @@
 #include "VulkanRuntimeGenerationController.h"
+#include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 
@@ -341,6 +342,17 @@ std::shared_ptr<VulkanRuntimeBundle> ShareCandidate(
     return {};
   }
 }
+
+template<typename Function>
+class ScopeExit
+{
+public:
+  explicit ScopeExit(Function function) noexcept : m_function{std::move(function)} {}
+  ~ScopeExit() { m_function(); }
+
+private:
+  Function m_function;
+};
 } // namespace
 
 VulkanRuntimeGenerationController::~VulkanRuntimeGenerationController()
@@ -356,6 +368,175 @@ VulkanRuntimeGenerationController::~VulkanRuntimeGenerationController()
          m_stagedSuccessor->executionRecord->OutstandingLeases() == 0);
   assert(!m_stagedSuccessor || !m_stagedSuccessor->executionPredecessorRecord ||
          m_stagedSuccessor->executionPredecessorRecord->OutstandingLeases() == 0);
+}
+
+void VulkanRuntimeGenerationController::RefreshPendingEnvironmentTransitionObservation() noexcept
+{
+  const auto* const active = m_currentRuntime.get();
+  const auto activeEnvironment = active ? active->OutputEnvironment() : std::nullopt;
+  const auto activePolicy = active ? active->OutputPolicy() : std::nullopt;
+  const auto activeRuntimeOutputRequest =
+      active ? active->OutputTransform().runtimeOutputRequest : std::nullopt;
+  const auto staged = m_stagedSuccessor && m_stagedSuccessor->candidate
+                          ? m_stagedSuccessor->candidate.get()
+                          : nullptr;
+  uint64_t flags{};
+  flags |= static_cast<uint64_t>(m_state.ShutdownRequested()) << 0U;
+  flags |= static_cast<uint64_t>(m_activationTransaction.has_value()) << 1U;
+  flags |= static_cast<uint64_t>(m_pendingFirstPresentationAuthority.has_value()) << 2U;
+  flags |= static_cast<uint64_t>(m_stagedPreparationFailure.has_value()) << 3U;
+  flags |= static_cast<uint64_t>(m_deferredSuccessorAdmission.has_value()) << 4U;
+  flags |= static_cast<uint64_t>(m_stagedSuccessor.has_value()) << 5U;
+  flags |= static_cast<uint64_t>(m_stagedSuccessor && m_stagedSuccessor->stale) << 6U;
+  flags |= static_cast<uint64_t>(m_hasRecipe) << 7U;
+  const std::array<uint64_t, 18> key{
+      m_recipeRevision,
+      static_cast<uint64_t>(m_state.CurrentState()),
+      static_cast<uint64_t>(m_state.ShutdownRequested()),
+      active ? active->OwnerInstanceIdentity().value : 0,
+      active ? active->Generation() : 0,
+      activeEnvironment ? activeEnvironment->Identity().displayGeneration : 0,
+      activeEnvironment ? activeEnvironment->Identity().settingsGeneration : 0,
+      active ? active->OutputPresentationTargetGeneration() : 0,
+      active ? active->OutputPresentationTargetIdentity().surface.generation : 0,
+      active ? active->OutputPresentationTargetIdentity().drawable.value : 0,
+      activePolicy ? activePolicy->authorityIdentity : 0,
+      activePolicy ? activePolicy->generation : 0,
+      staged ? staged->OwnerInstanceIdentity().value : 0,
+      staged ? staged->Generation() : 0,
+      m_stagedSuccessor ? m_stagedSuccessor->recipeRevision : 0,
+      static_cast<uint64_t>(m_stagedSuccessor && m_stagedSuccessor->stale),
+      flags,
+      m_recipe.runtimeOutputRequest ? m_recipe.runtimeOutputRequest->generation : 0};
+  if (m_pendingEnvironmentTransitionStateKeyValid &&
+      key == m_pendingEnvironmentTransitionStateKey)
+    return;
+  m_pendingEnvironmentTransitionStateKey = key;
+  m_pendingEnvironmentTransitionStateKeyValid = true;
+
+  std::optional<VulkanRuntimePendingEnvironmentTransitionObservation> observation;
+  const auto& desiredRuntimeOutputRequest = m_recipe.runtimeOutputRequest;
+  const bool sameRuntimeOutputRequest = desiredRuntimeOutputRequest &&
+                                        activeRuntimeOutputRequest &&
+                                        *desiredRuntimeOutputRequest ==
+                                            *activeRuntimeOutputRequest;
+  const bool exactSdrGuiToVideoGuiRequestSuccessor =
+      desiredRuntimeOutputRequest && desiredRuntimeOutputRequest->IsValid() &&
+      desiredRuntimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+      desiredRuntimeOutputRequest->participants ==
+          KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+      activeRuntimeOutputRequest && activeRuntimeOutputRequest->IsValid() &&
+      activeRuntimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+      activeRuntimeOutputRequest->participants ==
+          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+      activeRuntimeOutputRequest->generation < desiredRuntimeOutputRequest->generation &&
+      m_recipe.videoRequest.has_value() && active && active->VideoGraph();
+  const bool outputRequestStillNamesActiveRuntime =
+      sameRuntimeOutputRequest || exactSdrGuiToVideoGuiRequestSuccessor;
+  if (m_hasRecipe && active && active->IsActive() && activeEnvironment && activePolicy &&
+      m_state.CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
+      !m_state.ShutdownRequested() && !m_activationTransaction &&
+      !m_pendingFirstPresentationAuthority && !m_stagedPreparationFailure &&
+      !m_deferredSuccessorAdmission && !m_recipe.outputTransitionCorrelation &&
+      !m_recipe.videoOutputPreparationIntent && outputRequestStillNamesActiveRuntime &&
+      activeEnvironment->Identity().IsValid() &&
+      m_recipe.outputEnvironment.Identity().IsValid() &&
+      activeEnvironment->Identity() != m_recipe.outputEnvironment.Identity() &&
+      *activePolicy == m_recipe.outputPolicy &&
+      activeRuntimeOutputRequest.has_value())
+  {
+    auto activeRecipe = m_recipe;
+    activeRecipe.outputEnvironment = *activeEnvironment;
+    const auto committedCorrelation =
+        active->OutputTransitionProvenance() &&
+                m_host.RuntimeRequiredByPresentationAuthority(*active)
+            ? active->OutputTransitionProvenance()
+            : std::nullopt;
+    bool activeMatchesAcceptedRecipe =
+        RuntimeMatchesDesiredRecipe(*active, activeRecipe, committedCorrelation);
+    if (m_stagedSuccessor)
+    {
+      // A stale staged candidate has already lost execution/presentation eligibility and is
+      // draining under its own retirement path. It must not prevent retaining a picture for the
+      // newly accepted environment recipe while that owner cleanup completes. A non-stale staged
+      // candidate, by contrast, must be the exact current recipe before this observation can be
+      // used to defer admission.
+      activeMatchesAcceptedRecipe = activeMatchesAcceptedRecipe && staged &&
+          (m_stagedSuccessor->stale ||
+           (m_stagedSuccessor->recipeRevision == m_recipeRevision &&
+            RuntimeMatchesDesiredRecipe(*staged, m_recipe)));
+    }
+    const auto execution = m_executionAuthority->ObserveExecution();
+    const bool activeExecutionCurrent =
+        m_activeExecutionRecord && execution.active.published &&
+        execution.active.owner == active->OwnerInstanceIdentity() &&
+        execution.active.runtimeGeneration == active->Generation() &&
+        m_activeExecutionRecord->OwnerIdentity() == active->OwnerInstanceIdentity() &&
+        m_activeExecutionRecord->RuntimeGeneration() == active->Generation();
+    if (activeMatchesAcceptedRecipe && activeExecutionCurrent)
+    {
+      observation = VulkanRuntimePendingEnvironmentTransitionObservation{
+          m_recipe.outputEnvironment,
+          m_recipe.outputPolicy,
+          *m_recipe.runtimeOutputRequest,
+          *activeRuntimeOutputRequest,
+          active->OwnerInstanceIdentity(),
+          active->Generation(),
+          activeEnvironment->Identity(),
+          KODI::VIDEO::PresentationTargetGeneration{
+              active->OutputPresentationTargetGeneration()},
+          active->OutputPresentationTargetIdentity(),
+          m_recipeRevision};
+
+      if (exactSdrGuiToVideoGuiRequestSuccessor)
+      {
+        const std::array<uint64_t, 11> diagnosticKey{
+            active->OwnerInstanceIdentity().value,
+            active->Generation(),
+            activeEnvironment->Identity().displayGeneration,
+            activeEnvironment->Identity().settingsGeneration,
+            m_recipe.outputEnvironment.Identity().displayGeneration,
+            m_recipe.outputEnvironment.Identity().settingsGeneration,
+            activeRuntimeOutputRequest->generation,
+            desiredRuntimeOutputRequest->generation,
+            activePolicy->authorityIdentity,
+            activePolicy->generation,
+            active->OutputPresentationTargetGeneration()};
+        if (!m_lastSdrVideoSuccessorDiagnosticKeyValid ||
+            diagnosticKey != m_lastSdrVideoSuccessorDiagnosticKey)
+        {
+          m_lastSdrVideoSuccessorDiagnosticKey = diagnosticKey;
+          m_lastSdrVideoSuccessorDiagnosticKeyValid = true;
+          KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+              KODI::UTILS::VulkanDiagnosticCategory::RUNTIME, LOGINFO,
+              "VULKAN-RUNTIME-STAGING phase=SDR_GUI_TO_VIDEO_GUI_SUCCESSOR status=QUALIFIED "
+              "activeOwner={} activeRuntime={} activeRequestGeneration={} activeDomain={} "
+              "activeParticipants={} desiredRequestGeneration={} desiredDomain={} "
+              "desiredParticipants={} activeEnvironment={}:{} desiredEnvironment={}:{} "
+              "policy={}:{} targetGeneration={} stagedOwner={} stagedRuntime={} stagedStale={}",
+              active->OwnerInstanceIdentity().value, active->Generation(),
+              activeRuntimeOutputRequest->generation,
+              static_cast<int>(activeRuntimeOutputRequest->domain),
+              static_cast<int>(activeRuntimeOutputRequest->participants),
+              desiredRuntimeOutputRequest->generation,
+              static_cast<int>(desiredRuntimeOutputRequest->domain),
+              static_cast<int>(desiredRuntimeOutputRequest->participants),
+              activeEnvironment->Identity().displayGeneration,
+              activeEnvironment->Identity().settingsGeneration,
+              m_recipe.outputEnvironment.Identity().displayGeneration,
+              m_recipe.outputEnvironment.Identity().settingsGeneration,
+              activePolicy->authorityIdentity, activePolicy->generation,
+              active->OutputPresentationTargetGeneration(), staged ? staged->OwnerInstanceIdentity().value
+                                                                   : 0,
+              staged ? staged->Generation() : 0,
+              m_stagedSuccessor && m_stagedSuccessor->stale);
+        }
+      }
+    }
+  }
+
+  std::scoped_lock lock{m_pendingEnvironmentTransitionMutex};
+  m_pendingEnvironmentTransition = std::move(observation);
 }
 
 bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe recipe) noexcept
@@ -504,6 +685,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     m_hasRecipe = true;
     m_deferredSuccessorAdmission.reset();
     m_stagedPreparationFailure.reset();
+    RefreshPendingEnvironmentTransitionObservation();
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-VIDEO-PREPARE phase=TRANSACTION_DESIRED_RECIPE_ACCEPTED "
@@ -583,7 +765,42 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
       !m_recipe.outputTransitionCorrelation && !recipe.outputTransitionCorrelation &&
       m_recipe.outputPolicy == recipe.outputPolicy &&
       m_recipe.outputEnvironment.Identity() == recipe.outputEnvironment.Identity();
-  if (hasStagedCandidate && !outerRecipeCandidateEligible)
+  // The collector SDR VIDEO_GUI route learns its exact transition correlation through the
+  // recipe: frame T, rendered by this staged candidate, opens the coordinator transition and
+  // the output shadow publishes that correlation. The correlation identifies coordinator work,
+  // not the physical realization (RuntimeMatchesDesiredRecipe), so the candidate that rendered
+  // and still leases T adopts it exactly as the preparation-intent and GUI_ONLY arming paths
+  // do. Revoking it instead would strand T's execution lease on a superseded owner whenever no
+  // other runtime can render the next frame.
+  const bool adoptCollectorSdrVideoGuiCorrelation = [&]() noexcept {
+    using namespace KODI::WINDOWING;
+    if (!hasStagedCandidate || !candidateHasRetainableVideoPreparation)
+      return false;
+    const auto& staged = *m_stagedSuccessor;
+    const auto& candidate = *staged.candidate;
+    if (staged.stale || !staged.outputRequest || staged.preparationIntent ||
+        staged.outputCandidateScope || staged.presentationCorrelation ||
+        staged.presentationArm != VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION ||
+        staged.outputRequest->domain != RuntimeOutputDomain::SDR ||
+        staged.outputRequest->participants != RuntimeOutputParticipants::VIDEO_GUI ||
+        staged.recipeRevision != m_recipeRevision ||
+        candidate.State() != VulkanRuntimeState::PREPARING ||
+        candidate.OutputTransitionProvenance() || candidate.PresentationCommitEntered() ||
+        candidate.RuntimeOutputRequestProvenance() != staged.outputRequest ||
+        m_recipe.runtimeOutputRequest != staged.outputRequest ||
+        recipe.runtimeOutputRequest != staged.outputRequest ||
+        m_recipe.videoOutputPreparationIntent || recipe.videoOutputPreparationIntent ||
+        !m_recipe.videoRequest || !recipe.videoRequest || m_recipe.outputTransitionCorrelation ||
+        !recipe.outputTransitionCorrelation || !recipe.outputTransitionCorrelation->IsValid() ||
+        m_recipe.outputPolicy != recipe.outputPolicy ||
+        m_recipe.outputEnvironment.Identity() != recipe.outputEnvironment.Identity())
+      return false;
+    const auto latest = m_host.AcquireSnapshot();
+    return latest && SnapshotMatchesRuntime(*latest, candidate) &&
+           RuntimeMatchesDesiredRecipe(candidate, recipe);
+  }();
+  if (hasStagedCandidate && !outerRecipeCandidateEligible &&
+      !adoptCollectorSdrVideoGuiCorrelation)
   {
     const auto previousRequest = m_recipe.runtimeOutputRequest;
     const auto incomingRequest = recipe.runtimeOutputRequest;
@@ -1042,12 +1259,30 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
         m_stagedSuccessor->preparationIntent->presentationTargetIdentity.drawable.value,
         m_recipeRevision, m_stagedSuccessor->executionPublished);
   }
+  else if (adoptCollectorSdrVideoGuiCorrelation)
+  {
+    // Recipe retention only. Progress() arms the candidate through
+    // ArmStagedSdrVideoGuiCandidate(), which adopts the correlation as output provenance after
+    // the host confirms it is current; presentation authority is unchanged.
+    m_stagedSuccessor->recipeRevision = m_recipeRevision;
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-CANDIDATE state=RETAINED reason=SDR_VIDEO_GUI_CORRELATION_ADOPTION "
+        "candidateOwner={} runtimeGeneration={} correlation={}:{} recipeRevision={} "
+        "executionPublished={} presentationArm=HELD_FOR_CORRELATION",
+        m_stagedSuccessor->candidate->OwnerInstanceIdentity().value,
+        m_stagedSuccessor->candidate->Generation(),
+        m_recipe.outputTransitionCorrelation->coordinatorLifetimeIdentity.value,
+        m_recipe.outputTransitionCorrelation->transitionGeneration, m_recipeRevision,
+        m_stagedSuccessor->executionPublished);
+  }
   else
     RevokeStagedSuccessor("RECIPE_REPLACEMENT_NOT_EXECUTION_COMPATIBLE");
   if (retainNativeSdrPreparationFailure)
     m_stagedPreparationFailure->recipeRevision = m_recipeRevision;
   else
     m_stagedPreparationFailure.reset();
+  RefreshPendingEnvironmentTransitionObservation();
   closeWait(KODI::UTILS::FlightEvent::COMPLETE);
   return true;
 }
@@ -1276,6 +1511,165 @@ bool VulkanRuntimeGenerationController::ArmStagedRuntimeOutputCandidate(
       correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration,
       scope.presentationGeneration.value, scope.surfaceResourceGeneration,
       scope.imageDescriptionResourceGeneration, scope.guiResourceGeneration);
+  return true;
+}
+
+bool VulkanRuntimeGenerationController::ArmStagedSdrVideoGuiCandidate(
+    KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+  // TEMPORARY DIAGNOSTIC: name the first condition that rejects collector SDR VIDEO_GUI arming.
+  static const char* lastRejection = nullptr;
+  const auto reject = [this, correlation](const char* reason) noexcept {
+    if (reason != lastRejection)
+    {
+      lastRejection = reason;
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-RUNTIME-EXECUTION route=COLLECTOR_SDR_VIDEO_GUI arm=REJECTED stage=CONTROLLER "
+          "candidate={} correlation={}:{} reason={}",
+          m_stagedSuccessor && m_stagedSuccessor->candidate
+              ? m_stagedSuccessor->candidate->OwnerInstanceIdentity().value
+              : 0,
+          correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration,
+          reason);
+    }
+    return false;
+  };
+  if (!correlation.IsValid())
+    return reject("CONTROLLER: !correlation.IsValid()");
+  if (m_state.CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE)
+    return reject("CONTROLLER: m_state.CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE");
+  if (!m_currentRuntime)
+    return reject("CONTROLLER: !m_currentRuntime");
+  if (!m_stagedSuccessor)
+    return reject("CONTROLLER: !m_stagedSuccessor");
+  if (m_stagedSuccessor->stale)
+    return reject("CONTROLLER: m_stagedSuccessor->stale");
+  if (!m_stagedSuccessor->candidate)
+    return reject("CONTROLLER: !m_stagedSuccessor->candidate");
+  if (!m_stagedSuccessor->outputRequest)
+    return reject("CONTROLLER: !m_stagedSuccessor->outputRequest");
+  if (m_stagedSuccessor->preparationIntent)
+    return reject("CONTROLLER: m_stagedSuccessor->preparationIntent");
+  if (m_stagedSuccessor->outputCandidateScope)
+    return reject("CONTROLLER: m_stagedSuccessor->outputCandidateScope");
+  if (m_recipe.videoOutputPreparationIntent)
+    return reject("CONTROLLER: m_recipe.videoOutputPreparationIntent");
+  if ((m_stagedSuccessor->presentationArm !=
+           VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION &&
+       m_stagedSuccessor->presentationArm != VulkanRuntimePresentationArmState::ARMED))
+    return reject("CONTROLLER: (m_stagedSuccessor->presentationArm != VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION && m_stagedSuccessor->presentationArm != VulkanRuntimePresentationArmState:");
+
+  auto& staged = *m_stagedSuccessor;
+  auto& candidate = *staged.candidate;
+  const auto& request = *staged.outputRequest;
+  if (!request.IsValid())
+    return reject("CONTROLLER: !request.IsValid()");
+  if (request.domain != RuntimeOutputDomain::SDR)
+    return reject("CONTROLLER: request.domain != RuntimeOutputDomain::SDR");
+  if (request.participants != RuntimeOutputParticipants::VIDEO_GUI)
+    return reject("CONTROLLER: request.participants != RuntimeOutputParticipants::VIDEO_GUI");
+  if (m_recipe.runtimeOutputRequest != request)
+    return reject("CONTROLLER: m_recipe.runtimeOutputRequest != request");
+  if (m_recipe.outputTransitionCorrelation != correlation)
+    return reject("CONTROLLER: m_recipe.outputTransitionCorrelation != correlation");
+  if ((staged.presentationCorrelation && staged.presentationCorrelation != correlation))
+    return reject("CONTROLLER: (staged.presentationCorrelation && staged.presentationCorrelation != correlation)");
+  if (staged.recipeRevision != m_recipeRevision)
+    return reject("CONTROLLER: staged.recipeRevision != m_recipeRevision");
+  if (!staged.realizationKey)
+    return reject("CONTROLLER: !staged.realizationKey");
+  if (!candidate.RealizationKey())
+    return reject("CONTROLLER: !candidate.RealizationKey()");
+  if (*staged.realizationKey != *candidate.RealizationKey())
+    return reject("CONTROLLER: *staged.realizationKey != *candidate.RealizationKey()");
+  if (!candidate.OwnerInstanceIdentity().IsValid())
+    return reject("CONTROLLER: !candidate.OwnerInstanceIdentity().IsValid()");
+  if (candidate.Generation() == 0)
+    return reject("CONTROLLER: candidate.Generation() == 0");
+  if (candidate.RuntimeOutputRequestProvenance() != request)
+    return reject("CONTROLLER: candidate.RuntimeOutputRequestProvenance() != request");
+  if ((candidate.OutputTransitionProvenance() &&
+       candidate.OutputTransitionProvenance() != correlation))
+    return reject("CONTROLLER: (candidate.OutputTransitionProvenance() && candidate.OutputTransitionProvenance() != correlation)");
+  if (!candidate.OutputPolicy())
+    return reject("CONTROLLER: !candidate.OutputPolicy()");
+  if (!candidate.OutputPolicy()->IsValid())
+    return reject("CONTROLLER: !candidate.OutputPolicy()->IsValid()");
+  if (candidate.OutputPolicy()->encoding != OutputSurfaceEncoding::SDR)
+    return reject("CONTROLLER: candidate.OutputPolicy()->encoding != OutputSurfaceEncoding::SDR");
+  if (candidate.OutputPolicy()->outputPrimaries != OutputColorPrimaries::BT709)
+    return reject("CONTROLLER: candidate.OutputPolicy()->outputPrimaries != OutputColorPrimaries::BT709");
+  if (*candidate.OutputPolicy() != m_recipe.outputPolicy)
+    return reject("CONTROLLER: *candidate.OutputPolicy() != m_recipe.outputPolicy");
+  if (!candidate.OutputEnvironment())
+    return reject("CONTROLLER: !candidate.OutputEnvironment()");
+  if (candidate.OutputEnvironment()->Identity() != m_recipe.outputEnvironment.Identity())
+    return reject("CONTROLLER: candidate.OutputEnvironment()->Identity() != m_recipe.outputEnvironment.Identity()");
+  if (!candidate.IsPreparedWithoutPresentation())
+    return reject("CONTROLLER: !candidate.IsPreparedWithoutPresentation()");
+  if (!candidate.WaylandTarget())
+    return reject("CONTROLLER: !candidate.WaylandTarget()");
+  if (candidate.WaylandTarget()->Target().IsReady())
+    return reject("CONTROLLER: candidate.WaylandTarget()->Target().IsReady()");
+  if (candidate.PresentationGraph())
+    return reject("CONTROLLER: candidate.PresentationGraph()");
+  if (candidate.PresentationCommitEntered())
+    return reject("CONTROLLER: candidate.PresentationCommitEntered()");
+  if (!candidate.HasQualifiedPrePresentationSdrVideoOutput())
+    return reject("CONTROLLER: !candidate.HasQualifiedPrePresentationSdrVideoOutput()");
+  if (!candidate.RequiresCandidateVideoExecution())
+    return reject("CONTROLLER: !candidate.RequiresCandidateVideoExecution()");
+  if (!candidate.IsCandidateVideoExecutionReady())
+    return reject("CONTROLLER: !candidate.IsCandidateVideoExecutionReady()");
+  if (!candidate.HasCompletedVideoSdrOutputForPresentation())
+    return reject("CONTROLLER: !candidate.HasCompletedVideoSdrOutputForPresentation()");
+  if (!staged.executionPublished)
+    return reject("CONTROLLER: !staged.executionPublished");
+
+  const auto latest = m_host.AcquireSnapshot();
+  if (!latest)
+    return reject("CONTROLLER: !latest");
+  if (!latest->drawableGeneration.IsValid())
+    return reject("CONTROLLER: !latest->drawableGeneration.IsValid()");
+  if (!SnapshotMatchesRuntime(*latest, candidate))
+    return reject("CONTROLLER: !SnapshotMatchesRuntime(*latest, candidate)");
+  if (!RuntimeMatchesDesiredRecipe(candidate, m_recipe, correlation))
+    return reject("CONTROLLER: !RuntimeMatchesDesiredRecipe(candidate, m_recipe, correlation)");
+  if (!m_host.IsSdrVideoGuiCandidateCorrelationCurrent(candidate, request, correlation))
+    return reject("CONTROLLER: !m_host.IsSdrVideoGuiCandidateCorrelationCurrent(candidate, request, correlation)");
+
+  if (staged.presentationArm == VulkanRuntimePresentationArmState::ARMED)
+    return staged.presentationCorrelation == correlation &&
+           candidate.OutputTransitionProvenance() == correlation;
+
+
+
+  if (!candidate.OutputTransitionProvenance() &&
+      !candidate.SetOutputTransitionProvenance(correlation))
+    return reject("CONTROLLER: !candidate.OutputTransitionProvenance() && !candidate.SetOutputTransitionProvenance(correlation)");
+
+
+
+
+  staged.presentationCorrelation = correlation;
+  staged.presentationArm = VulkanRuntimePresentationArmState::ARMED;
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} presentationArm=ARMED "
+      "route=COLLECTOR_SDR_VIDEO_GUI correlation={}:{} recipeRevision={} "
+      "environment={}:{} targetGeneration={} surfaceGeneration={} drawable={} "
+      "candidateOutputComplete=true presentationAuthority=UNCHANGED",
+      candidate.OwnerInstanceIdentity().value, candidate.Generation(),
+      correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration,
+      staged.recipeRevision, candidate.OutputEnvironment()->Identity().displayGeneration,
+      candidate.OutputEnvironment()->Identity().settingsGeneration,
+      candidate.OutputPresentationTargetGeneration(),
+      candidate.OutputPresentationTargetIdentity().surface.generation,
+      candidate.OutputPresentationTargetIdentity().drawable.value);
+  lastRejection = nullptr;
   return true;
 }
 
@@ -1508,8 +1902,15 @@ bool VulkanRuntimeGenerationController::BeginRender() noexcept
       m_currentRuntime ? static_cast<uint64_t>(m_currentRuntime->State()) : UINT64_MAX,
       gui != nullptr, guiState, guiDefined, m_pendingFirstPresentationAuthority.has_value(),
       static_cast<uint64_t>(m_firstPresentationAttemptState), generationAdmitted,
-      baseRenderEntered, baseRenderReady};
-  if (key != m_lastBeginRenderDiagnostic)
+      baseRenderEntered, baseRenderReady,
+      reinterpret_cast<uint64_t>(LastProgressFailureReason())};
+  // A refusal ends a pass with nothing rendered; record it, and the admission that ends it, in
+  // ordinary flights. Steady admissions are not logged: their key follows the GUI executor
+  // state, which changes every frame.
+  const bool logBeginRender =
+      key != m_lastBeginRenderDiagnostic && (!baseRenderReady || m_lastBeginRenderRefused);
+  m_lastBeginRenderRefused = !baseRenderReady;
+  if (logBeginRender)
   {
     m_lastBeginRenderDiagnostic = std::move(key);
     const char* reason = progress != VulkanRuntimeGenerationProgress::CURRENT
@@ -1517,13 +1918,14 @@ bool VulkanRuntimeGenerationController::BeginRender() noexcept
                          : !generationAdmitted ? "GENERATION_ADMISSION_REJECTED"
                          : !baseRenderReady ? "BASE_RENDER_REJECTED"
                                              : "ADMITTED";
-    CLog::Log(LOGDEBUG,
-              "VULKAN-GUI-BEGIN-RENDER result={} reason={} controllerProgress={} "
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+              LOGINFO,
+              "VULKAN-GUI-BEGIN-RENDER result={} reason={} progressReason={} controllerProgress={} "
               "generationState={} admittedDrawable={} latestDrawable={} runtimeOwner={} "
               "runtimeGeneration={} runtimeState={} guiPresent={} guiExecutorState={} "
               "guiContentDefined={} firstPresentationAuthority={} firstAttemptState={} "
               "generationAdmitted={} baseRenderEntered={} baseRenderReady={}",
-              baseRenderReady, reason, static_cast<int>(progress),
+              baseRenderReady, reason, LastProgressFailureReason(), static_cast<int>(progress),
               GenerationStateName(m_state.CurrentState()), AdmittedGeneration(),
               LatestRequestedGeneration(),
               m_currentRuntime ? m_currentRuntime->OwnerInstanceIdentity().value : 0,
@@ -1539,6 +1941,9 @@ bool VulkanRuntimeGenerationController::BeginRender() noexcept
 
 VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() noexcept
 {
+  const ScopeExit refreshPendingEnvironmentTransition{[this] {
+    RefreshPendingEnvironmentTransitionObservation();
+  }};
   using State = VulkanRuntimeGenerationState::State;
   if (m_activationTransaction)
     return ContinueActivationTransaction();
@@ -3174,12 +3579,39 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
 
       if (staged.presentationArm == VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION)
       {
-        reportStageGate("HELD", "WAITING_FOR_EXACT_FRAME_CORRELATION", false,
-                        CandidateBuildReadiness::READY,
-                        VulkanRuntimePresentationEligibility::ELIGIBLE,
-                        staged.candidate.get());
-        // reportStageGate is the transition-keyed record for this unchanged wait state. Avoid
-        // repeating the same execution-ready message on every owner visit.
+        const bool collectorSdrVideoGui = staged.outputRequest && !staged.preparationIntent &&
+            staged.outputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+            staged.outputRequest->participants ==
+                KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI;
+        if (!collectorSdrVideoGui || !m_recipe.outputTransitionCorrelation ||
+            !ArmStagedSdrVideoGuiCandidate(*m_recipe.outputTransitionCorrelation))
+        {
+          reportStageGate("HELD",
+                          collectorSdrVideoGui
+                              ? "WAITING_FOR_EXACT_SDR_VIDEO_GUI_CORRELATION"
+                              : "WAITING_FOR_EXACT_FRAME_CORRELATION",
+                          false, CandidateBuildReadiness::READY,
+                          VulkanRuntimePresentationEligibility::ELIGIBLE,
+                          staged.candidate.get());
+          // reportStageGate is transition-keyed; unchanged authority waits do not emit once
+          // per owner visit. Only the collector-SDR VIDEO_GUI route can acquire its exact
+          // already-open coordinator correlation here.
+          return VulkanRuntimeGenerationProgress::CURRENT;
+        }
+      }
+
+      const bool collectorSdrVideoGui = staged.outputRequest && !staged.preparationIntent &&
+          staged.outputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+          staged.outputRequest->participants ==
+              KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI;
+      if (collectorSdrVideoGui && !staged.candidatePublicationReady &&
+          !staged.outputPlanPreflightComplete &&
+          (!staged.presentationCorrelation ||
+           !ArmStagedSdrVideoGuiCandidate(*staged.presentationCorrelation)))
+      {
+        RevokeStagedSuccessor("SDR_VIDEO_GUI_CORRELATION_SUPERSEDED");
+        if (!ProgressStagedSuccessorRetirement())
+          return VulkanRuntimeGenerationProgress::WAITING;
         return VulkanRuntimeGenerationProgress::CURRENT;
       }
 
@@ -3454,6 +3886,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
         !result.bundle->IsPreparedWithoutPresentation())
     {
       m_lastProgressFailureReason = "CANDIDATE_BUILD_REJECTED";
+      m_lastProgressFailureCode = static_cast<int>(result.status);
       reportStageGate("BLOCKED", "CANDIDATE_BUILD_REJECTED", true, buildReadiness,
                       VulkanRuntimePresentationEligibility::NOT_PREPARED,
                       result.bundle.get());

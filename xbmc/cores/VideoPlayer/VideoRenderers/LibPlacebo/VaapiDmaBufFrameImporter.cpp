@@ -10,6 +10,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <array>
 #include <utility>
 
@@ -378,6 +379,46 @@ CVaapiDmaBufExportAdapter::Export(
     return ExportFailure(
         LibplaceboOperationStatus::
             UNSUPPORTED_EXTERNAL_TOPOLOGY);
+  }
+
+  // Realize the exported allocation, not only its decoded region. A VA
+  // surface is created at the codec's coded extent (for example 1920x1088
+  // for 1080-line H.264), and the exported descriptor reports that physical
+  // extent. The realizer sizes each imported plane from this description,
+  // so describing only the decoded extent produced textures smaller than
+  // the hardware allocation the source frame description requires
+  // (HARDWARE_ALLOCATION_BELOW_CODED_EXTENT). Express the padding as crop so
+  // the visible picture is unchanged and is never widened to the padding;
+  // this is the same physical/semantic split the Vulkan-frame importer uses.
+  if (vaDescriptor.width != decodedImage->decodedWidth ||
+      vaDescriptor.height != decodedImage->decodedHeight)
+  {
+    auto allocation = layout;
+    allocation.cropRight +=
+        vaDescriptor.width - layout.decodedWidth;
+    allocation.cropBottom +=
+        vaDescriptor.height - layout.decodedHeight;
+    allocation.decodedWidth = vaDescriptor.width;
+    allocation.decodedHeight = vaDescriptor.height;
+    allocation.codedWidth =
+        std::max(allocation.codedWidth, allocation.decodedWidth);
+    allocation.codedHeight =
+        std::max(allocation.codedHeight, allocation.decodedHeight);
+
+    auto allocationImage =
+        KODI::VIDEO::DescribeDecodedImage(
+            allocation);
+
+    if (!allocationImage ||
+        allocationImage->planes.size() !=
+            decodedImage->planes.size())
+    {
+      return ExportFailure(
+          LibplaceboOperationStatus::
+              UNSUPPORTED_EXTERNAL_TOPOLOGY);
+    }
+
+    decodedImage = std::move(allocationImage);
   }
 
   descriptor.layers.reserve(

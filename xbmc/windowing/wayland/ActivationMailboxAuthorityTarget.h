@@ -51,7 +51,7 @@ struct WaylandActivationMailboxRequest
   [[nodiscard]] bool IsValid() const
   {
     if (mailboxRequestGeneration == 0 || surfaceLifetimeToken == 0 ||
-        outputLifetimeGeneration == 0 || bindingGeneration == 0 || !authorization.IsValid())
+        bindingGeneration == 0 || !authorization.IsValid())
       return false;
 
     if (target == KODI::VIDEO::VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX)
@@ -64,7 +64,7 @@ struct WaylandActivationMailboxRequest
         KODI::VIDEO::VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX)
     {
       return operation == WaylandActivationMailboxOperation::IMAGE_DESCRIPTION_CURRENT &&
-             preparedResourceGeneration != 0;
+             outputLifetimeGeneration != 0 && preparedResourceGeneration != 0;
     }
 
     return false;
@@ -84,7 +84,7 @@ struct WaylandActivationMailboxQualification
   [[nodiscard]] bool IsValidFor(KODI::VIDEO::VideoAuthorityRevocationTarget target) const
   {
     if (mailboxRequestGeneration == 0 || surfaceLifetimeToken == 0 ||
-        outputLifetimeGeneration == 0 || bindingGeneration == 0 || !authorization.IsValid())
+        bindingGeneration == 0 || !authorization.IsValid())
       return false;
 
     if (target == KODI::VIDEO::VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX)
@@ -92,7 +92,10 @@ struct WaylandActivationMailboxQualification
 
     if (target ==
         KODI::VIDEO::VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX)
-      return preparedResourceGeneration != 0;
+    {
+      return outputLifetimeGeneration != 0 &&
+             preparedResourceGeneration != 0;
+    }
 
     return false;
   }
@@ -563,8 +566,7 @@ public:
     using namespace KODI::VIDEO;
     if (m_target != VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX)
       return WaylandActivationMailboxSubmissionStatus::WRONG_TARGET;
-    if (!authorization.IsValid() || surfaceLifetimeToken == 0 || outputLifetimeGeneration == 0 ||
-        bindingGeneration == 0)
+    if (!authorization.IsValid() || surfaceLifetimeToken == 0 || bindingGeneration == 0)
     {
       return WaylandActivationMailboxSubmissionStatus::INVALID;
     }

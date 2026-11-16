@@ -499,6 +499,16 @@ public:
   KODI::VIDEO::OutputPreparationPublicationResult PublishGuiCompositePreparation(
       const KODI::VIDEO::GuiCompositePreparationPublication& publication,
       uint64_t expectedCollectorQualificationGeneration);
+  //! Revalidate persistent native-SDR producer facts against the current policy publication
+  //! and ACTIVE physical target after a qualification reset. This republishes only S/I/G; it
+  //! cannot publish a frame target or create presentation authority.
+  KODI::VIDEO::OutputPreparationPublicationResult RequalifyPersistentNativeSdrPreparation(
+      uint64_t expectedCollectorQualificationGeneration,
+      const KODI::VIDEO::OutputEnvironmentSnapshot& currentEnvironment,
+      KODI::VIDEO::PresentationTargetGeneration activeTargetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& activeTargetIdentity,
+      const KODI::VIDEO::OutputSurfacePreparationProducerSnapshot& surface,
+      const KODI::VIDEO::GuiCompositePreparationProducerSnapshot& gui);
   [[nodiscard]] bool PromoteVulkanCandidateOutputPreparation(
       const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope,
       KODI::VIDEO::OutputTransitionCorrelation correlation,
@@ -1026,6 +1036,12 @@ protected:
     KODI::VIDEO::VideoExecutionScanState executionScanState;
     KODI::VIDEO::VideoSourceTemporalState sourceTemporalState;
     KODI::VIDEO::VideoFieldProcessingRequirement fieldRequirement;
+    // Snapshot the exact Bob field selected by PresentFields for this source.
+    // The global present step advances after RenderUpdate, while the matching
+    // output may still be awaiting the existing presenter.
+    std::optional<KODI::VIDEO::VideoFieldExecutionSample> selectedFieldSample;
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>
+        selectedFieldOutputOperation;
     KODI::VIDEO::VideoSourceDisplayGeometryState sourceDisplayGeometry;
     std::string stereoMode;
     KODI::VIDEO::VideoColorPolicyResult colorPolicy;

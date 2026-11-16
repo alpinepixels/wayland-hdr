@@ -124,6 +124,16 @@ VulkanNativeApi SystemVulkanNativeApi()
           vkGetPhysicalDeviceProperties2};
 }
 
+bool VulkanInstance::SwapchainColorSpaceEnabled() const noexcept
+{
+  for (const auto& extension : m_enabledExtensions)
+  {
+    if (extension == VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)
+      return true;
+  }
+  return false;
+}
+
 VulkanBackendCreationResult CreateVulkanBackendFoundation(
     const VulkanNativeApi& api,
     std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity,
@@ -171,8 +181,10 @@ VulkanBackendCreationResult CreateVulkanBackendFoundation(
     enabledExtensions.emplace_back(SurfaceCapabilities2ExtensionName);
     enabledExtensions.emplace_back(SurfaceMaintenance1ExtensionName);
   }
-  // The Wayland swapchain presents with VK_COLOR_SPACE_PASS_THROUGH_EXT (the compositor's colour
-  // management owns the transfer), which is only a valid colour space with this extension.
+  // When offered, the Wayland swapchain presents with VK_COLOR_SPACE_PASS_THROUGH_EXT (Kodi's
+  // image description owns the transfer), which is only a valid colour space with this
+  // extension. Without it the surface resolves to SRGB_UNMANAGED_NONE. VK_EXT_hdr_metadata is
+  // deliberately never enabled: Kodi's ColorManager must stay the surface's only colour authority.
   if (HasExtension(api.enumerateInstanceExtensionProperties,
                    VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
     enabledExtensions.emplace_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);

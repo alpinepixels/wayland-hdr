@@ -753,14 +753,22 @@ public:
     if (!m_realizationKey) return "realization_key_absent";
     if (!m_realizationKey->IsValid()) return "realization_key_invalid";
     if (!m_outputTransform.IsValid()) return "output_transform_invalid";
-    if (!m_outputTransform.nativeSdrVideoPreparation)
-      return "native_sdr_preparation_absent";
-    if (!m_outputTransform.runtimeOutputRequest) return "runtime_output_request_absent";
-    if (!m_outputTransform.runtimeOutputRequest->IsValid())
-      return "runtime_output_request_invalid";
+    const auto* const preparation = m_outputTransform.nativeSdrVideoPreparation
+                                       ? &*m_outputTransform.nativeSdrVideoPreparation
+                                       : nullptr;
+    const auto& transformRequest = m_outputTransform.runtimeOutputRequest;
+    const auto& ownerRequest = m_runtimeOutputRequestProvenance;
+    const bool exactNativeSdrPreparation =
+        preparation && transformRequest && transformRequest->IsValid() && ownerRequest &&
+        *ownerRequest == *transformRequest;
+    // Only the native SDR preparation route qualifies a candidate for pre-presentation SDR
+    // video output. A collector SDR VIDEO_GUI candidate (runtime output request without a
+    // preparation intent) must not take video execution: it has no route that opens and
+    // completes its transition, so frames it renders could never be shown.
+    if (!exactNativeSdrPreparation)
+      return "sdr_video_output_contract_unqualified";
 
-    const auto& preparation = *m_outputTransform.nativeSdrVideoPreparation;
-    const auto& request = *m_outputTransform.runtimeOutputRequest;
+    const auto& request = *transformRequest;
     const auto& geometry = m_native.wayland->Geometry();
     const auto& surfaceFacts = m_native.wayland->SurfaceFacts();
     const auto* const surfaceOwner = m_native.wayland->SurfaceOwner();
@@ -771,15 +779,16 @@ public:
     const KODI::VIDEO::OutputPolicyGenerationIdentity policyIdentity{
         m_outputPolicy->authorityIdentity, m_outputPolicy->generation};
 
-    if (!preparation.IsValid()) return "native_sdr_preparation_invalid";
-    if (preparation.outputPolicy != policyIdentity) return "preparation_policy_identity_mismatch";
-    if (preparation.presentationGeneration.value != m_pendingPresentationGeneration)
+    if (!preparation->IsValid()) return "native_sdr_preparation_invalid";
+    if (preparation->outputPolicy != policyIdentity)
+      return "preparation_policy_identity_mismatch";
+    if (preparation->presentationGeneration.value != m_pendingPresentationGeneration)
       return "preparation_target_generation_mismatch";
-    if (preparation.presentationIdentity != m_presentationTargetIdentity)
+    if (preparation->presentationIdentity != m_presentationTargetIdentity)
       return "preparation_target_identity_mismatch";
-    if (preparation.presentationIdentity.surface != m_presentationTargetIdentity.surface)
+    if (preparation->presentationIdentity.surface != m_presentationTargetIdentity.surface)
       return "preparation_surface_identity_mismatch";
-    if (preparation.presentationIdentity.drawable != m_presentationTargetIdentity.drawable)
+    if (preparation->presentationIdentity.drawable != m_presentationTargetIdentity.drawable)
       return "preparation_drawable_identity_mismatch";
     if (request.domain != KODI::WINDOWING::RuntimeOutputDomain::SDR)
       return "runtime_request_domain_not_sdr";
@@ -874,6 +883,20 @@ public:
       return "transform_transfer_not_sdr";
     if (m_outputTransform.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709)
       return "transform_encoding_not_sdr_bt709";
+    if (!m_outputEnvironment->range || m_outputTransform.range != *m_outputEnvironment->range)
+      return "transform_environment_range_mismatch";
+    if (!m_outputEnvironment->guiReferenceWhiteNits ||
+        m_outputTransform.sdrReferenceWhiteNits != *m_outputEnvironment->guiReferenceWhiteNits)
+      return "transform_environment_reference_white_mismatch";
+    if (m_presentationTargetIdentity.output.surfaceEncoding !=
+            KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+        m_presentationTargetIdentity.output.primaries !=
+            KODI::VIDEO::OutputColorPrimaries::BT709 ||
+        m_presentationTargetIdentity.output.transfer != KODI::VIDEO::OutputColorTransfer::SDR ||
+        m_presentationTargetIdentity.output.range != *m_outputEnvironment->range ||
+        m_presentationTargetIdentity.output.targetEncoding !=
+            KODI::VIDEO::OutputEncoding::SDR_BT709)
+      return "prospective_target_output_contract_mismatch";
     if (m_native.output->ExecutionContext() != m_native.composition->ExecutionContext())
       return "output_composition_execution_context_mismatch";
     if (!m_native.wayland->PresentationFormatContract())

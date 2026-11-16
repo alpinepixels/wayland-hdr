@@ -1,4 +1,5 @@
 #include "VulkanRuntimeVideoGraph.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
 #include "utils/VulkanDiagnosticControl.h"
@@ -147,6 +148,39 @@ private:
 
 namespace KODI::RENDERING::VULKAN
 {
+struct VulkanRuntimeVideoGraph::PendingBobOperation
+{
+  VideoPicture picture;
+  KODI::VIDEO::QualifiedVideoExecution execution;
+  KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity successorField;
+  // Exact field-0 output this continuation belongs to. Field 1 is admitted only
+  // while that output is still live in this graph's completed-target
+  // publication (as the queued candidate or as a published target).
+  KODI::VIDEO::VideoFieldOutputOperationIdentity firstFieldOperation;
+  KODI::VIDEO::VideoColorRenderRequest color;
+  uint32_t width{};
+  uint32_t height{};
+  bool waitForFirstFieldAdoption{false};
+
+  PendingBobOperation(
+      const VideoPicture& pictureIn,
+      const KODI::VIDEO::QualifiedVideoExecution& executionIn,
+      KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity successorFieldIn,
+      KODI::VIDEO::VideoFieldOutputOperationIdentity firstFieldOperationIn,
+      const KODI::VIDEO::VideoColorRenderRequest& colorIn,
+      uint32_t widthIn,
+      uint32_t heightIn)
+    : execution(executionIn),
+      successorField(std::move(successorFieldIn)),
+      firstFieldOperation(std::move(firstFieldOperationIn)),
+      color(colorIn),
+      width(widthIn),
+      height(heightIn)
+  {
+    picture.CopyRef(pictureIn);
+  }
+};
+
 KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* VulkanRuntimeVideoGraph::ImporterFor(
     const VideoPicture& picture) noexcept
 {
@@ -170,6 +204,150 @@ KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* VulkanRuntimeVideoGraph::Impo
 }
 
 KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
+    const VideoPicture& picture,
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+    const KODI::VIDEO::VideoColorRenderRequest& color,
+    uint32_t width,
+    uint32_t height,
+    std::optional<KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity>
+        successorField) noexcept
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::VIDEO::LIBPLACEBO;
+  const auto retry = []
+  {
+    LibplaceboRenderResult result;
+    result.status = LibplaceboOperationStatus::RETRY_LATER;
+    return result;
+  };
+  const auto reject = [](const char* predicate)
+  {
+    LibplaceboRenderResult result;
+    result.status = LibplaceboOperationStatus::INVALID_REQUEST;
+    result.rejectionPredicate = predicate;
+    return result;
+  };
+
+  if (!m_producer || m_pendingSubmission || m_pendingBobOperation ||
+      m_producer->HasActiveTransaction())
+    return retry();
+
+  const bool bobRequired =
+      color.fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::RENDER_BOB;
+  std::shared_ptr<PendingBobOperation> pendingBob;
+  if (bobRequired)
+  {
+    const auto* ticket = execution.contributors.presentationWorkTicket
+                             ? &*execution.contributors.presentationWorkTicket
+                             : nullptr;
+    const auto field0 = MakeVideoFieldOutputOperationIdentity(
+        color.fieldRequirement, picture.identity, execution.RendererExecutionGeneration(),
+        m_runtimeGeneration, 0);
+    const auto field1 = MakeVideoFieldOutputOperationIdentity(
+        color.fieldRequirement, picture.identity, execution.RendererExecutionGeneration(),
+        m_runtimeGeneration, 1);
+    const auto rejectBob = [&](uint32_t predicateIndex, const char* predicate)
+    {
+      const uint32_t predicateBit = 1U << predicateIndex;
+      if ((m_bobAdmissionDiagnosticMask.fetch_or(predicateBit, std::memory_order_relaxed) &
+           predicateBit) == 0)
+      {
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
+            LOGERROR,
+            "VULKAN-BOB-GRAPH-ADMISSION result=REJECTED predicate={} "
+            "source={}:{}:{} handle={}:{} rendererExecutionGeneration={} "
+            "runtimeGeneration={} ticketPresent={} ticketValid={} ticketIdentity={}:{} "
+            "ticketSource={}:{}:{} ticketRuntimeGeneration={} "
+            "field0Pass={} field0Selection={} field0OperationPresent={} field0Ordinal={} "
+            "field0OperationRendererGeneration={} field0OperationRuntimeGeneration={} "
+            "expectedField0Present={} field1Present={} field1Pass={} field1Selection={} "
+            "field1OperationPresent={} field1Ordinal={} field1OperationRendererGeneration={} "
+            "field1OperationRuntimeGeneration={} expectedField1Present={}",
+            predicate, picture.identity.epoch, picture.identity.sequence,
+            picture.identity.timelineGeneration,
+            execution.Handle() ? execution.Handle()->index : 0,
+            execution.Handle() ? execution.Handle()->generation : 0,
+            execution.RendererExecutionGeneration(), m_runtimeGeneration, ticket != nullptr,
+            ticket && ticket->IsValid(),
+            ticket ? ticket->identity.authorityGeneration : 0, ticket ? ticket->identity.value : 0,
+            ticket ? ticket->source.epoch : 0, ticket ? ticket->source.sequence : 0,
+            ticket ? ticket->source.timelineGeneration : 0,
+            ticket ? ticket->runtimeGeneration : 0, static_cast<int>(field.pass),
+            static_cast<int>(field.field), field.outputOperation.has_value(),
+            field.outputOperation
+                ? static_cast<unsigned int>(field.outputOperation->sample.identity.ordinal)
+                : 0U,
+            field.outputOperation ? field.outputOperation->rendererExecutionGeneration : 0,
+            field.outputOperation ? field.outputOperation->runtimeGeneration : 0,
+            field0.has_value(), successorField.has_value(),
+            successorField ? static_cast<int>(successorField->pass) : -1,
+            successorField ? static_cast<int>(successorField->field) : -1,
+            successorField && successorField->outputOperation.has_value(),
+            successorField && successorField->outputOperation
+                ? static_cast<unsigned int>(
+                      successorField->outputOperation->sample.identity.ordinal)
+                : 0U,
+            successorField && successorField->outputOperation
+                ? successorField->outputOperation->rendererExecutionGeneration
+                : 0,
+            successorField && successorField->outputOperation
+                ? successorField->outputOperation->runtimeGeneration
+                : 0,
+            field1.has_value());
+      }
+      return reject(predicate);
+    };
+    // Keep each authority predicate named at the boundary that actually rejects it. This is
+    // deliberately an ordered split of the previous conjunction, so the rejection result and
+    // fail-closed semantics are unchanged.
+    if (!ticket)
+      return rejectBob(0, "BOB_WORK_TICKET_MISSING");
+    if (!ticket->IsValid())
+      return rejectBob(1, "BOB_WORK_TICKET_INVALID");
+    if (ticket->source != picture.identity)
+      return rejectBob(2, "BOB_WORK_TICKET_SOURCE_MISMATCH");
+    if (ticket->runtimeGeneration != m_runtimeGeneration)
+      return rejectBob(3, "BOB_WORK_TICKET_RUNTIME_GENERATION_MISMATCH");
+    if (!field0 || !field1)
+      return rejectBob(4, "BOB_FIELD_OPERATION_IDENTITY_UNAVAILABLE");
+    if (field.pass != RendererFieldPass::FIELD0)
+      return rejectBob(5, "BOB_FIRST_OPERATION_NOT_FIELD0");
+    if (field.outputOperation != field0)
+      return rejectBob(6, "BOB_FIELD0_OPERATION_IDENTITY_MISMATCH");
+    if (field.field != (field0->sample.IsTopField() ? RendererFieldSelection::TOP
+                                                    : RendererFieldSelection::BOTTOM))
+      return rejectBob(7, "BOB_FIELD0_PARITY_MISMATCH");
+    if (!successorField)
+      return rejectBob(8, "BOB_FIELD1_OPERATION_MISSING");
+    if (successorField->pass != RendererFieldPass::FIELD1)
+      return rejectBob(9, "BOB_SUCCESSOR_NOT_FIELD1");
+    if (successorField->outputOperation != field1)
+      return rejectBob(10, "BOB_FIELD1_OPERATION_IDENTITY_MISMATCH");
+    if (successorField->field != (field1->sample.IsTopField() ? RendererFieldSelection::TOP
+                                                              : RendererFieldSelection::BOTTOM))
+      return rejectBob(11, "BOB_FIELD1_PARITY_MISMATCH");
+    try
+    {
+      pendingBob = std::make_shared<PendingBobOperation>(
+          picture, execution, *successorField, *field0, color, width, height);
+    }
+    catch (...)
+    {
+      return rejectBob(12, "BOB_FIELD_CONTINUATION_ALLOCATION_FAILED");
+    }
+  }
+  else if (successorField || field.pass != RendererFieldPass::FRAME ||
+           field.field != RendererFieldSelection::FULL || field.outputOperation)
+    return reject("NON_BOB_EXECUTION_HAS_FIELD_OPERATION");
+
+  auto result = SubmitOperation(picture, execution, std::move(field), color, width, height);
+  if (result.status == LibplaceboOperationStatus::SUCCESS && pendingBob)
+    m_pendingBobOperation = std::move(pendingBob);
+  return result;
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitOperation(
     const VideoPicture& picture,
     const KODI::VIDEO::QualifiedVideoExecution& execution,
     KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
@@ -291,7 +469,8 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
   {
     SetPublicationSourceAuthority(picture.identity);
     m_pendingSubmission = PendingSubmission{picture.identity, *execution.Handle(),
-                                            ResolveCompositionColor(color)};
+                                            ResolveCompositionColor(color),
+                                            field.outputOperation};
   }
   return result;
 }
@@ -307,7 +486,7 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
   // consumer of a source can remain retained indefinitely after its completion is signalled.
   m_producer->ProgressReadCompletions();
   if (!m_pendingSubmission)
-    return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
+    return ProgressPendingBobOperation();
 
   const auto pending = *m_pendingSubmission;
   // Keep the authority snapshot serialized with the actual completion and
@@ -360,7 +539,106 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
                pending.identity.epoch, pending.identity.sequence,
                pending.identity.timelineGeneration);
   }
+  if (result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS)
+  {
+    lifetimeLock.unlock();
+    if (m_pendingBobOperation)
+    {
+      const auto nextField = ProgressPendingBobOperation();
+      if (nextField.status ==
+          KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING)
+        return nextField;
+    }
+  }
+  else if (result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED)
+    m_pendingBobOperation.reset();
   return result;
+}
+
+KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+VulkanRuntimeVideoGraph::ProgressPendingBobOperation() noexcept
+{
+  using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult;
+  using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
+  using KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus;
+  if (!m_pendingBobOperation)
+    return {RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
+  const auto dropBob = [this](const char* reason, RendererCompletionReconcileStatus status)
+  {
+    const auto& source = m_pendingBobOperation->picture.identity;
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "VULKAN-VIDEO-BOB successor=DROPPED reason={} source={}:{}:{} "
+        "publicationSource={}:{}:{} publicationSourcePresent={}",
+        reason, source.epoch, source.sequence, source.timelineGeneration,
+        m_publicationSourceAuthority ? m_publicationSourceAuthority->epoch : 0,
+        m_publicationSourceAuthority ? m_publicationSourceAuthority->sequence : 0,
+        m_publicationSourceAuthority ? m_publicationSourceAuthority->timelineGeneration : 0,
+        m_publicationSourceAuthority.has_value());
+    m_pendingBobOperation.reset();
+    return RendererCompletionReconcileResult{status, 0, 0, 0};
+  };
+  if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork())
+    return dropBob("GRAPH_NOT_ACCEPTING", RendererCompletionReconcileStatus::STALE_CONTEXT);
+  if (m_pendingSubmission || m_producer->HasActiveTransaction())
+    return {RendererCompletionReconcileStatus::PENDING, 0, 1, 0};
+
+  const auto ticket = m_pendingBobOperation->execution.contributors.presentationWorkTicket;
+  if (!ticket || !ticket->IsValid() || ticket->source != m_pendingBobOperation->picture.identity ||
+      ticket->runtimeGeneration != m_runtimeGeneration)
+    return dropBob("WORK_TICKET_NOT_CURRENT", RendererCompletionReconcileStatus::STALE_IDENTITY);
+
+  std::optional<::VideoSourceLifetimeIdentity> canonicalLifetime;
+  {
+    std::lock_guard lifetimeLock(m_sourceLifetimeMutex);
+    canonicalLifetime = m_canonicalSourceLifetimeAuthority;
+  }
+  const auto source = m_pendingBobOperation->picture.identity;
+  const bool lifetimeCurrent = canonicalLifetime && canonicalLifetime->IsValid() &&
+                               canonicalLifetime->epoch == source.epoch &&
+                               canonicalLifetime->timelineGeneration ==
+                                   source.timelineGeneration;
+  if (!lifetimeCurrent)
+    return dropBob("SOURCE_LIFETIME_NOT_CURRENT",
+                   RendererCompletionReconcileStatus::STALE_IDENTITY);
+
+  // Field 1 continues the exact field-0 output of the same work ticket. Its
+  // authority is that output's continued existence in the completed-target
+  // publication, not the presented-frame projection held in
+  // m_publicationSourceAuthority: production runs ahead of presentation, so
+  // that projection names an older frame (or none, between selections) while
+  // this source's field 0 is legitimately queued or already published.
+  //
+  // A queued preparation target remains owned by its exact ticket until
+  // adoption. Never let field 1 replace that candidate before adoption.
+  if (m_producer->HasPreparedCandidate(*ticket) ||
+      m_pendingBobOperation->waitForFirstFieldAdoption)
+    return {RendererCompletionReconcileStatus::PENDING, 0, 1, 0};
+  if (!m_producer->Publication().FindExact(source, m_pendingBobOperation->firstFieldOperation))
+    return dropBob("FIRST_FIELD_OUTPUT_NOT_LIVE",
+                   RendererCompletionReconcileStatus::STALE_IDENTITY);
+
+  const auto result = SubmitOperation(m_pendingBobOperation->picture,
+                                      m_pendingBobOperation->execution,
+                                      m_pendingBobOperation->successorField,
+                                      m_pendingBobOperation->color,
+                                      m_pendingBobOperation->width,
+                                      m_pendingBobOperation->height);
+  if (result.status == LibplaceboOperationStatus::SUCCESS)
+    m_pendingBobOperation.reset();
+  else if (result.status != LibplaceboOperationStatus::RETRY_LATER)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGERROR,
+        "VULKAN-VIDEO-BOB successor=REJECTED source={}:{}:{} ticket={} status={} predicate={}",
+        source.epoch, source.sequence, source.timelineGeneration, ticket->identity.value,
+        static_cast<int>(result.status),
+        result.rejectionPredicate.empty() ? "NONE" : result.rejectionPredicate);
+    m_pendingBobOperation.reset();
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+  }
+  return {RendererCompletionReconcileStatus::PENDING, 0, 1, 0};
 }
 
 KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
@@ -513,7 +791,14 @@ VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::RetainPreparedRead
   VulkanCompletedVideoTargetPreparationReadLease lease;
   const auto status = AcquirePreparationRead(renderManager, snapshot, lease);
   if (status == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+  {
     m_preparationRead.emplace(std::move(lease));
+    if (m_pendingBobOperation &&
+        m_pendingBobOperation->picture.identity == snapshot.workTicket.source &&
+        snapshot.fieldOutputOperation &&
+        snapshot.fieldOutputOperation->sample.identity.ordinal == 0)
+      m_pendingBobOperation->waitForFirstFieldAdoption = true;
+  }
   return status;
 }
 
@@ -572,7 +857,11 @@ bool VulkanRuntimeVideoGraph::RevokePreparedCandidate(
       return false;
     m_preparationRead.reset();
   }
-  return m_producer->RevokePreparedCandidate(ticket);
+  const bool revoked = m_producer->RevokePreparedCandidate(ticket);
+  if (revoked && m_pendingBobOperation &&
+      m_pendingBobOperation->execution.contributors.presentationWorkTicket == ticket)
+    m_pendingBobOperation.reset();
+  return revoked;
 }
 
 VulkanCompletedVideoTargetPublicationStatus VulkanRuntimeVideoGraph::AdoptPrepared(
@@ -606,6 +895,11 @@ VulkanCompletedVideoTargetPublicationStatus VulkanRuntimeVideoGraph::AdoptPrepar
           snapshot.workTicket.source.timelineGeneration,
           snapshot.workTicket.identity.value, static_cast<int>(released));
   }
+  if (adopted == VulkanCompletedVideoTargetPublicationStatus::SUCCESS && m_pendingBobOperation &&
+      m_pendingBobOperation->picture.identity == snapshot.workTicket.source &&
+      snapshot.fieldOutputOperation &&
+      snapshot.fieldOutputOperation->sample.identity.ordinal == 0)
+    m_pendingBobOperation->waitForFirstFieldAdoption = false;
   return adopted;
 }
 

@@ -595,7 +595,7 @@ CLinuxRendererGL::EvaluateQualifiedExecutionAdmission(
               : RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
           RendererQualifiedExecutionRejection::NONE, colorRequest.identity, colorRequest.handle,
           colorRequest.rendererGeneration, colorRequest.rendererExecutionGeneration,
-          std::nullopt};
+          std::nullopt, std::nullopt};
 #endif
 }
 

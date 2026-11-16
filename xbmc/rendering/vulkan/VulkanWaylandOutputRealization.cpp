@@ -12,14 +12,45 @@ namespace
 {
 using namespace KODI::VIDEO;
 
-bool HasFormatAndPassThrough(const VulkanWaylandSurfaceSnapshot& surface, VkFormat format)
+bool HasFormatWithColorSpace(const VulkanWaylandSurfaceSnapshot& surface,
+                             VkFormat format,
+                             VkColorSpaceKHR colorSpace)
 {
   for (const auto& candidate : surface.formats)
   {
-    if (candidate.format == format && candidate.colorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT)
+    if (candidate.format == format && candidate.colorSpace == colorSpace)
       return true;
   }
   return false;
+}
+
+bool HasColorSpace(const VulkanWaylandSurfaceSnapshot& surface, VkColorSpaceKHR colorSpace)
+{
+  for (const auto& candidate : surface.formats)
+  {
+    if (candidate.colorSpace == colorSpace)
+      return true;
+  }
+  return false;
+}
+
+//! Map an authority resolution onto the realization status vocabulary. Returns nullopt when the
+//! authority is Kodi-owned and realization may proceed with its paired colour space.
+std::optional<VulkanWaylandOutputRealizationStatus> AuthorityRejection(
+    const VulkanWaylandWsiColorAuthorityResolution& resolution)
+{
+  switch (resolution.status)
+  {
+    case VulkanWaylandWsiColorAuthorityStatus::INCONSISTENT_SURFACE_FACTS:
+      return VulkanWaylandOutputRealizationStatus::SURFACE_FACTS_INVALID;
+    case VulkanWaylandWsiColorAuthorityStatus::PASS_THROUGH_UNAVAILABLE:
+      return VulkanWaylandOutputRealizationStatus::PASS_THROUGH_UNAVAILABLE;
+    case VulkanWaylandWsiColorAuthorityStatus::RESOLVED:
+      break;
+  }
+  if (!resolution.authority || !KodiOwnedVulkanWaylandColorSpace(*resolution.authority))
+    return VulkanWaylandOutputRealizationStatus::WSI_COLOR_MANAGED_UNQUALIFIED;
+  return std::nullopt;
 }
 
 bool HasFormat(const VulkanWaylandSurfaceSnapshot& surface, VkFormat format)
@@ -81,19 +112,84 @@ bool IsNativeSdrVideoContract(const VulkanOutputTransformContract& contract) noe
 
 std::optional<VkFormat> SelectFormat(const VulkanWaylandSurfaceSnapshot& surface,
                                      std::span<const VkFormat> preferences,
-                                     bool& passThroughMissing)
+                                     VkColorSpaceKHR colorSpace,
+                                     bool& pairMissing)
 {
-  passThroughMissing = false;
+  pairMissing = false;
   for (const auto format : preferences)
   {
-    if (HasFormatAndPassThrough(surface, format))
+    if (HasFormatWithColorSpace(surface, format, colorSpace))
       return format;
     if (HasFormat(surface, format))
-      passThroughMissing = true;
+      pairMissing = true;
   }
   return std::nullopt;
 }
 } // namespace
+
+VulkanWaylandWsiColorAuthorityResolution ResolveVulkanWaylandWsiColorAuthority(
+    const VulkanWaylandSurfaceSnapshot& surface) noexcept
+{
+  VulkanWaylandWsiColorAuthorityResolution result;
+  if (!surface.IsValid())
+  {
+    result.status = VulkanWaylandWsiColorAuthorityStatus::INCONSISTENT_SURFACE_FACTS;
+    return result;
+  }
+  bool onlySrgbNonlinear = true;
+  for (const auto& candidate : surface.formats)
+    onlySrgbNonlinear = onlySrgbNonlinear &&
+                        candidate.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  const bool passThrough = HasColorSpace(surface, VK_COLOR_SPACE_PASS_THROUGH_EXT);
+
+  switch (surface.colorSpaceExtension)
+  {
+    case VulkanSwapchainColorSpaceExtension::ABSENT:
+      // An observed pass-through pairing is trusted as before. Otherwise, without the extension,
+      // the WSI may only report SRGB_NONLINEAR; any other colour space means the recorded
+      // extension state does not describe the instance that produced these facts.
+      if (passThrough)
+      {
+        result.status = VulkanWaylandWsiColorAuthorityStatus::RESOLVED;
+        result.authority = VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE;
+        return result;
+      }
+      if (!onlySrgbNonlinear)
+      {
+        result.status = VulkanWaylandWsiColorAuthorityStatus::INCONSISTENT_SURFACE_FACTS;
+        return result;
+      }
+      result.status = VulkanWaylandWsiColorAuthorityStatus::RESOLVED;
+      result.authority = VulkanWaylandWsiColorAuthority::SRGB_UNMANAGED_NONE;
+      return result;
+    case VulkanSwapchainColorSpaceExtension::ENABLED:
+      if (passThrough)
+      {
+        result.status = VulkanWaylandWsiColorAuthorityStatus::RESOLVED;
+        result.authority = VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE;
+        return result;
+      }
+      if (HasColorSpace(surface, VK_COLOR_SPACE_HDR10_ST2084_EXT))
+      {
+        result.status = VulkanWaylandWsiColorAuthorityStatus::RESOLVED;
+        result.authority = VulkanWaylandWsiColorAuthority::WSI_MANAGED;
+        return result;
+      }
+      // Extension enabled but neither pass-through nor WSI HDR signalling: the WSI cannot carry
+      // Kodi's colour semantics (e.g. a compositor without colour management).
+      result.status = VulkanWaylandWsiColorAuthorityStatus::PASS_THROUGH_UNAVAILABLE;
+      return result;
+    case VulkanSwapchainColorSpaceExtension::UNKNOWN:
+      break;
+  }
+  // Historical qualification: only an observed pass-through pairing is trusted.
+  if (passThrough)
+  {
+    result.status = VulkanWaylandWsiColorAuthorityStatus::RESOLVED;
+    result.authority = VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE;
+  }
+  return result;
+}
 
 VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
     const VulkanOutputTransformContract& contract,
@@ -161,19 +257,36 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
       VK_FORMAT_R8G8B8A8_UNORM};
 
   const auto& preferences = contract.channelDepth == 10 ? packed10Preferences : unorm8Preferences;
-  bool passThroughMissing{false};
-  const auto selected = SelectFormat(surface, preferences, passThroughMissing);
+  const auto authority = ResolveVulkanWaylandWsiColorAuthority(surface);
+  if (const auto rejection = AuthorityRejection(authority))
+  {
+    // Preserve the historical distinction: with no qualified authority, a surface that offers
+    // none of the preferred formats at all is reported as having no compatible format.
+    bool anyPreferred = false;
+    for (const auto format : preferences)
+      anyPreferred = anyPreferred || HasFormat(surface, format);
+    result.status = *rejection == VulkanWaylandOutputRealizationStatus::PASS_THROUGH_UNAVAILABLE &&
+                            !anyPreferred
+                        ? VulkanWaylandOutputRealizationStatus::NO_COMPATIBLE_FORMAT
+                        : *rejection;
+    return result;
+  }
+  const auto colorSpace = *KodiOwnedVulkanWaylandColorSpace(*authority.authority);
+  bool pairMissing{false};
+  const auto selected = SelectFormat(surface, preferences, colorSpace, pairMissing);
   if (!selected)
   {
-    result.status = passThroughMissing
-                        ? VulkanWaylandOutputRealizationStatus::PASS_THROUGH_UNAVAILABLE
-                        : VulkanWaylandOutputRealizationStatus::NO_COMPATIBLE_FORMAT;
+    result.status =
+        pairMissing && *authority.authority == VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE
+            ? VulkanWaylandOutputRealizationStatus::PASS_THROUGH_UNAVAILABLE
+            : VulkanWaylandOutputRealizationStatus::NO_COMPATIBLE_FORMAT;
     return result;
   }
 
   VulkanWaylandOutputRealization realization;
   realization.format = *selected;
-  realization.colorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+  realization.colorSpace = colorSpace;
+  realization.wsiColorAuthority = *authority.authority;
   realization.storagePrecision = contract.channelDepth == 10
                                      ? VulkanWaylandStoragePrecision::PACKED_UNORM10
                                      : VulkanWaylandStoragePrecision::UNORM8;
@@ -219,11 +332,26 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandPqOutputRealization(
     return result;
   }
 
-  const bool exact = HasFormatAndPassThrough(surface, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  const auto authority = ResolveVulkanWaylandWsiColorAuthority(surface);
+  const auto rejection = AuthorityRejection(authority);
+  if (rejection && *rejection != VulkanWaylandOutputRealizationStatus::PASS_THROUGH_UNAVAILABLE)
+  {
+    result.status = *rejection;
+    return result;
+  }
+  const auto colorSpace =
+      rejection ? VK_COLOR_SPACE_PASS_THROUGH_EXT
+                : *KodiOwnedVulkanWaylandColorSpace(*authority.authority);
+  const bool exact =
+      !rejection &&
+      HasFormatWithColorSpace(surface, VK_FORMAT_A2B10G10R10_UNORM_PACK32, colorSpace);
   if (!exact)
   {
     if (HasFormat(surface, VK_FORMAT_A2B10G10R10_UNORM_PACK32))
-      result.status = VulkanWaylandOutputRealizationStatus::PASS_THROUGH_UNAVAILABLE;
+      result.status = rejection || *authority.authority ==
+                                       VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE
+                          ? VulkanWaylandOutputRealizationStatus::PASS_THROUGH_UNAVAILABLE
+                          : VulkanWaylandOutputRealizationStatus::PQ_PACKED10_UNAVAILABLE;
     else if (HasFormat(surface, VK_FORMAT_A2R10G10B10_UNORM_PACK32))
       result.status = VulkanWaylandOutputRealizationStatus::PQ_ALTERNATE_FORMAT_UNQUALIFIED;
     else if (HasEightBitFormat(surface))
@@ -235,7 +363,7 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandPqOutputRealization(
 
   VulkanWaylandOutputRealization realization;
   realization.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-  realization.colorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+  realization.colorSpace = colorSpace;
   realization.storagePrecision = VulkanWaylandStoragePrecision::PACKED_UNORM10;
   realization.channelDepth = 10;
   realization.surfaceEncoding = OutputSurfaceEncoding::PQ;
@@ -243,7 +371,7 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandPqOutputRealization(
   realization.transfer = OutputColorTransfer::PQ;
   realization.range = range;
   realization.executionContext = executionContext;
-  realization.wsiColorAuthority = VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE;
+  realization.wsiColorAuthority = *authority.authority;
   realization.explicitTransfer = true;
   realization.explicitRange = true;
   realization.opaqueAlpha = true;
@@ -266,6 +394,7 @@ VulkanWaylandPresentationFormatContract MakeVulkanWaylandPresentationFormatContr
   contract.channelDepth = realization.channelDepth;
   contract.alphaOpaque = realization.opaqueAlpha;
   contract.requireOpaqueComposite = contract.signal == VulkanWaylandPresentationSignal::PQ;
+  contract.wsiColorAuthority = realization.wsiColorAuthority;
   return contract;
 }
 
@@ -277,7 +406,14 @@ VulkanWaylandPqRepresentationCurrentness ValidateVulkanWaylandPqRepresentationCu
                                        VulkanWaylandPresentationSignal::PQ ||
       !currentSurface.IsValid())
     return VulkanWaylandPqRepresentationCurrentness::INVALID_REPRESENTATION;
-  if (!HasFormatAndPassThrough(currentSurface, VK_FORMAT_A2B10G10R10_UNORM_PACK32))
+  // A recreated or re-queried surface must keep the exact colour authority the representation was
+  // prepared for; switching between Kodi-owned and WSI-owned colour is never a silent reuse.
+  const auto authority = ResolveVulkanWaylandWsiColorAuthority(currentSurface);
+  if (authority.status != VulkanWaylandWsiColorAuthorityStatus::RESOLVED ||
+      authority.authority != representation.signal.wsiColorAuthority)
+    return VulkanWaylandPqRepresentationCurrentness::WSI_COLOR_AUTHORITY_CHANGED;
+  if (!HasFormatWithColorSpace(currentSurface, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                               representation.colorSpace))
     return VulkanWaylandPqRepresentationCurrentness::FORMAT_PAIR_DISAPPEARED;
   if (!HasVulkanSurfaceUsage(currentSurface.capabilities, VK_IMAGE_USAGE_TRANSFER_DST_BIT))
     return VulkanWaylandPqRepresentationCurrentness::TRANSFER_DESTINATION_UNSUPPORTED;

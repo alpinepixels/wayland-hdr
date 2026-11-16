@@ -143,6 +143,14 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
        request.workTicket->source == *request.videoSourceIdentity &&
        request.workTicket->runtimeGeneration == m_runtimeGeneration &&
        request.workTicket->executionContextGeneration == m_executionContext.contextGeneration);
+  const bool fieldOperationValid =
+      !request.fieldOutputOperation ||
+      (request.videoSourceIdentity && request.workTicket &&
+       request.fieldOutputOperation->IsValid() &&
+       request.fieldOutputOperation->source == *request.videoSourceIdentity &&
+       request.fieldOutputOperation->runtimeGeneration == m_runtimeGeneration &&
+       request.fieldOutputOperation->rendererExecutionGeneration ==
+           request.workTicket->rendererExecutionGeneration);
   const bool sourceAuthorityMatch = authoritiesPresent &&
                                     m_sourcePool->ExecutionContext() == m_executionContext &&
                                     m_sourcePool->CompletionAuthority() == m_completion;
@@ -157,7 +165,8 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
       !sourceIdentityMatch ||
       !sourceLayoutValid || !sourceFormatValid || !modeValid || !outputContractValid ||
       !extentMatch || !targetFormatValid || !transformValid || !descriptorValid ||
-      !generationsValid || !workTicketValid || !sourceAuthorityMatch || !outputAuthorityMatch || !pipelineMatch ||
+      !generationsValid || !workTicketValid || !fieldOperationValid || !sourceAuthorityMatch ||
+      !outputAuthorityMatch || !pipelineMatch ||
       m_outputLease.IsValid() || m_completed)
   {
     const uint16_t reason =
@@ -168,7 +177,8 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
         : !sourceLayoutValid ? 9 : !sourceFormatValid ? 10 : !modeValid ? 11
         : !outputContractValid ? 12 : !extentMatch ? 13 : !targetFormatValid ? 14
         : !transformValid ? 15 : !descriptorValid ? 16 : !generationsValid ? 17
-        : !workTicketValid ? 23 : !sourceAuthorityMatch ? 18 : !outputAuthorityMatch ? 19 : !pipelineMatch ? 20
+        : !workTicketValid ? 23 : !fieldOperationValid ? 24
+        : !sourceAuthorityMatch ? 18 : !outputAuthorityMatch ? 19 : !pipelineMatch ? 20
         : m_outputLease.IsValid() ? 21 : 22;
     if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() &&
         request.guiContentIdentity &&
@@ -479,7 +489,8 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Reconcile() noexcept
                                  VulkanPqOutputAlphaContract::OPAQUE, m_outputEnvelope,
                                  m_request.outputTransformGeneration, m_token,
                                  m_request.workTicket, 0,
-                                 m_request.guiContentIdentity};
+                                 m_request.guiContentIdentity,
+                                 m_request.fieldOutputOperation};
   if (m_request.pendingSourceRead.IsValid())
   {
     if (!m_request.pendingSourceRead.ReleaseCompleted())

@@ -11,8 +11,9 @@
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "rendering/GraphicsExecutionContext.h"
 
-#include <memory>
 #include <atomic>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -123,7 +124,8 @@ public:
   }
   [[nodiscard]] bool SetAttachmentPending() noexcept
   {
-    if (m_producer && !m_producer->HasActiveTransaction() && !m_pendingSubmission)
+    if (m_producer && !m_producer->HasActiveTransaction() && !m_pendingSubmission &&
+        !m_pendingBobOperation)
     {
       auto expected = VulkanVideoGraphAttachmentState::ACTIVE;
       return m_attachmentState.compare_exchange_strong(
@@ -198,7 +200,9 @@ public:
       KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
       const KODI::VIDEO::VideoColorRenderRequest& color,
       uint32_t width,
-      uint32_t height) noexcept;
+      uint32_t height,
+      std::optional<KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity>
+          successorField = std::nullopt) noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_identity;
@@ -212,7 +216,8 @@ public:
   {
     return m_producer &&
            (m_producer->HasActiveTransaction() ||
-            m_producer->Publication().HasOutstandingReadOwnership());
+            m_producer->Publication().HasOutstandingReadOwnership() ||
+            static_cast<bool>(m_pendingBobOperation));
   }
   [[nodiscard]] bool HasPendingSubmission() const noexcept
   {
@@ -272,6 +277,17 @@ public:
 private:
   friend class TEST::VulkanRuntimeVideoGraphTestAccess;
 
+  struct PendingBobOperation;
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+  ProgressPendingBobOperation() noexcept;
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult SubmitOperation(
+      const VideoPicture& picture,
+      const KODI::VIDEO::QualifiedVideoExecution& execution,
+      KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+      const KODI::VIDEO::VideoColorRenderRequest& color,
+      uint32_t width,
+      uint32_t height) noexcept;
+
   [[nodiscard]] bool RevokePreparedCandidate(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
 
@@ -321,6 +337,9 @@ private:
   const std::optional<VulkanNativeOutputPolicySnapshot> m_outputPolicy;
   std::shared_ptr<std::atomic_bool> m_runtimeValid{std::make_shared<std::atomic_bool>(true)};
   std::atomic_bool m_acceptingNewWork{true};
+  // Per-runtime, one-record-per-rejection-class diagnostics for Bob graph admission. This is
+  // consulted only on a rejected submission, so normal frame admission has no extra work.
+  std::atomic<uint32_t> m_bobAdmissionDiagnosticMask{0};
   std::atomic<VulkanVideoGraphAttachmentState> m_attachmentState{
       VulkanVideoGraphAttachmentState::ACTIVE};
 
@@ -329,8 +348,10 @@ private:
     ::VideoPictureIdentity identity;
     RenderFrameHandle handle;
     KODI::VIDEO::GuiCompositionColorDomain color;
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation;
   };
   std::optional<PendingSubmission> m_pendingSubmission;
+  std::shared_ptr<PendingBobOperation> m_pendingBobOperation;
   std::optional<::VideoPictureIdentity> m_publicationSourceAuthority;
   std::mutex m_sourceLifetimeMutex;
   std::optional<::VideoSourceLifetimeIdentity> m_canonicalSourceLifetimeAuthority;

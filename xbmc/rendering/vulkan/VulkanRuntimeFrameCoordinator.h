@@ -67,13 +67,16 @@ struct VulkanRuntimeFrameInput
                uint64_t rendererExecutionGenerationIn,
                uint64_t runtimeGenerationIn,
                std::optional<KODI::VIDEO::ResolvedPresentationGeometry> geometryIn = std::nullopt,
-               std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicketIn = std::nullopt)
+               std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicketIn = std::nullopt,
+               std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperationIn =
+                   std::nullopt)
       : source(sourceIn),
         placement(placementIn),
         rendererExecutionGeneration(rendererExecutionGenerationIn),
         runtimeGeneration(runtimeGenerationIn),
         geometry(geometryIn),
-        workTicket(std::move(workTicketIn))
+        workTicket(std::move(workTicketIn)),
+        fieldOperation(std::move(fieldOperationIn))
     {
     }
 
@@ -83,6 +86,7 @@ struct VulkanRuntimeFrameInput
     uint64_t runtimeGeneration{};
     std::optional<KODI::VIDEO::ResolvedPresentationGeometry> geometry;
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation{};
 
     [[nodiscard]] bool IsValid() const noexcept
     {
@@ -93,6 +97,11 @@ struct VulkanRuntimeFrameInput
              geometry->targetIdentity.IsValid() && geometry->targetGeneration.IsValid() &&
              geometry->compositionResourceIdentity.IsValid() &&
              geometry->compositionResourceExtent.IsValid() && geometry->targetExtent.IsValid() &&
+             (!fieldOperation ||
+              (fieldOperation->IsValid() && fieldOperation->source == source && workTicket &&
+               fieldOperation->rendererExecutionGeneration ==
+                   rendererExecutionGeneration &&
+               fieldOperation->runtimeGeneration == runtimeGeneration)) &&
              (!workTicket ||
               (workTicket->IsValid() && workTicket->source == source &&
                workTicket->handle.HasGeneration() &&
@@ -151,7 +160,9 @@ struct VulkanFirstCandidateSdrBinding
     KODI::VIDEO::PresentationTargetGeneration targetGeneration,
     KODI::VIDEO::PixelExtent outputExtent,
     const KODI::VIDEO::CompositionResourceGeometry& compositionResource,
-    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket = std::nullopt) noexcept;
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket = std::nullopt,
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation =
+        std::nullopt) noexcept;
 
 //! Advances the existing graph owners without duplicating device, queue,
 //! command-pool or completion authority.
@@ -406,6 +417,7 @@ private:
   {
     VideoPictureIdentity source;
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
     VulkanCompositionVideoPlacement placement;
     VulkanGuiTargetSlotIdentity guiTarget;
     uint64_t guiContentGeneration{};

@@ -43,6 +43,10 @@ enum class LinearSignalEnvelopePolicyKind
   HDR10_YUV_PRE_PQ_CONTAINED,
   DOLBY_VISION_COMPATIBLE_BASE_PQ_DIRECT,
   LIBPLACEBO_PQ_OUTPUT_DOMAIN_CONTAINED,
+  // SDR direct YUV output of one RenderManager-authorised Bob field pass. The
+  // operation is identified by the reconstruction evidence; see the proof at
+  // the SDR-direct scan gate in ResolveVideoSignalEnvelopePolicy.
+  SDR_DIRECT_YUV_BOB_LINE_AVERAGE,
 };
 
 struct LinearSignalEnvelopePolicyIdentity
@@ -194,6 +198,9 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool compatibleBaseSourceLayoutValid{};
   bool scanEligibilityEvaluated{};
   bool scanEligible{};
+  bool fieldOperationEvaluated{};
+  bool fieldOperationBobLineAverage{};
+  bool fieldOperationAuthorized{};
   bool fullFrameEligibilityEvaluated{};
   bool fullFrameEligible{};
   bool mainExtentEligibilityEvaluated{};
@@ -1096,13 +1103,55 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
   if (!decision.diagnostics.routeEligible)
     return unknown(VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
 
+  // Field operations are qualified by the operation that actually ran, never
+  // by scan category alone. The authorised operation comes from RenderManager
+  // (the field requirement in the qualified request); the realised operation
+  // comes from the backend's reconstruction evidence. Only their agreement on
+  // Bob line averaging, on the SDR direct YUV route, admits interlaced input.
+  //
+  // Proof that the SDR direct interval derivation below holds unchanged:
+  // Bob leaves the current field's lines unmodified and writes each missing
+  // line as (a + b) / 2 of two neighbouring same-field lines, per plane, in
+  // the source code domain and before chroma reconstruction and the matrix.
+  // For codes a, b in [lo, hi], (a + b) / 2 is in [lo, hi]. The per-plane code
+  // intervals are therefore exactly those of a progressive frame of the same
+  // source, and the chroma gain, matrix and transfer bounds are applied to the
+  // same intervals. The resulting envelope is finite, ordered, in the same
+  // working units and reference white, and bound to this target generation.
+  // The envelope is a statement about the actual output range, not a claim
+  // that the output equals the source; no clamp is involved.
+  decision.diagnostics.fieldOperationEvaluated = true;
+  const bool bobLineAverage =
+      reconstruction.fieldOperation == VideoReconstructionFieldOperation::BOB_LINE_AVERAGE;
+  decision.diagnostics.fieldOperationBobLineAverage = bobLineAverage;
+  if (bobLineAverage)
+  {
+    decision.diagnostics.fieldOperationAuthorized =
+        sdrDirect && !sdrToPqReferenceWhite &&
+        source.layout.pixelStructure.organization == VideoSourcePixelOrganization::YUV &&
+        request.scanMode == SourceScanMode::INTERLACED && request.fieldRequirement.supplied &&
+        request.fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::RENDER_BOB;
+  }
+  else
+  {
+    decision.diagnostics.fieldOperationAuthorized =
+        reconstruction.fieldOperation == VideoReconstructionFieldOperation::NONE;
+  }
+
   decision.diagnostics.scanEligibilityEvaluated = true;
-  decision.diagnostics.scanEligible = request.scanMode == SourceScanMode::PROGRESSIVE;
+  decision.diagnostics.scanEligible =
+      decision.diagnostics.fieldOperationAuthorized &&
+      (bobLineAverage ? request.scanMode == SourceScanMode::INTERLACED
+                      : request.scanMode == SourceScanMode::PROGRESSIVE);
   if (!decision.diagnostics.scanEligible)
     return unknown(VideoSignalEnvelopeQualificationFailure::SCAN_UNSUPPORTED);
 
+  // A Bob field pass is never a FULL/FRAME realisation, but it reconstructs the
+  // whole frame height from one field: the geometry requirement is the same
+  // uncropped, one-to-one main image, which the checks below still enforce.
   decision.diagnostics.fullFrameEligibilityEvaluated = true;
-  decision.diagnostics.fullFrameEligible = fullFrame && source.layout.cropLeft == 0 &&
+  decision.diagnostics.fullFrameEligible = (fullFrame || bobLineAverage) &&
+                                           source.layout.cropLeft == 0 &&
                                            source.layout.cropTop == 0 &&
                                            source.layout.cropRight == 0 &&
                                            source.layout.cropBottom == 0 &&
@@ -1414,6 +1463,8 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
   const auto kind =
       sdrToPqReferenceWhite
           ? LinearSignalEnvelopePolicyKind::SDR_TO_PQ_REFERENCE_WHITE
+                : bobLineAverage
+                      ? LinearSignalEnvelopePolicyKind::SDR_DIRECT_YUV_BOB_LINE_AVERAGE
                 : organization == VideoSourcePixelOrganization::YUV
                       ? LinearSignalEnvelopePolicyKind::SDR_DIRECT_YUV_ONE_TO_ONE
                       : LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE;

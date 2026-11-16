@@ -1201,8 +1201,7 @@ KODI::WINDOWING::WAYLAND::SubmitWaylandSurfaceActivationMailbox(
 
   const auto ownerSnapshot = owner->GetSnapshot();
   if (ownerSnapshot.bindingGeneration == 0 || ownerSnapshot.surfaceLifetimeToken == 0 ||
-      output.outputLifetimeGeneration == 0 || ownerSnapshot.shutdownPending ||
-      ownerSnapshot.shutdownComplete)
+      ownerSnapshot.shutdownPending || ownerSnapshot.shutdownComplete)
   {
     return WaylandActivationMailboxSubmissionStatus::INVALID;
   }

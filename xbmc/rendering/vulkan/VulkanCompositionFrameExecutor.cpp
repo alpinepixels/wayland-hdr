@@ -266,6 +266,13 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
            input.workTicket &&
            (!input.workTicket->IsValid() || input.workTicket->source != input.source))
     failedGate = 15;
+  else if (IsVideoCompositionMode(input.compositionMode) && input.fieldOutputOperation &&
+           (!input.fieldOutputOperation->IsValid() ||
+            input.fieldOutputOperation->source != input.source || !input.workTicket ||
+            input.fieldOutputOperation->rendererExecutionGeneration !=
+                input.workTicket->rendererExecutionGeneration ||
+            input.fieldOutputOperation->runtimeGeneration != input.workTicket->runtimeGeneration))
+    failedGate = 19;
   else if (IsVideoCompositionMode(input.compositionMode) &&
            input.preparationVideoLease &&
            (!input.preparationVideoLease->IsValid() || !input.workTicket ||
@@ -287,7 +294,11 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
                 input.videoPlacement.canonicalGeometry->targetIdentity ||
             input.workTicket->presentationTargetGeneration !=
                 input.videoPlacement.canonicalGeometry->targetGeneration.value ||
-            input.preparationVideoLease->PreparationSnapshot().workTicket != *input.workTicket))
+            input.preparationVideoLease->PreparationSnapshot().workTicket != *input.workTicket ||
+            input.preparationVideoLease->PreparationSnapshot().fieldOutputOperation !=
+                input.fieldOutputOperation ||
+            input.preparationVideoLease->View().fieldOutputOperation !=
+                input.fieldOutputOperation))
     failedGate = 16;
   else if (IsVideoCompositionMode(input.compositionMode) &&
            input.preparationVideoLease && input.preparationVideoLease->View().executionContext !=
@@ -377,7 +388,9 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
       if (!m_preparationVideoLease->IsValid() ||
           m_preparationVideoLease->WorkTicket() != *m_input.workTicket ||
           m_preparationVideoLease->View().source != m_input.source ||
-          m_preparationVideoLease->View().workTicket != m_input.workTicket)
+          m_preparationVideoLease->View().workTicket != m_input.workTicket ||
+          m_preparationVideoLease->View().fieldOutputOperation !=
+              m_input.fieldOutputOperation)
       {
         const auto preparedView = m_preparationVideoLease->View();
         KODI_VULKAN_DIAGNOSTIC_LOG(
@@ -390,6 +403,7 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
             m_preparationVideoLease->WorkTicket() == *m_input.workTicket,
             preparedView.source == m_input.source, preparedView.workTicket.has_value(),
             preparedView.workTicket == m_input.workTicket,
+            preparedView.fieldOutputOperation == m_input.fieldOutputOperation,
             m_preparationVideoLease->PreparationSnapshot().IsValid(),
             m_preparationVideoLease->PreparationSnapshot().workTicket == *m_input.workTicket,
             preparedView.executionContext == m_executionContext);
@@ -398,8 +412,12 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
     }
     else
     {
-      videoAcquire = m_videoPublication->AcquireStableRead(
-          m_executionContext, m_input.source, *m_completion, video);
+      videoAcquire = m_input.fieldOutputOperation
+                         ? m_videoPublication->AcquireStableReadForOutput(
+                               m_executionContext, *m_input.fieldOutputOperation, *m_completion,
+                               video)
+                         : m_videoPublication->AcquireStableRead(
+                               m_executionContext, m_input.source, *m_completion, video);
       if (videoAcquire == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
         m_videoLease.emplace(std::move(video));
     }
@@ -990,7 +1008,8 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
                                                              : std::nullopt,
                                                          m_input.workTicket, m_token,
                                                          m_completionDependency,
-                                                         m_guiContentIdentity});
+                                                         m_guiContentIdentity,
+                                                         m_input.fieldOutputOperation});
     m_outputLease.reset();
   }
   m_guiLease.reset();
@@ -1067,7 +1086,7 @@ VulkanCompositionFrameExecutor::TakePendingVideoGui() noexcept
                                          m_input.mode, true, true,
                                          m_compositionSignalEnvelope, m_input.source,
                                          m_input.workTicket, m_token, m_completionDependency,
-                                         m_guiContentIdentity};
+                                         m_guiContentIdentity, m_input.fieldOutputOperation};
   m_outputLease.reset();
   if (!pending.IsValid())
   {

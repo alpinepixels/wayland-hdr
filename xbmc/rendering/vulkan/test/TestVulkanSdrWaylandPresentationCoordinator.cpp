@@ -68,3 +68,29 @@ TEST(VulkanSdrWaylandPresentationCoordinatorTest, PresentationGuardRejectsPacked
   EXPECT_FALSE(IsVulkanSdrPresentationCompatible(
       sdr, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM));
 }
+
+TEST(VulkanSdrWaylandPresentationCoordinatorTest, PresentationGuardFollowsColorAuthority)
+{
+  VulkanWaylandOutputRealization sdr;
+  sdr.format = VK_FORMAT_B8G8R8A8_UNORM;
+  sdr.surfaceEncoding = KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  sdr.primaries = KODI::VIDEO::OutputColorPrimaries::BT709;
+  sdr.transfer = KODI::VIDEO::OutputColorTransfer::SDR;
+
+  sdr.wsiColorAuthority = VulkanWaylandWsiColorAuthority::SRGB_UNMANAGED_NONE;
+  sdr.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  EXPECT_TRUE(IsVulkanSdrPresentationCompatible(
+      sdr, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM));
+  sdr.colorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+  EXPECT_FALSE(IsVulkanSdrPresentationCompatible(
+      sdr, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM));
+
+  sdr.wsiColorAuthority = VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE;
+  sdr.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  EXPECT_FALSE(IsVulkanSdrPresentationCompatible(
+      sdr, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM));
+
+  sdr.wsiColorAuthority = VulkanWaylandWsiColorAuthority::WSI_MANAGED;
+  EXPECT_FALSE(IsVulkanSdrPresentationCompatible(
+      sdr, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM));
+}

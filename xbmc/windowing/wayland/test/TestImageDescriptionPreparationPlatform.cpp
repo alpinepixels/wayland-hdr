@@ -1097,6 +1097,42 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
 }
 
 TEST(TestWaylandImageDescriptionPreparationPlatform,
+     SurfaceActivationHelperAllowsMissingOutputLifetime)
+{
+  PlatformFixture fixture;
+  auto mailbox = std::make_shared<CWaylandActivationMailboxAuthorityTarget>(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+
+  const auto owner = fixture.owner->GetSnapshot();
+  ASSERT_NE(owner.bindingGeneration, 0U);
+  ASSERT_NE(owner.surfaceLifetimeToken, 0U);
+
+  WaylandCurrentOutputCapabilityQuerySnapshot output;
+  output.outputGlobalName = 0;
+  output.outputLifetimeGeneration = 0;
+  output.queryGeneration = 0;
+
+  const auto authorization = Command(52).authorization;
+
+  ASSERT_EQ(
+      SubmitWaylandSurfaceActivationMailbox(
+          fixture.owner, mailbox, output, authorization),
+      WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+
+  const auto snapshot = mailbox->GetMailboxSnapshot();
+  ASSERT_TRUE(snapshot.currentRequest.has_value());
+  EXPECT_EQ(snapshot.currentRequest->operation,
+            WaylandActivationMailboxOperation::SURFACE_CURRENT);
+  EXPECT_EQ(snapshot.currentRequest->surfaceLifetimeToken,
+            owner.surfaceLifetimeToken);
+  EXPECT_EQ(snapshot.currentRequest->bindingGeneration,
+            owner.bindingGeneration);
+  EXPECT_EQ(snapshot.currentRequest->outputLifetimeGeneration, 0U);
+  EXPECT_EQ(snapshot.currentRequest->preparedResourceGeneration, 0U);
+  EXPECT_TRUE(snapshot.currentRequest->IsValid());
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
      LivenessSnapshotTracksExternalCallbackWithoutObservationProgress)
 {
   PlatformFixture fixture;

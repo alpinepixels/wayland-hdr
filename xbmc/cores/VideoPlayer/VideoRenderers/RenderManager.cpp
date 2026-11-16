@@ -10,11 +10,13 @@
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/VulkanBackgroundVideoTrace.h"
 #include "cores/VideoPlayer/VideoScanPresentationPolicy.h"
+#include "cores/VideoPlayer/VideoScanPresentationPolicyAdapter.h"
 #include "cores/VideoPlayer/FelVideoCapture.h"
 
 #include "RenderFlushTransaction.h"
 
 #include <cassert>
+#include <atomic>
 #include <bit>
 #include <cmath>
 
@@ -1272,6 +1274,8 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.identity = current.identity;
   info.handle = current.handle;
   info.workTicket = current.workTicket;
+  info.fieldRequirement = current.fieldRequirement;
+  info.selectedFieldSample = current.selectedFieldSample;
   info.presentationPermit = current.presentationPermit;
   info.candidateFrameExecutionAuthorization = current.candidateFrameExecutionAuthorization;
   info.sourcePacketSequence = current.sourcePacketSequence;
@@ -1663,7 +1667,17 @@ CRenderManager::GetVideoPresentationPreparationSnapshot(
   if (!geometry)
     return std::nullopt;
 
-  VideoPresentationPreparationSnapshot snapshot{ticket, *geometry};
+  std::optional<VideoFieldOutputOperationIdentity> fieldOutputOperation;
+  if (frame.presentMethod == PRESENT_METHOD_BOB)
+  {
+    fieldOutputOperation = MakeVideoFieldOutputOperationIdentity(
+        frame.fieldRequirement, frame.identity, ticket.rendererExecutionGeneration,
+        ticket.runtimeGeneration, 0);
+    if (!fieldOutputOperation)
+      return std::nullopt;
+  }
+
+  VideoPresentationPreparationSnapshot snapshot{ticket, *geometry, fieldOutputOperation};
   return snapshot.IsValid() ? std::optional{std::move(snapshot)} : std::nullopt;
 }
 
@@ -1679,7 +1693,8 @@ bool CRenderManager::ValidateVideoPresentationPreparationSnapshot(
   return current && current->workTicket == snapshot.workTicket &&
          current->geometry.frame == snapshot.geometry.frame &&
          current->geometry.semantic == snapshot.geometry.semantic &&
-         current->geometry.source.frame == snapshot.geometry.source.frame;
+         current->geometry.source.frame == snapshot.geometry.source.frame &&
+         current->fieldOutputOperation == snapshot.fieldOutputOperation;
 }
 
 KODI::VIDEO::VideoPresentationOutputDisposition
@@ -1797,6 +1812,24 @@ CRenderManager::GetVideoPresentationOutputDispositionLocked(
     result.reason = VideoPresentationEligibilityReason::AWAITING_SELECTION;
     return result;
   }
+
+  if (frame.presentMethod == PRESENT_METHOD_BOB)
+  {
+    const auto& selectedOperation = frame.selectedFieldOutputOperation;
+    if (!frame.selectedFieldSample || !selectedOperation)
+    {
+      result.state = VideoPresentationEligibilityState::PENDING_SCHEDULER_DECISION;
+      result.reason = VideoPresentationEligibilityReason::AWAITING_SELECTION;
+      return result;
+    }
+    const auto expected = MakeVideoFieldOutputOperationIdentity(
+        frame.fieldRequirement, frame.identity, ticket.rendererExecutionGeneration,
+        ticket.runtimeGeneration, frame.selectedFieldSample->identity.ordinal);
+    if (!expected || expected != selectedOperation || output.fieldOutputOperation != expected)
+      return reject(VideoPresentationEligibilityReason::OUTPUT_MISMATCH);
+  }
+  else if (output.fieldOutputOperation)
+    return reject(VideoPresentationEligibilityReason::OUTPUT_MISMATCH);
 
   result.state = VideoPresentationEligibilityState::ELIGIBLE;
   result.reason = slot.state == RenderSlotState::PRESENT_CURRENT
@@ -2882,6 +2915,145 @@ KODI::VIDEO::OutputPreparationPublicationResult CRenderManager::PublishGuiCompos
   if (preparationCommand)
     DispatchOutputImageDescriptionPreparation(*preparationCommand);
   return result;
+}
+
+KODI::VIDEO::OutputPreparationPublicationResult
+CRenderManager::RequalifyPersistentNativeSdrPreparation(
+    uint64_t expectedCollectorQualificationGeneration,
+    const KODI::VIDEO::OutputEnvironmentSnapshot& currentEnvironment,
+    KODI::VIDEO::PresentationTargetGeneration activeTargetGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& activeTargetIdentity,
+    const KODI::VIDEO::OutputSurfacePreparationProducerSnapshot& surface,
+    const KODI::VIDEO::GuiCompositePreparationProducerSnapshot& gui)
+{
+  using namespace KODI::VIDEO;
+  const auto reject = [expectedCollectorQualificationGeneration](
+                          OutputPreparationPublicationStatus status)
+  {
+    return OutputPreparationPublicationResult{status, 0,
+                                               expectedCollectorQualificationGeneration};
+  };
+
+  std::unique_lock lock(m_presentlock);
+  if (expectedCollectorQualificationGeneration == 0 ||
+      expectedCollectorQualificationGeneration !=
+          m_outputPreparationAuthority.QualificationGeneration())
+    return reject(OutputPreparationPublicationStatus::STALE);
+  if (!m_acceptingPresentations ||
+      m_schedulerLifecycle != PresentationLifecycleState::RUNNING)
+    return reject(OutputPreparationPublicationStatus::LIFECYCLE_CLOSED);
+
+  const auto policySnapshots = m_colorPolicySnapshotOwner.GetPublished();
+  if (m_colorPolicySnapshotOwner.GetAuthorityState() !=
+          VideoColorPolicySnapshotAuthorityState::CURRENT ||
+      !policySnapshots || !policySnapshots->HasValidGenerations() ||
+      !policySnapshots->hasOutputEnvironment ||
+      !currentEnvironment.IsValidForDisplay(policySnapshots->display.generation) ||
+      policySnapshots->outputEnvironment.Identity() != currentEnvironment.Identity() ||
+      !HasSameOutputEnvironmentSnapshot(policySnapshots->outputEnvironment,
+                                        currentEnvironment) ||
+      !currentEnvironment.HasAuthoritativeGuiFacts())
+    return reject(OutputPreparationPublicationStatus::INVALID);
+
+  const auto presentation = m_presentationTargetAuthority.Snapshot();
+  const auto domain = ExpectedVideoGuiDomainContract(OutputEncoding::SDR_BT709,
+                                                      VideoOutputMode::SDR);
+  if (!domain || !activeTargetGeneration.IsValid() || !activeTargetIdentity.IsValid() ||
+      !presentation.active || !presentation.active->AdmitsNewUse() ||
+      presentation.active->generation != activeTargetGeneration ||
+      presentation.active->identity != activeTargetIdentity ||
+      activeTargetIdentity.output.surfaceEncoding != domain->surfaceEncoding ||
+      activeTargetIdentity.output.primaries != domain->primaries ||
+      activeTargetIdentity.output.transfer != domain->transfer ||
+      activeTargetIdentity.output.targetEncoding != domain->targetEncoding)
+    return reject(OutputPreparationPublicationStatus::INVALID);
+
+  // Validate all three owner facts before mutating the collector. The metadata record is
+  // deliberately the existing native-SDR contract: there is no image-description resource and
+  // no HDR metadata is inferred from the display or from a video frame.
+  if (!surface.IsValid() ||
+      surface.facts.availability != OutputPreparationAvailability::AVAILABLE ||
+      surface.facts.encoding != domain->surfaceEncoding ||
+      surface.facts.channelDepth != domain->surfaceChannelDepth ||
+      !surface.facts.range || *surface.facts.range != activeTargetIdentity.output.range ||
+      !gui.IsValid() || gui.facts.availability != OutputPreparationAvailability::AVAILABLE ||
+      gui.facts.encoding != domain->guiEncoding || !gui.facts.range ||
+      *gui.facts.range != *surface.facts.range ||
+      *gui.facts.range != *currentEnvironment.range ||
+      gui.facts.sdrReferenceWhiteNits != *currentEnvironment.guiReferenceWhiteNits ||
+      gui.facts.preparedResourceGeneration != 0)
+    return reject(OutputPreparationPublicationStatus::INVALID);
+
+  if (m_outputPreparationNativeSdrMetadataLogicalPublicationGeneration ==
+      std::numeric_limits<uint64_t>::max())
+    return reject(OutputPreparationPublicationStatus::GENERATION_EXHAUSTED);
+
+  const uint64_t metadataPublicationGeneration =
+      m_outputPreparationNativeSdrMetadataLogicalPublicationGeneration + 1;
+  const OutputSurfacePreparationPublication surfacePublication{
+      surface.publicationGeneration,
+      surface.facts.availability,
+      surface.facts.encoding,
+      surface.facts.channelDepth,
+      surface.facts.range,
+      surface.facts.nativeHlg};
+  const OutputImageDescriptionPreparationPublication metadataPublication{
+      metadataPublicationGeneration,
+      OutputPreparationAvailability::AVAILABLE,
+      domain->surfaceEncoding,
+      domain->primaries,
+      domain->transfer,
+      surface.facts.range,
+      OutputPreparationSupport::UNSUPPORTED,
+      OutputPreparationSupport::UNSUPPORTED,
+      0,
+      OutputMetadataPreparationKind::NATIVE_SDR};
+  const GuiCompositePreparationPublication guiPublication{
+      gui.publicationGeneration,
+      gui.facts.availability,
+      gui.facts.encoding,
+      gui.facts.sdrReferenceWhiteNits,
+      gui.facts.range,
+      gui.facts.nativeHlg,
+      gui.facts.preparedResourceGeneration};
+
+  const auto accepted = [](const OutputPreparationPublicationResult& result)
+  {
+    return result.status == OutputPreparationPublicationStatus::PUBLISHED ||
+           result.status == OutputPreparationPublicationStatus::UNCHANGED;
+  };
+  const auto surfaceResult = m_outputPreparationAuthority.PublishSurface(surfacePublication);
+  if (accepted(surfaceResult))
+    m_outputPreparationSurfaceCollection = {expectedCollectorQualificationGeneration,
+                                            surface.publicationGeneration};
+  else
+    return surfaceResult;
+
+  const auto metadataResult =
+      m_outputPreparationAuthority.PublishImageDescription(metadataPublication);
+  if (accepted(metadataResult))
+  {
+    m_outputPreparationNativeSdrMetadataLogicalPublicationGeneration =
+        metadataPublicationGeneration;
+    m_outputPreparationMetadataCollection = {expectedCollectorQualificationGeneration,
+                                             surface.publicationGeneration};
+  }
+  else
+    return metadataResult;
+
+  const auto guiResult = m_outputPreparationAuthority.PublishGui(guiPublication);
+  if (accepted(guiResult))
+    m_outputPreparationGuiCollection = {expectedCollectorQualificationGeneration,
+                                        gui.publicationGeneration};
+  else
+    return guiResult;
+
+  const bool changed = surfaceResult.status == OutputPreparationPublicationStatus::PUBLISHED ||
+                       metadataResult.status == OutputPreparationPublicationStatus::PUBLISHED ||
+                       guiResult.status == OutputPreparationPublicationStatus::PUBLISHED;
+  return {changed ? OutputPreparationPublicationStatus::PUBLISHED
+                  : OutputPreparationPublicationStatus::UNCHANGED,
+          guiResult.semanticGeneration, gui.publicationGeneration};
 }
 
 bool CRenderManager::PromoteVulkanCandidateOutputPreparation(
@@ -5720,6 +5892,17 @@ bool CRenderManager::Configure()
   }
 
   m_playerPort->VideoParamsChange();
+  lock3.unlock();
+  lock2.unlock();
+  lock.unlock();
+  if (result)
+  {
+    // Renderer reconfiguration revoked the persistent output-preparation qualification. Wake
+    // the existing Wayland runtime owner after the new renderer is fully published and the
+    // scheduler is RUNNING; recovery must not wait for a later video or GUI redraw.
+    if (const auto messenger = CServiceBroker::GetAppMessenger())
+      messenger->PostMsg(TMSG_OUTPUT_PREPARATION_READY);
+  }
   return result;
 }
 
@@ -10615,6 +10798,30 @@ void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
   if (!fieldSample)
     return;
 
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
+  if (snapshot.current.workTicket)
+  {
+    fieldOutputOperation = KODI::VIDEO::MakeVideoFieldOutputOperationIdentity(
+        snapshot.current.fieldRequirement, snapshot.current.identity,
+        snapshot.current.workTicket->rendererExecutionGeneration,
+        snapshot.current.workTicket->runtimeGeneration, ordinal);
+    if (!fieldOutputOperation)
+      return;
+  }
+  {
+    std::unique_lock lock(m_presentlock);
+    if (m_presentstep != snapshot.step || !snapshot.current.handle.QueueIndexValid(m_QueueSize))
+      return;
+    auto& slot = m_slots[snapshot.current.handle.index];
+    if (slot.state != RenderSlotState::PRESENT_CURRENT || !slot.presentation ||
+        slot.presentation->handle != snapshot.current.handle ||
+        slot.presentation->identity != snapshot.current.identity ||
+        slot.presentation->workTicket != snapshot.current.workTicket)
+      return;
+    slot.presentation->selectedFieldSample = *fieldSample;
+    slot.presentation->selectedFieldOutputOperation = fieldOutputOperation;
+  }
+
   const unsigned int fieldFlag = fieldSample->IsTopField() ? RENDER_FLAG_TOP : RENDER_FLAG_BOT;
   const unsigned int passFlag = ordinal == 0 ? RENDER_FLAG_FIELD0 : RENDER_FLAG_FIELD1;
   realization = renderUpdate(clear, flags | fieldFlag | passFlag, alpha);
@@ -11807,14 +12014,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       qualifiedResources.auxiliary.requirement ==
       KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED;
 
-  KODI::VIDEO::VideoScanDeinterlaceIntent fieldDeinterlaceIntent{
-      KODI::VIDEO::VideoScanDeinterlaceIntent::OTHER};
-  if (deintMethod == EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE)
-    fieldDeinterlaceIntent = KODI::VIDEO::VideoScanDeinterlaceIntent::NONE;
-  else if (deintMethod == EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BLEND)
-    fieldDeinterlaceIntent = KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BLEND;
-  else if (deintMethod == EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB)
-    fieldDeinterlaceIntent = KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB;
+  const auto fieldDeinterlaceIntent =
+      KODI::VIDEO::ResolveVideoScanDeinterlaceIntent(deintMethod);
   std::optional<double> exactFramePtsTicks;
   if (picture.pts != DVD_NOPTS_VALUE && std::isfinite(picture.pts))
     exactFramePtsTicks = picture.pts;
@@ -12206,11 +12407,85 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                                         qualifiedExecution->RendererExecutionGeneration();
         if (!exactAdmission)
         {
+          static const bool bobAdmissionDiagnosticEnabled = [] {
+            const char* const value = std::getenv("KODI_VULKAN_BOB_ADMISSION_DIAGNOSTIC");
+            return value && std::string_view{value} == "1";
+          }();
+          static std::atomic_flag loggedQualifiedAdmissionFailure = ATOMIC_FLAG_INIT;
+          if (bobAdmissionDiagnosticEnabled &&
+              !loggedQualifiedAdmissionFailure.test_and_set(std::memory_order_relaxed))
+          {
+            const auto* const direct = qualifiedExecution->DirectAuthorization();
+            const auto* const process = qualifiedExecution->ProcessRequest();
+            CLog::Log(
+                LOGERROR,
+                "RENDER-MANAGER-QUALIFIED-ADMISSION result=REJECTED source={}:{}:{} "
+                "handle={} admissionAccepted={} admissionDisposition={} admissionRejection={} "
+                "identityPresent={} identityMatch={} handlePresent={} handleMatch={} "
+                "rendererGeneration={}/{} rendererExecutionGeneration={}/{} "
+                "outputBindingPresent={} outputBindingValid={} fieldIntent={} fieldPair={} "
+                "fieldSequenceAvailability={} fieldTimestampAvailability={} outputEnvironment={}:{}",
+                picture.identity.epoch, picture.identity.sequence,
+                picture.identity.timelineGeneration, reservation.handle.ToString(),
+                admission.IsAccepted(), static_cast<int>(admission.disposition),
+                static_cast<int>(admission.rejection), executionIdentity != nullptr,
+                executionIdentity && executionIdentity->epoch == admission.identity.epoch &&
+                    executionIdentity->sequence == admission.identity.sequence &&
+                    executionIdentity->timelineGeneration ==
+                        admission.identity.timelineGeneration,
+                executionHandle != nullptr,
+                executionHandle && *executionHandle == admission.handle,
+                admission.rendererGeneration,
+                direct ? direct->rendererGeneration
+                       : process ? process->rendererGeneration : 0,
+                admission.rendererExecutionGeneration,
+                qualifiedExecution->RendererExecutionGeneration(),
+                admission.outputBinding.has_value(),
+                admission.outputBinding && admission.outputBinding->IsValid(),
+                static_cast<int>(fieldRequirement.deinterlace), fieldRequirement.fieldPairRequired,
+                static_cast<int>(fieldRequirement.fieldSequenceAvailability),
+                static_cast<int>(fieldRequirement.fieldTimestampAvailability),
+                direct && direct->outputEnvironment
+                    ? direct->outputEnvironment->Identity().displayGeneration
+                    : process && process->outputEnvironment
+                          ? process->outputEnvironment->Identity().displayGeneration
+                          : 0,
+                direct && direct->outputEnvironment
+                    ? direct->outputEnvironment->Identity().settingsGeneration
+                    : process && process->outputEnvironment
+                          ? process->outputEnvironment->Identity().settingsGeneration
+                          : 0);
+          }
+          const auto* const direct = qualifiedExecution->DirectAuthorization();
+          const auto* const mismatch = admission.outputEnvironmentMismatch
+                                           ? &*admission.outputEnvironmentMismatch
+                                           : nullptr;
+          if (admission.rejection ==
+                  KODI::VIDEO::RendererQualifiedExecutionRejection::
+                      OUTPUT_ENVIRONMENT_IDENTITY_MISMATCH &&
+              direct && mismatch && currentApplicationRequest)
+          {
+            const auto winSystem = CServiceBroker::GetWinSystem();
+            runtimeTransitionPending =
+                winSystem && winSystem->IsPendingVideoOutputEnvironmentTransition(
+                                 direct->ToRenderRequest(), *mismatch,
+                                 *currentApplicationRequest);
+          }
           qualifiedExecutionRejected = true;
-          logVd5Admission("reject", "QUALIFIED_EXECUTION_ADMISSION_REJECTED",
-                          signalAccepted || legacyDirectCompatibility, false);
-          submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
-                        RendererSubmissionDisposition::CALLER_RETAINED};
+          if (runtimeTransitionPending)
+          {
+            logVd5Admission("defer", "EXACT_OUTPUT_ENVIRONMENT_TRANSITION_PENDING",
+                            signalAccepted || legacyDirectCompatibility, false);
+            submission = {RendererSubmissionStatus::RETRY_LATER,
+                          RendererSubmissionDisposition::CALLER_RETAINED};
+          }
+          else
+          {
+            logVd5Admission("reject", "QUALIFIED_EXECUTION_ADMISSION_REJECTED",
+                            signalAccepted || legacyDirectCompatibility, false);
+            submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                          RendererSubmissionDisposition::CALLER_RETAINED};
+          }
         }
         else
         {
@@ -12613,12 +12888,12 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           submittingFrame.ToString());
     }
 
-    return rejectSubmission(qualifiedExecutionRejected
-                                ? PictureSubmissionResult::QUALIFIED_EXECUTION_REJECTED
-                            : runtimePreparationPending
+    return rejectSubmission(runtimePreparationPending
                                 ? PictureSubmissionResult::RUNTIME_PREPARATION_PENDING
                             : runtimeTransitionPending
                                 ? PictureSubmissionResult::RUNTIME_TRANSITION_PENDING
+                            : qualifiedExecutionRejected
+                                ? PictureSubmissionResult::QUALIFIED_EXECUTION_REJECTED
                                 : ClassifySubmissionResult(submission.status));
   }
 

@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 
+#include "utils/VulkanDiagnosticControl.h"
 #include "utils/log.h"
 
 namespace KODI::VIDEO
@@ -893,6 +894,49 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::TryMarkCoordinatorReady()
                    !replacingCancelledCandidate))
     return OutputOwnerBindingStatus::STALE_TRANSITION;
 
+  const auto correlation = m_coordinator.Correlate(pending->transitionGeneration);
+  if (!correlation)
+    return OutputOwnerBindingStatus::STALE_TRANSITION;
+
+  const auto resourceName = [](int kind) noexcept -> const char*
+  {
+    switch (static_cast<OutputResourceKind>(kind))
+    {
+      case OutputResourceKind::SURFACE: return "SURFACE";
+      case OutputResourceKind::METADATA: return "METADATA";
+      case OutputResourceKind::RENDER_TARGET: return "RENDER_TARGET";
+      case OutputResourceKind::RUNTIME_OUTPUT_TARGET: return "RUNTIME_OUTPUT_TARGET";
+      case OutputResourceKind::GUI_COMPOSITE: return "GUI_COMPOSITE";
+    }
+    return "NONE";
+  };
+  const auto reportReadiness = [&](const char* state, int missingKind,
+                                   OutputOwnerBindingStatus status, int coordinatorCode = -1)
+  {
+    if (pending->contracts.participants != OutputParticipantComposition::VIDEO_GUI)
+      return;
+    const std::array<uint64_t, 6> key{
+        correlation->coordinatorLifetimeIdentity.value,
+        correlation->transitionGeneration,
+        static_cast<uint64_t>(pending->state), m_ownerBindingRevision,
+        static_cast<uint64_t>(missingKind + 1), static_cast<uint64_t>(status)};
+    if (m_lastCoordinatorReadinessDiagnosticKeyValid &&
+        key == m_lastCoordinatorReadinessDiagnosticKey)
+      return;
+    m_lastCoordinatorReadinessDiagnosticKey = key;
+    m_lastCoordinatorReadinessDiagnosticKeyValid = true;
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGINFO,
+        "OUTPUT-TRANSITION-OWNER-READINESS state={} missing={} status={} correlation={}:{} "
+        "pendingState={} bindingRevision={} activeOwner={} participants={} "
+        "coordinatorCode={}",
+        state, resourceName(missingKind), static_cast<int>(status),
+        correlation->coordinatorLifetimeIdentity.value, correlation->transitionGeneration,
+        static_cast<int>(pending->state), m_ownerBindingRevision,
+        m_coordinator.GetActive() ? m_coordinator.GetActive()->ownerIdentity.value : 0,
+        static_cast<int>(pending->contracts.participants), coordinatorCode);
+  };
+
   const auto changes = m_coordinator.GetActive()
                            ? ClassifyVideoOutputContractChange(m_coordinator.GetActive()->contracts,
                                                                pending->contracts)
@@ -929,15 +973,19 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::TryMarkCoordinatorReady()
       return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
     return OutputOwnerBindingStatus::BOUND;
   };
-
-  const auto correlation = m_coordinator.Correlate(pending->transitionGeneration);
-  if (!correlation)
-    return OutputOwnerBindingStatus::STALE_TRANSITION;
-  if (applyBinding(metadataAction, OutputResourceKind::METADATA, resources.metadata) !=
-          OutputOwnerBindingStatus::BOUND ||
-      applyBinding(guiAction, OutputResourceKind::GUI_COMPOSITE, resources.gui) !=
-          OutputOwnerBindingStatus::BOUND)
+  const auto metadataStatus =
+      applyBinding(metadataAction, OutputResourceKind::METADATA, resources.metadata);
+  if (metadataStatus != OutputOwnerBindingStatus::BOUND)
+  {
+    reportReadiness("WAITING", static_cast<int>(OutputResourceKind::METADATA), metadataStatus);
     return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
+  }
+  const auto guiStatus = applyBinding(guiAction, OutputResourceKind::GUI_COMPOSITE, resources.gui);
+  if (guiStatus != OutputOwnerBindingStatus::BOUND)
+  {
+    reportReadiness("WAITING", static_cast<int>(OutputResourceKind::GUI_COMPOSITE), guiStatus);
+    return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
+  }
   // Exact frame-T qualification is carried by the target contract/preparation authority. It is
   // not a persistent runtime output-pool owner and therefore has no coordinator resource token.
   resources.target = OutputResourceRequirement::NotRequired();
@@ -945,18 +993,29 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::TryMarkCoordinatorReady()
       *correlation, OutputResourceKind::RUNTIME_OUTPUT_TARGET,
       OutputOwnerBindingLifecycle::PREPARED);
   if (!runtimeTarget)
+  {
+    reportReadiness("WAITING", static_cast<int>(OutputResourceKind::RUNTIME_OUTPUT_TARGET),
+                    OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET);
     return OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET;
+  }
   resources.runtimeOutputTarget = runtimeTarget->requirement;
   if (changes.surface != OutputContractAction::NONE)
   {
     const auto* surface = FindOwnerBinding(*correlation, OutputResourceKind::SURFACE,
                                            OutputOwnerBindingLifecycle::PREPARED);
     if (!surface)
+    {
+      reportReadiness("WAITING", static_cast<int>(OutputResourceKind::SURFACE),
+                      OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE);
       return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
+    }
   }
 
   if (pending->state == PendingOutputState::READY)
+  {
+    reportReadiness("READY", -1, OutputOwnerBindingStatus::BOUND);
     return OutputOwnerBindingStatus::BOUND;
+  }
 
   if (pending->state == PendingOutputState::PREVIOUS_SURFACE_DESTROYED &&
       pending->destructiveActivation &&
@@ -965,13 +1024,21 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::TryMarkCoordinatorReady()
     const auto result = m_coordinator.ReplaceCancelledRuntimeCandidate(
         pending->transitionGeneration,
         pending->destructiveActivation->generation, resources);
-    return result.code == OutputCoordinatorResultCode::READY ? OutputOwnerBindingStatus::BOUND
-                                                            : OutputOwnerBindingStatus::INVALID;
+    const auto status = result.code == OutputCoordinatorResultCode::READY
+                            ? OutputOwnerBindingStatus::BOUND
+                            : OutputOwnerBindingStatus::INVALID;
+    reportReadiness(status == OutputOwnerBindingStatus::BOUND ? "READY" : "REJECTED", -1,
+                    status, static_cast<int>(result.code));
+    return status;
   }
 
   const auto result = m_coordinator.MarkReady(pending->transitionGeneration, resources);
-  return result.code == OutputCoordinatorResultCode::READY ? OutputOwnerBindingStatus::BOUND
-                                                          : OutputOwnerBindingStatus::INVALID;
+  const auto status = result.code == OutputCoordinatorResultCode::READY
+                          ? OutputOwnerBindingStatus::BOUND
+                          : OutputOwnerBindingStatus::INVALID;
+  reportReadiness(status == OutputOwnerBindingStatus::BOUND ? "READY" : "REJECTED", -1,
+                  status, static_cast<int>(result.code));
+  return status;
 }
 
 const OutputOwnerResourceBinding* VideoOutputShadowObserver::FindOwnerBinding(

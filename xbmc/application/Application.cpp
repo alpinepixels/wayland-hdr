@@ -1117,7 +1117,13 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}",
                               beginRender);
   if (!beginRender)
-    return RenderIterationResult::PROGRESSED;
+  {
+    // A refused begin ran no GUI, video or presentation pass. Only the backend knows whether it
+    // is waiting in steady state; without that report, retry at once as before.
+    return CServiceBroker::GetWinSystem()->ConsumeIdlePresentRender() == IdlePresentWait::OUTPUT
+               ? RenderIterationResult::AWAITING_RENDER_ADMISSION
+               : RenderIterationResult::PROGRESSED;
+  }
 
   const bool guiEnabled = appPower->GetRenderGUI();
   const int activeWindow = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
@@ -2119,6 +2125,7 @@ int CApplication::Run()
   uint64_t idleFeedbackWaitsGuiIdle = 0;
   uint64_t idleReleaseWaits = 0;
   uint64_t idleOutputWaitsToSelectionStep = 0;
+  uint64_t idleAdmissionWaits = 0;
   auto idlePresentSummaryTime = std::chrono::steady_clock::now();
   // Diagnostic budget of render-loop passes: what each kind of pass costs, where in the refresh
   // the passes that made progress ended, and how long output waits lasted. It changes nothing;
@@ -2164,13 +2171,17 @@ int CApplication::Run()
     bool frameCallbackPending = false;
     bool idlePresentPass = false;
     bool idleAwaitingOutput = false;
+    bool idleAwaitingAdmission = false;
     bool idleAwaitingRelease = false;
     uint64_t pendingFrameCallbackIdentity = 0;
     if (renderGUI && !m_bStop)
     {
       const RenderIterationResult renderResult = RenderFrame();
       frameCallbackPending = renderResult == RenderIterationResult::FRAME_CALLBACK_PENDING;
-      idleAwaitingOutput = renderResult == RenderIterationResult::AWAITING_OUTPUT;
+      idleAwaitingAdmission = renderResult == RenderIterationResult::AWAITING_RENDER_ADMISSION;
+      // A refused begin waits for the same GPU progress as an output wait.
+      idleAwaitingOutput =
+          renderResult == RenderIterationResult::AWAITING_OUTPUT || idleAwaitingAdmission;
       idleAwaitingRelease = renderResult == RenderIterationResult::AWAITING_PRESENTATION_RELEASE;
       idlePresentPass = idleAwaitingOutput || idleAwaitingRelease ||
                         renderResult == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
@@ -2210,6 +2221,7 @@ int CApplication::Run()
             ++budgetFeedbackPasses;
             break;
           case RenderIterationResult::AWAITING_PRESENTATION_RELEASE:
+          case RenderIterationResult::AWAITING_RENDER_ADMISSION:
             idlePassNs.Add(passNs);
             break;
           case RenderIterationResult::FRAME_CALLBACK_PENDING:
@@ -2272,7 +2284,9 @@ int CApplication::Run()
       constexpr uint64_t SELECTION_STEP_GUARD_NS = 100'000;
       constexpr uint64_t IDLE_OUTPUT_MAXIMUM_BOUND_NS = 20'000'000;
       uint64_t outputBoundNs = IDLE_OUTPUT_PROGRESS_BOUND_NS;
-      if (!guiActive)
+      // A refused begin has no displayed frame whose successor the selection step decides; keep
+      // the short bound so the retry follows the backend, not the refresh grid.
+      if (!guiActive && !idleAwaitingAdmission)
       {
         if (const auto step = CServiceBroker::GetWinSystem()->NextSelectionStepDelayNs())
         {
@@ -2289,6 +2303,8 @@ int CApplication::Run()
       {
         idleOutputProgressWaited = true;
         ++idleOutputWaits;
+        if (idleAwaitingAdmission)
+          ++idleAdmissionWaits;
         if (progress == IdlePresentProgressWait::PROGRESSED)
           ++idleOutputWaitsProgressed;
         outputWaitNs.Add(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2391,13 +2407,14 @@ int CApplication::Run()
                   "outputEndedByBound={} outputBoundMs={} outputPollFallbacks={} "
                   "outputPollMs={} feedbackWaits={} feedbackEndedByWake={} "
                   "feedbackEndedByBound={} feedbackBoundMs={} feedbackWaitsGuiIdle={} "
-                  "releaseWaits={} outputWaitsToSelectionStep={}",
+                  "releaseWaits={} outputWaitsToSelectionStep={} admissionWaits={}",
                   idleOutputWaits, idleOutputWaitsProgressed,
                   idleOutputWaits - idleOutputWaitsProgressed,
                   IDLE_OUTPUT_PROGRESS_BOUND_NS / 1'000'000, idleOutputPollFallbacks,
                   IDLE_OUTPUT_POLL_MS, idleFeedbackWaits, idleFeedbackWaitsNotified,
                   idleFeedbackWaits - idleFeedbackWaitsNotified, IDLE_FEEDBACK_BOUND_MS,
-                  idleFeedbackWaitsGuiIdle, idleReleaseWaits, idleOutputWaitsToSelectionStep);
+                  idleFeedbackWaitsGuiIdle, idleReleaseWaits, idleOutputWaitsToSelectionStep,
+                  idleAdmissionWaits);
         idleOutputWaits = 0;
         idleOutputWaitsProgressed = 0;
         idleOutputPollFallbacks = 0;
@@ -2406,6 +2423,7 @@ int CApplication::Run()
         idleFeedbackWaitsGuiIdle = 0;
         idleReleaseWaits = 0;
         idleOutputWaitsToSelectionStep = 0;
+        idleAdmissionWaits = 0;
         idlePresentSummaryTime = summaryNow;
       }
     }

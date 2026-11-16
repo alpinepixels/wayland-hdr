@@ -414,7 +414,11 @@ SamplerFamilyConfigurationFailure(const pl_render_params& params)
     return Failure::SIGMOID_CONFIGURATION;
   if (params.peak_detect_params != nullptr)
     return Failure::PEAK_DETECTION_ENABLED;
-  if (params.deinterlace_params != nullptr)
+  // Bob is the only field operation with a qualified envelope contract. Any
+  // other algorithm (BWDIF, YADIF, weave) or configuration stays unqualified.
+  if (params.deinterlace_params != nullptr &&
+      (params.deinterlace_params->algo != PL_DEINTERLACE_BOB ||
+       params.deinterlace_params->skip_spatial_check))
     return Failure::DEINTERLACE_ENABLED;
   if (params.distort_params != nullptr)
     return Failure::DISTORTION_ENABLED;
@@ -759,6 +763,25 @@ LibplaceboSamplerFamilyQualification CLibplaceboRenderParamsBuilder::
     return {{}, LibplaceboSamplerFamilyFailure::FILTER_GENERATION_FAILED};
   if (!evidence.IsValid())
     return {{}, LibplaceboSamplerFamilyFailure::GAIN_INVALID};
-  return {evidence, LibplaceboSamplerFamilyFailure::NONE};
+  if (params.deinterlace_params == nullptr)
+    return {evidence, LibplaceboSamplerFamilyFailure::NONE};
+
+  // PL_DEINTERLACE_BOB (admitted above) keeps the current field's lines and
+  // writes each missing line as the average of its two neighbouring field
+  // lines. It runs per plane on the sampled source texture, before chroma
+  // reconstruction and colour conversion. An equal-weight two-tap average is
+  // convex: every output code lies inside the interval spanned by input codes,
+  // so the operation's gain is exactly 1 and the downstream family gain is
+  // unchanged. The identity is rebound so this evidence can never be confused
+  // with whole-frame evidence.
+  auto bob = evidence;
+  bob.fieldOperation = KODI::VIDEO::VideoReconstructionFieldOperation::BOB_LINE_AVERAGE;
+  constexpr char operationIdentity[] = "field-operation;libplacebo-bob-line-average";
+  for (const char value : operationIdentity)
+    HashByte(bob.qualificationIdentity, static_cast<uint8_t>(value));
+  HashU32(bob.qualificationIdentity, static_cast<uint32_t>(PL_DEINTERLACE_BOB));
+  if (bob.qualificationIdentity == 0 || bob.qualificationIdentity == evidence.qualificationIdentity)
+    return {{}, LibplaceboSamplerFamilyFailure::GAIN_INVALID};
+  return {bob, LibplaceboSamplerFamilyFailure::NONE};
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

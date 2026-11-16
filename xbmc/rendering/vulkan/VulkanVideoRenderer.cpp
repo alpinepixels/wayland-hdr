@@ -22,8 +22,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <functional>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 extern "C"
@@ -313,6 +315,8 @@ unsigned int VulkanVideoRenderer::RenderManagerBufferCountForProducerCapacity(
 CRenderInfo VulkanVideoRenderer::GetRenderInfo()
 {
   CRenderInfo info;
+  // ProcessInfo may query renderer capabilities before Configure() attaches a graph.
+  info.m_deintMethods.push_back(EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB);
   auto configurationLease = AcquireConfigurationLease();
   auto* graph = configurationLease && configurationLease.Runtime()
                     ? configurationLease.Runtime()->VideoGraphForExecution()
@@ -606,7 +610,8 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       acknowledgement.outputPolicy ? acknowledgement.outputPolicy->generation : 0);
   return {RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
           RendererQualifiedExecutionRejection::NONE, request.identity, request.handle,
-          request.rendererGeneration, request.rendererExecutionGeneration, std::nullopt};
+          request.rendererGeneration, request.rendererExecutionGeneration, std::nullopt,
+          std::nullopt};
 }
 
 KODI::VIDEO::RendererQualifiedExecutionAdmission
@@ -670,8 +675,10 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
   {
     // A direct frame on a staged successor needs a binding to qualify its first output. After
     // exact physical activation, direct PQ frames need the same binding so RenderManager can
-    // issue the immutable work ticket required by the PQ composition chain. Keep ordinary
-    // active SDR direct execution on the base renderer contract.
+    // issue the immutable work ticket required by the PQ composition chain. Ordinary active SDR
+    // direct frames stay on the base contract, except centrally qualified Bob frames: the graph
+    // needs the exact pair's work identity before it can submit FIELD0. The resulting ticket is
+    // issued while the slot is SUBMITTING and grants no presentation or activation authority.
     const auto route = acknowledgement.executionLease
                            ? acknowledgement.executionLease.SelectedRoute()
                            : VulkanRuntimeExecutionAuthority::Route::ACTIVE;
@@ -681,7 +688,12 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
     const bool activePqRuntime = acknowledgement.executionLease &&
                                  route == VulkanRuntimeExecutionAuthority::Route::ACTIVE &&
                                  acknowledgement.output.encoding == OutputEncoding::PQ_BT2020;
-    if (!stagedCandidate && !activePqRuntime)
+    const bool activeSdrBobRuntime =
+        acknowledgement.executionLease && route == VulkanRuntimeExecutionAuthority::Route::ACTIVE &&
+        acknowledgement.output.encoding == OutputEncoding::SDR_BT709 &&
+        acknowledgement.output.mode == VideoOutputMode::SDR &&
+        direct->fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::RENDER_BOB;
+    if (!stagedCandidate && !activePqRuntime && !activeSdrBobRuntime)
       return admission;
 
     auto* const runtime = acknowledgement.executionLease.Runtime();
@@ -690,27 +702,162 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
                                                         direct->desiredOutput.mode);
     const auto* const runtimeEnvironment =
         runtime && runtime->OutputEnvironment() ? &*runtime->OutputEnvironment() : nullptr;
-    if (!domain || direct->identity != admission.identity || direct->handle != admission.handle ||
-        direct->rendererGeneration != admission.rendererGeneration ||
-        direct->rendererExecutionGeneration != admission.rendererExecutionGeneration ||
-        direct->rendererExecutionGeneration != GetRendererExecutionGeneration() ||
-        !SameOutputState(direct->desiredOutput, acknowledgement.output) || !runtime || !graph ||
-        !runtimeEnvironment || !direct->outputEnvironment ||
-        direct->outputEnvironment->Identity() != runtimeEnvironment->Identity() ||
-        !acknowledgement.runtimeValidity ||
-        !acknowledgement.runtimeValidity->load(std::memory_order_acquire) ||
-        graph->RuntimeValidityToken() != acknowledgement.runtimeValidity ||
-        graph->RuntimeGeneration() != acknowledgement.runtimeGeneration ||
-        runtime->Generation() != acknowledgement.runtimeGeneration ||
-        graph->OutputPolicy() != acknowledgement.outputPolicy || !acknowledgement.outputPolicy ||
-        !acknowledgement.outputPolicy->IsValid() ||
-        acknowledgement.outputPolicy->encoding != domain->surfaceEncoding ||
-        acknowledgement.outputPolicy->outputPrimaries != domain->primaries ||
-        !m_executionAuthority ||
-        !m_executionAuthority->IsCurrent(acknowledgement.executionLease,
-                                         direct->desiredOutput))
+    const auto logSdrBobAdmissionFailure =
+        [&](uint8_t predicateId, const char* predicate,
+            const KODI::VIDEO::RendererOutputExecutionBinding* binding = nullptr) {
+          if (!activeSdrBobRuntime)
+            return;
+          static const bool enabled = [] {
+            const char* const value = std::getenv("KODI_VULKAN_BOB_ADMISSION_DIAGNOSTIC");
+            return value && std::string_view{value} == "1";
+          }();
+          if (!enabled || predicateId >= 64)
+            return;
+          static std::atomic<uint64_t> loggedPredicates{0};
+          const uint64_t bit = uint64_t{1} << predicateId;
+          if ((loggedPredicates.fetch_or(bit, std::memory_order_relaxed) & bit) != 0)
+            return;
+
+          const auto directEnvironment = direct->outputEnvironment
+                                             ? direct->outputEnvironment->Identity()
+                                             : OutputEnvironmentIdentity{};
+          const auto runtimeEnvironmentIdentity = runtimeEnvironment
+                                                      ? runtimeEnvironment->Identity()
+                                                      : OutputEnvironmentIdentity{};
+          const auto graphPolicy = graph ? graph->OutputPolicy() : std::nullopt;
+          const bool runtimeTokenValid = acknowledgement.runtimeValidity &&
+              acknowledgement.runtimeValidity->load(std::memory_order_acquire);
+          const bool graphTokenMatches = graph && acknowledgement.runtimeValidity &&
+              graph->RuntimeValidityToken() == acknowledgement.runtimeValidity;
+          const bool executionLeaseCurrent = m_executionAuthority &&
+              m_executionAuthority->IsCurrent(acknowledgement.executionLease,
+                                              direct->desiredOutput);
+          const auto targetGeneration = binding
+                                            ? binding->presentationGeneration.value
+                                            : runtime ? runtime->OutputPresentationTargetGeneration()
+                                                      : 0;
+          const auto targetIdentity = binding ? binding->presentationIdentity
+                                              : runtime ? runtime->OutputPresentationTargetIdentity()
+                                                        : PresentationTargetIdentity{};
+          CLog::Log(LOGERROR,
+                    "VULKAN-BOB-ADMISSION result=REJECTED predicate={} "
+                    "source={}:{}:{} handle={} deint={} sourceScan={}/{} "
+                    "executionScan={}/{} fieldPair={} cadence={} "
+                    "route={} domainValid={} directIdentityMatch={} directHandleMatch={} "
+                    "rendererPolicy={}/{} rendererExecution={}/{} outputStateMatch={} "
+                    "runtimePresent={} graphPresent={} runtimeGeneration={}/{} "
+                    "runtimeEnvironment={}:{} requestEnvironment={}:{} "
+                    "runtimeTokenPresent={} runtimeTokenValid={} graphTokenMatches={} "
+                    "graphPolicyMatches={} policyPresent={} policyValid={} "
+                    "policyEncoding={} expectedEncoding={} policyPrimaries={} expectedPrimaries={} "
+                    "executionAuthorityPresent={} executionLeaseCurrent={} "
+                    "bindingPresent={} bindingValid={} targetGeneration={} "
+                    "targetSurface={} targetDrawable={}",
+                    predicate, direct->identity.epoch, direct->identity.sequence,
+                    direct->identity.timelineGeneration, direct->handle.ToString(),
+                    static_cast<int>(direct->fieldRequirement.deinterlace),
+                    static_cast<int>(direct->fieldRequirement.sourceScan.scan),
+                    static_cast<int>(direct->fieldRequirement.sourceScan.fieldOrder),
+                    static_cast<int>(direct->fieldRequirement.executionScan.scan),
+                    static_cast<int>(direct->fieldRequirement.executionScan.fieldOrder),
+                    direct->fieldRequirement.fieldPairRequired,
+                    static_cast<int>(direct->fieldRequirement.outputCadence),
+                    static_cast<int>(route), domain.has_value(), direct->identity == admission.identity,
+                    direct->handle == admission.handle,
+                    direct->rendererGeneration, admission.rendererGeneration,
+                    direct->rendererExecutionGeneration, admission.rendererExecutionGeneration,
+                    SameOutputState(direct->desiredOutput, acknowledgement.output), runtime != nullptr,
+                    graph != nullptr, runtime ? runtime->Generation() : 0,
+                    acknowledgement.runtimeGeneration, runtimeEnvironmentIdentity.displayGeneration,
+                    runtimeEnvironmentIdentity.settingsGeneration, directEnvironment.displayGeneration,
+                    directEnvironment.settingsGeneration, acknowledgement.runtimeValidity != nullptr,
+                    runtimeTokenValid, graphTokenMatches,
+                    graphPolicy == acknowledgement.outputPolicy,
+                    acknowledgement.outputPolicy.has_value(),
+                    acknowledgement.outputPolicy && acknowledgement.outputPolicy->IsValid(),
+                    acknowledgement.outputPolicy
+                        ? static_cast<int>(acknowledgement.outputPolicy->encoding)
+                        : -1,
+                    domain ? static_cast<int>(domain->surfaceEncoding) : -1,
+                    acknowledgement.outputPolicy
+                        ? static_cast<int>(acknowledgement.outputPolicy->outputPrimaries)
+                        : -1,
+                    domain ? static_cast<int>(domain->primaries) : -1,
+                    m_executionAuthority != nullptr, executionLeaseCurrent, binding != nullptr,
+                    binding && binding->IsValid(), targetGeneration,
+                    targetIdentity.surface.generation, targetIdentity.drawable.value);
+        };
+
+    const auto rejectSdrBobAdmission = [&](uint8_t predicateId, const char* predicate) {
+      logSdrBobAdmissionFailure(predicateId, predicate);
       return RejectQualifiedVideoExecution(
           execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+    };
+
+    // Keep the production guard order explicit so a one-shot diagnostic reports the first
+    // failed operand without changing the fail-closed admission contract.
+    if (!domain)
+      return rejectSdrBobAdmission(0, "VIDEO_GUI_DOMAIN_UNAVAILABLE");
+    if (direct->identity != admission.identity)
+      return rejectSdrBobAdmission(1, "EXECUTION_IDENTITY_MISMATCH");
+    if (direct->handle != admission.handle)
+      return rejectSdrBobAdmission(2, "EXECUTION_HANDLE_MISMATCH");
+    if (direct->rendererGeneration != admission.rendererGeneration)
+      return rejectSdrBobAdmission(3, "RENDERER_POLICY_GENERATION_MISMATCH");
+    if (direct->rendererExecutionGeneration != admission.rendererExecutionGeneration)
+      return rejectSdrBobAdmission(4, "ADMISSION_EXECUTION_GENERATION_MISMATCH");
+    if (direct->rendererExecutionGeneration != GetRendererExecutionGeneration())
+      return rejectSdrBobAdmission(5, "CURRENT_EXECUTION_GENERATION_MISMATCH");
+    if (!SameOutputState(direct->desiredOutput, acknowledgement.output))
+      return rejectSdrBobAdmission(6, "OUTPUT_SIGNAL_STATE_MISMATCH");
+    if (!runtime)
+      return rejectSdrBobAdmission(7, "RUNTIME_MISSING");
+    if (!graph)
+      return rejectSdrBobAdmission(8, "VIDEO_GRAPH_MISSING");
+    if (!runtimeEnvironment)
+      return rejectSdrBobAdmission(9, "RUNTIME_OUTPUT_ENVIRONMENT_MISSING");
+    if (!direct->outputEnvironment)
+      return rejectSdrBobAdmission(10, "REQUEST_OUTPUT_ENVIRONMENT_MISSING");
+    if (!acknowledgement.runtimeValidity)
+      return rejectSdrBobAdmission(12, "RUNTIME_VALIDITY_TOKEN_MISSING");
+    if (!acknowledgement.runtimeValidity->load(std::memory_order_acquire))
+      return rejectSdrBobAdmission(13, "RUNTIME_INVALID");
+    if (graph->RuntimeValidityToken() != acknowledgement.runtimeValidity)
+      return rejectSdrBobAdmission(14, "GRAPH_RUNTIME_TOKEN_MISMATCH");
+    if (graph->RuntimeGeneration() != acknowledgement.runtimeGeneration)
+      return rejectSdrBobAdmission(15, "GRAPH_RUNTIME_GENERATION_MISMATCH");
+    if (runtime->Generation() != acknowledgement.runtimeGeneration)
+      return rejectSdrBobAdmission(16, "RUNTIME_GENERATION_MISMATCH");
+    if (graph->OutputPolicy() != acknowledgement.outputPolicy)
+      return rejectSdrBobAdmission(17, "GRAPH_OUTPUT_POLICY_MISMATCH");
+    if (!acknowledgement.outputPolicy)
+      return rejectSdrBobAdmission(18, "OUTPUT_POLICY_MISSING");
+    if (!acknowledgement.outputPolicy->IsValid())
+      return rejectSdrBobAdmission(19, "OUTPUT_POLICY_INVALID");
+    if (acknowledgement.outputPolicy->encoding != domain->surfaceEncoding)
+      return rejectSdrBobAdmission(20, "OUTPUT_POLICY_ENCODING_MISMATCH");
+    if (acknowledgement.outputPolicy->outputPrimaries != domain->primaries)
+      return rejectSdrBobAdmission(21, "OUTPUT_POLICY_PRIMARIES_MISMATCH");
+    if (!m_executionAuthority)
+      return rejectSdrBobAdmission(22, "EXECUTION_AUTHORITY_MISSING");
+    if (!m_executionAuthority->IsCurrent(acknowledgement.executionLease,
+                                         direct->desiredOutput))
+      return rejectSdrBobAdmission(23, "EXECUTION_LEASE_NOT_CURRENT");
+    if (direct->outputEnvironment->Identity() != runtimeEnvironment->Identity())
+    {
+      logSdrBobAdmissionFailure(11, "OUTPUT_ENVIRONMENT_IDENTITY_MISMATCH");
+      auto rejected = RejectQualifiedVideoExecution(
+          execution, RendererQualifiedExecutionRejection::OUTPUT_ENVIRONMENT_IDENTITY_MISMATCH);
+      rejected.outputEnvironmentMismatch = RendererOutputEnvironmentMismatchObservation{
+          runtime->OwnerInstanceIdentity(),
+          runtime->Generation(),
+          {acknowledgement.outputPolicy->authorityIdentity,
+           acknowledgement.outputPolicy->generation},
+          runtimeEnvironment->Identity(),
+          PresentationTargetGeneration{runtime->OutputPresentationTargetGeneration()},
+          runtime->OutputPresentationTargetIdentity()};
+      return rejected;
+    }
 
     RendererOutputExecutionBinding binding;
     binding.owner = runtime->OwnerInstanceIdentity();
@@ -726,8 +873,11 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       binding.imageDescriptionResourceGeneration =
           description->GetSnapshot().preparedResourceGeneration;
     if (!binding.IsValid())
+    {
+      logSdrBobAdmissionFailure(24, "OUTPUT_EXECUTION_BINDING_INVALID", &binding);
       return RejectQualifiedVideoExecution(
           execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+    }
     admission.outputBinding = std::move(binding);
     return admission;
   }
@@ -888,18 +1038,12 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
     return;
   }
 
-  // Field-qualified preparation belongs to R2b.
-  if (fieldFlags != 0)
-  {
-    RetireOutputPreparationTarget();
-
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGDEBUG,
-        "R1-NATIVE-T-PREP result=WAIT "
-        "reason=FIELD_ROUTE_NOT_R1 handle={} fieldFlags={}",
-        handle.ToString(), fieldFlags);
-    return;
-  }
+  // The target facts qualified here are physical (execution context, encoding, range, extent,
+  // format) and identical for both fields of a Bob source; the lookup below accepts either field
+  // publication. The field a caller is about to present therefore does not select a different
+  // target. Retiring the target for a field-qualified request instead revoked the candidate's T
+  // whenever output activation sent a Bob frame through the pre-admission path.
+  static_cast<void>(fieldFlags);
 
   // This producer qualifies the completed linear video render target for the
   // exact output route. SDR and PQ are currently qualified; HLG and other
@@ -922,8 +1066,9 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
 
   // Use the retained exact-source publication, not merely Current(). A frame
   // can legitimately remain pinned to its predecessor runtime across an SDR
-  // environment successor.
-  const auto* target = publication.FindExact(frame->second.source);
+  // environment successor. A Bob source has only field-qualified publications;
+  // any of them carries the same physical target facts this producer qualifies.
+  const auto* target = publication.FindForOutputPreparation(frame->second.source);
 
   if (!target || !target->IsStructurallyValid())
   {
@@ -1171,12 +1316,12 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
     return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
-  // RenderManager supplies a generation-qualified current source here. Make
-  // that authority available before reconciling older pending work, so seek
-  // invalidation cannot be replaced by the old transaction's stored identity.
+  // Publish the lifetime authority before reconciling prior work so a seek
+  // invalidates it. The publication-source authority is updated only after a
+  // new producer operation is accepted; that lets the runtime owner finish
+  // the second exact Bob operation for the already-submitted source first.
   if (m_sourceLifetime)
     graph->SetCanonicalSourceLifetimeAuthority(*m_sourceLifetime);
-  graph->SetPublicationSourceAuthority(picture.identity);
 
   const auto frameKey = FrameKey(handle);
   bool executionLeasePinned = false;
@@ -1266,6 +1411,16 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   const auto& layout = picture.sourceColorState.layout;
   const uint32_t width = layout.visibleWidth != 0 ? layout.visibleWidth : layout.decodedWidth;
   const uint32_t height = layout.visibleHeight != 0 ? layout.visibleHeight : layout.decodedHeight;
+  const auto fieldSequence = KODI::VIDEO::LIBPLACEBO::MakeRendererFieldRealizationSequence(
+      color.fieldRequirement, picture.identity, execution.RendererExecutionGeneration(),
+      acknowledgement->runtimeGeneration);
+  if (!fieldSequence)
+  {
+    if (executionLeasePinned)
+      m_frameExecutionLeases.erase(frameKey);
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
   if (KODI::UTILS::FlightRecorderIsEnabled())
   {
     const auto* const ticket = execution.contributors.presentationWorkTicket
@@ -1325,7 +1480,8 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   }
   KODI::UTILS::FlightVideoSpan graphSubmitSpan{
       KODI::UTILS::FlightVideoStage::RENDERER_GRAPH_SUBMIT, flightIdentity};
-  const auto render = graph->Submit(picture, execution, {}, color, width, height);
+  const auto render = graph->Submit(picture, execution, std::move(fieldSequence->first), color,
+                                    width, height, std::move(fieldSequence->successor));
   graphSubmitSpan.SetResult(static_cast<uint16_t>(render.status));
   graphSubmitSpan.Finish();
   KODI::UTILS::RecordFlightEvent(
@@ -1501,7 +1657,7 @@ RendererReleaseStatus VulkanVideoRenderer::TryReleaseBuffer(const RenderFrameHan
     if (preparation != m_frameOutputPreparation.end())
     {
       const auto* exact =
-          graph->Producer().Publication().FindExact(
+          graph->Producer().Publication().FindForOutputPreparation(
               preparation->second.source);
 
       if (!exact ||

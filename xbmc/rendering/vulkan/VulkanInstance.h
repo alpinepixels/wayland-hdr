@@ -68,6 +68,9 @@ public:
   {
     return m_surfaceMaintenance1Enabled;
   }
+  //! Observed WSI capability for colour authority resolution: whether this instance enabled
+  //! VK_EXT_swapchain_colorspace (and therefore whether non-sRGB colour spaces can be reported).
+  [[nodiscard]] bool SwapchainColorSpaceEnabled() const noexcept;
   [[nodiscard]] explicit operator bool() const noexcept { return m_instance != VK_NULL_HANDLE; }
 
 private:

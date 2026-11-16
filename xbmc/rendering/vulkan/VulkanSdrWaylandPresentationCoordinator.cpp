@@ -45,7 +45,8 @@ bool IsVulkanSdrPresentationCompatible(
   return realization.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
          realization.primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
          realization.transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
-         realization.colorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT &&
+         KodiOwnedVulkanWaylandColorSpace(realization.wsiColorAuthority) ==
+             realization.colorSpace &&
          IsVulkanSdrOutputTargetFormat(realization.format) &&
          completedOutputFormat == realization.format &&
          swapchainFormat == VK_FORMAT_B8G8R8A8_UNORM &&

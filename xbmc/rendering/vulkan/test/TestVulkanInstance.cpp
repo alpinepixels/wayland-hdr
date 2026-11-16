@@ -21,6 +21,7 @@ constexpr char WaylandSurfaceExtensionName[] = "VK_KHR_wayland_surface";
 int g_destroyCount{};
 bool g_waylandExtension{};
 bool g_surfaceMaintenanceDependencies{};
+bool g_swapchainColorSpace{};
 std::vector<std::string> g_enabledInstanceExtensions;
 uint32_t g_loaderVersion{VK_API_VERSION_1_3};
 VkPhysicalDevice g_device = reinterpret_cast<VkPhysicalDevice>(0x42);
@@ -37,7 +38,8 @@ VKAPI_ATTR VkResult VKAPI_CALL FakeEnumerateInstanceExtensions(const char*,
 {
   if (!properties)
   {
-    *count = (g_waylandExtension ? 2U : 1U) + (g_surfaceMaintenanceDependencies ? 2U : 0U);
+    *count = (g_waylandExtension ? 2U : 1U) + (g_surfaceMaintenanceDependencies ? 2U : 0U) +
+             (g_swapchainColorSpace ? 1U : 0U);
     return VK_SUCCESS;
   }
   uint32_t index = 0;
@@ -53,6 +55,9 @@ VKAPI_ATTR VkResult VKAPI_CALL FakeEnumerateInstanceExtensions(const char*,
     std::strncpy(properties[index++].extensionName,
                  VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME, VK_MAX_EXTENSION_NAME_SIZE);
   }
+  if (g_swapchainColorSpace)
+    std::strncpy(properties[index++].extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,
+                 VK_MAX_EXTENSION_NAME_SIZE);
   *count = index;
   return VK_SUCCESS;
 }
@@ -135,6 +140,7 @@ protected:
     g_destroyCount = 0;
     g_waylandExtension = true;
     g_surfaceMaintenanceDependencies = false;
+    g_swapchainColorSpace = false;
     g_enabledInstanceExtensions.clear();
     g_loaderVersion = VK_API_VERSION_1_3;
   }
@@ -211,5 +217,21 @@ TEST_F(VulkanInstanceTest, InstanceOwnershipIsMoveOnlyAndDestroyedOnce)
     EXPECT_TRUE(moved);
   }
   EXPECT_EQ(g_destroyCount, 1);
+}
+TEST_F(VulkanInstanceTest, SwapchainColorSpaceCapabilityIsObservedNotAssumed)
+{
+  {
+    const auto result = CreateVulkanBackendFoundation(FakeApi(), std::nullopt);
+    ASSERT_TRUE(result.Succeeded());
+    EXPECT_FALSE(result.instance->SwapchainColorSpaceEnabled());
+  }
+  g_swapchainColorSpace = true;
+  const auto result = CreateVulkanBackendFoundation(FakeApi(), std::nullopt);
+  ASSERT_TRUE(result.Succeeded());
+  EXPECT_TRUE(result.instance->SwapchainColorSpaceEnabled());
+  // ColorManager must stay the surface's only colour authority: never hand HDR metadata to WSI.
+  EXPECT_EQ(std::find(g_enabledInstanceExtensions.begin(), g_enabledInstanceExtensions.end(),
+                      std::string{VK_EXT_HDR_METADATA_EXTENSION_NAME}),
+            g_enabledInstanceExtensions.end());
 }
 } // namespace

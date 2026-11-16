@@ -86,7 +86,8 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFram
     KODI::VIDEO::PresentationTargetGeneration targetGeneration,
     KODI::VIDEO::PixelExtent outputExtent,
     const KODI::VIDEO::CompositionResourceGeometry& compositionResource,
-    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket) noexcept
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket,
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation) noexcept
 {
   using namespace KODI::VIDEO;
   if (!publication.IsStructurallyValid() || rendererExecutionGeneration == 0 ||
@@ -97,7 +98,11 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFram
                       workTicket->rendererExecutionGeneration != rendererExecutionGeneration ||
                       workTicket->runtimeGeneration != runtimeGeneration ||
                       workTicket->presentationTargetIdentity != targetIdentity ||
-                      workTicket->presentationTargetGeneration != targetGeneration.value)))
+                      workTicket->presentationTargetGeneration != targetGeneration.value)) ||
+      (fieldOperation &&
+       (!fieldOperation->IsValid() || fieldOperation->source != publication.frame ||
+        fieldOperation->rendererExecutionGeneration != rendererExecutionGeneration ||
+        fieldOperation->runtimeGeneration != runtimeGeneration || !workTicket)))
     return std::nullopt;
 
   const PresentationTargetGeometry target{targetIdentity, targetGeneration, outputExtent,
@@ -113,7 +118,8 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFram
 
   VulkanRuntimeFrameInput::VideoFrame frame{publication.frame, std::move(*placement),
                                             rendererExecutionGeneration, runtimeGeneration,
-                                            *geometry, std::move(workTicket)};
+                                            *geometry, std::move(workTicket),
+                                            std::move(fieldOperation)};
   return frame.IsValid() ? std::optional<VulkanRuntimeFrameInput::VideoFrame>(std::move(frame))
                          : std::nullopt;
 }
@@ -199,6 +205,15 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
   const char* rejection = nullptr;
   if (!m_gui || !m_composition || !m_video)
     rejection = "RUNTIME_GRAPH_MISSING";
+  // A queued VIDEO_GUI composition is only useful if, once its ticket becomes current, the
+  // output owner can adopt the completed target without composing again. Only the PQ output
+  // owner has that handoff (ReconcileImpl, ADOPTED_COMPOSITION_TO_PQ). The SDR output executor
+  // consumes compositions solely through its own selected-frame transaction, so an adopted
+  // composition would park this coordinator in COMPOSITION_COMPLETE with no consumer and stop
+  // presentation. Keep SDR runtimes on the selected-frame path; the producer's prepared video
+  // target is still adopted at selection by the video graph, independently of this queue.
+  else if (!m_pqOutput)
+    rejection = "OUTPUT_OWNER_HAS_NO_ADOPTION_HANDOFF";
   else if (!snapshot.IsValid())
     rejection = "SNAPSHOT_INVALID";
   else if (!input.videoExpected || input.compositionMode != VulkanCompositionMode::VIDEO_GUI)
@@ -359,7 +374,9 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
       input.guiReferenceWhiteNits,
       guiSignalEnvelope,
       VulkanCompositionMode::VIDEO_GUI,
-      snapshot.workTicket};
+      snapshot.workTicket,
+      std::nullopt,
+      snapshot.fieldOutputOperation};
   compositionInput.preparationVideoLease.emplace(std::move(videoLease));
   const auto result = m_composition->PreparationExecutor().Execute(std::move(compositionInput));
   if (result != VulkanCompositionFrameStatus::SUCCESS)
@@ -507,7 +524,9 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
       !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot) ||
       frame.source != snapshot.workTicket.source || frame.workTicket !=
           std::optional{snapshot.workTicket} || !frame.geometry ||
+      frame.fieldOperation != snapshot.fieldOutputOperation ||
       frame.geometry != prepared.input.videoFrame->geometry ||
+      frame.fieldOperation != prepared.input.videoFrame->fieldOperation ||
       frame.placement != prepared.input.videoFrame->placement ||
       frame.rendererExecutionGeneration != snapshot.workTicket.rendererExecutionGeneration ||
       frame.runtimeGeneration != snapshot.workTicket.runtimeGeneration ||
@@ -544,13 +563,22 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
       selectedInput.guiPremultipliedAlpha != prepared.input.guiPremultipliedAlpha)
     return false;
 
-  const auto* currentTarget = m_video->Producer().Publication().FindExact(frame.source);
-  if (!currentTarget || !currentTarget->IsCurrentFor(m_composition->ExecutionContext(),
-                                                      frame.source,
-                                                      frame.geometry->compositionResourceIdentity
-                                                          .targetGeneration,
-                                                      frame.geometry->compositionResourceIdentity
-                                                          .imageGeneration) ||
+  const auto* currentTarget = frame.fieldOperation
+                                  ? m_video->Producer().Publication().FindExact(
+                                        frame.source, *frame.fieldOperation)
+                                  : m_video->Producer().Publication().FindExact(frame.source);
+  const bool currentTargetExact =
+      currentTarget &&
+      (frame.fieldOperation
+           ? currentTarget->IsCurrentFor(
+                 m_composition->ExecutionContext(), *frame.fieldOperation,
+                 frame.geometry->compositionResourceIdentity.targetGeneration,
+                 frame.geometry->compositionResourceIdentity.imageGeneration)
+           : currentTarget->IsCurrentFor(
+                 m_composition->ExecutionContext(), frame.source,
+                 frame.geometry->compositionResourceIdentity.targetGeneration,
+                 frame.geometry->compositionResourceIdentity.imageGeneration));
+  if (!currentTargetExact ||
       currentTarget->workTicket != frame.workTicket)
     return false;
 
@@ -604,7 +632,8 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
   // exact prepared GUI lineage across the ownership transfer; do not substitute the
   // GUI content that happens to be current at adoption time.
   const LastVideoGuiTransaction adoptedTransaction{
-      frame.source, frame.workTicket, frame.placement, prepared.guiContent.target,
+      frame.source, frame.workTicket, frame.fieldOperation, frame.placement,
+      prepared.guiContent.target,
       prepared.guiContent.contentGeneration, frame.rendererExecutionGeneration,
       frame.runtimeGeneration, selectedInput.outputTransformGeneration,
       selectedInput.realizationGeneration};
@@ -643,6 +672,7 @@ bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
          candidate.source.timelineGeneration != accepted.source.timelineGeneration ||
          input.compositionMode != m_input.compositionMode ||
          candidate.placement != accepted.placement ||
+         candidate.fieldOperation != accepted.fieldOperation ||
          candidate.rendererExecutionGeneration != accepted.rendererExecutionGeneration ||
          candidate.runtimeGeneration != accepted.runtimeGeneration ||
          candidate.workTicket != accepted.workTicket;
@@ -667,7 +697,9 @@ bool VulkanRuntimeFrameCoordinator::HasEligibleCurrentGuiRefresh(
   const auto& previous = *m_lastVideoGuiTransaction;
   if (m_lastAcceptedCompositionMode != VulkanCompositionMode::VIDEO_GUI ||
       frame.source != accepted.source || frame.workTicket != accepted.workTicket ||
+      frame.fieldOperation != accepted.fieldOperation ||
       frame.source != previous.source || frame.workTicket != previous.workTicket ||
+      frame.fieldOperation != previous.fieldOutputOperation ||
       frame.placement != previous.placement ||
       frame.rendererExecutionGeneration != previous.rendererExecutionGeneration ||
       frame.runtimeGeneration != previous.runtimeGeneration ||
@@ -680,12 +712,22 @@ bool VulkanRuntimeFrameCoordinator::HasEligibleCurrentGuiRefresh(
 
   // Being resource-readable does not grant output authority. Recheck the
   // producer's *exact* current video target before acquiring any GUI/video lease.
-  const auto* target = m_video->Producer().Publication().FindExact(frame.source);
+  const auto* target = frame.fieldOperation
+                           ? m_video->Producer().Publication().FindExact(frame.source,
+                                                                         *frame.fieldOperation)
+                           : m_video->Producer().Publication().FindExact(frame.source);
+  const bool targetCurrent =
+      target &&
+      (frame.fieldOperation
+           ? target->IsCurrentFor(m_composition->ExecutionContext(), *frame.fieldOperation,
+                                  frame.geometry->compositionResourceIdentity.targetGeneration,
+                                  frame.geometry->compositionResourceIdentity.imageGeneration)
+           : target->IsCurrentFor(m_composition->ExecutionContext(), frame.source,
+                                  frame.geometry->compositionResourceIdentity.targetGeneration,
+                                  frame.geometry->compositionResourceIdentity.imageGeneration));
   if (!target || !target->IsStructurallyValid() ||
       target->workTicket != frame.workTicket ||
-      !target->IsCurrentFor(m_composition->ExecutionContext(), frame.source,
-                            frame.geometry->compositionResourceIdentity.targetGeneration,
-                            frame.geometry->compositionResourceIdentity.imageGeneration))
+      !targetCurrent)
     return false;
 
   // The GUI target's lease slotGeneration changes on each borrow and is not
@@ -780,7 +822,9 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     {
       const auto& publication = m_video->Producer().Publication();
       const auto* latest = publication.Current() ? &*publication.Current() : nullptr;
-      current = publication.FindExact(frame->source);
+      current = frame->fieldOperation
+                    ? publication.FindExact(frame->source, *frame->fieldOperation)
+                    : publication.FindExact(frame->source);
       if (!current)
       {
         decision = latest ? 9 : 10;
@@ -821,8 +865,13 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
         decision = 15;
         reason = "EXECUTION_TARGET_EXTENT_MISMATCH";
       }
-      else if (!current->IsCurrentFor(m_composition->ExecutionContext(), frame->source,
-                                      current->targetGeneration, current->imageGeneration))
+      else if (!(frame->fieldOperation
+                     ? current->IsCurrentFor(m_composition->ExecutionContext(),
+                                             *frame->fieldOperation,
+                                             current->targetGeneration, current->imageGeneration)
+                     : current->IsCurrentFor(m_composition->ExecutionContext(), frame->source,
+                                             current->targetGeneration,
+                                             current->imageGeneration)))
       {
         current = nullptr;
         decision = 16;
@@ -992,6 +1041,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
          guiContentIdentity.targetGeneration == previous.guiTarget.targetGeneration);
     const bool sameTransaction =
         frame.source == previous.source && frame.workTicket == previous.workTicket &&
+        frame.fieldOperation == previous.fieldOutputOperation &&
         frame.placement == previous.placement &&
         frame.rendererExecutionGeneration == previous.rendererExecutionGeneration &&
         frame.runtimeGeneration == previous.runtimeGeneration &&
@@ -1083,6 +1133,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
       guiSignalEnvelope,
       compositionMode,
       effectiveInput.videoFrame ? effectiveInput.videoFrame->workTicket : std::nullopt};
+  if (effectiveInput.videoFrame)
+    compositionInput.fieldOutputOperation = effectiveInput.videoFrame->fieldOperation;
   if (IsVideoCompositionMode(compositionMode) && effectiveInput.videoFrame &&
       effectiveInput.videoFrame->workTicket)
   {
@@ -1272,6 +1324,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     m_lastVideoGuiTransaction = LastVideoGuiTransaction{
         frame.source,
         frame.workTicket,
+        frame.fieldOperation,
         frame.placement,
         guiContentIdentity,
         guiContentGeneration,
@@ -1627,6 +1680,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileImpl
         m_compositionTarget->videoSourceIdentity !=
             std::optional{m_input.videoFrame->source} ||
         m_compositionTarget->workTicket != m_input.videoFrame->workTicket ||
+        m_compositionTarget->fieldOutputOperation != m_input.videoFrame->fieldOperation ||
         m_compositionTarget->executionContext != m_pqOutput->ExecutionContext())
       return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
 
@@ -1636,7 +1690,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileImpl
         completed.referenceWhiteIsSdr, completed.alphaPremultiplied,
         completed.signalEnvelope, completed.videoSourceIdentity, completed.workTicket,
         completed.producerCompletion, completed.producerDependency,
-        completed.guiContentIdentity};
+        completed.guiContentIdentity, completed.fieldOutputOperation};
     if (!pending.IsValid())
       return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
     m_compositionTarget.reset();
@@ -2173,7 +2227,10 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
                                  m_input.outputTransformGeneration,
                                  m_input.realizationGeneration,
                                  m_outputDescriptor->Set(), std::move(readLease),
-                                 source.guiContentIdentity};
+                                 source.guiContentIdentity,
+                                 source.videoSourceIdentity,
+                                 source.workTicket,
+                                 source.fieldOutputOperation};
   const auto outputStatus = m_output->Executor().Execute(std::move(request),
                                                          diagnosticOpportunityIdentity);
   if (outputStatus != VulkanSdrOutputExecutorStatus::SUCCESS)
@@ -2986,7 +3043,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComp
                                  m_input.outputTransformGeneration,
                                  m_input.realizationGeneration,
                                  m_outputDescriptor->Set(), {},
-                                 m_compositionTarget->guiContentIdentity};
+                                 m_compositionTarget->guiContentIdentity,
+                                 m_compositionTarget->videoSourceIdentity,
+                                 m_compositionTarget->workTicket,
+                                 m_compositionTarget->fieldOutputOperation};
   const auto outputResult = m_output->Executor().Execute(std::move(request));
   if (videoGui)
   {
@@ -3109,10 +3169,24 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
       IsVideoCompositionMode(outputInput.compositionMode) && outputInput.videoFrame
           ? std::optional{outputInput.videoFrame->source}
           : std::nullopt;
-  const bool compositionSourceMatches =
-      outputSource == expectedVideoSource;
+  const auto expectedWorkTicket =
+      IsVideoCompositionMode(outputInput.compositionMode) && outputInput.videoFrame
+          ? outputInput.videoFrame->workTicket
+          : std::nullopt;
+  const auto expectedFieldOperation =
+      IsVideoCompositionMode(outputInput.compositionMode) && outputInput.videoFrame
+          ? outputInput.videoFrame->fieldOperation
+          : std::nullopt;
+  const bool compositionSourceMatches = completed && outputSource == expectedVideoSource &&
+                                        completed->videoSourceIdentity == expectedVideoSource &&
+                                        completed->workTicket == expectedWorkTicket &&
+                                        completed->fieldOutputOperation == expectedFieldOperation;
   if (completed && compositionSourceMatches)
+  {
     completed->videoSourceIdentity = outputSource;
+    completed->workTicket = expectedWorkTicket;
+    completed->fieldOutputOperation = expectedFieldOperation;
+  }
   const bool completedValid = completed && completed->IsValid() && compositionSourceMatches;
   const auto completedTargetGeneration = completed ? completed->view.handle.targetGeneration : 0;
   const auto compositionSourceTargetGeneration = completed ? completed->source.targetGeneration : 0;

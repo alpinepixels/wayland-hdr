@@ -1533,10 +1533,8 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
 
   ProcessOverlays(pPicture, pPicture->pts, waitOutcome.reservation);
 
-  EINTERLACEMETHOD deintMethod = EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE;
-  deintMethod = m_processInfo.GetVideoSettings().m_InterlaceMethod;
-  if (!m_processInfo.Supports(deintMethod))
-    deintMethod = m_processInfo.GetDeinterlacingMethodDefault();
+  const EINTERLACEMETHOD deintMethod = m_processInfo.ResolveVideoDeinterlacingMethod(
+      m_processInfo.GetVideoSettings().m_InterlaceMethod);
 
   const CRenderManager::PictureSubmissionOutcome submission =
       m_renderManager.AddVideoPicture(*pPicture, m_bAbortOutput, deintMethod, presentationRequest,

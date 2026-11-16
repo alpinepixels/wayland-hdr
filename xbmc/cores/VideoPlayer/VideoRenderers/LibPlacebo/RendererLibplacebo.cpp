@@ -2693,7 +2693,7 @@ KODI::VIDEO::RendererQualifiedExecutionAdmission CRendererLibplacebo::AdmitQuali
               : KODI::VIDEO::RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
           KODI::VIDEO::RendererQualifiedExecutionRejection::NONE, *execution.Identity(),
           *execution.Handle(), direct ? direct->rendererGeneration : colorRequest->rendererGeneration,
-          execution.RendererExecutionGeneration(), std::nullopt};
+          execution.RendererExecutionGeneration(), std::nullopt, std::nullopt};
 }
 
 RendererSubmissionCapacity CRendererLibplacebo::GetSubmissionCapacity() const

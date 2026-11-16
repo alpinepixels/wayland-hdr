@@ -197,6 +197,13 @@ public:
   [[nodiscard]] const VulkanCompletedVideoTarget* FindExact(
       const VideoPictureIdentity& source,
       const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation) const noexcept;
+  //! Completed publication that represents \p source for output preparation. Output
+  //! preparation qualifies the physical render-target facts (execution context, encoding,
+  //! range, extent, format), which every field output of one source shares. A progressive
+  //! source resolves to its unfielded publication; a field-processed (Bob) source resolves to
+  //! its most recent field output. Presentation selection still uses the exact FindExact().
+  [[nodiscard]] const VulkanCompletedVideoTarget* FindForOutputPreparation(
+      const VideoPictureIdentity& source) const noexcept;
   //! Exact completed publication eligible for the supplied semantic CURRENT identity.
   //! This is a read-only lookup: it neither reconciles producer work nor changes publication.
   [[nodiscard]] const VulkanCompletedVideoTarget* FindExactCurrent(

@@ -330,7 +330,8 @@ MakePermitFor(VulkanCompletedPqOutput& output)
                    handle.imageGeneration,
                    TEST::Identity().contextGeneration,
                    output.candidate.value,
-                   output.runtimeGeneration};
+                   output.runtimeGeneration,
+                   output.fieldOutputOperation};
   permit.feedbackId = 14;
   return {permit, ticket};
 }

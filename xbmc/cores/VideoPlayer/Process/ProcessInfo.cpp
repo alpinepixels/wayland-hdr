@@ -339,6 +339,16 @@ bool CProcessInfo::Supports(EINTERLACEMETHOD method) const
   return false;
 }
 
+EINTERLACEMETHOD CProcessInfo::ResolveVideoDeinterlacingMethod(
+    EINTERLACEMETHOD configured) const
+{
+  std::unique_lock lock(m_videoCodecSection);
+  if (std::ranges::find(m_deintMethods, configured) != m_deintMethods.end())
+    return configured;
+
+  return m_deintMethodDefault;
+}
+
 void CProcessInfo::SetDeinterlacingMethodDefault(EINTERLACEMETHOD method)
 {
   std::unique_lock lock(m_videoCodecSection);

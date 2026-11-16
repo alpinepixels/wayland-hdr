@@ -160,7 +160,8 @@ VideoPresentationPermit MakePermit(const VideoPictureIdentity& source)
   permit.executionContextGeneration = ticket.executionContextGeneration;
   permit.presentationTargetGeneration = ticket.presentationTargetGeneration;
   permit.presentationTargetIdentity = ticket.presentationTargetIdentity;
-  permit.output = {ticket.identity, source, 46, 47, 1, 48, 49, 50, 37, 35, 36};
+  permit.output = {ticket.identity, source, 46, 47, 1, 48, 49, 50, 37, 35, 36,
+                   std::nullopt};
   permit.feedbackId = 51;
   return permit;
 }

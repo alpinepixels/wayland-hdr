@@ -44,6 +44,9 @@ public:
   // have to be redrawn when only the video advances. Reporting a video layer lets the GUI skip
   // clean frames instead of redrawing the whole screen every render pass.
   bool HasVideoPlane() override { return true; }
+  // Libplacebo executes an interlaced Bob frame as an exact FIELD0/FIELD1 pair.
+  // This is RenderManager's existing double-pass capability signal.
+  bool WantsDoublePass() override { return true; }
   void AddVideoPicture(const VideoPicture&, int) override {}
   void AddVideoPicture(const VideoPicture&, const RenderFrameHandle&) override {}
   RendererSubmissionResult SubmitVideoPicture(

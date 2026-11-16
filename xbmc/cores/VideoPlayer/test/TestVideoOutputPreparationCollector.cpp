@@ -88,28 +88,43 @@ TEST(VideoOutputPreparationDomainContract, ClassifiesExactTargetNominationAndSam
       16, RuntimeOutputDomain::SDR, RuntimeOutputParticipants::GUI_ONLY};
 
   EXPECT_EQ(ClassifyVideoGuiTargetNomination(*sdr, nativeSdr, OutputSurfaceEncoding::PQ,
-                                             OutputColorPrimaries::BT2020),
+                                             OutputColorPrimaries::BT2020, true),
             VideoGuiTargetNomination::NOMINATE_SUCCESSOR);
   EXPECT_EQ(ClassifyVideoGuiTargetNomination(*sdr, nativeSdr, OutputSurfaceEncoding::SDR,
-                                             OutputColorPrimaries::BT709),
+                                             OutputColorPrimaries::BT709, true),
             VideoGuiTargetNomination::REUSE_ACTIVE_DOMAIN);
   EXPECT_EQ(ClassifyVideoGuiTargetNomination(*sdr, hdr, OutputSurfaceEncoding::PQ,
-                                             OutputColorPrimaries::BT2020),
+                                             OutputColorPrimaries::BT2020, true),
             VideoGuiTargetNomination::REJECT);
   EXPECT_EQ(ClassifyVideoGuiTargetNomination(*sdr, guiOnlySdr, OutputSurfaceEncoding::PQ,
-                                             OutputColorPrimaries::BT2020),
+                                             OutputColorPrimaries::BT2020, true),
             VideoGuiTargetNomination::REJECT);
   EXPECT_EQ(ClassifyVideoGuiTargetNomination(*sdr, nativeSdr, OutputSurfaceEncoding::HLG,
-                                             OutputColorPrimaries::BT2020),
+                                             OutputColorPrimaries::BT2020, true),
             VideoGuiTargetNomination::REJECT);
+
+  // A same-domain SDR runtime realized for an older output environment (for example before a
+  // display mode change) is replaced through the successor route instead of being reused.
+  EXPECT_EQ(ClassifyVideoGuiTargetNomination(*sdr, nativeSdr, OutputSurfaceEncoding::SDR,
+                                             OutputColorPrimaries::BT709, false),
+            VideoGuiTargetNomination::NOMINATE_SUCCESSOR);
+  EXPECT_EQ(ClassifyVideoGuiTargetNomination(*sdr, nativeSdr, OutputSurfaceEncoding::PQ,
+                                             OutputColorPrimaries::BT2020, false),
+            VideoGuiTargetNomination::NOMINATE_SUCCESSOR);
+  EXPECT_EQ(ClassifyVideoGuiTargetNomination(*sdr, guiOnlySdr, OutputSurfaceEncoding::SDR,
+                                             OutputColorPrimaries::BT709, false),
+            VideoGuiTargetNomination::REJECT);
+  EXPECT_EQ(ClassifyVideoGuiTargetNomination(*pq, hdr, OutputSurfaceEncoding::SDR,
+                                             OutputColorPrimaries::BT709, false),
+            VideoGuiTargetNomination::NOMINATE_SUCCESSOR);
 
   // Existing HDR/PQ preparation behavior remains a successor route from either qualified SDR
   // or PQ physical output; only the native-SDR case has a same-domain reuse result.
   EXPECT_EQ(ClassifyVideoGuiTargetNomination(*pq, hdr, OutputSurfaceEncoding::SDR,
-                                             OutputColorPrimaries::BT709),
+                                             OutputColorPrimaries::BT709, true),
             VideoGuiTargetNomination::NOMINATE_SUCCESSOR);
   EXPECT_EQ(ClassifyVideoGuiTargetNomination(*pq, hdr, OutputSurfaceEncoding::PQ,
-                                             OutputColorPrimaries::BT2020),
+                                             OutputColorPrimaries::BT2020, true),
             VideoGuiTargetNomination::NOMINATE_SUCCESSOR);
 }
 

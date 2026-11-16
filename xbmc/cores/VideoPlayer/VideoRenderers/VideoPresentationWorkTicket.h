@@ -11,8 +11,10 @@
 #include "RenderFrameHandle.h"
 #include "cores/VideoPlayer/PresentationTargetIdentity.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
 
 #include <cstdint>
+#include <optional>
 
 namespace KODI::VIDEO
 {
@@ -74,13 +76,17 @@ struct VideoPresentationOutputIdentity
   uint64_t executionContextGeneration{};
   uint64_t runtimeOwnerIdentity{};
   uint64_t runtimeGeneration{};
+  std::optional<VideoFieldOutputOperationIdentity> fieldOutputOperation;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
     return workTicketIdentity.IsValid() && source.IsPresentationAdmissible() &&
            publicationGeneration != 0 && poolGeneration != 0 && slotGeneration != 0 &&
            targetGeneration != 0 && imageGeneration != 0 && executionContextGeneration != 0 &&
-           runtimeOwnerIdentity != 0 && runtimeGeneration != 0;
+           runtimeOwnerIdentity != 0 && runtimeGeneration != 0 &&
+           (!fieldOutputOperation ||
+            (fieldOutputOperation->IsValid() && fieldOutputOperation->source == source &&
+             fieldOutputOperation->runtimeGeneration == runtimeGeneration));
   }
 
   bool operator==(const VideoPresentationOutputIdentity&) const = default;
@@ -239,6 +245,11 @@ struct VideoPresentationPermit
            output.workTicketIdentity == workTicketIdentity && output.source == source &&
            output.runtimeGeneration == runtimeGeneration &&
            output.executionContextGeneration == executionContextGeneration &&
+           (!output.fieldOutputOperation ||
+            (output.fieldOutputOperation->source == source &&
+             output.fieldOutputOperation->runtimeGeneration == runtimeGeneration &&
+             output.fieldOutputOperation->rendererExecutionGeneration ==
+                 rendererExecutionGeneration)) &&
            workTicket.source == source && workTicket.handle == handle &&
            workTicket.timelineGeneration == timelineGeneration &&
            workTicket.schedulerLifecycleGeneration == schedulerLifecycleGeneration &&

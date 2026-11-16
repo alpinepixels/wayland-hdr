@@ -42,6 +42,8 @@
 namespace KODI::VIDEO
 {
 enum class ColorOutputSignalSubmissionStatus;
+struct VideoColorRenderRequest;
+struct RendererOutputEnvironmentMismatchObservation;
 class IVideoAuthorityDeferredTarget;
 class IOutputImageDescriptionPreparationPlatform;
 struct VideoOutputColorState;
@@ -230,6 +232,10 @@ public:
   {
     return *m_videoColorPolicyAuthority;
   }
+  const KODI::VIDEO::VideoColorPolicyAuthority& GetVideoColorPolicyAuthority() const noexcept
+  {
+    return *m_videoColorPolicyAuthority;
+  }
 
   //! Shared output-preparation history for the application lifetime.
   KODI::VIDEO::VideoOutputPreparationAuthority& GetVideoOutputPreparationAuthority() noexcept
@@ -360,6 +366,18 @@ public:
       const KODI::VIDEO::VideoOutputPreparationRequest& request)
   {
     static_cast<void>(request);
+    return false;
+  }
+  //! Confirms that an exact renderer environment mismatch is covered by a controller-accepted
+  //! environment successor. A true result permits retaining/retrying the caller's picture only.
+  virtual bool IsPendingVideoOutputEnvironmentTransition(
+      const KODI::VIDEO::VideoColorRenderRequest& request,
+      const KODI::VIDEO::RendererOutputEnvironmentMismatchObservation& activeRuntime,
+      const KODI::WINDOWING::RuntimeOutputRequest& applicationRequest) const
+  {
+    static_cast<void>(request);
+    static_cast<void>(activeRuntime);
+    static_cast<void>(applicationRequest);
     return false;
   }
   //! Prepare the platform-native video renderer contract before renderer

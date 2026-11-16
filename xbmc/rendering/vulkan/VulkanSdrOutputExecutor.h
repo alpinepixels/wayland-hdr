@@ -37,6 +37,9 @@ struct VulkanSdrOutputRequest
   // its coordinator owner; this exact read lease orders one SDR consumer against its dependency.
   VulkanCompositionTargetReadLease pendingSourceRead;
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
+  std::optional<::VideoPictureIdentity> videoSourceIdentity;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
 };
 
 struct VulkanSdrOutputNativeApi

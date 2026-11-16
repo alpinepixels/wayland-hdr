@@ -31,6 +31,9 @@ enum class VulkanWaylandOutputRealizationStatus
   PQ_PACKED10_UNAVAILABLE,
   TRANSFER_DESTINATION_UNSUPPORTED,
   STALE_SURFACE,
+  //! The WSI owns colour signalling (no pass-through, named HDR colour spaces offered). Kodi's
+  //! activation requires its own image description, so this route fails closed for now.
+  WSI_COLOR_MANAGED_UNQUALIFIED,
 };
 
 enum class VulkanWaylandStoragePrecision
@@ -64,9 +67,13 @@ enum class VulkanWaylandSemanticAuthority
   KODI_WAYLAND_IMAGE_DESCRIPTION,
 };
 
-enum class VulkanWaylandWsiColorAuthority
+//! Whether VK_EXT_swapchain_colorspace was enabled on the instance that queried the surface.
+//! UNKNOWN keeps the historical pass-through-only qualification.
+enum class VulkanSwapchainColorSpaceExtension
 {
-  PASS_THROUGH_NONE,
+  UNKNOWN,
+  ABSENT,
+  ENABLED,
 };
 
 struct VulkanWaylandSurfaceSnapshot
@@ -74,6 +81,8 @@ struct VulkanWaylandSurfaceSnapshot
   uint64_t generation{0};
   VkSurfaceCapabilitiesKHR capabilities{};
   std::vector<VkSurfaceFormatKHR> formats;
+  VulkanSwapchainColorSpaceExtension colorSpaceExtension{
+      VulkanSwapchainColorSpaceExtension::UNKNOWN};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -129,6 +138,27 @@ struct VulkanWaylandOutputRealizationResult
   }
 };
 
+enum class VulkanWaylandWsiColorAuthorityStatus
+{
+  RESOLVED,
+  //! No pass-through, and no capability set that establishes another authority.
+  PASS_THROUGH_UNAVAILABLE,
+  //! Reported colour spaces contradict the recorded extension state.
+  INCONSISTENT_SURFACE_FACTS,
+};
+
+struct VulkanWaylandWsiColorAuthorityResolution
+{
+  VulkanWaylandWsiColorAuthorityStatus status{
+      VulkanWaylandWsiColorAuthorityStatus::PASS_THROUGH_UNAVAILABLE};
+  std::optional<VulkanWaylandWsiColorAuthority> authority;
+};
+
+//! Pure: select the surface's colour authority from observed WSI capability. One authority is
+//! resolved per surface snapshot, so SDR and PQ realizations on the same surface always agree.
+[[nodiscard]] VulkanWaylandWsiColorAuthorityResolution ResolveVulkanWaylandWsiColorAuthority(
+    const VulkanWaylandSurfaceSnapshot& surface) noexcept;
+
 enum class VulkanWaylandPqRepresentationCurrentness
 {
   CURRENT,
@@ -138,6 +168,7 @@ enum class VulkanWaylandPqRepresentationCurrentness
   OPAQUE_COMPOSITE_UNSUPPORTED,
   EXTENT_CHANGED,
   IMAGE_COUNT_CHANGED,
+  WSI_COLOR_AUTHORITY_CHANGED,
 };
 
 [[nodiscard]] VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
@@ -145,7 +176,8 @@ enum class VulkanWaylandPqRepresentationCurrentness
     const VulkanWaylandSurfaceSnapshot& surface) noexcept;
 
 //! Resolve the format-only portion for the already-qualified internal PQ contract.
-//! It intentionally selects only A2B10G10R10 + PASS_THROUGH and never attaches it.
+//! It selects only A2B10G10R10 paired with the surface's Kodi-owned colour authority and never
+//! attaches it.
 [[nodiscard]] VulkanWaylandOutputRealizationResult ResolveVulkanWaylandPqOutputRealization(
     KODI::VIDEO::OutputColorRange range,
     uint8_t channelDepth,

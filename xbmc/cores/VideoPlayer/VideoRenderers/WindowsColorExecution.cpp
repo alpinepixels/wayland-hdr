@@ -234,7 +234,8 @@ RendererQualifiedExecutionAdmission AdmitWindowsQualifiedExecution(
 
   return {RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
           RendererQualifiedExecutionRejection::NONE, request.identity, request.handle,
-          request.rendererGeneration, request.rendererExecutionGeneration, std::nullopt};
+          request.rendererGeneration, request.rendererExecutionGeneration, std::nullopt,
+          std::nullopt};
 }
 
 WindowsColorExecutionIntentResult ResolveWindowsColorExecutionIntent(

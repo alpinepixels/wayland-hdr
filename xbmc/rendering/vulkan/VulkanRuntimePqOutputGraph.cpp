@@ -444,7 +444,7 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecuteCompositi
   VulkanPqOutputRequest request{std::move(source.lease), source.view, source.signalEnvelope,
                                transform, outputTransformGeneration, descriptor->Binding(),
                                source.videoSourceIdentity, source.workTicket, {},
-                               source.guiContentIdentity};
+                               source.guiContentIdentity, source.fieldOutputOperation};
   KODI::UTILS::FlightVideoSpan executorSpan{
       KODI::UTILS::FlightVideoStage::PQ_EXECUTOR_EXECUTE, traceIdentity};
   const auto status = m_executor->Execute(std::move(request));
@@ -589,7 +589,8 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
   VulkanPqOutputRequest request{{}, source.view, source.signalEnvelope, transform,
                                 outputTransformGeneration, descriptor->Binding(),
                                 source.videoSourceIdentity, source.workTicket,
-                                std::move(readLease), source.guiContentIdentity};
+                                std::move(readLease), source.guiContentIdentity,
+                                source.fieldOutputOperation};
   const auto status = m_executor->Execute(std::move(request));
   m_lastPendingExecutorStatus = status;
   if (status != VulkanPqOutputExecutorStatus::SUCCESS)
@@ -737,7 +738,7 @@ VulkanRuntimePqOutputGraph::ExecutePendingGuiOnlyComposition(
   VulkanPqOutputRequest request{{}, source.view, source.signalEnvelope, transform,
                                 outputTransformGeneration, descriptor->Binding(),
                                 std::nullopt, std::nullopt, std::move(readLease),
-                                source.guiContentIdentity};
+                                source.guiContentIdentity, std::nullopt};
   const auto status = m_executor->Execute(std::move(request));
   if (status != VulkanPqOutputExecutorStatus::SUCCESS)
   {
@@ -1052,7 +1053,8 @@ bool VulkanRuntimePqOutputGraph::RetireCompletedVideoOutputForDisposition(
       handle.imageGeneration,
       handle.executionContext.contextGeneration,
       current->candidate.value,
-      current->runtimeGeneration};
+      current->runtimeGeneration,
+      current->fieldOutputOperation};
   if (!disposition.IsFor(*current->workTicket, exactOutput))
     return false;
 

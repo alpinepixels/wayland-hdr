@@ -95,6 +95,58 @@ VkSurfaceFormatKHR Format(VkFormat format,
 {
   return {format, colorSpace};
 }
+
+VulkanWaylandSurfaceSnapshot CapabilitySurface(VulkanSwapchainColorSpaceExtension extension,
+                                               std::initializer_list<VkSurfaceFormatKHR> formats)
+{
+  auto value = Surface(formats);
+  value.colorSpaceExtension = extension;
+  value.capabilities.currentExtent = {1920, 1080};
+  value.capabilities.minImageCount = 1;
+  return value;
+}
+
+// RADV/ANV on a colour-managed compositor: pass-through offered beside named colour spaces.
+VulkanWaylandSurfaceSnapshot MesaNativeSurface()
+{
+  return CapabilitySurface(
+      VulkanSwapchainColorSpaceExtension::ENABLED,
+      {Format(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
+       Format(VK_FORMAT_B8G8R8A8_UNORM), Format(VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+       Format(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT)});
+}
+
+// A driver without VK_EXT_swapchain_colorspace on Linux: SRGB_NONLINEAR is the only colour space.
+VulkanWaylandSurfaceSnapshot MissingExtensionSurface()
+{
+  return CapabilitySurface(
+      VulkanSwapchainColorSpaceExtension::ABSENT,
+      {Format(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
+       Format(VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
+       Format(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)});
+}
+
+// A WSI layer that signals HDR itself (Gamescope-style): named HDR colour spaces, no pass-through.
+VulkanWaylandSurfaceSnapshot WsiManagedSurface()
+{
+  return CapabilitySurface(
+      VulkanSwapchainColorSpaceExtension::ENABLED,
+      {Format(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
+       Format(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
+       Format(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT)});
+}
+
+VulkanWaylandPresentationRepresentation PqRepresentationFor(
+    const VulkanWaylandOutputRealization& realization)
+{
+  return {MakeVulkanWaylandPresentationFormatContract(realization),
+          realization.format,
+          realization.colorSpace,
+          {1920, 1080},
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+          2,
+          VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR};
+}
 } // namespace
 
 TEST(VulkanWaylandOutputRealizationTest, SdrEightBitSelectsUnorm)
@@ -479,4 +531,174 @@ TEST(VulkanWaylandOutputRealizationTest, InvalidContractFailsClosed)
                 contract, Surface({Format(VK_FORMAT_B8G8R8A8_UNORM)}))
                 .status,
             VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, MesaPassThroughIsKodiOwned)
+{
+  const auto resolved = ResolveVulkanWaylandWsiColorAuthority(MesaNativeSurface());
+  ASSERT_EQ(resolved.status, VulkanWaylandWsiColorAuthorityStatus::RESOLVED);
+  EXPECT_EQ(resolved.authority, VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, MissingExtensionResolvesToUnmanagedSrgb)
+{
+  const auto resolved = ResolveVulkanWaylandWsiColorAuthority(MissingExtensionSurface());
+  ASSERT_EQ(resolved.status, VulkanWaylandWsiColorAuthorityStatus::RESOLVED);
+  EXPECT_EQ(resolved.authority, VulkanWaylandWsiColorAuthority::SRGB_UNMANAGED_NONE);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, NamedHdrWithoutPassThroughIsWsiManaged)
+{
+  const auto resolved = ResolveVulkanWaylandWsiColorAuthority(WsiManagedSurface());
+  ASSERT_EQ(resolved.status, VulkanWaylandWsiColorAuthorityStatus::RESOLVED);
+  EXPECT_EQ(resolved.authority, VulkanWaylandWsiColorAuthority::WSI_MANAGED);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, ExtensionWithOnlySrgbIsUnavailable)
+{
+  // The extension is enabled, so SRGB_NONLINEAR is a real sRGB promise rather than the only
+  // option: Kodi cannot assume the WSI leaves the surface undescribed.
+  const auto resolved = ResolveVulkanWaylandWsiColorAuthority(CapabilitySurface(
+      VulkanSwapchainColorSpaceExtension::ENABLED,
+      {Format(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)}));
+  EXPECT_EQ(resolved.status, VulkanWaylandWsiColorAuthorityStatus::PASS_THROUGH_UNAVAILABLE);
+  EXPECT_FALSE(resolved.authority);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, ContradictoryFactsFailClosed)
+{
+  const auto resolved = ResolveVulkanWaylandWsiColorAuthority(CapabilitySurface(
+      VulkanSwapchainColorSpaceExtension::ABSENT,
+      {Format(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
+       Format(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT)}));
+  EXPECT_EQ(resolved.status, VulkanWaylandWsiColorAuthorityStatus::INCONSISTENT_SURFACE_FACTS);
+  EXPECT_EQ(ResolveVulkanWaylandOutputRealization(
+                Contract(),
+                CapabilitySurface(
+                    VulkanSwapchainColorSpaceExtension::ABSENT,
+                    {Format(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_HDR10_ST2084_EXT)}))
+                .status,
+            VulkanWaylandOutputRealizationStatus::SURFACE_FACTS_INVALID);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, UnknownExtensionStateKeepsPassThroughOnlyQualification)
+{
+  EXPECT_EQ(ResolveVulkanWaylandWsiColorAuthority(
+                Surface({Format(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)}))
+                .status,
+            VulkanWaylandWsiColorAuthorityStatus::PASS_THROUGH_UNAVAILABLE);
+  EXPECT_EQ(ResolveVulkanWaylandWsiColorAuthority(
+                Surface({Format(VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                VK_COLOR_SPACE_HDR10_ST2084_EXT)}))
+                .status,
+            VulkanWaylandWsiColorAuthorityStatus::PASS_THROUGH_UNAVAILABLE);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, MesaSdrAndPqKeepPassThrough)
+{
+  const auto surface = MesaNativeSurface();
+  const auto sdr = ResolveVulkanWaylandOutputRealization(Contract(), surface);
+  const auto pq =
+      ResolveVulkanWaylandPqOutputRealization(OutputColorRange::FULL, 10, Context(), surface);
+  ASSERT_TRUE(sdr.IsValid());
+  ASSERT_TRUE(pq.IsValid());
+  EXPECT_EQ(sdr.realization->colorSpace, VK_COLOR_SPACE_PASS_THROUGH_EXT);
+  EXPECT_EQ(pq.realization->colorSpace, VK_COLOR_SPACE_PASS_THROUGH_EXT);
+  EXPECT_EQ(sdr.realization->wsiColorAuthority, pq.realization->wsiColorAuthority);
+  EXPECT_EQ(sdr.realization->semanticAuthority,
+            VulkanWaylandSemanticAuthority::KODI_WAYLAND_IMAGE_DESCRIPTION);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, MissingExtensionQualifiesSdrAndPqWithKodiDescription)
+{
+  const auto surface = MissingExtensionSurface();
+  const auto sdr = ResolveVulkanWaylandOutputRealization(Contract(), surface);
+  ASSERT_TRUE(sdr.IsValid());
+  EXPECT_EQ(sdr.realization->format, VK_FORMAT_B8G8R8A8_UNORM);
+  EXPECT_EQ(sdr.realization->colorSpace, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+  EXPECT_EQ(sdr.realization->wsiColorAuthority,
+            VulkanWaylandWsiColorAuthority::SRGB_UNMANAGED_NONE);
+  EXPECT_EQ(sdr.realization->semanticAuthority,
+            VulkanWaylandSemanticAuthority::KODI_WAYLAND_IMAGE_DESCRIPTION);
+  const auto sdrContract = MakeVulkanWaylandPresentationFormatContract(*sdr.realization);
+  EXPECT_TRUE(sdrContract.IsValidFor(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR));
+  EXPECT_FALSE(sdrContract.IsValidFor(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_PASS_THROUGH_EXT));
+
+  const auto pq =
+      ResolveVulkanWaylandPqOutputRealization(OutputColorRange::LIMITED, 10, Context(), surface);
+  ASSERT_TRUE(pq.IsValid());
+  EXPECT_EQ(pq.realization->format, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(pq.realization->colorSpace, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+  EXPECT_EQ(pq.realization->wsiColorAuthority, sdr.realization->wsiColorAuthority);
+  EXPECT_TRUE(pq.realization->explicitTransfer);
+  const auto representation = PqRepresentationFor(*pq.realization);
+  ASSERT_TRUE(representation.IsValid());
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, surface),
+            VulkanWaylandPqRepresentationCurrentness::CURRENT);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, MissingExtensionStillRequiresPackedTenBitForPq)
+{
+  const auto surface = CapabilitySurface(
+      VulkanSwapchainColorSpaceExtension::ABSENT,
+      {Format(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
+       Format(VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)});
+  EXPECT_EQ(
+      ResolveVulkanWaylandPqOutputRealization(OutputColorRange::FULL, 10, Context(), surface)
+          .status,
+      VulkanWaylandOutputRealizationStatus::PQ_ALTERNATE_FORMAT_UNQUALIFIED);
+  EXPECT_EQ(ResolveVulkanWaylandOutputRealization(
+                Contract(), CapabilitySurface(VulkanSwapchainColorSpaceExtension::ABSENT,
+                                              {Format(VK_FORMAT_B8G8R8A8_SRGB,
+                                                      VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)}))
+                .status,
+            VulkanWaylandOutputRealizationStatus::NO_COMPATIBLE_FORMAT);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, WsiManagedFailsClosedForSdrAndPq)
+{
+  const auto surface = WsiManagedSurface();
+  EXPECT_EQ(ResolveVulkanWaylandOutputRealization(Contract(), surface).status,
+            VulkanWaylandOutputRealizationStatus::WSI_COLOR_MANAGED_UNQUALIFIED);
+  EXPECT_EQ(ResolveVulkanWaylandOutputRealization(Contract(OutputEncoding::PQ_BT2020, 10), surface)
+                .status,
+            VulkanWaylandOutputRealizationStatus::WSI_COLOR_MANAGED_UNQUALIFIED);
+  EXPECT_EQ(
+      ResolveVulkanWaylandPqOutputRealization(OutputColorRange::FULL, 10, Context(), surface)
+          .status,
+      VulkanWaylandOutputRealizationStatus::WSI_COLOR_MANAGED_UNQUALIFIED);
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, ContractNeverPairsAcrossAuthorities)
+{
+  VulkanWaylandPresentationFormatContract contract;
+  contract.wsiColorAuthority = VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE;
+  EXPECT_TRUE(contract.IsValidFor(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_PASS_THROUGH_EXT));
+  EXPECT_FALSE(contract.IsValidFor(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR));
+  contract.wsiColorAuthority = VulkanWaylandWsiColorAuthority::WSI_MANAGED;
+  for (const auto colorSpace :
+       {VK_COLOR_SPACE_PASS_THROUGH_EXT, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+        VK_COLOR_SPACE_HDR10_ST2084_EXT})
+    EXPECT_FALSE(contract.IsValidFor(VK_FORMAT_B8G8R8A8_UNORM, colorSpace));
+  EXPECT_FALSE(KodiOwnedVulkanWaylandColorSpace(VulkanWaylandWsiColorAuthority::WSI_MANAGED));
+}
+
+TEST(VulkanWaylandWsiColorAuthorityTest, AuthorityChangeInvalidatesPreparedPqRepresentation)
+{
+  const auto unmanaged = ResolveVulkanWaylandPqOutputRealization(OutputColorRange::FULL, 10,
+                                                                 Context(), MissingExtensionSurface());
+  ASSERT_TRUE(unmanaged.IsValid());
+  const auto representation = PqRepresentationFor(*unmanaged.realization);
+  ASSERT_TRUE(representation.IsValid());
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, MesaNativeSurface()),
+            VulkanWaylandPqRepresentationCurrentness::WSI_COLOR_AUTHORITY_CHANGED);
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, WsiManagedSurface()),
+            VulkanWaylandPqRepresentationCurrentness::WSI_COLOR_AUTHORITY_CHANGED);
+
+  const auto passThrough = ResolveVulkanWaylandPqOutputRealization(OutputColorRange::FULL, 10,
+                                                                   Context(), MesaNativeSurface());
+  ASSERT_TRUE(passThrough.IsValid());
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(PqRepresentationFor(*passThrough.realization),
+                                                              MissingExtensionSurface()),
+            VulkanWaylandPqRepresentationCurrentness::WSI_COLOR_AUTHORITY_CHANGED);
 }

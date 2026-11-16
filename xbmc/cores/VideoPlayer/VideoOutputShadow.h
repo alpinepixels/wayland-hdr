@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <array>
 #include <optional>
 #include <deque>
 #include <mutex>
@@ -918,6 +919,10 @@ private:
   bool m_baselineAdoptionDecisionLogged{false};
   std::optional<VideoOutputShadowClassification> m_lastLoggedClassification;
   std::optional<VideoOutputShadowReason> m_lastLoggedReason;
+  // One log per changed coordinator-readiness state for a transition. This is diagnostic only;
+  // owner bindings and their exact qualification remain authoritative.
+  std::array<uint64_t, 6> m_lastCoordinatorReadinessDiagnosticKey{};
+  bool m_lastCoordinatorReadinessDiagnosticKeyValid{};
 };
 
 // Application-presentation-lifetime owner for the existing output transition

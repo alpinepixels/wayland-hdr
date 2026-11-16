@@ -945,6 +945,146 @@ TEST(TestVulkanSignalEnvelopePolicy, LimitedRangeYuvProducesFiniteLinearEnvelope
   EXPECT_TRUE(std::isfinite(decision.envelope.maximumLinearComponent));
 }
 
+namespace
+{
+constexpr VideoReconstructionGainQualification BobGainEvidence{
+    2.3823, 0x5678, true, VideoReconstructionFieldOperation::BOB_LINE_AVERAGE};
+
+VideoColorRenderRequest BobSdrRequest(const VideoSourceColorState& source,
+                                      VideoScanDeinterlaceIntent intent)
+{
+  auto request = QualifiedSdrRequest(source);
+  request.scanMode = SourceScanMode::INTERLACED;
+  const auto sourceScan = MakeVideoSourceScanStateFromFrame(true, true);
+  request.fieldRequirement = MakeVideoFieldProcessingRequirement(
+      sourceScan, MakeVideoExecutionScanStateFromSource(sourceScan),
+      MakeVideoSourceTemporalState(25, 1, false, false, 0), intent, request.identity,
+      2'000'000);
+  return request;
+}
+} // namespace
+
+TEST(TestVulkanSignalEnvelopePolicy, AuthorizedBobFieldPassKeepsTheSdrDirectYuvEnvelope)
+{
+  const auto source = YuvSdrSource();
+  const auto progressive = ResolveVideoSignalEnvelopePolicy(
+      source, QualifiedSdrRequest(source), GainEvidence, 1920, 1080, true, 18);
+  ASSERT_TRUE(progressive.IsQualified());
+
+  const auto request = BobSdrRequest(source, VideoScanDeinterlaceIntent::RENDER_BOB);
+  ASSERT_TRUE(request.IsGenerationQualified());
+  // A Bob field pass is never a FULL/FRAME realisation; the producer passes
+  // fullFrame=false and the operation evidence carries the qualification.
+  const auto decision =
+      ResolveVideoSignalEnvelopePolicy(source, request, BobGainEvidence, 1920, 1080, false, 21);
+  ASSERT_TRUE(decision.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
+  EXPECT_TRUE(decision.diagnostics.fieldOperationBobLineAverage);
+  EXPECT_TRUE(decision.diagnostics.fieldOperationAuthorized);
+  EXPECT_EQ(decision.identity.kind,
+            LinearSignalEnvelopePolicyKind::SDR_DIRECT_YUV_BOB_LINE_AVERAGE);
+  EXPECT_EQ(decision.identity.executionQualificationIdentity,
+            BobGainEvidence.qualificationIdentity);
+  EXPECT_TRUE(decision.envelope.IsAssociatedWith(21));
+  EXPECT_FALSE(decision.envelope.IsAssociatedWith(18));
+  // Convex line averaging keeps the per-plane code intervals, so the proven
+  // range is exactly the progressive one: same bounds, units and white.
+  EXPECT_FLOAT_EQ(decision.envelope.minimumLinearComponent,
+                  progressive.envelope.minimumLinearComponent);
+  EXPECT_FLOAT_EQ(decision.envelope.maximumLinearComponent,
+                  progressive.envelope.maximumLinearComponent);
+  EXPECT_FLOAT_EQ(decision.envelope.sdrReferenceWhiteNits,
+                  progressive.envelope.sdrReferenceWhiteNits);
+  EXPECT_EQ(decision.envelope.domain.primaries, progressive.envelope.domain.primaries);
+  EXPECT_EQ(decision.envelope.domain.transfer, progressive.envelope.domain.transfer);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, InterlacedInputWithoutBobEvidenceStaysUnknown)
+{
+  const auto source = YuvSdrSource();
+  const auto request = BobSdrRequest(source, VideoScanDeinterlaceIntent::RENDER_BOB);
+  // Scan category alone never qualifies: whole-frame evidence for interlaced
+  // input (weave, or an unattested operation) is rejected.
+  for (const bool fullFrame : {true, false})
+  {
+    const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
+                                                           1080, fullFrame, 21);
+    EXPECT_FALSE(decision.IsQualified());
+    EXPECT_FALSE(decision.envelope.IsKnown());
+    EXPECT_EQ(decision.diagnostics.failure,
+              VideoSignalEnvelopeQualificationFailure::SCAN_UNSUPPORTED);
+  }
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, BobEvidenceRequiresRenderManagerBobAuthorization)
+{
+  const auto source = YuvSdrSource();
+
+  // Progressive request: Bob evidence contradicts the authorised operation.
+  const auto progressive = ResolveVideoSignalEnvelopePolicy(
+      source, QualifiedSdrRequest(source), BobGainEvidence, 1920, 1080, false, 21);
+  EXPECT_FALSE(progressive.IsQualified());
+  EXPECT_EQ(progressive.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::SCAN_UNSUPPORTED);
+
+  // Interlaced, but RenderManager authorised a different method.
+  for (const auto intent :
+       {VideoScanDeinterlaceIntent::RENDER_BLEND, VideoScanDeinterlaceIntent::OTHER})
+  {
+    const auto request = BobSdrRequest(source, intent);
+    const auto decision =
+        ResolveVideoSignalEnvelopePolicy(source, request, BobGainEvidence, 1920, 1080, false, 21);
+    // Whether the request is rejected structurally or at the operation gate,
+    // Bob evidence must not produce a known envelope for another method.
+    EXPECT_FALSE(decision.IsQualified());
+    EXPECT_FALSE(decision.envelope.IsKnown());
+    EXPECT_FALSE(decision.diagnostics.fieldOperationAuthorized);
+  }
+
+  // Interlaced without a supplied field requirement.
+  auto unsupplied = QualifiedSdrRequest(source);
+  unsupplied.scanMode = SourceScanMode::INTERLACED;
+  const auto noRequirement = ResolveVideoSignalEnvelopePolicy(
+      source, unsupplied, BobGainEvidence, 1920, 1080, false, 21);
+  EXPECT_FALSE(noRequirement.IsQualified());
+  EXPECT_FALSE(noRequirement.envelope.IsKnown());
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, BobEnvelopeKeepsGeometryAndRouteRequirements)
+{
+  const auto source = YuvSdrSource();
+  const auto request = BobSdrRequest(source, VideoScanDeinterlaceIntent::RENDER_BOB);
+
+  const auto scaled =
+      ResolveVideoSignalEnvelopePolicy(source, request, BobGainEvidence, 1280, 720, false, 21);
+  EXPECT_FALSE(scaled.IsQualified());
+  EXPECT_EQ(scaled.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::GEOMETRY_UNSUPPORTED);
+
+  auto cropped = source;
+  cropped.layout.cropTop = 2;
+  auto croppedRequest = BobSdrRequest(cropped, VideoScanDeinterlaceIntent::RENDER_BOB);
+  const auto croppedDecision = ResolveVideoSignalEnvelopePolicy(
+      cropped, croppedRequest, BobGainEvidence, 1920, 1080, false, 21);
+  EXPECT_FALSE(croppedDecision.IsQualified());
+
+  // SDR->PQ keeps its progressive-only contract.
+  auto toPq = QualifiedSdrToPqRequest(source);
+  toPq.scanMode = SourceScanMode::INTERLACED;
+  toPq.fieldRequirement = request.fieldRequirement;
+  const auto pq =
+      ResolveVideoSignalEnvelopePolicy(source, toPq, BobGainEvidence, 1920, 1080, false, 21);
+  EXPECT_FALSE(pq.IsQualified());
+  EXPECT_FALSE(pq.envelope.IsKnown());
+
+  // RGB has no qualified Bob kind.
+  const auto rgb = RgbSdrSource();
+  const auto rgbDecision = ResolveVideoSignalEnvelopePolicy(
+      rgb, BobSdrRequest(rgb, VideoScanDeinterlaceIntent::RENDER_BOB), BobGainEvidence, 1920,
+      1080, false, 21);
+  EXPECT_FALSE(rgbDecision.IsQualified());
+}
+
 TEST(TestVulkanSignalEnvelopePolicy, HostShapeTenBitLsbInSixteenBitSourceQualifies)
 {
   const auto source = HostShapeTenBitYuvSource();

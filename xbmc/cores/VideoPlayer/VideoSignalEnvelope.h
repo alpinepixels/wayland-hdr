@@ -32,14 +32,45 @@ inline constexpr double HDR10_PQ_OUTPUT_MAX_NITS = 10000.0;
                                               : component;
 }
 
+// Field operation the backend execution layer attests it actually ran as part
+// of the qualified reconstruction. This is execution evidence established by
+// the processing layer from the parameters it handed to the backend, not a
+// presentation choice: RenderManager authorises the deinterlace method, the
+// backend reports which operation realised it, and the semantic policy checks
+// that the two agree before it derives the resulting envelope.
+enum class VideoReconstructionFieldOperation
+{
+  // Whole-frame sampling; no field operation ran.
+  NONE,
+  // Current field lines unmodified; each missing line is the equal-weight
+  // average of its two neighbouring same-field lines, per plane and in the
+  // source code domain, before any colour conversion. Convex, gain 1.
+  BOB_LINE_AVERAGE,
+};
+
+[[nodiscard]] constexpr const char* VideoReconstructionFieldOperationName(
+    VideoReconstructionFieldOperation operation) noexcept
+{
+  switch (operation)
+  {
+    case VideoReconstructionFieldOperation::NONE:
+      return "NONE";
+    case VideoReconstructionFieldOperation::BOB_LINE_AVERAGE:
+      return "BOB_LINE_AVERAGE";
+  }
+  return "UNKNOWN";
+}
+
 // Backend execution layers may provide a compact, opaque qualification for
-// reconstruction behavior. Semantic policy consumes only the numeric gain
-// and identity; it does not interpret backend filter configuration.
+// reconstruction behavior. Semantic policy consumes only the numeric gain,
+// identity and the attested field operation; it does not interpret backend
+// filter configuration.
 struct VideoReconstructionGainQualification
 {
   double maximumGain{};
   uint64_t qualificationIdentity{};
   bool valid{false};
+  VideoReconstructionFieldOperation fieldOperation{VideoReconstructionFieldOperation::NONE};
 
   [[nodiscard]] bool IsValid() const noexcept
   {

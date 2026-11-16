@@ -36,6 +36,7 @@ struct VulkanCompletedPqOutput
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
   uint64_t publicationGeneration{};
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -53,6 +54,12 @@ struct VulkanCompletedPqOutput
            (!guiContentIdentity || guiContentIdentity->IsValid()) &&
            (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
                             workTicket->source == *videoSourceIdentity)) &&
+           (!fieldOutputOperation ||
+            (videoSourceIdentity && workTicket && fieldOutputOperation->IsValid() &&
+             fieldOutputOperation->source == *videoSourceIdentity &&
+             fieldOutputOperation->runtimeGeneration == runtimeGeneration &&
+             fieldOutputOperation->rendererExecutionGeneration ==
+                 workTicket->rendererExecutionGeneration)) &&
            signalEnvelope.IsValid() &&
            alpha == VulkanPqOutputAlphaContract::OPAQUE &&
            signalEnvelope.targetGeneration == view.handle.targetGeneration &&
