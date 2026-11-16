@@ -8,6 +8,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/DVDClock.h"
+#include "cores/VideoPlayer/test/RendererExecutionGenerationTestAccess.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -17,30 +18,6 @@
 #include <gtest/gtest.h>
 
 using namespace KODI::VIDEO::LIBPLACEBO;
-
-class CTestRendererExecutionGenerationAccess
-{
-public:
-  static RendererExecutionBindResult BindExecutionGeneration(CRenderManager& manager,
-                                                             CBaseRenderer& renderer)
-  {
-    std::unique_lock lifecycleLock(manager.m_rendererLifecycleMutex);
-    std::unique_lock stateLock(manager.m_statelock);
-    return manager.PublishRendererExecutionLifetimeLocked(renderer);
-  }
-
-  static bool SetRenderer(CRenderManager& manager, CBaseRenderer* renderer)
-  {
-    return manager.SetRendererForLifecycleTest(renderer, true);
-  }
-
-  static uint64_t CurrentGeneration(const CRenderManager& manager)
-  {
-    return manager.m_rendererExecutionGeneration;
-  }
-
-  static CBaseRenderer* CurrentRenderer(const CRenderManager& manager) { return manager.m_pRenderer; }
-};
 
 namespace
 {

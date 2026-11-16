@@ -7,19 +7,11 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 #include "cores/VideoPlayer/DVDClock.h"
+#include "cores/VideoPlayer/test/RendererExecutionGenerationTestAccess.h"
 
 #include <gtest/gtest.h>
 
 #include <optional>
-class CTestRendererExecutionGenerationAccess
-{
-public:
-  static bool SetRenderer(CRenderManager& manager, CBaseRenderer* renderer)
-  {
-    return manager.SetRendererForLifecycleTest(renderer, true);
-  }
-};
-
 namespace
 {
 
