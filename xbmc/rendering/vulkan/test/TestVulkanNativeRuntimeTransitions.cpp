@@ -520,6 +520,18 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     const JoinedScenarioConfiguration& scenario,
     JoinedScenarioObservations* observations = nullptr)
 {
+  // Joined lifecycle map:
+  //   1. Project the immutable typed scenario and establish fixture-owned observations/bindings.
+  //   2. Build and initially adopt GUI_ONLY output, including startup supersession variants.
+  //   3. Exercise startup reconfiguration, callback pacing and pre-frame video admission.
+  //   4. Prepare/qualify source-scoped successors and their exact candidate execution authority.
+  //   5. Drive the first-presentation transaction through WSI submission and feedback retries.
+  //   6. Retire the predecessor, then exercise reverse GUI_ONLY and steady VIDEO_GUI progression.
+  //   7. Verify multi-frame composition, output publication, supersession and terminal ownership.
+  //
+  // These are lifecycle sections, not independent fixtures: callback storage, controller state,
+  // fatal-assertion scope and owner-thread progression intentionally span them. Keep presentation
+  // submission, callback delivery/consumption, promotion and retirement as separate observations.
   const JoinedScenarioMode scenarioMode = scenario.mode;
   const auto initialPqSupersession = ResolveInitialPqSupersessionCase(scenarioMode);
   const auto initialFpaSupersession = ResolveInitialFpaSupersessionCase(scenarioMode);
@@ -616,6 +628,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   const auto qualifyStopBaselineAdoption = scenario.guiRecovery.qualifyStopBaselineAdoption;
   const auto qualifyStablePromotedGuiRuntime = scenario.guiRecovery.qualifyStablePromotedGuiRuntime;
 
+  // Fixture-owned graph, GUI participant and callback state is bound before system setup and must
+  // remain alive through the system's teardown path, including scenario-specific early exits.
   namespace VTEST = KODI::RENDERING::VULKAN::TEST;
   using namespace KODI::VIDEO;
   using namespace KODI::WINDOWING;
@@ -756,6 +770,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
   CScopedApplicationPresentationPolicy applicationPolicyScope(system.SupportsHDRGuiOutput());
   auto& applicationPolicy = applicationPolicyScope.Get();
+  // Initial GUI_ONLY output and runtime adoption. Startup FPA creation is preparation evidence;
+  // only the later exact feedback path establishes physical-current authority.
   const auto startupRequest = initialPqStartup
                                   ? applicationPolicy
                                         .SetGuiOutputMode(GuiOutputMode::HDR,
@@ -1383,6 +1399,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(state.swapchainCreates, swapchainsBeforeGuiPq);
     EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
         system, *startupFpa));
+    // Initial candidate supersession variants distinguish claimed, submitted and materialized
+    // work; each retains its original cancellation and resource-lifetime assertions.
     if (initialPqSupersession != InitialPqSupersessionCase::NONE)
     {
       // PQ uses its dedicated presentation graph; the first target can therefore be superseded
@@ -2077,6 +2095,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   startupFeedback.expectedAuthorityIdentity = startupFpa->feedbackProvenanceIdentity;
   InstallExactStartupFeedbackAssociation(system, startupFeedback);
   bool callbackPermissionReady = true;
+  // Startup completion and reconfiguration qualification. The environment/Bob path deliberately
+  // keeps its own owner-thread refresh and retained-picture checks before normal admission.
   if (qualifyNonblockingCallbackGate)
   {
     WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
@@ -3501,6 +3521,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   // Signal that exact predecessor image release before the later PQ successor attempts
   // destructive surface activation.
   state.presentFenceStatus = VK_SUCCESS;
+  // Callback pacing controls are independent from decoded-picture admission. Keep their
+  // no-acquire retry cases ahead of the video-startup paths they qualify.
   if (callbackPacing != CallbackPacingCase::NONE)
   {
     if (callbackPacing == CallbackPacingCase::STEADY_SDR)
@@ -3625,6 +3647,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   const auto startupCoordinatorOwner =
       transitionService.Observer().Coordinator().GetActive()->ownerIdentity;
 
+  // Source-scoped video startup and successor preparation: establish the exact request, source,
+  // candidate target and policy before the later execution/presentation authority checks.
   if (qualifyNativeVideoAdmissionAtStartup)
   {
     ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(system, recipe));
@@ -4594,6 +4618,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       return;
     }
 
+    // HDR source intent is a separate successor route from native SDR preparation; retain its
+    // own output-policy and exact source/correlation checks.
     if (qualifyHdr10IntentAfterStartupAdmission)
     {
       ASSERT_EQ(startupRequest.domain, RuntimeOutputDomain::SDR);
@@ -5049,6 +5075,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(*exactCandidateCorrelation,
                 transitionService.Observer().Coordinator().Correlate(
                     correlatedPending->transitionGeneration));
+      // The prepared successor can consume only its own pending transition and exact frame
+      // authorization; unrelated output correlations remain ineligible.
       if (qualifyOwnPendingVideoTransitionAdmission)
       {
         qualifyOwnPendingVideoTransitionAdmission = false;
@@ -5419,6 +5447,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_TRUE(hdrReadyOutput->workTicket);
 
       constexpr uint64_t hdrVideoFeedbackId = 9801;
+      // Exact frame admission and output-permit qualification. A completed target/work ticket is
+      // still distinct from the one-shot permit and from native presentation feedback.
       if (qualifyPresentationPermitRevocation)
       {
         const auto presentsBeforeRevocation = state.presents;
@@ -6595,7 +6625,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ArmStagedRuntimeOutputCandidate(
       system, admittedScope, wrongCorrelation));
 
-  // Prove the Slice 2A endpoint before allowing the controller's next normal progress call.
+  // Candidate execution handoff remains owner-thread controlled. Prove the Slice 2A endpoint
+  // before allowing the controller's next normal progress call.
   const auto finalPta = system.GetPresentationTargetAuthority().Snapshot();
   ASSERT_TRUE(finalPta.active);
   ASSERT_TRUE(finalPta.preparing);
@@ -7616,7 +7647,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 system, startupPta.active->generation, startupPta.active->identity),
             nullptr);
 
-  // Exercise the production first-present entry point with only the Wayland protocol boundary
+  // First-presentation transaction: exercise the production entry point with only the Wayland
+  // protocol boundary
   // replaced. The exact feedback id is created before the candidate native submission and is
   // associated with this FPA before the owner thread can process protocol events.
   constexpr uint64_t firstFeedbackId = 7001;
@@ -7996,6 +8028,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       system, *firstPresentation));
 
   uint64_t submittedFeedbackId = firstFeedbackId + 1;
+  // Feedback retry, shutdown and callback-race scenarios. Attempt identity may change on retry;
+  // the sealed candidate authority and predecessor physical state do not.
   if (HasRetryPresentationBeforeFinalOutcome(scenarioMode))
   {
     // Exercise shutdown after two exact retryable attempt failures. The authority, candidate,
@@ -8520,6 +8554,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   ASSERT_TRUE(afterReap.terminal);
   EXPECT_EQ(afterReap.terminal->generation, retiringGeneration);
 
+  // After the first candidate is PRESENTED and predecessor retirement is complete, NORMAL mode
+  // follows the queued reverse GUI_ONLY transition before steady video qualifications.
   if (scenarioMode == JoinedScenarioMode::NORMAL)
   {
     // The superseding application preference was deliberately queued while the exact PQ
@@ -9926,6 +9962,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(preservedCandidate->WaylandTarget()->SurfaceDomain(), sharedDomain);
   }
 
+  // Steady VIDEO_GUI path: bind the qualified producer/runtime fixture, then follow exact source
+  // identities through frame execution, composition, output admission and lifecycle completion.
   if (qualifyNativeVideoAdmission)
   {
     const bool expectVideoOnly =
@@ -11381,6 +11419,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     bool asyncCompositionPqQualified{false};
     bool asyncPqCompletionAwaitingOwner{false};
     bool heldVideoGuiComposition{false};
+    // Asynchronous composition qualification keeps producer completion, T publication and PQ
+    // output completion as separate stages under the same exact source/work identities.
     if (qualifyAsyncCompositionPqChain)
     {
       state.beforeCompositionDraw = [&state, candidateRuntime, source = picture.identity,
@@ -13079,6 +13119,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       return;
     }
 
+    // Multi-frame progression and replacement cases exercise output ordering, late completion,
+    // retained source ownership and supersession without changing the shared scheduler sequence.
     if (qualifyDistinctSourceOrdering)
     {
       auto* const mutablePqVideoCandidate = const_cast<VulkanRuntimeBundle*>(pqVideoCandidate);
@@ -19728,6 +19770,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_TRUE(videoSharedSurfaceDomain->IsValid());
     }
   }
+  // Terminal scenario observations run only after their lifecycle operations have completed;
+  // fixture-owned callback state remains inspectable until system teardown has finished.
   if (qualifyFutureTBeforeCurrentSelection)
   {
     EXPECT_TRUE(futureTCompletedWhileACurrent)
