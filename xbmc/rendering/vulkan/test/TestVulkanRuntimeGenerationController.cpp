@@ -751,8 +751,7 @@ public:
       if (failPqTargetPreparation)
         buildRecipe.outputImageApi.createImage = FailOutputImageCreate;
       auto& state = *states.back();
-      TEST::g_nativeGraphState = &state;
-      TEST::g_state = &state.draw;
+      TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
       state.surfaceExtent = snapshot.guiExtent;
       state.draw.maxImageExtent = {snapshot.guiExtent.width, snapshot.guiExtent.height, 1};
       auto nativeApis = TEST::NativeApis();
@@ -3306,8 +3305,7 @@ public:
       VulkanRuntimeBundle* predecessor) noexcept override
   {
     builtDrawableGenerations.push_back(snapshot.drawableGeneration.value);
-    TEST::g_nativeGraphState = &nativeState;
-    TEST::g_state = &nativeState.draw;
+    TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{nativeState};
     nativeState.surfaceExtent = snapshot.guiExtent;
     nativeState.draw.maxImageExtent = {snapshot.guiExtent.width, snapshot.guiExtent.height, 1};
     return VulkanNativeRuntimeBuilder::CreateFromRecipe(

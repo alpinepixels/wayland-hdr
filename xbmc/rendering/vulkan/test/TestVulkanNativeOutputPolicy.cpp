@@ -121,8 +121,7 @@ TEST(VulkanNativeOutputPolicyTest,
     resolvedOutput->presentationApi = nativeApis.presentation;
     return resolvedOutput;
   };
-  TEST::g_nativeGraphState = &state;
-  TEST::g_state = &state.draw;
+  TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
   const auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
       recipe, snapshot, resolver, nativeApis);
 
@@ -481,8 +480,7 @@ TEST(VulkanNativeOutputPolicyTest, MismatchedIntentGenerationIsRejectedBeforeRea
     return output;
   };
 
-  TEST::g_nativeGraphState = &state;
-  TEST::g_state = &state.draw;
+  TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
   const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
   const auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
       recipe, snapshot, resolver, TEST::NativeApis());

@@ -292,8 +292,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     return resolvedOutput;
   };
 
-  TEST::g_nativeGraphState = &state;
-  TEST::g_state = &state.draw;
+  TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
   const auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
       recipe, snapshot, resolver, nativeApis);
 
@@ -2526,8 +2525,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   candidateFacts.compositionImageApi = candidateRecipe.compositionImageApi;
   candidateFacts.compositionOffscreenApi = candidateRecipe.compositionOffscreenApi;
   candidateFacts.compositionApi = candidateRecipe.compositionApi;
-  TEST::g_nativeGraphState = &state;
-  TEST::g_state = &state.draw;
+  TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
   auto candidateBuild =
       VulkanNativeRuntimeBuilder::CreateCore(candidateFacts, TEST::NativeApis());
   ASSERT_TRUE(candidateBuild.Succeeded());
@@ -3120,8 +3118,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     return output;
   };
 
-  TEST::g_nativeGraphState = &state;
-  TEST::g_state = &state.draw;
+  TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
   const auto snapshot = TEST::GuiOnlySnapshot(recipe, 1);
   auto nativeApis = TEST::NativeApis();
   nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
@@ -3493,8 +3490,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
         system, candidate, native);
     return resolvedOutput;
   };
-  TEST::g_nativeGraphState = &state;
-  TEST::g_state = &state.draw;
+  TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
   const auto runtime3 = VulkanNativeRuntimeBuilder::CreateFromRecipe(
       recipe, snapshot3, resolver, TEST::NativeApis());
   ASSERT_TRUE(runtime3.Succeeded())

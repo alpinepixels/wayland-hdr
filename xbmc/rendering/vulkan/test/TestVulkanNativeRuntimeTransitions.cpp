@@ -17,6 +17,18 @@ private:
 struct JoinedNativeRuntimeFixtureState
 {
   KODI::RENDERING::VULKAN::TEST::NativeGraphState nativeGraph;
+  struct GuiSnapshotObservation
+  {
+    KODI::VIDEO::GuiCompositeParticipant participant;
+    bool exposed{true};
+    bool systemTeardownStarted{false};
+    bool testTeardownProbe{false};
+    unsigned int snapshotQueries{};
+    unsigned int teardownSnapshotQueries{};
+    unsigned int controllerProgressSnapshotQueries{};
+    unsigned int testTeardownProbeQueries{};
+    std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot> teardownSnapshot;
+  } guiSnapshot;
   std::optional<VideoGraphAttachState> videoAttachment;
 
   VideoGraphAttachState& CreateVideoAttachment()
@@ -121,6 +133,7 @@ struct StartupScenario
   bool qualifyNativeVideoAdmissionAtStartup{false};
   bool qualifyHdr10IntentAfterStartupAdmission{false};
   bool qualifyOwnPendingVideoTransitionAdmission{false};
+  bool qualifyEarlyVideoGraphAttachmentExit{false};
 };
 struct IntentRefreshScenario
 {
@@ -204,6 +217,7 @@ struct MailboxHandoffScenario
 struct CallbackPermissionScenario
 {
   bool qualifyNonblockingCallbackGate{false};
+  bool qualifyGuiSnapshotCallbackDuringShutdownProgress{false};
 };
 struct JoinedScenarioConfiguration
 {
@@ -227,6 +241,15 @@ struct JoinedScenarioConfiguration
 struct JoinedScenarioObservations
 {
   bool ownPendingVideoTransitionAdmissionConsumed{false};
+  unsigned int guiSnapshotQueriesDuringSystemTeardown{};
+  unsigned int guiSnapshotQueriesDuringControllerProgress{};
+  unsigned int guiSnapshotQueriesFromTeardownProbe{};
+  std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
+      guiParticipantSnapshotDuringSystemTeardown;
+  unsigned int videoGraphAttachDestroyCallsAfterSystemTeardown{};
+  bool videoGraphAttachBindingRestoredAfterSystemTeardown{false};
+  bool nativeGraphBindingAvailableDuringSystemTeardown{false};
+  std::size_t nativeGraphShutdownEventsAfterSystemTeardown{};
 };
 
 // The old integer selector used >= 4 for this retry loop. Keep its exact scenario set explicit;
@@ -555,22 +578,95 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
   JoinedNativeRuntimeFixtureState fixtureState;
   auto& state = fixtureState.nativeGraph;
-  VTEST::g_nativeGraphState = &state;
-  VTEST::g_state = &state.draw;
+  VTEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
   auto& admissionState = fixtureState.CreateVideoAttachment();
-  struct AdmissionStateReset
+  struct AdmissionStateBinding
   {
+    VideoGraphAttachState& state;
+    VideoGraphAttachState* const previous{g_videoGraphAttachState};
+    JoinedScenarioObservations* const observations;
     bool armed{};
-    ~AdmissionStateReset()
+
+    void Bind()
     {
-      if (armed)
-        g_videoGraphAttachState = nullptr;
+      g_videoGraphAttachState = &state;
+      armed = true;
     }
-  } admissionStateReset;
+
+    ~AdmissionStateBinding()
+    {
+      if (armed && g_videoGraphAttachState == &state)
+        g_videoGraphAttachState = previous;
+      if (observations)
+      {
+        observations->videoGraphAttachDestroyCallsAfterSystemTeardown = state.destroys;
+        observations->videoGraphAttachBindingRestoredAfterSystemTeardown =
+            g_videoGraphAttachState == previous;
+      }
+    }
+  } admissionStateBinding{admissionState, g_videoGraphAttachState, observations};
   state.enableSwapchainMaintenance1 = true;
   state.presentFenceStatus = VK_NOT_READY;
   CScopedWinSystemRestore restoreProgressWinSystem;
+  struct GuiSnapshotTeardownObservation final
+  {
+    JoinedNativeRuntimeFixtureState& fixture;
+    JoinedScenarioObservations* const observations;
+    ~GuiSnapshotTeardownObservation()
+    {
+      if (observations)
+      {
+        observations->guiSnapshotQueriesDuringSystemTeardown =
+            fixture.guiSnapshot.teardownSnapshotQueries;
+        observations->guiSnapshotQueriesDuringControllerProgress =
+            fixture.guiSnapshot.controllerProgressSnapshotQueries;
+        observations->guiSnapshotQueriesFromTeardownProbe =
+            fixture.guiSnapshot.testTeardownProbeQueries;
+        observations->guiParticipantSnapshotDuringSystemTeardown =
+            fixture.guiSnapshot.teardownSnapshot;
+        observations->nativeGraphBindingAvailableDuringSystemTeardown =
+            VTEST::g_nativeGraphState == &fixture.nativeGraph &&
+            VTEST::g_state == &fixture.nativeGraph.draw;
+        observations->nativeGraphShutdownEventsAfterSystemTeardown =
+            fixture.nativeGraph.shutdownEvents.size();
+      }
+    }
+  } guiSnapshotTeardownObservation{fixtureState, observations};
   CWinSystemWaylandVulkan system;
+  struct ProgressGuiSnapshotShutdown final
+  {
+    CWinSystemWaylandVulkan& system;
+    JoinedNativeRuntimeFixtureState::GuiSnapshotObservation& observation;
+    const bool progressShutdown;
+    ~ProgressGuiSnapshotShutdown()
+    {
+      observation.systemTeardownStarted = true;
+      if (!progressShutdown)
+        return;
+
+      WaylandVulkanOutputRealizationTestAccess::RequestRuntimeShutdown(system);
+      for (unsigned int attempt = 0; attempt < 64; ++attempt)
+      {
+        const auto progress =
+            WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+        if (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system) ==
+            VulkanRuntimeGenerationState::State::NO_RUNTIME)
+          break;
+        if (progress == VulkanRuntimeGenerationProgress::UNAVAILABLE ||
+            progress == VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED ||
+            progress == VulkanRuntimeGenerationProgress::SHUTDOWN)
+          break;
+      }
+      // The joined runtime does not currently reach the GUI-retirement snapshot branch during
+      // shutdown. Exercise the exact installed callback after shutdown progression has begun;
+      // this is a test-only query and does not alter runtime or retirement policy.
+      observation.testTeardownProbe = true;
+      static_cast<void>(WaylandVulkanOutputRealizationTestAccess::GuiCompositeParticipant(system));
+    }
+  } progressGuiSnapshotShutdown{
+      system, fixtureState.guiSnapshot,
+      scenario.callback.qualifyGuiSnapshotCallbackDuringShutdownProgress ||
+          scenario.startup.qualifyEarlyVideoGraphAttachmentExit};
   CServiceBroker::RegisterWinSystem(&system);
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
 
@@ -2205,11 +2301,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     CServiceBroker::RegisterWinSystem(&system);
     WaylandVulkanOutputRealizationTestAccess::SetVideoProducerRequestForTesting(
         system, VideoGraphAttachRequest());
-    struct ClearStartupAttachState
-    {
-      ~ClearStartupAttachState() { g_videoGraphAttachState = nullptr; }
-    } clearStartupAttachState;
-    g_videoGraphAttachState = &admissionState;
+    admissionStateBinding.Bind();
 
     const auto beforePrepare = system.GetPresentationTargetAuthority().Snapshot();
     ASSERT_FALSE(beforePrepare.active)
@@ -2218,6 +2310,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(beforePrepare.preparing->generation, startupFpa->candidateTarget.generation);
     EXPECT_EQ(beforePrepare.preparing->identity, startupFpa->candidateTarget.identity);
     ASSERT_TRUE(system.PrepareVideoRenderer(startupRenderManager));
+
+    if (scenario.startup.qualifyEarlyVideoGraphAttachmentExit)
+    {
+      EXPECT_GT(admissionState.imports, 0U)
+          << "the early-exit regression must leave a real fake-libplacebo graph attached";
+      system.DetachVideoRenderManager(startupRenderManager);
+      return;
+    }
 
     const auto afterPrepare = system.GetPresentationTargetAuthority().Snapshot();
     ASSERT_TRUE(afterPrepare.active);
@@ -2343,8 +2443,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
       return;
     }
-    g_videoGraphAttachState = &admissionState;
-    admissionStateReset.armed = true;
+    admissionStateBinding.Bind();
     ASSERT_TRUE(system.AdmitNativeVideo(VideoGraphAttachRequest(), renderManager));
     struct DetachReconfigureVideoGraph
     {
@@ -3470,8 +3569,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     CServiceBroker::RegisterWinSystem(&system);
     WaylandVulkanOutputRealizationTestAccess::SetVideoProducerRequestForTesting(
         system, VideoGraphAttachRequest());
-    g_videoGraphAttachState = &admissionState;
-    admissionStateReset.armed = true;
+    admissionStateBinding.Bind();
     const auto ptaBefore = system.GetPresentationTargetAuthority().Snapshot();
     const auto* const ownerBefore = ptaBefore.active
         ? WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
@@ -3528,8 +3626,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_GT(renderInfo.max_buffer_size, 1);
       CTestVulkanNativeTransportAccess::ConfigurePresentationPool(renderManager,
                                                                    renderInfo.max_buffer_size);
-      g_videoGraphAttachState = &admissionState;
-      admissionStateReset.armed = true;
+      admissionStateBinding.Bind();
       ASSERT_TRUE(system.AdmitNativeVideo(VideoGraphAttachRequest(), renderManager));
       struct DetachActiveSdrAdmission
       {
@@ -9906,8 +10003,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       }
     } restoreViewWindow{graphicsContext, graphicsContext.GetViewWindow()};
     graphicsContext.SetViewWindow(0.0F, 0.0F, 3840.0F, 2160.0F);
-    g_videoGraphAttachState = &admissionState;
-    admissionStateReset.armed = true;
+    admissionStateBinding.Bind();
     const auto coordinatorActiveBeforeAdmission =
         system.GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
     ASSERT_TRUE(coordinatorActiveBeforeAdmission);
@@ -11086,8 +11182,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     ASSERT_TRUE(exactCandidateScope);
     std::optional<CurrentOutputAuthorizationCommand> handedOffCandidateCommand;
     unsigned int candidateHandoffCalls{};
-    GuiCompositeParticipant fakeGuiParticipant;
-    bool exposeFakeGuiParticipant{true};
     WaylandVulkanOutputRealizationTestAccess::SetOutputAuthorizationHandoffForTesting(
         system,
         [&handedOffCandidateCommand, &candidateHandoffCalls, &exactCandidateScope,
@@ -11170,31 +11264,44 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         });
     WaylandVulkanOutputRealizationTestAccess::SetGuiCompositePreparationForTesting(
         system,
-        [&fakeGuiParticipant, &handedOffCandidateCommand](
+        [&fixtureState, &handedOffCandidateCommand](
             const GuiCompositePreparationRequest& request,
             GuiCompositeResourceIdentity resource) {
           if (!handedOffCandidateCommand || !handedOffCandidateCommand->guiPreparation ||
               !SameGuiCompositePreparationRequest(
                   request, *handedOffCandidateCommand->guiPreparation))
             return false;
-          const auto requestStatus = fakeGuiParticipant.Request(request);
+          auto& participant = fixtureState.guiSnapshot.participant;
+          const auto requestStatus = participant.Request(request);
           if (requestStatus != GuiCompositeParticipantStatus::ACCEPTED &&
               requestStatus != GuiCompositeParticipantStatus::DUPLICATE &&
               requestStatus != GuiCompositeParticipantStatus::REQUALIFIED)
             return false;
-          const auto readyStatus = fakeGuiParticipant.ReportPreparation(
+          const auto readyStatus = participant.ReportPreparation(
               request, GuiCompositeBackendPreparationResult::READY, resource);
-          const auto snapshot = fakeGuiParticipant.GetSnapshot();
+          const auto snapshot = participant.GetSnapshot();
           return (readyStatus == GuiCompositeParticipantStatus::READY ||
                   readyStatus == GuiCompositeParticipantStatus::DUPLICATE) &&
                  snapshot.ready && snapshot.ready->resource == resource &&
                  SameGuiCompositePreparationRequest(snapshot.ready->request, request);
         },
-        [&fakeGuiParticipant, &exposeFakeGuiParticipant]()
+        [&fixtureState]()
             -> std::optional<GuiCompositeParticipantSnapshot> {
-          if (!exposeFakeGuiParticipant)
+          auto& observation = fixtureState.guiSnapshot;
+          ++observation.snapshotQueries;
+          if (observation.systemTeardownStarted)
+          {
+            ++observation.teardownSnapshotQueries;
+            if (observation.testTeardownProbe)
+              ++observation.testTeardownProbeQueries;
+            else
+              ++observation.controllerProgressSnapshotQueries;
+            if (observation.exposed)
+              observation.teardownSnapshot = observation.participant.GetSnapshot();
+          }
+          if (!observation.exposed)
             return std::nullopt;
-          return fakeGuiParticipant.GetSnapshot();
+          return observation.participant.GetSnapshot();
         });
     CScopedVulkanTestProcessThread processThread;
     ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
@@ -11940,7 +12047,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     // The test double supplied exact READY evidence for the candidate's runtime-owned G binding.
     // Once that binding is correlated/ARMED, the native Vulkan composition graph is the physical
     // owner; this headless fixture has no independent platform GUI participant to retain it.
-    exposeFakeGuiParticipant = false;
+    fixtureState.guiSnapshot.exposed = false;
     EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system))
         << "the next owner-thread controller progression, not output completion alone, creates "
            "the exact candidate FPA";
@@ -19113,7 +19220,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     }
     const auto actualGuiParticipant =
         WaylandVulkanOutputRealizationTestAccess::PlatformGuiCompositeParticipant(system);
-    const auto observedGuiParticipant = fakeGuiParticipant.GetSnapshot();
+    const auto observedGuiParticipant = fixtureState.guiSnapshot.participant.GetSnapshot();
     EXPECT_EQ(videoPredecessorReap,
               KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE)
         << "predecessor runtime state=" << static_cast<int>(retainedVideoPredecessor->State())
@@ -19463,7 +19570,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       descriptionHarness->executor->Drain();
       reverseVideoReap = WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
     }
-    const auto reverseGuiParticipant = fakeGuiParticipant.GetSnapshot();
+    const auto reverseGuiParticipant = fixtureState.guiSnapshot.participant.GetSnapshot();
     const auto reverseDescription = reverseDescriptionOwner
                                        ? reverseDescriptionOwner->GetSnapshot()
                                        : WaylandCandidateImageDescriptionSnapshot{};
@@ -19601,6 +19708,31 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::INITIAL_GUI_ONLY_CALLBACK_BOOTSTRAP,
   });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       VideoGraphAttachmentBindingSurvivesEarlyStartupExitAndSystemTeardown)
+{
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyEarlyVideoGraphAttachmentExit = true,
+          },
+      },
+      &observations);
+  EXPECT_GT(observations.videoGraphAttachDestroyCallsAfterSystemTeardown, 0U)
+      << "the attached fake libplacebo graph must be destroyed while its scoped state binding "
+         "still points at live storage";
+  EXPECT_TRUE(observations.videoGraphAttachBindingRestoredAfterSystemTeardown)
+      << "the outer binding must restore its prior pointer only after system teardown";
+  EXPECT_TRUE(observations.nativeGraphBindingAvailableDuringSystemTeardown)
+      << "native graph and draw fake state must remain bound while the system destroys runtime "
+         "objects";
+  EXPECT_GT(observations.nativeGraphShutdownEventsAfterSystemTeardown, 0U)
+      << "system teardown must exercise fake native destruction while the scoped binding is live";
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -20117,6 +20249,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoGuiCompositionSubmitsPqWithExactPendingCompositionTimelineWait)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
+  JoinedScenarioObservations observations;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
@@ -20125,7 +20258,20 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       .compositionProgress = {
           .qualifyAsyncCompositionPqChain = true,
       },
-  });
+      .callback = {
+          .qualifyGuiSnapshotCallbackDuringShutdownProgress = true,
+      },
+  }, &observations);
+  EXPECT_GT(observations.guiSnapshotQueriesDuringSystemTeardown, 0U)
+      << "the registered GUI snapshot callback must remain callable after shutdown progression "
+         "begins";
+  EXPECT_EQ(observations.guiSnapshotQueriesDuringControllerProgress, 0U)
+      << "this fixture's production shutdown progression did not reach the GUI-resource-retirement "
+         "snapshot branch; the explicit test-only teardown query covers callback lifetime only";
+  EXPECT_EQ(observations.guiSnapshotQueriesFromTeardownProbe, 1U);
+  ASSERT_TRUE(observations.guiParticipantSnapshotDuringSystemTeardown);
+  EXPECT_EQ(observations.guiParticipantSnapshotDuringSystemTeardown->state,
+            KODI::VIDEO::GuiCompositeParticipantState::READY);
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -20844,6 +20990,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
 
   VTEST::NativeGraphState state;
+  VTEST::ScopedNativeGraphStateBinding systemGraphStateBinding{state};
   CWinSystemWaylandVulkan system;
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
   ASSERT_TRUE(system.RequestSystemNeutralOutputPolicy(OutputSurfaceEncoding::SDR,
@@ -20888,7 +21035,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(runtimeState.AdmittedGeneration(), targetD1.identity.drawable.value);
 
   const auto buildCandidate = [&system, &guiRequest, &recipe, &state](
-                                  const VulkanNativeRuntimeSnapshot& snapshot) {
+                                  const VulkanNativeRuntimeSnapshot& snapshot)
+      -> VTEST::ScopedNativeRuntimeBuilderResult {
     auto nativeApis = VTEST::NativeApis();
     auto resolver = [&system, &guiRequest, &nativeApis](
                        VulkanRuntimeBundle& candidate,
@@ -20907,9 +21055,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       output->presentationApi = nativeApis.presentation;
       return output;
     };
-    VTEST::g_nativeGraphState = &state;
-    VTEST::g_state = &state.draw;
-    return VulkanNativeRuntimeBuilder::CreateFromRecipe(recipe, snapshot, resolver, nativeApis);
+    VTEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
+    auto result =
+        VulkanNativeRuntimeBuilder::CreateFromRecipe(recipe, snapshot, resolver, nativeApis);
+    return {std::move(nativeGraphStateBinding), std::move(result)};
   };
 
   auto runtimeD1 = buildCandidate(snapshotD1);
@@ -21130,8 +21279,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     output.outputOffscreenApi = TEST::OffscreenApi();
     return output;
   };
-  TEST::g_nativeGraphState = &state;
-  TEST::g_state = &state.draw;
+  TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
   auto replacement = VulkanNativeRuntimeBuilder::CreateFromRecipe(
       recipe, snapshot, resolver, TEST::NativeApis());
   EXPECT_TRUE(resolverSawDeferredSuccessor)
@@ -21509,6 +21657,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "startup.qualifyHdr10IntentAfterStartupAdmission");
   expectDisabled(defaults.startup.qualifyOwnPendingVideoTransitionAdmission,
                  "startup.qualifyOwnPendingVideoTransitionAdmission");
+  expectDisabled(defaults.startup.qualifyEarlyVideoGraphAttachmentExit,
+                 "startup.qualifyEarlyVideoGraphAttachmentExit");
   expectDisabled(defaults.nativeSdrSuccessor.qualifyPreparationBesidePq,
                  "nativeSdrSuccessor.qualifyPreparationBesidePq");
   expectDisabled(defaults.nativeSdrSuccessor.qualifyPromotion,
@@ -21592,6 +21742,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
   expectDisabled(defaults.mailbox.qualifyHeldBMailboxHandoff, "mailbox.qualifyHeldBMailboxHandoff");
   expectDisabled(defaults.callback.qualifyNonblockingCallbackGate,
                  "callback.qualifyNonblockingCallbackGate");
+  expectDisabled(defaults.callback.qualifyGuiSnapshotCallbackDuringShutdownProgress,
+                 "callback.qualifyGuiSnapshotCallbackDuringShutdownProgress");
   EXPECT_EQ(defaults.presentationPermit.queuePresentResultForPermitTest, VK_SUCCESS);
   EXPECT_EQ(defaults.executionProgress.continuousFrameCount, 0U);
   EXPECT_EQ(defaults.executionProgress.delayedGpuCompletionOwnerPasses, 0U);

@@ -92,6 +92,77 @@ inline NativeGraphState* g_nativeGraphState{};
 inline uint64_t g_nextSwapchainHandle{0x5000};
 inline uint64_t g_nextSwapchainImageHandle{0x6000};
 
+// Keeps both fake-runtime globals bound to storage whose lifetime is controlled by the caller.
+// Nested bindings restore their live parent; the outermost binding restores the initially unbound
+// state after the runtime object has been destroyed.
+class ScopedNativeGraphStateBinding
+{
+public:
+  ScopedNativeGraphStateBinding() noexcept
+    : m_previousNative(nullptr),
+      m_previousDraw(nullptr),
+      m_boundNative(nullptr),
+      m_boundDraw(nullptr),
+      m_active(false)
+  {
+  }
+
+  explicit ScopedNativeGraphStateBinding(NativeGraphState& state)
+    : m_previousNative(g_nativeGraphState),
+      m_previousDraw(g_state),
+      m_boundNative(&state),
+      m_boundDraw(&state.draw)
+  {
+    g_nativeGraphState = m_boundNative;
+    g_state = m_boundDraw;
+  }
+
+  ScopedNativeGraphStateBinding(const ScopedNativeGraphStateBinding&) = delete;
+  ScopedNativeGraphStateBinding& operator=(const ScopedNativeGraphStateBinding&) = delete;
+
+  ScopedNativeGraphStateBinding(ScopedNativeGraphStateBinding&& other) noexcept
+    : m_previousNative(other.m_previousNative),
+      m_previousDraw(other.m_previousDraw),
+      m_boundNative(other.m_boundNative),
+      m_boundDraw(other.m_boundDraw),
+      m_active(std::exchange(other.m_active, false))
+  {
+  }
+
+  ScopedNativeGraphStateBinding& operator=(ScopedNativeGraphStateBinding&&) = delete;
+
+  ~ScopedNativeGraphStateBinding()
+  {
+    if (!m_active)
+      return;
+    if (g_nativeGraphState == m_boundNative)
+      g_nativeGraphState = m_previousNative;
+    if (g_state == m_boundDraw)
+      g_state = m_previousDraw;
+  }
+
+private:
+  NativeGraphState* const m_previousNative;
+  DrawFixtureState* const m_previousDraw;
+  NativeGraphState* const m_boundNative;
+  DrawFixtureState* const m_boundDraw;
+  bool m_active{true};
+};
+
+class ScopedNativeRuntimeBuilderResult final : private ScopedNativeGraphStateBinding,
+                                               public VulkanNativeRuntimeBuilderResult
+{
+public:
+  ScopedNativeRuntimeBuilderResult() = default;
+
+  ScopedNativeRuntimeBuilderResult(ScopedNativeGraphStateBinding&& binding,
+                                  VulkanNativeRuntimeBuilderResult&& result)
+    : ScopedNativeGraphStateBinding(std::move(binding)),
+      VulkanNativeRuntimeBuilderResult(std::move(result))
+  {
+  }
+};
+
 template<class Handle>
 inline Handle Opaque(uint64_t value)
 {
@@ -853,14 +924,13 @@ inline VulkanNativeRuntimeBuilder::OutputResolver PqInternalOutputResolver()
   };
 }
 
-inline VulkanNativeRuntimeBuilderResult BuildGuiOnlyRuntime(
+inline ScopedNativeRuntimeBuilderResult BuildGuiOnlyRuntime(
     NativeGraphState& state, uint64_t drawableGeneration = 1,
     std::optional<VulkanNativeRuntimeRecipe> suppliedRecipe = std::nullopt,
     VkExtent2D extent = {64, 36}, VulkanRuntimeBundle* predecessor = nullptr,
     std::size_t sdrOutputTargetCount = 1)
 {
-  g_nativeGraphState = &state;
-  g_state = &state.draw;
+  ScopedNativeGraphStateBinding binding{state};
   state.surfaceExtent = extent;
   state.draw.maxImageExtent = {extent.width, extent.height, 1};
   auto recipe = suppliedRecipe.value_or(GuiOnlyRecipe());
@@ -872,7 +942,8 @@ inline VulkanNativeRuntimeBuilderResult BuildGuiOnlyRuntime(
                        snapshot.drawableGeneration};
   snapshot.guiExtent = extent;
   auto apis = NativeApis();
-  return VulkanNativeRuntimeBuilder::CreateFromRecipe(
+  auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
       recipe, snapshot, GuiOnlyOutputResolver(sdrOutputTargetCount), apis, predecessor);
+  return {std::move(binding), std::move(result)};
 }
 } // namespace KODI::RENDERING::VULKAN::TEST

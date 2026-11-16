@@ -17,6 +17,85 @@ TEST_F(VulkanNativeRuntimeBuilderTest, RejectsMissingSurfaceBeforeFoundation)
   EXPECT_FALSE(result.bundle);
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       ScopedNativeGraphStateBindingRestoresNestedAndEarlyExitBindings)
+{
+  TEST::NativeGraphState outerState;
+  TEST::NativeGraphState nestedState;
+  ASSERT_EQ(TEST::g_nativeGraphState, nullptr);
+  ASSERT_EQ(TEST::g_state, nullptr);
+
+  const auto createFakeInstance = [](TEST::NativeGraphState& expectedState,
+                                     unsigned int expectedCreates)
+  {
+    VkInstanceCreateInfo createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    VkInstance instance{};
+    EXPECT_EQ(TEST::CreateInstance(&createInfo, nullptr, &instance), VK_SUCCESS);
+    EXPECT_NE(instance, VK_NULL_HANDLE);
+    EXPECT_EQ(expectedState.instanceCreates, expectedCreates);
+  };
+
+  {
+    TEST::ScopedNativeGraphStateBinding outerBinding{outerState};
+    EXPECT_EQ(TEST::g_nativeGraphState, &outerState);
+    EXPECT_EQ(TEST::g_state, &outerState.draw);
+    createFakeInstance(outerState, 1U);
+
+    {
+      TEST::ScopedNativeGraphStateBinding nestedBinding{nestedState};
+      EXPECT_EQ(TEST::g_nativeGraphState, &nestedState);
+      EXPECT_EQ(TEST::g_state, &nestedState.draw);
+      createFakeInstance(nestedState, 1U);
+    }
+
+    EXPECT_EQ(TEST::g_nativeGraphState, &outerState);
+    EXPECT_EQ(TEST::g_state, &outerState.draw);
+    createFakeInstance(outerState, 2U);
+
+    const auto earlyExit = [&nestedState]
+    {
+      TEST::ScopedNativeGraphStateBinding earlyBinding{nestedState};
+      EXPECT_EQ(TEST::g_nativeGraphState, &nestedState);
+      EXPECT_EQ(TEST::g_state, &nestedState.draw);
+      return;
+    };
+    earlyExit();
+    EXPECT_EQ(TEST::g_nativeGraphState, &outerState);
+    EXPECT_EQ(TEST::g_state, &outerState.draw);
+  }
+
+  EXPECT_EQ(TEST::g_nativeGraphState, nullptr);
+  EXPECT_EQ(TEST::g_state, nullptr);
+  {
+    TEST::ScopedNativeGraphStateBinding repeatedBinding{nestedState};
+    EXPECT_EQ(TEST::g_nativeGraphState, &nestedState);
+  }
+  EXPECT_EQ(TEST::g_nativeGraphState, nullptr);
+  EXPECT_EQ(TEST::g_state, nullptr);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       ScopedNativeGraphStateBindingOutlivesReturnedRuntimeBundle)
+{
+  TEST::NativeGraphState state;
+  ASSERT_EQ(TEST::g_nativeGraphState, nullptr);
+  ASSERT_EQ(TEST::g_state, nullptr);
+
+  {
+    auto runtime = TEST::BuildGuiOnlyRuntime(state);
+    ASSERT_TRUE(runtime.Succeeded());
+    ASSERT_NE(runtime.bundle, nullptr);
+    EXPECT_EQ(TEST::g_nativeGraphState, &state);
+    EXPECT_EQ(TEST::g_state, &state.draw);
+  }
+
+  EXPECT_EQ(TEST::g_nativeGraphState, nullptr);
+  EXPECT_EQ(TEST::g_state, nullptr);
+  EXPECT_NE(std::find(state.shutdownEvents.begin(), state.shutdownEvents.end(), "instance"),
+            state.shutdownEvents.end());
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, PreservedPredecessorBackingEvidenceIsExact)
 {
   using Controller = VulkanRuntimeGenerationController;
@@ -227,8 +306,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   facts.compositionOffscreenApi = recipe.compositionOffscreenApi;
   facts.compositionApi = recipe.compositionApi;
 
-  TEST::g_nativeGraphState = &state;
-  TEST::g_state = &state.draw;
+  TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
   auto candidate = VulkanNativeRuntimeBuilder::CreateCore(facts, TEST::NativeApis());
   ASSERT_TRUE(candidate.Succeeded());
   ASSERT_NE(candidate.bundle->CompositionGraph(), nullptr);

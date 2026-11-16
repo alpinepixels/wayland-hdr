@@ -2023,7 +2023,7 @@ VulkanRuntimeFrameInput GuiOnlyFrameInput(const VulkanRuntimeBundle& bundle)
   return input;
 }
 
-VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
+TEST::ScopedNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
     TEST::NativeGraphState& state,
     KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system,
     VideoGraphAttachState* videoAttachState = nullptr,
@@ -2035,6 +2035,8 @@ VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
   using KODI::VIDEO::OutputColorPrimaries;
   using KODI::WINDOWING::WAYLAND::WaylandNativeSurfaceSnapshot;
   using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  TEST::ScopedNativeGraphStateBinding binding{state};
 
   if (!system.RequestSystemNeutralOutputPolicy(KODI::VIDEO::OutputSurfaceEncoding::SDR,
                                                 OutputColorPrimaries::BT709))
@@ -2080,8 +2082,6 @@ VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
     if (!intent.IsValid())
       return {};
   }
-  TEST::g_nativeGraphState = &state;
-  TEST::g_state = &state.draw;
   auto apis = TEST::NativeApis();
   apis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
   auto resolver = [&system, &apis, &pqTarget, videoAttachState, pqOutputTargetCount](
@@ -2108,7 +2108,8 @@ VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
       output->pqOutputTargetCount = pqOutputTargetCount;
     return output;
   };
-  return VulkanNativeRuntimeBuilder::CreateFromRecipe(recipe, snapshot, resolver, apis);
+  auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(recipe, snapshot, resolver, apis);
+  return {std::move(binding), std::move(result)};
 }
 
 bool CompleteGuiAndStartComposition(VulkanRuntimeBundle& bundle,
