@@ -1112,8 +1112,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           ASSERT_TRUE(system.EndRender());
         }
         auto* currentBundle =
-            WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system);
-        auto* retainedBundle = WaylandVulkanOutputRealizationTestAccess::RetainedRuntime(system);
+            WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system);
+        auto* retainedBundle =
+            WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
         obsoleteStillOwned = currentBundle &&
                                      currentBundle->OwnerInstanceIdentity() == obsoleteOwner &&
                                      currentBundle->Generation() == obsoleteGeneration
@@ -1152,8 +1153,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << " admitted="
           << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerAdmittedGeneration(system)
           << " retained="
-          << (WaylandVulkanOutputRealizationTestAccess::RetainedRuntime(system)
-                  ? WaylandVulkanOutputRealizationTestAccess::RetainedRuntime(system)->Generation()
+          << (WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system)
+                  ? WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system)
+                        ->Generation()
                   : 0)
           << " lastFailure="
           << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
@@ -1162,78 +1164,78 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureCode(
                  system)
           << " currentRuntimeState="
-          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                   ? static_cast<int>(WaylandVulkanOutputRealizationTestAccess::
-                                         RuntimeControllerBundle(system)->State())
+                                         ControllerCurrentRuntime(system)->State())
                   : -1)
           << " supersessionRevoked="
-          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system) &&
+          << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system) &&
               KODI::RENDERING::VULKAN::TEST::VulkanRuntimeBundleTestAccess::
                   UnsubmittedPresentationRevoked(*WaylandVulkanOutputRealizationTestAccess::
-                                                      RuntimeControllerBundle(system)))
+                                                      ControllerCurrentRuntime(system)))
           << " currentLocalQuiescent="
-          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system) &&
-              WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system) &&
+              WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                   ->IsLocallyQuiescent())
           << " currentOwnershipEmpty="
-          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system) &&
-              WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system) &&
+              WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                   ->ObserveOutstandingOwnership()
                   .Empty())
           << " ownership(gui/composition/output/presentation/video)="
-          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                   ->ObserveOutstandingOwnership()
                   .gui)
           << '/'
-          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                  ->ObserveOutstandingOwnership()
                  .composition
           << '/'
-          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                  ->ObserveOutstandingOwnership()
                  .output
           << '/'
-          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                  ->ObserveOutstandingOwnership()
                  .presentation
           << '/'
-          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                  ->ObserveOutstandingOwnership()
                  .video
           << " guiFrameState="
-          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system) &&
-                      WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system) &&
+                      WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                           ->GuiGraph()
                   ? static_cast<int>(WaylandVulkanOutputRealizationTestAccess::
-                                         RuntimeControllerBundle(system)
+                                         ControllerCurrentRuntime(system)
                                              ->GuiGraph()
                                              ->Frame()
                                              .State())
                   : -1)
           << " guiSlotCount="
-          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system) &&
-                      WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system) &&
+                      WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                           ->GuiGraph()
-                  ? WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+                  ? WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                         ->GuiGraph()
                         ->Targets()
                         .SlotCount()
                   : 0)
           << " guiSlot0State="
-          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system) &&
-                      WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system) &&
+                      WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                           ->GuiGraph()
                   ? static_cast<int>(WaylandVulkanOutputRealizationTestAccess::
-                                         RuntimeControllerBundle(system)
+                                         ControllerCurrentRuntime(system)
                                              ->GuiGraph()
                                              ->Targets()
                                              .State(0))
                   : -1)
           << " pqPublication="
-          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system) &&
-              WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+          << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system) &&
+              WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                   ->PqOutputGraph() &&
-              WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system)
+              WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
                   ->PqOutputGraph()
                   ->Publication()
                   .Current());
@@ -1511,7 +1513,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       const auto* const latestRuntime =
           WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
       auto* const controllerRuntime =
-          WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system);
+          WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system);
       const auto latestSnapshot = system.AcquireSnapshot();
       const auto controllerState =
           WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system);
@@ -1541,8 +1543,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   ? WaylandVulkanOutputRealizationTestAccess::LastRuntimeProgressFailureReason(system)
                   : "none")
           << " retainedRuntime="
-          << (WaylandVulkanOutputRealizationTestAccess::RetainedRuntime(system)
-                  ? WaylandVulkanOutputRealizationTestAccess::RetainedRuntime(system)->Generation()
+          << (WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system)
+                  ? WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system)->Generation()
                   : 0)
           << " outputRequestMatchesRecipe="
           << WaylandVulkanOutputRealizationTestAccess::CurrentRuntimeOutputRequestMatchesRecipe(
@@ -1822,7 +1824,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << " controllerProgress=" << static_cast<int>(d2Progress)
         << " presentsObserved=" << presentsAfterD2Progress;
     const auto* const d1AfterD2Progress =
-        WaylandVulkanOutputRealizationTestAccess::RetainedRuntime(system);
+        WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
     EXPECT_FALSE(d1AfterD2Progress &&
                  d1AfterD2Progress->OwnerInstanceIdentity() == d1RuntimeOwner &&
                  d1AfterD2Progress->Generation() == d1RuntimeGeneration)
@@ -1891,7 +1893,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     const auto d3RetainedOwnership =
         WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorOwnership(system);
     const auto* const d3RetainedRuntime =
-        WaylandVulkanOutputRealizationTestAccess::RetainedRuntime(system);
+        WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
     const auto d3RetainedBindings =
         WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorBindings(system);
     const auto d3RetainedExecutionLeases =
@@ -1902,7 +1904,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     const auto* const d3RendererBundle =
         static_cast<KODI::RENDERING::VULKAN::CRenderSystemVulkan&>(system).RuntimeBundle();
     const auto* const d3ControllerBundle =
-        WaylandVulkanOutputRealizationTestAccess::RuntimeControllerBundle(system);
+        WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system);
     const auto d3ActiveExecutionLeases =
         WaylandVulkanOutputRealizationTestAccess::ActiveExecutionOutstandingLeases(system);
     ASSERT_TRUE(d3Fpa)
@@ -3060,7 +3062,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         }
       }
       auto* const staleCandidate =
-          WaylandVulkanOutputRealizationTestAccess::StagedCandidateIncludingStale(system);
+          WaylandVulkanOutputRealizationTestAccess::StagedSuccessorCandidateIncludingStale(system);
       const auto staleOwnership = staleCandidate ? staleCandidate->ObserveOutstandingOwnership()
                                                  : VulkanRuntimeOutstandingOwnership{};
       const auto staleCommands = staleCandidate ? staleCandidate->ObserveRuntimeCommands()
@@ -4583,8 +4585,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
         // Owner progression retires the PQ predecessor only after its exact outstanding owner
         // work is terminal. Keep the currently promoted SDR runtime live through this check.
-        for (unsigned int pass = 0; pass < 32 &&
-                                    WaylandVulkanOutputRealizationTestAccess::RetainedRuntime(system);
+        for (unsigned int pass = 0;
+             pass < 32 &&
+             WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
              ++pass)
         {
           CompleteTimeline(state);
@@ -4593,7 +4596,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_TRUE(system.EndRender());
           }
         }
-        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedRuntime(system), nullptr);
+        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system),
+                  nullptr);
         EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->generation,
                   firstPresentation->candidateTarget.generation);
 
@@ -15714,12 +15718,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     << WaylandVulkanOutputRealizationTestAccess::RuntimeRecipeHasOutputTransitionCorrelation(
                            system)
                     << " recipeIntent="
-                    << WaylandVulkanOutputRealizationTestAccess::CurrentRuntimeRecipe(system)
+                    << WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
                            .videoOutputPreparationIntent.has_value()
                     << " recipeRequest="
-                    << (WaylandVulkanOutputRealizationTestAccess::CurrentRuntimeRecipe(system)
+                    << (WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
                             .runtimeOutputRequest
-                            ? WaylandVulkanOutputRealizationTestAccess::CurrentRuntimeRecipe(system)
+                            ? WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
                                   .runtimeOutputRequest->generation
                             : 0)
                     << " recipeUpdatePending="

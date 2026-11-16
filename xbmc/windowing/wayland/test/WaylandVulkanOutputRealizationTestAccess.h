@@ -71,12 +71,6 @@ public:
     return system.m_runtimeRecipe.videoRequest.has_value();
   }
 
-  static const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& CurrentRuntimeRecipe(
-      const CWinSystemWaylandVulkan& system)
-  {
-    return system.m_runtimeRecipe;
-  }
-
   static bool RuntimeRecipeUpdatePending(const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeRecipeUpdatePending;
@@ -377,16 +371,6 @@ public:
   {
     return system.m_runtimeController ? system.m_runtimeController->StagedExecutionRuntime()
                                      : nullptr;
-  }
-
-  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* StagedCandidateIncludingStale(
-      const CWinSystemWaylandVulkan& system)
-  {
-    return system.m_runtimeController
-               ? KODI::RENDERING::VULKAN::TEST::
-                     VulkanRuntimeGenerationControllerTestAccess::
-                         StagedSuccessorCandidateIncludingStale(*system.m_runtimeController)
-               : nullptr;
   }
 
   static uint64_t StagedExecutionOutstandingLeases(const CWinSystemWaylandVulkan& system)
@@ -805,16 +789,6 @@ public:
                : nullptr;
   }
 
-  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RetainedRuntime(
-      const CWinSystemWaylandVulkan& system)
-  {
-    return system.m_runtimeController
-               ? KODI::RENDERING::VULKAN::TEST::
-                     VulkanRuntimeGenerationControllerTestAccess::RetainedPredecessorRuntime(
-                         *system.m_runtimeController)
-               : nullptr;
-  }
-
   static bool CurrentRuntimeOutputRequestMatchesRecipe(
       const CWinSystemWaylandVulkan& system)
   {
@@ -823,16 +797,6 @@ public:
                               : nullptr;
     return runtime && runtime->OutputTransform().runtimeOutputRequest ==
                           system.m_runtimeRecipe.runtimeOutputRequest;
-  }
-
-  static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RuntimeControllerBundle(
-      const CWinSystemWaylandVulkan& system)
-  {
-    return system.m_runtimeController
-               ? KODI::RENDERING::VULKAN::TEST::
-                     VulkanRuntimeGenerationControllerTestAccess::ControllerCurrentRuntime(
-                         *system.m_runtimeController)
-               : nullptr;
   }
 
   static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* StagedSuccessorCandidateIncludingStale(
