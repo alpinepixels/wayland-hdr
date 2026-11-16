@@ -25,6 +25,65 @@ struct JoinedNativeRuntimeFixtureState
   }
 };
 
+void PrepareProgressiveSdrPicture(VideoPicture& picture, const VideoPictureIdentity& identity)
+{
+  picture.identity = identity;
+  picture.sourcePacketSequence = picture.identity.sequence;
+  picture.sourceContributorIdentity = {picture.identity.sequence,
+                                       picture.identity.timelineGeneration};
+  picture.sourceDisplayGeometry = KODI::VIDEO::MakeVideoSourceDisplayGeometryState(
+      1, 1, 0, 0, 0.0, false, 0);
+  picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.sourceColorState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
+      64, 36, 64, 36, AV_PIX_FMT_YUV420P,
+      {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+       KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT});
+  picture.sourceColorState.classification = KODI::VIDEO::VideoSourceClassification::SDR;
+  picture.iWidth = 64;
+  picture.iHeight = 36;
+  picture.iDisplayWidth = 64;
+  picture.iDisplayHeight = 36;
+  picture.pts = 0.0;
+}
+
+void PrepareProgressiveHdr10Picture(VideoPicture& picture,
+                                    const VideoPictureIdentity& identity,
+                                    double pts)
+{
+  picture.identity = identity;
+  picture.sourcePacketSequence = picture.identity.sequence;
+  picture.sourceContributorIdentity = {picture.identity.sequence,
+                                       picture.identity.timelineGeneration};
+  picture.sourceDisplayGeometry = KODI::VIDEO::MakeVideoSourceDisplayGeometryState(
+      1, 1, 0, 0, 0.0, false, 0);
+  picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.sourceColorState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
+      64, 36, 64, 36, AV_PIX_FMT_YUV420P10LE,
+      {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+       KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT});
+  picture.sourceColorState.classification = KODI::VIDEO::VideoSourceClassification::HDR10;
+  picture.iWidth = 64;
+  picture.iHeight = 36;
+  picture.iDisplayWidth = 64;
+  picture.iDisplayHeight = 36;
+  picture.pts = pts;
+}
+
+std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
+PublishVideoContentRequirement(CRenderManager& renderManager,
+                               KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system,
+                               const VideoPicture& picture,
+                               const KODI::VIDEO::VideoColorPolicyResult& policy)
+{
+  renderManager.PublishQualifiedRuntimeContentRequirement(picture, policy);
+  return KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess::
+      PendingRuntimeContentRequirement(system);
+}
+
 enum class JoinedScenarioMode
 {
   NORMAL,
@@ -2461,9 +2520,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_EQ(KODI::VIDEO::ValidateColorPolicyTransport(bobPicture.sourceColorState, bobPolicy),
                 ColorPolicyTransportStatus::VALID_DIRECT);
       ASSERT_TRUE(bobPicture.identity.IsPresentationAdmissible());
-      renderManager.PublishQualifiedRuntimeContentRequirement(bobPicture, bobPolicy);
       const auto retainedContentRequirement =
-          WaylandVulkanOutputRealizationTestAccess::PendingRuntimeContentRequirement(system);
+          PublishVideoContentRequirement(renderManager, system, bobPicture, bobPolicy);
       ASSERT_TRUE(retainedContentRequirement)
           << "the retained source must publish its content-domain requirement before owner work";
       EXPECT_EQ(retainedContentRequirement->requirement, RuntimeContentRequirement::SDR);
@@ -3463,25 +3521,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           *activeRuntime->VideoGraph(), activeRuntime->VideoGraph()->RuntimeValidityToken(),
           std::move(executionAuthority));
       VideoPicture picture;
-      picture.identity = {92, 1, 1};
-      picture.sourcePacketSequence = picture.identity.sequence;
-      picture.sourceContributorIdentity = {picture.identity.sequence,
-                                           picture.identity.timelineGeneration};
-      picture.sourceDisplayGeometry =
-          MakeVideoSourceDisplayGeometryState(1, 1, 0, 0, 0.0, false, 0);
-      picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
-      picture.executionScanState =
-          KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
-      picture.sourceColorState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
-          64, 36, 64, 36, AV_PIX_FMT_YUV420P,
-          {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
-           KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT});
-      picture.sourceColorState.classification = KODI::VIDEO::VideoSourceClassification::SDR;
-      picture.iWidth = 64;
-      picture.iHeight = 36;
-      picture.iDisplayWidth = 64;
-      picture.iDisplayHeight = 36;
-      picture.pts = 0.0;
+      PrepareProgressiveSdrPicture(picture, {92, 1, 1});
       ASSERT_TRUE(renderer->Configure(picture, 59.94F, 0));
       ASSERT_TRUE(CTestVulkanNativeTransportAccess::BindRenderer(renderManager, renderer.get()));
       const auto renderInfo = renderer->GetRenderInfo();
@@ -3510,9 +3550,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_EQ(policy.execution, KODI::VIDEO::ColorExecutionDisposition::DIRECT);
       renderManager.UpdateSourceLifetimeEpoch(picture.identity.epoch,
                                               "ACTIVE_SDR_DIRECT_NO_NEW_TICKET");
-      renderManager.PublishQualifiedRuntimeContentRequirement(picture, policy);
-      const auto content =
-          WaylandVulkanOutputRealizationTestAccess::PendingRuntimeContentRequirement(system);
+      const auto content = PublishVideoContentRequirement(renderManager, system, picture, policy);
       ASSERT_TRUE(content);
       ASSERT_TRUE(renderManager.IsRuntimeContentRequirementPublicationCurrent(*content));
       const auto reservation = renderManager.ReservePresentation(picture.identity);
@@ -3574,32 +3612,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         }
       } detach{system, renderManager, renderer};
 
-      VideoPicture sdrPicture;
       // Match the physical 5e source and timeline identities on the end-to-end promotion case.
       // Later source updates in the branch then exercise 4:17:6, 4:18:6, and 4:19:6 while the
       // same realised SDR candidate is held for exact correlation.
-      sdrPicture.identity = qualifyNativeSdrVideoPromotion
-                                ? VideoPictureIdentity{4, 16, 6}
-                                : VideoPictureIdentity{92, 1, 1};
-      sdrPicture.sourcePacketSequence = sdrPicture.identity.sequence;
-      sdrPicture.sourceContributorIdentity = {sdrPicture.identity.sequence,
-                                              sdrPicture.identity.timelineGeneration};
-      sdrPicture.sourceDisplayGeometry = MakeVideoSourceDisplayGeometryState(
-          1, 1, 0, 0, 0.0, false, 0);
-      sdrPicture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
-      sdrPicture.executionScanState =
-          KODI::VIDEO::MakeVideoExecutionScanStateFromSource(sdrPicture.sourceScanState);
-      sdrPicture.sourceColorState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
-          64, 36, 64, 36, AV_PIX_FMT_YUV420P,
-          {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
-           KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT});
-      sdrPicture.sourceColorState.classification =
-          KODI::VIDEO::VideoSourceClassification::SDR;
-      sdrPicture.iWidth = 64;
-      sdrPicture.iHeight = 36;
-      sdrPicture.iDisplayWidth = 64;
-      sdrPicture.iDisplayHeight = 36;
-      sdrPicture.pts = 0.0;
+      const VideoPictureIdentity sdrPictureIdentity =
+          qualifyNativeSdrVideoPromotion ? VideoPictureIdentity{4, 16, 6}
+                                         : VideoPictureIdentity{92, 1, 1};
+      VideoPicture sdrPicture;
+      PrepareProgressiveSdrPicture(sdrPicture, sdrPictureIdentity);
       ASSERT_TRUE(renderer->Configure(sdrPicture, 59.94F, 0));
       ASSERT_TRUE(CTestVulkanNativeTransportAccess::BindRenderer(renderManager, renderer.get()));
       const auto renderInfo = renderer->GetRenderInfo();
@@ -3613,9 +3633,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_EQ(sourcePolicy.desiredOutput.mode, VideoOutputMode::SDR);
       renderManager.UpdateSourceLifetimeEpoch(sdrPicture.identity.epoch,
                                               "B5_NATIVE_SDR_SUCCESSOR");
-      renderManager.PublishQualifiedRuntimeContentRequirement(sdrPicture, sourcePolicy);
       const auto content =
-          WaylandVulkanOutputRealizationTestAccess::PendingRuntimeContentRequirement(system);
+          PublishVideoContentRequirement(renderManager, system, sdrPicture, sourcePolicy);
       ASSERT_TRUE(content);
       ASSERT_EQ(content->requirement, RuntimeContentRequirement::SDR);
       ASSERT_EQ(content->sourceSequence, sdrPicture.identity.sequence);
@@ -4437,30 +4456,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           }
         }
       } detachHdrIntentManager{system, renderManager};
-      VideoPicture hdrPicture;
-      hdrPicture.identity = {91, 1, 1};
       // The joined scheduler clock is initialized at media time zero below. Model the first
       // decoded frame one frame before that clock; the pre-staging admission will be dropped,
       // as it is in VideoPlayer, rather than retried after the candidate appears.
-      hdrPicture.pts = -1.0 / 59.94;
-      hdrPicture.sourcePacketSequence = hdrPicture.identity.sequence;
-      hdrPicture.sourceContributorIdentity = {hdrPicture.identity.sequence,
-                                               hdrPicture.identity.timelineGeneration};
-      hdrPicture.sourceDisplayGeometry = MakeVideoSourceDisplayGeometryState(
-          1, 1, 0, 0, 0.0, false, 0);
-      hdrPicture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
-      hdrPicture.executionScanState =
-          KODI::VIDEO::MakeVideoExecutionScanStateFromSource(hdrPicture.sourceScanState);
-      hdrPicture.sourceColorState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
-          64, 36, 64, 36, AV_PIX_FMT_YUV420P10LE,
-          {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
-           KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT});
-      hdrPicture.sourceColorState.classification =
-          KODI::VIDEO::VideoSourceClassification::HDR10;
-      hdrPicture.iWidth = 64;
-      hdrPicture.iHeight = 36;
-      hdrPicture.iDisplayWidth = 64;
-      hdrPicture.iDisplayHeight = 36;
+      VideoPicture hdrPicture;
+      PrepareProgressiveHdr10Picture(hdrPicture, {91, 1, 1}, -1.0 / 59.94);
       ASSERT_TRUE(renderer->Configure(hdrPicture, 59.94F, 0));
       ASSERT_TRUE(CTestVulkanNativeTransportAccess::BindRenderer(renderManager, renderer.get()));
       const auto renderInfo = renderer->GetRenderInfo();
@@ -4482,9 +4482,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
       renderManager.UpdateSourceLifetimeEpoch(hdrPicture.identity.epoch,
                                               "S22_HDR10_SOURCE_INTENT");
-      renderManager.PublishQualifiedRuntimeContentRequirement(hdrPicture, hdrPolicy);
-      auto content = WaylandVulkanOutputRealizationTestAccess::PendingRuntimeContentRequirement(
-          system);
+      auto content =
+          PublishVideoContentRequirement(renderManager, system, hdrPicture, hdrPolicy);
       ASSERT_TRUE(content);
       ASSERT_EQ(content->requirement, RuntimeContentRequirement::HDR);
       ASSERT_EQ(content->sourceEpoch, hdrPicture.identity.epoch);
@@ -10153,25 +10152,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     } videoRendererLifetimeGuard{system, renderManager, videoRenderer};
 
     VideoPicture picture;
-    picture.identity = {91, 1, 1};
-    picture.sourcePacketSequence = picture.identity.sequence;
-    picture.sourceContributorIdentity = {picture.identity.sequence,
-                                          picture.identity.timelineGeneration};
-    picture.sourceDisplayGeometry = MakeVideoSourceDisplayGeometryState(
-        1, 1, 0, 0, 0.0, false, 0);
-    picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
-    picture.executionScanState =
-        KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
-    picture.sourceColorState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
-        64, 36, 64, 36, AV_PIX_FMT_YUV420P,
-        {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
-         KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT});
-    picture.sourceColorState.classification = KODI::VIDEO::VideoSourceClassification::SDR;
-    picture.iWidth = 64;
-    picture.iHeight = 36;
-    picture.iDisplayWidth = 64;
-    picture.iDisplayHeight = 36;
-    picture.pts = 0.0;
+    PrepareProgressiveSdrPicture(picture, {91, 1, 1});
     ASSERT_TRUE(videoRenderer->Configure(picture, 59.94F, 0));
 
     ASSERT_TRUE(CTestVulkanNativeTransportAccess::BindRenderer(renderManager, videoRenderer.get()));
