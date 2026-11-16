@@ -1,6 +1,7 @@
 #include "../VulkanRuntimeGenerationController.h"
 #include "VulkanNativeGraphTestFixture.h"
 #include "VulkanRuntimeGenerationControllerTestAccess.h"
+#include "VulkanNativeRuntimeTestUtilities.h"
 #include "cores/VideoPlayer/DVDClock.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
@@ -28,24 +29,6 @@ using namespace KODI::RENDERING::VULKAN;
 namespace
 {
 unsigned int g_failOutputImageCreateCalls{};
-
-KODI::VIDEO::OutputImageDescriptionContract MakePqDescriptionContract(
-    KODI::VIDEO::OutputColorRange range)
-{
-  return {KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT2020,
-          KODI::VIDEO::OutputColorTransfer::PQ, range, {}};
-}
-
-KODI::VIDEO::VideoOutputColorState MakePqOutputState()
-{
-  KODI::VIDEO::VideoOutputColorState state;
-  state.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
-  state.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
-  state.renderTarget.peakLuminanceNits = 1000.0F;
-  state.renderTarget.luminanceSource = KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
-  state.outputSignal.decision = KODI::VIDEO::OutputStaticMetadataDecision::OMIT;
-  return state;
-}
 
 std::optional<KODI::VIDEO::PresentationTargetIdentity> MakeTestPqPresentationIdentity(
     const VulkanNativeRuntimeSnapshot& snapshot,
@@ -160,21 +143,6 @@ VulkanLibplaceboProducerBundleRequest VideoPreparationVideoRequest()
   request.executionApi = {VideoPreparationFlush, VideoPreparationCreateSemaphore,
                           VideoPreparationDestroySemaphore};
   return request;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL PackedTenBitPqSurfaceFormats(
-    VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
-{
-  if (!formats)
-  {
-    *count = 1;
-    return VK_SUCCESS;
-  }
-  if (*count == 0)
-    return VK_INCOMPLETE;
-  formats[0] = {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_PASS_THROUGH_EXT};
-  *count = 1;
-  return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL FailOutputImageCreate(VkDevice,
@@ -788,7 +756,7 @@ public:
       state.surfaceExtent = snapshot.guiExtent;
       state.draw.maxImageExtent = {snapshot.guiExtent.width, snapshot.guiExtent.height, 1};
       auto nativeApis = TEST::NativeApis();
-      nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
+      nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormatsWithCapacityCheck;
       const auto resolveOutput = [this, &buildRecipe](VulkanRuntimeBundle& candidate,
                                                       const VulkanNativeRuntimeSnapshot& fresh)
           -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {

@@ -3,13 +3,13 @@
 #include "../VulkanLibplaceboRenderTargetProvider.h"
 #include "../VulkanCompositionColor.h"
 #include "../VulkanNativeRuntimeBuilder.h"
-#include "../VulkanPqSurfaceActivation.h"
 #include "../VulkanVideoRenderTargetPreparation.h"
 #include "../VulkanVideoRenderer.h"
 #include "../VulkanVideoDiagnosticMode.h"
 #include "application/ApplicationPresentationPolicy.h"
 #include "application/ApplicationComponents.h"
 #include "ServiceBroker.h"
+#include "VulkanNativeRuntimeTestUtilities.h"
 #include "VulkanNativeGraphTestFixture.h"
 #include "messaging/ApplicationMessenger.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
@@ -55,12 +55,6 @@
 #include <gtest/gtest.h>
 #include <libplacebo/shaders.h>
 
-extern "C"
-{
-#include <libavutil/hdr_dynamic_metadata.h>
-#include <libavutil/mem.h>
-}
-
 using namespace KODI::RENDERING::VULKAN;
 
 namespace
@@ -94,30 +88,6 @@ private:
   CGUIComponent* const m_previous;
   CRuntimeProgressGuiComponent m_component;
 };
-
-std::vector<uint8_t> MakeHdr10PlusT35Payload(uint8_t applicationVersion)
-{
-  AVDynamicHDRPlus metadata{};
-  metadata.application_version = applicationVersion;
-  metadata.num_windows = 1;
-  metadata.targeted_system_display_maximum_luminance = {1000, 1};
-  for (AVRational& maxScl : metadata.params[0].maxscl)
-    maxScl = {1, 10};
-  metadata.params[0].average_maxrgb = {1, 20};
-  metadata.params[0].fraction_bright_pixels = {0, 1};
-
-  uint8_t* serialized{};
-  size_t size{};
-  if (av_dynamic_hdr_plus_to_t35(&metadata, &serialized, &size) != 0 || !serialized || size == 0)
-  {
-    av_free(serialized);
-    return {};
-  }
-
-  std::vector<uint8_t> payload(serialized, serialized + size);
-  av_free(serialized);
-  return payload;
-}
 
 VulkanRuntimeFrameInput::VideoFrame MakeCanonicalVideoFrameFromPublishedResource(
     VulkanRuntimeBundle& bundle,
@@ -1194,46 +1164,6 @@ public:
 
 namespace
 {
-KODI::VIDEO::OutputImageDescriptionContract MakePqDescriptionContract(
-    KODI::VIDEO::OutputColorRange range = KODI::VIDEO::OutputColorRange::FULL)
-{
-  return {KODI::VIDEO::OutputSurfaceEncoding::PQ, KODI::VIDEO::OutputColorPrimaries::BT2020,
-          KODI::VIDEO::OutputColorTransfer::PQ, range, {}};
-}
-
-KODI::VIDEO::VideoOutputColorState MakePqOutputState()
-{
-  KODI::VIDEO::VideoOutputColorState state;
-  state.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
-  state.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
-  state.renderTarget.peakLuminanceNits = 1000.0F;
-  state.renderTarget.luminanceSource = KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
-  state.outputSignal.decision = KODI::VIDEO::OutputStaticMetadataDecision::OMIT;
-  return state;
-}
-
-VulkanPqSurfaceActivationIdentity MakePqSurfaceActivationIdentity(
-    uint64_t candidate = 1, uint64_t runtimeGeneration = 2, uint64_t surfaceGeneration = 3,
-    uint64_t drawableGeneration = 4, uint64_t presentationGeneration = 5,
-    uint64_t swapchainGeneration = 6)
-{
-  using namespace KODI::VIDEO;
-  using namespace KODI::WINDOWING;
-  using namespace KODI::WINDOWING::WAYLAND;
-  const PresentationSurfaceIdentity surface{surfaceGeneration};
-  const PresentationDrawableGeneration drawable{drawableGeneration};
-  const KODI::VIDEO::OutputOwnerInstanceIdentity candidateIdentity{candidate};
-  const OutputPolicyGenerationIdentity policy{7, 8};
-  const WaylandCandidateImageDescriptionIdentity description{
-      candidateIdentity, runtimeGeneration, policy, 9, 10, 11, 12, surface, drawable};
-  const KODI::RENDERING::GraphicsExecutionContextIdentity execution{
-      KODI::RENDERING::GraphicsBackendType::VULKAN,
-      KODI::RENDERING::GraphicsPhysicalDeviceIdentity{13}, 14};
-  const VulkanWaylandPresentationTargetIdentity target{
-      surface, drawable, presentationGeneration, swapchainGeneration, execution};
-  return {description, target};
-}
-
 VKAPI_ATTR VkResult VKAPI_CALL PackedTenBitPqSurfaceFormats(
     VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
 {
@@ -1991,29 +1921,6 @@ bool SubmitFreshTexturedGuiFrame(VulkanRuntimeBundle& bundle,
   return true;
 }
 
-bool AdvanceToPendingPresentation(VulkanRuntimeBundle& bundle, TEST::NativeGraphState& state,
-                                 unsigned int expectedPresentCount)
-{
-  for (unsigned int i = 0; i < 32 && state.presents == expectedPresentCount; ++i)
-  {
-    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
-    bundle.ProgressNativeFrameWork();
-    static_cast<void>(bundle.PresentCompletedNativeFrame());
-  }
-  return state.presents == expectedPresentCount + 1 &&
-         bundle.PresentationGraph()->Coordinator().IsPending();
-}
-
-bool DrainBundle(VulkanRuntimeBundle& bundle, TEST::NativeGraphState& state)
-{
-  for (unsigned int i = 0; i < 64 && !bundle.IsQuiescent(); ++i)
-  {
-    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
-    static_cast<void>(bundle.ProgressQuiesce());
-  }
-  return bundle.IsQuiescent();
-}
-
 std::optional<VulkanRuntimeBundle::OutputRealizationInput> MakeTestPqOutputInput(
     VulkanRuntimeBundle& candidate,
     const KODI::VIDEO::PresentationTargetInstance& target,
@@ -2204,13 +2111,6 @@ VulkanNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
   return VulkanNativeRuntimeBuilder::CreateFromRecipe(recipe, snapshot, resolver, apis);
 }
 
-bool ProgressPqUntilPublished(VulkanRuntimeBundle& bundle)
-{
-  for (unsigned int i = 0; i < 16 && !bundle.PqOutputGraph()->Publication().HasCurrent(); ++i)
-    bundle.ProgressNativeFrameWork();
-  return bundle.PqOutputGraph()->Publication().HasCurrent();
-}
-
 bool CompleteGuiAndStartComposition(VulkanRuntimeBundle& bundle,
                                     TEST::NativeGraphState& state)
 {
@@ -2247,15 +2147,6 @@ bool CompleteGuiAndStartComposition(VulkanRuntimeBundle& bundle,
                   << " publication="
                   << bundle.OutputGraph()->Publication().Current().has_value();
   return advanced == VulkanRuntimeFrameCoordinatorStatus::PENDING || completedIntoPublication;
-}
-
-bool CompleteCompositionAndAdvance(VulkanRuntimeBundle& bundle, TEST::NativeGraphState& state)
-{
-  state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
-  const auto status = bundle.FrameCoordinator()->Reconcile();
-  return status == VulkanRuntimeFrameCoordinatorStatus::PENDING ||
-         status == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE ||
-         status == VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
 }
 
 void QualifySteadyStateNoImageCallbackRetry(
@@ -2549,9 +2440,5 @@ struct CJoinedCandidateDescriptionHarness
 
 
 class VulkanNativeRuntimeBuilderTest : public ::testing::Test
-{
-};
-
-class VulkanPqSurfaceActivationTest : public ::testing::Test
 {
 };

@@ -1,4 +1,6 @@
-#include "VulkanNativeRuntimeTestSupport.h"
+#include "VulkanPqSurfaceActivationTestSupport.h"
+
+using namespace KODI::RENDERING::VULKAN;
 
 TEST_F(VulkanPqSurfaceActivationTest,
      OwnerTaskAcceptanceIsNotMarshalAndExactMarshalGatesFirstPresent)

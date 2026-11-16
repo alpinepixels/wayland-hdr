@@ -1,4 +1,5 @@
 #include "../VulkanNativeOutputPolicy.h"
+#include "VulkanNativeRuntimeTestUtilities.h"
 #include "VulkanNativeGraphTestFixture.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
@@ -6,22 +7,6 @@
 #include <gtest/gtest.h>
 
 using namespace KODI::RENDERING::VULKAN;
-
-namespace
-{
-VKAPI_ATTR VkResult VKAPI_CALL PackedTenBitPqSurfaceFormats(
-    VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
-{
-  if (!formats)
-  {
-    *count = 1;
-    return VK_SUCCESS;
-  }
-  formats[0] = {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_PASS_THROUGH_EXT};
-  *count = 1;
-  return VK_SUCCESS;
-}
-} // namespace
 
 TEST(VulkanNativeOutputPolicyTest, DefaultsToSystemNeutralSdr)
 {
@@ -112,7 +97,7 @@ TEST(VulkanNativeOutputPolicyTest,
   std::optional<KODI::VIDEO::OutputRealizationIntent> resolvedIntent;
   std::optional<VulkanRuntimeBundle::OutputRealizationInput> resolvedOutput;
   auto nativeApis = TEST::NativeApis();
-  nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormats;
+  nativeApis.surfaceFacts.getFormats = PackedTenBitPqSurfaceFormatsWithCapacityCheck;
   auto resolver = [&system, &candidatePolicy, &resolvedIntent, &resolvedOutput, &nativeApis](
                       VulkanRuntimeBundle& candidate,
                       const VulkanNativeRuntimeSnapshot& fresh)

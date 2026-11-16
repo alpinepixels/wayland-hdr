@@ -2444,6 +2444,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << "construction is distinct from exact execution publication";
 
       const auto candidateProgressSignalStart = state.lastTimelineSignalValue;
+      const auto& candidateTransform = stagedEnvironmentCandidate->OutputTransform();
+      const auto& transformRequest = candidateTransform.runtimeOutputRequest;
+      const auto& ownerRequest = stagedEnvironmentCandidate->RuntimeOutputRequestProvenance();
+      SCOPED_TRACE(testing::Message()
+                   << "prePresentationBlocker="
+                   << stagedEnvironmentCandidate->PrePresentationSdrVideoOutputBlocker()
+                   << " nativePreparationPresent="
+                   << candidateTransform.nativeSdrVideoPreparation.has_value()
+                   << " transformRequestPresent=" << transformRequest.has_value()
+                   << " transformRequestValid="
+                   << (transformRequest && transformRequest->IsValid())
+                   << " ownerRequestPresent=" << ownerRequest.has_value()
+                   << " exactRequestMatch="
+                   << (transformRequest && ownerRequest && *transformRequest == *ownerRequest));
       const auto candidateExecutionProgress =
           WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
       EXPECT_EQ(candidateExecutionProgress, VulkanRuntimeGenerationProgress::CURRENT);

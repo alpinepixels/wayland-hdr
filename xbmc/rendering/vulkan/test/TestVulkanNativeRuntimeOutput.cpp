@@ -1,5 +1,38 @@
 #include "VulkanNativeRuntimeTestSupport.h"
 
+extern "C"
+{
+#include <libavutil/hdr_dynamic_metadata.h>
+#include <libavutil/mem.h>
+}
+
+namespace
+{
+std::vector<uint8_t> MakeHdr10PlusT35Payload(uint8_t applicationVersion)
+{
+  AVDynamicHDRPlus metadata{};
+  metadata.application_version = applicationVersion;
+  metadata.num_windows = 1;
+  metadata.targeted_system_display_maximum_luminance = {1000, 1};
+  for (AVRational& maxScl : metadata.params[0].maxscl)
+    maxScl = {1, 10};
+  metadata.params[0].average_maxrgb = {1, 20};
+  metadata.params[0].fraction_bright_pixels = {0, 1};
+
+  uint8_t* serialized{};
+  size_t size{};
+  if (av_dynamic_hdr_plus_to_t35(&metadata, &serialized, &size) != 0 || !serialized || size == 0)
+  {
+    av_free(serialized);
+    return {};
+  }
+
+  std::vector<uint8_t> payload(serialized, serialized + size);
+  av_free(serialized);
+  return payload;
+}
+} // namespace
+
 TEST_F(VulkanNativeRuntimeBuilderTest, RecipeCorrelationIsPublishedOnTheExactCandidate)
 {
   constexpr KODI::VIDEO::OutputTransitionCorrelation correlation{{73}, 19};

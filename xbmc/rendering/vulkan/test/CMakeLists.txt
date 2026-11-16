@@ -24,6 +24,8 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanNativeRuntimeTransitions.cpp)
   list(APPEND SOURCES TestVulkanNativeRuntimeLifecycle.cpp)
   list(APPEND SOURCES TestVulkanPqSurfaceActivation.cpp)
+  list(APPEND SOURCES VulkanNativeRuntimeTestUtilities.cpp
+                      VulkanPqSurfaceActivationTestSupport.cpp)
   list(APPEND SOURCES TestVulkanNativeRuntimeApis.cpp)
   list(APPEND SOURCES TestVulkanVideoRenderer.cpp)
   list(APPEND SOURCES TestVulkanQueueAuthority.cpp)
